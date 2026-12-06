@@ -15,6 +15,7 @@ import { Icons } from "icons.slint";
 // A soft tick under the finger: every control here calls it when it is pressed (Rust plays the
 // character's `tap` sound; Home Assistant's own page does not go through these).
 export global Feedback {
+    in-out property <bool> reduced-motion: false;
     callback tap();
     // The back of a page: Rust plays the home sound when it lands on the home, else the tap.
     callback back();
@@ -90,7 +91,7 @@ export component PrimaryButton inherits Rectangle {
     in property <bool> spinning: false;
     // Off: dimmed, taps ignored (a run of the setup in progress).
     in property <bool> enabled: true;
-    in property <bool> still: false;
+    in property <bool> still: Feedback.reduced-motion;
     in property <color> tint: root.stop ? Theme.danger : Theme.accent;
     in property <color> fill: root.stop ? Theme.danger : Theme.accent;
     callback clicked();
@@ -110,8 +111,8 @@ export component PrimaryButton inherits Rectangle {
             : root.fill;
         border-width: root.custom-fill ? 2px : 0px;
         border-color: root.tint.with-alpha(0.9);
-        animate transform-scale { duration: root.still ? 0ms : 110ms; easing: ease-out; }
-        animate border-color { duration: root.still ? 0ms : 160ms; }
+        animate transform-scale { duration: (root.still || Theme.is-night) ? 0ms : Motion.press-ms; easing: cubic-bezier(0.2, 0.9, 0.3, 1.0); }
+        animate border-color { duration: (root.still || Theme.is-night) ? 0ms : 160ms; }
         if !root.stop: Icon {
             x: 26px;
             y: 26px;
@@ -119,7 +120,7 @@ export component PrimaryButton inherits Rectangle {
             height: 44px;
             source: root.icon;
             color: root.custom-fill ? Theme.text : Theme.on-accent;
-            rotation-angle: root.spinning ? mod(animation-tick() / 1ms, 1200) / 1200 * 360deg : 0deg;
+            transform-rotation: root.spinning && !root.still && !Theme.is-night ? mod(animation-tick() / 1ms, 1200) / 1200 * 360deg : 0deg;
         }
         if root.stop: Rectangle {
             x: 34px;
@@ -150,27 +151,28 @@ export component PrimaryButton inherits Rectangle {
     }
 }
 
-// A pill: an action inside a card or a dialog ("OK", "Annulla", "Apri"): 64 px tall (the touch
-// minimum), a thin ivory ring; `primary` fills it gold (dialogs only, where no gold disc is shown).
+// Zero-Pill action button inside a card or dialog ("OK", "Cancel", "Open"): 64 px tall
+// (the touch minimum) with squared Zero-Pill corners (`Grid.track-radius`), solid butter when primary.
 export component PillButton inherits Rectangle {
     in property <string> label;
     in property <bool> primary: false;
     in property <bool> enabled-touch: true;
-    in property <bool> still: false;
+    in property <bool> still: Feedback.reduced-motion;
     callback clicked();
     height: 64px;
-    border-radius: self.height / 2;
+    border-radius: Grid.track-radius;
     transform-scale: touch.pressed ? 0.96 : 1.0;
-    background: root.primary ? (touch.pressed ? Theme.accent.darker(0.15) : Theme.accent)
-        : (touch.pressed ? Theme.surface-2 : transparent);
-    border-width: root.primary ? 0 : 2px;
-    border-color: Theme.text.with-alpha(0.28);
-    animate transform-scale { duration: root.still ? 0ms : 110ms; easing: ease-out; }
+    background: root.primary
+        ? (touch.pressed ? Theme.butter.darker(0.12) : Theme.butter)
+        : (touch.pressed ? Theme.panel-alt : Theme.raised-bg);
+    border-width: root.primary ? 0px : 1px;
+    border-color: Theme.rule-top;
+    animate transform-scale { duration: (root.still || Theme.is-night) ? 0ms : Motion.press-ms; easing: cubic-bezier(0.2, 0.9, 0.3, 1.0); }
     Text {
         text: root.label;
         font-size: 24px;
-        font-weight: 500;
-        color: root.primary ? Theme.on-accent : Theme.text;
+        font-weight: 700;
+        color: root.primary ? Theme.butter-ink : Theme.ink-white;
         horizontal-alignment: center;
         vertical-alignment: center;
     }
@@ -246,9 +248,10 @@ export component GlyphButton inherits Rectangle {
     }
 }
 
-// An on/off switch: the 72 x 40 track (gold when on) in a 96 x 64 target.
+// Zero-Pill squared on/off switch: 72 x 40 recessed track (butter when on) in a 96 x 64 target.
 export component Toggle inherits Rectangle {
     in property <bool> on;
+    in property <bool> still: Feedback.reduced-motion;
     callback toggled(bool);
     width: 96px;
     height: 64px;
@@ -257,17 +260,19 @@ export component Toggle inherits Rectangle {
         y: 12px;
         width: 72px;
         height: 40px;
-        border-radius: 20px;
-        background: root.on ? Theme.accent : Theme.line;
+        border-radius: Grid.track-radius;
+        border-width: 1px;
+        border-color: root.on ? Theme.butter : Theme.track-border;
+        background: root.on ? Theme.butter : Theme.track-bg;
         Rectangle {
             x: root.on ? 36px : 4px;
             y: 4px;
             width: 32px;
             height: 32px;
-            border-radius: 16px;
-            background: root.on ? Theme.on-accent : Theme.text-3;
+            border-radius: Grid.key-radius;
+            background: root.on ? Theme.butter-ink : Theme.idle-ink;
             animate x {
-                duration: 120ms;
+                duration: (root.still || Theme.is-night) ? 0ms : Motion.press-ms;
                 easing: ease-out;
             }
         }
@@ -608,10 +613,10 @@ export component MusicBar inherits Rectangle {
     callback next();
     width: 760px;
     height: 88px;
-    border-radius: 44px;
-    background: Theme.surface;
+    border-radius: Grid.card-radius;
+    background: Theme.panel;
     border-width: 1px;
-    border-color: Theme.line;
+    border-color: Theme.rule-bottom;
     TouchArea {
         clicked => {
             root.poked();
@@ -927,27 +932,28 @@ export component Stepper inherits Rectangle {
     }
 }
 
-// A choice among a few (a timer's preset, a day of the week, Auto brightness): 64 px tall,
-// crisp 12 px architectural corner radius, solid accent when chosen.
+// A Zero-Pill choice key (a timer's preset, a day of the week, Auto brightness): 64 px tall,
+// squared corners, solid butter when chosen.
 export component Chip inherits Rectangle {
     in property <string> label;
     in property <bool> chosen: false;
-    in property <bool> still: false;
+    in property <bool> still: Feedback.reduced-motion;
     callback clicked();
     height: 64px;
-    border-radius: 12px;
+    border-radius: Grid.track-radius;
     transform-scale: touch.pressed ? 0.96 : 1.0;
     background: root.chosen
-        ? (touch.pressed ? Theme.accent.darker(0.12) : Theme.accent)
-        : (touch.pressed ? Theme.surface-3 : Theme.surface-2);
-    border-width: 0px;
-    animate transform-scale { duration: root.still ? 0ms : 110ms; easing: ease-out; }
-    animate background { duration: root.still ? 0ms : 140ms; easing: ease-out; }
+        ? (touch.pressed ? Theme.butter.darker(0.12) : Theme.butter)
+        : (touch.pressed ? Theme.panel-alt : Theme.raised-bg);
+    border-width: 1px;
+    border-color: root.chosen ? Theme.butter : Theme.rule-top;
+    animate transform-scale { duration: (root.still || Theme.is-night) ? 0ms : Motion.press-ms; easing: cubic-bezier(0.2, 0.9, 0.3, 1.0); }
+    animate background { duration: (root.still || Theme.is-night) ? 0ms : Motion.press-ms; easing: ease-out; }
     Text {
         text: root.label;
         font-size: 24px;
-        font-weight: 500;
-        color: root.chosen ? Theme.on-accent : Theme.text;
+        font-weight: 700;
+        color: root.chosen ? Theme.butter-ink : Theme.ink-white;
         horizontal-alignment: center;
         vertical-alignment: center;
     }
@@ -1277,7 +1283,8 @@ export component Dialog inherits Rectangle {
     in property <bool> busy-bar: false;
     in property <float> left: -1;
     in property <bool> scrim: true;
-    in property <color> border: Theme.accent.with-alpha(0.5);
+    in property <bool> still: Feedback.reduced-motion;
+    in property <color> border: Theme.rule-bottom;
     in property <length> box-width: 672px;
     in property <length> content-height: 0px;
     // Viewport-centered by default; callers can still override for split surfaces.
@@ -1286,7 +1293,7 @@ export component Dialog inherits Rectangle {
     callback closed();
     background: root.scrim ? Theme.scrim : transparent;
     // The question's window losing its scrim after the yes: a fade, not a jump.
-    animate background { duration: 200ms; }
+    animate background { duration: (root.still || Theme.is-night) ? 0ms : 160ms; }
     TouchArea {
         clicked => {
             if (!root.scrim) {
@@ -1307,12 +1314,9 @@ export component Dialog inherits Rectangle {
         height: self.buttons-y + (root.buttons ? 88px + 24px : 0px)
             + (root.left >= 0 || root.busy-bar ? 4px + 24px : 0px)
             + (root.buttons || root.left >= 0 || root.busy-bar ? 12px : 8px);
-        border-radius: 32px;
-        // 90 % opaque over its scrim: what is behind shows faintly (no blur on this device).
-        // Without a scrim (the done pop-up, the microphone switch) 98 %: the text under it would
-        // read through, line by line, next to the pop-up's own.
-        background: Theme.surface.with-alpha(root.scrim ? 0.9 : 0.98);
-        border-width: 2px;
+        border-radius: Grid.card-radius;
+        background: Theme.panel;
+        border-width: 1px;
         border-color: root.border;
         drop-shadow-blur: 24px;
         drop-shadow-color: #000000a0;
@@ -1332,14 +1336,14 @@ export component Dialog inherits Rectangle {
                 width: 48px;
                 height: 48px;
                 border-radius: 24px;
-                background: close-touch.pressed ? Theme.surface-2 : transparent;
+                background: close-touch.pressed ? Theme.panel-alt : Theme.mic-bg;
                 Icon {
                     x: 6px;
                     y: 6px;
                     width: 36px;
                     height: 36px;
                     source: Icons.close-36;
-                    color: Theme.text-3;
+                    color: #fff9ed;
                 }
             }
         }
@@ -1350,7 +1354,7 @@ export component Dialog inherits Rectangle {
             height: 48px;
             source: root.icon;
             color: root.icon-color;
-            rotation-angle: root.spinning ? mod(animation-tick() / 1ms, 1200) / 1200 * 360deg : 0deg;
+            transform-rotation: (root.spinning && !root.still && !Theme.is-night) ? mod(animation-tick() / 1ms, 1200) / 1200 * 360deg : 0deg;
         }
         title-text := Text {
             x: 40px;
@@ -1358,7 +1362,8 @@ export component Dialog inherits Rectangle {
             width: parent.width - 80px;
             text: root.title;
             font-size: 34px;
-            color: Theme.text;
+            font-weight: 700;
+            color: Theme.ink-white;
             horizontal-alignment: center;
             wrap: word-wrap;
         }
@@ -1368,7 +1373,7 @@ export component Dialog inherits Rectangle {
             width: parent.width - 96px;
             text: root.text;
             font-size: root.text-gold ? 26px : 24px;
-            color: root.text-gold ? Theme.accent : Theme.text-2;
+            color: root.text-gold ? Theme.panel-accent : Theme.idle-ink;
             horizontal-alignment: center;
             wrap: word-wrap;
             visible: root.text != "";
@@ -1380,23 +1385,23 @@ export component Dialog inherits Rectangle {
             height: root.content-height;
             @children
         }
-        // The buttons: one alone takes the width; two share it.
+        // Zero-Pill squared dialog action buttons (one spans full width; two share equally).
         property <length> btn-w: root.cancel != "" && root.confirm != ""
             ? (self.width - 96px - 16px) / 2 : self.width - 96px;
         if root.cancel != "": cancel-btn := Rectangle {
             x: 48px;
             y: box.buttons-y;
             width: box.btn-w;
-            height: 88px;
-            border-radius: self.height / 2;
-            background: cancel-touch.pressed ? Theme.surface-2 : transparent;
-            border-width: 2px;
-            border-color: Theme.text.with-alpha(0.28);
+            height: 80px;
+            border-radius: Grid.track-radius;
+            background: cancel-touch.pressed ? Theme.panel-alt : Theme.raised-bg;
+            border-width: 1px;
+            border-color: Theme.rule-top;
             Text {
                 text: root.cancel;
-                font-size: 30px;
-                font-weight: 500;
-                color: Theme.text;
+                font-size: 28px;
+                font-weight: 700;
+                color: Theme.ink-white;
                 horizontal-alignment: center;
                 vertical-alignment: center;
             }
@@ -1410,15 +1415,14 @@ export component Dialog inherits Rectangle {
             }
         }
         if root.confirm != "": confirm-btn := Rectangle {
-            property <color> ink: Theme.accent;
+            property <color> ink: Theme.butter-ink;
             x: root.cancel != "" ? 48px + box.btn-w + 16px : 48px;
             y: box.buttons-y;
             width: box.btn-w;
-            height: 88px;
-            border-radius: self.height / 2;
-            background: confirm-touch.pressed ? Theme.accent.with-alpha(0.18) : transparent;
-            border-width: 2px;
-            border-color: Theme.accent;
+            height: 80px;
+            border-radius: Grid.track-radius;
+            background: confirm-touch.pressed ? Theme.butter.darker(0.12) : Theme.butter;
+            border-width: 0px;
             HorizontalLayout {
                 alignment: center;
                 spacing: 16px;
@@ -1434,8 +1438,8 @@ export component Dialog inherits Rectangle {
                 }
                 Text {
                     text: root.confirm;
-                    font-size: 30px;
-                    font-weight: 500;
+                    font-size: 28px;
+                    font-weight: 700;
                     color: confirm-btn.ink;
                     vertical-alignment: center;
                 }
@@ -1449,22 +1453,22 @@ export component Dialog inherits Rectangle {
                 }
             }
         }
-        // Working: a short light that runs along the line, over and over.
+        // Working: a short light that runs along the line, over and over (still in Night/Sleep).
         if root.busy-bar: Rectangle {
             x: 48px;
             y: box.buttons-y + (root.buttons ? 88px + 24px : 0px);
             width: parent.width - 96px;
             height: 4px;
-            border-radius: 2px;
-            background: Theme.line;
+            border-radius: 0px;
+            background: Theme.rule-bottom;
             clip: true;
-            property <float> t: mod(animation-tick() / 1ms, 1400) / 1400;
+            property <float> t: (root.still || Theme.is-night) ? 0.35 : mod(animation-tick() / 1ms, 1400) / 1400;
             Rectangle {
                 x: (parent.width + self.width) * parent.t - self.width;
                 width: parent.width * 0.3;
                 height: parent.height;
-                border-radius: 2px;
-                background: Theme.accent;
+                border-radius: 0px;
+                background: Theme.panel-accent;
             }
         }
         // The time left: a thin line that shrinks.
@@ -1493,7 +1497,7 @@ export component VolumeHud inherits Rectangle {
     in property <bool> muted;
     in property <bool> shown;
     in property <bool> stacked: false;
-    in property <bool> still: false;
+    in property <bool> still: Feedback.reduced-motion;
     callback volume-changed(int);
     callback mute-toggled();
     callback drag-state-changed(bool);
@@ -1658,72 +1662,69 @@ export component VolumeHud inherits Rectangle {
 }
 
 
-// The control center's tile (pulled down from the top of the desk): solid accent when on,
-// tonal surface when off, 14 px crisp corners.
+// Zero-Pill Control Tray tile: solid butter when active, raised panel surface with hairline when off.
 export component ControlTile inherits Rectangle {
     in property <image> icon;
     in property <string> label;
     in property <string> status;
     in property <bool> on;
     in property <bool> enabled: true;
-    // A tile that only tells (Wi-Fi): no touch, not greyed.
     in property <bool> tappable: true;
-    // Three rows instead of two: 100 px tall, the lines closer.
     in property <bool> compact: false;
-    in property <bool> still: false;
+    in property <bool> still: Feedback.reduced-motion;
     callback clicked();
-    width: 208px;
-    height: root.compact ? 100px : 120px;
-    // Tile content sits inside the corners. Round only the decoration so
-    // the parent's clip remains a rectangular scissor on FemtoVG.
+    width: 148px;
+    height: root.compact ? 92px : 112px;
     Rectangle {
         width: parent.width;
         height: parent.height;
-        border-radius: 14px;
+        border-radius: Grid.track-radius;
         transform-scale: touch.pressed ? 0.96 : 1.0;
         background: touch.pressed
-            ? (root.on ? Theme.accent.darker(0.12) : Theme.surface-2)
-            : (root.on ? Theme.accent : Theme.surface);
-        border-width: 0px;
+            ? (root.on ? Theme.butter.darker(0.10) : Theme.panel-alt)
+            : (root.on ? Theme.butter : Theme.raised-bg);
+        border-width: 1px;
+        border-color: root.on ? Theme.butter : Theme.rule-top;
         animate transform-scale {
-            duration: root.still ? 0ms : 110ms;
-            easing: ease-out;
+            duration: (root.still || Theme.is-night) ? 0ms : Motion.press-ms;
+            easing: cubic-bezier(0.2, 0.9, 0.3, 1.0);
         }
         animate background {
-            duration: root.still ? 0ms : 150ms;
+            duration: (root.still || Theme.is-night) ? 0ms : Motion.press-ms;
             easing: ease-out;
         }
     }
     Icon {
-        // Material/SVG 24x24 viewBoxes carry ~2px transparent edge inset; nudging x by -2px
-        // aligns the icon's visible stroke flush with the 20px text column below.
-        x: root.compact ? 18px : 20px;
-        y: root.compact ? 12px : 18px;
-        width: root.compact ? 28px : 32px;
-        height: root.compact ? 28px : 32px;
+        x: (parent.width - self.width) / 2;
+        y: root.compact ? 12px : 16px;
+        width: root.compact ? 26px : 30px;
+        height: root.compact ? 26px : 30px;
         source: root.icon;
-        color: !root.enabled ? Theme.text-3.with-alpha(0.5)
-            : root.on ? Theme.on-accent : Theme.text-2;
+        color: !root.enabled ? Theme.idle-ink.with-alpha(0.5)
+            : root.on ? Theme.butter-ink : Theme.ink-white;
     }
     Text {
-        x: 20px;
-        y: root.compact ? 45px : 58px;
-        width: parent.width - 40px;
+        x: 6px;
+        y: root.compact ? 42px : 52px;
+        width: parent.width - 12px;
         text: root.label;
-        font-size: root.compact ? 21px : 24px;
-        font-weight: 500;
-        color: !root.enabled ? Theme.text-3
-            : root.on ? Theme.on-accent : Theme.text;
+        font-size: root.compact ? 17px : 20px;
+        font-weight: 700;
+        color: !root.enabled ? Theme.idle-ink
+            : root.on ? Theme.butter-ink : Theme.ink-white;
+        horizontal-alignment: center;
         overflow: elide;
     }
-    Text {
-        x: 20px;
-        y: root.compact ? 70px : 86px;
-        width: parent.width - 40px;
+    if root.status != "": Text {
+        x: 6px;
+        y: root.compact ? 64px : 78px;
+        width: parent.width - 12px;
         text: root.status;
-        font-size: root.compact ? 16px : 20px;
-        color: !root.enabled ? Theme.text-3
-            : root.on ? Theme.on-accent.with-alpha(0.76) : Theme.text-3;
+        font-size: root.compact ? 15px : 17px;
+        font-weight: 500;
+        color: !root.enabled ? Theme.idle-ink.with-alpha(0.7)
+            : root.on ? Theme.butter-ink.with-alpha(0.84) : Theme.idle-ink;
+        horizontal-alignment: center;
         overflow: elide;
     }
     touch := TouchArea {
@@ -1739,69 +1740,125 @@ export component ControlTile inherits Rectangle {
     }
 }
 
-// A level the finger drags (volume, brightness): 12 px architectural track with solid accent
-// fill, 72 px tall so it is easy to hit from the sofa.
+// Unified 0–100% linear visual rail slider (Volume 0–100%, Alarm Volume 30–100% with min-stop tick,
+// Brightness 5–100% with min-stop tick and dimmed Auto mode).
 export component LevelBar inherits Rectangle {
     in property <image> icon;
     in property <bool> icon-precolored: false;
+    in property <string> label: "";
     in property <int> level;
+    in property <int> min-value: 0;
     in property <string> value;
     in property <bool> dim: false;
+    in property <bool> still: Feedback.reduced-motion;
     callback changed(int);
-    property <length> fill-w: self.width * clamp(root.level, 0, 100) / 100;
-    height: 72px;
-    // Track and fill paint their own 12 px corners so this clip stays a
-    // rectangular scissor on FemtoVG instead of allocating an offscreen FBO layer.
+
+    property <int> clamped: clamp(root.level, root.min-value, 100);
+    property <float> pct: self.clamped / 100.0;
+
+    height: root.label != "" ? 68px : 64px;
     clip: true;
-    Rectangle {
-        width: parent.width;
-        height: parent.height;
-        border-radius: 12px;
-        background: Theme.surface;
+
+    // Label row (when used in Control Tray unified levels box)
+    if root.label != "": Text {
+        x: 0px;
+        y: 4px;
+        width: parent.width - 96px;
+        height: 24px;
+        text: root.label;
+        font-size: 19px;
+        font-weight: 600;
+        color: root.dim ? Theme.idle-ink.with-alpha(0.65) : Theme.ink-white;
+        vertical-alignment: center;
+        overflow: elide;
     }
-    Rectangle {
-        x: 0;
-        y: 0;
-        visible: root.level > 0 && parent.width > 0px;
-        width: min(parent.width, max(24px, root.fill-w));
-        height: parent.height;
-        border-radius: 12px;
-        background: root.dim ? Theme.surface-2
-            : (touch.pressed ? Theme.accent.darker(0.08) : Theme.accent);
-    }
-    Icon {
-        x: 24px;
-        y: 22px;
-        width: 28px;
-        height: 28px;
+    if root.label == "" && root.icon.width > 0: Icon {
+        x: 0px;
+        y: 4px;
+        width: 24px;
+        height: 24px;
         source: root.icon;
         color: root.icon-precolored ? transparent
-            : root.dim ? Theme.text-3
-            : (root.fill-w >= 44px ? Theme.on-accent : Theme.text-2);
+            : root.dim ? Theme.idle-ink.with-alpha(0.55) : Theme.ink-white;
     }
     Text {
-        x: parent.width - 24px - self.width;
-        width: 120px;
-        height: parent.height;
+        x: parent.width - self.width;
+        y: 4px;
+        width: 96px;
+        height: 24px;
         text: root.value;
         font-family: "DM Sans Tnum";
-        font-size: 24px;
-        color: root.dim ? Theme.text-3
-            : (root.fill-w >= parent.width - 104px ? Theme.on-accent : Theme.text);
+        font-size: 19px;
+        font-weight: 600;
+        color: Theme.idle-ink;
         horizontal-alignment: right;
         vertical-alignment: center;
     }
-    // Only a finger that pressed here moves it: not the pull that opened the control center
-    // passing over it, nor a hover.
+
+    // Unified 0–100% linear track + optional min-stop tick + squared thumb.
+    track-box := Rectangle {
+        x: 0px;
+        y: 32px;
+        width: parent.width;
+        height: 32px;
+        opacity: root.dim ? 0.45 : 1.0;
+
+        Rectangle {
+            x: 0px;
+            y: (parent.height - 6px) / 2;
+            width: parent.width;
+            height: 6px;
+            border-radius: 0px;
+            background: Theme.rule-bottom;
+
+            Rectangle {
+                x: 0px;
+                y: 0px;
+                width: parent.width * root.pct;
+                height: parent.height;
+                border-radius: 0px;
+                background: Theme.panel-accent;
+            }
+        }
+
+        // Subtle minimum-stop tick at min-value% (30% for Alarm Volume, 5% for Brightness).
+        if root.min-value > 0: Rectangle {
+            x: parent.width * (root.min-value / 100.0) - 1px;
+            y: (parent.height - 16px) / 2;
+            width: 3px;
+            height: 16px;
+            border-radius: 0px;
+            background: Theme.idle-ink.with-alpha(0.75);
+        }
+
+        // Squared industrial thumb (Grid.thumb-radius = 3px).
+        Rectangle {
+            width: 14px;
+            height: 22px;
+            x: clamp(parent.width * root.pct - self.width / 2, 0px, max(0px, parent.width - self.width));
+            y: (parent.height - self.height) / 2;
+            border-radius: Grid.thumb-radius;
+            border-width: 1px;
+            border-color: Theme.panel;
+            background: Theme.ink-white;
+        }
+    }
+
     touch := TouchArea {
+        enabled: !root.dim;
+        accessible-role: slider;
+        accessible-label: root.label != "" ? root.label : "Level";
+        accessible-value: root.value;
         pointer-event(e) => {
             if e.kind == PointerEventKind.down {
-                root.changed(round(clamp(self.mouse-x / self.width, 0, 1) * 100));
+                let raw = round(clamp(self.mouse-x / max(1px, self.width), 0, 1) * 100);
+                root.changed(max(root.min-value, raw));
             }
         }
         moved => {
             if self.pressed {
-                root.changed(round(clamp(self.mouse-x / self.width, 0, 1) * 100));
+                let raw = round(clamp(self.mouse-x / max(1px, self.width), 0, 1) * 100);
+                root.changed(max(root.min-value, raw));
             }
         }
     }

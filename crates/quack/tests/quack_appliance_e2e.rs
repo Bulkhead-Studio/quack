@@ -245,8 +245,8 @@ fn scenario_1_clean_no_ha_boot(screen: &CompanionWindow) {
     let corner = pixel_at(&snap, 16, 16);
     assert_eq!(
         (corner.r, corner.g, corner.b),
-        (0, 0, 0),
-        "default Minimal Clock background must be pure #000000"
+        (36, 33, 30),
+        "daytime Home uses the Citrus screen background"
     );
 
     let _ = std::fs::remove_dir_all(&state_dir);
@@ -625,11 +625,11 @@ fn scenario_4_legacy_character_settings_leave_clock_plain(screen: CompanionWindo
     let snap_off = ui.screen.window().take_snapshot().expect("plain Clock");
     assert!(!ui.screen.get_character_visible());
     assert_eq!(ui.screen.get_frame().size().width, 0);
-    let stage_center = pixel_at(&snap_off, 220, 420);
+    let stage_center = pixel_at(&snap_off, 2, 420);
     assert_eq!(
         (stage_center.r, stage_center.g, stage_center.b),
-        (0, 0, 0),
-        "stage-left must remain pure #000000 when character_visible is false"
+        (36, 33, 30),
+        "legacy character settings preserve the Citrus Home canvas"
     );
 
     let _ = std::fs::remove_dir_all(&state_dir);

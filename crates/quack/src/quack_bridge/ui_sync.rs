@@ -41,6 +41,7 @@ impl QuackApplianceController {
         screen.set_clock_face(ui_clock_face);
         screen.set_accent_preset(settings.accent.as_str());
         screen.set_palette(settings.accent.palette_id());
+        screen.set_ui_language(&quack_agent::state::normalize_lang_tag(&ctx.locale().ui_language));
         screen.set_apps_layout(ui_launcher);
         if !live_driver {
             screen.set_night(focus.is_sleep(), "", false);
@@ -263,6 +264,7 @@ impl QuackApplianceController {
             });
         }
         for t in timers {
+            let paused = t.is_paused();
             let rem_secs = t.remaining_secs();
             let fraction = if t.duration_secs > 0 {
                 (rem_secs as f32 / t.duration_secs as f32).clamp(0.0, 1.0)
@@ -276,7 +278,7 @@ impl QuackApplianceController {
                 text: String::new(),
                 left: left.clone(),
                 remaining: fraction,
-                paused: false,
+                paused,
             });
             timer_rows.push(TimerLineView {
                 id: t.id,
@@ -284,7 +286,7 @@ impl QuackApplianceController {
                 detail: fmt_mmss(t.duration_secs),
                 left,
                 remaining: fraction,
-                paused: false,
+                paused,
             });
         }
         if screen.get_music_active() && !screen.get_mirror_active() {

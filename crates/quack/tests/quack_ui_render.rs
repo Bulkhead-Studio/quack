@@ -110,21 +110,30 @@ fn count_bright_pixels(
     count
 }
 
-fn is_warm_ivory_accent(p: Rgba8Pixel) -> bool {
-    // Quiet Hardware default accent: Warm Ivory #EFE9DF (239, 233, 223).
-    p.r >= 220 && p.g >= 215 && p.b >= 205 && p.r >= p.g && p.g >= p.b
+fn assert_bento_dock(image: &SharedPixelBuffer<Rgba8Pixel>) {
+    let width = image.width() as usize;
+    let y = image.height() as usize - 100;
+    for (i, color) in [
+        [255, 218, 135],
+        [99, 215, 239],
+        [255, 249, 220],
+        [255, 129, 0],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_rgb(image, 45 + i * (width - 36) / 4, y, color);
+    }
 }
 
-fn assert_dock_centered(buf: &SharedPixelBuffer<Rgba8Pixel>) {
-    let axis = buf.width() as usize / 2;
-    let dock_y = buf.height() as usize - 134;
-    let disc_xs: Vec<_> = (axis - 45..axis + 45)
-        .filter(|&x| (dock_y..dock_y + 82).any(|y| is_warm_ivory_accent(pixel_at(buf, x, y))))
-        .collect();
-    let min_x = *disc_xs.first().expect("visible Talk disc");
-    let max_x = *disc_xs.last().unwrap();
-    assert!(max_x - min_x >= 50, "Talk disc clipped: {min_x}..{max_x}");
-    assert!(((min_x + max_x) / 2).abs_diff(axis) <= 3, "Talk disc must be centered");
+fn expand_home_clock(w: &impl Screen) {
+    let size = w.window().size();
+    let x = if size.width > size.height {
+        26.0 + ((size.width as f32 - 84.0) / 3.05) * 1.05 - 32.0
+    } else {
+        size.width as f32 - 58.0
+    };
+    lane_b_dispatch_tap(w.window(), x, 118.0);
 }
 
 fn set_legacy_cast(w: &impl Screen) {
@@ -225,7 +234,7 @@ fn render_all<S: Screen>(w: &S) {
     }];
     w.set_cards(&pasta_cards);
 
-    // Resting Clock has a large face and no visible dock.
+    // Home opens into the palette dashboard. Expand explicitly to check standby.
     w.clear_sounds_fullbleed();
     w.set_night(false, "", false);
     w.set_clock_face("flip");
@@ -233,33 +242,29 @@ fn render_all<S: Screen>(w: &S) {
     w.set_state("home");
     let idle_flip = render_and_save(w, &out_dir, "01-clock-flip-default.png");
     let bg = pixel_at(&idle_flip, 16, 16);
-    assert_eq!((bg.r, bg.g, bg.b), (0, 0, 0));
-    for x in [90, 1190] {
-        assert!(
-            pixel_at(&idle_flip, x, 185).r > 5,
-            "large Flip tile should extend to {x}"
-        );
-    }
-    assert!(count_bright_pixels(&idle_flip, 60, 140, 1220, 660, 160) > 10_000);
-    assert_eq!(count_bright_pixels(&idle_flip, 300, 668, 980, 798, 40), 0);
-
+    assert_eq!((bg.r, bg.g, bg.b), (0x24, 0x21, 0x1e), "Citrus day shell");
+    assert_bento_dock(&idle_flip);
+    expand_home_clock(w);
+    let standby = render_and_save(w, &out_dir, "01b-clock-standby.png");
+    assert_rgb(&standby, 60, 140, [27,25,23]);
+    assert!(count_bright_pixels(&standby, 60, 140, 1220, 660, 160) > 10_000);
     set_legacy_cast(w);
     let legacy_flip = w.window().take_snapshot().expect("Clock with legacy cast");
-    assert!(idle_flip.as_bytes() == legacy_flip.as_bytes(), "legacy cast changed Flip Clock");
+    assert!(standby.as_bytes() == legacy_flip.as_bytes(), "legacy cast changed Flip Clock");
 
     w.reveal_clock_controls();
     let revealed = render_and_save(w, &out_dir, "02-clock-flip-controls.png");
-    assert_dock_centered(&revealed);
-    assert_eq!(count_bright_pixels(&revealed, 300, 772, 980, 798, 40), 0);
+    assert_bento_dock(&revealed);
+    assert_rgb(&revealed, 2, 798, [36,33,30]);
     w.set_clock_face("minimal");
     let minimal = render_and_save(w, &out_dir, "03-clock-minimal-controls.png");
     assert!(count_bright_pixels(&minimal, 180, 88, 1100, 430, 160) > 4000);
-    assert_dock_centered(&minimal);
+    assert_bento_dock(&minimal);
     clear_legacy_cast(w);
 
-    // 4. 04-clock-night.png (#000000, dim #5c5750 clock + alarm 07:00, zero bright chrome)
+    // Sleep retains the dim clock and alarm while scheduled Night uses the dark Bento palette.
     w.set_clock("23:48");
-    w.set_clock_face("night");
+    w.set_quack_settings(&QuackSettingsView { clock_face: "night".into(), focus_mode: quack_agent::FocusMode::Sleep, ..Default::default() });
     w.set_night(true, "07:00", true);
     let s4 = render_and_save(w, &out_dir, "04-clock-night.png");
     let bg4 = pixel_at(&s4, 16, 16);
@@ -267,18 +272,20 @@ fn render_all<S: Screen>(w: &S) {
     assert_eq!(
         count_bright_pixels(&s4, 0, 0, 1280, 800, 140),
         0,
-        "Night mode must have ZERO bright pixels >= 140"
+        "Sleep clock must have zero bright pixels >= 140"
     );
     assert!(
         count_bright_pixels(&s4, 380, 240, 900, 520, 50) > 2000,
         "Night clock and alarm should be softly visible"
     );
 
-    // Restore daytime clock for subsequent screens
+    // Restore daytime clock for subsequent screens.
+    w.set_quack_settings(&QuackSettingsView { clock_face: "flip".into(), focus_mode: quack_agent::FocusMode::Off, ..Default::default() });
     w.set_night(false, "", false);
     w.set_clock("07:24");
     w.set_clock_face("flip");
 
+    expand_home_clock(w);
     // 5. 05-voice-listening.png (docked top voice bar Theme.surface #(16,17,22), cyan wave + status)
     w.set_character_visible(false);
     w.set_wave(&tapered_wave(55, 0.78));
@@ -288,7 +295,7 @@ fn render_all<S: Screen>(w: &S) {
     w.set_state("listening");
     let s5 = render_and_save(w, &out_dir, "05-voice-listening.png");
     let bg5 = pixel_at(&s5, 16, 16);
-    assert_eq!((bg5.r, bg5.g, bg5.b), (16, 17, 22));
+    assert_eq!((bg5.r, bg5.g, bg5.b), (255, 129, 0));
     assert!(
         count_bright_pixels(&s5, 16, 8, 1260, 72, 140) > 250,
         "Docked voice bar waveform and listening status must render visibly"
@@ -315,7 +322,7 @@ fn render_all<S: Screen>(w: &S) {
     w.set_state("speaking");
     let s7 = render_and_save(w, &out_dir, "07-voice-russian-creating.png");
     let bg7 = pixel_at(&s7, 4, 4);
-    assert_eq!((bg7.r, bg7.g, bg7.b), (16, 17, 22));
+    assert_eq!((bg7.r, bg7.g, bg7.b), (255, 129, 0));
     assert!(
         count_bright_pixels(&s7, 16, 4, 1260, 116, 140) > 800,
         "Cyrillic voice preview and creating pill must render inside docked top bar"
@@ -442,11 +449,12 @@ fn render_refined_minimal_portrait(w: &impl Screen, out_dir: &Path) {
     w.set_page("home");
     w.set_state("home");
 
+    expand_home_clock(w);
     let idle = render_and_save_at_size(w, out_dir, "03c-clock-minimal-portrait.png", (800, 1280));
     let bg = pixel_at(&idle, 16, 16);
-    assert_eq!((bg.r, bg.g, bg.b), (0, 0, 0));
+    assert_eq!((bg.r, bg.g, bg.b), (36,33,30));
     assert!(count_bright_pixels(&idle, 180, 300, 620, 980, 160) > 4000);
-    assert_eq!(count_bright_pixels(&idle, 100, 1146, 700, 1280, 40), 0);
+    assert_rgb(&idle, 400, 1268, [36,33,30]);
 
     set_legacy_cast(w);
     let legacy = w.window().take_snapshot().expect("portrait Clock with legacy cast");
@@ -455,7 +463,7 @@ fn render_refined_minimal_portrait(w: &impl Screen, out_dir: &Path) {
     let revealed = render_and_save_at_size(
         w, out_dir, "03d-clock-portrait-controls.png", (800, 1280),
     );
-    assert_dock_centered(&revealed);
+    assert_bento_dock(&revealed);
     clear_legacy_cast(w);
 }
 
@@ -924,18 +932,12 @@ fn render_jobs_progress_and_reactive_sound_tiles<S: Screen>(w: &S) {
 
     w.reveal_clock_controls();
     let s18 = render_and_save(w, &out_dir, "18-clock-jobs-progress.png");
-    let bg18 = pixel_at(&s18, 16, 16);
-    assert_eq!((bg18.r, bg18.g, bg18.b), (0, 0, 0));
-    assert_dock_centered(&s18);
-    assert!(
-        count_bright_pixels(&s18, 320, 446, 960, 648, 110) > 1800,
-        "Running and Ready job cards must render crisply in Clock stack"
-    );
-    assert_eq!(
-        count_bright_pixels(&s18, 300, 772, 980, 798, 40),
-        0,
-        "Clock with 2 job cards must preserve clean bottom safe-area margin (y=772..798)"
-    );
+    assert_rgb(&s18, 2, 2, [36,33,30]);
+    assert_bento_dock(&s18);
+    w.set_control_open(true);
+    let jobs = render_and_save(w, &out_dir, "18b-tray-jobs.png");
+    assert!(count_bright_pixels(&jobs, 650, 100, 1248, 410, 120) > 1000);
+    w.set_control_open(false);
 
     // 19. 19-jobs-offhome-arc.png (Off-home Sounds Library with ONLY quiet warm-gold circular progress arc;
     // Apps grid intentionally omits the corner arc so background tasks live in Clock + Control Tray.)
@@ -1342,17 +1344,11 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
     w.set_page("quack-settings");
     let s26 = render_and_save(w, &out_dir, "26-quack-settings.png");
     let bg26 = pixel_at(&s26, 16, 200);
-    assert_eq!((bg26.r, bg26.g, bg26.b), (0, 0, 0), "Quack Settings bg must be #000000");
-    assert_eq!(count_bright_pixels(&s26, 300, 772, 980, 798, 40), 0);
-
-    // Focus QuackSegmentedBar sits in left column x=68..606, y=287..331 (segments y=290..328;
-    // sample y=294 inside each segment's top fill clear of centered text glyphs).
-    let focus_at = |x| {
-        let p = pixel_at(&s26, x, 294);
-        (p.r, p.g, p.b)
-    };
-    assert_ne!(focus_at(516), focus_at(158), "Sleep must be highlighted");
-    assert_eq!(focus_at(158), focus_at(337), "unselected Focus segments match");
+    assert_eq!((bg26.r, bg26.g, bg26.b), (0, 0, 0), "Sleep Settings canvas");
+    // Focus is the top-right card. The third key carries the active Night orange.
+    assert_rgb(&s26, 1100, 187, [84,52,38]);
+    assert_rgb(&s26, 720, 187, [13,16,23]);
+    w.set_quack_settings(&QuackSettingsView { clock_face: "flip".into(), ..Default::default() });
 
     // 27. 27-clock-calendar-glance.png (Flip Clock + optional Calendar Next-Event glance card)
     w.set_character_visible(false);
@@ -1367,24 +1363,12 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
     w.set_state("home");
     w.reveal_clock_controls();
     let s27 = render_and_save(w, &out_dir, "27-clock-calendar-glance.png");
-    let bg27 = pixel_at(&s27, 16, 16);
-    assert_eq!((bg27.r, bg27.g, bg27.b), (0, 0, 0), "Clock calendar glance bg must be #000000");
-    assert_dock_centered(&s27);
-    assert!(
-        count_bright_pixels(&s27, 320, 545, 960, 650, 110) > 800,
-        "Calendar next-event glance card must render crisply in Clock stack"
-    );
-    assert_eq!(count_bright_pixels(&s27, 300, 772, 980, 798, 40), 0);
-
-    // Verify Night mode completely hides the Calendar glance card.
-    w.set_night(true, "07:00", true);
-    let s27_night = w.window().take_snapshot().expect("night calendar glance check");
-    assert_eq!(
-        count_bright_pixels(&s27_night, 320, 545, 960, 650, 100),
-        0,
-        "Calendar glance must be completely absent in Night mode"
-    );
-    w.set_night(false, "", false);
+    assert_rgb(&s27, 2, 2, [36,33,30]);
+    assert_bento_dock(&s27);
+    w.set_control_open(true);
+    let calendar = render_and_save(w, &out_dir, "27b-tray-calendar.png");
+    assert!(count_bright_pixels(&calendar, 650, 100, 1200, 350, 120) > 500);
+    w.set_control_open(false);
     w.set_calendar_glance(false, "", "");
 
     // 28. 28-cameras-multi-source.png (Multi-source 2-up wall with room-grouped choices & presets)
@@ -1522,7 +1506,7 @@ fn render_wake_words(w: &impl Screen, out_dir: &Path, portrait: bool) {
     w.set_page("wake-words");
     let page = save("29-wake-words-page.png", "33-portrait-wake-words.png");
     let bg = pixel_at(&page, 16, 200);
-    assert_eq!((bg.r, bg.g, bg.b), (0, 0, 0), "Wake Words page background");
+    assert_eq!((bg.r, bg.g, bg.b), (36,33,30), "Wake Words page background");
     if portrait {
         assert!(count_bright_pixels(&page, 32, 100, 768, 960, 80) > 4_000);
     } else {
@@ -1542,7 +1526,7 @@ fn render_wake_words(w: &impl Screen, out_dir: &Path, portrait: bool) {
     w.set_page("wake-words");
     let empty_page = save("29b-wake-words-empty.png", "33b-portrait-wake-words-empty.png");
     let empty_bg = pixel_at(&empty_page, 16, 200);
-    assert_eq!((empty_bg.r, empty_bg.g, empty_bg.b), (0, 0, 0), "Empty Wake Words page background");
+    assert_eq!((empty_bg.r, empty_bg.g, empty_bg.b), (36,33,30), "Empty Wake Words page background");
     if portrait {
         assert!(count_bright_pixels(&empty_page, 32, 116, 768, 280, 60) > 1_200);
     } else {
@@ -1739,6 +1723,7 @@ fn render_flip_frames(w: &impl Screen, out_dir: &Path) {
     w.set_state("home");
     w.set_still(true);
     w.set_clock("07:25");
+    expand_home_clock(w);
     w.set_still(false);
 
     let key_ts = [0.0_f32, 0.25, 0.50, 0.75, 1.0];
@@ -1796,8 +1781,8 @@ fn render_flip_frames(w: &impl Screen, out_dir: &Path) {
             let sa = a.as_slice();
             let sb = b.as_slice();
             let mut changed = 0usize;
-            for y in 140..660usize {
-                for x in 658..1228usize {
+            for y in 88..700usize {
+                for x in 653..1254usize {
                     let pa = sa[y * 1280 + x];
                     let pb = sb[y * 1280 + x];
                     if pa.r.abs_diff(pb.r) >= min_delta
@@ -3487,15 +3472,8 @@ fn voice_unconfigured_home_and_settings_render_clearly() {
         w.invoke_reveal_clock_controls();
         let img = render_and_save_at_size(&w, &out_dir, &format!("home-unconfigured-{label}.png"), size);
 
-        // Setup pill sits above QuackHomeDock (`y = height - 186..height - 146`) and must have visible text.
-        let pill_y0 = (size.1 - 190) as usize;
-        let pill_y1 = (size.1 - 140) as usize;
-        let x1 = (size.0 - 120) as usize;
-        let bright = count_bright_pixels(&img, 120, pill_y0, x1, pill_y1, 70);
-        assert!(
-            bright > 250,
-            "{label}: expected visible Voice setup pill above Home dock (bright={bright})"
-        );
+        let voice_y = (size.1 - 190) as usize;
+        assert_rgb(&img, 40, voice_y, [255,129,0]);
 
         // Tapping the setup pill opens Phone Companion.
         let before = companion_opens.get();
@@ -3532,11 +3510,10 @@ fn voice_unconfigured_home_and_settings_render_clearly() {
         w.set_page("home".into());
         w.invoke_reveal_clock_controls();
         let img_ok = render_and_save_at_size(&w, &out_dir, &format!("home-configured-{label}.png"), size);
-        let bright_ok = count_bright_pixels(&img_ok, 120, pill_y0, x1, pill_y1, 70);
-        assert!(
-            bright_ok < 80,
-            "{label}: Voice setup pill must disappear once configured (bright_ok={bright_ok})"
-        );
+        assert_rgb(&img_ok, 40, voice_y, [255,129,0]);
+        assert_ne!(img_ok.as_bytes(), img.as_bytes(), "voice setup label must update");
+        lane_b_dispatch_tap(w.window(), tap_x, tap_y);
+        assert_eq!(companion_opens.get(), before + 1, "configured voice must not open setup");
     }
 }
 
@@ -3711,8 +3688,8 @@ fn render_youtube_touch_timers_and_screensaver_backdrop() {
     slint::platform::update_timers_and_animations();
     w.window().take_snapshot().expect("Clock return card");
     assert!(w.get_clock_controls_shown(), "Clock must reveal the return card immediately");
-    tap(slint::LogicalPosition::new(400.0, 874.0));
-    assert_eq!(Screen::get_page(w), "youtube", "visible return card must reopen playback");
+    tap(slint::LogicalPosition::new(305.0, 1210.0));
+    assert_eq!(Screen::get_page(w), "youtube", "YouTube dock tile must reopen playback");
 
     Screen::set_youtube_receiver_active(w, false);
     Screen::set_jobs(w, &[]);
@@ -3783,7 +3760,7 @@ fn render_youtube_touch_timers_and_screensaver_backdrop() {
         std::thread::sleep(Duration::from_millis(120));
         slint::platform::update_timers_and_animations();
         let midpoint = w.window().take_snapshot().expect("slot midpoint");
-        assert!(pixel_at(&midpoint, 640, 380).b >= 13, "photo dimmed at crossfade midpoint");
+        assert!(pixel_at(&midpoint, 640, 100).b >= 13, "photo dimmed at crossfade midpoint");
         std::thread::sleep(Duration::from_millis(140));
         slint::platform::update_timers_and_animations();
     }
@@ -3856,13 +3833,13 @@ fn screensaver_clock_never_double_renders_with_home_clock_during_fade() {
             "landscape",
             (1280u32, 800u32),
             (360usize, 260usize, 920usize, 520usize),
-            (36usize, 660usize, 400usize, 790usize),
+            (200usize, 670usize, 242usize, 754usize),
         ),
         (
             "portrait",
             (800u32, 1280u32),
             (180usize, 300usize, 620usize, 980usize),
-            (28usize, 1140usize, 390usize, 1276usize),
+            (200usize, 1150usize, 242usize, 1238usize),
         ),
     ] {
         w.set_still(false);
@@ -3884,8 +3861,8 @@ fn screensaver_clock_never_double_renders_with_home_clock_during_fade() {
 
         let clock_pixels = |img: &SharedPixelBuffer<Rgba8Pixel>| {
             (
-                count_bright_pixels(img, home_rect.0, home_rect.1, home_rect.2, home_rect.3, 32),
-                count_bright_pixels(img, ss_rect.0, ss_rect.1, ss_rect.2, ss_rect.3, 32),
+                count_bright_pixels(img, home_rect.0, home_rect.1, home_rect.2, home_rect.3, 140),
+                count_bright_pixels(img, ss_rect.0, ss_rect.1, ss_rect.2, ss_rect.3, 140),
             )
         };
         let (init_home, init_ss) = clock_pixels(&w.window().take_snapshot().expect("initial home"));
@@ -4245,8 +4222,13 @@ fn wave1_unified_top_push_inset_and_volume_drag_rescue() {
         Screen::get_qa_top_push_inset(w)
     );
 
-    // 3. Stacked VolumeHud (64px) + VoiceBar (76px) -> unified top-push-inset == 140px.
+    // Home already owns a listening card. Volume takes only its own inset.
     Screen::set_state(w, "listening");
+    let _ = w.window().take_snapshot().expect("integrated Home snap");
+    assert_eq!(Screen::get_qa_top_push_inset(w), 70.0);
+
+    // Standby moves Voice above its plates. The two bars take 64px + 76px.
+    w.set_standby(true);
     let _ = w.window().take_snapshot().expect("stacked snap");
     assert!(
         (Screen::get_qa_volume_hud_inset(w) - 64.0).abs() < 0.5,
@@ -4261,6 +4243,7 @@ fn wave1_unified_top_push_inset_and_volume_drag_rescue() {
 
     // 4. Pointer-drag rescue on VolumeHud: holding slider overrides `volume-shown = false`
     //    and suspends auto-hide until release.
+    w.set_standby(false);
     Screen::set_state(w, "home");
     Screen::set_volume_shown(w, true);
     let _ = w.window().take_snapshot().expect("pre-drag snap");
@@ -4302,4 +4285,289 @@ fn wave1_unified_top_push_inset_and_volume_drag_rescue() {
         "VolumeHud must dismiss cleanly after pointer release when shown=false, got {}",
         Screen::get_qa_volume_hud_inset(w)
     );
+}
+
+#[test]
+fn render_bento_shell_reference_states() {
+    use quack::ui::{ScreensaverSlideSlotView, TimerLineView};
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+    let fb = prepared.fb_window().unwrap();
+    let w = &prepared.screen;
+    let out = qa_output_dir(&repo_root());
+    std::fs::create_dir_all(&out).unwrap();
+    w.set_still(true);
+    Screen::set_state(w, "home");
+    Screen::set_page(w, "home");
+    Screen::set_clock(w, "07:24");
+    Screen::set_date(w, "Sat, Dec 5");
+    Screen::set_clock_face(w, "flip");
+    Screen::set_weather(w, Some(("sunny", "Sunny", "22°")));
+    Screen::set_home_tiles(
+        w,
+        &[HomeTileView {
+            id: "light.kitchen".into(),
+            name: "Kitchen Island".into(),
+            room: "Kitchen".into(),
+            kind: "light".into(),
+            level: 80,
+            on: true,
+            available: true,
+            ..Default::default()
+        }],
+    );
+    let timer = |id: &str, name: &str, left: &str| TimerLineView {
+        id: id.into(),
+        name: name.into(),
+        left: left.into(),
+        detail: String::new(),
+        remaining: 0.52,
+        paused: false,
+    };
+    let timers = [
+        timer("pasta", "Pasta", "04:12"),
+        timer("cookies", "Cookies", "11:30"),
+    ];
+    Screen::set_calendar_glance(w, true, "Pediatrician", "Tomorrow 09:30");
+    Screen::set_jobs(
+        w,
+        &[
+            JobCardView {
+                id: "whale".into(),
+                kind: "sounds.create".into(),
+                label: "Creating whale sound".into(),
+                status: "running".into(),
+                stage: "50%".into(),
+                action_label: String::new(),
+                error: String::new(),
+                progress: 0.5,
+            },
+            JobCardView {
+                id: "cave".into(),
+                kind: "sounds.create".into(),
+                label: "Duck in a cave".into(),
+                status: "ready".into(),
+                stage: "Ready".into(),
+                action_label: "Play".into(),
+                error: String::new(),
+                progress: 1.0,
+            },
+        ],
+    );
+    Screen::set_music(
+        w,
+        Some(&MusicView {
+            title: "Midnight in the Greenhouse".into(),
+            artist: "Nils Frahm".into(),
+            ..Default::default()
+        }),
+    );
+    Screen::set_volume_level(w, 55);
+    Screen::set_volume_hud(w, 55, false);
+    w.set_alarm_volume(70);
+    w.set_brightness(65);
+    w.set_brightness_auto(true);
+    Screen::set_screensaver_settings(
+        w, true, "On", true, true, "memories", 18, 60, "shuffle", true, 18000,
+    );
+    let photos = repo_root().join("crates/spike-ui/fixtures/sounds");
+    Screen::set_music_cover(
+        w,
+        Some(load_fullbleed_png(&photos.join("mallard-duck.png"))),
+        false,
+    );
+    let slot = ScreensaverSlideSlotView {
+        image: load_fullbleed_png(&photos.join("mallard-duck.png")),
+        image_secondary: load_fullbleed_png(&photos.join("alien-underwater.png")),
+        caption: "Morning by the Pond".into(),
+        album_label: "Family Favorites".into(),
+        memory_badge: "On this day".into(),
+        ..Default::default()
+    };
+    let button_center = |label: &str| {
+        let (tree, _) = w.qa_ui_tree();
+        let el = tree["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| {
+                item["label"] == label && item["role"] == "Button" && item["enabled"] != false
+            })
+            .unwrap_or_else(|| panic!("missing touch target {label}"));
+        (
+            el["center"][0].as_f64().unwrap() as f32,
+            el["center"][1].as_f64().unwrap() as f32,
+        )
+    };
+    let tap_button = |label: &str| {
+        let (x, y) = button_center(label);
+        lane_b_dispatch_tap(w.window(), x, y);
+    };
+    let timer_calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let calls = timer_calls.clone();
+    Screen::on_quack_timer_modified(w, move |id, action| calls.borrow_mut().push((id, action)));
+    let cancellations = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let cancelled = cancellations.clone();
+    Screen::on_quack_timer_cancel(w, move |id| cancelled.borrow_mut().push(id));
+    for (orientation, size) in [("landscape", (1280, 800)), ("portrait", (800, 1280))] {
+        fb.set_size(slint::PhysicalSize::new(size.0, size.1));
+        let capture = |name: &str| {
+            slint::platform::update_timers_and_animations();
+            render_and_save_at_size(w, &out, &format!("bento-{orientation}-{name}.png"), size)
+        };
+        Screen::set_page(w, "home");
+        Screen::set_quack_timer_rows(w, &timers);
+        w.set_standby(false);
+        for (palette, background, cream) in [
+            ("citrus", [36, 33, 30], [255, 249, 220]),
+            ("alabaster", [235, 231, 220], [250, 247, 239]),
+            ("lagoon", [21, 30, 41], [237, 244, 255]),
+        ] {
+            Screen::set_palette(w, palette);
+            let home = capture(&format!("home-{palette}"));
+            assert_rgb(&home, 2, 2, background);
+            let (x, y) = if size.0 > size.1 {
+                (600, 320)
+            } else {
+                (140, 800)
+            };
+            assert_rgb(&home, x, y, cream);
+        }
+        Screen::set_palette(w, "citrus");
+        tap_button("Pause");
+        tap_button("Add one minute");
+        tap_button("Dismiss second timer");
+        assert_eq!(
+            timer_calls.take(),
+            [
+                ("pasta".into(), "pause".into()),
+                ("pasta".into(), "extend".into())
+            ]
+        );
+        assert_eq!(cancellations.take(), ["cookies"]);
+        Screen::set_quack_timer_rows(w, &[]);
+        capture("home-idle");
+        Screen::set_quack_timer_rows(w, &timers);
+        Screen::set_night(w, true, "", false);
+        assert_rgb(&capture("home-night"), 2, 2, [0, 0, 0]);
+        Screen::set_night(w, false, "", false);
+        Screen::set_voice_tool_pill(w, "Kitchen light · Off", true, true);
+        Screen::set_answer(w, "אור המטבח כבוי · Свет на кухне выключен");
+        Screen::set_state(w, "speaking");
+        capture("home-voice-reply");
+        Screen::set_voice_tool_pill(w, "", true, false);
+        Screen::set_state(w, "home");
+        w.set_standby(true);
+        capture("standby");
+        Screen::set_volume_shown(w, true);
+        Screen::set_state(w, "listening");
+        capture("standby-volume-voice");
+        Screen::set_clock_face(w, "night");
+        assert_rgb(&capture("standby-night-volume-voice"), 2, 180, [0,0,0]);
+        Screen::set_clock_face(w, "flip");
+        w.set_standby(false);
+        let listening = capture("home-volume-voice");
+        let height = size.1 as usize;
+        let title_ink = (height - 227..height - 180)
+            .flat_map(|y| (118..242).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let pixel = pixel_at(&listening, x, y);
+                [pixel.r, pixel.g, pixel.b] == [73, 48, 28]
+            })
+            .count();
+        assert!(title_ink > 200, "Listening appears beside the duck, clear of the centered waveform");
+        Screen::set_volume_shown(w, false);
+        Screen::set_state(w, "home");
+        w.set_standby(false);
+        for n in [1, 2] {
+            Screen::set_quack_timer_rows(w, &timers[..n]);
+            Screen::set_control_open(w, true);
+            capture(&format!("tray-{n}"));
+            Screen::set_control_open(w, false);
+        }
+        Screen::set_ui_language(w, "he");
+        Screen::set_night(w, true, "", false);
+        slint::platform::update_timers_and_animations();
+        w.window().take_snapshot().expect("settled Night Home");
+        tap_button("Control Tray");
+        assert!(w.get_control_open(), "the Night notification key opens the RTL tray");
+        capture("tray-he-night");
+        Screen::set_control_open(w, false);
+        Screen::set_night(w, false, "", false);
+        Screen::set_ui_language(w, "en");
+        Screen::set_page(w, "quack-settings");
+        for (palette, lang) in [("citrus", "en"), ("alabaster", "en"), ("citrus", "ru")] {
+            Screen::set_palette(w, palette);
+            Screen::set_ui_language(w, lang);
+            capture(&format!("settings-{palette}-{lang}"));
+        }
+        Screen::set_ui_language(w, "en");
+        tap_button("Alabaster");
+        assert_eq!(w.get_palette().as_str(), "alabaster");
+        tap_button("Citrus");
+        tap_button("Restart Quack");
+        capture("settings-restart");
+        tap_button("Cancel");
+        assert_eq!(w.get_page().as_str(), "quack-settings");
+        Screen::set_page(w, "home");
+        Screen::set_screensaver_slot(w, 0, &slot);
+        Screen::set_screensaver_active(w, true);
+        let day = capture("saver-photo");
+        Screen::set_volume_shown(w, true);
+        Screen::set_state(w, "listening");
+        capture("saver-volume-voice");
+        assert_eq!(Screen::get_qa_top_push_inset(w), 140.0);
+        Screen::set_volume_shown(w, false);
+        Screen::set_state(w, "home");
+        Screen::set_night(w, true, "", false);
+        let night = capture("saver-night");
+        let bright_samples: Vec<_> = (40..size.1 as usize / 2)
+            .step_by(16)
+            .flat_map(|y| (40..size.0 as usize - 40).step_by(16).map(move |x| (x, y)))
+            .filter(|&(x, y)| pixel_at(&day, x, y).r >= 80)
+            .collect();
+        assert!(bright_samples.len() > 30);
+        for (x, y) in bright_samples {
+            let expected = (pixel_at(&day, x, y).r as f32 * 0.42).round() as u8;
+            assert!(
+                pixel_at(&night, x, y).r.abs_diff(expected) <= 3,
+                "Night opacity at {x},{y}"
+            );
+        }
+        Screen::set_night(w, false, "", false);
+        lane_b_dispatch_tap(w.window(), size.0 as f32 / 2.0, size.1 as f32 / 2.0);
+        let hud = capture("saver-hud");
+        let (tree, _) = w.qa_ui_tree();
+        let pause = tree["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| {
+                item["label"] == "Pause"
+                    && item["interactive"] == true
+                    && item["center"][1].as_f64().unwrap() > size.1 as f64 - 100.0
+            })
+            .expect("visible photo transport");
+        assert!((pause["center"][0].as_f64().unwrap() - size.0 as f64 / 2.0).abs() < 1.0);
+        assert!(day.as_bytes() != hud.as_bytes(), "revealing the HUD changes the frame");
+        tap_button("Diptych");
+        assert_eq!(w.get_quack_screensaver_style().as_str(), "diptych");
+        lane_b_dispatch_tap(w.window(), size.0 as f32 / 2.0, size.1 as f32 / 2.0);
+        Screen::set_screensaver_slot(
+            w,
+            0,
+            &ScreensaverSlideSlotView {
+                diptych: true,
+                caption: "Morning by the Pond · Coral Reef Dive".into(),
+                ..slot.clone()
+            },
+        );
+        let diptych = capture("saver-diptych");
+        assert_rgb(&diptych, size.0 as usize / 2, size.1 as usize / 2, [0, 0, 0]);
+        Screen::set_screensaver_active(w, false);
+    }
+}
+
+fn assert_rgb(image: &SharedPixelBuffer<Rgba8Pixel>, x: usize, y: usize, expected: [u8; 3]) {
+    let pixel = pixel_at(image, x, y);
+    assert_eq!([pixel.r, pixel.g, pixel.b], expected, "pixel at ({x},{y})");
 }

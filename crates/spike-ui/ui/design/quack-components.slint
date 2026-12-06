@@ -2,10 +2,10 @@
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 
-// Project Quack native Slint base primitives: Quiet Hardware palette, 8px grid rhythm,
-// optically centered vector SVG icons, 60 fps spring transitions (still in Night mode).
+// Project Quack native Slint base primitives: Quack OS v3 Direction B surfaces, Zero-Pill radii,
+// optically centered vector SVG icons, and GPU-safe transitions (0ms in Night/Sleep/still).
 
-import { Theme, Grid } from "tokens.slint";
+import { Theme, Grid, Motion } from "tokens.slint";
 import { Icons } from "icons.slint";
 import { QuackIcons } from "quack-icons.slint";
 import { Icon, BareButton, PrimaryButton, LevelBar, Feedback } from "components.slint";
@@ -16,7 +16,7 @@ export component QuackCornerButton inherits Rectangle {
     in property <bool> active: false;
     in property <bool> glass: false;
     in property <bool> enabled-touch: true;
-    in property <bool> still: false;
+    in property <bool> still: Feedback.reduced-motion;
     in property <length> circle-size: 52px;
     in property <length> icon-size: 24px;
     callback clicked();
@@ -32,23 +32,23 @@ export component QuackCornerButton inherits Rectangle {
         border-radius: root.circle-size / 2;
         transform-scale: touch.pressed ? 0.96 : 1.0;
         background: root.active
-            ? (touch.pressed ? Theme.accent.darker(0.12) : Theme.accent)
+            ? (touch.pressed ? Theme.butter.darker(0.12) : Theme.butter)
             : root.glass
                 ? (touch.pressed ? #151822cc : #0a0c11a8)
-                : (touch.pressed ? Theme.surface-2 : Theme.surface);
+                : (touch.pressed ? Theme.panel-alt : Theme.raised-bg);
         border-width: root.active ? 0px : 1px;
-        border-color: root.glass ? Theme.text.with-alpha(0.22) : Theme.line;
+        border-color: root.glass ? #ffffff38 : Theme.rule-top;
 
         animate transform-scale {
-            duration: root.still ? 0ms : 140ms;
+            duration: (root.still || Theme.is-night) ? 0ms : Motion.press-ms;
             easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
         }
         animate background {
-            duration: root.still ? 0ms : 160ms;
+            duration: (root.still || Theme.is-night) ? 0ms : 160ms;
             easing: ease-out;
         }
         animate border-color {
-            duration: root.still ? 0ms : 160ms;
+            duration: (root.still || Theme.is-night) ? 0ms : 160ms;
             easing: ease-out;
         }
 
@@ -58,7 +58,7 @@ export component QuackCornerButton inherits Rectangle {
             width: root.icon-size;
             height: root.icon-size;
             source: root.icon;
-            color: root.active ? Theme.on-accent : (root.glass ? Theme.text : Theme.text-2);
+            color: root.active ? Theme.butter-ink : (root.glass ? #ffffff : Theme.ink-white);
         }
     }
 
@@ -79,13 +79,13 @@ export component YouTubeBadge inherits Image {
     image-fit: contain;
 }
 
-// Unified quiet page header for sub-apps: borderless back + 32px SemiBold title on left,
-// optional right-side controls anchored cleanly at 24px right margin.
+// Unified Direction B page header for sub-apps: borderless back + 32px SemiBold title on left,
+// optional right-side controls anchored cleanly at 24px right margin, 1px bottom structural rule.
 export component QuackPageHeader inherits Rectangle {
     in property <string> title;
     in property <image> badge;
     in property <bool> show-back: true;
-    in property <bool> still: false;
+    in property <bool> still: Feedback.reduced-motion;
     callback back();
 
     x: 0px;
@@ -104,16 +104,16 @@ export component QuackPageHeader inherits Rectangle {
         Rectangle {
             width: min(left-row.preferred-width, parent.width - 200px);
             height: 64px;
-            border-radius: 12px;
+            border-radius: Grid.track-radius;
             transform-scale: root.show-back && back-touch.pressed ? 0.96 : 1.0;
-            background: root.show-back && back-touch.pressed ? Theme.surface-2 : transparent;
+            background: root.show-back && back-touch.pressed ? Theme.raised-bg : transparent;
 
             animate transform-scale {
-                duration: root.still ? 0ms : 110ms;
+                duration: (root.still || Theme.is-night) ? 0ms : 110ms;
                 easing: ease-out;
             }
             animate background {
-                duration: root.still ? 0ms : 140ms;
+                duration: (root.still || Theme.is-night) ? 0ms : 140ms;
                 easing: ease-out;
             }
 
@@ -129,7 +129,7 @@ export component QuackPageHeader inherits Rectangle {
                         width: 24px;
                         height: 24px;
                         source: QuackIcons.arrow-left;
-                        color: back-touch.pressed ? Theme.text : Theme.text-2;
+                        color: back-touch.pressed ? Theme.ink-white : Theme.idle-ink;
                     }
                 }
 
@@ -146,8 +146,9 @@ export component QuackPageHeader inherits Rectangle {
                 Text {
                     text: root.title;
                     font-size: 32px;
-                    font-weight: 600;
-                    color: Theme.text;
+                    font-weight: 700;
+                    letter-spacing: -0.6px;
+                    color: Theme.ink-white;
                     vertical-alignment: center;
                     overflow: elide;
                 }
@@ -177,30 +178,37 @@ export component QuackPageHeader inherits Rectangle {
             }
         }
     }
+
+    Rectangle {
+        x: 0px;
+        y: parent.height - 1px;
+        width: parent.width;
+        height: 1px;
+        background: Theme.rule-top;
+    }
 }
 
-// Sleek architectural dock bar for the home screen (Sounds · Talk · Apps).
-// The center Talk button is mathematically centered at width / 2 so it aligns with desk-cx.
+// Legacy architectural dock bar kept compatible with Direction B tokens & Zero-Pill radii.
 export component QuackHomeDock inherits Rectangle {
     in property <string> home-label: "Home";
     in property <string> talk-label: "Talk";
     in property <string> apps-label: "Apps";
     in property <bool> voice-configured: true;
     in property <bool> compact: false;
-    in property <bool> still: false;
+    in property <bool> still: Feedback.reduced-motion;
     callback home-clicked();
     callback talk-clicked();
     callback apps-clicked();
 
     width: root.compact ? 452px : 484px;
     height: 82px;
-    border-radius: 22px;
-    background: Theme.surface;
+    border-radius: Grid.card-radius;
+    background: Theme.panel;
     border-width: 1px;
-    border-color: Theme.line;
+    border-color: Theme.rule-top;
 
     animate width {
-        duration: root.still ? 0ms : 260ms;
+        duration: (root.still || Theme.is-night) ? 0ms : 260ms;
         easing: ease-out;
     }
 
@@ -210,16 +218,16 @@ export component QuackHomeDock inherits Rectangle {
         y: 6px;
         width: (parent.width - 96px) / 2;
         height: 70px;
-        border-radius: 16px;
+        border-radius: Grid.tile-radius;
         transform-scale: home-touch.pressed ? 0.96 : 1.0;
-        background: home-touch.pressed ? Theme.surface-2 : transparent;
+        background: home-touch.pressed ? Theme.raised-bg : transparent;
 
         animate transform-scale {
-            duration: root.still ? 0ms : 110ms;
+            duration: (root.still || Theme.is-night) ? 0ms : 110ms;
             easing: ease-out;
         }
         animate background {
-            duration: root.still ? 0ms : 140ms;
+            duration: (root.still || Theme.is-night) ? 0ms : 140ms;
             easing: ease-out;
         }
 
@@ -235,15 +243,15 @@ export component QuackHomeDock inherits Rectangle {
                     width: 24px;
                     height: 24px;
                     source: QuackIcons.home-house;
-                    color: home-touch.pressed ? Theme.text : Theme.text-2;
+                    color: home-touch.pressed ? Theme.ink-white : Theme.idle-ink;
                 }
             }
 
             Text {
                 text: root.home-label;
                 font-size: 20px;
-                font-weight: 500;
-                color: home-touch.pressed ? Theme.text : Theme.text-2;
+                font-weight: 600;
+                color: home-touch.pressed ? Theme.ink-white : Theme.idle-ink;
                 vertical-alignment: center;
             }
         }
@@ -264,16 +272,16 @@ export component QuackHomeDock inherits Rectangle {
         y: 6px;
         width: (parent.width - 96px) / 2;
         height: 70px;
-        border-radius: 16px;
+        border-radius: Grid.tile-radius;
         transform-scale: apps-touch.pressed ? 0.96 : 1.0;
-        background: apps-touch.pressed ? Theme.surface-2 : transparent;
+        background: apps-touch.pressed ? Theme.raised-bg : transparent;
 
         animate transform-scale {
-            duration: root.still ? 0ms : 110ms;
+            duration: (root.still || Theme.is-night) ? 0ms : 110ms;
             easing: ease-out;
         }
         animate background {
-            duration: root.still ? 0ms : 140ms;
+            duration: (root.still || Theme.is-night) ? 0ms : 140ms;
             easing: ease-out;
         }
 
@@ -289,15 +297,15 @@ export component QuackHomeDock inherits Rectangle {
                     width: 24px;
                     height: 24px;
                     source: QuackIcons.view-switch;
-                    color: apps-touch.pressed ? Theme.text : Theme.text-2;
+                    color: apps-touch.pressed ? Theme.ink-white : Theme.idle-ink;
                 }
             }
 
             Text {
                 text: root.apps-label;
                 font-size: 20px;
-                font-weight: 500;
-                color: apps-touch.pressed ? Theme.text : Theme.text-2;
+                font-weight: 600;
+                color: apps-touch.pressed ? Theme.ink-white : Theme.idle-ink;
                 vertical-alignment: center;
             }
         }
@@ -320,14 +328,14 @@ export component QuackHomeDock inherits Rectangle {
         height: 66px;
         border-radius: 33px;
         background: root.voice-configured
-            ? (talk-touch.pressed ? Theme.accent.darker(0.12) : Theme.accent)
-            : (talk-touch.pressed ? Theme.surface-3 : Theme.surface-2);
+            ? (talk-touch.pressed ? Theme.orange.darker(0.12) : Theme.orange)
+            : (talk-touch.pressed ? Theme.panel-alt : Theme.raised-bg);
         border-width: root.voice-configured ? 0px : 1px;
-        border-color: Theme.line;
+        border-color: Theme.rule-top;
         transform-scale: talk-touch.pressed ? 0.96 : 1.0;
 
         animate transform-scale {
-            duration: root.still ? 0ms : 140ms;
+            duration: (root.still || Theme.is-night) ? 0ms : Motion.press-ms;
             easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
         }
 
@@ -337,7 +345,7 @@ export component QuackHomeDock inherits Rectangle {
             width: 30px;
             height: 30px;
             source: root.voice-configured ? Icons.microphone-44 : Icons.microphone-off-32;
-            color: root.voice-configured ? Theme.on-accent : Theme.text-3;
+            color: root.voice-configured ? Theme.orange-ink : Theme.idle-ink;
         }
 
         if !root.voice-configured: Rectangle {
@@ -346,9 +354,9 @@ export component QuackHomeDock inherits Rectangle {
             width: 10px;
             height: 10px;
             border-radius: 5px;
-            background: Theme.accent;
+            background: Theme.butter;
             border-width: 2px;
-            border-color: Theme.surface;
+            border-color: Theme.panel;
         }
     }
 
@@ -373,15 +381,15 @@ export component QuackVoiceToolPill inherits Rectangle {
     in property <bool> undo-shown: false;
     in property <string> undo-label: "Undo";
     in property <length> max-w: 720px;
-    in property <bool> still: false;
+    in property <bool> still: Feedback.reduced-motion;
     callback undo-clicked();
 
     height: 52px;
     width: min(root.max-w, pill-row.preferred-width);
-    border-radius: 12px;
-    background: Theme.surface-2;
+    border-radius: Grid.track-radius;
+    background: Theme.raised-bg;
     border-width: 1px;
-    border-color: Theme.line;
+    border-color: Theme.rule-top;
 
     pill-row := HorizontalLayout {
         padding-left: 16px;
@@ -398,15 +406,15 @@ export component QuackVoiceToolPill inherits Rectangle {
                 width: 10px;
                 height: 10px;
                 border-radius: 5px;
-                background: root.ok ? Theme.ok : Theme.accent;
+                background: root.ok ? Theme.ok : Theme.butter;
             }
         }
 
         Text {
             text: root.text;
             font-size: root.height <= 42px ? 18px : 20px;
-            font-weight: 500;
-            color: Theme.text;
+            font-weight: 600;
+            color: Theme.ink-white;
             vertical-alignment: center;
             overflow: elide;
         }
@@ -419,7 +427,7 @@ export component QuackVoiceToolPill inherits Rectangle {
                 y: (root.height - 20px) / 2;
                 width: 1px;
                 height: 20px;
-                background: Theme.line;
+                background: Theme.rule-top;
             }
         }
 
@@ -428,12 +436,14 @@ export component QuackVoiceToolPill inherits Rectangle {
             Rectangle {
                 width: max(64px, undo-txt.preferred-width + 20px);
                 height: max(32px, root.height - 8px);
-                border-radius: 9px;
+                border-radius: Grid.control-radius;
                 transform-scale: undo-touch.pressed ? 0.96 : 1.0;
-                background: undo-touch.pressed ? Theme.surface-3 : Theme.surface;
+                background: undo-touch.pressed ? Theme.panel-alt : Theme.panel;
+                border-width: 1px;
+                border-color: Theme.rule-top;
 
                 animate transform-scale {
-                    duration: root.still ? 0ms : 140ms;
+                    duration: (root.still || Theme.is-night) ? 0ms : Motion.press-ms;
                     easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
                 }
 
@@ -442,8 +452,8 @@ export component QuackVoiceToolPill inherits Rectangle {
                     height: parent.height;
                     text: root.undo-label;
                     font-size: root.height <= 42px ? 17px : 19px;
-                    font-weight: 600;
-                    color: Theme.text;
+                    font-weight: 700;
+                    color: Theme.ink-white;
                     horizontal-alignment: center;
                     vertical-alignment: center;
                 }
@@ -469,9 +479,9 @@ export component GlassActionButton inherits Rectangle {
     in property <color> fill-color: #03050da8;
     in property <color> ring-color: #efe9df3d;
     in property <length> ring-width: 1.5px;
-    in property <color> icon-color: Theme.text;
+    in property <color> icon-color: #ffffff;
     in property <bool> enabled-touch: true;
-    in property <bool> still: false;
+    in property <bool> still: Feedback.reduced-motion;
     callback clicked();
 
     width: root.diameter;
@@ -483,7 +493,7 @@ export component GlassActionButton inherits Rectangle {
     border-color: root.ring-color;
 
     animate transform-scale {
-        duration: root.still ? 0ms : 140ms;
+        duration: (root.still || Theme.is-night) ? 0ms : Motion.press-ms;
         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
     }
 
@@ -514,14 +524,12 @@ export component QuackCalendarGlanceCard inherits Rectangle {
     callback dismissed();
 
     height: 76px;
-    border-radius: 16px;
-    background: root.kind == "celebration" ? Theme.surface-2
-        : root.kind == "note" ? Theme.surface-2
-        : Theme.surface;
-    border-width: 1px;
-    border-color: root.kind == "celebration" ? Theme.accent.with-alpha(0.45)
-        : root.kind == "note" ? Theme.accent.with-alpha(0.45)
-        : Theme.line;
+    border-radius: Grid.tile-radius;
+    background: root.kind == "celebration" ? Theme.butter
+        : root.kind == "note" ? Theme.cream
+        : Theme.raised-bg;
+    border-width: root.kind == "calendar" ? 1px : 0px;
+    border-color: Theme.rule-top;
 
     Icon {
         x: 24px;
@@ -531,7 +539,9 @@ export component QuackCalendarGlanceCard inherits Rectangle {
         source: root.kind == "celebration" ? QuackIcons.sparkle
             : root.kind == "note" ? QuackIcons.pin
             : QuackIcons.calendar;
-        color: Theme.accent;
+        color: root.kind == "celebration" ? Theme.butter-ink
+            : root.kind == "note" ? Theme.cream-ink
+            : Theme.panel-accent;
     }
 
     Text {
@@ -541,8 +551,10 @@ export component QuackCalendarGlanceCard inherits Rectangle {
         height: parent.height;
         text: root.title;
         font-size: 24px;
-        font-weight: 500;
-        color: Theme.text;
+        font-weight: 600;
+        color: root.kind == "celebration" ? Theme.butter-ink
+            : root.kind == "note" ? Theme.cream-ink
+            : Theme.ink-white;
         vertical-alignment: center;
         overflow: elide;
     }
@@ -555,7 +567,10 @@ export component QuackCalendarGlanceCard inherits Rectangle {
         text: root.when;
         font-family: "DM Sans Tnum";
         font-size: 21px;
-        color: root.kind == "celebration" ? Theme.accent : Theme.text-2;
+        font-weight: 600;
+        color: root.kind == "celebration" ? Theme.butter-ink
+            : root.kind == "note" ? Theme.cream-ink
+            : Theme.idle-ink;
         vertical-alignment: center;
     }
 
@@ -569,7 +584,7 @@ export component QuackCalendarGlanceCard inherits Rectangle {
     }
 }
 
-// ---- 4. Quack Settings Page (Quiet Hardware tonal layout, responsive Flickable) ----
+// ---- Zero-Pill Recessed Segmented Bar (legacy 2-4 option adapter) ----
 
 export component QuackSegmentedBar inherits Rectangle {
     in property <string> opt0;
@@ -577,46 +592,48 @@ export component QuackSegmentedBar inherits Rectangle {
     in property <string> opt2: "";
     in property <string> opt3: "";
     in property <int> selected: 0;
-    in property <bool> still: false;
+    in property <bool> still: Feedback.reduced-motion;
     callback picked(int);
 
     property <int> count: root.opt3 != "" ? 4 : root.opt2 != "" ? 3 : 2;
-    property <length> seg-w: (root.width - 6px - (root.count - 1) * 4px) / root.count;
+    property <length> seg-w: (root.width - 8px - (root.count - 1) * 2px) / root.count;
 
     height: 44px;
-    border-radius: 10px;
-    background: Theme.surface-2;
-    border-width: 0px;
+    border-radius: Grid.track-radius;
+    background: Theme.track-bg;
+    border-width: 1px;
+    border-color: Theme.track-border;
 
     for item[i] in (root.opt3 != "" ? [root.opt0, root.opt1, root.opt2, root.opt3]
         : root.opt2 != "" ? [root.opt0, root.opt1, root.opt2]
         : [root.opt0, root.opt1]): Rectangle {
-        x: 3px + i * (root.seg-w + 4px);
-        y: 3px;
+        x: 4px + i * (root.seg-w + 2px);
+        y: 4px;
         width: root.seg-w;
-        height: root.height - 6px;
-        border-radius: 8px;
-        transform-scale: seg-touch.pressed ? 0.96 : 1.0;
+        height: root.height - 8px;
+        border-radius: Grid.key-radius;
+        transform-scale: seg-touch.pressed ? 0.97 : 1.0;
         background: root.selected == i
-            ? (seg-touch.pressed ? Theme.accent.darker(0.12) : Theme.accent)
-            : (seg-touch.pressed ? Theme.surface-3 : transparent);
+            ? (seg-touch.pressed ? Theme.butter.darker(0.12) : Theme.butter)
+            : (seg-touch.pressed ? Theme.raised-bg : transparent);
         border-width: 0px;
 
         animate transform-scale {
-            duration: root.still ? 0ms : 140ms;
+            duration: (root.still || Theme.is-night) ? 0ms : Motion.press-ms;
             easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
         }
-        animate background { duration: root.still ? 0ms : 160ms; easing: ease-out; }
+        animate background { duration: (root.still || Theme.is-night) ? 0ms : 160ms; easing: ease-out; }
 
         Text {
             width: parent.width;
             height: parent.height;
             text: item;
-            font-size: 19px;
-            font-weight: root.selected == i ? 600 : 400;
-            color: root.selected == i ? Theme.on-accent : Theme.text-2;
+            font-size: 18px;
+            font-weight: 700;
+            color: root.selected == i ? Theme.butter-ink : Theme.idle-ink;
             horizontal-alignment: center;
             vertical-alignment: center;
+            overflow: elide;
         }
 
         seg-touch := TouchArea {
@@ -630,21 +647,22 @@ export component QuackSegmentedBar inherits Rectangle {
     }
 }
 
-// Reusable tonal sliding switch (56x32px).
+// Zero-Pill recessed toggle switch (56x32px, squared track & key).
 export component QuackToggleSwitch inherits Rectangle {
     in property <bool> checked: false;
     in property <bool> enabled: true;
-    in property <bool> still: false;
+    in property <bool> still: Feedback.reduced-motion;
     callback toggled(bool);
 
     width: 56px;
     height: 32px;
-    border-radius: 16px;
+    border-radius: Grid.track-radius;
     opacity: root.enabled ? 1.0 : 0.45;
-    background: root.checked ? Theme.accent : Theme.surface-3;
-    border-width: 0px;
+    background: root.checked ? Theme.butter : Theme.track-bg;
+    border-width: 1px;
+    border-color: root.checked ? Theme.butter : Theme.track-border;
     animate background {
-        duration: root.still ? 0ms : 160ms;
+        duration: (root.still || Theme.is-night) ? 0ms : 160ms;
         easing: ease-out;
     }
 
@@ -653,10 +671,10 @@ export component QuackToggleSwitch inherits Rectangle {
         y: 4px;
         width: 24px;
         height: 24px;
-        border-radius: 12px;
-        background: root.checked ? Theme.on-accent : Theme.text-2;
+        border-radius: Grid.key-radius;
+        background: root.checked ? Theme.butter-ink : Theme.idle-ink;
         animate x {
-            duration: root.still ? 0ms : 160ms;
+            duration: (root.still || Theme.is-night) ? 0ms : 160ms;
             easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
         }
     }
@@ -674,27 +692,26 @@ export component QuackToggleSwitch inherits Rectangle {
     }
 }
 
-// ---- 6. Persistent Timer Glance Pill & Background Now Playing Mini-Pill ----
+// ---- 6. Persistent Timer Glance Chip & Background Now Playing Mini-Chip (Zero-Pill) ----
 
-// Compact Quiet Hardware active-timer glance pill (#101116 surface, 14px radius, tabular countdown,
-// warm amber accent in final 60 s). Tap opens the Timers page directly.
+// Compact active-timer glance chip (Zero-Pill Grid.track-radius, tabular countdown).
 export component QuackTimerGlancePill inherits Rectangle {
     in property <string> text: "";
     in property <bool> urgent: false;
-    in property <bool> still: false;
+    in property <bool> still: Feedback.reduced-motion;
     in property <length> max-w: 340px;
     callback clicked();
 
     height: 40px;
     width: min(root.max-w, max(112px, glance-row.preferred-width));
-    border-radius: 14px;
+    border-radius: Grid.track-radius;
     transform-scale: glance-touch.pressed ? 0.96 : 1.0;
-    background: glance-touch.pressed ? Theme.surface-2 : Theme.surface;
+    background: glance-touch.pressed ? Theme.panel-alt : Theme.raised-bg;
     border-width: 1px;
-    border-color: root.urgent ? #f59e0b66 : Theme.line;
+    border-color: root.urgent ? Theme.warn : Theme.rule-top;
 
     animate transform-scale {
-        duration: root.still ? 0ms : 140ms;
+        duration: (root.still || Theme.is-night) ? 0ms : Motion.press-ms;
         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
     }
 
@@ -710,7 +727,7 @@ export component QuackTimerGlancePill inherits Rectangle {
                 width: 18px;
                 height: 18px;
                 source: Icons.timer-24;
-                color: root.urgent ? #f59e0b : Theme.accent;
+                color: root.urgent ? Theme.warn : Theme.panel-accent;
             }
         }
 
@@ -718,8 +735,8 @@ export component QuackTimerGlancePill inherits Rectangle {
             text: root.text;
             font-family: "DM Sans Tnum";
             font-size: 18px;
-            font-weight: 500;
-            color: root.urgent ? #f59e0b : Theme.text;
+            font-weight: 600;
+            color: root.urgent ? Theme.warn : Theme.ink-white;
             vertical-alignment: center;
             overflow: elide;
         }
@@ -735,24 +752,24 @@ export component QuackTimerGlancePill inherits Rectangle {
     }
 }
 
-// Calm bottom-centered Now Playing mini-pill surfaced on sub-pages when Near and audio/YouTube is active.
+// Calm bottom-centered Now Playing mini-chip surfaced on sub-pages when Near and audio/YouTube is active.
 export component QuackNowPlayingMiniPill inherits Rectangle {
     in property <string> text: "";
     in property <bool> youtube: false;
-    in property <bool> still: false;
+    in property <bool> still: Feedback.reduced-motion;
     in property <length> max-w: 480px;
     callback clicked();
 
     height: 40px;
     width: min(root.max-w, max(168px, np-row.preferred-width));
-    border-radius: 14px;
+    border-radius: Grid.track-radius;
     transform-scale: np-touch.pressed ? 0.96 : 1.0;
-    background: np-touch.pressed ? Theme.surface-2 : Theme.surface;
+    background: np-touch.pressed ? Theme.panel-alt : Theme.raised-bg;
     border-width: 1px;
-    border-color: Theme.line;
+    border-color: Theme.rule-top;
 
     animate transform-scale {
-        duration: root.still ? 0ms : 140ms;
+        duration: (root.still || Theme.is-night) ? 0ms : Motion.press-ms;
         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
     }
 
@@ -782,15 +799,15 @@ export component QuackNowPlayingMiniPill inherits Rectangle {
                 width: 18px;
                 height: 18px;
                 source: Icons.play-44;
-                color: Theme.accent;
+                color: Theme.panel-accent;
             }
         }
 
         Text {
             text: root.text;
             font-size: 17px;
-            font-weight: 500;
-            color: Theme.text;
+            font-weight: 600;
+            color: Theme.ink-white;
             vertical-alignment: center;
             overflow: elide;
         }
@@ -861,5 +878,204 @@ export component QuackStartupOverlay inherits Rectangle {
         clicked => {
             root.dismissed();
         }
+    }
+}
+
+// Compact shell keys share a full touch target and one centered icon/label group.
+export component ShellKey inherits Rectangle {
+    in property <string> label;
+    in property <string> name: root.label;
+    in property <image> glyph;
+    in property <length> glyph-size: 24px;
+    in property <length> type-size: 20px;
+    in property <color> fill: Theme.raised-bg;
+    in property <color> ink: Theme.ink-white;
+    callback activated();
+    height: 48px;
+    width: max(48px, row.preferred-width + 20px);
+    border-radius: Grid.control-radius;
+    background: touch.pressed ? root.fill.darker(0.12) : root.fill;
+    row := HorizontalLayout {
+        alignment: center;
+        spacing: 7px;
+        if root.glyph.width > 0: VerticalLayout {
+            alignment: center;
+            Icon { width: root.glyph-size; height: root.glyph-size; source: root.glyph; color: root.ink; }
+        }
+        if root.label != "": Text {
+            text: root.label; font-size: root.type-size; font-weight: 700;
+            color: root.ink; vertical-alignment: center;
+        }
+    }
+    touch := TouchArea {
+        accessible-role: button;
+        accessible-label: root.name;
+        clicked => { Feedback.tap(); root.activated(); }
+        accessible-action-default => { root.activated(); }
+    }
+}
+
+export component ShellVoiceBar inherits Rectangle {
+    in property <string> title;
+    in property <string> detail;
+    in property <string> undo-label;
+    in property <bool> undoable;
+    in property <bool> dismissible;
+    in property <bool> listening;
+    in property <bool> still: Feedback.reduced-motion;
+    in property <bool> compact;
+    in property <bool> active-turn;
+    in property <[float]> wave;
+    callback speak();
+    callback read();
+    callback undo();
+    callback close();
+    background: Theme.orange;
+    border-radius: root.compact ? 0px : Grid.card-radius;
+    property <length> circle-size: root.compact ? 48px : 60px;
+    property <bool> show-wave: root.detail == "" && !root.undoable;
+    property <length> wave-width: 162px;
+    ShellKey {
+        x: 18px; y: (root.height - self.height) / 2;
+        width: root.circle-size; height: self.width; border-radius: self.width / 2;
+        fill: #151515; ink: #fff9dc; glyph: QuackIcons.brand-duck;
+        glyph-size: self.width * 0.64; name: "Voice"; activated => { root.speak(); }
+    }
+    Rectangle {
+        x: root.circle-size + 32px; y: 0px;
+        width: max(0px, mic.x - self.x - (root.undoable ? 115px : 20px)); height: root.height;
+        VerticalLayout {
+            x: 0px;
+            width: root.show-wave ? max(0px, (root.width - root.wave-width) / 2 - parent.x - 12px) : parent.width;
+            alignment: center; spacing: 1px;
+            Text { text: root.title; font-size: root.compact || root.detail != "" ? 24px : 34px; font-weight: 700; color: Theme.orange-ink; overflow: elide; }
+            if root.detail != "": Text { text: root.detail; font-size: 19px; color: Theme.orange-ink; overflow: elide; }
+        }
+        TouchArea {
+            accessible-role: button;
+            accessible-label: root.active-turn ? "Voice bar" : root.title;
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.up) {
+                    let dy = self.mouse-y - self.pressed-y;
+                    if (root.active-turn && dy < -28px) { root.close(); }
+                    else if (abs(self.mouse-x - self.pressed-x) < 18px) { root.read(); }
+                }
+            }
+        }
+    }
+    if root.show-wave: HorizontalLayout {
+        x: (root.width - self.width) / 2; y: 0px; height: root.height; width: root.wave-width; spacing: 7px;
+        for i in 13: VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 6px; height: root.listening && root.wave.length > 0
+                    ? 5px + clamp(root.wave[min(root.wave.length - 1, floor(i * root.wave.length / 13))], 0, 1) * 38px : 5px;
+                border-radius: 2px; background: Theme.waveform;
+                animate height { duration: root.still || Theme.is-night ? 0ms : 90ms; }
+            }
+        }
+    }
+    if root.undoable: ShellKey {
+        x: mic.x - self.width - 14px; y: (root.height - self.height) / 2;
+        label: root.undo-label; fill: #25211e; ink: #fff9dc; activated => { root.undo(); }
+    }
+    mic := ShellKey {
+        x: parent.width - self.width - 18px - (root.dismissible ? 60px : 0px);
+        y: (root.height - self.height) / 2; width: root.circle-size; height: self.width;
+        border-radius: self.width / 2; fill: #151515; ink: #fff9dc; glyph: Icons.microphone-32;
+        name: "Microphone"; activated => { root.speak(); }
+    }
+    if root.dismissible: ShellKey {
+        x: parent.width - self.width - 16px; y: (root.height - self.height) / 2;
+        width: 48px; label: "×"; name: "Dismiss voice"; fill: #25211e; ink: #fff9dc; activated => { root.close(); }
+    }
+}
+
+export component TrayLevel inherits Rectangle {
+    in property <string> label;
+    in property <int> value;
+    in property <int> minimum;
+    in property <bool> automatic;
+    in property <bool> rtl;
+    callback changed(int);
+    height: 82px;
+    background: Theme.panel-alt;
+    border-radius: Grid.control-radius;
+    Text {
+        x: 16px; y: 7px; width: parent.width - 32px;
+        text: root.label; font-size: 20px; font-weight: 700;
+        horizontal-alignment: root.rtl ? right : left; color: Theme.ink-white;
+    }
+    Text {
+        x: 16px; y: 7px; width: parent.width - 32px;
+        text: root.value + "%"; font-size: 20px;
+        horizontal-alignment: root.rtl ? left : right; color: Theme.idle-ink;
+    }
+    rail := Rectangle {
+        x: 16px; y: 54px; width: root.width - 32px; height: 6px;
+        background: Theme.rule-bottom;
+        Rectangle {
+            width: parent.width * clamp(root.value, 0, 100) / 100;
+            x: root.rtl ? parent.width - self.width : 0px; height: parent.height;
+            background: Theme.panel-accent.with-alpha(root.automatic ? 0.42 : 1.0);
+        }
+        if root.minimum > 0: Rectangle {
+            x: parent.width * (root.rtl ? 100 - root.minimum : root.minimum) / 100;
+            y: -4px; width: 2px; height: 14px; background: Theme.idle-ink;
+        }
+        Rectangle {
+            x: clamp(parent.width * (root.rtl ? 100 - root.value : root.value) / 100 - self.width / 2, 0px, parent.width - self.width);
+            y: -8px; width: 18px; height: 22px; border-radius: Grid.thumb-radius;
+            background: root.automatic ? Theme.idle-ink : Theme.ink-white;
+            border-width: 1px; border-color: Theme.track-bg;
+        }
+    }
+    TouchArea {
+        enabled: !root.automatic;
+        accessible-role: slider; accessible-label: root.label; accessible-value: root.value;
+        function update-value() {
+            let pct = clamp(round(100 * (self.mouse-x - rail.x) / rail.width), 0, 100);
+            root.changed(max(root.minimum, root.rtl ? 100 - pct : pct));
+        }
+        pointer-event(e) => { if (e.kind == PointerEventKind.down || e.kind == PointerEventKind.up) { self.update-value(); } }
+        moved => { if (self.pressed) { self.update-value(); } }
+    }
+}
+
+export component TrayNotice inherits Rectangle {
+    in property <float> progress: -1;
+    in property <string> title;
+    in property <string> detail;
+    in property <image> glyph;
+    in property <image> cover;
+    in property <string> action;
+    in property <bool> removable: true;
+    in property <bool> rtl;
+    callback opened();
+    callback acted();
+    callback removed();
+    height: 78px;
+    border-radius: Grid.track-radius;
+    background: Theme.panel-alt;
+    TouchArea { clicked => { root.opened(); } }
+    Rectangle {
+        x: root.rtl ? parent.width - self.width - 12px : 12px; y: 12px; width: 54px; height: 54px;
+        border-radius: Grid.control-radius; background: Theme.ice-blue; clip: true;
+        if root.cover.width > 0: Image { source: root.cover; image-fit: ImageFit.cover; }
+        if root.cover.width == 0: Icon { x: 12px; y: 12px; width: 30px; height: 30px; source: root.glyph; color: Theme.ice-ink; }
+    }
+    VerticalLayout {
+        x: root.rtl ? keys.width + 26px : 80px; width: max(20px, parent.width - keys.width - 110px); height: parent.height; alignment: center;
+        Text { text: root.title; horizontal-alignment: root.rtl ? right : left; font-size: 21px; font-weight: 700; color: Theme.ink-white; overflow: elide; }
+        Text { text: root.detail; horizontal-alignment: root.rtl ? right : left; font-size: 18px; color: Theme.idle-ink; overflow: elide; }
+    }
+    if root.progress >= 0: Rectangle {
+        x: root.rtl ? 12px : 80px; y: parent.height - 5px; height: 3px; width: parent.width - 92px; background: Theme.rule-top;
+        Rectangle { height: parent.height; width: parent.width * clamp(root.progress, 0, 1); x: root.rtl ? parent.width - self.width : 0px; background: Theme.panel-accent; }
+    }
+    keys := HorizontalLayout {
+        width: self.preferred-width; x: root.rtl ? 12px : parent.width - self.width - 12px; y: (parent.height - self.height) / 2; height: 48px; spacing: 12px;
+        if root.action != "": ShellKey { label: root.action; fill: Theme.butter; ink: Theme.butter-ink; activated => { root.acted(); } }
+        if root.removable: ShellKey { width: 48px; label: "×"; name: "Dismiss " + root.title; activated => { root.removed(); } }
     }
 }

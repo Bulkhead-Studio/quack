@@ -2,26 +2,33 @@
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 
-// Project Quack Settings page (Quiet Hardware tonal layout, responsive Flickable).
+// Quack OS v3 Settings page: symmetrical 2x4 Bento grid (landscape) and full-width top 4 +
+// balanced 2x2 info grid (portrait, zero orphans), Color Palette 3-swatch recessed track,
+// compact top-right IEC 60417 Power/Restart header icon, and localized EN/HE/RU labels.
 
-import { Theme, Grid } from "tokens.slint";
+import { Theme, Grid, Motion } from "tokens.slint";
 import { Icons } from "icons.slint";
 import { QuackIcons } from "quack-icons.slint";
 import { Icon, Feedback } from "components.slint";
-import { QuackPageHeader, QuackSegmentedBar, QuackToggleSwitch } from "quack-components.slint";
+import { QuackToggleSwitch } from "quack-components.slint";
+import { QuackBentoCard, QuackSegmentedTrack } from "quack-primitives.slint";
 
 export component QuackSettingsPage inherits Rectangle {
     callback open-presence-setup();
-    in-out property <string> clock-face: "minimal";
+    in-out property <string> clock-face: "flip";
     in-out property <string> apps-layout: "grid";
     in-out property <string> speech-pace: "normal";
+    in-out property <string> palette: Theme.palette;
+    in property <string> clock-text: "07:24";
+    in property <string> ui-lang: "en";
     in-out property <int> volume: 65;
     in-out property <int> brightness: 80;
     in property <string> focus-mode: "off";
     in property <string> focus-subtitle: "";
     callback focus-changed(string);
-    in property <string> wake-word-label: "No wake word";
-    in property <string> wake-word-subtitle: "Tap to record";
+    callback palette-changed(string);
+    in property <string> wake-word-label: "Hey Quack";
+    in property <string> wake-word-subtitle: "Active";
     in property <bool> wake-word-switchable: true;
     callback wake-word-cycled();
     callback open-wake-words();
@@ -45,9 +52,9 @@ export component QuackSettingsPage inherits Rectangle {
     callback open-companion();
     in property <string> restart-label: "Restart Quack";
     callback restart-requested();
-    // Kept for backward compatibility; settings.undo is voice/MCP-only (no persistent top-right button).
+    // Kept for backward compatibility; settings.undo is voice/MCP-only.
     in property <bool> can-undo: true;
-    in property <bool> still: false;
+    in property <bool> still: Feedback.reduced-motion;
     in property <string> talk-label: "Talk";
     callback clock-face-changed(string);
     callback open-clock-editor();
@@ -60,606 +67,811 @@ export component QuackSettingsPage inherits Rectangle {
     callback talk-clicked();
     callback apps-clicked();
 
+    property <bool> is-still: root.still || Theme.is-night;
+    property <bool> is-rtl: root.ui-lang == "he";
     property <bool> portrait: root.width < root.height;
-    property <length> side-pad: root.portrait ? 32px : 48px;
-    property <length> col-gap: 28px;
-    property <length> col-w: root.portrait ? root.width - root.side-pad * 2
-        : (root.width - root.side-pad * 2 - root.col-gap) / 2;
-    property <length> left-panel-h: 230px;
-    property <length> right-panel-h: 319px + (root.camera-available ? 79px : 0px);
-    property <length> restart-row-y: 28px + (root.portrait
-        ? root.left-panel-h + 24px + 28px + root.right-panel-h
-        : max(root.left-panel-h, root.right-panel-h)) + 20px;
+    property <length> pad-x: 24px;
+    property <length> grid-gap: root.portrait ? 14px : 16px;
+    property <length> grid-w: max(320px, root.width - root.pad-x * 2);
+    property <length> half-w: (self.grid-w - self.grid-gap) / 2;
+    property <length> view-h: max(360px, root.height - 96px);
+    property <length> land-row-h: clamp((self.view-h - self.grid-gap * 3 - 12px) / 4, 134px, 176px);
+    property <length> port-top-h: clamp((self.view-h - self.grid-gap * 5 - 12px) / 6, 138px, 182px);
+    property <length> port-info-h: clamp((self.view-h - self.grid-gap * 5 - 12px) / 6, 146px, 194px);
+
+    // Localized EN / HE / RU labels (defaulting to EN when ui-lang is empty or "en").
+    property <string> lbl-settings: root.ui-lang == "he" ? "הגדרות"
+        : root.ui-lang == "ru" ? "Настройки" : "Settings";
+    property <string> lbl-clock-face: root.ui-lang == "he" ? "פני שעון"
+        : root.ui-lang == "ru" ? "ЦИФЕРБЛАТ" : "CLOCK FACE";
+    property <string> lbl-flip: root.ui-lang == "he" ? "מתהפך"
+        : root.ui-lang == "ru" ? "Флип" : "Flip";
+    property <string> lbl-minimal: root.ui-lang == "he" ? "מינימלי"
+        : root.ui-lang == "ru" ? "Цифры" : "Minimal";
+    property <string> lbl-analog: root.ui-lang == "he" ? "אנלוגי"
+        : root.ui-lang == "ru" ? "Стрелки" : "Analog";
+    property <string> lbl-night: root.ui-lang == "he" ? "לילה"
+        : root.ui-lang == "ru" ? "Ночь" : "Night";
+    property <string> lbl-focus: root.ui-lang == "he" ? "מיקוד"
+        : root.ui-lang == "ru" ? "ФОКУС" : "FOCUS";
+    property <string> lbl-off: root.ui-lang == "he" ? "כבוי"
+        : root.ui-lang == "ru" ? "Выкл." : "Off";
+    property <string> lbl-on: root.ui-lang == "he" ? "פעיל"
+        : root.ui-lang == "ru" ? "Вкл." : "On";
+    property <string> lbl-dnd: root.ui-lang == "he" ? "נא לא להפריע"
+        : root.ui-lang == "ru" ? "Тишина" : "DND";
+    property <string> lbl-sleep: root.ui-lang == "he" ? "שינה"
+        : root.ui-lang == "ru" ? "Сон" : "Sleep";
+    property <string> lbl-palette: root.ui-lang == "he" ? "פלטת צבעים"
+        : root.ui-lang == "ru" ? "ПАЛИТРА" : "COLOR PALETTE";
+    property <string> lbl-citrus: root.ui-lang == "he" ? "הדרים"
+        : root.ui-lang == "ru" ? "Цитрус" : "Citrus";
+    property <string> lbl-alabaster: root.ui-lang == "he" ? "אלבסטר"
+        : root.ui-lang == "ru" ? "Алебастр" : "Alabaster";
+    property <string> lbl-lagoon: root.ui-lang == "he" ? "לגונה"
+        : root.ui-lang == "ru" ? "Лагуна" : "Lagoon";
+    property <string> lbl-saver: root.ui-lang == "he" ? "שומר מסך / תמונות"
+        : root.ui-lang == "ru" ? "Заставка / Фото" : "Screen Saver / Photos";
+    property <string> lbl-paused-sleep: root.ui-lang == "he" ? "מושהה בשינה"
+        : root.ui-lang == "ru" ? "Пауза во сне" : "Paused in Sleep";
+    property <string> lbl-wake: root.ui-lang == "he" ? "מילות הפעלה"
+        : root.ui-lang == "ru" ? "Слова пробуждения" : "Wake Words";
+    property <string> lbl-no-wake: root.ui-lang == "he" ? "אין מילת הפעלה"
+        : root.ui-lang == "ru" ? "Нет слова пробуждения" : "No wake word";
+    property <string> lbl-record: root.ui-lang == "he" ? "יש להקיש להקלטה"
+        : root.ui-lang == "ru" ? "Нажмите для записи" : "Tap to record";
+    property <string> lbl-conversations: root.ui-lang == "he" ? "שיחות"
+        : root.ui-lang == "ru" ? "Диалоги"
+        : (root.conversations-label != "" ? root.conversations-label : "Conversations");
+    property <string> lbl-presence: root.ui-lang == "he" ? "נוכחות"
+        : root.ui-lang == "ru" ? "Присутствие" : "Presence";
+    property <string> lbl-presence-sub: root.ui-lang == "he" ? "התעוררות אוטומטית וחיישן חדר"
+        : root.ui-lang == "ru" ? "Автопробуждение и датчик комнаты"
+        : "Auto Wake and room sensing";
+    property <string> lbl-companion: root.ui-lang == "he" ? "קוד QR לנייד"
+        : root.ui-lang == "ru" ? "QR компаньона" : "Companion QR";
+    property <string> lbl-pair-phone: root.ui-lang == "he" ? "צימוד טלפון"
+        : root.ui-lang == "ru" ? "Подключить телефон" : "Pair a phone";
+    property <string> lbl-conv-sub: root.ui-lang == "he" ? "היסטוריית שיחות קוליות"
+        : root.ui-lang == "ru" ? "История голосовых бесед" : "Voice history & threads";
+
+    property <length> extra-cam-h: root.camera-available ? 104px : 0px;
+    property <length> total-content-h: (root.portrait
+        ? (root.port-top-h * 4 + root.port-info-h * 2 + root.grid-gap * 5)
+        : (root.land-row-h * 4 + root.grid-gap * 3))
+        + (root.camera-available ? root.extra-cam-h + root.grid-gap : 0px) + 16px;
 
     width: 100%;
     height: 100%;
-    background: #000000;
+    background: Theme.screen-bg;
 
-    QuackPageHeader {
-        title: "Settings";
-        still: root.still;
-        back => { root.back(); }
+    // ---- Direction B Top Status Bar (Back + Settings | Power/Restart Icon + LTR Clock + Dot) ----
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: 76px;
+        z: 10;
 
+        // Back + Settings title (leading edge; mirrored in RTL).
         Rectangle {
-            width: companion-row.preferred-width;
-            height: 44px;
-            border-radius: 10px;
-            transform-scale: companion-touch.pressed ? 0.96 : 1.0;
-            background: root.companion-pending-approval
-                ? (companion-touch.pressed ? Theme.accent.darker(0.12) : Theme.accent)
-                : (companion-touch.pressed ? Theme.surface-3 : Theme.surface-2);
-            border-width: 0px;
+            x: root.is-rtl ? (parent.width - 20px - self.width) : 20px;
+            y: 8px;
+            width: min(hdr-left.preferred-width, parent.width - 240px);
+            height: 60px;
+            border-radius: Grid.track-radius;
+            transform-scale: back-touch.pressed ? 0.96 : 1.0;
+            background: back-touch.pressed ? Theme.raised-bg : transparent;
 
             animate transform-scale {
-                duration: root.still ? 0ms : 140ms;
-                easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+                duration: root.is-still ? 0ms : 110ms;
+                easing: ease-out;
             }
 
-            companion-row := HorizontalLayout {
-                padding-left: 14px;
-                padding-right: 14px;
-                spacing: 8px;
-                alignment: center;
+            hdr-left := HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 12px;
+                spacing: 12px;
+                alignment: start;
 
-                VerticalLayout {
+                if !root.is-rtl: VerticalLayout {
                     alignment: center;
                     Icon {
-                        width: 18px;
-                        height: 18px;
-                        source: Icons.qrcode-28;
-                        color: root.companion-pending-approval ? Theme.on-accent : Theme.text-2;
+                        width: 24px;
+                        height: 24px;
+                        source: QuackIcons.arrow-left;
+                        color: back-touch.pressed ? Theme.ink-white : Theme.idle-ink;
                     }
                 }
 
                 Text {
-                    text: root.portrait ? "Phone" : "Companion";
-                    font-size: 16px;
-                    font-weight: 500;
-                    color: root.companion-pending-approval ? Theme.on-accent : Theme.text;
+                    text: root.lbl-settings;
+                    font-size: 30px;
+                    font-weight: 700;
+                    letter-spacing: -0.5px;
+                    color: Theme.ink-white;
                     vertical-alignment: center;
                 }
 
-                if root.companion-pending-approval || root.companion-paired-count > 0 || !root.voice-configured: VerticalLayout {
+                if root.is-rtl: VerticalLayout {
                     alignment: center;
-                    Rectangle {
-                        width: 8px;
-                        height: 8px;
-                        border-radius: 4px;
-                        background: root.companion-pending-approval ? Theme.on-accent
-                            : !root.voice-configured ? Theme.accent : Theme.ok;
+                    Icon {
+                        width: 24px;
+                        height: 24px;
+                        source: Icons.chevron-right-28;
+                        color: back-touch.pressed ? Theme.ink-white : Theme.idle-ink;
                     }
                 }
             }
 
-            companion-touch := TouchArea {
+            back-touch := TouchArea {
                 accessible-role: button;
-                accessible-label: root.portrait ? "Phone" : "Phone Companion";
+                accessible-label: "Back";
                 clicked => {
-                    Feedback.tap();
-                    root.open-companion();
+                    Feedback.back();
+                    root.back();
                 }
             }
         }
-    }
 
-    // Scrollable grouped tonal panels (2 columns landscape, 1 column portrait).
-    Flickable {
-        x: 0;
-        y: 92px;
-        width: parent.width;
-        height: parent.height - 104px;
-        content-height: max(self.height, restart-row.y + restart-row.height + 24px);
+        // Trailing status group: compact IEC 60417 Power/Restart icon + LTR clock + orange dot.
+        HorizontalLayout {
+            width: self.preferred-width;
+            x: root.is-rtl ? 24px : (parent.width - 24px - self.width);
+            y: 12px;
+            height: 52px;
+            spacing: 14px;
+            alignment: center;
 
-        // ---- Left / Upper Group: Display & Focus ----
-        Text {
-            x: root.side-pad + 4px;
-            y: 0px;
-            text: "DISPLAY & FOCUS";
-            font-size: 13px;
-            font-weight: 600;
-            letter-spacing: 1.2px;
-            color: Theme.text-3;
-        }
-
-        Rectangle {
-            x: root.side-pad;
-            y: 26px;
-            width: root.col-w;
-            height: root.left-panel-h;
-            border-radius: 16px;
-            background: Theme.surface;
-            border-width: 0px;
-            clip: true;
-
-            // Row 1: Clock Face
+            // IEC 60417 Power / Restart icon button (44x44 visual key, 48x48 touch hitbox, Zero-Pill).
             Rectangle {
-                x: 0;
-                y: 0;
-                width: parent.width;
-                height: 114px;
-
-                Text {
-                    x: 20px;
-                    y: 16px;
-                    text: "Clock Face";
-                    font-size: 19px;
-                    font-weight: 500;
-                    color: Theme.text;
-                }
+                width: 48px;
+                height: 48px;
 
                 Rectangle {
-                    x: parent.width - 12px - gallery-row.preferred-width;
-                    y: 8px;
-                    width: gallery-row.preferred-width;
-                    height: 40px;
-                    border-radius: 8px;
-                    background: gallery-touch.pressed ? Theme.surface-2 : transparent;
-
-                    gallery-row := HorizontalLayout {
-                        padding-left: 10px;
-                        padding-right: 8px;
-                        spacing: 4px;
-                        alignment: center;
-
-                        Text {
-                            text: "Gallery";
-                            font-size: 16px;
-                            font-weight: 500;
-                            color: gallery-touch.pressed ? Theme.text : Theme.text-2;
-                            vertical-alignment: center;
-                        }
-                        VerticalLayout {
-                            alignment: center;
-                            Icon {
-                                width: 18px;
-                                height: 18px;
-                                source: Icons.chevron-right-28;
-                                color: Theme.text-3;
-                            }
-                        }
-                    }
-
-                    gallery-touch := TouchArea {
-                        accessible-role: button;
-                        accessible-label: "Gallery";
-                        clicked => {
-                            Feedback.tap();
-                            root.open-clock-editor();
-                        }
-                    }
-                }
-
-                QuackSegmentedBar {
-                    x: 20px;
-                    y: 54px;
-                    width: parent.width - 40px;
-                    opt0: "Minimal";
-                    opt1: "Flip";
-                    opt2: "Analog";
-                    opt3: "Night";
-                    still: root.still;
-                    selected: root.clock-face == "flip" ? 1
-                        : root.clock-face == "analog" ? 2
-                        : root.clock-face == "night" ? 3 : 0;
-                    picked(i) => {
-                        root.clock-face = i == 1 ? "flip"
-                            : i == 2 ? "analog"
-                            : i == 3 ? "night" : "minimal";
-                        root.clock-face-changed(root.clock-face);
-                    }
-                }
-            }
-
-            Rectangle {
-                x: 20px;
-                y: 114px;
-                width: parent.width - 40px;
-                height: 1px;
-                background: Theme.line;
-            }
-
-            // Row 2: Focus
-            Rectangle {
-                x: 0;
-                y: 115px;
-                width: parent.width;
-                height: 114px;
-
-                Text {
-                    x: 20px;
-                    y: 16px;
-                    text: "Focus";
-                    font-size: 19px;
-                    font-weight: 500;
-                    color: Theme.text;
-                }
-                Text {
-                    x: parent.width - 20px - self.preferred-width;
-                    y: 18px;
-                    text: root.focus-subtitle;
-                    font-size: 15px;
-                    color: Theme.text-3;
-                }
-                QuackSegmentedBar {
-                    x: 20px;
-                    y: 54px;
-                    width: parent.width - 40px;
-                    opt0: "Off";
-                    opt1: "DND";
-                    opt2: "Sleep";
-                    selected: root.focus-mode == "sleep" ? 2 : root.focus-mode == "do_not_disturb" ? 1 : 0;
-                    still: root.still;
-                    picked(i) => {
-                        root.focus-changed(i == 2 ? "sleep" : i == 1 ? "do_not_disturb" : "off");
-                    }
-                }
-            }
-        }
-
-        // ---- Right / Lower Group: Household & Voice ----
-        Text {
-            x: root.portrait ? (root.side-pad + 4px) : (root.side-pad + root.col-w + root.col-gap + 4px);
-            y: root.portrait ? (26px + root.left-panel-h + 24px) : 0px;
-            text: "HOUSEHOLD & VOICE";
-            font-size: 13px;
-            font-weight: 600;
-            letter-spacing: 1.2px;
-            color: Theme.text-3;
-        }
-
-        Rectangle {
-            x: root.portrait ? root.side-pad : (root.side-pad + root.col-w + root.col-gap);
-            y: root.portrait ? (26px + root.left-panel-h + 50px) : 26px;
-            width: root.col-w;
-            height: root.right-panel-h;
-            border-radius: 16px;
-            background: Theme.surface;
-            border-width: 0px;
-            clip: true;
-
-            // Auto Presence
-            Rectangle {
-                x: 0;
-                y: 0;
-                width: parent.width;
-                height: 82px;
-                background: presence-touch.pressed ? Theme.surface-2 : transparent;
-
-                Text {
-                    x: 20px;
-                    y: 16px;
-                    width: parent.width - 64px;
-                    text: "Presence";
-                    color: Theme.text;
-                    font-size: 19px;
-                    font-weight: 500;
-                    overflow: elide;
-                }
-                Text {
-                    x: 20px;
-                    y: 44px;
-                    width: parent.width - 64px;
-                    text: "Auto Wake and room sensing";
-                    color: Theme.text-2;
-                    font-size: 14px;
-                    overflow: elide;
-                }
-                Icon {
-                    x: parent.width - 36px;
-                    y: (parent.height - self.height) / 2;
-                    width: 18px;
-                    height: 18px;
-                    source: Icons.chevron-right-28;
-                    color: Theme.text-3;
-                }
-                presence-touch := TouchArea {
-                    accessible-role: button;
-                    accessible-label: "Auto Wake";
-                    clicked => {
-                        Feedback.tap();
-                        root.open-presence-setup();
-                    }
-                }
-            }
-
-            Rectangle {
-                x: 20px;
-                y: 82px;
-                width: parent.width - 40px;
-                height: 1px;
-                background: Theme.line;
-            }
-
-            // Wake Words
-            Rectangle {
-                x: 0;
-                y: 83px;
-                width: parent.width;
-                height: 76px;
-                background: wake-touch.pressed ? Theme.surface-2 : transparent;
-
-                wake-touch := TouchArea {
-                    accessible-role: button;
-                    accessible-label: "Manage";
-                    clicked => {
-                        Feedback.tap();
-                        root.open-wake-words();
-                    }
-                }
-
-                Text {
-                    x: 20px;
-                    y: 14px;
-                    width: parent.width - 150px;
-                    text: "Wake Words";
-                    font-size: 19px;
-                    font-weight: 500;
-                    color: Theme.text;
-                    overflow: elide;
-                }
-                Text {
-                    x: 20px;
-                    y: 42px;
-                    width: parent.width - 150px;
-                    text: root.voice-configured
-                        ? (root.wake-word-label + " · " + root.wake-word-subtitle)
-                        : "Set up Voice in Phone Companion";
-                    font-size: 14px;
-                    color: root.voice-configured ? Theme.text-2 : Theme.accent;
-                    overflow: elide;
-                }
-
-                HorizontalLayout {
-                    x: parent.width - 16px - self.preferred-width;
-                    y: 0;
-                    width: self.preferred-width;
-                    height: parent.height;
-                    spacing: 4px;
-                    alignment: end;
-
-                    Text {
-                        text: "Manage";
-                        font-size: 16px;
-                        font-weight: 500;
-                        color: Theme.text-2;
-                        vertical-alignment: center;
-                    }
-                    VerticalLayout {
-                        alignment: center;
-                        Icon {
-                            width: 18px;
-                            height: 18px;
-                            source: Icons.chevron-right-28;
-                            color: Theme.text-3;
-                        }
-                    }
-                }
-            }
-
-            Rectangle {
-                x: 20px;
-                y: 159px;
-                width: parent.width - 40px;
-                height: 1px;
-                background: Theme.line;
-            }
-
-            // Screen Saver
-            Rectangle {
-                x: 0;
-                y: 160px;
-                width: parent.width;
-                height: 83px;
-                background: screensaver-card-touch.pressed ? Theme.surface-2 : transparent;
-
-                screensaver-card-touch := TouchArea {
-                    accessible-role: button;
-                    accessible-label: "Screen Saver";
-                    clicked => {
-                        Feedback.tap();
-                        root.open-screensaver-setup();
-                    }
-                }
-
-                Text {
-                    x: 20px;
-                    y: 16px;
-                    width: parent.width - 208px;
-                    text: "Screen Saver";
-                    font-size: 19px;
-                    font-weight: 500;
-                    color: Theme.text;
-                    overflow: elide;
-                }
-                Text {
-                    x: 20px;
-                    y: 44px;
-                    width: parent.width - 208px;
-                    text: root.screensaver-summary;
-                    font-size: 14px;
-                    color: Theme.text-2;
-                    overflow: elide;
-                }
-
-                Rectangle {
-                    x: parent.width - 20px - 56px - 12px - 92px;
-                    y: (parent.height - 40px) / 2;
-                    width: 92px;
-                    height: 40px;
-                    border-radius: 10px;
-                    transform-scale: configure-touch.pressed ? 0.96 : 1.0;
-                    background: configure-touch.pressed ? Theme.surface-3 : Theme.surface-2;
-                    border-width: 0px;
+                    x: 2px;
+                    y: 2px;
+                    width: 44px;
+                    height: 44px;
+                    border-radius: Grid.control-radius;
+                    background: restart-touch.pressed ? Theme.panel-alt : Theme.raised-bg;
+                    border-width: 1px;
+                    border-color: Theme.rule-top;
+                    transform-scale: restart-touch.pressed ? 0.94 : 1.0;
 
                     animate transform-scale {
-                        duration: root.still ? 0ms : 140ms;
+                        duration: root.is-still ? 0ms : Motion.press-ms;
                         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
                     }
 
-                    Text {
-                        width: parent.width;
-                        height: parent.height;
-                        text: "Set Up";
-                        font-size: 16px;
-                        font-weight: 500;
-                        color: Theme.text;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-
-                    configure-touch := TouchArea {
-                        accessible-role: button;
-                        accessible-label: "Set Up";
-                        clicked => {
-                            Feedback.tap();
-                            root.open-screensaver-setup();
-                        }
+                    Path {
+                        x: 10px;
+                        y: 10px;
+                        width: 24px;
+                        height: 24px;
+                        viewbox-width: 24;
+                        viewbox-height: 24;
+                        fill: transparent;
+                        stroke: Theme.ink-white;
+                        stroke-width: 2.2px;
+                        stroke-line-cap: round;
+                        commands: "M 12 3 L 12 11 M 6.34 6.34 A 8 8 0 1 0 17.66 6.34";
                     }
                 }
 
-                QuackToggleSwitch {
-                    x: parent.width - 20px - 56px;
-                    y: (parent.height - 32px) / 2;
-                    checked: root.screensaver-enabled;
-                    still: root.still;
-                    toggled(en) => {
-                        root.screensaver-enabled = en;
-                        root.screensaver-enabled-changed(en);
-                    }
-                }
-            }
-
-            if root.camera-available: Rectangle {
-                x: 20px;
-                y: 243px;
-                width: parent.width - 40px;
-                height: 1px;
-                background: Theme.line;
-            }
-
-            // Camera privacy
-            if root.camera-available: Rectangle {
-                x: 0;
-                y: 244px;
-                width: parent.width;
-                height: 78px;
-                background: camera-touch.pressed ? Theme.surface-2 : transparent;
-
-                camera-touch := TouchArea {
-                    clicked => {
-                        Feedback.tap();
-                        root.camera-allow-changed(!root.camera-allow);
-                    }
-                }
-
-                Text {
-                    x: 20px;
-                    y: 14px;
-                    width: parent.width - 116px;
-                    text: "Allow Camera";
-                    color: Theme.text;
-                    font-size: 19px;
-                    font-weight: 500;
-                    overflow: elide;
-                }
-                Text {
-                    x: 20px;
-                    y: 42px;
-                    width: parent.width - 116px;
-                    text: root.camera-allow
-                        ? (root.camera-status != "" ? root.camera-status : "Ready")
-                        : "Camera disabled";
-                    color: root.camera-allow ? Theme.accent : Theme.text-3;
-                    font-size: 14px;
-                    overflow: elide;
-                }
-                QuackToggleSwitch {
-                    x: parent.width - 20px - 56px;
-                    y: (parent.height - 32px) / 2;
-                    checked: root.camera-allow;
-                    still: root.still;
-                    toggled(allow) => {
-                        root.camera-allow-changed(allow);
-                    }
-                }
-            }
-            Rectangle {
-                x: 20px;
-                y: parent.height - 76px;
-                width: parent.width - 40px;
-                height: 1px;
-                background: Theme.line;
-            }
-
-            Rectangle {
-                y: parent.height - self.height;
-                width: parent.width;
-                height: 75px;
-                background: conversations-touch.pressed ? Theme.surface-2 : transparent;
-                Text {
-                    x: 20px;
-                    width: parent.width - 72px;
-                    height: parent.height;
-                    text: root.conversations-label;
-                    font-size: 19px;
-                    font-weight: 500;
-                    color: Theme.text;
-                    vertical-alignment: center;
-                    overflow: elide;
-                }
-                Icon {
-                    x: parent.width - 36px;
-                    y: (parent.height - 18px) / 2;
-                    width: 18px;
-                    height: 18px;
-                    source: Icons.chevron-right-28;
-                    color: Theme.text-3;
-                }
-                conversations-touch := TouchArea {
+                restart-touch := TouchArea {
                     accessible-role: button;
-                    accessible-label: root.conversations-label;
-                    accessible-action-default => { root.open-conversations(); }
+                    accessible-label: root.restart-label;
+                    accessible-action-default => {
+                        Feedback.tap();
+                        root.restart-requested();
+                    }
                     clicked => {
                         Feedback.tap();
-                        root.open-conversations();
+                        root.restart-requested();
+                    }
+                }
+            }
+
+            // Explicit LTR clock readout + live orange status dot.
+            Text {
+                text: root.clock-text;
+                font-family: "DM Sans Tnum";
+                font-size: 21px;
+                font-weight: 600;
+                color: Theme.ink-white;
+                vertical-alignment: center;
+            }
+
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 11px;
+                    height: 11px;
+                    border-radius: 5.5px;
+                    background: Theme.orange;
+                }
+            }
+        }
+
+        // Bottom 1px structural hairline.
+        Rectangle {
+            x: 0px;
+            y: parent.height - 1px;
+            width: parent.width;
+            height: 1px;
+            background: Theme.rule-top;
+        }
+    }
+
+    // ---- Bento Grid Body ----
+    Flickable {
+        x: root.pad-x;
+        y: 88px;
+        width: root.grid-w;
+        height: root.view-h;
+        content-width: self.width;
+        content-height: max(self.height, root.total-content-h);
+
+        // 1. Clock Face (Cream Bento card, Expand gallery button, Sky segmented track)
+        clock-card := QuackBentoCard {
+            role: "cream";
+            radius: Grid.card-radius;
+            still: root.is-still;
+            x: root.portrait ? 0px : (root.is-rtl ? (root.half-w + root.grid-gap) : 0px);
+            y: 0px;
+            width: root.portrait ? root.grid-w : root.half-w;
+            height: root.portrait ? root.port-top-h : root.land-row-h;
+
+            Text {
+                x: 20px;
+                y: parent.height / 2 - 44px;
+                width: parent.width - 84px;
+                text: root.lbl-clock-face;
+                font-size: 20px;
+                font-weight: 700;
+                letter-spacing: -0.3px;
+                color: Theme.cream-ink;
+                horizontal-alignment: root.is-rtl ? right : left;
+                overflow: elide;
+            }
+
+            // Top-right Expand circle -> Clock Face Gallery / Editor
+            Rectangle {
+                x: root.is-rtl ? 14px : (parent.width - 56px);
+                y: 12px;
+                width: 44px;
+                height: 44px;
+                border-radius: 22px;
+                background: gallery-touch.pressed ? Theme.mic-bg.brighter(0.25) : Theme.mic-bg;
+                transform-scale: gallery-touch.pressed ? 0.94 : 1.0;
+
+                animate transform-scale {
+                    duration: root.is-still ? 0ms : Motion.press-ms;
+                    easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+                }
+
+                Path {
+                    x: 11px;
+                    y: 11px;
+                    width: 22px;
+                    height: 22px;
+                    viewbox-width: 24;
+                    viewbox-height: 24;
+                    fill: transparent;
+                    stroke: #fff9ed;
+                    stroke-width: 2.2px;
+                    stroke-line-cap: round;
+                    stroke-line-join: round;
+                    commands: "M 4 9 L 4 4 L 9 4 M 15 4 L 20 4 L 20 9 M 4 15 L 4 20 L 9 20 M 15 20 L 20 20 L 20 15";
+                }
+
+                gallery-touch := TouchArea {
+                    accessible-role: button;
+                    accessible-label: "Gallery";
+                    clicked => {
+                        Feedback.tap();
+                        root.open-clock-editor();
+                    }
+                }
+            }
+
+            QuackSegmentedTrack {
+                x: 18px;
+                y: parent.height / 2 - 8px;
+                width: parent.width - 36px;
+                tone: "sky";
+                key-height: 48px;
+                font-size: 17px;
+                still: root.is-still;
+                selected-id: root.clock-face == "minimal" ? "minimal"
+                    : root.clock-face == "analog" ? "analog"
+                    : root.clock-face == "night" ? "night" : "flip";
+                options: [
+                    { id: "flip", label: root.lbl-flip },
+                    { id: "minimal", label: root.lbl-minimal },
+                    { id: "analog", label: root.lbl-analog },
+                    { id: "night", label: root.lbl-night },
+                ];
+                selected(id) => {
+                    root.clock-face = id;
+                    root.clock-face-changed(id);
+                }
+            }
+        }
+
+        // 2. Focus (Butter Bento card, Orange segmented track)
+        focus-card := QuackBentoCard {
+            role: "butter";
+            radius: Grid.card-radius;
+            still: root.is-still;
+            x: root.portrait ? 0px : (root.is-rtl ? 0px : (root.half-w + root.grid-gap));
+            y: root.portrait ? (root.port-top-h + root.grid-gap) : 0px;
+            width: root.portrait ? root.grid-w : root.half-w;
+            height: root.portrait ? root.port-top-h : root.land-row-h;
+
+            Text {
+                x: 20px;
+                y: parent.height / 2 - 44px;
+                width: parent.width - 40px;
+                text: root.lbl-focus;
+                font-size: 20px;
+                font-weight: 700;
+                letter-spacing: -0.3px;
+                color: Theme.butter-ink;
+                horizontal-alignment: root.is-rtl ? right : left;
+                overflow: elide;
+            }
+
+            if root.focus-subtitle != "": Text {
+                x: root.is-rtl ? 20px : (parent.width - 20px - self.preferred-width);
+                y: 22px;
+                width: min(self.preferred-width, parent.width * 0.45);
+                text: root.focus-subtitle;
+                font-size: 16px;
+                font-weight: 600;
+                color: Theme.butter-ink.with-alpha(0.76);
+                overflow: elide;
+            }
+
+            QuackSegmentedTrack {
+                x: 18px;
+                y: parent.height / 2 - 8px;
+                width: parent.width - 36px;
+                tone: "orange";
+                key-height: 48px;
+                font-size: 17px;
+                still: root.is-still;
+                selected-id: root.focus-mode == "sleep" ? "sleep"
+                    : root.focus-mode == "do_not_disturb" ? "do_not_disturb" : "off";
+                options: [
+                    { id: "off", label: root.lbl-off },
+                    { id: "do_not_disturb", label: root.lbl-dnd },
+                    { id: "sleep", label: root.lbl-sleep },
+                ];
+                selected(id) => {
+                    root.focus-changed(id);
+                }
+            }
+        }
+
+        // 3. Color Palette (Panel Bento card with 1px rule-top border + 3-swatch Zero-Pill track)
+        palette-card := QuackBentoCard {
+            role: "panel";
+            bordered: true;
+            outline-color: Theme.rule-top;
+            radius: Grid.card-radius;
+            still: root.is-still;
+            x: root.portrait ? 0px : (root.is-rtl ? (root.half-w + root.grid-gap) : 0px);
+            y: root.portrait ? ((root.port-top-h + root.grid-gap) * 2) : (root.land-row-h + root.grid-gap);
+            width: root.portrait ? root.grid-w : root.half-w;
+            height: root.portrait ? root.port-top-h : root.land-row-h;
+
+            Text {
+                x: 20px;
+                y: parent.height / 2 - 44px;
+                width: parent.width - 40px;
+                text: root.lbl-palette;
+                font-size: 20px;
+                font-weight: 700;
+                letter-spacing: -0.3px;
+                color: Theme.ink-white;
+                horizontal-alignment: root.is-rtl ? right : left;
+                overflow: elide;
+            }
+
+            // Recessed Zero-Pill 3-swatch segmented track (Citrus / Alabaster / Lagoon)
+            Rectangle {
+                x: 18px;
+                y: parent.height - 56px - 18px;
+                width: parent.width - 36px;
+                height: 56px;
+                border-radius: Grid.track-radius;
+                background: Theme.track-bg;
+                border-width: 1px;
+                border-color: Theme.track-border;
+
+                HorizontalLayout {
+                    padding: 3px;
+                    spacing: 2px;
+
+                    for pal in [
+                        { id: "citrus", label: root.lbl-citrus, s0: #ffda87, s1: #63d7ef, s2: #ff8100 },
+                        { id: "alabaster", label: root.lbl-alabaster, s0: #ffd859, s1: #7fd4f5, s2: #c93e18 },
+                        { id: "lagoon", label: root.lbl-lagoon, s0: #8de4c4, s1: #89d6ff, s2: #ff7a5c },
+                    ]: pal-seg := Rectangle {
+                        property <bool> is-picked: root.palette == pal.id
+                            || (pal.id == "citrus" && root.palette != "alabaster" && root.palette != "lagoon");
+                        horizontal-stretch: 1;
+                        height: 48px;
+                        border-radius: Grid.key-radius;
+                        background: self.is-picked ? Theme.butter : transparent;
+                        transform-scale: pal-touch.pressed ? 0.97 : 1.0;
+
+                        animate background {
+                            duration: root.is-still ? 0ms : Motion.press-ms;
+                            easing: ease;
+                        }
+                        animate transform-scale {
+                            duration: root.is-still ? 0ms : Motion.press-ms;
+                            easing: cubic-bezier(0.2, 0.9, 0.3, 1.0);
+                        }
+
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            spacing: 6px;
+                            alignment: center;
+
+                            // 3 compact 9x9px squared color swatches
+                            HorizontalLayout {
+                                spacing: 3px;
+                                alignment: center;
+                                VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: 9px;
+                                        height: 9px;
+                                        border-radius: 2px;
+                                        background: pal.s0;
+                                        border-width: 1px;
+                                        border-color: #00000033;
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: 9px;
+                                        height: 9px;
+                                        border-radius: 2px;
+                                        background: pal.s1;
+                                        border-width: 1px;
+                                        border-color: #00000033;
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: 9px;
+                                        height: 9px;
+                                        border-radius: 2px;
+                                        background: pal.s2;
+                                        border-width: 1px;
+                                        border-color: #00000033;
+                                    }
+                                }
+                            }
+
+                            Text {
+                                text: pal.label;
+                                font-size: 16px;
+                                font-weight: 700;
+                                color: pal-seg.is-picked ? Theme.butter-ink : Theme.idle-ink;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+
+                        pal-touch := TouchArea {
+                            accessible-role: button;
+                            accessible-label: pal.label;
+                            accessible-checkable: true;
+                            accessible-checked: pal-seg.is-picked;
+                            accessible-action-default => {
+                                Feedback.tap();
+                                root.palette = pal.id;
+                                root.palette-changed(pal.id);
+                            }
+                            clicked => {
+                                Feedback.tap();
+                                root.palette = pal.id;
+                                root.palette-changed(pal.id);
+                            }
+                        }
                     }
                 }
             }
         }
 
-        restart-row := Rectangle {
-            x: root.portrait ? root.side-pad : root.side-pad + root.col-w + root.col-gap;
-            y: root.restart-row-y;
-            width: root.col-w;
-            height: 64px;
-            border-radius: 14px;
-            background: restart-touch.pressed ? Theme.surface-2 : Theme.surface;
+        // 4. Screen Saver / Photos (Lime Bento card; displays "Paused in Sleep" during Sleep focus)
+        screensaver-card-touch := QuackBentoCard {
+            role: "lime";
+            radius: Grid.card-radius;
+            interactive: true;
+            still: root.is-still;
+            accessible-name: root.lbl-saver;
+            x: root.portrait ? 0px : (root.is-rtl ? 0px : (root.half-w + root.grid-gap));
+            y: root.portrait ? ((root.port-top-h + root.grid-gap) * 3) : (root.land-row-h + root.grid-gap);
+            width: root.portrait ? root.grid-w : root.half-w;
+            height: root.portrait ? root.port-top-h : root.land-row-h;
+            clicked => {
+                root.open-screensaver-setup();
+            }
+
+            VerticalLayout {
+                padding: 20px;
+                spacing: 8px;
+                alignment: center;
+
+                Text {
+                    text: root.lbl-saver;
+                    font-size: 24px;
+                    font-weight: 700;
+                    letter-spacing: -0.3px;
+                    color: Theme.lime-ink;
+                    horizontal-alignment: root.is-rtl ? right : left;
+                    overflow: elide;
+                }
+
+                Text {
+                    text: root.focus-mode == "sleep"
+                        ? root.lbl-paused-sleep
+                        : root.screensaver-summary == "On" ? root.lbl-on
+                        : root.screensaver-summary == "Off" ? root.lbl-off
+                        : root.screensaver-summary != "" ? root.screensaver-summary : root.screensaver-enabled ? root.lbl-on : root.lbl-off;
+                    font-size: 19px;
+                    font-weight: 500;
+                    color: Theme.lime-ink.with-alpha(0.78);
+                    horizontal-alignment: root.is-rtl ? right : left;
+                    overflow: elide;
+                }
+            }
+        }
+
+        // 5. Wake Words (Sky Bento card — portrait 2x2 top-left)
+        wake-card := QuackBentoCard {
+            role: "sky";
+            radius: Grid.card-radius;
+            interactive: true;
+            still: root.is-still;
+            accessible-name: root.lbl-wake;
+            x: root.is-rtl ? (root.half-w + root.grid-gap) : 0px;
+            y: root.portrait ? ((root.port-top-h + root.grid-gap) * 4) : ((root.land-row-h + root.grid-gap) * 2);
+            width: root.half-w;
+            height: root.portrait ? root.port-info-h : root.land-row-h;
+            clicked => {
+                root.open-wake-words();
+            }
+
+            VerticalLayout {
+                padding: 20px;
+                spacing: 8px;
+                alignment: center;
+
+                Text {
+                    text: root.lbl-wake;
+                    font-size: 24px;
+                    font-weight: 700;
+                    letter-spacing: -0.3px;
+                    color: Theme.sky-ink;
+                    horizontal-alignment: root.is-rtl ? right : left;
+                    overflow: elide;
+                }
+
+                Text {
+                    text: root.voice-configured
+                        ? (root.wake-word-label == "No wake word" ? root.lbl-no-wake : root.wake-word-label)
+                            + (root.wake-word-subtitle == "" ? "" : " · " + (root.wake-word-subtitle == "Tap to record" ? root.lbl-record : root.wake-word-subtitle))
+                        : root.ui-lang == "he" ? "הגדרת קול דרך הטלפון"
+                        : root.ui-lang == "ru" ? "Настройте голос с телефона" : "Set up Voice in Phone Companion";
+                    font-size: 19px;
+                    font-weight: 500;
+                    color: Theme.sky-ink.with-alpha(0.8);
+                    horizontal-alignment: root.is-rtl ? right : left;
+                    overflow: elide;
+                }
+            }
+        }
+
+        // 6. Conversations (Cream Bento card — portrait 2x2 top-right)
+        conversations-card := QuackBentoCard {
+            role: "cream";
+            radius: Grid.card-radius;
+            interactive: true;
+            still: root.is-still;
+            accessible-name: root.lbl-conversations;
+            x: root.is-rtl ? 0px : (root.half-w + root.grid-gap);
+            y: root.portrait ? ((root.port-top-h + root.grid-gap) * 4) : ((root.land-row-h + root.grid-gap) * 2);
+            width: root.half-w;
+            height: root.portrait ? root.port-info-h : root.land-row-h;
+            clicked => {
+                root.open-conversations();
+            }
+
+            VerticalLayout {
+                padding: 20px;
+                spacing: 8px;
+                alignment: center;
+
+                Text {
+                    text: root.lbl-conversations;
+                    font-size: 24px;
+                    font-weight: 700;
+                    letter-spacing: -0.3px;
+                    color: Theme.cream-ink;
+                    horizontal-alignment: root.is-rtl ? right : left;
+                    overflow: elide;
+                }
+
+                Text {
+                    text: root.lbl-conv-sub;
+                    font-size: 19px;
+                    font-weight: 500;
+                    color: Theme.cream-ink.with-alpha(0.78);
+                    horizontal-alignment: root.is-rtl ? right : left;
+                    overflow: elide;
+                }
+            }
+        }
+
+        // 7. Presence (Ice Bento card — portrait 2x2 bottom-left)
+        presence-card := QuackBentoCard {
+            role: "ice";
+            radius: Grid.card-radius;
+            interactive: true;
+            still: root.is-still;
+            accessible-name: root.lbl-presence;
+            x: root.is-rtl ? (root.half-w + root.grid-gap) : 0px;
+            y: root.portrait
+                ? ((root.port-top-h + root.grid-gap) * 4 + root.port-info-h + root.grid-gap)
+                : ((root.land-row-h + root.grid-gap) * 3);
+            width: root.half-w;
+            height: root.portrait ? root.port-info-h : root.land-row-h;
+            clicked => {
+                root.open-presence-setup();
+            }
+
+            VerticalLayout {
+                padding: 20px;
+                spacing: 8px;
+                alignment: center;
+
+                Text {
+                    text: root.lbl-presence;
+                    font-size: 24px;
+                    font-weight: 700;
+                    letter-spacing: -0.3px;
+                    color: Theme.ice-ink;
+                    horizontal-alignment: root.is-rtl ? right : left;
+                    overflow: elide;
+                }
+
+                Text {
+                    text: root.lbl-presence-sub;
+                    font-size: 19px;
+                    font-weight: 500;
+                    color: Theme.ice-ink.with-alpha(0.78);
+                    horizontal-alignment: root.is-rtl ? right : left;
+                    overflow: elide;
+                }
+            }
+        }
+
+        // 8. Companion QR (Butter Bento card — portrait 2x2 bottom-right)
+        companion-card := QuackBentoCard {
+            role: "butter";
+            radius: Grid.card-radius;
+            interactive: true;
+            still: root.is-still;
+            accessible-name: root.lbl-companion;
+            x: root.is-rtl ? 0px : (root.half-w + root.grid-gap);
+            y: root.portrait
+                ? ((root.port-top-h + root.grid-gap) * 4 + root.port-info-h + root.grid-gap)
+                : ((root.land-row-h + root.grid-gap) * 3);
+            width: root.half-w;
+            height: root.portrait ? root.port-info-h : root.land-row-h;
+            clicked => {
+                root.open-companion();
+            }
+
+            VerticalLayout {
+                padding: 20px;
+                spacing: 8px;
+                alignment: center;
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: root.is-rtl ? end : start;
+
+                    Text {
+                        text: root.lbl-companion;
+                        font-size: 24px;
+                        font-weight: 700;
+                        letter-spacing: -0.3px;
+                        color: Theme.butter-ink;
+                        overflow: elide;
+                    }
+
+                    if root.companion-pending-approval || root.companion-paired-count > 0: VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 10px;
+                            height: 10px;
+                            border-radius: 5px;
+                            background: root.companion-pending-approval ? Theme.orange : Theme.ok;
+                        }
+                    }
+                }
+
+                Text {
+                    text: root.companion-pending-approval
+                        ? "Approve pairing request"
+                        : root.companion-paired-count > 0
+                            ? (root.companion-paired-count == 1 ? "1 phone paired" : root.companion-paired-count + " phones paired")
+                            : root.lbl-pair-phone;
+                    font-size: 19px;
+                    font-weight: 500;
+                    color: Theme.butter-ink.with-alpha(0.8);
+                    horizontal-alignment: root.is-rtl ? right : left;
+                    overflow: elide;
+                }
+            }
+        }
+
+        // Optional hardware Camera privacy toggle (only rendered when board camera is present).
+        if root.camera-available: QuackBentoCard {
+            role: "panel";
+            bordered: true;
+            outline-color: Theme.rule-top;
+            radius: Grid.card-radius;
+            still: root.is-still;
+            x: 0px;
+            y: (root.portrait
+                ? (root.port-top-h * 4 + root.port-info-h * 2 + root.grid-gap * 5)
+                : (root.land-row-h * 4 + root.grid-gap * 3)) + root.grid-gap;
+            width: root.grid-w;
+            height: root.extra-cam-h;
 
             Text {
                 x: 20px;
-                width: parent.width - 72px;
-                height: parent.height;
-                text: root.restart-label;
-                font-size: 19px;
-                font-weight: 500;
-                color: Theme.text;
+                y: 22px;
+                width: parent.width - 120px;
+                text: "Allow Camera";
+                font-size: 22px;
+                font-weight: 700;
+                color: Theme.ink-white;
                 overflow: elide;
-                vertical-alignment: center;
             }
-            Icon {
-                x: parent.width - 38px;
-                y: (parent.height - self.height) / 2;
-                width: 18px;
-                height: 18px;
-                source: Icons.chevron-right-28;
-                color: Theme.text-3;
+
+            Text {
+                x: 20px;
+                y: 54px;
+                width: parent.width - 120px;
+                text: root.camera-allow
+                    ? (root.camera-status != "" ? root.camera-status : "Ready")
+                    : "Camera disabled";
+                font-size: 17px;
+                color: root.camera-allow ? Theme.panel-accent : Theme.idle-ink;
+                overflow: elide;
             }
-            restart-touch := TouchArea {
-                accessible-role: button;
-                accessible-label: root.restart-label;
-                clicked => {
-                    Feedback.tap();
-                    root.restart-requested();
+
+            QuackToggleSwitch {
+                x: parent.width - 24px - 56px;
+                y: (parent.height - 32px) / 2;
+                checked: root.camera-allow;
+                still: root.is-still;
+                toggled(allow) => {
+                    root.camera-allow-changed(allow);
                 }
             }
         }

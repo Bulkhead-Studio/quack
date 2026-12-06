@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
+// SPDX-FileCopyrightText: 2026 Guy Dahan
 
-// Apple TV-caliber Photo Screen Saver overlay + Mint Settings setup sheet + zero-typing QR phone link.
-// Uses GPU-only clip + transform-scale + x/y + leaf opacity (never source-clip-* or parent overlay opacity).
+// Quack OS v3 Photos Screen Saver overlay + Direction B Setup sheet + zero-typing QR phone link.
+// Full-bleed 18s (1.01->1.08) Ken Burns (frozen 0ms in Night/Sleep/still), Night 0.42 photo dimming,
+// Diptych with crisp 12px #000000 gutter & counter-motion, smooth bottom gradient scrim (zero opaque
+// boxes), tabular Direction B whisper lifting smoothly on HUD open, and Zero-Pill controls.
 
-import { Theme, Grid } from "tokens.slint";
+import { Theme, Grid, Motion } from "tokens.slint";
 import { Icons } from "icons.slint";
 import { QuackIcons } from "quack-icons.slint";
 import { Icon, Feedback } from "components.slint";
@@ -34,20 +37,23 @@ export struct ScreensaverSlideSlot {
     end-y: float,
 }
 
-// Single slide slot renderer: full-bleed 12%-oversized Ken Burns OR 12px-guttered Diptych.
+// Single slide slot renderer: full-bleed 12%-oversized 1.01->1.08 Ken Burns OR 12px-guttered Diptych.
 component ScreensaverSlotView inherits Rectangle {
     in property <ScreensaverSlideSlot> slot;
     in property <float> motion-t: 0.0;
     in property <float> slot-opacity: 0.0;
     in property <float> open-progress: 0.0;
     in property <bool> portrait: false;
+    in property <bool> night: false;
     in property <string> style: "memories";
     in property <length> top-inset: 0px;
 
-    property <float> s0: root.slot.start-scale > 0.1 ? root.slot.start-scale : 1.0;
+    property <bool> is-diptych: root.slot.diptych && root.slot.image-secondary.width > 0;
+    property <bool> is-night: root.night || Theme.is-night;
+    property <float> s0: root.slot.start-scale > 0.1 ? root.slot.start-scale : 1.01;
     property <float> s1: root.slot.end-scale > 0.1
-        ? (root.style == "classic" ? min(root.slot.end-scale, 1.03) : root.slot.end-scale)
-        : (root.style == "classic" ? 1.02 : 1.06);
+        ? (root.style == "classic" ? min(root.slot.end-scale, 1.04) : root.slot.end-scale)
+        : (root.style == "classic" ? 1.03 : 1.08);
     property <float> cur-scale: clamp(self.s0 + (self.s1 - self.s0) * root.motion-t, 1.0, 1.16);
     property <float> max-pan: max(
         max(abs(root.slot.start-x), abs(root.slot.end-x)),
@@ -61,13 +67,15 @@ component ScreensaverSlotView inherits Rectangle {
         ? 0px
         : clamp((root.slot.start-y + (root.slot.end-y - root.slot.start-y) * root.motion-t) * self.pan-unit, -36px, 36px);
     property <float> leaf-opacity: clamp(root.open-progress * root.slot-opacity, 0.0, 1.0);
+    // Night mode gently dims photo luminance to 0.42 over pure #000000 backdrop.
+    property <float> photo-opacity: self.leaf-opacity * (self.is-night ? 0.42 : 1.0);
 
     width: 100%;
     height: 100%;
     clip: true;
 
-    // Single full-bleed photo with 12% oversize so ±28px Ken Burns pan never reveals black edges.
-    if !root.slot.diptych && root.slot.image.width > 0: Image {
+    // Single full-bleed photo with 12% oversize so ±28px Ken Burns pan never reveals edges.
+    if !root.is-diptych && root.slot.image.width > 0: Image {
         property <length> full-h: parent.height + root.top-inset;
         width: parent.width * 1.12;
         height: self.full-h * 1.12;
@@ -76,39 +84,31 @@ component ScreensaverSlotView inherits Rectangle {
         transform-scale: root.cur-scale;
         source: root.slot.image;
         image-fit: cover;
-        opacity: root.leaf-opacity;
+        opacity: root.photo-opacity;
     }
 
-    if root.slot.diptych && root.slot.image.width > 0: Rectangle {
-        x: root.portrait ? 0px : (parent.width - 12px) / 2;
-        y: root.portrait ? (parent.height - 12px) / 2 : 0px;
-        width: root.portrait ? parent.width : 12px;
-        height: root.portrait ? 12px : parent.height;
-        background: #000000;
-        opacity: root.leaf-opacity;
-    }
-
-    // Smart Diptych: two clipped frames with a crisp 12px #000000 gutter (side-by-side landscape, stacked portrait).
-    if root.slot.diptych && root.slot.image.width > 0: Rectangle {
-        x: 0;
-        y: 0;
+    // Smart Diptych Pane A (forward 1.01 -> 1.08 Ken Burns).
+    if root.is-diptych && root.slot.image.width > 0: Rectangle {
+        x: 0px;
+        y: 0px;
         width: root.portrait ? parent.width : (parent.width - 12px) / 2;
         height: root.portrait ? (parent.height - 12px) / 2 : parent.height;
         clip: true;
 
         Image {
-            width: parent.width * 1.08;
-            height: parent.height * 1.08;
-            x: (parent.width - self.width) / 2 - 6px * root.motion-t;
+            width: parent.width * 1.10;
+            height: parent.height * 1.10;
+            x: (parent.width - self.width) / 2 - 8px * root.motion-t;
             y: (parent.height - self.height) / 2;
-            transform-scale: 1.0 + 0.05 * root.motion-t;
+            transform-scale: 1.01 + 0.07 * root.motion-t;
             source: root.slot.image;
             image-fit: cover;
-            opacity: root.leaf-opacity;
+            opacity: root.photo-opacity;
         }
     }
 
-    if root.slot.diptych && root.slot.image.width > 0: Rectangle {
+    // Smart Diptych Pane B (counter-motion 1.08 -> 1.01 Ken Burns).
+    if root.is-diptych && root.slot.image.width > 0: Rectangle {
         x: root.portrait ? 0px : (parent.width - 12px) / 2 + 12px;
         y: root.portrait ? (parent.height - 12px) / 2 + 12px : 0px;
         width: root.portrait ? parent.width : (parent.width - 12px) / 2;
@@ -116,31 +116,39 @@ component ScreensaverSlotView inherits Rectangle {
         clip: true;
 
         Image {
-            width: parent.width * 1.08;
-            height: parent.height * 1.08;
-            x: (parent.width - self.width) / 2 + 6px * root.motion-t;
+            width: parent.width * 1.10;
+            height: parent.height * 1.10;
+            x: (parent.width - self.width) / 2 + 8px * (1.0 - root.motion-t);
             y: (parent.height - self.height) / 2;
-            transform-scale: 1.0 + 0.05 * root.motion-t;
-            source: root.slot.image-secondary.width > 0 ? root.slot.image-secondary : root.slot.image;
+            transform-scale: 1.08 - 0.07 * root.motion-t;
+            source: root.slot.image-secondary;
             image-fit: cover;
-            opacity: root.leaf-opacity;
+            opacity: root.photo-opacity;
         }
     }
 }
 
 export component QuackScreensaverOverlay inherits Rectangle {
     in property <bool> active: false;
-    in property <string> exit-label: "Clock";
+    in property <string> exit-label: "Home";
     in property <bool> paused: false;
-    in property <bool> still: false;
+    in property <bool> still: Feedback.reduced-motion;
+    in property <bool> night: false;
     in property <bool> orient-snapping: false;
-    in property <string> clock-time: "10:42";
+    in property <string> clock-time: "07:24";
+    in property <string> clock-hours: "";
+    in property <string> clock-minutes: "";
     in property <string> clock-date: "";
+    in property <string> weather-temp: "";
+    in property <string> timer-label: "";
+    in property <string> timer-left: "";
+    in property <int> timer-extra: 0;
     in property <bool> show-clock: true;
     in property <bool> show-caption: true;
     in property <string> style: "memories";
+    in property <string> ui-lang: "en";
     in property <int> slide-ms: 18000;
-    in property <int> transition-ms: 1400;
+    in property <int> transition-ms: 650;
     in property <int> active-slot: 0;
     in property <int> slide-gen: 0;
     in property <ScreensaverSlideSlot> slot-a;
@@ -148,30 +156,35 @@ export component QuackScreensaverOverlay inherits Rectangle {
     in property <string> toast-message: "";
     in property <bool> toast-undoable: false;
     in property <length> top-inset: 0px;
+    in-out property <bool> hud-visible: false;
     out property <float> open-progress: root.active ? 1.0 : 0.0;
 
     callback exit-clicked();
     callback next-clicked();
     callback prev-clicked();
     callback toggle-pause();
+    callback toggle-diptych(bool);
     callback hide-current();
     callback undo-hide-clicked();
     callback open-setup();
 
+    property <bool> is-night: root.night || Theme.is-night;
+    property <bool> is-still: root.still || self.is-night;
+    property <bool> is-rtl: root.ui-lang == "he";
+
     animate open-progress {
-        duration: (root.still || root.orient-snapping) ? 0ms : (root.active ? 260ms : 220ms);
+        duration: (root.is-still || root.orient-snapping) ? 0ms : (root.active ? 260ms : 220ms);
         easing: root.active ? cubic-bezier(0.22, 1.0, 0.36, 1.0) : ease-in-out;
     }
 
     property <bool> portrait: root.width < (root.height + root.top-inset);
-    property <bool> hud-visible: false;
     property <bool> swiping: false;
     property <float> slot-a-t: 0.0;
     property <float> slot-b-t: 0.0;
     // Slot A is the opaque base. A single animated top layer blends both directions.
     property <float> slot-b-opacity: root.active-slot == 1 ? 1.0 : 0.0;
     animate slot-b-opacity {
-        duration: (root.still || root.orient-snapping) ? 0ms : max(0, root.transition-ms) * 1ms;
+        duration: (root.is-still || root.orient-snapping) ? 0ms : max(0, root.transition-ms) * 1ms;
         easing: ease-in-out;
     }
 
@@ -184,7 +197,7 @@ export component QuackScreensaverOverlay inherits Rectangle {
 
     property <float> hud-amt: (root.hud-visible && root.active && root.open-progress > 0.45) ? 1.0 : 0.0;
     animate hud-amt {
-        duration: (root.still || root.orient-snapping) ? 0ms : 220ms;
+        duration: (root.is-still || root.orient-snapping) ? 0ms : 220ms;
         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
     }
 
@@ -194,9 +207,27 @@ export component QuackScreensaverOverlay inherits Rectangle {
     property <float> whisper-opacity: root.backdrop-opacity >= 1.0
         ? clamp((root.open-progress - 0.56) / 0.44, 0.0, 1.0)
         : 0.0;
-    property <string> cur-caption: root.active-slot == 0 ? root.slot-a.caption : root.slot-b.caption;
+    property <bool> cur-is-diptych: root.active-slot == 0
+        ? root.slot-a.diptych && root.slot-a.image-secondary.width > 0
+        : root.slot-b.diptych && root.slot-b.image-secondary.width > 0;
+    property <string> display-caption: root.active-slot == 0 ? root.slot-a.caption : root.slot-b.caption;
     property <string> cur-album: root.active-slot == 0 ? root.slot-a.album-label : root.slot-b.album-label;
-    property <string> active-memory-badge: root.active-slot == 0 ? root.slot-a.memory-badge : root.slot-b.memory-badge;
+    property <string> active-memory-badge: root.cur-is-diptych
+        ? ""
+        : (root.active-slot == 0 ? root.slot-a.memory-badge : root.slot-b.memory-badge);
+    property <bool> has-meta: root.show-caption && (root.display-caption != "" || root.cur-album != "" || root.active-memory-badge != "");
+    property <length> whisper-lift-y: (root.portrait ? 132px : 126px) * root.hud-amt;
+    property <color> whisper-accent: root.is-night ? Theme.butter-ink
+        : Theme.palette == "alabaster" ? #ffd859 : Theme.butter;
+
+    property <string> lbl-diptych: root.ui-lang == "he" ? "דיפטיך"
+        : root.ui-lang == "ru" ? "Диптих" : "Diptych";
+    property <string> lbl-single: root.ui-lang == "he" ? "יחיד"
+        : root.ui-lang == "ru" ? "Один" : "Single";
+    property <string> lbl-paused: root.ui-lang == "he" ? "מושהה"
+        : root.ui-lang == "ru" ? "Пауза" : "Paused";
+    property <string> lbl-photos: root.ui-lang == "he" ? "תמונות"
+        : root.ui-lang == "ru" ? "Фото" : "Photos";
 
     changed active => {
         if (root.active) {
@@ -227,23 +258,24 @@ export component QuackScreensaverOverlay inherits Rectangle {
         }
     }
 
-    // 60 fps continuous Ken Burns progress timer (exact pause/resume, instant freeze in Sleep).
+    // 60 fps continuous Ken Burns progress timer (frozen at 0ms in Night/Sleep/still;
+    // toggling HUD or Pause never resets slot-a-t / slot-b-t).
     ken-burns-timer := Timer {
         interval: 16ms;
-        running: root.active && !root.paused && !root.still;
+        running: root.active && !root.paused && !root.is-still;
         triggered => {
             if (root.active-slot == 0 || root.slot-b-opacity < 0.99) {
-                root.slot-a-t = min(1.0, root.slot-a-t + 16.0 / max(5000.0, root.slide-ms));
+                root.slot-a-t = min(1.0, root.slot-a-t + 16.0 / 18000.0);
             }
             if (root.active-slot == 1 || root.slot-b-opacity > 0.01) {
-                root.slot-b-t = min(1.0, root.slot-b-t + 16.0 / max(5000.0, root.slide-ms));
+                root.slot-b-t = min(1.0, root.slot-b-t + 16.0 / 18000.0);
             }
         }
     }
 
     hud-timer := Timer {
         interval: 4000ms;
-        running: root.hud-visible && root.active && !root.still;
+        running: root.hud-visible && root.active && !root.is-still;
         triggered => {
             self.running = false;
             root.hud-visible = false;
@@ -257,22 +289,22 @@ export component QuackScreensaverOverlay inherits Rectangle {
 
     // Solid #000000 backdrop prevents bleed-through without eclipsing the fading-in photo.
     Rectangle {
-        x: 0;
-        y: 0;
+        x: 0px;
+        y: 0px;
         width: parent.width;
         height: parent.height;
         background: #000000;
         opacity: root.backdrop-opacity;
     }
 
-    // Clipped photo stage with subtle 1.07 -> 1.00 cinematic settle-in scale.
+    // Clipped photo stage with subtle 1.05 -> 1.00 settle-in scale.
     Rectangle {
-        x: 0;
-        y: 0;
+        x: 0px;
+        y: 0px;
         width: parent.width;
         height: parent.height;
         clip: true;
-        transform-scale: 1.07 - 0.07 * root.open-progress;
+        transform-scale: root.is-still ? 1.0 : (1.05 - 0.05 * root.open-progress);
 
         ScreensaverSlotView {
             visible: root.slot-b-opacity < 1.0 || root.slot-b.image.width == 0;
@@ -281,6 +313,7 @@ export component QuackScreensaverOverlay inherits Rectangle {
             slot-opacity: 1.0;
             open-progress: root.open-progress;
             portrait: root.portrait;
+            night: root.is-night;
             style: root.style;
             top-inset: root.top-inset;
         }
@@ -292,6 +325,7 @@ export component QuackScreensaverOverlay inherits Rectangle {
             slot-opacity: root.slot-b-opacity;
             open-progress: root.open-progress;
             portrait: root.portrait;
+            night: root.is-night;
             style: root.style;
             top-inset: root.top-inset;
         }
@@ -307,7 +341,7 @@ export component QuackScreensaverOverlay inherits Rectangle {
                 width: 48px;
                 height: 48px;
                 source: Icons.image-multiple-48;
-                color: Theme.text-3.with-alpha(root.whisper-opacity);
+                color: #a69f96.with-alpha(root.whisper-opacity);
             }
 
             Text {
@@ -316,20 +350,34 @@ export component QuackScreensaverOverlay inherits Rectangle {
                 width: parent.width - 80px;
                 text: "No photos ready yet · Tap to configure";
                 font-size: 20px;
-                color: Theme.text-2.with-alpha(root.whisper-opacity);
+                color: #ffffff.with-alpha(root.whisper-opacity * 0.85);
                 horizontal-alignment: center;
             }
         }
     }
 
-    // Soft bottom gradient scrim (transparent -> #000000 @ 62%) when clock or caption is shown.
-    if root.show-clock || root.show-caption: Rectangle {
-        x: 0;
-        y: parent.height - 160px;
+    // A continuous bottom scrim keeps the photograph visible behind both whispers.
+    if root.show-clock || root.show-caption || root.hud-amt > 0.01: Rectangle {
+        x: 0px;
+        y: parent.height * (0.40 + root.hud-amt * 0.04);
         width: parent.width;
-        height: 160px;
-        background: @linear-gradient(180deg, #00000000 0%, #0000009e 100%);
+        height: parent.height - self.y;
+        background: @linear-gradient(180deg, Theme.saver-scrim-clear, Theme.saver-scrim-90);
         opacity: root.whisper-opacity;
+    }
+    if root.hud-amt > 0.01: Rectangle {
+        x: 0px; y: 0px;
+        width: parent.width; height: parent.height * 0.28;
+        background: @linear-gradient(180deg, #060606ad, Theme.saver-scrim-clear);
+        opacity: root.whisper-opacity * root.hud-amt;
+    }
+
+    if root.cur-is-diptych && root.qa-screensaver-settled: Rectangle {
+        x: root.portrait ? 0px : (parent.width - 12px) / 2;
+        y: root.portrait ? (parent.height - 12px) / 2 : 0px;
+        width: root.portrait ? parent.width : 12px;
+        height: root.portrait ? 12px : parent.height;
+        background: #000000;
     }
 
     // The overlay owns the surface through the last visible exit frame.
@@ -337,6 +385,7 @@ export component QuackScreensaverOverlay inherits Rectangle {
         enabled: root.open-progress > 0.001;
     }
 
+    // Main gesture surface: tap toggles HUD without resetting Ken Burns; horizontal swipe prev/next.
     TouchArea {
         enabled: root.active;
         x: 28px;
@@ -350,14 +399,14 @@ export component QuackScreensaverOverlay inherits Rectangle {
                 if (self.mouse-x - self.pressed-x < -56px) {
                     Feedback.tap();
                     root.next-clicked();
-                    if (root.hud-visible) {
+                    if (root.hud-visible && !root.is-still) {
                         hud-timer.running = false;
                         hud-timer.running = true;
                     }
                 } else if (self.mouse-x - self.pressed-x > 56px) {
                     Feedback.tap();
                     root.prev-clicked();
-                    if (root.hud-visible) {
+                    if (root.hud-visible && !root.is-still) {
                         hud-timer.running = false;
                         hud-timer.running = true;
                     }
@@ -367,7 +416,7 @@ export component QuackScreensaverOverlay inherits Rectangle {
                         root.open-setup();
                     } else {
                         root.hud-visible = !root.hud-visible;
-                        if (root.hud-visible) {
+                        if (root.hud-visible && !root.is-still) {
                             hud-timer.running = false;
                             hud-timer.running = true;
                         } else {
@@ -387,147 +436,242 @@ export component QuackScreensaverOverlay inherits Rectangle {
         }
     }
 
-    // Bottom-left monumental-minimalist Apple TV clock + subtle date.
+    // ---- Direction B Bottom-Start Whisper: Tabular Clock + Date + Weather + Active Timer ----
     if root.show-clock: Rectangle {
-        property <length> lift-y: (root.portrait && root.hud-amt > 0.01) ? 74px : 0px;
-        animate lift-y {
-            duration: (root.still || root.orient-snapping) ? 0ms : 220ms;
-            easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-        }
-        x: root.portrait ? 36px : 44px;
-        y: parent.height - (root.clock-date != "" ? 124px : 104px) - self.lift-y;
-        width: 340px;
-        height: 100px;
-
-        Text {
-            x: 0;
-            y: 0;
-            text: root.clock-time;
-            font-family: "DM Sans Tnum";
-            font-size: 64px;
-            font-weight: 300;
-            letter-spacing: -1.5px;
-            color: #efe9df;
-            opacity: root.whisper-opacity;
-        }
-
-        if root.clock-date != "": Text {
-            x: 2px;
-            y: 72px;
-            width: 320px;
-            text: root.clock-date;
-            font-size: 16px;
-            font-weight: 400;
-            color: #efe9df;
-            opacity: root.whisper-opacity * 0.78;
-            overflow: elide;
-        }
-    }
-
-    // Bottom-right quiet caption & album whisper (zero URLs or technical badges).
-    if root.show-caption && (root.cur-caption != "" || root.cur-album != ""): Rectangle {
-        property <length> lift-y: (root.portrait && root.hud-amt > 0.01) ? 74px : 0px;
-        animate lift-y {
-            duration: (root.still || root.orient-snapping) ? 0ms : 220ms;
-            easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-        }
-        x: root.portrait ? parent.width - 36px - self.width : parent.width - 44px - self.width;
-        y: parent.height - 84px - self.lift-y;
-        width: root.portrait ? 340px : 380px;
-        height: 54px;
-
-        if root.cur-caption != "": Text {
-            x: 0;
-            y: root.cur-album != "" ? 0px : 14px;
-            width: parent.width;
-            text: root.cur-caption;
-            font-size: 18px;
-            font-weight: 500;
-            color: #efe9df;
-            opacity: root.whisper-opacity * 0.85;
-            horizontal-alignment: right;
-            overflow: elide;
-        }
-
-        if root.cur-album != "": Text {
-            x: 0;
-            y: root.cur-caption != "" ? 26px : 18px;
-            width: parent.width;
-            text: root.cur-album;
-            font-size: 14px;
-            font-weight: 400;
-            color: #a39b8f;
-            opacity: root.whisper-opacity * 0.75;
-            horizontal-alignment: right;
-            overflow: elide;
-        }
-    }
-
-    // Subtle "On This Day" memory badge (only when show-caption && active-memory-badge != "").
-    if root.show-caption && root.active-memory-badge != "": Rectangle {
-        property <length> lift-y: (root.portrait && root.hud-amt > 0.01) ? 74px : 0px;
-        animate lift-y {
-            duration: (root.still || root.orient-snapping) ? 0ms : 220ms;
-            easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-        }
-        x: root.portrait ? parent.width - 36px - self.width : parent.width - 44px - self.width;
-        y: parent.height - (root.cur-caption != "" ? 120px : root.cur-album != "" ? 102px : 62px) - self.lift-y;
-        width: mem-txt.preferred-width + 24px;
-        height: 28px;
-        border-radius: 8px;
-        background: #0a0c11cc;
-        border-width: 1px;
-        border-color: Theme.line;
+        x: root.is-rtl
+            ? (parent.width - (root.portrait ? 32px : 36px) - self.width)
+            : (root.portrait ? 32px : 36px);
+        y: parent.height
+            - (root.portrait ? (root.has-meta ? 204px : 132px) : 132px)
+            - root.whisper-lift-y;
+        width: root.portrait ? (parent.width - 64px) : min(560px, parent.width * 0.50);
+        height: 112px;
         opacity: root.whisper-opacity;
 
-        mem-txt := Text {
-            width: parent.width;
-            height: parent.height;
-            text: root.active-memory-badge;
-            font-size: 14px;
-            font-weight: 500;
-            color: Theme.accent;
-            horizontal-alignment: center;
-            vertical-alignment: center;
+        // Explicit LTR tabular clock (Theme.clock-cyan hour + #ffffff minute).
+        HorizontalLayout {
+            x: root.is-rtl ? (parent.width - self.preferred-width) : 0px;
+            y: 0px;
+            height: 76px;
+            spacing: 2px;
+            alignment: start;
+
+            if root.clock-hours != "" && root.clock-minutes != "": Text {
+                text: root.clock-hours;
+                font-family: "DM Sans Tnum";
+                font-size: root.top-inset > 100px ? 60px : 72px;
+                font-weight: 500;
+                letter-spacing: -2.5px;
+                color: Theme.clock-cyan;
+                vertical-alignment: center;
+            }
+            if root.clock-hours != "" && root.clock-minutes != "": Text {
+                text: ":";
+                font-family: "DM Sans Tnum";
+                font-size: root.top-inset > 100px ? 56px : 68px;
+                font-weight: 500;
+                color: #ffffffa6;
+                vertical-alignment: center;
+            }
+            if root.clock-hours != "" && root.clock-minutes != "": Text {
+                text: root.clock-minutes;
+                font-family: "DM Sans Tnum";
+                font-size: root.top-inset > 100px ? 60px : 72px;
+                font-weight: 500;
+                letter-spacing: -2.5px;
+                color: #ffffff;
+                vertical-alignment: center;
+            }
+            if root.clock-hours == "" || root.clock-minutes == "": Text {
+                text: root.clock-time;
+                font-family: "DM Sans Tnum";
+                font-size: root.top-inset > 100px ? 60px : 72px;
+                font-weight: 500;
+                letter-spacing: -2.5px;
+                color: #ffffff;
+                vertical-alignment: center;
+            }
+        }
+
+        // Sub-row: short date · weather · optional fixed-width active timer chip with +N badge.
+        HorizontalLayout {
+            x: root.is-rtl ? (parent.width - self.preferred-width) : 2px;
+            y: 78px;
+            height: 30px;
+            spacing: 10px;
+            alignment: start;
+
+            if root.clock-date != "": Text {
+                text: root.clock-date;
+                font-size: 19px;
+                font-weight: 600;
+                color: #ffffffeb;
+                vertical-alignment: center;
+            }
+
+            if root.clock-date != "" && root.weather-temp != "": Text {
+                text: "·";
+                font-size: 19px;
+                font-weight: 600;
+                color: #ffffffa8;
+                vertical-alignment: center;
+            }
+
+            if root.weather-temp != "": Text {
+                text: "☀ " + root.weather-temp;
+                font-family: "DM Sans Tnum";
+                font-size: 19px;
+                font-weight: 600;
+                color: #ffffffeb;
+                vertical-alignment: center;
+            }
+
+            if root.timer-left != "": Rectangle {
+                height: 28px;
+                width: saver-tm-row.preferred-width;
+                border-radius: Grid.stamp-radius;
+                background: #100f0ec7;
+                border-width: 1px;
+                border-color: #ffffff38;
+
+                saver-tm-row := HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    spacing: 6px;
+                    alignment: center;
+
+                    if root.timer-label != "": Text {
+                        text: root.timer-label;
+                        font-size: 16px;
+                        font-weight: 700;
+                        color: #ffffff;
+                        vertical-alignment: center;
+                    }
+
+                    // Fixed-width tabular countdown (zero horizontal oscillation).
+                    Text {
+                        min-width: 52px;
+                        text: root.timer-left;
+                        font-family: "DM Sans Tnum";
+                        font-size: 16px;
+                        font-weight: 700;
+                        color: #ffffff;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+
+                    if root.timer-extra > 0: Text {
+                        text: "+" + root.timer-extra;
+                        font-family: "DM Sans Tnum";
+                        font-size: 16px;
+                        font-weight: 800;
+                        color: root.whisper-accent;
+                        vertical-alignment: center;
+                    }
+                }
+            }
         }
     }
 
-    // Subtle paused pill whisper when paused and HUD is tucked away.
+    // ---- Direction B Bottom-End Whisper: Squared ON THIS DAY + Caption + Album ----
+    if root.has-meta: Rectangle {
+        x: root.portrait
+            ? 32px
+            : (root.is-rtl ? 36px : (parent.width - 36px - self.width));
+        y: parent.height - (root.portrait ? 94px : 118px) - root.whisper-lift-y;
+        width: root.portrait ? (parent.width - 64px) : min(520px, parent.width * 0.44);
+        height: 92px;
+        opacity: root.whisper-opacity;
+
+        VerticalLayout {
+            spacing: 4px;
+            alignment: end;
+
+            if root.active-memory-badge != "": HorizontalLayout {
+                alignment: root.portrait ? (root.is-rtl ? end : start) : (root.is-rtl ? start : end);
+                Rectangle {
+                    height: 26px;
+                    width: mem-txt.preferred-width + 18px;
+                    border-radius: Grid.stamp-radius;
+                    background: #100f0edb;
+                    border-width: 1px;
+                    border-color: #ffffff3d;
+
+                    mem-txt := Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: root.active-memory-badge == "On this day" ? "ON THIS DAY" : root.active-memory-badge;
+                        font-size: 14px;
+                        font-weight: 800;
+                        letter-spacing: 0.6px;
+                        color: root.whisper-accent;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            if root.display-caption != "": Text {
+                width: parent.width;
+                text: root.display-caption;
+                font-size: 22px;
+                font-weight: 700;
+                color: #ffffff;
+                horizontal-alignment: root.portrait
+                    ? (root.is-rtl ? right : left)
+                    : (root.is-rtl ? left : right);
+                overflow: elide;
+            }
+
+            if root.cur-album != "": Text {
+                width: parent.width;
+                text: root.cur-album;
+                font-size: 17px;
+                font-weight: 500;
+                color: #ffffffdf;
+                horizontal-alignment: root.portrait
+                    ? (root.is-rtl ? right : left)
+                    : (root.is-rtl ? left : right);
+                overflow: elide;
+            }
+        }
+    }
+
+    // ---- Subtle squared Paused badge when paused and HUD is tucked away ----
     if root.paused && !root.hud-visible && root.open-progress > 0.6 && root.toast-message == "": Rectangle {
         x: (parent.width - self.width) / 2;
-        y: 28px;
-        width: pause-badge.preferred-width + 28px;
-        height: 34px;
-        border-radius: 10px;
-        background: #0a0c11cc;
+        y: 24px;
+        width: pause-badge.preferred-width + 26px;
+        height: 36px;
+        border-radius: Grid.control-radius;
+        background: #0e0d0cd6;
         border-width: 1px;
-        border-color: Theme.line;
+        border-color: #ffffff38;
 
         pause-badge := Text {
             width: parent.width;
             height: parent.height;
-            text: "Paused";
-            font-size: 14px;
-            font-weight: 500;
-            color: Theme.text-2;
+            text: root.lbl-paused;
+            font-size: 16px;
+            font-weight: 700;
+            color: #ffffff;
             horizontal-alignment: center;
             vertical-alignment: center;
         }
     }
 
-    // Sleek quiet top-center Hide / Undo toast bar (only visible when toast-message != "").
+    // ---- Top-center Hide / Undo toast bar ----
     if root.toast-message != "": Rectangle {
         x: (parent.width - self.width) / 2;
-        y: 28px;
+        y: 24px;
         width: min(parent.width - 64px, toast-row.preferred-width);
         height: 48px;
-        border-radius: 12px;
-        background: #0a0c11e6;
+        border-radius: Grid.track-radius;
+        background: #0e0d0ce6;
         border-width: 1px;
-        border-color: Theme.line;
+        border-color: #ffffff38;
         opacity: root.open-progress;
 
-        // Prevent accidental HUD toggle if the user taps near the pill text instead of Undo.
         TouchArea {
             enabled: root.active;
         }
@@ -541,9 +685,9 @@ export component QuackScreensaverOverlay inherits Rectangle {
             Text {
                 height: 48px;
                 text: root.toast-message;
-                font-size: 16px;
-                font-weight: 500;
-                color: Theme.text;
+                font-size: 17px;
+                font-weight: 600;
+                color: #ffffff;
                 vertical-alignment: center;
                 overflow: elide;
             }
@@ -553,22 +697,22 @@ export component QuackScreensaverOverlay inherits Rectangle {
                 height: 48px;
 
                 Rectangle {
-                    x: 0;
+                    x: 0px;
                     y: 7px;
                     width: parent.width;
                     height: 34px;
-                    border-radius: 10px;
+                    border-radius: Grid.control-radius;
                     transform-scale: undo-hide-touch.pressed ? 0.95 : 1.0;
-                    background: undo-hide-touch.pressed ? Theme.accent.darker(0.15) : Theme.accent;
-                    animate transform-scale { duration: root.still ? 0ms : 120ms; easing: ease-out; }
+                    background: undo-hide-touch.pressed ? Theme.butter.darker(0.15) : Theme.butter;
+                    animate transform-scale { duration: root.is-still ? 0ms : 120ms; easing: ease-out; }
 
                     undo-lbl := Text {
                         width: parent.width;
                         height: parent.height;
                         text: "Undo";
-                        font-size: 15px;
-                        font-weight: 600;
-                        color: Theme.on-accent;
+                        font-size: 16px;
+                        font-weight: 700;
+                        color: Theme.butter-ink;
                         horizontal-alignment: center;
                         vertical-alignment: center;
                     }
@@ -585,238 +729,309 @@ export component QuackScreensaverOverlay inherits Rectangle {
         }
     }
 
-    // Floating obsidian glass HUD (4s auto-hide, safely above bottom edge).
+    // ---- Tap HUD Top Bar: Back circle | Squared Diptych/Single chip + Hide + Photos circle ----
     Rectangle {
-        x: (parent.width - self.width) / 2;
-        y: parent.height - 96px + (1.0 - root.hud-amt) * 18px;
-        width: hud-row.preferred-width;
+        x: 24px;
+        y: 20px;
+        width: parent.width - 48px;
         height: 60px;
-        border-radius: 14px;
-        background: #0a0c11e6;
-        border-width: 1px;
-        border-color: Theme.line;
         opacity: root.hud-amt;
         visible: root.hud-amt > 0.01;
 
-        hud-row := HorizontalLayout {
-            padding-left: 8px;
-            padding-right: 8px;
-            spacing: 6px;
+        // Back circle (leading edge, mirrored RTL)
+        Rectangle {
+            x: root.is-rtl ? (parent.width - 56px) : 0px;
+            y: 2px;
+            width: 56px;
+            height: 56px;
+            border-radius: 28px;
+            background: exit-touch.pressed ? #26231fe6 : #0e0d0cd6;
+            border-width: 1px;
+            border-color: #ffffff38;
+            transform-scale: exit-touch.pressed ? 0.94 : 1.0;
+
+            animate transform-scale { duration: root.is-still ? 0ms : 120ms; easing: ease-out; }
+
+            Icon {
+                x: 15px;
+                y: 15px;
+                width: 26px;
+                height: 26px;
+                source: root.is-rtl ? Icons.chevron-right-28 : QuackIcons.arrow-left;
+                color: #ffffff;
+            }
+
+            exit-touch := TouchArea {
+                enabled: root.active && root.hud-amt > 0.5;
+                accessible-role: button;
+                accessible-label: root.exit-label;
+                clicked => {
+                    Feedback.back();
+                    hud-timer.running = false;
+                    root.hud-visible = false;
+                    root.exit-clicked();
+                }
+            }
+        }
+
+        // Trailing group: Diptych/Single Zero-Pill chip + Hide chip + Photos circle
+        HorizontalLayout {
+            width: self.preferred-width;
+            x: root.is-rtl ? 0px : (parent.width - self.width);
+            y: 2px;
+            height: 56px;
+            spacing: 12px;
             alignment: center;
 
-            // Prev
+            // Squared Diptych / Single toggle chip
             Rectangle {
-                width: 44px;
-                height: 60px;
-                Rectangle {
-                    x: 0;
-                    y: 8px;
-                    width: 44px;
-                    height: 44px;
-                    border-radius: 12px;
-                    transform-scale: prev-touch.pressed ? 0.94 : 1.0;
-                    background: prev-touch.pressed ? Theme.surface-2 : transparent;
-                    animate transform-scale { duration: root.still ? 0ms : 120ms; easing: ease-out; }
-                    Icon {
-                        x: 9px;
-                        y: 9px;
-                        width: 26px;
-                        height: 26px;
-                        source: Icons.skip-previous-36;
-                        color: Theme.text;
-                    }
-                    prev-touch := TouchArea {
-                        enabled: root.active && root.hud-amt > 0.5;
-                        clicked => {
-                            Feedback.tap();
-                            hud-timer.running = false;
-                            hud-timer.running = true;
-                            root.prev-clicked();
+                height: 50px;
+                width: diptych-row.preferred-width;
+                border-radius: Grid.track-radius;
+                background: diptych-touch.pressed ? #26231fe6 : #0e0d0cdb;
+                border-width: 1px;
+                border-color: #ffffff3d;
+                transform-scale: diptych-touch.pressed ? 0.95 : 1.0;
+
+                animate transform-scale { duration: root.is-still ? 0ms : 120ms; easing: ease-out; }
+
+                diptych-row := HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 18px;
+                    spacing: 10px;
+                    alignment: center;
+
+                    VerticalLayout {
+                        alignment: center;
+                        Path {
+                            width: 20px;
+                            height: 20px;
+                            viewbox-width: 24;
+                            viewbox-height: 24;
+                            fill: transparent;
+                            stroke: #ffffff;
+                            stroke-width: 2px;
+                            stroke-line-join: round;
+                            commands: "M 3 5 L 10 5 L 10 19 L 3 19 Z M 14 5 L 21 5 L 21 19 L 14 19 Z";
                         }
                     }
-                }
-            }
 
-            // Pause / Play
-            Rectangle {
-                width: 44px;
-                height: 60px;
-                Rectangle {
-                    x: 0;
-                    y: 8px;
-                    width: 44px;
-                    height: 44px;
-                    border-radius: 12px;
-                    transform-scale: pause-touch.pressed ? 0.94 : 1.0;
-                    background: pause-touch.pressed ? Theme.surface-3 : Theme.surface-2;
-                    animate transform-scale { duration: root.still ? 0ms : 120ms; easing: ease-out; }
-                    Icon {
-                        x: 10px;
-                        y: 10px;
-                        width: 24px;
-                        height: 24px;
-                        source: root.paused ? Icons.play-28 : Icons.pause-28;
-                        color: Theme.text;
-                    }
-                    pause-touch := TouchArea {
-                        enabled: root.active && root.hud-amt > 0.5;
-                        clicked => {
-                            Feedback.tap();
-                            hud-timer.running = false;
-                            hud-timer.running = true;
-                            root.toggle-pause();
-                        }
-                    }
-                }
-            }
-
-            // Next
-            Rectangle {
-                width: 44px;
-                height: 60px;
-                Rectangle {
-                    x: 0;
-                    y: 8px;
-                    width: 44px;
-                    height: 44px;
-                    border-radius: 12px;
-                    transform-scale: next-touch.pressed ? 0.94 : 1.0;
-                    background: next-touch.pressed ? Theme.surface-2 : transparent;
-                    animate transform-scale { duration: root.still ? 0ms : 120ms; easing: ease-out; }
-                    Icon {
-                        x: 9px;
-                        y: 9px;
-                        width: 26px;
-                        height: 26px;
-                        source: Icons.skip-next-36;
-                        color: Theme.text;
-                    }
-                    next-touch := TouchArea {
-                        enabled: root.active && root.hud-amt > 0.5;
-                        clicked => {
-                            Feedback.tap();
-                            hud-timer.running = false;
-                            hud-timer.running = true;
-                            root.next-clicked();
-                        }
-                    }
-                }
-            }
-
-            // Hairline divider
-            Rectangle {
-                width: 9px;
-                height: 60px;
-                Rectangle {
-                    x: 4px;
-                    y: 16px;
-                    width: 1px;
-                    height: 28px;
-                    background: Theme.line;
-                }
-            }
-
-            // Albums (opens setup)
-            Rectangle {
-                width: albums-lbl.preferred-width + 28px;
-                height: 60px;
-                Rectangle {
-                    x: 0;
-                    y: 8px;
-                    width: parent.width;
-                    height: 44px;
-                    border-radius: 12px;
-                    transform-scale: albums-touch.pressed ? 0.95 : 1.0;
-                    background: albums-touch.pressed ? Theme.surface-2 : transparent;
-                    animate transform-scale { duration: root.still ? 0ms : 120ms; easing: ease-out; }
-                    albums-lbl := Text {
-                        width: parent.width;
-                        height: parent.height;
-                        text: "Albums";
+                    Text {
+                        text: root.cur-is-diptych ? root.lbl-single : root.lbl-diptych;
                         font-size: 18px;
-                        font-weight: 500;
-                        color: Theme.text;
-                        horizontal-alignment: center;
+                        font-weight: 700;
+                        color: #ffffff;
                         vertical-alignment: center;
                     }
-                    albums-touch := TouchArea {
-                        enabled: root.active && root.hud-amt > 0.5;
-                        clicked => {
-                            Feedback.tap();
+                }
+
+                diptych-touch := TouchArea {
+                    enabled: root.active && root.hud-amt > 0.5;
+                    accessible-role: button;
+                    accessible-label: root.cur-is-diptych ? root.lbl-single : root.lbl-diptych;
+                    clicked => {
+                        Feedback.tap();
+                        if (!root.is-still) {
                             hud-timer.running = false;
-                            root.hud-visible = false;
-                            root.open-setup();
+                            hud-timer.running = true;
                         }
+                        root.toggle-diptych(!root.cur-is-diptych);
                     }
                 }
             }
 
-            // Hide current photo
+            // Squared Hide chip
             Rectangle {
+                height: 50px;
                 width: hide-lbl.preferred-width + 28px;
-                height: 60px;
-                Rectangle {
-                    x: 0;
-                    y: 8px;
+                border-radius: Grid.track-radius;
+                background: hide-touch.pressed ? #26231fe6 : #0e0d0cdb;
+                border-width: 1px;
+                border-color: #ffffff38;
+                transform-scale: hide-touch.pressed ? 0.95 : 1.0;
+
+                animate transform-scale { duration: root.is-still ? 0ms : 120ms; easing: ease-out; }
+
+                hide-lbl := Text {
                     width: parent.width;
-                    height: 44px;
-                    border-radius: 12px;
-                    transform-scale: hide-touch.pressed ? 0.95 : 1.0;
-                    background: hide-touch.pressed ? Theme.surface-2 : transparent;
-                    animate transform-scale { duration: root.still ? 0ms : 120ms; easing: ease-out; }
-                    hide-lbl := Text {
-                        width: parent.width;
-                        height: parent.height;
-                        text: "Hide";
-                        font-size: 18px;
-                        font-weight: 500;
-                        color: Theme.text-2;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                    hide-touch := TouchArea {
-                        enabled: root.active && root.hud-amt > 0.5;
-                        clicked => {
-                            Feedback.tap();
+                    height: parent.height;
+                    text: "Hide";
+                    font-size: 17px;
+                    font-weight: 600;
+                    color: #ffffffd6;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                hide-touch := TouchArea {
+                    enabled: root.active && root.hud-amt > 0.5;
+                    accessible-role: button;
+                    accessible-label: "Hide";
+                    clicked => {
+                        Feedback.tap();
+                        if (!root.is-still) {
                             hud-timer.running = false;
                             hud-timer.running = true;
-                            root.hide-current();
                         }
+                        root.hide-current();
                     }
                 }
             }
 
-            // Solid accent exit button
+            // Circular Photos / Albums setup shortcut
             Rectangle {
-                width: clock-lbl.preferred-width + 32px;
-                height: 60px;
-                Rectangle {
-                    x: 0;
-                    y: 8px;
-                    width: parent.width;
-                    height: 44px;
-                    border-radius: 12px;
-                    transform-scale: exit-touch.pressed ? 0.95 : 1.0;
-                    background: exit-touch.pressed ? Theme.accent.darker(0.15) : Theme.accent;
-                    animate transform-scale { duration: root.still ? 0ms : 120ms; easing: ease-out; }
-                    clock-lbl := Text {
-                        width: parent.width;
-                        height: parent.height;
-                        text: root.exit-label;
-                        font-size: 18px;
-                        font-weight: 600;
-                        color: Theme.on-accent;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
+                width: 56px;
+                height: 56px;
+                border-radius: 28px;
+                background: albums-touch.pressed ? #26231fe6 : #0e0d0cd6;
+                border-width: 1px;
+                border-color: #ffffff38;
+                transform-scale: albums-touch.pressed ? 0.94 : 1.0;
+
+                animate transform-scale { duration: root.is-still ? 0ms : 120ms; easing: ease-out; }
+
+                Icon {
+                    x: 15px;
+                    y: 15px;
+                    width: 26px;
+                    height: 26px;
+                    source: Icons.image-multiple-48;
+                    color: #ffffff;
+                }
+
+                albums-touch := TouchArea {
+                    enabled: root.active && root.hud-amt > 0.5;
+                    accessible-role: button;
+                    accessible-label: root.lbl-photos;
+                    clicked => {
+                        Feedback.tap();
+                        hud-timer.running = false;
+                        root.hud-visible = false;
+                        root.open-setup();
                     }
-                    exit-touch := TouchArea {
-                        enabled: root.active && root.hud-amt > 0.5;
-                        clicked => {
-                            Feedback.back();
+                }
+            }
+        }
+    }
+
+    // ---- Tap HUD Bottom Transport: True Center-Aligned Prev / Pause(Butter Hero) / Next (LTR) ----
+    HorizontalLayout {
+        width: self.preferred-width;
+        x: (parent.width - self.width) / 2;
+        y: parent.height - 110px + (1.0 - root.hud-amt) * 16px;
+        height: 90px;
+        spacing: 18px;
+        alignment: center;
+        opacity: root.hud-amt;
+        visible: root.hud-amt > 0.01;
+
+        // Previous
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 64px;
+                height: 64px;
+                border-radius: 32px;
+                background: prev-touch.pressed ? #26231fe6 : #0e0d0cd1;
+                border-width: 1px;
+                border-color: #ffffff38;
+                transform-scale: prev-touch.pressed ? 0.93 : 1.0;
+
+                animate transform-scale { duration: root.is-still ? 0ms : 120ms; easing: ease-out; }
+
+                Icon {
+                    x: 19px;
+                    y: 19px;
+                    width: 26px;
+                    height: 26px;
+                    source: Icons.skip-previous-36;
+                    color: #ffffff;
+                }
+
+                prev-touch := TouchArea {
+                    enabled: root.active && root.hud-amt > 0.5;
+                    accessible-role: button;
+                    accessible-label: "Previous";
+                    clicked => {
+                        Feedback.tap();
+                        if (!root.is-still) {
                             hud-timer.running = false;
-                            root.hud-visible = false;
-                            root.exit-clicked();
+                            hud-timer.running = true;
                         }
+                        root.prev-clicked();
+                    }
+                }
+            }
+        }
+
+        // Pause / Play (Butter Hero circle)
+        Rectangle {
+            width: 90px;
+            height: 90px;
+            border-radius: 45px;
+            background: pause-touch.pressed ? Theme.butter.darker(0.12) : Theme.butter;
+            transform-scale: pause-touch.pressed ? 0.93 : 1.0;
+
+            animate transform-scale { duration: root.is-still ? 0ms : 120ms; easing: ease-out; }
+
+            Icon {
+                x: 31px;
+                y: 31px;
+                width: 28px;
+                height: 28px;
+                source: root.paused ? Icons.play-28 : Icons.pause-28;
+                color: Theme.butter-ink;
+            }
+
+            pause-touch := TouchArea {
+                enabled: root.active && root.hud-amt > 0.5;
+                accessible-role: button;
+                accessible-label: root.paused ? "Play" : "Pause";
+                clicked => {
+                    Feedback.tap();
+                    if (!root.is-still) {
+                        hud-timer.running = false;
+                        hud-timer.running = true;
+                    }
+                    root.toggle-pause();
+                }
+            }
+        }
+
+        // Next
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 64px;
+                height: 64px;
+                border-radius: 32px;
+                background: next-touch.pressed ? #26231fe6 : #0e0d0cd1;
+                border-width: 1px;
+                border-color: #ffffff38;
+                transform-scale: next-touch.pressed ? 0.93 : 1.0;
+
+                animate transform-scale { duration: root.is-still ? 0ms : 120ms; easing: ease-out; }
+
+                Icon {
+                    x: 19px;
+                    y: 19px;
+                    width: 26px;
+                    height: 26px;
+                    source: Icons.skip-next-36;
+                    color: #ffffff;
+                }
+
+                next-touch := TouchArea {
+                    enabled: root.active && root.hud-amt > 0.5;
+                    accessible-role: button;
+                    accessible-label: "Next";
+                    clicked => {
+                        Feedback.tap();
+                        if (!root.is-still) {
+                            hud-timer.running = false;
+                            hud-timer.running = true;
+                        }
+                        root.next-clicked();
                     }
                 }
             }
@@ -824,31 +1039,34 @@ export component QuackScreensaverOverlay inherits Rectangle {
     }
 }
 
-// Flexible Quiet Hardware segmented control supporting 2..5 segments.
+// Zero-Pill recessed segmented control supporting 2..5 segments (Setup sheet).
 component ScreensaverSegmentBar inherits Rectangle {
     in property <[string]> options: [];
     in property <int> selected: 0;
-    in property <bool> still: false;
+    in property <bool> still: Feedback.reduced-motion;
     in property <bool> enabled-touch: true;
     callback picked(int);
 
+    property <bool> is-still: root.still || Theme.is-night;
     property <int> count: max(1, root.options.length);
-    property <length> seg-w: (root.width - 8px - (root.count - 1) * 4px) / root.count;
+    property <length> seg-w: (root.width - 8px - (root.count - 1) * 2px) / root.count;
 
     height: 44px;
-    border-radius: 8px;
-    background: Theme.surface-2;
+    border-radius: Grid.track-radius;
+    background: Theme.track-bg;
+    border-width: 1px;
+    border-color: Theme.track-border;
 
     for item[i] in root.options: Rectangle {
-        x: 4px + i * (root.seg-w + 4px);
+        x: 4px + i * (root.seg-w + 2px);
         y: 4px;
         width: root.seg-w;
         height: root.height - 8px;
-        border-radius: 8px;
-        transform-scale: seg-touch.pressed ? 0.96 : 1.0;
+        border-radius: Grid.key-radius;
+        transform-scale: seg-touch.pressed ? 0.97 : 1.0;
         background: root.selected == i
-            ? (seg-touch.pressed ? Theme.accent.darker(0.15) : Theme.accent)
-            : (seg-touch.pressed ? Theme.surface-3 : transparent);
+            ? (seg-touch.pressed ? Theme.butter.darker(0.15) : Theme.butter)
+            : (seg-touch.pressed ? Theme.raised-bg : transparent);
 
         accessible-role: button;
         accessible-label: item;
@@ -858,18 +1076,18 @@ component ScreensaverSegmentBar inherits Rectangle {
         }
 
         animate transform-scale {
-            duration: root.still ? 0ms : 140ms;
+            duration: root.is-still ? 0ms : Motion.press-ms;
             easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
         }
-        animate background { duration: root.still ? 0ms : 160ms; easing: ease-out; }
+        animate background { duration: root.is-still ? 0ms : 160ms; easing: ease-out; }
 
         Text {
             width: parent.width;
             height: parent.height;
             text: item;
-            font-size: 18px;
-            font-weight: root.selected == i ? 600 : 400;
-            color: root.selected == i ? Theme.on-accent : Theme.text-2;
+            font-size: 17px;
+            font-weight: 700;
+            color: root.selected == i ? Theme.butter-ink : Theme.idle-ink;
             horizontal-alignment: center;
             vertical-alignment: center;
             overflow: elide;
@@ -887,13 +1105,17 @@ component ScreensaverSegmentBar inherits Rectangle {
 
 component ScreensaverHiddenRow inherits Rectangle {
     in property <int> hidden-count: 0;
-    in property <bool> still: false;
+    in property <bool> still: Feedback.reduced-motion;
     in property <bool> enabled-touch: true;
     callback restore-clicked();
 
+    property <bool> is-still: root.still || Theme.is-night;
+
     height: 68px;
-    border-radius: 14px;
-    background: Theme.surface;
+    border-radius: Grid.tile-radius;
+    background: Theme.panel;
+    border-width: 1px;
+    border-color: Theme.rule-top;
 
     Text {
         x: 20px;
@@ -901,8 +1123,8 @@ component ScreensaverHiddenRow inherits Rectangle {
         width: parent.width - 172px;
         text: "Hidden photos (" + root.hidden-count + ")";
         font-size: 18px;
-        font-weight: 500;
-        color: Theme.text;
+        font-weight: 600;
+        color: Theme.ink-white;
         overflow: elide;
     }
 
@@ -912,7 +1134,7 @@ component ScreensaverHiddenRow inherits Rectangle {
         width: parent.width - 172px;
         text: "Excluded from screen saver";
         font-size: 14px;
-        color: Theme.text-3;
+        color: Theme.idle-ink;
         overflow: elide;
     }
 
@@ -921,18 +1143,20 @@ component ScreensaverHiddenRow inherits Rectangle {
         y: 14px;
         width: max(116px, restore-txt.preferred-width + 32px);
         height: 40px;
-        border-radius: 10px;
+        border-radius: Grid.track-radius;
         transform-scale: restore-hidden-touch.pressed ? 0.96 : 1.0;
-        background: restore-hidden-touch.pressed ? Theme.surface-3 : Theme.surface-2;
-        animate transform-scale { duration: root.still ? 0ms : 140ms; easing: ease-out; }
+        background: restore-hidden-touch.pressed ? Theme.panel-alt : Theme.raised-bg;
+        border-width: 1px;
+        border-color: Theme.rule-top;
+        animate transform-scale { duration: root.is-still ? 0ms : Motion.press-ms; easing: ease-out; }
 
         restore-txt := Text {
             width: parent.width;
             height: parent.height;
             text: "Restore All";
             font-size: 16px;
-            font-weight: 500;
-            color: Theme.text;
+            font-weight: 600;
+            color: Theme.ink-white;
             horizontal-alignment: center;
             vertical-alignment: center;
         }
@@ -948,6 +1172,7 @@ component ScreensaverHiddenRow inherits Rectangle {
 }
 
 export component QuackScreensaverSetupOverlay inherits Rectangle {
+    in property <bool> sleep;
     in-out property <bool> open: false;
     in-out property <bool> enabled: false;
     in-out property <int> slide-seconds: 18;
@@ -961,7 +1186,7 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
     in-out property <bool> qr-open: false;
     in property <image> qr-image;
     in property <string> qr-status: "Waiting for link from phone…";
-    in property <bool> still: false;
+    in property <bool> still: Feedback.reduced-motion;
     in property <bool> orient-snapping: false;
 
     callback enabled-changed(bool);
@@ -979,13 +1204,14 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
     callback preview-clicked();
     callback close-clicked();
 
+    property <bool> is-still: root.still || Theme.is-night;
     property <bool> portrait: root.width < root.height;
-    property <length> pad-x: root.portrait ? 40px : 64px;
-    property <length> col-w: root.portrait ? root.width - 80px : 560px;
+    property <length> pad-x: root.portrait ? 32px : 48px;
+    property <length> col-w: root.portrait ? root.width - 64px : (root.width - 96px - 28px) / 2;
     property <length> hidden-extra-h: root.hidden-count > 0 ? 78px : 0px;
     property <float> open-amt: root.open ? 1.0 : 0.0;
     animate open-amt {
-        duration: (root.still || root.orient-snapping) ? 0ms : 240ms;
+        duration: (root.is-still || root.orient-snapping) ? 0ms : 220ms;
         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
     }
 
@@ -996,13 +1222,12 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
     background: transparent;
     visible: root.open-amt > 0.01;
 
-    // Solid obsidian backdrop fades without multiplying child opacity over underlying screens.
     Rectangle {
-        x: 0;
-        y: 0;
+        x: 0px;
+        y: 0px;
         width: parent.width;
         height: parent.height;
-        background: #000000;
+        background: Theme.screen-bg;
         opacity: root.open-amt;
     }
 
@@ -1010,21 +1235,20 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
         enabled: root.open;
     }
 
-    // Content sheet glides up cleanly on open.
     Rectangle {
-        x: 0;
+        x: 0px;
         y: (1.0 - root.open-amt) * 18px;
         width: parent.width;
         height: parent.height;
 
-        // Unified left-aligned header: ‹ Screen Saver + right-aligned Preview action button.
+        // Top Bar: Back + Screen Saver | Preview
         Rectangle {
             x: 22px;
-            y: 18px;
+            y: 12px;
             width: header-row.preferred-width;
-            height: 64px;
-            border-radius: 10px;
-            background: back-touch.pressed ? Theme.surface-2 : transparent;
+            height: 60px;
+            border-radius: Grid.track-radius;
+            background: back-touch.pressed ? Theme.raised-bg : transparent;
 
             accessible-role: button;
             accessible-label: "Back";
@@ -1037,21 +1261,21 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
 
                 Rectangle {
                     width: 24px;
-                    height: 64px;
+                    height: 60px;
                     Icon {
-                        y: 20px;
+                        y: 18px;
                         width: 24px;
                         height: 24px;
                         source: QuackIcons.arrow-left;
-                        color: Theme.text;
+                        color: Theme.ink-white;
                     }
                 }
 
                 Text {
                     text: "Screen Saver";
-                    font-size: 32px;
-                    font-weight: 600;
-                    color: Theme.text;
+                    font-size: 30px;
+                    font-weight: 700;
+                    color: Theme.ink-white;
                     vertical-alignment: center;
                 }
             }
@@ -1068,31 +1292,31 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
 
         Rectangle {
             x: parent.width - 28px - self.width;
-            y: 28px;
+            y: 20px;
             width: max(124px, preview-txt.preferred-width + 40px);
             height: 44px;
-            border-radius: 10px;
+            border-radius: Grid.track-radius;
             transform-scale: preview-touch.pressed ? 0.96 : 1.0;
-            background: preview-touch.pressed ? Theme.accent.darker(0.15) : Theme.accent;
+            background: preview-touch.pressed ? Theme.butter.darker(0.15) : Theme.butter;
 
             animate transform-scale {
-                duration: root.still ? 0ms : 140ms;
+                duration: root.is-still ? 0ms : Motion.press-ms;
                 easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
             }
 
             preview-txt := Text {
                 width: parent.width;
                 height: parent.height;
-                text: "Preview";
+                text: root.sleep ? "Paused in Sleep" : "Preview";
                 font-size: 19px;
-                font-weight: 600;
-                color: Theme.on-accent;
+                font-weight: 700;
+                color: Theme.butter-ink;
                 horizontal-alignment: center;
                 vertical-alignment: center;
             }
 
             preview-touch := TouchArea {
-                enabled: root.body-touch;
+                enabled: root.body-touch && !root.sleep;
                 clicked => {
                     Feedback.tap();
                     root.open = false;
@@ -1101,42 +1325,49 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
             }
         }
 
-        // Responsive 2-column (Landscape) / 1-column scrollable Flickable (Portrait) body.
-        Flickable {
-            x: 0;
-            y: 96px;
+        Rectangle {
+            x: 0px;
+            y: 78px;
             width: parent.width;
-            height: parent.height - 112px;
+            height: 1px;
+            background: Theme.rule-top;
+        }
+
+        Flickable {
+            x: 0px;
+            y: 92px;
+            width: parent.width;
+            height: parent.height - 106px;
             content-width: parent.width;
             content-height: root.portrait
                 ? max(self.height, 692px + (root.albums.length > 0 ? root.albums.length * 78px + 20px : 240px) + root.hidden-extra-h)
                 : self.height;
 
-            // ---- Left / Top Section: Tonal Grouped Cards ----
+            // ---- Left / Top Section ----
             Rectangle {
                 x: root.pad-x;
-                y: 0;
+                y: 0px;
                 width: root.col-w;
                 height: 612px;
 
-                // Group 1: Toggles (Enable Screen Saver + On This Day)
                 Rectangle {
-                    x: 0;
-                    y: 0;
+                    x: 0px;
+                    y: 0px;
                     width: parent.width;
                     height: 177px;
-                    border-radius: 14px;
-                    background: Theme.surface;
+                    border-radius: Grid.tile-radius;
+                    background: Theme.panel;
+                    border-width: 1px;
+                    border-color: Theme.rule-top;
 
-                    // Row 1: Enable Screen Saver
                     Rectangle {
-                        x: 0;
-                        y: 0;
+                        x: 0px;
+                        y: 0px;
                         width: parent.width;
                         height: 88px;
-                        border-top-left-radius: 14px;
-                        border-top-right-radius: 14px;
-                        background: enable-touch.pressed ? Theme.surface-2 : transparent;
+                        border-top-left-radius: Grid.tile-radius;
+                        border-top-right-radius: Grid.tile-radius;
+                        background: enable-touch.pressed ? Theme.raised-bg : transparent;
 
                         enable-touch := TouchArea {
                             enabled: root.body-touch;
@@ -1153,17 +1384,17 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                             width: parent.width - 108px;
                             text: "Enable Screen Saver";
                             font-size: 20px;
-                            font-weight: 500;
-                            color: Theme.text;
+                            font-weight: 600;
+                            color: Theme.ink-white;
                             overflow: elide;
                         }
                         Text {
                             x: 20px;
                             y: 48px;
                             width: parent.width - 108px;
-                            text: "Starts when idle · Always off in Sleep";
+                            text: "Starts when idle · Dimmed in Night · Paused in Sleep";
                             font-size: 14px;
-                            color: Theme.text-2;
+                            color: Theme.idle-ink;
                             overflow: elide;
                         }
 
@@ -1172,7 +1403,7 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                             y: (parent.height - 32px) / 2;
                             checked: root.enabled;
                             enabled: root.body-touch;
-                            still: root.still;
+                            still: root.is-still;
                             toggled(en) => {
                                 root.enabled = en;
                                 root.enabled-changed(en);
@@ -1185,18 +1416,17 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                         y: 88px;
                         width: parent.width - 40px;
                         height: 1px;
-                        background: Theme.line;
+                        background: Theme.rule-top;
                     }
 
-                    // Row 2: On This Day
                     Rectangle {
-                        x: 0;
+                        x: 0px;
                         y: 89px;
                         width: parent.width;
                         height: 88px;
-                        border-bottom-left-radius: 14px;
-                        border-bottom-right-radius: 14px;
-                        background: on-this-day-touch.pressed ? Theme.surface-2 : transparent;
+                        border-bottom-left-radius: Grid.tile-radius;
+                        border-bottom-right-radius: Grid.tile-radius;
+                        background: on-this-day-touch.pressed ? Theme.raised-bg : transparent;
 
                         on-this-day-touch := TouchArea {
                             enabled: root.body-touch;
@@ -1213,8 +1443,8 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                             width: parent.width - 108px;
                             text: "On This Day";
                             font-size: 20px;
-                            font-weight: 500;
-                            color: Theme.text;
+                            font-weight: 600;
+                            color: Theme.ink-white;
                             overflow: elide;
                         }
                         Text {
@@ -1223,7 +1453,7 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                             width: parent.width - 108px;
                             text: "Prioritize memories from today in past years";
                             font-size: 14px;
-                            color: Theme.text-2;
+                            color: Theme.idle-ink;
                             overflow: elide;
                         }
 
@@ -1232,7 +1462,7 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                             y: (parent.height - 32px) / 2;
                             checked: root.on-this-day;
                             enabled: root.body-touch;
-                            still: root.still;
+                            still: root.is-still;
                             toggled(en) => {
                                 root.on-this-day = en;
                                 root.on-this-day-changed(en);
@@ -1241,19 +1471,19 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                     }
                 }
 
-                // Group 2: Timing & Presentation segmented controls
                 Rectangle {
-                    x: 0;
+                    x: 0px;
                     y: 193px;
                     width: parent.width;
                     height: 419px;
-                    border-radius: 14px;
-                    background: Theme.surface;
+                    border-radius: Grid.tile-radius;
+                    background: Theme.panel;
+                    border-width: 1px;
+                    border-color: Theme.rule-top;
 
-                    // Slide Time
                     Rectangle {
-                        x: 0;
-                        y: 0;
+                        x: 0px;
+                        y: 0px;
                         width: parent.width;
                         height: 104px;
 
@@ -1262,9 +1492,9 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                             y: 14px;
                             text: "SLIDE TIME";
                             font-size: 13px;
-                            font-weight: 600;
+                            font-weight: 700;
                             letter-spacing: 1.2px;
-                            color: Theme.text-3;
+                            color: Theme.idle-ink;
                         }
                         ScreensaverSegmentBar {
                             x: 18px;
@@ -1274,7 +1504,7 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                             selected: root.slide-seconds <= 10 ? 0
                                 : root.slide-seconds <= 18 ? 1
                                 : root.slide-seconds <= 30 ? 2 : 3;
-                            still: root.still;
+                            still: root.is-still;
                             enabled-touch: root.body-touch;
                             picked(i) => {
                                 root.slide-seconds = i == 0 ? 10 : i == 1 ? 18 : i == 2 ? 30 : 60;
@@ -1283,11 +1513,10 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                         }
                     }
 
-                    Rectangle { x: 20px; y: 104px; width: parent.width - 40px; height: 1px; background: Theme.line; }
+                    Rectangle { x: 20px; y: 104px; width: parent.width - 40px; height: 1px; background: Theme.rule-top; }
 
-                    // Start After
                     Rectangle {
-                        x: 0;
+                        x: 0px;
                         y: 105px;
                         width: parent.width;
                         height: 104px;
@@ -1297,9 +1526,9 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                             y: 14px;
                             text: "START AFTER";
                             font-size: 13px;
-                            font-weight: 600;
+                            font-weight: 700;
                             letter-spacing: 1.2px;
-                            color: Theme.text-3;
+                            color: Theme.idle-ink;
                         }
                         ScreensaverSegmentBar {
                             x: 18px;
@@ -1310,7 +1539,7 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                                 : root.idle-seconds <= 30 ? 0
                                 : root.idle-seconds <= 60 ? 1
                                 : root.idle-seconds <= 120 ? 2 : 3;
-                            still: root.still;
+                            still: root.is-still;
                             enabled-touch: root.body-touch;
                             picked(i) => {
                                 root.idle-seconds = i == 0 ? 30
@@ -1322,11 +1551,10 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                         }
                     }
 
-                    Rectangle { x: 20px; y: 209px; width: parent.width - 40px; height: 1px; background: Theme.line; }
+                    Rectangle { x: 20px; y: 209px; width: parent.width - 40px; height: 1px; background: Theme.rule-top; }
 
-                    // Style
                     Rectangle {
-                        x: 0;
+                        x: 0px;
                         y: 210px;
                         width: parent.width;
                         height: 104px;
@@ -1336,9 +1564,9 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                             y: 14px;
                             text: "STYLE";
                             font-size: 13px;
-                            font-weight: 600;
+                            font-weight: 700;
                             letter-spacing: 1.2px;
-                            color: Theme.text-3;
+                            color: Theme.idle-ink;
                         }
                         ScreensaverSegmentBar {
                             x: 18px;
@@ -1346,7 +1574,7 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                             width: parent.width - 36px;
                             options: ["Memories", "Diptych", "Classic"];
                             selected: root.style == "diptych" ? 1 : root.style == "classic" ? 2 : 0;
-                            still: root.still;
+                            still: root.is-still;
                             enabled-touch: root.body-touch;
                             picked(i) => {
                                 root.style = i == 1 ? "diptych" : i == 2 ? "classic" : "memories";
@@ -1355,11 +1583,10 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                         }
                     }
 
-                    Rectangle { x: 20px; y: 314px; width: parent.width - 40px; height: 1px; background: Theme.line; }
+                    Rectangle { x: 20px; y: 314px; width: parent.width - 40px; height: 1px; background: Theme.rule-top; }
 
-                    // Multi-Album Order
                     Rectangle {
-                        x: 0;
+                        x: 0px;
                         y: 315px;
                         width: parent.width;
                         height: 104px;
@@ -1369,9 +1596,9 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                             y: 14px;
                             text: "MULTI-ALBUM ORDER";
                             font-size: 13px;
-                            font-weight: 600;
+                            font-weight: 700;
                             letter-spacing: 1.2px;
-                            color: Theme.text-3;
+                            color: Theme.idle-ink;
                         }
                         ScreensaverSegmentBar {
                             x: 18px;
@@ -1379,7 +1606,7 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                             width: parent.width - 36px;
                             options: ["Alternate", "Shuffle"];
                             selected: root.mix-mode == "shuffle" ? 1 : 0;
-                            still: root.still;
+                            still: root.is-still;
                             enabled-touch: root.body-touch;
                             picked(i) => {
                                 root.mix-mode = i == 1 ? "shuffle" : "alternate";
@@ -1392,17 +1619,16 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
 
             // ---- Right / Bottom Section: Albums ----
             Rectangle {
-                x: root.portrait ? root.pad-x : root.pad-x + root.col-w + 32px;
+                x: root.portrait ? root.pad-x : root.pad-x + root.col-w + 28px;
                 y: root.portrait ? 636px : 0px;
                 width: root.col-w;
                 height: root.portrait
                     ? (56px + (root.albums.length > 0 ? root.albums.length * 78px + 20px : 240px) + root.hidden-extra-h)
                     : parent.height;
 
-                // Header row: ALBUMS eyebrow + Sync & + Add Album action buttons
                 Rectangle {
-                    x: 0;
-                    y: 0;
+                    x: 0px;
+                    y: 0px;
                     width: parent.width;
                     height: 44px;
 
@@ -1411,29 +1637,30 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                         y: 13px;
                         text: "ALBUMS";
                         font-size: 13px;
-                        font-weight: 600;
+                        font-weight: 700;
                         letter-spacing: 1.2px;
-                        color: Theme.text-3;
+                        color: Theme.idle-ink;
                     }
 
-                    // + Add Album button
                     add-btn := Rectangle {
                         x: parent.width - self.width;
-                        y: 0;
+                        y: 0px;
                         width: add-txt.preferred-width + 32px;
                         height: 44px;
-                        border-radius: 10px;
+                        border-radius: Grid.track-radius;
                         transform-scale: add-touch.pressed ? 0.96 : 1.0;
-                        background: add-touch.pressed ? Theme.surface-3 : Theme.surface-2;
-                        animate transform-scale { duration: root.still ? 0ms : 140ms; easing: ease-out; }
+                        background: add-touch.pressed ? Theme.panel-alt : Theme.raised-bg;
+                        border-width: 1px;
+                        border-color: Theme.rule-top;
+                        animate transform-scale { duration: root.is-still ? 0ms : Motion.press-ms; easing: ease-out; }
 
                         add-txt := Text {
                             width: parent.width;
                             height: parent.height;
                             text: "+ Add Album";
                             font-size: 18px;
-                            font-weight: 500;
-                            color: Theme.text;
+                            font-weight: 600;
+                            color: Theme.ink-white;
                             horizontal-alignment: center;
                             vertical-alignment: center;
                         }
@@ -1449,24 +1676,25 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                         }
                     }
 
-                    // Sync button
                     Rectangle {
                         x: add-btn.x - 10px - self.width;
-                        y: 0;
+                        y: 0px;
                         width: sync-txt.preferred-width + 32px;
                         height: 44px;
-                        border-radius: 10px;
+                        border-radius: Grid.track-radius;
                         transform-scale: sync-touch.pressed ? 0.96 : 1.0;
-                        background: sync-touch.pressed ? Theme.surface-3 : Theme.surface-2;
-                        animate transform-scale { duration: root.still ? 0ms : 140ms; easing: ease-out; }
+                        background: sync-touch.pressed ? Theme.panel-alt : Theme.raised-bg;
+                        border-width: 1px;
+                        border-color: Theme.rule-top;
+                        animate transform-scale { duration: root.is-still ? 0ms : Motion.press-ms; easing: ease-out; }
 
                         sync-txt := Text {
                             width: parent.width;
                             height: parent.height;
                             text: root.syncing ? "Syncing…" : "Sync";
                             font-size: 18px;
-                            font-weight: 500;
-                            color: root.syncing ? Theme.accent : Theme.text-2;
+                            font-weight: 600;
+                            color: root.syncing ? Theme.panel-accent : Theme.idle-ink;
                             horizontal-alignment: center;
                             vertical-alignment: center;
                         }
@@ -1481,14 +1709,15 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                     }
                 }
 
-                // Empty state when no albums are configured
                 if root.albums.length == 0: Rectangle {
-                    x: 0;
+                    x: 0px;
                     y: 56px;
                     width: parent.width;
                     height: 224px;
-                    border-radius: 14px;
-                    background: Theme.surface;
+                    border-radius: Grid.tile-radius;
+                    background: Theme.panel;
+                    border-width: 1px;
+                    border-color: Theme.rule-top;
 
                     Text {
                         x: 28px;
@@ -1496,8 +1725,8 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                         width: parent.width - 56px;
                         text: "Add a photo album to get started";
                         font-size: 20px;
-                        font-weight: 500;
-                        color: Theme.text;
+                        font-weight: 600;
+                        color: Theme.ink-white;
                         horizontal-alignment: center;
                         wrap: word-wrap;
                     }
@@ -1508,7 +1737,7 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                         width: parent.width - 56px;
                         text: "Supports iCloud, Google Photos bridges & photo feeds";
                         font-size: 14px;
-                        color: Theme.text-2;
+                        color: Theme.idle-ink;
                         horizontal-alignment: center;
                         wrap: word-wrap;
                     }
@@ -1518,18 +1747,20 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                         y: 138px;
                         width: empty-add-txt.preferred-width + 40px;
                         height: 44px;
-                        border-radius: 10px;
+                        border-radius: Grid.track-radius;
                         transform-scale: empty-add-touch.pressed ? 0.96 : 1.0;
-                        background: empty-add-touch.pressed ? Theme.surface-3 : Theme.surface-2;
-                        animate transform-scale { duration: root.still ? 0ms : 140ms; easing: ease-out; }
+                        background: empty-add-touch.pressed ? Theme.panel-alt : Theme.raised-bg;
+                        border-width: 1px;
+                        border-color: Theme.rule-top;
+                        animate transform-scale { duration: root.is-still ? 0ms : Motion.press-ms; easing: ease-out; }
 
                         empty-add-txt := Text {
                             width: parent.width;
                             height: parent.height;
                             text: "+ Add Album";
                             font-size: 18px;
-                            font-weight: 500;
-                            color: Theme.text;
+                            font-weight: 600;
+                            color: Theme.ink-white;
                             horizontal-alignment: center;
                             vertical-alignment: center;
                         }
@@ -1547,18 +1778,17 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                 }
 
                 if root.albums.length == 0 && root.hidden-count > 0: ScreensaverHiddenRow {
-                    x: 0;
+                    x: 0px;
                     y: 294px;
                     width: parent.width;
                     hidden-count: root.hidden-count;
-                    still: root.still;
+                    still: root.is-still;
                     enabled-touch: root.body-touch;
                     restore-clicked => { root.restore-hidden(); }
                 }
 
-                // Scrollable album list (in Landscape; in Portrait outer Flickable handles scroll)
                 if root.albums.length > 0 && !root.portrait: Flickable {
-                    x: 0;
+                    x: 0px;
                     y: 56px;
                     width: parent.width;
                     height: parent.height - 64px;
@@ -1566,12 +1796,14 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                     content-height: max(self.height, root.albums.length * 78px + root.hidden-extra-h);
 
                     for album[i] in root.albums: Rectangle {
-                        x: 0;
+                        x: 0px;
                         y: i * 78px;
                         width: parent.width;
                         height: 68px;
-                        border-radius: 14px;
-                        background: row-touch.pressed ? Theme.surface-3 : (album.selected ? Theme.surface-2 : Theme.surface);
+                        border-radius: Grid.tile-radius;
+                        background: row-touch.pressed ? Theme.panel-alt : (album.selected ? Theme.raised-bg : Theme.panel);
+                        border-width: 1px;
+                        border-color: album.selected ? Theme.panel-accent : Theme.rule-top;
 
                         row-touch := TouchArea {
                             enabled: root.body-touch;
@@ -1581,16 +1813,15 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                             }
                         }
 
-                        // Checkmark
                         Rectangle {
                             x: 18px;
                             y: 20px;
                             width: 28px;
                             height: 28px;
-                            border-radius: 8px;
-                            background: album.selected ? Theme.accent : transparent;
+                            border-radius: Grid.control-radius;
+                            background: album.selected ? Theme.butter : transparent;
                             border-width: album.selected ? 0px : 1.5px;
-                            border-color: Theme.text-3;
+                            border-color: Theme.idle-ink;
 
                             if album.selected: Icon {
                                 x: 6px;
@@ -1598,7 +1829,7 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                                 width: 16px;
                                 height: 16px;
                                 source: QuackIcons.check-small;
-                                color: Theme.on-accent;
+                                color: Theme.butter-ink;
                             }
                         }
 
@@ -1608,8 +1839,8 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                             width: parent.width - (album.removable ? 124px : 80px);
                             text: album.label;
                             font-size: 20px;
-                            font-weight: 500;
-                            color: Theme.text;
+                            font-weight: 600;
+                            color: Theme.ink-white;
                             overflow: elide;
                         }
 
@@ -1621,7 +1852,7 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                                 ? (album.photo-count + " photos · " + album.status)
                                 : (album.photo-count + " photos");
                             font-size: 14px;
-                            color: Theme.text-2;
+                            color: Theme.idle-ink;
                             overflow: elide;
                         }
 
@@ -1630,8 +1861,8 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                             y: 12px;
                             width: 44px;
                             height: 44px;
-                            border-radius: 10px;
-                            background: rm-touch.pressed ? Theme.surface-3 : transparent;
+                            border-radius: Grid.control-radius;
+                            background: rm-touch.pressed ? Theme.panel-alt : transparent;
 
                             Icon {
                                 x: 11px;
@@ -1639,7 +1870,7 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                                 width: 22px;
                                 height: 22px;
                                 source: Icons.close-36;
-                                color: Theme.text-3;
+                                color: Theme.idle-ink;
                             }
 
                             rm-touch := TouchArea {
@@ -1653,30 +1884,31 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                     }
 
                     if root.hidden-count > 0: ScreensaverHiddenRow {
-                        x: 0;
+                        x: 0px;
                         y: root.albums.length * 78px;
                         width: parent.width;
                         hidden-count: root.hidden-count;
-                        still: root.still;
+                        still: root.is-still;
                         enabled-touch: root.body-touch;
                         restore-clicked => { root.restore-hidden(); }
                     }
                 }
 
-                // Portrait inline album rows inside the outer Flickable
                 if root.albums.length > 0 && root.portrait: Rectangle {
-                    x: 0;
+                    x: 0px;
                     y: 56px;
                     width: parent.width;
                     height: root.albums.length * 78px + root.hidden-extra-h;
 
                     for album[i] in root.albums: Rectangle {
-                        x: 0;
+                        x: 0px;
                         y: i * 78px;
                         width: parent.width;
                         height: 68px;
-                        border-radius: 14px;
-                        background: p-row-touch.pressed ? Theme.surface-3 : (album.selected ? Theme.surface-2 : Theme.surface);
+                        border-radius: Grid.tile-radius;
+                        background: p-row-touch.pressed ? Theme.panel-alt : (album.selected ? Theme.raised-bg : Theme.panel);
+                        border-width: 1px;
+                        border-color: album.selected ? Theme.panel-accent : Theme.rule-top;
 
                         p-row-touch := TouchArea {
                             enabled: root.body-touch;
@@ -1691,10 +1923,10 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                             y: 20px;
                             width: 28px;
                             height: 28px;
-                            border-radius: 8px;
-                            background: album.selected ? Theme.accent : transparent;
+                            border-radius: Grid.control-radius;
+                            background: album.selected ? Theme.butter : transparent;
                             border-width: album.selected ? 0px : 1.5px;
-                            border-color: Theme.text-3;
+                            border-color: Theme.idle-ink;
 
                             if album.selected: Icon {
                                 x: 6px;
@@ -1702,7 +1934,7 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                                 width: 16px;
                                 height: 16px;
                                 source: QuackIcons.check-small;
-                                color: Theme.on-accent;
+                                color: Theme.butter-ink;
                             }
                         }
 
@@ -1712,8 +1944,8 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                             width: parent.width - (album.removable ? 124px : 80px);
                             text: album.label;
                             font-size: 20px;
-                            font-weight: 500;
-                            color: Theme.text;
+                            font-weight: 600;
+                            color: Theme.ink-white;
                             overflow: elide;
                         }
 
@@ -1725,7 +1957,7 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                                 ? (album.photo-count + " photos · " + album.status)
                                 : (album.photo-count + " photos");
                             font-size: 14px;
-                            color: Theme.text-2;
+                            color: Theme.idle-ink;
                             overflow: elide;
                         }
 
@@ -1734,8 +1966,8 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                             y: 12px;
                             width: 44px;
                             height: 44px;
-                            border-radius: 10px;
-                            background: p-rm-touch.pressed ? Theme.surface-3 : transparent;
+                            border-radius: Grid.control-radius;
+                            background: p-rm-touch.pressed ? Theme.panel-alt : transparent;
 
                             Icon {
                                 x: 11px;
@@ -1743,7 +1975,7 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                                 width: 22px;
                                 height: 22px;
                                 source: Icons.close-36;
-                                color: Theme.text-3;
+                                color: Theme.idle-ink;
                             }
 
                             p-rm-touch := TouchArea {
@@ -1757,11 +1989,11 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                     }
 
                     if root.hidden-count > 0: ScreensaverHiddenRow {
-                        x: 0;
+                        x: 0px;
                         y: root.albums.length * 78px;
                         width: parent.width;
                         hidden-count: root.hidden-count;
-                        still: root.still;
+                        still: root.is-still;
                         enabled-touch: root.body-touch;
                         restore-clicked => { root.restore-hidden(); }
                     }
@@ -1772,8 +2004,8 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
 
     // ---- Zero-Typing Phone QR Link Sheet ----
     if root.qr-open: Rectangle {
-        x: 0;
-        y: 0;
+        x: 0px;
+        y: 0px;
         width: parent.width;
         height: parent.height;
         background: Theme.scrim;
@@ -1793,10 +2025,10 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
             y: (parent.height - self.card-h) / 2;
             width: self.card-w;
             height: self.card-h;
-            border-radius: 20px;
-            background: Theme.surface;
+            border-radius: Grid.card-radius;
+            background: Theme.panel;
             border-width: 1px;
-            border-color: Theme.line;
+            border-color: Theme.rule-top;
 
             TouchArea { }
 
@@ -1806,18 +2038,17 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                 width: parent.width - 64px;
                 text: "Link Photo Album";
                 font-size: 26px;
-                font-weight: 600;
-                color: Theme.text;
+                font-weight: 700;
+                color: Theme.ink-white;
             }
 
-            // 220x220 white-padded QR plate
             Rectangle {
                 x: root.portrait ? (parent.width - 220px) / 2 : 36px;
                 y: 86px;
                 width: 220px;
                 height: 220px;
-                border-radius: 16px;
-                background: root.qr-image.width > 0 ? #ffffff : Theme.surface-2;
+                border-radius: Grid.tile-radius;
+                background: root.qr-image.width > 0 ? #ffffff : Theme.raised-bg;
                 clip: true;
 
                 if root.qr-image.width > 0: Image {
@@ -1836,37 +2067,35 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                     width: 56px;
                     height: 56px;
                     source: Icons.qrcode-28;
-                    color: Theme.text-2;
+                    color: Theme.idle-ink;
                 }
             }
 
-            // 3 concise household steps + status + Done button
             Rectangle {
                 x: root.portrait ? 36px : 284px;
                 y: root.portrait ? 332px : 86px;
                 width: root.portrait ? parent.width - 72px : parent.width - 320px;
                 height: root.portrait ? 308px : 312px;
 
-                // Step 1
                 Rectangle {
-                    x: 0;
-                    y: 0;
+                    x: 0px;
+                    y: 0px;
                     width: parent.width;
                     height: 52px;
                     Rectangle {
-                        x: 0;
+                        x: 0px;
                         y: 4px;
                         width: 28px;
                         height: 28px;
                         border-radius: 14px;
-                        background: Theme.surface-2;
+                        background: Theme.raised-bg;
                         Text {
                             width: parent.width;
                             height: parent.height;
                             text: "1";
                             font-size: 14px;
-                            font-weight: 600;
-                            color: Theme.text;
+                            font-weight: 700;
+                            color: Theme.ink-white;
                             horizontal-alignment: center;
                             vertical-alignment: center;
                         }
@@ -1877,31 +2106,30 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                         width: parent.width - 42px;
                         text: "Copy a shared album link (iCloud, Google Photos, or feed)";
                         font-size: 20px;
-                        color: Theme.text;
+                        color: Theme.ink-white;
                         wrap: word-wrap;
                     }
                 }
 
-                // Step 2
                 Rectangle {
-                    x: 0;
+                    x: 0px;
                     y: 62px;
                     width: parent.width;
                     height: 58px;
                     Rectangle {
-                        x: 0;
+                        x: 0px;
                         y: 4px;
                         width: 28px;
                         height: 28px;
                         border-radius: 14px;
-                        background: Theme.surface-2;
+                        background: Theme.raised-bg;
                         Text {
                             width: parent.width;
                             height: parent.height;
                             text: "2";
                             font-size: 14px;
-                            font-weight: 600;
-                            color: Theme.text;
+                            font-weight: 700;
+                            color: Theme.ink-white;
                             horizontal-alignment: center;
                             vertical-alignment: center;
                         }
@@ -1912,31 +2140,30 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                         width: parent.width - 42px;
                         text: "Scan this QR code on your phone over Wi-Fi";
                         font-size: 20px;
-                        color: Theme.text;
+                        color: Theme.ink-white;
                         wrap: word-wrap;
                     }
                 }
 
-                // Step 3
                 Rectangle {
-                    x: 0;
+                    x: 0px;
                     y: 128px;
                     width: parent.width;
                     height: 68px;
                     Rectangle {
-                        x: 0;
+                        x: 0px;
                         y: 4px;
                         width: 28px;
                         height: 28px;
                         border-radius: 14px;
-                        background: Theme.surface-2;
+                        background: Theme.raised-bg;
                         Text {
                             width: parent.width;
                             height: parent.height;
                             text: "3";
                             font-size: 14px;
-                            font-weight: 600;
-                            color: Theme.text;
+                            font-weight: 700;
+                            color: Theme.ink-white;
                             horizontal-alignment: center;
                             vertical-alignment: center;
                         }
@@ -1947,40 +2174,38 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                         width: parent.width - 42px;
                         text: "Pick the provider, name it, and paste the link";
                         font-size: 20px;
-                        color: Theme.text;
+                        color: Theme.ink-white;
                         wrap: word-wrap;
                     }
                 }
 
-                // Live status line
                 Text {
-                    x: 0;
+                    x: 0px;
                     y: parent.height - 96px;
                     width: parent.width;
                     text: root.qr-status;
                     font-size: 15px;
-                    color: Theme.text-2;
+                    color: Theme.idle-ink;
                     overflow: elide;
                 }
 
-                // Done button
                 Rectangle {
                     x: root.portrait ? (parent.width - 160px) / 2 : parent.width - 160px;
                     y: parent.height - 56px;
                     width: 160px;
-                    height: 56px;
-                    border-radius: 14px;
+                    height: 52px;
+                    border-radius: Grid.track-radius;
                     transform-scale: done-touch.pressed ? 0.96 : 1.0;
-                    background: done-touch.pressed ? Theme.accent.darker(0.15) : Theme.accent;
-                    animate transform-scale { duration: root.still ? 0ms : 140ms; easing: ease-out; }
+                    background: done-touch.pressed ? Theme.butter.darker(0.15) : Theme.butter;
+                    animate transform-scale { duration: root.is-still ? 0ms : Motion.press-ms; easing: ease-out; }
 
                     Text {
                         width: parent.width;
                         height: parent.height;
                         text: "Done";
                         font-size: 18px;
-                        font-weight: 600;
-                        color: Theme.on-accent;
+                        font-weight: 700;
+                        color: Theme.butter-ink;
                         horizontal-alignment: center;
                         vertical-alignment: center;
                     }
