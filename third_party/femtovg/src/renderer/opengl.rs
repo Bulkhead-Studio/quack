@@ -1143,6 +1143,10 @@ impl Renderer for OpenGl {
     }
 
     fn delete_image(&mut self, image: Self::Image, image_id: ImageId) {
+        #[cfg(feature = "quack-qa-render-detail")]
+        let _cpu = Measure::new(Span::DeleteImage);
+        #[cfg(feature = "quack-qa-render-detail")]
+        render_qa::increment(Counter::DeletedImages);
         self.invalidate_texture_cache();
         // Per OpenGL ES 3.0 §4.4.1, deleting the currently bound FBO implicitly rebinds
         // default framebuffer 0; mirror that reset so we never invalidate STENCIL_ATTACHMENT on FBO 0.

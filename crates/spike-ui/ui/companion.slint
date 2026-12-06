@@ -2072,8 +2072,8 @@ export component CompanionWindow inherits Window {
         property <length> card-y: self.grid-y + (root.portrait ? self.clock-h + self.gap : 0px);
         property <length> card-h: self.grid-y + self.grid-h - self.card-y;
         property <length> card-w: root.portrait ? (self.usable - self.gap) / 2 : self.unit-col;
-        property <bool> tray-settled-opaque: control.y == 0px && root.control-open && !root.control-dragging && root.orient-settle == 1.0 && root.covered == 0.0 && root.top-push-inset == 0px;
-        property <length> tray-opaque-bottom: control.height - control.bottom-radius;
+        property <bool> tray-cover-active: control.visible && root.orient-settle == 1.0 && root.covered == 0.0 && root.top-push-inset == 0px;
+        property <length> tray-opaque-bottom: self.tray-cover-active ? control.y + control.height - control.bottom-radius : 0px;
         width: parent.width; height: parent.height;
         background: Theme.screen-bg;
         y: root.startup-t >= 1.14 && root.startup-t < 1.64 && !root.quiet-motion ? 32px * (1.0 - clamp((root.startup-t - 1.14) / 0.50, 0, 1)) : 0px;
@@ -2112,7 +2112,7 @@ export component CompanionWindow inherits Window {
                 TouchArea { accessible-role: button; accessible-label: "Control Tray"; clicked => { root.show-tray(); } }
             }
         }
-        if !home-view.standby: Rectangle { visible: !(home-view.tray-settled-opaque && self.y + self.height + 2px <= home-view.tray-opaque-bottom); x: home-view.pad; y: 71px; height: 2px; width: home-view.usable; background: Theme.rule-top; }
+        if !home-view.standby: Rectangle { visible: !(home-view.tray-cover-active && self.y + self.height + 2px <= home-view.tray-opaque-bottom); x: home-view.pad; y: 71px; height: 2px; width: home-view.usable; background: Theme.rule-top; }
         face := Rectangle {
             x: home-view.pad; y: home-view.grid-y;
             width: home-view.standby ? home-view.usable : home-view.clock-w;
@@ -2126,8 +2126,8 @@ export component CompanionWindow inherits Window {
                 plate-radius: home-view.standby ? 36px : 23px;
                 digit-size: home-view.standby ? min((self.stacked ? self.width : (self.width - self.slot-gap) / 2) * 0.66, (self.stacked ? (self.height - self.slot-gap) / 2 : self.height) * 0.89) : 0px; gpu-transforms: root.gpu-renderer;
                 debug-flip-t: root.flip-debug-t; debug-prev-minutes: root.flip-debug-prev-minutes;
-                opaque-cover: home-view.tray-settled-opaque
-                    ? {left: control.x + 14px - face.x, top: 12px - face.y, right: control.x + control.width - 14px - face.x,
+                opaque-cover: home-view.tray-cover-active && home-view.tray-opaque-bottom > face.y
+                    ? {left: control.x + 14px - face.x, top: max(0px, control.y + 38px) - face.y, right: control.x + control.width - 14px - face.x,
                        bottom: home-view.tray-opaque-bottom - face.y}
                     : {left: 0px, top: 0px, right: 0px, bottom: 0px};
             }
@@ -2141,6 +2141,7 @@ export component CompanionWindow inherits Window {
                 hours: root.clock-hours; minutes: root.clock-minutes; still: root.quiet-motion;
             }
             if !home-view.standby: ShellKey {
+                visible: !(home-view.tray-cover-active && face.y + self.y + self.height + 2px <= home-view.tray-opaque-bottom);
                 x: parent.width - self.width - 8px; y: 8px; width: 48px;
                 name: "Expand clock"; fill: Theme.plate-upper; ink: Theme.clock-min;
                 Path { x: 15px; y: 15px; width: 18px; height: 18px; viewbox-width: 18; viewbox-height: 18; stroke: Theme.clock-min; stroke-width: 2px; commands: "M1 6V1H6 M12 1H17V6 M17 12V17H12 M6 17H1V12"; }
@@ -2148,7 +2149,7 @@ export component CompanionWindow inherits Window {
             }
         }
         if !home-view.standby: timer-card := Rectangle {
-            visible: !(home-view.tray-settled-opaque && self.y + self.height + 2px <= home-view.tray-opaque-bottom);
+            visible: !(home-view.tray-cover-active && self.y + self.height + 2px <= home-view.tray-opaque-bottom);
             property <bool> compact: self.height < 360px;
             x: root.portrait ? home-view.pad : face.x + face.width + home-view.gap;
             y: home-view.card-y; width: home-view.card-w; height: home-view.card-h;
@@ -2200,10 +2201,11 @@ export component CompanionWindow inherits Window {
             }
         }
         if !home-view.standby: Rectangle {
-            visible: !(home-view.tray-settled-opaque && self.y + self.height + 2px <= home-view.tray-opaque-bottom);
+            visible: !(home-view.tray-cover-active && self.y + self.height + 2px <= home-view.tray-opaque-bottom);
             x: parent.width - home-view.pad - home-view.card-w; y: home-view.card-y;
             width: home-view.card-w; height: home-view.card-h;
             light := Rectangle {
+                visible: !(home-view.tray-cover-active && parent.y + self.y + self.height + 2px <= home-view.tray-opaque-bottom);
                 y: 0px;
                 width: parent.width; height: (parent.height - home-view.gap) * 0.61;
                 background: Theme.butter; border-radius: Grid.card-radius;
@@ -2232,7 +2234,7 @@ export component CompanionWindow inherits Window {
             }
         }
         if !home-view.standby: ShellVoiceBar {
-            visible: !(home-view.tray-settled-opaque && self.y + self.height + 2px <= home-view.tray-opaque-bottom);
+            visible: !(home-view.tray-cover-active && self.y + self.height + 2px <= home-view.tray-opaque-bottom);
             x: home-view.pad; y: home-view.grid-y + home-view.grid-h + home-view.gap;
             width: home-view.usable; height: home-view.voice-h;
             title: root.home-voice-title; detail: root.home-voice-detail;
@@ -5260,7 +5262,31 @@ export component CompanionWindow inherits Window {
                 border-radius: Grid.track-radius; border-width: 1px; border-color: Theme.rule-top;
                 background: self.active ? Theme.butter : Theme.panel-alt;
                 VerticalLayout { alignment: center; spacing: 4px;
-                    Rectangle { height: 30px; Icon { x: (parent.width - self.width) / 2; y: i == 1 ? 2px : 0px; width: i == 1 ? 26px : 30px; height: i == 1 ? 26px : 30px; color: key.ink; source: i == 0 ? Icons.microphone-32 : i == 1 ? QuackIcons.focus-moon : i == 2 ? Icons.weather-sunny-32 : QuackIcons.sliders; } }
+                    Rectangle {
+                        height: 30px;
+                        if i == 0: Path {
+                            x: (parent.width - self.width) / 2; y: 0px; width: 30px; height: 30px;
+                            viewbox-width: 24; viewbox-height: 24; fill: key.ink;
+                            commands: "M12,2A3,3 0 0,1 15,5V11A3,3 0 0,1 12,14A3,3 0 0,1 9,11V5A3,3 0 0,1 12,2M19,11C19,14.53 16.39,17.44 13,17.93V21H11V17.93C7.61,17.44 5,14.53 5,11H7A5,5 0 0,0 12,16A5,5 0 0,0 17,11H19Z";
+                        }
+                        if i == 1: Path {
+                            x: (parent.width - self.width) / 2; y: 2px; width: 26px; height: 26px;
+                            viewbox-width: 24; viewbox-height: 24; fill: transparent;
+                            stroke: key.ink; stroke-width: 2.3px; stroke-line-cap: round; stroke-line-join: round;
+                            commands: "M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z";
+                        }
+                        if i == 2: Path {
+                            x: (parent.width - self.width) / 2; y: 0px; width: 30px; height: 30px;
+                            viewbox-width: 24; viewbox-height: 24; fill: key.ink;
+                            commands: "M12,7A5,5 0 0,1 17,12A5,5 0 0,1 12,17A5,5 0 0,1 7,12A5,5 0 0,1 12,7M12,9A3,3 0 0,0 9,12A3,3 0 0,0 12,15A3,3 0 0,0 15,12A3,3 0 0,0 12,9M12,2L14.39,5.42C13.65,5.15 12.84,5 12,5C11.16,5 10.35,5.15 9.61,5.42L12,2M3.34,7L7.5,6.65C6.9,7.16 6.36,7.78 5.94,8.5C5.5,9.24 5.25,10 5.11,10.79L3.34,7M3.36,17L5.12,13.23C5.26,14 5.53,14.78 5.95,15.5C6.37,16.24 6.91,16.86 7.5,17.37L3.36,17M20.65,7L18.88,10.79C18.74,10 18.47,9.23 18.05,8.5C17.63,7.78 17.1,7.15 16.5,6.64L20.65,7M20.64,17L16.5,17.36C17.09,16.85 17.62,16.22 18.04,15.5C18.46,14.77 18.73,14 18.87,13.21L20.64,17M12,22L9.59,18.56C10.33,18.83 11.14,19 12,19C12.82,19 13.63,18.83 14.37,18.56L12,22Z";
+                        }
+                        if i == 3: Path {
+                            x: (parent.width - self.width) / 2; y: 0px; width: 30px; height: 30px;
+                            viewbox-width: 24; viewbox-height: 24; fill: transparent;
+                            stroke: key.ink; stroke-width: 2.4px; stroke-line-cap: round; stroke-line-join: round;
+                            commands: "M4 7H8 M12 7H20 M8 7A2 2 0 1 0 12 7A2 2 0 1 0 8 7Z M4 17H14 M18 17H20 M14 17A2 2 0 1 0 18 17A2 2 0 1 0 14 17Z";
+                        }
+                    }
                     Text { text: item; color: key.ink; horizontal-alignment: center; font-size: 19px; font-weight: 700; }
                     if i < 3: Text { text: i == 0 ? (!root.mic-off ? root.localized("On","Вкл.","פעיל") : root.localized("Muted","Без звука","מושתק")) : i == 1 ? (root.quack-focus-mode == "off" ? root.localized("Off","Выкл.","כבוי") : root.quack-focus-mode == "sleep" ? root.localized("Sleep","Сон","שינה") : "DND") : root.brightness-auto ? root.localized("Auto","Авто","אוטומטי") : root.localized("Manual","Вручную","ידני"); color: key.ink; font-size: 18px; horizontal-alignment: center; }
                 }

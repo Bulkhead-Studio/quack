@@ -6,7 +6,7 @@
 use std::cell::Cell;
 
 /// Names of inclusive CPU spans, in sample order.
-pub const SPANS: [&str; 8] = [
+pub const SPANS: [&str; 9] = [
     "gl_flush",
     "glyph_miss",
     "texture_alloc",
@@ -15,14 +15,16 @@ pub const SPANS: [&str; 8] = [
     "gl_shader_compile",
     "gl_commands",
     "gl_invalidate_fb",
+    "gl_delete_image",
 ];
 /// Names of command and resource counters, in sample order.
-pub const COUNTERS: [&str; 17] = [
+pub const COUNTERS: [&str; 18] = [
     "flushes", "commands", "vertices", "textured_commands", "glyph_commands",
     "offscreen_targets", "offscreen_target_pixels", "new_framebuffers",
     "source_in_offscreen_commands", "filtered_commands", "glyph_misses",
     "texture_allocations", "texture_alloc_pixels", "texture_uploads",
     "texture_upload_pixels", "gray_upload_pixels", "new_programs",
+    "deleted_images",
 ];
 
 #[derive(Clone, Copy)]
@@ -44,6 +46,7 @@ pub(crate) enum Counter {
     TextureUploadPixels,
     GrayUploadPixels,
     NewPrograms,
+    DeletedImages,
 }
 
 #[derive(Clone, Copy)]
@@ -56,6 +59,7 @@ pub(crate) enum Span {
     ShaderCompile,
     Commands,
     InvalidateFb,
+    DeleteImage,
 }
 
 /// Breakdown of the single highest-CPU render command in a sampled frame.
@@ -195,6 +199,8 @@ mod tests {
         }
 
         drop(Measure::new(Span::Flush));
+        drop(Measure::new(Span::DeleteImage));
+        increment(Counter::DeletedImages);
         record_command(SlowestCommand {
             index: 0,
             kind: 1,
@@ -205,8 +211,11 @@ mod tests {
             cpu_ns: 99,
         });
         assert_eq!(end_frame().ns, [0; SPANS.len()]);
+        assert_eq!(end_frame().counts, [0; COUNTERS.len()]);
         begin_frame(clock);
         drop(Measure::new(Span::Flush));
+        drop(Measure::new(Span::DeleteImage));
+        increment(Counter::DeletedImages);
         let mut counts = [0; COUNTERS.len()];
         counts[0] = 2;
         note(counts);
@@ -239,7 +248,9 @@ mod tests {
         });
         let result = end_frame();
         assert_eq!(result.ns[Span::Flush as usize], 10);
+        assert_eq!(result.ns[Span::DeleteImage as usize], 10);
         assert_eq!(result.counts[0], 2);
+        assert_eq!(result.counts[Counter::DeletedImages as usize], 1);
         assert_eq!(result.slowest_cmd.index, 2);
         assert_eq!(result.slowest_cmd.kind_name(), "triangles");
         assert_eq!(result.slowest_cmd.cpu_ns, 120);
