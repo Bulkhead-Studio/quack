@@ -2848,6 +2848,11 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                             .map(|v| serde_json::from_value::<Vec<String>>(v.clone()))
                             .transpose()
                             .map_err(|_| tool_err("active_wake_words must be an array of wake word IDs"))?,
+                        custom_wake_phrases: args
+                            .get("custom_wake_phrases")
+                            .map(|v| serde_json::from_value::<Vec<String>>(v.clone()))
+                            .transpose()
+                            .map_err(|_| tool_err("custom_wake_phrases must be an array of text phrases"))?,
                         wake_sensitivity: args
                             .get("wake_sensitivity")
                             .and_then(Value::as_str)
@@ -3005,6 +3010,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     "clock_scale": { "type": "number", "description": "Clock scale factor 0.75..1.5." },
                     "wake_word": { "type": "string", "description": "Legacy single wake word model ID or path (empty resets to default)." },
                     "active_wake_words": { "type": "array", "items": { "type": "string" }, "description": "Up to 4 simultaneously active wake word IDs." },
+                    "custom_wake_phrases": { "type": "array", "items": { "type": "string" }, "description": "Up to 4 zero-training text wake phrases in any language (EN/HE/RU/etc.)." },
                     "wake_sensitivity": { "type": "string", "enum": ["less", "normal", "more"], "description": "Household wake sensitivity." },
                     "screensaver_enabled": { "type": "boolean", "description": "Enable ambient photo screensaver after idle timeout." },
                     "screensaver_idle_seconds": { "type": "integer", "description": "Idle seconds before screensaver starts (0..3600)." },
@@ -6426,6 +6432,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     Ok(json!({
                         "max_active": MAX_ACTIVE_WAKE_WORDS,
                         "active": active_ids,
+                        "custom_phrases": s.custom_wake_phrases,
                         "sensitivity": s.wake_sensitivity,
                         "models": models,
                     }))
@@ -6519,6 +6526,66 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 }
             },
             "required": ["ids"]
+        })));
+    }
+
+    // 41b. wake.set_phrases (zero-training open-vocabulary text wake phrases in any language)
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "wake.set_phrases",
+            "Set up to 4 zero-training custom wake phrases as plain text in any language (live hot-swap, empty array reverts to defaults).",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let phrases: Vec<String> = args
+                        .get("phrases")
+                        .ok_or_else(|| tool_err("wake.set_phrases requires phrases array"))
+                        .and_then(|v| {
+                            serde_json::from_value(v.clone())
+                                .map_err(|_| tool_err("phrases must be an array of strings"))
+                        })?;
+                    let expected_revision = args.get("expected_revision").and_then(Value::as_u64);
+                    let normalized = crate::state::normalize_custom_wake_phrases(&phrases)
+                        .map_err(tool_err)?;
+                    if !normalized.is_empty()
+                        && let Some(backend) = c.wake_backend()
+                    {
+                        backend
+                            .validate_custom_phrases(&normalized)
+                            .map_err(tool_err)?;
+                    }
+                    let updated = c
+                        .settings
+                        .patch(SettingsPatch {
+                            expected_revision,
+                            custom_wake_phrases: Some(normalized),
+                            active_wake_words: Some(Vec::new()),
+                            ..Default::default()
+                        })
+                        .map_err(tool_err)?;
+                    Ok(json!({
+                        "custom_phrases": updated.custom_wake_phrases,
+                        "max_active": MAX_ACTIVE_WAKE_WORDS,
+                        "revision": updated.revision,
+                    }))
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "phrases": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Up to 4 arbitrary text wake phrases (e.g. 'Hey Quack', 'Computer', 'שלום קוואק', 'Привет Квак'). Pass [] to clear."
+                },
+                "expected_revision": {
+                    "type": "integer",
+                    "description": "Optional optimistic-concurrency settings revision to prevent concurrent overwrites."
+                }
+            },
+            "required": ["phrases"]
         })));
     }
 
@@ -10695,6 +10762,45 @@ mod tests {
             .await;
         assert!(bare_list.ok);
         assert_eq!(bare_list.output["active"], json!(["hey_quack"]));
+
+        // 7. Zero-training custom wake phrases (EN + HE + RU) via `wake.set_phrases`.
+        let set_phrases = bare_rt
+            .invoke(
+                CallerPrincipal::TouchUi,
+                "wake.set_phrases",
+                json!({ "phrases": ["Computer", "שלום קוואק", "Привет Квак"] }),
+            )
+            .await;
+        assert!(set_phrases.ok, "{:?}", set_phrases.output);
+        assert_eq!(
+            bare_rt.ctx.settings.get().custom_wake_phrases,
+            vec!["Computer", "שלום קוואק", "Привет Квак"]
+        );
+        let listed_phrases = bare_rt
+            .invoke(CallerPrincipal::ExternalMcp, "wake.list", json!({}))
+            .await;
+        assert_eq!(
+            listed_phrases.output["custom_phrases"],
+            json!(["Computer", "שלום קוואק", "Привет Квак"])
+        );
+        // Reject > 4 custom phrases and too-short entries.
+        let too_many = bare_rt
+            .invoke(
+                CallerPrincipal::TouchUi,
+                "wake.set_phrases",
+                json!({ "phrases": ["One", "Two", "Three", "Four", "Five"] }),
+            )
+            .await;
+        assert!(!too_many.ok);
+        let clear_phrases = bare_rt
+            .invoke(
+                CallerPrincipal::TouchUi,
+                "wake.set_phrases",
+                json!({ "phrases": [] }),
+            )
+            .await;
+        assert!(clear_phrases.ok);
+        assert!(bare_rt.ctx.settings.get().custom_wake_phrases.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

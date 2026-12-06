@@ -35,6 +35,7 @@ const MIN_AUTO_ARENA: usize = 32 * 1024;
 pub enum WakeEngineKind {
     MicroWakeWord,
     Rustpotter,
+    OpenVocab,
     External,
 }
 
@@ -43,6 +44,7 @@ impl WakeEngineKind {
         match self {
             Self::MicroWakeWord => "micro_wake_word",
             Self::Rustpotter => "rustpotter",
+            Self::OpenVocab => "open_vocab",
             Self::External => "external",
         }
     }
@@ -152,6 +154,30 @@ pub trait WakeDetectorGroup: Send {
     fn feed(&mut self, samples: &[i16], at_samples: u64) -> Result<Option<WakeDetection>, Error>;
     fn set_sensitivity(&mut self, sensitivity: WakeSensitivityLevel);
     fn reset(&mut self);
+    /// Resets per-utterance streaming buffers / cool-off / refractory while keeping ambient DSP
+    /// noise-floor estimators (e.g. microfrontend PCAN) warm across conversation turn boundaries.
+    fn soft_reset(&mut self) {
+        self.reset();
+    }
+    /// Rolls back cool-off and refractory on the slot(s) that emitted the last detection when an
+    /// outer gate (`WakeVadGate`) suppressed it, avoiding a 1-2 s retry blackout.
+    fn cancel_last_refractory(&mut self) {}
+    /// Optional notification of whether external media playback is active so open-vocabulary
+    /// engines can tighten thresholds against speaker bleed.
+    fn set_media_playing(&mut self, _playing: bool) {}
+    /// Optional voice-activity hint (`true` while room speech is active) so async VAD-gated
+    /// engines stay at `0.0%` CPU during silence.
+    fn set_speech_active(&mut self, _active: bool) {}
+    /// Returns `true` when this engine prefers clean post-AEC3 pre-AGC2 audio (because it owns
+    /// its own PCAN or window-RMS normalization) rather than AGC2-leveled uplink audio.
+    fn prefers_pre_agc(&self) -> bool {
+        false
+    }
+    /// Attempts an in-place zero-stall hot-update of open-vocabulary phrases without reloading
+    /// weights or joining background worker threads.
+    fn try_update_phrases(&mut self, _slots: &[WakeSlotSpec]) -> bool {
+        false
+    }
     fn stats(&self) -> Stats;
     fn slot_count(&self) -> usize;
     /// Recommended pre-roll frames (20 ms each) so the first word after the wake phrase isn't clipped.
@@ -302,6 +328,7 @@ struct MwwStepBucket {
 /// Runs 1..=N `microWakeWord v2` models sharing a single `MwwFrontend` per `feature_step_size`.
 pub struct MicroWakeWordGroup {
     buckets: Vec<MwwStepBucket>,
+    last_hit_slots: Vec<(usize, usize)>,
     stats: Stats,
 }
 
@@ -351,6 +378,7 @@ impl MicroWakeWordGroup {
         }
         Ok(Self {
             buckets,
+            last_hit_slots: Vec::new(),
             stats: Stats::default(),
         })
     }
@@ -385,13 +413,18 @@ impl WakeDetectorGroup for MicroWakeWordGroup {
         WakeEngineKind::MicroWakeWord
     }
 
+    fn prefers_pre_agc(&self) -> bool {
+        true
+    }
+
     fn feed(&mut self, samples: &[i16], at_samples_start: u64) -> Result<Option<WakeDetection>, Error> {
         let cpu0 = thread_cpu_seconds();
         let mut best: Option<WakeDetection> = None;
         let mut slice = [0i8; FEATURES];
         let mut invoke_err = false;
 
-        for bucket in &mut self.buckets {
+        let mut hit_slots: Vec<(usize, usize)> = Vec::new();
+        for (b_idx, bucket) in self.buckets.iter_mut().enumerate() {
             let mut off = 0usize;
             while off < samples.len() {
                 let mut consumed = 0usize;
@@ -415,7 +448,7 @@ impl WakeDetectorGroup for MicroWakeWordGroup {
                     break;
                 }
                 let at_samples = at_samples_start + off as u64;
-                for slot in &mut bucket.slots {
+                for (s_idx, slot) in bucket.slots.iter_mut().enumerate() {
                     let mut prob = 0u8;
                     // SAFETY: valid handle and slice of MWW_FEATURES int8 values.
                     let mrc = unsafe {
@@ -427,18 +460,19 @@ impl WakeDetectorGroup for MicroWakeWordGroup {
                     }
                     if mrc == 1 {
                         self.stats.invocations += 1;
-                        let hit = slot.rules.push(prob, at_samples);
+                        let window_mean = slot.rules.push(prob, at_samples);
                         if let Some(mean) = slot.rules.window.take_near() {
                             log::info!("wake word {}: near miss, window mean {mean:.3}", slot.meta.id);
                         }
-                        if hit {
+                        if let Some(mean) = window_mean {
                             self.stats.detections += 1;
+                            hit_slots.push((b_idx, s_idx));
                             let candidate = WakeDetection {
                                 id: slot.meta.id.clone(),
                                 phrase: slot.meta.phrase.clone(),
                                 engine: WakeEngineKind::MicroWakeWord,
                                 language_hint: slot.meta.language_hint.clone(),
-                                score: prob as f32 / 255.0,
+                                score: mean,
                                 threshold: slot.cutoff,
                                 at_samples,
                                 at: Duration::from_secs_f64(at_samples as f64 / SAMPLE_RATE as f64),
@@ -453,6 +487,9 @@ impl WakeDetectorGroup for MicroWakeWordGroup {
                     }
                 }
             }
+        }
+        if !hit_slots.is_empty() {
+            self.last_hit_slots = hit_slots;
         }
         self.stats.samples += samples.len() as u64;
         self.stats.cpu_s += thread_cpu_seconds() - cpu0;
@@ -477,6 +514,27 @@ impl WakeDetectorGroup for MicroWakeWordGroup {
             unsafe { ffi::mww_frontend_reset(bucket.frontend.0.as_ptr()) };
             for slot in &mut bucket.slots {
                 slot.reset();
+            }
+        }
+        self.last_hit_slots.clear();
+    }
+
+    fn soft_reset(&mut self) {
+        // Reset model streaming tensors + sliding window + refractory WITHOUT calling
+        // `mww_frontend_reset`, preserving converged PCAN ambient noise estimates.
+        for bucket in &mut self.buckets {
+            for slot in &mut bucket.slots {
+                slot.reset();
+            }
+        }
+        self.last_hit_slots.clear();
+    }
+
+    fn cancel_last_refractory(&mut self) {
+        for (b_idx, s_idx) in self.last_hit_slots.drain(..) {
+            if let Some(slot) = self.buckets.get_mut(b_idx).and_then(|b| b.slots.get_mut(s_idx)) {
+                slot.rules.cancel_last_refractory();
+                self.stats.detections = self.stats.detections.saturating_sub(1);
             }
         }
     }
@@ -812,6 +870,8 @@ pub struct WakeManager {
     total_samples: u64,
     refractory_samples: u64,
     last_reported: Option<u64>,
+    prev_last_reported: Option<u64>,
+    last_winner_group: Option<usize>,
     stats: Stats,
 }
 
@@ -848,27 +908,53 @@ impl WakeManager {
             .filter(|s| s.meta.engine == WakeEngineKind::Rustpotter)
             .cloned()
             .collect();
+        let ov_specs: Vec<WakeSlotSpec> = capped
+            .iter()
+            .filter(|s| s.meta.engine == WakeEngineKind::OpenVocab)
+            .cloned()
+            .collect();
 
         let mut groups: Vec<Box<dyn WakeDetectorGroup>> = Vec::new();
+        let mut loaded_metas: Vec<WakeModelMeta> = Vec::new();
         if !mww_specs.is_empty() {
             let g = MicroWakeWordEngine.build_group(&mww_specs)?;
             if g.slot_count() > 0 {
+                loaded_metas.extend(mww_specs.iter().map(|s| s.meta.clone()));
                 groups.push(g);
             }
         }
         if !rpw_specs.is_empty() {
             let g = RustpotterEngine.build_group(&rpw_specs)?;
             if g.slot_count() > 0 {
+                loaded_metas.extend(rpw_specs.iter().map(|s| s.meta.clone()));
                 groups.push(g);
             }
         }
-        let active_metas = capped.iter().map(|s| s.meta.clone()).collect();
+        if !ov_specs.is_empty() {
+            match crate::open_vocab::OpenVocabEngine.build_group(&ov_specs) {
+                Ok(g) if g.slot_count() > 0 => {
+                    loaded_metas.extend(ov_specs.iter().map(|s| s.meta.clone()));
+                    groups.push(g);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    // If other engines succeeded, log and degrade gracefully instead of aborting boot.
+                    if groups.is_empty() {
+                        return Err(e);
+                    }
+                    log::warn!("wake manager: open_vocab group unavailable, continuing with fallback engines: {e}");
+                }
+            }
+        }
+        let active_metas = loaded_metas;
         Ok(Self {
             groups,
             active_metas,
             total_samples: 0,
             refractory_samples: (refractory.as_secs_f64() * SAMPLE_RATE as f64).round() as u64,
             last_reported: None,
+            prev_last_reported: None,
+            last_winner_group: None,
             stats: Stats::default(),
         })
     }
@@ -884,41 +970,57 @@ impl WakeManager {
             total_samples: 0,
             refractory_samples: (refractory.as_secs_f64() * SAMPLE_RATE as f64).round() as u64,
             last_reported: None,
+            prev_last_reported: None,
+            last_winner_group: None,
             stats: Stats::default(),
         }
     }
 
     pub fn feed(&mut self, samples: &[i16]) -> Result<Option<WakeDetection>, Error> {
+        self.feed_with_taps(samples, samples)
+    }
+
+    /// Feeds each active engine group its preferred audio tap (`pre_agc` for engines with built-in
+    /// PCAN / window RMS normalization, `post_agc` for engines like `Rustpotter` whose absolute
+    /// RMS gates are calibrated on AGC2-leveled audio).
+    pub fn feed_with_taps(
+        &mut self,
+        post_agc: &[i16],
+        pre_agc: &[i16],
+    ) -> Result<Option<WakeDetection>, Error> {
         let start = self.total_samples;
-        let mut winner: Option<WakeDetection> = None;
+        let mut winner: Option<(usize, WakeDetection)> = None;
         let mut last_err = None;
-        for g in &mut self.groups {
-            match g.feed(samples, start) {
+        for (g_idx, g) in self.groups.iter_mut().enumerate() {
+            let tap = if g.prefers_pre_agc() { pre_agc } else { post_agc };
+            match g.feed(tap, start) {
                 Ok(Some(det)) => {
                     if winner
                         .as_ref()
-                        .is_none_or(|cur| det.margin() > cur.margin())
+                        .is_none_or(|(_, cur)| det.margin() > cur.margin())
                     {
-                        winner = Some(det);
+                        winner = Some((g_idx, det));
                     }
                 }
                 Ok(None) => {}
                 Err(e) => last_err = Some(e),
             }
         }
-        self.total_samples += samples.len() as u64;
+        self.total_samples += post_agc.len() as u64;
         self.stats.samples = self.total_samples;
         self.stats.invocations = self.groups.iter().map(|g| g.stats().invocations).sum();
         self.stats.cpu_s = self.groups.iter().map(|g| g.stats().cpu_s).sum();
 
-        if let Some(det) = winner {
+        if let Some((g_idx, det)) = winner {
             if let Some(last) = self.last_reported
                 && det.at_samples.saturating_sub(last) < self.refractory_samples
             {
                 log::debug!("wake manager: suppressed detection {} inside global refractory", det.id);
                 return Ok(None);
             }
+            self.prev_last_reported = self.last_reported;
             self.last_reported = Some(det.at_samples);
+            self.last_winner_group = Some(g_idx);
             self.stats.detections += 1;
             return Ok(Some(det));
         }
@@ -928,9 +1030,38 @@ impl WakeManager {
         Ok(None)
     }
 
+    /// Attempts an in-place zero-stall hot-update when both the current manager and the incoming
+    /// slots are purely `OpenVocab` sharing the same ONNX model path.
+    pub fn try_hot_update_open_vocab(&mut self, slots: &[WakeSlotSpec]) -> bool {
+        if self.groups.len() != 1 || self.groups[0].kind() != WakeEngineKind::OpenVocab {
+            return false;
+        }
+        let capped = &slots[..slots.len().min(MAX_ACTIVE_WAKE_WORDS)];
+        if !self.groups[0].try_update_phrases(capped) {
+            return false;
+        }
+        self.active_metas = capped.iter().map(|s| s.meta.clone()).collect();
+        self.last_reported = None;
+        self.prev_last_reported = None;
+        self.last_winner_group = None;
+        true
+    }
+
     pub fn set_sensitivity(&mut self, sensitivity: WakeSensitivityLevel) {
         for g in &mut self.groups {
             g.set_sensitivity(sensitivity);
+        }
+    }
+
+    pub fn set_media_playing(&mut self, playing: bool) {
+        for g in &mut self.groups {
+            g.set_media_playing(playing);
+        }
+    }
+
+    pub fn set_speech_active(&mut self, active: bool) {
+        for g in &mut self.groups {
+            g.set_speech_active(active);
         }
     }
 
@@ -939,6 +1070,31 @@ impl WakeManager {
             g.reset();
         }
         self.last_reported = None;
+        self.prev_last_reported = None;
+        self.last_winner_group = None;
+    }
+
+    /// Resets per-utterance model/window/refractory state while preserving warm PCAN ambient
+    /// noise estimates across conversation turns.
+    pub fn soft_reset(&mut self) {
+        for g in &mut self.groups {
+            g.soft_reset();
+        }
+        self.last_reported = None;
+        self.prev_last_reported = None;
+        self.last_winner_group = None;
+    }
+
+    /// Rolls back global + winning-group refractory and cool-off when an outer gate (`WakeVadGate`)
+    /// suppresses a detection so an immediate voiced retry is never deafened.
+    pub fn cancel_last_refractory(&mut self) {
+        self.last_reported = self.prev_last_reported;
+        if let Some(g_idx) = self.last_winner_group.take() {
+            if let Some(g) = self.groups.get_mut(g_idx) {
+                g.cancel_last_refractory();
+            }
+            self.stats.detections = self.stats.detections.saturating_sub(1);
+        }
     }
 
     pub fn stats(&self) -> Stats {
@@ -1872,5 +2028,65 @@ mod tests {
                 "[{id}] peak negative window mean {pk:.3} violates >=0.12 safety margin below cutoff {cut:.2}"
             );
         }
+    }
+
+    #[test]
+    fn wake_manager_emits_window_mean_and_soft_reset_and_cancel_refractory_work() {
+        let root = fixture_root();
+        let manifest = root.join("../../characters/alfred/wakeword/okay_alfred.json");
+        let wav_path = root.join("fixtures/alfred/amy_okay_alfred.wav");
+        if !manifest.is_file() || !wav_path.is_file() {
+            return;
+        }
+        let samples = wav::read_16k(&wav_path, Some(0)).unwrap();
+        let meta = inspect_mww_manifest(&manifest, true).unwrap();
+        let spec = WakeSlotSpec {
+            meta,
+            detector_cfg: DetectorConfig::default(),
+            sensitivity: WakeSensitivityLevel::Normal,
+        };
+        let mut mgr = WakeManager::from_slots(&[spec], Duration::from_secs(2)).unwrap();
+
+        let mut first = None;
+        for c in samples.chunks(320) {
+            if let Some(d) = mgr.feed(c).unwrap() {
+                first = Some(d);
+                break;
+            }
+        }
+        let first = first.expect("first detection");
+        // Detection score must strictly exceed cutoff (since SlidingWindow fires when sum > threshold)
+        // and stay <= 1.0 (window mean, never corrupted by decaying single-step prob < threshold).
+        assert!(
+            first.score > first.threshold && first.score <= 1.0,
+            "window mean score {:.3} must exceed threshold {:.3}",
+            first.score,
+            first.threshold
+        );
+
+        // Cancelling refractory allows an immediate second utterance well inside the 2s refractory.
+        mgr.cancel_last_refractory();
+        let mut second = None;
+        for c in samples.chunks(320) {
+            if let Some(d) = mgr.feed(c).unwrap() {
+                second = Some(d);
+                break;
+            }
+        }
+        assert!(
+            second.is_some(),
+            "cancel_last_refractory must allow immediate re-detection without 2s blackout"
+        );
+
+        // Soft reset clears model state while keeping frontend PCAN warm and detects cleanly again.
+        mgr.soft_reset();
+        let mut third = None;
+        for c in samples.chunks(320) {
+            if let Some(d) = mgr.feed(c).unwrap() {
+                third = Some(d);
+                break;
+            }
+        }
+        assert!(third.is_some(), "soft_reset must preserve reliable wake detection");
     }
 }

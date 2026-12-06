@@ -181,6 +181,49 @@ impl Amp {
     }
 }
 
+/// Restores `TX1 HPF Cutoff` and `TX2 HPF Cutoff` to `75Hz` on Qualcomm WCD9306/MSM8916
+/// digital codecs (e.g. Lenovo ThinkSmart View) after the capture stream has opened.
+///
+/// Mainline Linux `msm8916_wcd_digital_enable_dec()` shifts the cutoff field before comparing
+/// against an unshifted constant, unconditionally overwriting both DMIC HPFs to `150 Hz` on
+/// every capture open (attenuating adult male F0 fundamentals at 85–150 Hz). Setting `75Hz`
+/// post-open preserves full vocal fundamentals while still blocking 50/60 Hz hum and DC.
+/// Best-effort and non-fatal when running on other hardware or the desktop simulator.
+pub fn tune_capture_hpf(card: &str) {
+    #[cfg(target_os = "linux")]
+    {
+        use alsa::mixer::{Mixer, SelemChannelId, SelemId};
+        if card.is_empty() {
+            return;
+        }
+        let Ok(mixer) = Mixer::new(card, false) else {
+            return;
+        };
+        for name in ["TX1 HPF Cutoff", "TX2 HPF Cutoff"] {
+            let id = SelemId::new(name, 0);
+            let Some(selem) = mixer.find_selem(&id) else {
+                continue;
+            };
+            if !selem.is_enumerated() {
+                continue;
+            }
+            if let Ok(items) = selem.iter_enum() {
+                for (idx, item) in items.enumerate() {
+                    if item.as_deref() == Ok("75Hz") {
+                        match selem.set_enum_item(SelemChannelId::FrontLeft, idx as u32) {
+                            Ok(()) => log::info!("audio: set {card} '{name}' = 75Hz"),
+                            Err(e) => log::debug!("audio: could not set '{name}' = 75Hz: {e}"),
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = card;
+}
+
 /// The volume settings (`[audio]`).
 #[derive(Debug, Clone)]
 pub struct VolumeConfig {

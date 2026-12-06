@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use audio::CaptureFrame;
+use audio::{CaptureFrame, WakeCaptureFrame};
 
 use crate::core::{CoreEvent, MicControl, MicMode};
 
@@ -26,8 +26,12 @@ const MEDIA_BARGE_IN_GRACE_MS: u32 = 450;
 /// the user's interrupting opening words reach Gemini Live cleanly once `LocalBargeIn` fires.
 const MEDIA_BARGE_IN_PREROLL_FRAMES: usize = 16;
 /// Hangover window (ms) keeping [`WakeVadGate`] open after observed human speech so a
-/// `microWakeWord` sliding window completing at phrase end still clears the gate.
-const WAKE_VAD_HANGOVER_MS: u32 = 450;
+/// `microWakeWord` sliding window completing ~240 ms after a voiceless final plosive (`/k/`)
+/// still clears the gate without depending on trailing silence frames.
+const WAKE_VAD_HANGOVER_MS: u32 = 650;
+/// Rolling 1.0 s (50 x 20 ms) utterance peak RMS buffer used by high-confidence bypass so
+/// post-word silence (+180..+300 ms after `"Quack"`) never masks the actual wake phrase energy.
+const UTTERANCE_RMS_WINDOW_FRAMES: usize = 50;
 /// Cold-start warmup frames (3 x 20 ms = 60 ms) skipped after `new()`/`reset()` so `earshot`'s
 /// RNN hidden state settles on ambient room noise without opening the gate on step onset.
 const WAKE_VAD_WARMUP_FRAMES: u32 = 3;
@@ -97,6 +101,68 @@ impl WakeVadGate {
 
     pub fn noise_floor_dbfs(&self) -> f32 {
         self.vad.noise_floor_dbfs()
+    }
+}
+
+struct UtterancePeakRms {
+    ring: [f32; UTTERANCE_RMS_WINDOW_FRAMES],
+    next: usize,
+    len: usize,
+}
+
+impl UtterancePeakRms {
+    fn new() -> Self {
+        Self {
+            ring: [f32::NEG_INFINITY; UTTERANCE_RMS_WINDOW_FRAMES],
+            next: 0,
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, rms_dbfs: f32) {
+        self.ring[self.next] = if rms_dbfs.is_finite() {
+            rms_dbfs
+        } else {
+            f32::NEG_INFINITY
+        };
+        self.next = (self.next + 1) % UTTERANCE_RMS_WINDOW_FRAMES;
+        self.len = (self.len + 1).min(UTTERANCE_RMS_WINDOW_FRAMES);
+    }
+
+    fn peak_dbfs(&self) -> f32 {
+        self.ring[..self.len]
+            .iter()
+            .copied()
+            .fold(f32::NEG_INFINITY, f32::max)
+    }
+
+    fn clear(&mut self) {
+        self.ring.fill(f32::NEG_INFINITY);
+        self.next = 0;
+        self.len = 0;
+    }
+}
+
+trait IntoWakeFrame: Send + 'static {
+    fn into_wake_frame(self) -> WakeCaptureFrame;
+}
+
+impl IntoWakeFrame for CaptureFrame {
+    fn into_wake_frame(self) -> WakeCaptureFrame {
+        let pre_agc_samples = Arc::clone(&self.samples);
+        let pre_agc_level = self.level;
+        WakeCaptureFrame {
+            frame: self,
+            pre_agc_samples,
+            pre_agc_level,
+            coherence: 1.0,
+        }
+    }
+}
+
+impl IntoWakeFrame for WakeCaptureFrame {
+    fn into_wake_frame(self) -> WakeCaptureFrame {
+        self
     }
 }
 
@@ -204,6 +270,7 @@ pub fn spawn(
             let mut stop_was_on = false;
             let mut barge_in = MediaBargeInGuard::new();
             let mut wake_vad = WakeVadGate::new();
+            let mut utterance_rms = UtterancePeakRms::new();
             let mut last_sensitivity: Option<crate::settings::WakeSensitivity> = None;
             let mut stream_audio_ms: Option<u64> = None;
             // The last frames heard by the detector: sent after a detection, so the phrase keeps
@@ -235,6 +302,7 @@ pub fn spawn(
                             );
                             detector = Some(new_det);
                             wake_vad.reset();
+                            utterance_rms.clear();
                             recent.clear();
                         }
                         Err(e) => {
@@ -248,9 +316,10 @@ pub fn spawn(
                 }
                 if mic.take_reset() {
                     if let Some(d) = &mut detector {
-                        d.reset();
+                        d.soft_reset();
                     }
                     wake_vad.reset();
+                    utterance_rms.clear();
                 }
                 // Settings → the wake word's sensitivity: a step around the detector's own cutoff.
                 if let Some(s) = mic.take_wake_sensitivity() {
@@ -266,13 +335,14 @@ pub fn spawn(
                 }
                 // The stop words: only while the core asks for them, from a clean state each time;
                 // any of them stops.
-                let stop_on = mic.stop_listening() && mic.mode() == MicMode::Wake;
+                let mode = mic.mode();
+                let stop_on = mic.stop_listening() && mode == MicMode::Wake;
                 let mut gone = false;
                 let mut stop_fired = false;
                 if stop_on {
                     for s in &mut stop_detectors {
                         if !stop_was_on {
-                            s.reset();
+                            s.soft_reset();
                         }
                         match s.feed(&frame.samples) {
                             Ok(Some(det)) => {
@@ -293,14 +363,17 @@ pub fn spawn(
                 if stop_fired {
                     barge_in.disarm();
                     wake_vad.reset();
-                } else if mic.local_barge_in_enabled() && mic.mode() == MicMode::Wake {
+                    utterance_rms.clear();
+                } else if mic.local_barge_in_enabled() && mode == MicMode::Wake {
                     if let Some((peak_prob, sustained_ms, preroll)) = barge_in.feed(&frame) {
                         mic.set_local_barge_in(false);
                         mic.set(MicMode::Stream);
                         if let Some(d) = &mut detector {
-                            d.reset();
+                            d.soft_reset();
                         }
                         wake_vad.reset();
+                        utterance_rms.clear();
+                        stream_audio_ms = Some(0);
                         recent.clear();
                         if core
                             .send(CoreEvent::LocalBargeIn {
@@ -331,11 +404,13 @@ pub fn spawn(
                 } else {
                     barge_in.disarm();
                 }
-                match mic.mode() {
+                match mode {
                     MicMode::Wake => {
                         stream_audio_ms = None;
                         let Some(d) = &mut detector else { continue };
                         let frame_rms_dbfs = frame.level.rms_dbfs;
+                        utterance_rms.push(frame_rms_dbfs);
+                        let utterance_rms_dbfs = utterance_rms.peak_dbfs();
                         let wake_vad_open = wake_vad.feed(&frame.samples);
                         let noise_floor_dbfs = wake_vad.noise_floor_dbfs();
                         let result = d.feed(&frame.samples);
@@ -349,30 +424,35 @@ pub fn spawn(
                                     && !high_confidence_mww_bypass_with_media(
                                         det.probability,
                                         d.cutoff(),
-                                        frame_rms_dbfs,
+                                        utterance_rms_dbfs,
                                         mic.external_media_playing(),
                                     ) =>
                             {
+                                d.cancel_last_refractory();
                                 log::info!(
                                     event = "wake_vad_suppressed",
                                     id = det.name.as_str(),
                                     score = det.probability as f64,
                                     threshold = d.cutoff() as f64,
-                                    rms_dbfs = frame_rms_dbfs as f64,
+                                    rms_dbfs = utterance_rms_dbfs as f64,
+                                    frame_rms_dbfs = frame_rms_dbfs as f64,
                                     noise_floor_dbfs = noise_floor_dbfs as f64,
                                     mode = "wake";
-                                    "wake word {} suppressed by WakeVadGate (score={:.3}, thr={:.3}, rms={:.1} dBFS, floor={:.1} dBFS)",
+                                    "wake word {} suppressed by WakeVadGate (score={:.3}, thr={:.3}, utt_rms={:.1} dBFS, frame_rms={:.1} dBFS, floor={:.1} dBFS)",
                                     det.name,
                                     det.probability,
                                     d.cutoff(),
+                                    utterance_rms_dbfs,
                                     frame_rms_dbfs,
                                     noise_floor_dbfs
                                 );
                             }
                             Ok(Some(det)) => {
                                 mic.set(MicMode::Stream);
-                                d.reset();
+                                d.soft_reset();
                                 wake_vad.reset();
+                                utterance_rms.clear();
+                                stream_audio_ms = Some(0);
                                 if core.send(CoreEvent::WakeWord(det)).is_err() {
                                     break;
                                 }
@@ -395,9 +475,10 @@ pub fn spawn(
                         recent.clear();
                         if stream_audio_ms.is_none() {
                             if let Some(d) = &mut detector {
-                                d.reset();
+                                d.soft_reset();
                             }
                             wake_vad.reset();
+                            utterance_rms.clear();
                             stream_audio_ms = Some(0);
                         }
                         let frame_ms =
@@ -405,35 +486,40 @@ pub fn spawn(
                         let elapsed_ms = stream_audio_ms.unwrap_or(0).saturating_add(frame_ms);
                         stream_audio_ms = Some(elapsed_ms);
                         let frame_rms_dbfs = frame.level.rms_dbfs;
+                        utterance_rms.push(frame_rms_dbfs);
+                        let utterance_rms_dbfs = utterance_rms.peak_dbfs();
                         let wake_vad_open = wake_vad.feed(&frame.samples);
                         let noise_floor_dbfs = wake_vad.noise_floor_dbfs();
                         let mut rewake = None;
                         if let Some(d) = &mut detector {
                             match d.feed(&frame.samples) {
                                 Ok(Some(_det)) if elapsed_ms < STREAM_REWAKE_GRACE_MS => {
-                                    d.reset();
+                                    d.soft_reset();
                                 }
                                 Ok(Some(det))
                                     if !wake_vad_open
                                         && !high_confidence_mww_bypass_with_media(
                                             det.probability,
                                             d.cutoff(),
-                                            frame_rms_dbfs,
+                                            utterance_rms_dbfs,
                                             mic.external_media_playing(),
                                         ) =>
                                 {
+                                    d.cancel_last_refractory();
                                     log::info!(
                                         event = "wake_vad_suppressed",
                                         id = det.name.as_str(),
                                         score = det.probability as f64,
                                         threshold = d.cutoff() as f64,
-                                        rms_dbfs = frame_rms_dbfs as f64,
+                                        rms_dbfs = utterance_rms_dbfs as f64,
+                                        frame_rms_dbfs = frame_rms_dbfs as f64,
                                         noise_floor_dbfs = noise_floor_dbfs as f64,
                                         mode = "stream";
-                                        "stream re-wake {} suppressed by WakeVadGate (score={:.3}, thr={:.3}, rms={:.1} dBFS, floor={:.1} dBFS)",
+                                        "stream re-wake {} suppressed by WakeVadGate (score={:.3}, thr={:.3}, utt_rms={:.1} dBFS, frame_rms={:.1} dBFS, floor={:.1} dBFS)",
                                         det.name,
                                         det.probability,
                                         d.cutoff(),
+                                        utterance_rms_dbfs,
                                         frame_rms_dbfs,
                                         noise_floor_dbfs
                                     );
@@ -450,9 +536,10 @@ pub fn spawn(
                         }
                         if let Some(det) = rewake {
                             if let Some(d) = &mut detector {
-                                d.reset();
+                                d.soft_reset();
                             }
                             wake_vad.reset();
+                            utterance_rms.clear();
                             stream_audio_ms = Some(0);
                             if core.send(CoreEvent::WakeWord(det)).is_err() {
                                 break;
@@ -462,6 +549,7 @@ pub fn spawn(
                     MicMode::Enroll | MicMode::Off => {
                         stream_audio_ms = None;
                         wake_vad.reset();
+                        utterance_rms.clear();
                         recent.clear();
                     }
                 }
@@ -508,11 +596,64 @@ pub fn spawn_manager(
     )
 }
 
+/// Pluggable multi-slot wake thread consuming [`WakeCaptureFrame`] so wake detectors receive
+/// clean post-AEC3 **pre-AGC2** beamformed audio while `Core` and `WakeVadGate` receive
+/// standard AGC2-leveled [`CaptureFrame`]s.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_manager_wake(
+    frames: Receiver<WakeCaptureFrame>,
+    manager: Option<wakeword::WakeManager>,
+    stop_manager: Option<wakeword::WakeManager>,
+    snooze_manager: Option<wakeword::WakeManager>,
+    refractory: Duration,
+    mic: Arc<MicControl>,
+    core: Sender<CoreEvent>,
+    enroll_tx: Option<SyncSender<CaptureFrame>>,
+    stats: Arc<Mutex<Option<wakeword::Stats>>>,
+) -> std::io::Result<JoinHandle<()>> {
+    spawn_manager_generic(
+        frames,
+        manager,
+        stop_manager,
+        snooze_manager,
+        refractory,
+        mic,
+        core,
+        enroll_tx,
+        stats,
+    )
+}
+
 /// Pluggable multi-slot wake thread with optional dedicated `"Snooze"` quick-phrase manager
 /// armed strictly during `Phase::Ringing`.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_manager_with_snooze(
     frames: Receiver<CaptureFrame>,
+    manager: Option<wakeword::WakeManager>,
+    stop_manager: Option<wakeword::WakeManager>,
+    snooze_manager: Option<wakeword::WakeManager>,
+    refractory: Duration,
+    mic: Arc<MicControl>,
+    core: Sender<CoreEvent>,
+    enroll_tx: Option<SyncSender<CaptureFrame>>,
+    stats: Arc<Mutex<Option<wakeword::Stats>>>,
+) -> std::io::Result<JoinHandle<()>> {
+    spawn_manager_generic(
+        frames,
+        manager,
+        stop_manager,
+        snooze_manager,
+        refractory,
+        mic,
+        core,
+        enroll_tx,
+        stats,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_manager_generic<F: IntoWakeFrame>(
+    frames: Receiver<F>,
     mut manager: Option<wakeword::WakeManager>,
     mut stop_manager: Option<wakeword::WakeManager>,
     mut snooze_manager: Option<wakeword::WakeManager>,
@@ -530,49 +671,82 @@ pub fn spawn_manager_with_snooze(
             let mut snooze_was_on = false;
             let mut barge_in = MediaBargeInGuard::new();
             let mut wake_vad = WakeVadGate::new();
+            let mut utterance_rms = UtterancePeakRms::new();
             let mut stream_audio_ms: Option<u64> = None;
             let mut pre_roll_limit = manager
                 .as_ref()
                 .map_or(PRE_ROLL_FRAMES, wakeword::WakeManager::recommended_pre_roll_frames);
-            let mut recent: VecDeque<CaptureFrame> = VecDeque::with_capacity(24);
+            let mut recent: VecDeque<CaptureFrame> = VecDeque::with_capacity(pre_roll_limit.max(40));
 
-            while let Ok(frame) = frames.recv() {
+            while let Ok(raw_frame) = frames.recv() {
+                let wf = raw_frame.into_wake_frame();
+                let frame = wf.frame;
+                let wake_samples = wf.pre_agc_samples;
                 if let Some(new_snooze) = mic.take_snooze_manager() {
                     snooze_manager = Some(new_snooze);
                     snooze_was_on = false;
                 }
-                // Zero-restart atomic multi-slot hot-swap (1..=4 microWakeWord + Rustpotter slots).
+                // Zero-restart atomic multi-slot hot-swap (1..=4 microWakeWord + Rustpotter + OpenVocab slots).
                 if let Some((slots, sens)) = mic.take_wake_slots() {
                     let mut adjusted = slots;
                     for s in &mut adjusted {
                         s.sensitivity = sens;
                     }
-                    match wakeword::WakeManager::from_slots(&adjusted, refractory) {
-                        Ok(new_mgr) => {
-                            let ids: Vec<String> = new_mgr
-                                .active_metas()
-                                .into_iter()
-                                .map(|m| m.id.clone())
-                                .collect();
-                            pre_roll_limit = new_mgr.recommended_pre_roll_frames();
-                            log::info!(
-                                event = "wake_slots_switched",
-                                count = ids.len() as u64,
-                                sensitivity = sens.as_str();
-                                "wake word slots hot-swapped to [{}] (sensitivity={}, pre_roll={} frames)",
-                                ids.join(", "),
-                                sens.as_str(),
-                                pre_roll_limit
-                            );
-                            manager = Some(new_mgr);
-                            wake_vad.reset();
-                            recent.clear();
-                        }
-                        Err(e) => {
-                            log::warn!(
-                                event = "wake_slots_switch_error";
-                                "wake word multi-slot hot-swap failed: {e}"
-                            );
+                    // Fast path (<1 ms): in-place open-vocab phrase edit without reloading ONNX or stalling capture.
+                    if let Some(cur) = manager.as_mut()
+                        && cur.try_hot_update_open_vocab(&adjusted)
+                    {
+                        let ids: Vec<String> = cur
+                            .active_metas()
+                            .iter()
+                            .map(|m| m.id.clone())
+                            .collect();
+                        pre_roll_limit = cur.recommended_pre_roll_frames();
+                        log::info!(
+                            event = "wake_slots_switched",
+                            count = ids.len() as u64,
+                            sensitivity = sens.as_str();
+                            "open-vocab wake phrases hot-reloaded in place to [{}] (sensitivity={})",
+                            ids.join(", "),
+                            sens.as_str()
+                        );
+                        wake_vad.reset();
+                        utterance_rms.clear();
+                        recent.clear();
+                    } else {
+                        match wakeword::WakeManager::from_slots(&adjusted, refractory) {
+                            Ok(new_mgr) => {
+                                let ids: Vec<String> = new_mgr
+                                    .active_metas()
+                                    .iter()
+                                    .map(|m| m.id.clone())
+                                    .collect();
+                                pre_roll_limit = new_mgr.recommended_pre_roll_frames();
+                                log::info!(
+                                    event = "wake_slots_switched",
+                                    count = ids.len() as u64,
+                                    sensitivity = sens.as_str();
+                                    "wake word slots hot-swapped to [{}] (sensitivity={}, pre_roll={} frames)",
+                                    ids.join(", "),
+                                    sens.as_str(),
+                                    pre_roll_limit
+                                );
+                                // Drop replaced manager off-thread so worker join never stalls 20 ms capture.
+                                if let Some(old_mgr) = manager.replace(new_mgr) {
+                                    let _ = std::thread::Builder::new()
+                                        .name("wake-retire".into())
+                                        .spawn(move || drop(old_mgr));
+                                }
+                                wake_vad.reset();
+                                utterance_rms.clear();
+                                recent.clear();
+                            }
+                            Err(e) => {
+                                log::warn!(
+                                    event = "wake_slots_switch_error";
+                                    "wake word multi-slot hot-swap failed: {e}"
+                                );
+                            }
                         }
                     }
                 }
@@ -591,6 +765,7 @@ pub fn spawn_manager_with_snooze(
                                 pre_roll_limit = new_mgr.recommended_pre_roll_frames();
                                 manager = Some(new_mgr);
                                 wake_vad.reset();
+                                utterance_rms.clear();
                                 recent.clear();
                             }
                             Err(e) => log::warn!("single wake swap failed: {e}"),
@@ -599,9 +774,10 @@ pub fn spawn_manager_with_snooze(
                 }
                 if mic.take_reset() {
                     if let Some(m) = &mut manager {
-                        m.reset();
+                        m.soft_reset();
                     }
                     wake_vad.reset();
+                    utterance_rms.clear();
                 }
                 if let Some(level) = mic.take_wake_sensitivity_level() {
                     if let Some(m) = &mut manager {
@@ -626,6 +802,7 @@ pub fn spawn_manager_with_snooze(
                 }
 
                 let mode = mic.mode();
+                let external_media_playing = mic.external_media_playing();
                 let stop_on = mic.stop_listening() && mode == MicMode::Wake;
                 let snooze_on = mic.snooze_listening() && mode == MicMode::Wake;
                 match mode {
@@ -636,21 +813,24 @@ pub fn spawn_manager_with_snooze(
                         recent.clear();
                         if stream_audio_ms.is_none() {
                             if let Some(m) = &mut manager {
-                                m.reset();
+                                m.soft_reset();
                             }
                             wake_vad.reset();
+                            utterance_rms.clear();
                             stream_audio_ms = Some(0);
                         }
                     }
                     MicMode::Enroll | MicMode::Off => {
                         stream_audio_ms = None;
                         wake_vad.reset();
+                        utterance_rms.clear();
                     }
                 }
                 let run_wake_vad = matches!(mode, MicMode::Wake | MicMode::Stream)
                     && (manager.is_some() || stop_on);
                 let wake_vad_open = if run_wake_vad {
                     let open = wake_vad.feed(&frame.samples);
+                    utterance_rms.push(frame.level.rms_dbfs);
                     if mode == MicMode::Wake && frame.index % 10 == 0 {
                         mic.set_ambient_noise_floor_dbfs(wake_vad.noise_floor_dbfs());
                     }
@@ -666,10 +846,13 @@ pub fn spawn_manager_with_snooze(
                 if stop_on {
                     if let Some(sm) = &mut stop_manager {
                         if !stop_was_on {
-                            sm.reset();
+                            sm.soft_reset();
                         }
+                        sm.set_media_playing(external_media_playing);
+                        sm.set_speech_active(wake_vad_open);
                         match sm.feed(&frame.samples) {
                             Ok(Some(det)) if !wake_vad_open => {
+                                sm.cancel_last_refractory();
                                 log::debug!(
                                     event = "stop_vad_suppressed",
                                     id = det.id.as_str(),
@@ -680,7 +863,6 @@ pub fn spawn_manager_with_snooze(
                                     det.id,
                                     WAKE_VAD_HANGOVER_MS
                                 );
-                                sm.reset();
                             }
                             Ok(Some(det)) => {
                                 stop_fired = true;
@@ -708,8 +890,10 @@ pub fn spawn_manager_with_snooze(
                 if snooze_on && !stop_fired {
                     if let Some(snz) = &mut snooze_manager {
                         if !snooze_was_on {
-                            snz.reset();
+                            snz.soft_reset();
                         }
+                        snz.set_media_playing(external_media_playing);
+                        snz.set_speech_active(wake_vad_open);
                         match snz.feed(&frame.samples) {
                             Ok(Some(det)) => {
                                 snooze_fired = true;
@@ -736,19 +920,22 @@ pub fn spawn_manager_with_snooze(
                 if stop_fired || snooze_fired {
                     barge_in.disarm();
                     wake_vad.reset();
+                    utterance_rms.clear();
                     if let Some(m) = &mut manager {
-                        m.reset();
+                        m.soft_reset();
                     }
                     recent.clear();
                 } else {
-                    if mic.local_barge_in_enabled() && mic.mode() == MicMode::Wake {
+                    if mic.local_barge_in_enabled() && mode == MicMode::Wake {
                         if let Some((peak_prob, sustained_ms, preroll)) = barge_in.feed(&frame) {
                             mic.set_local_barge_in(false);
                             mic.set(MicMode::Stream);
                             if let Some(m) = &mut manager {
-                                m.reset();
+                                m.soft_reset();
                             }
                             wake_vad.reset();
+                            utterance_rms.clear();
+                            stream_audio_ms = Some(0);
                             recent.clear();
                             if core
                                 .send(CoreEvent::LocalBargeIn {
@@ -780,12 +967,15 @@ pub fn spawn_manager_with_snooze(
                         barge_in.disarm();
                     }
                     let frame_rms_dbfs = frame.level.rms_dbfs;
+                    let utterance_rms_dbfs = utterance_rms.peak_dbfs();
                     let noise_floor_dbfs = wake_vad.noise_floor_dbfs();
-                    match mic.mode() {
+                    match mode {
                         MicMode::Wake => {
                             stream_audio_ms = None;
                             let Some(m) = &mut manager else { continue };
-                            let result = m.feed(&frame.samples);
+                            m.set_media_playing(external_media_playing);
+                            m.set_speech_active(wake_vad_open);
+                            let result = m.feed_with_taps(&frame.samples, &wake_samples);
                             recent.push_back(frame);
                             while recent.len() > pre_roll_limit {
                                 recent.pop_front();
@@ -797,31 +987,36 @@ pub fn spawn_manager_with_snooze(
                                         && !high_confidence_mww_bypass_with_media(
                                             det.score,
                                             det.threshold,
-                                            frame_rms_dbfs,
-                                            mic.external_media_playing(),
+                                            utterance_rms_dbfs,
+                                            external_media_playing,
                                         ) =>
                                 {
+                                    m.cancel_last_refractory();
                                     log::info!(
                                         event = "wake_vad_suppressed",
                                         id = det.id.as_str(),
                                         engine = det.engine.as_str(),
                                         score = det.score as f64,
                                         threshold = det.threshold as f64,
-                                        rms_dbfs = frame_rms_dbfs as f64,
+                                        rms_dbfs = utterance_rms_dbfs as f64,
+                                        frame_rms_dbfs = frame_rms_dbfs as f64,
                                         noise_floor_dbfs = noise_floor_dbfs as f64,
                                         mode = "wake";
-                                        "wake word {} suppressed by WakeVadGate (score={:.3}, thr={:.3}, rms={:.1} dBFS, floor={:.1} dBFS)",
+                                        "wake word {} suppressed by WakeVadGate (score={:.3}, thr={:.3}, utt_rms={:.1} dBFS, frame_rms={:.1} dBFS, floor={:.1} dBFS)",
                                         det.id,
                                         det.score,
                                         det.threshold,
+                                        utterance_rms_dbfs,
                                         frame_rms_dbfs,
                                         noise_floor_dbfs
                                     );
                                 }
                                 Ok(Some(det)) => {
                                     mic.set(MicMode::Stream);
-                                    m.reset();
+                                    m.soft_reset();
                                     wake_vad.reset();
+                                    utterance_rms.clear();
+                                    stream_audio_ms = Some(0);
                                     if core.send(CoreEvent::QuackWakeDetected(det)).is_err() {
                                         break;
                                     }
@@ -848,9 +1043,11 @@ pub fn spawn_manager_with_snooze(
                             stream_audio_ms = Some(elapsed_ms);
                             let mut rewake = None;
                             if let Some(m) = &mut manager {
-                                match m.feed(&frame.samples) {
+                                m.set_media_playing(external_media_playing);
+                                m.set_speech_active(wake_vad_open);
+                                match m.feed_with_taps(&frame.samples, &wake_samples) {
                                     Ok(Some(_det)) if elapsed_ms < STREAM_REWAKE_GRACE_MS => {
-                                        m.reset();
+                                        m.soft_reset();
                                     }
                                     Ok(Some(det))
                                         if det.engine == wakeword::WakeEngineKind::MicroWakeWord
@@ -858,23 +1055,26 @@ pub fn spawn_manager_with_snooze(
                                             && !high_confidence_mww_bypass_with_media(
                                                 det.score,
                                                 det.threshold,
-                                                frame_rms_dbfs,
-                                                mic.external_media_playing(),
+                                                utterance_rms_dbfs,
+                                                external_media_playing,
                                             ) =>
                                     {
+                                        m.cancel_last_refractory();
                                         log::info!(
                                             event = "wake_vad_suppressed",
                                             id = det.id.as_str(),
                                             engine = det.engine.as_str(),
                                             score = det.score as f64,
                                             threshold = det.threshold as f64,
-                                            rms_dbfs = frame_rms_dbfs as f64,
+                                            rms_dbfs = utterance_rms_dbfs as f64,
+                                            frame_rms_dbfs = frame_rms_dbfs as f64,
                                             noise_floor_dbfs = noise_floor_dbfs as f64,
                                             mode = "stream";
-                                            "stream re-wake {} suppressed by WakeVadGate (score={:.3}, thr={:.3}, rms={:.1} dBFS, floor={:.1} dBFS)",
+                                            "stream re-wake {} suppressed by WakeVadGate (score={:.3}, thr={:.3}, utt_rms={:.1} dBFS, frame_rms={:.1} dBFS, floor={:.1} dBFS)",
                                             det.id,
                                             det.score,
                                             det.threshold,
+                                            utterance_rms_dbfs,
                                             frame_rms_dbfs,
                                             noise_floor_dbfs
                                         );
@@ -891,9 +1091,10 @@ pub fn spawn_manager_with_snooze(
                             }
                             if let Some(det) = rewake {
                                 if let Some(m) = &mut manager {
-                                    m.reset();
+                                    m.soft_reset();
                                 }
                                 wake_vad.reset();
+                                utterance_rms.clear();
                                 stream_audio_ms = Some(0);
                                 if core.send(CoreEvent::QuackWakeDetected(det)).is_err() {
                                     break;
@@ -903,6 +1104,7 @@ pub fn spawn_manager_with_snooze(
                         MicMode::Enroll => {
                             stream_audio_ms = None;
                             wake_vad.reset();
+                            utterance_rms.clear();
                             recent.clear();
                             if let Some(tx) = &enroll_tx {
                                 // Never block capture thread during enrollment.
@@ -912,6 +1114,7 @@ pub fn spawn_manager_with_snooze(
                         MicMode::Off => {
                             stream_audio_ms = None;
                             wake_vad.reset();
+                            utterance_rms.clear();
                             recent.clear();
                         }
                     }
@@ -1167,17 +1370,17 @@ mod tests {
         }
         assert!(opened && gate.is_open(), "WakeVadGate must open on active human speech");
 
-        // Silence frames drain earshot's 1-2 frame GRU decay plus the 450 ms hangover cleanly.
+        // Silence frames drain earshot's 1-2 frame GRU decay plus the 650 ms hangover cleanly.
         let silence = [0i16; audio::FRAME_SAMPLES];
         let mut closed_at_ms = None;
-        for step in 1..=35 {
+        for step in 1..=45 {
             if !gate.feed(&silence) && closed_at_ms.is_none() {
                 closed_at_ms = Some(step * 20);
             }
         }
         assert!(
-            closed_at_ms.is_some_and(|ms| (440..=520).contains(&ms)),
-            "expected WakeVadGate hangover near 450 ms, closed at {closed_at_ms:?} ms"
+            closed_at_ms.is_some_and(|ms| (640..=740).contains(&ms)),
+            "expected WakeVadGate hangover near 650 ms, closed at {closed_at_ms:?} ms"
         );
         assert!(!gate.is_open(), "WakeVadGate must remain closed after hangover drains");
     }
@@ -1652,5 +1855,28 @@ mod tests {
                 .any(|e| matches!(e, CoreEvent::QuackWakeDetected(_))),
             "voiced retry immediately after WakeVadGate noise suppression must wake without 1s cooldown"
         );
+    }
+
+    #[test]
+    fn utterance_peak_rms_preserves_phrase_energy_across_trailing_silence() {
+        let mut utt = UtterancePeakRms::new();
+        // Utterance peaks at -44.0 dBFS, followed by 300 ms (15 frames) of -58 dBFS silence
+        // while the MWW sliding window completes.
+        utt.push(-44.0);
+        for _ in 0..15 {
+            utt.push(-58.0);
+        }
+        assert!(
+            (utt.peak_dbfs() - (-44.0)).abs() < 1e-3,
+            "peak must retain -44 dBFS utterance energy, got {}",
+            utt.peak_dbfs()
+        );
+        assert!(high_confidence_mww_bypass(0.90, 0.82, utt.peak_dbfs()));
+        assert!(!high_confidence_mww_bypass(0.90, 0.82, -58.0));
+        // After 50 frames (1.0 s) of silence, the old utterance peak ages out cleanly.
+        for _ in 0..50 {
+            utt.push(-58.0);
+        }
+        assert!((utt.peak_dbfs() - (-58.0)).abs() < 1e-3);
     }
 }

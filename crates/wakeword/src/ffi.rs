@@ -43,6 +43,7 @@ unsafe extern "C" {
         prob: *mut u8,
     ) -> i32;
     pub fn mww_reset(h: *mut MwwHandle) -> i32;
+    pub fn mww_soft_reset(h: *mut MwwHandle) -> i32;
     pub fn mww_arena_used(h: *mut MwwHandle) -> usize;
     pub fn mww_stride(h: *mut MwwHandle) -> i32;
     pub fn mww_free(h: *mut MwwHandle);

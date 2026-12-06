@@ -6,10 +6,12 @@
 
 use crate::apm::{Aec3, AecRefBus, Agc};
 use crate::backend::Capture;
+use crate::beamform::DualMicBeamformer;
 use crate::stats::{StatsShared, thread_cpu_seconds, try_realtime};
 use crate::wav::pick_frame;
 use crate::{
-    AudioEvent, CaptureFrame, ChannelPick, EventSink, FRAME_SAMPLES, Level, Recorder, lock,
+    AudioEvent, CaptureFrame, ChannelPick, EventSink, FRAME_SAMPLES, Level, Recorder,
+    WakeCaptureFrame, lock,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
@@ -18,6 +20,7 @@ use std::time::{Duration, Instant};
 
 pub(crate) struct CaptureShared {
     subscribers: Mutex<Vec<SyncSender<CaptureFrame>>>,
+    wake_subscribers: Mutex<Vec<SyncSender<WakeCaptureFrame>>>,
     /// File backend in non-real-time mode: wait (up to 1 s) for room instead of dropping.
     patient: bool,
 }
@@ -26,6 +29,7 @@ impl CaptureShared {
     pub fn new(patient: bool) -> Self {
         Self {
             subscribers: Mutex::new(Vec::new()),
+            wake_subscribers: Mutex::new(Vec::new()),
             patient,
         }
     }
@@ -36,42 +40,76 @@ impl CaptureShared {
         rx
     }
 
+    pub fn subscribe_wake(&self, capacity: usize) -> Receiver<WakeCaptureFrame> {
+        let (tx, rx) = sync_channel(capacity);
+        lock(&self.wake_subscribers).push(tx);
+        rx
+    }
+
     /// Sends to every subscriber; returns how many frames were dropped.
-    fn fan_out(&self, frame: &CaptureFrame, stop: &AtomicBool) -> u64 {
+    fn fan_out(&self, wake_frame: &WakeCaptureFrame, stop: &AtomicBool) -> u64 {
+        let frame = &wake_frame.frame;
         if self.patient && frame.index == 0 {
             // Deterministic mode: the first frame waits (up to 1 s) for a subscriber, so a
             // test that subscribes right after `start` sees the capture from its first sample.
             let deadline = Instant::now() + Duration::from_secs(1);
             while lock(&self.subscribers).is_empty()
+                && lock(&self.wake_subscribers).is_empty()
                 && Instant::now() < deadline
                 && !stop.load(Ordering::Relaxed)
             {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
-        let mut subs = lock(&self.subscribers);
         let mut dropped = 0;
-        subs.retain(|tx| {
-            let mut item = frame.clone();
-            let deadline = Instant::now() + Duration::from_secs(1);
-            loop {
-                match tx.try_send(item) {
-                    Ok(()) => return true,
-                    Err(TrySendError::Disconnected(_)) => return false,
-                    Err(TrySendError::Full(back)) => {
-                        if !self.patient
-                            || Instant::now() >= deadline
-                            || stop.load(Ordering::Relaxed)
-                        {
-                            dropped += 1;
-                            return true;
+        {
+            let mut subs = lock(&self.subscribers);
+            subs.retain(|tx| {
+                let mut item = frame.clone();
+                let deadline = Instant::now() + Duration::from_secs(1);
+                loop {
+                    match tx.try_send(item) {
+                        Ok(()) => return true,
+                        Err(TrySendError::Disconnected(_)) => return false,
+                        Err(TrySendError::Full(back)) => {
+                            if !self.patient
+                                || Instant::now() >= deadline
+                                || stop.load(Ordering::Relaxed)
+                            {
+                                dropped += 1;
+                                return true;
+                            }
+                            item = back;
+                            std::thread::sleep(Duration::from_millis(1));
                         }
-                        item = back;
-                        std::thread::sleep(Duration::from_millis(1));
                     }
                 }
-            }
-        });
+            });
+        }
+        {
+            let mut wsubs = lock(&self.wake_subscribers);
+            wsubs.retain(|tx| {
+                let mut item = wake_frame.clone();
+                let deadline = Instant::now() + Duration::from_secs(1);
+                loop {
+                    match tx.try_send(item) {
+                        Ok(()) => return true,
+                        Err(TrySendError::Disconnected(_)) => return false,
+                        Err(TrySendError::Full(back)) => {
+                            if !self.patient
+                                || Instant::now() >= deadline
+                                || stop.load(Ordering::Relaxed)
+                            {
+                                dropped += 1;
+                                return true;
+                            }
+                            item = back;
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    }
+                }
+            });
+        }
         dropped
     }
 }
@@ -215,7 +253,8 @@ fn capture_loop(
     let mut buf = vec![0i16; be.period_frames() * ch];
     let mut decimator =
         (cap_rate != crate::CAPTURE_RATE).then(|| crate::apm::Decimator48To16::new(cap_rate));
-    let mut chunks = Rechunker::new(if decimator.is_some() {
+    let mut beamformer = (cfg.pick == ChannelPick::Beamform).then(|| DualMicBeamformer::new(cap_rate));
+    let mut chunks = Rechunker::new(if decimator.is_some() || beamformer.is_some() {
         ChannelPick::Left
     } else {
         cfg.pick
@@ -237,7 +276,24 @@ fn capture_loop(
         {
             us.process_capture_48k(&buf, ch);
         }
-        if let Some(dec) = decimator.as_mut() {
+        let coherence = if let Some(bf) = beamformer.as_mut() {
+            picked_raw.clear();
+            bf.process_interleaved(&buf, ch, &mut picked_raw);
+            if let Some(dec) = decimator.as_mut() {
+                dec_f32.clear();
+                dec.push_interleaved(&picked_raw, 1, &mut dec_f32);
+                dec_i16.clear();
+                dec_i16.extend(
+                    dec_f32
+                        .iter()
+                        .map(|&s| (s * 32768.0).round().clamp(-32768.0, 32767.0) as i16),
+                );
+                chunks.push(&dec_i16, 1);
+            } else {
+                chunks.push(&picked_raw, 1);
+            }
+            bf.last_coherence()
+        } else if let Some(dec) = decimator.as_mut() {
             picked_raw.clear();
             picked_raw.extend(buf.chunks_exact(ch.max(1)).map(|f| pick_frame(f, cfg.pick)));
             dec_f32.clear();
@@ -249,9 +305,11 @@ fn capture_loop(
                     .map(|&s| (s * 32768.0).round().clamp(-32768.0, 32767.0) as i16),
             );
             chunks.push(&dec_i16, 1);
+            1.0
         } else {
             chunks.push(&buf, ch);
-        }
+            1.0
+        };
         while let Some(mut samples) = chunks.next_frame() {
             if let Some(i) = inject.as_mut() {
                 i.replace(&mut samples);
@@ -259,6 +317,13 @@ fn capture_loop(
             if let Some((aec, bus)) = cfg.aec.as_mut() {
                 aec.process_if_active(&mut samples, bus)?;
             }
+            let (pre_agc_samples, pre_agc_level) = if cfg.agc.is_some() {
+                let pre: Arc<[i16]> = Arc::from(samples.as_slice());
+                let lvl = Level::of(&pre);
+                (Some(pre), lvl)
+            } else {
+                (None, Level::default())
+            };
             if let Some(agc) = cfg.agc.as_mut() {
                 agc.process(&mut samples)?;
             }
@@ -266,13 +331,24 @@ fn capture_loop(
             if let Some(r) = recorder {
                 r.tap(&samples);
             }
+            let samples_arc: Arc<[i16]> = Arc::from(samples);
             let frame = CaptureFrame {
-                samples: Arc::from(samples),
+                samples: Arc::clone(&samples_arc),
                 index,
                 level,
             };
+            let wake_frame = WakeCaptureFrame {
+                pre_agc_samples: pre_agc_samples.unwrap_or(samples_arc),
+                pre_agc_level: if cfg.agc.is_some() {
+                    pre_agc_level
+                } else {
+                    level
+                },
+                coherence,
+                frame,
+            };
             index += 1;
-            dropped_total += shared.fan_out(&frame, stop);
+            dropped_total += shared.fan_out(&wake_frame, stop);
             stats.capture_frames.store(index, Ordering::Relaxed);
             stats
                 .capture_dropped

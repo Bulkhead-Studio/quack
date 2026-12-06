@@ -79,22 +79,23 @@ impl SlidingWindow {
         self.probs.len()
     }
 
-    /// Adds one probability; returns true on a detection.
-    pub fn push(&mut self, p: u8) -> bool {
+    /// Adds one probability; returns `Some(window_mean)` in `0..=1` on a detection.
+    pub fn push(&mut self, p: u8) -> Option<f32> {
         // As ESPHome: the probability is always stored, the rule is only checked out of cool-off.
         self.probs[self.next] = p;
         self.next = (self.next + 1) % self.probs.len();
         if self.ignore > 0 {
             self.ignore -= 1;
-            return false;
+            return None;
         }
         let sum: u32 = self.probs.iter().map(|&x| x as u32).sum();
         self.peak_sum = self.peak_sum.max(sum);
         if sum > self.threshold {
+            let mean = sum as f32 / (self.probs.len() as f32 * 255.0);
             self.probs.fill(0);
             self.ignore = self.cooloff;
             self.peak = 0;
-            return true;
+            return Some(mean);
         }
         if sum >= self.near_floor {
             self.peak = self.peak.max(sum);
@@ -102,7 +103,13 @@ impl SlidingWindow {
             self.near = Some(self.peak as f32 / (self.probs.len() as f32 * 255.0));
             self.peak = 0;
         }
-        false
+        None
+    }
+
+    /// Clears cool-off after an outer gate suppressed a detection so an immediate voiced retry
+    /// is not deafened for the 1.0 s cool-off window.
+    pub fn cancel_last_cooloff(&mut self) {
+        self.ignore = 0;
     }
 
     /// Empty window, cool-off restarted (as at start).
@@ -121,6 +128,7 @@ pub(crate) struct Rules {
     pub window: SlidingWindow,
     refractory_samples: u64,
     last: Option<u64>,
+    prev_last: Option<u64>,
 }
 
 impl Rules {
@@ -129,22 +137,29 @@ impl Rules {
             window,
             refractory_samples,
             last: None,
+            prev_last: None,
         }
     }
 
-    /// One probability at `at_samples`; true when a detection is reported.
-    pub fn push(&mut self, p: u8, at_samples: u64) -> bool {
-        if !self.window.push(p) {
-            return false;
-        }
+    /// One probability at `at_samples`; returns `Some(window_mean)` when a detection is reported.
+    pub fn push(&mut self, p: u8, at_samples: u64) -> Option<f32> {
+        let mean = self.window.push(p)?;
         if let Some(last) = self.last {
             if at_samples.saturating_sub(last) < self.refractory_samples {
                 log::debug!("wake word detection inside the refractory period, not reported");
-                return false;
+                return None;
             }
         }
+        self.prev_last = self.last;
         self.last = Some(at_samples);
-        true
+        Some(mean)
+    }
+
+    /// Rolls back the refractory timestamp and window cool-off when an outer gate rejects a
+    /// detection, preventing suppressed noise bursts from deafening an immediate retry.
+    pub fn cancel_last_refractory(&mut self) {
+        self.last = self.prev_last;
+        self.window.cancel_last_cooloff();
     }
 
     /// Clears the window, restarts the cool-off and forgets the last reported detection: the
@@ -154,6 +169,7 @@ impl Rules {
     pub fn reset(&mut self) {
         self.window.reset();
         self.last = None;
+        self.prev_last = None;
     }
 }
 
@@ -164,7 +180,7 @@ mod tests {
     fn a_near_miss_is_reported_once_with_its_peak() {
         let mut w = SlidingWindow::new(0.99, 2, 0);
         for p in [0, 240, 245, 10, 0] {
-            assert!(!w.push(p));
+            assert!(w.push(p).is_none());
         }
         let m = w.take_near().expect("near miss");
         assert!((m - 242.5 / 255.0).abs() < 1e-3, "{m}");
@@ -181,21 +197,36 @@ mod tests {
     fn needs_a_full_window_above_cutoff() {
         let mut w = SlidingWindow::new(0.97, 5, 0); // threshold 247 * 5 = 1235
         for _ in 0..4 {
-            assert!(!w.push(255));
+            assert!(w.push(255).is_none());
         }
-        assert!(w.push(255)); // 1275 > 1235
+        assert_eq!(w.push(255), Some(1.0)); // 1275 > 1235
+    }
+
+    #[test]
+    fn push_returns_sliding_window_mean_not_last_step_probability() {
+        // Cutoff 0.70 -> round(0.70 * 255) = 179; 179 * 4 = 716.
+        // Inputs [180, 180, 180, 255] have sum 795 -> mean 795 / (4 * 255) = 0.7794,
+        // NOT the trailing single-step 255 / 255 = 1.000.
+        let mut w = SlidingWindow::new(0.70, 4, 0);
+        for p in [180, 180, 180] {
+            assert!(w.push(p).is_none());
+        }
+        let mean = w.push(255).expect("window should fire");
+        let want = 795.0 / (4.0 * 255.0);
+        assert!((mean - want).abs() < 1e-4, "got {mean}, want {want}");
+        assert!(mean < 0.80, "must not inflate score to last-step 1.0");
     }
 
     #[test]
     fn one_low_value_blocks_detection() {
         let mut w = SlidingWindow::new(0.97, 5, 0);
         for p in [255, 255, 255, 255, 200] {
-            assert!(!w.push(p)); // 1220 <= 1235
+            assert!(w.push(p).is_none()); // 1220 <= 1235
         }
         for _ in 0..4 {
-            assert!(!w.push(255)); // the 200 is still inside the window
+            assert!(w.push(255).is_none()); // the 200 is still inside the window
         }
-        assert!(w.push(255)); // 200 dropped out: 1275
+        assert!(w.push(255).is_some()); // 200 dropped out: 1275
     }
 
     #[test]
@@ -203,29 +234,29 @@ mod tests {
         // 0.96 x 5: 245 * 5 = 1225; five values of 240 (1200) are a near miss only.
         let mut w = SlidingWindow::new(0.96, 5, 0);
         for _ in 0..5 {
-            assert!(!w.push(240));
+            assert!(w.push(240).is_none());
         }
         // 0.92 x 5: 235 * 5 = 1175: the same values now detect, without refilling the window.
         w.set_cutoff(0.92);
-        assert!(w.push(240));
+        assert!(w.push(240).is_some());
         // Back up: 0.98 x 5 = 250 * 5 = 1250, and 240s stay under it.
         w.set_cutoff(0.98);
         for _ in 0..5 {
-            assert!(!w.push(240));
+            assert!(w.push(240).is_none());
         }
     }
 
     #[test]
     fn exact_threshold_is_not_enough() {
         let mut w = SlidingWindow::new(1.0, 2, 0);
-        assert!(!w.push(255));
-        assert!(!w.push(255)); // 510 is not > 510
+        assert!(w.push(255).is_none());
+        assert!(w.push(255).is_none()); // 510 is not > 510
     }
 
     #[test]
     fn cool_off_at_start_and_after_detection() {
         let mut w = SlidingWindow::new(0.5, 3, 2);
-        let got: Vec<bool> = (0..7).map(|_| w.push(255)).collect();
+        let got: Vec<bool> = (0..7).map(|_| w.push(255).is_some()).collect();
         // 2 ignored (but recorded), then the full window detects; cleared, 2 ignored again.
         let want = [false, false, true, false, false, true, false];
         assert_eq!(got, want);
@@ -238,7 +269,7 @@ mod tests {
             w.push(255);
         }
         w.reset();
-        let got: Vec<bool> = (0..5).map(|_| w.push(255)).collect();
+        let got: Vec<bool> = (0..5).map(|_| w.push(255).is_some()).collect();
         assert_eq!(got, [false, false, true, false, false]);
     }
 
@@ -255,8 +286,8 @@ mod tests {
         for _ in 0..4 {
             w.push(245);
         }
-        assert!(!w.push(245)); // 1225 is not > 1225
-        assert!(w.push(246));
+        assert!(w.push(245).is_none()); // 1225 is not > 1225
+        assert!(w.push(246).is_some());
     }
 
     #[test]
@@ -264,29 +295,43 @@ mod tests {
         // Window of 1, no cool-off: every 255 is a window detection. Invocations every 30 ms.
         let step = 480u64; // samples per invocation (stride 3 x 10 ms)
         let mut r = Rules::new(SlidingWindow::new(0.5, 1, 0), 2 * 16_000);
-        assert!(r.push(255, 0));
+        assert!(r.push(255, 0).is_some());
         // 0.5 s later: suppressed.
-        assert!(!r.push(255, 8_000));
+        assert!(r.push(255, 8_000).is_none());
         // Still inside 2 s of the reported one (suppressed ones do not extend it).
-        assert!(!r.push(255, 31_999 - step));
-        assert!(r.push(255, 32_000));
+        assert!(r.push(255, 31_999 - step).is_none());
+        assert!(r.push(255, 32_000).is_some());
+    }
+
+    #[test]
+    fn cancel_last_refractory_clears_cooloff_and_restores_prior_timestamp() {
+        let mut r = Rules::new(SlidingWindow::new(0.5, 1, 33), 2 * 16_000);
+        // Drain initial cool-off (33 invocations).
+        for i in 0..33 {
+            assert!(r.push(0, i * 480).is_none());
+        }
+        // Suppressed noise detection at t = 20_000 samples.
+        assert!(r.push(255, 20_000).is_some());
+        r.cancel_last_refractory();
+        // Immediate real speech 100 ms later (t = 21_600) must fire without 1s cool-off or 2s refractory.
+        assert!(r.push(255, 21_600).is_some());
     }
 
     #[test]
     fn reset_clears_the_refractory() {
         let mut r = Rules::new(SlidingWindow::new(0.5, 1, 0), 2 * 16_000);
-        assert!(r.push(255, 0));
+        assert!(r.push(255, 0).is_some());
         r.reset();
         // 0.5 s later, after a reset: a new listening period, reported.
-        assert!(r.push(255, 8_000));
+        assert!(r.push(255, 8_000).is_some());
         // Without a reset the refractory applies again.
-        assert!(!r.push(255, 16_000));
+        assert!(r.push(255, 16_000).is_none());
     }
 
     #[test]
     fn no_refractory_reports_both() {
         let mut r = Rules::new(SlidingWindow::new(0.5, 1, 0), 0);
-        assert!(r.push(255, 0));
-        assert!(r.push(255, 8_000));
+        assert!(r.push(255, 0).is_some());
+        assert!(r.push(255, 8_000).is_some());
     }
 }

@@ -20,7 +20,7 @@
 //! - `s(n)` is optional near-end human speech (double-talk), and
 //! - `v(n)` is seeded ambient room / DMIC noise at `noise_dbfs`.
 
-use crate::apm::FIR3_TAPS;
+use crate::apm::{FIR3_TAPS, FIR3_TAPS_LEN};
 use crate::{CAPTURE_RATE, OUTPUT_CHANNELS};
 use serde::{Deserialize, Serialize};
 use std::f32::consts::PI;
@@ -183,12 +183,12 @@ impl Rng64 {
 
 /// Stateful 48 kHz interleaved stereo (or mono) to 16 kHz mono anti-aliased 3:1 FIR downmixer.
 ///
-/// Reuses the exact 15-tap Hamming-windowed sinc kernel (`fc ≈ 6.48 kHz`) from
+/// Reuses the exact 63-tap Kaiser-windowed linear-phase kernel (`fc = 7.7 kHz @ 48 kHz`) from
 /// [`crate::Decimator48To16`] so simulated room echo and the production AEC3 reference path share
 /// identical passband and group-delay characteristics.
 #[derive(Debug, Clone)]
 pub struct Downmixer48To16 {
-    ring: [f32; 15],
+    ring: [f32; FIR3_TAPS_LEN],
     pos: usize,
     phase: usize,
 }
@@ -202,7 +202,7 @@ impl Default for Downmixer48To16 {
 impl Downmixer48To16 {
     pub fn new() -> Self {
         Self {
-            ring: [0.0; 15],
+            ring: [0.0; FIR3_TAPS_LEN],
             pos: 0,
             phase: 0,
         }
@@ -229,13 +229,13 @@ impl Downmixer48To16 {
                 frame[0] as f32 / 32768.0
             };
             self.ring[self.pos] = mono;
-            self.pos = (self.pos + 1) % 15;
+            self.pos = (self.pos + 1) % FIR3_TAPS_LEN;
             self.phase += 1;
             if self.phase == 3 {
                 self.phase = 0;
                 let mut acc = 0.0f32;
                 for (k, &w) in FIR3_TAPS.iter().enumerate() {
-                    acc += self.ring[(self.pos + k) % 15] * w;
+                    acc += self.ring[(self.pos + k) % FIR3_TAPS_LEN] * w;
                 }
                 out.push(f32_to_i16(acc));
             }

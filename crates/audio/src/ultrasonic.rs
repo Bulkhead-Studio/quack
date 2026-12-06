@@ -63,6 +63,9 @@ pub struct UltrasonicConfig {
     pub hold_ms: u32,
     /// Exponential moving average rate for empty-room baseline updates (default `0.03`).
     pub baseline_alpha: f32,
+    /// Whether emission/detection starts active immediately on creation (default `true`;
+    /// production `quack` passes `false` so boot emits zero chirps before settings apply).
+    pub start_active: bool,
 }
 
 impl Default for UltrasonicConfig {
@@ -80,6 +83,7 @@ impl Default for UltrasonicConfig {
             confirm_frames: 2,
             hold_ms: 4_000,
             baseline_alpha: 0.03,
+            start_active: true,
         }
     }
 }
@@ -686,9 +690,10 @@ impl TxState {
 
 impl UltrasonicShared {
     pub fn new(config: UltrasonicConfig, capture_rate: u32) -> Self {
+        let start_active = config.start_active;
         let sanitized = config.sanitized();
         Self {
-            active: AtomicBool::new(true),
+            active: AtomicBool::new(start_active),
             capture_rate,
             tx: Mutex::new(TxState::new(sanitized.clone())),
             rx: Mutex::new(UltrasonicDetector::new(sanitized)),

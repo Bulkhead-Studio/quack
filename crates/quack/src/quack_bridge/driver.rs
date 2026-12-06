@@ -753,7 +753,10 @@ impl QuackUiDriver {
         let active_wakes = self.controller.active_wake_models();
         let sensitivity = self.controller.wake_sensitivity_level();
         let wake_key = (
-            active_wakes.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+            active_wakes
+                .iter()
+                .map(|m| format!("{}:{}:{}", m.id, m.engine.as_str(), m.phrase))
+                .collect::<Vec<_>>(),
             sensitivity.as_str().to_string(),
             wake_gen,
         );

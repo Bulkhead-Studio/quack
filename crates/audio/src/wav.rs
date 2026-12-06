@@ -62,7 +62,9 @@ pub(crate) fn pick_frame(f: &[i16], pick: ChannelPick) -> i16 {
     match (f.len(), pick) {
         (1, _) | (_, ChannelPick::Left) => f[0],
         (_, ChannelPick::Right) => f[1],
-        (_, ChannelPick::Average) => ((f[0] as i32 + f[1] as i32) >> 1) as i16,
+        (_, ChannelPick::Average | ChannelPick::Beamform) => {
+            ((f[0] as i32 + f[1] as i32) >> 1) as i16
+        }
     }
 }
 

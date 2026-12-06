@@ -47,9 +47,10 @@ pub struct Decimator48To16 {
 }
 
 enum DecimatorKind {
-    /// Exact 3:1 low-pass symmetric 15-tap FIR (fc ~ 6.5 kHz @ 48 kHz, unity DC gain).
+    /// Exact 3:1 linear-phase 63-tap Kaiser FIR (`fc = 7.7 kHz @ 48 kHz`, `β = 6.5`, unity DC gain):
+    /// `<0.02 dB` ripple through 6 kHz, `-1.22 dB @ 7 kHz`, `-69.6 dB @ 10 kHz`, `-88 dB @ 18.5 kHz`.
     Fir3x {
-        ring: [f32; 15],
+        ring: [f32; FIR3_TAPS_LEN],
         pos: usize,
         phase: usize,
     },
@@ -59,17 +60,29 @@ enum DecimatorKind {
     Resampler(StreamResampler),
 }
 
-// Hamming-windowed sinc 15-tap low-pass filter normalized to sum = 1.0 (fc = 0.135 * fs = 6.48 kHz).
-pub(crate) const FIR3_TAPS: [f32; 15] = [
-    -0.0029, -0.0091, -0.0111, 0.0046, 0.0493, 0.1235, 0.1972, 0.2286, 0.1972, 0.1235, 0.0493,
-    0.0046, -0.0111, -0.0091, -0.0029,
+pub(crate) const FIR3_TAPS_LEN: usize = 63;
+
+// Kaiser-windowed (beta = 6.5) 63-tap symmetric linear-phase 3:1 low-pass filter
+// (fc = 7.7 kHz @ 48 kHz, exact unity DC sum = 1.0000000).
+// Replaces the legacy 15-tap FIR (-0.62 dB DC, -7.13 dB @ 6 kHz, -12.99 dB @ 7.5 kHz,
+// -18.4 dB aliasing @ 8.5 kHz) with flat speech-consonant passband and >69 dB stopband.
+pub(crate) const FIR3_TAPS: [f32; FIR3_TAPS_LEN] = [
+    -0.00001636, -0.00016524, -0.00023810, 0.00002308, 0.00055336, 0.00077235, 0.00007739,
+    -0.00125956, -0.00186652, -0.00046514, 0.00234799, 0.00382338, 0.00143815, -0.00382461,
+    -0.00702245, -0.00345468, 0.00561712, 0.01197744, 0.00723538, -0.00757151, -0.01955745,
+    -0.01409121, 0.00946924, 0.03180075, 0.02720013, -0.01106364, -0.05575529, -0.05883755,
+    0.01212765, 0.14189047, 0.26839960, 0.32087165, 0.26839960, 0.14189047, 0.01212765,
+    -0.05883755, -0.05575529, -0.01106364, 0.02720013, 0.03180075, 0.00946924, -0.01409121,
+    -0.01955745, -0.00757151, 0.00723538, 0.01197744, 0.00561712, -0.00345468, -0.00702245,
+    -0.00382461, 0.00143815, 0.00382338, 0.00234799, -0.00046514, -0.00186652, -0.00125956,
+    0.00007739, 0.00077235, 0.00055336, 0.00002308, -0.00023810, -0.00016524, -0.00001636,
 ];
 
 impl Decimator48To16 {
     pub fn new(from_rate: u32) -> Self {
         let kind = if from_rate == CAPTURE_RATE * 3 {
             DecimatorKind::Fir3x {
-                ring: [0.0; 15],
+                ring: [0.0; FIR3_TAPS_LEN],
                 pos: 0,
                 phase: 0,
             }
@@ -89,13 +102,13 @@ impl Decimator48To16 {
             DecimatorKind::Fir3x { ring, pos, phase } => {
                 for frame in interleaved.chunks_exact(ch) {
                     ring[*pos] = frame[0] as f32 / 32768.0;
-                    *pos = (*pos + 1) % 15;
+                    *pos = (*pos + 1) % FIR3_TAPS_LEN;
                     *phase += 1;
                     if *phase == 3 {
                         *phase = 0;
                         let mut acc = 0.0f32;
                         for (k, &w) in FIR3_TAPS.iter().enumerate() {
-                            acc += ring[(*pos + k) % 15] * w;
+                            acc += ring[(*pos + k) % FIR3_TAPS_LEN] * w;
                         }
                         out.push(acc);
                     }
@@ -2458,5 +2471,31 @@ mod tests {
             none_close_corr > 0.99 && none_close_corr > low_close_corr,
             "NS=None must preserve clean speech waveform without attenuation ({none_close_corr:.3} vs {low_close_corr:.3})"
         );
+    }
+
+    #[test]
+    fn decimator_63_tap_kaiser_has_unity_dc_flat_speech_passband_and_deep_stopband() {
+        let sum: f64 = FIR3_TAPS.iter().map(|&t| t as f64).sum();
+        assert!((sum - 1.0).abs() < 1e-5, "DC gain sum={sum}");
+
+        let mag_db = |freq_hz: f64| -> f64 {
+            let w = 2.0 * std::f64::consts::PI * freq_hz / 48_000.0;
+            let (mut re, mut im) = (0.0f64, 0.0f64);
+            for (n, &h) in FIR3_TAPS.iter().enumerate() {
+                let ang = w * (n as f64);
+                re += (h as f64) * ang.cos();
+                im -= (h as f64) * ang.sin();
+            }
+            20.0 * (re.hypot(im).max(1e-12)).log10()
+        };
+
+        // Passband flat through 6 kHz (restores +7.1 dB @ 6 kHz vs legacy 15-tap FIR)
+        assert!(mag_db(0.0).abs() < 0.01);
+        assert!(mag_db(4_000.0).abs() < 0.05);
+        assert!(mag_db(6_000.0).abs() < 0.05);
+        assert!(mag_db(7_000.0) > -1.5);
+        // Deep stopband >= 65 dB at 10 kHz and >= 85 dB in the 18.5 kHz ultrasonic band
+        assert!(mag_db(10_000.0) < -65.0, "10 kHz = {:.2} dB", mag_db(10_000.0));
+        assert!(mag_db(18_500.0) < -85.0, "18.5 kHz = {:.2} dB", mag_db(18_500.0));
     }
 }

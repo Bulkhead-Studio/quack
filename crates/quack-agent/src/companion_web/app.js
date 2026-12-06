@@ -505,7 +505,7 @@
     renderPhotosTab(data.screensaver || {});
     renderFamily(data.family || {}, (data.screensaver && data.screensaver.albums) || []);
     renderAuthProviders((data.auth && data.auth.providers) || []);
-    renderMusicWake(data.music || {}, data.wake || {});
+    renderMusicWake(data.music || {}, data.wake || {}, settings.revision);
     renderPairedDevices(data.paired_devices || [], data.current_device || null);
     renderVoiceMemory(data.voice_memory);
     renderLocaleSuggestionChip(settings.locale || null);
@@ -1471,7 +1471,14 @@
     }
   }
 
-  function renderMusicWake(music, wake) {
+  let currentCustomWakePhrases = [];
+  let currentSettingsRevision = null;
+  let customWakeBusy = false;
+
+  function renderMusicWake(music, wake, settingsRevision) {
+    if (typeof settingsRevision === "number") {
+      currentSettingsRevision = settingsRevision;
+    }
     renderMusicServices(music || {});
     const root = $("music-wake-summary");
     root.replaceChildren();
@@ -1494,6 +1501,70 @@
     wRow.append(wLeft, wRight);
 
     root.append(mRow, wRow);
+    renderCustomWakePhrases(wake.custom_phrases || []);
+  }
+
+  async function saveCustomWakePhrases(btn, next, okMessage, errPrefix) {
+    if (customWakeBusy) return;
+    customWakeBusy = true;
+    try {
+      await runAction(btn, async () => {
+        const args = { phrases: next };
+        if (typeof currentSettingsRevision === "number") {
+          args.expected_revision = currentSettingsRevision;
+        }
+        try {
+          await invokeTool("wake.set_phrases", args);
+        } catch (err) {
+          await loadAppState();
+          throw err;
+        }
+        await loadAppState();
+        showToast(okMessage, "ok");
+      }, { errorPrefix: errPrefix });
+    } finally {
+      customWakeBusy = false;
+    }
+  }
+
+  function renderCustomWakePhrases(phrases) {
+    currentCustomWakePhrases = Array.isArray(phrases) ? phrases.slice() : [];
+    const chips = $("custom-wake-chips");
+    if (!chips) return;
+    chips.replaceChildren();
+    if (currentCustomWakePhrases.length === 0) {
+      const empty = document.createElement("span");
+      empty.className = "muted small";
+      empty.textContent = "Using built-in wake words (default: Hey Quack)";
+      chips.append(empty);
+      return;
+    }
+    currentCustomWakePhrases.forEach((phrase, idx) => {
+      const chip = document.createElement("span");
+      chip.className = "badge";
+      chip.style.display = "inline-flex";
+      chip.style.alignItems = "center";
+      chip.style.gap = "6px";
+      const label = document.createElement("span");
+      label.textContent = phrase;
+      const rm = document.createElement("button");
+      rm.type = "button";
+      rm.className = "btn btn-ghost btn-sm";
+      rm.style.padding = "0 4px";
+      rm.textContent = "×";
+      rm.setAttribute("aria-label", "Remove " + phrase);
+      rm.addEventListener("click", () => {
+        const next = currentCustomWakePhrases.filter((_, i) => i !== idx);
+        saveCustomWakePhrases(
+          rm,
+          next,
+          next.length ? "Updated wake phrases" : "Restored default wake words",
+          "Update wake phrases failed"
+        );
+      });
+      chip.append(label, rm);
+      chips.append(chip);
+    });
   }
 
   function formatEventSource(source) {
@@ -2885,6 +2956,42 @@
           await loadAppState();
           showToast("Saved speaker routing", "ok");
         }, { errorPrefix: "Save speaker binding failed" });
+      });
+    }
+    const cwAdd = $("btn-custom-wake-add");
+    const cwInput = $("custom-wake-input");
+    const cwReset = $("btn-custom-wake-reset");
+    const submitCustomWake = () => {
+      if (!cwInput || !cwAdd || customWakeBusy) return;
+      const phrase = cwInput.value.trim();
+      if (!phrase) {
+        showToast("Type a wake phrase first", "error");
+        return;
+      }
+      if (currentCustomWakePhrases.length >= 4) {
+        showToast("Up to 4 custom wake phrases can be active at once", "error");
+        return;
+      }
+      const next = currentCustomWakePhrases.concat([phrase]);
+      saveCustomWakePhrases(cwAdd, next, "Wake phrase active: " + phrase, "Add wake phrase failed")
+        .then(() => {
+          if (currentCustomWakePhrases.some((p) => p.toLowerCase() === phrase.toLowerCase())) {
+            cwInput.value = "";
+          }
+        });
+    };
+    if (cwAdd) cwAdd.addEventListener("click", submitCustomWake);
+    if (cwInput) {
+      cwInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          submitCustomWake();
+        }
+      });
+    }
+    if (cwReset) {
+      cwReset.addEventListener("click", () => {
+        saveCustomWakePhrases(cwReset, [], "Restored default wake words", "Reset wake phrases failed");
       });
     }
   }

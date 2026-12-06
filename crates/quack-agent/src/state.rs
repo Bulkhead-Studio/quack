@@ -463,6 +463,43 @@ impl Default for DisplayOrientationSnapshot {
 /// Hard cap on simultaneously active wake words / languages.
 pub const MAX_ACTIVE_WAKE_WORDS: usize = 4;
 
+/// Validates, trims, and deduplicates up to [`MAX_ACTIVE_WAKE_WORDS`] zero-training text wake phrases.
+pub fn normalize_custom_wake_phrases(raw: &[String]) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for entry in raw {
+        let clean = entry.split_whitespace().collect::<Vec<_>>().join(" ");
+        if clean.is_empty() {
+            continue;
+        }
+        let n = clean.chars().count();
+        if n < 2 {
+            return Err(format!(
+                "custom wake phrase '{clean}' is too short (minimum 2 characters)"
+            ));
+        }
+        if n > 48 {
+            return Err(format!(
+                "custom wake phrase is too long ({n} > 48 characters)"
+            ));
+        }
+        if !clean.chars().any(char::is_alphabetic) {
+            return Err(format!(
+                "custom wake phrase '{clean}' must include spoken letters"
+            ));
+        }
+        if seen.insert(clean.to_lowercase()) {
+            out.push(clean);
+        }
+        if out.len() > MAX_ACTIVE_WAKE_WORDS {
+            return Err(format!(
+                "up to {MAX_ACTIVE_WAKE_WORDS} custom wake phrases can be active at once"
+            ));
+        }
+    }
+    Ok(out)
+}
+
 /// Summary of one discovered wake-word model surfaced by `wake.list` and Settings UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WakeModelSummary {
@@ -512,6 +549,11 @@ pub trait WakeToolBackend: Send + Sync {
     fn enroll_status(&self) -> WakeEnrollSnapshot;
     fn enroll_cancel(&self) -> WakeEnrollSnapshot;
     fn delete_model(&self, id: &str) -> Result<bool, String>;
+    /// Validates custom open-vocabulary text phrases against the appliance's G2P compiler,
+    /// slot cap, and installed open-vocab pack availability before saving.
+    fn validate_custom_phrases(&self, _phrases: &[String]) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Public summary of an on-device alarm exposed via `alarm.*` tools.
@@ -614,6 +656,9 @@ pub struct DeviceSettings {
     /// Up to 4 simultaneously active wake word IDs. Empty falls back to `wake_word` / config.
     #[serde(default)]
     pub active_wake_words: Vec<String>,
+    /// Up to 4 user-typed open-vocabulary wake phrases (any script/language, zero training).
+    #[serde(default)]
+    pub custom_wake_phrases: Vec<String>,
     /// Household wake sensitivity (`"less" | "normal" | "more"`).
     #[serde(default = "default_wake_sensitivity")]
     pub wake_sensitivity: String,
@@ -742,6 +787,7 @@ impl Default for DeviceSettings {
             locale_explicit: false,
             wake_word: None,
             active_wake_words: Vec::new(),
+            custom_wake_phrases: Vec::new(),
             wake_sensitivity: default_wake_sensitivity(),
             screensaver_enabled: false,
             screensaver_idle_seconds: default_screensaver_idle_seconds(),
@@ -804,6 +850,8 @@ pub struct SettingsPatch {
     pub wake_word: Option<String>,
     /// Replace active concurrent wake words (up to 4 IDs).
     pub active_wake_words: Option<Vec<String>>,
+    /// Replace user-typed open-vocabulary wake phrases (up to 4 arbitrary phrases, any language).
+    pub custom_wake_phrases: Option<Vec<String>>,
     /// Set wake sensitivity (`"less" | "normal" | "more"`).
     pub wake_sensitivity: Option<String>,
     pub screensaver_enabled: Option<bool>,
@@ -1310,6 +1358,9 @@ impl SettingsStore {
                 }
                 cur.wake_word = deduped.first().cloned();
                 cur.active_wake_words = deduped;
+            }
+            if let Some(phrases) = patch.custom_wake_phrases {
+                cur.custom_wake_phrases = normalize_custom_wake_phrases(&phrases)?;
             }
             if let Some(sens) = patch.wake_sensitivity {
                 let norm = normalize_wake_sensitivity(&sens)

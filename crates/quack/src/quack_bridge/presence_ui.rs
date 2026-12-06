@@ -47,7 +47,7 @@ impl QuackUiDriver {
             ringing: self.is_presence_ringing(phase),
             media_playing: self.quack_music_active
                 || self.controller.runtime.ctx.youtube.playback_state().status == YouTubeStatus::Playing,
-            mic_muted: settings.muted,
+            mic_muted: settings.muted || self.controller.is_mic_muted(),
             qa_silent,
             pet_only_home,
         }

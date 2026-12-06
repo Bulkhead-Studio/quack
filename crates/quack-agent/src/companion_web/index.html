@@ -331,6 +331,16 @@
             <h2>Music &amp; Wake Words</h2>
           </div>
           <div id="music-wake-summary" class="stack-sm"></div>
+          <div id="custom-wake-section" class="backup-section stack-sm mt-sm">
+            <div class="label-text">Custom Wake Phrases (Instant · Any Language)</div>
+            <p class="muted small m-0">Type up to 4 wake phrases in any language (English, עברית, Русский) — active immediately with zero training.</p>
+            <div id="custom-wake-chips" class="row wrap gap-xs"></div>
+            <div class="row wrap gap-xs">
+              <input id="custom-wake-input" type="text" placeholder="e.g. Hey Quack, Computer, שלום קוואק, Привет Квак" maxlength="48">
+              <button id="btn-custom-wake-add" class="btn btn-secondary btn-sm" type="button">Add</button>
+              <button id="btn-custom-wake-reset" class="btn btn-ghost btn-sm" type="button">Use Default</button>
+            </div>
+          </div>
         </div>
 
         <section class="card" id="voice-memory-card" aria-labelledby="voice-memory-heading">

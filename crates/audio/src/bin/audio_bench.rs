@@ -118,6 +118,7 @@ fn parse() -> Result<Args, String> {
                     "left" => ChannelPick::Left,
                     "right" => ChannelPick::Right,
                     "average" => ChannelPick::Average,
+                    "beamform" => ChannelPick::Beamform,
                     o => return Err(format!("--channel: {o}?")),
                 }
             }

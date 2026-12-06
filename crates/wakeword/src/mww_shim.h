@@ -49,6 +49,10 @@ int mww_process(MwwHandle* h, const int16_t* samples, size_t n, size_t* consumed
 // variables (the streaming state). Returns 0 on success, -1 on error.
 int mww_reset(MwwHandle* h);
 
+// Resets only the model input, variable tensors and resource variables while preserving the
+// microfrontend's converged PCAN noise-floor estimator across conversation turn boundaries.
+int mww_soft_reset(MwwHandle* h);
+
 // Bytes of the tensor arena actually used after AllocateTensors.
 size_t mww_arena_used(const MwwHandle* h);
 

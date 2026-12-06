@@ -361,6 +361,10 @@ extern "C" int mww_reset(MwwHandle* h) {
   return mww_model_reset(h->model);
 }
 
+extern "C" int mww_soft_reset(MwwHandle* h) {
+  return mww_model_reset(h->model);
+}
+
 extern "C" int mww_process(MwwHandle* h, const int16_t* samples, size_t n, size_t* consumed,
                            uint8_t* prob) {
   *consumed = 0;

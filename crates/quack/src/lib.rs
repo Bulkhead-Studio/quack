@@ -165,19 +165,36 @@ pub fn build_quack_wake_manager(
     let persisted = quack_agent::state::SettingsStore::open(&cfg.state_dir())
         .ok()
         .map(|store| store.get());
-    let all = wake_models::discover_wake_models_with_config(
+    let custom_phrases = persisted
+        .as_ref()
+        .map(|s| s.custom_wake_phrases.as_slice())
+        .unwrap_or(&[]);
+    let persisted_active = persisted
+        .as_ref()
+        .map(|s| s.active_wake_words.as_slice())
+        .unwrap_or(&[]);
+    let legacy_wake = persisted.as_ref().and_then(|s| s.wake_word.as_deref());
+
+    let base_models = wake_models::discover_wake_models_with_config(
         &cfg.state_dir(),
         std::path::Path::new(&cfg.character.dir),
         &cfg.wake_word.model,
         &cfg.quack.wake,
     );
-    let active = wake_models::resolve_active_wake_models(
+    let zipa_model = wakeword::find_zipa_model(
+        Some(&cfg.state_dir()),
+        Some(std::path::Path::new(&cfg.character.dir)),
+    );
+    let all = wake_models::apply_open_vocab_overlay(
+        &base_models,
+        zipa_model.as_deref(),
+        custom_phrases,
+    );
+    let active = wake_models::resolve_active_wake_models_with_custom(
         &all,
-        persisted
-            .as_ref()
-            .map(|s| s.active_wake_words.as_slice())
-            .unwrap_or(&[]),
-        persisted.as_ref().and_then(|s| s.wake_word.as_deref()),
+        custom_phrases,
+        persisted_active,
+        legacy_wake,
         &cfg.quack.wake.active,
         &cfg.wake_word.model,
         cfg.quack.wake.max_active,
@@ -194,9 +211,52 @@ pub fn build_quack_wake_manager(
         .map(|m| m.to_slot_spec(&base_cfg, sensitivity))
         .collect();
     let refractory = std::time::Duration::from_secs_f32(cfg.wake_word.refractory_seconds.max(0.0));
-    let manager =
-        wakeword::WakeManager::from_slots(&specs, refractory).map_err(|e| e.to_string())?;
-    Ok((manager, active, sensitivity))
+    let has_open_vocab = active
+        .iter()
+        .any(|m| m.engine == wakeword::WakeEngineKind::OpenVocab);
+
+    match wakeword::WakeManager::from_slots(&specs, refractory) {
+        Ok(manager) if manager.active_count() > 0 => {
+            let loaded_ids: std::collections::HashSet<&str> = manager
+                .active_metas()
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect();
+            let loaded_active: Vec<_> = active
+                .into_iter()
+                .filter(|m| loaded_ids.contains(m.id.as_str()))
+                .collect();
+            Ok((manager, loaded_active, sensitivity))
+        }
+        first_res if has_open_vocab => {
+            if let Err(ref e) = first_res {
+                log::warn!(
+                    "open-vocab ZIPA wake pack unavailable ({e}); falling back to built-in wake models"
+                );
+            } else {
+                log::warn!(
+                    "open-vocab ZIPA wake pack loaded 0 slots; falling back to built-in wake models"
+                );
+            }
+            let fallback_active = wake_models::resolve_active_wake_models(
+                &base_models,
+                persisted_active,
+                legacy_wake,
+                &cfg.quack.wake.active,
+                &cfg.wake_word.model,
+                cfg.quack.wake.max_active,
+            );
+            let fallback_specs: Vec<wakeword::WakeSlotSpec> = fallback_active
+                .iter()
+                .map(|m| m.to_slot_spec(&base_cfg, sensitivity))
+                .collect();
+            let manager = wakeword::WakeManager::from_slots(&fallback_specs, refractory)
+                .map_err(|e| e.to_string())?;
+            Ok((manager, fallback_active, sensitivity))
+        }
+        Ok(manager) => Ok((manager, active, sensitivity)),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// Short startup cool-off for stop words so saying "Stop!" right as a timer bell begins works

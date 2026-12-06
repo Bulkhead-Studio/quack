@@ -21,6 +21,7 @@
 pub mod ambient;
 mod apm;
 mod backend;
+pub mod beamform;
 mod capture;
 pub mod cues;
 pub mod meter;
@@ -40,6 +41,7 @@ pub use ambient::{AmbientKind, AmbientSynth, GaplessLoopClip};
 pub use apm::{
     AEC_FRAME_SAMPLES, AEC_REVERB_TAIL_MS, Aec3, AecRefBus, AecStats, Agc, Decimator48To16,
 };
+pub use beamform::{DualMicBeamformer, MicArrayHealth};
 pub use mixer::{AudioRail, TapStats};
 pub use player::{Clip, Player, Stream, StreamFormat, VOICE_STREAM_MAX_QUEUED};
 pub use recorder::Recorder;
@@ -110,6 +112,9 @@ pub enum ChannelPick {
     Left,
     Right,
     Average,
+    /// Dual-microphone GCC-PHAT steered delay-and-sum beamformer with DC blocker and dead-mic
+    /// failover (falls back to DC-blocked mono when `capture_channels == 1`).
+    Beamform,
 }
 
 /// The debug utterance recorder: what the brain heard, for a speech-to-text bench.
@@ -213,6 +218,19 @@ pub struct CaptureFrame {
     /// Frame counter since start.
     pub index: u64,
     pub level: Level,
+}
+
+/// Extended capture frame for the wake-word pipeline: carries the standard post-AGC
+/// [`CaptureFrame`] (for pre-roll / uplink handoff) alongside the clean post-beamformer,
+/// post-AEC3, **pre-AGC2** 16 kHz audio and dual-mic directional coherence (`0.0..=1.0`).
+#[derive(Debug, Clone)]
+pub struct WakeCaptureFrame {
+    pub frame: CaptureFrame,
+    /// Post-beamformer, post-AEC3, pre-AGC2 16 kHz mono samples (320 samples = 20 ms).
+    pub pre_agc_samples: Arc<[i16]>,
+    pub pre_agc_level: Level,
+    /// Band-limited GCC-PHAT inter-mic directional coherence (`0.0..=1.0`).
+    pub coherence: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -419,6 +437,12 @@ impl Audio {
     /// non-real-time mode it waits up to 1 s for room instead, to stay deterministic).
     pub fn subscribe(&self, capacity_frames: usize) -> Receiver<CaptureFrame> {
         self.capture.subscribe(capacity_frames.max(1))
+    }
+
+    /// Subscribes to [`WakeCaptureFrame`]s carrying both the standard post-AGC [`CaptureFrame`]
+    /// and the clean post-AEC3 pre-AGC2 samples + dual-mic directional coherence.
+    pub fn subscribe_wake(&self, capacity_frames: usize) -> Receiver<WakeCaptureFrame> {
+        self.capture.subscribe_wake(capacity_frames.max(1))
     }
 
     pub fn recorder(&self) -> Option<Recorder> {

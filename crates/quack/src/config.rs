@@ -558,7 +558,7 @@ impl Default for AudioCfg {
             playback_device: "hw:0,0".into(),
             capture_device: "hw:0,1".into(),
             capture_channels: 2,
-            capture_channel: "left".into(),
+            capture_channel: "beamform".into(),
             period_ms: 20,
             keep_open: true,
             agc: cfg!(any(feature = "webrtc", feature = "webrtc-system")),
@@ -909,7 +909,7 @@ impl Config {
         one_of(
             "audio.capture_channel",
             &self.audio.capture_channel,
-            &["left", "right", "average"],
+            &["left", "right", "average", "beamform"],
         )?;
         one_of(
             "ui.renderer",
@@ -1223,6 +1223,7 @@ impl Config {
             capture_channel: match a.capture_channel.as_str() {
                 "right" => audio::ChannelPick::Right,
                 "average" => audio::ChannelPick::Average,
+                "beamform" => audio::ChannelPick::Beamform,
                 _ => audio::ChannelPick::Left,
             },
             period_ms: a.period_ms,

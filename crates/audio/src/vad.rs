@@ -37,8 +37,12 @@ const NOISE_FLOOR_MAX_DBFS: f32 = -30.0;
 /// gating at `-42.0 dBFS` until a louder room floor is observed.
 const NOISE_FLOOR_INITIAL_DBFS: f32 = -55.0;
 /// Maximum raw neural speech probability (`prob < 0.25`) eligible to update the ambient noise
-/// floor estimator so human speech never pulls the floor upward.
+/// floor estimator in both directions so human speech never pulls the floor upward.
 const NOISE_FLOOR_UPDATE_MAX_PROB: f32 = 0.25;
+/// Maximum raw neural speech probability (`prob < 0.40`) eligible for steady upward-only room/hum
+/// adaptation while no speech is active, preventing borderline distant speech (`0.40..0.62`) from
+/// ratcheting the ambient noise floor upward against itself.
+const NOISE_FLOOR_HUM_MAX_PROB: f32 = 0.40;
 /// Slow upward EMA factor per 16 ms chunk so ambient room noise converges within ~1 s while
 /// brief non-speech transients never spike the floor.
 const NOISE_FLOOR_ALPHA_UP: f32 = 0.05;
@@ -330,7 +334,7 @@ impl NeuralVad {
             let clear_non_speech = prob < NOISE_FLOOR_UPDATE_MAX_PROB;
             let steady_hum_upward = !self.voice_active
                 && self.sustained_speech_ms == 0
-                && prob < threshold
+                && prob < NOISE_FLOOR_HUM_MAX_PROB.min(threshold)
                 && rms_dbfs <= NOISE_FLOOR_MAX_DBFS
                 && target > self.noise_floor_dbfs;
             if (clear_non_speech || steady_hum_upward)

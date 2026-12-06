@@ -120,7 +120,9 @@ impl WakeWordModelInfo {
             .as_deref()
             .map(language_label)
             .unwrap_or("Multilingual");
-        if self.user_recorded {
+        if self.engine == WakeEngineKind::OpenVocab {
+            format!("{lang} · Instant · Any voice")
+        } else if self.user_recorded {
             let voices = match self.voice_clusters {
                 0 | 1 => "1 voice".to_string(),
                 n => format!("{n} voices"),
@@ -384,6 +386,164 @@ pub fn discover_wake_models_with_config(
             .then_with(|| a.phrase.to_ascii_lowercase().cmp(&b.phrase.to_ascii_lowercase()))
     });
     out
+}
+
+/// Applies the zero-training open-vocabulary (`ZIPA`) overlay onto discovered models using an
+/// already-resolved `zipa_model` path (zero filesystem I/O when called from UI projection).
+///
+/// - When `custom_phrases` is non-empty, each valid typed phrase becomes an active `OpenVocab`
+///   slot (any language/script, zero training).
+/// - When `custom_phrases` is empty and ZIPA is installed, upgrades built-in `"hey_quack"` to
+///   `OpenVocab` while keeping `microWakeWord` as automatic fallback whenever ZIPA is absent.
+pub fn apply_open_vocab_overlay(
+    discovered: &[WakeWordModelInfo],
+    zipa_model: Option<&Path>,
+    custom_phrases: &[String],
+) -> Vec<WakeWordModelInfo> {
+    let Some(zipa_path) = zipa_model else {
+        return discovered.to_vec();
+    };
+    let mut out = discovered.to_vec();
+    if !custom_phrases.is_empty() {
+        let mut custom_entries = Vec::new();
+        for raw in custom_phrases.iter().take(MAX_ACTIVE_WAKE_WORDS) {
+            match wakeword::compile_phrase(raw) {
+                Ok(cp) => {
+                    out.retain(|m| !m.id.eq_ignore_ascii_case(&cp.id));
+                    custom_entries.push(WakeWordModelInfo {
+                        id: cp.id,
+                        phrase: cp.phrase,
+                        manifest_path: zipa_path.to_path_buf(),
+                        engine: WakeEngineKind::OpenVocab,
+                        cluster_paths: Vec::new(),
+                        language_hint: cp.language_hint,
+                        user_recorded: false,
+                        voice_clusters: 0,
+                        read_only: false,
+                        cutoff_override: None,
+                    });
+                }
+                Err(e) => {
+                    log::warn!("ignoring invalid custom wake phrase {raw:?}: {e}");
+                }
+            }
+        }
+        custom_entries.extend(out);
+        return custom_entries;
+    }
+
+    // Default upgrade: run `"Hey Quack"` through ZIPA open-vocab when installed.
+    let upgraded = WakeWordModelInfo {
+        id: "hey_quack".to_string(),
+        phrase: "Hey Quack".to_string(),
+        manifest_path: zipa_path.to_path_buf(),
+        engine: WakeEngineKind::OpenVocab,
+        cluster_paths: Vec::new(),
+        language_hint: None,
+        user_recorded: false,
+        voice_clusters: 0,
+        read_only: true,
+        cutoff_override: None,
+    };
+    if let Some(existing) = out
+        .iter_mut()
+        .find(|m| is_multilingual_brand_wake_id(&m.id) && !m.user_recorded)
+    {
+        *existing = upgraded;
+    } else if !out.iter().any(|m| is_multilingual_brand_wake_id(&m.id)) {
+        out.insert(0, upgraded);
+    }
+    out
+}
+
+/// Discover all installed wake models AND overlay zero-training open-vocabulary (`ZIPA`) phrases.
+pub fn discover_wake_models_with_open_vocab(
+    state_dir: &Path,
+    character_dir: &Path,
+    configured_model: &str,
+    wake_cfg: &QuackWakeCfg,
+    custom_phrases: &[String],
+) -> Vec<WakeWordModelInfo> {
+    let base = discover_wake_models_with_config(state_dir, character_dir, configured_model, wake_cfg);
+    let zipa = wakeword::find_zipa_model(Some(state_dir), Some(character_dir));
+    apply_open_vocab_overlay(&base, zipa.as_deref(), custom_phrases)
+}
+
+/// Resolves active wake models, honoring explicit `persisted_active` selections (from touch
+/// toggles, enrollment save, or `wake.set_active`) first, and activating user-typed zero-training
+/// `custom_phrases` whenever `persisted_active` is empty and the `OpenVocab` pack is installed.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_active_wake_models_with_custom(
+    models: &[WakeWordModelInfo],
+    custom_phrases: &[String],
+    persisted_active: &[String],
+    legacy_wake_word: Option<&str>,
+    cfg_active: &[String],
+    configured_model: &str,
+    max_active: usize,
+) -> Vec<WakeWordModelInfo> {
+    let cap = max_active.clamp(1, MAX_ACTIVE_WAKE_WORDS);
+    // 1. Honor explicit user-selected IDs (covers toggles, cycle, recorded enrollment, and mixed
+    //    custom + recorded selections without silently shadowing them).
+    if !persisted_active.is_empty() {
+        let mut explicit = Vec::new();
+        let mut seen = HashSet::new();
+        for raw in persisted_active {
+            if explicit.len() >= cap {
+                break;
+            }
+            let needle = raw.trim().to_ascii_lowercase();
+            if needle.is_empty() {
+                continue;
+            }
+            if let Some(found) = models.iter().find(|m| {
+                m.id == needle
+                    || m.phrase.to_ascii_lowercase() == needle
+                    || m.manifest_path == Path::new(raw.trim())
+            }) && seen.insert(found.id.clone())
+            {
+                explicit.push(found.clone());
+            }
+        }
+        if !explicit.is_empty() {
+            return explicit;
+        }
+    }
+    // 2. Otherwise, when user-typed custom phrases are set, activate their compiled OpenVocab slots.
+    if !custom_phrases.is_empty() {
+        let mut custom_active = Vec::new();
+        let mut seen = HashSet::new();
+        for raw in custom_phrases {
+            if custom_active.len() >= cap {
+                break;
+            }
+            let needle = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+            let slug = if needle.eq_ignore_ascii_case("hey quack") {
+                "hey_quack".to_string()
+            } else {
+                wakeword::custom_phrase_id(&needle)
+            };
+            if let Some(found) = models.iter().find(|m| {
+                m.engine == WakeEngineKind::OpenVocab
+                    && (m.id.eq_ignore_ascii_case(&slug)
+                        || m.phrase.eq_ignore_ascii_case(&needle))
+            }) && seen.insert(found.id.clone())
+            {
+                custom_active.push(found.clone());
+            }
+        }
+        if !custom_active.is_empty() {
+            return custom_active;
+        }
+    }
+    resolve_active_wake_models(
+        models,
+        persisted_active,
+        legacy_wake_word,
+        cfg_active,
+        configured_model,
+        cap,
+    )
 }
 
 /// Resolve the single primary active wake word (backward-compatible helper).
@@ -1163,6 +1323,72 @@ mod tests {
         );
         assert_eq!(with_v3[0].language_hint, None);
         assert_eq!(with_v3[0].household_subtitle(), "Multilingual · Recorded · 1 voice");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn open_vocab_overlay_upgrades_default_and_activates_custom_multilingual_phrases() {
+        let base = std::env::temp_dir().join(format!(
+            "quack-open-vocab-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let zipa_path = base.join("zipa/model.int8.onnx");
+        std::fs::create_dir_all(zipa_path.parent().unwrap()).unwrap();
+        std::fs::write(&zipa_path, b"stub").unwrap();
+
+        let fallback = vec![WakeWordModelInfo {
+            id: "hey_quack".into(),
+            phrase: "Hey Quack".into(),
+            manifest_path: base.join("hey_quack.json"),
+            engine: WakeEngineKind::MicroWakeWord,
+            cluster_paths: Vec::new(),
+            language_hint: None,
+            user_recorded: false,
+            voice_clusters: 0,
+            read_only: true,
+            cutoff_override: None,
+        }];
+
+        // 1. No ZIPA installed -> fallback untouched.
+        let no_zipa = apply_open_vocab_overlay(&fallback, None, &["Computer".into()]);
+        assert_eq!(no_zipa[0].engine, WakeEngineKind::MicroWakeWord);
+
+        // 2. ZIPA installed, empty custom phrases -> auto-upgrades "Hey Quack" to OpenVocab.
+        let default_ov = apply_open_vocab_overlay(&fallback, Some(&zipa_path), &[]);
+        assert_eq!(default_ov[0].id, "hey_quack");
+        assert_eq!(default_ov[0].engine, WakeEngineKind::OpenVocab);
+        assert_eq!(
+            default_ov[0].household_subtitle(),
+            "Multilingual · Instant · Any voice"
+        );
+
+        // 3. Custom typed phrases in EN + HE + RU -> active immediately without training.
+        let custom = vec![
+            "Computer".to_string(),
+            "שלום קוואק".to_string(),
+            "Привет Квак".to_string(),
+        ];
+        let with_custom = apply_open_vocab_overlay(&fallback, Some(&zipa_path), &custom);
+        let active = resolve_active_wake_models_with_custom(
+            &with_custom,
+            &custom,
+            &[],
+            None,
+            &[],
+            "",
+            4,
+        );
+        assert_eq!(active.len(), 3);
+        assert!(active.iter().all(|m| m.engine == WakeEngineKind::OpenVocab));
+        assert_eq!(active[0].phrase, "Computer");
+        assert_eq!(active[1].phrase, "שלום קוואק");
+        assert_eq!(active[1].language_hint.as_deref(), Some("he"));
+        assert_eq!(active[2].phrase, "Привет Квак");
+        assert_eq!(active[2].language_hint.as_deref(), Some("ru"));
 
         let _ = std::fs::remove_dir_all(&base);
     }

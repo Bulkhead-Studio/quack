@@ -144,6 +144,7 @@ pub fn classify_setting_key(key: &str) -> SyncScope {
         | "character_heights_cm"
         | "wake_word"
         | "active_wake_words"
+        | "custom_wake_phrases"
         | "weather_location_name"
         | "weather_latitude"
         | "weather_longitude"

@@ -144,6 +144,9 @@ const ALLOWED_COMPANION_TOOLS: &[&str] = &[
     "music.transfer",
     "wake.list",
     "wake.set_enabled",
+    "wake.set_active",
+    "wake.set_phrases",
+    "wake.set_sensitivity",
     "family.events_list",
     "family.event_add",
     "family.event_remove",
@@ -169,6 +172,8 @@ const OWNER_ONLY_COMPANION_TOOLS: &[&str] = &[
     "music.account_switch",
     "music.account_unlink",
     "music.speaker_pref",
+    "wake.set_active",
+    "wake.set_phrases",
     "link.create_invite",
     "link.join",
     "link.update",
@@ -8476,6 +8481,8 @@ mod tests {
             ("music.account_switch", json!({ "provider": "spotify", "account": "a1" })),
             ("music.set_default", json!({ "provider": "spotify" })),
             ("music.speaker_pref", json!({ "action": "set", "speaker_id": "s1", "provider": "spotify" })),
+            ("wake.set_active", json!({ "ids": ["hey_quack"] })),
+            ("wake.set_phrases", json!({ "phrases": ["Computer"] })),
         ] {
             let r = client
                 .post(format!("{base}/api/tool"))

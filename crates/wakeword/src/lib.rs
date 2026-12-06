@@ -9,21 +9,32 @@
 //! `WakeManager`), supporting up to [`MAX_ACTIVE_WAKE_WORDS`] (4) simultaneous wake words.
 
 mod cpu;
+pub mod ctc_kws;
 mod detector;
 pub mod engine;
 pub mod enroll;
+pub mod fbank;
 mod ffi;
+pub mod g2p;
 mod manifest;
+pub mod open_vocab;
 pub mod rustpotter_ref;
 pub mod wav;
 mod window;
+pub mod zipa_ffi;
 
+pub use ctc_kws::{CompiledPhrase, CtcScoreResult, PhoneSlot};
 pub use detector::{Detection, Detector, DetectorConfig, Stats};
 pub use engine::{
     MAX_ACTIVE_WAKE_WORDS, MicroWakeWordEngine, MicroWakeWordGroup, RustpotterEngine,
     RustpotterGroup, WakeDetection, WakeDetectorGroup, WakeEngine, WakeEngineKind, WakeManager,
     WakeModelMeta, WakeSensitivityLevel, WakeSlotSpec, inspect_mww_manifest,
 };
+pub use g2p::{
+    MAX_CUSTOM_WAKE_PHRASES, calibrated_threshold, compile_phrase, custom_phrase_id,
+    normalize_custom_phrases,
+};
+pub use open_vocab::{OpenVocabEngine, OpenVocabGroup, ZipaSyncEvaluator, find_zipa_model};
 pub use enroll::{
     ENROLL_TAKES_REQUIRED, EnrollRejectReason, MAX_VOICE_CLUSTERS, QUACK_WAKE_SIDECAR_VERSION,
     QuackWakeSidecar, ValidatedTake, WakeEnrollPreset, build_calibrated_cluster,
@@ -94,5 +105,6 @@ mod tests {
         send::<WakeManager>();
         send::<MicroWakeWordGroup>();
         send::<RustpotterGroup>();
+        send::<OpenVocabGroup>();
     }
 }

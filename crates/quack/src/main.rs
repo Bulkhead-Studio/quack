@@ -421,7 +421,10 @@ fn go<S: Screen>(
     let tx = core_tx.clone();
     let audio = match quack::audio_recovery::start(
         &cfg.audio_config(),
-        Some(audio::UltrasonicConfig::default()),
+        Some(audio::UltrasonicConfig {
+            start_active: false,
+            ..audio::UltrasonicConfig::default()
+        }),
         move |e| {
             let _ = tx.send(CoreEvent::Audio(e));
         },
@@ -430,6 +433,7 @@ fn go<S: Screen>(
         Err(code) => return ExitCode::from(code),
     };
     audio.set_ultrasonic_active(false);
+    quack::volume::tune_capture_hpf(&cfg.audio.volume_card);
     log::info!(
         "audio: {} (output {} Hz)",
         cfg.audio.backend,
@@ -438,7 +442,7 @@ fn go<S: Screen>(
     let player = audio.player();
     let volume =
         quack::volume::Volume::open(&cfg.volume_config(), &player, settings.volume());
-    let frames = audio.subscribe(16);
+    let frames = audio.subscribe_wake(16);
 
     // Shared capture feeds the configured wake words, stop group and enrollment.
     let wake_stats = Arc::new(Mutex::new(None));
@@ -472,10 +476,11 @@ fn go<S: Screen>(
     let stop_word_enabled = stop_manager.is_some();
     let (enroll_tx, enroll_rx) = mpsc::sync_channel::<audio::CaptureFrame>(32);
     let refractory = Duration::from_secs_f32(cfg.wake_word.refractory_seconds.max(0.0));
-    let wake = match wake_thread::spawn_manager(
+    let wake = match wake_thread::spawn_manager_wake(
         frames,
         Some(manager),
         stop_manager,
+        None,
         refractory,
         mic.clone(),
         core_tx.clone(),

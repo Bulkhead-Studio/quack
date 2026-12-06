@@ -7,9 +7,16 @@
 use super::*;
 
 impl QuackApplianceController {
-    /// Cached list of installed post-install + bundled wake-word models (mWW v2 + Rustpotter).
+    /// Cached list of installed wake-word models (mWW v2 + Rustpotter + live ZIPA open-vocab overlay).
     pub fn available_wake_models(&self) -> Vec<crate::wake_models::WakeWordModelInfo> {
-        self.wake_models.lock().unwrap().clone()
+        let base = self.wake_models.lock().unwrap().clone();
+        let zipa = self.zipa_model_path.lock().unwrap().clone();
+        let settings = self.runtime.ctx.settings.get();
+        crate::wake_models::apply_open_vocab_overlay(
+            &base,
+            zipa.as_deref(),
+            &settings.custom_wake_phrases,
+        )
     }
 
     /// Monotonic generation bumped on every enrollment save or wake model mutation so
@@ -27,6 +34,8 @@ impl QuackApplianceController {
             &self.wake_cfg,
         );
         *self.wake_models.lock().unwrap() = discovered;
+        *self.zipa_model_path.lock().unwrap() =
+            wakeword::find_zipa_model(Some(&self.state_dir), Some(&self.character_dir));
         self.wake_reload_generation.fetch_add(1, Ordering::AcqRel);
         self.mark_ui_dirty();
     }
@@ -47,12 +56,22 @@ impl QuackApplianceController {
         });
     }
 
+    /// Returns `true` when the live microphone pipeline is muted (`MicMode::Off`).
+    pub fn is_mic_muted(&self) -> bool {
+        self.wake_mic
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|m| m.mode() == crate::core::MicMode::Off)
+    }
+
     /// Attaches the live on-device wake-word enrollment worker consuming frames from `wake_thread`.
     pub fn attach_wake_enrollment(
         &self,
         mic: Arc<MicControl>,
         frames_rx: std::sync::mpsc::Receiver<audio::CaptureFrame>,
     ) {
+        *self.wake_mic.lock().unwrap() = Some(Arc::clone(&mic));
         let wakewords_dir = self.state_dir.join("wakewords");
         let state_dir = self.state_dir.clone();
         let character_dir = self.character_dir.clone();
@@ -130,10 +149,11 @@ impl QuackApplianceController {
 
     /// Resolve up to `max_active` (1..=4) concurrently active wake words for current settings.
     pub fn active_wake_models(&self) -> Vec<crate::wake_models::WakeWordModelInfo> {
-        let models = self.wake_models.lock().unwrap();
+        let models = self.available_wake_models();
         let settings = self.runtime.ctx.settings.get();
-        crate::wake_models::resolve_active_wake_models(
+        crate::wake_models::resolve_active_wake_models_with_custom(
             &models,
+            &settings.custom_wake_phrases,
             &settings.active_wake_words,
             settings.wake_word.as_deref(),
             &self.wake_cfg.active,
@@ -239,15 +259,22 @@ pub(super) struct QuackWakeBackend {
 
 impl quack_agent::state::WakeToolBackend for QuackWakeBackend {
     fn list_models(&self, active_ids: &[String]) -> Vec<quack_agent::state::WakeModelSummary> {
-        let discovered = crate::wake_models::discover_wake_models_with_config(
+        let base = crate::wake_models::discover_wake_models_with_config(
             &self.state_dir,
             &self.character_dir,
             &self.configured_wake_model,
             &self.wake_cfg,
         );
         let settings = self.runtime.ctx.settings.get();
-        let resolved = crate::wake_models::resolve_active_wake_models(
+        let zipa = wakeword::find_zipa_model(Some(&self.state_dir), Some(&self.character_dir));
+        let discovered = crate::wake_models::apply_open_vocab_overlay(
+            &base,
+            zipa.as_deref(),
+            &settings.custom_wake_phrases,
+        );
+        let resolved = crate::wake_models::resolve_active_wake_models_with_custom(
             &discovered,
+            &settings.custom_wake_phrases,
             if active_ids.is_empty() {
                 settings.active_wake_words.as_slice()
             } else {
@@ -260,7 +287,7 @@ impl quack_agent::state::WakeToolBackend for QuackWakeBackend {
         );
         let active_set: std::collections::HashSet<&str> =
             resolved.iter().map(|m| m.id.as_str()).collect();
-        *self.wake_models.lock().unwrap() = discovered.clone();
+        *self.wake_models.lock().unwrap() = base;
         discovered
             .iter()
             .map(|m| m.to_agent_summary(active_set.contains(m.id.as_str())))
@@ -356,5 +383,33 @@ impl quack_agent::state::WakeToolBackend for QuackWakeBackend {
         self.wake_reload_generation.fetch_add(1, Ordering::AcqRel);
         self.ui_dirty.mark();
         Ok(removed)
+    }
+
+    fn validate_custom_phrases(&self, phrases: &[String]) -> Result<(), String> {
+        let cap = self
+            .wake_cfg
+            .max_active
+            .clamp(1, wakeword::MAX_ACTIVE_WAKE_WORDS);
+        if phrases.len() > cap {
+            return Err(format!(
+                "this device allows up to {cap} active wake phrases at once"
+            ));
+        }
+        if wakeword::find_zipa_model(Some(&self.state_dir), Some(&self.character_dir)).is_none() {
+            return Err(
+                "open-vocabulary wake pack (ZIPA) is not installed on this device yet".to_string(),
+            );
+        }
+        let mut seen_ids = std::collections::HashSet::new();
+        for raw in phrases {
+            let compiled = wakeword::compile_phrase(raw)?;
+            if !seen_ids.insert(compiled.id.clone()) {
+                return Err(format!(
+                    "duplicate custom wake phrase '{}'",
+                    compiled.phrase
+                ));
+            }
+        }
+        Ok(())
     }
 }

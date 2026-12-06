@@ -49,7 +49,7 @@ impl Default for DetectorConfig {
 pub struct Detection {
     /// The model's name (the manifest's file stem).
     pub name: String,
-    /// 0..1: the probability of the invocation that completed the window.
+    /// 0..1: the sliding-window mean probability when the window completed.
     pub probability: f32,
     /// Samples fed to the detector (since `new`, across resets) when it fired.
     pub at_samples: u64,
@@ -231,15 +231,15 @@ impl Detector {
                     self.stats.invocations += 1;
                     self.last_prob = prob;
                     let at_samples = self.stats.samples + off as u64;
-                    let hit = self.rules.push(prob, at_samples);
+                    let window_mean = self.rules.push(prob, at_samples);
                     if let Some(mean) = self.rules.window.take_near() {
                         log::info!("wake word {}: near miss, window mean {mean:.3}", self.name);
                     }
-                    if hit {
+                    if let Some(mean) = window_mean {
                         self.stats.detections += 1;
                         let d = Detection {
                             name: self.name.clone(),
-                            probability: prob as f32 / 255.0,
+                            probability: mean,
                             at_samples,
                             at: Duration::from_secs_f64(at_samples as f64 / SAMPLE_RATE as f64),
                         };
@@ -278,6 +278,25 @@ impl Detector {
         }
         self.rules.reset();
         self.last_prob = 0;
+    }
+
+    /// Resets the streaming model tensors, sliding window, cool-off, and refractory while keeping
+    /// the microfrontend PCAN noise-floor estimator warm across turn boundaries.
+    pub fn soft_reset(&mut self) {
+        // SAFETY: valid handle.
+        let rc = unsafe { ffi::mww_soft_reset(self.h.as_ptr()) };
+        if rc != 0 {
+            log::warn!("wake word {}: model soft reset failed", self.name);
+        }
+        self.rules.reset();
+        self.last_prob = 0;
+    }
+
+    /// Rolls back cool-off and refractory when an outer gate (`WakeVadGate`) suppressed the last
+    /// detection so an immediate voiced retry is not deafened.
+    pub fn cancel_last_refractory(&mut self) {
+        self.rules.cancel_last_refractory();
+        self.stats.detections = self.stats.detections.saturating_sub(1);
     }
 
     /// The cutoff it was made with: the configuration's, else the manifest's.
