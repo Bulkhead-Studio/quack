@@ -183,7 +183,7 @@ component CameraWallTile inherits Rectangle {
         source: root.tile.frame; focal-y: 0.5; show-scrim: false; still: root.still;
         image-opacity: Theme.is-night || !(root.live || root.snapshot) ? 0.40 : 1.0;
         Rectangle {
-            background: @linear-gradient(180deg, #00000000 0%, #00000000 38%, #00000020 52%, #00000070 73%, #000000c9 100%);
+            background: @linear-gradient(180deg, #00000000 38%, #000000c9 100%);
         }
     }
 

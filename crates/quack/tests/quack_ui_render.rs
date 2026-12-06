@@ -189,7 +189,9 @@ fn render_and_save_at_size<S: Screen>(
     expected_size: (u32, u32),
 ) -> SharedPixelBuffer<Rgba8Pixel> {
     let path = out_dir.join(filename);
-    save_png(w, &path).unwrap_or_else(|e| panic!("save {}: {e}", path.display()));
+    let snap = w.window().take_snapshot().expect("snapshot");
+    image::save_buffer(&path, snap.as_bytes(), snap.width(), snap.height(), image::ColorType::Rgba8)
+        .unwrap_or_else(|e| panic!("save {}: {e}", path.display()));
     let meta = std::fs::metadata(&path).expect("saved PNG metadata");
     assert!(
         meta.len() > 2048,
@@ -197,7 +199,6 @@ fn render_and_save_at_size<S: Screen>(
         path.display(),
         meta.len()
     );
-    let snap = w.window().take_snapshot().expect("snapshot");
     assert_eq!((snap.width(), snap.height()), expected_size, "{filename}");
     snap
 }
@@ -267,8 +268,9 @@ fn render_all<S: Screen>(w: &S) {
     w.set_quack_settings(&QuackSettingsView { clock_face: "night".into(), focus_mode: quack_agent::FocusMode::Sleep, ..Default::default() });
     w.set_night(true, "07:00", true);
     let s4 = render_and_save(w, &out_dir, "04-clock-night.png");
-    let bg4 = pixel_at(&s4, 16, 16);
-    assert_eq!((bg4.r, bg4.g, bg4.b), (0, 0, 0));
+    for (x, y) in [(0, 0), (16, 16), (100, 100)] {
+        assert_rgb(&s4, x, y, [0, 0, 0]);
+    }
     assert_eq!(
         count_bright_pixels(&s4, 0, 0, 1280, 800, 140),
         0,
@@ -386,6 +388,35 @@ fn render_all<S: Screen>(w: &S) {
         assert!(grid.as_bytes() == legacy_grid.as_bytes(), "legacy {layout} changed Apps");
     }
     clear_legacy_cast(w);
+}
+
+#[test]
+fn night_palette_tracks_inputs_before_rendering() {
+    use slint::Global as _;
+    let display = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+    let screen = &display.screen;
+    let theme = quack::ui::sw::Theme::get(screen);
+    Screen::set_page(screen, "home");
+    Screen::set_palette(screen, "alabaster");
+    Screen::set_clock_face(screen, "night");
+    assert!(theme.get_is_night());
+    Screen::set_page(screen, "apps");
+    assert!(!theme.get_is_night());
+    Screen::set_screensaver_active(screen, true);
+    assert!(theme.get_is_night());
+    Screen::set_clock_face(screen, "flip");
+    assert!(!theme.get_is_night());
+    Screen::set_night(screen, true, "", false);
+    assert!(theme.get_is_night());
+    Screen::set_night(screen, false, "", false);
+    Screen::set_screensaver_active(screen, false);
+    Screen::set_page(screen, "home");
+    Screen::set_quack_settings(screen, &QuackSettingsView {
+        clock_face: "flip".into(), focus_mode: quack_agent::FocusMode::Sleep, ..Default::default()
+    });
+    assert!(theme.get_is_night());
+    let first = Screen::window(screen).take_snapshot().unwrap();
+    assert_rgb(&first, 16, 16, [0,0,0]);
 }
 
 #[test]
@@ -898,17 +929,29 @@ fn render_jobs_progress_and_reactive_sound_tiles<S: Screen>(w: &S) {
     assert!(count_bright_pixels(&jobs, 650, 100, 1248, 410, 120) > 1000);
     w.set_control_open(false);
 
-    // 19. 19-jobs-offhome-arc.png (Off-home Sounds Library with ONLY quiet warm-gold circular progress arc;
-    // Apps grid intentionally omits the corner arc so background tasks live in Clock + Control Tray.)
-    w.set_apps_layout("grid");
-    w.set_ha_configured(true);
-    w.set_page("sounds-library");
-    let s19 = render_and_save(w, &out_dir, "19-jobs-offhome-arc.png");
-    assert_rgb(&s19, 2, 2, [36, 33, 30]);
-    assert!(
-        count_bright_pixels(&s19, 1134, 26, 1184, 76, 140) > 50,
-        "Quiet warm-gold corner progress arc must appear just left of top-right corner icon"
-    );
+    w.set_jobs(&[]);
+    w.set_page("play");
+    let idle = w.window().take_snapshot().unwrap();
+    for y in 26..76 {
+        for x in 1134..1184 {
+            assert_rgb(&idle, x, y, [36, 33, 30]);
+        }
+    }
+    w.set_jobs(&[running_whale.clone(), ready_duck_cave.clone()]);
+    let arc = render_and_save(w, &out_dir, "19-jobs-offhome-arc.png");
+    assert!(count_bright_pixels(&arc, 1134, 26, 1184, 76, 140) > 50, "Games job arc");
+
+    for (page, filename) in [("airplay", "19a-airplay-jobs.png"), ("sounds-library", "19b-sounds-library-jobs.png")] {
+        w.set_jobs(&[]);
+        w.set_page(page);
+        let idle = w.window().take_snapshot().unwrap();
+        w.set_jobs(&[running_whale.clone(), ready_duck_cave.clone()]);
+        let busy = render_and_save(w, &out_dir, filename);
+        for y in 0..80 {
+            assert_eq!(&idle.as_slice()[y*1280+1060..(y+1)*1280], &busy.as_slice()[y*1280+1060..(y+1)*1280],
+                "{page} header changed when jobs arrived, row {y}");
+        }
+    }
 
     // 20. 20-jobs-sheet-overlay.png (Mint Background tasks overlay sheet: Running, Ready, Failed)
     w.set_jobs(&[running_whale, ready_duck_cave, failed_spaceship]);
@@ -2006,6 +2049,32 @@ fn render_airplay_apple_music_and_mirror_transport_visuals() {
     render_airplay_portrait(&prepared.screen, &out_dir, &cover);
 }
 
+fn assert_music_transport(frame: &SharedPixelBuffer<Rgba8Pixel>) {
+    let portrait = frame.width() < frame.height();
+    let h = frame.height() as usize;
+    let left = if portrait { 260 } else { 976 };
+    let (sleep_x, sleep_y) = if portrait { (280, h-166) } else { (110, h-85) };
+    assert_rgb(frame, sleep_x, sleep_y, [255, 218, 135]);
+    assert_rgb(frame, sleep_x + 110, sleep_y, [26, 24, 22]);
+    for x in [left, left + 216] {
+        assert_rgb(frame, x+8, h-65, [26, 24, 22]);
+        assert!(count_bright_pixels(frame, x+18, h-80, x+46, h-50, 140) > 25);
+        assert_rgb(frame, x+2, h-95, [36, 33, 30]);
+    }
+    assert_rgb(frame, left+110, h-65, [255, 218, 135]);
+    // Two dark bars in the pause key, separated by the butter fill.
+    for x in [left+132, left+145] {
+        let px = pixel_at(frame, x, h-65);
+        assert!(px.r < 120 && px.g < 120);
+    }
+    assert_rgb(frame, left+139, h-65, [255,218,135]);
+    for y in h-16..h {
+        for x in 0..frame.width() as usize {
+            assert_rgb(frame, x, y, [36, 33, 30]);
+        }
+    }
+}
+
 fn render_airplay_landscape_and_mirror(w: &impl Screen, out_dir: &Path, cover: &Image) {
     w.set_still(true);
     Screen::set_night(w, false, "", false);
@@ -2034,7 +2103,7 @@ fn render_airplay_landscape_and_mirror(w: &impl Screen, out_dir: &Path, cover: &
     let land_closed = render_and_save(w, out_dir, "lane-a-airplay-landscape.png");
     assert_rgb(&land_closed, 2, 2, [36, 33, 30]);
     assert_rgb(&land_closed, 80, 220, [255, 218, 135]);
-    assert_rgb(&land_closed, 1100, 710, [255, 218, 135]);
+    assert_music_transport(&land_closed);
     let toggles = std::rc::Rc::new(std::cell::Cell::new(0));
     let events = toggles.clone();
     w.on_volume_hud_toggled(move || events.set(events.get() + 1));
@@ -2103,7 +2172,7 @@ fn render_airplay_portrait(w: &impl Screen, out_dir: &Path, cover: &Image) {
     let port_closed =
         render_and_save_at_size(w, out_dir, "lane-a-airplay-portrait.png", (800, 1280));
     assert_rgb(&port_closed, 2, 2, [36, 33, 30]);
-    assert_rgb(&port_closed, 378, 1190, [255, 218, 135]);
+    assert_music_transport(&port_closed);
     assert!(count_bright_pixels(&port_closed, 732, 76, 780, 128, 150) > 20, "Stop remains available");
 
     w.set_music_lyrics_open(true);
@@ -4321,6 +4390,14 @@ fn render_bento_shell_reference_states() {
             Screen::set_palette(w, palette);
             let home = capture(&format!("home-{palette}"));
             assert_rgb(&home, 2, 2, background);
+            if orientation == "portrait" && palette == "citrus" {
+                let ink: Vec<_> = (413..774).filter(|&x| (115..408).any(|y| {
+                    let p = pixel_at(&home, x, y);
+                    p.r > 170 && p.g > 170 && p.b > 170
+                })).collect();
+                assert!(ink.len() > 90 && ink[0] - 413 >= 16 && 773 - ink.last().unwrap() >= 16,
+                    "minutes need 16px inside both edges, ink {:?}..{:?}", ink.first(), ink.last());
+            }
             let (x, y) = if size.0 > size.1 {
                 (600, 320)
             } else {
@@ -4381,6 +4458,11 @@ fn render_bento_shell_reference_states() {
             Screen::set_control_open(w, false);
         }
         Screen::set_ui_language(w, "he");
+        let rtl = capture("home-he");
+        let (music, _) = button_center("מוזיקה");
+        let (sounds, _) = button_center("צלילים");
+        assert!(music < size.0 as f32 / 2.0 && sounds > music);
+        assert_rgb(&rtl, 48, size.1 as usize - 100, [255, 129, 0]);
         Screen::set_night(w, true, "", false);
         slint::platform::update_timers_and_animations();
         w.window().take_snapshot().expect("settled Night Home");

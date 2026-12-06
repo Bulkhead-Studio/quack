@@ -247,10 +247,11 @@ pub(super) fn build_quack_weather_view(
                 (Some(time), None) | (None, Some(time)) => time.clone(),
                 _ => String::new(),
             };
+            let local_date = d.date.get(..10).unwrap_or(&d.date);
             let readings = QuackWeatherDayReadingsView {
                 date: date.clone(),
                 hours: snap.hourly.iter()
-                    .filter(|h| !h.date.is_empty() && h.date == d.date)
+                    .filter(|h| !h.date.is_empty() && h.date == local_date)
                     .map(hour_view)
                     .collect(),
                 sunlight: sunlight.clone(),
@@ -328,6 +329,7 @@ mod daily_page_tests {
     #[test]
     fn selected_day_projects_its_own_date_and_available_sun_data() {
         let mut snap = quack_agent::WeatherSnapshot::demo();
+        snap.daily[1].date = "2026-04-02T00:00:00".into();
         snap.daily[1].sunrise = None;
         snap.daily[1].uv_max = Some(3.0);
         snap.daily[1].wind_max = Some(17.0);

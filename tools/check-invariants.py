@@ -912,8 +912,10 @@ def check_brand_token_parity_and_pure_mark(root: pathlib.Path) -> list[str]:
     ui_dir = root / "crates/spike-ui/ui"
     for path in sorted(ui_dir.rglob("*.slint")):
         src = _strip_rust_comments(path.read_text(encoding="utf-8"))
-        for match in re.finditer(r"\bborder-radius\s*:\s*(\d+)px\b", src):
-            if int(match[1]) >= 999:
+        src = re.sub(r'"(?:\\.|[^"\\])*"', lambda m: _blank_preserving_newlines(m[0]), src)
+        radius = r"\bborder-(?:(?:top|bottom)-(?:left|right)-)?radius\s*:\s*\(?\s*(\d+(?:\.\d+)?)px\b"
+        for match in re.finditer(radius, src):
+            if float(match[1]) >= 999.0:
                 errs.append(
                     f"{path.relative_to(root)}:{_line_of(src, match.start())}: zero-pill violation "
                     f"({match[1]}px). Use Theme.control-radius, Theme.key-radius, Theme.track-radius "
@@ -1275,7 +1277,25 @@ def run_self_test() -> int:
         ),
     ]
 
+    for name, declaration in [
+        ("decimal", "border-radius: 999.0px"),
+        ("parenthesized", "border-radius: (999px)"),
+        ("corner", "border-top-left-radius: 999px"),
+    ]:
+        cases.append((
+            f"zero_pill_{name}", check_brand_token_parity_and_pure_mark,
+            lambda r, decl=declaration: _write_file(r / "crates/spike-ui/ui/test.slint", decl),
+            "zero-pill violation",
+        ))
+
     failed = 0
+    with tempfile.TemporaryDirectory(prefix="inv-quoted-radius-") as td:
+        root = pathlib.Path(td)
+        _write_file(root / "crates/spike-ui/ui/test.slint",
+                    'Text { text: "border-radius: 999px"; } /* border-radius: 999px */')
+        if any("zero-pill violation" in err for err in check_brand_token_parity_and_pure_mark(root)):
+            print("self-test FAIL: literal or commented radius flagged", file=sys.stderr)
+            failed += 1
     for name, fn, setup, expected_substr in cases:
         with tempfile.TemporaryDirectory(prefix=f"inv-neg-{name}-") as td:
             root = pathlib.Path(td)
@@ -1290,7 +1310,7 @@ def run_self_test() -> int:
                 failed += 1
     if failed:
         return 1
-    print(f"check-invariants self-test: ok ({len(cases)}/{len(cases)} negative controls caught)")
+    print(f"check-invariants self-test: ok ({len(cases)}/{len(cases)} negative controls caught, quoted radius accepted)")
     return 0
 
 

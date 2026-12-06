@@ -455,7 +455,7 @@ impl QuackApplianceController {
                     p.qualifier.as_deref().unwrap_or(""),
                 );
                 SoundPackTileView {
-                    focal: p.focal.unwrap_or(quack_agent::state::DEFAULT_SOUND_FOCAL),
+                    focal: quack_agent::state::normalize_sound_focal(p.focal),
                     category: p.category.unwrap_or_default(),
                     id: p.id,
                     title,

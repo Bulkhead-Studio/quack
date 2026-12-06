@@ -250,6 +250,7 @@ export component SetupRow inherits HorizontalLayout {
 // The way home over the mirrored screen: Home Assistant's view's home button (gold ring, deep
 // fill, white house), a size smaller (72 px against 96).
 export component MirrorHomeButton inherits Rectangle {
+    in property <bool> still;
     callback clicked;
     in property <bool> enabled-touch: true;
     width: 56px;
@@ -259,7 +260,7 @@ export component MirrorHomeButton inherits Rectangle {
     border-color: #efe9df24;
     border-width: 1px;
     transform-scale: home-touch.pressed ? 0.94 : 1.0;
-    animate transform-scale { duration: 120ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+    animate transform-scale { duration: root.still || Theme.is-night ? 0ms : 120ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
     Icon {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;

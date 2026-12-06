@@ -1075,7 +1075,8 @@ export component TrayNotice inherits Rectangle {
     }
     keys := HorizontalLayout {
         width: self.preferred-width; x: root.rtl ? 12px : parent.width - self.width - 12px; y: (parent.height - self.height) / 2; height: 48px; spacing: 12px;
+        if root.removable && root.rtl: ShellKey { width: 48px; label: "×"; name: "Dismiss " + root.title; activated => { root.removed(); } }
         if root.action != "": ShellKey { label: root.action; fill: Theme.butter; ink: Theme.butter-ink; activated => { root.acted(); } }
-        if root.removable: ShellKey { width: 48px; label: "×"; name: "Dismiss " + root.title; activated => { root.removed(); } }
+        if root.removable && !root.rtl: ShellKey { width: 48px; label: "×"; name: "Dismiss " + root.title; activated => { root.removed(); } }
     }
 }

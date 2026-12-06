@@ -1987,6 +1987,17 @@ impl TimerStore {
 
 pub const DEFAULT_SOUND_FOCAL: [f32; 2] = [0.5, 0.25];
 
+pub fn normalize_sound_focal(focal: Option<[f32; 2]>) -> [f32; 2] {
+    let coords = focal.unwrap_or(DEFAULT_SOUND_FOCAL);
+    std::array::from_fn(|i| {
+        if coords[i].is_finite() {
+            coords[i].clamp(0.0, 1.0)
+        } else {
+            DEFAULT_SOUND_FOCAL[i]
+        }
+    })
+}
+
 fn default_sound_focal_y() -> f32 {
     DEFAULT_SOUND_FOCAL[1]
 }
@@ -2063,8 +2074,7 @@ impl SoundImage {
     }
 
     pub fn normalize_framing(&mut self) {
-        self.focal_x = normalize_focal_coord(self.focal_x);
-        self.focal_y = normalize_focal_coord(self.focal_y);
+        [self.focal_x, self.focal_y] = normalize_sound_focal(Some([self.focal_x, self.focal_y]));
         self.portrait_mode = normalize_portrait_mode(&self.portrait_mode);
     }
 }
@@ -3418,9 +3428,9 @@ impl SoundsCatalog {
             .images
             .get(image_idx)
             .map(|img| {
+                let [x, y] = normalize_sound_focal(Some([img.focal_x, img.focal_y]));
                 (
-                    normalize_focal_coord(img.focal_x),
-                    normalize_focal_coord(img.focal_y),
+                    x, y,
                     normalize_portrait_mode(&img.portrait_mode),
                     img.variant_label
                         .as_deref()
@@ -3435,7 +3445,7 @@ impl SoundsCatalog {
                 )
             })
             .unwrap_or_else(|| {
-                let [x, y] = pack.focal.unwrap_or(DEFAULT_SOUND_FOCAL);
+                let [x, y] = normalize_sound_focal(pack.focal);
                 (x, y, default_portrait_mode(), None, None)
             });
 
@@ -3565,8 +3575,7 @@ impl SoundsCatalog {
             pres.take_count = pack.takes.len().max(1);
             pres.image_count = pack.images.len().max(1);
             if let Some(img) = pack.images.get(pres.image_index) {
-                pres.focal_x = normalize_focal_coord(img.focal_x);
-                pres.focal_y = normalize_focal_coord(img.focal_y);
+                [pres.focal_x, pres.focal_y] = normalize_sound_focal(Some([img.focal_x, img.focal_y]));
                 pres.portrait_mode = normalize_portrait_mode(&img.portrait_mode);
                 pres.variant_label = img
                     .variant_label
@@ -3595,8 +3604,7 @@ impl SoundsCatalog {
             pres.take_count = pack.takes.len().max(1);
             pres.image_count = pack.images.len().max(1);
             if let Some(img) = pack.images.get(pres.image_index) {
-                pres.focal_x = normalize_focal_coord(img.focal_x);
-                pres.focal_y = normalize_focal_coord(img.focal_y);
+                [pres.focal_x, pres.focal_y] = normalize_sound_focal(Some([img.focal_x, img.focal_y]));
                 pres.portrait_mode = normalize_portrait_mode(&img.portrait_mode);
                 pres.variant_label = img
                     .variant_label
