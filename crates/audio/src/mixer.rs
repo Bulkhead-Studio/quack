@@ -227,6 +227,10 @@ pub(crate) struct MixBus {
     cond: Condvar,
     volume: AtomicU32,
     rail_gains: [AtomicU32; AudioRail::COUNT],
+    /// Orthogonal multiplier applied to `AudioRail::Media` (e.g. `-10 dB` ambient bed ducking
+    /// beneath foreground Sound Pack SFX) without overwriting `rail_gains[Media]` owned by
+    /// volume policy or sleep-timer fades.
+    media_duck_gain: AtomicU32,
     out_rms: AtomicU32,
     out_peak: AtomicU32,
     voice_rms: AtomicU32,
@@ -255,6 +259,7 @@ impl MixBus {
             cond: Condvar::new(),
             volume: AtomicU32::new(volume.clamp(0.0, 1.0).to_bits()),
             rail_gains: std::array::from_fn(|_| AtomicU32::new(1f32.to_bits())),
+            media_duck_gain: AtomicU32::new(1f32.to_bits()),
             out_rms: AtomicU32::new((-120f32).to_bits()),
             out_peak: AtomicU32::new(0f32.to_bits()),
             voice_rms: AtomicU32::new((-120f32).to_bits()),
@@ -397,6 +402,21 @@ impl MixBus {
 
     pub fn rail_gain(&self, rail: AudioRail) -> f32 {
         f32::from_bits(self.rail_gains[rail.index()].load(Ordering::Relaxed))
+    }
+
+    /// Set the multiplicative ducking factor for `AudioRail::Media` (`0.0..=1.0`),
+    /// composing cleanly with `set_rail_gain(AudioRail::Media, ...)` without clobbering it.
+    pub fn set_media_duck_gain(&self, gain: f32) {
+        let gain = if gain.is_finite() {
+            gain.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.media_duck_gain.store(gain.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn media_duck_gain(&self) -> f32 {
+        f32::from_bits(self.media_duck_gain.load(Ordering::Relaxed))
     }
 
     pub fn output_level(&self) -> Level {
@@ -666,7 +686,8 @@ impl MixBus {
         let mut res = Rendered::default();
         let mut st = lock(&self.state);
         let (p0, p1) = (st.pos, st.pos + frames as u64);
-        let rail_gains = AudioRail::ALL.map(|r| self.rail_gain(r));
+        let mut rail_gains = AudioRail::ALL.map(|r| self.rail_gain(r));
+        rail_gains[AudioRail::Media.index()] *= self.media_duck_gain();
         let State {
             voices,
             pending,
@@ -1537,5 +1558,90 @@ mod tests {
             "non_media_output_rms_dbfs must reflect Voice rail, got {}",
             m.non_media_output_rms_dbfs()
         );
+    }
+
+    #[test]
+    fn layered_ambient_bed_and_foreground_sfx_preserves_minus_10db_ducking_and_zero_hw_audio() {
+        let m = MixBus::new(48_000, 1.0);
+        m.set_silent_tap(true, 48_000);
+
+        // 1. Set a custom Media rail gain (simulating volume/sleep fade) and measure baseline RMS.
+        m.set_rail_gain(AudioRail::Media, 0.5);
+        let bed = Arc::new(Clip {
+            samples: (0..960)
+                .map(|i| ((i as f32 * 0.08).sin() * 6000.0) as i16)
+                .collect(),
+        });
+        m.add_clip_on_rail(
+            SourceId(1),
+            Arc::clone(&bed),
+            1,
+            Duration::ZERO,
+            None,
+            AudioRail::Media,
+        );
+        let mut hw = vec![0i16; 960];
+        m.render(&mut hw, 1);
+        assert!(hw.iter().all(|&s| s == 0), "silent AudioTap must zero hardware PCM");
+        let base_media_dbfs = m.output_level().rms_dbfs;
+
+        // 2. Apply orthogonal -10 dB Media duck multiplier without overwriting rail_gain (stays 0.5!).
+        const MINUS_10_DB: f32 = 0.316_227_76;
+        m.set_media_duck_gain(MINUS_10_DB);
+        assert!((m.rail_gain(AudioRail::Media) - 0.5).abs() < 1e-6);
+        m.add_clip_on_rail(
+            SourceId(2),
+            Arc::clone(&bed),
+            1,
+            Duration::ZERO,
+            None,
+            AudioRail::Media,
+        );
+        m.render(&mut hw, 1);
+        assert!(hw.iter().all(|&s| s == 0));
+        let ducked_media_dbfs = m.output_level().rms_dbfs;
+        let duck_delta = base_media_dbfs - ducked_media_dbfs;
+        assert!(
+            (duck_delta - 10.0).abs() < 0.35,
+            "expected ~10 dB Media ducking, got {duck_delta:.2} dB (base={base_media_dbfs:.2}, ducked={ducked_media_dbfs:.2})"
+        );
+        // Clearing duck gain preserves the underlying 0.5 rail gain cleanly.
+        m.set_media_duck_gain(1.0);
+        assert!((m.rail_gain(AudioRail::Media) - 0.5).abs() < 1e-6);
+        m.set_media_duck_gain(MINUS_10_DB);
+
+        // 3. Mix ducked ambient bed (Media @ -10 dB) + foreground Sound Pack SFX (Earcon @ 0 dB).
+        let sfx = Arc::new(Clip {
+            samples: (0..960)
+                .map(|i| ((i as f32 * 0.21).sin() * 14000.0) as i16)
+                .collect(),
+        });
+        m.clear_tap();
+        m.add_clip_on_rail(
+            SourceId(3),
+            bed,
+            1,
+            Duration::ZERO,
+            None,
+            AudioRail::Media,
+        );
+        m.add_clip_on_rail(
+            SourceId(4),
+            sfx,
+            1,
+            Duration::ZERO,
+            None,
+            AudioRail::Earcon,
+        );
+        m.render(&mut hw, 1);
+        assert!(hw.iter().all(|&s| s == 0), "0 dB silent QA invariant violated");
+        let snap = m.tap_snapshot();
+        assert!(snap.nonzero_frames > 0, "mixed rails must reach AudioTap");
+        assert!(snap.peak < 0.99, "layered mix must not hard-clip (peak={})", snap.peak);
+        assert!(
+            m.non_media_output_rms_dbfs() > ducked_media_dbfs + 6.0,
+            "foreground Earcon SFX must stand clearly above ducked -10 dB ambient bed"
+        );
+        m.set_silent_tap(false, 0);
     }
 }

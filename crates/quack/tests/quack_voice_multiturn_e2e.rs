@@ -210,6 +210,7 @@ fn test_unarchived_cat_never_substitutes_lion() {
             sha256: String::new(),
             visual_format: "png".into(),
             audio_format: "pcm".into(),
+            ..Default::default()
         })
         .unwrap();
     app.app("sounds");

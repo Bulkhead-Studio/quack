@@ -396,12 +396,53 @@ impl QuackApplianceController {
         });
     }
 
+    pub(crate) fn sounds_library_query(&self) -> quack_agent::pack_index::PackLibraryQuery {
+        self.sounds_library_query.lock().unwrap().clone()
+    }
+
+    pub(crate) fn set_sounds_category(&self, category: &str) {
+        let trimmed = category.trim();
+        let next = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all") {
+            None
+        } else {
+            quack_agent::state::try_normalize_pack_category(trimmed).map(str::to_string)
+        };
+        let mut q = self.sounds_library_query.lock().unwrap();
+        if q.category != next {
+            q.category = next;
+            drop(q);
+            self.mark_ui_dirty();
+        }
+    }
+
+    pub(crate) fn cycle_sounds_sort(&self) {
+        let mut q = self.sounds_library_query.lock().unwrap();
+        q.sort = q.sort.next();
+        drop(q);
+        self.mark_ui_dirty();
+    }
+
+    pub(crate) fn cycle_sounds_source(&self) {
+        let mut q = self.sounds_library_query.lock().unwrap();
+        q.source = q.source.next();
+        drop(q);
+        self.mark_ui_dirty();
+    }
+
     pub(super) fn project_sound_library(
         screen: &impl Screen,
         packs: Vec<SoundPackEntry>,
         sound_thumbs: &HashMap<String, Image>,
         locale: &LocaleConfig,
+        query: &quack_agent::pack_index::PackLibraryQuery,
     ) {
+        let active_category = query.category.as_deref().unwrap_or("all");
+        let sort_label = format!("Sort: {}", query.sort.display_label());
+        let source_label = match query.source {
+            quack_agent::pack_index::PackSourceFilter::All => "All packs",
+            other => other.display_label(),
+        };
+        screen.set_sounds_library_filters(active_category, &sort_label, source_label);
         let sound_tiles: Vec<SoundPackTileView> = packs
             .into_iter()
             .map(|p| {
@@ -467,16 +508,74 @@ impl QuackUiDriver {
         // Read the revision before cloning rows so a concurrent catalog update
         // invalidates this projection at the next visible tick.
         let revision = ctx.sounds.packs_revision();
-        let projection = (revision, ctx.locale());
+        let active_pres = ctx.sounds.active().map(|a| a.presentation_id);
+        let query = self.controller.sounds_library_query();
+        let projection = (revision, active_pres, ctx.locale(), query.clone());
         if self.sound_library_projection.as_ref() != Some(&projection) {
-            let packs = ctx.sounds.list_packs();
+            let all_packs = ctx.sounds.list_packs();
             self.sound_thumbs
-                .retain(|id, _| packs.binary_search_by(|pack| pack.id.cmp(id)).is_ok());
+                .retain(|id, _| all_packs.binary_search_by(|pack| pack.id.cmp(id)).is_ok());
+            let mut by_id: HashMap<String, SoundPackEntry> = all_packs
+                .into_iter()
+                .map(|p| (p.id.clone(), p))
+                .collect();
+            let mut sql_req = query.clone();
+            sql_req.limit = Some(500);
+            let mut ordered: Vec<SoundPackEntry> = Vec::with_capacity(by_id.len());
+            if let Ok(resp) = ctx.pack_index.query_library(&sql_req) {
+                for hit in resp.matches {
+                    if let Some(pack) = by_id.remove(&hit.canonical_id) {
+                        ordered.push(pack);
+                    }
+                }
+            }
+            // Keep any in-memory-only entries not present in SQLite (e.g. unit-test fixtures
+            // registered directly into `SoundsCatalog`), applying the same category/origin filter.
+            if !by_id.is_empty() {
+                let indexed_ids: std::collections::HashSet<String> = ctx
+                    .pack_index
+                    .list_all_records()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|r| r.canonical_id)
+                    .collect();
+                let mut extra: Vec<SoundPackEntry> = by_id
+                    .into_values()
+                    .filter(|p| {
+                        if indexed_ids.contains(&p.id) {
+                            return false;
+                        }
+                        if let Some(cat) = query.category.as_deref()
+                            && quack_agent::state::normalize_pack_category(
+                                p.category.as_deref().unwrap_or("everyday"),
+                            ) != cat
+                        {
+                            return false;
+                        }
+                        match query.source {
+                            quack_agent::pack_index::PackSourceFilter::All => true,
+                            quack_agent::pack_index::PackSourceFilter::Custom => p.generated,
+                            quack_agent::pack_index::PackSourceFilter::BuiltIn => !p.generated,
+                            quack_agent::pack_index::PackSourceFilter::Pinned => p.pinned,
+                        }
+                    })
+                    .collect();
+                extra.sort_by(|a, b| match query.sort {
+                    quack_agent::pack_index::PackSort::Alpha => a
+                        .title
+                        .to_ascii_lowercase()
+                        .cmp(&b.title.to_ascii_lowercase())
+                        .then_with(|| a.id.cmp(&b.id)),
+                    _ => b.pinned.cmp(&a.pinned).then_with(|| a.id.cmp(&b.id)),
+                });
+                ordered.extend(extra);
+            }
             QuackApplianceController::project_sound_library(
                 screen,
-                packs,
+                ordered,
                 &self.sound_thumbs,
-                &projection.1,
+                &projection.2,
+                &query,
             );
             self.sound_library_projection = Some(projection);
         }
@@ -1975,7 +2074,11 @@ impl QuackUiDriver {
                 image_loading,
             };
             self.controller.tokio_handle().spawn_blocking(move || {
+                // Hard Nest-grade runtime SFX safety cap (4.8 s smooth fade-out) so even
+                // legacy/unmastered files on disk can never overrun the speaker for 20-30 s.
+                const SOUND_PACK_HARD_MAX_DURATION: Duration = Duration::from_millis(4_800);
                 let clip = Clip::from_file(Path::new(&active.audio_path))
+                    .map(|c| c.with_max_duration(SOUND_PACK_HARD_MAX_DURATION))
                     .map_err(|err| log::warn!("Sound Pack audio could not be loaded: {err}"))
                     .ok();
                 let _ = clip_tx.send(clip);
@@ -1990,14 +2093,17 @@ impl QuackUiDriver {
         now: Instant,
     ) {
         // A newer Stop or presentation can arrive between projected frames.
-        let active = self
+        let active_pres = self
             .controller
             .runtime()
             .ctx
             .sounds
             .active()
-            .filter(|sound| sound.playing)
-            .map(|sound| sound.presentation_id);
+            .filter(|sound| sound.playing);
+        let active = active_pres.as_ref().map(|sound| sound.presentation_id);
+        let has_ambient_bed = active_pres
+            .as_ref()
+            .is_some_and(|sound| sound.ambient_bed.is_some());
         if active.is_none() {
             self.sound.idle_since = None;
         } else {
@@ -2013,6 +2119,10 @@ impl QuackUiDriver {
                 *since = now;
             } else if now.duration_since(*since) >= super::driver::SOUND_OVERLAY_IDLE_RETURN {
                 self.controller.runtime.ctx.sounds.close();
+                if has_ambient_bed {
+                    let _ = self.controller.runtime.ctx.ambient.stop();
+                }
+                self.restore_sound_media_ducking();
                 self.sync_clock_app();
                 screen.clear_sounds_fullbleed();
                 screen.set_page("home");
@@ -2022,6 +2132,24 @@ impl QuackUiDriver {
             }
         }
         self.play_sound_when_quiet(active);
+        // Multi-layer MixBus Audio Director: duck continuous ambient bed on AudioRail::Media
+        // by -10 dB (0.3162) via the orthogonal `media_duck_gain` multiplier while foreground
+        // Sound Pack SFX plays on AudioRail::Earcon, preserving volume/sleep-fade rail gains.
+        let should_duck_media = has_ambient_bed && self.sound.is_playing(&self.player);
+        if should_duck_media && !self.sound_ducked_media_rail {
+            const AMBIENT_BED_DUCK_GAIN: f32 = 0.316_227_76;
+            self.player.set_media_duck_gain(AMBIENT_BED_DUCK_GAIN);
+            self.sound_ducked_media_rail = true;
+        } else if !should_duck_media && self.sound_ducked_media_rail {
+            self.restore_sound_media_ducking();
+        }
+    }
+
+    fn restore_sound_media_ducking(&mut self) {
+        if self.sound_ducked_media_rail {
+            self.player.set_media_duck_gain(1.0);
+            self.sound_ducked_media_rail = false;
+        }
     }
 
     fn play_sound_when_quiet(&mut self, active: Option<u64>) {

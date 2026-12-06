@@ -37,10 +37,12 @@ pub struct QuackUiDriver {
     pub(super) player: Player,
     pub(super) core_tx: std::sync::mpsc::Sender<CoreEvent>,
     pub(super) sound_thumbs: HashMap<String, Image>,
-    pub(super) sound_library_projection: Option<(u64, LocaleConfig)>,
+    pub(super) sound_library_projection:
+        Option<(u64, Option<u64>, LocaleConfig, quack_agent::pack_index::PackLibraryQuery)>,
     pub(super) sound_assets_revision: Option<u64>,
     pub(super) last_sync: Instant,
     pub(super) sound: super::media::SoundPresentationState,
+    pub(super) sound_ducked_media_rail: bool,
     pub(super) asset_rx: Option<tokio::sync::mpsc::UnboundedReceiver<Vec<(String, DecodedRgba)>>>,
     pub(super) last_library_page: String,
     pub(super) home_projection: Option<HomeProjection>,
@@ -78,6 +80,7 @@ pub struct QuackUiDriver {
     pub(super) last_volume: Option<u8>,
     pub(super) last_brightness: Option<u8>,
     pub(super) last_active_app: String,
+    pub(super) last_observed_screensaver_active: bool,
     pub(super) last_app_open_seq: u64,
     pub(super) last_phase: crate::core::Phase,
     pub(super) last_portrait: bool,
@@ -172,6 +175,7 @@ impl QuackUiDriver {
             sound_assets_revision: None,
             last_sync: Instant::now() - Duration::from_secs(10),
             sound: super::media::SoundPresentationState::new(),
+            sound_ducked_media_rail: false,
             asset_rx: None,
             last_library_page: String::new(),
             home_projection: None,
@@ -209,6 +213,7 @@ impl QuackUiDriver {
             last_volume: None,
             last_brightness: None,
             last_active_app: initial_app,
+            last_observed_screensaver_active: false,
             last_app_open_seq: initial_app_open_seq,
             last_phase: crate::core::Phase::Home,
             last_portrait: false,
@@ -374,7 +379,8 @@ impl QuackUiDriver {
         self.project_cameras(screen, phase);
         let page = screen.get_page();
         let on_sounds_library = is_sound_library_page(&page);
-        if page != self.last_library_page {
+        let page_changed = page != self.last_library_page;
+        if page_changed {
             if is_sound_library_page(&self.last_library_page) && !on_sounds_library {
                 // Evict decoded grid thumbnails on exit so 280+ pack libraries stay at 0 MiB
                 // RGBA residency while idle on Clock / Home / Voice.
@@ -452,11 +458,63 @@ impl QuackUiDriver {
         let app_open_changed =
             self.controller.runtime.ctx.settings.app_open_seq() != self.last_app_open_seq
                 || settings.active_app != self.last_active_app;
-        if !app_open_changed
-            && page == "home"
-            && quack_app_to_slint_page(&self.last_active_app).is_some_and(|route| route != "home")
-        {
-            self.sync_clock_app();
+        let screensaver_active_now = screen.get_quack_screensaver_active();
+        if screensaver_active_now != self.last_observed_screensaver_active {
+            self.last_observed_screensaver_active = screensaver_active_now;
+            // Record both rising AND falling edges cleanly WITHOUT mutating `settings.active_app`,
+            // so ScreensaverUiState's app-switch guard never self-dismisses Photo Frame while Live
+            // voice still receives immediate updates when Photo Frame starts OR auto-dismisses.
+            if screensaver_active_now {
+                self.controller
+                    .runtime
+                    .ctx
+                    .events
+                    .record_screen_moment("photos", "Photo Frame active");
+            } else {
+                self.controller
+                    .runtime
+                    .ctx
+                    .events
+                    .record_screen_moment(&settings.active_app, "Photo Frame dismissed");
+            }
+        }
+        if !app_open_changed {
+            let observed_app = if page_changed && page != "home" {
+                Some(slint_page_to_quack_app(&page))
+            } else if page == "home"
+                && !screensaver_active_now
+                && quack_app_to_slint_page(&self.last_active_app)
+                    .is_some_and(|route| route != "home")
+            {
+                Some("clock")
+            } else {
+                None
+            };
+            if let Some(observed_app) = observed_app
+                && observed_app != self.last_active_app
+            {
+                if observed_app == "clock" {
+                    self.sync_clock_app();
+                } else {
+                    self.controller
+                        .runtime
+                        .ctx
+                        .settings
+                        .sync_observed_active_app(observed_app);
+                    self.last_active_app = observed_app.to_string();
+                }
+                let moment_label = match observed_app {
+                    "photos" => "Photo Frame active".to_string(),
+                    "sounds" => "Browsing Sounds Library".to_string(),
+                    "clock" => "On Clock screen".to_string(),
+                    other => format!("Viewing {other}"),
+                };
+                self.controller
+                    .runtime
+                    .ctx
+                    .events
+                    .record_screen_moment(observed_app, moment_label);
+            }
         }
         let revision_changed =
             self.projected_settings.as_ref().map(|s| s.revision) != Some(settings.revision);

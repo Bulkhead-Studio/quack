@@ -586,6 +586,18 @@ pub trait VoiceSession: Send + Sync {
     async fn send_pcm16_16k(&self, pcm_bytes: &[u8]) -> Result<(), String>;
     async fn commit_audio(&self) -> Result<(), String>;
     async fn send_text(&self, text: &str) -> Result<(), String>;
+    /// Inject a silent mid-session context update (`turnComplete: false`) without triggering a spoken reply.
+    async fn send_silent_context(&self, _text: &str) -> Result<(), String> {
+        Ok(())
+    }
+    /// Inject a compact non-personal screen JPEG (`<= 64 KB`, `turnComplete: false`) for Sound Pack / Canvas awareness.
+    async fn send_non_personal_screen_frame(
+        &self,
+        _jpeg_bytes: &[u8],
+        _caption: &str,
+    ) -> Result<(), String> {
+        Ok(())
+    }
     async fn send_tool_response(&self, call_id: &str, name: &str, response: Value)
     -> Result<(), String>;
     /// Send a batch of completed tool responses cleanly. Multi-call frames and cross-frame parallel
@@ -1479,6 +1491,61 @@ impl VoiceSession for TungsteniteGeminiLiveSession {
                     "parts": [{ "text": text }]
                 }],
                 "turnComplete": true
+            }
+        }))
+        .await
+    }
+
+    async fn send_silent_context(&self, text: &str) -> Result<(), String> {
+        let clean = crate::policy::sanitize_text(text.trim(), 512);
+        if clean.is_empty() {
+            return Ok(());
+        }
+        self.send_json(&json!({
+            "clientContent": {
+                "turns": [{
+                    "role": "user",
+                    "parts": [{ "text": format!("[Live screen update] {clean}") }]
+                }],
+                "turnComplete": false
+            }
+        }))
+        .await
+    }
+
+    async fn send_non_personal_screen_frame(
+        &self,
+        jpeg_bytes: &[u8],
+        caption: &str,
+    ) -> Result<(), String> {
+        if jpeg_bytes.len() < 4 || jpeg_bytes.len() > 65_536 {
+            return Err(format!(
+                "screen frame size out of bounds ({} bytes; expected 4..=65536)",
+                jpeg_bytes.len()
+            ));
+        }
+        if jpeg_bytes[0] != 0xFF || jpeg_bytes[1] != 0xD8 {
+            return Err("screen frame must be a valid JPEG".into());
+        }
+        let clean_caption = crate::policy::sanitize_text(caption.trim(), 256);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(jpeg_bytes);
+        let mut parts = Vec::with_capacity(2);
+        if !clean_caption.is_empty() {
+            parts.push(json!({ "text": format!("[Non-personal screen visual] {clean_caption}") }));
+        }
+        parts.push(json!({
+            "inlineData": {
+                "mimeType": "image/jpeg",
+                "data": b64
+            }
+        }));
+        self.send_json(&json!({
+            "clientContent": {
+                "turns": [{
+                    "role": "user",
+                    "parts": parts
+                }],
+                "turnComplete": false
             }
         }))
         .await
@@ -4063,5 +4130,165 @@ mod tests {
             .unwrap();
         s.close().await.unwrap();
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn silent_context_and_non_personal_screen_frame_wire_contract() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            // Consume setup frame.
+            let _setup = ws.next().await.unwrap().unwrap();
+            ws.send(Message::Text(r#"{"setupComplete":{}}"#.into()))
+                .await
+                .unwrap();
+
+            // 1. Silent context update frame (`turnComplete: false`).
+            let m1 = ws.next().await.unwrap().unwrap();
+            let v1: Value = serde_json::from_str(m1.to_text().unwrap()).unwrap();
+            assert_eq!(v1["clientContent"]["turnComplete"], json!(false));
+            assert!(
+                v1["clientContent"]["turns"][0]["parts"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Sound Pack Tractor")
+            );
+
+            // 2. Non-personal screen frame (`inlineData` JPEG + `turnComplete: false`).
+            let m2 = ws.next().await.unwrap().unwrap();
+            let v2: Value = serde_json::from_str(m2.to_text().unwrap()).unwrap();
+            assert_eq!(v2["clientContent"]["turnComplete"], json!(false));
+            let parts = v2["clientContent"]["turns"][0]["parts"].as_array().unwrap();
+            assert_eq!(parts.len(), 2);
+            assert!(parts[0]["text"].as_str().unwrap().contains("Tractor"));
+            assert_eq!(parts[1]["inlineData"]["mimeType"], json!("image/jpeg"));
+            assert!(!parts[1]["inlineData"]["data"].as_str().unwrap().is_empty());
+        });
+
+        let cfg = VoiceSessionConfig {
+            model: DEFAULT_GEMINI_LIVE_MODEL.to_string(),
+            system_instruction: "be brief".into(),
+            voice: DEFAULT_GEMINI_LIVE_VOICE.to_string(),
+            tools: vec![],
+            manual_vad: false,
+        };
+        let url = format!("ws://{addr}");
+        let s = connect_voice_session_to_url(&url, "", cfg, VoiceConnectOptions::default())
+            .await
+            .unwrap()
+            .session;
+        let _ = s.next_event(Duration::from_secs(2)).await.unwrap();
+
+        s.send_silent_context("active_app=sounds | sound=Sound Pack Tractor")
+            .await
+            .unwrap();
+        // Reject non-JPEG payload cleanly.
+        assert!(
+            s.send_non_personal_screen_frame(b"not-a-jpeg", "bad")
+                .await
+                .is_err()
+        );
+        // Accept valid JPEG header.
+        let fake_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xFF, 0xD9];
+        s.send_non_personal_screen_frame(&fake_jpeg, "Tractor (photo 2/4)")
+            .await
+            .unwrap();
+
+        s.close().await.unwrap();
+        server.await.unwrap();
+    }
+
+    /// Real-world 0 dB Gemini Live Phase 3 eval: injects silent mid-session context + a
+    /// non-personal JPEG visual frame (`turnComplete: false`) and asks the model what is on
+    /// screen right now. Run explicitly via `QUACK_RUN_LIVE_PHASE3_EVAL=1`.
+    #[tokio::test]
+    #[ignore = "live Gemini Live network eval; run with QUACK_RUN_LIVE_PHASE3_EVAL=1"]
+    async fn live_phase3_silent_context_and_non_personal_screen_eye() {
+        if std::env::var("QUACK_RUN_LIVE_PHASE3_EVAL").ok().as_deref() != Some("1") {
+            return;
+        }
+        let mut api_key = std::env::var("GEMINI_API_KEY")
+            .or_else(|_| std::env::var("GOOGLE_API_KEY"))
+            .unwrap_or_default();
+        if api_key.trim().is_empty()
+            && let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from)
+            && let Ok(raw) = std::fs::read_to_string(home.join(".config/quack/secrets.env"))
+        {
+            for line in raw.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                if let Some((k, v)) = line.split_once('=') {
+                    let k = k.trim().trim_start_matches("export ").trim();
+                    let v = v.trim().trim_matches('"').trim_matches('\'');
+                    if matches!(k, "GEMINI_API_KEY" | "GOOGLE_API_KEY") && !v.is_empty() {
+                        api_key = v.to_string();
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(!api_key.trim().is_empty(), "GEMINI_API_KEY required for live Phase 3 eval");
+
+        let cfg = VoiceSessionConfig {
+            model: DEFAULT_GEMINI_LIVE_MODEL.to_string(),
+            system_instruction: "You are Quack, a concise family smart display assistant. Answer directly in 1 short sentence based on live screen context updates and visuals provided to you.".into(),
+            voice: DEFAULT_GEMINI_LIVE_VOICE.to_string(),
+            tools: vec![],
+            manual_vad: false,
+        };
+        let session = connect_voice_session(&api_key, cfg, VoiceConnectOptions::default())
+            .await
+            .expect("connect Gemini Live")
+            .session;
+        let _ = session.next_event(Duration::from_secs(10)).await;
+
+        // Build a vivid solid-red square centered on deep-blue background (384x240 JPEG, 0 dB).
+        let mut img = image::RgbImage::from_pixel(384, 240, image::Rgb([20, 60, 210]));
+        for y in 60..180 {
+            for x in 120..264 {
+                img.put_pixel(x, y, image::Rgb([230, 30, 30]));
+            }
+        }
+        let mut jpeg = Vec::new();
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 80);
+        enc.encode_image(&img).unwrap();
+
+        session
+            .send_silent_context(
+                "active_app=sounds | sound=Tractor (id=tractor, cat=vehicles, photo=2/4, variant=John Deere Green Tractor) | recent: 10s ago: Sound Pack Mallard Duck",
+            )
+            .await
+            .expect("send_silent_context");
+        session
+            .send_non_personal_screen_frame(&jpeg, "Non-personal visual: red rectangle on blue background")
+            .await
+            .expect("send_non_personal_screen_frame");
+
+        session
+            .send_text("In one short sentence, what sound pack is on screen right now and what did we hear just before it?")
+            .await
+            .expect("send_text");
+
+        let mut transcript = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while tokio::time::Instant::now() < deadline {
+            match session.next_event(Duration::from_secs(10)).await {
+                Ok(Some(VoiceEvent::OutputTranscript(t))) => transcript.push_str(&t),
+                Ok(Some(VoiceEvent::TurnComplete)) => break,
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break,
+            }
+        }
+        let _ = session.close().await;
+        let low = transcript.to_ascii_lowercase();
+        eprintln!("[LIVE PHASE3 EVAL] transcript={transcript}");
+        assert!(
+            low.contains("tractor") && low.contains("duck"),
+            "Gemini Live must recall both silent context sound pack and prior moment: {transcript}"
+        );
     }
 }

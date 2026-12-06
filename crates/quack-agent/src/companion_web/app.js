@@ -1189,7 +1189,7 @@
       const res = await invokeTool("sounds.search", { query: query || "*", limit: 12 });
       const root = $("sounds-list");
       root.replaceChildren();
-      const hits = (res && (res.hits || res.packs || res.results)) || [];
+      const hits = (res && (res.matches || res.hits || res.packs || res.results)) || [];
       if (!hits.length) {
         const p = document.createElement("p");
         p.className = "muted small m-0";

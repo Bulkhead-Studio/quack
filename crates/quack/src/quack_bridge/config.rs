@@ -148,6 +148,7 @@ fn env_non_empty(name: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+#[cfg(test)]
 fn sanitize_env_api_key(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -160,67 +161,14 @@ fn sanitize_env_api_key(raw: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
-/// Build the production visual provider chain, resolving Gemini and OpenAI keys from
-/// `<state_dir>/ai-auth.json` (Phone Companion) with process environment fallback.
+/// Build the production visual provider chain, delegating to the unified
+/// `ChainedVisualProvider::from_state_dir` (Wikimedia + iNaturalist + full 3-tier Gemini
+/// fallback chain + OpenAI Images + optional direct endpoint).
 pub(super) fn build_visual_provider(
     state_dir: &Path,
     decisions: Option<Arc<quack_agent::decisions::DecisionSelector>>,
 ) -> Result<ChainedVisualProvider, String> {
-    use quack_agent::cloud_media::{HttpVisualProvider, VisualBackend};
-    use quack_agent::sounds_pipeline::VisualProvider;
-
-    let mut chain: Vec<(String, Arc<dyn VisualProvider>)> = Vec::new();
-    chain.push((
-        "wikimedia".to_string(),
-        Arc::new(HttpVisualProvider::wikimedia_default()?),
-    ));
-    chain.push((
-        "inaturalist".to_string(),
-        Arc::new(HttpVisualProvider::inaturalist_default()?),
-    ));
-    if let Some(key) = std::env::var("QUACK_IMAGEN_API_KEY")
-        .ok()
-        .and_then(|v| sanitize_env_api_key(&v))
-        .or_else(|| {
-            quack_agent::companion::resolve_provider_api_key(state_dir, "gemini", "GEMINI_API_KEY")
-        })
-    {
-        let model = env_non_empty("QUACK_GEMINI_IMAGE_MODEL")
-            .or_else(|| env_non_empty("QUACK_IMAGEN_MODEL"));
-        chain.push((
-            "gemini-image".to_string(),
-            Arc::new(HttpVisualProvider::gemini_generate_image(
-                key,
-                model.as_deref(),
-            )?),
-        ));
-    }
-    if let Some(key) =
-        quack_agent::companion::resolve_provider_api_key(state_dir, "openai", "OPENAI_API_KEY")
-    {
-        let model = env_non_empty("QUACK_OPENAI_IMAGE_MODEL")
-            .unwrap_or_else(|| "gpt-image-2.6-flare".to_string());
-        chain.push((
-            "openai-images".to_string(),
-            Arc::new(HttpVisualProvider::new(
-                VisualBackend::OpenAiImages {
-                    endpoint: "https://api.openai.com/v1/images/generations".to_string(),
-                    api_key: key,
-                    model,
-                },
-                None,
-                None,
-                None,
-            )?),
-        ));
-    }
-    if let Some(url) = env_non_empty("QUACK_VISUAL_ENDPOINT") {
-        chain.push((
-            "direct-url".to_string(),
-            Arc::new(HttpVisualProvider::direct_url(url)?),
-        ));
-    }
-    Ok(ChainedVisualProvider::new(chain).with_decisions(decisions))
+    Ok(ChainedVisualProvider::from_state_dir(state_dir)?.with_decisions(decisions))
 }
 
 pub(super) fn build_runtime_config(cfg: &Config, characters_dir: &Path) -> Result<QuackRuntimeConfig, String> {

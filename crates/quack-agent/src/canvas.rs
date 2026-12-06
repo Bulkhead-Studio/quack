@@ -4,6 +4,7 @@
 //! Interactive Canvas service, durable SQLite FTS5 `CanvasPackIndex`, deterministic game state,
 //! monotonic `round_id` fencing, bounded 1-shot auto-heal, and canonical `canvas.*` tools.
 
+use std::collections::VecDeque;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
@@ -965,6 +966,8 @@ struct CanvasSessionInner {
     story_scene_id: String,
     last_brief: String,
     narration_summary: String,
+    /// Queued `(session_id, round_id, command, args)` bridge commands to dispatch to WPE WebKit.
+    pending_bridge_commands: VecDeque<(u64, u64, String, Value)>,
 }
 
 /// Request options for `CanvasService::show` / `canvas.show`.
@@ -1103,6 +1106,13 @@ impl CanvasService {
     pub fn take_pending_sfx(&self) -> Vec<String> {
         let mut inner = self.inner.lock().unwrap();
         std::mem::take(&mut inner.snapshot.pending_sfx)
+    }
+
+    /// Drain queued `(session_id, round_id, command, args)` bridge commands so the UI/WPE controller
+    /// forwards every `canvas.interact` call over `Message::CanvasCommand` fenced to the active session.
+    pub fn take_pending_bridge_commands(&self) -> Vec<(u64, u64, String, Value)> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.pending_bridge_commands.drain(..).collect()
     }
 
     /// Deterministic memory deck card order for headless Slint fallback projection.
@@ -1541,7 +1551,7 @@ impl CanvasService {
             let session_id = inner.snapshot.session_id;
             let payload_opt = inner.snapshot.payload.clone();
 
-            match payload_opt {
+            let out = match payload_opt {
                 Some(FastPackPayload::ChoiceQuiz(quiz)) => {
                     let r_idx = inner.snapshot.round_index as usize;
                     match cmd.as_str() {
@@ -2082,7 +2092,16 @@ impl CanvasService {
                         "session": inner.snapshot.summary_json(),
                     })
                 }
+            };
+            if inner.pending_bridge_commands.len() >= 32 {
+                inner.pending_bridge_commands.pop_front();
             }
+            let sid = inner.snapshot.session_id;
+            let rid = inner.snapshot.round_id;
+            inner
+                .pending_bridge_commands
+                .push_back((sid, rid, cmd.clone(), args.clone()));
+            out
         };
 
         for cue in sfx_events {
@@ -2394,6 +2413,7 @@ impl CanvasService {
         inner.story_scene_id.clear();
         inner.last_brief.clear();
         inner.narration_summary.clear();
+        inner.pending_bridge_commands.clear();
 
         json!({
             "closed": true,
@@ -2451,6 +2471,7 @@ impl CanvasService {
             let mut pending_sfx = vec!["whoosh".to_string()];
             inner.memory_deck.clear();
             inner.story_scene_id.clear();
+            inner.pending_bridge_commands.clear();
 
             match &payload {
                 FastPackPayload::ChoiceQuiz(q) => {
@@ -2535,6 +2556,7 @@ impl CanvasService {
             let rtl = lang == "he";
             inner.memory_deck.clear();
             inner.story_scene_id.clear();
+            inner.pending_bridge_commands.clear();
             inner.last_brief = brief;
             inner.narration_summary = creative.narration_summary.clone();
             inner.snapshot = CanvasSessionSnapshot {

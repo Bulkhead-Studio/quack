@@ -11,11 +11,13 @@ impl QuackApplianceController {
     pub fn sync_runtime_to_screen(&self, screen: &impl Screen) {
         self.project_runtime_to_screen(screen, None, false);
         let ctx = &self.runtime.ctx;
+        let query = self.sounds_library_query();
         Self::project_sound_library(
             screen,
             ctx.sounds.list_packs(),
             &HashMap::new(),
             &ctx.locale(),
+            &query,
         );
     }
 
@@ -420,6 +422,27 @@ pub(super) fn quack_app_to_slint_page(app: &str) -> Option<&'static str> {
         "wake-words" | "wake_words" | "wakewords" => Some("wake-words"),
         "weather" => Some("weather"),
         _ => None,
+    }
+}
+
+/// Inverse mapping from live Slint page routes back to canonical `active_app` labels
+/// so touch navigation always updates the voice model's `# Live Device State`.
+pub(super) fn slint_page_to_quack_app(page: &str) -> &'static str {
+    match page.trim().to_ascii_lowercase().as_str() {
+        "home" | "" => "clock",
+        "apps" | "launcher" => "apps",
+        "sounds-library" | "sounds" => "sounds",
+        "home-app" | "casa" => "home",
+        "youtube" => "youtube",
+        "airplay" | "music" => "music",
+        "play" | "quack-play" => "play",
+        "timers" => "timers",
+        "quack-settings" | "settings" => "settings",
+        "wake-words" | "wake_words" => "wake-words",
+        "weather" => "weather",
+        "cameras" => "cameras",
+        "photos" => "photos",
+        _ => "clock",
     }
 }
 

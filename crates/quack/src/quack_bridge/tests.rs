@@ -88,6 +88,7 @@ mod tests {
             visual_path: artwork.display().to_string(),
             images: Vec::new(),
             takes: Vec::new(),
+            ..Default::default()
         };
         ctx.sounds.register_pack(pack.clone());
         let row = || screen.get_sounds_library_packs().iter().find(|r| r.id == "fixture-owl");
@@ -167,6 +168,109 @@ mod tests {
             0,
             "Slint Sounds model must clear on leaving Sounds"
         );
+    }
+
+    #[test]
+    fn sounds_library_filters_by_category_origin_and_sort_via_sqlite() {
+        use quack_agent::pack_index::PackRecord;
+        use quack_agent::state::SoundPackEntry;
+        use slint::Model as _;
+
+        let temp = TestDirectory::new("sounds-library-filters-v3");
+        let config = config(&temp.0);
+        let controller = QuackApplianceController::from_config_with_override(&config, None).unwrap();
+        let audio = audio::Audio::start(&config.audio_config(), Box::new(|_| {})).unwrap();
+        let (core_tx, _) = std::sync::mpsc::channel();
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let screen = &prepared.screen;
+        let phase = crate::core::Phase::Home;
+        let mut driver = QuackUiDriver::new(controller.clone(), audio.player(), core_tx);
+        let ctx = &controller.runtime.ctx;
+
+        let seed = |id: &str, title: &str, cat: &str, generated: bool, pinned: bool, played: u64, plays: u64| {
+            ctx.sounds.register_pack(SoundPackEntry {
+                id: id.into(),
+                subject: title.to_ascii_lowercase(),
+                title: title.into(),
+                titles: [("en".into(), title.into())].into(),
+                category: Some(cat.into()),
+                generated,
+                pinned,
+                ..Default::default()
+            });
+            ctx.pack_index
+                .upsert(&PackRecord {
+                    canonical_id: id.into(),
+                    subject: title.to_ascii_lowercase(),
+                    title: title.into(),
+                    category: cat.into(),
+                    generated,
+                    pinned,
+                    last_played_at: played,
+                    play_count: plays,
+                    local_path: Some(format!("/packs/{id}")),
+                    ..Default::default()
+                })
+                .unwrap();
+        };
+
+        seed("zebra", "Zebra", "animals", false, false, 100, 1);
+        seed("dump-truck", "Dump Truck", "vehicles", false, true, 200, 9);
+        seed("fire-dragon", "Fire Dragon", "fantasy", true, false, 500, 3);
+
+        let open = controller.invoke_sync(CallerPrincipal::TouchUi, "app.open", json!({ "app": "sounds" }));
+        assert!(open.ok, "{}", open.output);
+        driver.poll(screen, phase);
+        assert_eq!(screen.get_page(), "sounds-library");
+
+        let ids = || -> Vec<String> {
+            screen
+                .get_sounds_library_packs()
+                .iter()
+                .map(|r| r.id.to_string())
+                .collect()
+        };
+
+        // Default: Latest heard first (fire-dragon@500, dump-truck@200, zebra@100).
+        assert_eq!(ids(), vec!["fire-dragon", "dump-truck", "zebra"]);
+        assert_eq!(screen.get_sounds_active_category().as_str(), "all");
+        assert_eq!(screen.get_sounds_sort_label().as_str(), "Sort: Latest");
+        assert_eq!(screen.get_sounds_source_label().as_str(), "All packs");
+
+        // Cycle sort -> A–Z (Dump Truck, Fire Dragon, Zebra).
+        controller.cycle_sounds_sort();
+        driver.poll(screen, phase);
+        assert_eq!(screen.get_sounds_sort_label().as_str(), "Sort: A–Z");
+        assert_eq!(ids(), vec!["dump-truck", "fire-dragon", "zebra"]);
+
+        // Cycle sort -> Most Played (dump-truck@9, fire-dragon@3, zebra@1).
+        controller.cycle_sounds_sort();
+        driver.poll(screen, phase);
+        assert_eq!(screen.get_sounds_sort_label().as_str(), "Sort: Most Played");
+        assert_eq!(ids(), vec!["dump-truck", "fire-dragon", "zebra"]);
+
+        // Cycle source -> Custom (fire-dragon only).
+        controller.cycle_sounds_source();
+        driver.poll(screen, phase);
+        assert_eq!(screen.get_sounds_source_label().as_str(), "Custom");
+        assert_eq!(ids(), vec!["fire-dragon"]);
+
+        // Cycle source -> Built-in (dump-truck, zebra).
+        controller.cycle_sounds_source();
+        driver.poll(screen, phase);
+        assert_eq!(screen.get_sounds_source_label().as_str(), "Built-in");
+        assert_eq!(ids(), vec!["dump-truck", "zebra"]);
+
+        // Filter category -> animals (zebra only).
+        controller.set_sounds_category("animals");
+        driver.poll(screen, phase);
+        assert_eq!(screen.get_sounds_active_category().as_str(), "animals");
+        assert_eq!(ids(), vec!["zebra"]);
+
+        // Category -> scenes with Built-in yields empty state cleanly.
+        controller.set_sounds_category("scenes");
+        driver.poll(screen, phase);
+        assert!(ids().is_empty());
     }
 
     #[test]
@@ -2407,6 +2511,7 @@ mod voice_canvas_tests {
                     provenance: None,
                     image_id: None,
                 }],
+                ..Default::default()
             },
         );
     }
@@ -2779,6 +2884,7 @@ mod voice_canvas_tests {
                     generated: false,
                     provenance: None,
                 }],
+                ..Default::default()
             },
         );
         controller
@@ -2804,6 +2910,7 @@ mod voice_canvas_tests {
                 sha256: String::new(),
                 visual_format: "png".into(),
                 audio_format: "wav".into(),
+                ..Default::default()
             })
             .unwrap();
         let (core_tx, _core_rx) = std::sync::mpsc::channel();
@@ -4372,6 +4479,7 @@ mod wave2_bridge_tests {
             }],
             generated: false,
             pinned: false,
+            ..Default::default()
         });
 
         // Part 1: Queued `youtube.play` must NOT adopt the stop revision produced by a completed
@@ -6200,6 +6308,7 @@ mod wave2_bridge_tests {
                     }],
                     generated: false,
                     pinned: false,
+                    ..Default::default()
                 },
             );
             let stop_cb_3e5 = controller.stop_competing_media_callback();
@@ -7114,6 +7223,7 @@ mod wave2_bridge_tests {
             }],
             generated: false,
             pinned: false,
+            ..Default::default()
         });
 
         let audio = audio::Audio::start(&cfg.audio_config(), Box::new(|_| {})).unwrap();
@@ -8507,6 +8617,7 @@ mod wave2_bridge_tests {
             }],
             generated: false,
             pinned: false,
+            ..Default::default()
         });
 
         let rev_src: DialRevisionSource = Arc::new({
@@ -9421,6 +9532,7 @@ mod wave2_bridge_tests {
             }],
             generated: false,
             pinned: false,
+            ..Default::default()
         });
 
         let player = audio::Player::headless(48_000);

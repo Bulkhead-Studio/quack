@@ -327,6 +327,8 @@ export component QuackCanvasStage inherits Rectangle {
     callback close();
     callback save-pack();
     callback interact(string, string);
+    // Forwarded to WPE WebKit when live canvas frames are active: (kind: 0=down,1=move,2=up,3=cancel, x, y).
+    callback wpe-touch(int, float, float);
 
     property <length> pad-x: root.portrait ? 24px : 36px;
     property <length> content-w: max(320px, root.width - root.pad-x * 2);
@@ -354,6 +356,27 @@ export component QuackCanvasStage inherits Rectangle {
             height: parent.height;
             source: root.wpe-frame;
             image-fit: fill;
+        }
+
+        TouchArea {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            pointer-event(ev) => {
+                if ev.kind == PointerEventKind.down {
+                    root.wpe-touch(0, self.mouse-x / 1px, self.mouse-y / 1px);
+                } else if ev.kind == PointerEventKind.up {
+                    root.wpe-touch(2, self.mouse-x / 1px, self.mouse-y / 1px);
+                } else if ev.kind == PointerEventKind.cancel {
+                    root.wpe-touch(3, self.mouse-x / 1px, self.mouse-y / 1px);
+                }
+            }
+            moved => {
+                if self.pressed {
+                    root.wpe-touch(1, self.mouse-x / 1px, self.mouse-y / 1px);
+                }
+            }
         }
 
         QuackCornerButton {

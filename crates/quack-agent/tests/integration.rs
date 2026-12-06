@@ -485,6 +485,7 @@ async fn fts5_sounds_search_multilingual_under_2ms_and_ram_hygiene() {
             sha256: "builtin-duck-cave".into(),
             visual_format: "jpeg".into(),
             audio_format: "opus".into(),
+            ..Default::default()
         })
         .unwrap();
     rt.ctx
@@ -498,6 +499,7 @@ async fn fts5_sounds_search_multilingual_under_2ms_and_ram_hygiene() {
             aliases_ru: "пришелец под водой".into(),
             qualifier: "underwater".into(),
             tags: "bubbles underwater".into(),
+            category: "fantasy".into(),
             generated: true,
             pinned: false,
             size_bytes: 11_000,
@@ -508,6 +510,7 @@ async fn fts5_sounds_search_multilingual_under_2ms_and_ram_hygiene() {
             sha256: "evicted-unarchived".into(),
             visual_format: "jpeg".into(),
             audio_format: "opus".into(),
+            ..Default::default()
         })
         .unwrap();
 
@@ -687,16 +690,16 @@ async fn pack_install_generates_320x200_thumb_orders_pinned_first_and_pin_protec
     let thumb_img = image::load_from_memory(&thumb_bytes).unwrap();
     assert_eq!((thumb_img.width(), thumb_img.height()), (320, 200));
 
-    // Verify manifest includes thumb_file, thumb_sha256, thumb_bytes and accounts for it in total_bytes.
-    let manifest_raw = std::fs::read_to_string(
-        rt.ctx.sounds_pipeline.installed_dir().join("frog/manifest.json"),
-    )
-    .unwrap();
-    let manifest: Value = serde_json::from_str(&manifest_raw).unwrap();
-    assert_eq!(manifest["thumb_file"], "thumb.jpg");
-    assert!(manifest["thumb_sha256"].as_str().unwrap().len() == 64);
-    assert_eq!(manifest["thumb_bytes"].as_u64().unwrap(), thumb_bytes.len() as u64);
-    assert!(manifest["total_bytes"].as_u64().unwrap() > thumb_bytes.len() as u64);
+    // Verify single-source-of-truth `pack.toml` records thumb + thumb_sha256 (no duplicate manifest.json).
+    let pack_dir = rt.ctx.sounds_pipeline.installed_dir().join("frog");
+    assert!(
+        !pack_dir.join("manifest.json").exists(),
+        "new packs must use pack.toml as single source of truth"
+    );
+    let toml_raw = std::fs::read_to_string(pack_dir.join("pack.toml")).unwrap();
+    let parsed: quack_agent::state::SoundPackTomlManifest = toml::from_str(&toml_raw).unwrap();
+    assert_eq!(parsed.thumb.as_deref(), Some("thumb.jpg"));
+    assert_eq!(parsed.thumb_sha256.as_deref().unwrap().len(), 64);
 
     // 2. Pin `frog` via `sounds.pin` so it becomes a favorite protected from LRU eviction!
     let pin = rt
@@ -1797,7 +1800,7 @@ async fn cloud_media_http_providers_end_to_end_sounds_create_pipeline() {
     use quack_agent::sounds_pipeline::{encode_pcm16_wav, encode_solid_jpeg};
 
     let jpeg_bytes = encode_solid_jpeg(1280, 800, [18, 42, 64], 82).unwrap();
-    let pcm = vec![1200i16; 8_000]; // 500 ms @ 16 kHz
+    let pcm = vec![1200i16; 16_000]; // 1000 ms @ 16 kHz (Nest-grade >= 0.65 s)
     let wav_bytes = encode_pcm16_wav(&pcm, 16_000, 1);
 
     let j_clone = jpeg_bytes.clone();

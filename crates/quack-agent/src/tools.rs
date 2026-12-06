@@ -141,6 +141,10 @@ pub struct RuntimeContext {
     /// Symmetric single-stop rendezvous between `music.play` and UI `project_music` so a local
     /// music start stops YouTube at most once across either ordering.
     music_youtube_stop: Mutex<Option<(u64, Option<u64>, bool)>>,
+    /// Serializes sound presentation commits (`commit_sound_over_youtube_opt`) against
+    /// navigation/close/stop fences (`app.open`, `sounds.close`, `media.stop`) so a superseded
+    /// async remix can never interleave and overwrite `active_app` or stop media after navigation.
+    sound_surface_lock: Mutex<()>,
     /// `turn_id` on which `conversation.end` was most recently invoked.
     conversation_ended_turn_id: AtomicU64,
     /// Last successful Home entity listing (fetched at, entities).
@@ -273,10 +277,34 @@ impl RuntimeContext {
         set_active_app: bool,
         publish: impl FnOnce() -> Result<T, E>,
     ) -> Result<T, E> {
+        self.commit_sound_over_youtube_opt(set_active_app, || publish().map(Some))
+            .map(|opt| opt.expect("unconditional commit_sound_over_youtube returns Some"))
+    }
+
+    /// Atomically fence presentations, stop active Sound Pack playback, and tear down any
+    /// Sound Pack-owned ambient bed under `sound_surface_lock` (used by the offline Stop word).
+    pub fn stop_sound_for_offline_stop_word(&self) {
+        let _surface_guard = self.sound_surface_lock.lock().unwrap();
+        let _ = self.sessions.begin_presentation();
+        let active_pid = self.sounds.active().map(|p| p.presentation_id);
+        let _ = self.sounds.stop();
+        if let Some(pid) = active_pid {
+            let _ = self.ambient.stop_if_owner(pid);
+        }
+    }
+
+    /// Like `commit_sound_over_youtube`, but only commits side effects (stopping YouTube,
+    /// ambient, music, and setting `active_app = "sounds"`) when `publish()` returns `Ok(Some(_))`.
+    fn commit_sound_over_youtube_opt<T, E>(
+        &self,
+        set_active_app: bool,
+        publish: impl FnOnce() -> Result<Option<T>, E>,
+    ) -> Result<Option<T>, E> {
+        let _surface_guard = self.sound_surface_lock.lock().unwrap();
         let mut outcome = None;
         let _ = self.youtube.stop_if_current(|commit_yt| {
             let res = publish();
-            if res.is_ok() {
+            if matches!(res, Ok(Some(_))) {
                 commit_yt();
                 let _ = self.ambient.stop();
                 let _ = self.music.stop_local();
@@ -393,33 +421,111 @@ impl RuntimeContext {
             dirs.sort();
             for dir in dirs {
                 if let Ok(mut entry) = SoundPackEntry::from_pack_dir(&dir) {
-                    let (def_en, def_he, def_ru) = multilingual_aliases_for(&entry.subject);
-                    let mut aliases_en = def_en;
-                    let mut aliases_he = def_he;
-                    let mut aliases_ru = def_ru;
-                    if let Ok(raw) = std::fs::read_to_string(dir.join("pack.toml"))
-                        && let Ok(manifest) = toml::from_str::<crate::state::SoundPackTomlManifest>(&raw)
-                    {
-                        if let Some(list) = manifest.aliases.get("en")
-                            && !list.is_empty()
-                        {
-                            aliases_en = list.join(", ");
-                        }
-                        if let Some(list) = manifest.aliases.get("he")
-                            && !list.is_empty()
-                        {
-                            aliases_he = list.join(", ");
-                        }
-                        if let Some(list) = manifest.aliases.get("ru")
-                            && !list.is_empty()
-                        {
-                            aliases_ru = list.join(", ");
-                        }
-                    }
                     let existing_row = self.pack_index.get(&entry.id)?;
+                    let (def_en, def_he, def_ru) = multilingual_aliases_for(&entry.subject);
+                    let toml_meta = std::fs::read_to_string(dir.join("pack.toml"))
+                        .ok()
+                        .and_then(|raw| toml::from_str::<crate::state::SoundPackTomlManifest>(&raw).ok());
+                    let merge_aliases = |lang: &str, fallback: String, existing: Option<&str>| -> String {
+                        let mut terms: Vec<String> = toml_meta
+                            .as_ref()
+                            .and_then(|m| m.aliases.get(lang))
+                            .cloned()
+                            .unwrap_or_default();
+                        if let Some(t) = entry.titles.get(lang)
+                            && !t.trim().is_empty()
+                            && !terms.iter().any(|x| x.eq_ignore_ascii_case(t))
+                        {
+                            terms.push(t.clone());
+                        }
+                        if terms.is_empty()
+                            && let Some(prev) = existing.map(str::trim).filter(|s| !s.is_empty())
+                        {
+                            return prev.to_string();
+                        }
+                        if terms.is_empty() {
+                            return fallback;
+                        }
+                        if lang == "en" {
+                            let spaced = entry.id.replace(['-', '_'], " ");
+                            if !terms.iter().any(|x| x.eq_ignore_ascii_case(&spaced)) {
+                                terms.push(spaced);
+                            }
+                        }
+                        terms.join(", ")
+                    };
+                    let aliases_en = merge_aliases(
+                        "en",
+                        def_en,
+                        existing_row.as_ref().map(|r| r.aliases_en.as_str()),
+                    );
+                    let aliases_he = merge_aliases(
+                        "he",
+                        def_he,
+                        existing_row.as_ref().map(|r| r.aliases_he.as_str()),
+                    );
+                    let aliases_ru = merge_aliases(
+                        "ru",
+                        def_ru,
+                        existing_row.as_ref().map(|r| r.aliases_ru.as_str()),
+                    );
                     if let Some(row) = &existing_row {
                         entry.pinned = row.pinned;
                     }
+                    let variant_labels_vec: Vec<String> = entry
+                        .images
+                        .iter()
+                        .filter_map(|i| i.variant_label.as_deref().map(str::trim))
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .collect();
+                    let variant_labels = variant_labels_vec.join(", ");
+                    let mut tags_vec = entry.tags.clone();
+                    for lbl in &variant_labels_vec {
+                        if !tags_vec.iter().any(|t| t.eq_ignore_ascii_case(lbl)) {
+                            tags_vec.push(lbl.clone());
+                        }
+                    }
+                    let tags = if !tags_vec.is_empty() {
+                        tags_vec.join(", ")
+                    } else {
+                        existing_row
+                            .as_ref()
+                            .map(|r| r.tags.clone())
+                            .unwrap_or_default()
+                    };
+                    let category = entry
+                        .category
+                        .as_deref()
+                        .map(crate::state::normalize_pack_category)
+                        .or_else(|| {
+                            existing_row
+                                .as_ref()
+                                .map(|r| r.category.as_str())
+                                .filter(|c| !c.trim().is_empty())
+                                .map(crate::state::normalize_pack_category)
+                        })
+                        .unwrap_or("everyday")
+                        .to_string();
+                    let duration_ms = entry
+                        .takes
+                        .iter()
+                        .map(|t| t.duration_ms)
+                        .find(|&d| d > 0)
+                        .or_else(|| existing_row.as_ref().map(|r| r.duration_ms))
+                        .unwrap_or(0);
+                    let created_at_unix = existing_row
+                        .as_ref()
+                        .map(|r| r.created_at_unix)
+                        .filter(|&ts| ts > 0)
+                        .or_else(|| {
+                            std::fs::metadata(&dir)
+                                .and_then(|m| m.modified())
+                                .ok()
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|d| d.as_secs())
+                        })
+                        .unwrap_or(0);
                     self.pack_index.upsert(&PackRecord {
                         canonical_id: entry.id.clone(),
                         subject: entry.subject.clone(),
@@ -428,10 +534,12 @@ impl RuntimeContext {
                         aliases_he,
                         aliases_ru,
                         qualifier: entry.qualifier.clone().unwrap_or_default(),
-                        tags: existing_row
-                            .as_ref()
-                            .map(|r| r.tags.clone())
-                            .unwrap_or_default(),
+                        tags,
+                        category,
+                        duration_ms,
+                        play_count: existing_row.as_ref().map(|r| r.play_count).unwrap_or(0),
+                        created_at_unix,
+                        variant_labels,
                         generated: entry.generated,
                         pinned: entry.pinned,
                         size_bytes: existing_row.as_ref().map(|r| r.size_bytes).unwrap_or(0),
@@ -787,6 +895,44 @@ struct System2CanvasGenerator {
     fallback: FixtureCanvasGenerator,
 }
 
+fn parse_fast_pack_json(raw: &str, expected_kind: &str) -> Result<FastPackPayload, String> {
+    let trimmed = raw.trim();
+    let cleaned = if let Some(rest) = trimmed.strip_prefix("```") {
+        let rest = rest
+            .strip_prefix("json")
+            .or_else(|| rest.strip_prefix("JSON"))
+            .unwrap_or(rest);
+        rest.trim().strip_suffix("```").unwrap_or(rest).trim()
+    } else {
+        trimmed
+    };
+    if let Ok(payload) = serde_json::from_str::<FastPackPayload>(cleaned) {
+        if payload.template_kind().as_str() != expected_kind {
+            return Err(format!(
+                "fast pack template_kind mismatch: got '{}', expected '{expected_kind}'",
+                payload.template_kind().as_str()
+            ));
+        }
+        return Ok(payload);
+    }
+    let mut val: Value =
+        serde_json::from_str(cleaned).map_err(|e| format!("parse fast pack json: {e}"))?;
+    if let Some(obj) = val.as_object_mut()
+        && !obj.contains_key("template_kind")
+    {
+        obj.insert("template_kind".into(), json!(expected_kind));
+    }
+    let payload = serde_json::from_value::<FastPackPayload>(val)
+        .map_err(|e| format!("deserialize fast pack payload: {e}"))?;
+    if payload.template_kind().as_str() != expected_kind {
+        return Err(format!(
+            "fast pack template_kind mismatch: got '{}', expected '{expected_kind}'",
+            payload.template_kind().as_str()
+        ));
+    }
+    Ok(payload)
+}
+
 #[async_trait]
 impl CanvasGenerator for System2CanvasGenerator {
     async fn generate_fast_pack(&self, req: FastPackGenerationRequest) -> Result<FastPackPayload, String> {
@@ -794,18 +940,25 @@ impl CanvasGenerator for System2CanvasGenerator {
             .template_kind
             .map(TemplateKind::as_str)
             .unwrap_or("choice_quiz");
+        let schema_hint = match kind_label {
+            "choice_quiz" => r#"{"template_kind":"choice_quiz","title":"...","subtitle":"...","lang":"en","age_band":"early","rounds":[{"id":"r1","prompt":"...","hint":"...","correct_choice_id":"a","choices":[{"id":"a","label":"..."},{"id":"b","label":"..."}]}]}"#,
+            "memory_grid" => r#"{"template_kind":"memory_grid","title":"...","subtitle":"...","lang":"en","age_band":"early","pairs":[{"id":"p1","label":"..."},{"id":"p2","label":"..."}]}"#,
+            "spotlight_story" => r#"{"template_kind":"spotlight_story","title":"...","subtitle":"...","lang":"en","age_band":"early","scenes":[{"id":"s1","heading":"...","body":"...","choices":[{"id":"c1","label":"...","next_scene_id":"s2"}]}]}"#,
+            "cooking_guide" => r#"{"template_kind":"cooking_guide","title":"...","subtitle":"...","lang":"en","age_band":"older","ingredients":["..."],"steps":[{"id":"st1","heading":"...","body":"..."}]}"#,
+            _ => r#"{"template_kind":"choice_quiz","title":"...","rounds":[]}"#,
+        };
         let s2 = System2Request::new(
             System2Role::FastTemplate,
             format!(
-                "Generate a family-safe {} JSON pack for brief: {} (lang={}, age_band={})",
-                kind_label, req.brief, req.lang, req.age_band
+                "Generate strictly valid family-safe JSON with top-level \"template_kind\": \"{kind_label}\" for brief: {} (lang={}, age_band={}). Schema shape: {schema_hint}",
+                req.brief, req.lang, req.age_band
             ),
         )
         .with_lang(req.lang.clone());
         match self.router.generate(&s2).await {
             Ok(resp) => {
                 let raw = resp.json.as_ref().map(|v| v.to_string()).unwrap_or(resp.text);
-                if let Ok(payload) = serde_json::from_str::<FastPackPayload>(&raw)
+                if let Ok(payload) = parse_fast_pack_json(&raw, kind_label)
                     && validate_fast_pack(&payload).is_ok()
                 {
                     return Ok(payload);
@@ -1185,6 +1338,7 @@ impl QuackRuntime {
             strict_disk_packs: AtomicBool::new(cfg.strict_disk_packs),
             media_stop_requested: AtomicBool::new(false),
             music_youtube_stop: Mutex::new(None),
+            sound_surface_lock: Mutex::new(()),
             conversation_ended_turn_id: AtomicU64::new(0),
             home_cache: Mutex::new(None),
             home_action_version: AtomicU64::new(0),
@@ -1482,6 +1636,9 @@ impl QuackRuntime {
         {
             self.ctx.home_refresh.notify_one();
         }
+        if ok {
+            self.record_screen_moment_for_tool(&canonical_name, &final_output);
+        }
 
         ToolInvocationResult {
             tool: canonical_name,
@@ -1489,6 +1646,190 @@ impl QuackRuntime {
             duration_ms: started.elapsed().as_millis() as u64,
             output: final_output,
         }
+    }
+
+    fn record_screen_moment_for_tool(&self, tool: &str, output: &Value) {
+        match tool {
+            "sounds.play" | "sounds.replay" | "sounds.different" | "sounds.remix" => {
+                if let Some(p) = self.ctx.sounds.active() {
+                    let photo = if p.image_count > 1 {
+                        format!(" (photo {}/{})", p.image_index + 1, p.image_count)
+                    } else {
+                        String::new()
+                    };
+                    let variant = p
+                        .variant_label
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(|v| format!(" [{v}]"))
+                        .unwrap_or_default();
+                    self.ctx.events.record_screen_moment(
+                        "sounds",
+                        format!("Sound Pack {}{variant}{photo}", p.title),
+                    );
+                }
+            }
+            "sounds.close" => {
+                self.ctx
+                    .events
+                    .record_screen_moment("clock", "Closed Sound Pack");
+            }
+            "sounds.ambient" => {
+                let amb = self.ctx.ambient.state();
+                if amb.active {
+                    let label = amb.label.or(amb.preset_id).unwrap_or_else(|| "Ambient".into());
+                    self.ctx
+                        .events
+                        .record_screen_moment("ambient", format!("Ambient soundscape: {label}"));
+                } else {
+                    self.ctx
+                        .events
+                        .record_screen_moment("ambient", "Stopped ambient soundscape");
+                }
+            }
+            "app.open" => {
+                if let Some(app) = output.get("app").and_then(Value::as_str) {
+                    let label = match app {
+                        "photos" => "Opened Photo Frame".to_string(),
+                        "sounds" => "Opened Sounds Library".to_string(),
+                        "clock" => "Returned to Clock".to_string(),
+                        other => format!("Opened {other}"),
+                    };
+                    self.ctx.events.record_screen_moment(app, label);
+                }
+            }
+            "canvas.show" => {
+                let cs = self.ctx.canvas.snapshot();
+                if cs.active {
+                    self.ctx.events.record_screen_moment(
+                        "canvas",
+                        format!("Canvas activity: {}", cs.title),
+                    );
+                }
+            }
+            "canvas.close" => {
+                self.ctx
+                    .events
+                    .record_screen_moment("clock", "Closed Canvas activity");
+            }
+            "music.play" | "music.pause" | "music.resume" | "music.stop" => {
+                let np = self.ctx.music.now_playing();
+                if !np.title.trim().is_empty() {
+                    let state = if np.playing && !np.paused {
+                        "Playing"
+                    } else if np.paused {
+                        "Paused"
+                    } else {
+                        "Stopped"
+                    };
+                    let artist = if np.artist.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(" by {}", np.artist)
+                    };
+                    self.ctx.events.record_screen_moment(
+                        "music",
+                        format!("Music ({state}): {}{artist}", np.title),
+                    );
+                }
+            }
+            "youtube.play" | "youtube.close" => {
+                let yt = self.ctx.youtube.playback_state();
+                if let Some(title) = yt.title.as_deref().filter(|t| !t.trim().is_empty())
+                    && matches!(yt.status, crate::youtube::YouTubeStatus::Playing | crate::youtube::YouTubeStatus::Paused)
+                {
+                    self.ctx
+                        .events
+                        .record_screen_moment("youtube", format!("YouTube: {title}"));
+                } else if tool == "youtube.close" {
+                    self.ctx
+                        .events
+                        .record_screen_moment("clock", "Closed YouTube");
+                }
+            }
+            "cameras.open" => {
+                let cams = self.ctx.cameras.lock().unwrap();
+                if cams.is_open() {
+                    let names: Vec<String> = cams.active_slots().map(|c| c.name.clone()).collect();
+                    let label = if names.is_empty() {
+                        "Opened Camera Wall".to_string()
+                    } else {
+                        format!("Camera Wall: {}", names.join(", "))
+                    };
+                    self.ctx.events.record_screen_moment("cameras", label);
+                }
+            }
+            "cameras.close" => {
+                self.ctx
+                    .events
+                    .record_screen_moment("clock", "Closed Camera Wall");
+            }
+            _ => {}
+        }
+    }
+
+    /// Compact single-line summary of the live screen & media state for mid-session silent voice updates.
+    /// Never contains personal photo filenames, album PII, or camera URLs/credentials.
+    pub fn live_screen_context_delta(&self) -> String {
+        let settings = self.ctx.settings.get();
+        let mut parts = vec![format!("active_app={}", settings.active_app)];
+        if let Some(p) = self.ctx.sounds.active() {
+            let safe_title = crate::policy::redact_live_context_text(&p.title, 64);
+            let mut s = format!(
+                "sound={safe_title} (id={}, cat={}, photo={}/{}, playing={})",
+                p.pack_id,
+                p.category.as_deref().unwrap_or("everyday"),
+                p.image_index + 1,
+                p.image_count.max(1),
+                p.playing
+            );
+            if let Some(v) = p
+                .variant_label
+                .as_deref()
+                .map(|raw| crate::policy::redact_live_context_text(raw, 48))
+                .filter(|v| !v.is_empty())
+            {
+                s.push_str(&format!(", variant={v}"));
+            }
+            if let Some(bed) = p.ambient_bed.as_deref().filter(|b| !b.trim().is_empty()) {
+                s.push_str(&format!(", ambient_bed={bed}"));
+            }
+            parts.push(s);
+        }
+        let cs = self.ctx.canvas.snapshot();
+        if cs.active {
+            let safe_canvas = crate::policy::redact_live_context_text(&cs.title, 64);
+            parts.push(format!(
+                "canvas={safe_canvas} (round={}/{})",
+                cs.round_index + 1,
+                cs.total_rounds.max(1)
+            ));
+        }
+        let np = self.ctx.music.now_playing();
+        if !np.title.trim().is_empty() && (np.playing || np.paused) {
+            let safe_music = crate::policy::redact_live_context_text(&np.title, 64);
+            if !safe_music.is_empty() {
+                parts.push(format!(
+                    "music={safe_music} ({})",
+                    if np.paused { "paused" } else { "playing" }
+                ));
+            }
+        }
+        let yt = self.ctx.youtube.playback_state();
+        if matches!(yt.status, crate::youtube::YouTubeStatus::Playing | crate::youtube::YouTubeStatus::Paused)
+            && let Some(title) = yt
+                .title
+                .as_deref()
+                .map(|raw| crate::policy::redact_live_context_text(raw, 64))
+                .filter(|t| !t.is_empty())
+        {
+            parts.push(format!("youtube={title}"));
+        }
+        if self.ctx.screensaver.status_json(&settings)["active"] == true {
+            parts.push("photos=Photo Frame active (personal photos stay strictly on-device)".into());
+        }
+        parts.join(" | ")
     }
 
     /// Assemble the system prompt, refreshing the Home listing on a stale or cold cache.
@@ -1528,18 +1869,131 @@ impl QuackRuntime {
         entities: Vec<HomeEntity>,
     ) -> String {
         let settings = self.ctx.settings.get();
-        let active_sound = self
-            .ctx
-            .sounds
-            .active()
-            .map(|p| format!("{} (take={}, playing={})", p.title, p.take_id, p.playing));
+        let active_sound = self.ctx.sounds.active().map(|p| {
+            let mut desc = format!(
+                "{} (id={}, cat={}, photo={}/{}, take={}, playing={})",
+                p.title,
+                p.pack_id,
+                p.category.as_deref().unwrap_or("everyday"),
+                p.image_index + 1,
+                p.image_count.max(1),
+                p.take_id,
+                p.playing
+            );
+            if let Some(v) = p
+                .variant_label
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                desc.push_str(&format!(" [variant={v}]"));
+            }
+            desc
+        });
         let active_timers = self
             .ctx
             .timers
             .list()
             .into_iter()
-            .map(|t| format!("{} ({}s)", t.label, t.duration_secs))
+            .map(|t| {
+                let rem = t.remaining_secs();
+                if t.is_paused() {
+                    format!("{} ({}s left, paused)", t.label, rem)
+                } else {
+                    format!("{} ({}s left)", t.label, rem)
+                }
+            })
             .collect();
+        let orient = self.ctx.orientation_snapshot();
+        let device_telemetry = Some(format!(
+            "vol={}%, bright={}%, {}",
+            settings.volume, settings.brightness, orient.active_stance
+        ));
+        let active_music = {
+            let np = self.ctx.music.now_playing();
+            if !np.title.trim().is_empty() && (np.playing || np.paused) {
+                let state = if np.paused { "paused" } else { "playing" };
+                let safe_title = crate::policy::redact_live_context_text(&np.title, 80);
+                let safe_artist = crate::policy::redact_live_context_text(&np.artist, 64);
+                let artist = if safe_artist.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {safe_artist}")
+                };
+                let safe_src = crate::policy::redact_live_context_text(&np.source_label, 48);
+                let src = if safe_src.is_empty() {
+                    String::new()
+                } else {
+                    format!(", source={safe_src}")
+                };
+                let lyrics = if np.lyrics_visible { ", lyrics=open" } else { "" };
+                Some(format!("{safe_title}{artist} ({state}{src}{lyrics})"))
+            } else {
+                None
+            }
+        };
+        let active_youtube = {
+            let yt = self.ctx.youtube.playback_state();
+            if matches!(
+                yt.status,
+                crate::youtube::YouTubeStatus::Playing | crate::youtube::YouTubeStatus::Paused
+            ) && let Some(title) = yt
+                .title
+                .as_deref()
+                .map(|raw| crate::policy::redact_live_context_text(raw, 80))
+                .filter(|t| !t.is_empty())
+            {
+                let st = match yt.status {
+                    crate::youtube::YouTubeStatus::Playing => "playing",
+                    crate::youtube::YouTubeStatus::Paused => "paused",
+                    _ => "active",
+                };
+                let ch = yt
+                    .channel
+                    .as_deref()
+                    .map(|raw| crate::policy::redact_live_context_text(raw, 48))
+                    .filter(|c| !c.is_empty())
+                    .map(|c| format!(" — {c}"))
+                    .unwrap_or_default();
+                Some(format!("{title}{ch} ({st}, {}s/{}s)", yt.position_secs, yt.duration_secs))
+            } else {
+                None
+            }
+        };
+        let active_cameras = {
+            let cams = self.ctx.cameras.lock().unwrap();
+            if cams.is_open() {
+                let slots: Vec<String> = cams.active_slots().map(|c| c.name.clone()).collect();
+                if slots.is_empty() {
+                    Some("Camera Wall open".to_string())
+                } else {
+                    Some(format!("Camera Wall open [{}]", slots.join(", ")))
+                }
+            } else {
+                None
+            }
+        };
+        let weather_summary = self.ctx.weather.snapshot().map(|w| {
+            format!(
+                "{}: {:.0}°{}, {}",
+                w.location, w.temperature, w.unit, w.condition
+            )
+        });
+        let active_ambient = {
+            let amb = self.ctx.ambient.state();
+            if amb.active {
+                let label = amb.label.or(amb.preset_id).unwrap_or_else(|| "Ambient".into());
+                Some(if amb.continuous {
+                    format!("{label} (continuous)")
+                } else {
+                    format!("{label} (sleep timer)")
+                })
+            } else {
+                None
+            }
+        };
+        let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+        let recent_timeline = self.ctx.events.recent_screen_moments(6, now_ms);
         let sounds_packs = self
             .ctx
             .sounds
@@ -1547,6 +2001,24 @@ impl QuackRuntime {
             .into_iter()
             .map(|p| p.id)
             .collect();
+        let sounds_digest = self.ctx.pack_index.category_digest(6).ok().and_then(
+            |(cats, recent)| {
+                if cats.is_empty() {
+                    return None;
+                }
+                let cat_str = cats
+                    .iter()
+                    .map(|(k, n)| format!("{k}:{n}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let recent_str = if recent.is_empty() {
+                    String::new()
+                } else {
+                    format!(" | recent/custom=[{}]", recent.join(", "))
+                };
+                Some(format!("categories=({cat_str}){recent_str}"))
+            },
+        );
         let home_entities = self
             .ctx
             .voice_visible_home_entities(entities)
@@ -1571,9 +2043,53 @@ impl QuackRuntime {
             let cs = self.ctx.canvas.snapshot();
             if cs.active {
                 let cmds: Vec<&str> = cs.commands.iter().map(|c| c.name.as_str()).collect();
+                let live_ui = self
+                    .ctx
+                    .voice_inbox
+                    .latest_canvas_state()
+                    .filter(|s| s.session_id == cs.session_id.to_string())
+                    .map(|s| {
+                        // Allowlist safe scalar canvas fields and scrub URLs/emails before prompt injection.
+                        let mut safe_kv = Vec::new();
+                        if let Some(obj) = s.payload.as_object() {
+                            for key in [
+                                "action",
+                                "round_id",
+                                "score",
+                                "choice_id",
+                                "correct",
+                                "step_index",
+                                "last_command",
+                                "prompt",
+                            ] {
+                                if let Some(val) = obj.get(key) {
+                                    let rendered = match val {
+                                        Value::String(text) => {
+                                            crate::policy::redact_live_context_text(text, 64)
+                                        }
+                                        Value::Number(n) => n.to_string(),
+                                        Value::Bool(b) => b.to_string(),
+                                        _ => String::new(),
+                                    };
+                                    if !rendered.is_empty() {
+                                        safe_kv.push(format!("{key}={rendered}"));
+                                    }
+                                }
+                            }
+                        }
+                        if safe_kv.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                ", live_ui={{{}}}",
+                                crate::policy::redact_live_context_text(&safe_kv.join(", "), 140)
+                            )
+                        }
+                    })
+                    .unwrap_or_default();
+                let safe_canvas_title = crate::policy::redact_live_context_text(&cs.title, 80);
                 Some(format!(
-                    "{} (tier={}, round_id={}, score={}/{}, commands=[{}])",
-                    cs.title,
+                    "{safe_canvas_title} (tier={}, round_id={}, score={}/{}, commands=[{}]{live_ui})",
                     cs.tier,
                     cs.round_id,
                     cs.score,
@@ -1608,12 +2124,20 @@ impl QuackRuntime {
             active_sound,
             active_timers,
             sounds_packs,
+            sounds_digest,
             background_jobs: self.ctx.jobs.prompt_summaries(5),
             calendar_next,
             home_entities,
             photos_summary,
             family_summary,
             active_canvas,
+            device_telemetry,
+            active_music,
+            active_youtube,
+            active_cameras,
+            weather_summary,
+            active_ambient,
+            recent_timeline,
             locale,
             wake_language_hint: effective_wake_hint,
             voice_memory_mode,
@@ -2762,33 +3286,43 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         )));
                     }
                     let _ = c.canvas.close();
-                    let _ = c.sounds.close();
                     let mut screensaver_started = false;
-                    if app == "cameras" {
-                        c.cameras.lock().unwrap().open(None, None, None).map_err(|err| tool_err(err.to_string()))?;
-                    } else if app == "photos" {
-                        let has_photos = c
-                            .screensaver
-                            .list_albums()
-                            .is_ok_and(|albs| albs.iter().any(|a| a.enabled && a.photo_count > 0));
-                        if has_photos {
-                            let s = c.settings.get();
-                            let portrait = c.orientation_snapshot().active_stance == "portrait";
-                            let slide = c
-                                .screensaver
-                                .start_with_on_this_day(
-                                    None,
-                                    None,
-                                    portrait,
-                                    &s.screensaver_style,
-                                    &s.screensaver_album_mix,
-                                    s.screensaver_on_this_day,
-                                )
-                                .map_err(|err| tool_err(err.to_string()))?;
-                            screensaver_started = slide.is_some();
+                    let settings = {
+                        // Hold `sound_surface_lock` across presentation-fence advance, sounds close,
+                        // ambient teardown, and `set_active_app` so no in-flight remix can interleave.
+                        let _surface_guard = c.sound_surface_lock.lock().unwrap();
+                        let _ = c.sessions.begin_presentation();
+                        let active_sound_pid = c.sounds.active().map(|p| p.presentation_id);
+                        let _ = c.sounds.close();
+                        if let Some(pid) = active_sound_pid {
+                            let _ = c.ambient.stop_if_owner(pid);
                         }
-                    }
-                    let settings = c.settings.set_active_app(&app).map_err(tool_err)?;
+                        if app == "cameras" {
+                            c.cameras.lock().unwrap().open(None, None, None).map_err(|err| tool_err(err.to_string()))?;
+                        } else if app == "photos" {
+                            let has_photos = c
+                                .screensaver
+                                .list_albums()
+                                .is_ok_and(|albs| albs.iter().any(|a| a.enabled && a.photo_count > 0));
+                            if has_photos {
+                                let s = c.settings.get();
+                                let portrait = c.orientation_snapshot().active_stance == "portrait";
+                                let slide = c
+                                    .screensaver
+                                    .start_with_on_this_day(
+                                        None,
+                                        None,
+                                        portrait,
+                                        &s.screensaver_style,
+                                        &s.screensaver_album_mix,
+                                        s.screensaver_on_this_day,
+                                    )
+                                    .map_err(|err| tool_err(err.to_string()))?;
+                                screensaver_started = slide.is_some();
+                            }
+                        }
+                        c.settings.set_active_app(&app).map_err(tool_err)?
+                    };
                     if app == "photos" {
                         Ok(json!({
                             "ok": true,
@@ -2828,12 +3362,25 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
             move |tctx, _args| {
                 let c = c.clone();
                 async move {
-                    let stopped_sound = c.sounds.stop();
-                    let stopped_ambient = c.ambient.stop();
-                    let stopped_youtube = c.youtube.stop();
-                    let stopped_music = c.music.stop_local();
-                    let stopped_canvas = c.canvas.close();
-                    c.media_stop_requested.store(true, Ordering::Release);
+                    let (stopped_sound, stopped_ambient, stopped_youtube, stopped_music, stopped_canvas) = {
+                        // Advance presentation fence under `sound_surface_lock` so even after the
+                        // UI clears `media_stop_requested`, a slow in-flight remix cannot commit.
+                        let _surface_guard = c.sound_surface_lock.lock().unwrap();
+                        let _ = c.sessions.begin_presentation();
+                        let stopped_sound = c.sounds.stop();
+                        let stopped_ambient = c.ambient.stop();
+                        let stopped_youtube = c.youtube.stop();
+                        let stopped_music = c.music.stop_local();
+                        let stopped_canvas = c.canvas.close();
+                        c.media_stop_requested.store(true, Ordering::Release);
+                        (
+                            stopped_sound,
+                            stopped_ambient,
+                            stopped_youtube,
+                            stopped_music,
+                            stopped_canvas,
+                        )
+                    };
                     let new_turn_id = if CallerPrincipal::from_user_id(tctx.user_id()) == CallerPrincipal::FamilyVoice {
                         // Keep the voice turn alive through its silent tool response.
                         c.sessions.current_turn_id()
@@ -3200,6 +3747,35 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         .and_then(Value::as_str)
                         .ok_or_else(|| tool_err("sounds.play requires subject"))?;
                     let qualifier = args.get("qualifier").and_then(Value::as_str);
+                    let ambient_bed = args
+                        .get("ambient_bed")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let attach_ambient_bed = |c: &RuntimeContext,
+                                              pres: &mut crate::state::ActiveSoundPresentation| {
+                        if let Some(bed_query) = ambient_bed {
+                            let night_mode = c.settings.get().focus_mode == FocusMode::Sleep;
+                            let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+                            let pid = pres.presentation_id;
+                            // Atomically check presentation ownership BEFORE stopping any existing
+                            // ambient source so a cancelled Sound Pack never kills an independent stream.
+                            if let Ok(Some(st)) = c.ambient.start_owned_if(
+                                bed_query,
+                                None,
+                                night_mode,
+                                now_ms,
+                                Some(pid),
+                                || c.sounds.is_active_presentation(pid),
+                            ) {
+                                if c.sounds.set_active_ambient_bed(pid, st.preset_id.clone()) {
+                                    pres.ambient_bed = st.preset_id;
+                                } else {
+                                    let _ = c.ambient.stop_if_owner(pid);
+                                }
+                            }
+                        }
+                    };
                     let lang = args
                         .get("lang")
                         .and_then(Value::as_str)
@@ -3290,7 +3866,8 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                         strict_disk,
                                     )
                                 }) {
-                                    Ok(pres) => {
+                                    Ok(mut pres) => {
+                                        attach_ambient_bed(&c, &mut pres);
                                         let _ = c.pack_index.mark_played(&hit.canonical_id, now_ts);
                                         return Ok(json!({
                                             "status": "playing",
@@ -3298,6 +3875,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                             "rehydrated": false,
                                             "regenerated": false,
                                             "reply_lang": lang,
+                                            "ambient_bed": pres.ambient_bed,
                                             "presentation": pres,
                                         }));
                                     }
@@ -3324,25 +3902,45 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                         .sounds
                                         .get_pack(&manifest.id)
                                         .or_else(|| SoundPackEntry::from_pack_dir(&dest).ok());
-                                    if let Some(entry) = entry
-                                        && let Ok(pres) = c.commit_sound_over_youtube(true, || {
-                                            c.sounds.play_pack_entry_with_options(
+                                    if let Some(entry) = entry {
+                                        let check_rehydrate_owner = || {
+                                            c.sessions.current_presentation_id() == presentation_id
+                                                && !c.media_stop_requested.load(Ordering::Acquire)
+                                        };
+                                        match c.commit_sound_over_youtube_opt(true, || {
+                                            c.sounds.play_pack_entry_with_image_if(
                                                 presentation_id,
                                                 entry,
                                                 &lang,
                                                 &parent_surface,
                                                 strict_disk,
+                                                None,
+                                                check_rehydrate_owner,
                                             )
-                                        })
-                                    {
-                                        return Ok(json!({
-                                            "status": "playing",
-                                            "cache_hit": false,
-                                            "rehydrated": true,
-                                            "regenerated": false,
-                                            "reply_lang": lang,
-                                            "presentation": pres,
-                                        }));
+                                        }) {
+                                            Ok(Some(mut pres)) => {
+                                                attach_ambient_bed(&c, &mut pres);
+                                                return Ok(json!({
+                                                    "status": "playing",
+                                                    "cache_hit": false,
+                                                    "rehydrated": true,
+                                                    "regenerated": false,
+                                                    "reply_lang": lang,
+                                                    "ambient_bed": pres.ambient_bed,
+                                                    "presentation": pres,
+                                                }));
+                                            }
+                                            Ok(None) => {
+                                                return Ok(json!({
+                                                    "status": "superseded",
+                                                    "cache_hit": false,
+                                                    "rehydrated": true,
+                                                    "regenerated": false,
+                                                    "reply_lang": lang,
+                                                }));
+                                            }
+                                            Err(_) => {}
+                                        }
                                     }
                                     return Ok(json!({
                                         "status": "cache_miss",
@@ -3393,9 +3991,40 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         }
                     }
 
+                    // 1b. Exact `variant_label` photo jump (e.g. "golden retriever" -> dog pack photo index).
+                    if qualifier.is_none()
+                        && let Some((entry, img_idx)) = c.sounds.find_pack_by_variant_label(subject)
+                    {
+                        let pack_id = entry.id.clone();
+                        if let Ok(mut pres) = c.commit_sound_over_youtube(true, || {
+                            c.sounds.play_pack_entry_with_image(
+                                presentation_id,
+                                entry,
+                                &lang,
+                                &parent_surface,
+                                strict_disk,
+                                Some(img_idx),
+                            )
+                        }) {
+                            attach_ambient_bed(&c, &mut pres);
+                            let _ = c.pack_index.mark_played(&pack_id, now_ts);
+                            return Ok(json!({
+                                "status": "playing",
+                                "cache_hit": true,
+                                "variant_matched": true,
+                                "rehydrated": false,
+                                "regenerated": false,
+                                "reply_lang": lang,
+                                "ambient_bed": pres.ambient_bed,
+                                "presentation": pres,
+                            }));
+                        }
+                    }
+
                     // 2. Fallback to direct in-memory catalog exact lookup (strict disk check enforced when active).
                     if let Some(pack) = c.sounds.find_pack(subject, qualifier) {
-                        if let Ok(pres) = c.commit_sound_over_youtube(true, || {
+                        let pack_id = pack.id.clone();
+                        if let Ok(mut pres) = c.commit_sound_over_youtube(true, || {
                             c.sounds.play_pack_entry_with_options(
                                 presentation_id,
                                 pack.clone(),
@@ -3404,12 +4033,15 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                 strict_disk,
                             )
                         }) {
+                            attach_ambient_bed(&c, &mut pres);
+                            let _ = c.pack_index.mark_played(&pack_id, now_ts);
                             return Ok(json!({
                                 "status": "playing",
                                 "cache_hit": true,
                                 "rehydrated": false,
                                 "regenerated": false,
                                 "reply_lang": lang,
+                                "ambient_bed": pres.ambient_bed,
                                 "presentation": pres,
                             }));
                         } else {
@@ -3417,7 +4049,66 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         }
                     }
 
-                    // 3. Clean cache miss: auto-enqueue background `sounds.create` (coalesced if already pending).
+                    // 3. Model-first disambiguation via <2 ms SQLite FTS5:
+                    //    - Build top-12 structured `candidates` so the voice model decides semantically.
+                    //    - If close title/subject/alias candidates exist (e.g. "truck" -> dump-truck,
+                    //      fire-truck) and no qualifier was forced, return `ambiguous_miss` WITHOUT
+                    //      wasteful blind generation so the model can immediately play or ask or create.
+                    //    - If ZERO close candidates exist (e.g. "cat" when only "lion" exists, or
+                    //      "baby elephant"), auto-enqueue background `sounds.create` right away.
+                    let search_q = match qualifier.map(str::trim).filter(|q| !q.is_empty()) {
+                        Some(q) => format!("{subject} {q}"),
+                        None => subject.to_string(),
+                    };
+                    let close_hits = if qualifier.is_none() {
+                        c.pack_index.find_close_candidates(subject, 12).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    let fts_hits = c
+                        .pack_index
+                        .search(&search_q, 12)
+                        .map(|r| r.matches)
+                        .unwrap_or_default();
+                    let mut combined_hits = close_hits.clone();
+                    for h in fts_hits {
+                        if !combined_hits.iter().any(|x| x.canonical_id == h.canonical_id) {
+                            combined_hits.push(h);
+                        }
+                        if combined_hits.len() >= 12 {
+                            break;
+                        }
+                    }
+                    let candidates: Vec<Value> = combined_hits
+                        .iter()
+                        .map(|h| {
+                            json!({
+                                "id": h.canonical_id,
+                                "category": h.category,
+                                "title": h.title,
+                                "custom": h.generated,
+                                "variant_labels": h.variant_labels,
+                            })
+                        })
+                        .collect();
+
+                    if !close_hits.is_empty() && qualifier.is_none() {
+                        return Ok(json!({
+                            "status": "ambiguous_miss",
+                            "cache_hit": false,
+                            "rehydrated": false,
+                            "rehydrate_unavailable": false,
+                            "subject": subject,
+                            "qualifier": qualifier,
+                            "reply_lang": lang,
+                            "presentation_id": presentation_id,
+                            "create_job": Value::Null,
+                            "candidates": candidates,
+                            "hint": "No exact pack matches this broad subject, but close installed packs appear in `candidates`. Decide directly: call `sounds(action=\"play\")` for the best matching candidate right away (or ask briefly which one), OR call `sounds(action=\"create\")` if they want a brand-new pack."
+                        }));
+                    }
+
+                    // Clean cache miss with zero close candidates: auto-enqueue background `sounds.create`.
                     let create_job = if auto_create {
                         c.sounds_pipeline
                             .enqueue_create_with_metadata(
@@ -3436,7 +4127,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         None
                     };
 
-                    // Pure LLM-first similarity: supply authoritative installed pack IDs (zero engineered similarity algorithm).
+                    // Keep compact available_packs alongside structured top-12 candidates for compatibility.
                     let mut available_packs: Vec<String> = c
                         .sounds
                         .list_packs()
@@ -3448,9 +4139,9 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     available_packs.truncate(300);
 
                     let hint = if create_job.is_some() {
-                        "Exact subject not installed; background creation is already queued in create_job. Review available_packs: if one is genuinely similar, briefly say you don't have the requested sound yet and are creating it, explain why that installed pack is similar, and call sounds(action=\"play\") for it; otherwise say sit tight while you create it and you'll tell them when it's done."
+                        "Exact subject not installed; background creation is already queued in create_job. Review `candidates` (and `available_packs`): if one is genuinely similar, briefly say you don't have the requested sound yet and are creating it, explain why that installed pack is similar, and call sounds(action=\"play\") for it; otherwise say sit tight while you create it and you'll tell them when it's done."
                     } else {
-                        "Exact subject not installed. Call sounds.create before acknowledging generation; optionally pick a genuinely similar pack from available_packs and explain why."
+                        "Exact subject not installed. Call sounds.create before acknowledging generation; optionally pick a genuinely similar pack from `candidates` and explain why."
                     };
                     Ok(json!({
                         "status": "cache_miss",
@@ -3462,6 +4153,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         "reply_lang": lang,
                         "presentation_id": presentation_id,
                         "create_job": create_job,
+                        "candidates": candidates,
                         "available_packs": available_packs,
                         "hint": hint
                     }))
@@ -3474,6 +4166,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 "subject": { "type": "string", "description": "Animal, vehicle, or object (e.g. duck, cat, dump truck)." },
                 "qualifier": { "type": "string", "description": "Optional variation (e.g. in a cave, underwater)." },
                 "lang": { "type": "string", "description": "Optional language tag for localized display title (e.g. en, he, ru)." },
+                "ambient_bed": { "type": "string", "description": "Optional continuous ambient soundscape layered under the sound at -10 dB (e.g. rain, ocean, fireplace, brown_noise)." },
                 "parent_surface": { "type": "string", "description": "Origin surface to restore on sounds.close (e.g. sounds, clock)." },
                 "auto_create": { "type": "boolean", "description": "Auto-enqueue background sounds.create on cache miss (default true)." }
             },
@@ -3481,26 +4174,53 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         })));
     }
 
-    // 16b. sounds.search (SQLite FTS5 keyword search across EN/HE/RU aliases, qualifiers, tags;
-    //      empty or "*" query returns pinned-first Grid Library ordering)
+    // 16b. sounds.search (SQLite FTS5 keyword search + category/source/sort filters across EN/HE/RU)
     {
         let c = ctx.clone();
         add(FunctionTool::new(
             "sounds.search",
-            "Search the SQLite FTS5 Sounds Pack index across English, Hebrew, and Russian aliases, subjects, qualifiers, and tags (<2 ms); empty or '*' returns pinned-first Grid Library.",
+            "Search or browse the SQLite FTS5 Sounds Pack library across English, Hebrew, and Russian aliases, subjects, categories, and tags (<2 ms).",
             move |_tctx, args| {
                 let c = c.clone();
                 async move {
                     let query = args
                         .get("query")
+                        .or_else(|| args.get("subject"))
                         .and_then(Value::as_str)
-                        .unwrap_or("");
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && *s != "*")
+                        .map(String::from);
+                    let category = args
+                        .get("category")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+                        .map(String::from);
+                    let sort = args
+                        .get("sort")
+                        .and_then(Value::as_str)
+                        .map(crate::pack_index::PackSort::parse)
+                        .unwrap_or(crate::pack_index::PackSort::PinnedFirst);
+                    let source = args
+                        .get("source")
+                        .and_then(Value::as_str)
+                        .map(crate::pack_index::PackSourceFilter::parse)
+                        .unwrap_or(crate::pack_index::PackSourceFilter::All);
                     let limit = args
                         .get("limit")
                         .and_then(Value::as_u64)
                         .unwrap_or(20)
-                        .clamp(1, 100) as usize;
-                    let resp = c.pack_index.search(query, limit).map_err(tool_err)?;
+                        .clamp(1, 200) as usize;
+                    let resp = c
+                        .pack_index
+                        .query_library(&crate::pack_index::PackLibraryQuery {
+                            sort,
+                            source,
+                            category,
+                            query,
+                            limit: Some(limit),
+                        })
+                        .map_err(tool_err)?;
                     Ok(serde_json::to_value(resp).unwrap())
                 }
             },
@@ -3510,8 +4230,11 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         .with_parameters_schema_value(json!({
             "type": "object",
             "properties": {
-                "query": { "type": "string", "description": "Keyword query in EN/HE/RU (e.g. duck, ברווז, утка, in a cave), or ''/'*' for pinned-first Grid Library." },
-                "limit": { "type": "integer", "description": "Maximum matches to return (1..100)." }
+                "query": { "type": "string", "description": "Keyword query in EN/HE/RU (e.g. duck, ברווז, утка, truck), or omit for library browse." },
+                "category": { "type": "string", "description": "Optional category filter: animals, vehicles, instruments, nature, everyday, fantasy, scenes." },
+                "sort": { "type": "string", "description": "Optional sort: latest_heard, alpha, most_played, newest, pinned_first." },
+                "source": { "type": "string", "description": "Optional origin filter: all, custom, built_in, pinned." },
+                "limit": { "type": "integer", "description": "Maximum matches to return (1..200)." }
             }
         })));
     }
@@ -3954,14 +4677,22 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
             move |_tctx, args| {
                 let c = c.clone();
                 async move {
-                    let (stopped_sound, parent_surface) = c.sounds.close();
-                    let stopped_ambient = c.ambient.stop();
-                    let target_app = if parent_surface == "sounds" || args["return_to_library"] == true {
-                        "sounds"
-                    } else {
-                        "clock"
+                    let (stopped_sound, stopped_ambient, target_app, settings) = {
+                        // Hold `sound_surface_lock` across fence advance, sounds close, ambient
+                        // stop, and `set_active_app` so no in-flight remix can interleave.
+                        let _surface_guard = c.sound_surface_lock.lock().unwrap();
+                        let _ = c.sessions.begin_presentation();
+                        let (stopped_sound, parent_surface) = c.sounds.close();
+                        let stopped_ambient = c.ambient.stop();
+                        let target_app =
+                            if parent_surface == "sounds" || args["return_to_library"] == true {
+                                "sounds"
+                            } else {
+                                "clock"
+                            };
+                        let settings = c.settings.set_active_app(target_app).map_err(tool_err)?;
+                        (stopped_sound, stopped_ambient, target_app, settings)
                     };
-                    let settings = c.settings.set_active_app(target_app).map_err(tool_err)?;
                     Ok(json!({
                         "closed": true,
                         "stopped_sound": stopped_sound,
@@ -4015,12 +4746,22 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         .map(|m| m.clamp(1, 720) as u32);
                     let night_mode = c.settings.get().focus_mode == FocusMode::Sleep;
                     let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+                    if crate::ambient::match_ambient_preset(query).is_none() && !night_mode {
+                        return Err(tool_err(format!(
+                            "unknown ambient sound '{}'; try rain, white_noise, pink_noise, brown_noise, ocean, fan, or fireplace",
+                            query.trim()
+                        )));
+                    }
                     let mut ambient_outcome = None;
+                    let _surface_guard = c.sound_surface_lock.lock().unwrap();
                     let _ = c.youtube.stop_if_current(|commit_yt| {
+                        // Invalidate any active Sound Pack BEFORE starting standalone ambient so an
+                        // older `sounds.play(ambient_bed=...)` cannot displace this standalone stream.
+                        let _ = c.sessions.begin_presentation();
+                        let _ = c.sounds.stop();
                         let res = c.ambient.start(query, sleep_mins, night_mode, now_ms);
                         if res.is_ok() {
                             commit_yt();
-                            let _ = c.sounds.stop();
                             let _ = c.music.stop_local();
                         }
                         ambient_outcome = Some(res);
@@ -4222,6 +4963,173 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 }
             },
             "required": ["subject"]
+        })));
+    }
+
+    // 19b. sounds.remix (live conversational image remixing on non-personal Sound Pack artwork)
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "sounds.remix",
+            "Remix the active (or named) Sound Pack photograph with a playful family-safe edit instruction, saving the new photo into the Pack and crossfading live on screen. Strictly blocks personal photos and camera frames.",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let instruction = args
+                        .get("instruction")
+                        .or_else(|| args.get("qualifier"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| tool_err("sounds.remix requires instruction"))?;
+                    let lang = args
+                        .get("lang")
+                        .and_then(Value::as_str)
+                        .map(normalize_lang_tag)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| c.locale().ui_language);
+                    let subject_arg = args
+                        .get("subject")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+
+                    let (pack, ref_image_idx, parent_surface) = if let Some(subj) = subject_arg {
+                        let resolved = if let Ok(Some(hit)) = c
+                            .pack_index
+                            .resolve_for_play_for_lang(subj, None, Some(&lang))
+                        {
+                            c.sounds.get_pack(&hit.canonical_id).or_else(|| {
+                                hit.local_path
+                                    .as_deref()
+                                    .and_then(|p| SoundPackEntry::from_pack_dir(Path::new(p)).ok())
+                            })
+                        } else {
+                            None
+                        }
+                        .or_else(|| c.sounds.find_pack(subj, None));
+                        let pack = resolved.ok_or_else(|| {
+                            tool_err(format!("no installed sound pack matching '{subj}' to remix"))
+                        })?;
+                        let active_parent = c
+                            .sounds
+                            .active()
+                            .map(|p| p.parent_surface)
+                            .unwrap_or_else(|| "clock".to_string());
+                        (pack, 0usize, active_parent)
+                    } else if let Some(active) = c.sounds.active() {
+                        let pack = c.sounds.get_pack(&active.pack_id).or_else(|| {
+                            SoundPackEntry::from_pack_dir(
+                                &c.sounds_pipeline.installed_dir().join(&active.pack_id),
+                            )
+                            .ok()
+                        })
+                        .ok_or_else(|| {
+                            tool_err(format!(
+                                "active sound pack '{}' is not installed on disk",
+                                active.pack_id
+                            ))
+                        })?;
+                        (pack, active.image_index, active.parent_surface)
+                    } else {
+                        return Err(tool_err(
+                            "no active sound pack to remix; play a sound or specify subject",
+                        ));
+                    };
+
+                    // Strip household room / unit / peer identifiers before cloud prompt egress.
+                    let mut blocked_pii: Vec<String> = Vec::new();
+                    if let Some(ref room) = c.room
+                        && !room.trim().is_empty()
+                    {
+                        blocked_pii.push(room.trim().to_string());
+                    }
+                    let unit_name = c.family_link.unit_name();
+                    if !unit_name.trim().is_empty() {
+                        blocked_pii.push(unit_name.trim().to_string());
+                    }
+                    for peer in c.family_link.list_peers_redacted() {
+                        if !peer.name.trim().is_empty() {
+                            blocked_pii.push(peer.name.trim().to_string());
+                        }
+                    }
+
+                    // Fence presentation ownership BEFORE the async cloud edit call so a slow remix
+                    // can NEVER restart playback after Stop, barge-in, or navigation.
+                    let presentation_id = c.sessions.begin_presentation();
+                    let origin_turn_id = c.sessions.current_turn_id();
+
+                    // Disk JPEG, lossless `pack.toml`, live catalog registration, and FTS5
+                    // variant-label indexing are all committed atomically under `pack_manifest_lock`
+                    // inside `remix_pack_visual`.
+                    let remix = c
+                        .sounds_pipeline
+                        .remix_pack_visual(&pack, ref_image_idx, instruction, &blocked_pii)
+                        .await
+                        .map_err(tool_err)?;
+
+                    let variant_label = remix.safe_variant_label.clone();
+                    let new_image_id = remix.image_id.clone();
+                    let new_img_idx = remix.image_index;
+                    let updated_pack = remix.updated_pack.clone();
+
+                    // Atomically verify ownership INSIDE `sound_surface_lock` + `YouTubeService::playback`
+                    // + `SoundsCatalog::active` locks right at publication time (zero TOCTOU between
+                    // check and live commit, navigation, close, or Voice Stop).
+                    let strict_disk = c.strict_disk_packs();
+                    let check_owner = || {
+                        c.sessions.current_presentation_id() == presentation_id
+                            && c.sessions.current_turn_id() == origin_turn_id
+                            && !c.media_stop_requested.load(Ordering::Acquire)
+                    };
+                    let committed = c
+                        .commit_sound_over_youtube_opt(true, || {
+                            c.sounds.play_pack_entry_with_image_if(
+                                presentation_id,
+                                updated_pack,
+                                &lang,
+                                &parent_surface,
+                                strict_disk,
+                                Some(new_img_idx),
+                                check_owner,
+                            )
+                        })
+                        .map_err(tool_err)?;
+                    let Some(pres) = committed else {
+                        return Ok(json!({
+                            "status": "remixed_superseded",
+                            "pack_id": pack.id,
+                            "image_id": new_image_id,
+                            "image_index": new_img_idx,
+                            "visual_path": remix.path.display().to_string(),
+                            "variant_label": variant_label,
+                            "reply_lang": lang,
+                        }));
+                    };
+                    let now_ts = Utc::now().timestamp().max(0) as u64;
+                    let _ = c.pack_index.mark_played(&pack.id, now_ts);
+
+                    Ok(json!({
+                        "status": "remixed",
+                        "pack_id": pack.id,
+                        "image_id": new_image_id,
+                        "image_index": new_img_idx,
+                        "visual_path": remix.path.display().to_string(),
+                        "variant_label": variant_label,
+                        "reply_lang": lang,
+                        "presentation": pres,
+                    }))
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "instruction": { "type": "string", "description": "Playful family-safe edit instruction (e.g. 'put a birthday hat on it')." },
+                "subject": { "type": "string", "description": "Optional Sound Pack subject to remix (defaults to the currently active Sound Pack)." },
+                "lang": { "type": "string", "description": "Optional language tag for display title (e.g. en, he, ru)." }
+            },
+            "required": ["instruction"]
         })));
     }
 
@@ -4553,7 +5461,15 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     let Some((playback, (stopped_sound, stopped_music))) = c
                         .youtube
                         .play_if_stop_unmodified_and_run(video_id, query, expected_stop_rev, || {
+                            // Advance presentation fence under `YouTubeService::playback` so no
+                            // slow in-flight `sounds.play` rehydration or `sounds.remix` can commit
+                            // afterward and stop this newly started YouTube video.
+                            let _ = c.sessions.begin_presentation();
+                            let active_pid = c.sounds.active().map(|p| p.presentation_id);
                             let stopped_sound = c.sounds.stop();
+                            if let Some(pid) = active_pid {
+                                let _ = c.ambient.stop_if_owner(pid);
+                            }
                             let stopped_music = c.music.stop_local();
                             let _ = c.settings.set_active_app("youtube");
                             (stopped_sound, stopped_music)
@@ -5818,7 +6734,12 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 let c = c.clone();
                 async move {
                     c.screensaver.stop();
-                    let s = c.settings.get();
+                    let mut s = c.settings.get();
+                    if s.active_app == "photos"
+                        && let Ok(updated) = c.settings.set_active_app("clock")
+                    {
+                        s = updated;
+                    }
                     Ok(json!({
                         "stopped": true,
                         "status": c.screensaver.status_json(&s),
@@ -10744,6 +11665,7 @@ mod tests {
             }],
             generated: false,
             pinned: false,
+            ..Default::default()
         };
         let rooster = SoundPackEntry {
             id: "rooster".into(),
@@ -10778,6 +11700,7 @@ mod tests {
             ],
             generated: false,
             pinned: false,
+            ..Default::default()
         };
         rt.ctx.sounds.register_pack(chicken.clone());
         rt.ctx.sounds.register_pack(rooster.clone());
@@ -10800,6 +11723,7 @@ mod tests {
             visual_format: "jpeg".into(),
             audio_format: "opus".into(),
             sha256: "abc".into(),
+            ..Default::default()
         }).unwrap();
         rt.ctx.pack_index.upsert(&crate::pack_index::PackRecord {
             canonical_id: "rooster".into(),
@@ -10820,6 +11744,7 @@ mod tests {
             visual_format: "jpeg".into(),
             audio_format: "opus".into(),
             sha256: "def".into(),
+            ..Default::default()
         }).unwrap();
 
         // Exact forensic repro: sounds.play(subject="chicken", qualifier="rooster") hits rooster!
@@ -11094,6 +12019,7 @@ mod tests {
             ],
             generated: false,
             pinned: false,
+            ..Default::default()
         };
         rt.ctx.sounds.register_pack(two_take_pack);
 
@@ -11473,6 +12399,7 @@ mod tests {
             }],
             generated: false,
             pinned: false,
+            ..Default::default()
         });
 
         // Part 1: `youtube.play` passes pre-lookup stop check, then stop advances `stop_revision`
@@ -12355,6 +13282,7 @@ mod tests {
             }],
             generated: false,
             pinned: false,
+            ..Default::default()
         });
 
         // Part A: Pause `youtube.play` at `before_commit_lock_hook`. While `sounds.play` is about
@@ -12688,6 +13616,7 @@ mod tests {
             }],
             generated: false,
             pinned: false,
+            ..Default::default()
         });
 
         let seed_active_media = || {
@@ -13105,6 +14034,7 @@ mod tests {
             }],
             generated: false,
             pinned: false,
+            ..Default::default()
         });
 
         let seed_active = || async {
@@ -13309,5 +14239,484 @@ mod tests {
         let np_after_ap = rt.ctx.music.now_playing();
         assert!(np_after_ap.playing);
         assert_eq!(np_after_ap.title, "AirPlay Takeover");
+    }
+
+    #[tokio::test]
+    async fn sounds_v3_model_first_ambiguous_miss_variant_jump_search_and_reconcile_preserve() {
+        let dir = tempdir().unwrap();
+        let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path())).unwrap();
+
+        // 1. Ambiguous broad subject "truck" returns `ambiguous_miss` with structured `dump-truck`
+        //    candidate and does NOT blindly enqueue a generic creation job.
+        let truck = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "sounds.play",
+                json!({ "subject": "truck", "lang": "en" }),
+            )
+            .await;
+        assert!(truck.ok, "{:?}", truck.output);
+        assert_eq!(truck.output["status"], "ambiguous_miss");
+        assert!(truck.output["create_job"].is_null());
+        let cands = truck.output["candidates"].as_array().unwrap();
+        assert!(
+            cands.iter().any(|c| c["id"] == "dump-truck" && c["category"] == "vehicles"),
+            "expected dump-truck in structured candidates: {cands:?}"
+        );
+
+        // 2. Variant-label photo jump: asking for "Golden Retriever" jumps straight to photo index 1 in `dog`!
+        rt.ctx.sounds.register_pack(SoundPackEntry {
+            id: "dog".into(),
+            subject: "dog".into(),
+            title: "Dog".into(),
+            titles: BTreeMap::from([("en".into(), "Dog".into())]),
+            category: Some("animals".into()),
+            visual_path: "packs/dog/img1.jpg".into(),
+            images: vec![
+                crate::state::SoundImage {
+                    variant_label: Some("Border Collie".into()),
+                    ..crate::state::SoundImage::new("dog-img-1", "packs/dog/img1.jpg")
+                },
+                crate::state::SoundImage {
+                    variant_label: Some("Golden Retriever".into()),
+                    ..crate::state::SoundImage::new("dog-img-2", "packs/dog/img2.jpg")
+                },
+            ],
+            takes: vec![crate::state::SoundTake::new("dog-take-1", "packs/dog/t1.wav")],
+            ..Default::default()
+        });
+        let retriever = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "sounds.play",
+                json!({ "subject": "Golden Retriever", "lang": "en" }),
+            )
+            .await;
+        assert!(retriever.ok, "{:?}", retriever.output);
+        assert_eq!(retriever.output["status"], "playing");
+        assert_eq!(retriever.output["variant_matched"], true);
+        assert_eq!(retriever.output["presentation"]["pack_id"], "dog");
+        assert_eq!(retriever.output["presentation"]["image_index"], 1);
+        assert_eq!(retriever.output["presentation"]["variant_label"], "Golden Retriever");
+
+        // 3. `sounds.search` supports category + sort + source filters cleanly (<2 ms).
+        let vehicles = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "sounds.search",
+                json!({ "category": "vehicles", "sort": "alpha", "limit": 10 }),
+            )
+            .await;
+        assert!(vehicles.ok, "{:?}", vehicles.output);
+        let hits = vehicles.output["matches"].as_array().unwrap();
+        assert!(hits.iter().all(|h| h["category"] == "vehicles"), "{hits:?}");
+        assert!(hits.iter().any(|h| h["canonical_id"] == "dump-truck"));
+
+        // 4. `reconcile_sound_packs` preserves localized aliases & normalized category without clobbering.
+        let packs_dir = dir.path().join("disk-packs");
+        let pack_dir = packs_dir.join("tractor");
+        std::fs::create_dir_all(&pack_dir).unwrap();
+        std::fs::write(pack_dir.join("visual.jpg"), b"fake").unwrap();
+        std::fs::write(pack_dir.join("audio.wav"), b"fake").unwrap();
+        std::fs::write(
+            pack_dir.join("pack.toml"),
+            r#"
+schema_version = 2
+canonical_id = "tractor"
+category = "farm"
+[titles]
+en = "Tractor"
+he = "טרקטור"
+ru = "Трактор"
+[aliases]
+en = ["tractor", "farm tractor"]
+he = ["טרקטור"]
+ru = ["трактор"]
+[[photos]]
+file = "visual.jpg"
+[[takes]]
+file = "audio.wav"
+duration_ms = 3200
+"#,
+        )
+        .unwrap();
+        rt.ctx.pack_index.sync_disk_packs(&packs_dir, &rt.ctx.sounds).unwrap();
+        rt.ctx.reconcile_sound_packs(&packs_dir).unwrap();
+        let row = rt.ctx.pack_index.get("tractor").unwrap().unwrap();
+        assert!(row.aliases_he.contains("טרקטור"), "reconcile clobbered Hebrew alias: {:?}", row);
+        assert_eq!(row.category, "animals", "legacy 'farm' must normalize cleanly");
+        assert_eq!(row.duration_ms, 3200);
+    }
+
+    #[tokio::test]
+    async fn phase3_omniscient_prompt_context_includes_live_timers_canvas_media_and_timeline() {
+        let dir = tempdir().unwrap();
+        let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path())).unwrap();
+
+        // 1. Active Sound Pack with variant_label + multi-photo index.
+        rt.ctx.sounds.register_pack(crate::state::SoundPackEntry {
+            id: "tractor".into(),
+            subject: "tractor".into(),
+            title: "Tractor".into(),
+            category: Some("vehicles".into()),
+            images: vec![
+                crate::state::SoundImage::new("t-1", "packs/tractor/1.jpg"),
+                crate::state::SoundImage {
+                    variant_label: Some("Red Farm Tractor".into()),
+                    ..crate::state::SoundImage::new("t-2", "packs/tractor/2.jpg")
+                },
+            ],
+            takes: vec![crate::state::SoundTake::new("t-a1", "packs/tractor/1.wav")],
+            ..Default::default()
+        });
+        let play_res = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "sounds.play",
+                json!({ "subject": "Red Farm Tractor", "lang": "en" }),
+            )
+            .await;
+        assert!(play_res.ok, "{:?}", play_res.output);
+
+        // 2. Timer showing real remaining seconds (and paused state).
+        let t = rt.ctx.timers.set(180, Some("Pasta".into())).unwrap();
+        let _ = rt.ctx.timers.pause(&t.id);
+
+        // 3. Active Canvas + VoiceInbox live UI state snapshot.
+        let show = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "canvas.show",
+                json!({ "pack_id": "builtin-guess-sound", "lang": "en" }),
+            )
+            .await;
+        assert!(show.ok, "{:?}", show.output);
+        let cs = rt.ctx.canvas.snapshot();
+        assert!(cs.active, "builtin-animal-quiz must open synchronously");
+        rt.ctx.voice_inbox.update_canvas_state(
+            cs.session_id.to_string(),
+            cs.round_id,
+            json!({ "round": 1, "prompt": "Which animal says quack?" }),
+        );
+
+        // 4. Active Ambient soundscape & observed active app sync.
+        let _ = rt.ctx.ambient.start("rain", Some(30), false, 1_000);
+        assert!(rt.ctx.settings.sync_observed_active_app("weather"));
+        assert!(!rt.ctx.settings.sync_observed_active_app("weather"));
+        assert!(rt.ctx.settings.sync_observed_active_app("sounds"));
+        assert!(!rt.ctx.settings.sync_observed_active_app("sounds"));
+
+        let prompt = rt.prompt_preview_cached(None);
+        assert!(prompt.contains("active_app: sounds"), "{prompt}");
+        assert!(prompt.contains("device: vol="), "{prompt}");
+        assert!(
+            prompt.contains("Tractor (id=tractor, cat=vehicles, photo=2/2")
+                && prompt.contains("[variant=Red Farm Tractor]"),
+            "active_sound must carry id, category, photo index, and variant_label: {prompt}"
+        );
+        assert!(prompt.contains("Pasta (") && prompt.contains("s left, paused)"), "{prompt}");
+        assert!(prompt.contains("Which animal says quack?"), "VoiceInbox live canvas state missing: {prompt}");
+        assert!(prompt.contains("active_ambient:"), "{prompt}");
+        assert!(prompt.contains("# Recent Activity"), "{prompt}");
+        assert!(prompt.contains("Sound Pack Tractor [Red Farm Tractor] (photo 2/2)"), "{prompt}");
+
+        let delta = rt.live_screen_context_delta();
+        assert!(delta.contains("active_app=sounds") && delta.contains("variant=Red Farm Tractor"), "{delta}");
+    }
+
+    #[tokio::test]
+    async fn phase4_sounds_remix_roundtrip_and_privacy_negative_controls() {
+        let dir = tempdir().unwrap();
+        let packs_dir = dir.path().join("packs");
+        let cat_dir = packs_dir.join("cat");
+        std::fs::create_dir_all(&cat_dir).unwrap();
+        let base_jpg = crate::sounds_pipeline::encode_solid_jpeg(1280, 800, [180, 140, 100], 82).unwrap();
+        let base_wav = crate::sounds_pipeline::encode_pcm16_wav(&[400i16; 16_000], 16_000, 1);
+        let visual_path = cat_dir.join("visual.jpg");
+        let audio_path = cat_dir.join("audio.wav");
+        std::fs::write(&visual_path, &base_jpg).unwrap();
+        std::fs::write(&audio_path, &base_wav).unwrap();
+        std::fs::write(
+            cat_dir.join("pack.toml"),
+            "schema_version = 2\nid = \"cat\"\nsubject = \"cat\"\ntitle = \"Cat\"\ncategory = \"animals\"\n\
+             [[ photos ]]\nid = \"cat-img-1\"\nfile = \"visual.jpg\"\nsha256 = \"deadbeef\"\nauthor = \"Curated Artist\"\nsource = \"wikimedia\"\n\
+             [[takes]]\nid = \"cat-take-1\"\npath = \"audio.wav\"\nduration_ms = 1000\n",
+        )
+        .unwrap();
+
+        let mut cfg = QuackRuntimeConfig::new(dir.path());
+        cfg.packs_dir = Some(packs_dir.clone());
+        let rt = QuackRuntime::new(cfg).unwrap();
+
+        // Install & play cat pack first (sync into SQLite FTS5 too).
+        let entry = SoundPackEntry::from_pack_dir(&cat_dir).unwrap();
+        assert_eq!(entry.images[0].provenance.as_deref(), Some("wikimedia"));
+        rt.ctx.sounds.register_pack(entry);
+        let _ = rt.ctx.pack_index.sync_disk_packs(&packs_dir, &rt.ctx.sounds);
+        let play_res = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "sounds.play",
+                json!({ "subject": "cat" }),
+            )
+            .await;
+        assert!(play_res.ok, "{:?}", play_res.output);
+
+        // Positive remix: appends remix JPEG strictly under <packs_dir>/cat/photos/, preserves [[photos]] & sha256/author losslessly, and projects into FTS5 immediately.
+        let remix_res = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "sounds.remix",
+                json!({ "instruction": "put a birthday hat on the cat" }),
+            )
+            .await;
+        assert!(remix_res.ok, "{:?}", remix_res.output);
+        assert_eq!(remix_res.output["status"], "remixed");
+        assert_eq!(remix_res.output["pack_id"], "cat");
+        assert_eq!(remix_res.output["image_index"], 1);
+        let remixed_path = PathBuf::from(remix_res.output["visual_path"].as_str().unwrap());
+        assert!(remixed_path.is_file(), "remixed JPEG must exist on disk");
+        assert!(
+            remixed_path
+                .canonicalize()
+                .unwrap()
+                .starts_with(cat_dir.canonicalize().unwrap().join("photos")),
+            "remixed visual must live inside <packs_dir>/cat/photos/"
+        );
+        let updated_toml = std::fs::read_to_string(cat_dir.join("pack.toml")).unwrap();
+        assert!(updated_toml.contains("photos/remix_"), "{updated_toml}");
+        assert!(updated_toml.contains("[[photos]]"), "must preserve [[photos]] layout even from [[ photos ]]: {updated_toml}");
+        assert!(updated_toml.contains("sha256 = \"deadbeef\""), "must preserve existing sha256: {updated_toml}");
+        assert!(updated_toml.contains("author = \"Curated Artist\""), "must preserve existing author: {updated_toml}");
+        assert!(
+            updated_toml.contains("put a birthday hat on the cat"),
+            "{updated_toml}"
+        );
+        // Active presentation carries exact bound provenance for Screen Eyes (no catalog index drift).
+        let active_pres = rt.ctx.sounds.active().unwrap();
+        assert!(
+            crate::policy::is_trusted_non_personal_visual_provenance(
+                active_pres.image_provenance.as_deref()
+            ),
+            "bound image_provenance must be trusted: {:?}",
+            active_pres.image_provenance
+        );
+        // Pinning after remix must preserve [[ photos ]], sha256, author, and remixed entry losslessly.
+        let _ = rt.ctx.sounds_pipeline.set_pinned("cat", true).unwrap();
+        let pinned_toml = std::fs::read_to_string(cat_dir.join("pack.toml")).unwrap();
+        assert!(pinned_toml.contains("pinned = true"), "{pinned_toml}");
+        assert!(pinned_toml.contains("sha256 = \"deadbeef\""), "{pinned_toml}");
+        assert!(pinned_toml.contains("author = \"Curated Artist\""), "{pinned_toml}");
+        assert!(pinned_toml.contains("photos/remix_"), "{pinned_toml}");
+        // Standalone secret tokens, embedded URLs, invisible-char obfuscated markers, and
+        // space-separated phone numbers are stripped before cloud visual egress AND Live context.
+        let scrubbed = crate::policy::sanitize_for_cloud_visual(
+            "party hat token=topsecret123 (https://private.example/cam) +1 555 234 5678",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(scrubbed, "party hat");
+        let live_scrubbed = crate::policy::redact_live_context_text(
+            "Hello to\u{200B}ken=secret999 call (555) 123 4567! world",
+            120,
+        );
+        assert_eq!(live_scrubbed, "Hello call world");
+        // Immediate FTS5 discovery of the new remix label without restart.
+        let search_hits = rt.ctx.pack_index.search("birthday hat", 5).unwrap().matches;
+        assert!(
+            search_hits.iter().any(|h| h.canonical_id == "cat"),
+            "FTS5 search must find new remix label immediately: {search_hits:?}"
+        );
+        let active = rt.ctx.sounds.active().unwrap();
+        assert_eq!(active.image_index, 1);
+        assert_eq!(
+            active.variant_label.as_deref(),
+            Some("put a birthday hat on the cat")
+        );
+
+        // Negative control 1: family-unsafe remix instruction is rejected by QuackPolicyPlugin.
+        let unsafe_res = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "sounds.remix",
+                json!({ "instruction": "make it bloody horror gore" }),
+            )
+            .await;
+        assert!(!unsafe_res.ok, "unsafe remix instruction must be blocked");
+
+        // Negative control 2: unattributed photo inside packs_dir (`provenance: None`) fails closed!
+        let unattr_dir = packs_dir.join("unattributed-drop");
+        std::fs::create_dir_all(&unattr_dir).unwrap();
+        let unattr_img = unattr_dir.join("dropped.jpg");
+        std::fs::write(&unattr_img, &base_jpg).unwrap();
+        let unattr_pack = SoundPackEntry {
+            id: "unattributed-drop".into(),
+            subject: "unattributed-drop".into(),
+            title: "Dropped".into(),
+            visual_path: unattr_img.display().to_string(),
+            images: vec![crate::state::SoundImage::new(
+                "u-1",
+                unattr_img.display().to_string(),
+            )],
+            takes: vec![crate::state::SoundTake::new(
+                "u-t1",
+                audio_path.display().to_string(),
+            )],
+            ..Default::default()
+        };
+        rt.ctx.sounds.register_pack(unattr_pack);
+        let unattr_res = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "sounds.remix",
+                json!({ "subject": "unattributed-drop", "instruction": "add stars" }),
+            )
+            .await;
+        assert!(
+            !unattr_res.ok,
+            "missing provenance inside packs_dir must fail closed"
+        );
+
+        // Negative control 2: personal photo outside packs_dir is strictly rejected by privacy provenance lock.
+        let personal_dir = dir.path().join("photos-cache");
+        std::fs::create_dir_all(&personal_dir).unwrap();
+        let personal_photo = personal_dir.join("family-beach.jpg");
+        std::fs::write(&personal_photo, &base_jpg).unwrap();
+        let mut bad_img = crate::state::SoundImage::new(
+            "leak-img-1",
+            personal_photo.display().to_string(),
+        );
+        bad_img.provenance = Some("photo-frame-icloud".into());
+        let bad_pack = SoundPackEntry {
+            id: "leak-test".into(),
+            subject: "leak-test".into(),
+            title: "Leak Test".into(),
+            visual_path: personal_photo.display().to_string(),
+            images: vec![bad_img],
+            takes: vec![crate::state::SoundTake::new(
+                "leak-take-1",
+                audio_path.display().to_string(),
+            )],
+            ..Default::default()
+        };
+        rt.ctx.sounds.register_pack(bad_pack);
+        let leak_res = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "sounds.remix",
+                json!({ "subject": "leak-test", "instruction": "add a rainbow" }),
+            )
+            .await;
+        assert!(
+            !leak_res.ok,
+            "personal Photo Frame path must be blocked from cloud remix egress"
+        );
+    }
+
+    #[tokio::test]
+    async fn phase4_sounds_play_ambient_bed_and_close_work_cleanly() {
+        let dir = tempdir().unwrap();
+        let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path())).unwrap();
+
+        let res = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "sounds.play",
+                json!({ "subject": "duck", "ambient_bed": "thunder" }),
+            )
+            .await;
+        assert!(res.ok, "{:?}", res.output);
+        assert_eq!(res.output["status"], "playing");
+        assert_eq!(res.output["ambient_bed"], "rain");
+        assert!(rt.ctx.ambient.state().active);
+        assert_eq!(rt.ctx.ambient.state().preset_id.as_deref(), Some("rain"));
+        assert_eq!(
+            rt.ctx.sounds.active().unwrap().ambient_bed.as_deref(),
+            Some("rain")
+        );
+
+        let close_res = rt
+            .invoke(CallerPrincipal::FamilyVoice, "sounds.close", json!({}))
+            .await;
+        assert!(close_res.ok, "{:?}", close_res.output);
+        assert_eq!(close_res.output["stopped_sound"], true);
+        assert_eq!(close_res.output["stopped_ambient"], true);
+        assert!(!rt.ctx.ambient.state().active);
+
+        // Presentation-owned ambient teardown: `stop_if_owner(stale_pid)` MUST NOT kill an
+        // independent user-started ambient stream, while `app.open` stops a Sound-owned bed.
+        let _ = rt.ctx.ambient.start("ocean", None, false, 1000).unwrap();
+        assert!(!rt.ctx.ambient.stop_if_owner(999_999));
+        assert!(rt.ctx.ambient.state().active);
+
+        let play2 = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "sounds.play",
+                json!({ "subject": "duck", "ambient_bed": "rain" }),
+            )
+            .await;
+        assert!(play2.ok, "{:?}", play2.output);
+        assert!(rt.ctx.ambient.state().active);
+        let pid_before_nav = rt.ctx.sessions.current_presentation_id();
+        let nav = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "app.open",
+                json!({ "app": "clock" }),
+            )
+            .await;
+        assert!(nav.ok, "{:?}", nav.output);
+        assert!(!rt.ctx.ambient.state().active, "app.open must stop sound-owned ambient bed");
+        assert!(
+            rt.ctx.sessions.current_presentation_id() > pid_before_nav,
+            "app.open must advance presentation fence so in-flight remixes cannot reopen Sounds"
+        );
+    }
+
+    #[tokio::test]
+    async fn phase4_canvas_bridge_commands_and_system2_fast_pack_parser() {
+        // 1. parse_fast_pack_json handles tagged JSON, untagged fenced JSON, and rejects garbage.
+        let tagged = r#"{"template_kind":"choice_quiz","title":"Animals","subtitle":"Pick one","lang":"en","age_band":"early","rounds":[{"id":"r1","prompt":"Who says quack?","hint":"Pond bird","correct_choice_id":"duck","choices":[{"id":"duck","label":"Duck"},{"id":"cat","label":"Cat"}]}]}"#;
+        let parsed_tagged = parse_fast_pack_json(tagged, "choice_quiz").unwrap();
+        assert_eq!(parsed_tagged.template_kind(), TemplateKind::ChoiceQuiz);
+        assert!(validate_fast_pack(&parsed_tagged).is_ok());
+
+        let untagged_fenced = "```json\n{\"title\":\"Farm Pairs\",\"subtitle\":\"Match two\",\"lang\":\"en\",\"age_band\":\"early\",\"pairs\":[{\"id\":\"p1\",\"label\":\"Duck\"},{\"id\":\"p2\",\"label\":\"Cow\"}]}\n```";
+        let parsed_untagged = parse_fast_pack_json(untagged_fenced, "memory_grid").unwrap();
+        assert_eq!(parsed_untagged.template_kind(), TemplateKind::MemoryGrid);
+        assert!(validate_fast_pack(&parsed_untagged).is_ok());
+
+        assert!(parse_fast_pack_json("not json at all", "choice_quiz").is_err());
+        // Negative control: tagged spotlight_story MUST NOT satisfy a choice_quiz request.
+        let wrong_kind = r#"{"template_kind":"spotlight_story","title":"Duck","subtitle":"Story","lang":"en","age_band":"early","scenes":[{"id":"s1","heading":"Pond","body":"Hello"}]}"#;
+        assert!(parse_fast_pack_json(wrong_kind, "choice_quiz").is_err());
+
+        // 2. canvas.interact queues (session_id, round_id, cmd, args) for WPE bridge dispatch and drains once.
+        let dir = tempdir().unwrap();
+        let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path())).unwrap();
+        let show = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "canvas.show",
+                json!({ "pack_id": crate::canvas::BUILTIN_GUESS_SOUND_ID }),
+            )
+            .await;
+        assert!(show.ok, "{:?}", show.output);
+        assert!(rt.ctx.canvas.take_pending_bridge_commands().is_empty());
+
+        let interact = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "canvas.interact",
+                json!({ "command": "show_hint", "args": {} }),
+            )
+            .await;
+        assert!(interact.ok, "{:?}", interact.output);
+        let queued = rt.ctx.canvas.take_pending_bridge_commands();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].0, rt.ctx.canvas.snapshot().session_id);
+        assert_eq!(queued[0].2, "show_hint");
+        assert!(rt.ctx.canvas.take_pending_bridge_commands().is_empty());
     }
 }

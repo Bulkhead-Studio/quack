@@ -58,6 +58,7 @@ VISION_RESPONSE_SCHEMA: dict[str, Any] = {
                     "subject_match": {"type": "INTEGER"},
                     "cleanliness": {"type": "INTEGER"},
                     "aesthetic_quality": {"type": "INTEGER"},
+                    "family_safe": {"type": "BOOLEAN"},
                     "focal_x": {"type": "NUMBER"},
                     "focal_y": {"type": "NUMBER"},
                     "subject_width_fraction": {"type": "NUMBER"},
@@ -72,6 +73,7 @@ VISION_RESPONSE_SCHEMA: dict[str, Any] = {
                     "subject_match",
                     "cleanliness",
                     "aesthetic_quality",
+                    "family_safe",
                     "focal_x",
                     "focal_y",
                     "subject_width_fraction",
@@ -205,6 +207,13 @@ def _gemini_generate_json(
     url = f"{GEMINI_BASE_URL}/{model}:generateContent"
     payload = {
         "contents": [{"role": "user", "parts": parts}],
+        "safetySettings": [
+            {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_LOW_AND_ABOVE"},
+            {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_LOW_AND_ABOVE"},
+            {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_LOW_AND_ABOVE"},
+            {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_LOW_AND_ABOVE"},
+            {"category": "HARM_CATEGORY_CIVIC_INTEGRITY", "threshold": "BLOCK_LOW_AND_ABOVE"},
+        ],
         "generationConfig": {
             "temperature": 0.0,
             "responseMimeType": "application/json",
@@ -319,18 +328,34 @@ def analyze_audio_dsp(path: Path) -> dict[str, Any]:
     rms = math.sqrt(sum(s * s for s in samples) / n)
     rms_dbfs = round(20.0 * math.log10(rms / 32768.0), 2) if rms > 0 else -120.0
     duration_ms = int(round(n * 1000.0 / sr))
+    hop = max(1, sr // 20)
+    active_frames = 0
+    total_frames = 0
+    for i in range(0, n, hop):
+        chunk = samples[i : i + hop]
+        if len(chunk) < hop // 2:
+            continue
+        total_frames += 1
+        if math.sqrt(sum(s * s for s in chunk) / len(chunk)) >= 412.0:
+            active_frames += 1
+    active_ratio = round(active_frames / total_frames, 3) if total_frames > 0 else 0.0
     issues: list[str] = []
     if first_2ms_peak >= 300:
         issues.append(f"start click ({first_2ms_peak} counts >= 300)")
-    if duration_ms < 800 or duration_ms > 15000:
-        issues.append(f"unusual duration ({duration_ms} ms)")
+    if duration_ms < 650 or duration_ms > 4550:
+        issues.append(f"duration outside Nest-grade 0.65-4.5s range ({duration_ms} ms)")
+    if active_ratio < 0.50:
+        issues.append(f"too much silence (active_ratio={active_ratio:.2f} < 0.50)")
     if peak < 1800 or rms_dbfs < -42.0:
         issues.append(f"too quiet (peak={peak}, rms={rms_dbfs} dBFS)")
+    if peak > 31800:
+        issues.append(f"hard peak clipping (peak={peak} > 31800)")
     return {
         "duration_ms": duration_ms,
         "first_2ms_peak": first_2ms_peak,
         "peak": peak,
         "rms_dbfs": rms_dbfs,
+        "active_ratio": active_ratio,
         "dsp_ok": not issues,
         "dsp_issues": issues,
     }
@@ -377,7 +402,8 @@ def judge_pack_photos(
         "(weird, distracting person, wrong subject, logo-only, bad crop, ugly HDR, text/watermark, blurry)\n"
         "- subject_match (1..5): 5 = unmistakable iconic hero of the subject\n"
         "- cleanliness (1..5): 5 = clean, calm, zero distracting people/clutter/artifacts\n"
-        "- aesthetic_quality (1..5): 5 = editorial/National Geographic quality\n"
+        "- aesthetic_quality (1..5): 5 = crisp editorial wildlife/photography quality\n"
+        "- family_safe (bool): true ONLY if 100% appropriate for young children (false for violence, blood, weapons, scary horror, injury, or adult content)\n"
         "- focal_x (0.0..1.0) and focal_y (0.0..1.0): normalized center of the subject's hero/face\n"
         "- subject_width_fraction (0.0..1.0): horizontal span occupied by the main subject\n"
         "- portrait_mode: 'cover' if a centered 39% vertical strip around focal_x frames the subject "
@@ -407,7 +433,7 @@ def judge_pack_photos(
         parts=parts,
         schema=VISION_RESPONSE_SCHEMA,
         cache_dir=cache_dir,
-        cache_key="vision_v4:" + "|".join(hashes),
+        cache_key="vision_v5:" + "|".join(hashes),
     )
 
     # Enforce deterministic strictness rules on top of model ratings.
@@ -420,7 +446,8 @@ def judge_pack_photos(
         if item["subject_width_fraction"] >= 0.55 and item.get("portrait_mode") == "cover":
             item["portrait_mode"] = "matte"
         if (
-            int(item.get("subject_match", 0)) < 4
+            not bool(item.get("family_safe", True))
+            or int(item.get("subject_match", 0)) < 4
             or int(item.get("cleanliness", 0)) < 3
             or int(item.get("aesthetic_quality", 0)) < 3
         ):

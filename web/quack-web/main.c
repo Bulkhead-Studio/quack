@@ -921,7 +921,7 @@ static void on_canvas_load(const struct hcw_canvas_load *m)
 
 static void on_canvas_command(const struct hcw_canvas_json *m)
 {
-    if (!app.canvas_mode || !app.web_view)
+    if (!app.canvas_mode || !app.web_view || !app.ready)
         return;
     const char *json_ptr = hcw_canvas_json_str(m);
     if (!json_ptr || m->json_len == 0 || memchr(json_ptr, 0, m->json_len) != NULL)
@@ -1030,7 +1030,16 @@ static void on_load_changed(WebKitWebView *web_view, WebKitLoadEvent event, gpoi
         if (app.youtube_mode && app.load_state != HCW_STATE_ERROR
             && !is_youtube_tv_url(webkit_web_view_get_uri(web_view))) {
             set_state(HCW_STATE_ERROR, 0, "YouTube TV receiver was redirected");
-        } else if (app.canvas_mode || (app.youtube_mode && app.load_state != HCW_STATE_ERROR)) {
+        } else if (app.canvas_mode) {
+            const char *uri = webkit_web_view_get_uri(web_view);
+            // Ignore the initial startup `about:blank` placeholder so it never emits a
+            // spurious Ready before the first real `CanvasLoad` document finishes.
+            if (uri && strncmp(uri, "about:blank", 11) != 0) {
+                app.ready = TRUE;
+                app.drawn_logged = FALSE;
+                set_state(HCW_STATE_READY, 1000, NULL);
+            }
+        } else if (app.youtube_mode && app.load_state != HCW_STATE_ERROR) {
             app.ready = TRUE;
             app.drawn_logged = FALSE;
             set_state(HCW_STATE_READY, 1000, NULL);
@@ -1055,6 +1064,9 @@ static void on_title(WebKitWebView *web_view, GParamSpec *pspec, gpointer data)
     (void)web_view;
     (void)pspec;
     (void)data;
+    // Canvas mode does not use browser tab titles; avoid re-emitting Ready on title updates.
+    if (app.canvas_mode)
+        return;
     send_state();
 }
 

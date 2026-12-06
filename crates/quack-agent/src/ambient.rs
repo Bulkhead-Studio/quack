@@ -79,9 +79,12 @@ pub fn match_ambient_preset(query: &str) -> Option<AmbientPreset> {
     } else if lower.contains("white") || lower.contains("לבן") || lower.contains("бел") {
         "white_noise"
     } else if lower.contains("rain")
-        || lower.contains("thunderstorm")
+        || lower.contains("thunder")
+        || lower.contains("storm")
         || lower.contains("גשם")
+        || lower.contains("רעם")
         || lower.contains("дожд")
+        || lower.contains("гром")
         || lower.contains("ливень")
     {
         "rain"
@@ -183,6 +186,9 @@ pub trait AmbientPlaybackBackend: Send + Sync {
 #[derive(Default)]
 struct Inner {
     state: AmbientSessionState,
+    /// Optional Sound Pack presentation ID that owns this layered ambient bed (`sounds.play(ambient_bed=...)`).
+    /// `None` means the ambient stream was started independently by the user (`sounds.ambient`).
+    owner_presentation_id: Option<u64>,
     #[cfg_attr(not(test), allow(dead_code))]
     suppress_tts_on_stop: bool,
 }
@@ -226,6 +232,35 @@ impl AmbientController {
         night_mode: bool,
         now_ms: u64,
     ) -> Result<AmbientSessionState, String> {
+        self.start_owned(query, sleep_mins, night_mode, now_ms, None)
+    }
+
+    /// Start an ambient soundscape optionally owned by a specific Sound Pack `presentation_id`
+    /// so teardown (`stop_if_owner`) stops ONLY this bed and never clobbers a newer or user-owned stream.
+    pub fn start_owned(
+        &self,
+        query: &str,
+        sleep_mins: Option<u32>,
+        night_mode: bool,
+        now_ms: u64,
+        owner_presentation_id: Option<u64>,
+    ) -> Result<AmbientSessionState, String> {
+        self.start_owned_if(query, sleep_mins, night_mode, now_ms, owner_presentation_id, || true)
+            .map(|opt| opt.expect("unconditional start_owned always starts"))
+    }
+
+    /// Atomically check `allow_start()`, replace any prior ambient source, start the new source,
+    /// and record `owner_presentation_id` under `self.inner` so a cancelled presentation NEVER
+    /// silences an independent user ambient stream and concurrent starts NEVER orphan a source.
+    pub fn start_owned_if(
+        &self,
+        query: &str,
+        sleep_mins: Option<u32>,
+        night_mode: bool,
+        now_ms: u64,
+        owner_presentation_id: Option<u64>,
+        allow_start: impl FnOnce() -> bool,
+    ) -> Result<Option<AmbientSessionState>, String> {
         let preset = match match_ambient_preset(query) {
             Some(p) => p,
             None if night_mode => night_fallback_preset(),
@@ -237,25 +272,27 @@ impl AmbientController {
             }
         };
 
-        let prev_source = {
-            let guard = self.inner.lock().unwrap();
-            guard.state.source_id
-        };
-        if let Some(be) = self.backend.read().unwrap().as_ref() {
-            if prev_source.is_some() {
-                be.stop_ambient(prev_source);
-            }
-        }
-        let source_id = if let Some(be) = self.backend.read().unwrap().as_ref() {
-            Some(be.start_ambient(&preset.id)?)
-        } else {
-            None
-        };
-
         let clamped_mins = sleep_mins.map(|m| m.clamp(1, 720) as u64);
         let sleep_end_ms = clamped_mins.map(|m| now_ms.saturating_add(m * 60_000));
 
         let mut guard = self.inner.lock().unwrap();
+        if !allow_start() {
+            return Ok(None);
+        }
+        let prev_source = guard.state.source_id;
+        let backend_guard = self.backend.read().unwrap();
+        if let Some(be) = backend_guard.as_ref() {
+            if prev_source.is_some() {
+                be.stop_ambient(prev_source);
+            }
+        }
+        let source_id = if let Some(be) = backend_guard.as_ref() {
+            Some(be.start_ambient(&preset.id)?)
+        } else {
+            None
+        };
+        drop(backend_guard);
+
         guard.state = AmbientSessionState {
             active: true,
             preset_id: Some(preset.id),
@@ -266,8 +303,9 @@ impl AmbientController {
             sleep_end_ms,
             fade_started: false,
         };
+        guard.owner_presentation_id = owner_presentation_id;
         guard.suppress_tts_on_stop = sleep_end_ms.is_some();
-        Ok(guard.state.clone())
+        Ok(Some(guard.state.clone()))
     }
 
     /// Attach, update, or clear a sleep timer on active ambient or music playback.
@@ -298,6 +336,31 @@ impl AmbientController {
             let was = guard.state.active || guard.state.sleep_end_ms.is_some();
             let src = guard.state.source_id;
             guard.state = AmbientSessionState::default();
+            guard.owner_presentation_id = None;
+            guard.suppress_tts_on_stop = false;
+            was.then_some(src)
+        };
+        let Some(src) = prev else {
+            return false;
+        };
+        if let Some(be) = self.backend.read().unwrap().as_ref() {
+            be.stop_ambient(src);
+        }
+        true
+    }
+
+    /// Stop active ambient playback ONLY if it is owned by `presentation_id`.
+    /// Prevents late/superseded Sound Pack presentations from killing a newer or user-owned stream.
+    pub fn stop_if_owner(&self, presentation_id: u64) -> bool {
+        let prev = {
+            let mut guard = self.inner.lock().unwrap();
+            if guard.owner_presentation_id != Some(presentation_id) {
+                return false;
+            }
+            let was = guard.state.active || guard.state.sleep_end_ms.is_some();
+            let src = guard.state.source_id;
+            guard.state = AmbientSessionState::default();
+            guard.owner_presentation_id = None;
             guard.suppress_tts_on_stop = false;
             was.then_some(src)
         };

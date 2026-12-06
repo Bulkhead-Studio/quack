@@ -1920,7 +1920,9 @@ impl Core {
                 "sound pack stopped by voice stop word {}", d.name
             );
             self.d.player.stop(sid);
-            self.quack.runtime().ctx.sounds.stop();
+            // Atomically fence presentations, stop active sound, and stop any Sound Pack-owned
+            // ambient bed under `sound_surface_lock` so neither remix nor concurrent play leaks.
+            self.quack.runtime().ctx.stop_sound_for_offline_stop_word();
             self.mic_pause_started_at = None;
             self.vad.reset();
             self.listening_gate.reset();

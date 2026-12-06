@@ -57,6 +57,7 @@ fn is_superseded_by_media_stop(canonical_tool: &str, canonical_args: &Value) -> 
         | "sounds.play"
         | "sounds.replay"
         | "sounds.different"
+        | "sounds.remix"
         | "sounds.ambient" => true,
         "music.control" | "youtube.control" => matches!(
             canonical_args.get("action").and_then(Value::as_str),
@@ -857,6 +858,7 @@ impl QuackApplianceController {
         dialogue(DialogueUpdate::Start);
         let presentation_id = runtime.ctx.sessions.current_presentation_id();
         let model = self.model.clone();
+        let packs_dir_for_eyes = self.packs_dir.clone();
         let ui_dirty = self.ui_dirty.clone();
         let sound_boundary = Arc::clone(&self.voice_sound_boundary);
         let cancel_bg = Arc::clone(&cancel);
@@ -905,6 +907,7 @@ impl QuackApplianceController {
                 UplinkFailed(String),
                 UplinkClosed,
                 Job(Result<JobEvent, tokio::sync::broadcast::error::RecvError>),
+                ScreenEvent(Result<quack_agent::events::EventEnvelope, tokio::sync::broadcast::error::RecvError>),
                 InboxWake,
                 GoAwayRotate,
                 LocalBargeIn,
@@ -1066,6 +1069,17 @@ impl QuackApplianceController {
             });
 
             let mut job_rx = runtime.ctx.jobs.subscribe();
+            let mut event_rx = runtime.ctx.events.subscribe();
+            let mut last_pushed_context = runtime.live_screen_context_delta();
+            let mut last_pushed_visual_key: Option<(String, usize, String)> = None;
+            let mut pending_screen_sync = false;
+            maybe_push_non_personal_screen_eye(
+                &runtime,
+                &packs_dir_for_eyes,
+                session.as_ref(),
+                &mut last_pushed_visual_key,
+            )
+            .await;
 
             let (tool_start_tx, mut tool_start_rx) =
                 tokio::sync::mpsc::unbounded_channel::<StartedToolCall>();
@@ -1150,6 +1164,23 @@ impl QuackApplianceController {
             };
 
             'live: loop {
+                // Flush any ScreenChanged context/Screen-Eye updates that arrived while a tool
+                // was in flight or TTS was speaking as soon as the session becomes eligible.
+                if pending_screen_sync && in_flight_tools.is_empty() && !speaking_notified {
+                    pending_screen_sync = false;
+                    let delta = runtime.live_screen_context_delta();
+                    if delta != last_pushed_context {
+                        last_pushed_context = delta.clone();
+                        let _ = session.send_silent_context(&delta).await;
+                    }
+                    maybe_push_non_personal_screen_eye(
+                        &runtime,
+                        &packs_dir_for_eyes,
+                        session.as_ref(),
+                        &mut last_pushed_visual_key,
+                    )
+                    .await;
+                }
                 // Every tool response uses the same transport failure path, including replies
                 // emitted from nested cancellation and deferred-call loops.
                 macro_rules! send_response {
@@ -1339,6 +1370,7 @@ impl QuackApplianceController {
                             }
                         }, if prefetch_deadline.is_some() => LoopAction::PrefetchPoll,
                         job = job_rx.recv() => LoopAction::Job(job),
+                        screen_ev = event_rx.recv() => LoopAction::ScreenEvent(screen_ev),
                     }
                 };
                 if cancel_bg.load(Ordering::Acquire) || !runtime.ctx.sessions.is_turn_current(turn_id) {
@@ -1561,6 +1593,35 @@ impl QuackApplianceController {
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     },
+                    LoopAction::ScreenEvent(event) => match event {
+                        Ok(env)
+                            if matches!(
+                                env.event,
+                                quack_agent::events::QuackEvent::ScreenChanged { .. }
+                            ) =>
+                        {
+                            if in_flight_tools.is_empty() && !speaking_notified {
+                                pending_screen_sync = false;
+                                let delta = runtime.live_screen_context_delta();
+                                if delta != last_pushed_context {
+                                    last_pushed_context = delta.clone();
+                                    let _ = session.send_silent_context(&delta).await;
+                                }
+                                maybe_push_non_personal_screen_eye(
+                                    &runtime,
+                                    &packs_dir_for_eyes,
+                                    session.as_ref(),
+                                    &mut last_pushed_visual_key,
+                                )
+                                .await;
+                            } else {
+                                pending_screen_sync = true;
+                            }
+                        }
+                        Ok(_)
+                        | Err(tokio::sync::broadcast::error::RecvError::Lagged(_))
+                        | Err(tokio::sync::broadcast::error::RecvError::Closed) => {}
+                    },
                     LoopAction::InboxWake => {
                         if turn_idle {
                             let canvas = runtime.ctx.canvas.snapshot();
@@ -1597,7 +1658,10 @@ impl QuackApplianceController {
                                 completed.res.ok
                                     && matches!(
                                         completed.res.tool.as_str(),
-                                        "sounds.play" | "sounds.replay" | "sounds.different"
+                                        "sounds.play"
+                                            | "sounds.replay"
+                                            | "sounds.different"
+                                            | "sounds.remix"
                                     )
                                     && completed.res.output["presentation"]["playing"] == true
                                     && completed.res.output["status"] != "creating_different"
@@ -1610,6 +1674,9 @@ impl QuackApplianceController {
                         {
                             if let Some(id) = presentation_id {
                                 runtime.ctx.sounds.stop_presentation(id);
+                                // Also tear down any ambient bed owned by this cancelled/late presentation
+                                // without touching independent or newer ambient streams.
+                                let _ = runtime.ctx.ambient.stop_if_owner(id);
                                 ui_dirty.mark();
                             }
                             continue;
@@ -2896,6 +2963,9 @@ impl QuackApplianceController {
                             consecutive_zero_pcm_bytes = 0;
                             if let Some(id) = voice_sound.take() {
                                 runtime.ctx.sounds.stop_audio_for_presentation(id);
+                                // Stop ONLY an ambient bed owned by this presentation (never an
+                                // independent user-started ambient stream or a newer presentation).
+                                let _ = runtime.ctx.ambient.stop_if_owner(id);
                             }
                             next_input_complete = false;
                             capture_bg.lock().unwrap().cancel();
@@ -3272,6 +3342,7 @@ impl QuackApplianceController {
                 cancel_bg.load(Ordering::Acquire).then_some(voice_sound).flatten()
             }) {
                 runtime.ctx.sounds.stop_presentation(id);
+                let _ = runtime.ctx.ambient.stop_if_owner(id);
                 ui_dirty.mark();
             }
             let preserve_idle = preserve_resume_bg.load(Ordering::Acquire) || idle_timeout_closed;
@@ -3829,6 +3900,109 @@ fn extract_ws_close_code(msg: &str) -> Option<u16> {
 fn is_idle_next_event_timeout(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     lower.contains("next_event timed out") || lower.contains("next_event timeout")
+}
+
+/// Downscale already-validated non-personal image bytes (read through a single `O_NOFOLLOW`
+/// descriptor) to <= 384x240 EXIF-free JPEG (<= 64 KB) for silent Screen Eyes.
+fn encode_non_personal_screen_jpeg_bytes(raw_bytes: &[u8]) -> Option<Vec<u8>> {
+    use image::codecs::jpeg::JpegEncoder;
+    use image::imageops::FilterType;
+
+    quack_agent::sounds_pipeline::check_image_header_bounds(raw_bytes, "screen eye").ok()?;
+    let img = image::load_from_memory(raw_bytes).ok()?;
+    let resized = img.resize(384, 240, FilterType::Triangle).to_rgb8();
+    let mut buf = Vec::with_capacity(16_384);
+    let mut enc = JpegEncoder::new_with_quality(&mut buf, 72);
+    enc.encode_image(&resized).ok()?;
+    (buf.len() >= 4 && buf.len() <= 65_536 && buf[0] == 0xFF && buf[1] == 0xD8).then_some(buf)
+}
+
+/// Push a non-personal Sound Pack artwork frame (`turnComplete: false`) into an active voice
+/// session when allowed by `policy::is_non_personal_screen_frame_allowed` + single-descriptor
+/// `open_validated_non_personal_visual`.
+///
+/// Personal Photo Frame slides, iCloud albums, user uploads, unattributed images, and Camera
+/// Wall feeds are structurally blocked fail-closed and NEVER encoded or transmitted.
+async fn maybe_push_non_personal_screen_eye(
+    runtime: &QuackRuntime,
+    packs_dir: &Path,
+    session: &dyn VoiceSession,
+    last_pushed_key: &mut Option<(String, usize, String)>,
+) {
+    let settings = runtime.ctx.settings.get();
+    if runtime.ctx.screensaver.status_json(&settings)["active"] == true {
+        return;
+    }
+    let active_app = settings.active_app;
+    let Some(pres) = runtime.ctx.sounds.active() else {
+        return;
+    };
+    let raw_path = pres.visual_path.trim();
+    if raw_path.is_empty() {
+        return;
+    }
+    let candidate_path = {
+        let p = PathBuf::from(raw_path);
+        if p.is_absolute() {
+            p
+        } else {
+            packs_dir.join(p)
+        }
+    };
+    // Use the exact per-image provenance snapshotted onto `ActiveSoundPresentation` at commit time
+    // alongside `pres.visual_path` (never look up provenance by index from a mutable catalog, and
+    // never fabricate provenance from `pres.generated`, so unattributed images fail closed).
+    let provenance: Option<String> = pres.image_provenance.clone();
+    if !quack_agent::policy::is_non_personal_screen_frame_allowed(
+        &active_app,
+        packs_dir,
+        &candidate_path,
+        provenance.as_deref(),
+    ) {
+        return;
+    }
+    let key = (
+        pres.pack_id.clone(),
+        pres.image_index,
+        candidate_path.to_string_lossy().to_string(),
+    );
+    if last_pushed_key.as_ref() == Some(&key) {
+        return;
+    }
+    let packs_root = packs_dir.to_path_buf();
+    let path_for_decode = candidate_path.clone();
+    let prov_for_decode = provenance.clone();
+    let Ok(Some(jpeg)) = tokio::task::spawn_blocking(move || {
+        let (_canon, raw_bytes) = quack_agent::policy::open_validated_non_personal_visual(
+            &packs_root,
+            &path_for_decode,
+            prov_for_decode.as_deref(),
+            12 * 1024 * 1024,
+        )
+        .ok()?;
+        encode_non_personal_screen_jpeg_bytes(&raw_bytes)
+    })
+    .await
+    else {
+        return;
+    };
+    let safe_title = quack_agent::policy::redact_live_context_text(&pres.title, 64);
+    let mut caption = format!(
+        "Sound Pack {safe_title} (photo {}/{})",
+        pres.image_index + 1,
+        pres.image_count.max(1)
+    );
+    if let Some(v) = pres
+        .variant_label
+        .as_deref()
+        .map(|raw| quack_agent::policy::redact_live_context_text(raw, 48))
+        .filter(|v| !v.is_empty())
+    {
+        caption.push_str(&format!(" — {v}"));
+    }
+    if session.send_non_personal_screen_frame(&jpeg, &caption).await.is_ok() {
+        *last_pushed_key = Some(key);
+    }
 }
 
 fn classify_voice_error(msg: &str) -> String {
@@ -7374,5 +7548,188 @@ mod capture_tests {
             "ToolCallCancelled leaving turn empty must reset turn_idle so VoiceInbox drains cleanly"
         );
         handle.cancel(&controller);
+    }
+
+    #[test]
+    fn screen_eyes_sends_non_personal_pack_frame_and_blocks_photo_frame_and_outside_paths() {
+        struct RecordingEyeSession {
+            frames: Mutex<Vec<(usize, String)>>,
+        }
+
+        #[async_trait::async_trait]
+        impl VoiceSession for RecordingEyeSession {
+            fn backend_name(&self) -> &'static str {
+                "recording-eye"
+            }
+            async fn send_pcm16_16k(&self, _pcm: &[u8]) -> Result<(), String> {
+                Ok(())
+            }
+            async fn commit_audio(&self) -> Result<(), String> {
+                Ok(())
+            }
+            async fn send_text(&self, _text: &str) -> Result<(), String> {
+                Ok(())
+            }
+            async fn send_non_personal_screen_frame(
+                &self,
+                jpeg_bytes: &[u8],
+                caption: &str,
+            ) -> Result<(), String> {
+                assert!(jpeg_bytes.len() <= 65_536 && jpeg_bytes.starts_with(&[0xFF, 0xD8]));
+                self.frames
+                    .lock()
+                    .unwrap()
+                    .push((jpeg_bytes.len(), caption.to_string()));
+                Ok(())
+            }
+            async fn send_tool_response(&self, _: &str, _: &str, _: Value) -> Result<(), String> {
+                Ok(())
+            }
+            async fn interrupt(&self) -> Result<(), String> {
+                Ok(())
+            }
+            async fn next_event(&self, _: Duration) -> Result<Option<VoiceEvent>, String> {
+                Ok(None)
+            }
+            async fn close(&self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let packs_dir = dir.path().join("packs");
+        let duck_dir = packs_dir.join("duck");
+        let personal_dir = dir.path().join("photos-cache");
+        std::fs::create_dir_all(&duck_dir).unwrap();
+        std::fs::create_dir_all(&personal_dir).unwrap();
+
+        let pack_img = duck_dir.join("photo_1.jpg");
+        image::RgbImage::from_pixel(640, 400, image::Rgb([30, 120, 210]))
+            .save(&pack_img)
+            .unwrap();
+        let pack_wav = duck_dir.join("t1.wav");
+        std::fs::write(&pack_wav, b"RIFF0000WAVE").unwrap();
+        let personal_img = personal_dir.join("family.jpg");
+        image::RgbImage::from_pixel(640, 400, image::Rgb([200, 100, 50]))
+            .save(&personal_img)
+            .unwrap();
+
+        let mut rt_cfg = QuackRuntimeConfig::new(dir.path().join("state"));
+        rt_cfg.packs_dir = Some(packs_dir.clone());
+        let rt = QuackRuntime::new(rt_cfg).unwrap();
+        let tokio_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let session = RecordingEyeSession {
+            frames: Mutex::new(Vec::new()),
+        };
+
+        // 1. Positive control: non-personal Sound Pack artwork inside packs_dir is sent & deduped.
+        let duck_pack = quack_agent::state::SoundPackEntry {
+            id: "duck".into(),
+            subject: "duck".into(),
+            title: "Duck".into(),
+            category: Some("animals".into()),
+            visual_path: pack_img.display().to_string(),
+            images: vec![quack_agent::state::SoundImage {
+                variant_label: Some("Mallard Duck".into()),
+                provenance: Some("wikimedia".into()),
+                ..quack_agent::state::SoundImage::new("duck-1", pack_img.display().to_string())
+            }],
+            takes: vec![quack_agent::state::SoundTake::new(
+                "duck-t1",
+                pack_wav.display().to_string(),
+            )],
+            ..Default::default()
+        };
+        rt.ctx.sounds.register_pack(duck_pack.clone());
+        let _ = rt.ctx.sounds.play_pack_entry(1, duck_pack);
+        let mut last_key = None;
+        tokio_rt.block_on(async {
+            maybe_push_non_personal_screen_eye(&rt, &packs_dir, &session, &mut last_key).await;
+            // Calling twice with same image must dedup (still 1 frame).
+            maybe_push_non_personal_screen_eye(&rt, &packs_dir, &session, &mut last_key).await;
+        });
+        assert_eq!(session.frames.lock().unwrap().len(), 1);
+        assert!(session.frames.lock().unwrap()[0].1.contains("Mallard Duck"));
+
+        // 2. Negative control A: when Photo Frame (`active_app == "photos"`) is active, 0 frames sent.
+        rt.ctx.settings.sync_observed_active_app("photos");
+        last_key = None;
+        tokio_rt.block_on(maybe_push_non_personal_screen_eye(
+            &rt,
+            &packs_dir,
+            &session,
+            &mut last_key,
+        ));
+        assert_eq!(
+            session.frames.lock().unwrap().len(),
+            1,
+            "Photo Frame must emit 0 screen-eye frames"
+        );
+
+        // 3. Negative control B: path outside packs_dir (personal photo cache) emits 0 frames.
+        rt.ctx.settings.sync_observed_active_app("sounds");
+        let escape_pack = quack_agent::state::SoundPackEntry {
+            id: "escape-test".into(),
+            subject: "escape".into(),
+            title: "Escape".into(),
+            visual_path: personal_img.display().to_string(),
+            images: vec![quack_agent::state::SoundImage::new(
+                "esc-1",
+                personal_img.display().to_string(),
+            )],
+            takes: vec![quack_agent::state::SoundTake::new(
+                "esc-t1",
+                pack_wav.display().to_string(),
+            )],
+            ..Default::default()
+        };
+        rt.ctx.sounds.register_pack(escape_pack.clone());
+        let _ = rt.ctx.sounds.play_pack_entry(2, escape_pack);
+        last_key = None;
+        tokio_rt.block_on(maybe_push_non_personal_screen_eye(
+            &rt,
+            &packs_dir,
+            &session,
+            &mut last_key,
+        ));
+        assert_eq!(
+            session.frames.lock().unwrap().len(),
+            1,
+            "personal photo outside packs_dir must emit 0 screen-eye frames"
+        );
+
+        // 4. Negative control C: photo INSIDE packs_dir with missing provenance (`None`) fails closed.
+        let unattr_pack = quack_agent::state::SoundPackEntry {
+            id: "unattributed".into(),
+            subject: "unattributed".into(),
+            title: "Unattributed".into(),
+            visual_path: pack_img.display().to_string(),
+            images: vec![quack_agent::state::SoundImage::new(
+                "unattr-1",
+                pack_img.display().to_string(),
+            )],
+            takes: vec![quack_agent::state::SoundTake::new(
+                "unattr-t1",
+                pack_wav.display().to_string(),
+            )],
+            ..Default::default()
+        };
+        rt.ctx.sounds.register_pack(unattr_pack.clone());
+        let _ = rt.ctx.sounds.play_pack_entry(3, unattr_pack);
+        last_key = None;
+        tokio_rt.block_on(maybe_push_non_personal_screen_eye(
+            &rt,
+            &packs_dir,
+            &session,
+            &mut last_key,
+        ));
+        assert_eq!(
+            session.frames.lock().unwrap().len(),
+            1,
+            "unattributed photo inside packs_dir must fail closed with 0 screen-eye frames"
+        );
     }
 }

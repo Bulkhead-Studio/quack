@@ -103,18 +103,21 @@ pub fn measure_tool_definitions(defs: &[ToolDefinition]) -> VoiceToolMetrics {
 /// All parameter schemas strictly conform to Gemini Live's JSON Schema subset (no `oneOf`,
 /// `anyOf`, `allOf`, `additionalProperties`, `$schema`, or `default`; `enum` only on strings).
 pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefinition> {
-    let spoken_langs = runtime.ctx.locale().normalized().spoken_languages;
+    let mut spoken_langs = runtime.ctx.locale().normalized().spoken_languages;
+    spoken_langs.truncate(crate::state::MAX_SPOKEN_LANGUAGES);
     let mut defs = Vec::with_capacity(21);
 
     defs.push(
         ToolDefinition::new("sounds")
-            .with_description("Play, ambient loop, or stop sounds.")
+            .with_description("Sounds & ambient.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["play", "ambient", "replay", "different", "close", "create"] },
-                    "subject": { "type": "string", "description": "Subject or sound." },
+                    "action": { "type": "string", "enum": ["play", "search", "ambient", "remix", "replay", "different", "close", "create"] },
+                    "subject": { "type": "string" },
                     "qualifier": { "type": "string" },
+                    "category": { "type": "string" },
+                    "ambient_bed": { "type": "string" },
                     "sleep_mins": { "type": "integer" },
                     "lang": { "type": "string", "enum": spoken_langs, "description": "ISO lang." }
                 },
@@ -125,7 +128,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
     if runtime.music_configured() {
         defs.push(
             ToolDefinition::new("music")
-                .with_description("Songs, playlists and audio, including YouTube Music.")
+                .with_description("Music & YouTube Music.")
                 .with_parameters(json!({
                     "type": "object",
                     "properties": {
@@ -144,7 +147,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
     if runtime.youtube_configured() {
         defs.push(
             ToolDefinition::new("youtube")
-                .with_description("YouTube video playback/search.")
+                .with_description("YouTube video.")
                 .with_parameters(json!({
                     "type": "object",
                     "properties": {
@@ -242,7 +245,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("app_open")
-            .with_description("Open a Quack app.")
+            .with_description("Open app.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
@@ -257,7 +260,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("weather")
-            .with_description("Weather (omit location for home).")
+            .with_description("Weather.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
@@ -270,7 +273,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
     if runtime.web_search_configured() {
         defs.push(
             ToolDefinition::new("web_search")
-                .with_description("Search web for current news, prices, scores, or verifiable facts.")
+                .with_description("Live web search.")
                 .with_parameters(json!({
                     "type": "object",
                     "properties": {
@@ -323,7 +326,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
                     "tier": { "type": "string", "enum": ["auto", "template", "creative"] },
                     "template": { "type": "string", "enum": ["choice_quiz", "memory_grid", "spotlight_story", "cooking_guide"] },
                     "pack_id": { "type": "string" },
-                    "cameo_character_id": { "type": "string", "description": "Char ID (builtin-duck-story)." },
+                    "cameo_character_id": { "type": "string" },
                     "lang": { "type": "string", "enum": spoken_langs, "description": "ISO lang." },
                     "update_current": { "type": "boolean" },
                     "save_title": { "type": "string" }
@@ -342,6 +345,9 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
                     "args": {
                         "type": "object",
                         "properties": {
+                            "id": { "type": "string" },
+                            "choice_id": { "type": "string" },
+                            "index": { "type": "integer" },
                             "target": { "type": "string" },
                             "value": { "type": "string" }
                         }
@@ -382,7 +388,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("conversation_end")
-            .with_description("End turn: 'done' on goodbye, or 'not_addressed' ALONE (no tools/speech) on noise/side-talk.")
+            .with_description("End turn: 'done' or 'not_addressed' (alone on noise).")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
@@ -491,7 +497,45 @@ pub fn resolve_voice_facade_call(name: &str, args: Value) -> Result<(String, Val
                     out.insert("subject".into(), json!(subject));
                     copy_opt_str(&mut out, &obj, "qualifier");
                     copy_opt_str(&mut out, &obj, "lang");
+                    if action == "play" {
+                        copy_opt_str(&mut out, &obj, "ambient_bed");
+                    }
                     Ok((format!("sounds.{action}"), Value::Object(out)))
+                }
+                "remix" => {
+                    let mut out = Map::new();
+                    let subj = non_empty_str(&obj, "subject");
+                    let qual = non_empty_str(&obj, "qualifier")
+                        .or_else(|| non_empty_str(&obj, "instruction"));
+                    match (subj, qual) {
+                        (Some(s), Some(inst)) => {
+                            out.insert("subject".into(), json!(s));
+                            out.insert("instruction".into(), json!(inst));
+                        }
+                        (None, Some(inst)) => {
+                            out.insert("instruction".into(), json!(inst));
+                        }
+                        (Some(inst), None) => {
+                            out.insert("instruction".into(), json!(inst));
+                        }
+                        (None, None) => {
+                            return Err("sounds remix requires qualifier or instruction".to_string());
+                        }
+                    }
+                    copy_opt_str(&mut out, &obj, "lang");
+                    Ok(("sounds.remix".into(), Value::Object(out)))
+                }
+                "search" => {
+                    let mut out = Map::new();
+                    if let Some(q) = non_empty_str(&obj, "subject")
+                        .or_else(|| non_empty_str(&obj, "query"))
+                    {
+                        out.insert("query".into(), json!(q));
+                    }
+                    copy_opt_str(&mut out, &obj, "category");
+                    copy_opt_str(&mut out, &obj, "sort");
+                    copy_opt_str(&mut out, &obj, "source");
+                    Ok(("sounds.search".into(), Value::Object(out)))
                 }
                 "ambient" => {
                     let subject = non_empty_str(&obj, "subject")
@@ -1428,6 +1472,7 @@ mod tests {
 
         let cases: Vec<(&str, Value, &str)> = vec![
             ("sounds", json!({ "action": "play", "subject": "duck" }), "sounds.play"),
+            ("sounds", json!({ "action": "search", "subject": "truck", "category": "vehicles" }), "sounds.search"),
             ("sounds", json!({ "action": "ambient", "subject": "rain", "sleep_mins": 45 }), "sounds.ambient"),
             ("sounds", json!({ "action": "replay" }), "sounds.replay"),
             ("sounds", json!({ "action": "different", "lang": "en" }), "sounds.different"),
@@ -1820,5 +1865,52 @@ mod tests {
             )
         );
         assert!(resolve_voice_facade_call("youtube", json!({ "action": "seek" })).is_err());
+    }
+
+    #[test]
+    fn phase4_sounds_remix_ambient_bed_and_canvas_interact_facade_wiring() {
+        assert_eq!(
+            resolve_voice_facade_call(
+                "sounds",
+                json!({ "action": "play", "subject": "duck", "ambient_bed": "thunder" })
+            )
+            .unwrap(),
+            (
+                "sounds.play".into(),
+                json!({ "subject": "duck", "ambient_bed": "thunder" })
+            )
+        );
+        assert_eq!(
+            resolve_voice_facade_call(
+                "sounds",
+                json!({ "action": "remix", "qualifier": "put a birthday hat on it", "lang": "en" })
+            )
+            .unwrap(),
+            (
+                "sounds.remix".into(),
+                json!({ "instruction": "put a birthday hat on it", "lang": "en" })
+            )
+        );
+        assert_eq!(
+            resolve_voice_facade_call(
+                "sounds",
+                json!({ "action": "remix", "subject": "cat", "qualifier": "add sunglasses" })
+            )
+            .unwrap(),
+            (
+                "sounds.remix".into(),
+                json!({ "subject": "cat", "instruction": "add sunglasses" })
+            )
+        );
+        assert!(resolve_voice_facade_call("sounds", json!({ "action": "remix" })).is_err());
+
+        let (tool, args) = resolve_voice_facade_call(
+            "canvas_interact",
+            json!({ "command": "select_answer", "args": { "id": "duck" }, "round_id": 2 }),
+        )
+        .unwrap();
+        assert_eq!(tool, "canvas.interact");
+        assert_eq!(args["command"], "select_answer");
+        assert_eq!(args["args"]["id"], "duck");
     }
 }

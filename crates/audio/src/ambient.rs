@@ -89,9 +89,12 @@ impl AmbientKind {
             return Some(Self::WhiteNoise);
         }
         if lower.contains("rain")
-            || lower.contains("thunderstorm")
+            || lower.contains("thunder")
+            || lower.contains("storm")
             || lower.contains("גשם")
+            || lower.contains("רעם")
             || lower.contains("дожд")
+            || lower.contains("гром")
             || lower.contains("ливень")
         {
             return Some(Self::Rain);

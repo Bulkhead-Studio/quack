@@ -4,9 +4,9 @@
 //! On-demand WPE WebKit Canvas Mode controller, canonical `quack-asset://` resolver,
 //! bidirectional `window.quack` event/command types, and headless simulator fallback (`.agents/skills/quack-packs-and-canvas/SKILL.md`).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::Value;
-use webview_proto::{self as proto, CanvasLoad, Hello, Message, Recv, Resize};
+use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
+use webview_proto::{self as proto, CanvasLoad, Hello, Message, Presented, Recv, Resize};
 
 /// Inline HTML threshold: payloads larger than 48 KiB are staged to a `0600` file under
 /// `canvas_dir` and transferred via `CANVAS_LOAD_FILE_PATH` so packets never exceed 64 KiB.
@@ -440,6 +441,17 @@ pub struct CanvasWebController {
     command_history: Vec<CanvasBridgeCommand>,
     last_loaded_html: Option<String>,
     last_base_url: Option<String>,
+    importer: Option<super::gl::Importer>,
+    textures: HashMap<u32, super::gl::Imported>,
+    shm_buffers: HashMap<u32, (OwnedFd, proto::Frame)>,
+    on_screen_frame: Option<(u32, u64, Image)>,
+    pending_frame: Option<(u32, u64, Image)>,
+    retire_buffers_after_swap: Vec<u32>,
+    doomed_textures: Vec<super::gl::Imported>,
+    disconnected: bool,
+    document_ready: bool,
+    pending_loads: u32,
+    pending_commands: VecDeque<CanvasBridgeCommand>,
 }
 
 impl CanvasWebController {
@@ -457,6 +469,17 @@ impl CanvasWebController {
             command_history: Vec::new(),
             last_loaded_html: None,
             last_base_url: None,
+            importer: None,
+            textures: HashMap::new(),
+            shm_buffers: HashMap::new(),
+            on_screen_frame: None,
+            pending_frame: None,
+            retire_buffers_after_swap: Vec::new(),
+            doomed_textures: Vec::new(),
+            disconnected: false,
+            document_ready: true,
+            pending_loads: 0,
+            pending_commands: VecDeque::new(),
         }
     }
 
@@ -496,6 +519,51 @@ impl CanvasWebController {
 
     pub fn roots(&self) -> &CanvasAssetRoots {
         &self.config.roots
+    }
+
+    /// True when the WPE helper socket closed/errored and awaits safe stage clear + `close()`.
+    pub fn is_disconnected(&self) -> bool {
+        self.disconnected
+    }
+
+    /// True when the idle teardown timeout has elapsed (caller should clear Slint's stage
+    /// BEFORE invoking `close()` so no borrowed GL texture is freed while still bound).
+    pub fn is_idle_teardown_due(&self, now: Instant) -> bool {
+        if self.config.idle_teardown.is_zero() || (!self.open && !self.wpe_active()) {
+            return false;
+        }
+        let Some(last) = self.last_activity else {
+            return false;
+        };
+        now.saturating_duration_since(last) >= self.config.idle_teardown
+    }
+
+    /// Latest rendered WPE WebKit frame `(seq, Image)` when available (`None` when headless or disconnected).
+    pub fn latest_frame(&self) -> Option<(u64, Image)> {
+        if self.disconnected {
+            return None;
+        }
+        self.pending_frame
+            .as_ref()
+            .map(|(_, seq, img)| (*seq, img.clone()))
+            .or_else(|| {
+                self.on_screen_frame
+                    .as_ref()
+                    .map(|(_, seq, img)| (*seq, img.clone()))
+            })
+    }
+
+    /// Forward a pointer touch event (`Down`, `Motion`, `Up`, `Cancel`) to the live WPE helper.
+    pub fn send_touch(&mut self, touch: proto::Touch) -> Result<(), String> {
+        if !self.open {
+            return Err("cannot send canvas touch while canvas is closed".into());
+        }
+        if let Some(sock) = &self.sock {
+            proto::send(sock.as_fd(), &Message::Touch(touch), &[])
+                .map_err(|e| format!("failed to send canvas Touch: {e}"))?;
+        }
+        self.last_activity = Some(Instant::now());
+        Ok(())
     }
 
     /// Opens or updates the Canvas with UTF-8 HTML (`<= 128 KiB`).
@@ -545,11 +613,22 @@ impl CanvasWebController {
             self.ensure_wpe_running()?;
         }
 
+        // Fence document transitions: clear any buffered commands from an older document and wait
+        // for ALL outstanding `CanvasLoad` navigations (`pending_loads == 0`) to finish before
+        // dispatching commands to a live WPE helper.
+        self.pending_commands.clear();
+        self.disconnected = false;
         if let Some(sock) = &self.sock {
             proto::send(sock.as_fd(), &Message::Show, &[])
                 .map_err(|e| format!("failed to send Show to canvas helper: {e}"))?;
             proto::send(sock.as_fd(), &load_msg, &[])
                 .map_err(|e| format!("failed to send CanvasLoad to canvas helper: {e}"))?;
+            // Increment `pending_loads` strictly AFTER `CanvasLoad` is accepted on the socket.
+            self.document_ready = false;
+            self.pending_loads = self.pending_loads.saturating_add(1);
+        } else {
+            self.document_ready = true;
+            self.pending_loads = 0;
         }
 
         self.open = true;
@@ -562,12 +641,22 @@ impl CanvasWebController {
     }
 
     /// Sends a live `<50 ms` JSON command to `window.quack._dispatchCommand`.
+    /// When a live WPE document is still loading (`!self.document_ready`), buffers the command
+    /// in FIFO order and flushes it once `LoadState::Ready` arrives for the new document.
     pub fn send_command(&mut self, cmd: CanvasBridgeCommand) -> Result<(), String> {
         if !self.open {
             return Err("cannot send canvas command while canvas is closed".into());
         }
         let json = cmd.to_json()?;
         if let Some(sock) = &self.sock {
+            if !self.document_ready {
+                if self.pending_commands.len() >= 16 {
+                    self.pending_commands.pop_front();
+                }
+                self.pending_commands.push_back(cmd);
+                self.last_activity = Some(Instant::now());
+                return Ok(());
+            }
             proto::send(sock.as_fd(), &Message::CanvasCommand { json }, &[])
                 .map_err(|e| format!("failed to send CanvasCommand: {e}"))?;
         }
@@ -577,6 +666,31 @@ impl CanvasWebController {
         self.command_history.push(cmd);
         self.last_activity = Some(Instant::now());
         Ok(())
+    }
+
+    fn flush_pending_commands(&mut self) {
+        if !self.document_ready || self.pending_loads > 0 || self.sock.is_none() {
+            return;
+        }
+        while let Some(cmd) = self.pending_commands.front() {
+            let Ok(json) = cmd.to_json() else {
+                self.pending_commands.pop_front();
+                continue;
+            };
+            if let Some(sock) = &self.sock
+                && let Err(e) = proto::send(sock.as_fd(), &Message::CanvasCommand { json }, &[])
+            {
+                // Preserve unsent command at front of queue for retry on next poll tick.
+                log::debug!("canvas: flush pending command deferred: {e}");
+                break;
+            }
+            if let Some(sent) = self.pending_commands.pop_front() {
+                if self.command_history.len() >= MAX_COMMAND_HISTORY {
+                    self.command_history.remove(0);
+                }
+                self.command_history.push(sent);
+            }
+        }
     }
 
     /// Dynamically resizes the Canvas viewport (`1280×800` ↔ `800×1280`) without restarting WPE.
@@ -628,6 +742,25 @@ impl CanvasWebController {
             let _ = fs::remove_file(socket_path);
         }
         self.cleanup_staged_file();
+        if let Some(imp) = self.importer.as_ref() {
+            for tex in self.doomed_textures.drain(..) {
+                imp.forget(tex);
+            }
+            for (_, tex) in self.textures.drain() {
+                imp.forget(tex);
+            }
+        } else {
+            self.doomed_textures.clear();
+            self.textures.clear();
+        }
+        self.shm_buffers.clear();
+        self.on_screen_frame = None;
+        self.pending_frame = None;
+        self.retire_buffers_after_swap.clear();
+        self.disconnected = false;
+        self.document_ready = true;
+        self.pending_loads = 0;
+        self.pending_commands.clear();
         self.open = false;
         self.last_loaded_html = None;
         self.last_base_url = None;
@@ -635,42 +768,48 @@ impl CanvasWebController {
     }
 
     /// Tears down an idle Canvas / WPE helper once `idle_teardown` has elapsed since last activity.
-    /// Returns `true` if teardown ran.
+    /// Callers displaying borrowed GL textures in Slint should check `is_idle_teardown_due()` and
+    /// clear the Slint stage BEFORE calling `close()`.
     pub fn idle_teardown_if_due(&mut self, now: Instant) -> bool {
-        if self.config.idle_teardown.is_zero() || (!self.open && !self.wpe_active()) {
-            return false;
-        }
-        let Some(last) = self.last_activity else {
-            return false;
-        };
-        if now.saturating_duration_since(last) >= self.config.idle_teardown {
+        if self.is_idle_teardown_due(now) {
             self.close();
             return true;
         }
         false
     }
 
-    /// Drains non-blocking `CANVAS_EVENT` packets from the WPE socket (if connected) and returns
-    /// all queued `CanvasBridgeEvent`s.
+    /// Drains non-blocking `CANVAS_EVENT`, `STATE`, `FRAME`, and `DROP` packets from the WPE socket
+    /// in strict wire arrival order. On EOF/error, marks `disconnected = true` and tears down the
+    /// transport WITHOUT deleting GL textures while Slint may still display `on_screen_frame`; the
+    /// UI clears Slint first and then invokes `close()`.
     pub fn poll_events(&mut self) -> Vec<CanvasBridgeEvent> {
-        let mut disconnected = false;
+        enum WireItem {
+            Event(String),
+            State(proto::LoadState),
+            Frame(proto::Frame, Vec<OwnedFd>),
+            Drop(u32),
+        }
+
+        let mut disconnected_now = false;
+        let mut wire_items: Vec<WireItem> = Vec::new();
         if let Some(sock) = &self.sock {
             loop {
                 match proto::recv(sock.as_fd()) {
                     Ok(Recv::Message(Message::CanvasEvent { json }, _fds)) => {
-                        match CanvasBridgeEvent::from_json(&json) {
-                            Ok(ev) => {
-                                self.last_activity = Some(Instant::now());
-                                self.events.push_back(ev);
-                            }
-                            Err(e) => {
-                                log::warn!("canvas: dropped malformed bridge event: {e}");
-                            }
-                        }
+                        wire_items.push(WireItem::Event(json));
+                    }
+                    Ok(Recv::Message(Message::State(st), _fds)) => {
+                        wire_items.push(WireItem::State(st.state));
+                    }
+                    Ok(Recv::Message(Message::Frame(f), fds)) => {
+                        wire_items.push(WireItem::Frame(f, fds));
+                    }
+                    Ok(Recv::Message(Message::Drop { buffer }, _fds)) => {
+                        wire_items.push(WireItem::Drop(buffer));
                     }
                     Ok(Recv::Message(_other, _fds)) => {}
                     Ok(Recv::Eof) => {
-                        disconnected = true;
+                        disconnected_now = true;
                         break;
                     }
                     Err(proto::Error::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -680,17 +819,274 @@ impl CanvasWebController {
                         log::debug!("canvas: unknown protocol message skipped: {e}");
                     }
                     Err(e) => {
-                        log::warn!("canvas: socket error ({e}); tearing down helper");
-                        disconnected = true;
+                        log::warn!("canvas: socket error ({e}); deferring texture teardown until stage clears");
+                        disconnected_now = true;
                         break;
                     }
                 }
             }
         }
-        if disconnected {
-            self.close();
+        // Process strictly in wire arrival order so State/Frame/Drop/Event interleavings never reorder.
+        for item in wire_items {
+            match item {
+                WireItem::Event(json) => match CanvasBridgeEvent::from_json(&json) {
+                    Ok(ev) => {
+                        self.last_activity = Some(Instant::now());
+                        self.events.push_back(ev);
+                    }
+                    Err(e) => {
+                        log::warn!("canvas: dropped malformed bridge event: {e}");
+                    }
+                },
+                WireItem::State(load_state) => match load_state {
+                    proto::LoadState::Ready => {
+                        self.pending_loads = self.pending_loads.saturating_sub(1);
+                        if self.pending_loads == 0 {
+                            self.document_ready = true;
+                            self.flush_pending_commands();
+                        }
+                    }
+                    proto::LoadState::Loading => {
+                        self.document_ready = false;
+                    }
+                    proto::LoadState::Error => {
+                        self.pending_loads = self.pending_loads.saturating_sub(1);
+                        self.document_ready = false;
+                        self.pending_commands.clear();
+                    }
+                },
+                WireItem::Frame(frame, fds) => self.handle_frame(frame, fds),
+                WireItem::Drop(buffer) => self.handle_drop(buffer),
+            }
+        }
+        if disconnected_now {
+            // Stop socket & child immediately, but DO NOT call `imp.forget()` here — Slint may
+            // still reference `on_screen_frame` until the UI runs `clear_stage()` -> `close()`.
+            self.sock = None;
+            if let Some(mut child) = self.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            self.pending_frame = None;
+            self.pending_commands.clear();
+            self.pending_loads = 0;
+            self.document_ready = false;
+            self.disconnected = true;
+        } else if self.document_ready && !self.pending_commands.is_empty() {
+            // Retry any commands deferred by a transient non-blocking socket send error.
+            self.flush_pending_commands();
         }
         self.events.drain(..).collect()
+    }
+
+    /// Call right AFTER the UI (`screen.set_canvas_stage`) installs the latest frame (and on
+    /// subsequent UI ticks once Slint has rendered away from previous buffers).
+    ///
+    /// Frees doomed textures and releases superseded WPE buffers strictly after Slint has
+    /// swapped away from them, preventing GL use-after-free or WPE buffer recycling races.
+    pub fn acknowledge_stage_rendered(&mut self) {
+        // 1. Retire textures and WPE buffers from the PREVIOUS render swap (now safe to free).
+        if let Some(imp) = self.importer.as_ref() {
+            for tex in self.doomed_textures.drain(..) {
+                imp.forget(tex);
+            }
+        } else {
+            self.doomed_textures.clear();
+        }
+        let on_screen_id = self.on_screen_frame.as_ref().map(|(b, _, _)| *b);
+        let pending_id = self.pending_frame.as_ref().map(|(b, _, _)| *b);
+        let to_release: Vec<u32> = self.retire_buffers_after_swap.drain(..).collect();
+        for buf in to_release {
+            if on_screen_id != Some(buf) && pending_id != Some(buf) {
+                self.send_wire(&Message::Release { buffer: buf });
+            }
+        }
+
+        // 2. Acknowledge the newly installed frame and defer releasing the superseded buffer
+        //    until the next render tick so Slint finishes drawing it cleanly.
+        if let Some((buf, seq, img)) = self.pending_frame.take() {
+            let prev = self.on_screen_frame.replace((buf, seq, img));
+            self.send_wire(&Message::Presented(Presented {
+                buffer: buf,
+                skipped: false,
+                seq,
+                time_ns: proto::monotonic_ns(),
+            }));
+            if let Some((prev_buf, _, _)) = prev
+                && prev_buf != buf
+                && !self.retire_buffers_after_swap.contains(&prev_buf)
+            {
+                self.retire_buffers_after_swap.push(prev_buf);
+            }
+        }
+    }
+
+    fn send_wire(&self, msg: &Message) {
+        if let Some(sock) = &self.sock
+            && let Err(e) = proto::send(sock.as_fd(), msg, &[])
+        {
+            log::debug!("canvas: wire send failed: {e}");
+        }
+    }
+
+    fn handle_drop(&mut self, buffer: u32) {
+        if let Some((pending_buf, seq, _)) = self.pending_frame.as_ref()
+            && *pending_buf == buffer
+        {
+            let seq = *seq;
+            self.pending_frame = None;
+            self.send_wire(&Message::Presented(Presented {
+                buffer,
+                skipped: true,
+                seq,
+                time_ns: proto::monotonic_ns(),
+            }));
+        }
+        self.shm_buffers.remove(&buffer);
+        let is_on_screen = self
+            .on_screen_frame
+            .as_ref()
+            .is_some_and(|(b, _, _)| *b == buffer);
+        if let Some(tex) = self.textures.remove(&buffer) {
+            if is_on_screen {
+                // Defer GL texture deletion until Slint clears/swaps off this frame.
+                self.doomed_textures.push(tex);
+            } else if let Some(imp) = self.importer.as_ref() {
+                // Pending or idle buffer was never installed into Slint — safe to forget now.
+                imp.forget(tex);
+            }
+        }
+        if is_on_screen {
+            // Clear ONLY `on_screen_frame`; leave any newer `pending_frame` untouched!
+            self.on_screen_frame = None;
+        }
+    }
+
+    fn handle_frame(&mut self, f: proto::Frame, mut fds: Vec<OwnedFd>) {
+        if f.width == 0 || f.height == 0 || f.width > 4096 || f.height > 4096 {
+            log::warn!("canvas: invalid frame dimensions {}x{}", f.width, f.height);
+            self.send_wire(&Message::Presented(Presented {
+                buffer: f.buffer,
+                skipped: true,
+                seq: f.seq,
+                time_ns: proto::monotonic_ns(),
+            }));
+            let held_on_screen = self
+                .on_screen_frame
+                .as_ref()
+                .is_some_and(|(b, _, _)| *b == f.buffer);
+            let held_pending = self
+                .pending_frame
+                .as_ref()
+                .is_some_and(|(b, _, _)| *b == f.buffer);
+            if !held_on_screen && !held_pending {
+                self.send_wire(&Message::Release { buffer: f.buffer });
+            }
+            return;
+        }
+
+        let imported_img: Option<Image> = if f.has_fds {
+            // 1. Prefer zero-copy EGL DMA-BUF import on GPU-enabled builds when EGL context is current.
+            let mut gpu_img = None;
+            if cfg!(feature = "gpu") {
+                if self.importer.is_none() {
+                    match super::gl::Importer::new() {
+                        Ok(imp) => self.importer = Some(imp),
+                        Err(e) => log::debug!("canvas: GL DMA-BUF importer unavailable: {e}"),
+                    }
+                }
+                if let Some(imp) = self.importer.as_ref() {
+                    match imp.import(&f, &fds) {
+                        Ok(tex) => {
+                            let img = super::gl::Importer::image(&tex);
+                            if let Some(old) = self.textures.insert(f.buffer, tex) {
+                                // Never forget while Slint may still be rendering this texture.
+                                self.doomed_textures.push(old);
+                            }
+                            self.shm_buffers.remove(&f.buffer);
+                            gpu_img = Some(img);
+                        }
+                        Err(e) => {
+                            log::debug!("canvas: DMA-BUF import failed for buffer {}: {e}", f.buffer);
+                        }
+                    }
+                }
+            }
+            // 2. Zero-unsafe linear SHM/memfd pixel fallback for headless/software renderers.
+            //    Retains the `OwnedFd` so subsequent fd-less reuses re-read fresh pixels!
+            if let Some(img) = gpu_img {
+                Some(img)
+            } else if f.modifier == proto::MOD_LINEAR && !fds.is_empty() {
+                let fd = fds.remove(0);
+                match import_linear_shm_frame(&f, &fd) {
+                    Ok(img) => {
+                        self.shm_buffers.insert(f.buffer, (fd, f.clone()));
+                        Some(img)
+                    }
+                    Err(e) => {
+                        log::warn!("canvas: linear frame import failed for buffer {}: {e}", f.buffer);
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else if let Some(tex) = self.textures.get(&f.buffer) {
+            Some(super::gl::Importer::image(tex))
+        } else if let Some((fd, meta)) = self.shm_buffers.get(&f.buffer) {
+            // Re-decode fresh pixels from the retained SHM fd on buffer reuse.
+            let effective = if f.planes.is_empty() { meta } else { &f };
+            match import_linear_shm_frame(effective, fd) {
+                Ok(img) => Some(img),
+                Err(e) => {
+                    log::warn!("canvas: SHM refresh failed for buffer {}: {e}", f.buffer);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        drop(fds);
+
+        let Some(img) = imported_img else {
+            self.send_wire(&Message::Presented(Presented {
+                buffer: f.buffer,
+                skipped: true,
+                seq: f.seq,
+                time_ns: proto::monotonic_ns(),
+            }));
+            // Always release rejected buffers that the UI is not holding so the ring never stalls.
+            let held_on_screen = self
+                .on_screen_frame
+                .as_ref()
+                .is_some_and(|(b, _, _)| *b == f.buffer);
+            let held_pending = self
+                .pending_frame
+                .as_ref()
+                .is_some_and(|(b, _, _)| *b == f.buffer);
+            if !held_on_screen && !held_pending {
+                self.send_wire(&Message::Release { buffer: f.buffer });
+            }
+            return;
+        };
+
+        // If an earlier un-installed frame was superseded within the same poll tick, skip it cleanly.
+        if let Some((prev_buf, prev_seq, _)) = self.pending_frame.replace((f.buffer, f.seq, img)) {
+            self.send_wire(&Message::Presented(Presented {
+                buffer: prev_buf,
+                skipped: true,
+                seq: prev_seq,
+                time_ns: proto::monotonic_ns(),
+            }));
+            let held_on_screen = self
+                .on_screen_frame
+                .as_ref()
+                .is_some_and(|(b, _, _)| *b == prev_buf);
+            if prev_buf != f.buffer && !held_on_screen {
+                self.send_wire(&Message::Release { buffer: prev_buf });
+            }
+        }
+        self.last_activity = Some(Instant::now());
     }
 
     /// Queues a simulated `CanvasBridgeEvent` (for headless simulator & integration tests).
@@ -855,6 +1251,76 @@ impl Drop for CanvasWebController {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+/// Safe zero-`unsafe` fallback that decodes a linear 32-bit RGBA/BGRA memfd/SHM frame
+/// into a Slint `Image` when EGL DMA-BUF import is unavailable (e.g., headless QA).
+fn import_linear_shm_frame(f: &proto::Frame, fd: &OwnedFd) -> Result<Image, String> {
+    const MAX_SHM_FRAME_BYTES: usize = 32 * 1024 * 1024;
+    let plane = f
+        .planes
+        .first()
+        .ok_or_else(|| "linear frame missing plane metadata".to_string())?;
+    let w = f.width as usize;
+    let h = f.height as usize;
+    let min_stride = w
+        .checked_mul(4)
+        .ok_or_else(|| "frame row stride overflow".to_string())?;
+    let stride = plane.stride as usize;
+    if stride < min_stride {
+        return Err(format!("plane stride {stride} < width*4 ({min_stride})"));
+    }
+    let total_bytes = h
+        .checked_mul(stride)
+        .ok_or_else(|| "frame buffer size overflow".to_string())?;
+    let offset = plane.offset as u64;
+    if total_bytes == 0
+        || total_bytes > MAX_SHM_FRAME_BYTES
+        || offset.saturating_add(total_bytes as u64) > MAX_SHM_FRAME_BYTES as u64
+    {
+        return Err(format!("frame buffer size out of bounds ({total_bytes} bytes)"));
+    }
+    let swap_rb = match f.fourcc {
+        proto::FOURCC_ABGR8888 | proto::FOURCC_XBGR8888 => false,
+        proto::FOURCC_ARGB8888 | proto::FOURCC_XRGB8888 => true,
+        other => return Err(format!("unsupported linear frame fourcc 0x{other:08x}")),
+    };
+    let force_opaque = matches!(f.fourcc, proto::FOURCC_XBGR8888 | proto::FOURCC_XRGB8888);
+
+    let cloned = fd
+        .try_clone()
+        .map_err(|e| format!("dup frame fd: {e}"))?;
+    let mut file = fs::File::from(cloned);
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| format!("seek frame fd: {e}"))?;
+    let mut raw = vec![0u8; total_bytes];
+    file.read_exact(&mut raw)
+        .map_err(|e| format!("read frame pixels: {e}"))?;
+
+    let mut pixel_buf = SharedPixelBuffer::<Rgba8Pixel>::new(f.width, f.height);
+    let dst = pixel_buf.make_mut_bytes();
+    for y in 0..h {
+        let src_row = &raw[y * stride..y * stride + min_stride];
+        let dst_row = &mut dst[y * min_stride..(y + 1) * min_stride];
+        if !swap_rb && !force_opaque {
+            dst_row.copy_from_slice(src_row);
+        } else {
+            for x in 0..w {
+                let s = x * 4;
+                if swap_rb {
+                    dst_row[s] = src_row[s + 2];
+                    dst_row[s + 1] = src_row[s + 1];
+                    dst_row[s + 2] = src_row[s];
+                } else {
+                    dst_row[s] = src_row[s];
+                    dst_row[s + 1] = src_row[s + 1];
+                    dst_row[s + 2] = src_row[s + 2];
+                }
+                dst_row[s + 3] = if force_opaque { 255 } else { src_row[s + 3] };
+            }
+        }
+    }
+    Ok(Image::from_rgba8(pixel_buf))
 }
 
 #[cfg(test)]
@@ -1121,7 +1587,9 @@ mod tests {
             other => panic!("expected Resize(800x1280, 1000), got {other:?}"),
         }
 
-        // Command sends Message::CanvasCommand over the wire.
+        // Command issued before `LoadState::Ready` is buffered (never dispatched to unready/old doc),
+        // then flushed automatically in FIFO order once `Message::State(Ready)` arrives.
+        let _ = proto::set_nonblocking(helper_sock.as_fd(), true);
         ctrl.send_command(CanvasBridgeCommand {
             command: "next_round".into(),
             args: json!({"step": 2}),
@@ -1129,6 +1597,26 @@ mod tests {
             viewport: vp,
         })
         .unwrap();
+        assert!(
+            matches!(
+                proto::recv(helper_sock.as_fd()),
+                Err(proto::Error::Io(ref e)) if e.kind() == std::io::ErrorKind::WouldBlock
+            ),
+            "CanvasCommand must wait for LoadState::Ready before wire dispatch"
+        );
+        let _ = proto::set_nonblocking(helper_sock.as_fd(), false);
+        proto::send(
+            helper_sock.as_fd(),
+            &Message::State(proto::State {
+                state: proto::LoadState::Ready,
+                progress_milli: 1000,
+                title: String::new(),
+                message: String::new(),
+            }),
+            &[],
+        )
+        .unwrap();
+        let _ = ctrl.poll_events();
         match proto::recv(helper_sock.as_fd()).unwrap() {
             Recv::Message(Message::CanvasCommand { json }, _) => {
                 let parsed: Value = serde_json::from_str(&json).unwrap();
@@ -1136,7 +1624,7 @@ mod tests {
                 assert_eq!(parsed["round_id"], 7);
                 assert_eq!(parsed["viewport"]["orientation"], "portrait");
             }
-            other => panic!("expected CanvasCommand, got {other:?}"),
+            other => panic!("expected CanvasCommand after LoadState::Ready, got {other:?}"),
         }
 
         // Helper sends CanvasEvent back; controller polls and parses it cleanly.
@@ -1167,5 +1655,250 @@ mod tests {
             Recv::Message(Message::CanvasClose, fds) => assert!(fds.is_empty()),
             other => panic!("expected CanvasClose, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn wpe_frame_shm_import_presented_release_and_touch_wire_roundtrip() {
+        let (tmp, roots) = make_roots();
+        let (body_sock, helper_sock) = proto::pair().unwrap();
+
+        let mut ctrl = CanvasWebController::headless(roots);
+        ctrl.attach_socket_for_test(body_sock);
+        ctrl.open_html("<main>Live WPE</main>", None).unwrap();
+        // Drain Show + CanvasLoad from helper end.
+        let _ = proto::recv(helper_sock.as_fd()).unwrap();
+        let _ = proto::recv(helper_sock.as_fd()).unwrap();
+
+        // Create two linear 4x4 RGBA8 backing files (mimicking SHM/memfd buffers over SCM_RIGHTS).
+        let buf1_path = tmp.path().join("frame1.raw");
+        let buf2_path = tmp.path().join("frame2.raw");
+        let rgba1: Vec<u8> = [20u8, 180, 120, 255].repeat(16);
+        let rgba2: Vec<u8> = [240u8, 90, 40, 255].repeat(16);
+        fs::write(&buf1_path, &rgba1).unwrap();
+        fs::write(&buf2_path, &rgba2).unwrap();
+
+        // Send buffer 1 (seq 10) over SEQPACKET with SCM_RIGHTS fd.
+        let f1 = fs::File::open(&buf1_path).unwrap();
+        let fd1: OwnedFd = f1.into();
+        proto::send(
+            helper_sock.as_fd(),
+            &Message::Frame(proto::Frame {
+                buffer: 1,
+                width: 4,
+                height: 4,
+                fourcc: proto::FOURCC_ABGR8888,
+                modifier: proto::MOD_LINEAR,
+                has_fds: true,
+                seq: 10,
+                time_ns: 1000,
+                planes: vec![proto::Plane { offset: 0, stride: 16 }],
+            }),
+            &[fd1.as_fd()],
+        )
+        .unwrap();
+
+        let _ = ctrl.poll_events();
+        let (seq, img) = ctrl.latest_frame().expect("expected decoded WPE frame");
+        assert_eq!(seq, 10);
+        assert_eq!(img.size().width, 4);
+        assert_eq!(img.size().height, 4);
+        // Presented is deferred until Slint installs the stage view (acknowledge_stage_rendered).
+        ctrl.acknowledge_stage_rendered();
+
+        // Helper receives Presented(buffer=1, skipped=false, seq=10).
+        match proto::recv(helper_sock.as_fd()).unwrap() {
+            Recv::Message(Message::Presented(p), _) => {
+                assert_eq!(p.buffer, 1);
+                assert!(!p.skipped);
+                assert_eq!(p.seq, 10);
+            }
+            other => panic!("expected Presented(1), got {other:?}"),
+        }
+
+        // Send buffer 2 (seq 11); controller presents buffer 2 after stage swap and releases buffer 1 on next render tick!
+        let f2 = fs::File::open(&buf2_path).unwrap();
+        let fd2: OwnedFd = f2.into();
+        proto::send(
+            helper_sock.as_fd(),
+            &Message::Frame(proto::Frame {
+                buffer: 2,
+                width: 4,
+                height: 4,
+                fourcc: proto::FOURCC_XRGB8888,
+                modifier: proto::MOD_LINEAR,
+                has_fds: true,
+                seq: 11,
+                time_ns: 2000,
+                planes: vec![proto::Plane { offset: 0, stride: 16 }],
+            }),
+            &[fd2.as_fd()],
+        )
+        .unwrap();
+        let _ = ctrl.poll_events();
+        assert_eq!(ctrl.latest_frame().map(|(s, _)| s), Some(11));
+        ctrl.acknowledge_stage_rendered();
+
+        match proto::recv(helper_sock.as_fd()).unwrap() {
+            Recv::Message(Message::Presented(p), _) => {
+                assert_eq!(p.buffer, 2);
+                assert!(!p.skipped);
+                assert_eq!(p.seq, 11);
+            }
+            other => panic!("expected Presented(2), got {other:?}"),
+        }
+        // Next render tick confirms Slint has swapped off buffer 1 and emits Release(1).
+        ctrl.acknowledge_stage_rendered();
+        match proto::recv(helper_sock.as_fd()).unwrap() {
+            Recv::Message(Message::Release { buffer }, _) => assert_eq!(buffer, 1),
+            other => panic!("expected Release(1), got {other:?}"),
+        }
+
+        // SHM reuse (has_fds=false) re-reads updated pixel data from the retained fd instead of freezing!
+        let rgba2_updated: Vec<u8> = [10u8, 250, 30, 255].repeat(16);
+        fs::write(&buf2_path, &rgba2_updated).unwrap();
+        proto::send(
+            helper_sock.as_fd(),
+            &Message::Frame(proto::Frame {
+                buffer: 2,
+                width: 4,
+                height: 4,
+                fourcc: proto::FOURCC_ABGR8888,
+                modifier: proto::MOD_LINEAR,
+                has_fds: false,
+                seq: 12,
+                time_ns: 2500,
+                planes: vec![proto::Plane { offset: 0, stride: 16 }],
+            }),
+            &[],
+        )
+        .unwrap();
+        let _ = ctrl.poll_events();
+        let (seq12, img12) = ctrl.latest_frame().expect("expected refreshed SHM frame");
+        assert_eq!(seq12, 12);
+        let px = img12.to_rgba8().unwrap();
+        assert_eq!(px.as_slice()[0], Rgba8Pixel::new(10, 250, 30, 255));
+        ctrl.acknowledge_stage_rendered();
+        let _ = proto::recv(helper_sock.as_fd()).unwrap(); // Presented(2, seq=12)
+
+        // Touch input forwards cleanly as Message::Touch over the socket.
+        ctrl.send_touch(proto::Touch {
+            kind: proto::TouchKind::Down,
+            id: 0,
+            x: 320.5,
+            y: 410.25,
+            time_ns: 3000,
+        })
+        .unwrap();
+        match proto::recv(helper_sock.as_fd()).unwrap() {
+            Recv::Message(Message::Touch(t), _) => {
+                assert_eq!(t.kind, proto::TouchKind::Down);
+                assert!((t.x - 320.5).abs() < 0.01);
+                assert!((t.y - 410.25).abs() < 0.01);
+            }
+            other => panic!("expected Touch, got {other:?}"),
+        }
+
+        // Pending frame + Drop(pending) must leave on-screen buffer 2 intact (zero stale texture leak).
+        let f3 = fs::File::open(&buf1_path).unwrap();
+        let fd3: OwnedFd = f3.into();
+        proto::send(
+            helper_sock.as_fd(),
+            &Message::Frame(proto::Frame {
+                buffer: 3,
+                width: 4,
+                height: 4,
+                fourcc: proto::FOURCC_ABGR8888,
+                modifier: proto::MOD_LINEAR,
+                has_fds: true,
+                seq: 13,
+                time_ns: 3100,
+                planes: vec![proto::Plane { offset: 0, stride: 16 }],
+            }),
+            &[fd3.as_fd()],
+        )
+        .unwrap();
+        proto::send(helper_sock.as_fd(), &Message::Drop { buffer: 3 }, &[]).unwrap();
+        let _ = ctrl.poll_events();
+        assert_eq!(
+            ctrl.latest_frame().map(|(s, _)| s),
+            Some(12),
+            "dropping pending buffer 3 must fall back to on-screen buffer 2 (seq 12)"
+        );
+        match proto::recv(helper_sock.as_fd()).unwrap() {
+            Recv::Message(Message::Presented(p), _) => {
+                assert_eq!(p.buffer, 3);
+                assert!(p.skipped);
+            }
+            other => panic!("expected skipped Presented(3), got {other:?}"),
+        }
+
+        // Pending buffer 4 + malformed invalid-dimension frame for buffer 4 must NOT release buffer 4,
+        // and dropping on-screen buffer 2 must leave newer pending buffer 4 intact!
+        let f4 = fs::File::open(&buf1_path).unwrap();
+        let fd4: OwnedFd = f4.into();
+        proto::send(
+            helper_sock.as_fd(),
+            &Message::Frame(proto::Frame {
+                buffer: 4,
+                width: 4,
+                height: 4,
+                fourcc: proto::FOURCC_ABGR8888,
+                modifier: proto::MOD_LINEAR,
+                has_fds: true,
+                seq: 14,
+                time_ns: 3200,
+                planes: vec![proto::Plane { offset: 0, stride: 16 }],
+            }),
+            &[fd4.as_fd()],
+        )
+        .unwrap();
+        proto::send(
+            helper_sock.as_fd(),
+            &Message::Frame(proto::Frame {
+                buffer: 4,
+                width: 0,
+                height: 0,
+                fourcc: proto::FOURCC_ABGR8888,
+                modifier: proto::MOD_LINEAR,
+                has_fds: false,
+                seq: 15,
+                time_ns: 3300,
+                planes: vec![proto::Plane { offset: 0, stride: 16 }],
+            }),
+            &[],
+        )
+        .unwrap();
+        proto::send(helper_sock.as_fd(), &Message::Drop { buffer: 2 }, &[]).unwrap();
+        let _ = ctrl.poll_events();
+        assert_eq!(
+            ctrl.latest_frame().map(|(s, _)| s),
+            Some(14),
+            "dropping on-screen buffer 2 must preserve newer pending buffer 4"
+        );
+        // Invalid frame seq=15 emits skipped Presented(4) and MUST NOT emit Release(4).
+        let _ = proto::set_nonblocking(helper_sock.as_fd(), true);
+        match proto::recv(helper_sock.as_fd()).unwrap() {
+            Recv::Message(Message::Presented(p), _) => {
+                assert_eq!(p.buffer, 4);
+                assert!(p.skipped);
+                assert_eq!(p.seq, 15);
+            }
+            other => panic!("expected skipped Presented(4, seq=15), got {other:?}"),
+        }
+        assert!(
+            matches!(
+                proto::recv(helper_sock.as_fd()),
+                Err(proto::Error::Io(ref e)) if e.kind() == std::io::ErrorKind::WouldBlock
+            ),
+            "invalid frame sharing pending buffer ID must NOT send premature Release"
+        );
+
+        // Helper EOF sets `is_disconnected` + returns `latest_frame() == None` safely without deleting textures inside poll_events.
+        drop(helper_sock);
+        let _ = ctrl.poll_events();
+        assert!(ctrl.is_disconnected());
+        assert!(ctrl.latest_frame().is_none());
+        ctrl.close();
+        assert!(!ctrl.is_disconnected());
     }
 }

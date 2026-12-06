@@ -391,10 +391,16 @@ export component CompanionWindow inherits Window {
         duration: (root.is-night || root.still) ? 0ms : 300ms;
         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
     }
-    // Quack Voices Grid Library packs (320x200 thumbnails only; pinned first).
+    // Quack Voices Grid Library packs (320x200 thumbnails only; sorted/filtered via SQLite PackIndex).
     in property <[SoundPackTile]> sounds-library-packs: [];
+    in property <string> sounds-active-category: "all";
+    in property <string> sounds-sort-label: "Sort: Latest";
+    in property <string> sounds-source-label: "All packs";
     callback sounds-pack-opened(string);
     callback sounds-pin-toggled(string);
+    callback sounds-category-selected(string);
+    callback sounds-sort-cycled();
+    callback sounds-source-cycled();
     // Unified Background Task Progress UI (hidden when jobs is empty or in Night mode).
     in property <[JobCardRow]> jobs: [];
     in property <int> jobs-badge-count: 0;
@@ -683,6 +689,7 @@ export component CompanionWindow inherits Window {
     callback quack-canvas-close();
     callback quack-canvas-save-pack();
     callback quack-canvas-interact(string, string);
+    callback quack-canvas-wpe-touch(int, float, float);
     // Native Weather App & Morning Ambient Moment (QuackWeatherApp).
     in property <bool> quack-weather-ready: false;
     in property <bool> quack-weather-ambient-moment: false;
@@ -2429,6 +2436,9 @@ export component CompanionWindow inherits Window {
             height: parent.height;
             scroll-y <=> sounds-library-page.scroll-y;
             packs: root.sounds-library-packs;
+            active-category: root.sounds-active-category;
+            sort-label: root.sounds-sort-label;
+            source-label: root.sounds-source-label;
             still: root.is-night || root.still;
             talk-label: root.t.talk;
             pack-opened(id) => {
@@ -2436,6 +2446,15 @@ export component CompanionWindow inherits Window {
             }
             pin-toggled(id) => {
                 root.sounds-pin-toggled(id);
+            }
+            category-selected(category) => {
+                root.sounds-category-selected(category);
+            }
+            sort-cycled => {
+                root.sounds-sort-cycled();
+            }
+            source-cycled => {
+                root.sounds-source-cycled();
             }
             back => { root.move-shell(-1); }
             talk-clicked => {
@@ -2835,6 +2854,7 @@ export component CompanionWindow inherits Window {
         close => { root.quack-canvas-close(); }
         save-pack => { root.quack-canvas-save-pack(); }
         interact(cmd, arg) => { root.quack-canvas-interact(cmd, arg); }
+        wpe-touch(kind, tx, ty) => { root.quack-canvas-wpe-touch(kind, tx, ty); }
     }
 
     // ---- A timer has finished: it takes over everything (the Home Assistant view included).

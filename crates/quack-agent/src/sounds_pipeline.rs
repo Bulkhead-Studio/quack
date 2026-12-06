@@ -37,9 +37,11 @@ use crate::decisions::{DecisionChoice, DecisionRequest, DecisionSelector};
 use crate::jobs::{JobRegistry, JobStatus};
 use crate::pack_index::{PackIndex, PackRecord, multilingual_aliases_for};
 use crate::session::SessionManager;
+pub use crate::state::VALID_PACK_CATEGORIES;
 use crate::state::{
     SoundImage, SoundPackEntry, SoundPackTomlManifest, SoundTake, SoundsCatalog,
     normalize_focal_coord, normalize_lang_tag, normalize_portrait_mode, normalize_subject,
+    try_normalize_pack_category as normalize_pack_category,
 };
 use crate::system2::{System2Request, System2Role, System2Router};
 
@@ -54,6 +56,8 @@ pub const MIN_ASPECT_RATIO: f64 = 1.45;
 pub const MAX_ASPECT_RATIO: f64 = 1.85;
 pub const THUMB_WIDTH: u32 = 320;
 pub const THUMB_HEIGHT: u32 = 200;
+/// Hard Nest-Hub-grade SFX ceiling (4.8 s tolerance for 4.5 s mastered target + framing).
+pub const MAX_SFX_DURATION_MS: u64 = 4_800;
 
 /// Configurable storage budget (defaults to 128 MiB = 16 MiB staging + 112 MiB installed).
 #[derive(Debug, Clone, Copy)]
@@ -98,6 +102,12 @@ pub struct SoundAuthorPlan {
     #[serde(default)]
     pub is_fictional: bool,
     #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub duration_secs: Option<f32>,
+    #[serde(default)]
     pub visual_query: String,
     #[serde(default)]
     pub visual_prompt: String,
@@ -121,6 +131,12 @@ pub struct MediaFetchHint {
     pub search_query: Option<String>,
     pub generation_prompt: Option<String>,
     pub prefer_generated: bool,
+    /// Optional non-personal reference image bytes for live conversational image remixing.
+    pub reference_image_bytes: Option<Vec<u8>>,
+    /// Target Nest-grade SFX duration in seconds (`1.5..=4.5`).
+    pub target_duration_secs: Option<f32>,
+    /// Household names / room labels stripped before cloud prompt egress.
+    pub blocked_pii_names: Vec<String>,
 }
 
 /// Pluggable async visual provider (licensed photos or cloud image generation).
@@ -567,6 +583,10 @@ pub struct CreatePackMetadata {
 /// Pure-Rust async Pack creation, LRU cache, and archive re-hydration manager.
 pub struct SoundsPipeline {
     root_dir: PathBuf,
+    /// Pinned directory descriptor for `root_dir` (`O_DIRECTORY | O_CLOEXEC`) opened once at startup
+    /// so all non-personal visual reads, remix writes, rollbacks, and pin updates stay anchored to
+    /// the original directory inode without re-resolving root pathnames.
+    root_dir_fd: Arc<crate::policy::ContainedDir>,
     archive_dir: Option<PathBuf>,
     budget: PackBudget,
     visual_provider: Arc<dyn VisualProvider>,
@@ -581,6 +601,9 @@ pub struct SoundsPipeline {
     pending_by_key: Arc<Mutex<HashMap<String, PendingCreate>>>,
     ready_tx: broadcast::Sender<PackReadyEvent>,
     pending_ready: Arc<Mutex<VecDeque<PackReadyEvent>>>,
+    /// Shared per-pipeline lock serializing ALL `pack.toml` mutations (`remix_pack_visual`,
+    /// `set_pinned`) so concurrent remixes and pin toggles can never clobber each other.
+    pack_manifest_lock: Arc<Mutex<()>>,
 }
 
 impl SoundsPipeline {
@@ -599,6 +622,7 @@ impl SoundsPipeline {
         let root_dir = root_dir.into();
         std::fs::create_dir_all(&root_dir)
             .map_err(|e| format!("create packs root dir: {e}"))?;
+        let root_dir_fd = Arc::new(crate::policy::ContainedDir::open_root(&root_dir)?);
         std::fs::create_dir_all(root_dir.join(".staging"))
             .map_err(|e| format!("create staging dir: {e}"))?;
         if let Some(ref adir) = archive_dir {
@@ -607,6 +631,7 @@ impl SoundsPipeline {
         let (ready_tx, _) = broadcast::channel(32);
         let pipeline = Self {
             root_dir,
+            root_dir_fd,
             archive_dir,
             budget,
             visual_provider,
@@ -621,6 +646,7 @@ impl SoundsPipeline {
             pending_by_key: Arc::new(Mutex::new(HashMap::new())),
             ready_tx,
             pending_ready: Arc::new(Mutex::new(VecDeque::new())),
+            pack_manifest_lock: Arc::new(Mutex::new(())),
         };
         // Crash recovery: discard any orphaned staging directories left from prior crashes.
         let _ = pipeline.recover_staging();
@@ -670,12 +696,15 @@ impl SoundsPipeline {
              Return strictly valid JSON with:\n\
              - canonical_id: concise lowercase English ASCII snake_case id (e.g. 'tuba', 'capybara', 'dragon')\n\
              - is_fictional: true if mythical/sci-fi/fictional/impossible scene, false if real-world animal/instrument/vehicle/nature\n\
+             - category: one of ['animals', 'vehicles', 'instruments', 'nature', 'everyday', 'fantasy', 'scenes']\n\
+             - tags: 2-5 concise lowercase English semantic search tags (include broad parent noun like 'truck', 'cat', 'dog', 'guitar', 'farm', 'emergency' when applicable so the voice model can discover siblings via FTS5)\n\
+             - duration_secs: ideal Google-Nest-style sound bite length in seconds between 1.8 and 4.2 (e.g. 2.2 for bark/meow/hammer, 3.5 for tractor/truck/train, 4.0 for guitar/piano riff)\n\
              - visual_query: ALWAYS IN ENGLISH, clean 3-5 word Wikimedia/photo search query of ONE whole intact standalone subject (NO people/players/disassembled parts/diagrams/engravings/logos/drawings/white background)\n\
-             - visual_prompt: ALWAYS IN ENGLISH, single unbroken edge-to-edge full-bleed photorealistic editorial wildlife and nature widescreen 16:10 photograph with NO black letterbox bars, NO split panels, and NO vertical seam lines (even for mythical subjects, realistic cinematic wildlife photography — NEVER cartoon, illustration, sketch, black-and-white engraving, labeled diagram, or white studio cutout). Centered dual-orientation composition: frame ONE whole intact healthy subject in its natural upright orientation (musical instruments standing upright naturally with bell/keys clearly visible, never upside-down) centered in the middle of the frame with generous continuous seamless real-world background extending smoothly across both the left and right sides (indoor concert hall/room for instruments, workshop/home for household tools, natural habitat for animals) with warm natural lighting and shallow depth of field, so both landscape and center-cropped portrait keep the whole subject intact without chopping. Never mention numeric pixel percentages or crop zones in the prompt. Immediately recognizable at a single glance, no bystanders/players (unless the subject itself is a person), no disassembled parts, no text or watermarks.\n\
+             - visual_prompt: ALWAYS IN ENGLISH, single unbroken edge-to-edge full-bleed photorealistic editorial wildlife and nature widescreen 16:10 photograph with NO black letterbox bars, NO split panels, and NO vertical seam lines (for clearly mythical/fantasy subjects like dragons, unicorns, aliens, or whimsical scenes, use rich cinematic fantasy illustration — NEVER black-and-white engraving, labeled diagram, or white studio cutout). Centered dual-orientation composition: frame ONE whole intact healthy subject in its natural upright orientation (musical instruments standing upright naturally with bell/keys clearly visible, never upside-down) centered in the middle of the frame with generous continuous seamless real-world background extending smoothly across both the left and right sides (indoor concert hall/room for instruments, workshop/home for household tools, natural habitat for animals) with warm natural lighting and shallow depth of field, so both landscape and center-cropped portrait keep the whole subject intact without chopping. Never mention numeric pixel percentages or crop zones in the prompt. Immediately recognizable at a single glance, no bystanders/players (unless the subject itself is a person), no disassembled parts, no text or watermarks.\n\
              - audio_query: ALWAYS IN ENGLISH, clean 2-4 word authentic field-recording search query (no speech, no human voice imitation, no music unless musical instrument)\n\
              - audio_prompt: ALWAYS IN ENGLISH, concise realistic close-up foreground sound-effect generation prompt describing the concrete unmistakable physical acoustic sound (for subtle animals, specify exact non-human chirps, clicks, whistles, purrs, or calls — never human speech, human voice, or throat imitation) with minimal background noise\n\
              - portrait_mode: 'cover' when the subject fits cleanly in the center of the frame for both landscape and portrait (default for generated centered shots and animals/upright instruments), or 'matte' only for ultra-wide side-profile scenes (full side-view airplane, train, grand piano, whale)\n\
-             - variant_label: short 1-3 word English breed, species, or specific subtype ONLY when more specific than the general subject (e.g. 'Golden Retriever', 'Barn Owl', 'Grand Piano', 'Highland Bagpipes'), or empty string '' if generic\n\
+             - variant_label: short 1-3 word English breed, species, or specific subtype ONLY when more specific than the general subject (e.g. 'Golden Retriever', 'Bengal Cat', 'Barn Owl', 'Grand Piano', 'Electric Guitar'), or empty string '' if generic\n\
              - titles: localized display titles for {langs_csv}\n\
              - aliases: exact-subject spoken aliases for {langs_csv} (never generic cross-species terms)"
         );
@@ -693,6 +722,12 @@ impl SoundsPipeline {
             "properties": {
                 "canonical_id": { "type": "STRING" },
                 "is_fictional": { "type": "BOOLEAN" },
+                "category": {
+                    "type": "STRING",
+                    "enum": ["animals", "vehicles", "instruments", "nature", "everyday", "fantasy", "scenes"]
+                },
+                "tags": { "type": "ARRAY", "items": { "type": "STRING" } },
+                "duration_secs": { "type": "NUMBER" },
                 "visual_query": { "type": "STRING" },
                 "visual_prompt": { "type": "STRING" },
                 "audio_query": { "type": "STRING" },
@@ -711,6 +746,8 @@ impl SoundsPipeline {
             "required": [
                 "canonical_id",
                 "is_fictional",
+                "category",
+                "tags",
                 "visual_query",
                 "visual_prompt",
                 "audio_query",
@@ -1063,7 +1100,10 @@ impl SoundsPipeline {
             );
         }
 
-        if !archive_path.is_dir() || !archive_path.join("manifest.json").is_file() {
+        if !archive_path.is_dir()
+            || (!archive_path.join("pack.toml").is_file()
+                && !archive_path.join("manifest.json").is_file())
+        {
             return Err(format!(
                 "rehydrate_unavailable: archive directory '{}' missing",
                 archive_path.display()
@@ -1100,11 +1140,13 @@ impl SoundsPipeline {
             }
         }
         manifest.last_used_unix = now_unix();
-        let updated_manifest = serde_json::to_vec_pretty(&manifest)
-            .map_err(|e| format!("serialize rehydrated manifest: {e}"))?;
-        tokio::fs::write(stage_path.join("manifest.json"), &updated_manifest)
-            .await
-            .map_err(|e| format!("write rehydrated manifest: {e}"))?;
+        if stage_path.join("manifest.json").is_file() {
+            let updated_manifest = serde_json::to_vec_pretty(&manifest)
+                .map_err(|e| format!("serialize rehydrated manifest: {e}"))?;
+            tokio::fs::write(stage_path.join("manifest.json"), &updated_manifest)
+                .await
+                .map_err(|e| format!("write rehydrated manifest: {e}"))?;
+        }
 
         // Enforce 112 MiB installed cap before atomic swap.
         self.evict_for_install(manifest.total_bytes, manifest.pinned, &manifest.id)?;
@@ -1157,27 +1199,465 @@ impl SoundsPipeline {
                 visual_path: vp.clone(),
                 images: vec![SoundImage::new(format!("{}-img-1", manifest.id), vp)],
                 takes: vec![SoundTake::new(format!("{}-take-1", manifest.id), ap)],
+                ..Default::default()
             }
         });
         self.catalog.register_pack(entry);
 
         Ok(manifest)
     }
+}
 
-    /// Toggle pin status on a Pack in SQLite FTS5, on-disk manifest (if locally installed),
-    /// and live SoundsCatalog so favorites are protected from 112 MiB LRU eviction.
-    pub fn set_pinned(&self, canonical_id: &str, pinned: bool) -> Result<PackRecord, String> {
-        let updated = self.pack_index.set_pinned(canonical_id, pinned)?;
-        let manifest_path = self.installed_dir().join(canonical_id).join("manifest.json");
-        if manifest_path.is_file()
-            && let Ok(raw) = std::fs::read_to_string(&manifest_path)
-            && let Ok(mut manifest) = serde_json::from_str::<PackManifest>(&raw)
+/// Output of a live conversational Sound Pack visual remix (`sounds.remix`).
+#[derive(Debug, Clone)]
+pub struct RemixVisualResult {
+    pub pack_dir: PathBuf,
+    pub image_id: String,
+    pub image_index: usize,
+    pub updated_pack: SoundPackEntry,
+    pub path: PathBuf,
+    pub relative_path: String,
+    pub safe_variant_label: String,
+    pub safe_caption: String,
+    pub width: u32,
+    pub height: u32,
+    pub bytes_len: usize,
+    pub sha256: String,
+    pub focal_x: f32,
+    pub focal_y: f32,
+    pub provenance: String,
+}
+
+static REMIX_IMAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Losslessly update or insert the top-level `pinned = <bool>` key (including quoted `"pinned"` /
+/// `'pinned'` forms) in raw `pack.toml` text without touching `[[photos]]`, `[[images]]`, `sha256`,
+/// attribution, or comments.
+fn update_toml_top_level_pinned(raw: &str, pinned: bool) -> Result<String, String> {
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut in_top_level = true;
+    let mut replaced = false;
+    let pinned_line = format!("pinned = {}", if pinned { "true" } else { "false" });
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if in_top_level && trimmed.starts_with('[') {
+            if !replaced {
+                out_lines.push(pinned_line.clone());
+                replaced = true;
+            }
+            in_top_level = false;
+            out_lines.push(line.to_string());
+            continue;
+        }
+        if in_top_level
+            && let Some((lhs, rhs)) = trimmed.split_once('=')
+            && lhs.trim().trim_matches(|c| c == '"' || c == '\'') == "pinned"
         {
-            manifest.pinned = pinned;
-            if let Ok(bytes) = serde_json::to_vec_pretty(&manifest) {
-                let tmp = manifest_path.with_extension("json.tmp");
-                let _ = std::fs::write(&tmp, bytes);
-                let _ = std::fs::rename(&tmp, &manifest_path);
+            if !replaced {
+                let comment = rhs
+                    .find('#')
+                    .map(|idx| format!(" {}", rhs[idx..].trim_end()))
+                    .unwrap_or_default();
+                out_lines.push(format!("{pinned_line}{comment}"));
+                replaced = true;
+            }
+            continue;
+        }
+        out_lines.push(line.to_string());
+    }
+    if !replaced {
+        out_lines.push(pinned_line);
+    }
+    let mut updated = out_lines.join("\n");
+    updated.push('\n');
+    let _: SoundPackTomlManifest = toml::from_str(&updated)
+        .map_err(|e| format!("validate updated pinned pack.toml: {e}"))?;
+    Ok(updated)
+}
+
+/// Re-encode a decoded reference image into clean metadata/EXIF/GPS-free RGB JPEG bytes
+/// before cloud upload so no embedded metadata can ever leave the device.
+fn strip_metadata_reencode_jpeg(raw_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    check_image_header_bounds(raw_bytes, "remix reference")?;
+    let img = image::load_from_memory(raw_bytes)
+        .map_err(|e| format!("decode remix reference image: {e}"))?;
+    let rgb = img.to_rgb8();
+    let mut out = Vec::with_capacity(64 * 1024);
+    let mut enc = JpegEncoder::new_with_quality(&mut out, 85);
+    enc.encode(
+        rgb.as_raw(),
+        rgb.width(),
+        rgb.height(),
+        image::ExtendedColorType::Rgb8,
+    )
+    .map_err(|e| format!("re-encode stripped remix reference jpeg: {e}"))?;
+    Ok(out)
+}
+
+impl SoundsPipeline {
+    /// Remix an existing non-personal Sound Pack's visual via Gemini multimodal image editing
+    /// and atomically commit BOTH the new JPEG under `<pack_dir>/photos/` AND the lossless
+    /// `pack.toml` append under `self.pack_manifest_lock`.
+    ///
+    /// Enforces all 5 privacy/safety layers:
+    /// 1. Single PII/URL/secret-scrubbed + family-safe instruction shared across generator, critic, and labels.
+    /// 2. Hard fail-closed provenance + descriptor-relative `openat(O_DIRECTORY|O_NOFOLLOW)` read
+    ///    (`open_validated_non_personal_visual`) blocking missing/personal provenance, ancestor/leaf symlink
+    ///    swaps, camera frames, and Photo Frame paths.
+    /// 3. Clean EXIF/GPS-stripping RGB JPEG re-encode prior to cloud upload.
+    /// 4. Pre-display fail-closed `GeminiVisualCritic` + Gemini `BLOCK_LOW_AND_ABOVE`.
+    /// 5. Descriptor-relative `openat`/`renameat` atomic write strictly inside `<pack_dir>/photos/` +
+    ///    lossless `pack.toml` append under `self.pack_manifest_lock` with orphan rollback on failure.
+    pub async fn remix_pack_visual(
+        &self,
+        pack: &SoundPackEntry,
+        current_image_index: usize,
+        instruction: &str,
+        blocked_pii_names: &[String],
+    ) -> Result<RemixVisualResult, String> {
+        let clean_instruction: String = instruction
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if clean_instruction.is_empty() {
+            return Err("remix instruction must not be empty".into());
+        }
+        if clean_instruction.chars().count() > 240 {
+            return Err("remix instruction exceeds 240 character limit".into());
+        }
+        // Scrub household PII/URLs/emails/secret tokens + check family safety ONCE and reuse everywhere.
+        let safe_instruction =
+            crate::policy::sanitize_for_cloud_visual(&clean_instruction, blocked_pii_names)?;
+        let safe_display = crate::policy::redact_live_context_text(&safe_instruction, 120);
+        if safe_display.is_empty() {
+            return Err("remix instruction empty after privacy scrub".into());
+        }
+        let safe_variant_label: String = safe_display.chars().take(48).collect();
+        let safe_caption: String = safe_display.chars().take(120).collect();
+
+        let selected_img = pack
+            .images
+            .get(current_image_index)
+            .or_else(|| pack.images.first());
+        let ref_path_str = selected_img
+            .map(|img| img.path.as_str())
+            .filter(|p| !p.trim().is_empty())
+            .unwrap_or(pack.visual_path.as_str());
+        if ref_path_str.trim().is_empty() {
+            return Err(format!("pack '{}' has no reference visual to remix", pack.id));
+        }
+        let provenance = selected_img.and_then(|img| img.provenance.as_deref());
+
+        // Pinned-root descriptor-relative O_NOFOLLOW validation + read (zero TOCTOU) + EXIF-free JPEG re-encode.
+        const MAX_REF_BYTES: u64 = 12 * 1024 * 1024;
+        let root_for_read = self.root_dir.clone();
+        let root_fd_for_read = Arc::clone(&self.root_dir_fd);
+        let ref_path_owned = PathBuf::from(ref_path_str);
+        let prov_owned = provenance.map(String::from);
+        let (canonical_ref, clean_ref_jpeg) = tokio::task::spawn_blocking(move || {
+            let (canon, raw_bytes) = root_fd_for_read.open_validated_non_personal_visual(
+                &root_for_read,
+                &ref_path_owned,
+                prov_owned.as_deref(),
+                MAX_REF_BYTES,
+            )?;
+            let stripped = strip_metadata_reencode_jpeg(&raw_bytes)?;
+            Ok::<(PathBuf, Vec<u8>), String>((canon, stripped))
+        })
+        .await
+        .map_err(|e| format!("remix reference task failed: {e}"))??;
+
+        let subject = if pack.subject.trim().is_empty() {
+            pack.id.as_str()
+        } else {
+            pack.subject.trim()
+        };
+        let raw_prompt = format!(
+            "Edit the provided {subject} photograph: {safe_instruction}. \
+             Keep the same {subject} clearly recognizable and centered in a single unbroken \
+             edge-to-edge full-bleed widescreen 16:10 frame with warm natural lighting, \
+             gentle family-friendly tone, and no text, watermarks, borders, or split panels."
+        );
+        let safe_prompt = crate::policy::sanitize_for_cloud_visual(&raw_prompt, blocked_pii_names)?;
+
+        let hint = MediaFetchHint {
+            search_query: None,
+            generation_prompt: Some(safe_prompt),
+            prefer_generated: true,
+            reference_image_bytes: Some(clean_ref_jpeg),
+            target_duration_secs: None,
+            blocked_pii_names: blocked_pii_names.to_vec(),
+        };
+        let asset = self
+            .visual_provider
+            .fetch_visual_planned(subject, Some(&safe_instruction), &hint, &|| false)
+            .await?;
+        let (width, height, compact_bytes, ext, _) = validate_and_compact_visual(&asset.bytes)?;
+        let bytes_len = compact_bytes.len();
+        let (focal_x, focal_y) = estimate_focal_point_from_bytes(&compact_bytes);
+        let digest = sha256_hex(&compact_bytes);
+
+        let canonical_root = self.root_dir_fd.canonical_path().to_path_buf();
+        // Resolve the actual owning pack directory from `canonical_ref` (supports both
+        // `<packs_dir>/<id>/` and legacy `<packs_dir>/installed/<id>/` while staying strictly inside root).
+        let pack_dir = {
+            let mut dir = canonical_ref
+                .parent()
+                .ok_or_else(|| "remix reference has no parent directory".to_string())?
+                .to_path_buf();
+            if matches!(
+                dir.file_name().and_then(|n| n.to_str()),
+                Some("photos" | "images")
+            ) && let Some(parent) = dir.parent()
+                && parent.starts_with(&canonical_root)
+                && parent != canonical_root
+            {
+                dir = parent.to_path_buf();
+            }
+            if !dir.starts_with(&canonical_root) || dir == canonical_root {
+                return Err("remix output directory escapes packs_dir".into());
+            }
+            dir
+        };
+        let rel_pack_segs: Vec<String> = pack_dir
+            .strip_prefix(&canonical_root)
+            .map_err(|_| "remix pack directory escapes packs_dir".to_string())?
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(seg) => Some(seg.to_string_lossy().to_string()),
+                _ => None,
+            })
+            .collect();
+        if rel_pack_segs.is_empty() {
+            return Err("remix pack relative directory is empty".into());
+        }
+
+        // Allocate unique filename + image ID AND commit JPEG + lossless `pack.toml` append +
+        // catalog registration + SQLite FTS5 variant-label update atomically under ONE
+        // `self.pack_manifest_lock` and ONE pinned `pack_dir_fd` / `photos_dir_fd` pair!
+        let lock = Arc::clone(&self.pack_manifest_lock);
+        let root_fd = Arc::clone(&self.root_dir_fd);
+        let catalog = Arc::clone(&self.catalog);
+        let pack_index = Arc::clone(&self.pack_index);
+        let pack_fallback = pack.clone();
+        let pack_id = pack.id.clone();
+        let ext_owned = ext.to_string();
+        let provenance_out = asset.provenance.clone();
+        let safe_variant_label_c = safe_variant_label.clone();
+        let safe_caption_c = safe_caption.clone();
+        let digest_c = digest.clone();
+        let pack_dir_c = pack_dir.clone();
+
+        let (image_id, final_path, relative_path, updated_pack, image_index) =
+            tokio::task::spawn_blocking(move || {
+                let _guard = lock.lock().unwrap();
+                let epoch_ms = Utc::now().timestamp_millis().max(0);
+                let seq = REMIX_IMAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let file_name = format!("remix_{epoch_ms}_{seq}.{ext_owned}");
+                let image_id = format!("{pack_id}-remix-{epoch_ms}-{seq}");
+                let relative_path = format!("photos/{file_name}");
+
+                let pack_segs: Vec<&str> = rel_pack_segs.iter().map(String::as_str).collect();
+                // Pin `pack_dir_fd` and `photos_dir_fd` ONCE from `root_fd` so write, manifest
+                // update, and error rollback all target the exact same verified directory inodes.
+                let pack_dir_fd = root_fd
+                    .open_dir_chain(&pack_segs, false)
+                    .map_err(|e| format!("open remix pack dir fd: {e}"))?;
+                let photos_dir_fd = pack_dir_fd
+                    .open_subdir("photos", true)
+                    .map_err(|e| format!("open remix photos dir fd: {e}"))?;
+
+                // 1. Atomic JPEG write directly inside `photos_dir_fd`.
+                let final_path = photos_dir_fd
+                    .write_file_atomic(&file_name, &compact_bytes)
+                    .map_err(|e| format!("commit remix visual atomically: {e}"))?;
+
+                // 2. Lossless `pack.toml` read + TOML-parsed array detection + validation + atomic
+                //    write directly inside `pack_dir_fd`. Roll back JPEG via `photos_dir_fd` on error!
+                let manifest_res: Result<(), String> = (|| {
+                    let (_, toml_bytes) = pack_dir_fd
+                        .read_file("pack.toml", 1024 * 1024)
+                        .map_err(|e| format!("read pack.toml for remix append: {e}"))?;
+                    let existing = String::from_utf8(toml_bytes)
+                        .map_err(|e| format!("pack.toml is not valid UTF-8: {e}"))?;
+                    let parsed_val: toml::Value = toml::from_str(&existing)
+                        .map_err(|e| format!("parse existing pack.toml: {e}"))?;
+                    let uses_photos_array = parsed_val
+                        .as_table()
+                        .is_some_and(|t| t.contains_key("photos") && !t.contains_key("images"));
+
+                    let q = |s: &str| toml::Value::String(s.to_string()).to_string();
+                    let entry_block = if uses_photos_array {
+                        format!(
+                            "\n[[photos]]\n\
+                             id = {}\n\
+                             file = {}\n\
+                             width = {}\n\
+                             height = {}\n\
+                             bytes = {}\n\
+                             sha256 = {}\n\
+                             focal_x = {:.3}\n\
+                             focal_y = {:.3}\n\
+                             portrait_mode = \"cover\"\n\
+                             variant_label = {}\n\
+                             caption = {}\n\
+                             generated = true\n\
+                             source = {}\n",
+                            q(&image_id),
+                            q(&relative_path),
+                            width,
+                            height,
+                            compact_bytes.len(),
+                            q(&digest_c),
+                            focal_x,
+                            focal_y,
+                            q(&safe_variant_label_c),
+                            q(&safe_caption_c),
+                            q(&provenance_out),
+                        )
+                    } else {
+                        format!(
+                            "\n[[images]]\n\
+                             id = {}\n\
+                             path = {}\n\
+                             focal_x = {:.3}\n\
+                             focal_y = {:.3}\n\
+                             portrait_mode = \"cover\"\n\
+                             variant_label = {}\n\
+                             caption = {}\n\
+                             generated = true\n\
+                             provenance = {}\n",
+                            q(&image_id),
+                            q(&relative_path),
+                            focal_x,
+                            focal_y,
+                            q(&safe_variant_label_c),
+                            q(&safe_caption_c),
+                            q(&provenance_out),
+                        )
+                    };
+
+                    let mut combined = existing;
+                    if !combined.ends_with('\n') {
+                        combined.push('\n');
+                    }
+                    combined.push_str(&entry_block);
+                    let _: SoundPackTomlManifest = toml::from_str(&combined)
+                        .map_err(|e| format!("validate appended pack.toml: {e}"))?;
+                    let _ = pack_dir_fd
+                        .write_file_atomic("pack.toml", combined.as_bytes())
+                        .map_err(|e| format!("persist pack.toml: {e}"))?;
+                    Ok(())
+                })();
+
+                if let Err(err) = manifest_res {
+                    if let Err(uerr) = photos_dir_fd.unlink_file(&file_name) {
+                        tracing::warn!(
+                            pack_id = %pack_id,
+                            file = %file_name,
+                            error = %uerr,
+                            "remix rollback unlink failed"
+                        );
+                    }
+                    return Err(err);
+                }
+
+                // 3. Publish into catalog + SQLite FTS5 while STILL holding `pack_manifest_lock`,
+                //    using `add_variant_label` so concurrent pins/remixes never overwrite each other.
+                let mut new_img = crate::state::SoundImage::new(
+                    image_id.clone(),
+                    final_path.display().to_string(),
+                );
+                new_img.variant_label = Some(safe_variant_label_c.clone());
+                new_img.caption = Some(safe_caption_c.clone());
+                new_img.generated = true;
+                new_img.provenance = Some(provenance_out);
+                new_img.focal_x = focal_x;
+                new_img.focal_y = focal_y;
+                new_img.portrait_mode = "cover".to_string();
+
+                let mut updated_pack = catalog.get_pack(&pack_id).unwrap_or(pack_fallback);
+                updated_pack.images.push(new_img);
+                let image_index = updated_pack.images.len().saturating_sub(1);
+                catalog.register_pack(updated_pack.clone());
+
+                let fallback_rec = PackRecord {
+                    canonical_id: updated_pack.id.clone(),
+                    subject: updated_pack.subject.clone(),
+                    title: updated_pack.title.clone(),
+                    qualifier: updated_pack.qualifier.clone().unwrap_or_default(),
+                    tags: updated_pack.tags.join(", "),
+                    category: updated_pack
+                        .category
+                        .clone()
+                        .unwrap_or_else(|| "everyday".into()),
+                    generated: updated_pack.generated,
+                    pinned: updated_pack.pinned,
+                    local_path: Some(pack_dir_c.display().to_string()),
+                    sha256: digest_c,
+                    visual_format: "jpeg".into(),
+                    audio_format: "wav".into(),
+                    ..Default::default()
+                };
+                pack_index.add_variant_label(&pack_id, &safe_variant_label_c, &fallback_rec)?;
+
+                Ok::<(String, PathBuf, String, SoundPackEntry, usize), String>((
+                    image_id,
+                    final_path,
+                    relative_path,
+                    updated_pack,
+                    image_index,
+                ))
+            })
+            .await
+            .map_err(|e| format!("remix atomic commit task failed: {e}"))??;
+
+        Ok(RemixVisualResult {
+            pack_dir,
+            image_id,
+            image_index,
+            updated_pack,
+            path: final_path,
+            relative_path,
+            safe_variant_label,
+            safe_caption,
+            width,
+            height,
+            bytes_len,
+            sha256: digest,
+            focal_x,
+            focal_y,
+            provenance: asset.provenance,
+        })
+    }
+}
+
+impl SoundsPipeline {
+    /// Toggle pin status on a Pack in SQLite FTS5, on-disk `pack.toml` (losslessly under
+    /// `self.pack_manifest_lock` and pinned `self.root_dir_fd`, preserving `[[photos]]`/hashes/
+    /// attribution), legacy `manifest.json` if present, and live SoundsCatalog.
+    pub fn set_pinned(&self, canonical_id: &str, pinned: bool) -> Result<PackRecord, String> {
+        let _guard = self.pack_manifest_lock.lock().unwrap();
+        let updated = self.pack_index.set_pinned(canonical_id, pinned)?;
+
+        // Support both flat `<root>/<id>` and legacy `<root>/installed/<id>` anchored at `root_dir_fd`.
+        for dir_segs in [vec![canonical_id], vec!["installed", canonical_id]] {
+            let Ok(pack_dir_fd) = self.root_dir_fd.open_dir_chain(&dir_segs, false) else {
+                continue;
+            };
+            if let Ok((_, bytes)) = pack_dir_fd.read_file("pack.toml", 1024 * 1024)
+                && let Ok(raw) = String::from_utf8(bytes)
+                && let Ok(patched) = update_toml_top_level_pinned(&raw, pinned)
+            {
+                let _ = pack_dir_fd.write_file_atomic("pack.toml", patched.as_bytes());
+            }
+            if let Ok((_, bytes)) = pack_dir_fd.read_file("manifest.json", 1024 * 1024)
+                && let Ok(mut manifest) = serde_json::from_slice::<PackManifest>(&bytes)
+            {
+                manifest.pinned = pinned;
+                if let Ok(encoded) = serde_json::to_vec_pretty(&manifest) {
+                    let _ = pack_dir_fd.write_file_atomic("manifest.json", &encoded);
+                }
             }
         }
         if let Some(mut entry) = self.catalog.get_pack(canonical_id) {
@@ -1391,30 +1871,49 @@ impl SoundsPipeline {
             return Err("cancelled".into());
         }
 
-        // For live on-demand System 2 creation, prefer photorealistic dual-orientation generated
-        // visuals (gemini-image) and click-free 4s generated SFX (fal-ai-sfx / elevenlabs) when
-        // credentials are configured, avoiding unverified stock mismatches (wrong places, diagrams,
-        // or clicking/overlong clips) while keeping Wikimedia/iNaturalist/Openverse as keyless fallback.
+        // For live on-demand creation, ALWAYS prefer photorealistic dual-orientation generated
+        // visuals (gemini-image) and click-free Nest-grade generated SFX (fal-ai-sfx / elevenlabs)
+        // when credentials are configured — even if System 2 planning timed out or was skipped!
+        let target_duration_secs = plan
+            .as_ref()
+            .and_then(|p| p.duration_secs)
+            .map(|d| d.clamp(1.5, 4.5));
         let visual_hint = plan
             .as_ref()
             .map(|p| MediaFetchHint {
-                search_query: (!p.visual_query.trim().is_empty()).then(|| p.visual_query.trim().to_string()),
+                search_query: (!p.visual_query.trim().is_empty())
+                    .then(|| p.visual_query.trim().to_string()),
                 generation_prompt: (!p.visual_prompt.trim().is_empty())
                     .then(|| p.visual_prompt.trim().to_string()),
                 prefer_generated: true,
+                reference_image_bytes: None,
+                target_duration_secs: None,
+                blocked_pii_names: Vec::new(),
             })
-            .unwrap_or_default();
+            .unwrap_or_else(|| MediaFetchHint {
+                prefer_generated: true,
+                ..Default::default()
+            });
         let audio_hint = plan
             .as_ref()
             .map(|p| MediaFetchHint {
-                search_query: (!p.audio_query.trim().is_empty()).then(|| p.audio_query.trim().to_string()),
+                search_query: (!p.audio_query.trim().is_empty())
+                    .then(|| p.audio_query.trim().to_string()),
                 generation_prompt: (!p.audio_prompt.trim().is_empty())
                     .then(|| p.audio_prompt.trim().to_string()),
                 prefer_generated: true,
+                reference_image_bytes: None,
+                target_duration_secs,
+                blocked_pii_names: Vec::new(),
             })
-            .unwrap_or_default();
+            .unwrap_or_else(|| MediaFetchHint {
+                prefer_generated: true,
+                target_duration_secs: Some(3.2),
+                ..Default::default()
+            });
 
-        // 1. Fetch/generate visual + audio in parallel.
+        // 1. Fetch/generate visual + audio independently in parallel so both errors are surfaced
+        //    clearly and neither cancels the other prematurely on recoverable failures.
         self.job_registry.update_stage(
             job_id,
             JobStatus::Running,
@@ -1422,12 +1921,20 @@ impl SoundsPipeline {
             0.35,
         );
         let cancelled = || self.is_cancelled(job_id);
-        let (visual, audio) = tokio::try_join!(
+        let (visual_res, audio_res) = tokio::join!(
             self.visual_provider
                 .fetch_visual_planned(subject, qualifier, &visual_hint, &cancelled),
             self.audio_provider
                 .fetch_audio_planned(subject, qualifier, &audio_hint, &cancelled),
-        )?;
+        );
+        let (visual, audio) = match (visual_res, audio_res) {
+            (Ok(v), Ok(a)) => (v, a),
+            (Err(ve), Err(ae)) => {
+                return Err(format!("visual failed ({ve}); audio failed ({ae})"));
+            }
+            (Err(ve), Ok(_)) => return Err(ve),
+            (Ok(_), Err(ae)) => return Err(ae),
+        };
 
         if self.is_cancelled(job_id) {
             return Err("cancelled".into());
@@ -1505,9 +2012,10 @@ impl SoundsPipeline {
         let mut titles: BTreeMap<String, String> = BTreeMap::new();
         let mut aliases_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
-        // When adding a new take to an existing pack on disk, carry over existing files & manifest lists.
+        // When adding a new take to an existing pack on disk, carry over existing files (including
+        // `photos/remix_*.jpg`) & manifest lists; fail closed if any copy/symlink check fails.
         if metadata.add_take && existing_dest.is_dir() {
-            let _ = copy_dir_files(&existing_dest, stage_path);
+            copy_dir_files(&existing_dest, stage_path)?;
             if let Ok(prev_toml_raw) = std::fs::read_to_string(existing_dest.join("pack.toml"))
                 && let Ok(prev) = toml::from_str::<SoundPackTomlManifest>(&prev_toml_raw)
             {
@@ -1674,6 +2182,49 @@ impl SoundsPipeline {
             provenance: Some(audio.provenance.clone()),
         });
 
+        let resolved_category = plan
+            .as_ref()
+            .and_then(|p| normalize_pack_category(&p.category))
+            .map(String::from)
+            .or_else(|| {
+                plan.as_ref()
+                    .and_then(|p| p.is_fictional.then(|| "fantasy".to_string()))
+            })
+            .or_else(|| {
+                if metadata.add_take && existing_dest.is_dir() {
+                    std::fs::read_to_string(existing_dest.join("pack.toml"))
+                        .ok()
+                        .and_then(|raw| toml::from_str::<SoundPackTomlManifest>(&raw).ok())
+                        .and_then(|prev| prev.category)
+                        .and_then(|c| normalize_pack_category(&c).map(String::from))
+                } else {
+                    None
+                }
+            });
+        let mut pack_tags: Vec<String> = Vec::new();
+        if let Some(ref p) = plan {
+            for t in &p.tags {
+                let clean = t.trim().to_ascii_lowercase();
+                if !clean.is_empty() && !pack_tags.contains(&clean) {
+                    pack_tags.push(clean);
+                }
+            }
+        }
+        if let Some(q) = qualifier.map(str::trim).filter(|s| !s.is_empty()) {
+            let ql = q.to_ascii_lowercase();
+            if !pack_tags.contains(&ql) {
+                pack_tags.push(ql);
+            }
+        }
+        let origin_tag = if visual.generated || audio.generated {
+            "generated"
+        } else {
+            "curated"
+        };
+        if !pack_tags.iter().any(|t| t == origin_tag) {
+            pack_tags.push(origin_tag.to_string());
+        }
+
         let toml_manifest = SoundPackTomlManifest {
             schema_version: 2,
             id: pack_id.clone(),
@@ -1685,23 +2236,10 @@ impl SoundsPipeline {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(String::from),
-            category: None,
-            thumb: None,
-            tags: match qualifier.map(str::trim).filter(|s| !s.is_empty()) {
-                Some(q) => vec![
-                    q.to_string(),
-                    if visual.generated || audio.generated {
-                        "generated".into()
-                    } else {
-                        "curated".into()
-                    },
-                ],
-                None => vec![if visual.generated || audio.generated {
-                    "generated".into()
-                } else {
-                    "curated".into()
-                }],
-            },
+            category: resolved_category.clone(),
+            thumb: Some(thumb_file.clone()),
+            thumb_sha256: Some(thumb_sha256.clone()),
+            tags: pack_tags.clone(),
             generated: visual.generated || audio.generated,
             pinned,
             images: toml_images,
@@ -1713,7 +2251,8 @@ impl SoundsPipeline {
             .await
             .map_err(|e| format!("write staged pack.toml: {e}"))?;
 
-        let mut manifest = PackManifest {
+        let now_ts = now_unix();
+        let manifest = PackManifest {
             schema_version: 1,
             id: pack_id.clone(),
             subject: subject.trim().to_string(),
@@ -1748,22 +2287,14 @@ impl SoundsPipeline {
             duration_ms: audio_info.duration_ms,
             provenance_visual: visual.provenance,
             provenance_audio: audio.provenance,
-            total_bytes: 0,
-            last_used_unix: now_unix(),
+            total_bytes: compact_visual_bytes.len() as u64
+                + thumb_bytes
+                + audio.bytes.len() as u64
+                + toml_text.len() as u64,
+            last_used_unix: now_ts,
         };
-        let manifest_bytes =
-            serde_json::to_vec_pretty(&manifest).map_err(|e| format!("serialize manifest: {e}"))?;
-        manifest.total_bytes = compact_visual_bytes.len() as u64
-            + thumb_bytes
-            + audio.bytes.len() as u64
-            + manifest_bytes.len() as u64;
-        let final_manifest_bytes =
-            serde_json::to_vec_pretty(&manifest).map_err(|e| format!("serialize manifest: {e}"))?;
-        tokio::fs::write(stage_path.join("manifest.json"), &final_manifest_bytes)
-            .await
-            .map_err(|e| format!("write staged manifest: {e}"))?;
 
-        // Re-verify manifest + checksums from staging disk before atomic swap.
+        // Re-verify staged `pack.toml` + media integrity from staging disk before atomic swap.
         verify_staged_pack(stage_path)?;
 
         if self.is_cancelled(job_id) {
@@ -1827,10 +2358,43 @@ impl SoundsPipeline {
             .map(|v| v.join(", "))
             .filter(|s| !s.is_empty())
             .unwrap_or(default_ru);
-        let tags = match &manifest.qualifier {
-            Some(q) => format!("{q} {}", if manifest.generated { "generated" } else { "curated" }),
-            None => if manifest.generated { "generated" } else { "curated" }.to_string(),
-        };
+        let mut tag_parts = pack_tags.clone();
+        if let Some(ref cat) = resolved_category
+            && !tag_parts.iter().any(|t| t == cat)
+        {
+            tag_parts.push(cat.clone());
+        }
+        let category_str = resolved_category
+            .as_deref()
+            .map(crate::state::normalize_pack_category)
+            .unwrap_or("everyday")
+            .to_string();
+        let entry = SoundPackEntry::from_pack_dir(&dest).unwrap_or_else(|_| {
+            let vp = dest.join(&manifest.visual_file).display().to_string();
+            let ap = dest.join(&manifest.audio_file).display().to_string();
+            SoundPackEntry {
+                id: manifest.id.clone(),
+                subject: manifest.subject.clone(),
+                title: manifest.title.clone(),
+                titles: titles.clone(),
+                category: Some(category_str.clone()),
+                tags: pack_tags.clone(),
+                qualifier: manifest.qualifier.clone(),
+                generated: manifest.generated,
+                pinned: manifest.pinned,
+                visual_path: vp.clone(),
+                images: vec![SoundImage::new(format!("{}-img-1", manifest.id), vp)],
+                takes: vec![SoundTake::new(format!("{}-take-1", manifest.id), ap)],
+            }
+        });
+        let variant_labels = entry
+            .images
+            .iter()
+            .filter_map(|i| i.variant_label.as_deref().map(str::trim))
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let tags = tag_parts.join(", ");
         self.pack_index.upsert(&PackRecord {
             canonical_id: manifest.id.clone(),
             subject: manifest.subject.clone(),
@@ -1840,6 +2404,11 @@ impl SoundsPipeline {
             aliases_ru,
             qualifier: manifest.qualifier.clone().unwrap_or_default(),
             tags,
+            category: category_str,
+            duration_ms: manifest.duration_ms,
+            play_count: 0,
+            created_at_unix: now_ts,
+            variant_labels,
             generated: manifest.generated,
             pinned: manifest.pinned,
             size_bytes: manifest.total_bytes,
@@ -1854,23 +2423,6 @@ impl SoundsPipeline {
             visual_format: manifest.visual_format.clone(),
             audio_format: manifest.audio_format.clone(),
         })?;
-
-        let entry = SoundPackEntry::from_pack_dir(&dest).unwrap_or_else(|_| {
-            let vp = dest.join(&manifest.visual_file).display().to_string();
-            let ap = dest.join(&manifest.audio_file).display().to_string();
-            SoundPackEntry {
-                id: manifest.id.clone(),
-                subject: manifest.subject.clone(),
-                title: manifest.title.clone(),
-                titles: titles.clone(),
-                qualifier: manifest.qualifier.clone(),
-                generated: manifest.generated,
-                pinned: manifest.pinned,
-                visual_path: vp.clone(),
-                images: vec![SoundImage::new(format!("{}-img-1", manifest.id), vp)],
-                takes: vec![SoundTake::new(format!("{}-take-1", manifest.id), ap)],
-            }
-        });
         self.catalog.register_pack(entry);
 
         // 10. Turn-ID & Presentation-ID fencing for Ready prompt.
@@ -1988,6 +2540,65 @@ impl SoundsPipeline {
                 && let Ok(m) = serde_json::from_str::<PackManifest>(&raw)
             {
                 out.push((m, p));
+                continue;
+            }
+            // Account for generated packs written with `pack.toml` only (stock packs with
+            // `generated = false` are synced separately and excluded from the 112 MiB cache cap).
+            let toml_path = p.join("pack.toml");
+            if let Ok(raw) = std::fs::read_to_string(&toml_path)
+                && let Ok(tm) = toml::from_str::<SoundPackTomlManifest>(&raw)
+                && tm.generated
+            {
+                let total_bytes = dir_size_bytes(&p);
+                let first_img = tm.images.first();
+                let first_take = tm.takes.first();
+                let last_used_unix = std::fs::metadata(&toml_path)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                out.push((
+                    PackManifest {
+                        schema_version: 2,
+                        id: if tm.id.trim().is_empty() {
+                            p.file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or_default()
+                                .to_string()
+                        } else {
+                            tm.id
+                        },
+                        subject: tm.subject,
+                        title: tm.title,
+                        qualifier: tm.qualifier,
+                        generated: true,
+                        pinned: tm.pinned,
+                        visual_file: first_img.map(|i| i.path.clone()).unwrap_or_default(),
+                        thumb_file: tm.thumb,
+                        audio_file: first_take.map(|t| t.path.clone()).unwrap_or_default(),
+                        visual_format: "jpg".into(),
+                        audio_format: "wav".into(),
+                        visual_sha256: String::new(),
+                        thumb_sha256: None,
+                        thumb_bytes: 0,
+                        audio_sha256: String::new(),
+                        width: MIN_VISUAL_WIDTH,
+                        height: MIN_VISUAL_HEIGHT,
+                        sample_rate: 24_000,
+                        channels: 1,
+                        duration_ms: first_take.map(|t| t.duration_ms).unwrap_or(0),
+                        provenance_visual: first_img
+                            .and_then(|i| i.provenance.clone())
+                            .unwrap_or_default(),
+                        provenance_audio: first_take
+                            .and_then(|t| t.provenance.clone())
+                            .unwrap_or_default(),
+                        total_bytes,
+                        last_used_unix,
+                    },
+                    p,
+                ));
             }
         }
         out
@@ -1998,7 +2609,7 @@ pub const MAX_IMAGE_DIMENSION: u32 = 12_000;
 pub const MAX_IMAGE_PIXELS: u64 = 64_000_000;
 
 /// Inspect encoded image header dimensions before decoding full pixels to block decompression bombs.
-pub(crate) fn check_image_header_bounds(bytes: &[u8], label: &str) -> Result<(u32, u32), String> {
+pub fn check_image_header_bounds(bytes: &[u8], label: &str) -> Result<(u32, u32), String> {
     if bytes.is_empty() {
         return Err(format!("invalid or undecodable {label}: empty image payload"));
     }
@@ -2214,12 +2825,33 @@ pub fn validate_ogg_opus_bytes(bytes: &[u8]) -> Result<AudioInfo, String> {
         return Err("truncated Ogg page segment table".into());
     }
     let payload = &bytes[payload_start..];
+    // Scan the last valid OggS page granule position for accurate duration when multi-page.
+    let last_granule = bytes
+        .windows(4)
+        .enumerate()
+        .rev()
+        .find_map(|(pos, w)| {
+            if w == b"OggS" && pos + 14 <= bytes.len() && bytes[pos + 4] == 0 {
+                let g = i64::from_le_bytes(bytes[pos + 6..pos + 14].try_into().ok()?);
+                (g > 0).then_some(g as u64)
+            } else {
+                None
+            }
+        });
     if payload.len() >= 19 && &payload[0..8] == b"OpusHead" {
         let channels = payload[9].max(1) as u16;
+        let pre_skip = u16::from_le_bytes(payload[10..12].try_into().unwrap()) as u64;
         let sample_rate = u32::from_le_bytes(payload[12..16].try_into().unwrap());
         let rate = if sample_rate >= 8000 { sample_rate } else { 48_000 };
-        // Conservative duration estimate from compressed byte size when granule isn't decoded.
-        let est_ms = ((bytes.len() as u64 * 8) / 24).max(100);
+        let est_ms = last_granule
+            .map(|g| (g.saturating_sub(pre_skip) * 1000) / 48_000)
+            .filter(|&ms| ms > 0)
+            .unwrap_or_else(|| ((bytes.len() as u64 * 8) / 24).max(100));
+        if est_ms > MAX_SFX_DURATION_MS {
+            return Err(format!(
+                "Ogg/Opus duration {est_ms} ms exceeds Nest-grade SFX ceiling ({MAX_SFX_DURATION_MS} ms)"
+            ));
+        }
         return Ok(AudioInfo {
             format: "opus".into(),
             extension: "ogg".into(),
@@ -2228,12 +2860,21 @@ pub fn validate_ogg_opus_bytes(bytes: &[u8]) -> Result<AudioInfo, String> {
             duration_ms: est_ms,
         });
     }
+    let est_ms = last_granule
+        .map(|g| (g * 1000) / 48_000)
+        .filter(|&ms| ms > 0)
+        .unwrap_or_else(|| ((bytes.len() as u64 * 8) / 24).max(100));
+    if est_ms > MAX_SFX_DURATION_MS {
+        return Err(format!(
+            "Ogg duration {est_ms} ms exceeds Nest-grade SFX ceiling ({MAX_SFX_DURATION_MS} ms)"
+        ));
+    }
     Ok(AudioInfo {
         format: "ogg".into(),
         extension: "ogg".into(),
         sample_rate: 48_000,
         channels: 1,
-        duration_ms: ((bytes.len() as u64 * 8) / 24).max(100),
+        duration_ms: est_ms,
     })
 }
 
@@ -2300,6 +2941,11 @@ pub fn validate_wav_bytes(bytes: &[u8]) -> Result<WavInfo, String> {
     if duration_ms == 0 {
         return Err("WAV duration must be > 0 ms".into());
     }
+    if duration_ms > MAX_SFX_DURATION_MS {
+        return Err(format!(
+            "WAV duration {duration_ms} ms exceeds Nest-grade SFX ceiling ({MAX_SFX_DURATION_MS} ms)"
+        ));
+    }
     Ok(WavInfo {
         sample_rate,
         channels,
@@ -2309,35 +2955,100 @@ pub fn validate_wav_bytes(bytes: &[u8]) -> Result<WavInfo, String> {
     })
 }
 
-/// Verify staged Pack manifest, file presence, and SHA-256 checksums on disk.
+/// Verify staged Pack manifest (`pack.toml` primary, legacy `manifest.json` fallback),
+/// file presence, dimensions, audio validity, and SHA-256 checksums on disk.
 pub fn verify_staged_pack(stage_dir: &Path) -> Result<PackManifest, String> {
-    let raw = std::fs::read_to_string(stage_dir.join("manifest.json"))
-        .map_err(|e| format!("read staged manifest: {e}"))?;
-    let manifest: PackManifest =
-        serde_json::from_str(&raw).map_err(|e| format!("parse staged manifest: {e}"))?;
-    if manifest.schema_version != 1 || manifest.id.is_empty() || manifest.subject.is_empty() {
-        return Err("invalid pack manifest schema".into());
+    let legacy_json = stage_dir.join("manifest.json");
+    if legacy_json.is_file() {
+        let raw = std::fs::read_to_string(&legacy_json)
+            .map_err(|e| format!("read staged manifest: {e}"))?;
+        let manifest: PackManifest =
+            serde_json::from_str(&raw).map_err(|e| format!("parse staged manifest: {e}"))?;
+        if manifest.schema_version != 1 || manifest.id.is_empty() || manifest.subject.is_empty() {
+            return Err("invalid pack manifest schema".into());
+        }
+        let visual_path = resolve_safe_stage_path(stage_dir, &manifest.visual_file)
+            .map_err(|e| format!("read staged visual: {e}"))?;
+        let audio_path = resolve_safe_stage_path(stage_dir, &manifest.audio_file)
+            .map_err(|e| format!("read staged audio: {e}"))?;
+        let visual_bytes =
+            std::fs::read(&visual_path).map_err(|e| format!("read staged visual: {e}"))?;
+        let audio_bytes =
+            std::fs::read(&audio_path).map_err(|e| format!("read staged audio: {e}"))?;
+        if sha256_hex(&visual_bytes) != manifest.visual_sha256 {
+            return Err("visual SHA-256 checksum mismatch".into());
+        }
+        if sha256_hex(&audio_bytes) != manifest.audio_sha256 {
+            return Err("audio SHA-256 checksum mismatch".into());
+        }
+        if let Some(ref tf) = manifest.thumb_file {
+            let thumb_path = resolve_safe_stage_path(stage_dir, tf)
+                .map_err(|e| format!("read staged thumb: {e}"))?;
+            let tb = std::fs::read(&thumb_path).map_err(|e| format!("read staged thumb: {e}"))?;
+            if let Some(ref expected_sha) = manifest.thumb_sha256
+                && sha256_hex(&tb) != *expected_sha
+            {
+                return Err("thumbnail SHA-256 checksum mismatch".into());
+            }
+            check_image_header_bounds(&tb, "staged thumbnail")?;
+            let timg = image::load_from_memory(&tb)
+                .map_err(|e| format!("invalid staged thumbnail: {e}"))?;
+            if timg.width() != THUMB_WIDTH || timg.height() != THUMB_HEIGHT {
+                return Err(format!(
+                    "thumbnail dimensions {}x{} do not match {THUMB_WIDTH}x{THUMB_HEIGHT}",
+                    timg.width(),
+                    timg.height()
+                ));
+            }
+        }
+        let (w, h) = validate_visual_bytes(&visual_bytes)?;
+        if w != manifest.width || h != manifest.height {
+            return Err("manifest dimensions do not match decoded visual".into());
+        }
+        let _ = validate_audio_bytes(&audio_bytes)?;
+        return Ok(manifest);
     }
-    let visual_path = resolve_safe_stage_path(stage_dir, &manifest.visual_file)
+
+    let toml_path = stage_dir.join("pack.toml");
+    let raw = std::fs::read_to_string(&toml_path)
+        .map_err(|e| format!("read staged pack.toml: {e}"))?;
+    let parsed: SoundPackTomlManifest =
+        toml::from_str(&raw).map_err(|e| format!("parse staged pack.toml: {e}"))?;
+    if parsed.id.trim().is_empty() || parsed.subject.trim().is_empty() {
+        return Err("invalid pack.toml schema".into());
+    }
+    let visual_rel = parsed
+        .images
+        .first()
+        .map(|i| i.path.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "pack.toml missing primary visual".to_string())?;
+    let audio_rel = parsed
+        .takes
+        .first()
+        .map(|t| t.path.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "pack.toml missing primary audio".to_string())?;
+    let visual_path = resolve_safe_stage_path(stage_dir, visual_rel)
         .map_err(|e| format!("read staged visual: {e}"))?;
-    let audio_path = resolve_safe_stage_path(stage_dir, &manifest.audio_file)
+    let audio_path = resolve_safe_stage_path(stage_dir, audio_rel)
         .map_err(|e| format!("read staged audio: {e}"))?;
     let visual_bytes =
         std::fs::read(&visual_path).map_err(|e| format!("read staged visual: {e}"))?;
     let audio_bytes =
         std::fs::read(&audio_path).map_err(|e| format!("read staged audio: {e}"))?;
-    if sha256_hex(&visual_bytes) != manifest.visual_sha256 {
-        return Err("visual SHA-256 checksum mismatch".into());
-    }
-    if sha256_hex(&audio_bytes) != manifest.audio_sha256 {
-        return Err("audio SHA-256 checksum mismatch".into());
-    }
-    if let Some(ref tf) = manifest.thumb_file {
+    let (width, height) = validate_visual_bytes(&visual_bytes)?;
+    let audio_info = validate_audio_bytes(&audio_bytes)?;
+
+    let mut thumb_bytes = 0u64;
+    let mut thumb_sha256_actual: Option<String> = None;
+    if let Some(ref tf) = parsed.thumb {
         let thumb_path = resolve_safe_stage_path(stage_dir, tf)
             .map_err(|e| format!("read staged thumb: {e}"))?;
         let tb = std::fs::read(&thumb_path).map_err(|e| format!("read staged thumb: {e}"))?;
-        if let Some(ref expected_sha) = manifest.thumb_sha256
-            && sha256_hex(&tb) != *expected_sha
+        let actual = sha256_hex(&tb);
+        if let Some(ref expected) = parsed.thumb_sha256
+            && actual != *expected
         {
             return Err("thumbnail SHA-256 checksum mismatch".into());
         }
@@ -2351,13 +3062,52 @@ pub fn verify_staged_pack(stage_dir: &Path) -> Result<PackManifest, String> {
                 timg.height()
             ));
         }
+        thumb_bytes = tb.len() as u64;
+        thumb_sha256_actual = Some(actual);
     }
-    let (w, h) = validate_visual_bytes(&visual_bytes)?;
-    if w != manifest.width || h != manifest.height {
-        return Err("manifest dimensions do not match decoded visual".into());
-    }
-    let _ = validate_audio_bytes(&audio_bytes)?;
-    Ok(manifest)
+
+    let visual_format = Path::new(visual_rel)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("jpg")
+        .to_ascii_lowercase();
+    let total_bytes =
+        visual_bytes.len() as u64 + audio_bytes.len() as u64 + thumb_bytes + raw.len() as u64;
+    Ok(PackManifest {
+        schema_version: 1,
+        id: parsed.id,
+        subject: parsed.subject,
+        title: parsed.title,
+        qualifier: parsed.qualifier,
+        generated: parsed.generated,
+        pinned: parsed.pinned,
+        visual_file: visual_rel.to_string(),
+        thumb_file: parsed.thumb,
+        audio_file: audio_rel.to_string(),
+        visual_format,
+        audio_format: audio_info.format,
+        visual_sha256: sha256_hex(&visual_bytes),
+        thumb_sha256: thumb_sha256_actual,
+        thumb_bytes,
+        audio_sha256: sha256_hex(&audio_bytes),
+        width,
+        height,
+        sample_rate: audio_info.sample_rate,
+        channels: audio_info.channels,
+        duration_ms: audio_info.duration_ms,
+        provenance_visual: parsed
+            .images
+            .first()
+            .and_then(|i| i.provenance.clone())
+            .unwrap_or_default(),
+        provenance_audio: parsed
+            .takes
+            .first()
+            .and_then(|t| t.provenance.clone())
+            .unwrap_or_default(),
+        total_bytes,
+        last_used_unix: now_unix(),
+    })
 }
 
 /// Encode a solid RGB PNG of arbitrary dimensions.
@@ -2463,6 +3213,8 @@ fn copy_dir_files(src: &Path, dst: &Path) -> Result<(), String> {
         if meta.is_file() {
             std::fs::copy(&p, dst.join(entry.file_name()))
                 .map_err(|e| format!("copy {}: {e}", p.display()))?;
+        } else if meta.is_dir() {
+            copy_dir_files(&p, &dst.join(entry.file_name()))?;
         }
     }
     Ok(())
@@ -2967,6 +3719,7 @@ mod tests {
                 SoundTake::new("dog-take-1", "packs/dog/take_1.ogg"),
                 SoundTake::new("dog-take-2", "packs/dog/take_2.ogg"),
             ],
+            ..Default::default()
         };
         dog_pack.images[0].normalize_framing();
         catalog.register_pack(dog_pack.clone());
@@ -3042,12 +3795,84 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "hits live Gemini + Wikimedia/Openverse/Fal cloud APIs when GEMINI_API_KEY is set"]
+    #[ignore = "hits live Gemini + Wikimedia/Openverse/Fal cloud APIs when credentials are configured"]
     async fn live_system2_sound_author_creates_real_packs_when_env_configured() {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let gemini_key = std::env::var("GEMINI_API_KEY")
-            .expect("GEMINI_API_KEY must be set for live System 2 eval");
-        assert!(!gemini_key.trim().is_empty());
+        let mut secrets: BTreeMap<String, String> = BTreeMap::new();
+        for env_key in [
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "FAL_KEY",
+            "ELEVENLABS_API_KEY",
+            "FREESOUND_API_KEY",
+            "OPENAI_API_KEY",
+        ] {
+            if let Ok(v) = std::env::var(env_key) {
+                let t = v.trim();
+                if !t.is_empty() {
+                    secrets.insert(env_key.into(), t.into());
+                }
+            }
+        }
+        if let Ok(home) = std::env::var("HOME")
+            && let Ok(raw) = std::fs::read_to_string(PathBuf::from(home).join(".config/quack/secrets.env"))
+        {
+            for line in raw.lines() {
+                let mut s = line.trim();
+                if s.is_empty() || s.starts_with('#') {
+                    continue;
+                }
+                if let Some(rest) = s.strip_prefix("export ") {
+                    s = rest.trim();
+                }
+                if let Some((k, v)) = s.split_once('=') {
+                    let key = k.trim();
+                    let val = v.trim().trim_matches('"').trim_matches('\'').trim();
+                    if !val.is_empty() && !secrets.contains_key(key) {
+                        secrets.insert(key.into(), val.into());
+                    }
+                }
+            }
+        }
+        let gemini_key = secrets
+            .get("GEMINI_API_KEY")
+            .or_else(|| secrets.get("GOOGLE_API_KEY"))
+            .cloned()
+            .expect("GEMINI_API_KEY must be set in env or ~/.config/quack/secrets.env for live eval");
+
+        let auth_dir = tempdir().unwrap();
+        let mut providers_map = serde_json::Map::new();
+        let mut add_cred = |provider: &str, key: &str| {
+            providers_map.insert(
+                provider.into(),
+                serde_json::json!({ "credential": key, "source": "live-eval", "updated_at": 1 }),
+            );
+        };
+        add_cred("gemini", &gemini_key);
+        if let Some(k) = secrets.get("FAL_KEY") {
+            add_cred("fal", k);
+        }
+        if let Some(k) = secrets.get("ELEVENLABS_API_KEY") {
+            add_cred("elevenlabs", k);
+        }
+        if let Some(k) = secrets.get("FREESOUND_API_KEY") {
+            add_cred("freesound", k);
+        }
+        if let Some(k) = secrets.get("OPENAI_API_KEY") {
+            add_cred("openai", k);
+        }
+        let auth_path = auth_dir.path().join("ai-auth.json");
+        std::fs::write(
+            &auth_path,
+            serde_json::to_vec(&serde_json::json!({ "providers": providers_map })).unwrap(),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&auth_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
         let model = std::env::var("QUACK_SYSTEM2_GEMINI_MODEL")
             .unwrap_or_else(|_| "gemini-3.5-flash-lite".into());
         let out_dir = PathBuf::from(
@@ -3055,7 +3880,7 @@ mod tests {
                 .unwrap_or_else(|_| "/tmp/quack-sounds-audit/live-s2-packs".into()),
         );
         if out_dir.exists() {
-            std::fs::remove_dir_all(&out_dir).unwrap();
+            let _ = std::fs::remove_dir_all(&out_dir);
         }
         std::fs::create_dir_all(&out_dir).unwrap();
 
@@ -3076,9 +3901,13 @@ mod tests {
                 allow_loopback: false,
             }],
         };
-        let system2 = Arc::new(System2Router::from_config(&cfg).unwrap());
-        let visual = Arc::new(crate::cloud_media::ChainedVisualProvider::from_env().unwrap());
-        let audio = Arc::new(crate::cloud_media::ChainedAudioProvider::from_env().unwrap());
+        let system2 = Arc::new(
+            System2Router::from_config_with_state_dir(&cfg, Some(auth_dir.path())).unwrap(),
+        );
+        let visual =
+            Arc::new(crate::cloud_media::ChainedVisualProvider::from_state_dir(auth_dir.path()).unwrap());
+        let audio =
+            Arc::new(crate::cloud_media::ChainedAudioProvider::from_state_dir(auth_dir.path()).unwrap());
         let catalog = Arc::new(SoundsCatalog::empty());
         let index = Arc::new(PackIndex::open_in_memory().unwrap());
         let sessions = Arc::new(SessionManager::default());
@@ -3130,12 +3959,52 @@ mod tests {
             let entry = catalog.get_pack(&pack_id).unwrap();
             let exact_hit = index.resolve_for_play(subj, None).unwrap().is_some();
             assert!(exact_hit, "exact lookup missed for newly created '{subj}' ({pack_id})");
+            // Hard DSP & visual invariants on real generated files.
+            let audio_bytes = std::fs::read(&entry.takes[0].path).expect("read audio take");
+            let audio_info = validate_audio_bytes(&audio_bytes).expect("valid audio bytes");
+            assert!(
+                audio_info.duration_ms <= MAX_SFX_DURATION_MS,
+                "live pack '{pack_id}' exceeded Nest 4.8s cap: {} ms",
+                audio_info.duration_ms
+            );
+            let first_2ms_peak = if audio_bytes.len() >= 44 && &audio_bytes[0..4] == b"RIFF" {
+                let first_2ms_frames = (audio_info.sample_rate as usize * 2) / 1000;
+                audio_bytes[44..]
+                    .chunks_exact(2)
+                    .take(first_2ms_frames)
+                    .map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs())
+                    .max()
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            assert!(
+                first_2ms_peak < 300,
+                "live pack '{pack_id}' start click >= 300: {first_2ms_peak}"
+            );
+            let vis_bytes = std::fs::read(&entry.images[0].path).expect("read visual");
+            let (vis_w, vis_h) = validate_visual_bytes(&vis_bytes).expect("valid visual bytes");
+            assert_eq!((vis_w, vis_h), (MIN_VISUAL_WIDTH, MIN_VISUAL_HEIGHT));
+            let toml_raw = std::fs::read_to_string(
+                Path::new(&entry.images[0].path).parent().unwrap().join("pack.toml"),
+            )
+            .expect("read pack.toml");
+            let toml_parsed: crate::state::SoundPackTomlManifest =
+                toml::from_str(&toml_raw).expect("parse pack.toml");
+            let pack_cat = toml_parsed.category.clone().unwrap_or_default();
+            assert!(
+                VALID_PACK_CATEGORIES.contains(&pack_cat.as_str()),
+                "invalid category '{pack_cat}' for '{pack_id}'"
+            );
             let summary = serde_json::json!({
                 "request_subject": subj,
                 "lang": lang,
                 "pack_id": pack_id,
+                "category": pack_cat,
+                "tags": toml_parsed.tags,
                 "elapsed_ms": elapsed_ms,
                 "titles": entry.titles,
+                "visual_dims": [vis_w, vis_h],
                 "portrait_mode": entry.images[0].portrait_mode,
                 "focal_x": entry.images[0].focal_x,
                 "focal_y": entry.images[0].focal_y,
@@ -3143,12 +4012,21 @@ mod tests {
                 "visual_provenance": entry.images[0].provenance,
                 "audio_generated": entry.takes[0].generated,
                 "audio_provenance": entry.takes[0].provenance,
-                "audio_duration_ms": entry.takes[0].duration_ms,
+                "audio_duration_ms": audio_info.duration_ms,
+                "first_2ms_peak": first_2ms_peak,
                 "exact_hit_after_install": exact_hit,
             });
             println!("LIVE_S2_PACK_JSON: {}", summary);
             results.push(summary);
         }
+        // Negative controls verified alongside live run.
+        assert!(crate::policy::sanitize_for_cloud_visual("explicit porn violence", &[]).is_err());
+        let pii_clean = crate::policy::sanitize_for_cloud_visual(
+            "red fire truck for Noa alice@ha.example",
+            &["Noa".into()],
+        )
+        .unwrap();
+        assert!(!pii_clean.contains("Noa") && !pii_clean.contains("alice@ha.example"));
         std::fs::write(
             out_dir.join("live-s2-summary.json"),
             serde_json::to_vec_pretty(&results).unwrap(),
@@ -3249,6 +4127,7 @@ mod tests {
                 visual_format: "jpeg".into(),
                 audio_format: "wav".into(),
                 sha256: String::new(),
+                ..Default::default()
             })
             .unwrap();
         let pipeline = SoundsPipeline::new(
