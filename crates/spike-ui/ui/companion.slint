@@ -1879,7 +1879,6 @@ export component CompanionWindow inherits Window {
         y: 0;
         width: root.width;
         height: root.height;
-        cache-rendering-hint: root.orient-settle < 0.999;
         transform-scale: 0.90 + 0.10 * root.orient-settle;
         transform-rotation: root.orient-tilt * (1.0 - root.orient-settle);
 

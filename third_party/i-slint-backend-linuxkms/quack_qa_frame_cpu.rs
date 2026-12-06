@@ -17,12 +17,94 @@ pub use femtovg::quack_qa_render::{COUNTERS as RENDER_COUNTERS, SPANS as RENDER_
 use femtovg::quack_qa_render::{self as render_qa, RenderSample};
 
 #[cfg(feature = "quack-qa-render-detail")]
+#[derive(Clone, Copy, Default)]
+pub struct FrameProcDelta {
+    pub wall_ns: u64,
+    pub wall_by_phase_ns: [u64; PHASE_NAMES.len()],
+    pub cpu_freq_start_khz: Option<u32>,
+    pub cpu_freq_end_khz: Option<u32>,
+    pub gpu_freq_start_hz: Option<u64>,
+    pub gpu_freq_end_hz: Option<u64>,
+    pub minflt: u64,
+    pub majflt: u64,
+    pub utime_ticks: u64,
+    pub stime_ticks: u64,
+    pub sched_run_ns: u64,
+    pub sched_wait_ns: u64,
+    pub sched_slices: u64,
+}
+
+#[cfg(feature = "quack-qa-render-detail")]
+#[derive(Clone, Copy, Default)]
+struct ProcSnapshot {
+    cpu_freq_khz: Option<u32>,
+    gpu_freq_hz: Option<u64>,
+    minflt: u64,
+    majflt: u64,
+    utime_ticks: u64,
+    stime_ticks: u64,
+    sched_run_ns: u64,
+    sched_wait_ns: u64,
+    sched_slices: u64,
+}
+
+#[cfg(feature = "quack-qa-render-detail")]
+fn parse_proc_stat(raw: &str) -> (u64, u64, u64, u64) {
+    let Some(tail_start) = raw.rfind(')') else {
+        return (0, 0, 0, 0);
+    };
+    let tail: Vec<&str> = raw[tail_start + 1..].split_whitespace().collect();
+    let parse_at = |idx: usize| -> u64 {
+        tail.get(idx).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0)
+    };
+    // After ") ", field index 7 is minflt, 9 is majflt, 11 is utime, 12 is stime.
+    (parse_at(7), parse_at(9), parse_at(11), parse_at(12))
+}
+
+#[cfg(feature = "quack-qa-render-detail")]
+fn parse_proc_schedstat(raw: &str) -> (u64, u64, u64) {
+    let parts: Vec<&str> = raw.split_whitespace().collect();
+    let parse_at = |idx: usize| -> u64 {
+        parts.get(idx).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0)
+    };
+    (parse_at(0), parse_at(1), parse_at(2))
+}
+
+#[cfg(feature = "quack-qa-render-detail")]
+fn read_proc_snapshot() -> ProcSnapshot {
+    let cpu_freq_khz = std::fs::read_to_string("/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok());
+    let gpu_freq_hz = std::fs::read_to_string("/sys/class/devfreq/1c00000.gpu/cur_freq")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    let (minflt, majflt, utime_ticks, stime_ticks) = std::fs::read_to_string("/proc/thread-self/stat")
+        .map(|s| parse_proc_stat(&s))
+        .unwrap_or((0, 0, 0, 0));
+    let (sched_run_ns, sched_wait_ns, sched_slices) = std::fs::read_to_string("/proc/thread-self/schedstat")
+        .map(|s| parse_proc_schedstat(&s))
+        .unwrap_or((0, 0, 0));
+    ProcSnapshot {
+        cpu_freq_khz,
+        gpu_freq_hz,
+        minflt,
+        majflt,
+        utime_ticks,
+        stime_ticks,
+        sched_run_ns,
+        sched_wait_ns,
+        sched_slices,
+    }
+}
+
+#[cfg(feature = "quack-qa-render-detail")]
 #[derive(Clone, Copy)]
 pub struct RenderDetail {
     pub frame: u64,
     pub draw_ns: u64,
     pub submitted_monotonic_ns: Option<u64>,
     pub draw_cpu_by_cursor_callback_ns: Option<[u64; DRAW_CALLBACK_NAMES.len()]>,
+    pub extra: FrameProcDelta,
     pub sample: RenderSample,
 }
 
@@ -45,20 +127,36 @@ struct ActiveFrame {
     phase_start_ns: u64,
     phase: Phase,
     cpu_by_phase_ns: [u64; PHASE_NAMES.len()],
+    #[cfg(feature = "quack-qa-render-detail")]
+    wall_phase_start_ns: u64,
+    #[cfg(feature = "quack-qa-render-detail")]
+    wall_by_phase_ns: [u64; PHASE_NAMES.len()],
 }
 
 impl ActiveFrame {
     fn new(now: u64) -> Self {
+        #[cfg(feature = "quack-qa-render-detail")]
+        let wall_now = clock_ns(ClockId::CLOCK_MONOTONIC).unwrap_or(0);
         Self {
             start_ns: now,
             phase_start_ns: now,
             phase: Phase::Draw,
             cpu_by_phase_ns: [0; PHASE_NAMES.len()],
+            #[cfg(feature = "quack-qa-render-detail")]
+            wall_phase_start_ns: wall_now,
+            #[cfg(feature = "quack-qa-render-detail")]
+            wall_by_phase_ns: [0; PHASE_NAMES.len()],
         }
     }
 
     fn advance_to(mut self, now: u64, phase: Phase) -> Option<Self> {
         self.cpu_by_phase_ns[self.phase as usize] += now.checked_sub(self.phase_start_ns)?;
+        #[cfg(feature = "quack-qa-render-detail")]
+        {
+            let wall_now = clock_ns(ClockId::CLOCK_MONOTONIC).unwrap_or(self.wall_phase_start_ns);
+            self.wall_by_phase_ns[self.phase as usize] += wall_now.saturating_sub(self.wall_phase_start_ns);
+            self.wall_phase_start_ns = wall_now;
+        }
         self.phase_start_ns = now;
         self.phase = phase;
         Some(self)
@@ -117,6 +215,8 @@ thread_local! {
     static SUBMISSION_PROBE: Cell<SubmissionProbe> = const { Cell::new(SubmissionProbe::Idle) };
     #[cfg(feature = "quack-qa-render-detail")]
     static CURSOR_CALLBACK_CPU: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
+    #[cfg(feature = "quack-qa-render-detail")]
+    static START_PROC: Cell<Option<ProcSnapshot>> = const { Cell::new(None) };
 }
 
 #[derive(Clone, Copy)]
@@ -177,6 +277,8 @@ pub(crate) fn start_frame() {
     if stats.sampling {
         #[cfg(feature = "quack-qa-render-detail")]
         {
+            // Sample sysfs/procfs before starting the frame CPU clock so I/O is excluded.
+            START_PROC.set(Some(read_proc_snapshot()));
             render_qa::begin_frame(thread_cpu_ns);
             CURSOR_CALLBACK_CPU.set(None);
         }
@@ -249,12 +351,31 @@ pub(crate) fn end_frame(rotation: RenderingRotation) {
             .take()
             .and_then(|frame| frame.advance_to(thread_cpu_ns()?, frame.phase));
         #[cfg(feature = "quack-qa-render-detail")]
-        let sample = render_qa::end_frame();
+        let (sample, end_proc, start_proc) = (
+            render_qa::end_frame(),
+            read_proc_snapshot(),
+            START_PROC.take().unwrap_or_default(),
+        );
         match frame {
             Some(frame) => {
                 stats.record_frame(frame.phase_start_ns - frame.start_ns, frame.cpu_by_phase_ns);
                 #[cfg(feature = "quack-qa-render-detail")]
                 {
+                    let extra = FrameProcDelta {
+                        wall_ns: frame.wall_by_phase_ns.iter().sum(),
+                        wall_by_phase_ns: frame.wall_by_phase_ns,
+                        cpu_freq_start_khz: start_proc.cpu_freq_khz,
+                        cpu_freq_end_khz: end_proc.cpu_freq_khz,
+                        gpu_freq_start_hz: start_proc.gpu_freq_hz,
+                        gpu_freq_end_hz: end_proc.gpu_freq_hz,
+                        minflt: end_proc.minflt.saturating_sub(start_proc.minflt),
+                        majflt: end_proc.majflt.saturating_sub(start_proc.majflt),
+                        utime_ticks: end_proc.utime_ticks.saturating_sub(start_proc.utime_ticks),
+                        stime_ticks: end_proc.stime_ticks.saturating_sub(start_proc.stime_ticks),
+                        sched_run_ns: end_proc.sched_run_ns.saturating_sub(start_proc.sched_run_ns),
+                        sched_wait_ns: end_proc.sched_wait_ns.saturating_sub(start_proc.sched_wait_ns),
+                        sched_slices: end_proc.sched_slices.saturating_sub(start_proc.sched_slices),
+                    };
                     let detail = RenderDetail {
                         frame: stats.measured_frames,
                         draw_ns: frame.cpu_by_phase_ns[Phase::Draw as usize],
@@ -262,6 +383,7 @@ pub(crate) fn end_frame(rotation: RenderingRotation) {
                         draw_cpu_by_cursor_callback_ns: CURSOR_CALLBACK_CPU
                             .take()
                             .and_then(|timestamps| frame.draw_cpu_by_cursor_callback(timestamps)),
+                        extra,
                         sample,
                     };
                     if let Some(slot) = stats.first_render_details.get_mut((detail.frame - 1) as usize) {
@@ -370,5 +492,13 @@ mod tests {
         assert!(first_probed_submission_at().is_none());
         end_frame(RenderingRotation::NoRotation);
         assert!(first_probed_submission_at().unwrap() >= first);
+    }
+
+    #[cfg(feature = "quack-qa-render-detail")]
+    #[test]
+    fn proc_stat_and_schedstat_parsers_handle_spaces_and_parens_in_comm() {
+        let stat = "1234 (quack (ir3) worker) R 1 123 123 0 -1 4194304 512 0 3 0 42 7 0 0 10 -10 12 0 100 0 0";
+        assert_eq!(parse_proc_stat(stat), (512, 3, 42, 7));
+        assert_eq!(parse_proc_schedstat("1234567 89012 19\n"), (1_234_567, 89_012, 19));
     }
 }

@@ -6,14 +6,23 @@
 use std::cell::Cell;
 
 /// Names of inclusive CPU spans, in sample order.
-pub const SPANS: [&str; 4] = ["gl_flush", "glyph_miss", "texture_alloc", "texture_upload"];
+pub const SPANS: [&str; 8] = [
+    "gl_flush",
+    "glyph_miss",
+    "texture_alloc",
+    "texture_upload",
+    "gl_buffer_data",
+    "gl_shader_compile",
+    "gl_commands",
+    "gl_invalidate_fb",
+];
 /// Names of command and resource counters, in sample order.
-pub const COUNTERS: [&str; 16] = [
+pub const COUNTERS: [&str; 17] = [
     "flushes", "commands", "vertices", "textured_commands", "glyph_commands",
     "offscreen_targets", "offscreen_target_pixels", "new_framebuffers",
     "source_in_offscreen_commands", "filtered_commands", "glyph_misses",
     "texture_allocations", "texture_alloc_pixels", "texture_uploads",
-    "texture_upload_pixels", "gray_upload_pixels",
+    "texture_upload_pixels", "gray_upload_pixels", "new_programs",
 ];
 
 #[derive(Clone, Copy)]
@@ -34,6 +43,7 @@ pub(crate) enum Counter {
     TextureUploads,
     TextureUploadPixels,
     GrayUploadPixels,
+    NewPrograms,
 }
 
 #[derive(Clone, Copy)]
@@ -42,6 +52,46 @@ pub(crate) enum Span {
     GlyphMiss,
     TextureAlloc,
     TextureUpload,
+    BufferData,
+    ShaderCompile,
+    Commands,
+    InvalidateFb,
+}
+
+/// Breakdown of the single highest-CPU render command in a sampled frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SlowestCommand {
+    /// Zero-based index of the command in the flush batch.
+    pub index: u32,
+    /// Numeric discriminant of the command variant (`1..=8`).
+    pub kind: u8,
+    /// `ShaderType` discriminant used by the command, or `255` when inapplicable.
+    pub shader_type: u8,
+    /// Whether the command bound a glyph atlas texture.
+    pub has_glyph: bool,
+    /// Whether the command bound an image texture.
+    pub has_image: bool,
+    /// Total vertices submitted by the command.
+    pub verts: u32,
+    /// Elapsed render-thread CPU nanoseconds for this command.
+    pub cpu_ns: u64,
+}
+
+impl SlowestCommand {
+    /// Human-readable command type matching `CommandType`.
+    pub fn kind_name(self) -> &'static str {
+        match self.kind {
+            1 => "convex_fill",
+            2 => "concave_fill",
+            3 => "stroke",
+            4 => "stencil_stroke",
+            5 => "triangles",
+            6 => "clear_rect",
+            7 => "set_render_target",
+            8 => "render_filtered_image",
+            _ => "none",
+        }
+    }
 }
 
 /// Diagnostic observations from the sampled frame.
@@ -53,6 +103,8 @@ pub struct RenderSample {
     pub counts: [u64; COUNTERS.len()],
     /// CPU clock failures in nested spans.
     pub clock_failures: u64,
+    /// Single command with the highest CPU time in this frame.
+    pub slowest_cmd: SlowestCommand,
 }
 
 type Clock = fn() -> Option<u64>;
@@ -75,6 +127,20 @@ pub fn end_frame() -> RenderSample {
 
 pub(crate) fn active() -> bool {
     CLOCK.get().is_some()
+}
+
+pub(crate) fn now_ns() -> Option<u64> {
+    CLOCK.get().and_then(|clock| clock())
+}
+
+pub(crate) fn record_command(cmd: SlowestCommand) {
+    if active() {
+        let mut sample = SAMPLE.get();
+        if cmd.cpu_ns > sample.slowest_cmd.cpu_ns {
+            sample.slowest_cmd = cmd;
+            SAMPLE.set(sample);
+        }
+    }
 }
 
 pub(crate) fn note(values: [u64; COUNTERS.len()]) {
@@ -129,15 +195,55 @@ mod tests {
         }
 
         drop(Measure::new(Span::Flush));
+        record_command(SlowestCommand {
+            index: 0,
+            kind: 1,
+            shader_type: 5,
+            has_glyph: false,
+            has_image: false,
+            verts: 12,
+            cpu_ns: 99,
+        });
         assert_eq!(end_frame().ns, [0; SPANS.len()]);
         begin_frame(clock);
         drop(Measure::new(Span::Flush));
         let mut counts = [0; COUNTERS.len()];
         counts[0] = 2;
         note(counts);
+        record_command(SlowestCommand {
+            index: 1,
+            kind: 2,
+            shader_type: 5,
+            has_glyph: false,
+            has_image: false,
+            verts: 24,
+            cpu_ns: 40,
+        });
+        record_command(SlowestCommand {
+            index: 2,
+            kind: 5,
+            shader_type: 5,
+            has_glyph: true,
+            has_image: false,
+            verts: 60,
+            cpu_ns: 120,
+        });
+        record_command(SlowestCommand {
+            index: 3,
+            kind: 1,
+            shader_type: 1,
+            has_glyph: false,
+            has_image: true,
+            verts: 6,
+            cpu_ns: 80,
+        });
         let result = end_frame();
         assert_eq!(result.ns[Span::Flush as usize], 10);
         assert_eq!(result.counts[0], 2);
+        assert_eq!(result.slowest_cmd.index, 2);
+        assert_eq!(result.slowest_cmd.kind_name(), "triangles");
+        assert_eq!(result.slowest_cmd.cpu_ns, 120);
         assert_eq!(end_frame().counts, [0; COUNTERS.len()]);
+        assert_eq!(end_frame().slowest_cmd, SlowestCommand::default());
     }
 }

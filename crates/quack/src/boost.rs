@@ -185,13 +185,23 @@ fn is_writable_governor(path: &Path) -> bool {
             .is_ok()
 }
 
+fn supports_performance_governor(dir: &Path, available_file: &str) -> bool {
+    let Ok(available) = std::fs::read_to_string(dir.join(available_file)) else {
+        // Sysfs test fixtures or kernels omitting availability lists still allow probing.
+        return true;
+    };
+    available.split_whitespace().any(|gov| gov == "performance")
+}
+
 fn discover_governors(cpufreq_root: &Path, devfreq_root: &Path) -> Vec<GovernorTarget> {
     let mut paths = Vec::new();
     if let Ok(entries) = std::fs::read_dir(cpufreq_root) {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
-            if name_str.starts_with("policy") {
+            if name_str.starts_with("policy")
+                && supports_performance_governor(&entry.path(), "scaling_available_governors")
+            {
                 let gov = entry.path().join("scaling_governor");
                 if is_writable_governor(&gov) {
                     paths.push(gov);
@@ -203,7 +213,9 @@ fn discover_governors(cpufreq_root: &Path, devfreq_root: &Path) -> Vec<GovernorT
         for entry in entries.flatten() {
             let name = entry.file_name();
             let lower = name.to_string_lossy().to_ascii_lowercase();
-            if GPU_DEVFREQ_MARKERS.iter().any(|m| lower.contains(m)) {
+            if GPU_DEVFREQ_MARKERS.iter().any(|m| lower.contains(m))
+                && supports_performance_governor(&entry.path(), "available_governors")
+            {
                 let gov = entry.path().join("governor");
                 if is_writable_governor(&gov) {
                     paths.push(gov);
@@ -461,6 +473,44 @@ mod tests {
             elapsed < Duration::from_millis(1),
             "200 pulse() calls took {elapsed:?}, expected < 1ms"
         );
+
+        booster.release_for_sleep();
+        drop(booster);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn skips_governors_without_performance_mode() {
+        let (root, cpufreq, devfreq) = make_fake_sysfs("avail-filter");
+        std::fs::write(
+            cpufreq.join("policy0/scaling_available_governors"),
+            "schedutil performance\n",
+        )
+        .unwrap();
+        std::fs::write(
+            cpufreq.join("policy4/scaling_available_governors"),
+            "powersave schedutil\n",
+        )
+        .unwrap();
+        std::fs::write(
+            devfreq.join("1c00000.qcom,kgsl-3d0/available_governors"),
+            "simple_ondemand\n",
+        )
+        .unwrap();
+
+        let cpu0 = cpufreq.join("policy0/scaling_governor");
+        let cpu4 = cpufreq.join("policy4/scaling_governor");
+        let gpu = devfreq.join("1c00000.qcom,kgsl-3d0/governor");
+
+        let booster = InteractiveBooster::with_roots(cpufreq, devfreq);
+        assert!(wait_until(Duration::from_secs(2), || booster.target_count() == 1));
+
+        booster.pulse(Duration::from_millis(200));
+        assert!(wait_until(Duration::from_secs(2), || {
+            booster.is_boosted() && std::fs::read_to_string(&cpu0).unwrap().trim() == "performance"
+        }));
+        assert_eq!(std::fs::read_to_string(&cpu4).unwrap().trim(), "schedutil");
+        assert_eq!(std::fs::read_to_string(&gpu).unwrap().trim(), "msm-adreno-tz");
 
         booster.release_for_sleep();
         drop(booster);

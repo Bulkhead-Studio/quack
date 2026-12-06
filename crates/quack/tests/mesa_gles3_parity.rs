@@ -1193,7 +1193,7 @@ mod slint_gpu_parity {
         );
 
         // Live GPU asymmetric corner marker rotation physics verification across 270° -> 0° and 0° -> 270°
-        // (exercises real FemtoVGRenderer `transform-rotation`, `transform-scale`, and `cache-rendering-hint: true`).
+        // (exercises real FemtoVGRenderer `transform-rotation` and `transform-scale`).
         use quack::ui::orientation::signed_rotation_delta_deg;
         use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 

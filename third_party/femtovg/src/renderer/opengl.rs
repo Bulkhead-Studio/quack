@@ -12,12 +12,12 @@ use rgb::RGBA8;
 
 use crate::{
     renderer::{GlyphTexture, ImageId, Vertex},
-    BlendFactor, Color, CompositeOperationState, ErrorKind, FillRule, ImageFilter, ImageFlags, ImageInfo, ImageSource,
-    ImageStore, PixelFormat, Scissor, Transform2D,
+    BlendFactor, Color, CompositeOperationState, ErrorKind, FillRule, ImageFilter, ImageInfo, ImageSource,
+    ImageStore, Scissor, Transform2D,
 };
 
 #[cfg(feature = "quack-qa-render-detail")]
-use crate::quack_qa_render::{self as render_qa, Counter, Measure, Span};
+use crate::quack_qa_render::{self as render_qa, Counter, Measure, SlowestCommand, Span};
 
 use glow::HasContext;
 
@@ -34,6 +34,9 @@ use framebuffer::Framebuffer;
 
 mod uniform_array;
 use uniform_array::UniformArray;
+
+const VERTEX_RING_LEN: usize = 4;
+const INITIAL_VERTEX_BUFFER_BYTES: usize = 256 * 1024;
 
 /// Represents an OpenGL renderer.
 #[allow(clippy::struct_excessive_bools)]
@@ -56,7 +59,9 @@ pub struct OpenGl {
     cached_tex1: Option<Option<<glow::Context as glow::HasContext>::Texture>>,
     active_tex_unit: Option<u32>,
     vert_arr: Option<<glow::Context as glow::HasContext>::VertexArray>,
-    vert_buff: Option<<glow::Context as glow::HasContext>::Buffer>,
+    vert_buffs: [Option<<glow::Context as glow::HasContext>::Buffer>; VERTEX_RING_LEN],
+    vert_buff_caps: [usize; VERTEX_RING_LEN],
+    vert_buff_cursor: usize,
     framebuffers: FnvHashMap<ImageId, Result<Framebuffer, ErrorKind>>,
     context: Rc<glow::Context>,
     screen_target: Option<Framebuffer>,
@@ -161,6 +166,8 @@ impl OpenGl {
         if !self.supports_invalidate_framebuffer {
             return;
         }
+        #[cfg(feature = "quack-qa-render-detail")]
+        let _cpu = Measure::new(Span::InvalidateFb);
         let attachments = Self::invalidate_attachments_for_target(
             self.current_render_target,
             self.screen_target.is_some(),
@@ -230,7 +237,9 @@ impl OpenGl {
             cached_tex1: None,
             active_tex_unit: None,
             vert_arr: None,
-            vert_buff: None,
+            vert_buffs: [None; VERTEX_RING_LEN],
+            vert_buff_caps: [0; VERTEX_RING_LEN],
+            vert_buff_cursor: 0,
             framebuffers: HashMap::default(),
             context,
             screen_target: None,
@@ -239,9 +248,20 @@ impl OpenGl {
 
         unsafe {
             opengl.vert_arr = opengl.context.create_vertex_array().ok();
-            opengl.vert_buff = opengl.context.create_buffer().ok();
+            for slot in 0..VERTEX_RING_LEN {
+                if let Ok(buf) = opengl.context.create_buffer() {
+                    opengl.context.bind_buffer(glow::ARRAY_BUFFER, Some(buf));
+                    opengl.context.buffer_data_size(
+                        glow::ARRAY_BUFFER,
+                        INITIAL_VERTEX_BUFFER_BYTES as i32,
+                        glow::DYNAMIC_DRAW,
+                    );
+                    opengl.vert_buffs[slot] = Some(buf);
+                    opengl.vert_buff_caps[slot] = INITIAL_VERTEX_BUFFER_BYTES;
+                }
+            }
+            opengl.context.bind_buffer(glow::ARRAY_BUFFER, None);
         }
-        opengl.warm_busy_subimage_blitter();
 
         Ok(opengl)
     }
@@ -790,6 +810,10 @@ impl OpenGl {
         let antialias = self.antialias;
         let context = &self.context;
         programs[idx].get_or_insert_with(|| {
+            #[cfg(feature = "quack-qa-render-detail")]
+            let _cpu = Measure::new(Span::ShaderCompile);
+            #[cfg(feature = "quack-qa-render-detail")]
+            render_qa::increment(Counter::NewPrograms);
             MainProgram::new(context, antialias, shader_type, with_glyph_texture)
                 .expect("internal error: failed to compile shader program")
         })
@@ -812,129 +836,12 @@ impl OpenGl {
         }
     }
 
-    fn warm_busy_subimage_blitter(&mut self) {
-        let (Some(vert_arr), Some(vert_buff)) = (self.vert_arr, self.vert_buff) else {
-            return;
-        };
-        if self.main_programs_with_glyph_texture[ShaderType::FillColor.to_u8() as usize].is_none() {
-            return;
+    fn next_vertex_buffer_capacity(current_bytes: usize, required_bytes: usize) -> usize {
+        let floor = INITIAL_VERTEX_BUFFER_BYTES.max(required_bytes);
+        if current_bytes >= required_bytes {
+            return current_bytes.max(INITIAL_VERTEX_BUFFER_BYTES);
         }
-
-        let info = ImageInfo::new(ImageFlags::NEAREST, 64, 64, PixelFormat::Rgba8);
-        let Ok(dst_tex) = GlTexture::new(&self.context, info, self.is_opengles_2_0) else {
-            return;
-        };
-        let Ok(mut atlas_tex) = GlTexture::new(&self.context, info, self.is_opengles_2_0) else {
-            dst_tex.delete(&self.context);
-            return;
-        };
-        let Ok(fbo) = Framebuffer::new(&self.context, &dst_tex) else {
-            atlas_tex.delete(&self.context);
-            dst_tex.delete(&self.context);
-            return;
-        };
-
-        let verts = [
-            Vertex {
-                x: 0.0,
-                y: 0.0,
-                u: 0.0,
-                v: 0.0,
-            },
-            Vertex {
-                x: 0.0,
-                y: 64.0,
-                u: 0.0,
-                v: 1.0,
-            },
-            Vertex {
-                x: 64.0,
-                y: 0.0,
-                u: 1.0,
-                v: 0.0,
-            },
-        ];
-        let mut params = Params::default();
-        params.shader_type = ShaderType::FillColor;
-        params.glyph_texture_type = 1;
-        params.inner_col = [1.0, 1.0, 1.0, 1.0];
-        params.scissor_ext = [-1.0, -1.0];
-        params.scissor_scale = [1.0, 1.0];
-        params.stroke_thr = -1.0;
-        let uniform_arr = UniformArray::from(&params);
-
-        let vertex_size = mem::size_of::<Vertex>();
-        fbo.bind();
-        unsafe {
-            self.context.viewport(0, 0, 64, 64);
-            self.context.disable(glow::CULL_FACE);
-            self.context.disable(glow::SCISSOR_TEST);
-            self.context.disable(glow::DEPTH_TEST);
-            self.context.disable(glow::STENCIL_TEST);
-            self.context.disable(glow::BLEND);
-        }
-
-        {
-            let program = self.main_programs_with_glyph_texture[ShaderType::FillColor.to_u8() as usize]
-                .as_ref()
-                .expect("FillColor+glyph shader checked above");
-            program.bind();
-            program.set_tex(0);
-            program.set_glyphtex(1);
-            program.set_view([64.0, 64.0]);
-            program.set_config(uniform_arr.as_slice());
-
-            unsafe {
-                self.context.bind_vertex_array(Some(vert_arr));
-                self.context.bind_buffer(glow::ARRAY_BUFFER, Some(vert_buff));
-                self.context
-                    .buffer_data_u8_slice(glow::ARRAY_BUFFER, verts.align_to().1, glow::STREAM_DRAW);
-                self.context.enable_vertex_attrib_array(0);
-                self.context.enable_vertex_attrib_array(1);
-                self.context
-                    .vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, vertex_size as i32, 0);
-                self.context.vertex_attrib_pointer_f32(
-                    1,
-                    2,
-                    glow::FLOAT,
-                    false,
-                    vertex_size as i32,
-                    2 * mem::size_of::<f32>() as i32,
-                );
-                self.context.active_texture(glow::TEXTURE0 + 1);
-                self.context.bind_texture(glow::TEXTURE_2D, Some(atlas_tex.id()));
-                self.context.draw_arrays(glow::TRIANGLES, 0, 3);
-                self.context.flush();
-            }
-
-            let sub = ImgVec::new(vec![RGBA8::new(255, 255, 255, 255); 16 * 16], 16, 16);
-            let _ = atlas_tex.update(&self.context, ImageSource::Rgba(sub.as_ref()), 4, 4, self.is_opengles_2_0);
-
-            unsafe {
-                self.context.active_texture(glow::TEXTURE0 + 1);
-                self.context.bind_texture(glow::TEXTURE_2D, Some(atlas_tex.id()));
-                self.context.draw_arrays(glow::TRIANGLES, 0, 3);
-                self.context.flush();
-                self.context.finish();
-
-                self.context.disable_vertex_attrib_array(0);
-                self.context.disable_vertex_attrib_array(1);
-                self.context.bind_vertex_array(None);
-                self.context.bind_buffer(glow::ARRAY_BUFFER, None);
-                self.context.active_texture(glow::TEXTURE0 + 1);
-                self.context.bind_texture(glow::TEXTURE_2D, None);
-                self.context.active_texture(glow::TEXTURE0);
-                self.context.bind_texture(glow::TEXTURE_2D, None);
-            }
-            program.unbind();
-        }
-
-        Framebuffer::unbind(&self.context);
-        drop(fbo);
-        atlas_tex.delete(&self.context);
-        dst_tex.delete(&self.context);
-        self.reset_state_cache();
-        self.check_error("warm_busy_subimage_blitter");
+        floor.checked_next_power_of_two().unwrap_or(required_bytes)
     }
 }
 
@@ -1030,9 +937,26 @@ impl Renderer for OpenGl {
 
             let vertex_size = mem::size_of::<Vertex>();
 
-            self.context.bind_buffer(glow::ARRAY_BUFFER, self.vert_buff);
-            self.context
-                .buffer_data_u8_slice(glow::ARRAY_BUFFER, verts.align_to().1, glow::STREAM_DRAW);
+            {
+                #[cfg(feature = "quack-qa-render-detail")]
+                let _cpu = Measure::new(Span::BufferData);
+                let slot = self.vert_buff_cursor;
+                self.vert_buff_cursor = (self.vert_buff_cursor + 1) % VERTEX_RING_LEN;
+                let vert_buff = self.vert_buffs[slot];
+                self.context.bind_buffer(glow::ARRAY_BUFFER, vert_buff);
+                let vert_bytes = verts.align_to().1;
+                if vert_buff.is_some() && !vert_bytes.is_empty() {
+                    let cur_cap = self.vert_buff_caps[slot];
+                    if vert_bytes.len() > cur_cap {
+                        let new_cap =
+                            Self::next_vertex_buffer_capacity(cur_cap, vert_bytes.len()).min(i32::MAX as usize);
+                        self.context
+                            .buffer_data_size(glow::ARRAY_BUFFER, new_cap as i32, glow::DYNAMIC_DRAW);
+                        self.vert_buff_caps[slot] = new_cap;
+                    }
+                    self.context.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, vert_bytes);
+                }
+            }
 
             self.context.enable_vertex_attrib_array(0);
             self.context.enable_vertex_attrib_array(1);
@@ -1055,36 +979,93 @@ impl Renderer for OpenGl {
 
         self.check_error("render prepare");
 
-        for cmd in commands {
-            self.set_composite_operation(cmd.composite_operation);
+        {
+            #[cfg(feature = "quack-qa-render-detail")]
+            let _cpu = Measure::new(Span::Commands);
+            #[cfg(feature = "quack-qa-render-detail")]
+            let mut cmd_idx: u32 = 0;
+            for cmd in commands {
+                #[cfg(feature = "quack-qa-render-detail")]
+                let cmd_meta = if render_qa::active() {
+                    let (kind, shader_type) = match &cmd.cmd_type {
+                        CommandType::ConvexFill { params } => (1u8, params.shader_type.to_u8()),
+                        CommandType::ConcaveFill { fill_params, .. } => (2u8, fill_params.shader_type.to_u8()),
+                        CommandType::Stroke { params } => (3u8, params.shader_type.to_u8()),
+                        CommandType::StencilStroke { params1, .. } => (4u8, params1.shader_type.to_u8()),
+                        CommandType::Triangles { params } => (5u8, params.shader_type.to_u8()),
+                        CommandType::ClearRect { .. } => (6u8, 255u8),
+                        CommandType::SetRenderTarget(_) => (7u8, 255u8),
+                        CommandType::RenderFilteredImage { .. } => (8u8, 255u8),
+                    };
+                    let mut cmd_verts: u32 = cmd
+                        .drawables
+                        .iter()
+                        .map(|d| {
+                            d.fill_verts.map_or(0, |(_, c)| c as u32)
+                                + d.stroke_verts.map_or(0, |(_, c)| c as u32)
+                        })
+                        .sum();
+                    cmd_verts += cmd.triangles_verts.map_or(0, |(_, c)| c as u32);
+                    Some((
+                        render_qa::now_ns(),
+                        kind,
+                        shader_type,
+                        cmd.glyph_texture.image_id().is_some(),
+                        cmd.image.is_some(),
+                        cmd_verts,
+                    ))
+                } else {
+                    None
+                };
 
-            match cmd.cmd_type {
-                CommandType::ConvexFill { ref params } => self.convex_fill(images, &cmd, params),
-                CommandType::ConcaveFill {
-                    ref stencil_params,
-                    ref fill_params,
-                } => self.concave_fill(images, &cmd, stencil_params, fill_params),
-                CommandType::Stroke { ref params } => self.stroke(images, &cmd, params),
-                CommandType::StencilStroke {
-                    ref params1,
-                    ref params2,
-                } => self.stencil_stroke(images, &cmd, params1, params2),
-                CommandType::Triangles { ref params } => self.triangles(images, &cmd, params),
-                CommandType::ClearRect { color } => {
-                    if let Some((start, _)) = cmd.triangles_verts {
-                        let x = verts[start].x as _;
-                        let y = verts[start].y as _;
-                        let width = verts[start + 1].x as u32 - x;
-                        let height = verts[start + 1].y as u32 - y;
-                        self.clear_rect(x, y, width, height, color);
+                self.set_composite_operation(cmd.composite_operation);
+
+                match cmd.cmd_type {
+                    CommandType::ConvexFill { ref params } => self.convex_fill(images, &cmd, params),
+                    CommandType::ConcaveFill {
+                        ref stencil_params,
+                        ref fill_params,
+                    } => self.concave_fill(images, &cmd, stencil_params, fill_params),
+                    CommandType::Stroke { ref params } => self.stroke(images, &cmd, params),
+                    CommandType::StencilStroke {
+                        ref params1,
+                        ref params2,
+                    } => self.stencil_stroke(images, &cmd, params1, params2),
+                    CommandType::Triangles { ref params } => self.triangles(images, &cmd, params),
+                    CommandType::ClearRect { color } => {
+                        if let Some((start, _)) = cmd.triangles_verts {
+                            let x = verts[start].x as _;
+                            let y = verts[start].y as _;
+                            let width = verts[start + 1].x as u32 - x;
+                            let height = verts[start + 1].y as u32 - y;
+                            self.clear_rect(x, y, width, height, color);
+                        }
+                    }
+                    CommandType::SetRenderTarget(target) => {
+                        self.set_target(images, target);
+                        self.main_program().set_view(self.view);
+                    }
+                    CommandType::RenderFilteredImage { target_image, filter } => {
+                        self.render_filtered_image(images, cmd, target_image, filter)
                     }
                 }
-                CommandType::SetRenderTarget(target) => {
-                    self.set_target(images, target);
-                    self.main_program().set_view(self.view);
-                }
-                CommandType::RenderFilteredImage { target_image, filter } => {
-                    self.render_filtered_image(images, cmd, target_image, filter)
+
+                #[cfg(feature = "quack-qa-render-detail")]
+                {
+                    if let Some((Some(start_ns), kind, shader_type, has_glyph, has_image, cmd_verts)) = cmd_meta {
+                        if let Some(end_ns) = render_qa::now_ns() {
+                            render_qa::record_command(SlowestCommand {
+                                index: cmd_idx,
+                                kind,
+                                shader_type,
+                                has_glyph,
+                                has_image,
+                                verts: cmd_verts,
+                                cpu_ns: end_ns.saturating_sub(start_ns),
+                            });
+                        }
+                    }
+                    cmd_idx = cmd_idx.saturating_add(1);
                 }
             }
         }
@@ -1229,7 +1210,7 @@ impl Drop for OpenGl {
             }
         }
 
-        if let Some(vert_buff) = self.vert_buff {
+        for vert_buff in self.vert_buffs.into_iter().flatten() {
             unsafe {
                 self.context.delete_buffer(vert_buff);
             }
@@ -1353,5 +1334,45 @@ mod tests {
         ] {
             assert!((shader.to_u8() as usize) < 11);
         }
+    }
+
+    #[test]
+    fn vertex_buffer_ring_capacity_rounds_up_without_shrinking() {
+        assert_eq!(
+            OpenGl::next_vertex_buffer_capacity(0, 0),
+            INITIAL_VERTEX_BUFFER_BYTES
+        );
+        assert_eq!(
+            OpenGl::next_vertex_buffer_capacity(INITIAL_VERTEX_BUFFER_BYTES, 16 * 1024),
+            INITIAL_VERTEX_BUFFER_BYTES
+        );
+        assert_eq!(
+            OpenGl::next_vertex_buffer_capacity(
+                INITIAL_VERTEX_BUFFER_BYTES,
+                INITIAL_VERTEX_BUFFER_BYTES,
+            ),
+            INITIAL_VERTEX_BUFFER_BYTES
+        );
+        assert_eq!(
+            OpenGl::next_vertex_buffer_capacity(
+                INITIAL_VERTEX_BUFFER_BYTES,
+                INITIAL_VERTEX_BUFFER_BYTES + 1,
+            ),
+            INITIAL_VERTEX_BUFFER_BYTES * 2
+        );
+        assert_eq!(
+            OpenGl::next_vertex_buffer_capacity(
+                INITIAL_VERTEX_BUFFER_BYTES,
+                INITIAL_VERTEX_BUFFER_BYTES * 3,
+            ),
+            INITIAL_VERTEX_BUFFER_BYTES * 4
+        );
+        assert_eq!(
+            OpenGl::next_vertex_buffer_capacity(
+                INITIAL_VERTEX_BUFFER_BYTES * 4,
+                INITIAL_VERTEX_BUFFER_BYTES * 2,
+            ),
+            INITIAL_VERTEX_BUFFER_BYTES * 4
+        );
     }
 }

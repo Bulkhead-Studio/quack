@@ -711,9 +711,14 @@ pub fn run<S: Screen>(p: Prepared<S>, ctx: UiContext) -> Result<(), String> {
                             sensor_available: orientation_sensor_available,
                         },
                     );
+                    // Skip settled disk persistence when driven by a QA orientation override so
+                    // sync_all() does not contend with SettingsStore ext4 journal writes during QA.
+                    let persist_settled = !driver.qa_orientation_override_active();
                     std::thread::spawn(move || {
                         write_camera_orientation_file(Path::new(CAMERA_ORIENTATION_FILE), stance);
-                        write_settled_orientation_file(Path::new(SETTLED_ORIENTATION_FILE), stance);
+                        if persist_settled {
+                            write_settled_orientation_file(Path::new(SETTLED_ORIENTATION_FILE), stance);
+                        }
                     });
                     log::info!(
                         event = "orientation_applied",
