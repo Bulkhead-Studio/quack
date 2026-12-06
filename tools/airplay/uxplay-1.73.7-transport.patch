@@ -1,5 +1,5 @@
 diff --git a/lib/airplay_video.c b/lib/airplay_video.c
-index 19505b2..1284c13 100644
+index 19505b2..3349f6a 100644
 --- a/lib/airplay_video.c
 +++ b/lib/airplay_video.c
 @@ -21,2 +21,3 @@
@@ -10,7 +10,63 @@ index 19505b2..1284c13 100644
  #include <assert.h>
 +#include <math.h>
 
-@@ -310,79 +312,138 @@ typedef struct language_s {
+@@ -183,2 +185,25 @@ void set_uri_prefix(airplay_video_t *airplay_video, const char *uri_prefix, size
+
++static const char *find_line_tag(const char *base, const char *from, const char *tag) {
++    if (!base || !from || !tag) {
++        return NULL;
++    }
++    const char *p = from;
++    while ((p = strstr(p, tag)) != NULL) {
++        if (p == base || p[-1] == '\n') {
++            return p;
++        }
++        p++;
++    }
++    return NULL;
++}
++
++static bool is_endlist_line(const char *line) {
++    size_t tag_len = strlen("#EXT-X-ENDLIST");
++    if (!line || strncmp(line, "#EXT-X-ENDLIST", tag_len) != 0) {
++        return false;
++    }
++    char c = line[tag_len];
++    return (c == '\0' || c == '\n' || c == '\r' || c == ' ' || c == '\t');
++}
++
+ void set_playback_location(airplay_video_t *airplay_video, const char *location, size_t len) {
+@@ -199,9 +224,10 @@ void set_playback_location(airplay_video_t *airplay_video, const char *location,
+ void set_language_name(airplay_video_t *airplay_video, const char *language_name, size_t len) {
+-    assert(language_name && len );
++    if (!airplay_video || !language_name || len == 0) {
++        return;
++    }
+     char *str = (char *) calloc(len + 1, sizeof(char));
+     if (!str) {
+-        printf("Memory allocation failed (str)\n");
+-        exit(1);
++        return;
+     }
+-    strncpy(str, language_name, len);
++    memcpy(str, language_name, len);
+     if (airplay_video->language_name) {
+@@ -214,9 +240,10 @@ void set_language_name(airplay_video_t *airplay_video, const char *language_name
+ void set_language_code(airplay_video_t *airplay_video, const char *language_code, size_t len) {
+-    assert(language_code && len );
++    if (!airplay_video || !language_code || len == 0) {
++        return;
++    }
+     char *str = (char *) calloc(len + 1, sizeof(char));
+     if (!str) {
+-        printf("Memory allocation failed (str)\n");
+-        exit(1);
++        return;
+     }
+-    strncpy(str, language_code, len);
++    memcpy(str, language_code, len);
+     if (airplay_video->language_code) {
+@@ -310,79 +337,141 @@ typedef struct language_s {
 
 +static const char *find_bounded(const char *start, const char *end, const char *needle) {
 +    size_t nlen = strlen(needle);
@@ -60,6 +116,14 @@ index 19505b2..1284c13 100644
 -        ptr = strstr(ptr,"#EXT-X-MEDIA:URI=");
 -        if(!ptr) {
 -            break;
+-        }
+-        ptr = strstr(ptr, "LANGUAGE=");
+-        if(!ptr) {
+-            break;
+-        }
+-        ptr = strstr(ptr,"YT-EXT-AUDIO-CONTENT-ID=");
+-        if(!ptr) {
+-            break;
 +    const char *line = data;
 +    while (*line) {
 +        const char *nl = strchr(line, '\n');
@@ -68,14 +132,6 @@ index 19505b2..1284c13 100644
 +        if (is_yt_audio_media_line(line, line_end)) {
 +            count++;
          }
--        ptr = strstr(ptr, "LANGUAGE=");
--        if(!ptr) {
--            break;
--        }
--        ptr = strstr(ptr,"YT-EXT-AUDIO-CONTENT-ID=");
--        if(!ptr) {
--            break;
--        }
 -        count++;
 +        line = next_line;
      }
@@ -156,11 +212,16 @@ index 19505b2..1284c13 100644
 -	    if (!(ptr = strstr(ptr, "LANGUAGE="))) {
 -            break;
 +        size_t len_name = (size_t) (name_end - p_name);
++        if (len_name == 0) {
++            goto fail;
+         }
+-        if (!(ptr = strchr(ptr,'"'))) {
+-            break;
 +        languages[idx].name = (char *) calloc(len_name + 1, sizeof(char));
 +        if (!languages[idx].name) {
 +            goto fail;
          }
--        if (!(ptr = strchr(ptr,'"'))) {
+-        if (!(end = strchr(++ptr,'"'))) {
 -            break;
 +        memcpy(languages[idx].name, p_name, len_name);
 +
@@ -168,23 +229,21 @@ index 19505b2..1284c13 100644
 +        if (!p_lang || p_lang >= line_end || *p_lang != '"') {
 +            goto fail;
          }
--        if (!(end = strchr(++ptr,'"'))) {
+-        strncpy(languages[i].code, ptr, end - ptr);
+-        if (!(ptr = strchr(ptr,'\n'))) {
 -            break;
 +        p_lang++;
 +        const char *lang_end = (const char *) memchr(p_lang, '"', (size_t) (line_end - p_lang));
 +        if (!lang_end) {
 +            goto fail;
          }
--        strncpy(languages[i].code, ptr, end - ptr);
--        if (!(ptr = strchr(ptr,'\n'))) {
--            break;
-+        size_t len_code = (size_t) (lang_end - p_lang);
-+        if (len_code == 0 || len_code >= sizeof(languages[idx].code)) {
-+            goto fail;
-         }
 -        count1++;
 -        languages[i].len = (int) (ptr + 1 - languages[i].start);
 -	    length += languages[i].len;
++        size_t len_code = (size_t) (lang_end - p_lang);
++        if (len_code == 0 || len_code >= sizeof(languages[idx].code)) {
++            goto fail;
++        }
 +        memcpy(languages[idx].code, p_lang, len_code);
 +        languages[idx].code[len_code] = '\0';
 +
@@ -204,7 +263,7 @@ index 19505b2..1284c13 100644
 +    languages[count + 1].start = prev_end;
 +    languages[count + 1].len = (int) strlen(prev_end);
      *languages[count + 1].code = '\0';
-@@ -390,8 +451,9 @@ language_t* master_playlist_process_language(const char * data, int *slices, int
+@@ -390,8 +479,9 @@ language_t* master_playlist_process_language(const char * data, int *slices, int
 
 -    length += languages[count + 1].len;
 -    assert(length == strlen(data));
@@ -218,7 +277,7 @@ index 19505b2..1284c13 100644
 -    for (int i = 1; i < count; i++) {
 +    for (int i = 1; i <= count; i++) {
          if (!strcmp(languages[i].code, languages[1].code)) {
-@@ -399,6 +461,11 @@ language_t* master_playlist_process_language(const char * data, int *slices, int
+@@ -399,6 +489,11 @@ language_t* master_playlist_process_language(const char * data, int *slices, int
          }
 -     }
 +    }
@@ -233,7 +292,7 @@ index 19505b2..1284c13 100644
 +        goto fail;
 +    }
 
-@@ -406,8 +473,18 @@ language_t* master_playlist_process_language(const char * data, int *slices, int
+@@ -406,8 +501,18 @@ language_t* master_playlist_process_language(const char * data, int *slices, int
      for (int i = 1; i <= count; i++) {
 -  	int j = i - *language_count;
 -        if (j > 0) {
@@ -255,44 +314,35 @@ index 19505b2..1284c13 100644
 +    *language_count = 0;
 +    return NULL;
  }
-@@ -444,3 +521,5 @@ char * select_master_playlist_language(airplay_video_t *airplay_video, char *mas
+@@ -444,3 +549,5 @@ char * select_master_playlist_language(airplay_video_t *airplay_video, char *mas
      printf("\n");
 -    assert(i_default >= 0);
 +    if (i_default < 0) {
 +        i_default = 1;
 +    }
 
-@@ -486,14 +565,19 @@ char * select_master_playlist_language(airplay_video_t *airplay_video, char *mas
+@@ -486,14 +593,8 @@ char * select_master_playlist_language(airplay_video_t *airplay_video, char *mas
      if (name != language_name) {   /* compare addresses */
 -        size_t len = strlen(name);
 -        char *new_language_name = (char *) calloc(len + 1, sizeof(char));
 -        char *new_language_code = (char *) calloc(len + 1, sizeof(char));
-+        size_t name_len = strlen(name);
-+        size_t code_len = strlen(code);
-+        char *new_language_name = (char *) calloc(name_len + 1, sizeof(char));
-+        char *new_language_code = (char *) calloc(code_len + 1, sizeof(char));
-         if (!new_language_name || !new_language_code) {
+-        if (!new_language_name || !new_language_code) {
 -            printf("Memory allocation failure (new_language_name/code\n");
 -            exit (1);
-+            free(new_language_name);
-+            free(new_language_code);
-+            for (int i = 1; i <= slices - 2; i++) {
-+                free(languages[i].name);
-+            }
-+            free(languages);
-+            return master_playlist;
-         }
+-        }
 -        memcpy(new_language_name, name, len);
 -        set_language_name(airplay_video, new_language_name, len);
 -        len = strlen(code);
 -        memcpy(new_language_code, code, len);
 -        set_language_code(airplay_video, new_language_code, len);
-+        memcpy(new_language_name, name, name_len);
-+        set_language_name(airplay_video, new_language_name, name_len);
-+        memcpy(new_language_code, code, code_len);
-+        set_language_code(airplay_video, new_language_code, code_len);
++        size_t name_len = strlen(name);
++        size_t code_len = strlen(code);
++        if (name_len > 0 && code_len > 0) {
++            set_language_name(airplay_video, name, name_len);
++            set_language_code(airplay_video, code, code_len);
++        }
      }
-@@ -506,3 +590,10 @@ char * select_master_playlist_language(airplay_video_t *airplay_video, char *mas
+@@ -506,3 +607,10 @@ char * select_master_playlist_language(airplay_video_t *airplay_video, char *mas
      }
 -    char *new_master_playlist = (char *) calloc(len + 1, sizeof(char));
 +    char *new_master_playlist = (char *) calloc((size_t) len + 1, sizeof(char));
@@ -304,12 +354,12 @@ index 19505b2..1284c13 100644
 +        return master_playlist;
 +    }
 
-@@ -511,3 +602,3 @@ char * select_master_playlist_language(airplay_video_t *airplay_video, char *mas
+@@ -511,3 +619,3 @@ char * select_master_playlist_language(airplay_video_t *airplay_video, char *mas
          if (strlen(languages[i].code) == 0 || !strcmp(languages[i].code, code)) {
 -            strncpy(ptr, languages[i].start, languages[i].len);
 +            memcpy(ptr, languages[i].start, (size_t) languages[i].len);
              ptr += languages[i].len;
-@@ -674,15 +765,89 @@ int analyze_media_playlist(char *playlist, float *duration, bool *endlist) {
+@@ -674,15 +782,105 @@ int analyze_media_playlist(char *playlist, float *duration, bool *endlist) {
      int count = 0;
 -    char *ptr = strstr(playlist, "#EXTINF:");
      *duration = 0.0f;
@@ -326,18 +376,19 @@ index 19505b2..1284c13 100644
      }
 -    if (end) {
 -        *endlist = (strstr(end, "#EXT-X-ENDLIST"));
-+    if (strstr(playlist, "#EXT-X-ENDLIST") != NULL) {
-+        *endlist = true;
++    const char *endlist_scan = playlist;
++    while ((endlist_scan = find_line_tag(playlist, endlist_scan, "#EXT-X-ENDLIST")) != NULL) {
++        if (is_endlist_line(endlist_scan)) {
++            *endlist = true;
++            break;
++        }
++        endlist_scan++;
 +    }
 +    const char *cursor = playlist;
 +    while (cursor && *cursor) {
-+        const char *extinf = strstr(cursor, "#EXTINF:");
++        const char *extinf = find_line_tag(playlist, cursor, "#EXTINF:");
 +        if (!extinf) {
 +            break;
-+        }
-+        if (extinf != playlist && extinf[-1] != '\n') {
-+            cursor = extinf + 1;
-+            continue;
 +        }
 +        const char *val_start = extinf + strlen("#EXTINF:");
 +        const char *nl = strchr(val_start, '\n');
@@ -345,25 +396,40 @@ index 19505b2..1284c13 100644
 +            *duration = 0.0f;
 +            return 0;
 +        }
++        const char *line_end = (nl > val_start && nl[-1] == '\r') ? (nl - 1) : nl;
 +        const char *p = val_start;
-+        while (p < nl && (*p == ' ' || *p == '\t')) {
++        while (p < line_end && (*p == ' ' || *p == '\t')) {
 +            p++;
 +        }
-+        if (p >= nl) {
++        const char *num_start = p;
++        if (p >= line_end || *p < '0' || *p > '9') {
++            *duration = 0.0f;
++            return 0;
++        }
++        while (p < line_end && *p >= '0' && *p <= '9') {
++            p++;
++        }
++        if (p < line_end && *p == '.') {
++            p++;
++            if (p >= line_end || *p < '0' || *p > '9') {
++                *duration = 0.0f;
++                return 0;
++            }
++            while (p < line_end && *p >= '0' && *p <= '9') {
++                p++;
++            }
++        }
++        const char *num_end = p;
++        while (p < line_end && (*p == ' ' || *p == '\t')) {
++            p++;
++        }
++        if (p >= line_end || *p != ',') {
 +            *duration = 0.0f;
 +            return 0;
 +        }
 +        char *end = NULL;
-+        next = strtof(p, &end);
-+        if (end == p || end > nl || !isfinite(next) || next < 0.0f) {
-+            *duration = 0.0f;
-+            return 0;
-+        }
-+        const char *tail = end;
-+        while (tail < nl && (*tail == ' ' || *tail == '\t')) {
-+            tail++;
-+        }
-+        if (tail < nl && *tail != ',' && *tail != '\r') {
++        next = strtof(num_start, &end);
++        if (end != num_end || !isfinite(next) || next < 0.0f) {
 +            *duration = 0.0f;
 +            return 0;
 +        }
@@ -376,7 +442,7 @@ index 19505b2..1284c13 100644
 +            if (*line == '\0') {
 +                break;
 +            }
-+            if (strncmp(line, "#EXT-X-ENDLIST", strlen("#EXT-X-ENDLIST")) == 0) {
++            if (is_endlist_line(line)) {
 +                *endlist = true;
 +                break;
 +            }
@@ -409,7 +475,7 @@ index 19505b2..1284c13 100644
 +        count++;
 +        cursor = line;
      }
-@@ -805,6 +970,21 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
+@@ -805,12 +1003,29 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
      size_t prefix_len;
 -    const char* ptr = strstr(media_playlist, "#EXTM3U\n");
 -
@@ -435,13 +501,17 @@ index 19505b2..1284c13 100644
 +    }
 +    ptr += hdr_len;
      if (strncmp(ptr, "#YT-EXT-CONDENSED-URL", strlen("#YT-EXT-CONDENSED-URL"))) {
-@@ -813,4 +993,3 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
+         size_t len = strlen(media_playlist);
++        if (len > AIRPLAY_MAX_EXPANDED_PLAYLIST_LEN) {
++            return NULL;
++        }
+         char * playlist_copy = (char *) malloc(len + 1);
          if (!playlist_copy) {
 -            printf("Memory allocation failure (playlist_copy)\n");
 -            exit(1);
 +            return NULL;
          }
-@@ -821,8 +1000,14 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
+@@ -821,8 +1036,14 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
      ptr = strstr(ptr, "BASE-URI=");
 -    base_uri_begin = strchr(ptr, '"');
 +    if (!ptr || !(base_uri_begin = strchr(ptr, '"'))) {
@@ -461,7 +531,7 @@ index 19505b2..1284c13 100644
 +        goto fail;
 +    }
      memcpy(base_uri, base_uri_begin, base_uri_len);  //must free
-@@ -830,8 +1015,14 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
+@@ -830,8 +1051,14 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
      ptr = strstr(ptr, "PARAMS=");
 -    params_begin = strchr(ptr, '"');
 +    if (!ptr || !(params_begin = strchr(ptr, '"'))) {
@@ -481,7 +551,7 @@ index 19505b2..1284c13 100644
 +        goto fail;
 +    }
      memcpy(params, params_begin, params_len);  //must free
-@@ -839,8 +1030,17 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
+@@ -839,8 +1066,17 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
      ptr = strstr(ptr, "PREFIX=");
 -    prefix_begin = strchr(ptr, '"');
 +    if (!ptr || !(prefix_begin = strchr(ptr, '"'))) {
@@ -504,12 +574,12 @@ index 19505b2..1284c13 100644
 +        goto fail;
 +    }
      memcpy(prefix, prefix_begin, prefix_len);  //must free
-@@ -849,4 +1049,2 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
+@@ -849,4 +1085,2 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
      int nparams = 0;
 -    int *params_size = NULL;
 -    const char **params_start = NULL;
      if (strlen(params)) {
-@@ -859,7 +1057,6 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
+@@ -859,7 +1093,6 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
          }
 -        params_start = (const char **) calloc(nparams, sizeof(char *));  //must free
 -        params_size = (int *)  calloc(nparams, sizeof(int));     //must free
@@ -520,22 +590,26 @@ index 19505b2..1284c13 100644
 -            exit(1);
 +            goto fail;
          }
-@@ -881,6 +1078,6 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
+@@ -881,6 +1114,6 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
      int count = 0;
 -    ptr = strstr(media_playlist, "#EXTINF");
-+    ptr = strstr(media_playlist, "#EXTINF:");
++    ptr = find_line_tag(media_playlist, media_playlist, "#EXTINF:");
      while (ptr) {
          count++;
 -        ptr = strstr(++ptr, "#EXTINF");
-+        ptr = strstr(ptr + 1, "#EXTINF:");
++        ptr = find_line_tag(media_playlist, ptr + 1, "#EXTINF:");
      }
-@@ -888,10 +1085,13 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
+@@ -888,10 +1121,17 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
      size_t old_size = strlen(media_playlist);
 -    size_t new_len = old_size;
 -    new_len += count * (base_uri_len + params_len);
++    if (old_size > AIRPLAY_MAX_EXPANDED_PLAYLIST_LEN) {
++        goto fail;
++    }
 +    const char *media_end = media_playlist + old_size;
 +    size_t per_chunk_extra = base_uri_len + params_len + (size_t) nparams * 2 + 2;
-+    if (count > 0 && per_chunk_extra > (SIZE_MAX - old_size - 1) / (size_t) count) {
++    size_t max_add = (size_t) AIRPLAY_MAX_EXPANDED_PLAYLIST_LEN - old_size;
++    if (count > 0 && per_chunk_extra > max_add / (size_t) count) {
 +        goto fail;
 +    }
 +    size_t new_len = old_size + (size_t) count * per_chunk_extra;
@@ -549,11 +623,12 @@ index 19505b2..1284c13 100644
 -        exit(1);
 +        goto fail;
      }
-@@ -900,5 +1100,10 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
+@@ -900,5 +1140,10 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
      char *new_pos = new_playlist;
 -    ptr = old_pos;
-     ptr = strstr(old_pos, "#EXTINF:");
+-    ptr = strstr(old_pos, "#EXTINF:");
 -    size_t len = ptr - old_pos;
++    ptr = find_line_tag(media_playlist, old_pos, "#EXTINF:");
 +    if (!ptr) {
 +        goto fail;
 +    }
@@ -562,7 +637,7 @@ index 19505b2..1284c13 100644
 +        goto fail;
 +    }
      /* copy header section before chunks */
-@@ -910,6 +1115,42 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
+@@ -910,6 +1155,44 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
          /* for each chunk */
 -        const char *end = NULL;
 -        const char *start = strstr(ptr, prefix);
@@ -572,15 +647,17 @@ index 19505b2..1284c13 100644
 +        if (!extinf_nl) {
 +            goto fail;
 +        }
-+        const char *next_extinf = strstr(extinf_nl + 1, "#EXTINF:");
++        const char *next_extinf = find_line_tag(media_playlist, extinf_nl + 1, "#EXTINF:");
 +        const char *uri_line = extinf_nl + 1;
 +        while (*uri_line) {
-+            if (*uri_line == '\r' || *uri_line == '\n') {
++            if (*uri_line == ' ' || *uri_line == '\t' || *uri_line == '\r' || *uri_line == '\n') {
 +                uri_line++;
 +                continue;
 +            }
 +            if (*uri_line == '#') {
-+                if (next_extinf && uri_line >= next_extinf) {
++                if (is_endlist_line(uri_line) ||
++                    strncmp(uri_line, "#EXTINF:", strlen("#EXTINF:")) == 0 ||
++                    (next_extinf && uri_line >= next_extinf)) {
 +                    goto fail;
 +                }
 +                const char *tag_nl = strchr(uri_line, '\n');
@@ -609,14 +686,14 @@ index 19505b2..1284c13 100644
 +        }
 +        /* copy everything from previous segment cursor up to the prefix */
          memcpy(new_pos, old_pos, len);
-@@ -918,4 +1159,4 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
+@@ -918,4 +1201,4 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
          new_pos += len;
 -	
 -	    /* copy base uri  to replace prefix*/
 +
 +        /* copy base uri to replace prefix */
          memcpy(new_pos, base_uri, base_uri_len);
-@@ -923,7 +1164,13 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
+@@ -923,7 +1206,13 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
          new_pos += base_uri_len;
 +        if ((size_t) (media_end - old_pos) < prefix_len) {
 +            goto fail;
@@ -633,7 +710,7 @@ index 19505b2..1284c13 100644
 +        }
 +        const char *end = old_pos;
          int last = nparams - 1;
-@@ -931,7 +1178,15 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
+@@ -931,7 +1220,15 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
              if (i != last) {
 -                end = strchr(end, '/');
 +                end = (const char *) memchr(end, '/', (size_t) (param_line_end - end));
@@ -653,14 +730,14 @@ index 19505b2..1284c13 100644
 +            if (byte_count + (size_t) params_size[i] + 2 + len > new_len) {
 +                goto fail;
              }
-@@ -940,4 +1195,4 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
+@@ -940,4 +1237,4 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
              new_pos++;
 -            memcpy(new_pos, params_start[i], params_size[i]);
 -            byte_count += params_size[i];
 +            memcpy(new_pos, params_start[i], (size_t) params_size[i]);
 +            byte_count += (size_t) params_size[i];
              new_pos += params_size[i];
-@@ -947,6 +1202,3 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
+@@ -947,6 +1244,3 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
 
 -            len = end - old_pos;
 -            end++;
@@ -668,7 +745,7 @@ index 19505b2..1284c13 100644
 -            memcpy (new_pos, old_pos, len);
 +            memcpy(new_pos, old_pos, len);
              byte_count += len;
-@@ -954,10 +1206,14 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
+@@ -954,10 +1248,14 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
              old_pos += len;
 -            if (i != last) {
 +            if (i != last && old_pos < param_line_end) {
@@ -676,7 +753,7 @@ index 19505b2..1284c13 100644
              }
 +            end = old_pos;
          }
-+        ptr = strstr(old_pos, "#EXTINF:");
++        ptr = (*uri_end == '\n') ? find_line_tag(media_playlist, uri_end + 1, "#EXTINF:") : NULL;
      }
      /* copy tail */
 -     
@@ -686,7 +763,7 @@ index 19505b2..1284c13 100644
 +        goto fail;
 +    }
      memcpy(new_pos, old_pos, len);
-@@ -966,16 +1222,24 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
+@@ -966,16 +1264,24 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
      old_pos += len;
 +    new_playlist[byte_count] = '\0';
 
@@ -718,6 +795,62 @@ index 19505b2..1284c13 100644
 +    free((void *) params_start);
 +    free(new_playlist);
 +    return NULL;
+ }
+diff --git a/lib/airplay_video.h b/lib/airplay_video.h
+index 95ad87c..a3c0d25 100644
+--- a/lib/airplay_video.h
++++ b/lib/airplay_video.h
+@@ -25,2 +25,4 @@
+
++#define AIRPLAY_MAX_EXPANDED_PLAYLIST_LEN (32U * 1024U * 1024U)
++
+
+diff --git a/lib/byteutils.c b/lib/byteutils.c
+index 0950208..8df5f4e 100644
+--- a/lib/byteutils.c
++++ b/lib/byteutils.c
+@@ -21,2 +21,3 @@
+ #include <time.h>
++#include <string.h>
+ #ifdef _WIN32
+@@ -54,3 +55,5 @@
+ uint16_t byteutils_get_short(unsigned char* b, int offset) {
+-    return *((uint16_t*)(b + offset));
++    uint16_t v;
++    memcpy(&v, b + offset, sizeof(v));
++    return v;
+ }
+@@ -61,3 +64,5 @@ uint16_t byteutils_get_short(unsigned char* b, int offset) {
+ uint32_t byteutils_get_int(unsigned char* b, int offset) {
+-    return *((uint32_t*)(b + offset));
++    uint32_t v;
++    memcpy(&v, b + offset, sizeof(v));
++    return v;
+ }
+@@ -68,3 +73,5 @@ uint32_t byteutils_get_int(unsigned char* b, int offset) {
+ uint64_t byteutils_get_long(unsigned char* b, int offset) {
+-    return *((uint64_t*)(b + offset));
++    uint64_t v;
++    memcpy(&v, b + offset, sizeof(v));
++    return v;
+ }
+@@ -95,3 +102,4 @@ uint64_t byteutils_get_long_be(unsigned char* b, int offset) {
+ void byteutils_put_long_be(unsigned char* b, int offset, uint64_t value) {
+-    *((uint64_t*)(b + offset)) = htonll(value);
++    uint64_t v = htonll(value);
++    memcpy(b + offset, &v, sizeof(v));
+ }
+@@ -102,3 +110,5 @@ void byteutils_put_long_be(unsigned char* b, int offset, uint64_t value) {
+ float byteutils_get_float(unsigned char* b, int offset) {
+-    return *((float*)(b + offset));
++    float v;
++    memcpy(&v, b + offset, sizeof(v));
++    return v;
+ }
+@@ -109,3 +119,3 @@ float byteutils_get_float(unsigned char* b, int offset) {
+ void byteutils_put_int(unsigned char* b, int offset, uint32_t value) {
+-    *((uint32_t*)(b + offset)) = value;
++    memcpy(b + offset, &value, sizeof(value));
  }
 diff --git a/lib/dnssd.c b/lib/dnssd.c
 index d041ee7..ff4c075 100644
@@ -1066,7 +1199,7 @@ index 03f2dcb..ee49722 100644
 +
  /* use old protocol for audio AES key if client's User-Agent string is contained in these strings */
 diff --git a/lib/http_handlers.h b/lib/http_handlers.h
-index 7984be8..70f50c6 100644
+index 7984be8..152813e 100644
 --- a/lib/http_handlers.h
 +++ b/lib/http_handlers.h
 @@ -23,3 +23,4 @@ static void
@@ -1250,7 +1383,7 @@ index 7984be8..70f50c6 100644
 +        return;
 +    }
      playback_info_t playback_info;
-@@ -446,4 +584,136 @@ http_handler_reverse(raop_conn_t *conn, http_request_t *request, http_response_t
+@@ -446,4 +584,137 @@ http_handler_reverse(raop_conn_t *conn, http_request_t *request, http_response_t
 
 +    if (socket_fd < 0) {
 +        http_response_init(response, "HTTP/1.1", 400, "Bad Request");
@@ -1374,9 +1507,10 @@ index 7984be8..70f50c6 100644
 +            return;
 +        }
 +        for (int i = 0; i < n_standby && n_retire < 16; i++) {
-+            if (i != best1) {
-+                to_retire[n_retire++] = standby[i];
++            if (i == best1 || (conn_is_active_owner && i == best2)) {
++                continue;
 +            }
++            to_retire[n_retire++] = standby[i];
 +        }
 +    }
 +    for (int i = 0; i < n_retire; i++) {
@@ -1388,7 +1522,7 @@ index 7984be8..70f50c6 100644
 +    conn->connection_type = CONNECTION_TYPE_PTTH;
 +    int type_PTTH = 1;
 
-@@ -470,3 +740,6 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t
+@@ -470,3 +741,6 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t
      airplay_video_t *airplay_video = (airplay_video_t *) hls_get_current_video(raop);
 -    assert(airplay_video);
 +    if (!airplay_video) {
@@ -1396,14 +1530,14 @@ index 7984be8..70f50c6 100644
 +        return;
 +    }
      bool data_is_plist = false;
-@@ -474,4 +747,5 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t
+@@ -474,4 +748,5 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t
      uint64_t uint_val = 0;
 -    int request_id = 0;
 +    uint64_t fcup_gen = 0;
      int fcup_response_statuscode = 0;
 +    char *fcup_response_url = NULL;
      char *type = NULL;
-@@ -542,11 +816,28 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t
+@@ -542,11 +817,28 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t
          char* remove_uuid = NULL;
 +        if (!PLIST_IS_STRING(req_params_item_uuid_node)) {
 +            goto post_action_error;
@@ -1437,7 +1571,7 @@ index 7984be8..70f50c6 100644
 +                raop_destroy_airplay_video(raop, id);
 +            }
          } else {
-@@ -586,21 +877,51 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t
+@@ -586,21 +878,51 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t
 
 -        if  (logger_debug) {
 -            plist_t req_params_fcup_response_statuscode_node = plist_dict_get_item(req_params_node,
@@ -1508,7 +1642,7 @@ index 7984be8..70f50c6 100644
 +                       (unsigned long long) status_val);
 +            goto fcup_fail;
          }
-@@ -609,8 +930,7 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t
+@@ -609,8 +931,7 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t
          if (!PLIST_IS_STRING(req_params_fcup_response_url_node)) {
 -            goto post_action_error;
 +            goto fcup_fail;
@@ -1519,13 +1653,13 @@ index 7984be8..70f50c6 100644
 -            goto post_action_error;
 +            goto fcup_fail;
          }
-@@ -620,4 +940,3 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t
+@@ -620,4 +941,3 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t
          if (!PLIST_IS_DATA(req_params_fcup_response_data_node)){
 -            plist_mem_free(fcup_response_url);
 -            goto post_action_error;
 +            goto fcup_fail;
          }
-@@ -632,20 +951,38 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t
+@@ -632,20 +952,38 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t
  #endif
 -        fcup_response_datalen = (int) uint_val;
 +        size_t raw_len = (size_t) uint_val;
@@ -1577,7 +1711,7 @@ index 7984be8..70f50c6 100644
          }
 -        assert(playlist);
          int playlist_len = strlen(playlist);
-@@ -662,2 +999,9 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t
+@@ -662,2 +1000,9 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t
              int num_uri = 0;
 +            if (get_master_playlist(airplay_video) != NULL ||
 +                strstr(playlist, "#EXTM3U") == NULL ||
@@ -1587,7 +1721,7 @@ index 7984be8..70f50c6 100644
 +                goto fcup_fail;
 +            }
              char *uri_local_prefix = get_uri_local_prefix(airplay_video);
-@@ -668,2 +1012,12 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t
+@@ -668,2 +1013,12 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t
              free(playlist);
 +            if (num_uri <= 0 || !uri_list || !new_master) {
 +                free(new_master);
@@ -1600,7 +1734,7 @@ index 7984be8..70f50c6 100644
 +                goto fcup_fail;
 +            }
              store_master_playlist(airplay_video, new_master);
-@@ -675,2 +1029,7 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t
+@@ -675,2 +1030,7 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t
              /* this is a media playlist */
 +            if (get_master_playlist(airplay_video) == NULL ||
 +                strstr(playlist, "#EXTM3U\n") == NULL) {
@@ -1608,7 +1742,7 @@ index 7984be8..70f50c6 100644
 +                goto fcup_fail;
 +            }
              float duration = 0.0f;
-@@ -678,2 +1037,7 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t
+@@ -678,2 +1038,7 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t
              int count = analyze_media_playlist(playlist, &duration, &endlist);
 +            if (count <= 0) {
 +                logger_log(raop->logger, LOGGER_ERR, "POST /action FCUP media playlist has no segments");
@@ -1616,18 +1750,18 @@ index 7984be8..70f50c6 100644
 +                goto fcup_fail;
 +            }
              int uri_num = get_next_media_uri_id(airplay_video);
-@@ -681,2 +1045,6 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t
+@@ -681,2 +1046,6 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t
              int ret = store_media_playlist(airplay_video, playlist, &count, &duration, &endlist, uri_num);
 +            if (ret < 0) {
 +                free(playlist);
 +                goto fcup_fail;
 +            }
              if (ret == 1) {
-@@ -691,2 +1059,3 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t
+@@ -691,2 +1060,3 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t
          plist_mem_free(fcup_response_url);
 +        fcup_response_url = NULL;
 
-@@ -695,7 +1064,70 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t
+@@ -695,7 +1065,70 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t
          if (uri_num <  num_uri) {
 -            fcup_request((void *) conn, get_media_uri_by_num(airplay_video, uri_num),
 -                                                             apple_session_id,
@@ -1701,7 +1835,7 @@ index 7984be8..70f50c6 100644
 +            raop->active_mirror_gen = 0;
 +            MUTEX_UNLOCK(raop->video_mutex);
              raop->callbacks.on_video_play(raop->callbacks.cls,
-@@ -713,2 +1145,30 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t
+@@ -713,2 +1146,30 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t
 
 + fcup_fail:;
 +    if (fcup_response_url) {
@@ -1732,27 +1866,27 @@ index 7984be8..70f50c6 100644
 +    }
 +
   post_action_error:;
-@@ -733,2 +1193,3 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
+@@ -733,2 +1194,3 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
      char* client_proc_name = NULL;
 +    char* playback_uuid = NULL;
      plist_t req_root_node = NULL;
-@@ -738,2 +1199,4 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
+@@ -738,2 +1200,4 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
      airplay_video_t *airplay_video = NULL;
 +    airplay_video_t *new_av = NULL;
 +    const char* apple_session_id = NULL;
      
-@@ -741,3 +1204,3 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
+@@ -741,3 +1205,3 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
 
 -    const char* apple_session_id = http_request_get_header(request, "X-Apple-Session-ID");
 +    apple_session_id = http_request_get_header(request, "X-Apple-Session-ID");
      if (!apple_session_id) {
-@@ -764,2 +1227,5 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
+@@ -764,2 +1228,5 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
      plist_from_bin(request_data, request_datalen, &req_root_node);
 +    if (!req_root_node) {
 +        goto play_error;
 +    }
 
-@@ -769,4 +1235,6 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
+@@ -769,4 +1236,6 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
      }
 -    char* playback_uuid = NULL;
      plist_get_string_val(req_uuid_node, &playback_uuid);
@@ -1760,7 +1894,7 @@ index 7984be8..70f50c6 100644
 +        goto play_error;
 +    }
 
-@@ -783,3 +1251,13 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
+@@ -783,3 +1252,13 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
      int id = -1;
 +    int stale_incomplete_id = -1;
      id = get_playlist_by_uuid(raop, playback_uuid);
@@ -1774,7 +1908,7 @@ index 7984be8..70f50c6 100644
 +        }
 +    }
 
-@@ -789,6 +1267,24 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
+@@ -789,6 +1268,24 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
          plist_mem_free(playback_uuid);
 +        playback_uuid = NULL;
          plist_free(req_root_node);
@@ -1802,7 +1936,7 @@ index 7984be8..70f50c6 100644
 +        }
 +        raop_claim_hls_owner(raop, conn, apple_session_id);
          set_apple_session_id(airplay_video, apple_session_id, strlen(apple_session_id));
-@@ -802,65 +1298,22 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
+@@ -802,65 +1299,22 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
      }
 -    
 -    /* initialize a new playlist (airplay_video structure) */
@@ -1843,7 +1977,7 @@ index 7984be8..70f50c6 100644
 +        return;
      }
 -    assert(id >= 0);
-
+-
 -    raop->current_video = id;
 -    raop->airplay_video[id] = airplay_video_init(raop, raop->port, raop->lang);
 -    airplay_video = hls_get_current_video(raop);
@@ -1854,7 +1988,7 @@ index 7984be8..70f50c6 100644
 -    count++;
 -
 -    /* ensure that space will always be available for adding future playlists */
--
+
 -    if (count == MAX_AIRPLAY_VIDEO) {
 -        int next = (id + 1) % (int) MAX_AIRPLAY_VIDEO;
 -        logger_log(raop->logger, LOGGER_INFO,
@@ -1883,10 +2017,14 @@ index 7984be8..70f50c6 100644
 -    } else {
 -        plist_get_string_val(req_content_location_node, &playback_location);
      }
-@@ -868,12 +1321,15 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
+@@ -868,12 +1322,15 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
      plist_t req_client_proc_name_node = plist_dict_get_item(req_root_node, "clientProcName");
 -    if (!req_client_proc_name_node) {
 +    if (!PLIST_IS_STRING(req_client_proc_name_node)) {
++        goto play_error;
++    }
++    plist_get_string_val(req_client_proc_name_node, &client_proc_name);
++    if (!client_proc_name) {
          goto play_error;
 -    } else {
 -        plist_get_string_val(req_client_proc_name_node, &client_proc_name);
@@ -1896,10 +2034,6 @@ index 7984be8..70f50c6 100644
 -        }
 -        plist_mem_free(client_proc_name);
      }
-+    plist_get_string_val(req_client_proc_name_node, &client_proc_name);
-+    if (!client_proc_name) {
-+        goto play_error;
-+    }
 +    if (!strstr(supported_hls_proc_names, client_proc_name)) {
 +        logger_log(raop->logger, LOGGER_WARNING, "Unsupported HLS streaming format: clientProcName %s not found in supported list: %s",
 +                   client_proc_name, supported_hls_proc_names);
@@ -1907,7 +2041,7 @@ index 7984be8..70f50c6 100644
 +    plist_mem_free(client_proc_name);
 +    client_proc_name = NULL;
 
-@@ -881,17 +1337,27 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
+@@ -881,17 +1338,27 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
      if (!req_start_position_seconds_node) {
 -        logger_log(raop->logger, LOGGER_INFO, "No Start-Position-Seconds in Play request");	    
 +        logger_log(raop->logger, LOGGER_INFO, "No Start-Position-Seconds in Play request");
@@ -1945,7 +2079,7 @@ index 7984be8..70f50c6 100644
 +    {
 +        size_t len = strlen(get_uri_local_prefix(new_av)) + strlen(uri_suffix);
          char *location = (char *) calloc(len + 1, sizeof(char));
-@@ -901,8 +1367,8 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
+@@ -901,8 +1368,8 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
          }
 -        strcat(location, get_uri_local_prefix(airplay_video));
 +        strcat(location, get_uri_local_prefix(new_av));
@@ -1957,7 +2091,7 @@ index 7984be8..70f50c6 100644
 -        if (!playback_location) {
 +        if (!uri_prefix) {
              printf("Memeory allocation failed (playback_location)\n");
-@@ -912,8 +1378,121 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
+@@ -912,8 +1379,121 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
          char *end = strstr(uri_prefix, "/master.m3u8");
 -        *end = '\0';						  
 -        set_uri_prefix(airplay_video, uri_prefix, strlen(uri_prefix));
@@ -2084,7 +2218,7 @@ index 7984be8..70f50c6 100644
 -    set_next_media_uri_id(airplay_video, 0);
 -    fcup_request((void *) conn, playback_location, apple_session_id, get_next_FCUP_RequestID(airplay_video));
 
-@@ -927,3 +1506,11 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
+@@ -927,3 +1507,11 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
   play_error:;
 -    plist_mem_free(playback_location);
 +    if (playback_uuid) {
@@ -2097,7 +2231,7 @@ index 7984be8..70f50c6 100644
 +        plist_mem_free(playback_location);
 +    }
      if (req_root_node) {
-@@ -934,3 +1521,22 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
+@@ -934,3 +1522,22 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
      http_response_set_disconnect(response, 1);
 -    raop->callbacks.conn_reset(raop->callbacks.cls, 2);
 +    {
@@ -2121,7 +2255,7 @@ index 7984be8..70f50c6 100644
 +        }
 +    }
  }
-@@ -949,5 +1555,5 @@ http_handler_hls(raop_conn_t *conn,  http_request_t *request, http_response_t *r
+@@ -949,5 +1556,5 @@ http_handler_hls(raop_conn_t *conn,  http_request_t *request, http_response_t *r
      raop_t *raop = conn->raop;
 -    if (raop->current_video == -1) {
 -        logger_log(raop->logger, LOGGER_ERR,"airplay_video playlist  not found");
@@ -2130,7 +2264,7 @@ index 7984be8..70f50c6 100644
 +    if (!req_method || strcmp(req_method, "GET") != 0) {
 +        http_response_init(response, "HTTP/1.1", 405, "Method Not Allowed");
          return;
-@@ -967,4 +1573,13 @@ http_handler_hls(raop_conn_t *conn,  http_request_t *request, http_response_t *r
+@@ -967,4 +1574,13 @@ http_handler_hls(raop_conn_t *conn,  http_request_t *request, http_response_t *r
      }
 -    airplay_video_t *airplay_video = (airplay_video_t *) hls_get_current_video(raop);
 -    assert(airplay_video);
@@ -2146,7 +2280,32 @@ index 7984be8..70f50c6 100644
 +        return;
 +    }
      if (!strcmp(url, "/master.m3u8")){
-@@ -991,7 +1606,11 @@ http_handler_hls(raop_conn_t *conn,  http_request_t *request, http_response_t *r
+@@ -973,11 +1589,15 @@ http_handler_hls(raop_conn_t *conn,  http_request_t *request, http_response_t *r
+             size_t len = strlen(master_playlist);
+-            char * data = (char *) malloc(len + 1);
+-            if (!data) {
+-                printf("Memory allocation failed (data)\n");
+-                exit(1);
+-            }
+-            memcpy(data, master_playlist, len);
+-            data[len] = '\0';
+-            *response_data = data;
+-            *response_datalen = (int ) len;
++            if (len > AIRPLAY_MAX_EXPANDED_PLAYLIST_LEN) {
++                logger_log(raop->logger, LOGGER_ERR, "requested master playlist %s exceeds size limit (%zu)", url, len);
++            } else {
++                char * data = (char *) malloc(len + 1);
++                if (!data) {
++                    logger_log(raop->logger, LOGGER_ERR, "Memory allocation failed (master_playlist)");
++                } else {
++                    memcpy(data, master_playlist, len);
++                    data[len] = '\0';
++                    *response_data = data;
++                    *response_datalen = (int ) len;
++                }
++            }
+         } else {
+@@ -991,7 +1611,17 @@ http_handler_hls(raop_conn_t *conn,  http_request_t *request, http_response_t *r
          if (media_playlist) {
 -            char *data  = adjust_yt_condensed_playlist(media_playlist);
 -            *response_data = data;
@@ -2155,10 +2314,16 @@ index 7984be8..70f50c6 100644
 -                       "Requested media_playlist %s has %5d chunks, total duration %9.3f secs", url, chunks, duration); 
 +            char *data = adjust_yt_condensed_playlist(media_playlist);
 +            if (data) {
-+                *response_data = data;
-+                *response_datalen = (int) strlen(data);
-+                logger_log(raop->logger, LOGGER_INFO,
-+                           "Requested media_playlist %s has %5d chunks, total duration %9.3f secs", url, chunks, duration);
++                size_t len = strlen(data);
++                if (len > AIRPLAY_MAX_EXPANDED_PLAYLIST_LEN) {
++                    logger_log(raop->logger, LOGGER_ERR, "requested media playlist %s exceeds size limit (%zu)", url, len);
++                    free(data);
++                } else {
++                    *response_data = data;
++                    *response_datalen = (int) len;
++                    logger_log(raop->logger, LOGGER_INFO,
++                               "Requested media_playlist %s has %5d chunks, total duration %9.3f secs", url, chunks, duration);
++                }
 +            } else {
 +                logger_log(raop->logger, LOGGER_ERR, "requested media playlist %s invalid", url);
 +            }
@@ -2897,7 +3062,7 @@ index 72cc137..9bcbfdd 100644
 +int httpd_stop_if(httpd_t *httpd, uint64_t expected_epoch, httpd_drop_cb_t cb, void *opaque);
  void httpd_stop(httpd_t *httpd);
 diff --git a/lib/raop.c b/lib/raop.c
-index 7098fae..2ce96ee 100644
+index 7098fae..d802e14 100644
 --- a/lib/raop.c
 +++ b/lib/raop.c
 @@ -85,2 +85,18 @@ struct raop_s {
@@ -2919,9 +3084,10 @@ index 7098fae..2ce96ee 100644
 +    unsigned int active_hls_zone_id;
 +    bool has_active_hls_remote;
      int current_video;
-@@ -121,2 +137,10 @@ struct raop_conn_s {
+@@ -121,2 +137,11 @@ struct raop_conn_s {
      bool have_active_remote;
 +    bool client_admitted;
++    bool deferred_for_hls;
 +    uint64_t mirror_gen;
 +    uint64_t conn_seq;
 +    bool had_mirror;
@@ -2930,7 +3096,51 @@ index 7098fae..2ce96ee 100644
 +    char active_remote[128];
 +    char dacp_id[128];
  };
-@@ -179,2 +203,8 @@ conn_init(void *opaque, unsigned char *local, int locallen, unsigned char *remot
+@@ -124,2 +149,43 @@ typedef struct raop_conn_s raop_conn_t;
+
++static void
++raop_maybe_export_dacp(raop_conn_t *conn) {
++    if (!conn || !conn->raop) {
++        return;
++    }
++    raop_t *raop = conn->raop;
++    if (conn->client_admitted &&
++        !conn->have_active_remote &&
++        conn->conn_seq == raop->active_raop_conn_seq &&
++        conn->active_remote[0] != '\0' &&
++        conn->dacp_id[0] != '\0') {
++        conn->have_active_remote = true;
++        if (raop->callbacks.export_dacp) {
++            raop->callbacks.export_dacp(
++                raop->callbacks.cls,
++                conn->active_remote,
++                conn->dacp_id
++            );
++        }
++    }
++}
++
++static void
++raop_stop_audio_output_if_owner(raop_t *raop, raop_conn_t *conn) {
++    if (!raop || !conn || !raop->callbacks.audio_stop_coverart_rendering) {
++        return;
++    }
++    if (conn->superseded_by_hls ||
++        conn->deferred_for_hls ||
++        conn->conn_seq != raop->active_raop_conn_seq) {
++        return;
++    }
++    bool hls_active = false;
++    MUTEX_LOCK(raop->video_mutex);
++    hls_active = (raop->active_hls_session_id[0] != '\0');
++    MUTEX_UNLOCK(raop->video_mutex);
++    if (!hls_active) {
++        raop->callbacks.audio_stop_coverart_rendering(raop->callbacks.cls);
++    }
++}
++
+ #include "raop_handlers.h"
+@@ -179,2 +245,9 @@ conn_init(void *opaque, unsigned char *local, int locallen, unsigned char *remot
 
 +    conn->mirror_gen = 0;
 +    conn->conn_seq = ++raop->conn_seq_counter;
@@ -2938,13 +3148,14 @@ index 7098fae..2ce96ee 100644
 +    conn->superseded_by_hls = false;
 +    conn->bound_hls_session_id[0] = '\0';
 +    conn->client_admitted = false;
++    conn->deferred_for_hls = false;
      conn->have_active_remote = false;
-@@ -267,3 +297,3 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+@@ -267,3 +340,3 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
      const char *host = http_request_get_header(request, "Host");
 -    hls_request =  (host && !cseq && !client_session_id);
 +    hls_request =  (host && !cseq && !client_session_id && (!url || strcmp(url, "/reverse") != 0));
 
-@@ -271,17 +301,10 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+@@ -271,17 +344,10 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
          if (cseq || ble) {
 -            if (httpd_count_connection_type(raop->httpd, CONNECTION_TYPE_RAOP)) {
 +            int existing_raop = httpd_count_connection_type(raop->httpd, CONNECTION_TYPE_RAOP);
@@ -2968,7 +3179,7 @@ index 7098fae..2ce96ee 100644
 +                http_response_init(*response, protocol, 409, "Conflict: Server is connected to another client");
 +                goto finish;
              }
-@@ -290,2 +313,15 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+@@ -290,2 +356,15 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
              conn->connection_type = CONNECTION_TYPE_RAOP;
 +            if (existing_raop == 0) {
 +                raop->active_raop_conn_seq = conn->conn_seq;
@@ -2984,7 +3195,7 @@ index 7098fae..2ce96ee 100644
 +                MUTEX_UNLOCK(raop->video_mutex);
 +            }
          } else if (client_session_id) {
-@@ -297,27 +333,3 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+@@ -297,27 +376,3 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
              memcpy(conn->client_session_id, client_session_id, strlen(client_session_id));
 -            /* airplay video has been requested: shut down any running RAOP udp services */
 -            raop_conn_t *raop_conn = (raop_conn_t *) httpd_get_connection_by_type(raop->httpd, CONNECTION_TYPE_RAOP, 1);
@@ -3013,7 +3224,7 @@ index 7098fae..2ce96ee 100644
 -        } else if (host) {
 +        } else if (hls_request) {
              logger_log(raop->logger, LOGGER_DEBUG, "New connection %p identified as Connection type HLS", ptr);            
-@@ -341,8 +353,8 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+@@ -341,8 +396,8 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
          const char *active_remote = http_request_get_header(request, "Active-Remote");
 -        if (active_remote) {
 -            conn->have_active_remote = true;
@@ -3028,7 +3239,7 @@ index 7098fae..2ce96ee 100644
 +        if (dacp_id && dacp_id[0] != '\0') {
 +            snprintf(conn->dacp_id, sizeof(conn->dacp_id), "%s", dacp_id);
          }
-@@ -398,3 +410,14 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+@@ -398,3 +453,14 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
      if (client_session_id) {
 -        assert(!strcmp(client_session_id, conn->client_session_id));
 +        if (!conn->client_session_id) {
@@ -3044,66 +3255,65 @@ index 7098fae..2ce96ee 100644
 +            goto finish;
 +        }
      }
-@@ -483,2 +506,13 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+@@ -483,2 +549,5 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
      }
-+    if (conn->client_admitted && !conn->have_active_remote
-+        && conn->active_remote[0] != '\0' && conn->dacp_id[0] != '\0') {
-+        conn->have_active_remote = true;
-+        if (raop->callbacks.export_dacp) {
-+            raop->callbacks.export_dacp(
-+                raop->callbacks.cls,
-+                conn->active_remote,
-+                conn->dacp_id
-+            );
-+        }
++    if (!http_response_get_disconnect(*response)) {
++        raop_maybe_export_dacp(conn);
 +    }
 
-@@ -551,6 +585,2 @@ conn_destroy(void *ptr) {
+@@ -551,9 +620,15 @@ conn_destroy(void *ptr) {
 
 -    if (raop->callbacks.conn_destroy) {
 -        raop->callbacks.conn_destroy(raop->callbacks.cls);
 -    }
 -
      if (conn->raop_rtp) {
-@@ -558,2 +588,8 @@ conn_destroy(void *ptr) {
+         /* This is done in case TEARDOWN was not called */
++        bool audio_was_running = (raop_rtp_is_running(conn->raop_rtp) != 0);
          raop_rtp_destroy(conn->raop_rtp);
 +        conn->raop_rtp = NULL;
++        if (audio_was_running) {
++            raop_stop_audio_output_if_owner(raop, conn);
++        }
 +    }
 +    bool mirror_was_current = false;
 +    if (conn->mirror_gen) {
 +        mirror_was_current = raop_clear_mirror_gen_if_current(raop, conn->mirror_gen);
 +        conn->mirror_gen = 0;
      }
-@@ -562,2 +598,6 @@ conn_destroy(void *ptr) {
+@@ -562,2 +637,6 @@ conn_destroy(void *ptr) {
          raop_rtp_mirror_destroy(conn->raop_rtp_mirror);
 +        conn->raop_rtp_mirror = NULL;
 +    }
 +    if (mirror_was_current && raop->callbacks.video_reset) {
 +        raop->callbacks.video_reset(raop->callbacks.cls, RESET_TYPE_RTP_TO_HLS_TEARDOWN);
      }
-@@ -565,2 +605,7 @@ conn_destroy(void *ptr) {
+@@ -565,2 +644,10 @@ conn_destroy(void *ptr) {
          raop_ntp_destroy(conn->raop_ntp);
 +        conn->raop_ntp = NULL;
 +    }
 +
++    if (conn->connection_type == CONNECTION_TYPE_RAOP && raop->callbacks.on_raop_conn_closed) {
++        raop->callbacks.on_raop_conn_closed(raop->callbacks.cls, conn->conn_seq);
++    }
 +    if (raop->callbacks.conn_destroy) {
 +        raop->callbacks.conn_destroy(raop->callbacks.cls);
      }
-@@ -630,2 +675,3 @@ raop_init(raop_callbacks_t *callbacks) {
+@@ -630,2 +717,3 @@ raop_init(raop_callbacks_t *callbacks) {
 
 +    MUTEX_CREATE(raop->video_mutex);
      /* initialize airplay_video */
-@@ -698,4 +744,4 @@ raop_destroy(raop_t *raop) {
+@@ -698,4 +786,4 @@ raop_destroy(raop_t *raop) {
      if (raop) {
 -        raop_destroy_airplay_video(raop, -1);
          raop_stop_httpd(raop);
 +        raop_destroy_airplay_video(raop, -1);
          pairing_destroy(raop->pairing);
-@@ -714,2 +760,3 @@ raop_destroy(raop_t *raop) {
+@@ -714,2 +802,3 @@ raop_destroy(raop_t *raop) {
 
 +        MUTEX_DESTROY(raop->video_mutex);
          free(raop);
-@@ -845,2 +892,10 @@ raop_start_httpd(raop_t *raop, unsigned short *port) {
+@@ -845,2 +934,10 @@ raop_start_httpd(raop_t *raop, unsigned short *port) {
 
 +int
 +raop_stop_httpd_if(raop_t *raop, uint64_t expected_epoch, raop_drop_cb_t cb, void *opaque) {
@@ -3114,7 +3324,7 @@ index 7098fae..2ce96ee 100644
 +}
 +
  void
-@@ -855,2 +910,138 @@ void raop_remove_known_connections(raop_t * raop) {
+@@ -855,2 +952,138 @@ void raop_remove_known_connections(raop_t * raop) {
 
 +int raop_request_drop(raop_t *raop, uint64_t expected_epoch, raop_drop_cb_t cb, void *opaque) {
 +    if (raop && raop->httpd) {
@@ -3253,12 +3463,12 @@ index 7098fae..2ce96ee 100644
 +}
 +
  void raop_remove_hls_connections(raop_t * raop) {
-@@ -863,2 +1054,4 @@ void raop_destroy_airplay_video(raop_t *raop, int id) {
+@@ -863,2 +1096,4 @@ void raop_destroy_airplay_video(raop_t *raop, int id) {
      assert (id < MAX_AIRPLAY_VIDEO);
 +    airplay_video_t *to_destroy[MAX_AIRPLAY_VIDEO] = {NULL};
 +    MUTEX_LOCK(raop->video_mutex);
      for (int i = 0; i < MAX_AIRPLAY_VIDEO; i++) {
-@@ -868,6 +1061,15 @@ void raop_destroy_airplay_video(raop_t *raop, int id) {
+@@ -868,6 +1103,15 @@ void raop_destroy_airplay_video(raop_t *raop, int id) {
          if (raop->airplay_video[i]) {
 -            airplay_video_destroy(raop->airplay_video[i]);
 +            to_destroy[i] = raop->airplay_video[i];
@@ -3275,7 +3485,7 @@ index 7098fae..2ce96ee 100644
 +                raop->active_hls_remotelen = 0;
 +                raop->active_hls_zone_id = 0;
              }
-@@ -875,2 +1077,19 @@ void raop_destroy_airplay_video(raop_t *raop, int id) {
+@@ -875,2 +1119,19 @@ void raop_destroy_airplay_video(raop_t *raop, int id) {
      }
 +    if (id < 0) {
 +        raop->current_video = -1;
@@ -3295,14 +3505,14 @@ index 7098fae..2ce96ee 100644
 +        }
 +    }
  }
-@@ -879,3 +1098,5 @@ void raop_handle_eos(raop_t *raop) {
+@@ -879,3 +1140,5 @@ void raop_handle_eos(raop_t *raop) {
      int id = raop->current_video;
 -    assert (id >= 0);
 +    if (id < 0) {
 +        return;
 +    }
      raop_destroy_airplay_video(raop, id);
-@@ -886,2 +1107,25 @@ void raop_handle_eos(raop_t *raop) {
+@@ -886,2 +1149,25 @@ void raop_handle_eos(raop_t *raop) {
 
 +void raop_handle_eos_for_gen(raop_t *raop, uint64_t expected_video_gen) {
 +    if (!raop || expected_video_gen == 0) {
@@ -3329,7 +3539,7 @@ index 7098fae..2ce96ee 100644
 +
  uint64_t get_local_time() {
 diff --git a/lib/raop.h b/lib/raop.h
-index d654d0f..9abdf79 100644
+index d654d0f..47bfc8e 100644
 --- a/lib/raop.h
 +++ b/lib/raop.h
 @@ -24,2 +24,3 @@
@@ -3340,14 +3550,16 @@ index d654d0f..9abdf79 100644
      /* for HLS video player controls */
 +    void  (*on_video_play_accepted) (void *cls);
      void  (*on_video_play) (void *cls, const char *location, const float start_position);
-@@ -112,2 +114,6 @@ struct raop_callbacks_s {
+@@ -112,2 +114,8 @@ struct raop_callbacks_s {
      float  (*on_video_playlist_remove) (void *cls);
 +    void  (*conn_reset_for_gen) (void *cls, int reason, uint64_t mirror_gen);
 +    void  (*video_reset_for_gen) (void *cls, reset_type_t reset_type, uint64_t mirror_gen);
 +    int   (*video_set_codec_for_gen)(void *cls, video_codec_t codec, uint64_t mirror_gen);
 +    int   (*on_mirror_setup) (void *cls);
++    int   (*on_raop_client_admitted) (void *cls, uint64_t conn_seq);
++    void  (*on_raop_conn_closed) (void *cls, uint64_t conn_seq);
  };
-@@ -141,2 +147,15 @@ RAOP_API void raop_destroy(raop_t *raop);
+@@ -141,2 +149,15 @@ RAOP_API void raop_destroy(raop_t *raop);
  RAOP_API void raop_remove_known_connections(raop_t * raop);
 +typedef int (*raop_drop_cb_t)(void *opaque, uint64_t expected_epoch, int phase);
 +RAOP_API int raop_stop_httpd_if(raop_t *raop, uint64_t expected_epoch, raop_drop_cb_t cb, void *opaque);
@@ -3364,7 +3576,7 @@ index d654d0f..9abdf79 100644
 +RAOP_API void raop_handle_eos_for_gen(raop_t *raop, uint64_t expected_video_gen);
  RAOP_API void raop_remove_hls_connections(raop_t * raop);
 diff --git a/lib/raop_handlers.h b/lib/raop_handlers.h
-index 5037e68..f725153 100644
+index 5037e68..6a04cc7 100644
 --- a/lib/raop_handlers.h
 +++ b/lib/raop_handlers.h
 @@ -141,3 +141,3 @@ raop_handler_info(raop_conn_t *conn,
@@ -3377,23 +3589,32 @@ index 5037e68..f725153 100644
 -    plist_t model_node = plist_new_string(GLOBAL_MODEL);
 +    plist_t model_node = plist_new_string(QUACK_AIRPLAY_MODEL);
      plist_dict_set_item(res_node, "model", model_node);
-@@ -759,2 +759,8 @@ raop_handler_setup(raop_conn_t *conn,
+@@ -759,2 +759,10 @@ raop_handler_setup(raop_conn_t *conn,
          }
++        bool was_admitted = conn->client_admitted;
 +        conn->client_admitted = admit_client;
 +        if (!admit_client) {
 +            conn->have_active_remote = false;
 +            conn->active_remote[0] = '\0';
 +            conn->dacp_id[0] = '\0';
++            conn->deferred_for_hls = false;
 +        }
          if (admit_client && deviceID && name && raop->callbacks.register_client) {
-@@ -776,2 +782,4 @@ raop_handler_setup(raop_conn_t *conn,
+@@ -776,2 +784,4 @@ raop_handler_setup(raop_conn_t *conn,
              /* client is not authorized to connect */
 +            http_response_set_disconnect(response, 1);
 +            httpd_retire_connection(raop->httpd, (void *) conn);
              plist_free(res_root_node);
-@@ -780,2 +788,60 @@ raop_handler_setup(raop_conn_t *conn,
+@@ -780,2 +790,72 @@ raop_handler_setup(raop_conn_t *conn,
          }
-+        conn->have_active_remote = false;
++        raop->active_raop_conn_seq = conn->conn_seq;
++        conn->deferred_for_hls = (raop->callbacks.on_raop_client_admitted &&
++                                  raop->callbacks.on_raop_client_admitted(raop->callbacks.cls, conn->conn_seq) != 0);
++        if (was_admitted) {
++            conn->have_active_remote = false;
++            conn->active_remote[0] = '\0';
++            conn->dacp_id[0] = '\0';
++        }
 +        {
 +            const char *active_remote = http_request_get_header(request, "Active-Remote");
 +            if (active_remote && active_remote[0] != '\0') {
@@ -3404,12 +3625,13 @@ index 5037e68..f725153 100644
 +                snprintf(conn->dacp_id, sizeof(conn->dacp_id), "%s", dacp_id);
 +            }
 +        }
++        raop_maybe_export_dacp(conn);
 +
-+        raop->active_raop_conn_seq = conn->conn_seq;
 +        if (httpd_nohold(raop->httpd)) {
 +            raop_conn_t *to_retire[16];
 +            int n_retire = 0;
 +            bool had_stream = false;
++            bool other_had_audio = false;
 +            raop_conn_t *other = NULL;
 +            for (int idx = 1; (other = (raop_conn_t *) httpd_get_connection_by_type(raop->httpd, CONNECTION_TYPE_RAOP, idx)) != NULL; idx++) {
 +                if (other == conn) {
@@ -3427,6 +3649,9 @@ index 5037e68..f725153 100644
 +                if (other->raop_rtp) {
 +                    if (raop_rtp_is_running(other->raop_rtp)) {
 +                        had_stream = true;
++                        if (!other->superseded_by_hls && !other->deferred_for_hls) {
++                            other_had_audio = true;
++                        }
 +                    }
 +                    raop_rtp_stop(other->raop_rtp);
 +                }
@@ -3441,18 +3666,19 @@ index 5037e68..f725153 100644
 +            for (int i = 0; i < n_retire; i++) {
 +                httpd_retire_connection(raop->httpd, (void *) to_retire[i]);
 +            }
-+            if (had_stream && raop->callbacks.video_reset) {
-+                bool hls_active = false;
-+                MUTEX_LOCK(raop->video_mutex);
-+                hls_active = (raop->active_hls_session_id[0] != '\0');
-+                MUTEX_UNLOCK(raop->video_mutex);
-+                if (!hls_active) {
-+                    raop->callbacks.video_reset(raop->callbacks.cls, RESET_TYPE_NOHOLD);
-+                }
++            bool hls_active = false;
++            MUTEX_LOCK(raop->video_mutex);
++            hls_active = (raop->active_hls_session_id[0] != '\0');
++            MUTEX_UNLOCK(raop->video_mutex);
++            if (other_had_audio && !hls_active && raop->callbacks.audio_stop_coverart_rendering) {
++                raop->callbacks.audio_stop_coverart_rendering(raop->callbacks.cls);
++            }
++            if (had_stream && !hls_active && raop->callbacks.video_reset) {
++                raop->callbacks.video_reset(raop->callbacks.cls, RESET_TYPE_NOHOLD);
 +            }
 +        }
 
-@@ -906,5 +972,22 @@ raop_handler_setup(raop_conn_t *conn,
+@@ -906,5 +986,26 @@ raop_handler_setup(raop_conn_t *conn,
 
 -        conn->raop_ntp = NULL;
 -        conn->raop_rtp = NULL;
@@ -3470,15 +3696,19 @@ index 5037e68..f725153 100644
 +            }
 +        }
 +        if (conn->raop_rtp) {
++            bool audio_was_running = (raop_rtp_is_running(conn->raop_rtp) != 0);
 +            raop_rtp_destroy(conn->raop_rtp);
 +            conn->raop_rtp = NULL;
++            if (audio_was_running) {
++                raop_stop_audio_output_if_owner(raop, conn);
++            }
 +        }
 +        if (conn->raop_ntp) {
 +            raop_ntp_destroy(conn->raop_ntp);
 +            conn->raop_ntp = NULL;
 +        }
          char remote[40] = { 0 };
-@@ -941,5 +1024,6 @@ raop_handler_setup(raop_conn_t *conn,
+@@ -941,5 +1042,6 @@ raop_handler_setup(raop_conn_t *conn,
          plist_t res_streams_node = plist_new_array();
 +        bool setup_failed = false;
 
@@ -3486,54 +3716,58 @@ index 5037e68..f725153 100644
 -        for (int i = 0; i < count; i++) {
 +        for (int i = 0; i < count && !setup_failed; i++) {
              plist_t req_stream_node = plist_array_get_item(req_streams_node, i);
-@@ -953,3 +1037,2 @@ raop_handler_setup(raop_conn_t *conn,
+@@ -953,3 +1055,2 @@ raop_handler_setup(raop_conn_t *conn,
                  // Mirroring
 -                raop_destroy_airplay_video(raop, -1);  //cleanup any hls data still present when mirror video starts
                  unsigned short dport = raop->mirror_data_lport;
-@@ -962,8 +1045,40 @@ raop_handler_setup(raop_conn_t *conn,
+@@ -962,4 +1063,38 @@ raop_handler_setup(raop_conn_t *conn,
                  if (conn->raop_rtp_mirror) {
++                    bool prev_mirror_was_current = false;
 +                    raop_rtp_mirror_stop(conn->raop_rtp_mirror);
 +                    if (conn->mirror_gen != 0) {
-+                        raop_clear_mirror_gen_if_current(raop, conn->mirror_gen);
++                        prev_mirror_was_current = raop_clear_mirror_gen_if_current(raop, conn->mirror_gen);
 +                        conn->mirror_gen = 0;
 +                    }
-+                    if (raop->callbacks.on_mirror_setup &&
-+                        raop->callbacks.on_mirror_setup(raop->callbacks.cls) != 0) {
-+                        http_response_init(response, "RTSP/1.0", 500, "Internal Server Error");
-+                        http_response_set_disconnect(response, 1);
-+                        setup_failed = true;
-+                        break;
-+                    }
-+                    raop_destroy_airplay_video(raop, -1);  //cleanup any hls data still present when mirror video starts
                      raop_rtp_mirror_init_aes(conn->raop_rtp_mirror, &stream_connection_id);
 -                    raop_rtp_mirror_start(conn->raop_rtp_mirror, &dport, raop->clientFPSdata);
--                    logger_log(raop->logger, LOGGER_DEBUG, "Mirroring initialized successfully");
-+                    conn->mirror_gen = raop_begin_mirror_gen(raop);
-+                    conn->had_mirror = true;
-+                    conn->superseded_by_hls = false;
-+                    conn->bound_hls_session_id[0] = '\0';
-+                    raop_rtp_mirror_bind_raop(conn->raop_rtp_mirror, raop, conn->mirror_gen);
-+                    if (raop_rtp_mirror_start(conn->raop_rtp_mirror, &dport, raop->clientFPSdata) != 0) {
-+                        bool cleared = raop_clear_mirror_gen_if_current(raop, conn->mirror_gen);
-+                        conn->mirror_gen = 0;
++                    if (raop_rtp_mirror_start_paused(conn->raop_rtp_mirror, &dport, raop->clientFPSdata) != 0) {
++                        logger_log(raop->logger, LOGGER_ERR, "Failed to start RAOP mirror RTP listener/thread");
 +                        http_response_init(response, "RTSP/1.0", 500, "Internal Server Error");
 +                        http_response_set_disconnect(response, 1);
-+                        if (cleared && raop->callbacks.video_reset) {
++                        if (prev_mirror_was_current && raop->callbacks.video_reset) {
 +                            raop->callbacks.video_reset(raop->callbacks.cls, RESET_TYPE_RTP_SHUTDOWN);
 +                        }
 +                        setup_failed = true;
 +                        break;
-+                    } else {
-+                        logger_log(raop->logger, LOGGER_DEBUG, "Mirroring initialized successfully");
 +                    }
-                 } else {
++                    if (raop->callbacks.on_mirror_setup &&
++                        raop->callbacks.on_mirror_setup(raop->callbacks.cls) != 0) {
++                        raop_rtp_mirror_stop(conn->raop_rtp_mirror);
++                        http_response_init(response, "RTSP/1.0", 500, "Internal Server Error");
++                        http_response_set_disconnect(response, 1);
++                        if (prev_mirror_was_current && raop->callbacks.video_reset) {
++                            raop->callbacks.video_reset(raop->callbacks.cls, RESET_TYPE_RTP_SHUTDOWN);
++                        }
++                        setup_failed = true;
++                        break;
++                    }
++                    raop_destroy_airplay_video(raop, -1);  //cleanup any hls data still present when mirror video starts
++                    conn->mirror_gen = raop_begin_mirror_gen(raop);
++                    conn->had_mirror = true;
++                    conn->superseded_by_hls = false;
++                    conn->deferred_for_hls = false;
++                    conn->bound_hls_session_id[0] = '\0';
++                    raop_maybe_export_dacp(conn);
++                    raop_rtp_mirror_activate(conn->raop_rtp_mirror, raop, conn->mirror_gen);
+                     logger_log(raop->logger, LOGGER_DEBUG, "Mirroring initialized successfully");
+@@ -967,3 +1102,6 @@ raop_handler_setup(raop_conn_t *conn,
                      logger_log(raop->logger, LOGGER_ERR, "Mirroring not initialized at SETUP, playing will fail!");
 +                    http_response_init(response, "RTSP/1.0", 500, "Internal Server Error");
                      http_response_set_disconnect(response, 1);
 +                    setup_failed = true;
 +                    break;
                  }
-@@ -995,38 +1110,47 @@ raop_handler_setup(raop_conn_t *conn,
+@@ -995,38 +1133,53 @@ raop_handler_setup(raop_conn_t *conn,
 
 -                if (raop->callbacks.audio_get_format) {
 -                    /* get additional audio format parameters  */
@@ -3565,9 +3799,13 @@ index 5037e68..f725153 100644
 -                    } else {
 -                        usingScreen = false;
 +                if (conn->raop_rtp) {
++                    bool prev_audio_running = (raop_rtp_is_running(conn->raop_rtp) != 0);
 +                    raop_rtp_stop(conn->raop_rtp);
 +                    if (raop_rtp_start_audio(conn->raop_rtp, &remote_cport, &cport, &dport, &ct, &sr) != 0) {
 +                        logger_log(raop->logger, LOGGER_ERR, "Failed to start RAOP audio RTP thread/sockets");
++                        if (prev_audio_running) {
++                            raop_stop_audio_output_if_owner(raop, conn);
++                        }
 +                        http_response_init(response, "RTSP/1.0", 500, "Internal Server Error");
 +                        http_response_set_disconnect(response, 1);
 +                        setup_failed = true;
@@ -3575,7 +3813,9 @@ index 5037e68..f725153 100644
                      }
 +                    raop_cancel_pending_hls(raop);
 +                    conn->superseded_by_hls = false;
++                    conn->deferred_for_hls = false;
 +                    conn->bound_hls_session_id[0] = '\0';
++                    raop_maybe_export_dacp(conn);
 +                    if (raop->callbacks.audio_get_format) {
 +                        /* get additional audio format parameters  */
 +                        uint64_t audioFormat = 0;
@@ -3614,14 +3854,14 @@ index 5037e68..f725153 100644
 +                        raop->callbacks.audio_get_format(raop->callbacks.cls, &ct, &spf, &usingScreen, &isMedia, &audioFormat);
 +                    }
                      logger_log(raop->logger, LOGGER_DEBUG, "RAOP initialized success");
-@@ -1034,3 +1158,6 @@ raop_handler_setup(raop_conn_t *conn,
+@@ -1034,3 +1187,6 @@ raop_handler_setup(raop_conn_t *conn,
                      logger_log(raop->logger, LOGGER_ERR, "RAOP not initialized at SETUP, playing will fail!");
 +                    http_response_init(response, "RTSP/1.0", 500, "Internal Server Error");
                      http_response_set_disconnect(response, 1);
 +                    setup_failed = true;
 +                    break;
                  }
-@@ -1056,2 +1183,8 @@ raop_handler_setup(raop_conn_t *conn,
+@@ -1056,2 +1212,8 @@ raop_handler_setup(raop_conn_t *conn,
 
 +        if (setup_failed) {
 +            plist_free(res_streams_node);
@@ -3630,7 +3870,70 @@ index 5037e68..f725153 100644
 +            return;
 +        }
          plist_dict_set_item(res_root_node, "streams", res_streams_node);
-@@ -1282,20 +1415,35 @@ raop_handler_teardown(raop_conn_t *conn,
+@@ -1136,2 +1298,6 @@ raop_handler_set_parameter(raop_conn_t *conn,
+     }
++    bool allow_param = (conn->client_admitted &&
++                        !conn->deferred_for_hls &&
++                        !conn->superseded_by_hls &&
++                        conn->conn_seq == raop->active_raop_conn_seq);
+     data = http_request_get_data(request, &datalen);
+@@ -1145,12 +1311,31 @@ raop_handler_set_parameter(raop_conn_t *conn,
+                 sscanf(datastr+8, "%f", &vol);
+-                if (raop_rtp_is_running(conn->raop_rtp)) {
++                if (!allow_param) {
++                    logger_log(raop->logger, LOGGER_INFO, "ignoring SET_PARAMETER volume from inactive/deferred RAOP connection");
++                } else if (raop_rtp_is_running(conn->raop_rtp)) {
+                     raop_rtp_set_volume(conn->raop_rtp, vol);
+                 } else if (raop->callbacks.audio_set_volume) {
+-                    /* set volume in playbin (hls) */
+-                    raop->callbacks.audio_set_volume(raop->callbacks.cls, vol);
++                    bool allow_global_vol = true;
++                    MUTEX_LOCK(raop->video_mutex);
++                    if (raop->active_hls_session_id[0] != '\0') {
++                        allow_global_vol = (raop->has_active_hls_remote &&
++                                            conn->remotelen == raop->active_hls_remotelen &&
++                                            conn->zone_id == raop->active_hls_zone_id &&
++                                            memcmp(conn->remote, raop->active_hls_remote, (size_t) conn->remotelen) == 0 &&
++                                            conn->bound_hls_session_id[0] != '\0' &&
++                                            strcmp(conn->bound_hls_session_id, raop->active_hls_session_id) == 0);
++                    }
++                    MUTEX_UNLOCK(raop->video_mutex);
++                    if (allow_global_vol) {
++                        /* set volume in playbin (hls) */
++                        raop->callbacks.audio_set_volume(raop->callbacks.cls, vol);
++                    } else {
++                        logger_log(raop->logger, LOGGER_INFO, "ignoring SET_PARAMETER volume while unrelated HLS session owns playback");
++                    }
+                 }
+             } else if ((datalen >= 10) && !strncmp(datastr, "progress: ", 10)) {
+-                uint32_t start = 0, curr = 0, end = 0;
+-                sscanf(datastr+10, "%"PRIu32"/%"PRIu32"/%"PRIu32, &start, &curr, &end);
+-                raop_rtp_set_progress(conn->raop_rtp, start, curr, end);
++                if (allow_param) {
++                    uint32_t start = 0, curr = 0, end = 0;
++                    sscanf(datastr+10, "%"PRIu32"/%"PRIu32"/%"PRIu32, &start, &curr, &end);
++                    raop_rtp_set_progress(conn->raop_rtp, start, curr, end);
++                }
+             }
+@@ -1162,6 +1347,6 @@ raop_handler_set_parameter(raop_conn_t *conn,
+         logger_log(raop->logger, LOGGER_DEBUG, "Got image data of %d bytes", datalen);
+-        if (conn->raop_rtp) {
++        if (allow_param && conn->raop_rtp) {
+             raop_rtp_set_coverart(conn->raop_rtp, data, datalen);
+         } else {
+-            logger_log(raop->logger, LOGGER_WARNING, "RAOP not initialized at SET_PARAMETER coverart");
++            logger_log(raop->logger, LOGGER_WARNING, "RAOP not initialized/active at SET_PARAMETER coverart");
+         }
+@@ -1169,6 +1354,6 @@ raop_handler_set_parameter(raop_conn_t *conn,
+         logger_log(raop->logger, LOGGER_DEBUG, "Got metadata of %d bytes", datalen);
+-        if (conn->raop_rtp) {
++        if (allow_param && conn->raop_rtp) {
+             raop_rtp_set_metadata(conn->raop_rtp, data, datalen);
+         } else {
+-            logger_log(raop->logger, LOGGER_WARNING, "RAOP not initialized at SET_PARAMETER metadata");
++            logger_log(raop->logger, LOGGER_WARNING, "RAOP not initialized/active at SET_PARAMETER metadata");
+         }
+@@ -1282,20 +1467,36 @@ raop_handler_teardown(raop_conn_t *conn,
    
 -    if (teardown_96) {
 -        if (conn->raop_rtp) {
@@ -3649,6 +3952,7 @@ index 5037e68..f725153 100644
 +                hls_active = (raop->active_hls_session_id[0] != '\0');
 +                MUTEX_UNLOCK(raop->video_mutex);
 +                bool allow_audio_stop = (!conn->superseded_by_hls &&
++                                         !conn->deferred_for_hls &&
 +                                         conn->conn_seq == raop->active_raop_conn_seq &&
 +                                         !hls_active);
 +                /* stop any  coverart rendering */
@@ -3682,11 +3986,17 @@ index 5037e68..f725153 100644
 +                }
 +            }
          }
-@@ -1303,2 +1451,3 @@ raop_handler_teardown(raop_conn_t *conn,
+@@ -1303,16 +1504,68 @@ raop_handler_teardown(raop_conn_t *conn,
          /* Destroy our sessions */
 +        bool allow_hls_shutdown = true;
          if (conn->raop_rtp) {
-@@ -1308,11 +1457,58 @@ raop_handler_teardown(raop_conn_t *conn,
++            bool audio_was_running = (raop_rtp_is_running(conn->raop_rtp) != 0);
+             raop_rtp_destroy(conn->raop_rtp);
+             conn->raop_rtp = NULL;
++            if (audio_was_running) {
++                raop_stop_audio_output_if_owner(raop, conn);
++            }
+         }
          if (conn->raop_rtp_mirror) {
 +            uint64_t torn_mirror_gen = conn->mirror_gen;
 +            bool mirror_is_current = (torn_mirror_gen != 0 && raop_clear_mirror_gen_if_current(raop, torn_mirror_gen));
@@ -3702,12 +4012,8 @@ index 5037e68..f725153 100644
 +                /*fix for iOS >= 27 (does not send teardown_110 when mirrroring is stopped) */
 +                raop->callbacks.video_reset(raop->callbacks.cls, RESET_TYPE_RTP_SHUTDOWN);
 +            }
-         }
--        /* shut down any HLS connections */
--        int hls_count = httpd_count_connection_type(raop->httpd, CONNECTION_TYPE_HLS);
--        if (hls_count) {
--            raop->callbacks.video_reset(raop->callbacks.cls, RESET_TYPE_HLS_SHUTDOWN);
-+        if (conn->superseded_by_hls || conn->conn_seq != raop->active_raop_conn_seq) {
++        }
++        if (conn->superseded_by_hls || conn->deferred_for_hls || conn->conn_seq != raop->active_raop_conn_seq) {
 +            allow_hls_shutdown = false;
 +        }
 +        int incomplete_id = -1;
@@ -3737,7 +4043,11 @@ index 5037e68..f725153 100644
 +                conn->bound_hls_session_id[0] = '\0';
 +            }
 +            MUTEX_UNLOCK(raop->video_mutex);
-+        }
+         }
+-        /* shut down any HLS connections */
+-        int hls_count = httpd_count_connection_type(raop->httpd, CONNECTION_TYPE_HLS);
+-        if (hls_count) {
+-            raop->callbacks.video_reset(raop->callbacks.cls, RESET_TYPE_HLS_SHUTDOWN);
 +        /* shut down any active/pending HLS playback and connections */
 +        if (allow_hls_shutdown) {
 +            if (incomplete_id >= 0) {
@@ -3779,7 +4089,7 @@ index 7da009d..03be970 100644
 +        }
          pthread_cond_timedwait(&raop_ntp->wait_cond, &raop_ntp->wait_mutex, &wait_time);
 diff --git a/lib/raop_rtp.c b/lib/raop_rtp.c
-index c7b621f..124a030 100644
+index c7b621f..ddfeb96 100644
 --- a/lib/raop_rtp.c
 +++ b/lib/raop_rtp.c
 @@ -245,2 +245,10 @@ raop_rtp_init_sockets(raop_rtp_t *raop_rtp, int use_ipv6)
@@ -3823,12 +4133,23 @@ index c7b621f..124a030 100644
 -        return;
 +        return -1;
      }
-@@ -695,3 +717,3 @@ raop_rtp_start_audio(raop_rtp_t *raop_rtp,  unsigned short *control_rport, unsig
+@@ -683,2 +705,10 @@ raop_rtp_start_audio(raop_rtp_t *raop_rtp,  unsigned short *control_rport, unsig
+     raop_rtp->rtp_clock_rate = SECOND_IN_NSECS / *sr;
++    raop_rtp->rtp_sync = 0;
++    raop_rtp->client_ntp_sync = 0;
++    raop_rtp->initial_sync = false;
++    raop_rtp->ntp_start_time = 0;
++    raop_rtp->control_saddr_len = 0;
++    memset(&raop_rtp->control_saddr, 0, sizeof(raop_rtp->control_saddr));
++    raop_rtp->control_seqnum = 0;
++    raop_rtp->flush = NO_FLUSH;
+
+@@ -695,3 +725,3 @@ raop_rtp_start_audio(raop_rtp_t *raop_rtp,  unsigned short *control_rport, unsig
          MUTEX_UNLOCK(raop_rtp->run_mutex);
 -        return;
 +        return -1;
      }
-@@ -704,3 +726,19 @@ raop_rtp_start_audio(raop_rtp_t *raop_rtp,  unsigned short *control_rport, unsig
+@@ -704,3 +734,19 @@ raop_rtp_start_audio(raop_rtp_t *raop_rtp,  unsigned short *control_rport, unsig
      THREAD_CREATE(raop_rtp->thread, raop_rtp_thread_udp, raop_rtp);
 +    if (!raop_rtp->thread) {
 +        logger_log(raop_rtp->logger, LOGGER_ERR, "raop_rtp failed to create audio thread");
@@ -3848,11 +4169,27 @@ index c7b621f..124a030 100644
      MUTEX_UNLOCK(raop_rtp->run_mutex);
 +    return 0;
  }
-@@ -821,3 +859,3 @@ raop_rtp_stop(raop_rtp_t *raop_rtp)
+@@ -821,3 +867,3 @@ raop_rtp_stop(raop_rtp_t *raop_rtp)
      MUTEX_LOCK(raop_rtp->run_mutex);
 -    if (!raop_rtp->running || raop_rtp->joined) {
 +    if (raop_rtp->joined) {
          MUTEX_UNLOCK(raop_rtp->run_mutex);
+@@ -840,3 +886,3 @@ raop_rtp_stop(raop_rtp_t *raop_rtp)
+
+-    /* Flush buffer into initial state */
++    /* Flush buffer into initial state and reset stream-specific sync */
+     raop_buffer_flush(raop_rtp->buffer, -1);
+@@ -845,2 +891,10 @@ raop_rtp_stop(raop_rtp_t *raop_rtp)
+     MUTEX_LOCK(raop_rtp->run_mutex);
++    raop_rtp->rtp_sync = 0;
++    raop_rtp->client_ntp_sync = 0;
++    raop_rtp->initial_sync = false;
++    raop_rtp->ntp_start_time = 0;
++    raop_rtp->control_saddr_len = 0;
++    memset(&raop_rtp->control_saddr, 0, sizeof(raop_rtp->control_saddr));
++    raop_rtp->control_seqnum = 0;
++    raop_rtp->flush = NO_FLUSH;
+     raop_rtp->joined = 1;
 diff --git a/lib/raop_rtp.h b/lib/raop_rtp.h
 index d9f5476..4f06bda 100644
 --- a/lib/raop_rtp.h
@@ -3865,15 +4202,28 @@ index d9f5476..4f06bda 100644
 +                         unsigned short *data_lport, unsigned char *ct, unsigned int *sr);
 
 diff --git a/lib/raop_rtp_mirror.c b/lib/raop_rtp_mirror.c
-index 2efee1b..77d7ace 100644
+index 2efee1b..a9ddda0 100644
 --- a/lib/raop_rtp_mirror.c
 +++ b/lib/raop_rtp_mirror.c
-@@ -97,2 +97,4 @@ struct raop_rtp_mirror_s {
+@@ -97,4 +97,8 @@ struct raop_rtp_mirror_s {
      /* These variables only edited mutex locked */
 +    void *raop;
 +    uint64_t mirror_gen;
      int running;
-@@ -174,2 +176,12 @@ raop_rtp_mirror_init_aes(raop_rtp_mirror_t *raop_rtp_mirror, uint64_t *streamCon
+     int joined;
++    int activated;
++    cond_handle_t start_cond;
+
+@@ -162,2 +166,4 @@ raop_rtp_mirror_t *raop_rtp_mirror_init(logger_t *logger, raop_callbacks_t *call
+     raop_rtp_mirror->joined = 1;
++    raop_rtp_mirror->activated = 0;
++    raop_rtp_mirror->mirror_data_sock = -1;
+     raop_rtp_mirror->flush = NO_FLUSH;
+@@ -165,2 +171,3 @@ raop_rtp_mirror_t *raop_rtp_mirror_init(logger_t *logger, raop_callbacks_t *call
+     MUTEX_CREATE(raop_rtp_mirror->run_mutex);
++    COND_CREATE(raop_rtp_mirror->start_cond);
+     return raop_rtp_mirror;
+@@ -174,3 +181,14 @@ raop_rtp_mirror_init_aes(raop_rtp_mirror_t *raop_rtp_mirror, uint64_t *streamCon
 
 +void
 +raop_rtp_mirror_bind_raop(raop_rtp_mirror_t *raop_rtp_mirror, void *raop, uint64_t mirror_gen)
@@ -3886,15 +4236,27 @@ index 2efee1b..77d7ace 100644
 +}
 +
  #define RAOP_PACKET_LEN 32768
-@@ -184,2 +196,7 @@ raop_rtp_mirror_thread(void *arg)
++#define RAOP_MIRROR_MAX_PAYLOAD_SIZE (16 * 1024 * 1024)
+ /**
+@@ -184,2 +202,17 @@ raop_rtp_mirror_thread(void *arg)
 
 +    uint64_t mirror_gen = 0;
 +    MUTEX_LOCK(raop_rtp_mirror->run_mutex);
++    while (raop_rtp_mirror->running && !raop_rtp_mirror->activated) {
++        pthread_cond_wait(&raop_rtp_mirror->start_cond, &raop_rtp_mirror->run_mutex);
++    }
++    bool start_ok = (raop_rtp_mirror->running && raop_rtp_mirror->activated);
 +    mirror_gen = raop_rtp_mirror->mirror_gen;
++    if (!start_ok) {
++        raop_rtp_mirror->running = 0;
++    }
 +    MUTEX_UNLOCK(raop_rtp_mirror->run_mutex);
++    if (!start_ok) {
++        return 0;
++    }
 +
      int stream_fd = -1;
-@@ -226,2 +243,11 @@ raop_rtp_mirror_thread(void *arg)
+@@ -226,2 +259,11 @@ raop_rtp_mirror_thread(void *arg)
          if (stream_fd == -1) {
 +#ifndef _WIN32
 +            if (raop_rtp_mirror->mirror_data_sock < 0 ||
@@ -3906,7 +4268,7 @@ index 2efee1b..77d7ace 100644
 +            }
 +#endif
              FD_SET(raop_rtp_mirror->mirror_data_sock, &rfds);
-@@ -229,2 +255,12 @@ raop_rtp_mirror_thread(void *arg)
+@@ -229,2 +271,12 @@ raop_rtp_mirror_thread(void *arg)
          } else {
 +#ifndef _WIN32
 +            if (stream_fd < 0 || stream_fd >= FD_SETSIZE) {
@@ -3919,7 +4281,7 @@ index 2efee1b..77d7ace 100644
 +            }
 +#endif
              FD_SET(stream_fd, &rfds);
-@@ -238,2 +274,7 @@ raop_rtp_mirror_thread(void *arg)
+@@ -238,2 +290,7 @@ raop_rtp_mirror_thread(void *arg)
              int sock_err = SOCKET_GET_ERROR();
 +#ifndef _WIN32
 +            if (sock_err == EINTR) {
@@ -3927,7 +4289,7 @@ index 2efee1b..77d7ace 100644
 +            }
 +#endif
              logger_log(raop_rtp_mirror->logger, LOGGER_ERR,
-@@ -253,2 +294,7 @@ raop_rtp_mirror_thread(void *arg)
+@@ -253,2 +310,7 @@ raop_rtp_mirror_thread(void *arg)
                  int sock_err = SOCKET_GET_ERROR();
 +#ifndef _WIN32
 +                if (sock_err == SOCKET_ERRORNAME(EINTR)) {
@@ -3935,7 +4297,7 @@ index 2efee1b..77d7ace 100644
 +                }
 +#endif
                  logger_log(raop_rtp_mirror->logger, LOGGER_ERR,
-@@ -257,2 +303,12 @@ raop_rtp_mirror_thread(void *arg)
+@@ -257,2 +319,12 @@ raop_rtp_mirror_thread(void *arg)
              }
 +#ifndef _WIN32
 +            if (stream_fd >= FD_SETSIZE) {
@@ -3948,7 +4310,7 @@ index 2efee1b..77d7ace 100644
 +            }
 +#endif
 
-@@ -270,2 +326,9 @@ raop_rtp_mirror_thread(void *arg)
+@@ -270,2 +342,9 @@ raop_rtp_mirror_thread(void *arg)
              int option = 1;
 +#ifndef _WIN32
 +            if (setsockopt(stream_fd, IPPROTO_TCP, TCP_NODELAY, &option, sizeof(option)) < 0) {
@@ -3958,22 +4320,24 @@ index 2efee1b..77d7ace 100644
 +            }
 +#endif
              if (setsockopt(stream_fd, SOL_SOCKET, SO_KEEPALIVE, CAST &option, sizeof(option)) < 0) {
-@@ -313,2 +376,3 @@ raop_rtp_mirror_thread(void *arg)
+@@ -313,7 +392,10 @@ raop_rtp_mirror_thread(void *arg)
                  FD_CLR(stream_fd, &rfds);
 +                CLOSESOCKET(stream_fd);
                  stream_fd = -1;
-@@ -317,3 +381,5 @@ raop_rtp_mirror_thread(void *arg)
+-                continue;
++                break;
+             } else if (payload == NULL && ret == -1) {
                  int sock_err = SOCKET_GET_ERROR();
 -                if (sock_err == SOCKET_ERRORNAME(EAGAIN) || sock_err == SOCKET_ERRORNAME(EWOULDBLOCK)) continue; // Timeouts can happen even if the connection is fine
 +                if (sock_err == SOCKET_ERRORNAME(EAGAIN) ||
 +                    sock_err == SOCKET_ERRORNAME(EWOULDBLOCK) ||
 +                    sock_err == SOCKET_ERRORNAME(EINTR)) continue; // Timeouts/interrupts can happen even if the connection is fine
                  logger_log(raop_rtp_mirror->logger, LOGGER_ERR,
-@@ -368,4 +434,14 @@ raop_rtp_mirror_thread(void *arg)
+@@ -368,4 +450,14 @@ raop_rtp_mirror_thread(void *arg)
 
-+            if (payload_size < 0) {
++            if (payload_size < 0 || payload_size > RAOP_MIRROR_MAX_PAYLOAD_SIZE) {
 +                logger_log(raop_rtp_mirror->logger, LOGGER_ERR,
-+                           "raop_rtp_mirror invalid negative payload_size %d", payload_size);
++                           "raop_rtp_mirror invalid payload_size %d", payload_size);
 +                break;
 +            }
              if (payload == NULL) {
@@ -3985,7 +4349,7 @@ index 2efee1b..77d7ace 100644
 +                    break;
 +                }
                  readstart = 0;
-@@ -386,5 +462,7 @@ raop_rtp_mirror_thread(void *arg)
+@@ -386,5 +478,7 @@ raop_rtp_mirror_thread(void *arg)
                  int sock_err = SOCKET_GET_ERROR();
 -                if (sock_err == SOCKET_ERRORNAME(EAGAIN) || sock_err == SOCKET_ERRORNAME(EWOULDBLOCK)) continue; // Timeouts can happen even if the connection is fine
 +                if (sock_err == SOCKET_ERRORNAME(EAGAIN) ||
@@ -3995,7 +4359,159 @@ index 2efee1b..77d7ace 100644
 -                if (errno == SOCKET_ERRORNAME(ECONNRESET)) conn_reset = true;
 +                if (sock_err == SOCKET_ERRORNAME(ECONNRESET)) conn_reset = true;
                  break;
-@@ -637,3 +715,6 @@ raop_rtp_mirror_thread(void *arg)
+@@ -429,3 +523,3 @@ raop_rtp_mirror_thread(void *arg)
+
+-                if (prepend_sps_pps & (ntp_timestamp_raw != ntp_timestamp_nal)) {
++                if (prepend_sps_pps && (ntp_timestamp_raw != ntp_timestamp_nal)) {
+                         logger_log(raop_rtp_mirror->logger, LOGGER_DEBUG,
+@@ -435,2 +529,3 @@ raop_rtp_mirror_thread(void *arg)
+                         sps_pps = NULL;
++                        sps_pps_len = 0;
+                         prepend_sps_pps = false;
+@@ -438,8 +533,24 @@ raop_rtp_mirror_thread(void *arg)
+ 		
++                if (payload_size == 0) {
++                    if (prepend_sps_pps) {
++                        free(sps_pps);
++                        sps_pps = NULL;
++                        sps_pps_len = 0;
++                        prepend_sps_pps = false;
++                    }
++                    logger_log(raop_rtp_mirror->logger, LOGGER_DEBUG,
++                               "raop_rtp_mirror ignoring empty type 0x00 video packet");
++                    break;
++                }
+                 if (prepend_sps_pps) {
+                     assert(sps_pps);
+-                    payload_out = (unsigned char*) malloc(payload_size + sps_pps_len);
++                    payload_out = (unsigned char*) malloc((size_t) payload_size + (size_t) sps_pps_len);
+                     if (!payload_out) {
+-                        printf("Memory allocation failed (payload_out)\n");
+-                        exit(1);
++                        logger_log(raop_rtp_mirror->logger, LOGGER_ERR,
++                                   "raop_rtp_mirror failed to allocate video payload buffer");
++                        free(sps_pps);
++                        sps_pps = NULL;
++                        sps_pps_len = 0;
++                        prepend_sps_pps = false;
++                        break;
+                     }
+@@ -450,3 +561,8 @@ raop_rtp_mirror_thread(void *arg)
+                 } else {
+-                    payload_out = (unsigned char*)  malloc(payload_size);
++                    payload_out = (unsigned char*) malloc((size_t) payload_size);
++                    if (!payload_out) {
++                        logger_log(raop_rtp_mirror->logger, LOGGER_ERR,
++                                   "raop_rtp_mirror failed to allocate video payload buffer");
++                        break;
++                    }
+                     payload_decrypted = payload_out;
+@@ -462,7 +578,9 @@ raop_rtp_mirror_thread(void *arg)
+                 while (nalu_size < payload_size) {
+-                    int nc_len = byteutils_get_int_be(payload_decrypted, nalu_size);
+-                    /* nc_len is read from the payload, so it is only a
+-                     * length if the unit it claims fits in what is left. */
+-                    if (nc_len < 0 || nalu_size + 4 > payload_size ||
+-                        nc_len > payload_size - nalu_size - 4) {
++                    /* Verify 4-byte length header and non-empty NAL body fit before reading. */
++                    if (payload_size - nalu_size < 4) {
++                        valid_data = false;
++                        break;
++                    }
++                    uint32_t raw_nc_len = byteutils_get_int_be(payload_decrypted, nalu_size);
++                    if (raw_nc_len == 0 || raw_nc_len > (uint32_t) (payload_size - nalu_size - 4)) {
+                         valid_data = false;
+@@ -470,2 +588,3 @@ raop_rtp_mirror_thread(void *arg)
+                     }
++                    int nc_len = (int) raw_nc_len;
+                     memcpy(payload_decrypted + nalu_size, nal_start_code, 4);
+@@ -618,2 +737,8 @@ raop_rtp_mirror_thread(void *arg)
+
++                if (sps_pps) {
++                    free(sps_pps);
++                    sps_pps = NULL;
++                }
++                sps_pps_len = 0;
++                prepend_sps_pps = false;
+                 if (payload_size == 0) {
+@@ -625,5 +750,6 @@ raop_rtp_mirror_thread(void *arg)
+                 }
+-                if (sps_pps) {
+-                    free(sps_pps);
+-                    sps_pps = NULL;
++                if (payload_size < 8) {
++                    logger_log(raop_rtp_mirror->logger, LOGGER_ERR,
++                               "raop_rtp_mirror: truncated type 0x01 codec packet (payload_size=%d < 8)", payload_size);
++                    break;
+                 }
+@@ -633,3 +759,65 @@ raop_rtp_mirror_thread(void *arg)
+                 if (!memcmp(payload + 4, hvc1, 4)) {
+-                    /* hvc1 HECV detected */
++                    /* Validate entire HEVC VPS/SPS/PPS layout before mutating codec state or reading. */
++                    unsigned char vps_start_code[] = { 0xa0, 0x00, 0x01, 0x00 };
++                    unsigned char sps_start_code[] = { 0xa1, 0x00, 0x01, 0x00 };
++                    unsigned char pps_start_code[] = { 0xa2, 0x00, 0x01, 0x00 };
++
++                    size_t off = 0x75;
++                    if ((size_t) payload_size < off + 5 || memcmp(payload + off, vps_start_code, 4)) {
++                        logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "non-conforming HEVC VPS/SPS/PPS payload (VPS)");
++                        if (codec != VIDEO_CODEC_UNKNOWN && raop_rtp_mirror->callbacks.video_pause) {
++                            raop_rtp_mirror->callbacks.video_pause(raop_rtp_mirror->callbacks.cls);
++                        }
++                        break;
++                    }
++                    uint16_t vps_size = byteutils_get_short_be(payload, (int) off + 3);
++                    off += 5;
++                    if (vps_size == 0 || (size_t) payload_size - off < (size_t) vps_size) {
++                        logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "truncated HEVC VPS parameter set (%u bytes)", (unsigned int) vps_size);
++                        if (codec != VIDEO_CODEC_UNKNOWN && raop_rtp_mirror->callbacks.video_pause) {
++                            raop_rtp_mirror->callbacks.video_pause(raop_rtp_mirror->callbacks.cls);
++                        }
++                        break;
++                    }
++                    unsigned char *vps = payload + off;
++                    off += vps_size;
++
++                    if ((size_t) payload_size - off < 5 || memcmp(payload + off, sps_start_code, 4)) {
++                        logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "non-conforming HEVC VPS/SPS/PPS payload (SPS)");
++                        if (codec != VIDEO_CODEC_UNKNOWN && raop_rtp_mirror->callbacks.video_pause) {
++                            raop_rtp_mirror->callbacks.video_pause(raop_rtp_mirror->callbacks.cls);
++                        }
++                        break;
++                    }
++                    uint16_t sps_size = byteutils_get_short_be(payload, (int) off + 3);
++                    off += 5;
++                    if (sps_size == 0 || (size_t) payload_size - off < (size_t) sps_size) {
++                        logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "truncated HEVC SPS parameter set (%u bytes)", (unsigned int) sps_size);
++                        if (codec != VIDEO_CODEC_UNKNOWN && raop_rtp_mirror->callbacks.video_pause) {
++                            raop_rtp_mirror->callbacks.video_pause(raop_rtp_mirror->callbacks.cls);
++                        }
++                        break;
++                    }
++                    unsigned char *sps = payload + off;
++                    off += sps_size;
++
++                    if ((size_t) payload_size - off < 5 || memcmp(payload + off, pps_start_code, 4)) {
++                        logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "non-conforming HEVC VPS/SPS/PPS payload (PPS)");
++                        if (codec != VIDEO_CODEC_UNKNOWN && raop_rtp_mirror->callbacks.video_pause) {
++                            raop_rtp_mirror->callbacks.video_pause(raop_rtp_mirror->callbacks.cls);
++                        }
++                        break;
++                    }
++                    uint16_t pps_size = byteutils_get_short_be(payload, (int) off + 3);
++                    off += 5;
++                    if (pps_size == 0 || (size_t) payload_size - off < (size_t) pps_size) {
++                        logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "truncated HEVC PPS parameter set (%u bytes)", (unsigned int) pps_size);
++                        if (codec != VIDEO_CODEC_UNKNOWN && raop_rtp_mirror->callbacks.video_pause) {
++                            raop_rtp_mirror->callbacks.video_pause(raop_rtp_mirror->callbacks.cls);
++                        }
++                        break;
++                    }
++                    unsigned char *pps = payload + off;
++
++                    /* hvc1 HEVC detected */
+                     if (codec == VIDEO_CODEC_UNKNOWN) {
+@@ -637,3 +825,6 @@ raop_rtp_mirror_thread(void *arg)
                          h265_video = true;
 -                        if (raop_rtp_mirror->callbacks.video_set_codec(raop_rtp_mirror->callbacks.cls, codec) < 0) {
 +                        int codec_ret = raop_rtp_mirror->callbacks.video_set_codec_for_gen
@@ -4003,7 +4519,101 @@ index 2efee1b..77d7ace 100644
 +                            : raop_rtp_mirror->callbacks.video_set_codec(raop_rtp_mirror->callbacks.cls, codec);
 +                        if (codec_ret < 0) {
                              logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "failed to set video codec as H265 ");
-@@ -716,3 +797,6 @@ raop_rtp_mirror_thread(void *arg)
+@@ -649,47 +840,11 @@ raop_rtp_mirror_thread(void *arg)
+                     }
+-                    unsigned char vps_start_code[] = { 0xa0, 0x00, 0x01, 0x00 };
+-                    unsigned char sps_start_code[] = { 0xa1, 0x00, 0x01, 0x00 };
+-                    unsigned char pps_start_code[] = { 0xa2, 0x00, 0x01, 0x00 };
+-
+-                    unsigned char * ptr = payload + 0x75;
+- 
+-                    if (memcmp(ptr, vps_start_code, 4)) {
+-                        logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "non-conforming HEVC VPS/SPS/PPS payload (VPS)");
+-                        raop_rtp_mirror->callbacks.video_pause(raop_rtp_mirror->callbacks.cls);
+-                        break;
+-                    }
+-                    short vps_size = byteutils_get_short_be(ptr, 3);
+-                    ptr += 5;
+-                    unsigned char *vps = ptr;
+                     if (logger_debug) {
+                         char *str = utils_data_to_string(vps, vps_size, 16);
+-                        logger_log(raop_rtp_mirror->logger, LOGGER_INFO, "h265 vps size %d\n%s",vps_size, str);
++                        logger_log(raop_rtp_mirror->logger, LOGGER_INFO, "h265 vps size %d\n%s", (int) vps_size, str);
+                         free(str);
+-                    }
+-                    ptr += vps_size;
+-                    if (memcmp(ptr, sps_start_code, 4)) {
+-                        logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "non-conforming HEVC VPS/SPS/PPS payload (SPS)");
+-                        raop_rtp_mirror->callbacks.video_pause(raop_rtp_mirror->callbacks.cls);
+-                        break;
+-                    }
+-                    short sps_size = byteutils_get_short_be(ptr, 3);
+-                    ptr += 5;
+-                    unsigned char *sps = ptr;
+-                    if (logger_debug) {
+-                        char *str = utils_data_to_string(sps, sps_size, 16);
+-                        logger_log(raop_rtp_mirror->logger, LOGGER_INFO, "h265 sps size %d\n%s",vps_size, str);
++                        str = utils_data_to_string(sps, sps_size, 16);
++                        logger_log(raop_rtp_mirror->logger, LOGGER_INFO, "h265 sps size %d\n%s", (int) sps_size, str);
+                         free(str);
+-                    }
+-                    ptr += sps_size;
+-                    if (memcmp(ptr, pps_start_code, 4)) {
+-                       logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "non-conforming HEVC VPS/SPS/PPS payload (PPS)");			
+-                        raop_rtp_mirror->callbacks.video_pause(raop_rtp_mirror->callbacks.cls);
+-                        break;
+-                    }
+-                    short pps_size = byteutils_get_short_be(ptr, 3);
+-                    ptr += 5;
+-                    unsigned char *pps = ptr;
+-                    if (logger_debug) {
+-                        char *str = utils_data_to_string(pps, pps_size, 16);
+-                        logger_log(raop_rtp_mirror->logger, LOGGER_INFO, "h265 pps size %d\n%s",pps_size, str);
++                        str = utils_data_to_string(pps, pps_size, 16);
++                        logger_log(raop_rtp_mirror->logger, LOGGER_INFO, "h265 pps size %d\n%s", (int) pps_size, str);
+                         free(str);
+@@ -697,6 +852,10 @@ raop_rtp_mirror_thread(void *arg)
+
+-                    sps_pps_len = vps_size + sps_size + pps_size + 12;
+-                    sps_pps = (unsigned char*) malloc(sps_pps_len);
+-                    assert(sps_pps);
+-                    ptr = sps_pps;
++                    sps_pps_len = (int) vps_size + (int) sps_size + (int) pps_size + 12;
++                    sps_pps = (unsigned char*) malloc((size_t) sps_pps_len);
++                    if (!sps_pps) {
++                        logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "raop_rtp_mirror failed to allocate HEVC sps_pps buffer");
++                        sps_pps_len = 0;
++                        break;
++                    }
++                    unsigned char *ptr = sps_pps;
+                     memcpy(ptr, nal_start_code, 4);
+@@ -713,2 +872,25 @@ raop_rtp_mirror_thread(void *arg)
+                 } else {
++                    /* Validate entire H.264 AVCC SPS/PPS layout before mutating codec state or reading. */
++                    if (payload_size < 11) {
++                        logger_log(raop_rtp_mirror->logger, LOGGER_ERR,
++                                   "raop_rtp_mirror: truncated H264 SPS/PPS payload (%d < 11)", payload_size);
++                        break;
++                    }
++                    uint16_t sps_size = byteutils_get_short_be(payload, 6);
++                    if (sps_size == 0 || (int) sps_size > payload_size - 11) {
++                        logger_log(raop_rtp_mirror->logger, LOGGER_ERR,
++                                   "raop_rtp_mirror: invalid H264 SPS length %u for payload_size %d",
++                                   (unsigned int) sps_size, payload_size);
++                        break;
++                    }
++                    unsigned char *sequence_parameter_set = payload + 8;
++                    uint16_t pps_size = byteutils_get_short_be(payload, (int) sps_size + 9);
++                    if (pps_size == 0 || (int) pps_size > payload_size - (int) sps_size - 11) {
++                        logger_log(raop_rtp_mirror->logger, LOGGER_ERR,
++                                   "raop_rtp_mirror: invalid H264 PPS length %u (sps=%u, payload_size=%d)",
++                                   (unsigned int) pps_size, (unsigned int) sps_size, payload_size);
++                        break;
++                    }
++                    unsigned char *picture_parameter_set = payload + (int) sps_size + 11;
++
+                     if (codec == VIDEO_CODEC_UNKNOWN) {
+@@ -716,3 +898,6 @@ raop_rtp_mirror_thread(void *arg)
                          h265_video = false;
 -                        if (raop_rtp_mirror->callbacks.video_set_codec(raop_rtp_mirror->callbacks.cls, codec) < 0) {
 +                        int codec_ret = raop_rtp_mirror->callbacks.video_set_codec_for_gen
@@ -4011,7 +4621,60 @@ index 2efee1b..77d7ace 100644
 +                            : raop_rtp_mirror->callbacks.video_set_codec(raop_rtp_mirror->callbacks.cls, codec);
 +                        if (codec_ret < 0) {
                              logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "failed to set video codec as H264 ");
-@@ -814,6 +898,11 @@ raop_rtp_mirror_thread(void *arg)
+@@ -728,6 +913,2 @@ raop_rtp_mirror_thread(void *arg)
+                     }
+-                    short sps_size = byteutils_get_short_be(payload,6);
+-                    unsigned char *sequence_parameter_set = payload + 8;
+-                    short pps_size = byteutils_get_short_be(payload, sps_size + 9);
+-                    unsigned char *picture_parameter_set = payload + sps_size + 11;
+                     int data_size = 6;
+@@ -735,7 +916,7 @@ raop_rtp_mirror_thread(void *arg)
+                         char *str = utils_data_to_string(payload, data_size, 16);
+-                        logger_log(raop_rtp_mirror->logger, LOGGER_INFO, "raop_rtp_mirror: SPS+PPS header size = %d", data_size);		
++                        logger_log(raop_rtp_mirror->logger, LOGGER_INFO, "raop_rtp_mirror: SPS+PPS header size = %d", data_size);
+                         logger_log(raop_rtp_mirror->logger, LOGGER_INFO, "raop_rtp_mirror h264 SPS+PPS header:\n%s", str);
+                         free(str);
+-                        str = utils_data_to_string(sequence_parameter_set, sps_size,16);
+-                        logger_log(raop_rtp_mirror->logger, LOGGER_INFO, "raop_rtp_mirror SPS NAL size = %d",  sps_size);		
++                        str = utils_data_to_string(sequence_parameter_set, sps_size, 16);
++                        logger_log(raop_rtp_mirror->logger, LOGGER_INFO, "raop_rtp_mirror SPS NAL size = %d", (int) sps_size);
+                         logger_log(raop_rtp_mirror->logger, LOGGER_INFO, "raop_rtp_mirror h264 Sequence Parameter Set:\n%s", str);
+@@ -743,7 +924,7 @@ raop_rtp_mirror_thread(void *arg)
+                         str = utils_data_to_string(picture_parameter_set, pps_size, 16);
+-                        logger_log(raop_rtp_mirror->logger, LOGGER_INFO, "raop_rtp_mirror PPS NAL size = %d", pps_size);
+-                        logger_log(raop_rtp_mirror->logger, LOGGER_INFO, "raop_rtp_mirror h264 Picture Parameter Set:\n%s", str);
++                        logger_log(raop_rtp_mirror->logger, LOGGER_INFO, "raop_rtp_mirror PPS NAL size = %d", (int) pps_size);
++                        logger_log(raop_rtp_mirror->logger, LOGGER_INFO, "raop_rtp_mirror h264 Picture Parameter Set :\n%s", str);
+                         free(str);
+                     }
+-                    data_size = payload_size - sps_size - pps_size - 11; 
++                    data_size = payload_size - (int) sps_size - (int) pps_size - 11;
+                     if (data_size > 0 && logger_debug) {
+@@ -753,4 +934,2 @@ raop_rtp_mirror_thread(void *arg)
+                         free(str);
+-                    } else if (data_size < 0) {
+-                        logger_log(raop_rtp_mirror->logger, LOGGER_ERR, " pps_sps error: packet remainder size = %d < 0", data_size);
+                     }
+@@ -758,9 +937,13 @@ raop_rtp_mirror_thread(void *arg)
+                     // Copy the sps and pps into a buffer to prepend to the next NAL unit.
+-                    sps_pps_len = sps_size + pps_size + 8;
+-                    sps_pps = (unsigned char*) malloc(sps_pps_len);
+-                    assert(sps_pps);
++                    sps_pps_len = (int) sps_size + (int) pps_size + 8;
++                    sps_pps = (unsigned char*) malloc((size_t) sps_pps_len);
++                    if (!sps_pps) {
++                        logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "raop_rtp_mirror failed to allocate H264 sps_pps buffer");
++                        sps_pps_len = 0;
++                        break;
++                    }
+                     memcpy(sps_pps, nal_start_code, 4);
+                     memcpy(sps_pps + 4, sequence_parameter_set, sps_size);
+-                    memcpy(sps_pps + sps_size + 4, nal_start_code, 4); 
+-                    memcpy(sps_pps + sps_size + 8, payload + sps_size + 11, pps_size);
++                    memcpy(sps_pps + sps_size + 4, nal_start_code, 4);
++                    memcpy(sps_pps + sps_size + 8, picture_parameter_set, pps_size);
+                 }
+@@ -814,6 +997,11 @@ raop_rtp_mirror_thread(void *arg)
                          plist_from_bin((char *) payload, plist_size, &root_node);
 -                        if (raop_rtp_mirror->show_client_FPS_data) {
 -                            plist_to_xml(root_node, &plist_xml, &plist_len);
@@ -4027,7 +4690,12 @@ index 2efee1b..77d7ace 100644
 +                            }
 +                            plist_free(root_node);
                          }
-@@ -837,2 +926,7 @@ raop_rtp_mirror_thread(void *arg)
+@@ -832,3 +1020,3 @@ raop_rtp_mirror_thread(void *arg)
+             readstart = 0;
+-            if (unsupported_codec) {
++            if (conn_reset || unsupported_codec) {
+                 break;
+@@ -837,2 +1025,7 @@ raop_rtp_mirror_thread(void *arg)
      }
 +    free(payload);
 +    payload = NULL;
@@ -4035,11 +4703,11 @@ index 2efee1b..77d7ace 100644
 +    sps_pps = NULL;
 +
      /* Close the stream file descriptor */
-@@ -844,2 +938,3 @@ raop_rtp_mirror_thread(void *arg)
+@@ -844,2 +1037,3 @@ raop_rtp_mirror_thread(void *arg)
      MUTEX_LOCK(raop_rtp_mirror->run_mutex);
 +    bool unexpected_exit = (raop_rtp_mirror->running != 0);
      raop_rtp_mirror->running = false;
-@@ -851,10 +946,18 @@ raop_rtp_mirror_thread(void *arg)
+@@ -851,10 +1045,18 @@ raop_rtp_mirror_thread(void *arg)
      logger_log(raop_rtp_mirror->logger, LOGGER_DEBUG, "raop_rtp_mirror exiting TCP thread");
 -    if (conn_reset&& raop_rtp_mirror->callbacks.conn_reset) {
 -        raop_rtp_mirror->callbacks.conn_reset(raop_rtp_mirror->callbacks.cls, 1);
@@ -4066,7 +4734,7 @@ index 2efee1b..77d7ace 100644
 +            raop_rtp_mirror->callbacks.video_reset(raop_rtp_mirror->callbacks.cls, RESET_TYPE_RTP_SHUTDOWN);
 +        }
      }
-@@ -874,2 +977,9 @@ raop_rtp_mirror_init_socket(raop_rtp_mirror_t *raop_rtp_mirror, int use_ipv6)
+@@ -874,2 +1076,9 @@ raop_rtp_mirror_init_socket(raop_rtp_mirror_t *raop_rtp_mirror, int use_ipv6)
      }
 +#ifndef _WIN32
 +    if (dsock >= FD_SETSIZE) {
@@ -4076,22 +4744,32 @@ index 2efee1b..77d7ace 100644
 +    }
 +#endif
 
-@@ -894,3 +1004,3 @@ raop_rtp_mirror_init_socket(raop_rtp_mirror_t *raop_rtp_mirror, int use_ipv6)
+@@ -894,5 +1103,5 @@ raop_rtp_mirror_init_socket(raop_rtp_mirror_t *raop_rtp_mirror, int use_ipv6)
 
 -void
-+int
- raop_rtp_mirror_start(raop_rtp_mirror_t *raop_rtp_mirror, unsigned short *mirror_data_lport,
-@@ -908,3 +1018,3 @@ raop_rtp_mirror_start(raop_rtp_mirror_t *raop_rtp_mirror, unsigned short *mirror
+-raop_rtp_mirror_start(raop_rtp_mirror_t *raop_rtp_mirror, unsigned short *mirror_data_lport,
+-                      uint8_t show_client_FPS_data)
++static int
++raop_rtp_mirror_start_internal(raop_rtp_mirror_t *raop_rtp_mirror, unsigned short *mirror_data_lport,
++                               uint8_t show_client_FPS_data, int start_activated)
+ {
+@@ -908,3 +1117,3 @@ raop_rtp_mirror_start(raop_rtp_mirror_t *raop_rtp_mirror, unsigned short *mirror
          MUTEX_UNLOCK(raop_rtp_mirror->run_mutex);
 -        return;
 +        return -1;
      }
-@@ -920,3 +1030,3 @@ raop_rtp_mirror_start(raop_rtp_mirror_t *raop_rtp_mirror, unsigned short *mirror
+@@ -920,3 +1129,3 @@ raop_rtp_mirror_start(raop_rtp_mirror_t *raop_rtp_mirror, unsigned short *mirror
          MUTEX_UNLOCK(raop_rtp_mirror->run_mutex);
 -        return;
 +        return -1;
      }
-@@ -932,3 +1042,18 @@ raop_rtp_mirror_start(raop_rtp_mirror_t *raop_rtp_mirror, unsigned short *mirror
+@@ -927,3 +1136,4 @@ raop_rtp_mirror_start(raop_rtp_mirror_t *raop_rtp_mirror, unsigned short *mirror
+     raop_rtp_mirror->joined = 0;
+-    if (raop_rtp_mirror->callbacks.mirror_video_running) {
++    raop_rtp_mirror->activated = start_activated ? 1 : 0;
++    if (start_activated && raop_rtp_mirror->callbacks.mirror_video_running) {
+         raop_rtp_mirror->callbacks.mirror_video_running(raop_rtp_mirror->callbacks.cls, true);
+@@ -932,2 +1142,47 @@ raop_rtp_mirror_start(raop_rtp_mirror_t *raop_rtp_mirror, unsigned short *mirror
      THREAD_CREATE(raop_rtp_mirror->thread_mirror, raop_rtp_mirror_thread, raop_rtp_mirror);
 +    if (!raop_rtp_mirror->thread_mirror) {
 +        logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "raop_rtp_mirror failed to create worker thread");
@@ -4101,29 +4779,72 @@ index 2efee1b..77d7ace 100644
 +        }
 +        raop_rtp_mirror->running = 0;
 +        raop_rtp_mirror->joined = 1;
-+        if (raop_rtp_mirror->callbacks.mirror_video_running) {
++        raop_rtp_mirror->activated = 0;
++        if (start_activated && raop_rtp_mirror->callbacks.mirror_video_running) {
 +            raop_rtp_mirror->callbacks.mirror_video_running(raop_rtp_mirror->callbacks.cls, false);
 +        }
 +        MUTEX_UNLOCK(raop_rtp_mirror->run_mutex);
 +        return -1;
 +    }
-     MUTEX_UNLOCK(raop_rtp_mirror->run_mutex);
++    MUTEX_UNLOCK(raop_rtp_mirror->run_mutex);
 +    return 0;
- }
-@@ -941,3 +1066,3 @@ void raop_rtp_mirror_stop(raop_rtp_mirror_t *raop_rtp_mirror) {
++}
++
++int
++raop_rtp_mirror_start(raop_rtp_mirror_t *raop_rtp_mirror, unsigned short *mirror_data_lport,
++                      uint8_t show_client_FPS_data)
++{
++    return raop_rtp_mirror_start_internal(raop_rtp_mirror, mirror_data_lport, show_client_FPS_data, 1);
++}
++
++int
++raop_rtp_mirror_start_paused(raop_rtp_mirror_t *raop_rtp_mirror, unsigned short *mirror_data_lport,
++                             uint8_t show_client_FPS_data)
++{
++    return raop_rtp_mirror_start_internal(raop_rtp_mirror, mirror_data_lport, show_client_FPS_data, 0);
++}
++
++void
++raop_rtp_mirror_activate(raop_rtp_mirror_t *raop_rtp_mirror, void *raop, uint64_t mirror_gen)
++{
++    assert(raop_rtp_mirror);
++    MUTEX_LOCK(raop_rtp_mirror->run_mutex);
++    raop_rtp_mirror->raop = raop;
++    raop_rtp_mirror->mirror_gen = mirror_gen;
++    raop_rtp_mirror->activated = 1;
++    if (raop_rtp_mirror->running && raop_rtp_mirror->callbacks.mirror_video_running) {
++        raop_rtp_mirror->callbacks.mirror_video_running(raop_rtp_mirror->callbacks.cls, true);
++    }
++    pthread_cond_broadcast(&raop_rtp_mirror->start_cond);
+     MUTEX_UNLOCK(raop_rtp_mirror->run_mutex);
+@@ -941,3 +1196,3 @@ void raop_rtp_mirror_stop(raop_rtp_mirror_t *raop_rtp_mirror) {
      MUTEX_LOCK(raop_rtp_mirror->run_mutex);
 -    if (!raop_rtp_mirror->running || raop_rtp_mirror->joined) {
 +    if (raop_rtp_mirror->joined) {
          MUTEX_UNLOCK(raop_rtp_mirror->run_mutex);
+@@ -946,2 +1201,3 @@ void raop_rtp_mirror_stop(raop_rtp_mirror_t *raop_rtp_mirror) {
+     raop_rtp_mirror->running = 0;
++    pthread_cond_broadcast(&raop_rtp_mirror->start_cond);
+     MUTEX_UNLOCK(raop_rtp_mirror->run_mutex);
+@@ -958,2 +1214,3 @@ void raop_rtp_mirror_stop(raop_rtp_mirror_t *raop_rtp_mirror) {
+     MUTEX_LOCK(raop_rtp_mirror->run_mutex);
++    raop_rtp_mirror->activated = 0;
+     raop_rtp_mirror->joined = 1;
+@@ -965,2 +1222,3 @@ void raop_rtp_mirror_destroy(raop_rtp_mirror_t *raop_rtp_mirror) {
+         raop_rtp_mirror_stop(raop_rtp_mirror);
++        COND_DESTROY(raop_rtp_mirror->start_cond);
+         MUTEX_DESTROY(raop_rtp_mirror->run_mutex);
 diff --git a/lib/raop_rtp_mirror.h b/lib/raop_rtp_mirror.h
-index 2e7914d..871ee5f 100644
+index 2e7914d..3572d34 100644
 --- a/lib/raop_rtp_mirror.h
 +++ b/lib/raop_rtp_mirror.h
-@@ -30,3 +30,4 @@ raop_rtp_mirror_t *raop_rtp_mirror_init(logger_t *logger, raop_callbacks_t *call
+@@ -30,3 +30,6 @@ raop_rtp_mirror_t *raop_rtp_mirror_init(logger_t *logger, raop_callbacks_t *call
  void raop_rtp_mirror_init_aes(raop_rtp_mirror_t *raop_rtp_mirror, uint64_t *streamConnectionID);
 -void raop_rtp_mirror_start(raop_rtp_mirror_t *raop_rtp_mirror, unsigned short *mirror_data_lport, uint8_t show_client_FPS_data);
 +void raop_rtp_mirror_bind_raop(raop_rtp_mirror_t *raop_rtp_mirror, void *raop, uint64_t mirror_gen);
 +int raop_rtp_mirror_start(raop_rtp_mirror_t *raop_rtp_mirror, unsigned short *mirror_data_lport, uint8_t show_client_FPS_data);
++int raop_rtp_mirror_start_paused(raop_rtp_mirror_t *raop_rtp_mirror, unsigned short *mirror_data_lport, uint8_t show_client_FPS_data);
++void raop_rtp_mirror_activate(raop_rtp_mirror_t *raop_rtp_mirror, void *raop, uint64_t mirror_gen);
  void raop_rtp_mirror_stop(raop_rtp_mirror_t *raop_rtp_mirror);
 diff --git a/renderers/audio_renderer.c b/renderers/audio_renderer.c
 index 30c0864..cd1d306 100644
@@ -4882,7 +5603,7 @@ index 6c4d23e..a1b6fcf 100644
 +void video_renderer_hls_resume ();
  int video_renderer_cycle ();
 diff --git a/uxplay.cpp b/uxplay.cpp
-index a0a4004..6861637 100644
+index a0a4004..4714d28 100644
 --- a/uxplay.cpp
 +++ b/uxplay.cpp
 @@ -26,2 +26,5 @@
@@ -4934,7 +5655,7 @@ index a0a4004..6861637 100644
 +    g_main_context_invoke(NULL, hc_reset_wake_cb, NULL);
 +}
 
-@@ -194,5 +235,21 @@ static void hc_event(const char *fmt, ...) {
+@@ -194,5 +235,46 @@ static void hc_event(const char *fmt, ...) {
  }
 +static guint64 hc_last_client_epoch = 0;
 +static std::string hc_last_client_name;
@@ -4942,6 +5663,31 @@ index a0a4004..6861637 100644
 +static std::string hc_last_dacp_id;
 +static std::string hc_last_active_remote;
 +static bool hc_client_epoch_deferred = false;
++static uint64_t hc_deferred_conn_seq = 0;
++static std::string hc_deferred_client_name;
++static std::string hc_deferred_client_model;
++static std::string hc_deferred_dacp_id;
++static std::string hc_deferred_active_remote;
++static void hc_clear_deferred_client_locked() {
++    hc_client_epoch_deferred = false;
++    hc_deferred_conn_seq = 0;
++    hc_deferred_client_name.clear();
++    hc_deferred_client_model.clear();
++    hc_deferred_dacp_id.clear();
++    hc_deferred_active_remote.clear();
++}
++static bool hc_promote_deferred_client_locked() {
++    if (!hc_client_epoch_deferred) {
++        return false;
++    }
++    hc_last_client_name = hc_deferred_client_name;
++    hc_last_client_model = hc_deferred_client_model;
++    hc_last_dacp_id = hc_deferred_dacp_id;
++    hc_last_active_remote = hc_deferred_active_remote;
++    hc_last_client_epoch = 0;
++    hc_clear_deferred_client_locked();
++    return true;
++}
 +static guint64 hc_bump_conn_epoch_locked() {
 +    hc_reset_gen.fetch_add(1);
 +    guint64 ep = hc_conn_epoch.fetch_add(1) + 1;
@@ -4957,7 +5703,7 @@ index a0a4004..6861637 100644
 +    if (hc_hls_session.exchange(0)) {
 +        if (hc_hls_key) hc_event("video-state %s off", hc_hls_key);
          hc_event("mirror stop");
-@@ -214,2 +271,9 @@ static std::string lang = "";
+@@ -214,2 +296,9 @@ static std::string lang = "";
  static std::string url = "";
 +static bool hc_hls_launch_protected_locked() {
 +    return hc_hls_play_pending || !url.empty() || (hc_pending_play_seq != hc_rendered_play_seq);
@@ -4967,7 +5713,7 @@ index a0a4004..6861637 100644
 +    return hc_hls_launch_protected_locked() || hc_rendered_is_hls || (use_video && video_renderer_is_hls_active());
 +}
  static guint gst_x11_window_id = 0;
-@@ -566,22 +630,42 @@ static void dump_video_to_file(unsigned char *data, int datalen) {
+@@ -566,22 +655,42 @@ static void dump_video_to_file(unsigned char *data, int datalen) {
  static gboolean feedback_callback(gpointer loop) {
 -    if (open_connections) {
 -        if (missed_feedback_limit && missed_feedback > missed_feedback_limit) {
@@ -5029,16 +5775,16 @@ index a0a4004..6861637 100644
 +    if (warn_missed > 2) {
 +        LOGE("%3u seconds since last client feedback request (expected every two seconds); client may be offline", warn_missed);
      }
-@@ -591,2 +675,3 @@ static gboolean feedback_callback(gpointer loop) {
+@@ -591,2 +700,3 @@ static gboolean feedback_callback(gpointer loop) {
  static gboolean reset_callback(gpointer loop) {
 +    std::lock_guard<std::recursive_mutex> guard(hc_drop_mu);
      if (reset_loop) {
-@@ -609,3 +694,3 @@ static gboolean x11_window_callback(gpointer loop) {
+@@ -609,3 +719,3 @@ static gboolean x11_window_callback(gpointer loop) {
 
 -static void cleanup();
 +static void cleanup(int exit_code = 0);
 
-@@ -613,3 +698,8 @@ static void cleanup();
+@@ -613,3 +723,8 @@ static void cleanup();
  static gboolean handle_signal(gpointer data) {
 -    relaunch_video = false;
 +    {
@@ -5048,7 +5794,7 @@ index a0a4004..6861637 100644
 +        reset_httpd = false;
 +    }
      g_main_loop_quit(gmainloop);
-@@ -641,3 +731,8 @@ static void CtrlHandler(int signum) {
+@@ -641,3 +756,8 @@ static void CtrlHandler(int signum) {
  static gboolean sigint_callback(gpointer loop) {
 -    relaunch_video = false;
 +    {
@@ -5058,7 +5804,7 @@ index a0a4004..6861637 100644
 +        reset_httpd = false;
 +    }
      g_main_loop_quit((GMainLoop *) loop);
-@@ -647,3 +742,8 @@ static gboolean sigint_callback(gpointer loop) {
+@@ -647,3 +767,8 @@ static gboolean sigint_callback(gpointer loop) {
  static gboolean sigterm_callback(gpointer loop) {
 -    relaunch_video = false;
 +    {
@@ -5068,7 +5814,7 @@ index a0a4004..6861637 100644
 +        reset_httpd = false;
 +    }
      g_main_loop_quit((GMainLoop *) loop);
-@@ -653,3 +753,8 @@ static gboolean sigterm_callback(gpointer loop) {
+@@ -653,3 +778,8 @@ static gboolean sigterm_callback(gpointer loop) {
  static gboolean sighup_callback(gpointer loop) {
 -    relaunch_video = false;
 +    {
@@ -5078,7 +5824,7 @@ index a0a4004..6861637 100644
 +        reset_httpd = false;
 +    }
      g_main_loop_quit((GMainLoop *) loop);
-@@ -660,7 +765,15 @@ static gboolean sighup_callback(gpointer loop) {
+@@ -660,7 +790,15 @@ static gboolean sighup_callback(gpointer loop) {
  static void display_progress(uint32_t start, uint32_t curr, uint32_t end) {
 -    if (curr < start || curr > end) {
 +    // RTP is a wrapping 32-bit sample counter. Unsigned subtraction also
@@ -5086,18 +5832,18 @@ index a0a4004..6861637 100644
 +    const uint32_t duration_samples = end - start;
 +    const uint32_t position_samples = curr - start;
 +    if (duration_samples == 0 || position_samples > duration_samples) {
++        return;
++    }
++    if (hc_events) {
++        hc_event("progress %u %u %u", start, position_samples, duration_samples);
          return;
      }
 -    int duration = (int)  (end  - start)/44100;
 -    int position = (int)  (curr - start)/44100;
-+    if (hc_events) {
-+        hc_event("progress %u %u %u", start, position_samples, duration_samples);
-+        return;
-+    }
 +    int duration = duration_samples / 44100;
 +    int position = position_samples / 44100;
      int remain = duration - position;
-@@ -689,9 +802,238 @@ static gboolean progress_callback (gpointer loop) {
+@@ -689,9 +827,238 @@ static gboolean progress_callback (gpointer loop) {
 
 +#ifndef _WIN32
 +/* Only the parent can write this pipe. The session token prevents queued commands from
@@ -5164,7 +5910,7 @@ index a0a4004..6861637 100644
 +    hc_last_client_model.clear();
 +    hc_last_dacp_id.clear();
 +    hc_last_active_remote.clear();
-+    hc_client_epoch_deferred = false;
++    hc_clear_deferred_client_locked();
 +    hc_active_hls_video_gen = 0;
 +    hc_pending_eos_video_gen = 0;
 +    hc_eos_armed_video_gen = 0;
@@ -5342,7 +6088,7 @@ index a0a4004..6861637 100644
 +            hc_eos_armed_video_gen = eos_gen;
 +        }
      }
-@@ -706,31 +1048,54 @@ static void main_loop()  {
+@@ -706,31 +1073,54 @@ static void main_loop()  {
      GMainLoop *loop = g_main_loop_new(NULL,FALSE);
 -    relaunch_video = false;
 -    monitor_progress = false;
@@ -5424,7 +6170,7 @@ index a0a4004..6861637 100644
 +                gst_video_bus_watch_id[i] = (guint) video_renderer_listen((void *)loop, i);
 +            }
          }
-@@ -751,3 +1116,6 @@ static void main_loop()  {
+@@ -751,3 +1141,6 @@ static void main_loop()  {
 
 -    missed_feedback = 0;
 +    {
@@ -5432,7 +6178,7 @@ index a0a4004..6861637 100644
 +        missed_feedback = 0;
 +    }
      guint feedback_watch_id = g_timeout_add_seconds(1, (GSourceFunc) feedback_callback, (gpointer) loop);
-@@ -765,3 +1133,30 @@ static void main_loop()  {
+@@ -765,3 +1158,30 @@ static void main_loop()  {
  #endif
 -    g_main_loop_run(loop);
 +#ifndef _WIN32
@@ -5464,7 +6210,7 @@ index a0a4004..6861637 100644
 +    if (hc_report_watch) g_source_remove(hc_report_watch);
 +#endif
 
-@@ -2164,6 +2559,36 @@ static bool check_blocked_client(char *deviceid) {
+@@ -2164,6 +2584,36 @@ static bool check_blocked_client(char *deviceid) {
 
 +static bool hc_ensure_non_hls_renderer_locked() {
 +    if (!use_video) {
@@ -5502,18 +6248,18 @@ index a0a4004..6861637 100644
      }
 +    bool from_nohold = (type == RESET_TYPE_NOHOLD);
      switch (type) {
-@@ -2174,2 +2599,5 @@ extern "C" void video_reset(void *cls, reset_type_t type) {
+@@ -2174,2 +2624,5 @@ extern "C" void video_reset(void *cls, reset_type_t type) {
              raop_destroy_airplay_video(raop, -1);
 +            hc_pending_start_position = 0.0f;
 +            hc_hls_cleanup_pending = false;
 +            hc_hls_play_pending = false;
          }
-@@ -2177,2 +2605,4 @@ extern "C" void video_reset(void *cls, reset_type_t type) {
+@@ -2177,2 +2630,4 @@ extern "C" void video_reset(void *cls, reset_type_t type) {
          LOGD("video_reset: type= HLS_eos");
 +        hc_hls_cleanup_pending = false;
 +        hc_hls_play_pending = false;
          if (use_video) {
-@@ -2187,2 +2617,7 @@ extern "C" void video_reset(void *cls, reset_type_t type) {
+@@ -2187,2 +2642,7 @@ extern "C" void video_reset(void *cls, reset_type_t type) {
              close_window = false;  // we already closed the window
 +            full_video_reset = false;
 +        }
@@ -5521,11 +6267,11 @@ index a0a4004..6861637 100644
 +        if (from_nohold) {
 +            hc_rendered_play_seq = hc_pending_play_seq;
          }
-@@ -2190,2 +2625,3 @@ extern "C" void video_reset(void *cls, reset_type_t type) {
+@@ -2190,2 +2650,3 @@ extern "C" void video_reset(void *cls, reset_type_t type) {
          remote_clock_offset = 0;
 +        hc_relaunch_gen.store(hc_reset_gen.load());
          relaunch_video = true;
-@@ -2200,3 +2636,7 @@ extern "C" void video_reset(void *cls, reset_type_t type) {
+@@ -2200,3 +2661,7 @@ extern "C" void video_reset(void *cls, reset_type_t type) {
          }
 +        if (hc_hls_play_pending) {
 +            preserve_connections = true;
@@ -5533,7 +6279,7 @@ index a0a4004..6861637 100644
          remote_clock_offset = 0;
 +        hc_relaunch_gen.store(hc_reset_gen.load());
          relaunch_video = true;
-@@ -2205,2 +2645,11 @@ extern "C" void video_reset(void *cls, reset_type_t type) {
+@@ -2205,2 +2670,11 @@ extern "C" void video_reset(void *cls, reset_type_t type) {
          LOGD("video_reset: type = HLS_Shutdown");
 +        if (hc_hls_launch_protected_locked()) {
 +            if (use_video) {
@@ -5545,7 +6291,7 @@ index a0a4004..6861637 100644
 +            break;
 +        }
          if (use_video) {
-@@ -2210,5 +2659,8 @@ extern "C" void video_reset(void *cls, reset_type_t type) {
+@@ -2210,5 +2684,8 @@ extern "C" void video_reset(void *cls, reset_type_t type) {
              url.erase();
 +            hc_pending_start_position = 0.0f;
 +            hc_rendered_play_seq = hc_pending_play_seq;
@@ -5555,11 +6301,11 @@ index a0a4004..6861637 100644
 -        hc_hls_stop();
 +        hc_ensure_non_hls_renderer_locked();
          raop_remove_hls_connections(raop);
-@@ -2216,2 +2668,3 @@ extern "C" void video_reset(void *cls, reset_type_t type) {
+@@ -2216,2 +2693,3 @@ extern "C" void video_reset(void *cls, reset_type_t type) {
          remote_clock_offset = 0;
 +        hc_relaunch_gen.store(hc_reset_gen.load());
          relaunch_video = true;
-@@ -2225,6 +2678,19 @@ extern "C" void video_reset(void *cls, reset_type_t type) {
+@@ -2225,6 +2703,19 @@ extern "C" void video_reset(void *cls, reset_type_t type) {
      }
 -    reset_loop = true;
 +    if (type != RESET_TYPE_ON_VIDEO_PLAY) {
@@ -5581,7 +6327,7 @@ index a0a4004..6861637 100644
 +extern "C" int video_set_codec_for_gen(void *cls, video_codec_t codec, uint64_t mirror_gen) {
 +    (void)cls;
      bool video_is_h265 = (codec == VIDEO_CODEC_H265);
-@@ -2236,4 +2702,107 @@ extern "C" int video_set_codec(void *cls, video_codec_t codec) {
+@@ -2236,4 +2727,125 @@ extern "C" int video_set_codec(void *cls, video_codec_t codec) {
      }
 -    hc_event("mirror start");
 -    return video_renderer_choose_codec(false, video_is_h265);
@@ -5592,6 +6338,8 @@ index a0a4004..6861637 100644
 +    if (raop && !raop_claim_mirror_gen_and_cancel_hls(raop, mirror_gen)) {
 +        return -1;
 +    }
++    bool need_epoch_bump = (hc_hls_owns_video_locked() || hc_client_epoch_deferred);
++    bool had_deferred = hc_promote_deferred_client_locked();
 +    missed_feedback = 0;
 +    bool swapped_from_hls = hc_ensure_non_hls_renderer_locked();
 +    url.erase();
@@ -5610,13 +6358,12 @@ index a0a4004..6861637 100644
 +    if (swapped_from_hls && hc_events) {
 +        hc_event("flush");
 +    }
-+    hc_bump_conn_epoch_locked();
-+    if (hc_client_epoch_deferred) {
-+        hc_client_epoch_deferred = false;
-+        if (use_video && (!hc_last_client_model.empty() || !hc_last_client_name.empty())) {
-+            video_renderer_set_device_model(hc_last_client_model.empty() ? NULL : hc_last_client_model.c_str(),
-+                                            hc_last_client_name.empty() ? NULL : hc_last_client_name.c_str());
-+        }
++    if (need_epoch_bump) {
++        hc_bump_conn_epoch_locked();
++    }
++    if (had_deferred && use_video && (!hc_last_client_model.empty() || !hc_last_client_name.empty())) {
++        video_renderer_set_device_model(hc_last_client_model.empty() ? NULL : hc_last_client_model.c_str(),
++                                        hc_last_client_name.empty() ? NULL : hc_last_client_name.c_str());
 +    }
 +    guint64 mirror_reset_gen = hc_reset_gen.load();
 +    int ret = video_renderer_choose_codec(false, video_is_h265);
@@ -5665,10 +6412,6 @@ index a0a4004..6861637 100644
 +    hc_hls_cleanup_pending = false;
 +    reset_httpd = false;
 +    hc_reset_httpd_gen = 0;
-+    guint64 setup_gen = hc_reset_gen.fetch_add(1) + 1;
-+    if (hc_relaunch_gen.load() == 0) {
-+        hc_relaunch_gen.store(setup_gen - 1);
-+    }
 +    if (hc_hls_session.exchange(0)) {
 +        if (hc_hls_key) hc_event("video-state %s off", hc_hls_key);
 +        hc_event("mirror stop");
@@ -5679,10 +6422,31 @@ index a0a4004..6861637 100644
 +        video_renderer_stop_hls();
 +        swapped_from_hls = hc_ensure_non_hls_renderer_locked();
 +    }
-+    if (swapped_from_hls) {
-+        if (hc_events) {
-+            hc_event("flush");
++    if (swapped_from_hls && hc_events) {
++        hc_event("flush");
++    }
++    bool had_deferred = hc_promote_deferred_client_locked();
++    hc_bump_conn_epoch_locked();
++    guint64 setup_gen = hc_reset_gen.load();
++    if (hc_relaunch_gen.load() == 0) {
++        hc_relaunch_gen.store(setup_gen - 1);
++    }
++    hc_have_mirror_size = false;
++    if (had_deferred && use_video && (!hc_last_client_model.empty() || !hc_last_client_name.empty())) {
++        video_renderer_set_device_model(hc_last_client_model.empty() ? NULL : hc_last_client_model.c_str(),
++                                        hc_last_client_name.empty() ? NULL : hc_last_client_name.c_str());
++    }
++    if (hc_events && hc_conn_epoch.load() != hc_last_client_epoch &&
++        (!hc_last_client_name.empty() || (!hc_last_dacp_id.empty() && !hc_last_active_remote.empty()))) {
++        if (!hc_last_client_name.empty()) {
++            hc_event("client %s", hc_last_client_name.c_str());
 +        }
++        hc_last_client_epoch = hc_conn_epoch.load();
++        if (!hc_last_dacp_id.empty() && !hc_last_active_remote.empty()) {
++            hc_event("dacp %s %s", hc_last_dacp_id.c_str(), hc_last_active_remote.c_str());
++        }
++    }
++    if (swapped_from_hls) {
 +        hc_wake_reset_loop();
 +    }
 +    return 0;
@@ -5691,23 +6455,30 @@ index a0a4004..6861637 100644
 +extern "C" int video_set_codec(void *cls, video_codec_t codec) {
 +    return video_set_codec_for_gen(cls, codec, 0);
  }
-@@ -2265,4 +2834,13 @@ extern "C" const char *passwd(void *cls, int *len){
+@@ -2265,4 +2877,20 @@ extern "C" const char *passwd(void *cls, int *len){
  extern "C" void export_dacp(void *cls, const char *active_remote, const char *dacp_id) {
 -    hc_event("dacp %s %s", dacp_id, active_remote);
 -      if (dacpfile.length()) {
++    bool write_file = false;
 +    {
 +        std::lock_guard<std::recursive_mutex> guard(hc_drop_mu);
 +        if (!hc_dropping_connections.load() && dacp_id && active_remote) {
-+            hc_last_dacp_id = dacp_id;
-+            hc_last_active_remote = active_remote;
-+            if (!hc_hls_owns_video_locked() && !hc_client_epoch_deferred) {
-+                hc_event("dacp %s %s", dacp_id, active_remote);
++            if (hc_client_epoch_deferred) {
++                hc_deferred_dacp_id = dacp_id;
++                hc_deferred_active_remote = active_remote;
++            } else {
++                hc_last_dacp_id = dacp_id;
++                hc_last_active_remote = active_remote;
++                if (!hc_hls_owns_video_locked()) {
++                    hc_event("dacp %s %s", dacp_id, active_remote);
++                }
++                write_file = true;
 +            }
 +        }
 +    }
-+    if (dacpfile.length() && dacp_id && active_remote) {
++    if (write_file && dacpfile.length() && dacp_id && active_remote) {
          FILE *fp = fopen(dacpfile.c_str(), "w");
-@@ -2278,4 +2856,9 @@ extern "C" void export_dacp(void *cls, const char *active_remote, const char *da
+@@ -2278,4 +2906,9 @@ extern "C" void export_dacp(void *cls, const char *active_remote, const char *da
  extern "C" void conn_init (void *cls) {
 -    open_connections++;
 -    LOGD("Open connections: %i", open_connections);
@@ -5719,7 +6490,7 @@ index a0a4004..6861637 100644
 +    }
 +    LOGD("Open connections: %i", conns);
      //video_renderer_update_background(1);
-@@ -2285,10 +2868,50 @@ extern "C" void conn_destroy (void *cls) {
+@@ -2285,10 +2918,50 @@ extern "C" void conn_destroy (void *cls) {
      //video_renderer_update_background(-1);
 -    open_connections--;
 -    LOGD("Open connections: %i", open_connections);
@@ -5744,7 +6515,7 @@ index a0a4004..6861637 100644
 +            hc_last_client_model.clear();
 +            hc_last_dacp_id.clear();
 +            hc_last_active_remote.clear();
-+            hc_client_epoch_deferred = false;
++            hc_clear_deferred_client_locked();
 +            hc_active_hls_video_gen = 0;
 +            hc_pending_eos_video_gen = 0;
 +            hc_eos_armed_video_gen = 0;
@@ -5777,11 +6548,11 @@ index a0a4004..6861637 100644
 +    LOGD("Open connections: %i", conns);
 +    if (became_empty) {
          if (dacpfile.length()) {
-@@ -2304,2 +2927,3 @@ extern "C" void conn_feedback (void *cls) {
+@@ -2304,2 +2977,3 @@ extern "C" void conn_feedback (void *cls) {
      /* received client heartbeat signal: connection still exists */
 +    std::lock_guard<std::recursive_mutex> guard(hc_drop_mu);
      missed_feedback = 0;
-@@ -2307,3 +2931,15 @@ extern "C" void conn_feedback (void *cls) {
+@@ -2307,3 +2981,15 @@ extern "C" void conn_feedback (void *cls) {
 
 -extern "C" void conn_reset (void *cls, int reason) {
 +extern "C" void conn_reset_for_gen (void *cls, int reason, uint64_t mirror_gen) {
@@ -5798,7 +6569,7 @@ index a0a4004..6861637 100644
 +        }
 +    }
      switch (reason) {
-@@ -2322,5 +2958,12 @@ extern "C" void conn_reset (void *cls, int reason) {
+@@ -2322,5 +3008,30 @@ extern "C" void conn_reset (void *cls, int reason) {
      }
 +    hc_hls_play_pending = false;
 +    hc_reset_httpd_gen = hc_reset_gen.load();
@@ -5811,8 +6582,26 @@ index a0a4004..6861637 100644
 +
 +extern "C" void conn_reset (void *cls, int reason) {
 +    conn_reset_for_gen(cls, reason, 0);
++}
++
++extern "C" int on_raop_client_admitted(void *cls, uint64_t conn_seq) {
++    (void)cls;
++    std::lock_guard<std::recursive_mutex> guard(hc_drop_mu);
++    if (hc_client_epoch_deferred) {
++        hc_deferred_conn_seq = conn_seq;
++        return 1;
++    }
++    return 0;
++}
++
++extern "C" void on_raop_conn_closed(void *cls, uint64_t conn_seq) {
++    (void)cls;
++    std::lock_guard<std::recursive_mutex> guard(hc_drop_mu);
++    if (hc_client_epoch_deferred && hc_deferred_conn_seq == conn_seq) {
++        hc_clear_deferred_client_locked();
++    }
  }
-@@ -2342,8 +2985,34 @@ extern "C" void report_client_request(void *cls, char *deviceid, char * model, c
+@@ -2342,8 +3053,43 @@ extern "C" void report_client_request(void *cls, char *deviceid, char * model, c
      }
 -    if (*admit && name) {
 -        hc_event("client %s", hc_clean(name, strlen(name)).c_str());
@@ -5825,20 +6614,29 @@ index a0a4004..6861637 100644
 +        {
 +            std::lock_guard<std::recursive_mutex> guard(hc_drop_mu);
 +            missed_feedback = 0;
-+            hc_last_dacp_id.clear();
-+            hc_last_active_remote.clear();
-+            hc_last_client_model = model ? model : "";
-+            if (name) {
-+                hc_last_client_name = hc_clean(name, strlen(name));
-+            } else {
-+                hc_last_client_name.clear();
-+            }
 +            if (hc_hls_owns_video_locked()) {
 +                defer_for_hls = true;
 +                hc_client_epoch_deferred = true;
-+                hc_last_client_epoch = 0;
++                hc_deferred_conn_seq = 0;
++                hc_deferred_dacp_id.clear();
++                hc_deferred_active_remote.clear();
++                hc_deferred_client_model = model ? model : "";
++                if (name) {
++                    hc_deferred_client_name = hc_clean(name, strlen(name));
++                } else {
++                    hc_deferred_client_name.clear();
++                }
 +            } else {
-+                hc_client_epoch_deferred = false;
++                hc_clear_deferred_client_locked();
++                hc_last_dacp_id.clear();
++                hc_last_active_remote.clear();
++                hc_have_mirror_size = false;
++                hc_last_client_model = model ? model : "";
++                if (name) {
++                    hc_last_client_name = hc_clean(name, strlen(name));
++                } else {
++                    hc_last_client_name.clear();
++                }
 +                hc_bump_conn_epoch_locked();
 +                if (name) {
 +                    hc_last_client_epoch = hc_conn_epoch.load();
@@ -5853,13 +6651,14 @@ index a0a4004..6861637 100644
 +            video_renderer_set_device_model(model, name);
 +        }
      }
-@@ -2509,2 +3178,50 @@ extern "C" void audio_set_volume (void *cls, float volume) {
+@@ -2509,2 +3255,50 @@ extern "C" void audio_set_volume (void *cls, float volume) {
  extern "C" void audio_get_format (void *cls, unsigned char *ct, unsigned short *spf, bool *usingScreen, bool *isMedia, uint64_t *audioFormat) {
 +    std::lock_guard<std::recursive_mutex> guard(hc_drop_mu);
 +    if (hc_dropping_connections.load()) {
 +        return;
 +    }
 +    bool need_epoch_bump = (hc_hls_owns_video_locked() || hc_client_epoch_deferred);
++    bool had_deferred = hc_promote_deferred_client_locked();
 +    missed_feedback = 0;
 +    reset_httpd = false;
 +    hc_reset_httpd_gen = 0;
@@ -5888,9 +6687,8 @@ index a0a4004..6861637 100644
 +    guint64 audio_gen = 0;
 +    if (need_epoch_bump) {
 +        hc_bump_conn_epoch_locked();
-+        hc_client_epoch_deferred = false;
 +        audio_gen = hc_reset_gen.load();
-+        if (use_video && (!hc_last_client_model.empty() || !hc_last_client_name.empty())) {
++        if (had_deferred && use_video && (!hc_last_client_model.empty() || !hc_last_client_name.empty())) {
 +            video_renderer_set_device_model(hc_last_client_model.empty() ? NULL : hc_last_client_model.c_str(),
 +                                            hc_last_client_name.empty() ? NULL : hc_last_client_name.c_str());
 +        }
@@ -5904,7 +6702,7 @@ index a0a4004..6861637 100644
 +        hc_wake_reset_loop();
 +    }
      unsigned char type;
-@@ -2528,4 +3245,15 @@ extern "C" void audio_get_format (void *cls, unsigned char *ct, unsigned short *
+@@ -2528,4 +3322,15 @@ extern "C" void audio_get_format (void *cls, unsigned char *ct, unsigned short *
      
 +    if (hc_events && hc_conn_epoch.load() != hc_last_client_epoch &&
 +        (!hc_last_client_name.empty() || (!hc_last_dacp_id.empty() && !hc_last_active_remote.empty()))) {
@@ -5921,7 +6719,7 @@ index a0a4004..6861637 100644
 +        hc_event("audio-start");
 +        audio_renderer_start(ct);
      }
-@@ -2547,3 +3275,11 @@ extern "C" void video_report_size(void *cls, float *width_source, float *height_
+@@ -2547,3 +3352,11 @@ extern "C" void video_report_size(void *cls, float *width_source, float *height_
       * upright: 556 wide in a 560 frame), the parent crops to this aspect ratio */
 -    hc_event("mirror-size %.0f %.0f %.0f %.0f", *width_source, *height_source, *width, *height);
 +    {
@@ -5934,17 +6732,17 @@ index a0a4004..6861637 100644
 +        hc_event("mirror-size %.0f %.0f %.0f %.0f", *width_source, *height_source, *width, *height);
 +    }
      if (use_video) {
-@@ -2583,4 +3319,8 @@ extern "C" void audio_stop_coverart_rendering(void *cls) {
+@@ -2583,4 +3396,8 @@ extern "C" void audio_stop_coverart_rendering(void *cls) {
       * pipeline for its time (about 2 s with -async) must not play out after the pause. */
 +    std::lock_guard<std::recursive_mutex> guard(hc_drop_mu);
-+    if (hc_hls_owns_video_locked()) {
++    if (hc_dropping_connections.load() || hc_hls_owns_video_locked()) {
 +        return;
 +    }
      if (hc_events && use_audio) {
 -        audio_renderer_flush();
 +        audio_renderer_stop();
      }
-@@ -2685,5 +3425,52 @@ extern "C" bool check_register(void *cls, const char *client_pk) {
+@@ -2685,5 +3502,52 @@ extern "C" bool check_register(void *cls, const char *client_pk) {
 
 +extern "C" void on_video_play_accepted(void *cls) {
 +    (void)cls;
@@ -5999,7 +6797,7 @@ index a0a4004..6861637 100644
 +    missed_feedback = 0;
 +    hc_pending_start_position = start_position;
      url.erase();
-@@ -2692,9 +3479,31 @@ extern "C" void on_video_play(void *cls, const char* location, const float start
+@@ -2692,9 +3556,31 @@ extern "C" void on_video_play(void *cls, const char* location, const float start
      preserve_connections = true;
 -    LOGI("********************on_video_play: location = %s*** start position %f ********************", url.c_str(), start_position);
 +    hc_hls_cleanup_pending = false;
@@ -6027,16 +6825,16 @@ index a0a4004..6861637 100644
 +    } else {
 +        play_gen = hc_reset_gen.fetch_add(1) + 1;
 +        hc_conn_epoch.fetch_add(1);
-     }
++    }
 +    hc_relaunch_gen.store(play_gen);
 +    if (use_video) {
 +        hc_pending_play_seq++;
 +        video_renderer_stop_hls();
-+    }
+     }
 +    LOGI("********************on_video_play: location = %s*** start position %f ********************", url.c_str(), start_position);
 +    hc_pending_video_gen = (guint64)launch_gen;
      video_reset(cls, RESET_TYPE_ON_VIDEO_PLAY);
-@@ -2710,5 +3519,5 @@ extern "C" void on_video_rate(void *cls, const float rate) {
+@@ -2710,5 +3596,5 @@ extern "C" void on_video_rate(void *cls, const float rate) {
      if (rate == 1.0f) {
 -        video_renderer_resume();
 +        video_renderer_hls_resume();
@@ -6044,11 +6842,11 @@ index a0a4004..6861637 100644
 -        video_renderer_pause();
 +        video_renderer_hls_pause();
      } else  {
-@@ -2721,2 +3530,3 @@ extern "C" void on_video_rate(void *cls, const float rate) {
+@@ -2721,2 +3607,3 @@ extern "C" void on_video_rate(void *cls, const float rate) {
  extern "C" float on_video_playlist_remove (void *cls) {
 +    (void)cls;
      double duration, position, seek_start, seek_end;
-@@ -2725,3 +3535,16 @@ extern "C" float on_video_playlist_remove (void *cls) {
+@@ -2725,3 +3612,16 @@ extern "C" float on_video_playlist_remove (void *cls) {
      LOGI("************************* on_video_playlist_remove\n");
 -    video_renderer_pause();
 +    std::lock_guard<std::recursive_mutex> guard(hc_drop_mu);
@@ -6066,7 +6864,7 @@ index a0a4004..6861637 100644
 +    }
 +    video_renderer_hls_pause();
      video_get_playback_info(&duration, &position, &seek_start, &seek_end, &rate, &buffer_empty, &buffer_full);
-@@ -2731,3 +3554,23 @@ extern "C" float on_video_playlist_remove (void *cls) {
+@@ -2731,3 +3631,23 @@ extern "C" float on_video_playlist_remove (void *cls) {
   extern "C" void on_video_stop(void *cls) {
 +    (void)cls;
      LOGI("**************************on_video_stop\n");
@@ -6090,19 +6888,21 @@ index a0a4004..6861637 100644
 +        video_renderer_stop_hls();
 +    }
      video_renderer_hls_ready();
-@@ -2814,3 +3657,7 @@ static int start_raop_server (unsigned short display[5], unsigned short tcp[3],
+@@ -2814,3 +3734,9 @@ static int start_raop_server (unsigned short display[5], unsigned short tcp[3],
      raop_cbs.video_reset = video_reset;
 +    raop_cbs.conn_reset_for_gen = conn_reset_for_gen;
 +    raop_cbs.video_reset_for_gen = video_reset_for_gen;
      raop_cbs.video_set_codec = video_set_codec;
 +    raop_cbs.video_set_codec_for_gen = video_set_codec_for_gen;
 +    raop_cbs.on_mirror_setup = on_mirror_setup;
++    raop_cbs.on_raop_client_admitted = on_raop_client_admitted;
++    raop_cbs.on_raop_conn_closed = on_raop_conn_closed;
  #ifdef DBUS
-@@ -2818,2 +3665,3 @@ static int start_raop_server (unsigned short display[5], unsigned short tcp[3],
+@@ -2818,2 +3744,3 @@ static int start_raop_server (unsigned short display[5], unsigned short tcp[3],
  #endif
 +    raop_cbs.on_video_play_accepted = on_video_play_accepted;
      raop_cbs.on_video_play = on_video_play;
-@@ -2858,3 +3706,8 @@ static int start_raop_server (unsigned short display[5], unsigned short tcp[3],
+@@ -2858,3 +3785,8 @@ static int start_raop_server (unsigned short display[5], unsigned short tcp[3],
      raop_port = raop_get_port(raop);
 -    raop_start_httpd(raop, &raop_port);
 +    if (raop_start_httpd(raop, &raop_port) <= 0) {
@@ -6112,35 +6912,35 @@ index a0a4004..6861637 100644
 +        return -1;
 +    }
      raop_set_port(raop, raop_port);
-@@ -2989,2 +3842,3 @@ int main (int argc, char *argv[]) {
+@@ -2989,2 +3921,3 @@ int main (int argc, char *argv[]) {
  #else
 +    signal(SIGPIPE, SIG_IGN);
      signal(SIGINT, CtrlHandler);
-@@ -3239,2 +4093,5 @@ int main (int argc, char *argv[]) {
+@@ -3239,2 +4172,5 @@ int main (int argc, char *argv[]) {
 
 +#ifndef _WIN32
 +    if (hc_events) hc_hls_key = g_getenv("QUACK_UXPLAY_HLS_KEY");
 +#endif
      video_renderer_set_hc_hls_audio(hc_events && use_audio && audiosink.find("fdsink fd=3") != std::string::npos);
-@@ -3303,3 +4160,4 @@ int main (int argc, char *argv[]) {
+@@ -3303,3 +4239,4 @@ int main (int argc, char *argv[]) {
      if (start_dnssd(server_hw_addr, server_name)) {
 -        cleanup();
 +        cleanup(1);
 +        return 1;
      }
-@@ -3307,3 +4165,4 @@ int main (int argc, char *argv[]) {
+@@ -3307,3 +4244,4 @@ int main (int argc, char *argv[]) {
          stop_dnssd();
 -        cleanup();
 +        cleanup(1);
 +        return 1;
      }
-@@ -3331,3 +4190,4 @@ int main (int argc, char *argv[]) {
+@@ -3331,3 +4269,4 @@ int main (int argc, char *argv[]) {
          stop_dnssd();
 -        cleanup();
 +        cleanup(1);
 +        return 1;
      }
-@@ -3335,28 +4195,108 @@ int main (int argc, char *argv[]) {
+@@ -3335,28 +4274,108 @@ int main (int argc, char *argv[]) {
      compression_type = 0;
 -    close_window = new_window_closing_behavior;
      main_loop();
@@ -6268,7 +7068,7 @@ index a0a4004..6861637 100644
 +                return 1;
 +            }
              raop_set_port(raop, port);
-@@ -3374,5 +4314,6 @@ int main (int argc, char *argv[]) {
+@@ -3374,5 +4393,6 @@ int main (int argc, char *argv[]) {
      cleanup();
 +    return 0;
  }
@@ -6276,7 +7076,7 @@ index a0a4004..6861637 100644
 -static void cleanup() {
 +static void cleanup(int exit_code) {
      if (use_audio) {
-@@ -3414,3 +4355,3 @@ static void cleanup() {
+@@ -3414,3 +4434,3 @@ static void cleanup() {
  #endif
 -    exit(0);
 +    exit(exit_code);
