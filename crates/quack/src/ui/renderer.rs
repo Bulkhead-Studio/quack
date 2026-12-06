@@ -677,7 +677,9 @@ pub fn run<S: Screen>(p: Prepared<S>, ctx: UiContext) -> Result<(), String> {
                 );
                 if desired_deg != applied_deg {
                     booster.pulse(Duration::from_millis(2500));
+                    let delta_deg = super::orientation::signed_rotation_delta_deg(applied_deg, desired_deg);
                     applied_deg = desired_deg;
+                    ui.screen.set_orient_delta_deg(delta_deg);
                     shared_orientation.set_rotation_deg(desired_deg);
                     let (lw, lh) = shared_orientation.logical_size();
                     match kind {

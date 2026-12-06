@@ -9,17 +9,19 @@
 // primary). Home Assistant's own view ("Casa", casa.slint) is the only full-screen screen.
 //
 // The character gives the poses, its colours and its phrases; fonts, icons, words and the rest
-// belong to the body. Fonts: Inter (OFL 1.1), subsets in ../fixtures/fonts ("Inter Tnum": the
-// same with tabular digits). Icons: design/icons.slint (Material Design Icons, Apache-2.0).
+// belong to the body. Fonts: DM Sans (OFL 1.1, subsets in ../fixtures/fonts; "DM Sans Tnum" =
+// tabular fixed-width digits), Heebo (OFL 1.1, Hebrew), and Noto Sans Cyrillic (OFL 1.1).
+// Icons: design/icons.slint (Material Design Icons, Apache-2.0).
 // Everything shown comes from Rust (crates/quack/src/ui/); the defaults are the live preview's.
 
-import "../fixtures/fonts/Inter-Light-subset.ttf";
-import "../fixtures/fonts/Inter-Regular-subset.ttf";
-import "../fixtures/fonts/Inter-Medium-subset.ttf";
-import "../fixtures/fonts/Inter-Light-tnum-subset.ttf";
-import "../fixtures/fonts/Inter-Regular-tnum-subset.ttf";
-import "../fixtures/fonts/NotoSansHebrew-Regular.ttf";
-import "../fixtures/fonts/NotoSansHebrew-Bold.ttf";
+import "../fixtures/fonts/DMSans-Regular-subset.ttf";
+import "../fixtures/fonts/DMSans-Medium-subset.ttf";
+import "../fixtures/fonts/DMSans-Bold-subset.ttf";
+import "../fixtures/fonts/DMSans-Regular-tnum-subset.ttf";
+import "../fixtures/fonts/DMSans-Medium-tnum-subset.ttf";
+import "../fixtures/fonts/DMSans-Bold-tnum-subset.ttf";
+import "../fixtures/fonts/Heebo-Regular.ttf";
+import "../fixtures/fonts/Heebo-Bold.ttf";
 import "../fixtures/fonts/NotoSansCyrillic-Regular-subset.ttf";
 import "../fixtures/fonts/NotoSansCyrillic-Bold-subset.ttf";
 import { FamilySprite, MintScene, MintDevice, MintControlSheet, MintRoom, MintPresence, QuackMintHomeApp } from "design/quack-home-presence.slint";
@@ -27,9 +29,13 @@ import { QuackCamerasApp, CameraTile, CameraChoice, CameraPresetItem } from "des
 export { CameraTile, CameraChoice, CameraPresetItem } from "design/quack-cameras.slint";
 import { CanvasLibraryCard, CanvasOptionItem, QuackPlayLibrary, QuackCanvasStage } from "design/quack-canvas.slint";
 export { CanvasLibraryCard, CanvasOptionItem } from "design/quack-canvas.slint";
-import { Theme, Grid } from "design/tokens.slint";
+import { Theme, Grid, Motion } from "design/tokens.slint";
 import { Icons } from "design/icons.slint";
 import { QuackIcons } from "design/quack-icons.slint";
+import {
+    QuackBentoCard, QuackPhotoCard, QuackSegmentedTrack, QuackTopPushBar, QuackSegmentOption
+} from "design/quack-primitives.slint";
+export { QuackSegmentOption } from "design/quack-primitives.slint";
 import {
     QuackPageHeader, QuackHomeDock, QuackStartupOverlay,
     QuackVoiceToolPill, QuackCalendarGlanceCard, GlassActionButton,
@@ -274,7 +280,7 @@ component MirrorTransport inherits Rectangle {
         x: 0;
         y: 100px;
         text: root.elapsed;
-        font-family: "Inter Tnum";
+        font-family: "DM Sans Tnum";
         font-size: 14px;
         font-weight: 500;
         color: Theme.text.with-alpha(0.65);
@@ -284,7 +290,7 @@ component MirrorTransport inherits Rectangle {
         x: parent.width - self.width;
         y: 100px;
         text: root.duration;
-        font-family: "Inter Tnum";
+        font-family: "DM Sans Tnum";
         font-size: 14px;
         font-weight: 500;
         color: Theme.text.with-alpha(0.65);
@@ -295,25 +301,31 @@ export component CompanionWindow inherits Window {
     preferred-width: 1280px;
     preferred-height: 800px;
     title: "Quack";
-    default-font-family: "Inter";
+    default-font-family: "DM Sans";
     background: #000000;
     animate background {
         duration: (root.is-night || root.still) ? 0ms : 320ms;
         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
     }
 
-    // Automatic Portrait Mode state & 60 fps rotation settle animation.
+    // Automatic Portrait Mode state & 60 fps gravity-matched rotation settle animation.
     out property <bool> portrait: root.width < root.height;
     in-out property <string> orientation-mode: "auto";
     in property <bool> orientation-sensor-available: true;
+    // Signed shortest render rotation delta in degrees (+90 for 270°->0°, -90 for 0°->270°,
+    // 0 on startup, ±180 on half-turns). Set by Rust before committing the new logical viewport.
+    in-out property <int> orient-delta-deg: 0;
 
     property <bool> orient-snapping: false;
     property <float> orient-settle: 1.0;
     property <angle> orient-tilt: 0deg;
     out property <float> orient-settle-progress: root.orient-settle;
+    out property <float> orient-tilt-deg: root.orient-tilt / 1deg;
+    out property <float> orient-active-angle-deg: (root.orient-tilt * (1.0 - root.orient-settle)) / 1deg;
     animate orient-settle {
-        duration: (root.is-night || root.still || root.orient-snapping) ? 0ms : 240ms;
-        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+        duration: (root.is-night || root.quack-focus-mode == "sleep" || root.still || root.orient-snapping)
+            ? 0ms : Motion.orient-ms;
+        easing: cubic-bezier(0.19, 1.0, 0.22, 1.0);
     }
     orient-settle-timer := Timer {
         interval: 16ms;
@@ -325,13 +337,21 @@ export component CompanionWindow inherits Window {
         }
     }
     changed portrait => {
+        let delta = root.orient-delta-deg;
+        root.orient-delta-deg = 0;
         root.reset-gestures();
-        if (!root.is-night && !root.still) {
-            root.orient-snapping = true;
-            root.orient-tilt = root.portrait ? 8deg : -8deg;
-            root.orient-settle = 0.0;
+        if (!root.is-night && root.quack-focus-mode != "sleep" && !root.still && abs(delta) == 90) {
             orient-settle-timer.running = false;
+            root.orient-snapping = true;
+            root.orient-tilt = (-delta * 0.11) * 1deg;
+            root.orient-settle = 0.0;
             orient-settle-timer.running = true;
+        } else {
+            orient-settle-timer.running = false;
+            root.orient-snapping = true;
+            root.orient-tilt = 0deg;
+            root.orient-settle = 1.0;
+            root.orient-snapping = false;
         }
     }
 
@@ -485,11 +505,25 @@ export component CompanionWindow inherits Window {
     in-out property <string> quack-speech-pace: "normal";
     in-out property <int> quack-volume: 65;
     in-out property <int> quack-brightness: 80;
-    in-out property <string> accent-preset: "ivory";
+    in-out property <string> accent-preset: "citrus";
+    in-out property <string> palette: "citrus";
     changed accent-preset => {
         Theme.accent-preset = root.accent-preset;
+        if (root.accent-preset == "alabaster") {
+            root.palette = "alabaster";
+        } else if (root.accent-preset == "lagoon" || root.accent-preset == "sage" || root.accent-preset == "glacier") {
+            root.palette = "lagoon";
+        } else {
+            root.palette = "citrus";
+        }
+    }
+    changed palette => {
+        Theme.palette = root.palette;
     }
     in property <string> quack-focus-mode: "off";
+    changed quack-focus-mode => {
+        Theme.is-night = root.is-night || root.quack-focus-mode == "sleep";
+    }
     in property <string> quack-focus-subtitle: "";
     in property <string> quack-wake-word-label: "No wake word";
     in property <string> quack-wake-word-subtitle: "Tap to record";
@@ -1046,6 +1080,9 @@ export component CompanionWindow inherits Window {
     in property <int> volume-hud-percent: 40;
     in property <bool> volume-hud-muted;
     in property <bool> volume-shown: false;
+    callback volume-hud-changed(int);
+    callback volume-hud-mute-toggled();
+    callback volume-hud-drag-changed(bool);
 
     callback screenshot-requested();
     // The state changed (keys, buttons or Rust): Rust sets the matching pose.
@@ -1159,12 +1196,10 @@ export component CompanionWindow inherits Window {
     property <bool> voice-turn-suppressed: root.state != "error" && root.voice-dismissed;
     property <bool> voice-surface-active: (root.conversation && !root.voice-error-suppressed && !root.voice-turn-suppressed) || root.live-thread-visible;
     property <bool> voice-bar-visible: root.conversation && !root.live-thread-visible && !root.voice-error-suppressed && !root.voice-turn-suppressed;
-    property <length> voice-bar-height: !root.voice-bar-visible ? 0px
-        : (root.voice-tool-text != "" || root.show-false-wake ? 118px : 76px);
-    animate voice-bar-height {
-        duration: (root.is-night || root.still || root.orient-snapping) ? 0ms : 200ms;
-        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-    }
+    property <length> voice-bar-target-height: root.voice-tool-text != "" || root.show-false-wake ? 118px : 76px;
+    property <length> volume-hud-inset: volume-hud.inset-height;
+    property <length> voice-bar-height: voice-bar.inset-height;
+    property <length> top-push-inset: root.volume-hud-inset + root.voice-bar-height;
     property <bool> show-false-wake: root.false-wake-shown && root.voice-tool-text == ""
         && (root.state == "listening" || root.state == "thinking");
     property <string> voice-status: root.state == "listening" ? root.phrase-listening
@@ -1207,7 +1242,7 @@ export component CompanionWindow inherits Window {
     }
     property <float> mirror-t: root.mirror-freeze >= 0 ? root.mirror-freeze : root.mirror-in;
     // The video centred, as large as it fits without distortion (whole pixels).
-    property <length> mirror-stage-h: max(1px, root.height - root.voice-bar-height);
+    property <length> mirror-stage-h: max(1px, root.height - root.top-push-inset);
     property <float> mirror-scale: min(root.width / max(1px, root.mirror-frame-width),
         root.mirror-stage-h / max(1px, root.mirror-frame-height));
     property <length> mirror-w: round(root.mirror-frame-width * root.mirror-scale / 1px) * 1px;
@@ -1359,13 +1394,20 @@ export component CompanionWindow inherits Window {
     out property <bool> qa-voice-error-visible: root.conversation && !root.voice-error-suppressed
         && root.state == "error";
     out property <length> qa-voice-bar-height: root.voice-bar-height;
+    out property <length> qa-volume-hud-inset: root.volume-hud-inset;
+    out property <length> qa-top-push-inset: root.top-push-inset;
+    out property <bool> qa-volume-hud-dragging: volume-hud.dragging;
     out property <bool> qa-voice-bar-settled: !root.voice-bar-visible
         ? root.voice-bar-height <= 0.5px
         : root.voice-bar-height >= (root.voice-tool-text != "" || root.show-false-wake ? 117.5px : 75.5px);
+    out property <bool> qa-volume-hud-settled: (!root.volume-shown && !volume-hud.dragging)
+        ? root.volume-hud-inset <= 0.5px
+        : root.volume-hud-inset >= volume-hud.height - 0.5px;
     out property <bool> qa-youtube-hud-shown: youtube-app.qa-hud-shown;
     out property <string> qa-youtube-display-position: youtube-app.qa-display-position;
     out property <int> qa-youtube-seek-flash: youtube-app.qa-seek-flash;
     out property <bool> qa-transitions-settled: root.qa-voice-bar-settled
+        && root.qa-volume-hud-settled
         && root.page-settle >= 0.999 && !page-settle-timer.running
         && root.orient-settle >= 0.999 && !orient-settle-timer.running
         && !back-dismiss-timer.running
@@ -1623,8 +1665,8 @@ export component CompanionWindow inherits Window {
 
     // Conversation history and drawer apps use the full #000000 display (character stage OFF).
     property <bool> chat-page-shown: root.desk && root.norm-page == "chat";
-    property <length> dock-y: root.portrait ? root.height - root.voice-bar-height - 174px : Grid.band-y;
-    property <length> home-dock-y: root.height - root.voice-bar-height - 134px;
+    property <length> dock-y: root.portrait ? root.height - root.top-push-inset - 174px : Grid.band-y;
+    property <length> home-dock-y: root.height - root.top-push-inset - 134px;
     property <length> desk-x: 0px;
     property <length> desk-width: root.width;
     property <length> desk-cx: root.width / 2;
@@ -1667,6 +1709,8 @@ export component CompanionWindow inherits Window {
     }
     init => {
         Theme.accent-preset = root.accent-preset;
+        Theme.palette = root.palette;
+        Theme.is-night = root.is-night || root.quack-focus-mode == "sleep";
         keys.focus();
     }
 
@@ -1747,6 +1791,7 @@ export component CompanionWindow inherits Window {
         }
     }
     changed is-night => {
+        Theme.is-night = root.is-night || root.quack-focus-mode == "sleep";
         root.clock-controls-seconds = 0;
         if (root.is-night) {
             root.dismiss-transient-overlays();
@@ -1763,15 +1808,16 @@ export component CompanionWindow inherits Window {
         y: 0;
         width: root.width;
         height: root.height;
+        cache-rendering-hint: root.orient-settle < 0.999;
         transform-scale: 0.90 + 0.10 * root.orient-settle;
         transform-rotation: root.orient-tilt * (1.0 - root.orient-settle);
 
-    // ---- Active stage container pushed cleanly below the docked Nest Hub top voice bar.
+    // ---- Active stage container pushed cleanly below unified VolumeHud + VoiceBar top-push-inset.
     active-stage := Rectangle {
         x: 0px;
-        y: root.voice-bar-height;
+        y: root.top-push-inset;
         width: parent.width;
-        height: parent.height - root.voice-bar-height;
+        height: parent.height - root.top-push-inset;
         clip: true;
 
     // ---- Everything of Alfred's own screen, in one layer: while the view comes in it steps back
@@ -1881,7 +1927,7 @@ export component CompanionWindow inherits Window {
             y: root.portrait ? 112px : (root.night-line != "" ? 248px : 292px);
             width: root.desk-width;
             text: root.clock;
-            font-family: "Inter Tnum";
+            font-family: "DM Sans Tnum";
             font-size: root.portrait ? 136px : 168px;
             font-weight: 300;
             letter-spacing: -3px;
@@ -1893,7 +1939,7 @@ export component CompanionWindow inherits Window {
             y: root.night-line != "" ? 384px : 428px;
             width: root.width;
             text: root.display-hours;
-            font-family: "Inter Tnum";
+            font-family: "DM Sans Tnum";
             font-size: 204px;
             font-weight: 300;
             letter-spacing: -4px;
@@ -1905,7 +1951,7 @@ export component CompanionWindow inherits Window {
             y: root.night-line != "" ? 588px : 632px;
             width: root.width;
             text: root.clock-minutes;
-            font-family: "Inter Tnum";
+            font-family: "DM Sans Tnum";
             font-size: 204px;
             font-weight: 300;
             letter-spacing: -4px;
@@ -1930,7 +1976,7 @@ export component CompanionWindow inherits Window {
             }
             Text {
                 text: root.night-line;
-                font-family: "Inter Tnum";
+                font-family: "DM Sans Tnum";
                 font-size: 32px;
                 color: Theme.night;
                 vertical-alignment: center;
@@ -2907,7 +2953,7 @@ export component CompanionWindow inherits Window {
             y: 312px;
             width: root.desk-width;
             text: root.ringing-since;
-            font-family: "Inter Tnum";
+            font-family: "DM Sans Tnum";
             font-size: 34px;
             color: Theme.text-2;
             horizontal-alignment: center;
@@ -3009,7 +3055,7 @@ export component CompanionWindow inherits Window {
             y: 452px;
             width: root.desk-width;
             text: root.notice-when;
-            font-family: "Inter Tnum";
+            font-family: "DM Sans Tnum";
             font-size: 34px;
             color: Theme.text-2;
             horizontal-alignment: center;
@@ -4459,7 +4505,7 @@ export component CompanionWindow inherits Window {
             width: 32px;
             height: 64px;
             text: ":";
-            font-family: "Inter Tnum";
+            font-family: "DM Sans Tnum";
             font-size: 48px;
             color: Theme.text;
             horizontal-alignment: center;
@@ -4512,7 +4558,7 @@ export component CompanionWindow inherits Window {
         property <length> off-w: round((1 - root.mirror-t) * root.width / 1px) * 1px;
         property <length> off-h: round((1 - root.mirror-t) * root.mirror-stage-h / 1px) * 1px;
         x: CasaBridge.edge == "right" ? -self.off-w : CasaBridge.edge == "left" ? self.off-w : 0;
-        y: root.voice-bar-height + (CasaBridge.edge == "bottom" ? -self.off-h : CasaBridge.edge == "top" ? self.off-h : 0);
+        y: root.top-push-inset + (CasaBridge.edge == "bottom" ? -self.off-h : CasaBridge.edge == "top" ? self.off-h : 0);
         width: root.width;
         height: root.mirror-stage-h;
         clip: true;
@@ -4609,7 +4655,7 @@ export component CompanionWindow inherits Window {
                 y: 40px;
                 width: parent.width;
                 text: root.clock;
-                font-family: "Inter Tnum";
+                font-family: "DM Sans Tnum";
                 font-size: 96px;
                 font-weight: 300;
                 letter-spacing: -1px;
@@ -4820,8 +4866,8 @@ export component CompanionWindow inherits Window {
         width: min(Grid.col-width, root.width - 48px);
         x: (root.width - self.width) / 2;
         // Over a full view: top centre (bottom centre while the conversation bar is at the top).
-        y: self.full ? (root.conversation ? root.height - 24px - self.height : 24px)
-            : root.voice-bar-visible ? root.voice-bar-height + 24px
+        y: self.full ? (root.conversation ? root.height - 24px - self.height : root.top-push-inset + 24px)
+            : root.top-push-inset > 0px ? root.top-push-inset + 24px
             : root.conversation ? 24px : Grid.cards-y + 2 * (Grid.card-height + Grid.card-gap);
         line: root.done-line;
         undo-label: root.done-undo ? root.t.undo : "";
@@ -4914,14 +4960,14 @@ export component CompanionWindow inherits Window {
         }
     }
 
-    // ---- Apple TV-caliber Photo Screen Saver overlay (right before Control Tray, hidden in Sleep/Ringing/Setup) ----
+    // ---- Apple TV-caliber Photo Screen Saver overlay (edge-to-edge under top-push-inset, zero outer padding) ----
     screensaver-overlay := QuackScreensaverOverlay {
         x: 0px;
-        y: root.voice-bar-height;
+        y: root.top-push-inset;
         width: root.width;
-        height: root.height - root.voice-bar-height;
+        height: root.height - root.top-push-inset;
         clip: true;
-        top-inset: root.voice-bar-height;
+        top-inset: root.top-push-inset;
         active: root.quack-screensaver-active && !root.is-night && root.desk
             && !root.ask-shown && !root.ask-done && !root.restart-confirmation-open
             && !root.has-back-overlay && !root.wake-enroll-open;
@@ -4969,10 +5015,10 @@ export component CompanionWindow inherits Window {
 
     if root.sounds-title != "" && root.sounds-fullbleed && !root.ringing && root.desk && !root.is-night: QuackSoundsOverlay {
         x: 0px;
-        y: root.voice-bar-height;
+        y: root.top-push-inset;
         width: root.width;
-        height: root.height - root.voice-bar-height;
-        top-inset: root.voice-bar-height;
+        height: root.height - root.top-push-inset;
+        top-inset: root.top-push-inset;
         image: root.sounds-image;
         title: root.sounds-title;
         subtitle: root.sounds-subtitle;
@@ -5005,9 +5051,9 @@ export component CompanionWindow inherits Window {
     if root.sounds-title != "" && !root.sounds-fullbleed && !root.ringing && root.desk && !root.is-night: Rectangle {
         background: root.sounds-background;
         x: 0px;
-        y: root.voice-bar-height;
+        y: root.top-push-inset;
         width: parent.width;
-        height: parent.height - root.voice-bar-height;
+        height: parent.height - root.top-push-inset;
         clip: true;
         TouchArea {}
         Text {
@@ -5151,7 +5197,7 @@ export component CompanionWindow inherits Window {
     if root.quack-companion-pending-open && !root.quack-companion-open && root.quack-focus-mode != "sleep"
         && root.desk && !root.is-night: QuackCompanionPairBanner {
         x: (root.width - self.width) / 2;
-        y: root.voice-bar-height + 16px;
+        y: root.top-push-inset + 16px;
         width: min(720px, root.width - 48px);
         still: root.is-night || root.still;
         pending-device-name: root.quack-companion-pending-device;
@@ -5817,7 +5863,7 @@ export component CompanionWindow inherits Window {
         && (root.conversation || (root.desk && (root.norm-page == "sounds-library"
             || root.norm-page == "airplay"))): QuackJobCornerArc {
         x: parent.width - 154px;
-        y: root.voice-bar-height + 18px;
+        y: root.top-push-inset + 18px;
         running: root.jobs-any-running;
         ready: root.jobs-any-ready;
         progress: root.jobs-top-progress;
@@ -5853,7 +5899,7 @@ export component CompanionWindow inherits Window {
     // ---- Camera Active Green Dot (top-right, #30D158, 8px — invisible when camera-streaming == false).
     if root.camera-streaming: Rectangle {
         x: 1258px;
-        y: root.voice-bar-height + 14px;
+        y: root.top-push-inset + 14px;
         width: 8px;
         height: 8px;
         border-radius: 4px;
@@ -5863,7 +5909,7 @@ export component CompanionWindow inherits Window {
     // ---- 2-second Camera Shutter Toast Pill (bound by Wave 2 camera_ui.rs; invisible when empty).
     Rectangle {
         x: (root.width - self.width) / 2;
-        y: root.voice-bar-height + (root.camera-toast != "" ? 22px : 6px);
+        y: root.top-push-inset + (root.camera-toast != "" ? 22px : 6px);
         width: cam-toast-row.preferred-width;
         height: 44px;
         border-radius: 22px;
@@ -5920,7 +5966,7 @@ export component CompanionWindow inherits Window {
         enabled: root.shell-gestures-enabled && !root.control-open
             && !(direction == 1 && root.norm-page == "chat" && root.chat-open-session-id != "");
         x: direction == -1 ? 0px : root.width - self.width;
-        y: direction == -1 ? max(28px, root.voice-bar-height) : max(88px, root.voice-bar-height);
+        y: direction == -1 ? max(28px, root.top-push-inset) : max(88px, root.top-push-inset);
         // Landscape Browse has an 82px empty gutter. Keep its existing x=30 Back swipe.
         width: root.norm-page == "youtube"
             ? (direction == -1 && !root.portrait && !root.youtube-playing ? 32px : 28px)
@@ -6039,7 +6085,7 @@ export component CompanionWindow inherits Window {
         width: min(620px, parent.width - 48px);
         height: 56px;
         x: (parent.width - self.width) / 2;
-        y: root.voice-bar-height + (root.timer-glance-visible ? 68px : 20px);
+        y: root.top-push-inset + (root.timer-glance-visible ? 68px : 20px);
         background: Theme.surface;
         border-color: Theme.line;
         border-width: 1px;
@@ -6060,7 +6106,7 @@ export component CompanionWindow inherits Window {
     if root.timer-glance-visible: QuackTimerGlancePill {
         property <bool> on-weather: root.norm-page == "weather" && !root.quack-screensaver-active;
         x: self.on-weather ? 84px : (root.width - self.width) / 2;
-        y: root.voice-bar-height + ((root.quack-screensaver-active && root.quack-screensaver-paused) ? 70px : 16px);
+        y: root.top-push-inset + ((root.quack-screensaver-active && root.quack-screensaver-paused) ? 70px : 16px);
         max-w: self.on-weather ? max(160px, root.width / 2 - 180px) : min(320px, root.width - 420px);
         text: root.active-timer-glance-text;
         urgent: root.active-timer-glance-urgent;
@@ -6077,7 +6123,7 @@ export component CompanionWindow inherits Window {
     // ---- Floating Voice Tool Confirmation Pill (#47) when docked voice bar closes after chime-only ack ----
     if root.floating-voice-tool-visible: QuackVoiceToolPill {
         x: (root.width - self.width) / 2;
-        y: root.voice-bar-height + ((root.timer-glance-visible || (root.desk && root.norm-page == "weather" && !root.quack-screensaver-active)) ? 68px : 18px);
+        y: root.top-push-inset + ((root.timer-glance-visible || (root.desk && root.norm-page == "weather" && !root.quack-screensaver-active)) ? 68px : 18px);
         height: 44px;
         max-w: min(640px, root.width - 200px);
         text: root.voice-tool-text;
@@ -6108,14 +6154,16 @@ export component CompanionWindow inherits Window {
         }
     }
 
-    // Google Nest Hub–style full-width docked top voice bar (pushes active stage down cleanly).
-    if root.voice-bar-visible: Rectangle {
-        x: 0px;
-        y: 0px;
+    // Mounted Nest Hub–style full-width docked top voice bar (stacks cleanly under VolumeHud
+    // with 165ms enter / 130ms mounted exit and pushes active surfaces via `top-push-inset`).
+    voice-bar := QuackTopPushBar {
         width: root.width;
-        height: root.voice-bar-height;
-        background: Theme.surface;
-        clip: true;
+        shown: root.voice-bar-visible;
+        bar-height: root.voice-bar-target-height;
+        stack-offset: root.volume-hud-inset;
+        still: root.is-night || root.quack-focus-mode == "sleep" || root.still || root.orient-snapping;
+        bar-bg: Theme.surface;
+        bottom-rule-color: Theme.line;
         TouchArea {
             accessible-role: button;
             accessible-label: "Voice bar";
@@ -6290,15 +6338,6 @@ export component CompanionWindow inherits Window {
             height: 3px;
             border-radius: 1.5px;
             background: Theme.text-3.with-alpha(0.45);
-        }
-
-        // Subtle bottom 1px structural hairline.
-        Rectangle {
-            x: 0px;
-            y: parent.height - 1px;
-            width: parent.width;
-            height: 1px;
-            background: Theme.line;
         }
     }
 
@@ -6507,13 +6546,23 @@ export component CompanionWindow inherits Window {
         }
     }
 
-    VolumeHud {
+    volume-hud := VolumeHud {
         x: 0px;
         width: root.width;
         level: root.volume-hud-percent;
         shown: root.volume-shown;
         muted: root.volume-hud-muted;
+        stacked: root.voice-bar-visible;
         still: root.still || root.is-night || root.quack-focus-mode == "sleep";
+        volume-changed(pct) => {
+            root.volume-hud-changed(pct);
+        }
+        mute-toggled => {
+            root.volume-hud-mute-toggled();
+        }
+        drag-state-changed(dragging) => {
+            root.volume-hud-drag-changed(dragging);
+        }
     }
 
     // The alarm and reminder surfaces take priority over an unconfirmed restart.

@@ -556,7 +556,9 @@ impl OpenGl {
     }
 
     fn set_target(&mut self, images: &ImageStore<GlTexture>, target: RenderTarget) {
-        if target != self.current_render_target && matches!(self.current_render_target, RenderTarget::Image(_)) {
+        if target != self.current_render_target
+            && matches!(self.current_render_target, RenderTarget::Image(cur_id) if self.framebuffers.contains_key(&cur_id))
+        {
             self.invalidate_ephemeral_attachments();
         }
         self.current_render_target = target;
@@ -1035,6 +1037,11 @@ impl Renderer for OpenGl {
 
     fn delete_image(&mut self, image: Self::Image, image_id: ImageId) {
         self.invalidate_texture_cache();
+        // Per OpenGL ES 3.0 §4.4.1, deleting the currently bound FBO implicitly rebinds
+        // default framebuffer 0; mirror that reset so we never invalidate STENCIL_ATTACHMENT on FBO 0.
+        if self.current_render_target == RenderTarget::Image(image_id) {
+            self.current_render_target = RenderTarget::Screen;
+        }
         self.framebuffers.remove(&image_id);
         image.delete(&self.context);
     }

@@ -24,15 +24,52 @@ impl<S: Screen> Ui<S> {
     }
 
     /// Reveal the last published speaker state until [`VOLUME_BAR`] after the last call.
+    /// Suspends the auto-hide timer while the user is actively holding/dragging the VolumeHud slider.
     pub(super) fn show_volume(&self) {
         self.screen.set_volume_shown(true);
+        if self.volume_hud_dragging.get() {
+            self.volume_timer.stop();
+            return;
+        }
         let ui = self.this.borrow().clone();
         self.volume_timer
             .start(TimerMode::SingleShot, VOLUME_BAR, move || {
-                if let Some(ui) = ui.upgrade() {
+                if let Some(ui) = ui.upgrade()
+                    && !ui.volume_hud_dragging.get()
+                {
                     ui.screen.set_volume_shown(false);
                 }
             });
+    }
+
+    /// Handle VolumeHud pointer hold/drag rescue: pressing/holding immediately cancels any in-flight
+    /// exit and suspends the auto-hide timer until pointer release/cancel.
+    pub(super) fn set_volume_hud_dragging(&self, dragging: bool) {
+        self.volume_hud_dragging.set(dragging);
+        if dragging {
+            self.volume_timer.stop();
+            self.screen.set_volume_shown(true);
+        } else {
+            self.show_volume();
+        }
+    }
+
+    /// Toggle speaker mute from VolumeHud's squared mute key (`0% <-> last_nonzero_volume`).
+    pub(super) fn toggle_volume_hud_mute(&self) {
+        let cur_level = self.volume_hud_level.get();
+        let is_muted = self.volume_hud_muted.get() || cur_level == 0;
+        let next = if is_muted {
+            self.last_nonzero_volume.get().clamp(10, 100)
+        } else {
+            if cur_level > 0 {
+                self.last_nonzero_volume.set(cur_level);
+            }
+            0
+        };
+        let _ = self
+            .core
+            .send(CoreEvent::Volume(crate::volume::VolumeRequest::Set(next)));
+        self.show_volume();
     }
 
     // ---- the desk ---------------------------------------------------------------------------

@@ -100,7 +100,7 @@ component WeatherDetailCard inherits Rectangle {
         width: parent.width - 32px;
         height: parent.height - 44px;
         text: root.value;
-        font-family: "Inter Tnum";
+        font-family: "DM Sans Tnum";
         font-size: root.compact ? 21px : 24px;
         font-weight: 500;
         color: #ffffff;
@@ -156,7 +156,7 @@ component HourlyForecastCard inherits Rectangle {
                 y: 2px;
                 width: parent.width;
                 text: h-col.h.time;
-                font-family: "Inter Tnum";
+                font-family: "DM Sans Tnum";
                 font-size: 15px;
                 font-weight: 500;
                 color: i == 0 ? #ffffff : #ffffffcc;
@@ -184,7 +184,7 @@ component HourlyForecastCard inherits Rectangle {
                 y: 62px;
                 width: parent.width;
                 text: h-col.h.precip;
-                font-family: "Inter Tnum";
+                font-family: "DM Sans Tnum";
                 font-size: 13px;
                 font-weight: 600;
                 color: #84b8e8;
@@ -197,7 +197,7 @@ component HourlyForecastCard inherits Rectangle {
                 y: parent.height - 28px;
                 width: parent.width;
                 text: h-col.h.temp;
-                font-family: "Inter Tnum";
+                font-family: "DM Sans Tnum";
                 font-size: 20px;
                 font-weight: 500;
                 color: #ffffff;
@@ -288,7 +288,7 @@ component DailyForecastCard inherits Rectangle {
                     width: 48px;
                     height: parent.height;
                     text: day-row.d.precip;
-                    font-family: "Inter Tnum";
+                    font-family: "DM Sans Tnum";
                     font-size: 16px;
                     font-weight: 600;
                     color: #84b8e8;
@@ -301,7 +301,7 @@ component DailyForecastCard inherits Rectangle {
                     width: 48px;
                     height: parent.height;
                     text: day-row.d.low;
-                    font-family: "Inter Tnum";
+                    font-family: "DM Sans Tnum";
                     font-size: 20px;
                     font-weight: 400;
                     color: #ffffff99;
@@ -349,7 +349,7 @@ component DailyForecastCard inherits Rectangle {
                     width: 48px;
                     height: parent.height;
                     text: day-row.d.high;
-                    font-family: "Inter Tnum";
+                    font-family: "DM Sans Tnum";
                     font-size: 20px;
                     font-weight: 500;
                     color: #ffffff;
@@ -428,7 +428,7 @@ component DailyForecastPage inherits Rectangle {
                 vertical-alignment: center; horizontal-stretch: 1; wrap: word-wrap;
             }
         }
-        Text { text: "High " + root.chosen.high + "   Low " + root.chosen.low; font-family: "Inter Tnum"; font-size: 32px; color: white; }
+        Text { text: "High " + root.chosen.high + "   Low " + root.chosen.low; font-family: "DM Sans Tnum"; font-size: 32px; color: white; }
         if root.chosen.rain != "": Text {
             text: root.chosen.rain; font-size: 22px; color: #c6d8e6; wrap: word-wrap;
         }
@@ -494,7 +494,7 @@ component DailyForecastPage inherits Rectangle {
                         width: parent.width - 4px;
                         height: 28px;
                         text: day.high;
-                        font-family: "Inter Tnum";
+                        font-family: "DM Sans Tnum";
                         font-size: 20px;
                         font-weight: 600;
                         color: white;
@@ -508,7 +508,7 @@ component DailyForecastPage inherits Rectangle {
                         width: parent.width - 4px;
                         height: 28px;
                         text: day.low;
-                        font-family: "Inter Tnum";
+                        font-family: "DM Sans Tnum";
                         font-size: 19px;
                         font-weight: 400;
                         color: #c6d8e6;
@@ -882,7 +882,7 @@ export component QuackWeatherApp inherits Rectangle {
             width: 136px;
             height: 44px;
             text: root.clock;
-            font-family: "Inter Tnum";
+            font-family: "DM Sans Tnum";
             font-size: 22px;
             font-weight: 400;
             color: #ffffffcc;
@@ -912,7 +912,7 @@ export component QuackWeatherApp inherits Rectangle {
                 y: 0;
                 width: parent.width;
                 text: root.temperature;
-                font-family: "Inter Tnum";
+                font-family: "DM Sans Tnum";
                 font-size: 112px;
                 font-weight: 300;
                 color: #ffffff;
@@ -934,7 +934,7 @@ export component QuackWeatherApp inherits Rectangle {
                 y: cond-label.y + 38px;
                 width: parent.width - 4px;
                 text: root.high-low;
-                font-family: "Inter Tnum";
+                font-family: "DM Sans Tnum";
                 font-size: 22px;
                 font-weight: 400;
                 color: #ffffffcc;
@@ -1050,7 +1050,7 @@ export component QuackWeatherApp inherits Rectangle {
                 y: 0;
                 width: parent.width;
                 text: root.temperature;
-                font-family: "Inter Tnum";
+                font-family: "DM Sans Tnum";
                 font-size: 116px;
                 font-weight: 300;
                 color: #ffffff;
@@ -1074,7 +1074,7 @@ export component QuackWeatherApp inherits Rectangle {
                 y: 166px;
                 width: parent.width;
                 text: root.high-low;
-                font-family: "Inter Tnum";
+                font-family: "DM Sans Tnum";
                 font-size: 22px;
                 font-weight: 400;
                 color: #ffffffcc;

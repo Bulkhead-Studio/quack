@@ -70,7 +70,7 @@ pub(crate) fn user_activity_seq() -> u64 {
 
 
 /// How long the volume HUD stays after the last key.
-pub const VOLUME_BAR: Duration = Duration::from_secs(2);
+pub const VOLUME_BAR: Duration = Duration::from_millis(2400);
 /// How long the card of the microphone's switch stays.
 pub const MIC_CARD: Duration = Duration::from_millis(2500);
 /// The controls over a mirrored screen that fills the panel stay this long after a touch
@@ -393,8 +393,15 @@ pub struct Ui<S: Screen> {
     motion: RefCell<Motion>,
     /// Runs while the character moves (one tick per frame at the animations' fps).
     frame_timer: Timer,
-    /// Hides the volume HUD.
+    /// Hides the volume HUD after [`VOLUME_BAR`] of inactivity.
     volume_timer: Timer,
+    /// True while a pointer is holding/dragging the VolumeHud slider (suspends auto-hide).
+    volume_hud_dragging: Cell<bool>,
+    /// Last published speaker volume percent (0..100) and mute state for VolumeHud mute toggle.
+    volume_hud_level: Cell<u8>,
+    volume_hud_muted: Cell<bool>,
+    /// Last non-zero volume percent restored when unmuting via VolumeHud's squared mute key.
+    last_nonzero_volume: Cell<u8>,
     wifi_timer: Timer,
     /// Polls background Wi-Fi cache updates back onto the UI thread without stalling it.
     wifi_sync_timer: Timer,
@@ -655,6 +662,10 @@ impl<S: Screen> Ui<S> {
             motion: RefCell::new(motion),
             frame_timer: Timer::default(),
             volume_timer: Timer::default(),
+            volume_hud_dragging: Cell::new(false),
+            volume_hud_level: Cell::new(40),
+            volume_hud_muted: Cell::new(false),
+            last_nonzero_volume: Cell::new(40),
             wifi_timer: Timer::default(),
             wifi_sync_timer: Timer::default(),
             wifi_cache: Arc::new(WifiCache::new()),
@@ -1495,6 +1506,11 @@ impl<S: Screen> Ui<S> {
                 muted,
                 reveal,
             } => {
+                self.volume_hud_level.set(percent);
+                self.volume_hud_muted.set(muted);
+                if percent > 0 && !muted {
+                    self.last_nonzero_volume.set(percent);
+                }
                 self.screen.set_volume_level(percent);
                 self.screen.set_volume_hud(percent, muted);
                 if reveal {

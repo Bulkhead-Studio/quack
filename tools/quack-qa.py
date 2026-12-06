@@ -1396,20 +1396,24 @@ def _load_design_ethos_anchors() -> str:
             tok = json.loads(tokens_path.read_text(encoding="utf-8", errors="ignore"))
             b = tok.get("brand", {})
             c = tok.get("colors", {})
+            p = tok.get("palettes", {}).get(b.get("default_palette", "citrus"), {})
             t = tok.get("typography", {})
             r = tok.get("radii", {})
             m = tok.get("motion", {})
             snippets.append(
-                "### brand/tokens.json (Quiet Hardware & Ethos)\n"
+                "### brand/tokens.json (Quack OS v3 Bento & Zero-Pill Ethos)\n"
                 f"- Ethos: {b.get('ethos', 'Invisible until it matters, and unmistakable when it does.')}\n"
-                f"- Canvas & Surfaces: obsidian={c.get('obsidian', '#000000')}, stage={c.get('stage', '#03050d')}, "
-                f"surface={c.get('surface', '#101116')}, surface_elevated={c.get('surface_elevated', '#191b22')}, "
-                f"hairline={c.get('hairline', '#1f222b')}\n"
-                f"- Typography & Hierarchy: ivory={c.get('ivory', '#efe9df')}, muted={c.get('muted', '#9e9a92')}, "
-                f"dim={c.get('dim', '#6f6d68')}; fonts={t.get('sans', 'Inter')}/{t.get('tabular_digits', 'Inter Tnum')}\n"
-                f"- Radii & Motion: card={r.get('card', 14)}px, tile={r.get('tile', 16)}px, button={r.get('button', 12)}px; "
-                f"target_fps={m.get('target_fps', 60)}, sleep_still={m.get('sleep_still', True)}, startup={b.get('startup_audio', 'chime_only')}\n"
-                "- Calm-bar discipline: avoid unprompted chrome overlap, clipped text, off-screen overflow, or sleep/night ambient motion."
+                f"- Default Palette ({b.get('default_palette', 'citrus')}): screen_bg={p.get('screen_bg', '#24211e')}, "
+                f"panel={p.get('panel', '#25211e')}, track_bg={p.get('track_bg', '#1a1816')}, "
+                f"ink_white={p.get('ink_white', '#ffffff')}, clock_cyan={p.get('clock_cyan', '#64d6ef')}\n"
+                f"- Typography: fonts={t.get('sans', 'DM Sans')}/{t.get('tabular_digits', 'DM Sans Tnum')}, "
+                f"hebrew={t.get('hebrew_fallback', 'Heebo')}\n"
+                f"- Zero-Pill Radii & Motion: card={r.get('card', 18)}px, tile={r.get('tile', 16)}px, "
+                f"track={r.get('track', 8)}px, control={r.get('control', 6)}px, key={r.get('key', 5)}px; "
+                f"target_fps={m.get('target_fps', 60)}, night_sleep_still={m.get('night_sleep_still', True)}, "
+                f"startup={b.get('startup_audio', 'chime_only')}\n"
+                "- Calm-bar discipline: zero capsule pills, zero opaque photo text boxes, smooth bottom scrims, "
+                "zero theater outer padding under stacked Volume+Voice, and 0 ms motion in Night/Sleep."
             )
         except Exception:
             pass

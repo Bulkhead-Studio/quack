@@ -1,107 +1,282 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
+// SPDX-FileCopyrightText: 2026 Guy Dahan
 
-// Design tokens of the body: colours, type scale, the grid. Every
-// screen takes its values from here. Quiet Hardware palette: cool obsidian
-// tonal surfaces, Warm Ivory default accent, curated accent presets, and
-// invariant semantic reality tokens.
+// Quack OS v3 design tokens: Citrus (default), Alabaster, Lagoon, and Night palettes,
+// Bento color roles, Zero-Pill radii, scrim stops, motion curves, and invariant
+// semantic reality tokens. Source of truth: brand/tokens.json (version 2).
 
 export global Theme {
-    // The character's background. Poses are opaque pictures painted on it, so the window must be
-    // exactly this colour: the body sets the window's from character.toml (Alfred: #03050d).
+    // Active Quack OS v3 palette: "citrus" (default), "alabaster", or "lagoon".
+    in-out property <string> palette: "citrus";
+    // Night and Sleep take precedence over the selected palette while preserving `palette`
+    // so returning to Day with Sleep off restores the user's palette immediately.
+    in-out property <bool> is-night: false;
+
+    // ---- Quack OS v3 shell, clock plate, track, rule, and Bento role paints ----
+    out property <color> bezel: self.is-night ? #0a0b0f
+        : self.palette == "alabaster" ? #d3cdc0
+        : self.palette == "lagoon" ? #0b121c
+        : #151515;
+    out property <color> screen-bg: self.is-night ? #000000
+        : self.palette == "alabaster" ? #ebe7dc
+        : self.palette == "lagoon" ? #151e29
+        : #24211e;
+    out property <color> ink-white: self.is-night ? #ececf0
+        : self.palette == "alabaster" ? #171513
+        : self.palette == "lagoon" ? #f4f8fc
+        : #ffffff;
+    out property <color> clock-cyan: self.is-night ? #a5bbc7
+        : self.palette == "alabaster" ? #ffd447
+        : self.palette == "lagoon" ? #ff9a76
+        : #64d6ef;
+    out property <color> clock-min: self.is-night ? #ced1d8
+        : self.palette == "alabaster" ? #faf6eb
+        : self.palette == "lagoon" ? #f4f8fc
+        : #ffffff;
+    out property <color> plate-upper: self.is-night ? #0c0e14
+        : self.palette == "alabaster" ? #1d1b18
+        : self.palette == "lagoon" ? #0d131b
+        : #1b1917;
+    out property <color> plate-lower: self.is-night ? #08090d
+        : self.palette == "alabaster" ? #141210
+        : self.palette == "lagoon" ? #090d13
+        : #141210;
+    out property <color> plate-border: self.is-night ? #252734
+        : self.palette == "alabaster" ? #39352f
+        : self.palette == "lagoon" ? #243244
+        : #38342f;
+    out property <color> plate-hinge: self.is-night ? #050609
+        : self.palette == "alabaster" ? #0b0a09
+        : self.palette == "lagoon" ? #06090e
+        : #0b0a09;
+    out property <color> track-bg: self.is-night ? #0d1017
+        : self.palette == "alabaster" ? #ded9cc
+        : self.palette == "lagoon" ? #0f161f
+        : #1a1816;
+    out property <color> track-border: self.is-night ? #323643
+        : self.palette == "alabaster" ? #c7c0b0
+        : self.palette == "lagoon" ? #29374a
+        : #383430;
+    out property <color> idle-ink: self.is-night ? #bac1cc
+        : self.palette == "alabaster" ? #57524a
+        : self.palette == "lagoon" ? #93a4b8
+        : #a69f96;
+    out property <color> raised-bg: self.is-night ? #242832
+        : self.palette == "alabaster" ? #f7f4ec
+        : self.palette == "lagoon" ? #1e2a38
+        : #2d2925;
+    out property <color> rule-top: self.is-night ? #343640
+        : self.palette == "alabaster" ? #d3cdc0
+        : self.palette == "lagoon" ? #304155
+        : #454545;
+    out property <color> rule-bottom: self.is-night ? #373a45
+        : self.palette == "alabaster" ? #c5bfb2
+        : self.palette == "lagoon" ? #394d62
+        : #555555;
+    out property <color> tile-outline: self.is-night ? #313540
+        : self.palette == "alabaster" ? #d9d3c5
+        : self.palette == "lagoon" ? #324354
+        : #444444;
+    out property <color> cream: self.is-night ? #242732
+        : self.palette == "alabaster" ? #faf7ef
+        : self.palette == "lagoon" ? #edf4ff
+        : #fff9dc;
+    out property <color> cream-ink: self.is-night ? #e2e0da
+        : self.palette == "alabaster" ? #26231e
+        : self.palette == "lagoon" ? #1a2838
+        : #4c4940;
+    out property <color> butter: self.is-night ? #322d24
+        : self.palette == "alabaster" ? #ffd859
+        : self.palette == "lagoon" ? #8de4c4
+        : #ffda87;
+    out property <color> butter-ink: self.is-night ? #e8d9b8
+        : self.palette == "alabaster" ? #2b2410
+        : self.palette == "lagoon" ? #0e2c22
+        : #484437;
+    out property <color> sky: self.is-night ? #1e2d35
+        : self.palette == "alabaster" ? #7fd4f5
+        : self.palette == "lagoon" ? #89d6ff
+        : #63d7ef;
+    out property <color> sky-ink: self.is-night ? #ccdee5
+        : self.palette == "alabaster" ? #112b36
+        : self.palette == "lagoon" ? #0d2838
+        : #263337;
+    out property <color> orange: self.is-night ? #543426
+        : self.palette == "alabaster" ? #c93e18
+        : self.palette == "lagoon" ? #ff7a5c
+        : #ff8100;
+    out property <color> orange-ink: self.is-night ? #ffe1cb
+        : self.palette == "alabaster" ? #ffffff
+        : self.palette == "lagoon" ? #29100b
+        : #49301c;
+    out property <color> mic-bg: self.is-night ? #14161c
+        : self.palette == "alabaster" ? #1d1b18
+        : self.palette == "lagoon" ? #0d131b
+        : #25211e;
+    out property <color> mic-ring: self.is-night ? #323643
+        : self.palette == "alabaster" ? #39352f
+        : self.palette == "lagoon" ? #29374a
+        : #44403c;
+    out property <color> waveform: self.is-night ? #e8cfb5
+        : self.palette == "alabaster" ? #fff9de
+        : self.palette == "lagoon" ? #29100b
+        : #49301c;
+    out property <color> lime-cream: self.is-night ? #252e2a
+        : self.palette == "alabaster" ? #d2efd9
+        : self.palette == "lagoon" ? #fff1bf
+        : #faffdb;
+    out property <color> lime-ink: self.is-night ? #dbe5d9
+        : self.palette == "alabaster" ? #183322
+        : self.palette == "lagoon" ? #362d12
+        : #34372f;
+    out property <color> ice-blue: self.is-night ? #262b3b
+        : self.palette == "alabaster" ? #c6e5ff
+        : self.palette == "lagoon" ? #cfcfff
+        : #9ee6ff;
+    out property <color> ice-ink: self.is-night ? #dce1f2
+        : self.palette == "alabaster" ? #122c42
+        : self.palette == "lagoon" ? #1e1d3d
+        : #273b43;
+    out property <color> panel: self.is-night ? #11151d
+        : self.palette == "alabaster" ? #f5f1e6
+        : self.palette == "lagoon" ? #1e2a38
+        : #25211e;
+    out property <color> panel-alt: self.is-night ? #1b202a
+        : self.palette == "alabaster" ? #e3ded1
+        : self.palette == "lagoon" ? #172433
+        : #2d2925;
+    out property <color> panel-accent: self.is-night ? #b6d1d9
+        : self.palette == "alabaster" ? #5a4307
+        : self.palette == "lagoon" ? #ff9a76
+        : #64d6ef;
+
+    // ---- Scrim gradient stops (smooth bottom photo scrims & cinema vignettes) ----
+    out property <color> scrim: #000000cc;
+    out property <color> photo-scrim-clear: #08080800;
+    out property <color> photo-scrim-18: #0808082e;
+    out property <color> photo-scrim-62: #0808089e;
+    out property <color> photo-scrim-84: #080808d6;
+    out property <color> photo-scrim-92: #080808eb;
+    out property <color> cinema-scrim-top: #080808d1;
+    out property <color> cinema-scrim-top-mid: #0808088f;
+    out property <color> cinema-scrim-bottom: #080808f0;
+    out property <color> saver-scrim-clear: #06060600;
+    out property <color> saver-scrim-26: #06060642;
+    out property <color> saver-scrim-74: #060606bd;
+    out property <color> saver-scrim-90: #060606e6;
+
+    // ---- Pre-Wave-2 compatibility surface/accent properties (retained until all 10 screens migrate) ----
     out property <color> bg: #03050d;
-    // Surfaces: quiet tonal cards, elevated/active neutral surfaces, pressed states, and cool-neutral hairlines.
     out property <color> surface: #101116;
     out property <color> surface-2: #191b22;
     out property <color> surface-3: #242730;
     out property <color> line: #1f222b;
-    // Text: Warm Ivory and two neutral greys.
     out property <color> text: #efe9df;
     out property <color> text-2: #9e9a92;
     out property <color> text-3: #6f6d68;
-    // Mutable curated accent presets: "ivory" (default), "sage", "glacier", "amber", "terracotta".
-    in-out property <string> accent-preset: "ivory";
+    in-out property <string> accent-preset: "citrus";
     out property <color> accent: self.accent-preset == "sage" ? #7cc4a0
         : self.accent-preset == "glacier" ? #84b8e8
         : self.accent-preset == "amber" ? #dfb46c
         : self.accent-preset == "terracotta" ? #e0866c
+        : self.accent-preset == "lagoon" ? #89d6ff
+        : self.accent-preset == "alabaster" ? #ffd859
         : #efe9df;
     out property <color> on-accent: self.accent-preset == "sage" ? #08140e
         : self.accent-preset == "glacier" ? #07111c
         : self.accent-preset == "amber" ? #140f07
         : self.accent-preset == "terracotta" ? #1a0c08
+        : self.accent-preset == "lagoon" ? #0d2838
+        : self.accent-preset == "alabaster" ? #2b2410
         : #0b0c0f;
     out property <color> accent-deep: self.accent-preset == "sage" ? #13241c
         : self.accent-preset == "glacier" ? #121e2b
         : self.accent-preset == "amber" ? #241c11
         : self.accent-preset == "terracotta" ? #271611
+        : self.accent-preset == "lagoon" ? #0f161f
+        : self.accent-preset == "alabaster" ? #ded9cc
         : #1d1f26;
     out property <color> accent-pressed: self.accent-preset == "sage" ? #1b3428
         : self.accent-preset == "glacier" ? #1b2c3e
         : self.accent-preset == "amber" ? #332717
         : self.accent-preset == "terracotta" ? #382018
+        : self.accent-preset == "lagoon" ? #1e2a38
+        : self.accent-preset == "alabaster" ? #c7c0b0
         : #292c36;
-    // Semantic reality tokens (invariant across accent presets).
+
+    // ---- Semantic reality tokens (invariant across palettes) ----
     out property <color> lamp: #e5b869;
     out property <color> lamp-tint: #e5b8691f;
     out property <color> cool: #84b8e8;
     out property <color> cool-tint: #84b8e822;
     out property <color> heat: #e07a5f;
     out property <color> heat-tint: #e07a5f22;
-    // The body's own problems (no connection, a view that cannot open). The conversation's error
-    // keeps the character's colour.
     out property <color> danger: #e07a5f;
-    // Settings → Home Assistant: a check that is fine, or works but needs a look (red = danger).
     out property <color> ok: #6ec49c;
     out property <color> warn: #e6c15a;
-    // Night: the clock and its one line, dim enough for a dark bedroom.
     out property <color> night: #5c5750;
-    // A dialog's scrim (static, never animated).
-    out property <color> scrim: #000000cc;
 }
 
-// The type scale (Inter; "Inter Tnum" = Inter with tabular digits). Eight sizes, two Light ones:
-// fewer sizes, fewer glyph atlas entries. Light only at 160 and 96 (thin stems below that go grey
-// from the sofa).
+// Type scale (DM Sans 400/500/700; "DM Sans Tnum" = tabular fixed-width digits; Heebo Hebrew fallback).
 export global Type {
-    out property <length> display: 160px;   // the clock (Inter Tnum Light, -2 px tracking)
-    out property <length> hero: 96px;       // a finished timer's name (Light)
-    out property <length> title: 48px;      // state phrases ("La ascolto…"), dialogs' digits
-    out property <length> headline: 40px;   // notice and music titles; countdowns, alarm times (Tnum)
-    out property <length> page: 34px;       // page titles, the answer, the date line
-    out property <length> body: 28px;       // card titles, rows, tiles
-    out property <length> reading: 24px;    // chat, hints, second lines, action labels
-    out property <length> caption: 20px;    // timestamps, section titles (Medium, tracked)
+    out property <length> display: 160px;   // full-screen clock (DM Sans Tnum)
+    out property <length> hero: 96px;       // ringing timer headline
+    out property <length> title: 48px;      // status phrases, dialog digits
+    out property <length> headline: 40px;   // media titles, countdowns, alarms (DM Sans Tnum)
+    out property <length> page: 34px;       // page headers, date line
+    out property <length> body: 28px;       // Bento card titles, rows, tiles
+    out property <length> reading: 24px;    // transcripts, hints, secondary copy, actions
+    out property <length> caption: 20px;    // timestamps, section labels
 }
 
+// Quack OS v3 layout grid and Zero-Pill corner radii (no 999px capsule pills).
 export global Grid {
-    // The two zones. The stage (x 0..424, a third of the screen: the character's 27 % and 3 %
-    // on each side) belongs to the character: nothing is drawn over it.
     out property <length> stage-width: 424px;
-    // The desk column, where everything else lives: x 424..1232, centre 828.
     out property <length> col-x: 424px;
     out property <length> col-width: 808px;
     out property <length> col-cx: 828px;
-    // Bands of the desk column (y): page header 32..96, time band 48..290, middle band 312..600 (compact: 0..218 and 228..616)
-    // (pages: 112..608, scrolling inside), action band 640..776 (compact: 656..792).
     out property <length> header-y: 32px;
-    // The compact home (Settings → Screen): the clock higher, the band from 228 with four cards
-    // (4 x 88 + 3 x 12), the action band 16 px lower everywhere; else the normal one, three cards.
     in-out property <bool> compact: false;
     out property <length> cards-y: self.compact ? 228px : 312px;
     out property <length> cards-height: self.compact ? 388px : 288px;
     out property <length> page-y: 112px;
     out property <length> page-height: 496px;
     out property <length> band-y: self.compact ? 642px : 626px;
-    // The action band's three slots (160 x 136 each), centred at col-cx - 200, col-cx, col-cx + 200.
     out property <length> slot-dx: 200px;
     out property <length> slot-width: 160px;
     out property <length> slot-height: 136px;
-    // Sizes.
     out property <length> card-height: 88px;
     out property <length> card-gap: 12px;
-    out property <length> card-radius: 14px;
+    out property <length> tile-gap: 10px;
+    out property <length> card-pad: 14px;
+    out property <length> bezel-radius: 28px;
+    out property <length> screen-radius: 20px;
+    out property <length> card-radius: 18px;
     out property <length> tile-radius: 16px;
+    out property <length> plate-radius: 15px;
+    out property <length> track-radius: 8px;
+    out property <length> control-radius: 6px;
+    out property <length> key-radius: 5px;
+    out property <length> stamp-radius: 4px;
+    out property <length> thumb-radius: 3px;
     out property <length> primary-size: 96px;
     out property <length> touch-min: 64px;
+}
+
+// Quack OS v3 GPU-safe motion timings (always gated to 0ms in Night/Sleep/still).
+export global Motion {
+    out property <duration> orient-ms: 280ms;
+    out property <duration> page-push-ms: 220ms;
+    out property <duration> page-pop-ms: 200ms;
+    out property <duration> day-switch-ms: 180ms;
+    out property <duration> top-bar-enter-ms: 165ms;
+    out property <duration> top-bar-exit-ms: 130ms;
+    out property <duration> tray-enter-ms: 230ms;
+    out property <duration> tray-exit-ms: 150ms;
+    out property <duration> sheet-enter-ms: 195ms;
+    out property <duration> sheet-exit-ms: 140ms;
+    out property <duration> flip-ms: 440ms;
+    out property <duration> press-ms: 130ms;
+    out property <duration> palette-morph-ms: 220ms;
 }

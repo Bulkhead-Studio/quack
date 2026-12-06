@@ -4053,3 +4053,253 @@ fn render_centered_weather_fallback_ha_and_dialogs() {
     Screen::set_done(w, false, "", false);
     Screen::set_state(w, "home");
 }
+
+#[test]
+fn wave1_orientation_rotation_asymmetric_corner_marker() {
+    use quack::ui::orientation::signed_rotation_delta_deg;
+
+    fn corner_marker_image(w: u32, h: u32, rx: u32, ry: u32, size: u32) -> Image {
+        let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
+        let px = buf.make_mut_slice();
+        px.fill(Rgba8Pixel::new(0, 0, 0, 255));
+        for y in ry..(ry + size).min(h) {
+            for x in rx..(rx + size).min(w) {
+                px[(y * w + x) as usize] = Rgba8Pixel::new(255, 24, 24, 255);
+            }
+        }
+        Image::from_rgba8(buf)
+    }
+
+    fn red_marker_centroid(buf: &SharedPixelBuffer<Rgba8Pixel>) -> (f64, f64, usize) {
+        let w = buf.width() as usize;
+        let h = buf.height() as usize;
+        let mut sx = 0.0_f64;
+        let mut sy = 0.0_f64;
+        let mut n = 0usize;
+        for y in 0..h {
+            for x in 0..w {
+                let p = pixel_at(buf, x, y);
+                if p.r >= 24 && p.r > p.g.saturating_add(16) && p.r > p.b.saturating_add(16) {
+                    sx += x as f64;
+                    sy += y as f64;
+                    n += 1;
+                }
+            }
+        }
+        assert!(n > 1_000, "expected visible red corner marker pixels, got {n}");
+        (sx / n as f64, sy / n as f64, n)
+    }
+
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).expect("headless fb prepares");
+    let w = &prepared.screen;
+    let fb_win = prepared.fb_window().expect("fb window");
+
+    Screen::set_still(w, false);
+    Screen::set_night(w, false, "", false);
+    Screen::set_page(w, "home");
+    Screen::set_state(w, "home");
+    Screen::set_sounds_controls_visible(w, false);
+
+    // 1. Startup / zero-delta resize must snap with 0deg tilt.
+    Screen::set_orient_delta_deg(w, 0);
+    fb_win.set_size(slint::PhysicalSize::new(1280, 800));
+    let _ = w.window().take_snapshot().expect("startup snap");
+    assert_eq!(Screen::get_orient_tilt_deg(w), 0.0);
+    assert_eq!(w.get_orient_settle_progress(), 1.0);
+
+    // 2. 270° -> 0° (ThinkSmart View landscape -> portrait): delta = +90 => tilt = -9.9° (CCW).
+    // Note: Slint's MinimalSoftwareWindow ignores container `transform-rotation`; live FemtoVG
+    // framebuffer pixel rotation is verified directly in `mesa_gles3_parity.rs`. Here we verify
+    // the rendered corner marker, exact Slint active rotation angle sign/magnitude, and projected
+    // corner-marker displacement under that live angle + scale.
+    let delta_l2p = signed_rotation_delta_deg(270, 0);
+    assert_eq!(delta_l2p, 90);
+    Screen::set_sounds_fullbleed(
+        w,
+        "Marker",
+        "",
+        corner_marker_image(800, 1280, 80, 80, 120),
+        false,
+        "",
+    );
+    Screen::set_orient_delta_deg(w, delta_l2p);
+    fb_win.set_size(slint::PhysicalSize::new(800, 1280));
+    let snap_l2p = w.window().take_snapshot().expect("270->0 snap");
+    let angle_l2p = Screen::get_orient_active_angle_deg(w) as f64;
+    assert!(
+        (Screen::get_orient_tilt_deg(w) - (-9.9)).abs() < 0.2,
+        "270°->0° must set orient-tilt ≈ -9.9°, got {}",
+        Screen::get_orient_tilt_deg(w)
+    );
+    assert!(
+        angle_l2p < -8.0,
+        "270°->0° active angle must be negative (CCW), got {angle_l2p}"
+    );
+    let (mx_l2p, my_l2p, _) = red_marker_centroid(&snap_l2p);
+    let rad_l2p = angle_l2p.to_radians();
+    let (dx_l2p, dy_l2p) = ((mx_l2p - 400.0) * 0.90, (my_l2p - 640.0) * 0.90);
+    let proj_x_l2p = 400.0 + dx_l2p * rad_l2p.cos() - dy_l2p * rad_l2p.sin();
+    let proj_y_l2p = 640.0 + dx_l2p * rad_l2p.sin() + dy_l2p * rad_l2p.cos();
+    assert!(
+        proj_x_l2p < 130.0 && proj_y_l2p > 215.0,
+        "270°->0° marker must rotate CCW (left+down of unrotated scaled 166,190), got ({proj_x_l2p:.1}, {proj_y_l2p:.1})"
+    );
+
+    // 3. 0° -> 270° (portrait -> landscape): delta = -90 => tilt = +9.9° (CW), including mid-flight reversal.
+    let delta_p2l = signed_rotation_delta_deg(0, 270);
+    assert_eq!(delta_p2l, -90);
+    Screen::set_sounds_fullbleed(
+        w,
+        "Marker",
+        "",
+        corner_marker_image(1280, 800, 140, 80, 120),
+        false,
+        "",
+    );
+    Screen::set_orient_delta_deg(w, delta_p2l);
+    fb_win.set_size(slint::PhysicalSize::new(1280, 800));
+    let snap_p2l = w.window().take_snapshot().expect("0->270 snap");
+    let angle_p2l = Screen::get_orient_active_angle_deg(w) as f64;
+    assert!(
+        (Screen::get_orient_tilt_deg(w) - 9.9).abs() < 0.2,
+        "0°->270° must set orient-tilt ≈ +9.9°, got {}",
+        Screen::get_orient_tilt_deg(w)
+    );
+    assert!(
+        angle_p2l > 8.0,
+        "0°->270° active angle must be positive (CW), got {angle_p2l}"
+    );
+    let (mx_p2l, my_p2l, _) = red_marker_centroid(&snap_p2l);
+    let rad_p2l = angle_p2l.to_radians();
+    let (dx_p2l, dy_p2l) = ((mx_p2l - 640.0) * 0.90, (my_p2l - 400.0) * 0.90);
+    let proj_x_p2l = 640.0 + dx_p2l * rad_p2l.cos() - dy_p2l * rad_p2l.sin();
+    let proj_y_p2l = 400.0 + dx_p2l * rad_p2l.sin() + dy_p2l * rad_p2l.cos();
+    assert!(
+        proj_x_p2l > 268.0 && proj_y_p2l < 135.0,
+        "0°->270° marker must rotate CW (right+up of unrotated scaled 244,166), got ({proj_x_p2l:.1}, {proj_y_p2l:.1})"
+    );
+
+    // 4. Ambiguous 180° half-turn, Night mode, and still mode must all snap to 0deg.
+    let delta_180 = signed_rotation_delta_deg(0, 180);
+    assert_eq!(delta_180, -180);
+    Screen::set_orient_delta_deg(w, delta_180);
+    fb_win.set_size(slint::PhysicalSize::new(800, 1280));
+    let _ = w.window().take_snapshot().expect("180 snap");
+    assert_eq!(Screen::get_orient_tilt_deg(w), 0.0);
+    assert_eq!(w.get_orient_settle_progress(), 1.0);
+
+    Screen::set_night(w, true, "", false);
+    Screen::set_orient_delta_deg(w, -90);
+    fb_win.set_size(slint::PhysicalSize::new(1280, 800));
+    let _ = w.window().take_snapshot().expect("night snap");
+    assert_eq!(Screen::get_orient_tilt_deg(w), 0.0);
+    assert_eq!(w.get_orient_settle_progress(), 1.0);
+
+    Screen::set_night(w, false, "", false);
+    Screen::set_still(w, true);
+    Screen::set_orient_delta_deg(w, 90);
+    fb_win.set_size(slint::PhysicalSize::new(800, 1280));
+    let _ = w.window().take_snapshot().expect("still snap");
+    assert_eq!(Screen::get_orient_tilt_deg(w), 0.0);
+    assert_eq!(w.get_orient_settle_progress(), 1.0);
+    Screen::clear_sounds_fullbleed(w);
+}
+
+#[test]
+fn wave1_unified_top_push_inset_and_volume_drag_rescue() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).expect("headless fb prepares");
+    let w = &prepared.screen;
+    Screen::set_still(w, true);
+    Screen::set_night(w, false, "", false);
+    Screen::set_page(w, "home");
+    Screen::set_state(w, "home");
+
+    let drag_events: Rc<RefCell<Vec<bool>>> = Rc::new(RefCell::new(Vec::new()));
+    let vol_events: Rc<RefCell<Vec<i32>>> = Rc::new(RefCell::new(Vec::new()));
+    let drag_cb = drag_events.clone();
+    Screen::on_volume_hud_drag_changed(w, move |dragging| drag_cb.borrow_mut().push(dragging));
+    let vol_cb = vol_events.clone();
+    Screen::on_volume_hud_changed(w, move |pct| vol_cb.borrow_mut().push(pct));
+
+    // 1. Neither bar active -> top-push-inset == 0.
+    Screen::set_volume_shown(w, false);
+    let _ = w.window().take_snapshot().expect("idle snap");
+    assert_eq!(Screen::get_qa_volume_hud_inset(w), 0.0);
+    assert_eq!(Screen::get_qa_top_push_inset(w), 0.0);
+
+    // 2. VolumeHud solo -> 70px inset.
+    Screen::set_volume_hud(w, 55, false);
+    Screen::set_volume_shown(w, true);
+    let _ = w.window().take_snapshot().expect("vol solo snap");
+    assert!(
+        (Screen::get_qa_volume_hud_inset(w) - 70.0).abs() < 0.5,
+        "solo VolumeHud inset must be 70px, got {}",
+        Screen::get_qa_volume_hud_inset(w)
+    );
+    assert!(
+        (Screen::get_qa_top_push_inset(w) - 70.0).abs() < 0.5,
+        "solo top-push-inset must equal VolumeHud inset (70px), got {}",
+        Screen::get_qa_top_push_inset(w)
+    );
+
+    // 3. Stacked VolumeHud (64px) + VoiceBar (76px) -> unified top-push-inset == 140px.
+    Screen::set_state(w, "listening");
+    let _ = w.window().take_snapshot().expect("stacked snap");
+    assert!(
+        (Screen::get_qa_volume_hud_inset(w) - 64.0).abs() < 0.5,
+        "stacked VolumeHud inset must compact to 64px, got {}",
+        Screen::get_qa_volume_hud_inset(w)
+    );
+    assert!(
+        (Screen::get_qa_top_push_inset(w) - 140.0).abs() < 0.5,
+        "stacked top-push-inset must equal 64 + 76 = 140px, got {}",
+        Screen::get_qa_top_push_inset(w)
+    );
+
+    // 4. Pointer-drag rescue on VolumeHud: holding slider overrides `volume-shown = false`
+    //    and suspends auto-hide until release.
+    Screen::set_state(w, "home");
+    Screen::set_volume_shown(w, true);
+    let _ = w.window().take_snapshot().expect("pre-drag snap");
+
+    w.window().dispatch_event(slint::platform::WindowEvent::PointerPressed {
+        position: slint::LogicalPosition::new(600.0, 35.0),
+        button: slint::platform::PointerEventButton::Left,
+    });
+    assert!(Screen::get_qa_volume_hud_dragging(w));
+    assert_eq!(*drag_events.borrow(), vec![true]);
+
+    // Simulate auto-hide timer firing while finger is still holding the slider: HUD MUST stay open!
+    Screen::set_volume_shown(w, false);
+    let _ = w.window().take_snapshot().expect("held-drag rescue snap");
+    assert!(
+        Screen::get_qa_volume_hud_inset(w) >= 69.5,
+        "VolumeHud must stay open during active pointer hold even when shown=false, got {}",
+        Screen::get_qa_volume_hud_inset(w)
+    );
+
+    w.window().dispatch_event(slint::platform::WindowEvent::PointerMoved {
+        position: slint::LogicalPosition::new(920.0, 35.0),
+    });
+    assert!(
+        vol_events.borrow().last().copied().unwrap_or(0) > 60,
+        "dragging right along VolumeHud track must increase volume, got {:?}",
+        *vol_events.borrow()
+    );
+
+    w.window().dispatch_event(slint::platform::WindowEvent::PointerReleased {
+        position: slint::LogicalPosition::new(920.0, 35.0),
+        button: slint::platform::PointerEventButton::Left,
+    });
+    assert!(!Screen::get_qa_volume_hud_dragging(w));
+    assert_eq!(*drag_events.borrow(), vec![true, false]);
+    let _ = w.window().take_snapshot().expect("post-release snap");
+    assert!(
+        Screen::get_qa_volume_hud_inset(w) <= 0.5,
+        "VolumeHud must dismiss cleanly after pointer release when shown=false, got {}",
+        Screen::get_qa_volume_hud_inset(w)
+    );
+}

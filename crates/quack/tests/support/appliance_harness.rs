@@ -332,7 +332,12 @@ impl Appliance {
             .orientation_profile
             .resolve_rotation(self.driver.orientation_mode(), self.applied_rotation);
         if desired_rot != self.applied_rotation {
+            let delta_deg = quack::ui::orientation::signed_rotation_delta_deg(
+                self.applied_rotation,
+                desired_rot,
+            );
             self.applied_rotation = desired_rot;
+            self.ui.screen.set_orient_delta_deg(delta_deg);
             let (lw, lh) = quack::ui::orientation::logical_size_for(800, 1280, desired_rot);
             if let Some(win) = &self.fb_window {
                 win.set_size(slint::PhysicalSize::new(lw, lh));
