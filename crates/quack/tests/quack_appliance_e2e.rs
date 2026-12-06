@@ -254,8 +254,9 @@ fn scenario_1_clean_no_ha_boot(screen: &CompanionWindow) {
 
 /// Test 2 — Direct Voice -> Tool Registry -> Slint UI (Zero Wyoming, Zero Vosk Reflex):
 /// Scripted in-process `VoiceSession` emits `sounds_play("duck")`,
-/// `timer_set(180)`, `settings_patch(clock_face="flip")`, and `settings_undo`, plus a barge-in
-/// fencing check. Verifies tool execution, tool responses, turn traces, and Slint UI projection.
+/// `timer_set(180)`, `settings_patch(night_mode=true)`, `settings_undo`, and principal-denied
+/// `settings_patch(clock_face="flip")`, plus a barge-in fencing check. Verifies tool execution,
+/// tool responses, turn traces, principal denial, and Slint UI projection.
 fn scenario_2_direct_voice_to_tool_registry_to_slint_ui(screen: &CompanionWindow) {
     let state_dir = fresh_temp_dir("voice");
     let cfg = no_ha_quack_config(&state_dir);
@@ -265,7 +266,8 @@ fn scenario_2_direct_voice_to_tool_registry_to_slint_ui(screen: &CompanionWindow
     let mock_session = ScriptedVoiceSession::new(vec![
         VoiceEvent::SessionReady,
         VoiceEvent::InputTranscript(
-            "Play a duck, set a 3 minute timer, switch to flip clock, then undo".into(),
+            "Play a duck, set a 3 minute timer, enable night mode, undo, then try flip clock"
+                .into(),
         ),
         VoiceEvent::ToolCall {
             call_id: "call-1".into(),
@@ -280,12 +282,17 @@ fn scenario_2_direct_voice_to_tool_registry_to_slint_ui(screen: &CompanionWindow
         VoiceEvent::ToolCall {
             call_id: "call-4".into(),
             name: "settings_patch".into(),
-            arguments: json!({ "clock_face": "flip" }),
+            arguments: json!({ "night_mode": true }),
         },
         VoiceEvent::ToolCall {
             call_id: "call-5".into(),
             name: "settings_undo".into(),
             arguments: json!({}),
+        },
+        VoiceEvent::ToolCall {
+            call_id: "call-6".into(),
+            name: "settings_patch".into(),
+            arguments: json!({ "clock_face": "flip" }),
         },
         VoiceEvent::AudioPcm24k(vec![0u8; 960]),
         VoiceEvent::OutputTranscript("Quack! Done and restored your minimal clock.".into()),
@@ -305,18 +312,18 @@ fn scenario_2_direct_voice_to_tool_registry_to_slint_ui(screen: &CompanionWindow
     assert!(!outcome.interrupted);
     assert_eq!(mock_session.pcm_bytes_received(), 1280);
     assert_eq!(mock_session.commit_count(), 1);
-    assert_eq!(outcome.tool_calls.len(), 4, "all 4 scripted tool calls must run");
-    for tc in &outcome.tool_calls {
-        if tc.tool == "character.set" {
-            assert_eq!(tc.output["code"], "quack.policy.principal_denied");
-        } else {
-            assert!(tc.ok, "tool {} failed", tc.tool);
-        }
+    assert_eq!(outcome.tool_calls.len(), 5, "all 5 scripted tool calls must run");
+    for tc in &outcome.tool_calls[..4] {
+        assert!(tc.ok, "tool {} failed: {}", tc.tool, tc.output);
     }
+    let denied_patch = &outcome.tool_calls[4];
+    assert_eq!(denied_patch.tool, "settings.patch");
+    assert!(!denied_patch.ok);
+    assert_eq!(denied_patch.output["code"], "quack.policy.principal_denied");
     assert_eq!(
         mock_session.tool_responses().len(),
-        4,
-        "all 4 tool responses must be returned to VoiceSession"
+        5,
+        "all 5 tool responses must be returned to VoiceSession"
     );
     assert_eq!(outcome.audio_pcm24k_bytes, 960);
 
@@ -324,13 +331,17 @@ fn scenario_2_direct_voice_to_tool_registry_to_slint_ui(screen: &CompanionWindow
     let traces = controller.runtime().ctx.traces.recent(5);
     assert_eq!(traces.len(), 1);
     assert_eq!(traces[0].turn_id, outcome.turn_id);
-    assert_eq!(traces[0].tools.len(), 4);
+    assert_eq!(traces[0].tools.len(), 5);
     assert_eq!(traces[0].status, "ok");
 
-    // Verify active timer exists in TimerStore.
+    // Verify active timer exists in TimerStore and settings_undo restored night_mode=false.
     let timers = controller.runtime().ctx.timers.list();
     assert_eq!(timers.len(), 1);
     assert_eq!(timers[0].duration_secs, 180);
+    assert!(
+        !controller.runtime().ctx.settings.get().night_mode,
+        "night_mode must be restored to false after settings_undo"
+    );
 
     // Project onto headless CompanionWindow and verify state + 1280x800 render.
     Screen::set_still(screen, true);

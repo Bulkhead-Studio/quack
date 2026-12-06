@@ -300,10 +300,10 @@ mod mirror_ipc_e2e {
 }
 
 #[test]
-fn airplay_gst_plugin_feature_rank_disables_v4l2_decoders() {
+fn airplay_gst_plugin_feature_rank_prefers_h264_and_disables_other_v4l2_decoders() {
     let rank = quack::airplay::UXPLAY_GST_PLUGIN_FEATURE_RANK;
     for expected in [
-        "v4l2h264dec:NONE",
+        "v4l2h264dec:MAX",
         "v4l2vp9dec:NONE",
         "v4l2h265dec:NONE",
         "v4l2vp8dec:NONE",
@@ -313,6 +313,10 @@ fn airplay_gst_plugin_feature_rank_disables_v4l2_decoders() {
             "missing {expected} in UXPLAY_GST_PLUGIN_FEATURE_RANK"
         );
     }
+    assert!(
+        !rank.split(',').any(|item| item == "v4l2h264dec:NONE"),
+        "v4l2h264dec must not be disabled in UXPLAY_GST_PLUGIN_FEATURE_RANK"
+    );
 }
 
 #[cfg(target_os = "linux")]

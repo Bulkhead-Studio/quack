@@ -3967,7 +3967,8 @@ fn screensaver_clock_never_double_renders_with_home_clock_during_fade() {
 
 #[test]
 fn render_centered_weather_fallback_ha_and_dialogs() {
-    let out_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/ui-qa");
+    let root = repo_root();
+    let out_dir = qa_output_dir(&root);
     std::fs::create_dir_all(&out_dir).expect("create out/ui-qa");
 
     let prepared = quack::ui::renderer::prepare_fb(Kind::Headless, Path::new(""), 0)
