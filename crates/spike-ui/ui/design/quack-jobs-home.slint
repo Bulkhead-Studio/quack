@@ -4,7 +4,7 @@
 
 // Project Quack background job progress UI (card, corner arc, sheet) and legacy Home App helper.
 
-import { Theme, Grid } from "tokens.slint";
+import { Theme, Grid, Motion } from "tokens.slint";
 import { Icons } from "icons.slint";
 import { QuackIcons } from "quack-icons.slint";
 import { Icon, Feedback } from "components.slint";
@@ -23,12 +23,12 @@ export struct JobCardRow {
     error: string,
 }
 
-// Quiet Mint context card for a background task (Clock stack, Control Tray & Jobs overlay sheet).
+// Direction B context card for a background task (Clock stack, Control Tray & Jobs overlay sheet).
 export component QuackJobCard inherits Rectangle {
     in property <JobCardRow> job;
     in property <bool> show-cancel: false;
     in property <bool> compact: false;
-    in property <bool> still: false;
+    in property <bool> still: Feedback.reduced-motion;
     callback tapped(string);
     callback action-clicked(string);
     callback cancel-clicked(string);
@@ -42,14 +42,14 @@ export component QuackJobCard inherits Rectangle {
     property <float> pct: clamp(root.job.progress, 0.0, 1.0);
 
     height: root.compact ? 76px : 84px;
-    border-radius: root.compact ? Grid.tile-radius : 20px;
+    border-radius: root.compact ? Grid.tile-radius : Grid.card-radius;
     transform-scale: card-touch.pressed ? 0.98 : 1.0;
-    background: card-touch.pressed ? Theme.surface-2 : Theme.surface;
-    border-width: root.compact ? 0px : 1px;
-    border-color: Theme.line;
+    background: card-touch.pressed ? Theme.panel-alt : Theme.raised-bg;
+    border-width: 1px;
+    border-color: Theme.rule-top;
 
     animate transform-scale {
-        duration: root.still ? 0ms : 140ms;
+        duration: (root.still || Theme.is-night) ? 0ms : Motion.press-ms;
         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
     }
 
@@ -61,7 +61,7 @@ export component QuackJobCard inherits Rectangle {
         }
     }
 
-    // Leading status dot: warm gold (running/queued), sage green (ready), muted coral (failed).
+    // Leading status dot: butter/accent (running/queued), ok green (ready), danger coral (failed).
     Rectangle {
         x: 24px;
         y: (parent.height - 10px) / 2;
@@ -70,7 +70,7 @@ export component QuackJobCard inherits Rectangle {
         border-radius: 5px;
         background: root.is-ready ? Theme.ok
             : root.is-failed ? Theme.danger
-            : root.is-running ? Theme.accent : Theme.text-3;
+            : root.is-running ? Theme.panel-accent : Theme.idle-ink;
     }
 
     // Two-line label + stage/status/error.
@@ -80,8 +80,8 @@ export component QuackJobCard inherits Rectangle {
         width: parent.width - 50px - (root.is-failed ? 248px : root.is-ready ? 196px : root.is-cancelled ? 138px : root.show-cancel ? 148px : 96px);
         text: root.job.label;
         font-size: root.compact ? 22px : 24px;
-        font-weight: 500;
-        color: Theme.text;
+        font-weight: 600;
+        color: Theme.ink-white;
         overflow: elide;
     }
     Text {
@@ -93,7 +93,7 @@ export component QuackJobCard inherits Rectangle {
             : root.is-cancelled ? "Cancelled"
             : (root.job.stage != "" ? root.job.stage : "Working…");
         font-size: root.compact ? 18px : 19px;
-        color: root.is-failed ? Theme.danger : Theme.text-2;
+        color: root.is-failed ? Theme.danger : Theme.idle-ink;
         overflow: elide;
     }
 
@@ -106,7 +106,7 @@ export component QuackJobCard inherits Rectangle {
         text: round(root.pct * 100) + "%";
         font-family: "DM Sans Tnum";
         font-size: 22px;
-        color: Theme.text-2;
+        color: Theme.idle-ink;
         vertical-alignment: center;
     }
 
@@ -121,9 +121,10 @@ export component QuackJobCard inherits Rectangle {
             y: 4px;
             width: 40px;
             height: 40px;
-            border-radius: 10px;
-            background: cancel-touch.pressed ? Theme.surface-3 : Theme.surface-2;
-            border-width: 0px;
+            border-radius: Grid.control-radius;
+            background: cancel-touch.pressed ? Theme.panel-alt : Theme.panel;
+            border-width: 1px;
+            border-color: Theme.rule-top;
 
             Icon {
                 x: 10px;
@@ -131,7 +132,7 @@ export component QuackJobCard inherits Rectangle {
                 width: 20px;
                 height: 20px;
                 source: Icons.close-36;
-                color: Theme.text-2;
+                color: Theme.idle-ink;
             }
         }
 
@@ -143,7 +144,7 @@ export component QuackJobCard inherits Rectangle {
         }
     }
 
-    // Ready: solid accent action button ("Play" / "Open") + quiet Dismiss (×) button.
+    // Ready: solid butter action button ("Play" / "Open") + quiet Dismiss (×) button.
     if root.is-ready: HorizontalLayout {
         x: parent.width - 16px - self.preferred-width;
         y: (parent.height - 46px) / 2;
@@ -154,8 +155,8 @@ export component QuackJobCard inherits Rectangle {
         Rectangle {
             width: max(88px, act-lbl.preferred-width + 36px);
             height: 46px;
-            border-radius: 10px;
-            background: act-touch.pressed ? Theme.accent.darker(0.12) : Theme.accent;
+            border-radius: Grid.track-radius;
+            background: act-touch.pressed ? Theme.butter.darker(0.12) : Theme.butter;
             border-width: 0px;
 
             act-lbl := Text {
@@ -163,8 +164,8 @@ export component QuackJobCard inherits Rectangle {
                 height: parent.height;
                 text: root.job.action-label != "" ? root.job.action-label : "Open";
                 font-size: 20px;
-                font-weight: 600;
-                color: Theme.on-accent;
+                font-weight: 700;
+                color: Theme.butter-ink;
                 horizontal-alignment: center;
                 vertical-alignment: center;
             }
@@ -180,9 +181,10 @@ export component QuackJobCard inherits Rectangle {
         Rectangle {
             width: 46px;
             height: 46px;
-            border-radius: 10px;
-            background: ready-dismiss-touch.pressed ? Theme.surface-3 : Theme.surface-2;
-            border-width: 0px;
+            border-radius: Grid.track-radius;
+            background: ready-dismiss-touch.pressed ? Theme.panel-alt : Theme.panel;
+            border-width: 1px;
+            border-color: Theme.rule-top;
 
             Icon {
                 x: 13px;
@@ -190,7 +192,7 @@ export component QuackJobCard inherits Rectangle {
                 width: 20px;
                 height: 20px;
                 source: Icons.close-36;
-                color: Theme.text-2;
+                color: Theme.idle-ink;
             }
 
             ready-dismiss-touch := TouchArea {
@@ -208,18 +210,18 @@ export component QuackJobCard inherits Rectangle {
         y: (parent.height - 44px) / 2;
         width: max(100px, cancel-dismiss-lbl.preferred-width + 32px);
         height: 44px;
-        border-radius: 10px;
-        background: cancel-dismiss-touch.pressed ? Theme.surface-3 : transparent;
+        border-radius: Grid.track-radius;
+        background: cancel-dismiss-touch.pressed ? Theme.panel-alt : transparent;
         border-width: 1px;
-        border-color: Theme.line;
+        border-color: Theme.rule-top;
 
         cancel-dismiss-lbl := Text {
             width: parent.width;
             height: parent.height;
             text: "Dismiss";
             font-size: 19px;
-            font-weight: 500;
-            color: Theme.text-2;
+            font-weight: 600;
+            color: Theme.idle-ink;
             horizontal-alignment: center;
             vertical-alignment: center;
         }
@@ -243,17 +245,18 @@ export component QuackJobCard inherits Rectangle {
         Rectangle {
             width: max(88px, retry-lbl.preferred-width + 32px);
             height: 44px;
-            border-radius: 10px;
-            background: retry-touch.pressed ? Theme.surface-3 : Theme.surface-2;
-            border-width: 0px;
+            border-radius: Grid.track-radius;
+            background: retry-touch.pressed ? Theme.panel-alt : Theme.panel;
+            border-width: 1px;
+            border-color: Theme.rule-top;
 
             retry-lbl := Text {
                 width: parent.width;
                 height: parent.height;
                 text: "Retry";
                 font-size: 19px;
-                font-weight: 500;
-                color: Theme.accent;
+                font-weight: 600;
+                color: Theme.panel-accent;
                 horizontal-alignment: center;
                 vertical-alignment: center;
             }
@@ -269,18 +272,18 @@ export component QuackJobCard inherits Rectangle {
         Rectangle {
             width: max(100px, dismiss-lbl.preferred-width + 32px);
             height: 44px;
-            border-radius: 10px;
-            background: dismiss-touch.pressed ? Theme.surface-3 : transparent;
+            border-radius: Grid.track-radius;
+            background: dismiss-touch.pressed ? Theme.panel-alt : transparent;
             border-width: 1px;
-            border-color: Theme.line;
+            border-color: Theme.rule-top;
 
             dismiss-lbl := Text {
                 width: parent.width;
                 height: parent.height;
                 text: "Dismiss";
                 font-size: 19px;
-                font-weight: 500;
-                color: Theme.text-2;
+                font-weight: 600;
+                color: Theme.idle-ink;
                 horizontal-alignment: center;
                 vertical-alignment: center;
             }
@@ -301,7 +304,7 @@ export component QuackJobCard inherits Rectangle {
         width: parent.width - 40px;
         height: 2px;
         border-radius: 1px;
-        background: Theme.line;
+        background: Theme.rule-bottom;
 
         Rectangle {
             x: 0;
@@ -309,7 +312,7 @@ export component QuackJobCard inherits Rectangle {
             width: max(4px, parent.width * root.pct);
             height: 2px;
             border-radius: 1px;
-            background: Theme.accent;
+            background: Theme.panel-accent;
         }
     }
 }
@@ -333,9 +336,9 @@ export component QuackJobCornerArc inherits Rectangle {
         width: 44px;
         height: 44px;
         border-radius: 22px;
-        background: arc-touch.pressed ? Theme.surface-2 : Theme.surface;
+        background: arc-touch.pressed ? Theme.panel-alt : Theme.raised-bg;
         border-width: 2px;
-        border-color: root.running ? Theme.line : (root.ready ? Theme.ok : Theme.danger);
+        border-color: root.running ? Theme.rule-top : (root.ready ? Theme.ok : Theme.danger);
 
         if root.running: Path {
             x: 0;
@@ -345,7 +348,7 @@ export component QuackJobCornerArc inherits Rectangle {
             viewbox-width: 44;
             viewbox-height: 44;
             fill: transparent;
-            stroke: Theme.accent;
+            stroke: Theme.panel-accent;
             stroke-width: 2.5px;
             commands: "M 22 2 A 20 20 0 " + (root.clamped > 0.5 ? "1" : "0") + " 1 "
                 + (22 + 20 * sin(360deg * root.clamped)) + " "
@@ -358,7 +361,7 @@ export component QuackJobCornerArc inherits Rectangle {
             width: 16px;
             height: 16px;
             source: QuackIcons.sparkle;
-            color: Theme.accent;
+            color: Theme.panel-accent;
         }
 
         if !root.running && root.ready: Rectangle {
@@ -412,16 +415,16 @@ export component QuackJobsSheet inherits Rectangle {
         }
     }
 
-    // Centered responsive quiet obsidian sheet.
+    // Centered responsive Direction B sheet.
     Rectangle {
         x: (parent.width - self.width) / 2;
         y: round((parent.height - root.card-h) / 2 / 1px) * 1px;
         width: min(760px, parent.width - 48px);
         height: root.card-h;
-        border-radius: 16px;
-        background: Theme.surface;
+        border-radius: Grid.card-radius;
+        background: Theme.panel;
         border-width: 1px;
-        border-color: Theme.line;
+        border-color: Theme.rule-top;
 
         // Swallow taps inside the sheet so they do not dismiss it.
         TouchArea { }
@@ -433,8 +436,8 @@ export component QuackJobsSheet inherits Rectangle {
             height: 76px;
             text: "Background tasks";
             font-size: 28px;
-            font-weight: 600;
-            color: Theme.text;
+            font-weight: 700;
+            color: Theme.ink-white;
             vertical-alignment: center;
         }
 
@@ -444,16 +447,18 @@ export component QuackJobsSheet inherits Rectangle {
             y: 18px;
             width: max(108px, clear-all-lbl.preferred-width + 28px);
             height: 40px;
-            border-radius: 10px;
-            background: clear-all-touch.pressed ? Theme.surface-3 : Theme.surface-2;
+            border-radius: Grid.control-radius;
+            background: clear-all-touch.pressed ? Theme.panel-alt : Theme.raised-bg;
+            border-width: 1px;
+            border-color: Theme.rule-top;
 
             clear-all-lbl := Text {
                 width: parent.width;
                 height: parent.height;
                 text: "Clear all";
                 font-size: 18px;
-                font-weight: 500;
-                color: Theme.text-2;
+                font-weight: 600;
+                color: Theme.idle-ink;
                 horizontal-alignment: center;
                 vertical-alignment: center;
             }
@@ -478,9 +483,10 @@ export component QuackJobsSheet inherits Rectangle {
                 y: 6px;
                 width: 44px;
                 height: 44px;
-                border-radius: 10px;
-                background: close-touch.pressed ? Theme.surface-3 : Theme.surface-2;
-                border-width: 0px;
+                border-radius: Grid.control-radius;
+                background: close-touch.pressed ? Theme.panel-alt : Theme.raised-bg;
+                border-width: 1px;
+                border-color: Theme.rule-top;
 
                 Icon {
                     x: 11px;
@@ -488,7 +494,7 @@ export component QuackJobsSheet inherits Rectangle {
                     width: 22px;
                     height: 22px;
                     source: Icons.close-36;
-                    color: Theme.text-2;
+                    color: Theme.idle-ink;
                 }
             }
 
@@ -505,7 +511,7 @@ export component QuackJobsSheet inherits Rectangle {
             y: 76px;
             width: parent.width - 48px;
             height: 1px;
-            background: Theme.line;
+            background: Theme.rule-top;
         }
 
         Flickable {
@@ -548,28 +554,29 @@ export struct HomeSceneRow {
 
 component HomeFavoriteTile inherits Rectangle {
     in property <HomeTileRow> tile;
-    in property <bool> still: false;
+    in property <bool> still: Feedback.reduced-motion;
     callback toggled(string);
 
     width: 356px;
     height: 184px;
-    border-radius: 16px;
+    border-radius: Grid.tile-radius;
     transform-scale: touch.pressed ? 0.96 : 1.0;
     background: touch.pressed
-        ? (root.tile.on ? Theme.accent.darker(0.12) : Theme.surface-2)
-        : (root.tile.on ? Theme.accent : Theme.surface);
-    border-width: 0px;
+        ? (root.tile.on ? Theme.butter.darker(0.12) : Theme.panel-alt)
+        : (root.tile.on ? Theme.butter : Theme.raised-bg);
+    border-width: root.tile.on ? 0px : 1px;
+    border-color: Theme.rule-top;
 
-    animate transform-scale { duration: root.still ? 0ms : 140ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
-    animate background { duration: root.still ? 0ms : 180ms; easing: ease-out; }
+    animate transform-scale { duration: (root.still || Theme.is-night) ? 0ms : Motion.press-ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+    animate background { duration: (root.still || Theme.is-night) ? 0ms : 180ms; easing: ease-out; }
 
     Rectangle {
         x: 22px;
         y: 22px;
         width: 52px;
         height: 52px;
-        border-radius: 14px;
-        background: root.tile.on ? Theme.on-accent.with-alpha(0.12) : Theme.surface-2;
+        border-radius: Grid.track-radius;
+        background: root.tile.on ? Theme.butter-ink.with-alpha(0.12) : Theme.panel;
 
         Icon {
             x: 12px;
@@ -581,7 +588,7 @@ component HomeFavoriteTile inherits Rectangle {
                 : root.tile.kind == "blinds" || root.tile.kind == "cover" ? QuackIcons.blinds
                 : root.tile.kind == "climate" ? QuackIcons.climate
                 : QuackIcons.home-house;
-            color: root.tile.on ? Theme.on-accent : Theme.text-2;
+            color: root.tile.on ? Theme.butter-ink : Theme.idle-ink;
         }
     }
 
@@ -592,8 +599,8 @@ component HomeFavoriteTile inherits Rectangle {
         text: root.tile.detail != "" ? root.tile.detail : (root.tile.on ? "On" : "Off");
         font-family: "DM Sans Tnum";
         font-size: 20px;
-        font-weight: 500;
-        color: root.tile.on ? Theme.on-accent : Theme.text-3;
+        font-weight: 600;
+        color: root.tile.on ? Theme.butter-ink : Theme.idle-ink;
     }
 
     Text {
@@ -602,8 +609,8 @@ component HomeFavoriteTile inherits Rectangle {
         width: parent.width - 44px;
         text: root.tile.name;
         font-size: 24px;
-        font-weight: 500;
-        color: root.tile.on ? Theme.on-accent : Theme.text;
+        font-weight: 600;
+        color: root.tile.on ? Theme.butter-ink : Theme.ink-white;
         overflow: elide;
     }
     Text {
@@ -612,7 +619,7 @@ component HomeFavoriteTile inherits Rectangle {
         width: parent.width - 44px;
         text: root.tile.room;
         font-size: 18px;
-        color: root.tile.on ? Theme.on-accent.with-alpha(0.76) : Theme.text-3;
+        color: root.tile.on ? Theme.butter-ink.with-alpha(0.76) : Theme.idle-ink;
         overflow: elide;
     }
 
@@ -627,7 +634,7 @@ component HomeFavoriteTile inherits Rectangle {
 export component QuackHomeApp inherits Rectangle {
     in property <[HomeTileRow]> tiles: [];
     in property <[HomeSceneRow]> scenes: [];
-    in property <bool> still: false;
+    in property <bool> still: Feedback.reduced-motion;
     in property <string> talk-label: "Talk";
     callback tile-toggled(string);
     callback scene-clicked(string);
@@ -644,7 +651,7 @@ export component QuackHomeApp inherits Rectangle {
 
     width: 100%;
     height: 100%;
-    background: #000000;
+    background: Theme.screen-bg;
 
     QuackPageHeader {
         title: "Home";
@@ -664,16 +671,18 @@ export component QuackHomeApp inherits Rectangle {
         for s in root.scenes: Rectangle {
             height: 44px;
             width: max(88px, s-lbl.preferred-width + 36px);
-            border-radius: 10px;
-            background: s-touch.pressed ? Theme.surface-3 : Theme.surface-2;
+            border-radius: Grid.track-radius;
+            background: s-touch.pressed ? Theme.panel-alt : Theme.raised-bg;
+            border-width: 1px;
+            border-color: Theme.rule-top;
 
             s-lbl := Text {
                 width: parent.width;
                 height: parent.height;
                 text: s.name;
                 font-size: 19px;
-                font-weight: 500;
-                color: Theme.text;
+                font-weight: 600;
+                color: Theme.ink-white;
                 horizontal-alignment: center;
                 vertical-alignment: center;
             }

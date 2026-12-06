@@ -396,6 +396,7 @@ impl ScreensaverUiState {
         let slide_secs = settings.screensaver_slide_seconds.max(5);
         if self.active
             && !self.paused
+            && !screen.screensaver_night()
             && !self.decode_in_flight
             && self.slide_started_at.elapsed() >= Duration::from_secs(u64::from(slide_secs))
         {
@@ -661,7 +662,7 @@ impl ScreensaverUiState {
         on_this_day: bool,
     ) {
         if !self.manual_scrub_flag.load(Ordering::Acquire) {
-            screen.set_screensaver_transition_ms(1400);
+            screen.set_screensaver_transition_ms(650);
         }
         self.decode_in_flight = true;
         let svc = Arc::clone(&controller.runtime().ctx.screensaver);
@@ -708,7 +709,7 @@ impl ScreensaverUiState {
         default_style: String,
     ) {
         self.manual_scrub_flag.store(false, Ordering::Release);
-        screen.set_screensaver_transition_ms(1400);
+        screen.set_screensaver_transition_ms(650);
         self.decode_in_flight = true;
         let svc = Arc::clone(&controller.runtime().ctx.screensaver);
         let tx = self.tx.clone();
@@ -1085,11 +1086,18 @@ fn slide_slot_from_decoded(
         pres.primary.taken_at_epoch,
         &pres.primary.album_label,
     );
+    let diptych = pres.layout == "diptych" && secondary.is_some();
     ScreensaverSlideSlotView {
         image: primary.map(Image::from_rgba8).unwrap_or_default(),
         image_secondary: secondary.map(Image::from_rgba8).unwrap_or_default(),
-        diptych: pres.layout == "diptych",
-        caption: pres.primary.caption,
+        diptych,
+        caption: match pres.secondary.as_ref().filter(|_| diptych) {
+            Some(photo) if !photo.caption.is_empty() && !pres.primary.caption.is_empty() => {
+                format!("{} · {}", pres.primary.caption, photo.caption)
+            }
+            Some(photo) if pres.primary.caption.is_empty() => photo.caption.clone(),
+            _ => pres.primary.caption,
+        },
         album_label: subtitle,
         memory_badge: pres.primary.memory_badge,
         start_scale: m.start_scale,

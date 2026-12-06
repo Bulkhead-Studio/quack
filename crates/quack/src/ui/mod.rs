@@ -518,6 +518,7 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn wave_rms(&self) -> f32;
     /// Night mode: on, its one line ("" none), whether that line is an alarm.
     fn set_night(&self, on: bool, line: &str, alarm: bool);
+    fn screensaver_night(&self) -> bool;
     fn set_heard(&self, s: &str);
     fn set_answer(&self, s: &str);
     fn set_wave(&self, bars: &[f32]);
@@ -653,6 +654,10 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn on_timer_start(&self, f: impl Fn(u32) + 'static);
     fn on_timer_pause(&self, f: impl Fn(String) + 'static);
     fn on_timer_cancel(&self, f: impl Fn(String) + 'static);
+    fn on_quack_timer_modified(&self, f: impl Fn(String, String) + 'static);
+    fn on_quack_timer_created(&self, f: impl Fn(i32) + 'static);
+    fn on_palette_selected(&self, f: impl Fn(String) + 'static);
+    fn set_ui_language(&self, lang: &str);
     fn on_quack_timer_cancel(&self, f: impl Fn(String) + 'static);
     fn on_undo_clicked(&self, f: impl Fn() + 'static);
     /// Hour, minute, days (bit 0 = Monday).
@@ -1696,6 +1701,9 @@ macro_rules! impl_screen {
                 }
                 0.0
             }
+            fn screensaver_night(&self) -> bool {
+                self.get_is_night()
+            }
             fn set_night(&self, on: bool, line: &str, alarm: bool) {
                 $m::CompanionWindow::set_night(self, on);
                 $m::CompanionWindow::set_night_line(self, line.into());
@@ -2250,6 +2258,18 @@ macro_rules! impl_screen {
             fn on_timer_cancel(&self, f: impl Fn(String) + 'static) {
                 $m::CompanionWindow::on_timer_cancel(self, move |id| f(id.into()))
             }
+            fn on_quack_timer_modified(&self, f: impl Fn(String, String) + 'static) {
+                $m::CompanionWindow::on_quack_timer_modified(self, move |id, action| f(id.into(), action.into()))
+            }
+            fn on_quack_timer_created(&self, f: impl Fn(i32) + 'static) {
+                $m::CompanionWindow::on_quack_timer_created(self, f)
+            }
+            fn on_palette_selected(&self, f: impl Fn(String) + 'static) {
+                $m::CompanionWindow::on_palette_selected(self, move |palette| f(palette.into()))
+            }
+            fn set_ui_language(&self, lang: &str) {
+                $m::CompanionWindow::set_ui_lang(self, lang.into());
+            }
             fn on_quack_timer_cancel(&self, f: impl Fn(String) + 'static) {
                 $m::CompanionWindow::on_quack_timer_cancel(self, move |id| f(id.into()))
             }
@@ -2802,6 +2822,8 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::on_youtube_viewer_clicked(self, f)
             }
             fn set_home_tiles(&self, tiles: &[HomeTileView]) {
+                let first_light = tiles.iter().position(|tile| tile.kind == "light");
+                self.set_kitchen_light_index(first_light.map_or(-1, |i| i as i32));
                 use slint::Model;
                 let rows: Vec<$m::MintDevice> = tiles.iter().map(|tile| $m::MintDevice {
                     id: tile.id.as_str().into(), name: tile.name.as_str().into(),

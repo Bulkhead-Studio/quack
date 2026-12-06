@@ -340,6 +340,29 @@ impl QuackApplianceController {
         }
         {
             let c = Arc::clone(&controller);
+            screen.on_quack_timer_modified(move |id, action| {
+                match action.as_str() {
+                    "pause" => c.invoke_touch("timer.pause", json!({ "id": id })),
+                    "resume" => c.invoke_touch("timer.resume", json!({ "id": id })),
+                    "extend" => c.invoke_touch("timer.add_secs", json!({ "id": id, "delta_secs": 60 })),
+                    _ => return,
+                };
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_quack_timer_created(move |minutes| {
+                c.invoke_touch("timer.set", json!({ "duration_secs": minutes.clamp(1, 1440) * 60 }));
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_palette_selected(move |palette| {
+                c.invoke_touch("settings.patch", json!({ "palette": palette }));
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
             screen.on_quack_timer_cancel(move |id| {
                 c.invoke_touch("timer.cancel", json!({ "id": id }));
             });

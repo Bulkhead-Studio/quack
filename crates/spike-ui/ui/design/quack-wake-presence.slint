@@ -4,7 +4,7 @@
 
 // Project Quack pluggable multilingual Wake Words manager, 3-tap recorder, and Auto Presence setup overlay.
 
-import { Theme, Grid } from "tokens.slint";
+import { Theme, Grid, Motion } from "tokens.slint";
 import { Icons } from "icons.slint";
 import { QuackIcons } from "quack-icons.slint";
 import { Icon, Feedback } from "components.slint";
@@ -30,7 +30,7 @@ export struct WakePresetRow {
 
 component WakeWordCard inherits Rectangle {
     in property <WakeWordRow> item;
-    in property <bool> still: false;
+    in property <bool> still: Feedback.reduced-motion;
     callback toggled(string, bool);
     callback add-voice(string);
     callback deleted(string);
@@ -39,7 +39,7 @@ component WakeWordCard inherits Rectangle {
 
     height: 136px;
     border-radius: 16px;
-    background: card-touch.pressed ? Theme.surface-2 : Theme.surface;
+    background: card-touch.pressed ? Theme.raised-bg : Theme.panel;
     border-width: 0px;
 
     card-touch := TouchArea {
@@ -57,7 +57,7 @@ component WakeWordCard inherits Rectangle {
         text: root.item.phrase;
         font-size: 20px;
         font-weight: 500;
-        color: Theme.text;
+        color: Theme.ink-white;
         overflow: elide;
     }
 
@@ -67,7 +67,7 @@ component WakeWordCard inherits Rectangle {
         width: parent.width - 112px;
         text: root.item.subtitle;
         font-size: 14px;
-        color: root.item.active ? Theme.accent : Theme.text-3;
+        color: root.item.active ? Theme.panel-accent : Theme.idle-ink;
         overflow: elide;
     }
 
@@ -92,8 +92,8 @@ component WakeWordCard inherits Rectangle {
         if root.item.user-recorded && root.item.can-add-voice: Rectangle {
             width: add-voice-txt.preferred-width + 28px;
             height: 44px;
-            border-radius: 10px;
-            background: add-voice-touch.pressed ? Theme.surface-3 : Theme.surface-2;
+            border-radius: Grid.track-radius;
+            background: add-voice-touch.pressed ? Theme.panel-alt : Theme.raised-bg;
             border-width: 0px;
 
             add-voice-txt := Text {
@@ -102,7 +102,7 @@ component WakeWordCard inherits Rectangle {
                 text: "+ Voice";
                 font-size: 16px;
                 font-weight: 500;
-                color: Theme.text;
+                color: Theme.ink-white;
                 horizontal-alignment: center;
                 vertical-alignment: center;
             }
@@ -118,7 +118,7 @@ component WakeWordCard inherits Rectangle {
         if !root.item.read-only: Rectangle {
             width: del-txt.preferred-width + 28px;
             height: 44px;
-            border-radius: 10px;
+            border-radius: Grid.track-radius;
             background: root.asking-delete
                 ? (del-touch.pressed ? Theme.danger.darker(0.12) : Theme.danger)
                 : (del-touch.pressed ? Theme.danger.with-alpha(0.28) : Theme.heat-tint);
@@ -130,7 +130,7 @@ component WakeWordCard inherits Rectangle {
                 text: root.asking-delete ? "Delete?" : "Delete";
                 font-size: 16px;
                 font-weight: root.asking-delete ? 600 : 500;
-                color: root.asking-delete ? Theme.on-accent : Theme.danger;
+                color: root.asking-delete ? Theme.butter-ink : Theme.danger;
                 horizontal-alignment: center;
                 vertical-alignment: center;
             }
@@ -155,7 +155,7 @@ export component QuackWakeWordsPage inherits Rectangle {
     in property <int> max-active: 4;
     in property <string> sensitivity: "normal";
     in property <string> toast: "";
-    in property <bool> still: false;
+    in property <bool> still: Feedback.reduced-motion;
     in property <string> talk-label: "Talk";
     callback wake-toggled(string, bool);
     callback add-voice-clicked(string);
@@ -172,7 +172,7 @@ export component QuackWakeWordsPage inherits Rectangle {
 
     width: 100%;
     height: 100%;
-    background: #000000;
+    background: Theme.screen-bg;
 
     QuackPageHeader {
         title: "Wake Words";
@@ -183,19 +183,19 @@ export component QuackWakeWordsPage inherits Rectangle {
             text: root.active-count + " of " + root.max-active + " active";
             font-size: 15px;
             font-weight: 500;
-            color: Theme.text-2;
+            color: Theme.idle-ink;
             vertical-alignment: center;
         }
 
         record-button := Rectangle {
             width: max(156px, rec-btn-txt.preferred-width + 32px);
             height: 44px;
-            border-radius: 10px;
+            border-radius: Grid.track-radius;
             transform-scale: rec-btn-touch.pressed ? 0.96 : 1.0;
-            background: rec-btn-touch.pressed ? Theme.accent.darker(0.12) : Theme.accent;
+            background: rec-btn-touch.pressed ? Theme.butter.darker(0.12) : Theme.butter;
             border-width: 0px;
             animate transform-scale {
-                duration: root.still ? 0ms : 140ms;
+                duration: (root.still || Theme.is-night) ? 0ms : 140ms;
                 easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
             }
 
@@ -205,7 +205,7 @@ export component QuackWakeWordsPage inherits Rectangle {
                 text: "+ Record New";
                 font-size: 18px;
                 font-weight: 600;
-                color: Theme.on-accent;
+                color: Theme.butter-ink;
                 horizontal-alignment: center;
                 vertical-alignment: center;
             }
@@ -224,10 +224,10 @@ export component QuackWakeWordsPage inherits Rectangle {
         y: 88px;
         width: min(parent.width - 120px, toast-txt.preferred-width + 36px);
         height: 36px;
-        border-radius: 10px;
-        background: Theme.surface-2;
+        border-radius: Grid.track-radius;
+        background: Theme.raised-bg;
         border-width: 1px;
-        border-color: Theme.line;
+        border-color: Theme.rule-top;
 
         toast-txt := Text {
             width: parent.width;
@@ -235,7 +235,7 @@ export component QuackWakeWordsPage inherits Rectangle {
             text: root.toast;
             font-size: 15px;
             font-weight: 500;
-            color: Theme.text;
+            color: Theme.ink-white;
             horizontal-alignment: center;
             vertical-alignment: center;
             overflow: elide;
@@ -249,9 +249,9 @@ export component QuackWakeWordsPage inherits Rectangle {
         width: parent.width - root.pad-x * 2;
         height: 156px;
         border-radius: 18px;
-        background: Theme.surface;
+        background: Theme.panel;
         border-width: 1px;
-        border-color: Theme.line;
+        border-color: Theme.rule-top;
 
         VerticalLayout {
             padding: 24px;
@@ -262,13 +262,13 @@ export component QuackWakeWordsPage inherits Rectangle {
                 text: "No wake words set up";
                 font-size: 22px;
                 font-weight: 600;
-                color: Theme.text;
+                color: Theme.ink-white;
                 horizontal-alignment: center;
             }
             Text {
                 text: "Tap + Record New to enroll your own wake phrase, or tap Talk anytime.";
                 font-size: 16px;
-                color: Theme.text-2;
+                color: Theme.idle-ink;
                 horizontal-alignment: center;
                 wrap: word-wrap;
             }
@@ -303,7 +303,7 @@ export component QuackWakeWordsPage inherits Rectangle {
         width: parent.width - root.pad-x * 2;
         height: 92px;
         border-radius: 16px;
-        background: Theme.surface;
+        background: Theme.panel;
         border-width: 0px;
 
         Text {
@@ -313,7 +313,7 @@ export component QuackWakeWordsPage inherits Rectangle {
             font-size: 13px;
             font-weight: 600;
             letter-spacing: 1.2px;
-            color: Theme.text-3;
+            color: Theme.idle-ink;
         }
         QuackSegmentedBar {
             x: 20px;
@@ -350,7 +350,7 @@ export component QuackWakeEnrollOverlay inherits Rectangle {
     in property <bool> custom-selected: false;
     in property <[WakePresetRow]> presets: [];
     in property <[float]> wave: [0.08, 0.12, 0.2, 0.35, 0.5, 0.7, 0.85, 0.95, 0.9, 0.75, 0.55, 0.4, 0.28, 0.18, 0.12, 0.08];
-    in property <bool> still: false;
+    in property <bool> still: Feedback.reduced-motion;
     callback preset-selected(int);
     callback custom-selected-clicked();
     callback start-recording();
@@ -372,10 +372,10 @@ export component QuackWakeEnrollOverlay inherits Rectangle {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         border-radius: 20px;
-        background: Theme.surface;
+        background: Theme.panel;
         border-width: 1px;
-        border-color: root.heard-flash ? Theme.accent : Theme.line;
-        animate border-color { duration: root.still ? 0ms : 200ms; easing: ease-out; }
+        border-color: root.heard-flash ? Theme.panel-accent : Theme.rule-top;
+        animate border-color { duration: (root.still || Theme.is-night) ? 0ms : 200ms; easing: ease-out; }
 
         // Step eyebrow + close button.
         Text {
@@ -385,7 +385,7 @@ export component QuackWakeEnrollOverlay inherits Rectangle {
             font-size: 13px;
             font-weight: 600;
             letter-spacing: 1.2px;
-            color: Theme.accent;
+            color: Theme.panel-accent;
         }
 
         Rectangle {
@@ -393,8 +393,8 @@ export component QuackWakeEnrollOverlay inherits Rectangle {
             y: 18px;
             width: 44px;
             height: 44px;
-            border-radius: 10px;
-            background: close-touch.pressed ? Theme.surface-3 : Theme.surface-2;
+            border-radius: Grid.track-radius;
+            background: close-touch.pressed ? Theme.panel-alt : Theme.raised-bg;
             border-width: 0px;
 
             Icon {
@@ -403,7 +403,7 @@ export component QuackWakeEnrollOverlay inherits Rectangle {
                 width: 22px;
                 height: 22px;
                 source: Icons.close-36;
-                color: Theme.text-2;
+                color: Theme.idle-ink;
             }
             close-touch := TouchArea {
                 clicked => {
@@ -427,7 +427,7 @@ export component QuackWakeEnrollOverlay inherits Rectangle {
                 text: "Record a Wake Word";
                 font-size: 30px;
                 font-weight: 600;
-                color: Theme.text;
+                color: Theme.ink-white;
             }
             Text {
                 x: 0;
@@ -435,7 +435,7 @@ export component QuackWakeEnrollOverlay inherits Rectangle {
                 width: parent.width;
                 text: "Choose a phrase in your language, or record your own";
                 font-size: 15px;
-                color: Theme.text-3;
+                color: Theme.idle-ink;
             }
 
             // 2-column preset chips (household's spoken languages + Custom).
@@ -447,7 +447,7 @@ export component QuackWakeEnrollOverlay inherits Rectangle {
                 width: parent.chip-w;
                 height: 86px;
                 border-radius: 14px;
-                background: is-picked ? Theme.accent : Theme.surface-2;
+                background: is-picked ? Theme.butter : Theme.raised-bg;
                 border-width: 0px;
 
                 Text {
@@ -457,7 +457,7 @@ export component QuackWakeEnrollOverlay inherits Rectangle {
                     text: p.phrase;
                     font-size: 20px;
                     font-weight: 500;
-                    color: is-picked ? Theme.on-accent : Theme.text;
+                    color: is-picked ? Theme.butter-ink : Theme.ink-white;
                     overflow: elide;
                 }
                 Text {
@@ -466,7 +466,7 @@ export component QuackWakeEnrollOverlay inherits Rectangle {
                     width: parent.width - 44px;
                     text: p.language-label;
                     font-size: 14px;
-                    color: is-picked ? Theme.on-accent.with-alpha(0.76) : Theme.text-3;
+                    color: is-picked ? Theme.butter-ink.with-alpha(0.76) : Theme.idle-ink;
                     overflow: elide;
                 }
                 TouchArea {
@@ -485,7 +485,7 @@ export component QuackWakeEnrollOverlay inherits Rectangle {
                 width: parent.chip-w;
                 height: 86px;
                 border-radius: 14px;
-                background: root.custom-selected ? Theme.accent : Theme.surface-2;
+                background: root.custom-selected ? Theme.butter : Theme.raised-bg;
                 border-width: 0px;
 
                 Text {
@@ -495,7 +495,7 @@ export component QuackWakeEnrollOverlay inherits Rectangle {
                     text: "Custom Phrase";
                     font-size: 20px;
                     font-weight: 500;
-                    color: root.custom-selected ? Theme.on-accent : Theme.text;
+                    color: root.custom-selected ? Theme.butter-ink : Theme.ink-white;
                 }
                 Text {
                     x: 22px;
@@ -503,7 +503,7 @@ export component QuackWakeEnrollOverlay inherits Rectangle {
                     width: parent.width - 44px;
                     text: "Say any 2–3 word phrase";
                     font-size: 14px;
-                    color: root.custom-selected ? Theme.on-accent.with-alpha(0.76) : Theme.text-3;
+                    color: root.custom-selected ? Theme.butter-ink.with-alpha(0.76) : Theme.idle-ink;
                 }
                 TouchArea {
                     clicked => {
@@ -525,8 +525,8 @@ export component QuackWakeEnrollOverlay inherits Rectangle {
                 Rectangle {
                     width: 140px;
                     height: 50px;
-                    border-radius: 10px;
-                    background: s1-cancel.pressed ? Theme.surface-3 : Theme.surface-2;
+                    border-radius: Grid.track-radius;
+                    background: s1-cancel.pressed ? Theme.panel-alt : Theme.raised-bg;
                     border-width: 0px;
 
                     Text {
@@ -535,7 +535,7 @@ export component QuackWakeEnrollOverlay inherits Rectangle {
                         text: "Cancel";
                         font-size: 19px;
                         font-weight: 500;
-                        color: Theme.text-2;
+                        color: Theme.idle-ink;
                         horizontal-alignment: center;
                         vertical-alignment: center;
                     }
@@ -550,8 +550,8 @@ export component QuackWakeEnrollOverlay inherits Rectangle {
                 Rectangle {
                     width: 210px;
                     height: 50px;
-                    border-radius: 10px;
-                    background: s1-start.pressed ? Theme.accent.darker(0.12) : Theme.accent;
+                    border-radius: Grid.track-radius;
+                    background: s1-start.pressed ? Theme.butter.darker(0.12) : Theme.butter;
                     border-width: 0px;
 
                     Text {
@@ -560,7 +560,7 @@ export component QuackWakeEnrollOverlay inherits Rectangle {
                         text: "Start Recording";
                         font-size: 19px;
                         font-weight: 600;
-                        color: Theme.on-accent;
+                        color: Theme.butter-ink;
                         horizontal-alignment: center;
                         vertical-alignment: center;
                     }
@@ -588,7 +588,7 @@ export component QuackWakeEnrollOverlay inherits Rectangle {
                 text: root.phrase;
                 font-size: 36px;
                 font-weight: 500;
-                color: Theme.text;
+                color: Theme.ink-white;
                 horizontal-alignment: center;
                 overflow: elide;
             }
@@ -598,7 +598,7 @@ export component QuackWakeEnrollOverlay inherits Rectangle {
                 width: parent.width;
                 text: root.status-title;
                 font-size: 20px;
-                color: Theme.accent;
+                color: Theme.panel-accent;
                 horizontal-alignment: center;
             }
 
@@ -616,8 +616,8 @@ export component QuackWakeEnrollOverlay inherits Rectangle {
                     height: 10px + clamp(v, 0.0, 1.0) * 94px;
                     border-radius: 4px;
                     background: root.phase == "recording"
-                        ? Theme.accent
-                        : Theme.accent.with-alpha(0.38 + 0.55 * clamp(v, 0.0, 1.0));
+                        ? Theme.butter
+                        : Theme.butter.with-alpha(0.38 + 0.55 * clamp(v, 0.0, 1.0));
                 }
             }
 
@@ -631,9 +631,9 @@ export component QuackWakeEnrollOverlay inherits Rectangle {
                     width: 16px;
                     height: 16px;
                     border-radius: 8px;
-                    background: idx < root.takes-done ? Theme.accent : Theme.surface-2;
+                    background: idx < root.takes-done ? Theme.butter : Theme.raised-bg;
                     border-width: idx == root.takes-done ? 2px : 1px;
-                    border-color: idx <= root.takes-done ? Theme.accent : Theme.line;
+                    border-color: idx <= root.takes-done ? Theme.panel-accent : Theme.rule-top;
                 }
             }
 
@@ -643,7 +643,7 @@ export component QuackWakeEnrollOverlay inherits Rectangle {
                 width: parent.width - 48px;
                 text: root.feedback;
                 font-size: 20px;
-                color: root.feedback-error ? Theme.warn : Theme.text-2;
+                color: root.feedback-error ? Theme.warn : Theme.idle-ink;
                 horizontal-alignment: center;
                 wrap: word-wrap;
             }
@@ -653,8 +653,8 @@ export component QuackWakeEnrollOverlay inherits Rectangle {
                 y: parent.height - 54px;
                 width: 156px;
                 height: 50px;
-                border-radius: 10px;
-                background: s2-cancel.pressed ? Theme.surface-3 : Theme.surface-2;
+                border-radius: Grid.track-radius;
+                background: s2-cancel.pressed ? Theme.panel-alt : Theme.raised-bg;
                 border-width: 0px;
 
                 Text {
@@ -663,7 +663,7 @@ export component QuackWakeEnrollOverlay inherits Rectangle {
                     text: "Cancel";
                     font-size: 19px;
                     font-weight: 500;
-                    color: Theme.text-2;
+                    color: Theme.idle-ink;
                     horizontal-alignment: center;
                     vertical-alignment: center;
                 }
@@ -690,7 +690,7 @@ export component QuackWakeEnrollOverlay inherits Rectangle {
                 text: root.phrase;
                 font-size: 36px;
                 font-weight: 500;
-                color: Theme.text;
+                color: Theme.ink-white;
                 horizontal-alignment: center;
                 overflow: elide;
             }
@@ -701,8 +701,8 @@ export component QuackWakeEnrollOverlay inherits Rectangle {
                 y: 64px;
                 width: max(220px, s3-stat.preferred-width + 44px);
                 height: 40px;
-                border-radius: 10px;
-                background: (root.heard-flash || root.test-hits > 0) ? Theme.accent : Theme.surface-2;
+                border-radius: Grid.track-radius;
+                background: (root.heard-flash || root.test-hits > 0) ? Theme.butter : Theme.raised-bg;
                 border-width: 0px;
 
                 s3-stat := Text {
@@ -711,7 +711,7 @@ export component QuackWakeEnrollOverlay inherits Rectangle {
                     text: root.status-title;
                     font-size: 19px;
                     font-weight: 600;
-                    color: (root.heard-flash || root.test-hits > 0) ? Theme.on-accent : Theme.text-2;
+                    color: (root.heard-flash || root.test-hits > 0) ? Theme.butter-ink : Theme.idle-ink;
                     horizontal-alignment: center;
                     vertical-alignment: center;
                 }
@@ -731,8 +731,8 @@ export component QuackWakeEnrollOverlay inherits Rectangle {
                     height: 10px + clamp(v, 0.0, 1.0) * 94px;
                     border-radius: 4px;
                     background: root.heard-flash
-                        ? Theme.accent
-                        : Theme.accent.with-alpha(0.32 + 0.52 * clamp(v, 0.0, 1.0));
+                        ? Theme.butter
+                        : Theme.butter.with-alpha(0.32 + 0.52 * clamp(v, 0.0, 1.0));
                 }
             }
 
@@ -742,7 +742,7 @@ export component QuackWakeEnrollOverlay inherits Rectangle {
                 width: parent.width - 48px;
                 text: root.feedback;
                 font-size: 20px;
-                color: root.feedback-error ? Theme.warn : Theme.text-2;
+                color: root.feedback-error ? Theme.warn : Theme.idle-ink;
                 horizontal-alignment: center;
                 wrap: word-wrap;
             }
@@ -755,7 +755,7 @@ export component QuackWakeEnrollOverlay inherits Rectangle {
                     ? "1 voice recorded · add another household voice for best accuracy"
                     : root.voice-clusters + " voices recorded";
                 font-size: 14px;
-                color: Theme.text-3;
+                color: Theme.idle-ink;
                 horizontal-alignment: center;
             }
 
@@ -771,8 +771,8 @@ export component QuackWakeEnrollOverlay inherits Rectangle {
                 if root.can-add-voice: Rectangle {
                     width: 176px;
                     height: 50px;
-                    border-radius: 10px;
-                    background: s3-add.pressed ? Theme.surface-3 : Theme.surface-2;
+                    border-radius: Grid.track-radius;
+                    background: s3-add.pressed ? Theme.panel-alt : Theme.raised-bg;
                     border-width: 0px;
 
                     Text {
@@ -781,7 +781,7 @@ export component QuackWakeEnrollOverlay inherits Rectangle {
                         text: "+ Add Voice";
                         font-size: 19px;
                         font-weight: 500;
-                        color: Theme.text;
+                        color: Theme.ink-white;
                         horizontal-alignment: center;
                         vertical-alignment: center;
                     }
@@ -796,8 +796,8 @@ export component QuackWakeEnrollOverlay inherits Rectangle {
                 Rectangle {
                     width: 152px;
                     height: 50px;
-                    border-radius: 10px;
-                    background: s3-redo.pressed ? Theme.surface-3 : Theme.surface-2;
+                    border-radius: Grid.track-radius;
+                    background: s3-redo.pressed ? Theme.panel-alt : Theme.raised-bg;
                     border-width: 0px;
 
                     Text {
@@ -806,7 +806,7 @@ export component QuackWakeEnrollOverlay inherits Rectangle {
                         text: "Re-record";
                         font-size: 19px;
                         font-weight: 500;
-                        color: Theme.text-2;
+                        color: Theme.idle-ink;
                         horizontal-alignment: center;
                         vertical-alignment: center;
                     }
@@ -821,9 +821,9 @@ export component QuackWakeEnrollOverlay inherits Rectangle {
                 Rectangle {
                     width: 210px;
                     height: 50px;
-                    border-radius: 10px;
+                    border-radius: Grid.track-radius;
                     opacity: root.can-save ? 1.0 : 0.45;
-                    background: s3-save.pressed ? Theme.accent.darker(0.12) : Theme.accent;
+                    background: s3-save.pressed ? Theme.butter.darker(0.12) : Theme.butter;
                     border-width: 0px;
 
                     Text {
@@ -832,7 +832,7 @@ export component QuackWakeEnrollOverlay inherits Rectangle {
                         text: "Save & Turn On";
                         font-size: 19px;
                         font-weight: 600;
-                        color: Theme.on-accent;
+                        color: Theme.butter-ink;
                         horizontal-alignment: center;
                         vertical-alignment: center;
                     }
@@ -851,7 +851,7 @@ export component QuackWakeEnrollOverlay inherits Rectangle {
 
 export component QuackPresenceSetupOverlay inherits Rectangle {
     in property <bool> portrait: false;
-    in property <bool> still: false;
+    in property <bool> still: Feedback.reduced-motion;
     in property <string> zone-label: "Room";
     in property <string> sensor-status: "VCNL4200 IR · Ready";
     in-out property <bool> auto-wake: true;
@@ -897,10 +897,10 @@ export component QuackPresenceSetupOverlay inherits Rectangle {
         height: root.portrait ? 690px : 636px;
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
-        background: Theme.surface;
-        border-radius: 20px;
+        background: Theme.panel;
+        border-radius: Grid.card-radius;
         border-width: 1px;
-        border-color: Theme.line;
+        border-color: Theme.rule-top;
 
         // Swallow taps inside the modal card so they do not hit the backdrop scrim.
         TouchArea {}
@@ -913,7 +913,7 @@ export component QuackPresenceSetupOverlay inherits Rectangle {
             font-size: 13px;
             font-weight: 600;
             letter-spacing: 1.2px;
-            color: Theme.text-3;
+            color: Theme.idle-ink;
         }
         Text {
             x: 28px;
@@ -922,7 +922,7 @@ export component QuackPresenceSetupOverlay inherits Rectangle {
             text: "Presence & Auto-Wake";
             font-size: 26px;
             font-weight: 600;
-            color: Theme.text;
+            color: Theme.ink-white;
             overflow: elide;
         }
 
@@ -931,8 +931,8 @@ export component QuackPresenceSetupOverlay inherits Rectangle {
             y: 28px;
             width: clamp(zone-badge-txt.preferred-width + 24px, 68px, 160px);
             height: 36px;
-            border-radius: 10px;
-            background: Theme.surface-2;
+            border-radius: Grid.track-radius;
+            background: Theme.raised-bg;
             border-width: 0px;
 
             zone-badge-txt := Text {
@@ -942,7 +942,7 @@ export component QuackPresenceSetupOverlay inherits Rectangle {
                 text: root.zone-label;
                 font-size: 14px;
                 font-weight: 500;
-                color: Theme.text-2;
+                color: Theme.idle-ink;
                 horizontal-alignment: center;
                 vertical-alignment: center;
                 overflow: elide;
@@ -954,13 +954,13 @@ export component QuackPresenceSetupOverlay inherits Rectangle {
             y: 24px;
             width: 96px;
             height: 44px;
-            border-radius: 10px;
+            border-radius: Grid.track-radius;
             transform-scale: presence-done-touch.pressed ? 0.96 : 1.0;
-            background: presence-done-touch.pressed ? Theme.accent.darker(0.12) : Theme.accent;
+            background: presence-done-touch.pressed ? Theme.butter.darker(0.12) : Theme.butter;
             border-width: 0px;
 
             animate transform-scale {
-                duration: root.still ? 0ms : 140ms;
+                duration: (root.still || Theme.is-night) ? 0ms : 140ms;
                 easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
             }
 
@@ -970,7 +970,7 @@ export component QuackPresenceSetupOverlay inherits Rectangle {
                 text: "Done";
                 font-size: 18px;
                 font-weight: 600;
-                color: Theme.on-accent;
+                color: Theme.butter-ink;
                 horizontal-alignment: center;
                 vertical-alignment: center;
             }
@@ -992,7 +992,7 @@ export component QuackPresenceSetupOverlay inherits Rectangle {
             width: parent.width - 48px;
             height: 82px;
             border-radius: 14px;
-            background: auto-wake-row-touch.pressed ? Theme.surface-3 : Theme.surface-2;
+            background: auto-wake-row-touch.pressed ? Theme.panel-alt : Theme.raised-bg;
             border-width: 0px;
 
             auto-wake-row-touch := TouchArea {
@@ -1012,7 +1012,7 @@ export component QuackPresenceSetupOverlay inherits Rectangle {
                 text: "Auto-Wake & Wave";
                 font-size: 19px;
                 font-weight: 500;
-                color: Theme.text;
+                color: Theme.ink-white;
                 overflow: elide;
             }
             Text {
@@ -1021,7 +1021,7 @@ export component QuackPresenceSetupOverlay inherits Rectangle {
                 width: parent.width - 116px;
                 text: "Wake on approach or bezel hand-wave";
                 font-size: 14px;
-                color: Theme.text-3;
+                color: Theme.idle-ink;
                 overflow: elide;
             }
             QuackToggleSwitch {
@@ -1043,7 +1043,7 @@ export component QuackPresenceSetupOverlay inherits Rectangle {
             width: parent.width - 48px;
             height: 82px;
             border-radius: 14px;
-            background: wave-row-touch.pressed ? Theme.surface-3 : Theme.surface-2;
+            background: wave-row-touch.pressed ? Theme.panel-alt : Theme.raised-bg;
             border-width: 0px;
 
             wave-row-touch := TouchArea {
@@ -1063,7 +1063,7 @@ export component QuackPresenceSetupOverlay inherits Rectangle {
                 text: "Touchless Wave Gestures";
                 font-size: 19px;
                 font-weight: 500;
-                color: Theme.text;
+                color: Theme.ink-white;
                 overflow: elide;
             }
             Text {
@@ -1072,7 +1072,7 @@ export component QuackPresenceSetupOverlay inherits Rectangle {
                 width: parent.width - 116px;
                 text: "Wave to snooze ringing timers or pause media";
                 font-size: 14px;
-                color: Theme.text-3;
+                color: Theme.idle-ink;
                 overflow: elide;
             }
             QuackToggleSwitch {
@@ -1094,7 +1094,7 @@ export component QuackPresenceSetupOverlay inherits Rectangle {
             width: parent.width - 48px;
             height: 122px;
             border-radius: 14px;
-            background: dark-sleep-row-touch.pressed ? Theme.surface-3 : Theme.surface-2;
+            background: dark-sleep-row-touch.pressed ? Theme.panel-alt : Theme.raised-bg;
             border-width: 0px;
 
             dark-sleep-row-touch := TouchArea {
@@ -1114,7 +1114,7 @@ export component QuackPresenceSetupOverlay inherits Rectangle {
                 text: "Sleep When Dark or Empty";
                 font-size: 19px;
                 font-weight: 500;
-                color: Theme.text;
+                color: Theme.ink-white;
                 overflow: elide;
             }
             Text {
@@ -1123,7 +1123,7 @@ export component QuackPresenceSetupOverlay inherits Rectangle {
                 width: parent.width - 116px;
                 text: "Fade backlight off when room is dark/empty";
                 font-size: 14px;
-                color: Theme.text-3;
+                color: Theme.idle-ink;
                 overflow: elide;
             }
             QuackToggleSwitch {
@@ -1156,9 +1156,9 @@ export component QuackPresenceSetupOverlay inherits Rectangle {
                     height: 44px;
                     border-radius: 12px;
                     transform-scale: chip-touch.pressed && root.dark-sleep ? 0.95 : 1.0;
-                    background: is-selected ? Theme.accent : (chip-touch.pressed && root.dark-sleep ? Theme.surface-3 : Theme.surface);
+                    background: is-selected ? Theme.butter : (chip-touch.pressed && root.dark-sleep ? Theme.panel-alt : Theme.panel);
                     border-width: 0px;
-                    animate transform-scale { duration: root.still ? 0ms : 110ms; easing: ease-out; }
+                    animate transform-scale { duration: (root.still || Theme.is-night) ? 0ms : 110ms; easing: ease-out; }
 
                     Text {
                         width: parent.width;
@@ -1166,7 +1166,7 @@ export component QuackPresenceSetupOverlay inherits Rectangle {
                         text: chip.label;
                         font-size: 16px;
                         font-weight: is-selected ? 600 : 400;
-                        color: is-selected ? Theme.on-accent : Theme.text-2;
+                        color: is-selected ? Theme.butter-ink : Theme.idle-ink;
                         horizontal-alignment: center;
                         vertical-alignment: center;
                     }
@@ -1192,7 +1192,7 @@ export component QuackPresenceSetupOverlay inherits Rectangle {
             width: parent.width - 48px;
             height: 82px;
             border-radius: 14px;
-            background: ultrasonic-row-touch.pressed ? Theme.surface-3 : Theme.surface-2;
+            background: ultrasonic-row-touch.pressed ? Theme.panel-alt : Theme.raised-bg;
             border-width: 0px;
 
             ultrasonic-row-touch := TouchArea {
@@ -1212,7 +1212,7 @@ export component QuackPresenceSetupOverlay inherits Rectangle {
                 text: "Ultrasonic Approach (Beta)";
                 font-size: 19px;
                 font-weight: 500;
-                color: Theme.text;
+                color: Theme.ink-white;
                 overflow: elide;
             }
             Text {
@@ -1221,7 +1221,7 @@ export component QuackPresenceSetupOverlay inherits Rectangle {
                 width: parent.width - 116px;
                 text: "Quiet 18.5–21.5 kHz pulses · off in Sleep";
                 font-size: 14px;
-                color: Theme.text-3;
+                color: Theme.idle-ink;
                 overflow: elide;
             }
             QuackToggleSwitch {
@@ -1244,7 +1244,7 @@ export component QuackPresenceSetupOverlay inherits Rectangle {
             height: 74px;
             border-radius: 14px;
             opacity: root.ultrasonic ? 1.0 : 0.45;
-            background: pet-pause-row-touch.pressed && root.ultrasonic ? Theme.surface-3 : Theme.surface-2;
+            background: pet-pause-row-touch.pressed && root.ultrasonic ? Theme.panel-alt : Theme.raised-bg;
             border-width: 0px;
 
             pet-pause-row-touch := TouchArea {
@@ -1265,7 +1265,7 @@ export component QuackPresenceSetupOverlay inherits Rectangle {
                 text: "Pause Around Pets";
                 font-size: 19px;
                 font-weight: 500;
-                color: Theme.text;
+                color: Theme.ink-white;
                 overflow: elide;
             }
             Text {
@@ -1274,7 +1274,7 @@ export component QuackPresenceSetupOverlay inherits Rectangle {
                 width: parent.width - 116px;
                 text: "Pause ultrasonic when only pets are home";
                 font-size: 14px;
-                color: Theme.text-3;
+                color: Theme.idle-ink;
                 overflow: elide;
             }
             QuackToggleSwitch {
@@ -1297,7 +1297,7 @@ export component QuackPresenceSetupOverlay inherits Rectangle {
             width: parent.width - 56px;
             text: root.sensor-status;
             font-size: 13px;
-            color: Theme.text-3;
+            color: Theme.idle-ink;
             overflow: elide;
         }
     }
