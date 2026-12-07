@@ -469,6 +469,28 @@ impl TraceStore {
         epoch
     }
 
+    /// Resets the active spatial turn rollup window on in-session barge-in strictly when
+    /// `expected_epoch` still owns `active_spatial_epoch`, preventing stale/old workers from
+    /// clearing a replacement turn's window.
+    pub fn reset_spatial_turn_if_epoch(&self, expected_epoch: u64) -> bool {
+        let _turn_guard = self.spatial_turn_lock.lock().unwrap();
+        if expected_epoch == 0
+            || self.active_spatial_epoch.load(Ordering::Acquire) != expected_epoch
+        {
+            return false;
+        }
+        let cb = self
+            .spatial_hooks
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|h| std::sync::Arc::clone(&h.begin_turn));
+        if let Some(f) = cb {
+            f();
+        }
+        true
+    }
+
     /// Signals start of a new voice turn so the spatial front-end resets its turn rollup window.
     pub fn begin_turn(&self) {
         let _ = self.begin_spatial_turn();
@@ -897,6 +919,8 @@ mod tests {
         let store = TraceStore::new(8);
         let takes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let takes_c = std::sync::Arc::clone(&takes);
+        let begins = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let begins_c = std::sync::Arc::clone(&begins);
         store.set_spatial_hooks(
             std::sync::Arc::new(|| None),
             std::sync::Arc::new(move || {
@@ -920,16 +944,21 @@ mod tests {
                     rollbacks_delta: 0,
                 })
             }),
-            std::sync::Arc::new(|| {}),
+            std::sync::Arc::new(move || {
+                begins_c.fetch_add(1, Ordering::Relaxed);
+            }),
         );
 
         let ep1 = store.begin_spatial_turn();
         let ep2 = store.begin_spatial_turn();
         assert_eq!(ep1, 1);
         assert_eq!(ep2, 2);
+        assert_eq!(begins.load(Ordering::Relaxed), 2);
 
         // Old worker (ep1) pushing even with a high bumped turn_id (`999`) under any status
-        // must never steal ep2's active spatial window.
+        // must never steal ep2's active spatial window, and cannot reset ep2's window either.
+        assert!(!store.reset_spatial_turn_if_epoch(ep1));
+        assert_eq!(begins.load(Ordering::Relaxed), 2);
         for status in ["ok", "error", "idle_timeout", "interrupted"] {
             let mut old = ActiveTurnTimer::start(999, 1);
             old.trace.spatial_epoch = Some(ep1);
@@ -940,12 +969,15 @@ mod tests {
         let unstamped = ActiveTurnTimer::start(1000, 2).finish("ok");
         store.push(unstamped);
 
-        // Current worker (`ep2`) pushing terminal `"interrupted"` or `"cancelled"` also skips take.
+        // Current worker (`ep2`) pushing terminal `"interrupted"` resets rollup cleanly for next
+        // same-session turn (when ep2 is still active) without claiming interrupted data.
         for status in ["interrupted", "cancelled"] {
             let mut intr = ActiveTurnTimer::start(1001, 3);
             intr.trace.spatial_epoch = Some(ep2);
             store.push(intr.finish(status));
         }
+        assert!(store.reset_spatial_turn_if_epoch(ep2));
+        assert_eq!(begins.load(Ordering::Relaxed), 3);
         assert_eq!(takes.load(Ordering::Relaxed), 0);
 
         // Current worker (`ep2`) pushing `"ok"` claims the window cleanly.

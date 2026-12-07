@@ -302,7 +302,7 @@ impl MwwModelSlot {
         let refractory_samples = (cfg.refractory.as_secs_f64() * SAMPLE_RATE as f64).round() as u64;
         log::info!(
             "wake slot {} (microWakeWord, shared frontend): arena {size} B ({arena_used} used), stride {stride}, cutoff {cutoff:.2}, lang={:?}",
-            spec.meta.id,
+            crate::redacted_wake_id(&spec.meta.id),
             spec.meta.language_hint
         );
         Ok(Self {
@@ -327,7 +327,10 @@ impl MwwModelSlot {
         // SAFETY: valid handle.
         let rc = unsafe { ffi::mww_model_reset(self.h.as_ptr()) };
         if rc != 0 {
-            log::warn!("wake slot {}: model reset failed", self.meta.id);
+            log::warn!(
+                "wake slot {}: model reset failed",
+                crate::redacted_wake_id(&self.meta.id)
+            );
         }
         self.rules.reset();
     }
@@ -357,16 +360,15 @@ impl MicroWakeWordGroup {
                         Err(e) => {
                             log::warn!(
                                 "wake_slot_load_error: skipping microWakeWord slot {}: {e}",
-                                spec.meta.id
+                                crate::redacted_wake_id(&spec.meta.id)
                             );
                         }
                     }
                 }
                 Err(e) => {
                     log::warn!(
-                        "wake_slot_load_error: skipping microWakeWord slot {} ({}): {e}",
-                        spec.meta.id,
-                        spec.meta.path.display()
+                        "wake_slot_load_error: skipping microWakeWord slot {}: {e}",
+                        crate::redacted_wake_id(&spec.meta.id)
                     );
                 }
             }
@@ -475,7 +477,10 @@ impl WakeDetectorGroup for MicroWakeWordGroup {
                         self.stats.invocations += 1;
                         let window_mean = slot.rules.push(prob, at_samples);
                         if let Some(mean) = slot.rules.window.take_near() {
-                            log::info!("wake word {}: near miss, window mean {mean:.3}", slot.meta.id);
+                            log::info!(
+                                "wake word {}: near miss, window mean {mean:.3}",
+                                crate::redacted_wake_id(&slot.meta.id)
+                            );
                         }
                         if let Some(mean) = window_mean {
                             self.stats.detections += 1;
@@ -658,9 +663,8 @@ impl RustpotterGroup {
                                 _ => cal_avg.max(RPW_SPEECH_SAFE_AVG_THRESHOLD_FLOOR),
                             };
                             log::info!(
-                                "wake_slot_recalibrated: {} ({}) legacy v{legacy_ver} -> th={th:.3} avg_th={avg_th:.3} (existing={existing_th:?}, pos_med={pos_med:.3}, peak_neg={peak_neg:.3})",
-                                spec.meta.id,
-                                p.display()
+                                "wake_slot_recalibrated: {} legacy v{legacy_ver} -> th={th:.3} avg_th={avg_th:.3} (existing={existing_th:?}, pos_med={pos_med:.3}, peak_neg={peak_neg:.3})",
+                                crate::redacted_wake_id(&spec.meta.id)
                             );
                             rpw.threshold = Some(th);
                             rpw.avg_threshold = Some(avg_th);
@@ -684,9 +688,8 @@ impl RustpotterGroup {
                     }
                     Err(e) => {
                         log::warn!(
-                            "wake_slot_load_error: skipping rustpotter cluster {} for {}: {e}",
-                            p.display(),
-                            spec.meta.id
+                            "wake_slot_load_error: skipping rustpotter cluster for {}: {e}",
+                            crate::redacted_wake_id(&spec.meta.id)
                         );
                     }
                 }
@@ -721,13 +724,13 @@ impl RustpotterGroup {
                 if let Err(e) = spotter.add_slot(clusters) {
                     log::warn!(
                         "wake_slot_load_error: skipping rustpotter slot {}: {e}",
-                        meta.id
+                        crate::redacted_wake_id(&meta.id)
                     );
                     continue;
                 }
                 log::info!(
                     "wake slot {} (rustpotter, shared MFCC dim={dim}): {n_clusters} voice cluster(s), th={first_th:.3}, avg_th={first_avg:.3}, lang={:?}",
-                    meta.id,
+                    crate::redacted_wake_id(&meta.id),
                     meta.language_hint
                 );
                 metas.push(meta);
@@ -820,7 +823,7 @@ impl WakeDetectorGroup for RustpotterGroup {
             {
                 log::info!(
                     "wake word {} (rustpotter): near miss, score={:.3}/{:.3} avg={:.3}/{:.3} frames={}",
-                    meta.id,
+                    crate::redacted_wake_id(&meta.id),
                     near.score,
                     near.threshold,
                     near.avg_score,
@@ -1048,7 +1051,10 @@ impl WakeManager {
             if let Some(last) = self.last_reported
                 && det.at_samples.saturating_sub(last) < self.refractory_samples
             {
-                log::debug!("wake manager: suppressed detection {} inside global refractory", det.id);
+                log::debug!(
+                    "wake manager: suppressed detection {} inside global refractory",
+                    crate::redacted_wake_id(&det.id)
+                );
                 return Ok(None);
             }
             self.prev_last_reported = self.last_reported;

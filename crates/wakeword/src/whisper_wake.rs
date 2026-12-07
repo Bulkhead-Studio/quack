@@ -1229,9 +1229,8 @@ impl WhisperWakeGroup {
                 .filter(|p| p.dims == base.dims)
                 .unwrap_or_else(|| base.clone());
             log::info!(
-                "wake slot {} (whisper_wake 12MB MIT): phrase=\"{}\" dims={} thr={:.2} media_delta=+{:.2} adapted={} lang={:?}",
-                base.id,
-                base.phrase,
+                "wake slot {} (whisper_wake 12MB MIT): dims={} thr={:.2} media_delta=+{:.2} adapted={} lang={:?}",
+                crate::redacted_wake_id(&base.id),
                 base.dims,
                 active.threshold,
                 active.media_delta,
@@ -1607,7 +1606,7 @@ impl WakeDetectorGroup for WhisperWakeGroup {
                         }
                         log::info!(
                             "whisper_wake adapted {} (confirmed={}, pos={}, fp={}, drift={:.3}, max_neg={:.3} < thr={:.3})",
-                            phrase_id,
+                            crate::redacted_wake_id(&phrase_id),
                             is_confirmed,
                             pos_embs.len(),
                             fp_embs.len(),
@@ -1619,11 +1618,14 @@ impl WakeDetectorGroup for WhisperWakeGroup {
                     Ok((_, AdaptationOutcome::RejectedSafetyGate(reason))) => {
                         log::info!(
                             "whisper_wake skipped adaptation for {}: {reason}",
-                            phrase_id
+                            crate::redacted_wake_id(&phrase_id)
                         );
                     }
                     Err(e) => {
-                        log::warn!("whisper_wake online adaptation error for {phrase_id}: {e}");
+                        log::warn!(
+                            "whisper_wake online adaptation error for {}: {e}",
+                            crate::redacted_wake_id(&phrase_id)
+                        );
                     }
                 }
             });
@@ -1658,9 +1660,8 @@ impl WakeDetectorGroup for WhisperWakeGroup {
                         });
                     }
                     log::info!(
-                        "wake word {} (whisper_wake 12MB): \"{}\" score={:.3} thr={:.3} eval={:.0}ms",
-                        det.id,
-                        det.phrase,
+                        "wake word {} (whisper_wake 12MB): score={:.3} thr={:.3} eval={:.0}ms",
+                        crate::redacted_wake_id(&det.id),
                         det.score,
                         det.threshold,
                         res.eval_ms

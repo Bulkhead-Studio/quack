@@ -1304,7 +1304,7 @@ def _parse_spatial_scorecard_gate(
         )
     try:
         sc = json.loads(scorecard_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
         return GateResult(
             id=gate_id,
             status="fail",

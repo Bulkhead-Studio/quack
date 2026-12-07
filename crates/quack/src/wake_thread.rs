@@ -201,17 +201,7 @@ fn log_spatial_speech_gate_transition(
 }
 
 pub(crate) fn redacted_wake_id(id: &str) -> &'static str {
-    match id.trim().to_ascii_lowercase().as_str() {
-        "hey_quack" => "hey_quack",
-        "okay_alfred" => "okay_alfred",
-        "stop_alfred" => "stop_alfred",
-        "snooze" => "snooze",
-        "stop" => "stop",
-        "basta" => "basta",
-        "alfred" => "alfred",
-        "quack" => "quack",
-        _ => "custom_phrase",
-    }
+    wakeword::redacted_wake_id(id)
 }
 
 fn log_keyword_action_spatial(
@@ -897,10 +887,10 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                     if let Some(cur) = manager.as_mut()
                         && cur.try_hot_update_open_vocab(&adjusted)
                     {
-                        let ids: Vec<String> = cur
+                        let ids: Vec<&'static str> = cur
                             .active_metas()
                             .iter()
-                            .map(|m| m.id.clone())
+                            .map(|m| redacted_wake_id(&m.id))
                             .collect();
                         pre_roll_limit = cur.recommended_pre_roll_frames();
                         log::info!(
@@ -918,10 +908,10 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                     } else {
                         match wakeword::WakeManager::from_slots(&adjusted, refractory) {
                             Ok(new_mgr) => {
-                                let ids: Vec<String> = new_mgr
+                                let ids: Vec<&'static str> = new_mgr
                                     .active_metas()
                                     .iter()
-                                    .map(|m| m.id.clone())
+                                    .map(|m| redacted_wake_id(&m.id))
                                     .collect();
                                 pre_roll_limit = new_mgr.recommended_pre_roll_frames();
                                 log::info!(

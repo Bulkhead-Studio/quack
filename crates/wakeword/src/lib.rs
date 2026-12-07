@@ -74,6 +74,22 @@ pub enum Error {
     Io(#[from] std::io::Error),
 }
 
+/// Allowlist helper mapping built-in wake/stop IDs to themselves while redacting custom
+/// user-enrolled or open-vocab phrase IDs to `"custom_phrase"` for zero-PII logs.
+pub fn redacted_wake_id(id: &str) -> &'static str {
+    match id.trim().to_ascii_lowercase().as_str() {
+        "hey_quack" => "hey_quack",
+        "okay_alfred" => "okay_alfred",
+        "stop_alfred" => "stop_alfred",
+        "snooze" => "snooze",
+        "stop" => "stop",
+        "basta" => "basta",
+        "alfred" => "alfred",
+        "quack" => "quack",
+        _ => "custom_phrase",
+    }
+}
+
 /// ESPHome's quantization of one front-end value to the model's int8 input:
 /// `round(value * 256 / 666) - 128`, clamped (666 ~ 25.6 * 26.0, the scale used in training).
 pub fn scale_feature(value: u16) -> i8 {
@@ -113,5 +129,23 @@ mod tests {
         send::<RustpotterGroup>();
         send::<OpenVocabGroup>();
         send::<WhisperWakeGroup>();
+    }
+
+    #[test]
+    fn redacted_wake_id_redacts_custom_phrases() {
+        for builtin in [
+            "hey_quack",
+            "okay_alfred",
+            "stop_alfred",
+            "snooze",
+            "stop",
+            "basta",
+            "alfred",
+            "quack",
+        ] {
+            assert_eq!(redacted_wake_id(builtin), builtin);
+        }
+        assert_eq!(redacted_wake_id("hey_dana"), "custom_phrase");
+        assert_eq!(redacted_wake_id("coffee_please"), "custom_phrase");
     }
 }

@@ -3087,6 +3087,7 @@ impl QuackApplianceController {
                             }
 
                             runtime.ctx.traces.push(timer.finish("interrupted"));
+                            let _ = runtime.ctx.traces.reset_spatial_turn_if_epoch(spatial_epoch);
                             turn_id = runtime.ctx.sessions.barge_in();
                             timer = ActiveTurnTimer::start(
                                 turn_id,

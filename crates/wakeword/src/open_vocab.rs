@@ -196,9 +196,8 @@ impl OpenVocabGroup {
                         cp.language_hint = Some(lang.clone());
                     }
                     log::info!(
-                        "wake slot {} (open_vocab ZIPA, zero-training): phrase=\"{}\" slots={} base_thr={:.2} lang={:?}",
-                        cp.id,
-                        cp.phrase,
+                        "wake slot {} (open_vocab ZIPA, zero-training): slots={} base_thr={:.2} lang={:?}",
+                        crate::redacted_wake_id(&cp.id),
                         cp.pronunciations[0].len(),
                         cp.base_threshold,
                         cp.language_hint
@@ -207,8 +206,8 @@ impl OpenVocabGroup {
                 }
                 Err(e) => {
                     log::warn!(
-                        "wake_slot_load_error: skipping open-vocab phrase \"{}\": {e}",
-                        spec.meta.phrase
+                        "wake_slot_load_error: skipping open-vocab slot {}: {e}",
+                        crate::redacted_wake_id(&spec.meta.id)
                     );
                 }
             }
@@ -477,7 +476,10 @@ impl WakeDetectorGroup for OpenVocabGroup {
                     compiled.push(cp);
                 }
                 Err(e) => {
-                    log::warn!("open_vocab hot-reload skipped invalid phrase {:?}: {e}", spec.meta.phrase);
+                    log::warn!(
+                        "open_vocab hot-reload skipped invalid slot {}: {e}",
+                        crate::redacted_wake_id(&spec.meta.id)
+                    );
                 }
             }
         }
@@ -515,9 +517,8 @@ impl WakeDetectorGroup for OpenVocabGroup {
                     self.last_hit_samples = Some(det.at_samples);
                     self.stats.detections += 1;
                     log::info!(
-                        "wake word {} (open_vocab ZIPA): \"{}\" score={:.3} thr={:.3} eval={:.0}ms",
-                        det.id,
-                        det.phrase,
+                        "wake word {} (open_vocab ZIPA): score={:.3} thr={:.3} eval={:.0}ms",
+                        crate::redacted_wake_id(&det.id),
                         det.score,
                         det.threshold,
                         res.eval_ms
