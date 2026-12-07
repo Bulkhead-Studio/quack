@@ -36,106 +36,144 @@ pub(super) fn resolve_characters_dir(cfg: &Config) -> PathBuf {
 }
 
 pub(super) fn discover_home_adapter(cfg: &Config) -> Result<Option<Arc<dyn HomeAdapter>>, String> {
+    let disabled_path = cfg.state_dir().join(quack_agent::home_ha::HA_DISABLED_FILE);
+    if disabled_path.exists() {
+        return Ok(None);
+    }
     let auth = Arc::new(cfg.ha_auth());
     let linked = crate::ha::auth::load(auth.auth_file()).map_err(|err| err.to_string())?;
-    let url = if cfg.home_assistant.url.trim().is_empty() {
-        linked
-            .as_ref()
-            .map(|tokens| tokens.hass_url.as_str())
-            .unwrap_or("")
-    } else {
-        cfg.home_assistant.url.trim()
-    };
+    let url = linked
+        .as_ref()
+        .map(|tokens| tokens.hass_url.trim())
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| cfg.home_assistant.url.trim());
     if url.is_empty() {
         return Ok(None);
     }
-    let env_token = std::env::var("QUACK_HA_TOKEN")
-        .ok()
-        .filter(|token| !token.trim().is_empty());
+    let env_token = if linked.is_none() {
+        std::env::var("QUACK_HA_TOKEN")
+            .ok()
+            .filter(|token| !token.trim().is_empty())
+    } else {
+        None
+    };
     if !auth.has_token() && env_token.is_none() {
         return Ok(None);
     }
+    let expected_origin = url.trim_end_matches('/').to_string();
     let provider_auth = Arc::clone(&auth);
-    let adapter = HttpHomeAssistantAdapter::with_token_provider_and_refresher(
+    let provider_origin = expected_origin.clone();
+    let provider_disabled = disabled_path.clone();
+    let refresher_origin = expected_origin.clone();
+    let adapter = HttpHomeAssistantAdapter::with_token_provider_refresher_checked(
         url,
         Arc::new(move || {
+            if provider_disabled.exists() {
+                return Err("Home Assistant was disconnected".into());
+            }
             if !provider_auth.is_linked()
                 && let Some(token) = &env_token
             {
                 return Ok(token.clone());
             }
-            provider_auth.access_token().map_err(|err| err.to_string())
+            provider_auth
+                .access_token_for_origin(&provider_origin)
+                .map_err(|err| err.to_string())
         }),
         Some(Arc::new(move || {
-            auth.force_refresh().map_err(|err| err.to_string())
+            auth.force_refresh_for_origin(&refresher_origin)
+                .map_err(|err| err.to_string())
         })),
         None,
+        qa_fixtures_enabled(),
     )?;
     Ok(Some(Arc::new(adapter)))
 }
 
 pub(super) fn discover_ha_camera_auth(cfg: &Config) -> Option<quack_agent::cameras::HaCameraAuth> {
+    let disabled_path = cfg.state_dir().join(quack_agent::home_ha::HA_DISABLED_FILE);
+    if disabled_path.exists() {
+        return None;
+    }
     let auth = Arc::new(cfg.ha_auth());
     let linked = crate::ha::auth::load(auth.auth_file()).ok().flatten();
-    let url = if cfg.home_assistant.url.trim().is_empty() {
-        linked
-            .as_ref()
-            .map(|tokens| tokens.hass_url.as_str())
-            .unwrap_or("")
-    } else {
-        cfg.home_assistant.url.trim()
-    };
+    let url = linked
+        .as_ref()
+        .map(|tokens| tokens.hass_url.trim())
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| cfg.home_assistant.url.trim());
     if url.is_empty() {
         return None;
     }
-    let env_token = std::env::var("QUACK_HA_TOKEN")
-        .ok()
-        .filter(|token| !token.trim().is_empty());
+    let env_token = if linked.is_none() {
+        std::env::var("QUACK_HA_TOKEN")
+            .ok()
+            .filter(|token| !token.trim().is_empty())
+    } else {
+        None
+    };
     if !auth.has_token() && env_token.is_none() {
         return None;
     }
+    let expected_origin = url.trim_end_matches('/').to_string();
     let provider_auth = Arc::clone(&auth);
+    let provider_origin = expected_origin.clone();
+    let provider_disabled = disabled_path.clone();
+    let refresher_origin = expected_origin;
     Some(quack_agent::cameras::HaCameraAuth {
         base_url: url.to_string(),
         token_provider: Arc::new(move || {
+            if provider_disabled.exists() {
+                return Err("Home Assistant was disconnected".into());
+            }
             if !provider_auth.is_linked()
                 && let Some(token) = &env_token
             {
                 return Ok(token.clone());
             }
-            provider_auth.access_token().map_err(|err| err.to_string())
+            provider_auth
+                .access_token_for_origin(&provider_origin)
+                .map_err(|err| err.to_string())
         }),
         token_refresher: Some(Arc::new(move || {
-            auth.force_refresh().map_err(|err| err.to_string())
+            auth.force_refresh_for_origin(&refresher_origin)
+                .map_err(|err| err.to_string())
         })),
     })
 }
 
 pub(super) fn discover_ha_weather_credentials(cfg: &Config) -> (Option<String>, Option<String>) {
+    if cfg.state_dir().join(quack_agent::home_ha::HA_DISABLED_FILE).exists() {
+        return (None, None);
+    }
     let auth = cfg.ha_auth();
     let linked = crate::ha::auth::load(auth.auth_file()).ok().flatten();
-    let url = if cfg.home_assistant.url.trim().is_empty() {
-        linked
-            .as_ref()
-            .map(|tokens| tokens.hass_url.trim().to_string())
-            .filter(|u| !u.is_empty())
-    } else {
-        Some(cfg.home_assistant.url.trim().to_string())
-    };
+    let url = linked
+        .as_ref()
+        .map(|tokens| tokens.hass_url.trim().to_string())
+        .filter(|u| !u.is_empty())
+        .or_else(|| {
+            let static_url = cfg.home_assistant.url.trim();
+            (!static_url.is_empty()).then(|| static_url.to_string())
+        });
     let Some(ha_url) = url else {
         return (None, None);
     };
-    let env_token = std::env::var("QUACK_HA_TOKEN")
-        .ok()
-        .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty());
+    let env_token = if linked.is_none() {
+        std::env::var("QUACK_HA_TOKEN")
+            .ok()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+    } else {
+        None
+    };
     if !auth.has_token() && env_token.is_none() {
         return (Some(ha_url), None);
     }
-    let token = if !auth.is_linked() {
-        env_token.or_else(|| auth.access_token().ok())
+    let token = if auth.is_linked() {
+        auth.access_token_for_origin(&ha_url).ok()
     } else {
-        auth.access_token().ok().or(env_token)
+        env_token.or_else(|| auth.access_token_for_origin(&ha_url).ok())
     };
     let ha_token = token.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
     (Some(ha_url), ha_token)

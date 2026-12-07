@@ -264,8 +264,7 @@ pub struct QuackApplianceController {
     home_tile_errors: Arc<Mutex<HashMap<String, HomeTileError>>>,
     home_error_version: Arc<AtomicU64>,
     home_recent_order: Mutex<Vec<String>>,
-    home_ws_stop: Arc<AtomicBool>,
-    home_ws_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    home_ws_thread: Mutex<Option<(std::thread::JoinHandle<()>, Arc<AtomicBool>)>>,
     roster: Arc<Mutex<Option<PresenceRoster>>>,
     presence_config: PresenceConfig,
     focus_config: FocusCfg,
@@ -751,7 +750,6 @@ impl QuackApplianceController {
             home_tile_errors,
             home_error_version,
             home_recent_order: Mutex::new(Vec::new()),
-            home_ws_stop: Arc::new(AtomicBool::new(false)),
             home_ws_thread: Mutex::new(None),
             camera: if production {
                 CameraPrivacyMonitor::start()
@@ -1229,6 +1227,7 @@ impl QuackApplianceController {
             .clone();
         let ws_ctx = Arc::clone(&self.runtime.ctx);
         let ws_dirty = self.ui_dirty.clone();
+        let stop = Arc::new(AtomicBool::new(false));
         let handle = crate::ha::hub::spawn_home_state_listener(
             crate::ha::hub::HomeStateStreamConfig {
                 url,
@@ -1240,10 +1239,16 @@ impl QuackApplianceController {
                     ws_dirty.mark();
                 }
             }),
-            Arc::clone(&self.home_ws_stop),
+            Arc::clone(&stop),
         )?;
-        *slot = Some(handle);
+        *slot = Some((handle, stop));
         Ok(())
+    }
+
+    pub fn detach_home_state_ws(&self) {
+        if let Some((_handle, stop)) = self.home_ws_thread.lock().unwrap().take() {
+            stop.store(true, Ordering::Release);
+        }
     }
 
     fn start_home_refresh(self: &Arc<Self>, config: Option<Config>) {
@@ -1254,6 +1259,7 @@ impl QuackApplianceController {
         let presence_config = Arc::new(self.presence_config.clone());
         let focus_config = Arc::new(self.focus_config.clone());
         let last_observed_ha_focus_state = Arc::new(Mutex::new(None));
+        let last_home_generation = Arc::new(AtomicU64::new(ctx.home_config_generation()));
         let state_dir = self.state_dir.clone();
         let character_dir = self.character_dir.clone();
         let configured_wake_model = self.configured_wake_model.clone();
@@ -1268,6 +1274,7 @@ impl QuackApplianceController {
                 let presence_config = Arc::clone(&presence_config);
                 let focus_config = Arc::clone(&focus_config);
                 let last_observed_ha_focus_state = Arc::clone(&last_observed_ha_focus_state);
+                let last_home_generation = Arc::clone(&last_home_generation);
                 let state_dir = state_dir.clone();
                 let character_dir = character_dir.clone();
                 let configured_wake_model = configured_wake_model.clone();
@@ -1275,17 +1282,40 @@ impl QuackApplianceController {
                 let wake_models = Arc::clone(&wake_models);
                 if let Err(err) = tokio::task::spawn_blocking(move || {
                     if let Some(config) = config {
-                        if !worker_ctx.home_configured() {
+                        let target_gen = worker_ctx.home_config_generation();
+                        let prev_gen = last_home_generation.load(Ordering::Acquire);
+                        let config_changed = target_gen != prev_gen;
+                        if config_changed {
+                            if let Some(controller) = controller_weak_step.upgrade() {
+                                controller.detach_home_state_ws();
+                            }
+                            let applied = match discover_home_adapter(&config) {
+                                Ok(Some(home)) => worker_ctx.replace_home_if_generation(target_gen, home),
+                                Ok(None) => worker_ctx.detach_home_if_generation(target_gen),
+                                Err(err) => {
+                                    log::warn!("quack: Home Assistant reload: {err}");
+                                    false
+                                }
+                            };
+                            if applied {
+                                last_home_generation.store(target_gen, Ordering::Release);
+                            }
+                        } else if !worker_ctx.home_configured() {
                             match discover_home_adapter(&config) {
-                                Ok(Some(home)) => worker_ctx.attach_home(home),
+                                Ok(Some(home)) => {
+                                    let _ = worker_ctx.replace_home_if_generation(target_gen, home);
+                                }
                                 Ok(None) => {}
                                 Err(err) => log::warn!("quack: Home Assistant setup: {err}"),
                             }
                         }
                         if worker_ctx.home_configured()
+                            && worker_ctx.home_config_generation() == target_gen
                             && let Some(controller) = controller_weak_step.upgrade()
                             && controller.home_ws_thread.lock().unwrap().is_none()
                             && let Some((ws_url, token_provider)) = discover_ha_ws_credentials(&config)
+                            && !ws_url.trim().to_ascii_lowercase().starts_with("https://")
+                            && !ws_url.trim().to_ascii_lowercase().starts_with("wss://")
                         {
                             if let Err(err) = controller.attach_home_state_ws(ws_url, token_provider) {
                                 log::warn!("quack: start HA home WS listener: {err}");
@@ -2018,10 +2048,12 @@ impl QuackApplianceController {
         )?;
         let local_addr = handle.local_addr();
         let avahi = if !local_addr.ip().is_loopback() {
+            let unit_id = self.runtime.ctx.family_link.unit_id();
             Some(crate::companion_ui::AvahiPublisher::spawn(
                 &friendly_name,
                 local_addr.port(),
                 &mdns_hostname,
+                &unit_id,
             ))
         } else {
             None
@@ -2098,7 +2130,7 @@ impl QuackApplianceController {
 
 impl Drop for QuackApplianceController {
     fn drop(&mut self) {
-        self.home_ws_stop.store(true, Ordering::Release);
+        self.detach_home_state_ws();
         self.stop_mcp_http();
         if let Some(lounge) = self.youtube_lounge.lock().unwrap().take() {
             lounge.shutdown();
@@ -2116,29 +2148,42 @@ impl Drop for QuackApplianceController {
 fn discover_ha_ws_credentials(
     cfg: &Config,
 ) -> Option<(String, Arc<dyn Fn() -> Result<String, String> + Send + Sync>)> {
+    let disabled_path = cfg.state_dir().join(quack_agent::home_ha::HA_DISABLED_FILE);
+    if disabled_path.exists() {
+        return None;
+    }
     let auth = Arc::new(cfg.ha_auth());
     let linked = crate::ha::auth::load(auth.auth_file()).ok().flatten();
-    let url = if cfg.home_assistant.url.trim().is_empty() {
-        linked
-            .as_ref()
-            .map(|tokens| tokens.hass_url.trim().to_string())
-            .filter(|u| !u.is_empty())
+    let url = linked
+        .as_ref()
+        .map(|tokens| tokens.hass_url.trim().to_string())
+        .filter(|u| !u.is_empty())
+        .or_else(|| {
+            let static_url = cfg.home_assistant.url.trim();
+            (!static_url.is_empty()).then(|| static_url.to_string())
+        })?;
+    let env_token = if linked.is_none() {
+        std::env::var("QUACK_HA_TOKEN")
+            .ok()
+            .filter(|token| !token.trim().is_empty())
     } else {
-        Some(cfg.home_assistant.url.trim().to_string())
-    }?;
-    let env_token = std::env::var("QUACK_HA_TOKEN")
-        .ok()
-        .filter(|token| !token.trim().is_empty());
+        None
+    };
     if !auth.has_token() && env_token.is_none() {
         return None;
     }
+    let expected_origin = url.trim_end_matches('/').to_string();
     let provider: Arc<dyn Fn() -> Result<String, String> + Send + Sync> = Arc::new(move || {
+        if disabled_path.exists() {
+            return Err("Home Assistant was disconnected".into());
+        }
         if !auth.is_linked()
             && let Some(token) = &env_token
         {
             return Ok(token.clone());
         }
-        auth.access_token().map_err(|err| err.to_string())
+        auth.access_token_for_origin(&expected_origin)
+            .map_err(|err| err.to_string())
     });
     Some((url, provider))
 }

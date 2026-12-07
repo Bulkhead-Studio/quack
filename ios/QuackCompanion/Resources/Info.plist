@@ -48,13 +48,14 @@
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_quack._tcp</string>
+		<string>_home-assistant._tcp</string>
 	</array>
 	<key>NSCalendarsFullAccessUsageDescription</key>
 	<string>Quack reads upcoming events and birthdays from your chosen iPhone calendars to display them on your home screen.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Quack optionally uses the camera if you choose QR pairing instead of automatic Wi-Fi discovery.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Quack discovers your home displays on Wi-Fi automatically for zero-QR pairing and local control.</string>
+	<string>Quack discovers your home displays and Home Assistant on Wi-Fi automatically for zero-QR pairing and local control.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Quack syncs selected iPhone photo albums to your display’s Photo Frame over local Wi-Fi with location tags stripped.</string>
 	<key>UIAppFonts</key>

@@ -176,6 +176,7 @@ impl HttpHomeAssistantAdapter {
                 kind: "static",
             },
             timeout,
+            true,
         )
     }
 
@@ -200,6 +201,18 @@ impl HttpHomeAssistantAdapter {
         refresher: Option<HaTokenProvider>,
         timeout: Option<Duration>,
     ) -> Result<Self, String> {
+        Self::with_token_provider_refresher_checked(base_url, provider, refresher, timeout, true)
+    }
+
+    /// Like [`Self::with_token_provider_and_refresher`], explicitly controlling whether loopback
+    /// addresses are allowed by the connection-time DNS SSRF guard (`false` in production).
+    pub fn with_token_provider_refresher_checked(
+        base_url: impl Into<String>,
+        provider: HaTokenProvider,
+        refresher: Option<HaTokenProvider>,
+        timeout: Option<Duration>,
+        allow_loopback: bool,
+    ) -> Result<Self, String> {
         let kind = if refresher.is_some() {
             "provider+refresher"
         } else {
@@ -213,6 +226,7 @@ impl HttpHomeAssistantAdapter {
                 kind,
             },
             timeout,
+            allow_loopback,
         )
     }
 
@@ -220,6 +234,7 @@ impl HttpHomeAssistantAdapter {
         base_url: String,
         tokens: TokenSource,
         timeout: Option<Duration>,
+        allow_loopback: bool,
     ) -> Result<Self, String> {
         let base_url = base_url.trim().trim_end_matches('/').to_string();
         if base_url.is_empty()
@@ -228,12 +243,7 @@ impl HttpHomeAssistantAdapter {
             return Err("Home Assistant base_url must start with http:// or https://".into());
         }
         let timeout = timeout.unwrap_or(DEFAULT_HA_TIMEOUT);
-
-        ensure_rustls_crypto_provider();
-        let client = reqwest::Client::builder()
-            .timeout(timeout)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
+        let client = build_ha_checked_client(&base_url, allow_loopback, timeout)
             .map_err(|e| format!("init HA http client: {e}"))?;
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<HaCommand>();
@@ -1059,6 +1069,531 @@ fn sanitize_json_strings(v: Value, depth: usize) -> Value {
     }
 }
 
+/// Filename of Home Assistant credentials in `<state_dir>/ha-auth.json` (mode `0600`).
+/// Schema matches `crates/quack/src/ha/auth.rs::Tokens`.
+pub const HA_AUTH_FILE: &str = "ha-auth.json";
+
+/// Marker file created in `<state_dir>/ha-disabled` when the user explicitly disconnects
+/// Home Assistant from the Companion app so static config/env tokens do not silently reattach.
+pub const HA_DISABLED_FILE: &str = "ha-disabled";
+
+/// Advisory cross-process lock file in `<state_dir>/ha-auth.lock` (mode `0600`) serializing
+/// all reads, refreshes, writes, and deletes of `ha-auth.json` and `ha-disabled` across both
+/// in-process threads (`quack-agent` + `quack`) and helper processes (`quack web-login`).
+pub const HA_AUTH_LOCK_FILE: &str = "ha-auth.lock";
+
+/// Process-wide mutex backing [`lock_ha_auth_file`].
+pub fn ha_auth_file_lock() -> &'static Mutex<()> {
+    static LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// Exclusive intra-process + cross-process (`flock(LOCK_EX)`) lock guard for `<state_dir>/ha-auth.json`
+/// and `<state_dir>/ha-disabled`. Field drop order releases the kernel file lock before releasing
+/// the in-process mutex.
+pub struct HaAuthFileGuard {
+    _file: std::fs::File,
+    _in_process: std::sync::MutexGuard<'static, ()>,
+}
+
+/// Acquire both the in-process mutex and an exclusive cross-process `flock(LOCK_EX)` on
+/// `<state_dir>/ha-auth.lock` for the directory holding `auth_path`.
+pub fn lock_ha_auth_file(auth_path: &std::path::Path) -> std::io::Result<HaAuthFileGuard> {
+    let in_process = ha_auth_file_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let dir = match auth_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => std::path::Path::new("."),
+    };
+    std::fs::create_dir_all(dir)?;
+    let lock_path = dir.join(HA_AUTH_LOCK_FILE);
+
+    #[cfg(unix)]
+    let file = {
+        use std::ffi::c_int;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+        const LOCK_EX: c_int = 2;
+        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+        const O_NOFOLLOW: c_int = 0o100000;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        const O_NOFOLLOW: c_int = 0o400000;
+        #[cfg(target_os = "macos")]
+        const O_NOFOLLOW: c_int = 0x0100;
+
+        unsafe extern "C" {
+            fn flock(fd: c_int, operation: c_int) -> c_int;
+            fn geteuid() -> u32;
+            fn fchown(fd: c_int, owner: u32, group: u32) -> c_int;
+        }
+
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(O_NOFOLLOW)
+            .open(&lock_path)?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "ha-auth.lock is not a regular file",
+            ));
+        }
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { geteuid() } == 0 {
+            let dir_meta = std::fs::symlink_metadata(dir)?;
+            if dir_meta.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing to chown ha-auth.lock under symlink directory",
+                ));
+            }
+            // SAFETY: `file` is an open file descriptor owned by this function.
+            if unsafe { fchown(file.as_raw_fd(), dir_meta.uid(), dir_meta.gid()) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        loop {
+            // SAFETY: `file` is an open file descriptor owned by this function.
+            if unsafe { flock(file.as_raw_fd(), LOCK_EX) } == 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+        file
+    };
+
+    #[cfg(not(unix))]
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)?;
+
+    Ok(HaAuthFileGuard {
+        _file: file,
+        _in_process: in_process,
+    })
+}
+
+fn ha_allow_lan_policy(allow_loopback: bool) -> crate::security::SsrfPolicy {
+    crate::security::SsrfPolicy {
+        scheme: crate::security::HttpSchemePolicy::HttpAndHttps,
+        allow_loopback,
+        allow_private_lan: true,
+        allow_cgnat: true,
+        allow_query_or_fragment: false,
+        block_local_tld: false,
+        block_internal_tld: false,
+        block_env_placeholders: true,
+    }
+}
+
+fn ha_public_only_policy() -> crate::security::SsrfPolicy {
+    crate::security::SsrfPolicy {
+        scheme: crate::security::HttpSchemePolicy::HttpsOnly,
+        allow_loopback: false,
+        allow_private_lan: false,
+        allow_cgnat: false,
+        allow_query_or_fragment: false,
+        block_local_tld: false,
+        block_internal_tld: false,
+        block_env_placeholders: true,
+    }
+}
+
+/// Validate a single resolved IP address against the Home Assistant destination policy:
+/// blocks unspecified/multicast/broadcast/link-local/metadata (and loopback unless allowed),
+/// and enforces LAN/private/CGNAT/ULA-only for cleartext `http://`.
+pub fn validate_ha_resolved_ip(
+    ip: std::net::IpAddr,
+    require_lan_ip: bool,
+    allow_loopback: bool,
+) -> Result<(), String> {
+    if crate::security::is_blocked_ip(ip, ha_allow_lan_policy(allow_loopback)) {
+        return Err(format!("Home Assistant destination IP {ip} is blocked"));
+    }
+    if require_lan_ip && !crate::security::is_blocked_ip(ip, ha_public_only_policy()) {
+        return Err(format!(
+            "Home Assistant cleartext http:// resolved to public IP {ip}; use https://"
+        ));
+    }
+    Ok(())
+}
+
+struct CheckedHaDnsResolver {
+    require_lan_ip: bool,
+    allow_loopback: bool,
+}
+
+impl reqwest::dns::Resolve for CheckedHaDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        let require_lan_ip = self.require_lan_ip;
+        let allow_loopback = self.allow_loopback;
+        Box::pin(async move {
+            let resolved: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            if resolved.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "no addresses resolved for Home Assistant host",
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            for addr in &resolved {
+                if let Err(msg) = validate_ha_resolved_ip(addr.ip(), require_lan_ip, allow_loopback) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        msg,
+                    )) as Box<dyn std::error::Error + Send + Sync>);
+                }
+            }
+            let addrs: reqwest::dns::Addrs = Box::new(resolved.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
+/// Build a `reqwest::Client` for Home Assistant with redirects disabled, literal-IP validation,
+/// and a connection-time DNS resolver enforcing blocked-IP and LAN-only cleartext HTTP checks.
+pub fn build_ha_checked_client(
+    hass_url: &str,
+    allow_loopback: bool,
+    timeout: Duration,
+) -> Result<reqwest::Client, HaOAuthError> {
+    let parsed = reqwest::Url::parse(hass_url.trim())
+        .map_err(|_| HaOAuthError::Refused("invalid Home Assistant URL".into()))?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err(HaOAuthError::Refused(
+            "Home Assistant URL must use http:// or https://".into(),
+        ));
+    }
+    let require_lan_ip = scheme == "http";
+    let host_str = parsed
+        .host_str()
+        .ok_or_else(|| HaOAuthError::Refused("Home Assistant URL missing host".into()))?;
+    if let Some(ip) = crate::security::parse_url_host_ip(host_str) {
+        validate_ha_resolved_ip(ip, require_lan_ip, allow_loopback)
+            .map_err(HaOAuthError::Refused)?;
+    } else {
+        let lower = host_str.trim_end_matches('.').to_ascii_lowercase();
+        if (lower == "localhost" || lower.ends_with(".localhost")) && !allow_loopback {
+            return Err(HaOAuthError::Refused(
+                "loopback Home Assistant URLs are not allowed".into(),
+            ));
+        }
+    }
+    ensure_rustls_crypto_provider();
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .dns_resolver(Arc::new(CheckedHaDnsResolver {
+            require_lan_ip,
+            allow_loopback,
+        }))
+        .build()
+        .map_err(|e| HaOAuthError::Unreachable(format!("HTTP client error: {e}")))
+}
+
+/// Persisted Home Assistant OAuth2 or Long-Lived Access Token record (`<state_dir>/ha-auth.json`).
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StoredHaAuth {
+    /// Home Assistant origin (`http://ha.example:8123` or `https://ha.example`).
+    pub hass_url: String,
+    /// OAuth IndieAuth client ID (`http://<quack>:<port>/`), empty for a Long-Lived Access Token.
+    #[serde(default)]
+    pub client_id: String,
+    pub access_token: String,
+    /// Empty for a Long-Lived Access Token (which must never be refreshed via `/auth/token`).
+    #[serde(default)]
+    pub refresh_token: String,
+    /// Epoch seconds when `access_token` expires (`0` for non-expiring Long-Lived Access Tokens).
+    #[serde(default)]
+    pub expires_at: u64,
+}
+
+impl StoredHaAuth {
+    pub fn is_llat(&self) -> bool {
+        self.refresh_token.trim().is_empty()
+    }
+}
+
+impl fmt::Debug for StoredHaAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredHaAuth")
+            .field("hass_url", &self.hass_url)
+            .field("client_id", &self.client_id)
+            .field("access_token", &"<redacted>")
+            .field("has_refresh_token", &!self.refresh_token.trim().is_empty())
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HaOAuthError {
+    Refused(String),
+    Unreachable(String),
+}
+
+impl fmt::Display for HaOAuthError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HaOAuthError::Refused(msg) | HaOAuthError::Unreachable(msg) => f.write_str(msg),
+        }
+    }
+}
+
+pub fn load_stored_ha_auth(path: &std::path::Path) -> Result<Option<StoredHaAuth>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => serde_json::from_str::<StoredHaAuth>(&raw)
+            .map(Some)
+            .map_err(|e| format!("parse {}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("read {}: {e}", path.display())),
+    }
+}
+
+fn ha_now_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn ha_form_encode(pairs: &[(&str, &str)]) -> String {
+    let mut url = reqwest::Url::parse("https://ha.example/").expect("static url");
+    url.query_pairs_mut().extend_pairs(pairs.iter().copied());
+    url.query().unwrap_or("").to_string()
+}
+
+fn parse_ha_token_response(
+    hass_url: &str,
+    client_id: &str,
+    existing_refresh: &str,
+    status: reqwest::StatusCode,
+    body: &str,
+) -> Result<StoredHaAuth, HaOAuthError> {
+    let parsed: Value = serde_json::from_str(body).unwrap_or_default();
+    match status.as_u16() {
+        200 => {
+            let access = parsed["access_token"].as_str().unwrap_or("").trim();
+            if access.is_empty() {
+                return Err(HaOAuthError::Unreachable(
+                    "Home Assistant returned no access_token".into(),
+                ));
+            }
+            let refresh = parsed["refresh_token"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(existing_refresh)
+                .to_string();
+            let expires_in = parsed["expires_in"].as_u64().unwrap_or(1800);
+            Ok(StoredHaAuth {
+                hass_url: hass_url.trim_end_matches('/').to_string(),
+                client_id: client_id.to_string(),
+                access_token: access.to_string(),
+                refresh_token: refresh,
+                expires_at: ha_now_epoch_secs().saturating_add(expires_in),
+            })
+        }
+        400 | 401 | 403 => {
+            let code = parsed["error"].as_str().unwrap_or("auth_refused");
+            Err(HaOAuthError::Refused(format!(
+                "Home Assistant refused authorization ({code})"
+            )))
+        }
+        code => Err(HaOAuthError::Unreachable(format!(
+            "Home Assistant token endpoint returned HTTP {code}"
+        ))),
+    }
+}
+
+/// Exchange a Home Assistant IndieAuth OAuth2 authorization code for access + refresh tokens.
+/// Works over both LAN `http://` and remote `https://` Home Assistant instances.
+pub async fn exchange_ha_oauth_code(
+    hass_url: &str,
+    client_id: &str,
+    code: &str,
+    timeout: Duration,
+    allow_loopback: bool,
+) -> Result<StoredHaAuth, HaOAuthError> {
+    let client = build_ha_checked_client(hass_url, allow_loopback, timeout)?;
+    let endpoint = format!("{}/auth/token", hass_url.trim_end_matches('/'));
+    let form = ha_form_encode(&[
+        ("grant_type", "authorization_code"),
+        ("code", code),
+        ("client_id", client_id),
+    ]);
+    let resp = client
+        .post(&endpoint)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .header("Accept", "application/json")
+        .body(form)
+        .send()
+        .await
+        .map_err(|e| HaOAuthError::Unreachable(format!("Home Assistant unreachable: {e}")))?;
+    let status = resp.status();
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| HaOAuthError::Unreachable(format!("Read HA token response: {e}")))?;
+    let tokens = parse_ha_token_response(hass_url, client_id, "", status, &body)?;
+    if tokens.refresh_token.is_empty() {
+        return Err(HaOAuthError::Unreachable(
+            "Home Assistant returned no refresh_token".into(),
+        ));
+    }
+    Ok(tokens)
+}
+
+/// Refresh a Home Assistant OAuth2 access token using its refresh token (`http://` or `https://`).
+pub async fn refresh_ha_oauth_token(
+    hass_url: &str,
+    client_id: &str,
+    refresh_token: &str,
+    timeout: Duration,
+    allow_loopback: bool,
+) -> Result<StoredHaAuth, HaOAuthError> {
+    if refresh_token.trim().is_empty() {
+        return Err(HaOAuthError::Refused(
+            "Home Assistant access token has no refresh token".into(),
+        ));
+    }
+    let client = build_ha_checked_client(hass_url, allow_loopback, timeout)?;
+    let endpoint = format!("{}/auth/token", hass_url.trim_end_matches('/'));
+    let form = ha_form_encode(&[
+        ("grant_type", "refresh_token"),
+        ("client_id", client_id),
+        ("refresh_token", refresh_token),
+    ]);
+    let resp = client
+        .post(&endpoint)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .header("Accept", "application/json")
+        .body(form)
+        .send()
+        .await
+        .map_err(|e| HaOAuthError::Unreachable(format!("Home Assistant unreachable: {e}")))?;
+    let status = resp.status();
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| HaOAuthError::Unreachable(format!("Read HA refresh response: {e}")))?;
+    parse_ha_token_response(hass_url, client_id, refresh_token, status, &body)
+}
+
+/// Synchronous wrapper for [`refresh_ha_oauth_token`] safe to call from any thread (including
+/// inside an existing Tokio runtime).
+pub fn refresh_ha_oauth_token_sync(
+    hass_url: &str,
+    client_id: &str,
+    refresh_token: &str,
+    timeout: Duration,
+    allow_loopback: bool,
+) -> Result<StoredHaAuth, HaOAuthError> {
+    let url = hass_url.to_string();
+    let cid = client_id.to_string();
+    let rt_tok = refresh_token.to_string();
+    std::thread::Builder::new()
+        .name("quack-ha-refresh".into())
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| HaOAuthError::Unreachable(format!("runtime error: {e}")))?;
+            rt.block_on(refresh_ha_oauth_token(&url, &cid, &rt_tok, timeout, allow_loopback))
+        })
+        .map_err(|e| HaOAuthError::Unreachable(format!("spawn refresh thread: {e}")))?
+        .join()
+        .map_err(|_| HaOAuthError::Unreachable("refresh thread panicked".into()))?
+}
+
+/// Best-effort revoke of a Home Assistant OAuth2 refresh token (`POST /auth/revoke`).
+pub async fn revoke_ha_oauth_token(
+    hass_url: &str,
+    refresh_token: &str,
+    timeout: Duration,
+    allow_loopback: bool,
+) -> Result<(), String> {
+    if refresh_token.trim().is_empty() {
+        return Ok(());
+    }
+    let client = build_ha_checked_client(hass_url, allow_loopback, timeout).map_err(|e| e.to_string())?;
+    let endpoint = format!("{}/auth/revoke", hass_url.trim_end_matches('/'));
+    let form = ha_form_encode(&[("token", refresh_token)]);
+    let _ = client
+        .post(&endpoint)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(form)
+        .send()
+        .await
+        .map_err(|e| format!("revoke HA token: {e}"))?;
+    Ok(())
+}
+
+/// Synchronous wrapper for [`revoke_ha_oauth_token`].
+pub fn revoke_ha_oauth_token_sync(
+    hass_url: &str,
+    refresh_token: &str,
+    timeout: Duration,
+    allow_loopback: bool,
+) -> Result<(), String> {
+    if refresh_token.trim().is_empty() {
+        return Ok(());
+    }
+    let url = hass_url.to_string();
+    let rt_tok = refresh_token.to_string();
+    std::thread::Builder::new()
+        .name("quack-ha-revoke".into())
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("runtime error: {e}"))?;
+            rt.block_on(revoke_ha_oauth_token(&url, &rt_tok, timeout, allow_loopback))
+        })
+        .map_err(|e| format!("spawn revoke thread: {e}"))?
+        .join()
+        .map_err(|_| "revoke thread panicked".to_string())?
+}
+
+/// Verify a Home Assistant bearer token against `GET <hass_url>/api/`.
+pub async fn verify_ha_token(
+    hass_url: &str,
+    access_token: &str,
+    timeout: Duration,
+    allow_loopback: bool,
+) -> Result<(), HaOAuthError> {
+    let client = build_ha_checked_client(hass_url, allow_loopback, timeout)?;
+    let endpoint = format!("{}/api/", hass_url.trim_end_matches('/'));
+    let resp = client
+        .get(&endpoint)
+        .header("Authorization", format!("Bearer {}", access_token.trim()))
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .map_err(|e| HaOAuthError::Unreachable(format!("Couldn't reach Home Assistant: {e}")))?;
+    match resp.status().as_u16() {
+        200 => Ok(()),
+        401 | 403 => Err(HaOAuthError::Refused(
+            "Home Assistant rejected the access token".into(),
+        )),
+        code => Err(HaOAuthError::Unreachable(format!(
+            "Home Assistant returned HTTP {code}"
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1726,6 +2261,58 @@ mod tests {
             err_res.output["error"].as_str().unwrap_or("").contains("500"),
             "expected HTTP 500 error, got {:?}",
             err_res.output
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_ha_auth_file_enforces_exclusive_cross_descriptor_flock() {
+        use std::ffi::c_int;
+        use std::os::fd::AsRawFd;
+
+        const LOCK_EX: c_int = 2;
+        const LOCK_NB: c_int = 4;
+        unsafe extern "C" {
+            fn flock(fd: c_int, operation: c_int) -> c_int;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let auth_path = dir.path().join(HA_AUTH_FILE);
+        let lock_path = dir.path().join(HA_AUTH_LOCK_FILE);
+
+        let guard = lock_ha_auth_file(&auth_path).expect("acquire ha-auth lock");
+        let probe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .expect("open lock file from second descriptor");
+        // Another process (separate open file description) must fail non-blocking LOCK_EX while held.
+        assert_ne!(
+            unsafe { flock(probe.as_raw_fd(), LOCK_EX | LOCK_NB) },
+            0,
+            "second descriptor must be blocked while HaAuthFileGuard is held"
+        );
+        drop(guard);
+        // Once dropped, the second descriptor acquires LOCK_EX immediately.
+        assert_eq!(
+            unsafe { flock(probe.as_raw_fd(), LOCK_EX | LOCK_NB) },
+            0,
+            "second descriptor must acquire lock once HaAuthFileGuard drops"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_ha_auth_file_rejects_symlink_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("other.txt");
+        std::fs::write(&target, b"keep").unwrap();
+        let lock_path = dir.path().join(HA_AUTH_LOCK_FILE);
+        std::os::unix::fs::symlink(&target, &lock_path).unwrap();
+        let auth_path = dir.path().join(HA_AUTH_FILE);
+        assert!(
+            lock_ha_auth_file(&auth_path).is_err(),
+            "O_NOFOLLOW must atomically reject symlinked ha-auth.lock"
         );
     }
 }

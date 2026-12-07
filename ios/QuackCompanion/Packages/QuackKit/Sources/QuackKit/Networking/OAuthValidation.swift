@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 
+import Darwin
 import Foundation
 
 public struct ValidatedOAuthCallback: Codable, Hashable, Sendable {
@@ -127,5 +128,212 @@ public enum OAuthValidator {
             state: stateValue,
             callbackUrl: rawString
         )
+    }
+
+    // MARK: - Home Assistant IndieAuth OAuth2 Validation
+
+    private static let mdnsTLD = "local"
+
+    private static func isLocalOrLANHomeAssistantHost(_ host: String) -> Bool {
+        let lower = host.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+        guard !lower.isEmpty else { return false }
+        let stripped = lower.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+
+        var v4 = in_addr()
+        if inet_pton(AF_INET, stripped, &v4) == 1 {
+            let ip = UInt32(bigEndian: v4.s_addr)
+            let a = (ip >> 24) & 0xff
+            let b = (ip >> 16) & 0xff
+            if a == 10 { return true }
+            if a == 172 && (16...31).contains(b) { return true }
+            if a == 192 && b == 168 { return true }
+            if a == 100 && (64...127).contains(b) { return true }
+            return false
+        }
+
+        var v6 = in6_addr()
+        if inet_pton(AF_INET6, stripped, &v6) == 1 {
+            let firstByte = withUnsafeBytes(of: v6) { $0[0] }
+            return (firstByte & 0xfe) == 0xfc
+        }
+
+        if !lower.contains(".") { return true }
+        return lower.hasSuffix(".\(mdnsTLD)")
+            || lower.hasSuffix(".lan")
+            || lower.hasSuffix(".home")
+            || lower.hasSuffix(".home.arpa")
+            || lower.hasSuffix(".internal")
+            || lower.hasSuffix(".ts.net")
+    }
+
+    private static func isBlockedHomeAssistantHost(_ host: String) -> Bool {
+        let lower = host.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+        let stripped = lower.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        if lower == "localhost" || lower.hasSuffix(".localhost") { return true }
+
+        var v4 = in_addr()
+        if inet_pton(AF_INET, stripped, &v4) == 1 {
+            let ip = UInt32(bigEndian: v4.s_addr)
+            let a = (ip >> 24) & 0xff
+            let b = (ip >> 16) & 0xff
+            if a == 0 || a == 127 || (a == 169 && b == 254) || (a >= 224) {
+                return true
+            }
+            return false
+        }
+
+        var v6 = in6_addr()
+        if inet_pton(AF_INET6, stripped, &v6) == 1 {
+            let bytes = withUnsafeBytes(of: v6) { Array($0) }
+            let allZero = bytes.allSatisfy { $0 == 0 }
+            let isLoopback = bytes.prefix(15).allSatisfy { $0 == 0 } && bytes[15] == 1
+            let isLinkLocal = bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80
+            let isMulticast = bytes[0] == 0xff
+            return allZero || isLoopback || isLinkLocal || isMulticast
+        }
+        return false
+    }
+
+    private static func canonicalizeHost(_ host: String) -> String {
+        let trimmed = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]")).lowercased()
+        var v6 = in6_addr()
+        if inet_pton(AF_INET6, trimmed, &v6) == 1 {
+            var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+            if inet_ntop(AF_INET6, &v6, &buf, socklen_t(INET6_ADDRSTRLEN)) != nil {
+                return String(decoding: buf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self).lowercased()
+            }
+        }
+        return trimmed
+    }
+
+    /// Normalize and validate a user-entered or Bonjour-discovered Home Assistant origin URL.
+    /// Allows `http://` on LAN/private/mDNS/Tailscale origins, requires `https://` for remote
+    /// public hosts, and rejects credentials, subpaths, queries, fragments, and loopback/metadata.
+    public static func normalizeHomeAssistantBaseURL(_ raw: String) throws -> URL {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed.count <= 512,
+              trimmed.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value != 0x7f && !CharacterSet.whitespacesAndNewlines.contains($0) }),
+              let components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              components.user == nil,
+              components.password == nil,
+              components.query == nil,
+              components.fragment == nil,
+              components.path.isEmpty || components.path == "/",
+              let strictPort = UnitStore.parseStrictAuthorityPort(from: trimmed),
+              let host = components.host,
+              !host.isEmpty else {
+            throw OAuthValidationError.invalidAuthorizeURL
+        }
+
+        if isBlockedHomeAssistantHost(host) {
+            throw OAuthValidationError.unexpectedAuthorizeHost(host)
+        }
+        if scheme == "http" && !isLocalOrLANHomeAssistantHost(host) {
+            throw OAuthValidationError.invalidAuthorizeURL
+        }
+
+        let canonicalHost = canonicalizeHost(host)
+        let formattedHost = canonicalHost.contains(":") ? "[\(canonicalHost)]" : canonicalHost
+        let defaultPort = (scheme == "https") ? 443 : 80
+        let portSuffix: String
+        if let port = strictPort, port != defaultPort {
+            portSuffix = ":\(port)"
+        } else {
+            portSuffix = ""
+        }
+        guard let url = URL(string: "\(scheme)://\(formattedHost)\(portSuffix)") else {
+            throw OAuthValidationError.invalidAuthorizeURL
+        }
+        return url
+    }
+
+    /// Verify that Quack's returned Home Assistant `authorize_url` points strictly to the
+    /// user-selected Home Assistant origin (`/auth/authorize`) before opening Safari.
+    public static func validateHomeAssistantAuthorizeURL(
+        _ rawAuthorizeURL: String,
+        expectedBaseURL: URL
+    ) throws -> URL {
+        let trimmed = rawAuthorizeURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let components = URLComponents(string: trimmed),
+              let expected = URLComponents(url: expectedBaseURL, resolvingAgainstBaseURL: false),
+              let scheme = components.scheme?.lowercased(),
+              let expectedScheme = expected.scheme?.lowercased(),
+              scheme == expectedScheme,
+              components.user == nil,
+              components.password == nil,
+              let strictPort = UnitStore.parseStrictAuthorityPort(from: trimmed),
+              let expectedPort = UnitStore.parseStrictAuthorityPort(from: expectedBaseURL.absoluteString),
+              let host = components.host,
+              let expectedHost = expected.host,
+              canonicalizeHost(host) == canonicalizeHost(expectedHost),
+              components.path == "/auth/authorize",
+              let url = components.url else {
+            throw OAuthValidationError.unexpectedAuthorizeHost(expectedBaseURL.host ?? "unknown")
+        }
+        let defaultPort = (scheme == "https") ? 443 : 80
+        let actualEffectivePort = strictPort ?? defaultPort
+        let expectedEffectivePort = expectedPort ?? defaultPort
+        guard actualEffectivePort == expectedEffectivePort else {
+            throw OAuthValidationError.unexpectedAuthorizeHost(host)
+        }
+        return url
+    }
+
+    /// Validate Quack's redirect callback (`quack://ha/callback?status=ok&state=...`) after
+    /// Home Assistant OAuth completes on the display.
+    public static func validateHomeAssistantCallback(
+        url: URL,
+        expectedScheme: String = "quack",
+        expectedHost: String = "ha",
+        expectedPath: String = "/callback",
+        expectedState: String
+    ) throws {
+        let rawString = url.absoluteString
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            throw OAuthValidationError.malformedCallback
+        }
+        guard let strictPort = UnitStore.parseStrictAuthorityPort(from: rawString),
+              strictPort == nil,
+              components.scheme?.lowercased() == expectedScheme.lowercased(),
+              components.host?.lowercased() == expectedHost.lowercased(),
+              components.user == nil,
+              components.password == nil,
+              components.path == expectedPath else {
+            throw OAuthValidationError.unexpectedCallbackRoute
+        }
+
+        let rawQueryItems = components.percentEncodedQueryItems ?? []
+        let decodedQueryItems = components.queryItems ?? []
+
+        let rawStateItems = rawQueryItems.filter { $0.name == "state" }
+        let decodedStateItems = decodedQueryItems.filter { $0.name == "state" }
+        guard rawStateItems.count == 1,
+              decodedStateItems.count == 1,
+              let stateValue = decodedStateItems[0].value,
+              !expectedState.isEmpty,
+              stateValue == expectedState else {
+            throw OAuthValidationError.missingOrInvalidState
+        }
+
+        let rawStatusItems = rawQueryItems.filter { $0.name == "status" }
+        let decodedStatusItems = decodedQueryItems.filter { $0.name == "status" }
+        guard rawStatusItems.count == 1,
+              decodedStatusItems.count == 1,
+              let statusValue = decodedStatusItems[0].value else {
+            throw OAuthValidationError.malformedCallback
+        }
+
+        switch statusValue {
+        case "ok":
+            return
+        case "error":
+            let reason = decodedQueryItems.first(where: { $0.name == "reason" })?.value
+            throw OAuthValidationError.providerError(reason ?? "Home Assistant sign-in failed")
+        default:
+            throw OAuthValidationError.malformedCallback
+        }
     }
 }

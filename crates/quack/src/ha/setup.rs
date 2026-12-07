@@ -444,7 +444,10 @@ pub fn spawn(cfg: SetupConfig, stop: fn() -> bool) -> io::Result<Setup> {
 }
 
 fn connect(cfg: &SetupConfig) -> Result<HaApi, String> {
-    let token = cfg.auth.access_token().map_err(|e| e.to_string())?;
+    let token = cfg
+        .auth
+        .access_token_for_origin(&cfg.url)
+        .map_err(|e| e.to_string())?;
     HaApi::connect(&cfg.url, &token)
 }
 

@@ -2267,7 +2267,7 @@ fn queue(out: &mut VecDeque<Message>, m: Message) {
 /// output only (a pipe to the helper), never logged.
 pub fn login_line(cfg: &crate::config::Config) -> Result<String, String> {
     let ha = &cfg.home_assistant;
-    match cfg.ha_auth().linked_tokens() {
+    match cfg.ha_auth().linked_tokens_for_origin(&ha.url) {
         Ok(Some(t)) => return linked_hass_tokens(&ha.url, &t),
         Ok(None) => {}
         Err(e) => return Err(format!("Home Assistant link: {e}")),

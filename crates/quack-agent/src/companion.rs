@@ -45,6 +45,11 @@ use crate::family_link::{
     AcceptInviteRequest, AuthenticatedPeer, CompanionEventInput, FamilyEventInput, LinkScope,
     PeerCapabilitiesPatch, PeerSyncReport,
 };
+use crate::home_ha::{
+    HA_AUTH_FILE, HA_DISABLED_FILE, HaOAuthError, HttpHomeAssistantAdapter, StoredHaAuth,
+    exchange_ha_oauth_code, load_stored_ha_auth, lock_ha_auth_file, refresh_ha_oauth_token_sync,
+    revoke_ha_oauth_token, verify_ha_token,
+};
 use crate::policy::{CallerPrincipal, sanitize_text};
 use crate::screensaver::{
     DEFAULT_MAX_LONG_EDGE, LocalPhotoMeta, QR_LINK_MAX_BODY_BYTES, QR_LINK_PATH,
@@ -72,6 +77,8 @@ const MAX_CONCURRENT_CONNS: usize = 24;
 const QR_PAIR_TTL_SECS: u64 = 300;
 const TAP_PAIR_TTL_SECS: u64 = 120;
 const OAUTH_STATE_TTL_SECS: u64 = 300;
+const HA_OAUTH_STATE_TTL_SECS: u64 = 600;
+const HA_TOKEN_REFRESH_MARGIN_SECS: u64 = 60;
 const SESSION_MAX_AGE_SECS: u64 = 2_592_000; // 30 days
 const MAX_PAIR_FAILURES_PER_WINDOW: usize = 5;
 const MAX_TAP_REQUESTS_PER_WINDOW: usize = 3;
@@ -192,6 +199,10 @@ fn is_owner_only_route(method: &str, path: &str) -> bool {
             | ("POST", "/api/auth/provider")
             | ("POST", "/api/auth/oauth/start")
             | ("POST", "/api/auth/oauth/exchange")
+            | ("GET", "/api/ha/status")
+            | ("POST", "/api/ha/oauth/start")
+            | ("POST", "/api/ha/connect")
+            | ("POST", "/api/ha/disconnect")
             | ("POST", "/api/link/invite")
             | ("POST", "/api/link/join")
             | ("POST", "/api/link/update")
@@ -322,6 +333,16 @@ struct OAuthPendingEntry {
     expires_at: u64,
 }
 
+#[derive(Debug, Clone)]
+struct HaOAuthPendingEntry {
+    state: String,
+    hass_url: String,
+    client_id: String,
+    app_redirect_uri: String,
+    disconnect_epoch: u64,
+    expires_at: u64,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct StoredAuthCredential {
     credential: String,
@@ -372,6 +393,8 @@ struct CompanionState {
     running: AtomicBool,
     sessions_path: PathBuf,
     ai_auth_path: PathBuf,
+    ha_auth_path: PathBuf,
+    ha_disabled_path: PathBuf,
     photos_root: PathBuf,
     sessions: Mutex<Vec<StoredSessionRecord>>,
     qr_pairing: Mutex<Option<QrPairingState>>,
@@ -379,7 +402,10 @@ struct CompanionState {
     pair_failures: Mutex<HashMap<IpAddr, Vec<u64>>>,
     tap_requests: Mutex<HashMap<IpAddr, Vec<u64>>>,
     oauth_pending: Mutex<Vec<OAuthPendingEntry>>,
-    auth_file_lock: Mutex<()>,
+    ha_oauth_pending: Mutex<Vec<HaOAuthPendingEntry>>,
+    ha_disconnect_epoch: AtomicU64,
+    ha_mutation_lock: AsyncMutex<()>,
+    auth_file_lock: Arc<Mutex<()>>,
     photos_lock: AsyncMutex<()>,
     backup_op_sem: Arc<Semaphore>,
 }
@@ -520,6 +546,8 @@ pub async fn start_companion_server(
 
     let sessions_path = config.state_dir.join("companion-sessions.json");
     let ai_auth_path = config.state_dir.join("ai-auth.json");
+    let ha_auth_path = config.state_dir.join(HA_AUTH_FILE);
+    let ha_disabled_path = config.state_dir.join(HA_DISABLED_FILE);
     let photos_root = config.state_dir.join("companion-photos");
     std::fs::create_dir_all(&photos_root)
         .map_err(|e| format!("create companion-photos dir: {e}"))?;
@@ -539,6 +567,8 @@ pub async fn start_companion_server(
         running: AtomicBool::new(true),
         sessions_path,
         ai_auth_path,
+        ha_auth_path,
+        ha_disabled_path,
         photos_root,
         sessions: Mutex::new(loaded_sessions),
         qr_pairing: Mutex::new(None),
@@ -546,7 +576,10 @@ pub async fn start_companion_server(
         pair_failures: Mutex::new(HashMap::new()),
         tap_requests: Mutex::new(HashMap::new()),
         oauth_pending: Mutex::new(Vec::new()),
-        auth_file_lock: Mutex::new(()),
+        ha_oauth_pending: Mutex::new(Vec::new()),
+        ha_disconnect_epoch: AtomicU64::new(0),
+        ha_mutation_lock: AsyncMutex::new(()),
+        auth_file_lock: Arc::new(Mutex::new(())),
         photos_lock: AsyncMutex::new(()),
         backup_op_sem: Arc::new(Semaphore::new(1)),
     });
@@ -1087,6 +1120,7 @@ async fn handle_connection(
             | ("POST", "/api/pair/request")
             | ("GET", "/api/pair/status")
             | ("POST", "/api/link/accept")
+            | ("GET", "/api/ha/oauth/callback")
     );
     let is_peer_route = matches!(
         (head.method.as_str(), head.path.as_str()),
@@ -1712,6 +1746,7 @@ async fn dispatch_request(
                         "backup": true,
                         "family": true,
                         "linked_units": true,
+                        "home_assistant": true,
                     },
                 }),
             );
@@ -1727,6 +1762,9 @@ async fn dispatch_request(
         }
         ("POST", "/api/link/accept") => {
             return handle_link_accept(state, req, peer).await;
+        }
+        ("GET", "/api/ha/oauth/callback") => {
+            return handle_ha_oauth_callback(state, req).await;
         }
         _ => {}
     }
@@ -1945,6 +1983,10 @@ async fn dispatch_request(
         ("POST", "/api/auth/provider") => handle_auth_provider(state, req).await,
         ("POST", "/api/auth/oauth/start") => handle_auth_oauth_start(state, req).await,
         ("POST", "/api/auth/oauth/exchange") => handle_auth_oauth_exchange(state, req).await,
+        ("GET", "/api/ha/status") => HttpResponse::json("200 OK", build_ha_status(state)),
+        ("POST", "/api/ha/oauth/start") => handle_ha_oauth_start(state, req, peer).await,
+        ("POST", "/api/ha/connect") => handle_ha_connect(state, req).await,
+        ("POST", "/api/ha/disconnect") => handle_ha_disconnect(state).await,
         _ => HttpResponse::json("404 Not Found", json!({ "error": "not found" })),
     }
 }
@@ -2410,6 +2452,11 @@ async fn handle_get_state(
         tokio::task::spawn_blocking(move || voice_memory_status(&memory_rt, &principal)),
     );
     let auth = build_auth_status(&state.ai_auth_path);
+    let home_assistant = if device.role == DeviceRole::Owner {
+        build_ha_status(state)
+    } else {
+        build_ha_status_redacted(state)
+    };
     let paired_devices = state.paired_device_summaries();
     let fl = &state.runtime.ctx.family_link;
     let today = Local::now().date_naive();
@@ -2431,6 +2478,7 @@ async fn handle_get_state(
             "music": music.output,
             "wake": wake.output,
             "auth": auth,
+            "home_assistant": home_assistant,
             "current_device": {
                 "id": device.id,
                 "device_name": device.device_name,
@@ -4228,6 +4276,641 @@ async fn handle_auth_oauth_exchange(state: &Arc<CompanionState>, req: &ParsedReq
     HttpResponse::json(
         "200 OK",
         json!({ "ok": true, "status": build_auth_status(&state.ai_auth_path) }),
+    )
+}
+
+fn is_lan_ha_hostname(host: &str) -> bool {
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    let mdns_suffix = format!(".{MDNS_TLD}");
+    !lower.contains('.')
+        || lower.ends_with(&mdns_suffix)
+        || lower.ends_with(".lan")
+        || lower.ends_with(".home")
+        || lower.ends_with(".home.arpa")
+        || lower.ends_with(".internal")
+        || lower.ends_with(".ts.net")
+}
+
+/// Validate and normalize a Home Assistant base URL (`scheme://host[:port]`).
+/// Allows `http://` on LAN/private/mDNS/Tailscale hosts, requires `https://` for public hosts,
+/// and blocks loopback/link-local/metadata addresses unless `allow_loopback` is enabled for tests.
+fn validate_ha_base_url(raw: &str, allow_loopback: bool) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("invalid Home Assistant URL");
+    }
+    let url = reqwest::Url::parse(trimmed).map_err(|_| "invalid Home Assistant URL")?;
+    let scheme = url.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err("Home Assistant URL must use http:// or https://");
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("Home Assistant URL must not include embedded credentials");
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err("Home Assistant URL must not include a query or fragment");
+    }
+    if url.path() != "" && url.path() != "/" {
+        return Err("Home Assistant URL must be an origin without a subpath");
+    }
+    let host_str = url.host_str().ok_or("Home Assistant URL is missing a host")?;
+    let host_lower = host_str.trim_end_matches('.').to_ascii_lowercase();
+    let is_localhost_name = host_lower == "localhost" || host_lower.ends_with(".localhost");
+    if is_localhost_name && !allow_loopback {
+        return Err("loopback Home Assistant URLs are not allowed");
+    }
+
+    let allow_lan_policy = crate::security::SsrfPolicy {
+        scheme: crate::security::HttpSchemePolicy::HttpAndHttps,
+        allow_loopback,
+        allow_private_lan: true,
+        allow_cgnat: true,
+        allow_query_or_fragment: false,
+        block_local_tld: false,
+        block_internal_tld: false,
+        block_env_placeholders: true,
+    };
+    let public_only_policy = crate::security::SsrfPolicy {
+        scheme: crate::security::HttpSchemePolicy::HttpsOnly,
+        allow_loopback: false,
+        allow_private_lan: false,
+        allow_cgnat: false,
+        allow_query_or_fragment: false,
+        block_local_tld: false,
+        block_internal_tld: false,
+        block_env_placeholders: true,
+    };
+
+    let lan_allowed_for_http = if let Some(ip) = crate::security::parse_url_host_ip(host_str) {
+        if crate::security::is_blocked_ip(ip, allow_lan_policy) {
+            return Err("Home Assistant URL points to a blocked or loopback address");
+        }
+        crate::security::is_blocked_ip(ip, public_only_policy)
+    } else if is_localhost_name {
+        allow_loopback
+    } else {
+        is_lan_ha_hostname(host_str)
+    };
+
+    if scheme == "http" && !lan_allowed_for_http {
+        return Err("use https:// for remote Home Assistant addresses");
+    }
+
+    let normalized = match url.port() {
+        Some(port) => format!("{scheme}://{host_str}:{port}"),
+        None => format!("{scheme}://{host_str}"),
+    };
+    Ok(normalized)
+}
+
+fn is_allowed_ha_app_redirect_uri(redirect_uri: &str, host_header: &str) -> bool {
+    let trimmed = redirect_uri.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    if trimmed == "quack://ha/callback" {
+        return true;
+    }
+    let Ok(url) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let auth = match url.port() {
+        Some(p) => format!("{host}:{p}"),
+        None => host.to_string(),
+    };
+    auth.eq_ignore_ascii_case(host_header.trim())
+}
+
+fn ha_companion_origin(state: &CompanionState, req: &ParsedRequest, peer: SocketAddr) -> String {
+    if is_loopback_https_proxy(req, peer) {
+        let forwarded: Vec<&str> = req
+            .headers
+            .iter()
+            .filter(|(k, _)| k == "x-forwarded-host")
+            .map(|(_, v)| v.trim())
+            .collect();
+        if forwarded.len() == 1
+            && let Some((fwd_host, _)) = split_host_and_port(forwarded[0])
+            && is_valid_ts_net_host(&fwd_host)
+        {
+            return format!("https://{}", forwarded[0]);
+        }
+    }
+    if let Some(host_header) = read_header(&req.headers, "host").map(str::trim).filter(|h| !h.is_empty()) {
+        return format!("http://{host_header}");
+    }
+    state.friendly_url.clone()
+}
+
+fn save_ha_auth_atomic(path: &Path, tokens: &StoredHaAuth) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(tokens)
+        .map_err(|e| format!("serialize Home Assistant credentials: {e}"))?;
+    write_file_atomic_0600(path, &bytes)
+}
+
+fn build_ha_status(state: &CompanionState) -> Value {
+    let (stored, disabled) = {
+        let _g = lock_ha_auth_file(&state.ha_auth_path).ok();
+        (
+            load_stored_ha_auth(&state.ha_auth_path).ok().flatten(),
+            state.ha_disabled_path.exists(),
+        )
+    };
+    let runtime_attached = state.runtime.home_configured();
+    let linked = !disabled && stored.is_some();
+    let source = if disabled && !runtime_attached {
+        "none"
+    } else {
+        match stored.as_ref() {
+            Some(t) if !t.is_llat() => "oauth",
+            Some(_) => "token",
+            None if runtime_attached => "external",
+            None => "none",
+        }
+    };
+    json!({
+        "configured": linked || runtime_attached,
+        "linked": linked,
+        "source": source,
+        "hass_url": if linked { stored.as_ref().map(|t| t.hass_url.as_str()) } else { None },
+        "has_refresh_token": linked && stored.as_ref().is_some_and(|t| !t.is_llat()),
+        "runtime_attached": runtime_attached,
+        "refresh_failed": state.runtime.ctx.home_refresh_failed(),
+        "entity_count": state.runtime.ctx.cached_home_entities().len(),
+    })
+}
+
+fn build_ha_status_redacted(state: &CompanionState) -> Value {
+    let runtime_attached = state.runtime.home_configured();
+    json!({
+        "configured": runtime_attached,
+        "linked": false,
+        "source": "none",
+        "hass_url": Value::Null,
+        "has_refresh_token": false,
+        "runtime_attached": runtime_attached,
+        "refresh_failed": state.runtime.ctx.home_refresh_failed(),
+        "entity_count": 0,
+    })
+}
+
+fn apply_ha_connected(state: &Arc<CompanionState>, hass_url: &str) -> Result<(), String> {
+    let auth_path = state.ha_auth_path.clone();
+    let disabled_path = state.ha_disabled_path.clone();
+    let expected_origin = hass_url.trim().trim_end_matches('/').to_string();
+    let allow_loopback = state.runtime.ctx.allow_loopback_http();
+    let refresh_lock = Arc::new(Mutex::new(()));
+    let load_or_refresh = move |force: bool| -> Result<String, String> {
+        let _refresh_guard = refresh_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let stored = {
+            let _file_guard = lock_ha_auth_file(&auth_path)
+                .map_err(|e| format!("lock Home Assistant credentials: {e}"))?;
+            if disabled_path.exists() {
+                return Err("Home Assistant was disconnected".into());
+            }
+            let Some(stored) = load_stored_ha_auth(&auth_path)? else {
+                return Err("Home Assistant is not linked".into());
+            };
+            if !stored
+                .hass_url
+                .trim()
+                .trim_end_matches('/')
+                .eq_ignore_ascii_case(&expected_origin)
+            {
+                return Err("Home Assistant destination changed; refusing to send token to previous host".into());
+            }
+            stored
+        };
+        if stored.is_llat() {
+            return if force {
+                Err("Home Assistant access token has no refresh token".into())
+            } else {
+                Ok(stored.access_token)
+            };
+        }
+        let now = now_epoch_u64();
+        if !force && stored.expires_at > now.saturating_add(HA_TOKEN_REFRESH_MARGIN_SECS) {
+            return Ok(stored.access_token);
+        }
+        let refreshed = refresh_ha_oauth_token_sync(
+            &stored.hass_url,
+            &stored.client_id,
+            &stored.refresh_token,
+            DEFAULT_IO_TIMEOUT,
+            allow_loopback,
+        )
+        .map_err(|e| e.to_string())?;
+        // CAS under the cross-process HA auth file lock: never resurrect deleted credentials or overwrite a newer link.
+        {
+            let _file_guard = lock_ha_auth_file(&auth_path)
+                .map_err(|e| format!("lock Home Assistant credentials: {e}"))?;
+            if disabled_path.exists() {
+                return Err("Home Assistant was disconnected during token refresh".into());
+            }
+            let Some(current) = load_stored_ha_auth(&auth_path)? else {
+                return Err("Home Assistant was disconnected during token refresh".into());
+            };
+            let same_record = current.hass_url == stored.hass_url
+                && current.client_id == stored.client_id
+                && current.expires_at == stored.expires_at
+                && constant_time_eq(
+                    current.access_token.as_bytes(),
+                    stored.access_token.as_bytes(),
+                )
+                && constant_time_eq(
+                    current.refresh_token.as_bytes(),
+                    stored.refresh_token.as_bytes(),
+                );
+            if !same_record {
+                return Err("Home Assistant credentials changed during token refresh".into());
+            }
+            let _ = save_ha_auth_atomic(&auth_path, &refreshed);
+        }
+        Ok(refreshed.access_token)
+    };
+    let provider_fn = Arc::new(load_or_refresh);
+    let provider_for_get = Arc::clone(&provider_fn);
+    let provider_for_refresh = Arc::clone(&provider_fn);
+    let adapter = HttpHomeAssistantAdapter::with_token_provider_refresher_checked(
+        hass_url,
+        Arc::new(move || provider_for_get(false)),
+        Some(Arc::new(move || provider_for_refresh(true))),
+        None,
+        allow_loopback,
+    )?;
+    state.runtime.ctx.replace_home(Arc::new(adapter));
+    state.mark_ui_dirty();
+    Ok(())
+}
+
+fn ha_callback_redirect(app_redirect_uri: &str, status: &str, state_param: &str, reason: Option<&str>) -> HttpResponse {
+    let mut url = reqwest::Url::parse(app_redirect_uri)
+        .unwrap_or_else(|_| reqwest::Url::parse("quack://ha/callback").expect("static callback url"));
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs.append_pair("status", status);
+        pairs.append_pair("state", state_param);
+        if let Some(err_reason) = reason {
+            pairs.append_pair("reason", err_reason);
+        }
+    }
+    HttpResponse {
+        status: "302 Found",
+        content_type: "text/plain; charset=utf-8",
+        body: b"Redirecting to Quack...".to_vec(),
+        is_api: true,
+        is_html: false,
+        set_cookie: None,
+        extra_headers: vec![("Location".into(), url.to_string())],
+    }
+}
+
+async fn handle_ha_oauth_start(
+    state: &Arc<CompanionState>,
+    req: &ParsedRequest,
+    peer: SocketAddr,
+) -> HttpResponse {
+    let Ok(payload) = serde_json::from_slice::<Value>(&req.body) else {
+        return HttpResponse::json("400 Bad Request", json!({ "error": "invalid json" }));
+    };
+    let raw_url = payload
+        .get("hass_url")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let hass_url = match validate_ha_base_url(raw_url, state.runtime.ctx.allow_loopback_http()) {
+        Ok(url) => url,
+        Err(msg) => return HttpResponse::json("400 Bad Request", json!({ "error": msg })),
+    };
+
+    let host_header = read_header(&req.headers, "host").unwrap_or("");
+    let app_redirect_uri = payload
+        .get("redirect_uri")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("quack://ha/callback");
+    if !is_allowed_ha_app_redirect_uri(app_redirect_uri, host_header) {
+        return HttpResponse::json("400 Bad Request", json!({ "error": "invalid redirect_uri" }));
+    }
+
+    let oauth_state = match csprng_hex(16) {
+        Ok(s) => s,
+        Err(e) => return HttpResponse::json("500 Internal Server Error", json!({ "error": e })),
+    };
+    let origin = ha_companion_origin(state, req, peer);
+    let client_id = format!("{}/", origin.trim_end_matches('/'));
+    let callback_url = format!("{}/api/ha/oauth/callback", origin.trim_end_matches('/'));
+    let expires_at = now_epoch_u64() + HA_OAUTH_STATE_TTL_SECS;
+    let disconnect_epoch = state.ha_disconnect_epoch.load(Ordering::Acquire);
+
+    let mut authorize = match reqwest::Url::parse(&format!("{hass_url}/auth/authorize")) {
+        Ok(u) => u,
+        Err(_) => return HttpResponse::json("400 Bad Request", json!({ "error": "invalid Home Assistant URL" })),
+    };
+    authorize
+        .query_pairs_mut()
+        .append_pair("response_type", "code")
+        .append_pair("client_id", &client_id)
+        .append_pair("redirect_uri", &callback_url)
+        .append_pair("state", &oauth_state);
+
+    {
+        let now = now_epoch_u64();
+        let mut guard = state.ha_oauth_pending.lock().unwrap();
+        guard.retain(|e| now < e.expires_at);
+        if guard.len() >= MAX_OAUTH_PENDING {
+            guard.remove(0);
+        }
+        guard.push(HaOAuthPendingEntry {
+            state: oauth_state.clone(),
+            hass_url: hass_url.clone(),
+            client_id: client_id.clone(),
+            app_redirect_uri: app_redirect_uri.to_string(),
+            disconnect_epoch,
+            expires_at,
+        });
+    }
+
+    HttpResponse::json(
+        "200 OK",
+        json!({
+            "hass_url": hass_url,
+            "authorize_url": authorize.to_string(),
+            "client_id": client_id,
+            "state": oauth_state,
+            "expires_at": expires_at,
+        }),
+    )
+}
+
+async fn handle_ha_oauth_callback(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpResponse {
+    let params = parse_query(&req.query);
+    let state_param = params.get("state").map(String::as_str).unwrap_or("").trim();
+    if state_param.is_empty() {
+        return HttpResponse {
+            status: "400 Bad Request",
+            content_type: "text/html; charset=utf-8",
+            body: b"<!doctype html><meta charset=utf-8><title>Quack</title><p>Invalid or missing Home Assistant sign-in state.</p>".to_vec(),
+            is_api: true,
+            is_html: true,
+            set_cookie: None,
+            extra_headers: Vec::new(),
+        };
+    }
+
+    let entry = {
+        let now = now_epoch_u64();
+        let mut guard = state.ha_oauth_pending.lock().unwrap();
+        guard.retain(|e| now < e.expires_at);
+        let mut matched_idx = None;
+        for (idx, item) in guard.iter().enumerate() {
+            if constant_time_eq(item.state.as_bytes(), state_param.as_bytes()) {
+                matched_idx = Some(idx);
+            }
+        }
+        matched_idx.map(|i| guard.remove(i))
+    };
+
+    let Some(entry) = entry else {
+        return HttpResponse {
+            status: "400 Bad Request",
+            content_type: "text/html; charset=utf-8",
+            body: b"<!doctype html><meta charset=utf-8><title>Quack</title><p>This Home Assistant sign-in session has expired. Start again from the Quack app.</p>".to_vec(),
+            is_api: true,
+            is_html: true,
+            set_cookie: None,
+            extra_headers: Vec::new(),
+        };
+    };
+
+    if let Some(ha_err) = params.get("error").map(String::as_str).filter(|s| !s.trim().is_empty()) {
+        let safe_err = sanitize_text(ha_err, 64);
+        return ha_callback_redirect(&entry.app_redirect_uri, "error", &entry.state, Some(&safe_err));
+    }
+
+    let code = params.get("code").map(String::as_str).unwrap_or("").trim();
+    if code.is_empty() || code.len() > MAX_API_KEY_BYTES || code.chars().any(char::is_control) {
+        return ha_callback_redirect(&entry.app_redirect_uri, "error", &entry.state, Some("missing_code"));
+    }
+
+    let allow_loopback = state.runtime.ctx.allow_loopback_http();
+    let tokens = match exchange_ha_oauth_code(
+        &entry.hass_url,
+        &entry.client_id,
+        code,
+        DEFAULT_IO_TIMEOUT,
+        allow_loopback,
+    )
+    .await
+    {
+        Ok(t) => t,
+        Err(HaOAuthError::Refused(_)) => {
+            return ha_callback_redirect(&entry.app_redirect_uri, "error", &entry.state, Some("auth_refused"));
+        }
+        Err(HaOAuthError::Unreachable(_)) => {
+            return ha_callback_redirect(&entry.app_redirect_uri, "error", &entry.state, Some("exchange_failed"));
+        }
+    };
+
+    if let Err(err) = verify_ha_token(
+        &entry.hass_url,
+        &tokens.access_token,
+        DEFAULT_IO_TIMEOUT,
+        allow_loopback,
+    )
+    .await
+    {
+        let code_reason = match err {
+            HaOAuthError::Refused(_) => "token_refused",
+            HaOAuthError::Unreachable(_) => "verify_failed",
+        };
+        return ha_callback_redirect(&entry.app_redirect_uri, "error", &entry.state, Some(code_reason));
+    }
+
+    let _mut_guard = state.ha_mutation_lock.lock().await;
+    if state.ha_disconnect_epoch.load(Ordering::Acquire) != entry.disconnect_epoch {
+        return ha_callback_redirect(
+            &entry.app_redirect_uri,
+            "error",
+            &entry.state,
+            Some("cancelled_by_disconnect"),
+        );
+    }
+
+    {
+        let Ok(_file_guard) = lock_ha_auth_file(&state.ha_auth_path) else {
+            return ha_callback_redirect(&entry.app_redirect_uri, "error", &entry.state, Some("save_failed"));
+        };
+        if save_ha_auth_atomic(&state.ha_auth_path, &tokens).is_err() {
+            return ha_callback_redirect(&entry.app_redirect_uri, "error", &entry.state, Some("save_failed"));
+        }
+        let _ = std::fs::remove_file(&state.ha_disabled_path);
+    }
+
+    if apply_ha_connected(state, &entry.hass_url).is_err() {
+        return ha_callback_redirect(&entry.app_redirect_uri, "error", &entry.state, Some("attach_failed"));
+    }
+
+    ha_callback_redirect(&entry.app_redirect_uri, "ok", &entry.state, None)
+}
+
+async fn handle_ha_connect(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpResponse {
+    let Ok(payload) = serde_json::from_slice::<Value>(&req.body) else {
+        return HttpResponse::json("400 Bad Request", json!({ "error": "invalid json" }));
+    };
+    let raw_url = payload
+        .get("hass_url")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let allow_loopback = state.runtime.ctx.allow_loopback_http();
+    let hass_url = match validate_ha_base_url(raw_url, allow_loopback) {
+        Ok(url) => url,
+        Err(msg) => return HttpResponse::json("400 Bad Request", json!({ "error": msg })),
+    };
+    let token = payload
+        .get("token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if token.is_empty() || token.len() > MAX_API_KEY_BYTES || token.chars().any(char::is_control) {
+        return HttpResponse::json("400 Bad Request", json!({ "error": "invalid Home Assistant token" }));
+    }
+
+    let started_epoch = state.ha_disconnect_epoch.load(Ordering::Acquire);
+    match verify_ha_token(&hass_url, token, DEFAULT_IO_TIMEOUT, allow_loopback).await {
+        Ok(()) => {}
+        Err(HaOAuthError::Refused(msg)) => {
+            return HttpResponse::json("401 Unauthorized", json!({ "error": msg }));
+        }
+        Err(HaOAuthError::Unreachable(msg)) => {
+            return HttpResponse::json("502 Bad Gateway", json!({ "error": msg }));
+        }
+    }
+
+    let stored = StoredHaAuth {
+        hass_url: hass_url.clone(),
+        client_id: String::new(),
+        access_token: token.to_string(),
+        refresh_token: String::new(),
+        expires_at: 0,
+    };
+
+    let _mut_guard = state.ha_mutation_lock.lock().await;
+    if state.ha_disconnect_epoch.load(Ordering::Acquire) != started_epoch {
+        return HttpResponse::json(
+            "409 Conflict",
+            json!({ "error": "Home Assistant was disconnected while connecting; try again" }),
+        );
+    }
+    {
+        let _file_guard = match lock_ha_auth_file(&state.ha_auth_path) {
+            Ok(g) => g,
+            Err(e) => {
+                return HttpResponse::json(
+                    "500 Internal Server Error",
+                    json!({ "error": format!("lock Home Assistant credentials: {e}") }),
+                );
+            }
+        };
+        if let Err(e) = save_ha_auth_atomic(&state.ha_auth_path, &stored) {
+            return HttpResponse::json("500 Internal Server Error", json!({ "error": e }));
+        }
+        let _ = std::fs::remove_file(&state.ha_disabled_path);
+    }
+
+    if let Err(e) = apply_ha_connected(state, &hass_url) {
+        return HttpResponse::json("500 Internal Server Error", json!({ "error": e }));
+    }
+
+    HttpResponse::json(
+        "200 OK",
+        json!({
+            "connected": true,
+            "home_assistant": build_ha_status(state),
+        }),
+    )
+}
+
+async fn handle_ha_disconnect(state: &Arc<CompanionState>) -> HttpResponse {
+    let allow_loopback = state.runtime.ctx.allow_loopback_http();
+    let (existing, status_snapshot) = {
+        let _mut_guard = state.ha_mutation_lock.lock().await;
+        state.ha_disconnect_epoch.fetch_add(1, Ordering::AcqRel);
+        state.ha_oauth_pending.lock().unwrap().clear();
+
+        let existing = {
+            let _file_guard = match lock_ha_auth_file(&state.ha_auth_path) {
+                Ok(g) => g,
+                Err(err) => {
+                    return HttpResponse::json(
+                        "500 Internal Server Error",
+                        json!({ "error": format!("lock Home Assistant credentials: {err}") }),
+                    );
+                }
+            };
+            let prev = load_stored_ha_auth(&state.ha_auth_path).ok().flatten();
+            if let Err(err) = std::fs::remove_file(&state.ha_auth_path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                return HttpResponse::json(
+                    "500 Internal Server Error",
+                    json!({ "error": format!("remove Home Assistant credentials: {err}") }),
+                );
+            }
+            if let Err(err) = write_file_atomic_0600(&state.ha_disabled_path, b"disabled\n") {
+                return HttpResponse::json(
+                    "500 Internal Server Error",
+                    json!({ "error": format!("persist Home Assistant disconnect state: {err}") }),
+                );
+            }
+            prev
+        };
+
+        state.runtime.ctx.detach_home();
+        state.mark_ui_dirty();
+        (existing, build_ha_status(state))
+    };
+
+    // Perform best-effort remote token revocation OUTSIDE `ha_mutation_lock` so a slow
+    // network call can never detach a subsequent reconnect.
+    if let Some(tokens) = existing
+        && !tokens.is_llat()
+    {
+        let _ = revoke_ha_oauth_token(
+            &tokens.hass_url,
+            &tokens.refresh_token,
+            Duration::from_secs(3),
+            allow_loopback,
+        )
+        .await;
+    }
+
+    HttpResponse::json(
+        "200 OK",
+        json!({
+            "disconnected": true,
+            "home_assistant": status_snapshot,
+        }),
     )
 }
 
@@ -7822,6 +8505,10 @@ mod tests {
             ("POST", "/api/backup/pull-token", Some(json!({}))),
             ("GET", "/api/auth/status", None),
             ("POST", "/api/auth/provider", Some(json!({ "provider": "openai", "api_key": "x" }))),
+            ("GET", "/api/ha/status", None),
+            ("POST", "/api/ha/oauth/start", Some(json!({ "hass_url": "https://ha.example" }))),
+            ("POST", "/api/ha/connect", Some(json!({ "hass_url": "https://ha.example", "token": "x" }))),
+            ("POST", "/api/ha/disconnect", Some(json!({}))),
             ("POST", "/api/link/invite", Some(json!({ "scope": "extended_family" }))),
             ("POST", "/api/link/join", Some(json!({ "invite": "invalid" }))),
             ("DELETE", "/api/link/peer?id=nope", None),
@@ -8673,5 +9360,382 @@ mod tests {
         h_a.shutdown();
         h_b.shutdown();
         h_c.shutdown();
+    }
+
+    #[test]
+    fn ha_url_validation_blocks_ssrf_and_public_cleartext() {
+        let lan_ip = format!("http://{}.{}.{}.{}:8123", 10, 0, 0, 5);
+        assert_eq!(validate_ha_base_url(&lan_ip, false).as_deref(), Ok(lan_ip.as_str()));
+        let mdns_url = format!("http://homeassistant.{MDNS_TLD}:8123/");
+        assert_eq!(
+            validate_ha_base_url(&mdns_url, false).as_deref(),
+            Ok(format!("http://homeassistant.{MDNS_TLD}:8123").as_str())
+        );
+        assert_eq!(
+            validate_ha_base_url("https://ha.example:8443/", false).as_deref(),
+            Ok("https://ha.example:8443")
+        );
+        assert!(validate_ha_base_url("http://ha.example:8123", false).is_err());
+        assert!(validate_ha_base_url("http://127.0.0.1:8123", false).is_err());
+        assert!(validate_ha_base_url("http://127.0.0.1:8123", true).is_ok());
+        let metadata_url = format!("http://{}.{}.{}.{}:80", 169, 254, 169, 254);
+        assert!(validate_ha_base_url(&metadata_url, true).is_err());
+        assert!(validate_ha_base_url("https://user:pass@ha.example", false).is_err());
+        assert!(validate_ha_base_url("https://ha.example/subpath", false).is_err());
+        assert!(validate_ha_base_url("https://ha.example?x=1", false).is_err());
+        assert!(validate_ha_base_url("ftp://ha.example", false).is_err());
+    }
+
+    async fn spawn_mock_ha_server(
+        expected_llat: &'static str,
+        revoked: Arc<AtomicBool>,
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let revoked = Arc::clone(&revoked);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    let mut lines = raw.lines();
+                    let first = lines.next().unwrap_or("");
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    let auth_header = raw
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                        .unwrap_or("");
+                    let body = raw.split("\r\n\r\n").nth(1).unwrap_or("");
+
+                    let (status, resp_body) = match (method, path) {
+                        ("POST", "/auth/token") => {
+                            if body.contains("code=valid-code") {
+                                (
+                                    "200 OK",
+                                    json!({
+                                        "access_token": "ha-oauth-acc-1",
+                                        "refresh_token": "ha-oauth-ref-1",
+                                        "expires_in": 1800,
+                                        "token_type": "Bearer"
+                                    })
+                                    .to_string(),
+                                )
+                            } else {
+                                ("400 Bad Request", json!({ "error": "invalid_grant" }).to_string())
+                            }
+                        }
+                        ("POST", "/auth/revoke") => {
+                            revoked.store(true, Ordering::Release);
+                            ("200 OK", "{}".to_string())
+                        }
+                        ("GET", "/api/") => {
+                            if auth_header.contains(expected_llat)
+                                || auth_header.contains("ha-oauth-acc-1")
+                            {
+                                ("200 OK", json!({ "message": "API running." }).to_string())
+                            } else {
+                                ("401 Unauthorized", "401: Unauthorized".to_string())
+                            }
+                        }
+                        ("GET", "/api/states") => {
+                            if auth_header.contains(expected_llat)
+                                || auth_header.contains("ha-oauth-acc-1")
+                            {
+                                (
+                                    "200 OK",
+                                    json!([
+                                        {
+                                            "entity_id": "light.kitchen",
+                                            "state": "on",
+                                            "attributes": { "friendly_name": "Kitchen Light" }
+                                        }
+                                    ])
+                                    .to_string(),
+                                )
+                            } else {
+                                ("401 Unauthorized", "401: Unauthorized".to_string())
+                            }
+                        }
+                        _ => ("404 Not Found", "{}".to_string()),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+        (addr, handle)
+    }
+
+    #[tokio::test]
+    async fn ha_oauth_and_llat_connect_verify_and_disconnect_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt_cfg = QuackRuntimeConfig::new(dir.path().join("runtime"));
+        rt_cfg.allow_loopback_link_http = true;
+        let rt = Arc::new(QuackRuntime::new(rt_cfg).unwrap());
+        let state_dir = dir.path().join("state");
+        let handle = start_companion_server(
+            Arc::clone(&rt),
+            CompanionConfig {
+                bind_addr: "127.0.0.1:0".into(),
+                friendly_name: "Kitchen".into(),
+                mdns_hostname: "kitchen".into(),
+                state_dir: state_dir.clone(),
+                ui_dirty: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let revoked = Arc::new(AtomicBool::new(false));
+        let (ha_addr, ha_task) = spawn_mock_ha_server("llat-ok-99", Arc::clone(&revoked)).await;
+        let ha_base = format!("http://{ha_addr}");
+        let base = format!("http://{}", handle.local_addr());
+
+        // Pair an Owner device.
+        let snap = handle.start_qr_pairing("127.0.0.1");
+        let pair_code = snap
+            .qr_pair_url
+            .unwrap()
+            .split("pair=")
+            .nth(1)
+            .unwrap()
+            .to_string();
+        let client = reqwest::Client::builder()
+            .redirect(Policy::none())
+            .build()
+            .unwrap();
+        let claim: Value = client
+            .post(format!("{base}/api/pair/claim"))
+            .header("X-Quack-Client", "ios-native")
+            .json(&json!({ "code": pair_code, "device_name": "Guy iPhone" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tok = claim["token"].as_str().unwrap().to_string();
+
+        // Initially unconfigured.
+        let init_status: Value = client
+            .get(format!("{base}/api/ha/status"))
+            .bearer_auth(&tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(init_status["configured"], false);
+        assert_eq!(init_status["source"], "none");
+
+        // 1. Bad LLAT is rejected with 401 and nothing saved.
+        let bad_llat = client
+            .post(format!("{base}/api/ha/connect"))
+            .bearer_auth(&tok)
+            .json(&json!({ "hass_url": &ha_base, "token": "wrong-tok" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_llat.status().as_u16(), 401);
+        assert!(!state_dir.join(HA_AUTH_FILE).exists());
+        assert!(!rt.home_configured());
+
+        // 2. Valid LLAT connects live, writes 0600 ha-auth.json, and attaches runtime.
+        let ok_llat = client
+            .post(format!("{base}/api/ha/connect"))
+            .bearer_auth(&tok)
+            .json(&json!({ "hass_url": &ha_base, "token": "llat-ok-99" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_llat.status().as_u16(), 200);
+        let ok_body: Value = ok_llat.json().await.unwrap();
+        assert_eq!(ok_body["connected"], true);
+        assert_eq!(ok_body["home_assistant"]["source"], "token");
+        assert_eq!(ok_body["home_assistant"]["hass_url"], ha_base);
+        assert!(rt.home_configured());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(state_dir.join(HA_AUTH_FILE))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // 3. OAuth2 IndieAuth start -> public callback -> 302 to quack://ha/callback?status=ok -> replay rejected.
+        let start_resp: Value = client
+            .post(format!("{base}/api/ha/oauth/start"))
+            .bearer_auth(&tok)
+            .json(&json!({ "hass_url": &ha_base }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let oauth_state = start_resp["state"].as_str().unwrap().to_string();
+        assert!(
+            start_resp["authorize_url"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("{ha_base}/auth/authorize?"))
+        );
+
+        let cb_resp = client
+            .get(format!(
+                "{base}/api/ha/oauth/callback?code=valid-code&state={oauth_state}"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cb_resp.status().as_u16(), 302);
+        let loc = cb_resp
+            .headers()
+            .get("location")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert_eq!(loc, format!("quack://ha/callback?status=ok&state={oauth_state}"));
+
+        // Replaying the same state must fail closed with 400.
+        let replay = client
+            .get(format!(
+                "{base}/api/ha/oauth/callback?code=valid-code&state={oauth_state}"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay.status().as_u16(), 400);
+
+        // /api/state exposes redacted OAuth status (zero token leakage).
+        let state_body: Value = client
+            .get(format!("{base}/api/state"))
+            .bearer_auth(&tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(state_body["home_assistant"]["configured"], true);
+        assert_eq!(state_body["home_assistant"]["source"], "oauth");
+        assert_eq!(state_body["home_assistant"]["has_refresh_token"], true);
+        let serialized_state = state_body.to_string();
+        assert!(!serialized_state.contains("ha-oauth-acc-1"));
+        assert!(!serialized_state.contains("ha-oauth-ref-1"));
+
+        // 4. Disconnect revokes refresh token, deletes ha-auth.json, persists ha-disabled, and detaches live runtime.
+        let disc: Value = client
+            .post(format!("{base}/api/ha/disconnect"))
+            .bearer_auth(&tok)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(disc["disconnected"], true);
+        assert_eq!(disc["home_assistant"]["configured"], false);
+        assert!(!state_dir.join(HA_AUTH_FILE).exists());
+        assert!(state_dir.join(HA_DISABLED_FILE).exists());
+        assert!(!rt.home_configured());
+        assert!(revoked.load(Ordering::Acquire));
+
+        // 5. Reconnecting clears ha-disabled and reattaches cleanly; Member /api/state redacts HA origin & entity count.
+        let reconn = client
+            .post(format!("{base}/api/ha/connect"))
+            .bearer_auth(&tok)
+            .json(&json!({ "hass_url": &ha_base, "token": "llat-ok-99" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reconn.status().as_u16(), 200);
+        assert!(!state_dir.join(HA_DISABLED_FILE).exists());
+
+        // Pair a second phone (automatically Member since an Owner already exists) and verify redaction.
+        let member_snap = handle.start_qr_pairing("127.0.0.1");
+        let member_code = member_snap
+            .qr_pair_url
+            .unwrap()
+            .split("pair=")
+            .nth(1)
+            .unwrap()
+            .to_string();
+        let member_claim: Value = client
+            .post(format!("{base}/api/pair/claim"))
+            .header("X-Quack-Client", "ios-native")
+            .json(&json!({ "code": member_code, "device_name": "Guest iPhone" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let member_tok = member_claim["token"].as_str().unwrap().to_string();
+        let member_state: Value = client
+            .get(format!("{base}/api/state"))
+            .bearer_auth(&member_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(member_state["home_assistant"]["configured"], true);
+        assert!(member_state["home_assistant"]["hass_url"].is_null());
+        assert_eq!(member_state["home_assistant"]["entity_count"], 0);
+        assert_eq!(member_state["home_assistant"]["source"], "none");
+
+        // 6. Resolved-IP policy blocks public cleartext HTTP and link-local/loopback addresses.
+        assert!(
+            crate::home_ha::validate_ha_resolved_ip(
+                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+                true,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            crate::home_ha::validate_ha_resolved_ip(
+                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+                false,
+                false
+            )
+            .is_ok()
+        );
+        assert!(
+            crate::home_ha::validate_ha_resolved_ip(
+                IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+                false,
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            crate::home_ha::validate_ha_resolved_ip(
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)),
+                true,
+                false
+            )
+            .is_ok()
+        );
+
+        ha_task.abort();
+        handle.shutdown();
     }
 }

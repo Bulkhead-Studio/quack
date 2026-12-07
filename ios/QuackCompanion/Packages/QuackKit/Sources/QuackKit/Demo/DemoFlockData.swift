@@ -247,6 +247,16 @@ public enum DemoFlockData {
                 AIProviderStatus(id: "anthropic", label: "Anthropic", configured: false),
                 AIProviderStatus(id: "openrouter", label: "OpenRouter", configured: false)
             ]),
+            homeAssistant: HomeAssistantStatusSnapshot(
+                configured: true,
+                linked: true,
+                source: "oauth",
+                hassUrl: "https://ha.example",
+                hasRefreshToken: true,
+                runtimeAttached: true,
+                refreshFailed: false,
+                entityCount: 28
+            ),
             currentDevice: CurrentDeviceIdentity(id: "dev-iphone-1", deviceName: "iPhone 17 Pro", role: .owner),
             pairedDevices: [
                 PairedDeviceSummary(id: "dev-iphone-1", deviceName: "iPhone 17 Pro", clientKind: "ios", role: .owner, pairedAt: 1796400000, lastSeenAt: 1796550000),
@@ -310,6 +320,16 @@ public enum DemoFlockData {
         estimatedBytes: 1_842_000,
         pullUrl: "http://192.0.2.10:8080/api/backup/latest"
     )
+
+    public static let discoveredHomeAssistantServers: [DiscoveredHomeAssistantServer] = [
+        DiscoveredHomeAssistantServer(
+            id: "ha-demo-home",
+            name: "Home",
+            url: "https://ha.example",
+            version: "2026.4.1",
+            isInternal: true
+        )
+    ]
 }
 
 /// Interactive in-memory API client used in `--demo-mode` so every toggle/slider/action feels alive.
@@ -469,5 +489,44 @@ public actor DemoQuackAPIClient: QuackAPIClientProtocol {
     }
     public func restoreBackup(baseURL: URL, bearerToken: String, archiveData: Data, recoveryKey: String) async throws -> BackupRestoreResponse {
         BackupRestoreResponse(ok: true, error: nil)
+    }
+    public func fetchHomeAssistantStatus(baseURL: URL, bearerToken: String) async throws -> HomeAssistantStatusSnapshot {
+        (statesByHost[hostKey(baseURL)] ?? DemoFlockData.makeState(for: DemoFlockData.kitchenUnitId)).homeAssistant
+    }
+    public func startHomeAssistantOAuth(baseURL: URL, bearerToken: String, hassURL: String, redirectURI: String) async throws -> HAOAuthStartResponse {
+        HAOAuthStartResponse(
+            hassUrl: hassURL,
+            authorizeUrl: "\(hassURL)/auth/authorize?response_type=code&state=demo-ha-state",
+            clientId: baseURL.absoluteString,
+            state: "demo-ha-state",
+            expiresAt: UInt64(Date().addingTimeInterval(600).timeIntervalSince1970)
+        )
+    }
+    public func connectHomeAssistantToken(baseURL: URL, bearerToken: String, hassURL: String, token: String) async throws -> HomeAssistantStatusSnapshot {
+        let key = hostKey(baseURL)
+        var state = statesByHost[key] ?? DemoFlockData.makeState(for: DemoFlockData.kitchenUnitId)
+        let connected = HomeAssistantStatusSnapshot(
+            configured: true,
+            linked: true,
+            source: "token",
+            hassUrl: hassURL,
+            hasRefreshToken: false,
+            runtimeAttached: true,
+            refreshFailed: false,
+            entityCount: 28
+        )
+        state.homeAssistant = connected
+        state.device.homeConfigured = true
+        statesByHost[key] = state
+        return connected
+    }
+    public func disconnectHomeAssistant(baseURL: URL, bearerToken: String) async throws -> HomeAssistantStatusSnapshot {
+        let key = hostKey(baseURL)
+        var state = statesByHost[key] ?? DemoFlockData.makeState(for: DemoFlockData.kitchenUnitId)
+        let disconnected = HomeAssistantStatusSnapshot()
+        state.homeAssistant = disconnected
+        state.device.homeConfigured = false
+        statesByHost[key] = state
+        return disconnected
     }
 }

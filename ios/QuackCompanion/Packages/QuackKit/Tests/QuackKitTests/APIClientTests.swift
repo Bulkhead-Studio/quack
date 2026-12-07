@@ -271,4 +271,159 @@ struct APIClientTests {
         #expect(accounts[1].id == "acc-2")
         #expect(accounts[0].id != accounts[1].id)
     }
+
+    @Test("Home Assistant URL, authorize origin, and callback validators enforce origin pinning and LAN/HTTPS rules")
+    func homeAssistantOAuthValidationRules() throws {
+        let lanHost = "\(10).0.0.42"
+        let mdnsTld = "local"
+        #expect(try OAuthValidator.normalizeHomeAssistantBaseURL("http://\(lanHost):8123/").absoluteString == "http://\(lanHost):8123")
+        #expect(try OAuthValidator.normalizeHomeAssistantBaseURL("http://homeassistant.\(mdnsTld):8123").absoluteString == "http://homeassistant.\(mdnsTld):8123")
+        #expect(try OAuthValidator.normalizeHomeAssistantBaseURL("https://ha.example/").absoluteString == "https://ha.example")
+
+        #expect(throws: OAuthValidationError.invalidAuthorizeURL) {
+            _ = try OAuthValidator.normalizeHomeAssistantBaseURL("http://ha.example:8123")
+        }
+        #expect(throws: OAuthValidationError.invalidAuthorizeURL) {
+            _ = try OAuthValidator.normalizeHomeAssistantBaseURL("https://ha.example/subpath")
+        }
+        #expect(throws: OAuthValidationError.invalidAuthorizeURL) {
+            _ = try OAuthValidator.normalizeHomeAssistantBaseURL("https://user:pass@ha.example")
+        }
+        #expect(throws: OAuthValidationError.unexpectedAuthorizeHost("127.0.0.1")) {
+            _ = try OAuthValidator.normalizeHomeAssistantBaseURL("http://127.0.0.1:8123")
+        }
+        let metadataHost = "\(169).254.169.254"
+        #expect(throws: OAuthValidationError.unexpectedAuthorizeHost(metadataHost)) {
+            _ = try OAuthValidator.normalizeHomeAssistantBaseURL("https://\(metadataHost)")
+        }
+
+        let expectedBase = try OAuthValidator.normalizeHomeAssistantBaseURL("https://ha.example:8443")
+        let validAuth = try OAuthValidator.validateHomeAssistantAuthorizeURL(
+            "https://ha.example:8443/auth/authorize?response_type=code&state=s1",
+            expectedBaseURL: expectedBase
+        )
+        #expect(validAuth.host == "ha.example")
+
+        // Expanded IPv6 ULA normalizes to compressed RFC 5952 form and matches compressed authorize URL.
+        let expandedULA = try OAuthValidator.normalizeHomeAssistantBaseURL(
+            "http://[fd00:0000:0000:0000:0000:0000:0000:0001]:8123/"
+        )
+        #expect(expandedULA.absoluteString == "http://[fd00::1]:8123")
+        let validIPv6Auth = try OAuthValidator.validateHomeAssistantAuthorizeURL(
+            "http://[fd00::1]:8123/auth/authorize?response_type=code&state=s1",
+            expectedBaseURL: expandedULA
+        )
+        #expect(validIPv6Auth.port == 8123)
+
+        #expect(throws: OAuthValidationError.unexpectedAuthorizeHost("ha.example")) {
+            _ = try OAuthValidator.validateHomeAssistantAuthorizeURL(
+                "https://evil.example/auth/authorize?state=s1",
+                expectedBaseURL: expectedBase
+            )
+        }
+        #expect(throws: OAuthValidationError.unexpectedAuthorizeHost("ha.example")) {
+            _ = try OAuthValidator.validateHomeAssistantAuthorizeURL(
+                "https://ha.example:9999/auth/authorize?state=s1",
+                expectedBaseURL: expectedBase
+            )
+        }
+
+        try OAuthValidator.validateHomeAssistantCallback(
+            url: URL(string: "quack://ha/callback?status=ok&state=ha-s1")!,
+            expectedState: "ha-s1"
+        )
+        #expect(throws: OAuthValidationError.providerError("auth_refused")) {
+            try OAuthValidator.validateHomeAssistantCallback(
+                url: URL(string: "quack://ha/callback?status=error&state=ha-s1&reason=auth_refused")!,
+                expectedState: "ha-s1"
+            )
+        }
+        #expect(throws: OAuthValidationError.missingOrInvalidState) {
+            try OAuthValidator.validateHomeAssistantCallback(
+                url: URL(string: "quack://ha/callback?status=ok&state=wrong")!,
+                expectedState: "ha-s1"
+            )
+        }
+        #expect(throws: OAuthValidationError.missingOrInvalidState) {
+            try OAuthValidator.validateHomeAssistantCallback(
+                url: URL(string: "quack://ha/callback?status=ok&st%61te=ha-s1")!,
+                expectedState: "ha-s1"
+            )
+        }
+    }
+
+    @Test("Home Assistant REST endpoints encode payloads and decode redacted status")
+    func homeAssistantRESTContract() async throws {
+        let testTok = "tok-ha-owner"
+        MockURLProtocol.setHandler { req in
+            #expect(req.value(forHTTPHeaderField: "Authorization") == "Bearer \(testTok)")
+            switch req.url?.path {
+            case "/api/ha/oauth/start":
+                let body = Data(#"""
+                {
+                  "hass_url": "https://ha.example",
+                  "authorize_url": "https://ha.example/auth/authorize?response_type=code&state=st-9",
+                  "client_id": "http://192.0.2.10:8080/",
+                  "state": "st-9",
+                  "expires_at": 1796500600
+                }
+                """#.utf8)
+                return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!, body)
+            case "/api/ha/connect":
+                let body = Data(#"""
+                {
+                  "connected": true,
+                  "home_assistant": {
+                    "configured": true,
+                    "linked": true,
+                    "source": "token",
+                    "hass_url": "https://ha.example",
+                    "has_refresh_token": false,
+                    "runtime_attached": true,
+                    "refresh_failed": false,
+                    "entity_count": 19
+                  }
+                }
+                """#.utf8)
+                return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!, body)
+            case "/api/ha/disconnect":
+                let body = Data(#"""
+                {
+                  "disconnected": true,
+                  "home_assistant": {
+                    "configured": false,
+                    "linked": false,
+                    "source": "none",
+                    "hass_url": null,
+                    "has_refresh_token": false,
+                    "runtime_attached": false,
+                    "refresh_failed": false,
+                    "entity_count": 0
+                  }
+                }
+                """#.utf8)
+                return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!, body)
+            default:
+                return (HTTPURLResponse(url: req.url!, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: nil)!, Data())
+            }
+        }
+        defer { MockURLProtocol.setHandler(nil) }
+
+        let client = makeClient()
+        let started = try await client.startHomeAssistantOAuth(baseURL: baseURL, bearerToken: testTok, hassURL: "https://ha.example")
+        #expect(started.state == "st-9")
+        #expect(started.hassUrl == "https://ha.example")
+
+        let connected = try await client.connectHomeAssistantToken(baseURL: baseURL, bearerToken: testTok, hassURL: "https://ha.example", token: "tok-llat-1")
+        #expect(connected.configured == true)
+        #expect(connected.source == "token")
+        #expect(connected.entityCount == 19)
+
+        let disconnected = try await client.disconnectHomeAssistant(baseURL: baseURL, bearerToken: testTok)
+        #expect(disconnected.configured == false)
+        #expect(disconnected.source == "none")
+
+        #expect(HomeAssistantDiscovery.displayName(from: ["location_name": "Main House"], fallback: "ha") == "Main House")
+        #expect(HomeAssistantDiscovery.preferredURL(from: ["internal_url": "https://ha.example", "external_url": "https://other.example"]) == "https://ha.example")
+    }
 }

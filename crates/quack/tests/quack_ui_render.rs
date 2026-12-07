@@ -4552,6 +4552,95 @@ fn render_bento_shell_reference_states() {
     }
 }
 
+#[test]
+fn render_companion_app_first_and_split_flap_both_orientations() {
+    let out_dir = PathBuf::from(
+        std::env::var("QUACK_COMPANION_PROOF_OUT")
+            .unwrap_or_else(|_| "/tmp/quack-companion-proof".into()),
+    );
+    let _ = std::fs::create_dir_all(&out_dir);
+
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).expect("headless fb prepares");
+    let w = &prepared.screen;
+    w.set_still(true);
+    w.clear_sounds_fullbleed();
+    Screen::set_night(w, false, "", false);
+    w.set_character_visible(false);
+    Screen::set_state(w, "home");
+    w.set_clock("09:41".into());
+    w.set_clock_hours("09".into());
+    w.set_clock_minutes("41".into());
+    w.set_clock_face("minimal".into());
+    Screen::set_page(w, "home");
+
+    for (label, size) in [("landscape", (1280u32, 800u32)), ("portrait", (800u32, 1280u32))] {
+        if let Some(fb_win) = prepared.fb_window() {
+            fb_win.set_size(slint::PhysicalSize::new(size.0, size.1));
+        }
+        w.window().set_size(slint::PhysicalSize::new(size.0, size.1));
+
+        // 1. Phone Companion overlay: App-first view (zero QR by default).
+        w.set_companion_snapshot(
+            "http://192.0.2.42:8080",
+            "Open Quack on your iPhone on the same Wi-Fi",
+            1,
+            false,
+            "",
+            "",
+        );
+        w.set_companion_open(true);
+        let app_first = render_and_save_at_size(
+            w,
+            &out_dir,
+            &format!("companion-app-first-{label}.png"),
+            size,
+        );
+        assert!(count_bright_pixels(&app_first, 100, 100, size.0 as usize - 100, size.1 as usize - 100, 80) > 1500);
+
+        // 2. Phone Companion overlay: Split-flap 6-digit approval state.
+        w.set_companion_snapshot(
+            "http://192.0.2.42:8080",
+            "Match the 6-digit code in the Quack app",
+            1,
+            true,
+            "Guy's iPhone",
+            "482 917",
+        );
+        let pending = render_and_save_at_size(
+            w,
+            &out_dir,
+            &format!("companion-pending-{label}.png"),
+            size,
+        );
+        assert_ne!(app_first.as_bytes(), pending.as_bytes(), "{label}: pending split-flap must differ from app-first");
+
+        // 3. Top-of-screen floating Tap-to-Approve split-flap banner (overlay closed).
+        w.set_companion_open(false);
+        let banner = render_and_save_at_size(
+            w,
+            &out_dir,
+            &format!("companion-banner-{label}.png"),
+            size,
+        );
+        assert!(count_bright_pixels(&banner, 40, 16, size.0 as usize - 40, 120, 80) > 800);
+
+        // 4. Screensaver Add-Photos overlay: App-first (zero QR by default).
+        w.set_companion_snapshot("http://192.0.2.42:8080", "", 1, false, "", "");
+        w.set_quack_screensaver_setup_open(true);
+        w.set_quack_screensaver_qr_open(true);
+        w.set_quack_screensaver_qr_status("Ready for iPhone Photos sync".into());
+        let add_photos = render_and_save_at_size(
+            w,
+            &out_dir,
+            &format!("screensaver-add-photos-{label}.png"),
+            size,
+        );
+        assert!(count_bright_pixels(&add_photos, 80, 80, size.0 as usize - 80, size.1 as usize - 80, 80) > 1200);
+        w.set_quack_screensaver_qr_open(false);
+        w.set_quack_screensaver_setup_open(false);
+    }
+}
+
 fn assert_rgb(image: &SharedPixelBuffer<Rgba8Pixel>, x: usize, y: usize, expected: [u8; 3]) {
     let pixel = pixel_at(image, x, y);
     assert_eq!([pixel.r, pixel.g, pixel.b], expected, "pixel at ({x},{y})");

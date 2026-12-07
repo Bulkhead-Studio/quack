@@ -124,6 +124,8 @@ pub struct RuntimeContext {
     home: std::sync::RwLock<Option<Arc<dyn HomeAdapter>>>,
     pub home_refresh: tokio::sync::Notify,
     home_refresh_failed: std::sync::atomic::AtomicBool,
+    home_config_generation: AtomicU64,
+    allow_loopback_http: bool,
     pub safety: Arc<Mutex<SafetyConfig>>,
     pub sessions: Arc<SessionManager>,
     pub traces: Arc<TraceStore>,
@@ -604,12 +606,108 @@ impl RuntimeContext {
         Ok(purged)
     }
 
+    pub fn allow_loopback_http(&self) -> bool {
+        self.allow_loopback_http
+    }
+
     pub fn home_adapter(&self) -> Option<Arc<dyn HomeAdapter>> {
         self.home.read().unwrap().clone()
     }
 
+    /// Snapshot the current Home Assistant adapter together with `home_action_version` under the
+    /// same read lock so an in-flight listing for adapter A can never observe adapter B's version.
+    pub fn home_adapter_with_version(&self) -> Option<(Arc<dyn HomeAdapter>, u64)> {
+        let slot = self.home.read().unwrap();
+        let adapter = slot.clone()?;
+        let version = self.home_action_version.load(Ordering::Acquire);
+        Some((adapter, version))
+    }
+
     pub fn attach_home(&self, home: Arc<dyn HomeAdapter>) {
         *self.home.write().unwrap() = Some(home);
+        self.home_refresh.notify_one();
+    }
+
+    /// Replace the live Home Assistant adapter (e.g. after switching HA URL or credentials from the
+    /// Companion app), atomically bumping `home_config_generation` and `home_action_version` while
+    /// holding the `home` and `home_cache` locks so neither a reload worker nor an in-flight listing
+    /// can race across the swap.
+    pub fn replace_home(&self, home: Arc<dyn HomeAdapter>) {
+        {
+            let mut slot = self.home.write().unwrap();
+            *slot = Some(home);
+            {
+                let mut cache = self.home_cache.lock().unwrap();
+                *cache = None;
+                self.home_refresh_failed.store(false, std::sync::atomic::Ordering::Release);
+                self.home_action_version.fetch_add(1, Ordering::AcqRel);
+            }
+            self.home_recent.lock().unwrap().clear();
+            self.home_config_generation.fetch_add(1, Ordering::AcqRel);
+        }
+        self.home_refresh.notify_one();
+    }
+
+    /// Atomically replace the live Home Assistant adapter ONLY if `home_config_generation` still
+    /// matches `expected_gen`, preventing a stale reload worker from overwriting a newer connect.
+    pub fn replace_home_if_generation(&self, expected_gen: u64, home: Arc<dyn HomeAdapter>) -> bool {
+        let mut slot = self.home.write().unwrap();
+        if self.home_config_generation.load(Ordering::Acquire) != expected_gen {
+            return false;
+        }
+        *slot = Some(home);
+        {
+            let mut cache = self.home_cache.lock().unwrap();
+            *cache = None;
+            self.home_refresh_failed.store(false, std::sync::atomic::Ordering::Release);
+            self.home_action_version.fetch_add(1, Ordering::AcqRel);
+        }
+        self.home_recent.lock().unwrap().clear();
+        true
+    }
+
+    /// Detach the live Home Assistant adapter and clear cached entity state, atomically bumping
+    /// `home_config_generation` and `home_action_version` while holding the `home` and `home_cache` locks.
+    pub fn detach_home(&self) {
+        {
+            let mut slot = self.home.write().unwrap();
+            *slot = None;
+            {
+                let mut cache = self.home_cache.lock().unwrap();
+                *cache = None;
+                self.home_refresh_failed.store(false, std::sync::atomic::Ordering::Release);
+                self.home_action_version.fetch_add(1, Ordering::AcqRel);
+            }
+            self.home_recent.lock().unwrap().clear();
+            self.home_config_generation.fetch_add(1, Ordering::AcqRel);
+        }
+        self.home_refresh.notify_one();
+    }
+
+    /// Atomically detach the live Home Assistant adapter ONLY if `home_config_generation` still
+    /// matches `expected_gen`. Does not bump `home_config_generation`.
+    pub fn detach_home_if_generation(&self, expected_gen: u64) -> bool {
+        let mut slot = self.home.write().unwrap();
+        if self.home_config_generation.load(Ordering::Acquire) != expected_gen {
+            return false;
+        }
+        *slot = None;
+        {
+            let mut cache = self.home_cache.lock().unwrap();
+            *cache = None;
+            self.home_refresh_failed.store(false, std::sync::atomic::Ordering::Release);
+            self.home_action_version.fetch_add(1, Ordering::AcqRel);
+        }
+        self.home_recent.lock().unwrap().clear();
+        true
+    }
+
+    pub fn home_config_generation(&self) -> u64 {
+        self.home_config_generation.load(Ordering::Acquire)
+    }
+
+    pub fn bump_home_config_generation(&self) {
+        self.home_config_generation.fetch_add(1, Ordering::AcqRel);
         self.home_refresh.notify_one();
     }
 
@@ -646,6 +744,12 @@ impl RuntimeContext {
     /// `SafetyConfig::ha_entity_metadata` (device class + name) used by the never/confirm gates.
     /// Operator-provided metadata is never overwritten. Failed requests never update the cache.
     fn record_home_entities(&self, entities: &[HomeEntity], action_version: u64) -> Vec<HomeEntity> {
+        let mut cache = self.home_cache.lock().unwrap();
+        // A listing that started before a command, server switch, or disconnect must never
+        // overwrite or refill the cache — even when `cache` is currently `None`.
+        if self.home_action_version.load(Ordering::Acquire) != action_version {
+            return cache.as_ref().map(|(_, current)| current.clone()).unwrap_or_default();
+        }
         self.home_refresh_failed.store(false, std::sync::atomic::Ordering::Release);
         {
             let mut safety = self.safety.lock().unwrap();
@@ -655,13 +759,6 @@ impl RuntimeContext {
                     .entry(ent.entity_id.clone())
                     .or_insert_with(|| (ent.device_class.clone(), ent.friendly_name.clone()));
             }
-        }
-        let mut cache = self.home_cache.lock().unwrap();
-        // A listing that started before a completed command cannot roll its readback back.
-        if let Some((_, current)) = cache.as_ref()
-            && self.home_action_version.load(Ordering::Acquire) != action_version
-        {
-            return current.clone();
         }
         *cache = Some((Instant::now(), entities.to_vec()));
         entities.to_vec()
@@ -737,8 +834,11 @@ impl RuntimeContext {
         }
     }
 
-    fn refresh_home_entities(&self, home: &dyn HomeAdapter) -> Result<Vec<HomeEntity>, String> {
-        let action_version = self.home_action_version.load(Ordering::Acquire);
+    fn refresh_home_entities_at_version(
+        &self,
+        home: &dyn HomeAdapter,
+        action_version: u64,
+    ) -> Result<Vec<HomeEntity>, String> {
         let mut entities = home.try_list_entities()?;
         home.enrich_areas_in_place(&mut entities);
         Ok(self.record_home_entities(&entities, action_version))
@@ -748,7 +848,7 @@ impl RuntimeContext {
     /// blocking fetch bounded by the adapter timeout, falling back to the stale cache when the
     /// fetch fails. Empty when Home Integration is not configured.
     pub fn home_entities_cached(&self, max_age: Duration) -> Vec<HomeEntity> {
-        let Some(home) = self.home_adapter() else {
+        let Some((home, action_version)) = self.home_adapter_with_version() else {
             return Vec::new();
         };
         if let Some((at, ents)) = self.home_cache.lock().unwrap().as_ref()
@@ -756,12 +856,22 @@ impl RuntimeContext {
         {
             return ents.clone();
         }
-        match self.refresh_home_entities(home.as_ref()) {
+        match self.refresh_home_entities_at_version(home.as_ref(), action_version) {
             Ok(fresh) => fresh,
             Err(error) => {
-                self.home_refresh_failed.store(true, std::sync::atomic::Ordering::Release);
+                let cached = {
+                    let cache = self.home_cache.lock().unwrap();
+                    if self.home_action_version.load(Ordering::Acquire) == action_version {
+                        self.home_refresh_failed
+                            .store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    cache
+                        .as_ref()
+                        .map(|(_, entities)| entities.clone())
+                        .unwrap_or_default()
+                };
                 tracing::warn!(%error, "Home Assistant entity refresh failed");
-                self.cached_home_entities()
+                cached
             }
         }
     }
@@ -1356,6 +1466,8 @@ impl QuackRuntime {
             home: std::sync::RwLock::new(cfg.home_adapter),
             home_refresh: tokio::sync::Notify::new(),
             home_refresh_failed: std::sync::atomic::AtomicBool::new(false),
+            home_config_generation: AtomicU64::new(0),
+            allow_loopback_http: cfg.allow_loopback_link_http,
             safety,
             sessions,
             traces,
@@ -8689,12 +8801,12 @@ fn register_home_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
             move |_tctx, _args| {
                 let c = c.clone();
                 async move {
-                    let home = c
-                        .home_adapter()
+                    let (home, action_version) = c
+                        .home_adapter_with_version()
                         .ok_or_else(|| tool_err("Home Integration not configured"))?;
                     let ctx = c.clone();
                     let entities = tokio::task::spawn_blocking(move || {
-                        let all = ctx.refresh_home_entities(home.as_ref())?;
+                        let all = ctx.refresh_home_entities_at_version(home.as_ref(), action_version)?;
                         Ok::<_, String>(ctx.voice_visible_home_entities(all))
                     })
                     .await

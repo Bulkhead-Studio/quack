@@ -33,9 +33,7 @@ pub struct AvahiPublisher {
 }
 
 impl AvahiPublisher {
-    /// Spawn `avahi-publish-service --no-fail <friendly_name> _quack._tcp <port> v=1 path=/ host=<fqdn>`
-    /// directly via argv (zero shell interpolation). Silently skips if unavailable.
-    pub fn spawn(friendly_name: &str, port: u16, mdns_hostname: &str) -> Self {
+    fn build_args(friendly_name: &str, port: u16, mdns_hostname: &str, unit_id: &str) -> Vec<String> {
         let clean_name: String = friendly_name
             .chars()
             .filter(|c| !c.is_control())
@@ -52,21 +50,35 @@ impl AvahiPublisher {
             .filter(|c| !c.is_control())
             .collect();
         let fqdn = mdns_fqdn(&clean_host);
-        let port_str = port.to_string();
-        let host_txt = format!("host={fqdn}");
+        let clean_unit_id: String = unit_id
+            .chars()
+            .filter(|c| !c.is_control() && !c.is_whitespace())
+            .collect();
+        let mut args = vec![
+            "--no-fail".to_string(),
+            service_name.clone(),
+            "_quack._tcp".to_string(),
+            port.to_string(),
+            "v=1".to_string(),
+            "path=/".to_string(),
+            format!("host={fqdn}"),
+            format!("name={service_name}"),
+        ];
+        if !clean_unit_id.is_empty() {
+            args.push(format!("unit_id={clean_unit_id}"));
+        }
+        args
+    }
+
+    /// Spawn `avahi-publish-service --no-fail <friendly_name> _quack._tcp <port> v=1 path=/ host=<fqdn> name=<friendly_name> unit_id=<unit_id>`
+    /// directly via argv (zero shell interpolation). Silently skips if unavailable.
+    pub fn spawn(friendly_name: &str, port: u16, mdns_hostname: &str, unit_id: &str) -> Self {
+        let args = Self::build_args(friendly_name, port, mdns_hostname, unit_id);
 
         let mut cmd = Command::new("avahi-publish-service");
         crate::airplay::apply_safe_subprocess_env(&mut cmd, &[]);
         let child = cmd
-            .args([
-                "--no-fail",
-                &service_name,
-                "_quack._tcp",
-                &port_str,
-                "v=1",
-                "path=/",
-                &host_txt,
-            ])
+            .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -208,13 +220,13 @@ impl CompanionUiState {
         }
         let address = self.address_for_snapshot(snap);
         let status = if snap.pending_request.is_some() {
-            "Confirm pairing code on this screen".to_string()
+            "Match the 6-digit code in the Quack app".to_string()
         } else if let Some(ref err) = self.last_qr_failed {
             format!("QR unavailable: {err}")
         } else if snap.paired_count > 0 {
-            "Paired · Scan to add another phone".to_string()
+            "Paired · Open Quack on another iPhone to add it".to_string()
         } else {
-            "Scan with your phone to pair".to_string()
+            "Open Quack on your iPhone on the same Wi-Fi".to_string()
         };
         (address, status, self.last_qr_image.clone())
     }
@@ -558,7 +570,13 @@ mod tests {
 
     #[test]
     fn avahi_publisher_handles_missing_binary_gracefully() {
-        let publisher = AvahiPublisher::spawn("Kitchen\nTest", 8080, "kitchen");
+        let args = AvahiPublisher::build_args("Kitchen\nTest", 8080, "kitchen", "unit-abc123\n");
+        assert!(args.iter().any(|a| a == "name=KitchenTest"));
+        assert!(args.iter().any(|a| a == "unit_id=unit-abc123"));
+        assert!(args.iter().any(|a| a == "v=1"));
+        assert!(args.iter().any(|a| a == "path=/"));
+
+        let publisher = AvahiPublisher::spawn("Kitchen\nTest", 8080, "kitchen", "unit-abc123");
         // Drop must never panic whether avahi-publish-service is installed or not.
         let _active = publisher.is_active();
         drop(publisher);

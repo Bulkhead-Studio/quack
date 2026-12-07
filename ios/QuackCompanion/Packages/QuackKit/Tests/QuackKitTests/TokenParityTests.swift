@@ -95,6 +95,7 @@ struct TokenParityTests {
         #expect(info["UILaunchScreen"] != nil, "UILaunchScreen missing — app would run letterboxed in legacy mode")
         let bonjour = try #require(info["NSBonjourServices"] as? [String])
         #expect(bonjour.contains("_quack._tcp"))
+        #expect(bonjour.contains("_home-assistant._tcp"))
         #expect((info["ITSAppUsesNonExemptEncryption"] as? Bool) == false)
 
         let urlTypes = try #require(info["CFBundleURLTypes"] as? [[String: Any]])

@@ -1188,6 +1188,7 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
     in property <int> hidden-count: 0;
     in property <bool> syncing: false;
     in-out property <bool> qr-open: false;
+    property <bool> add-photos-show-qr: false;
     in property <image> qr-image;
     in property <string> qr-status: "Waiting for link from phone…";
     in property <bool> still: Feedback.reduced-motion;
@@ -2017,6 +2018,7 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
         TouchArea {
             clicked => {
                 Feedback.back();
+                root.add-photos-show-qr = false;
                 root.qr-open = false;
                 root.stop-qr-link();
             }
@@ -2046,7 +2048,60 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                 color: Theme.ink-white;
             }
 
-            Rectangle {
+            if !root.add-photos-show-qr: Rectangle {
+                x: root.portrait ? (parent.width - 220px) / 2 : 36px;
+                y: 86px;
+                width: 220px;
+                height: 220px;
+                border-radius: Grid.tile-radius;
+                background: Theme.raised-bg;
+                border-width: 1px;
+                border-color: Theme.track-border;
+
+                Rectangle {
+                    x: (parent.width - 68px) / 2;
+                    y: 36px;
+                    width: 68px;
+                    height: 68px;
+                    border-radius: Grid.plate-radius;
+                    background: Theme.panel-alt;
+                    border-width: 1px;
+                    border-color: Theme.rule-top;
+
+                    Icon {
+                        x: 16px;
+                        y: 16px;
+                        width: 36px;
+                        height: 36px;
+                        source: Icons.cellphone-28;
+                        color: Theme.butter;
+                    }
+                }
+
+                Text {
+                    x: 16px;
+                    y: 120px;
+                    width: parent.width - 32px;
+                    text: "Quack iPhone App";
+                    font-size: 18px;
+                    font-weight: 700;
+                    color: Theme.ink-white;
+                    horizontal-alignment: center;
+                }
+
+                Text {
+                    x: 16px;
+                    y: 148px;
+                    width: parent.width - 32px;
+                    text: "Sync albums directly · No QR needed";
+                    font-size: 13px;
+                    color: Theme.idle-ink;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+            }
+
+            if root.add-photos-show-qr: Rectangle {
                 x: root.portrait ? (parent.width - 220px) / 2 : 36px;
                 y: 86px;
                 width: 220px;
@@ -2091,12 +2146,13 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                         y: 4px;
                         width: 28px;
                         height: 28px;
-                        border-radius: 14px;
+                        border-radius: Grid.track-radius;
                         background: Theme.raised-bg;
                         Text {
                             width: parent.width;
                             height: parent.height;
                             text: "1";
+                            font-family: "DM Sans Tnum";
                             font-size: 14px;
                             font-weight: 700;
                             color: Theme.ink-white;
@@ -2108,7 +2164,9 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                         x: 42px;
                         y: 4px;
                         width: parent.width - 42px;
-                        text: "Copy a shared album link (iCloud, Google Photos, or feed)";
+                        text: root.add-photos-show-qr
+                            ? "Copy a shared album link (iCloud, Google Photos, or feed)"
+                            : "Open the Quack app on your iPhone";
                         font-size: 20px;
                         color: Theme.ink-white;
                         wrap: word-wrap;
@@ -2125,12 +2183,13 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                         y: 4px;
                         width: 28px;
                         height: 28px;
-                        border-radius: 14px;
+                        border-radius: Grid.track-radius;
                         background: Theme.raised-bg;
                         Text {
                             width: parent.width;
                             height: parent.height;
                             text: "2";
+                            font-family: "DM Sans Tnum";
                             font-size: 14px;
                             font-weight: 700;
                             color: Theme.ink-white;
@@ -2142,7 +2201,9 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                         x: 42px;
                         y: 4px;
                         width: parent.width - 42px;
-                        text: "Scan this QR code on your phone over Wi-Fi";
+                        text: root.add-photos-show-qr
+                            ? "Scan this QR code on your phone over Wi-Fi"
+                            : "Open Photos and pick an Apple Photos album";
                         font-size: 20px;
                         color: Theme.ink-white;
                         wrap: word-wrap;
@@ -2159,12 +2220,13 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                         y: 4px;
                         width: 28px;
                         height: 28px;
-                        border-radius: 14px;
+                        border-radius: Grid.track-radius;
                         background: Theme.raised-bg;
                         Text {
                             width: parent.width;
                             height: parent.height;
                             text: "3";
+                            font-family: "DM Sans Tnum";
                             font-size: 14px;
                             font-weight: 700;
                             color: Theme.ink-white;
@@ -2176,7 +2238,9 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                         x: 42px;
                         y: 4px;
                         width: parent.width - 42px;
-                        text: "Pick the provider, name it, and paste the link";
+                        text: root.add-photos-show-qr
+                            ? "Pick the provider, name it, and paste the link"
+                            : "Or paste any iCloud or Google Photos shared link";
                         font-size: 20px;
                         color: Theme.ink-white;
                         wrap: word-wrap;
@@ -2194,7 +2258,40 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                 }
 
                 Rectangle {
-                    x: root.portrait ? (parent.width - 160px) / 2 : parent.width - 160px;
+                    x: 0px;
+                    y: parent.height - 56px;
+                    width: 168px;
+                    height: 52px;
+                    border-radius: Grid.track-radius;
+                    transform-scale: qr-fallback-touch.pressed ? 0.96 : 1.0;
+                    background: qr-fallback-touch.pressed ? Theme.panel-alt : Theme.raised-bg;
+                    border-width: 1px;
+                    border-color: Theme.track-border;
+                    animate transform-scale { duration: root.is-still ? 0ms : Motion.press-ms; easing: ease-out; }
+
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: root.add-photos-show-qr ? "iPhone App" : "Show Browser QR";
+                        font-size: 16px;
+                        font-weight: 600;
+                        color: Theme.ink-white;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    qr-fallback-touch := TouchArea {
+                        accessible-role: button;
+                        accessible-label: root.add-photos-show-qr ? "Back to iPhone App" : "Show Browser QR";
+                        clicked => {
+                            Feedback.tap();
+                            root.add-photos-show-qr = !root.add-photos-show-qr;
+                        }
+                    }
+                }
+
+                Rectangle {
+                    x: parent.width - 160px;
                     y: parent.height - 56px;
                     width: 160px;
                     height: 52px;
@@ -2219,6 +2316,7 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                         accessible-label: "Done";
                         clicked => {
                             Feedback.back();
+                            root.add-photos-show-qr = false;
                             root.qr-open = false;
                             root.stop-qr-link();
                         }

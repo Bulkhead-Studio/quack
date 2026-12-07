@@ -140,7 +140,7 @@ fn run(cfg: HubConfig, tx: Sender<HubMsg>, cmds: Receiver<HubCmd>, stop: fn() ->
             return;
         }
         // Checked again every minute: a link made on the screen is picked up by itself.
-        let token = match cfg.auth.access_token() {
+        let token = match cfg.auth.access_token_for_origin(&cfg.url) {
             Ok(t) => t,
             Err(e) => {
                 log::debug!("cards: {e}");

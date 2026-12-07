@@ -292,6 +292,20 @@ public protocol QuackAPIClientProtocol: Sendable {
     func generateBackupPullToken(baseURL: URL, bearerToken: String) async throws -> PullTokenResponse
     func downloadLatestBackup(baseURL: URL, bearerToken: String, includePacks: Bool) async throws -> Data
     func restoreBackup(baseURL: URL, bearerToken: String, archiveData: Data, recoveryKey: String) async throws -> BackupRestoreResponse
+    func fetchHomeAssistantStatus(baseURL: URL, bearerToken: String) async throws -> HomeAssistantStatusSnapshot
+    func startHomeAssistantOAuth(
+        baseURL: URL,
+        bearerToken: String,
+        hassURL: String,
+        redirectURI: String
+    ) async throws -> HAOAuthStartResponse
+    func connectHomeAssistantToken(
+        baseURL: URL,
+        bearerToken: String,
+        hassURL: String,
+        token: String
+    ) async throws -> HomeAssistantStatusSnapshot
+    func disconnectHomeAssistant(baseURL: URL, bearerToken: String) async throws -> HomeAssistantStatusSnapshot
 }
 
 public actor QuackAPIClient: QuackAPIClientProtocol {
@@ -559,6 +573,77 @@ public actor QuackAPIClient: QuackAPIClientProtocol {
             bearerToken: bearerToken,
             body: Payload(provider: provider, state: state, code: code)
         )
+    }
+
+    // MARK: - Home Assistant
+
+    public func fetchHomeAssistantStatus(
+        baseURL: URL,
+        bearerToken: String
+    ) async throws -> HomeAssistantStatusSnapshot {
+        try await sendJSON(
+            method: "GET",
+            url: try endpoint(baseURL, path: "api/ha/status"),
+            bearerToken: bearerToken,
+            body: Optional<EmptyPayload>.none
+        )
+    }
+
+    public func startHomeAssistantOAuth(
+        baseURL: URL,
+        bearerToken: String,
+        hassURL: String,
+        redirectURI: String = "quack://ha/callback"
+    ) async throws -> HAOAuthStartResponse {
+        struct Payload: Encodable {
+            let hass_url: String
+            let redirect_uri: String
+        }
+        return try await sendJSON(
+            method: "POST",
+            url: try endpoint(baseURL, path: "api/ha/oauth/start"),
+            bearerToken: bearerToken,
+            body: Payload(hass_url: hassURL, redirect_uri: redirectURI)
+        )
+    }
+
+    public func connectHomeAssistantToken(
+        baseURL: URL,
+        bearerToken: String,
+        hassURL: String,
+        token: String
+    ) async throws -> HomeAssistantStatusSnapshot {
+        struct Payload: Encodable {
+            let hass_url: String
+            let token: String
+        }
+        struct Wrapper: Decodable {
+            let home_assistant: HomeAssistantStatusSnapshot
+        }
+        let resp: Wrapper = try await sendJSON(
+            method: "POST",
+            url: try endpoint(baseURL, path: "api/ha/connect"),
+            bearerToken: bearerToken,
+            body: Payload(hass_url: hassURL, token: token),
+            timeout: 20
+        )
+        return resp.home_assistant
+    }
+
+    public func disconnectHomeAssistant(
+        baseURL: URL,
+        bearerToken: String
+    ) async throws -> HomeAssistantStatusSnapshot {
+        struct Wrapper: Decodable {
+            let home_assistant: HomeAssistantStatusSnapshot
+        }
+        let resp: Wrapper = try await sendJSON(
+            method: "POST",
+            url: try endpoint(baseURL, path: "api/ha/disconnect"),
+            bearerToken: bearerToken,
+            body: EmptyPayload()
+        )
+        return resp.home_assistant
     }
 
     // MARK: - Voice Memory & Paired Devices

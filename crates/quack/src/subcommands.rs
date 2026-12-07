@@ -280,7 +280,7 @@ pub fn ha_setup(cfg: &Config, action: &str) -> Result<(), String> {
     let auth = std::sync::Arc::new(cfg.ha_auth());
     let sc = cfg.setup_config(auth.clone());
     let url = &cfg.home_assistant.url;
-    let token = auth.access_token().map_err(|e| e.to_string())?;
+    let token = auth.access_token_for_origin(url).map_err(|e| e.to_string())?;
     let mut api = setup::HaApi::connect(url, &token)?;
     let st = setup::State::load(&sc.state_file);
     match action {

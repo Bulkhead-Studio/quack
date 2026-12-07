@@ -96,9 +96,9 @@ pub fn load(path: &Path) -> io::Result<Option<Tokens>> {
 
 static AUTH_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Writes the tokens atomically, mode 600. Run as root (`home-companion web-login` from the helper's unit),
-/// the file is given to the owner of its directory, so the body can still read it.
-pub fn save(path: &Path, t: &Tokens) -> io::Result<()> {
+/// Writes the tokens atomically, mode 600, without modifying `ha-disabled` (used by background
+/// token refreshes so a refresh can never clear an explicit user disconnect).
+fn save_refreshed(path: &Path, t: &Tokens) -> io::Result<()> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
@@ -138,6 +138,20 @@ pub fn save(path: &Path, t: &Tokens) -> io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     res
+}
+
+/// Writes the tokens atomically, mode 600, and clears any prior `ha-disabled` disconnect marker
+/// for an explicit user-initiated link. Run as root (`home-companion web-login` from the helper's
+/// unit), the file is given to the owner of its directory, so the body can still read it.
+pub fn save(path: &Path, t: &Tokens) -> io::Result<()> {
+    let _g = quack_agent::home_ha::lock_ha_auth_file(path)?;
+    save_refreshed(path, t)?;
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let _ = std::fs::remove_file(dir.join(quack_agent::home_ha::HA_DISABLED_FILE));
+    Ok(())
 }
 
 /// Percent-encoding of a query or form value (everything but RFC 3986's unreserved characters).
@@ -245,10 +259,19 @@ pub fn http_bytes(
     } else {
         format!("{}:{}", ep.host, ep.port)
     };
-    let addr = (ep.host.as_str(), ep.port)
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no address"))?;
+    let resolved: Vec<_> = (ep.host.as_str(), ep.port).to_socket_addrs()?.collect();
+    if resolved.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "no address"));
+    }
+    let allow_loopback = cfg!(test);
+    for candidate in &resolved {
+        if let Err(msg) =
+            quack_agent::home_ha::validate_ha_resolved_ip(candidate.ip(), true, allow_loopback)
+        {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, msg));
+        }
+    }
+    let addr = resolved[0];
     let mut s = TcpStream::connect_timeout(&addr, timeout.min(TIMEOUT))?;
     s.set_read_timeout(Some(timeout))?;
     s.set_write_timeout(Some(timeout))?;
@@ -383,6 +406,31 @@ pub fn exchange_code(url: &str, client_id: &str, code: &str) -> Result<Tokens, T
 
 /// A new access token for the same refresh token.
 pub fn refresh(url: &str, t: &Tokens) -> Result<Tokens, TokenError> {
+    if t.refresh_token.trim().is_empty() {
+        return Err(TokenError::Refused(
+            "Home Assistant access token has no refresh token".into(),
+        ));
+    }
+    if url.trim().to_ascii_lowercase().starts_with("https://") {
+        return quack_agent::home_ha::refresh_ha_oauth_token_sync(
+            url,
+            &t.client_id,
+            &t.refresh_token,
+            TIMEOUT,
+            false,
+        )
+        .map(|n| Tokens {
+            hass_url: n.hass_url,
+            client_id: n.client_id,
+            access_token: n.access_token,
+            refresh_token: n.refresh_token,
+            expires_at: n.expires_at,
+        })
+        .map_err(|e| match e {
+            quack_agent::home_ha::HaOAuthError::Refused(msg) => TokenError::Refused(msg),
+            quack_agent::home_ha::HaOAuthError::Unreachable(msg) => TokenError::Unreachable(msg),
+        });
+    }
     let r = post_form(
         url,
         "/auth/token",
@@ -397,6 +445,18 @@ pub fn refresh(url: &str, t: &Tokens) -> Result<Tokens, TokenError> {
 
 /// Ends the link in Home Assistant too (the session disappears from the user's profile).
 pub fn revoke(url: &str, t: &Tokens) -> io::Result<()> {
+    if t.refresh_token.trim().is_empty() {
+        return Ok(());
+    }
+    if url.trim().to_ascii_lowercase().starts_with("https://") {
+        return quack_agent::home_ha::revoke_ha_oauth_token_sync(
+            url,
+            &t.refresh_token,
+            TIMEOUT,
+            false,
+        )
+        .map_err(io::Error::other);
+    }
     post_form(url, "/auth/revoke", &[("token", &t.refresh_token)]).map(|_| ())
 }
 
@@ -438,42 +498,173 @@ impl Auth {
 
     /// The linked tokens, refreshed if they expire within a minute; `Ok(None)` when not linked.
     pub fn linked_tokens(&self) -> Result<Option<Tokens>, TokenError> {
-        self.linked_tokens_inner(false)
+        self.linked_tokens_inner(false, None)
+    }
+
+    /// Like [`Self::linked_tokens`], but refuses to return credentials if `ha-auth.json` targets
+    /// a different Home Assistant origin or was disconnected.
+    pub fn linked_tokens_for_origin(
+        &self,
+        expected_origin: &str,
+    ) -> Result<Option<Tokens>, TokenError> {
+        self.linked_tokens_inner(false, Some(expected_origin))
     }
 
     pub fn force_refresh(&self) -> Result<String, TokenError> {
-        self.linked_tokens_inner(true)?
+        self.linked_tokens_inner(true, None)?
             .map(|tokens| tokens.access_token)
             .ok_or_else(|| TokenError::Missing("Home Assistant OAuth is not linked".into()))
     }
 
-    fn linked_tokens_inner(&self, force: bool) -> Result<Option<Tokens>, TokenError> {
+    /// Force-refresh linked OAuth tokens ONLY if `ha-auth.json` still targets `expected_origin`.
+    pub fn force_refresh_for_origin(&self, expected_origin: &str) -> Result<String, TokenError> {
+        self.linked_tokens_inner(true, Some(expected_origin))?
+            .map(|tokens| tokens.access_token)
+            .ok_or_else(|| TokenError::Missing("Home Assistant OAuth is not linked".into()))
+    }
+
+    fn disabled_path(&self) -> PathBuf {
+        self.auth_file
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(quack_agent::home_ha::HA_DISABLED_FILE)
+    }
+
+    fn canonical_origin(raw: &str) -> Option<(String, String, u16)> {
+        let trimmed = raw.trim();
+        let (scheme, rest) = trimmed.split_once("://")?;
+        let norm_scheme = match scheme.to_ascii_lowercase().as_str() {
+            "http" | "ws" => "http",
+            "https" | "wss" => "https",
+            _ => return None,
+        };
+        let authority = rest.split(['/', '?', '#']).next()?;
+        if authority.is_empty() || authority.contains('@') {
+            return None;
+        }
+        let default_port = if norm_scheme == "https" { 443u16 } else { 80u16 };
+        let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+            let (v6, after_close) = after_open.split_once(']')?;
+            let port = match after_close {
+                "" => default_port,
+                p => p.strip_prefix(':')?.parse::<u16>().ok()?,
+            };
+            (v6.to_ascii_lowercase(), port)
+        } else if let Some((h, p)) = authority.rsplit_once(':') {
+            (h.to_ascii_lowercase(), p.parse::<u16>().ok()?)
+        } else {
+            (authority.to_ascii_lowercase(), default_port)
+        };
+        if host.is_empty() {
+            return None;
+        }
+        Some((norm_scheme.to_string(), host, port))
+    }
+
+    fn matches_origin(actual: &str, expected: &str) -> bool {
+        match (Self::canonical_origin(actual), Self::canonical_origin(expected)) {
+            (Some(a), Some(b)) => a == b,
+            _ => actual
+                .trim()
+                .trim_end_matches('/')
+                .eq_ignore_ascii_case(expected.trim().trim_end_matches('/')),
+        }
+    }
+
+    fn same_token_record(a: &Tokens, b: &Tokens) -> bool {
+        a.hass_url == b.hass_url
+            && a.client_id == b.client_id
+            && a.expires_at == b.expires_at
+            && quack_agent::security::constant_time_eq(
+                a.access_token.as_bytes(),
+                b.access_token.as_bytes(),
+            )
+            && quack_agent::security::constant_time_eq(
+                a.refresh_token.as_bytes(),
+                b.refresh_token.as_bytes(),
+            )
+    }
+
+    fn linked_tokens_inner(
+        &self,
+        force: bool,
+        expected_origin: Option<&str>,
+    ) -> Result<Option<Tokens>, TokenError> {
         let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let t = match load(&self.auth_file) {
-            Ok(Some(t)) => t,
-            Ok(None) => return Ok(None),
-            Err(e) => {
-                return Err(TokenError::Missing(format!(
-                    "{}: {e}",
-                    self.auth_file.display()
-                )));
+        let t = {
+            let _file_g = quack_agent::home_ha::lock_ha_auth_file(&self.auth_file)
+                .map_err(|e| TokenError::Missing(format!("lock {}: {e}", self.auth_file.display())))?;
+            if self.disabled_path().exists() {
+                return Err(TokenError::Missing(
+                    "Home Assistant was disconnected".into(),
+                ));
+            }
+            match load(&self.auth_file) {
+                Ok(Some(t)) => t,
+                Ok(None) => return Ok(None),
+                Err(e) => {
+                    return Err(TokenError::Missing(format!(
+                        "{}: {e}",
+                        self.auth_file.display()
+                    )));
+                }
             }
         };
+        if let Some(expected) = expected_origin
+            && !t.hass_url.trim().is_empty()
+            && !Self::matches_origin(&t.hass_url, expected)
+        {
+            return Err(TokenError::Refused(
+                "Home Assistant destination changed; refusing to send token to previous host".into(),
+            ));
+        }
+        if t.refresh_token.trim().is_empty() {
+            // Long-Lived Access Token saved via Companion app: never expires via OAuth margin and
+            // must not send an empty refresh_token to `/auth/token`.
+            return if force {
+                Err(TokenError::Refused(
+                    "Home Assistant access token has no refresh token".into(),
+                ))
+            } else {
+                Ok(Some(t))
+            };
+        }
         if !force && t.expires_at > now_secs() + MARGIN {
             return Ok(Some(t));
         }
         match refresh(self.token_origin(&t), &t) {
             Ok(n) => {
-                if let Err(e) = save(&self.auth_file, &n) {
-                    log::warn!(event = "ha_auth"; "{}: {e}", self.auth_file.display());
+                // Re-acquire the cross-process HA auth file lock so Companion connect/disconnect
+                // or `quack web-login` cannot interleave between our disk check and atomic save.
+                let _file_g = quack_agent::home_ha::lock_ha_auth_file(&self.auth_file)
+                    .map_err(|e| TokenError::Missing(format!("lock {}: {e}", self.auth_file.display())))?;
+                if self.disabled_path().exists() {
+                    return Err(TokenError::Missing(
+                        "Home Assistant was disconnected during refresh".into(),
+                    ));
                 }
-                log::debug!("Home Assistant: access token refreshed");
-                Ok(Some(n))
+                match load(&self.auth_file) {
+                    Ok(Some(current)) if Self::same_token_record(&current, &t) => {
+                        if let Err(e) = save_refreshed(&self.auth_file, &n) {
+                            log::warn!(event = "ha_auth"; "{}: {e}", self.auth_file.display());
+                        }
+                        log::debug!("Home Assistant: access token refreshed");
+                        Ok(Some(n))
+                    }
+                    _ => Err(TokenError::Refused(
+                        "Home Assistant credentials changed during refresh".into(),
+                    )),
+                }
             }
             Err(TokenError::Refused(why)) => {
-                // Revoked in Home Assistant (or another Home Assistant): the link is over.
+                // Only remove the file under the cross-process file lock if it still holds the exact refused token record.
                 log::warn!(event = "ha_auth"; "Home Assistant: link refused ({why}): not linked any more");
-                let _ = std::fs::remove_file(&self.auth_file);
+                if let Ok(_file_g) = quack_agent::home_ha::lock_ha_auth_file(&self.auth_file)
+                    && let Ok(Some(current)) = load(&self.auth_file)
+                    && Self::same_token_record(&current, &t)
+                {
+                    let _ = std::fs::remove_file(&self.auth_file);
+                }
                 Err(TokenError::Refused(why))
             }
             Err(e) => Err(e),
@@ -482,8 +673,31 @@ impl Auth {
 
     /// A valid access token: the linked one (refreshed when needed), else the token file's.
     pub fn access_token(&self) -> Result<String, TokenError> {
-        if let Some(t) = self.linked_tokens()? {
+        self.access_token_inner(None)
+    }
+
+    /// Like [`Self::access_token`], but refuses to return credentials if `ha-auth.json` was
+    /// switched to a different `hass_url` or disconnected after the caller's adapter was created.
+    pub fn access_token_for_origin(&self, expected_origin: &str) -> Result<String, TokenError> {
+        self.access_token_inner(Some(expected_origin))
+    }
+
+    fn access_token_inner(&self, expected_origin: Option<&str>) -> Result<String, TokenError> {
+        if self.disabled_path().exists() {
+            return Err(TokenError::Missing(
+                "Home Assistant was disconnected".into(),
+            ));
+        }
+        if let Some(t) = self.linked_tokens_inner(false, expected_origin)? {
             return Ok(t.access_token);
+        }
+        if let Some(expected) = expected_origin
+            && !self.url.trim().is_empty()
+            && !Self::matches_origin(&self.url, expected)
+        {
+            return Err(TokenError::Refused(
+                "Home Assistant destination changed".into(),
+            ));
         }
         match std::fs::read_to_string(&self.token_file) {
             Ok(t) if !t.trim().is_empty() => Ok(t.trim().to_string()),
@@ -499,7 +713,7 @@ impl Auth {
     }
 
     fn token_origin<'a>(&'a self, tokens: &'a Tokens) -> &'a str {
-        if self.url.trim().is_empty() {
+        if !tokens.hass_url.trim().is_empty() {
             &tokens.hass_url
         } else {
             &self.url
@@ -509,12 +723,19 @@ impl Auth {
     /// Settings → Home Assistant → unlink: revoked in Home Assistant (best effort), file removed.
     pub fn unlink(&self) {
         let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Ok(Some(t)) = load(&self.auth_file)
+        let prev = {
+            let Ok(_file_g) = quack_agent::home_ha::lock_ha_auth_file(&self.auth_file) else {
+                return;
+            };
+            let prev = load(&self.auth_file).ok().flatten();
+            let _ = std::fs::remove_file(&self.auth_file);
+            prev
+        };
+        if let Some(t) = prev
             && let Err(e) = revoke(self.token_origin(&t), &t)
         {
             log::warn!(event = "ha_auth"; "Home Assistant: revoke: {e}");
         }
-        let _ = std::fs::remove_file(&self.auth_file);
     }
 }
 
@@ -698,12 +919,62 @@ pub(crate) mod tests {
             0o600
         );
         assert_eq!(load(&p).unwrap(), Some(t));
-        let entries: Vec<_> = std::fs::read_dir(&d)
+        let mut entries: Vec<_> = std::fs::read_dir(&d)
             .unwrap()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(entries, vec![AUTH_FILE.to_string()]);
+        entries.sort();
+        let mut expected = vec![
+            AUTH_FILE.to_string(),
+            quack_agent::home_ha::HA_AUTH_LOCK_FILE.to_string(),
+        ];
+        expected.sort();
+        assert_eq!(entries, expected);
+        assert_eq!(
+            std::fs::metadata(d.join(quack_agent::home_ha::HA_AUTH_LOCK_FILE))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn linked_llat_returns_token_and_never_deletes_on_force_refresh() {
+        let d = tmpdir("llat");
+        let t = Tokens {
+            hass_url: "https://ha.example".into(),
+            client_id: String::new(),
+            access_token: "llat-static-123".into(),
+            refresh_token: String::new(),
+            expires_at: 0,
+        };
+        save(&d.join(AUTH_FILE), &t).unwrap();
+        let auth = Auth::new("", &d.join("missing-token"), &d);
+        assert_eq!(auth.access_token().unwrap(), "llat-static-123");
+        assert_eq!(auth.access_token_for_origin("https://ha.example").unwrap(), "llat-static-123");
+        assert_eq!(
+            auth.access_token_for_origin("wss://ha.example:443/api/websocket").unwrap(),
+            "llat-static-123"
+        );
+        assert_eq!(
+            auth.access_token_for_origin("https://ha.example/api/websocket").unwrap(),
+            "llat-static-123"
+        );
+        assert!(
+            matches!(
+                auth.access_token_for_origin("https://other.ha.example"),
+                Err(TokenError::Refused(_))
+            ),
+            "token bound to ha.example must never be returned for a different HA origin"
+        );
+        assert!(matches!(auth.force_refresh(), Err(TokenError::Refused(_))));
+        assert!(auth.is_linked(), "LLAT file must not be deleted on force_refresh");
+        auth.unlink();
+        assert!(!auth.is_linked());
         let _ = std::fs::remove_dir_all(&d);
     }
 }

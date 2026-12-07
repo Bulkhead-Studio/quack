@@ -14,6 +14,7 @@ import UIKit
 final class FlockCoordinator {
     let unitStore: UnitStore
     let discovery: BonjourFlockDiscovery
+    let haDiscovery: HomeAssistantDiscovery
     let apiClient: any QuackAPIClientProtocol
     let isDemoMode: Bool
 
@@ -39,6 +40,7 @@ final class FlockCoordinator {
         self.unitStore = unitStore
         self.apiClient = apiClient
         self.discovery = BonjourFlockDiscovery(apiClient: apiClient)
+        self.haDiscovery = HomeAssistantDiscovery()
         self.isDemoMode = isDemoMode
     }
 
@@ -56,6 +58,7 @@ final class FlockCoordinator {
         let api = DemoQuackAPIClient(paletteOverride: palette)
         let coordinator = FlockCoordinator(unitStore: store, apiClient: api, isDemoMode: true)
         coordinator.discovery.injectDemoUnits(DemoFlockData.discoveredUnits)
+        coordinator.haDiscovery.injectDemoServers(DemoFlockData.discoveredHomeAssistantServers)
         coordinator.statesByUnitId[DemoFlockData.kitchenUnitId] = DemoFlockData.makeState(
             for: DemoFlockData.kitchenUnitId,
             paletteOverride: palette
@@ -563,6 +566,102 @@ final class FlockCoordinator {
             await refreshUnit(unit, includeSecondary: false)
         } catch OAuthSessionError.cancelled {
             return
+        } catch {
+            handleError(error, for: unit.id)
+        }
+    }
+
+    // MARK: - Home Assistant Integration
+
+    func startHomeAssistantDiscovery() {
+        if !isDemoMode {
+            haDiscovery.start()
+        }
+    }
+
+    func stopHomeAssistantDiscovery() {
+        if !isDemoMode {
+            haDiscovery.stop()
+        }
+    }
+
+    func runHomeAssistantOAuth(unit: SavedUnit, hassURL: String) async -> Bool {
+        let normalizedURL: URL
+        do {
+            normalizedURL = try OAuthValidator.normalizeHomeAssistantBaseURL(hassURL)
+        } catch {
+            errorMessage = "Enter a valid Home Assistant URL (http:// on home Wi-Fi or https:// remotely)."
+            return false
+        }
+
+        if isDemoMode {
+            statusNotice = "Connected \(unit.friendlyName) to Home Assistant via Safari."
+            return true
+        }
+
+        guard let ctx = connectionContext(for: unit) else { return false }
+        do {
+            let started = try await apiClient.startHomeAssistantOAuth(
+                baseURL: ctx.baseURL,
+                bearerToken: ctx.token,
+                hassURL: normalizedURL.absoluteString,
+                redirectURI: "quack://ha/callback"
+            )
+            try await oauthBridge.startHomeAssistantOAuth(
+                authorizeURLString: started.authorizeUrl,
+                expectedBaseURL: normalizedURL,
+                expectedState: started.state,
+                callbackScheme: "quack",
+                callbackHost: "ha",
+                callbackPath: "/callback"
+            )
+            statusNotice = "Connected \(unit.friendlyName) to Home Assistant."
+            await refreshUnit(unit, includeSecondary: false)
+            return true
+        } catch OAuthSessionError.cancelled {
+            return false
+        } catch {
+            handleError(error, for: unit.id)
+            return false
+        }
+    }
+
+    func connectHomeAssistantToken(unit: SavedUnit, hassURL: String, token: String) async -> Bool {
+        let normalizedURL: URL
+        do {
+            normalizedURL = try OAuthValidator.normalizeHomeAssistantBaseURL(hassURL)
+        } catch {
+            errorMessage = "Enter a valid Home Assistant URL (http:// on home Wi-Fi or https:// remotely)."
+            return false
+        }
+        let cleanedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanedToken.isEmpty else {
+            errorMessage = "Paste a Home Assistant Long-Lived Access Token."
+            return false
+        }
+        guard let ctx = connectionContext(for: unit) else { return false }
+        do {
+            _ = try await apiClient.connectHomeAssistantToken(
+                baseURL: ctx.baseURL,
+                bearerToken: ctx.token,
+                hassURL: normalizedURL.absoluteString,
+                token: cleanedToken
+            )
+            statusNotice = "Connected \(unit.friendlyName) to Home Assistant."
+            await refreshUnit(unit, includeSecondary: false)
+            return true
+        } catch {
+            handleError(error, for: unit.id)
+            return false
+        }
+    }
+
+    func disconnectHomeAssistant(unit: SavedUnit) async {
+        guard let ctx = connectionContext(for: unit) else { return }
+        do {
+            _ = try await apiClient.disconnectHomeAssistant(baseURL: ctx.baseURL, bearerToken: ctx.token)
+            statusNotice = "Disconnected Home Assistant from \(unit.friendlyName)."
+            await refreshUnit(unit, includeSecondary: false)
         } catch {
             handleError(error, for: unit.id)
         }

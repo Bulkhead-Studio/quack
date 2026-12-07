@@ -69,6 +69,12 @@ private actor FakePairingAPI: QuackAPIClientProtocol {
     func generateBackupPullToken(baseURL: URL, bearerToken: String) async throws -> PullTokenResponse { PullTokenResponse(token: nil, pullToken: nil, pullUrl: nil) }
     func downloadLatestBackup(baseURL: URL, bearerToken: String, includePacks: Bool) async throws -> Data { Data() }
     func restoreBackup(baseURL: URL, bearerToken: String, archiveData: Data, recoveryKey: String) async throws -> BackupRestoreResponse { BackupRestoreResponse(ok: true) }
+    func fetchHomeAssistantStatus(baseURL: URL, bearerToken: String) async throws -> HomeAssistantStatusSnapshot { HomeAssistantStatusSnapshot() }
+    func startHomeAssistantOAuth(baseURL: URL, bearerToken: String, hassURL: String, redirectURI: String) async throws -> HAOAuthStartResponse {
+        HAOAuthStartResponse(hassUrl: hassURL, authorizeUrl: "\(hassURL)/auth/authorize", clientId: baseURL.absoluteString, state: "s", expiresAt: 0)
+    }
+    func connectHomeAssistantToken(baseURL: URL, bearerToken: String, hassURL: String, token: String) async throws -> HomeAssistantStatusSnapshot { HomeAssistantStatusSnapshot(configured: true, linked: true, source: "token", hassUrl: hassURL) }
+    func disconnectHomeAssistant(baseURL: URL, bearerToken: String) async throws -> HomeAssistantStatusSnapshot { HomeAssistantStatusSnapshot() }
 }
 
 @Suite("Nest-Style Zero-QR Tap Pairing State Machine")

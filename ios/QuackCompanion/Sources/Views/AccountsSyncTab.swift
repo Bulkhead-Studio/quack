@@ -14,6 +14,7 @@ struct AccountsSyncTab: View {
     let unit: SavedUnit
 
     @State private var editingAIProvider: AIProviderStatus?
+    @State private var showHomeAssistantSheet = false
     @State private var showCalendarPicker = false
     @State private var showBackupSheet = false
     @State private var showEraseVoiceConfirm = false
@@ -31,6 +32,7 @@ struct AccountsSyncTab: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
+                homeAssistantCard
                 aiProvidersCard
                 musicServicesCard
                 calendarCard
@@ -45,6 +47,15 @@ struct AccountsSyncTab: View {
         }
         .refreshable {
             await coordinator.refreshUnit(unit, includeSecondary: true)
+        }
+        .sheet(isPresented: $showHomeAssistantSheet) {
+            HomeAssistantConnectSheet(
+                coordinator: coordinator,
+                unit: unit,
+                currentStatus: state?.homeAssistant ?? HomeAssistantStatusSnapshot(),
+                onDismiss: { showHomeAssistantSheet = false }
+            )
+            .environment(\.quackPalette, palette)
         }
         .sheet(item: $editingAIProvider) { provider in
             AIKeyEntrySheet(
@@ -98,6 +109,71 @@ struct AccountsSyncTab: View {
             }
         } message: {
             Text("Deletes all learned voiceprints, personal notes, and room listening history from \(unit.friendlyName).")
+        }
+    }
+
+    // MARK: - Home Assistant
+
+    private var homeAssistantCard: some View {
+        let ha = state?.homeAssistant ?? HomeAssistantStatusSnapshot()
+        return QuackBentoCard(role: .panel, padding: 16) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    QuackSectionEyebrow(title: "Home Assistant")
+                    Spacer()
+                    if ha.configured {
+                        let badgeText: String = ha.refreshFailed
+                            ? "Offline"
+                            : (ha.entityCount > 0 ? "\(ha.entityCount) entities" : "Connected")
+                        QuackStampBadge(
+                            text: badgeText,
+                            color: ha.refreshFailed ? QuackTokens.Semantic.warn.color : QuackTokens.Semantic.ok.color
+                        )
+                    } else {
+                        QuackStampBadge(text: "Not linked")
+                    }
+                }
+
+                HStack(spacing: 12) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: QuackTokens.Radii.track, style: .continuous)
+                            .fill(palette.raisedBg.color)
+                            .frame(width: 40, height: 40)
+                        Image(systemName: ha.configured ? "house.fill" : "house")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(ha.configured ? QuackTokens.Semantic.ok.color : palette.butter.color)
+                    }
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        if ha.configured {
+                            Text(ha.hassUrl ?? "Home Assistant")
+                                .font(QuackFont.tabular(14, bold: true))
+                                .lineLimit(1)
+                            Text(ha.sourceLabel)
+                                .font(QuackFont.caption())
+                                .foregroundStyle(palette.idleInk.color)
+                        } else {
+                            Text("Smart Home & Presence")
+                                .font(QuackFont.body())
+                            Text("Auto-detect on Wi-Fi · 1-tap Safari sign-in")
+                                .font(QuackFont.caption())
+                                .foregroundStyle(palette.idleInk.color)
+                        }
+                    }
+
+                    Spacer()
+
+                    if isOwner {
+                        QuackActionButton(
+                            title: ha.configured ? "Manage" : "Connect",
+                            tone: ha.configured ? .panel : .butter,
+                            compact: true
+                        ) {
+                            showHomeAssistantSheet = true
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -955,6 +1031,197 @@ private struct AIKeyEntrySheet: View {
             }
         }
         .presentationDetents([.medium])
+        .presentationCornerRadius(QuackTokens.Radii.screen)
+    }
+}
+
+private struct HomeAssistantConnectSheet: View {
+    @Environment(\.quackPalette) private var palette
+    @Bindable var coordinator: FlockCoordinator
+    let unit: SavedUnit
+    let currentStatus: HomeAssistantStatusSnapshot
+    let onDismiss: () -> Void
+
+    @State private var hassURL: String = ""
+    @State private var showTokenFallback = false
+    @State private var accessToken = ""
+    @State private var isWorking = false
+    @State private var showDisconnectConfirm = false
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                palette.screenBg.color.ignoresSafeArea()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        if !coordinator.haDiscovery.servers.isEmpty {
+                            QuackBentoCard(role: .panel) {
+                                VStack(alignment: .leading, spacing: 10) {
+                                    HStack {
+                                        QuackSectionEyebrow(title: "Detected on Home Wi-Fi")
+                                        Spacer()
+                                        QuackStampBadge(text: "Bonjour", color: QuackTokens.Semantic.ok.color)
+                                    }
+                                    ForEach(coordinator.haDiscovery.servers) { server in
+                                        let isSelected = hassURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                                            .caseInsensitiveCompare(server.url) == .orderedSame
+                                        Button {
+                                            hassURL = server.url
+                                        } label: {
+                                            HStack(spacing: 10) {
+                                                Image(systemName: isSelected ? "checkmark.square.fill" : "house.fill")
+                                                    .foregroundStyle(isSelected ? QuackTokens.Semantic.ok.color : palette.butter.color)
+                                                VStack(alignment: .leading, spacing: 2) {
+                                                    Text(server.name)
+                                                        .font(QuackFont.body())
+                                                        .foregroundStyle(palette.inkWhite.color)
+                                                    Text(server.url)
+                                                        .font(QuackFont.tabular(12, bold: false))
+                                                        .foregroundStyle(palette.idleInk.color)
+                                                        .lineLimit(1)
+                                                }
+                                                Spacer()
+                                                if let version = server.version {
+                                                    QuackStampBadge(text: "v\(version)")
+                                                }
+                                            }
+                                            .padding(10)
+                                            .frame(minHeight: 48)
+                                            .background(
+                                                (isSelected ? palette.raisedBg.color : palette.trackBg.color),
+                                                in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous)
+                                            )
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
+                        }
+
+                        QuackBentoCard(role: .panel) {
+                            VStack(alignment: .leading, spacing: 10) {
+                                QuackSectionEyebrow(title: "Home Assistant Address")
+                                TextField("https://ha.example", text: $hassURL)
+                                    .keyboardType(.URL)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                    .font(QuackFont.tabular(15, bold: false))
+                                    .padding(12)
+                                    .background(palette.trackBg.color, in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous))
+                                Text("Uses 1-tap Safari sign-in directly against your Home Assistant server. Credentials stay in \(unit.friendlyName)'s 0600 local vault and activate live without rebooting.")
+                                    .font(QuackFont.caption())
+                                    .foregroundStyle(palette.idleInk.color)
+                            }
+                        }
+
+                        QuackActionButton(
+                            title: isWorking ? "Signing in…" : "Sign in with Safari",
+                            systemImage: "safari",
+                            tone: .butter,
+                            fullWidth: true,
+                            isDisabled: isWorking || hassURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ) {
+                            isWorking = true
+                            Task {
+                                let ok = await coordinator.runHomeAssistantOAuth(unit: unit, hassURL: hassURL)
+                                isWorking = false
+                                if ok { onDismiss() }
+                            }
+                        }
+
+                        QuackBentoCard(role: .panel) {
+                            VStack(alignment: .leading, spacing: 10) {
+                                Button {
+                                    showTokenFallback.toggle()
+                                } label: {
+                                    HStack {
+                                        Text("Use Long-Lived Access Token instead")
+                                            .font(QuackFont.subheadline())
+                                            .foregroundStyle(palette.inkWhite.color)
+                                        Spacer()
+                                        Image(systemName: showTokenFallback ? "chevron.up" : "chevron.down")
+                                            .font(.system(size: 13, weight: .semibold))
+                                            .foregroundStyle(palette.idleInk.color)
+                                    }
+                                    .frame(minHeight: 44)
+                                }
+                                .buttonStyle(.plain)
+
+                                if showTokenFallback {
+                                    SecureField("Paste Long-Lived Access Token", text: $accessToken)
+                                        .textInputAutocapitalization(.never)
+                                        .autocorrectionDisabled()
+                                        .padding(12)
+                                        .background(palette.trackBg.color, in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous))
+
+                                    QuackActionButton(
+                                        title: isWorking ? "Verifying…" : "Verify & Connect Token",
+                                        tone: .sky,
+                                        fullWidth: true,
+                                        isDisabled: isWorking
+                                            || hassURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                            || accessToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                    ) {
+                                        isWorking = true
+                                        Task {
+                                            let ok = await coordinator.connectHomeAssistantToken(
+                                                unit: unit,
+                                                hassURL: hassURL,
+                                                token: accessToken
+                                            )
+                                            isWorking = false
+                                            if ok { onDismiss() }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if currentStatus.configured {
+                            QuackActionButton(
+                                title: "Disconnect Home Assistant",
+                                tone: .danger,
+                                fullWidth: true,
+                                isDisabled: isWorking
+                            ) {
+                                showDisconnectConfirm = true
+                            }
+                        }
+                    }
+                    .padding(18)
+                }
+            }
+            .navigationTitle("Home Assistant")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Done", action: onDismiss)
+                }
+            }
+            .onAppear {
+                if hassURL.isEmpty {
+                    hassURL = currentStatus.hassUrl ?? coordinator.haDiscovery.servers.first?.url ?? ""
+                }
+                coordinator.startHomeAssistantDiscovery()
+            }
+            .onDisappear {
+                coordinator.stopHomeAssistantDiscovery()
+            }
+            .alert("Disconnect Home Assistant?", isPresented: $showDisconnectConfirm) {
+                Button("Cancel", role: .cancel) {}
+                Button("Disconnect", role: .destructive) {
+                    isWorking = true
+                    Task {
+                        await coordinator.disconnectHomeAssistant(unit: unit)
+                        isWorking = false
+                        onDismiss()
+                    }
+                }
+            } message: {
+                Text("Removes Home Assistant credentials from \(unit.friendlyName) and disables Smart Home controls immediately.")
+            }
+        }
+        .presentationDetents([.large])
         .presentationCornerRadius(QuackTokens.Radii.screen)
     }
 }

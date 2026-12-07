@@ -12,10 +12,12 @@ public struct UnitCapabilities: Codable, Hashable, Sendable {
     public let backup: Bool
     public let family: Bool
     public let linkedUnits: Bool
+    public let homeAssistant: Bool
 
     enum CodingKeys: String, CodingKey {
         case photos, oauth, tools, backup, family
         case linkedUnits = "linked_units"
+        case homeAssistant = "home_assistant"
     }
 
     public init(
@@ -24,7 +26,8 @@ public struct UnitCapabilities: Codable, Hashable, Sendable {
         tools: Bool = true,
         backup: Bool = true,
         family: Bool = true,
-        linkedUnits: Bool = true
+        linkedUnits: Bool = true,
+        homeAssistant: Bool = true
     ) {
         self.photos = photos
         self.oauth = oauth
@@ -32,6 +35,7 @@ public struct UnitCapabilities: Codable, Hashable, Sendable {
         self.backup = backup
         self.family = family
         self.linkedUnits = linkedUnits
+        self.homeAssistant = homeAssistant
     }
 
     public init(from decoder: Decoder) throws {
@@ -42,6 +46,7 @@ public struct UnitCapabilities: Codable, Hashable, Sendable {
         backup = try c.decodeIfPresent(Bool.self, forKey: .backup) ?? false
         family = try c.decodeIfPresent(Bool.self, forKey: .family) ?? false
         linkedUnits = try c.decodeIfPresent(Bool.self, forKey: .linkedUnits) ?? false
+        homeAssistant = try c.decodeIfPresent(Bool.self, forKey: .homeAssistant) ?? false
     }
 }
 
@@ -1253,6 +1258,107 @@ public struct BackupStatusSnapshot: Codable, Hashable, Sendable {
     }
 }
 
+public struct HomeAssistantStatusSnapshot: Codable, Hashable, Sendable {
+    public let configured: Bool
+    public let linked: Bool
+    public let source: String
+    public let hassUrl: String?
+    public let hasRefreshToken: Bool
+    public let runtimeAttached: Bool
+    public let refreshFailed: Bool
+    public let entityCount: Int
+
+    enum CodingKeys: String, CodingKey {
+        case configured, linked, source
+        case hassUrl = "hass_url"
+        case hasRefreshToken = "has_refresh_token"
+        case runtimeAttached = "runtime_attached"
+        case refreshFailed = "refresh_failed"
+        case entityCount = "entity_count"
+    }
+
+    public init(
+        configured: Bool = false,
+        linked: Bool = false,
+        source: String = "none",
+        hassUrl: String? = nil,
+        hasRefreshToken: Bool = false,
+        runtimeAttached: Bool = false,
+        refreshFailed: Bool = false,
+        entityCount: Int = 0
+    ) {
+        self.configured = configured
+        self.linked = linked
+        self.source = source
+        self.hassUrl = hassUrl
+        self.hasRefreshToken = hasRefreshToken
+        self.runtimeAttached = runtimeAttached
+        self.refreshFailed = refreshFailed
+        self.entityCount = entityCount
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        configured = try c.decodeIfPresent(Bool.self, forKey: .configured) ?? false
+        linked = try c.decodeIfPresent(Bool.self, forKey: .linked) ?? false
+        source = try c.decodeIfPresent(String.self, forKey: .source) ?? "none"
+        hassUrl = try c.decodeIfPresent(String.self, forKey: .hassUrl)
+        hasRefreshToken = try c.decodeIfPresent(Bool.self, forKey: .hasRefreshToken) ?? false
+        runtimeAttached = try c.decodeIfPresent(Bool.self, forKey: .runtimeAttached) ?? false
+        refreshFailed = try c.decodeIfPresent(Bool.self, forKey: .refreshFailed) ?? false
+        entityCount = try c.decodeIfPresent(Int.self, forKey: .entityCount) ?? 0
+    }
+
+    public var sourceLabel: String {
+        switch source {
+        case "oauth": return "Linked via Safari OAuth"
+        case "token": return "Long-Lived Access Token"
+        case "external": return "Configured on display"
+        default: return "Not connected"
+        }
+    }
+}
+
+public struct HAOAuthStartResponse: Codable, Hashable, Sendable {
+    public let hassUrl: String
+    public let authorizeUrl: String
+    public let clientId: String
+    public let state: String
+    public let expiresAt: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case state
+        case hassUrl = "hass_url"
+        case authorizeUrl = "authorize_url"
+        case clientId = "client_id"
+        case expiresAt = "expires_at"
+    }
+
+    public init(hassUrl: String, authorizeUrl: String, clientId: String, state: String, expiresAt: UInt64) {
+        self.hassUrl = hassUrl
+        self.authorizeUrl = authorizeUrl
+        self.clientId = clientId
+        self.state = state
+        self.expiresAt = expiresAt
+    }
+}
+
+public struct DiscoveredHomeAssistantServer: Identifiable, Hashable, Sendable {
+    public let id: String
+    public let name: String
+    public let url: String
+    public let version: String?
+    public let isInternal: Bool
+
+    public init(id: String, name: String, url: String, version: String? = nil, isInternal: Bool = true) {
+        self.id = id
+        self.name = name
+        self.url = url
+        self.version = version
+        self.isInternal = isInternal
+    }
+}
+
 public struct CompanionStateResponse: Codable, Hashable, Sendable {
     public var unit: CompanionUnitIdentity
     public var device: DeviceStatusSnapshot
@@ -1261,6 +1367,7 @@ public struct CompanionStateResponse: Codable, Hashable, Sendable {
     public var music: MusicStatusSnapshot
     public var wake: WakeStatusSnapshot
     public var auth: AIAuthStatusSnapshot
+    public var homeAssistant: HomeAssistantStatusSnapshot
     public var currentDevice: CurrentDeviceIdentity
     public var pairedDevices: [PairedDeviceSummary]
     public var voiceMemory: VoiceMemoryStatus
@@ -1268,6 +1375,7 @@ public struct CompanionStateResponse: Codable, Hashable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case unit, device, settings, screensaver, music, wake, auth, family
+        case homeAssistant = "home_assistant"
         case currentDevice = "current_device"
         case pairedDevices = "paired_devices"
         case voiceMemory = "voice_memory"
@@ -1281,6 +1389,7 @@ public struct CompanionStateResponse: Codable, Hashable, Sendable {
         music: MusicStatusSnapshot,
         wake: WakeStatusSnapshot,
         auth: AIAuthStatusSnapshot,
+        homeAssistant: HomeAssistantStatusSnapshot = HomeAssistantStatusSnapshot(),
         currentDevice: CurrentDeviceIdentity,
         pairedDevices: [PairedDeviceSummary],
         voiceMemory: VoiceMemoryStatus,
@@ -1293,10 +1402,33 @@ public struct CompanionStateResponse: Codable, Hashable, Sendable {
         self.music = music
         self.wake = wake
         self.auth = auth
+        self.homeAssistant = homeAssistant
         self.currentDevice = currentDevice
         self.pairedDevices = pairedDevices
         self.voiceMemory = voiceMemory
         self.family = family
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        unit = try c.decode(CompanionUnitIdentity.self, forKey: .unit)
+        device = try c.decode(DeviceStatusSnapshot.self, forKey: .device)
+        settings = try c.decode(SettingsWrapperResponse.self, forKey: .settings)
+        screensaver = try c.decode(ScreensaverStatusSnapshot.self, forKey: .screensaver)
+        music = try c.decode(MusicStatusSnapshot.self, forKey: .music)
+        wake = try c.decode(WakeStatusSnapshot.self, forKey: .wake)
+        auth = try c.decode(AIAuthStatusSnapshot.self, forKey: .auth)
+        homeAssistant = try c.decodeIfPresent(HomeAssistantStatusSnapshot.self, forKey: .homeAssistant)
+            ?? HomeAssistantStatusSnapshot(
+                configured: device.homeConfigured,
+                linked: false,
+                source: device.homeConfigured ? "external" : "none",
+                runtimeAttached: device.homeConfigured
+            )
+        currentDevice = try c.decode(CurrentDeviceIdentity.self, forKey: .currentDevice)
+        pairedDevices = try c.decode([PairedDeviceSummary].self, forKey: .pairedDevices)
+        voiceMemory = try c.decode(VoiceMemoryStatus.self, forKey: .voiceMemory)
+        family = try c.decode(FamilySnapshot.self, forKey: .family)
     }
 
     public var isOwner: Bool {
