@@ -66,7 +66,35 @@ impl QuackApplianceController {
             }
             Some(stable.clone())
         } else if selected_room == BENTO_SWITCHES {
-            Some(ctx.recently_controlled_home_entities())
+            let mut permitted_toggles: Vec<(String, String)> = entities
+                .iter()
+                .filter(|ent| {
+                    matches!(ent.domain.as_str(), "light" | "switch" | "fan")
+                        && (allow.is_empty() || allow.contains(&ent.entity_id))
+                })
+                .map(|ent| (ent.friendly_name.to_lowercase(), ent.entity_id.clone()))
+                .collect();
+            let permitted_ids: std::collections::HashSet<&str> =
+                permitted_toggles.iter().map(|(_, id)| id.as_str()).collect();
+            let mut top3: Vec<String> = ctx
+                .recently_controlled_home_entities()
+                .into_iter()
+                .filter(|id| permitted_ids.contains(id.as_str()))
+                .take(3)
+                .collect();
+            if top3.is_empty() {
+                permitted_toggles.sort();
+                top3 = permitted_toggles
+                    .into_iter()
+                    .map(|(_, id)| id)
+                    .take(3)
+                    .collect();
+            }
+            let mut stable = self.home_recent_order.lock().unwrap();
+            if stable.len() != top3.len() || !top3.iter().all(|id| stable.contains(id)) {
+                *stable = top3;
+            }
+            Some(stable.clone())
         } else {
             self.home_recent_order.lock().unwrap().clear();
             None
@@ -812,7 +840,7 @@ mod tests {
         };
         Screen::set_page(screen, "home");
         driver.project_home_if_changed(screen);
-        assert_eq!(screen.get_home_tiles().row_count(), 0);
+        check_light(false);
         controller.invoke_touch("home.set", json!({"entity_id":"light.kitchen","action":"on"}));
         controller.flush_touch_queue();
         driver.project_home_if_changed(screen);
@@ -1300,6 +1328,64 @@ mod tests {
         // Note: HttpHomeAssistantAdapter has a single worker thread for HTTP, so total time is bounded
         // and touch_tx never blocks unrelated commands behind a single slow entity task.
         assert!(elapsed < Duration::from_secs(3), "rapid multi-tile taps took {elapsed:?}");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn bento_switches_keep_slot_order_stable_and_promote_new_recent() {
+        use quack_agent::state::{HomeEntity, MockHomeAdapter};
+
+        let make_light = |suffix: &str, name: &str| HomeEntity {
+            entity_id: format!("light.{suffix}"),
+            friendly_name: name.into(),
+            domain: "light".into(),
+            device_class: String::new(),
+            state: "off".into(),
+            attributes: json!({"room": "Kitchen"}),
+        };
+        let (controller, dir) = make_test_controller(
+            "bento-order",
+            Arc::new(MockHomeAdapter::with_entities([
+                make_light("a", "Alpha"),
+                make_light("b", "Bravo"),
+                make_light("c", "Charlie"),
+                make_light("d", "Delta"),
+            ])),
+        );
+
+        let initial = controller.build_home_projection(BENTO_SWITCHES);
+        let initial_ids: Vec<String> = initial.tiles.iter().map(|t| t.id.clone()).collect();
+        assert_eq!(initial_ids, vec!["light.a", "light.b", "light.c"]);
+
+        for id in ["light.a", "light.b", "light.c"] {
+            controller.invoke_touch("home.set", json!({ "entity_id": id, "action": "on" }));
+        }
+        controller.flush_touch_queue();
+        let seeded = controller.build_home_projection(BENTO_SWITCHES);
+        let seeded_ids: Vec<String> = seeded.tiles.iter().map(|t| t.id.clone()).collect();
+        assert_eq!(seeded_ids.len(), 3);
+        assert!(["light.a", "light.b", "light.c"].iter().all(|id| seeded_ids.iter().any(|s| s == id)));
+
+        let last_slot = seeded_ids[2].clone();
+        controller.invoke_touch("home.set", json!({ "entity_id": last_slot, "action": "off" }));
+        controller.flush_touch_queue();
+        let after_retoggle = controller.build_home_projection(BENTO_SWITCHES);
+        let after_retoggle_ids: Vec<String> = after_retoggle.tiles.iter().map(|t| t.id.clone()).collect();
+        assert_eq!(
+            after_retoggle_ids, seeded_ids,
+            "toggling an already-visible Bento switch must keep slot order stable"
+        );
+
+        controller.invoke_touch("home.set", json!({ "entity_id": "light.d", "action": "on" }));
+        controller.flush_touch_queue();
+        let promoted = controller.build_home_projection(BENTO_SWITCHES);
+        let promoted_ids: Vec<String> = promoted.tiles.iter().map(|t| t.id.clone()).collect();
+        assert_eq!(promoted_ids.len(), 3);
+        assert!(
+            promoted_ids.iter().any(|id| id == "light.d"),
+            "operating a 4th light must promote it into the 3 Bento slots: {promoted_ids:?}"
+        );
 
         let _ = std::fs::remove_dir_all(dir);
     }

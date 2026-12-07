@@ -196,6 +196,7 @@ export component QuackRecentSwitches inherits Rectangle {
     in property <bool> interactive;
     in property <[MintDevice]> devices;
     in property <string> title;
+    in property <bool> rtl: false;
     callback opened();
     callback toggled(string);
     clip: true;
@@ -203,24 +204,33 @@ export component QuackRecentSwitches inherits Rectangle {
     TouchArea {
         enabled: root.interactive;
         accessible-role: button; accessible-label: root.title;
-        clicked => { Feedback.tap(); root.opened(); }
         accessible-action-default => { root.opened(); }
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.up
+                && abs(self.mouse-x - self.pressed-x) <= 14px
+                && abs(self.mouse-y - self.pressed-y) <= 14px) {
+                Feedback.tap();
+                root.opened();
+            }
+        }
     }
     Text {
-        x: 20px; height: 54px; text: root.title;
-        color: Theme.butter-ink; font-size: 26px; font-weight: 700; vertical-alignment: center;
+        x: root.rtl ? 56px : 20px; y: 0px; width: parent.width - 76px; height: 54px; text: root.title;
+        color: Theme.butter-ink; font-size: 26px; font-weight: 700;
+        horizontal-alignment: root.rtl ? right : left; vertical-alignment: center; overflow: elide;
     }
-    Icon { x: parent.width - 44px; y: 15px; width: 25px; height: 25px; source: QuackIcons.home-house; color: Theme.butter-ink; }
+    Icon { x: root.rtl ? 20px : parent.width - 44px; y: 15px; width: 25px; height: 25px; source: QuackIcons.home-house; color: Theme.butter-ink; }
     for i in min(3, root.devices.length): switch-row := Rectangle {
         property <MintDevice> device: root.devices[i];
         x: 12px; width: parent.width - 24px;
-        y: 54px + i * (self.height + 4px); height: min(56px, max(48px, (parent.height - 70px) / 3));
+        y: 54px + i * (self.height + 4px); height: min(64px, max(44px, (parent.height - 74px) / 3));
         border-radius: Grid.control-radius;
         background: switch-row.device.on ? Theme.butter-ink : Theme.butter-ink.with-alpha(0.10);
         property <color> ink: switch-row.device.on ? Theme.butter : Theme.butter-ink;
-        Text { x: 12px; width: parent.width - 62px; height: parent.height;
-            text: switch-row.device.name; color: parent.ink; font-size: 22px; font-weight: 500; overflow: elide; vertical-alignment: center; }
-        Rectangle { x: parent.width - 39px; y: (parent.height - self.height) / 2;
+        Text { x: root.rtl ? 50px : 12px; width: parent.width - 62px; height: parent.height;
+            text: switch-row.device.name; color: parent.ink; font-size: 22px; font-weight: 500;
+            horizontal-alignment: root.rtl ? right : left; overflow: elide; vertical-alignment: center; }
+        Rectangle { x: root.rtl ? 14px : parent.width - 39px; y: (parent.height - self.height) / 2;
             width: 25px; height: 14px; border-radius: Grid.thumb-radius; border-width: 1px; border-color: parent.ink;
             Rectangle { x: switch-row.device.on ? 13px : 3px; y: 3px; width: 9px; height: 8px; background: switch-row.ink; }
         }

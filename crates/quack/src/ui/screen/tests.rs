@@ -937,69 +937,73 @@ fn docked_top_voice_bar_hides_raw_heard_and_pushes_settings_below_bar() {
         let (tree, _) = w.qa_ui_tree();
         assert!(
             find_el(&tree, "Raw ASR babble", "Text").is_none(),
-            "compact top bar must never display raw heard text while answer is empty ({width}x{height})"
+            "compact top bar must never display raw heard text ({width}x{height})"
         );
         assert!(
             find_el(&tree, "Read thread", "Button").is_none(),
             "docked voice bar must not expose a Read thread button ({width}x{height})"
         );
         assert!(
-            find_el(&tree, "Stop", "Button").is_none(),
-            "docked voice bar must not expose a Stop button ({width}x{height})"
+            find_el(&tree, "Stop", "Button").is_some(),
+            "docked 112px voice bar must expose a Stop button ({width}x{height})"
         );
         let voice_bar = find_el(&tree, "Voice bar", "Button").expect("Voice bar gesture surface visible");
         let bar_y = voice_bar["bounds"][1].as_f64().unwrap();
         let bar_bottom = bar_y + voice_bar["bounds"][3].as_f64().unwrap();
         assert!(
-            bar_y >= 0.0 && bar_bottom <= 76.5,
-            "Voice bar gesture surface must sit inside y=0..76 ({bar_y}..{bar_bottom})"
+            bar_y >= 0.0 && (bar_bottom - 112.0).abs() <= 0.5,
+            "Voice bar gesture surface must sit inside y=0..112 ({bar_y}..{bar_bottom})"
         );
         let settings_hdr = find_el(&tree, "Settings", "Text").expect("Settings header visible");
         let hdr_y = settings_hdr["bounds"][1].as_f64().unwrap();
         assert!(
-            hdr_y >= 72.0 && hdr_y >= bar_bottom,
+            hdr_y >= 111.5 && hdr_y >= bar_bottom - 0.5,
             "Settings header (y={hdr_y}) must sit cleanly below docked top bar ({bar_bottom})"
         );
 
-        // Stationary tap on Voice bar opens live conversation thread sheet; backdrop tap closes it.
+        // Stationary tap on Voice bar expands full-screen live wave stage and hides docked Voice bar;
+        // backdrop tap closes it back to the docked bar.
         let bar_cx = (voice_bar["bounds"][0].as_f64().unwrap() + voice_bar["bounds"][2].as_f64().unwrap() / 2.0) as f32;
         let bar_cy = (bar_y + voice_bar["bounds"][3].as_f64().unwrap() / 2.0) as f32;
         tap(bar_cx, bar_cy);
         let (tree_thread, _) = w.qa_ui_tree();
-        assert!(w.get_voice_thread_open(), "tap on Voice bar must open live thread sheet");
-        assert!(find_el(&tree_thread, "Current conversation", "Text").is_some());
+        assert!(w.get_voice_thread_open(), "tap on Voice bar must expand full-screen live wave");
+        assert!(
+            find_el(&tree_thread, "Voice bar", "Button").is_none(),
+            "expanded full-screen voice stage must hide docked Voice bar ({width}x{height})"
+        );
+        assert!(find_el(&tree_thread, "Current conversation", "Text").is_none());
         assert!(find_el(&tree_thread, "Stop", "Button").is_some());
         tap(12.0, height - 12.0);
-        assert!(!w.get_voice_thread_open(), "tapping thread backdrop must dismiss live thread sheet");
+        assert!(!w.get_voice_thread_open(), "tapping full-screen voice stage must return to docked Voice bar");
+        let (tree_restored, _) = w.qa_ui_tree();
+        assert!(find_el(&tree_restored, "Voice bar", "Button").is_some());
 
-        // Swipe down on Voice bar also opens live thread sheet.
-        swipe(bar_cx, 18.0, bar_cx, 66.0);
-        assert!(w.get_voice_thread_open(), "swipe down on Voice bar must open live thread sheet");
+        // Swipe down on Voice bar also expands full-screen live wave stage.
+        swipe(bar_cx, 24.0, bar_cx, 88.0);
+        assert!(w.get_voice_thread_open(), "swipe down on Voice bar must expand full-screen live wave");
         tap(12.0, height - 12.0);
         assert!(!w.get_voice_thread_open());
 
         Screen::set_state(&w, "speaking");
         w.set_answer("Quack calm answer".into());
+        w.set_voice_tool_text("Kitchen light · On".into());
         let (tree_speaking, _) = w.qa_ui_tree();
-        assert!(find_el(&tree_speaking, "Quack calm answer", "Text").is_some());
+        assert!(find_el(&tree_speaking, "Quack calm answer", "Text").is_none());
         assert!(find_el(&tree_speaking, "Raw ASR babble", "Text").is_none());
         assert!(find_el(&tree_speaking, "Read thread", "Button").is_none());
-        assert!(find_el(&tree_speaking, "Stop", "Button").is_none());
-
-        // Expanded two-line top bar (tool pill + calm spoken reply) grows to 94px and pushes Settings below the bar.
-        w.set_voice_tool_text("Kitchen light · On".into());
-        let (tree_tool, _) = w.qa_ui_tree();
-        let voice_bar_2 = find_el(&tree_tool, "Voice bar", "Button").expect("Expanded Voice bar visible");
+        assert!(find_el(&tree_speaking, "Stop", "Button").is_some());
+        let voice_bar_2 = find_el(&tree_speaking, "Voice bar", "Button").expect("Voice bar stays visible while speaking");
         let bar_bottom_2 = voice_bar_2["bounds"][1].as_f64().unwrap() + voice_bar_2["bounds"][3].as_f64().unwrap();
-        let settings_pushed = find_el(&tree_tool, "Settings", "Text").expect("Settings header visible");
+        let settings_pushed = find_el(&tree_speaking, "Settings", "Text").expect("Settings header visible");
         let pushed_y = settings_pushed["bounds"][1].as_f64().unwrap();
         assert!(
-            bar_bottom_2 >= 93.5 && pushed_y >= bar_bottom_2,
-            "expanded {bar_bottom_2}px bar must push Settings header (y={pushed_y}) cleanly below the bar"
+            bar_bottom_2 >= 111.5 && pushed_y >= bar_bottom_2 - 0.5,
+            "112px voice bar ({bar_bottom_2}px) must push Settings header (y={pushed_y}) cleanly below the bar"
         );
 
         // Swipe up on Voice bar dismisses the docked bar cleanly.
-        swipe(bar_cx, 64.0, bar_cx, 10.0);
+        swipe(bar_cx, 88.0, bar_cx, 16.0);
         let (tree_dismissed, _) = w.qa_ui_tree();
         assert!(
             find_el(&tree_dismissed, "Voice bar", "Button").is_none(),
@@ -1051,9 +1055,11 @@ fn muted_mic_status_row_clears_localized_clock_date_and_weather() {
         let date_el = find_text(&tree, "Wednesday 30 September").expect("clock date label present");
         let status_bottom = mic_el["bounds"][1].as_f64().unwrap() + mic_el["bounds"][3].as_f64().unwrap();
         let date_top = date_el["bounds"][1].as_f64().unwrap();
+        let date_right = date_el["bounds"][0].as_f64().unwrap() + date_el["bounds"][2].as_f64().unwrap();
+        let mic_left = mic_el["bounds"][0].as_f64().unwrap();
         assert!(
-            status_bottom + 8.0 <= date_top,
-            "muted mic status bottom ({status_bottom}) + 8 must clear clock date top ({date_top}) in {width}x{height}"
+            status_bottom + 8.0 <= date_top || date_right + 8.0 <= mic_left,
+            "muted mic status ({mic_el:?}) must clear clock date ({date_el:?}) in {width}x{height}"
         );
 
         // With an active timer glance pill stacked above, status row and date must still stay clear.
@@ -1064,9 +1070,12 @@ fn muted_mic_status_row_clears_localized_clock_date_and_weather() {
         let timer_status_bottom =
             mic_timer["bounds"][1].as_f64().unwrap() + mic_timer["bounds"][3].as_f64().unwrap();
         let timer_date_top = date_timer["bounds"][1].as_f64().unwrap();
+        let timer_date_right =
+            date_timer["bounds"][0].as_f64().unwrap() + date_timer["bounds"][2].as_f64().unwrap();
+        let timer_mic_left = mic_timer["bounds"][0].as_f64().unwrap();
         assert!(
-            timer_status_bottom + 8.0 <= timer_date_top,
-            "with timer glance pill, mic status bottom ({timer_status_bottom}) + 8 must clear date top ({timer_date_top}) in {width}x{height}"
+            timer_status_bottom + 8.0 <= timer_date_top || timer_date_right + 8.0 <= timer_mic_left,
+            "with timer glance pill, mic status ({mic_timer:?}) must clear date ({date_timer:?}) in {width}x{height}"
         );
     }
 }
@@ -1097,34 +1106,46 @@ fn coupled_overlay_and_voice_state_guards() {
             .cloned()
     };
 
-    // 1. Error -> swipe-up dismiss -> direct Listening transition must clear voice_dismissed.
-    Screen::set_state(&w, "error");
-    assert!(w.get_qa_voice_error_visible());
-    let (tree_err, _) = w.qa_ui_tree();
-    assert!(find_el(&tree_err, "Voice bar", "Button").is_some());
+    // 1. Error -> swipe-up dismiss -> direct Listening transition must clear voice_dismissed
+    // (full-screen stage on Home, docked Voice bar in apps).
+    for (page, expect_bar) in [("home", false), ("quack-settings", true)] {
+        w.set_page(page.into());
+        Screen::set_state(&w, "error");
+        assert!(w.get_qa_voice_error_visible());
+        let (tree_err, _) = w.qa_ui_tree();
+        assert!(find_el(&tree_err, "Voice bar", "Button").is_some());
 
-    let start = LogicalPosition::new(640.0, 64.0);
-    let end = LogicalPosition::new(640.0, 10.0);
-    let button = PointerEventButton::Left;
-    w.window()
-        .dispatch_event(WindowEvent::PointerMoved { position: start });
-    w.window()
-        .dispatch_event(WindowEvent::PointerPressed { position: start, button });
-    w.window()
-        .dispatch_event(WindowEvent::PointerMoved { position: end });
-    w.window()
-        .dispatch_event(WindowEvent::PointerReleased { position: end, button });
+        let start = LogicalPosition::new(640.0, 64.0);
+        let end = LogicalPosition::new(640.0, 10.0);
+        let button = PointerEventButton::Left;
+        w.window()
+            .dispatch_event(WindowEvent::PointerMoved { position: start });
+        w.window()
+            .dispatch_event(WindowEvent::PointerPressed { position: start, button });
+        w.window()
+            .dispatch_event(WindowEvent::PointerMoved { position: end });
+        w.window()
+            .dispatch_event(WindowEvent::PointerReleased { position: end, button });
 
-    let (tree_dismissed, _) = w.qa_ui_tree();
-    assert!(find_el(&tree_dismissed, "Voice bar", "Button").is_none());
-    assert!(!w.get_qa_voice_error_visible());
+        let (tree_dismissed, _) = w.qa_ui_tree();
+        assert!(find_el(&tree_dismissed, "Voice bar", "Button").is_none());
+        assert!(!w.get_qa_voice_error_visible());
 
-    Screen::set_state(&w, "listening");
-    let (tree_listening, _) = w.qa_ui_tree();
-    assert!(
-        find_el(&tree_listening, "Voice bar", "Button").is_some(),
-        "transitioning directly from dismissed Error to Listening must show Voice bar again"
-    );
+        Screen::set_state(&w, "listening");
+        let (tree_listening, _) = w.qa_ui_tree();
+        assert!(!w.get_qa_voice_error_visible());
+        assert_eq!(
+            w.get_qa_voice_bar_height(),
+            if expect_bar { 112.0 } else { 0.0 },
+            "transitioning from dismissed Error to Listening on {page} must show active voice surface"
+        );
+        assert!(
+            find_el(&tree_listening, "Stop", "Button").is_some(),
+            "Stop button must be exposed on restored voice surface on {page}"
+        );
+        Screen::set_state(&w, "home");
+    }
+    w.set_page("home".into());
 
     // 2. Ringing clears Control Tray, Dialogs, and live Voice thread sheet.
     w.set_control_open(true);

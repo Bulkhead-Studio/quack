@@ -733,6 +733,7 @@ export component QuackSoundsLibrary inherits Rectangle {
         options: root.rtl ? [root.source-options[3], root.source-options[2], root.source-options[1], root.source-options[0]]
             : root.source-options;
         selected-id: root.source-options[root.source-index].id;
+        key-height: 40px;
         tone: "butter";
         still: root.still;
         selected(id) => {

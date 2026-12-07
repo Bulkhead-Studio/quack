@@ -4709,7 +4709,7 @@ fn wave_1d_home_tiles_clock_faces_and_live_voice_in_both_orientations() {
                 Screen::set_state(w, phase);
                 let stage = capture(&format!("{phase}-fullscreen-{expanded}"));
                 assert_rgb(&stage, 6, height as usize - 6, color);
-                assert_eq!(Screen::get_qa_voice_bar_height(w), 0.0);
+                assert_eq!(w.get_qa_voice_bar_height(), 0.0);
             }
         }
         Screen::set_state(w, "listening");
@@ -4726,6 +4726,16 @@ fn wave_1d_home_tiles_clock_faces_and_live_voice_in_both_orientations() {
 
         for app in ["youtube", "sounds-library", "weather", "quack-settings"] {
             Screen::set_page(w, app);
+            for (phase, color) in [
+                ("listening", [99, 215, 239]),
+                ("thinking", [255, 218, 135]),
+                ("speaking", [255, 129, 0]),
+            ] {
+                Screen::set_state(w, phase);
+                let img = w.window().take_snapshot().unwrap();
+                assert_eq!(w.get_qa_voice_bar_height(), 112.0);
+                assert_rgb(&img, 3, 106, color);
+            }
             Screen::set_state(w, "speaking");
             Screen::set_answer(w, "");
             let first = capture(&format!("{app}-voice"));
@@ -4733,9 +4743,24 @@ fn wave_1d_home_tiles_clock_faces_and_live_voice_in_both_orientations() {
             Screen::set_answer(w, "changing answer fragment");
             let second = w.window().take_snapshot().unwrap();
             assert!(first.as_bytes() == second.as_bytes(), "{app} painted live text");
-            assert_eq!(Screen::get_qa_voice_bar_height(w), 112.0);
+            assert_eq!(w.get_qa_voice_bar_height(), 112.0);
             assert_rgb(&second, 3, 106, [255, 129, 0]);
         }
+
+        // Expanding the in-app voice bar to full-screen must hide the top bar (no duplicate voice surfaces).
+        Screen::set_page(w, "quack-settings");
+        Screen::set_state(w, "speaking");
+        w.set_volume_hud_percent(55);
+        w.set_volume_shown(true);
+        slint::platform::update_timers_and_animations();
+        assert!(w.get_qa_top_push_inset() > 150.0, "volume HUD + voice bar must stack cleanly");
+        capture("settings-volume-voice");
+        w.set_volume_shown(false);
+        w.set_voice_thread_open(true);
+        slint::platform::update_timers_and_animations();
+        assert_eq!(w.get_qa_voice_bar_height(), 0.0, "full-screen expanded voice must hide top bar");
+        w.set_voice_thread_open(false);
+        Screen::set_state(w, "home");
     }
 }
 
@@ -4751,11 +4776,30 @@ fn wave_1d_loading_duck_and_youtube_controls_in_both_orientations() {
     std::fs::create_dir_all(&out).unwrap();
     Screen::set_still(w, true);
     Screen::set_state(w, "home");
-    let row = YouTubeVideoView {
-        id: "abcdefghijk".into(), title: "Pond birds".into(), channel: "Field notes".into(),
-        category: "Video".into(), duration: "02:14".into(), thumb: Image::default(),
-    };
-    let next = YouTubeVideoView { id: "lmnopqrstuv".into(), title: "Morning chorus".into(), ..row.clone() };
+    let yt_dir = repo_root().join("crates/spike-ui/fixtures/youtube");
+    let rows = vec![
+        YouTubeVideoView {
+            id: "abcdefghijk".into(), title: "Pond birds".into(), channel: "Field notes".into(),
+            category: "Video".into(), duration: "02:14".into(),
+            thumb: load_rgba_png(&yt_dir.join("pond-morning.png")),
+        },
+        YouTubeVideoView {
+            id: "trucks12345".into(), title: "Dump Trucks at Work".into(), channel: "Little Machines".into(),
+            category: "Kids".into(), duration: "06:42".into(),
+            thumb: load_rgba_png(&yt_dir.join("big-trucks.png")),
+        },
+        YouTubeVideoView {
+            id: "ocean678901".into(), title: "Glowing Reefs".into(), channel: "Blue Planet".into(),
+            category: "Nature".into(), duration: "11:05".into(),
+            thumb: load_rgba_png(&yt_dir.join("deep-ocean.png")),
+        },
+        YouTubeVideoView {
+            id: "piano234567".into(), title: "Soft Rain Piano".into(), channel: "Evening Notes".into(),
+            category: "Music".into(), duration: "24:00".into(),
+            thumb: load_rgba_png(&yt_dir.join("rainy-lullaby.png")),
+        },
+    ];
+    let next = YouTubeVideoView { id: "lmnopqrstuv".into(), title: "Morning chorus".into(), ..rows[0].clone() };
     let selected = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
     let calls = selected.clone();
     Screen::on_youtube_category_changed(w, move |category| *calls.borrow_mut() = category);
@@ -4770,10 +4814,15 @@ fn wave_1d_loading_duck_and_youtube_controls_in_both_orientations() {
         Screen::set_page(w, "youtube");
         Screen::set_youtube_playback(w, false, Image::default(), "", "", "", "", 0.0, false);
         Screen::set_youtube_receiver_available(w, true, true);
-        Screen::set_youtube_browse(w, std::slice::from_ref(&row), "All");
+        Screen::set_youtube_browse(w, &rows, "All");
         let browse = capture("youtube-browse");
         let card_right = width as usize / 2 - 8;
-        let card_bottom = 144 + (height as usize - 144 - 24 - 16) / 2;
+        let card_h = if height > width {
+            ((width as usize - 48 - 16) / 2 * 9 + 8) / 16 + 92
+        } else {
+            (height as usize - 144 - 24 - 16) / 2
+        };
+        let card_bottom = 144 + card_h;
         assert_rgb(&browse, card_right - 65, card_bottom - 48, [45, 41, 37]);
         accessible_center(w, "Cast", "Button");
         accessible_center(w, "Pond birds", "Button");

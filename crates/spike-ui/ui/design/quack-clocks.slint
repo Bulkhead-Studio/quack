@@ -628,15 +628,6 @@ export component QuackAnalogClock inherits Rectangle {
     border-width: 2px;
     border-color: Theme.rule-top;
 
-    animate width {
-        duration: root.is-still ? 0ms : 240ms;
-        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-    }
-    animate height {
-        duration: root.is-still ? 0ms : 240ms;
-        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-    }
-
     // 12 radial hour markers in Theme.clock-min (cardinal markers slightly stronger).
     for i in 12: Rectangle {
         property <bool> twelve: i == 0;

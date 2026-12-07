@@ -111,7 +111,8 @@ component ForecastSlots inherits Flickable {
     content-width: max(self.width, root.count * (root.slot-width + root.gap) - root.gap);
     content-height: self.height;
     for i in root.count: slot := QuackBentoCard {
-        property <length> nudge: !root.daily && !root.still && !Theme.is-night && (hour-touch.pressed || bounce.running) ? 4px : 0px;
+        property <bool> hour-pressed: false;
+        property <length> nudge: !root.daily && !root.still && !Theme.is-night && (self.hour-pressed || bounce.running) ? 4px : 0px;
         animate nudge { duration: (root.still || Theme.is-night) ? 0ms : Motion.press-ms; easing: ease-out; }
         x: i * (root.slot-width + root.gap) + self.nudge; width: root.slot-width; height: root.height;
         radius: root.strip ? 0px : Grid.card-radius; interactive: root.daily; still: root.still;
@@ -130,8 +131,9 @@ component ForecastSlots inherits Flickable {
             Text { text: root.hours[i].precip; font-size: 18px; color: slot.surface-ink; horizontal-alignment: center; }
         }
         bounce := Timer { running: false; interval: 90ms; triggered => { self.running = false; } }
-        hour-touch := TouchArea {
-            enabled: !root.daily; accessible-role: text; accessible-label: slot.accessible-name;
+        if !root.daily: hour-touch := TouchArea {
+            accessible-role: text; accessible-label: slot.accessible-name;
+            changed pressed => { slot.hour-pressed = self.pressed; }
             clicked => { if !root.still && !Theme.is-night { bounce.restart(); } }
         }
         if root.strip && i > 0: Rectangle { x: 0px; y: 14px; width: 1px; height: parent.height - 28px; background: slot.surface-ink.with-alpha(0.22); }

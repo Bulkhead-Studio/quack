@@ -16,6 +16,7 @@ export component QuackLoadingStage inherits Rectangle {
     in property <string> subtitle;
     in property <bool> still: Feedback.reduced-motion;
     in property <bool> compact;
+    in property <bool> dark-badge: false;
     in property <color> ink: Theme.ink-white;
     accessible-role: groupbox;
     accessible-label: root.label + (root.subtitle == "" ? "" : " · " + root.subtitle);
@@ -24,10 +25,17 @@ export component QuackLoadingStage inherits Rectangle {
         alignment: center; spacing: root.compact ? 3px : 8px;
         Rectangle {
             height: root.compact ? 42px : 96px;
+            if root.dark-badge: Rectangle {
+                x: (parent.width - self.width) / 2;
+                width: parent.height; height: parent.height;
+                border-radius: parent.height / 2;
+                background: Theme.butter-ink;
+            }
             Image {
                 x: (parent.width - self.width) / 2;
-                y: root.still || Theme.is-night ? 0px : 3px * sin(animation-tick() / 2200ms * 360deg);
-                width: parent.height; height: parent.height;
+                y: (parent.height - self.height) / 2 + (root.still || Theme.is-night ? 0px : 3px * sin(animation-tick() / 2200ms * 360deg));
+                width: root.dark-badge ? parent.height * 0.72 : parent.height;
+                height: self.width;
                 source: @image-url("../../../../brand/quack-mark-gold.svg");
                 image-fit: contain;
             }
