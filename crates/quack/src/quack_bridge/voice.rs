@@ -96,14 +96,20 @@ fn should_defer_youtube_play_terminal_close(
     has_native_youtube_player: bool,
     youtube_status: quack_agent::youtube::YouTubeStatus,
     native_video_visible: bool,
-    webview_youtube_active: bool,
     now: tokio::time::Instant,
 ) -> bool {
     has_native_youtube_player
         && matches!(youtube_status, quack_agent::youtube::YouTubeStatus::Playing)
         && !native_video_visible
-        && !webview_youtube_active
         && hold_deadline.is_some_and(|cap| now < cap)
+}
+
+fn youtube_video_ready_for_terminal_close() -> bool {
+    #[cfg(feature = "qa")]
+    if !crate::youtube_player::is_active() && crate::ui::webview::qa_youtube_active() {
+        return true;
+    }
+    crate::youtube_player::is_visible()
 }
 
 /// Final trace status label recorded when a live voice turn closes.
@@ -595,6 +601,11 @@ impl LiveVoiceTurnHandle {
     /// follow-up turn.
     pub fn was_resumed(&self) -> bool {
         self.was_resumed.load(Ordering::Acquire)
+    }
+
+    #[cfg(all(test, feature = "qa"))]
+    pub(crate) fn mark_wedged_resume_for_test(&self) {
+        self.wedged_resume.store(true, Ordering::Release);
     }
 
     /// True if this live voice session exited after detecting a wedged resumed session.
@@ -1184,6 +1195,7 @@ impl QuackApplianceController {
             let mut turn_tool_outcomes: Vec<crate::duplex::ToolTurnOutcome> = Vec::new();
             let mut pending_turn_closure: Option<crate::duplex::TurnClosurePolicy> = None;
             let mut closed_for_terminal_action = false;
+            let mut closed_for_silent_ack = false;
             let mut local_barge_in_suppress_output = false;
             let mut not_addressed_closed = false;
             let mut idle_timeout_closed = false;
@@ -1197,7 +1209,49 @@ impl QuackApplianceController {
             let mut opening_guard = OpeningResponseAudioGuard::default();
             let mut consecutive_zero_pcm_bytes = 0usize;
             let mut silent_ack_close_deadline: Option<tokio::time::Instant> = None;
+            let finish_dialogue = |heard: String,
+                                   answer: String,
+                                   playback_pending,
+                                   save_shared_history: bool,
+                                   spoken_languages| {
+                let exchange_id = save_shared_history.then(crate::history::next_exchange_id);
+                let cleanup = (save_shared_history
+                    && crate::history::is_history_keep_enabled(&history_path))
+                    .then(|| (heard.clone(), answer.clone()));
+                dialogue(DialogueUpdate::Complete {
+                    heard,
+                    answer,
+                    playback_pending,
+                    save_shared_history,
+                    exchange_id,
+                });
+                if let Some((heard, answer)) = cleanup {
+                    crate::history::spawn_system2_cleanup(
+                        &tokio::runtime::Handle::current(),
+                        Some(Arc::clone(&runtime.ctx.system2)),
+                        Some(history_path.clone()),
+                        exchange_id,
+                        heard,
+                        answer,
+                        spoken_languages,
+                    );
+                }
+            };
             let mut youtube_play_hold_deadline: Option<tokio::time::Instant> = None;
+            let youtube_play_recheck_at = |hold_deadline: Option<tokio::time::Instant>| {
+                let now = tokio::time::Instant::now();
+                hold_deadline
+                    .filter(|_| {
+                        should_defer_youtube_play_terminal_close(
+                            hold_deadline,
+                            has_native_youtube_player,
+                            runtime.ctx.youtube.playback_state().status,
+                            youtube_video_ready_for_terminal_close(),
+                            now,
+                        )
+                    })
+                    .map(|cap| (now + Duration::from_millis(100)).min(cap))
+            };
             let mut last_turn_pill_text = String::new();
             // Input up to the accepted call belongs to the acknowledged request. Keep it
             // for language selection and memory. New speech invalidates this boundary.
@@ -1531,7 +1585,10 @@ impl QuackApplianceController {
                         if close_on_terminal_turn
                             && silent_ack_request_end
                                 .and_then(|end| heard.get(end..))
-                                .is_some_and(|followup| followup.trim().is_empty())
+                                .map_or(
+                                    youtube_play_hold_deadline.is_some() && heard.is_empty(),
+                                    |followup| followup.trim().is_empty(),
+                                )
                             && in_flight_tools.is_empty()
                             && pending_turn_closure
                                 == Some(crate::duplex::TurnClosurePolicy::CloseMicPreserveSession)
@@ -1542,59 +1599,39 @@ impl QuackApplianceController {
                             && stream_bg.lock().unwrap().is_none()
                             && !go_away_received
                         {
-                            // Keep the voice bar visible while native YouTube (`youtube.play`)
-                            // launches `quack-video-player` so `quack_voice_terminal_close` does
-                            // not hide the voice bar 200-700 ms before `yt_player_ready` connects.
-                            let now = tokio::time::Instant::now();
-                            if should_defer_youtube_play_terminal_close(
-                                youtube_play_hold_deadline,
-                                has_native_youtube_player,
-                                runtime.ctx.youtube.playback_state().status,
-                                crate::youtube_player::is_visible(),
-                                crate::ui::webview::youtube_active(),
-                                now,
-                            ) {
-                                if let Some(cap) = youtube_play_hold_deadline {
-                                    silent_ack_close_deadline =
-                                        Some((now + Duration::from_millis(100)).min(cap));
-                                    continue;
-                                }
+                            if let Some(recheck) = youtube_play_recheck_at(youtube_play_hold_deadline) {
+                                silent_ack_close_deadline = Some(recheck);
+                                continue;
                             }
                             youtube_play_hold_deadline = None;
                             pill_bridge.tighten_expiry(Duration::from_millis(2200));
-                            let save_shared_history = memory_request.allows_shared_history();
-                            let spoken_langs = runtime.ctx.locale().spoken_languages;
-                            let safe_heard =
-                                quack_agent::sanitize_input_transcript(&heard, &spoken_langs)
-                                    .unwrap_or_default();
-                            let action_answer = std::mem::take(&mut last_turn_pill_text);
-                            if !safe_heard.trim().is_empty() {
-                                let cleanup_heard = safe_heard.clone();
-                                let cleanup_answer = action_answer.clone();
-                                dialogue(DialogueUpdate::Complete {
-                                    heard: safe_heard,
-                                    answer: action_answer,
-                                    playback_pending: false,
-                                    save_shared_history,
-                                });
-                                if save_shared_history {
-                                    crate::history::spawn_system2_cleanup(
-                                        &tokio::runtime::Handle::current(),
-                                        Some(Arc::clone(&runtime.ctx.system2)),
-                                        Some(history_path.clone()),
-                                        cleanup_heard,
-                                        cleanup_answer,
+                            if silent_ack_request_end.is_some() {
+                                let save_shared_history = memory_request.allows_shared_history();
+                                let spoken_langs = runtime.ctx.locale().spoken_languages;
+                                let safe_heard =
+                                    quack_agent::sanitize_input_transcript(&heard, &spoken_langs)
+                                        .unwrap_or_default();
+                                let action_answer = std::mem::take(&mut last_turn_pill_text);
+                                if !safe_heard.trim().is_empty() {
+                                    finish_dialogue(
+                                        safe_heard,
+                                        action_answer,
+                                        false,
+                                        save_shared_history,
                                         spoken_langs,
                                     );
+                                } else {
+                                    dialogue(DialogueUpdate::Heard(String::new()));
+                                }
+                                if std::mem::take(&mut finalized_input) {
+                                    memory_request.finish(&heard);
+                                } else {
+                                    memory_request.cancel();
                                 }
                             } else {
-                                dialogue(DialogueUpdate::Heard(String::new()));
+                                closed_for_terminal_action = true;
                             }
-                            if std::mem::take(&mut finalized_input) {
-                                memory_request.finish(&heard);
-                            } else {
-                                memory_request.cancel();
-                            }
+                            closed_for_silent_ack = true;
                             preserve_resume_bg.store(true, Ordering::Release);
                             outcome_ok = true;
                             log::info!(
@@ -1670,6 +1707,12 @@ impl QuackApplianceController {
                         {
                             let _ = core_tx.send(CoreEvent::QuackVoicePauseMic);
                         } else if close_now && !go_away_received {
+                            if let Some(recheck) = youtube_play_recheck_at(youtube_play_hold_deadline) {
+                                pending_turn_closure =
+                                    Some(crate::duplex::TurnClosurePolicy::CloseMicPreserveSession);
+                                silent_ack_close_deadline = Some(recheck);
+                                continue;
+                            }
                             preserve_resume_bg.store(true, Ordering::Release);
                             closed_for_terminal_action = true;
                             log::info!(
@@ -1926,8 +1969,7 @@ impl QuackApplianceController {
                             if completed.res.ok
                                 && completed.res.tool == "youtube.play"
                                 && has_native_youtube_player
-                                && !crate::youtube_player::is_visible()
-                                && !crate::ui::webview::youtube_active()
+                                && !youtube_video_ready_for_terminal_close()
                             {
                                 youtube_play_hold_deadline = Some(
                                     tokio::time::Instant::now() + YOUTUBE_PLAY_READY_HOLD_MAX,
@@ -2205,6 +2247,7 @@ impl QuackApplianceController {
                             if !delta_safe.trim().is_empty() {
                                 if !trailing_same_utterance {
                                     media_stop_succeeded_turn = None;
+                                    youtube_play_hold_deadline = None;
                                     silent_ack_close_deadline = None;
                                     silent_ack_request_end = None;
                                 }
@@ -2295,7 +2338,6 @@ impl QuackApplianceController {
                             mark_setup_ready();
                             let trailing_complete = !silent_ack_uttr_finalized
                                 && (media_stop_succeeded_turn == Some(provider_turn)
-                                    || silent_ack_close_deadline.is_some()
                                     || silent_ack_request_end.is_some());
                             if let Some(transcript) = transcript {
                                 heard.clear();
@@ -2313,6 +2355,7 @@ impl QuackApplianceController {
                                         silent_ack_request_end = Some(heard.len());
                                     } else {
                                         media_stop_succeeded_turn = None;
+                                        youtube_play_hold_deadline = None;
                                         silent_ack_close_deadline = None;
                                         silent_ack_request_end = None;
                                     }
@@ -2816,6 +2859,9 @@ impl QuackApplianceController {
                             // duplicate calls (e.g., repeated `media_stop` caught by
                             // `tool_loop_guard`) must never cancel the armed close and stall
                             // the appliance in `Thinking`.
+                            if silent_ack_request_end.is_none() {
+                                youtube_play_hold_deadline = None;
+                            }
                             silent_ack_close_deadline = None;
                             silent_ack_request_end = Some(heard.len());
                             silent_ack_uttr_finalized = finalized_input;
@@ -3078,20 +3124,11 @@ impl QuackApplianceController {
                                     && (!effective_answer.is_empty()
                                         || succeeded_domain_tool_in_turn)
                                 {
-                                    let cleanup_heard = safe_heard.clone();
-                                    let cleanup_answer = effective_answer.clone();
-                                    dialogue(DialogueUpdate::Complete {
-                                        heard: safe_heard,
-                                        answer: effective_answer,
-                                        playback_pending: false,
-                                        save_shared_history: true,
-                                    });
-                                    crate::history::spawn_system2_cleanup(
-                                        &tokio::runtime::Handle::current(),
-                                        Some(Arc::clone(&runtime.ctx.system2)),
-                                        Some(history_path.clone()),
-                                        cleanup_heard,
-                                        cleanup_answer,
+                                    finish_dialogue(
+                                        safe_heard,
+                                        effective_answer,
+                                        false,
+                                        true,
                                         spoken_langs,
                                     );
                                 }
@@ -3351,7 +3388,9 @@ impl QuackApplianceController {
                             let heard_empty = safe_heard.trim().is_empty();
                             let answer_empty = safe_answer.is_empty();
                             let committed_pill = std::mem::take(&mut last_turn_pill_text);
-                            youtube_play_hold_deadline = None;
+                            if youtube_play_recheck_at(youtube_play_hold_deadline).is_none() {
+                                youtube_play_hold_deadline = None;
+                            }
                             let effective_answer = if !answer_empty {
                                 safe_answer
                             } else if (turn_had_chime_ack || turn_output_suppressed)
@@ -3373,24 +3412,13 @@ impl QuackApplianceController {
                                     && !turn_output_suppressed
                                     && !turn_had_chime_ack)
                             {
-                                let cleanup_heard = safe_heard.clone();
-                                let cleanup_answer = effective_answer.clone();
-                                dialogue(DialogueUpdate::Complete {
-                                    heard: safe_heard,
-                                    answer: effective_answer,
-                                    playback_pending: playback_pending || audio_drain_rx.is_some(),
+                                finish_dialogue(
+                                    safe_heard,
+                                    effective_answer,
+                                    playback_pending || audio_drain_rx.is_some(),
                                     save_shared_history,
-                                });
-                                if save_shared_history {
-                                    crate::history::spawn_system2_cleanup(
-                                        &tokio::runtime::Handle::current(),
-                                        Some(Arc::clone(&runtime.ctx.system2)),
-                                        Some(history_path.clone()),
-                                        cleanup_heard,
-                                        cleanup_answer,
-                                        spoken_langs,
-                                    );
-                                }
+                                    spoken_langs,
+                                );
                             } else if turn_had_sound || turn_had_chime_ack || turn_output_suppressed
                             {
                                 dialogue(DialogueUpdate::Heard(String::new()));
@@ -3531,16 +3559,20 @@ impl QuackApplianceController {
             let preserve_idle = preserve_resume_bg.load(Ordering::Acquire) || idle_timeout_closed;
             let idle_after_confirmed_speech =
                 speech_seen_before_idle_bg.load(Ordering::Acquire);
-            let clear_wedged_resume = resume_temporarily_unavailable
-                || (!go_away_rotated && turn_was_resumed
-                    && !provider_responded_in_turn
-                    && !not_addressed_closed
-                    && (spurious_pre_output_interrupt
-                        || saw_user_input_transcript
-                        || (idle_after_confirmed_speech
-                            && (!last_completed_turn_had_sound
-                                || user_pcm_admitted_bg.load(Ordering::Acquire)))));
-            if clear_wedged_resume {
+            let no_response = !provider_responded_in_turn && !succeeded_domain_tool_in_turn;
+            let wedged = !go_away_rotated
+                && !not_addressed_closed
+                && !closed_for_terminal_action
+                && !closed_for_silent_ack
+                && ((resume_temporarily_unavailable && (!outcome_ok || no_response))
+                    || (turn_was_resumed && no_response
+                        && (spurious_pre_output_interrupt
+                            || saw_user_input_transcript
+                            || (idle_after_confirmed_speech
+                                && (!last_completed_turn_had_sound
+                                    || user_pcm_admitted_bg.load(Ordering::Acquire))))));
+            if wedged {
+                outcome_ok = false;
                 wedged_resume_bg.store(true, Ordering::Release);
                 log::warn!(
                     event = "quack_voice_resumed_session_wedged",
@@ -3549,7 +3581,7 @@ impl QuackApplianceController {
                     saw_transcript = saw_user_input_transcript,
                     idle_after_speech = idle_after_confirmed_speech,
                     resume_unavailable = resume_temporarily_unavailable;
-                    "Clearing wedged/non-resumable Gemini Live ResumeToken so session recovers fresh"
+                    "Live session stalled on a non-resumable checkpoint"
                 );
             }
             if runtime.ctx.sessions.is_turn_current(turn_id) {
@@ -3560,7 +3592,7 @@ impl QuackApplianceController {
                     cancel_bg.load(Ordering::Acquire),
                     preserve_idle,
                     runtime.ctx.is_conversation_ended(turn_id),
-                    clear_wedged_resume,
+                    resume_temporarily_unavailable || wedged,
                     go_away_rotated,
                 ) {
                     runtime.ctx.clear_resume_token();
@@ -7989,7 +8021,6 @@ mod capture_tests {
             true,
             quack_agent::youtube::YouTubeStatus::Playing,
             false,
-            false,
             now + Duration::from_millis(600),
         ));
         // Once `yt_player_ready` / first visible frame connects, release immediately.
@@ -7998,7 +8029,6 @@ mod capture_tests {
             true,
             quack_agent::youtube::YouTubeStatus::Playing,
             true,
-            false,
             now + Duration::from_millis(600),
         ));
         // Bounded cap expiry always releases so a broken player never hangs the voice bar.
@@ -8006,7 +8036,6 @@ mod capture_tests {
             cap,
             true,
             quack_agent::youtube::YouTubeStatus::Playing,
-            false,
             false,
             now + YOUTUBE_PLAY_READY_HOLD_MAX,
         ));
@@ -8016,9 +8045,111 @@ mod capture_tests {
             false,
             quack_agent::youtube::YouTubeStatus::Playing,
             false,
-            false,
             now + Duration::from_millis(600),
         ));
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn youtube_terminal_close_waits_for_native_visibility_with_or_without_turn_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.paths.state_dir = dir.path().display().to_string();
+        let mut runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let youtube = Arc::new(quack_agent::youtube::YouTubeService::with_fixture());
+        runtime.youtube_service = Some(Arc::clone(&youtube));
+        let controller =
+            QuackApplianceController::from_config_with_override(&config, Some(runtime)).unwrap();
+        let _native_lock = controller.tokio_rt.block_on(crate::youtube_player::NATIVE_YT_TEST_LOCK.lock());
+        let native = controller.ensure_youtube_player(None);
+        controller.set_qa_close_on_terminal_turn(true);
+
+        for turn_complete in [false, true] {
+            controller.runtime().ctx.sessions.set_resume_token("fixture-checkpoint");
+            let (core_tx, core_rx) = std::sync::mpsc::channel();
+            let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+            let session = Arc::new(ScriptedResultVoiceSession::new().with_absorbs_subturn_complete());
+            controller.inject_qa_voice(session.clone());
+            let handle = controller
+                .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+                .unwrap();
+
+            session.push_ok(VoiceEvent::SessionReady);
+            session.push_ok(VoiceEvent::InputTranscriptComplete(Some("Play ducks on YouTube".into())));
+            session.push_ok(VoiceEvent::ResumeUnavailable);
+            session.push_ok(VoiceEvent::ToolCall {
+                call_id: "yt-readiness".into(),
+                name: "youtube".into(),
+                arguments: json!({ "action": "play", "query": "ducks" }),
+            });
+            let tool_deadline = Instant::now() + Duration::from_secs(2);
+            while session.tool_response_count.load(Ordering::Acquire) == 0
+                && Instant::now() < tool_deadline
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(session.tool_response_count.load(Ordering::Acquire), 1);
+            let video = youtube.playback_state().video_id.unwrap();
+            assert!(native.activate_for_test(&video, youtube.launch_revision(), youtube.stop_revision()));
+            assert!(crate::youtube_player::is_active());
+            assert!(!crate::youtube_player::is_visible());
+            crate::ui::webview::qa_set_youtube_active(true);
+            assert!(!youtube_video_ready_for_terminal_close());
+            crate::ui::webview::qa_set_youtube_active(false);
+            let mut completions = 0;
+            if turn_complete {
+                session.push_ok(VoiceEvent::TurnComplete);
+                let finalized = Instant::now() + Duration::from_secs(1);
+                loop {
+                    let event = ui_rx
+                        .recv_timeout(finalized.saturating_duration_since(Instant::now()))
+                        .expect("TurnComplete must finalize the exchange before native video is visible");
+                    if matches!(
+                        event,
+                        UiCommand::Dialogue {
+                            update: DialogueUpdate::Complete { exchange_id: Some(_), .. },
+                            ..
+                        }
+                    ) {
+                        completions += 1;
+                        break;
+                    }
+                }
+            }
+
+            let early = Instant::now() + Duration::from_millis(if turn_complete { 300 } else { 850 });
+            while let Ok(event) = core_rx.recv_timeout(early.saturating_duration_since(Instant::now())) {
+                assert!(!matches!(
+                    event,
+                    CoreEvent::QuackVoiceDone { .. } | CoreEvent::QuackVoiceResumeListening
+                ), "terminal turn closed or resumed listening before native video was visible");
+            }
+            assert!(!session.is_closed());
+
+            // A test helper never produces a frame. Publish the ready state while native is active.
+            let _helper_commands = native.install_mock_child_for_test();
+            native.inject_helper_state_for_test("playing");
+            assert!(crate::youtube_player::is_visible());
+            loop {
+                if let CoreEvent::QuackVoiceDone { ok, .. } = core_rx.recv_timeout(Duration::from_secs(1)).unwrap() {
+                    assert!(ok);
+                    break;
+                }
+            }
+            assert!(!handle.wedged_resume_detected());
+            assert!(controller.runtime().ctx.sessions.resume_token().is_none());
+            assert_eq!(
+                completions + ui_rx.try_iter().filter(|command| matches!(
+                    command,
+                    UiCommand::Dialogue {
+                        update: DialogueUpdate::Complete { exchange_id: Some(_), .. },
+                        ..
+                    }
+                )).count(),
+                1
+            );
+            native.stop();
+        }
     }
 
     #[cfg(feature = "qa")]

@@ -208,6 +208,24 @@ pub fn validate_cloud_download_url(raw: &str, allow_local_http: bool) -> Result<
     Ok(url)
 }
 
+/// Preserve provider labels while stripping credentials and request parameters from source URLs.
+pub(crate) fn sanitize_media_provenance(provenance: &str) -> String {
+    let Some((before_scheme_end, _)) = provenance.split_once("://") else {
+        return provenance.to_owned();
+    };
+    let url_start = before_scheme_end.rfind(':').map_or(0, |i| i + 1);
+    let (prefix, raw_url) = provenance.split_at(url_start);
+    let Ok(mut url) = reqwest::Url::parse(raw_url) else {
+        return format!("{prefix}<invalid URL>");
+    };
+    if !url.has_host() || url.set_password(None).is_err() || url.set_username("").is_err() {
+        return format!("{prefix}<invalid URL>");
+    }
+    url.set_query(None);
+    url.set_fragment(None);
+    format!("{prefix}{url}")
+}
+
 fn validate_direct_endpoint_url(raw: &str) -> Result<reqwest::Url, String> {
     let url = reqwest::Url::parse(raw.trim())
         .map_err(|e| format!("invalid direct endpoint URL: {e}"))?;
@@ -445,7 +463,7 @@ impl HttpVisualProvider {
                         extension: detect_image_extension(&bytes).to_string(),
                         bytes,
                         generated: *generated,
-                        provenance: format!("http-direct:{endpoint}"),
+                        provenance: sanitize_media_provenance(&format!("http-direct:{endpoint}")),
                     });
                 }
 
@@ -453,7 +471,7 @@ impl HttpVisualProvider {
                     extension: detect_image_extension(&body).to_string(),
                     bytes: body,
                     generated: *generated,
-                    provenance: format!("http-direct:{endpoint}"),
+                    provenance: sanitize_media_provenance(&format!("http-direct:{endpoint}")),
                 })
             }
             VisualBackend::WikimediaSearch { endpoint } => {
@@ -544,7 +562,7 @@ impl HttpVisualProvider {
                         extension: "jpg".to_string(),
                         bytes: normalized,
                         generated: false,
-                        provenance: format!("wikimedia-commons:{url}"),
+                        provenance: sanitize_media_provenance(&format!("wikimedia-commons:{url}")),
                     });
                 }
                 Err(if last_err.is_empty() {
@@ -621,7 +639,7 @@ impl HttpVisualProvider {
                         extension: "jpg".to_string(),
                         bytes: normalized,
                         generated: false,
-                        provenance: format!("inaturalist:{url}"),
+                        provenance: sanitize_media_provenance(&format!("inaturalist:{url}")),
                     });
                 }
                 Err(if last_err.is_empty() {
@@ -1560,26 +1578,41 @@ impl HttpAudioProvider {
         )
     }
 
-    fn check_cancelled(&self) -> Result<(), String> {
-        if self
-            .cancel_flag
+    fn is_cancelled(&self) -> bool {
+        self.cancel_flag
             .as_ref()
-            .is_some_and(|f| f.load(Ordering::SeqCst))
-        {
-            return Err("cancelled".into());
-        }
-        Ok(())
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
     }
-}
 
-impl HttpAudioProvider {
     async fn fetch_audio_inner(
         &self,
         subject: &str,
         qualifier: Option<&str>,
         hint: &MediaFetchHint,
+        cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<AudioAsset, String> {
-        self.check_cancelled()?;
+        let cancelled = || cancelled() || self.is_cancelled();
+        let result = tokio::select! {
+            biased;
+            _ = async {
+                while !cancelled() {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            } => Err("cancelled".into()),
+            result = self.fetch_audio_backend(subject, qualifier, hint, &cancelled) => result,
+        };
+        check_media_cancelled(&cancelled)?;
+        result
+    }
+
+    async fn fetch_audio_backend(
+        &self,
+        subject: &str,
+        qualifier: Option<&str>,
+        hint: &MediaFetchHint,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<AudioAsset, String> {
+        check_media_cancelled(cancelled)?;
         let prompt = hint
             .generation_prompt
             .as_deref()
@@ -1622,7 +1655,7 @@ impl HttpAudioProvider {
                     .unwrap_or("")
                     .to_ascii_lowercase();
                 let body =
-                    read_bounded_body(resp, self.max_bytes, self.cancel_flag.as_deref()).await?;
+                    read_bounded_body_until(resp, self.max_bytes, cancelled).await?;
 
                 if content_type.contains("application/json") {
                     let v: Value = serde_json::from_slice(&body)
@@ -1631,20 +1664,20 @@ impl HttpAudioProvider {
                         &self.client,
                         &v,
                         self.max_bytes,
-                        self.cancel_flag.as_deref(),
+                        cancelled,
                     )
                     .await?;
                     return Ok(AudioAsset {
                         bytes,
                         generated: *generated,
-                        provenance: format!("http-direct:{endpoint}"),
+                        provenance: sanitize_media_provenance(&format!("http-direct:{endpoint}")),
                     });
                 }
 
                 Ok(AudioAsset {
                     bytes: body,
                     generated: *generated,
-                    provenance: format!("http-direct:{endpoint}"),
+                    provenance: sanitize_media_provenance(&format!("http-direct:{endpoint}")),
                 })
             }
             AudioBackend::OpenverseAudioSearch { endpoint } => {
@@ -1655,7 +1688,7 @@ impl HttpAudioProvider {
                 );
                 let mut last_err = String::new();
                 for query in &queries {
-                    self.check_cancelled()?;
+                    check_media_cancelled(cancelled)?;
                     let resp = match self
                         .client
                         .get(endpoint)
@@ -1679,7 +1712,7 @@ impl HttpAudioProvider {
                         }
                     };
                     let body =
-                        match read_bounded_body(resp, 1024 * 1024, self.cancel_flag.as_deref()).await
+                        match read_bounded_body_until(resp, 1024 * 1024, cancelled).await
                         {
                             Ok(b) => b,
                             Err(e) if e == "cancelled" => return Err(e),
@@ -1695,13 +1728,13 @@ impl HttpAudioProvider {
                             continue;
                         }
                     };
-                    let candidates = pick_openverse_audio_urls(&v, query, 5);
+                    let candidates = pick_openverse_audio_urls(&v, query, 5, cancelled)?;
                     if candidates.is_empty() {
                         last_err = format!("Openverse found no matching audio for '{query}'");
                         continue;
                     }
                     for audio_url in candidates {
-                        self.check_cancelled()?;
+                        check_media_cancelled(cancelled)?;
                         let validated = match validate_cloud_download_url(&audio_url, cfg!(test)) {
                             Ok(u) => u,
                             Err(e) => {
@@ -1720,10 +1753,10 @@ impl HttpAudioProvider {
                                 continue;
                             }
                         };
-                        let raw = match read_bounded_body(
+                        let raw = match read_bounded_body_until(
                             audio_resp,
                             self.max_bytes,
-                            self.cancel_flag.as_deref(),
+                            cancelled,
                         )
                         .await
                         {
@@ -1734,14 +1767,15 @@ impl HttpAudioProvider {
                                 continue;
                             }
                         };
-                        match normalize_audio_to_nest_pcm16_wav(raw, hint.target_duration_secs) {
+                        match normalize_audio_cancellable(raw, hint.target_duration_secs, cancelled) {
                             Ok(bytes) => {
                                 return Ok(AudioAsset {
                                     bytes,
                                     generated: false,
-                                    provenance: format!("openverse:{audio_url}"),
+                                    provenance: sanitize_media_provenance(&format!("openverse:{audio_url}")),
                                 });
                             }
+                            Err(e) if e == "cancelled" => return Err(e),
                             Err(e) => {
                                 last_err = format!("Openverse audio master failed: {e}");
                             }
@@ -1783,11 +1817,12 @@ impl HttpAudioProvider {
                     return Err(format!("Freesound HTTP status {}", resp.status()));
                 }
                 let body =
-                    read_bounded_body(resp, 1024 * 1024, self.cancel_flag.as_deref()).await?;
+                    read_bounded_body_until(resp, 1024 * 1024, cancelled).await?;
                 let v: Value = serde_json::from_slice(&body)
                     .map_err(|e| format!("Freesound JSON decode: {e}"))?;
-                let preview_url = pick_freesound_ogg_url(&v, search_subject)
+                let preview_url = pick_freesound_ogg_url(&v, search_subject, cancelled)?
                     .ok_or_else(|| format!("Freesound found no matching Ogg preview for '{subject}'"))?;
+                check_media_cancelled(cancelled)?;
                 let validated = validate_cloud_download_url(&preview_url, cfg!(test))?;
                 let audio_resp = self
                     .client
@@ -1799,13 +1834,13 @@ impl HttpAudioProvider {
                     return Err(format!("Freesound preview HTTP {}", audio_resp.status()));
                 }
                 let raw =
-                    read_bounded_body(audio_resp, self.max_bytes, self.cancel_flag.as_deref())
+                    read_bounded_body_until(audio_resp, self.max_bytes, cancelled)
                         .await?;
-                let bytes = normalize_audio_to_nest_pcm16_wav(raw, hint.target_duration_secs)?;
+                let bytes = normalize_audio_cancellable(raw, hint.target_duration_secs, cancelled)?;
                 Ok(AudioAsset {
                     bytes,
                     generated: false,
-                    provenance: format!("freesound:{preview_url}"),
+                    provenance: sanitize_media_provenance(&format!("freesound:{preview_url}")),
                 })
             }
             AudioBackend::WikimediaAudioSearch { endpoint } => {
@@ -1816,7 +1851,7 @@ impl HttpAudioProvider {
                 );
                 let mut last_err = String::new();
                 for query in &queries {
-                    self.check_cancelled()?;
+                    check_media_cancelled(cancelled)?;
                     let gsr = format!("{query} filetype:audio");
                     let resp = match self
                         .client
@@ -1845,7 +1880,7 @@ impl HttpAudioProvider {
                         }
                     };
                     let body =
-                        match read_bounded_body(resp, 1024 * 1024, self.cancel_flag.as_deref()).await
+                        match read_bounded_body_until(resp, 1024 * 1024, cancelled).await
                         {
                             Ok(b) => b,
                             Err(e) if e == "cancelled" => return Err(e),
@@ -1862,13 +1897,13 @@ impl HttpAudioProvider {
                         }
                     };
                     let candidates =
-                        pick_wikimedia_audio_urls(&v, self.max_bytes as u64, query, 5);
+                        pick_wikimedia_audio_urls(&v, self.max_bytes as u64, query, 5, cancelled)?;
                     if candidates.is_empty() {
                         last_err = format!("Wikimedia Commons found no matching audio for '{query}'");
                         continue;
                     }
                     for url in candidates {
-                        self.check_cancelled()?;
+                        check_media_cancelled(cancelled)?;
                         let validated = match validate_cloud_download_url(&url, cfg!(test)) {
                             Ok(u) => u,
                             Err(e) => {
@@ -1887,10 +1922,10 @@ impl HttpAudioProvider {
                                 continue;
                             }
                         };
-                        let raw = match read_bounded_body(
+                        let raw = match read_bounded_body_until(
                             audio_resp,
                             self.max_bytes,
-                            self.cancel_flag.as_deref(),
+                            cancelled,
                         )
                         .await
                         {
@@ -1901,14 +1936,15 @@ impl HttpAudioProvider {
                                 continue;
                             }
                         };
-                        match normalize_audio_to_nest_pcm16_wav(raw, hint.target_duration_secs) {
+                        match normalize_audio_cancellable(raw, hint.target_duration_secs, cancelled) {
                             Ok(bytes) => {
                                 return Ok(AudioAsset {
                                     bytes,
                                     generated: false,
-                                    provenance: format!("wikimedia-commons-audio:{url}"),
+                                    provenance: sanitize_media_provenance(&format!("wikimedia-commons-audio:{url}")),
                                 });
                             }
+                            Err(e) if e == "cancelled" => return Err(e),
                             Err(e) => {
                                 last_err = format!("Wikimedia audio master failed: {e}");
                             }
@@ -1957,10 +1993,11 @@ impl HttpAudioProvider {
                     return Err(format!("ElevenLabs SFX HTTP status {}", resp.status()));
                 }
                 let raw =
-                    read_bounded_body(resp, self.max_bytes, self.cancel_flag.as_deref()).await?;
-                let bytes = normalize_audio_to_nest_pcm16_wav(
+                    read_bounded_body_until(resp, self.max_bytes, cancelled).await?;
+                let bytes = normalize_audio_cancellable(
                     wrap_pcm16_as_wav_if_needed(raw, sample_rate)?,
                     Some(target_secs),
+                    cancelled,
                 )?;
                 Ok(AudioAsset {
                     bytes,
@@ -1988,10 +2025,11 @@ impl HttpAudioProvider {
                     .map_err(|e| format!("fal.ai SFX HTTP error: {e}"))?;
                 if !resp.status().is_success() {
                     let status = resp.status();
-                    let err_bytes =
-                        read_bounded_body(resp, 8 * 1024, self.cancel_flag.as_deref())
-                            .await
-                            .unwrap_or_default();
+                    let err_bytes = match read_bounded_body_until(resp, 8 * 1024, cancelled).await {
+                        Ok(bytes) => bytes,
+                        Err(err) if err == "cancelled" => return Err(err),
+                        Err(_) => Vec::new(),
+                    };
                     let err_txt = String::from_utf8_lossy(&err_bytes);
                     let brief: String = err_txt.chars().take(200).collect();
                     return Err(format!("fal.ai SFX HTTP status {status}: {brief}"));
@@ -2003,7 +2041,7 @@ impl HttpAudioProvider {
                     .unwrap_or("")
                     .to_ascii_lowercase();
                 let body =
-                    read_bounded_body(resp, self.max_bytes, self.cancel_flag.as_deref()).await?;
+                    read_bounded_body_until(resp, self.max_bytes, cancelled).await?;
                 let raw_audio = if content_type.contains("application/json") {
                     let v: Value = serde_json::from_slice(&body)
                         .map_err(|e| format!("fal.ai SFX JSON decode: {e}"))?;
@@ -2011,7 +2049,7 @@ impl HttpAudioProvider {
                         &self.client,
                         &v,
                         self.max_bytes,
-                        self.cancel_flag.as_deref(),
+                        cancelled,
                     )
                     .await?
                 } else {
@@ -2022,7 +2060,7 @@ impl HttpAudioProvider {
                 } else {
                     raw_audio
                 };
-                let bytes = normalize_audio_to_nest_pcm16_wav(wav_bytes, Some(target_secs))?;
+                let bytes = normalize_audio_cancellable(wav_bytes, Some(target_secs), cancelled)?;
                 Ok(AudioAsset {
                     bytes,
                     generated: true,
@@ -2040,7 +2078,7 @@ impl AudioProvider for HttpAudioProvider {
         subject: &str,
         qualifier: Option<&str>,
     ) -> Result<AudioAsset, String> {
-        self.fetch_audio_inner(subject, qualifier, &MediaFetchHint::default())
+        self.fetch_audio_inner(subject, qualifier, &MediaFetchHint::default(), &|| false)
             .await
     }
 
@@ -2051,10 +2089,7 @@ impl AudioProvider for HttpAudioProvider {
         hint: &MediaFetchHint,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<AudioAsset, String> {
-        if cancelled() {
-            return Err("cancelled".into());
-        }
-        self.fetch_audio_inner(subject, qualifier, hint).await
+        self.fetch_audio_inner(subject, qualifier, hint, cancelled).await
     }
 }
 
@@ -2150,35 +2185,49 @@ fn build_audio_prompt(subject: &str, qualifier: Option<&str>) -> String {
     }
 }
 
+fn check_media_cancelled(cancelled: &(dyn Fn() -> bool + Sync)) -> Result<(), String> {
+    if cancelled() {
+        return Err("cancelled".into());
+    }
+    Ok(())
+}
+
 async fn read_bounded_body(
-    mut resp: reqwest::Response,
+    resp: reqwest::Response,
     max_bytes: usize,
     cancel_flag: Option<&AtomicBool>,
 ) -> Result<Vec<u8>, String> {
+    read_bounded_body_until(resp, max_bytes, &|| {
+        cancel_flag.is_some_and(|flag| flag.load(Ordering::SeqCst))
+    })
+    .await
+}
+
+async fn read_bounded_body_until(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<Vec<u8>, String> {
+    check_media_cancelled(cancelled)?;
     if let Some(len) = resp.content_length()
-        && len as usize > max_bytes
+        && len > max_bytes as u64
     {
         return Err(format!(
             "HTTP response Content-Length {len} exceeds cap {max_bytes} bytes"
         ));
     }
     let mut buf = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| format!("HTTP body chunk error: {e}"))?
-    {
-        if cancel_flag.is_some_and(|f| f.load(Ordering::SeqCst)) {
-            return Err("cancelled".into());
-        }
+    loop {
+        let chunk = resp.chunk().await;
+        check_media_cancelled(cancelled)?;
+        let Some(chunk) = chunk.map_err(|e| format!("HTTP body chunk error: {e}"))? else {
+            return Ok(buf);
+        };
         if buf.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(format!(
-                "HTTP response body exceeds cap {max_bytes} bytes"
-            ));
+            return Err(format!("HTTP response body exceeds cap {max_bytes} bytes"));
         }
         buf.extend_from_slice(&chunk);
     }
-    Ok(buf)
 }
 
 async fn extract_image_bytes_from_json(
@@ -2223,8 +2272,9 @@ async fn extract_audio_bytes_from_json(
     client: &reqwest::Client,
     v: &Value,
     max_bytes: usize,
-    cancel_flag: Option<&AtomicBool>,
+    cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Vec<u8>, String> {
+    check_media_cancelled(cancelled)?;
     if let Some(b64) = v
         .get("audio_base64")
         .or_else(|| v.pointer("/audio/base64"))
@@ -2254,7 +2304,7 @@ async fn extract_audio_bytes_from_json(
         if !resp.status().is_success() {
             return Err(format!("audio download HTTP {}", resp.status()));
         }
-        return read_bounded_body(resp, max_bytes, cancel_flag).await;
+        return read_bounded_body_until(resp, max_bytes, cancelled).await;
     }
     Err("audio JSON response missing audio_base64 or audio_url".into())
 }
@@ -2502,17 +2552,17 @@ pub fn detect_audio_container(raw: &[u8]) -> Option<AudioContainerKind> {
 fn transcode_compressed_audio_to_wav(
     raw: Vec<u8>,
     kind: AudioContainerKind,
+    cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Vec<u8>, String> {
-    use std::io::{Read, Write};
-    use std::process::{Command, Stdio};
+    use std::process::Command;
 
     let fmt = match kind {
         AudioContainerKind::Flac => "flac",
         AudioContainerKind::Mp3 => "mp3",
         AudioContainerKind::Ogg | AudioContainerKind::Wav => return Ok(raw),
     };
-    let mut child = Command::new("ffmpeg")
-        .env_clear()
+    let mut command = Command::new("ffmpeg");
+    command.env_clear()
         .env("PATH", "/usr/bin:/bin:/usr/local/bin")
         .args([
             "-hide_banner",
@@ -2531,59 +2581,81 @@ fn transcode_compressed_audio_to_wav(
             "-f",
             "wav",
             "pipe:1",
-        ])
+        ]);
+    run_audio_transcode(&mut command, raw, fmt, Duration::from_secs(15), cancelled)
+}
+
+fn run_audio_transcode(
+    command: &mut std::process::Command,
+    raw: Vec<u8>,
+    fmt: &str,
+    timeout: Duration,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<Vec<u8>, String> {
+    use std::io::{self, Read, Write};
+    use std::process::Stdio;
+
+    check_media_cancelled(cancelled)?;
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("{fmt} decode unavailable (ffmpeg spawn failed: {e})"))?;
-
-    let mut stdin = child.stdin.take();
+    let deadline = std::time::Instant::now() + timeout;
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
     let writer = std::thread::spawn(move || {
-        if let Some(mut pipe) = stdin.take() {
-            let _ = pipe.write_all(&raw);
-        }
+        let _ = stdin.write_all(&raw);
+    });
+    let reader = std::thread::spawn(move || {
+        let mut wav = Vec::new();
+        stdout
+            .take(MAX_AUDIO_BODY_BYTES as u64 + 1)
+            .read_to_end(&mut wav)?;
+        Ok::<_, io::Error>(wav)
+    });
+    let diagnostics = std::thread::spawn(move || {
+        let mut prefix = Vec::new();
+        let _ = stderr.by_ref().take(1024).read_to_end(&mut prefix);
+        let _ = io::copy(&mut stderr, &mut io::sink());
+        prefix
     });
 
-    let mut wav = Vec::new();
-    if let Some(mut stdout) = child.stdout.take() {
-        let mut buf = [0u8; 8192];
-        loop {
-            match stdout.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if wav.len().saturating_add(n) > MAX_AUDIO_BODY_BYTES {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        let _ = writer.join();
-                        return Err(format!(
-                            "{fmt} transcoded WAV exceeded {MAX_AUDIO_BODY_BYTES} bytes"
-                        ));
-                    }
-                    wav.extend_from_slice(&buf[..n]);
-                }
-                Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = writer.join();
-                    return Err(format!("{fmt} transcode stdout read error: {e}"));
-                }
-            }
+    let status = loop {
+        if cancelled() {
+            break Err("cancelled".into());
         }
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Err(e) => break Err(format!("{fmt} transcode wait error: {e}")),
+            Ok(None) => {}
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break Err(format!("{fmt} transcode timed out"));
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(20)));
+    };
+    if status.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
     }
+
     let _ = writer.join();
-    let status = child
-        .wait()
-        .map_err(|e| format!("{fmt} transcode wait error: {e}"))?;
+    let wav = reader.join();
+    let stderr = diagnostics.join().unwrap_or_default();
+    let status = status?;
+    let wav = wav
+        .map_err(|_| format!("{fmt} transcode stdout reader stopped"))?
+        .map_err(|e| format!("{fmt} transcode stdout read error: {e}"))?;
+    if wav.len() > MAX_AUDIO_BODY_BYTES {
+        return Err(format!("{fmt} transcoded WAV exceeded {MAX_AUDIO_BODY_BYTES} bytes"));
+    }
     if !status.success() {
-        let mut stderr_buf = String::new();
-        if let Some(stderr) = child.stderr.take() {
-            let _ = stderr.take(512).read_to_string(&mut stderr_buf);
-        }
-        return Err(format!(
-            "{fmt} transcode failed ({status}): {}",
-            stderr_buf.trim()
-        ));
+        let stderr = String::from_utf8_lossy(&stderr);
+        return Err(format!("{fmt} transcode failed ({status}): {}", stderr.trim()));
     }
     if wav.len() < 44 {
         return Err(format!("{fmt} transcode produced empty WAV output"));
@@ -2600,11 +2672,20 @@ pub fn normalize_audio_to_nest_pcm16_wav(
     raw: Vec<u8>,
     target_duration_secs: Option<f32>,
 ) -> Result<Vec<u8>, String> {
+    normalize_audio_cancellable(raw, target_duration_secs, &|| false)
+}
+
+fn normalize_audio_cancellable(
+    raw: Vec<u8>,
+    target_duration_secs: Option<f32>,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<Vec<u8>, String> {
+    check_media_cancelled(cancelled)?;
     let (mut mono, sample_rate) = match detect_audio_container(&raw) {
         Some(AudioContainerKind::Ogg) => decode_ogg_to_mono_f32(raw)?,
         Some(AudioContainerKind::Wav) => decode_wav_to_mono_f32(&raw)?,
         Some(kind @ (AudioContainerKind::Flac | AudioContainerKind::Mp3)) => {
-            let wav = transcode_compressed_audio_to_wav(raw, kind)?;
+            let wav = transcode_compressed_audio_to_wav(raw, kind, cancelled)?;
             decode_wav_to_mono_f32(&wav)?
         }
         None => {
@@ -3180,13 +3261,19 @@ fn pick_wikimedia_landscape_image_url(v: &Value) -> Option<String> {
     pick_wikimedia_landscape_image_urls(v, 1).into_iter().next()
 }
 
-fn pick_openverse_audio_urls(v: &Value, subject_query: &str, max_results: usize) -> Vec<String> {
+fn pick_openverse_audio_urls(
+    v: &Value,
+    subject_query: &str,
+    max_results: usize,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<Vec<String>, String> {
     let Some(results) = v.get("results").and_then(Value::as_array) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut primary = Vec::new();
     let mut secondary = Vec::new();
     for item in results {
+        check_media_cancelled(cancelled)?;
         let title = item.get("title").and_then(Value::as_str).unwrap_or("");
         if contains_bad_term(title, BAD_AUDIO_TERMS) {
             continue;
@@ -3211,6 +3298,7 @@ fn pick_openverse_audio_urls(v: &Value, subject_query: &str, max_results: usize)
         let mut pushed_primary = false;
         if let Some(alts) = item.get("alt_files").and_then(Value::as_array) {
             for af in alts {
+                check_media_cancelled(cancelled)?;
                 if let Some(u) = af.get("url").and_then(Value::as_str) {
                     let low = u.to_ascii_lowercase();
                     if low.ends_with(".ogg") || low.ends_with(".oga") || low.ends_with(".wav") {
@@ -3238,6 +3326,7 @@ fn pick_openverse_audio_urls(v: &Value, subject_query: &str, max_results: usize)
     primary.extend(secondary);
     let mut deduped = Vec::new();
     for u in primary {
+        check_media_cancelled(cancelled)?;
         if !deduped.contains(&u) {
             deduped.push(u);
             if deduped.len() >= max_results {
@@ -3245,12 +3334,12 @@ fn pick_openverse_audio_urls(v: &Value, subject_query: &str, max_results: usize)
             }
         }
     }
-    deduped
+    Ok(deduped)
 }
 
 #[cfg(test)]
 fn pick_openverse_audio_url(v: &Value, subject_query: &str) -> Option<String> {
-    pick_openverse_audio_urls(v, subject_query, 1).into_iter().next()
+    pick_openverse_audio_urls(v, subject_query, 1, &|| false).unwrap().into_iter().next()
 }
 
 fn pick_inaturalist_photo_urls(v: &Value, max_results: usize) -> Vec<String> {
@@ -3278,9 +3367,16 @@ fn pick_inaturalist_photo_urls(v: &Value, max_results: usize) -> Vec<String> {
     urls
 }
 
-fn pick_freesound_ogg_url(v: &Value, subject_query: &str) -> Option<String> {
-    let results = v.get("results")?.as_array()?;
+fn pick_freesound_ogg_url(
+    v: &Value,
+    subject_query: &str,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<String>, String> {
+    let Some(results) = v.get("results").and_then(Value::as_array) else {
+        return Ok(None);
+    };
     for item in results {
+        check_media_cancelled(cancelled)?;
         let name = item.get("name").and_then(Value::as_str).unwrap_or("");
         if contains_bad_term(name, BAD_AUDIO_TERMS) {
             continue;
@@ -3297,10 +3393,10 @@ fn pick_freesound_ogg_url(v: &Value, subject_query: &str) -> Option<String> {
             .and_then(Value::as_str)
             && !url.trim().is_empty()
         {
-            return Some(url.to_string());
+            return Ok(Some(url.to_string()));
         }
     }
-    None
+    Ok(None)
 }
 
 fn pick_wikimedia_audio_urls(
@@ -3308,13 +3404,15 @@ fn pick_wikimedia_audio_urls(
     max_bytes: u64,
     subject_query: &str,
     max_results: usize,
-) -> Vec<String> {
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<Vec<String>, String> {
     let Some(pages) = v.pointer("/query/pages").and_then(Value::as_object) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut primary = Vec::new();
     let mut secondary = Vec::new();
     for page in pages.values() {
+        check_media_cancelled(cancelled)?;
         let title = page.get("title").and_then(Value::as_str).unwrap_or("");
         if contains_bad_term(title, BAD_AUDIO_TERMS) {
             continue;
@@ -3352,12 +3450,13 @@ fn pick_wikimedia_audio_urls(
     }
     primary.extend(secondary);
     primary.truncate(max_results);
-    primary
+    Ok(primary)
 }
 
 #[cfg(test)]
 fn pick_wikimedia_audio_url(v: &Value, max_bytes: u64, subject_query: &str) -> Option<String> {
-    pick_wikimedia_audio_urls(v, max_bytes, subject_query, 1)
+    pick_wikimedia_audio_urls(v, max_bytes, subject_query, 1, &|| false)
+        .unwrap()
         .into_iter()
         .next()
 }
@@ -4670,6 +4769,133 @@ mod tests {
         assert!(err2.contains("exceed safe bounds"), "{err2}");
     }
 
+    #[test]
+    fn provenance_removes_userinfo_query_and_fragment() {
+        let url = "https://fixture-user:fixture-password@cdn.example.com:8443/duck.wav?api_key=fixture-key#preview";
+        assert_eq!(
+            sanitize_media_provenance(url),
+            "https://cdn.example.com:8443/duck.wav"
+        );
+        assert_eq!(
+            sanitize_media_provenance(&format!("http-direct:{url}")),
+            "http-direct:https://cdn.example.com:8443/duck.wav"
+        );
+        assert_eq!(sanitize_media_provenance("gemini-image:model"), "gemini-image:model");
+    }
+
+    #[tokio::test]
+    async fn audio_fetch_cancels_during_search_and_candidate_body_reads() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        for stall_candidate in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let search_result = json!({
+                "results": [
+                    {"title": "Duck quack", "url": format!("{endpoint}/first.wav")},
+                    {"title": "Duck quack", "url": format!("{endpoint}/second.wav")},
+                ]
+            })
+            .to_string();
+            let reached = Arc::new(tokio::sync::Notify::new());
+            let server_reached = Arc::clone(&reached);
+            let server = tokio::spawn(async move {
+                for candidate in [false, true] {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let mut stream = BufReader::new(stream);
+                    let mut request = String::new();
+                    stream.read_line(&mut request).await.unwrap();
+                    assert!(if candidate {
+                        request.starts_with("GET /first.wav ")
+                    } else {
+                        request.starts_with("GET /search?")
+                    }, "{request}");
+                    loop {
+                        let mut line = String::new();
+                        assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                    }
+                    if candidate || !stall_candidate {
+                        stream
+                            .get_mut()
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 300\r\n\r\npartial")
+                            .await
+                            .unwrap();
+                        server_reached.notify_one();
+                        std::future::pending::<()>().await;
+                    }
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{search_result}",
+                        search_result.len()
+                    );
+                    stream.get_mut().write_all(response.as_bytes()).await.unwrap();
+                }
+            });
+            let provider = HttpAudioProvider::new(
+                AudioBackend::OpenverseAudioSearch {
+                    endpoint: format!("{endpoint}/search"),
+                },
+                Some(Duration::from_secs(10)),
+                None,
+                None,
+            )
+            .unwrap();
+            let cancelled = AtomicBool::new(false);
+            let check = || cancelled.load(Ordering::Acquire);
+            let hint = MediaFetchHint::default();
+            let operation = provider.fetch_audio_planned("duck", None, &hint, &check);
+            let result = tokio::time::timeout(Duration::from_secs(2), async {
+                let (result, ()) = tokio::join!(operation, async {
+                    reached.notified().await;
+                    cancelled.store(true, Ordering::Release);
+                });
+                result
+            })
+            .await;
+            server.abort();
+            assert!(server.await.unwrap_err().is_cancelled());
+            assert_eq!(result.unwrap().unwrap_err(), "cancelled");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audio_transcode_drains_full_stderr_and_reaps_a_stalled_child() {
+        use std::process::Command;
+
+        let mut noisy = Command::new("/bin/sh");
+        noisy.args(["-ec", "head -c 262144 /dev/zero >&2; exec head -c 44 /dev/zero"]);
+        assert_eq!(
+            run_audio_transcode(&mut noisy, vec![], "fixture", Duration::from_secs(3), &|| false)
+                .unwrap()
+                .len(),
+            44
+        );
+
+        let mut stalled = Command::new("/bin/sh");
+        stalled.args(["-c", "exec sleep 30"]);
+        let started = std::time::Instant::now();
+        let result = run_audio_transcode(
+            &mut stalled,
+            vec![0; 256 * 1024],
+            "fixture",
+            Duration::from_secs(3),
+            &|| started.elapsed() >= Duration::from_millis(100),
+        );
+        assert_eq!(result.unwrap_err(), "cancelled");
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        let mut stalled = Command::new("/bin/sh");
+        stalled.args(["-c", "exec sleep 30"]);
+        assert_eq!(
+            run_audio_transcode(&mut stalled, vec![], "fixture", Duration::from_millis(100), &|| false)
+                .unwrap_err(),
+            "fixture transcode timed out"
+        );
+    }
+
     async fn spawn_mock_json_server(
         responses: Vec<(u16, String)>,
     ) -> (String, Arc<std::sync::Mutex<Vec<Value>>>) {
@@ -5433,7 +5659,7 @@ mod tests {
                 { "title": "Excited dog bark field recording", "duration": 2200, "url": "https://example.org/dog_bark.ogg" }
             ]
         });
-        let dog_urls = pick_openverse_audio_urls(&dog_openverse, "dog bark", 5);
+        let dog_urls = pick_openverse_audio_urls(&dog_openverse, "dog bark", 5, &|| false).unwrap();
         assert_eq!(
             dog_urls,
             vec![
@@ -5456,7 +5682,7 @@ mod tests {
                 }
             }
         });
-        let horse_urls = pick_wikimedia_audio_urls(&horse_wiki, 6 * 1024 * 1024, "horse neigh", 5);
+        let horse_urls = pick_wikimedia_audio_urls(&horse_wiki, 6 * 1024 * 1024, "horse neigh", 5, &|| false).unwrap();
         assert_eq!(
             horse_urls,
             vec![

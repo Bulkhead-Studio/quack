@@ -972,6 +972,9 @@ impl<S: Screen> Ui<S> {
         if matches!(why, WakeSource::Touch | WakeSource::Key(_) | WakeSource::Signal | WakeSource::Conversation) {
             record_user_activity();
         }
+        if matches!(why, WakeSource::Touch | WakeSource::Key(_)) {
+            self.send(UiEvent::TouchActivity);
+        }
         let now = Instant::now();
         if why == WakeSource::Touch {
             self.desk.borrow_mut().touched = Some(now);
@@ -1463,9 +1466,14 @@ impl<S: Screen> Ui<S> {
             UiCommand::Dialogue { session_id, update } => {
                 let started = update == DialogueUpdate::Start;
                 let reset_thread = started || update == DialogueUpdate::ForgetThread;
-                let save_shared_history = matches!(&update, DialogueUpdate::Complete {
-                    save_shared_history: true, ..
-                });
+                let (save_shared_history, exchange_id) = match &update {
+                    DialogueUpdate::Complete {
+                        save_shared_history,
+                        exchange_id,
+                        ..
+                    } => (*save_shared_history, *exchange_id),
+                    _ => (false, None),
+                };
                 let spoken_languages = started.then(|| self.configured_spoken_languages());
                 let mut desk = self.desk.borrow_mut();
                 if !started && desk.dialogue.session_id != Some(session_id) {
@@ -1480,9 +1488,13 @@ impl<S: Screen> Ui<S> {
                     self.close_dialogue_thread();
                 }
                 if save_shared_history && let Some((heard, answer)) = finalized {
-                    self.history
-                        .borrow_mut()
-                        .push(now_unix() as i64, BRAIN, &heard, &answer);
+                    self.history.borrow_mut().push_with_id(
+                        now_unix() as i64,
+                        BRAIN,
+                        &heard,
+                        &answer,
+                        exchange_id,
+                    );
                     self.refresh_chat();
                 }
                 self.project_dialogue();

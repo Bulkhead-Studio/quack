@@ -43,6 +43,7 @@ impl VoiceTrigger {
 /// What the screen sends.
 #[derive(Debug, Clone, PartialEq)]
 pub enum UiEvent {
+    TouchActivity,
     /// A control of the screen was pressed: the soft tap sound.
     Tap,
     /// A second of the camera's countdown: the tick (also with do not disturb: it was asked).
@@ -295,6 +296,7 @@ pub enum DialogueUpdate {
         answer: String,
         playback_pending: bool,
         save_shared_history: bool,
+        exchange_id: Option<u64>,
     },
     PlaybackSettled,
     Clear,
@@ -1980,7 +1982,8 @@ impl Core {
                         .quack_voice
                         .as_ref()
                         .is_some_and(crate::quack_bridge::LiveVoiceTurnHandle::wedged_resume_detected);
-                    if wedged_detected
+                    if !ok
+                        && wedged_detected
                         && !self.wedged_resume_retried
                         && self.phase.in_conversation()
                         && self.quack.has_voice_api_key()
@@ -2270,9 +2273,14 @@ impl Core {
     /// Currently actively playing media view (`None` when media is paused, browsing, or stopped).
     pub fn active_media_view(&self) -> Option<ActiveMediaView> {
         let yt = self.quack.runtime().ctx.youtube.playback_state();
-        if matches!(yt.status, quack_agent::youtube::YouTubeStatus::Playing)
-            || crate::ui::webview::youtube_active()
-        {
+        use quack_agent::youtube::YouTubeStatus;
+
+        #[cfg(feature = "qa")]
+        let qa_playing = yt.status != YouTubeStatus::Paused
+            && crate::ui::webview::qa_youtube_active();
+        #[cfg(not(feature = "qa"))]
+        let qa_playing = false;
+        if matches!(yt.status, YouTubeStatus::Playing) || qa_playing {
             return Some(ActiveMediaView::YouTube);
         }
         let music = self.quack.runtime().ctx.music.now_playing();
@@ -3320,6 +3328,7 @@ impl Core {
         log::debug!("ui: {e:?}");
         let _ = self.on_touch_activity();
         match e {
+            UiEvent::TouchActivity => {}
             UiEvent::Talk if self.mic_switch_off => {
                 // It would listen to silence: the card says why.
                 self.ui(UiCommand::MicSwitch(false));
@@ -8086,7 +8095,10 @@ mod tests {
         assert_eq!(core.phase, Phase::Listening);
         assert_eq!(core.quack_voice.as_ref().unwrap().turn_id(), turn2_id);
 
-        // Matching QuackVoiceDone closes turn 2 cleanly to Home.
+        core.quack.inject_qa_voice(Arc::new(PcmTapVoice::new()));
+        assert!(core.quack.has_voice_api_key());
+        core.quack_voice.as_ref().unwrap().mark_wedged_resume_for_test();
+        // Even with a stale recovery flag, a successful terminal action closes the mic.
         core.handle(CoreEvent::QuackVoiceDone {
             turn_id: turn2_id,
             ok: true,
@@ -9178,9 +9190,19 @@ mod tests {
             .enable_time()
             .build()
             .unwrap();
-        rt.block_on(quack.runtime().ctx.youtube.play(None, Some("lofi")))
-            .unwrap();
-        quack.runtime().ctx.youtube.update_playback_progress(
+        let _native_lock = rt.block_on(crate::youtube_player::NATIVE_YT_TEST_LOCK.lock());
+        let youtube = &quack.runtime().ctx.youtube;
+        let playback = rt.block_on(youtube.play(None, Some("lofi"))).unwrap();
+        let native = quack.ensure_youtube_player(None);
+        assert!(native.activate_for_test(
+            playback.video_id.as_deref().unwrap(),
+            youtube.launch_revision(),
+            youtube.stop_revision(),
+        ));
+        assert!(crate::youtube_player::is_active());
+        #[cfg(feature = "qa")]
+        crate::ui::webview::qa_set_youtube_active(true);
+        youtube.update_playback_progress(
             None,
             None,
             None,
@@ -9202,8 +9224,11 @@ mod tests {
             IdleTransition::EnterFullScreenClock
         );
         assert!(core.state_snapshot().full_screen_clock);
-        core.handle(CoreEvent::PresenceWake);
+        core.handle(CoreEvent::Ui(UiEvent::TouchActivity));
         assert!(!core.state_snapshot().full_screen_clock);
+        #[cfg(feature = "qa")]
+        crate::ui::webview::qa_set_youtube_active(false);
+        native.stop();
         let standby_cmds: Vec<bool> = commands_rx
             .try_iter()
             .filter_map(|cmd| match cmd {

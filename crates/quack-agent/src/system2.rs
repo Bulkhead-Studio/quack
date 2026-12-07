@@ -1434,6 +1434,15 @@ impl System2Router {
 
     /// Generate a System-2 response under family-safety, concurrency, timeout, and size guards.
     pub async fn generate(&self, req: &System2Request) -> Result<System2Response, System2Error> {
+        self.generate_if(req, || true).await
+    }
+
+    /// Recheck request authorization after queueing and before each provider attempt.
+    pub async fn generate_if(
+        &self,
+        req: &System2Request,
+        allowed: impl Fn() -> bool + Send,
+    ) -> Result<System2Response, System2Error> {
         if let Err(category) = check_family_safe(&req.prompt) {
             return Err(System2Error::PolicyDenied(format!(
                 "prompt blocked by family-safe policy ({category})"
@@ -1479,6 +1488,9 @@ impl System2Router {
         let mut last_err: Option<System2Error> = None;
 
         for slot in matching {
+            if !allowed() {
+                return Err(System2Error::PolicyDenied("request authorization revoked".into()));
+            }
             let timeout_secs = slot
                 .timeout_secs
                 .unwrap_or(self.default_timeout_secs)

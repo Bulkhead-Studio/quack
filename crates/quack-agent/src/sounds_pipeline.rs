@@ -1938,7 +1938,7 @@ impl SoundsPipeline {
             self.audio_provider
                 .fetch_audio_planned(subject, qualifier, &audio_hint, &cancelled),
         );
-        let (visual, audio) = match (visual_res, audio_res) {
+        let (mut visual, mut audio) = match (visual_res, audio_res) {
             (Ok(v), Ok(a)) => (v, a),
             (Err(ve), Err(ae)) => {
                 let diag = self
@@ -1954,7 +1954,7 @@ impl SoundsPipeline {
                 let diag = self.audio_provider.readiness_diagnostics();
                 tracing::warn!(
                     subject,
-                    visual_provenance = %v.provenance,
+                    visual_provenance = %crate::cloud_media::sanitize_media_provenance(&v.provenance),
                     audio_error = %ae,
                     readiness = diag.as_deref().unwrap_or(""),
                     "sounds.create visual succeeded but audio chain failed"
@@ -1970,6 +1970,9 @@ impl SoundsPipeline {
         if self.is_cancelled(job_id) {
             return Err("cancelled".into());
         }
+
+        visual.provenance = crate::cloud_media::sanitize_media_provenance(&visual.provenance);
+        audio.provenance = crate::cloud_media::sanitize_media_provenance(&audio.provenance);
 
         // 2. Validate decoded image dimensions (MUST be landscape >= 1280x800 & 16:10-compatible),
         //    compact visual to compressed JPEG (q82) unless already WebP/JPEG, estimate saliency

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use quack::config::Config;
-use quack::core::{CoreEvent, Phase};
+use quack::core::{Core, CoreConfig, CoreEvent, Deps, IdlePolicy, IdleTransition, Phase, UiEvent};
 use quack::quack_bridge::{QuackApplianceController, QuackUiDriver};
 use quack::settings::FirstStart;
 use quack::ui::Screen;
@@ -173,6 +173,61 @@ impl Fixture {
         assert_eq!(self.controller.runtime().ctx.canvas.snapshot().active, open);
         assert_eq!(self.ui.screen.get_quack_canvas_active(), open);
     }
+}
+
+#[test]
+fn stationary_clock_touch_wakes_core_and_clears_standby() {
+    let _guard = APPLIANCE.lock().unwrap_or_else(|e| e.into_inner());
+    let f = Fixture::new();
+    let (ui, commands) = mpsc::channel();
+    let (core_tx, _core_rx) = mpsc::channel();
+    let mut core = Core::new(
+        CoreConfig::default(),
+        Deps {
+            player: f.audio.player(),
+            ui,
+            mic: Arc::new(quack::core::MicControl::default()),
+            audio: None,
+            timers: quack::timers::Timers::in_memory(),
+            alarms: quack::alarms::Alarms::in_memory(),
+            settings: None,
+            volume: None,
+            wake_stats: Arc::new(Mutex::new(None)),
+            stop_flag: None,
+            music: None,
+        },
+        Arc::clone(&f.controller),
+        core_tx,
+    );
+    core.set_idle_policy(IdlePolicy {
+        return_to_home: Duration::from_secs(10),
+        home_to_full_screen_clock: Duration::from_secs(20),
+    });
+    f.controller.runtime().ctx.settings.set_active_app("clock").unwrap();
+    let start = Instant::now();
+    core.step_idle_state_at(start);
+    assert_eq!(
+        core.step_idle_state_at(start + Duration::from_secs(20)),
+        IdleTransition::EnterFullScreenClock
+    );
+    for command in commands.try_iter() {
+        f.ui.apply(command);
+    }
+    assert!(core.state_snapshot().full_screen_clock);
+    assert!(f.ui.screen.get_full_screen_clock_active());
+    f.events.try_iter().for_each(drop);
+
+    f.ui.screen.invoke_character_touched();
+    let touch = f
+        .events
+        .try_iter()
+        .find(|event| matches!(event, CoreEvent::Ui(UiEvent::TouchActivity)));
+    core.handle(touch.expect("stationary clock touch must reach Core"));
+    for command in commands.try_iter() {
+        f.ui.apply(command);
+    }
+    assert!(!core.state_snapshot().full_screen_clock);
+    assert!(!f.ui.screen.get_full_screen_clock_active());
 }
 
 #[test]

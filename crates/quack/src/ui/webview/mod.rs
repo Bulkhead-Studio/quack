@@ -238,7 +238,7 @@ fn idle_return_due(timeout_seconds: f32, untouched: Duration) -> bool {
 /// True when native GStreamer YouTube video is on screen (keeps display awake).
 pub fn youtube_visible() -> bool {
     #[cfg(feature = "qa")]
-    if QA_YOUTUBE_ACTIVE.load(Ordering::Acquire) {
+    if qa_youtube_active() {
         return true;
     }
     crate::youtube_player::is_visible()
@@ -281,7 +281,7 @@ pub fn qa_set_youtube_active(active: bool) {
     QA_YOUTUBE_ACTIVE.store(active, Ordering::Release);
 }
 
-#[cfg(all(test, feature = "qa"))]
+#[cfg(feature = "qa")]
 pub fn qa_youtube_active() -> bool {
     QA_YOUTUBE_ACTIVE.load(Ordering::Acquire)
 }

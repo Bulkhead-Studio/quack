@@ -500,6 +500,7 @@ fn live_dialogue_only_records_settled_exchanges_and_rejects_stale_sessions() {
         answer: finalized.1.clone(),
         playback_pending: false,
         save_shared_history: true,
+        exchange_id: None,
     }), Some(finalized));
     assert!(dialogue.heard.is_empty() && dialogue.answer.is_empty());
     assert_eq!(dialogue.rows(), [
@@ -513,6 +514,7 @@ fn live_dialogue_only_records_settled_exchanges_and_rejects_stale_sessions() {
         answer: "Stale answer".into(),
         playback_pending: false,
         save_shared_history: true,
+        exchange_id: None,
     }), None);
     assert!(dialogue.rows().is_empty());
 }
@@ -527,6 +529,7 @@ fn live_dialogue_keeps_the_most_recent_exchanges_in_role_order() {
             answer: format!("Answer {i}"),
             playback_pending: false,
             save_shared_history: true,
+            exchange_id: None,
         });
     }
     let rows = dialogue.rows();
@@ -546,6 +549,7 @@ fn live_dialogue_playback_settlement_and_hard_stop_respect_active_caption() {
         answer: "First reply".into(),
         playback_pending: true,
         save_shared_history: true,
+        exchange_id: None,
     });
     assert_eq!(dialogue.caption(), ("First prompt", "First reply"));
     assert_eq!(dialogue.rows().len(), 2, "playback preview must not duplicate thread rows");
@@ -567,6 +571,7 @@ fn live_dialogue_playback_settlement_and_hard_stop_respect_active_caption() {
         answer: "Late reply".into(),
         playback_pending: false,
         save_shared_history: true,
+        exchange_id: None,
     }), None);
     assert_eq!(dialogue.rows().len(), 2);
 }
@@ -581,6 +586,7 @@ fn isolated_memory_closure_forgets_finalized_and_partial_text() {
         answer: "Fixture private reply".into(),
         playback_pending: true,
         save_shared_history: false,
+        exchange_id: None,
     });
     assert!(!dialogue.rows().is_empty());
     dialogue.update(1, DialogueUpdate::ForgetThread);
@@ -766,6 +772,7 @@ fn live_dialogue_sanitizes_heard_transcripts_against_spoken_languages() {
                 answer: String::new(),
                 playback_pending: false,
                 save_shared_history: true,
+                exchange_id: None,
             }
         ),
         None
@@ -780,6 +787,7 @@ fn live_dialogue_sanitizes_heard_transcripts_against_spoken_languages() {
                 answer: "Done.".into(),
                 playback_pending: false,
                 save_shared_history: true,
+                exchange_id: None,
             }
         ),
         Some((String::new(), "Done.".into()))
@@ -859,6 +867,7 @@ fn ui_dialogue_reads_spoken_languages_from_settings_and_filters_thread_and_histo
     });
     assert_eq!(ui.screen.get_dialogue_thread().row_count(), 0);
 
+    let exchange_id = crate::history::next_exchange_id();
     ui.apply(UiCommand::Dialogue {
         session_id: 7,
         update: DialogueUpdate::Complete {
@@ -866,10 +875,12 @@ fn ui_dialogue_reads_spoken_languages_from_settings_and_filters_thread_and_histo
             answer: "Calm reply".into(),
             playback_pending: false,
             save_shared_history: true,
+            exchange_id: Some(exchange_id),
         },
     });
     let exchanges = ui.history.borrow();
     assert_eq!(exchanges.exchanges().len(), 1);
+    assert_eq!(exchanges.exchanges()[0].id, Some(exchange_id));
     assert_eq!(exchanges.exchanges()[0].said, "");
     assert_eq!(exchanges.exchanges()[0].answer, "Calm reply");
     drop(exchanges);

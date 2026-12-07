@@ -2295,22 +2295,27 @@ mod voice_canvas_tests {
                 _ => None,
             })
             .collect();
+        assert_eq!(updates.len(), 6);
         assert_eq!(
-            updates,
-            [
+            &updates[..5],
+            &[
                 DialogueUpdate::Start,
                 DialogueUpdate::Heard("Wrong input".into()),
                 DialogueUpdate::Heard("Final input".into()),
                 DialogueUpdate::Answer("Final ".into()),
                 DialogueUpdate::Answer("Final answer".into()),
-                DialogueUpdate::Complete {
-                    heard: "Final input".into(),
-                    answer: "Final answer".into(),
-                    playback_pending: false,
-                    save_shared_history: true,
-                },
             ]
         );
+        assert!(matches!(
+            &updates[5],
+            DialogueUpdate::Complete {
+                heard,
+                answer,
+                playback_pending: false,
+                save_shared_history: true,
+                exchange_id: Some(_),
+            } if heard == "Final input" && answer == "Final answer"
+        ));
         handle.cancel(&controller);
     }
 
@@ -2346,12 +2351,16 @@ mod voice_canvas_tests {
         assert_eq!(next_update(), DialogueUpdate::Start);
         assert_eq!(next_update(), DialogueUpdate::Heard("First prompt".into()));
         assert_eq!(next_update(), DialogueUpdate::Answer("First reply".into()));
-        assert_eq!(next_update(), DialogueUpdate::Complete {
-            heard: "First prompt".into(),
-            answer: "First reply".into(),
-            playback_pending: true,
-            save_shared_history: true,
-        });
+        assert!(matches!(
+            next_update(),
+            DialogueUpdate::Complete {
+                heard,
+                answer,
+                playback_pending: true,
+                save_shared_history: true,
+                exchange_id: Some(_),
+            } if heard == "First prompt" && answer == "First reply"
+        ));
         assert_eq!(next_update(), DialogueUpdate::Heard("Next prompt".into()));
 
         // The headless clock holds the first reply open until we render it.
@@ -2368,12 +2377,16 @@ mod voice_canvas_tests {
         session.push(VoiceEvent::OutputTranscript("Next reply".into()));
         session.push(VoiceEvent::TurnComplete);
         assert_eq!(next_update(), DialogueUpdate::Answer("Next reply".into()));
-        assert_eq!(next_update(), DialogueUpdate::Complete {
-            heard: "Next prompt".into(),
-            answer: "Next reply".into(),
-            playback_pending: false,
-            save_shared_history: true,
-        });
+        assert!(matches!(
+            next_update(),
+            DialogueUpdate::Complete {
+                heard,
+                answer,
+                playback_pending: false,
+                save_shared_history: true,
+                exchange_id: Some(_),
+            } if heard == "Next prompt" && answer == "Next reply"
+        ));
         handle.cancel(&controller);
     }
 

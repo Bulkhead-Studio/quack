@@ -24,6 +24,22 @@ const SYSTEM2_CLEANUP_TIMEOUT: Duration = Duration::from_secs(6);
 const MAX_PENDING_CLEANUPS_PER_PATH: usize = 32;
 
 static WAKE_ACTIVATION_EPOCH: AtomicU64 = AtomicU64::new(0);
+static NEXT_EXCHANGE_ID: OnceLock<AtomicU64> = OnceLock::new();
+
+fn exchange_id_counter() -> &'static AtomicU64 {
+    NEXT_EXCHANGE_ID.get_or_init(|| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        AtomicU64::new(now.as_micros() as u64)
+    })
+}
+
+/// Allocate a process-unique monotonic identifier for a persisted conversation exchange so
+/// async System-2 cleanup targets the exact exchange even when duplicate text is saved.
+pub fn next_exchange_id() -> u64 {
+    exchange_id_counter().fetch_add(1, Ordering::Relaxed)
+}
 
 /// Notify disk-backed [`History`] instances that a distinct wake-word activation has started
 /// a new conversation session so exchanges are never coalesced across separate wakes.
@@ -31,6 +47,75 @@ pub fn notify_wake_activation() -> u64 {
     WAKE_ACTIVATION_EPOCH
         .fetch_add(1, Ordering::AcqRel)
         .wrapping_add(1)
+}
+
+struct HistoryPathGate {
+    keep: Option<bool>,
+    epoch: u64,
+    io_lock: Arc<Mutex<()>>,
+}
+
+fn normalize_history_path(path: &Path) -> PathBuf {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    for parent in path.ancestors().skip(1) {
+        if let Ok(canonical) = std::fs::canonicalize(parent) {
+            return canonical.join(path.strip_prefix(parent).expect("ancestor of history path"));
+        }
+    }
+    path
+}
+
+fn history_path_gates() -> &'static Mutex<HashMap<PathBuf, HistoryPathGate>> {
+    static GATES: OnceLock<Mutex<HashMap<PathBuf, HistoryPathGate>>> = OnceLock::new();
+    GATES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn with_history_gate<T>(path: &Path, f: impl FnOnce(&mut HistoryPathGate) -> T) -> T {
+    let key = normalize_history_path(path);
+    let mut gates = history_path_gates()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    f(gates.entry(key).or_insert_with(|| HistoryPathGate {
+        keep: None,
+        epoch: 0,
+        io_lock: Arc::new(Mutex::new(())),
+    }))
+}
+
+fn snapshot_history_gate(path: &Path) -> (bool, u64, Arc<Mutex<()>>) {
+    let (registered_keep, epoch, io_lock) =
+        with_history_gate(path, |gate| (gate.keep, gate.epoch, Arc::clone(&gate.io_lock)));
+    let keep = registered_keep.unwrap_or_else(|| {
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        crate::settings::Settings::in_dir(dir).keep_conversations()
+    });
+    (keep, epoch, io_lock)
+}
+
+/// Call while holding the path's I/O lock.
+fn update_history_gate(path: &Path, keep: Option<bool>, invalidate: bool) -> u64 {
+    let epoch = with_history_gate(path, |gate| {
+        if let Some(keep) = keep {
+            gate.keep = Some(keep);
+        }
+        if invalidate {
+            gate.epoch = gate.epoch.saturating_add(1);
+        }
+        gate.epoch
+    });
+    if invalidate {
+        clear_pending_cleanups(path);
+    }
+    epoch
+}
+
+/// Returns whether conversation history persistence (`keep_conversations`) is currently enabled
+/// for `path`, consulting the live [`History`] gate first and falling back to persisted settings.
+pub fn is_history_keep_enabled(path: &Path) -> bool {
+    snapshot_history_gate(path).0
 }
 
 /// Cleaned post-turn transcript and concise summary produced by System 2 or the deterministic
@@ -45,6 +130,7 @@ pub struct CleanedExchange {
 
 #[derive(Debug, Clone)]
 struct PendingCleanup {
+    exchange_id: Option<u64>,
     raw_said: String,
     raw_answer: String,
     cleaned: CleanedExchange,
@@ -56,10 +142,11 @@ fn pending_cleanups_map() -> &'static Mutex<HashMap<PathBuf, Vec<PendingCleanup>
 }
 
 fn enqueue_pending_cleanup(path: &Path, entry: PendingCleanup) {
+    let key = normalize_history_path(path);
     let mut map = pending_cleanups_map()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let list = map.entry(path.to_path_buf()).or_default();
+    let list = map.entry(key).or_default();
     if list.len() >= MAX_PENDING_CLEANUPS_PER_PATH {
         list.remove(0);
     }
@@ -67,47 +154,53 @@ fn enqueue_pending_cleanup(path: &Path, entry: PendingCleanup) {
 }
 
 fn clear_pending_cleanups(path: &Path) {
+    let key = normalize_history_path(path);
     let mut map = pending_cleanups_map()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    map.remove(path);
+    map.remove(&key);
 }
 
 fn apply_pending_cleanups_to_list(path: &Path, list: &mut [Exchange]) -> usize {
-    let mut map = pending_cleanups_map()
+    let key = normalize_history_path(path);
+    let map = pending_cleanups_map()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let Some(pending) = map.get_mut(path) else {
-        return 0;
-    };
-    let mut applied = 0usize;
-    pending.retain(|item| {
-        if apply_cleaned_entry(list, &item.raw_said, &item.raw_answer, &item.cleaned) {
-            applied += 1;
-            false
-        } else {
-            true
-        }
-    });
-    if pending.is_empty() {
-        map.remove(path);
-    }
-    applied
+    map.get(&key)
+        .into_iter()
+        .flatten()
+        .filter(|item| {
+            apply_cleaned_entry(
+                list,
+                item.exchange_id,
+                &item.raw_said,
+                &item.raw_answer,
+                &item.cleaned,
+            )
+        })
+        .count()
 }
 
 fn apply_cleaned_entry(
     list: &mut [Exchange],
+    exchange_id: Option<u64>,
     raw_said: &str,
     raw_answer: &str,
     cleaned: &CleanedExchange,
 ) -> bool {
-    let raw_s = raw_said.trim();
-    let raw_a = raw_answer.trim();
-    let local_raw = clean_transcript_local(raw_s, raw_a);
-    let Some(target) = list.iter_mut().rev().find(|e| {
-        (e.said == raw_s && e.answer == raw_a)
-            || (e.said == local_raw.said && e.answer == local_raw.answer)
-    }) else {
+    let target = if let Some(id) = exchange_id {
+        list.iter_mut().rev().find(|e| e.id == Some(id))
+    } else {
+        let raw_s = raw_said.trim();
+        let raw_a = raw_answer.trim();
+        let local_raw = clean_transcript_local(raw_s, raw_a);
+        list.iter_mut().rev().find(|e| {
+            e.id.is_none()
+                && ((e.said == raw_s && e.answer == raw_a)
+                    || (e.said == local_raw.said && e.answer == local_raw.answer))
+        })
+    };
+    let Some(target) = target else {
         return false;
     };
     if !cleaned.said.trim().is_empty() {
@@ -245,11 +338,12 @@ pub fn clean_transcript_local(said: &str, answer: &str) -> CleanedExchange {
 /// Async, non-blocking System-2 post-turn transcript cleanup and summarizer hook.
 /// Corrects minor STT/TTS noise while strictly preserving the original language(s), falling
 /// back deterministically to [`clean_transcript_local`] when offline, unconfigured, or timed out.
-pub async fn clean_exchange_with_system2(
+async fn clean_exchange_with_system2(
     system2: Option<&System2Router>,
     said: &str,
     answer: &str,
     spoken_languages: &[String],
+    allowed: &(dyn Fn() -> bool + Sync),
 ) -> CleanedExchange {
     let local = clean_transcript_local(said, answer);
     let Some(router) = system2 else {
@@ -287,8 +381,11 @@ pub async fn clean_exchange_with_system2(
         .with_json_schema(schema)
         .with_max_output_bytes(4096);
 
-    let Ok(Ok(resp)) = tokio::time::timeout(SYSTEM2_CLEANUP_TIMEOUT, router.generate(&req)).await
-    else {
+    let Ok(Ok(resp)) = tokio::time::timeout(
+        SYSTEM2_CLEANUP_TIMEOUT,
+        router.generate_if(&req, allowed),
+    )
+    .await else {
         return local;
     };
     let parsed = resp
@@ -330,51 +427,74 @@ pub fn spawn_system2_cleanup(
     rt: &tokio::runtime::Handle,
     system2: Option<Arc<System2Router>>,
     history_path: Option<PathBuf>,
+    exchange_id: Option<u64>,
     raw_said: String,
     raw_answer: String,
     spoken_languages: Vec<String>,
 ) -> tokio::task::JoinHandle<CleanedExchange> {
+    let gate_snapshot = history_path.and_then(|path| {
+        let (keep, epoch, io_lock) = snapshot_history_gate(&path);
+        keep.then_some((path, epoch, io_lock))
+    });
     rt.spawn(async move {
+        let Some((path, start_epoch, io_lock)) = gate_snapshot else {
+            return clean_transcript_local(&raw_said, &raw_answer);
+        };
+        let allowed = || {
+            let (keep, epoch, _) = snapshot_history_gate(&path);
+            keep && epoch == start_epoch
+        };
+        if !allowed() {
+            return clean_transcript_local(&raw_said, &raw_answer);
+        }
         let cleaned = clean_exchange_with_system2(
             system2.as_deref(),
             &raw_said,
             &raw_answer,
             &spoken_languages,
+            &allowed,
         )
         .await;
-        if let Some(path) = history_path {
-            enqueue_pending_cleanup(
+        let patch_cleaned = cleaned.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = patch_history_file_if_present(
                 &path,
-                PendingCleanup {
-                    raw_said: raw_said.clone(),
-                    raw_answer: raw_answer.clone(),
-                    cleaned: cleaned.clone(),
-                },
+                &io_lock,
+                start_epoch,
+                exchange_id,
+                &raw_said,
+                &raw_answer,
+                &patch_cleaned,
             );
-            let patch_path = path.clone();
-            let patch_said = raw_said.clone();
-            let patch_answer = raw_answer.clone();
-            let patch_cleaned = cleaned.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = patch_history_file_if_present(
-                    &patch_path,
-                    &patch_said,
-                    &patch_answer,
-                    &patch_cleaned,
-                );
-            })
-            .await;
-        }
+        })
+        .await;
         cleaned
     })
 }
 
 fn patch_history_file_if_present(
     path: &Path,
+    io_lock: &Arc<Mutex<()>>,
+    start_epoch: u64,
+    exchange_id: Option<u64>,
     raw_said: &str,
     raw_answer: &str,
     cleaned: &CleanedExchange,
 ) -> io::Result<bool> {
+    let _io_guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let (keep_now, cur_epoch, _) = snapshot_history_gate(path);
+    if !keep_now || cur_epoch != start_epoch {
+        return Ok(false);
+    }
+    enqueue_pending_cleanup(
+        path,
+        PendingCleanup {
+            exchange_id,
+            raw_said: raw_said.to_string(),
+            raw_answer: raw_answer.to_string(),
+            cleaned: cleaned.clone(),
+        },
+    );
     let raw = match std::fs::read_to_string(path) {
         Ok(s) => s,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -384,7 +504,7 @@ fn patch_history_file_if_present(
         Ok(v) => v,
         Err(_) => return Ok(false),
     };
-    if !apply_cleaned_entry(&mut list, raw_said, raw_answer, cleaned) {
+    if !apply_cleaned_entry(&mut list, exchange_id, raw_said, raw_answer, cleaned) {
         return Ok(false);
     }
     let bytes = serde_json::to_vec(&list).map_err(io::Error::other)?;
@@ -394,6 +514,9 @@ fn patch_history_file_if_present(
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Exchange {
+    /// Process-unique monotonic exchange ID used to address async cleanup patches unambiguously.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
     /// Seconds since the epoch.
     pub at: i64,
     /// Who answered ("Home Assistant").
@@ -436,6 +559,7 @@ pub struct History {
     list: Vec<Exchange>,
     path: Option<PathBuf>,
     writer: Option<HistoryWriter>,
+    epoch: u64,
     keep: bool,
     /// The next exchange starts a new session ("Da capo").
     fresh: bool,
@@ -452,13 +576,20 @@ pub struct History {
 /// blocks a caption or touch. One writer orders saves, opt-outs and clears.
 #[derive(Debug)]
 struct HistoryWriter {
-    pending: Arc<Mutex<Option<(bool, Vec<Exchange>)>>>,
+    pending: Arc<Mutex<Option<HistorySnapshot>>>,
     wake: Option<mpsc::SyncSender<()>>,
     thread: Option<JoinHandle<()>>,
 }
 
+#[derive(Debug)]
+struct HistorySnapshot {
+    keep: bool,
+    epoch: u64,
+    list: Vec<Exchange>,
+}
+
 impl HistoryWriter {
-    fn new(path: PathBuf, mut saved_keep: bool) -> Self {
+    fn new(path: PathBuf, mut saved_keep: bool, io_lock: Arc<Mutex<()>>) -> Self {
         let pending = Arc::new(Mutex::new(None));
         let next = Arc::clone(&pending);
         let (wake, rx) = mpsc::sync_channel(1);
@@ -467,9 +598,14 @@ impl HistoryWriter {
             let settings = crate::settings::Settings::in_dir(dir);
             while rx.recv().is_ok() {
                 let snapshot = next.lock().unwrap().take();
-                let Some((keep, list)): Option<(bool, Vec<Exchange>)> = snapshot else {
+                let Some(HistorySnapshot { keep, epoch, list }) = snapshot else {
                     continue;
                 };
+                let _io_guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let (current_keep, current_epoch, _) = snapshot_history_gate(&path);
+                if keep != current_keep || epoch != current_epoch {
+                    continue;
+                }
                 // Record opt-in before writing any text. On revocation always erase the
                 // existing file, even when saving the preference fails.
                 let consent = if keep == saved_keep {
@@ -480,7 +616,6 @@ impl HistoryWriter {
                         .inspect(|_| saved_keep = keep)
                 };
                 let result = if !keep || list.is_empty() {
-                    clear_pending_cleanups(&path);
                     remove_file(&path).and(consent)
                 } else {
                     consent.and_then(|_| {
@@ -502,8 +637,12 @@ impl HistoryWriter {
         }
     }
 
-    fn submit(&self, keep: bool, list: &[Exchange]) {
-        *self.pending.lock().unwrap() = Some((keep, list.to_vec()));
+    fn submit(&self, keep: bool, epoch: u64, list: &[Exchange]) {
+        *self.pending.lock().unwrap() = Some(HistorySnapshot {
+            keep,
+            epoch,
+            list: list.to_vec(),
+        });
         if let Some(wake) = &self.wake {
             // A full mailbox already guarantees the worker will read our replacement snapshot.
             if matches!(wake.try_send(()), Err(mpsc::TrySendError::Disconnected(_))) {
@@ -520,6 +659,16 @@ impl Drop for HistoryWriter {
             let _ = thread.join();
         }
     }
+}
+
+fn reset_history_path(path: &Path, keep: Option<bool>, invalidate: bool) -> u64 {
+    let io_lock = with_history_gate(path, |gate| Arc::clone(&gate.io_lock));
+    let _io_guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let epoch = update_history_gate(path, keep, invalidate);
+    if invalidate && let Err(err) = remove_file(path) {
+        log::warn!("Could not delete conversation history ({:?})", err.kind());
+    }
+    epoch
 }
 
 fn remove_file(path: &Path) -> io::Result<()> {
@@ -573,39 +722,51 @@ impl History {
 
     /// Loads `path` (nothing if `keep` is false: then the file is deleted).
     pub fn load(path: &Path, keep: bool, now: i64) -> History {
+        let io_lock = with_history_gate(path, |gate| Arc::clone(&gate.io_lock));
         let mut h = History {
             list: Vec::new(),
             path: Some(path.to_path_buf()),
-            writer: Some(HistoryWriter::new(path.to_path_buf(), keep)),
+            writer: Some(HistoryWriter::new(path.to_path_buf(), keep, Arc::clone(&io_lock))),
+            epoch: 0,
             keep,
             fresh: false,
             next_session_id: 0,
             last_wake_epoch: WAKE_ACTIVATION_EPOCH.load(Ordering::Acquire),
             track_global_wake: true,
         };
-        if let Err(err) = remove_history_scratch(path) {
-            log::warn!(
-                "Could not remove interrupted history writes ({:?})",
-                err.kind()
-            );
+        let mut needs_save = false;
+        {
+            let _io_guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
+            h.epoch = update_history_gate(path, Some(keep), !keep);
+            if let Err(err) = remove_history_scratch(path) {
+                log::warn!(
+                    "Could not remove interrupted history writes ({:?})",
+                    err.kind()
+                );
+            }
+            if keep {
+                if let Ok(s) = std::fs::read_to_string(path) {
+                    h.list = serde_json::from_str(&s).unwrap_or_else(|e| {
+                        log::warn!("Invalid conversation history at line {}", e.line());
+                        Vec::new()
+                    });
+                    if let Some(id) = h.list.iter().filter_map(|entry| entry.id).max() {
+                        exchange_id_counter().fetch_max(id.saturating_add(1), Ordering::Relaxed);
+                    }
+                    h.reconcile_session_ids();
+                    apply_pending_cleanups_to_list(path, &mut h.list);
+                    // Migrate older file permissions and remove expired exchanges from disk too.
+                    h.prune(now);
+                    needs_save = true;
+                }
+            } else {
+                if let Err(err) = remove_file(path) {
+                    log::warn!("Could not delete disabled history ({:?})", err.kind());
+                }
+            }
         }
-        if keep {
-            if let Ok(s) = std::fs::read_to_string(path) {
-                h.list = serde_json::from_str(&s).unwrap_or_else(|e| {
-                    log::warn!("Invalid conversation history at line {}", e.line());
-                    Vec::new()
-                });
-                h.reconcile_session_ids();
-                apply_pending_cleanups_to_list(path, &mut h.list);
-                // Migrate older file permissions and remove expired exchanges from disk too.
-                h.prune(now);
-                h.save();
-            }
-        } else {
-            clear_pending_cleanups(path);
-            if let Err(err) = remove_file(path) {
-                log::warn!("Could not delete disabled history ({:?})", err.kind());
-            }
+        if needs_save {
+            h.save();
         }
         h
     }
@@ -642,14 +803,29 @@ impl History {
         self.keep = keep;
         if !keep {
             self.list.clear();
-            if let Some(ref path) = self.path {
-                clear_pending_cleanups(path);
+        }
+        if let Some(ref path) = self.path {
+            let epoch = reset_history_path(path, Some(keep), !keep);
+            if self.epoch != epoch {
+                self.list.clear();
+                self.epoch = epoch;
             }
         }
         self.save();
     }
 
     pub fn push(&mut self, at: i64, brain: &str, said: &str, answer: &str) {
+        self.push_with_id(at, brain, said, answer, None);
+    }
+
+    pub fn push_with_id(
+        &mut self,
+        at: i64,
+        brain: &str,
+        said: &str,
+        answer: &str,
+        exchange_id: Option<u64>,
+    ) {
         if !self.keep || (said.trim().is_empty() && answer.trim().is_empty()) {
             return;
         }
@@ -684,6 +860,7 @@ impl History {
             id
         };
         self.list.push(Exchange {
+            id: exchange_id,
             at,
             brain: brain.to_string(),
             said: said.trim().to_string(),
@@ -719,7 +896,7 @@ impl History {
         if !self.keep {
             return false;
         }
-        let updated = apply_cleaned_entry(&mut self.list, raw_said, raw_answer, cleaned);
+        let updated = apply_cleaned_entry(&mut self.list, None, raw_said, raw_answer, cleaned);
         if updated {
             self.save();
         }
@@ -737,7 +914,7 @@ impl History {
     pub fn clear(&mut self) {
         self.list.clear();
         if let Some(ref path) = self.path {
-            clear_pending_cleanups(path);
+            self.epoch = reset_history_path(path, None, true);
         }
         self.save();
     }
@@ -927,7 +1104,7 @@ impl History {
 
     fn save(&self) {
         if let Some(writer) = &self.writer {
-            writer.submit(self.keep, &self.list);
+            writer.submit(self.keep, self.epoch, &self.list);
         }
     }
 }
@@ -1007,6 +1184,7 @@ mod tests {
             std::fs::write(dir.path().join(name), "fixture").unwrap();
         }
         let old = Exchange {
+            id: None,
             at: 0,
             brain: "Quack".into(),
             said: "expired".into(),
@@ -1230,6 +1408,7 @@ mod tests {
             "Hey Quack, <noise> play play ducks",
             "**YouTube** · Playing",
             &["en".into()],
+            &|| true,
         ));
         assert_eq!(fallback.said, "play ducks");
         assert_eq!(fallback.answer, "YouTube · Playing");
@@ -1256,6 +1435,7 @@ mod tests {
                 &tokio::runtime::Handle::current(),
                 Some(live_router),
                 Some(path.clone()),
+                None,
                 "play portugese water dog <noise>".into(),
                 "Playing Portuguese Water Dog.".into(),
                 vec!["en".into(), "he".into()],
@@ -1287,6 +1467,7 @@ mod tests {
                 &tokio::runtime::Handle::current(),
                 None,
                 Some(path.clone()),
+                None,
                 "should not recreate".into(),
                 "no".into(),
                 vec!["en".into()],
@@ -1295,5 +1476,366 @@ mod tests {
             .unwrap()
         });
         assert!(!path.exists(), "async cleanup must never recreate revoked history");
+    }
+
+    #[test]
+    fn system2_cleanup_sends_zero_requests_when_keep_conversations_is_off() {
+        use quack_agent::system2::{System2Error, System2Provider, System2Response};
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingProvider {
+            calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl System2Provider for CountingProvider {
+            fn id(&self) -> &str {
+                "counting-clean"
+            }
+
+            fn roles(&self) -> &[System2Role] {
+                &[System2Role::FastTemplate]
+            }
+
+            async fn generate(
+                &self,
+                _req: &System2Request,
+            ) -> Result<System2Response, System2Error> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(System2Response {
+                    provider_id: "counting-clean".into(),
+                    model: "counting-clean".into(),
+                    text: String::new(),
+                    json: Some(serde_json::json!({
+                        "said": "cleaned",
+                        "answer": "cleaned",
+                        "summary": "cleaned"
+                    })),
+                    latency_ms: 1,
+                })
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let router = Arc::new(System2Router::with_providers(
+            vec![Arc::new(CountingProvider {
+                calls: Arc::clone(&calls),
+            })],
+            1,
+            5,
+        ));
+
+        // 1. Default settings (`keep_conversations == false`) with no active History registered.
+        let dir_default = tempfile::tempdir().unwrap();
+        let path_default = dir_default.path().join("conversations.json");
+        assert!(!is_history_keep_enabled(&path_default));
+        let id1 = next_exchange_id();
+        let _ = rt.block_on(async {
+            spawn_system2_cleanup(
+                &tokio::runtime::Handle::current(),
+                Some(Arc::clone(&router)),
+                Some(path_default.clone()),
+                Some(id1),
+                "private kitchen transcript".into(),
+                "private reply".into(),
+                vec!["en".into()],
+            )
+            .await
+            .unwrap()
+        });
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "System 2 must receive 0 cleanup requests when keep_conversations is off"
+        );
+        assert!(!path_default.exists());
+
+        // 2. Active History toggled off via `set_keep(false)` also blocks System 2 egress.
+        let dir_revoked = tempfile::tempdir().unwrap();
+        let path_revoked = dir_revoked.path().join("conversations.json");
+        let mut h = History::load(&path_revoked, true, 100);
+        assert!(is_history_keep_enabled(&path_revoked));
+        h.set_keep(false);
+        assert!(!is_history_keep_enabled(&path_revoked));
+        let id2 = next_exchange_id();
+        let _ = rt.block_on(async {
+            spawn_system2_cleanup(
+                &tokio::runtime::Handle::current(),
+                Some(Arc::clone(&router)),
+                Some(path_revoked.clone()),
+                Some(id2),
+                "after opt-out transcript".into(),
+                "after opt-out reply".into(),
+                vec!["en".into()],
+            )
+            .await
+            .unwrap()
+        });
+        drop(h);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "System 2 must receive 0 cleanup requests after set_keep(false)"
+        );
+        assert!(!path_revoked.exists());
+    }
+
+    #[test]
+    fn system2_cleanup_serialized_against_revocation_and_concurrent_appends() {
+        use quack_agent::system2::{System2Error, System2Provider, System2Response};
+        use std::sync::atomic::AtomicUsize;
+        use tokio::sync::Notify;
+
+        struct GatedCleanProvider {
+            calls: Arc<AtomicUsize>,
+            started: Arc<Notify>,
+            release: Arc<Notify>,
+            cleaned_said: String,
+            cleaned_answer: String,
+            cleaned_summary: String,
+        }
+
+        #[async_trait::async_trait]
+        impl System2Provider for GatedCleanProvider {
+            fn id(&self) -> &str {
+                "gated-clean"
+            }
+
+            fn roles(&self) -> &[System2Role] {
+                &[System2Role::FastTemplate]
+            }
+
+            async fn generate(
+                &self,
+                _req: &System2Request,
+            ) -> Result<System2Response, System2Error> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.started.notify_one();
+                self.release.notified().await;
+                Ok(System2Response {
+                    provider_id: "gated-clean".into(),
+                    model: "gated-clean".into(),
+                    text: String::new(),
+                    json: Some(serde_json::json!({
+                        "said": self.cleaned_said,
+                        "answer": self.cleaned_answer,
+                        "summary": self.cleaned_summary,
+                    })),
+                    latency_ms: 2,
+                })
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+
+        // (a) Cleanup racing against `set_keep(false)` revocation (even followed by re-enable)
+        // must never resurrect deleted history.
+        let dir_revoke = tempfile::tempdir().unwrap();
+        let path_revoke = dir_revoke.path().join("conversations.json");
+        let mut h_revoke = History::load(&path_revoke, true, 100);
+        let id_revoke = next_exchange_id();
+        h_revoke.push_with_id(100, "Quack", "raw revoke q", "raw revoke a", Some(id_revoke));
+
+        let started_a = Arc::new(Notify::new());
+        let release_a = Arc::new(Notify::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let router_a = Arc::new(System2Router::with_providers(
+            vec![Arc::new(GatedCleanProvider {
+                calls: Arc::clone(&calls),
+                started: Arc::clone(&started_a),
+                release: Arc::clone(&release_a),
+                cleaned_said: "resurrected q".into(),
+                cleaned_answer: "resurrected a".into(),
+                cleaned_summary: "resurrected".into(),
+            })],
+            1,
+            5,
+        ));
+
+        rt.block_on(async {
+            let job = spawn_system2_cleanup(
+                &tokio::runtime::Handle::current(),
+                Some(Arc::clone(&router_a)),
+                Some(path_revoke.clone()),
+                Some(id_revoke),
+                "raw revoke q".into(),
+                "raw revoke a".into(),
+                vec!["en".into()],
+            );
+            tokio::time::timeout(Duration::from_secs(2), started_a.notified())
+                .await
+                .expect("initial cleanup never reached System 2");
+            let queued = spawn_system2_cleanup(
+                &tokio::runtime::Handle::current(),
+                Some(router_a),
+                Some(path_revoke.clone()),
+                Some(next_exchange_id()),
+                "queued question".into(),
+                "queued answer".into(),
+                vec!["en".into()],
+            );
+            tokio::task::yield_now().await;
+            // Revoke consent while System 2 is mid-flight, then flush HistoryWriter by dropping.
+            h_revoke.set_keep(false);
+            assert!(!path_revoke.exists());
+            h_revoke.set_keep(true);
+            drop(h_revoke);
+            release_a.notify_one();
+            let _ = job.await.unwrap();
+            assert_eq!(queued.await.unwrap().said, "queued question");
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            !path_revoke.exists(),
+            "in-flight System 2 cleanup must never resurrect history deleted by set_keep(false)"
+        );
+
+        // (b) Cleanup for exchange #1 racing against a newer exchange #2 append must update #1
+        // and preserve #2 without losing either write.
+        let dir_append = tempfile::tempdir().unwrap();
+        let path_append = dir_append.path().join("conversations.json");
+        let mut h_append = History::load(&path_append, true, 200);
+        let id1 = next_exchange_id();
+        let id2 = next_exchange_id();
+        h_append.push_with_id(200, "Quack", "first raw <noise>", "first answer", Some(id1));
+
+        let started_b = Arc::new(Notify::new());
+        let release_b = Arc::new(Notify::new());
+        let router_b = Arc::new(System2Router::with_providers(
+            vec![Arc::new(GatedCleanProvider {
+                calls: Arc::new(AtomicUsize::new(0)),
+                started: Arc::clone(&started_b),
+                release: Arc::clone(&release_b),
+                cleaned_said: "First cleaned".into(),
+                cleaned_answer: "First cleaned answer".into(),
+                cleaned_summary: "First summary".into(),
+            })],
+            1,
+            5,
+        ));
+
+        rt.block_on(async {
+            let job = spawn_system2_cleanup(
+                &tokio::runtime::Handle::current(),
+                Some(router_b),
+                Some(path_append.clone()),
+                Some(id1),
+                "first raw <noise>".into(),
+                "first answer".into(),
+                vec!["en".into()],
+            );
+            tokio::time::timeout(Duration::from_secs(2), started_b.notified())
+                .await
+                .expect("append cleanup never reached System 2");
+            // Append a newer exchange while cleanup #1 is in flight.
+            h_append.push_with_id(205, "Quack", "second question", "second answer", Some(id2));
+            release_b.notify_one();
+            let _ = job.await.unwrap();
+        });
+        drop(h_append); // Flush HistoryWriter.
+
+        let reloaded = History::load(&path_append, true, 210);
+        assert_eq!(reloaded.exchanges().len(), 2);
+        assert_eq!(reloaded.exchanges()[0].id, Some(id1));
+        assert_eq!(reloaded.exchanges()[0].said, "First cleaned");
+        assert_eq!(reloaded.exchanges()[0].answer, "First cleaned answer");
+        assert_eq!(
+            reloaded.exchanges()[0].summary.as_deref(),
+            Some("First summary")
+        );
+        assert_eq!(reloaded.exchanges()[1].id, Some(id2));
+        assert_eq!(reloaded.exchanges()[1].said, "second question");
+        assert_eq!(reloaded.exchanges()[1].answer, "second answer");
+        assert_eq!(reloaded.exchanges()[1].summary, None);
+    }
+
+    #[test]
+    fn system2_cleanup_targets_unique_exchange_id_for_duplicate_text() {
+        use quack_agent::system2::{System2Error, System2Provider, System2Response};
+
+        struct TargetFirstProvider;
+
+        #[async_trait::async_trait]
+        impl System2Provider for TargetFirstProvider {
+            fn id(&self) -> &str {
+                "target-first"
+            }
+
+            fn roles(&self) -> &[System2Role] {
+                &[System2Role::FastTemplate]
+            }
+
+            async fn generate(
+                &self,
+                _req: &System2Request,
+            ) -> Result<System2Response, System2Error> {
+                Ok(System2Response {
+                    provider_id: "target-first".into(),
+                    model: "target-first".into(),
+                    text: String::new(),
+                    json: Some(serde_json::json!({
+                        "said": "What time is it? (first)",
+                        "answer": "It is noon. (first)",
+                        "summary": "First time check"
+                    })),
+                    latency_ms: 1,
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conversations.json");
+        let mut h = History::load(&path, true, 300);
+        let id1 = next_exchange_id();
+        let id2 = next_exchange_id();
+        assert_ne!(id1, id2);
+        h.push_with_id(300, "Quack", "What time is it?", "It is noon.", Some(id1));
+        h.push_with_id(310, "Quack", "What time is it?", "It is noon.", Some(id2));
+        drop(h);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let router = Arc::new(System2Router::with_providers(
+            vec![Arc::new(TargetFirstProvider)],
+            1,
+            5,
+        ));
+        rt.block_on(async {
+            let _ = spawn_system2_cleanup(
+                &tokio::runtime::Handle::current(),
+                Some(router),
+                Some(path.clone()),
+                Some(id1),
+                "What time is it?".into(),
+                "It is noon.".into(),
+                vec!["en".into()],
+            )
+            .await
+            .unwrap();
+        });
+
+        let reloaded = History::load(&path, true, 320);
+        assert_eq!(reloaded.exchanges().len(), 2);
+        assert_eq!(reloaded.exchanges()[0].id, Some(id1));
+        assert_eq!(reloaded.exchanges()[0].said, "What time is it? (first)");
+        assert_eq!(reloaded.exchanges()[0].answer, "It is noon. (first)");
+        assert_eq!(
+            reloaded.exchanges()[0].summary.as_deref(),
+            Some("First time check")
+        );
+        // Second identical exchange must remain untouched!
+        assert_eq!(reloaded.exchanges()[1].id, Some(id2));
+        assert_eq!(reloaded.exchanges()[1].said, "What time is it?");
+        assert_eq!(reloaded.exchanges()[1].answer, "It is noon.");
+        assert_eq!(reloaded.exchanges()[1].summary, None);
     }
 }
