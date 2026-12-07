@@ -243,7 +243,6 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
                 deadline = time.monotonic() + 1.5
                 while bright_color_pixels(portrait) <= 100 and time.monotonic() < deadline:
                     time.sleep(0.08)
-            idle = bright_color_pixels(portrait)
             grab(f"09-voice-stage-before-{orientation}", annotate=False, expected_size=size)
             client.call("qa.voice", step="start")
             full_snap = client.call("qa.wait_for", page="home", state="listening",

@@ -265,12 +265,9 @@ impl TurnReplyLanguage {
             return self.0.as_deref();
         }
         // Re-evaluate against the latest cumulative transcript so a streaming Latin wake/prefix
-        // fragment never permanently latches English before Hebrew/Russian words arrive.
-        if let Some(detected) =
-            quack_agent::asr_filter::transcript_reply_language(heard, &locale.spoken_languages)
-        {
-            self.0 = Some(detected.to_owned());
-        }
+        // fragment or pre-correction partial never permanently latches the wrong language.
+        self.0 = quack_agent::asr_filter::transcript_reply_language(heard, &locale.spoken_languages)
+            .map(str::to_owned);
         self.0.as_deref()
     }
 
@@ -294,9 +291,13 @@ impl TurnReplyLanguage {
         &'a self,
         locale: &'a quack_agent::state::LocaleConfig,
     ) -> &'a [String] {
-        // Guard against unconfigured foreign scripts/languages without silently muting or
-        // stripping legitimate multilingual replies in the household's configured languages.
-        locale.spoken_languages.as_slice()
+        if !locale.follow_spoken_language {
+            std::slice::from_ref(&locale.ui_language)
+        } else {
+            // Guard against unconfigured foreign scripts/languages without silently muting or
+            // stripping legitimate multilingual replies in the household's configured languages.
+            locale.spoken_languages.as_slice()
+        }
     }
 }
 
@@ -3239,10 +3240,10 @@ impl QuackApplianceController {
                             let interrupted_pill = std::mem::take(&mut last_turn_pill_text);
                             youtube_play_hold_deadline = None;
                             if !memory_socket_used && memory_request.allows_shared_history() {
-                                let spoken_langs = runtime.ctx.locale().spoken_languages;
+                                let locale = runtime.ctx.locale();
                                 let safe_heard = quack_agent::sanitize_input_transcript(
                                     &interrupted_heard,
-                                    &spoken_langs,
+                                    &locale.spoken_languages,
                                 )
                                 .unwrap_or_default();
                                 let safe_answer =
@@ -3250,7 +3251,7 @@ impl QuackApplianceController {
                                         &quack_agent::voice::sanitize_transcript_text(
                                             &interrupted_answer,
                                         ),
-                                        &spoken_langs,
+                                        reply_language.caption_languages(&locale),
                                     )
                                     .unwrap_or_default();
                                 let effective_answer = if !safe_answer.is_empty() {
@@ -3269,7 +3270,7 @@ impl QuackApplianceController {
                                         effective_answer,
                                         false,
                                         true,
-                                        spoken_langs,
+                                        locale.spoken_languages,
                                     );
                                 }
                             }
@@ -5156,6 +5157,42 @@ mod capture_tests {
                 .is_none()
         );
         assert!(foreign_guard.suppressed, "unconfigured German must remain muted");
+
+        // Fixed UI language mode (`follow_spoken_language = false`) validates captions strictly
+        // against `ui_language`, allowing Hebrew replies even when `spoken_languages = ["en"]`
+        // and blocking non-UI scripts when locked to `ui_language = "en"`.
+        let fixed_he = quack_agent::state::LocaleConfig {
+            ui_language: "he".into(),
+            spoken_languages: vec!["en".into()],
+            follow_spoken_language: false,
+        };
+        let fixed_turn = TurnReplyLanguage::default();
+        assert_eq!(fixed_turn.caption_languages(&fixed_he), &["he".to_string()]);
+        let mut he_guard = OpeningResponseAudioGuard::default();
+        assert!(he_guard.on_pcm(vec![42; 640], false).is_none());
+        assert!(
+            he_guard
+                .on_output_transcript("השעה שמונה.", false, fixed_turn.caption_languages(&fixed_he))
+                .is_some(),
+            "fixed ui_language='he' must allow Hebrew audio even when spoken_languages=['en']"
+        );
+        assert!(!he_guard.suppressed);
+
+        let fixed_en = quack_agent::state::LocaleConfig {
+            ui_language: "en".into(),
+            spoken_languages: vec!["en".into(), "he".into(), "ru".into()],
+            follow_spoken_language: false,
+        };
+        assert_eq!(fixed_turn.caption_languages(&fixed_en), &["en".to_string()]);
+        let mut drift_guard = OpeningResponseAudioGuard::default();
+        assert!(drift_guard.on_pcm(vec![42; 640], false).is_none());
+        assert!(
+            drift_guard
+                .on_output_transcript("השעה שמונה.", false, fixed_turn.caption_languages(&fixed_en))
+                .is_none(),
+            "fixed ui_language='en' must block Hebrew drift even when spoken_languages includes he"
+        );
+        assert!(drift_guard.suppressed);
     }
 
     #[tokio::test]
