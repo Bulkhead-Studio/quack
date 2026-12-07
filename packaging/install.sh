@@ -46,6 +46,7 @@ TAILSCALE_SOURCE=/etc/apt/sources.list.d/tailscale.list
 # what the installer itself uses (python3, curl), avahi-browse (the first-start screen finds Home Assistant
 # with it), and the AirPlay runtime (thinksmart-view-debian's AIRPLAY=1 layer).
 CORE_PACKAGES="libasound2t64 libdrm2 libstdc++6 libgcc-s1 libatomic1 python3 curl ca-certificates nftables avahi-daemon avahi-utils"
+MUSIC_DECODER_PACKAGES="gstreamer1.0-tools ffmpeg"
 AIRPLAY_PACKAGES="gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-libav libgstreamer-plugins-bad1.0-0 libplist-2.0-4 libavahi-compat-libdnssd1 libssl3t64"
 # Of gstreamer1.0-plugins-bad UxPlay needs only these two (the image's AIRPLAY=1 layer has them in a small
 # gstreamer1.0-plugins-bad-airplay package; without it the whole gstreamer1.0-plugins-bad, ~210 MB)
@@ -328,7 +329,7 @@ fi
 
 # ---------------------------------------------------------------- Debian packages
 MISSING=
-for p in $CORE_PACKAGES; do installed "$p" || MISSING="$MISSING $p"; done
+for p in $CORE_PACKAGES $MUSIC_DECODER_PACKAGES; do installed "$p" || MISSING="$MISSING $p"; done
 if [ "$AIRPLAY" = yes ]; then
     for p in $AIRPLAY_PACKAGES; do installed "$p" || MISSING="$MISSING $p"; done
     for p in $AIRPLAY_BAD_PLUGINS; do
@@ -366,6 +367,14 @@ if [ -n "$MISSING" ]; then
     fi
 else
     note "Debian packages: all there"
+fi
+if [ -z "$DRY" ]; then
+    for p in $MUSIC_DECODER_PACKAGES; do
+        installed "$p" || die "music decoder package $p is missing after installation"
+    done
+    /usr/bin/gst-launch-1.0 --version >/dev/null || die "gst-launch-1.0 could not start"
+    /usr/bin/ffmpeg -version >/dev/null || die "ffmpeg could not start"
+    note "Music decoders: gst-launch-1.0 and ffmpeg verified"
 fi
 
 ensure_trixie_backports() {
@@ -795,23 +804,23 @@ fi
 if [ "$CAMERA" = yes ]; then
     say "Front camera RTSP/WebRTC (MediaMTX $MEDIAMTX_VERSION + hardware shutter gate)"
     ensure_trixie_backports
-    if ! installed libcamera0.7 || ! installed gstreamer1.0-libcamera || ! installed ffmpeg; then
+    if ! installed libcamera0.7 || ! installed gstreamer1.0-libcamera || ! installed v4l-utils; then
         if [ -n "$DRY" ]; then
-            printf '    + apt-get install --no-install-recommends libcamera0.7/trixie-backports libcamera-ipa/trixie-backports gstreamer1.0-libcamera/trixie-backports gstreamer1.0-tools v4l-utils ffmpeg\n'
+            printf '    + apt-get install --no-install-recommends libcamera0.7/trixie-backports libcamera-ipa/trixie-backports gstreamer1.0-libcamera/trixie-backports v4l-utils\n'
         else
             DEBIAN_FRONTEND=noninteractive apt-get update -qq
             _cam_dry=$(apt-get install -s --no-install-recommends \
                 libcamera0.7/trixie-backports libcamera-ipa/trixie-backports \
-                gstreamer1.0-libcamera/trixie-backports gstreamer1.0-tools v4l-utils ffmpeg)
+                gstreamer1.0-libcamera/trixie-backports v4l-utils)
             if printf '%s\n' "$_cam_dry" | grep -qiE '^(Inst|Remv).*mesa'; then
                 die "camera apt install would touch Mesa (aborting to protect mesa-freedreno)"
             fi
             DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
                 libcamera0.7/trixie-backports libcamera-ipa/trixie-backports \
-                gstreamer1.0-libcamera/trixie-backports gstreamer1.0-tools v4l-utils ffmpeg
+                gstreamer1.0-libcamera/trixie-backports v4l-utils
         fi
     else
-        note "camera packages (libcamera 0.7 + gstreamer1.0-libcamera + ffmpeg) already installed"
+        note "camera packages (libcamera 0.7, gstreamer1.0-libcamera, v4l-utils) already installed"
     fi
     if [ -x /usr/local/bin/mediamtx ] && /usr/local/bin/mediamtx --version 2>/dev/null | grep -q "v${MEDIAMTX_VERSION}"; then
         note "mediamtx v${MEDIAMTX_VERSION} already installed"

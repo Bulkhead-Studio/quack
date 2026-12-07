@@ -2928,13 +2928,30 @@ pub struct MusicService {
     pending_handoff_session_epoch: AtomicU64,
 }
 
+fn is_youtube_provider(kind: MusicProviderKind) -> bool {
+    matches!(kind, MusicProviderKind::YouTubeMusic | MusicProviderKind::YouTube)
+}
+
 impl MusicService {
     pub fn from_config(config: &MusicConfig, state_dir: &Path) -> Result<Self, MusicError> {
         let accounts = Arc::new(MusicAccountStore::open(state_dir)?);
         let speaker_prefs = Arc::new(SpeakerMusicPrefStore::open(state_dir)?);
         let track_cache = TrackMemoryCache::open(state_dir).ok().map(Arc::new);
         let mut providers: Vec<Arc<dyn MusicProvider>> = Vec::new();
-        for src in config.effective_sources() {
+        let mut sources = config.effective_sources();
+        if config.innertube_enabled
+            && !sources.iter().any(|src| src.enabled && is_youtube_provider(src.kind))
+            && let Some(mut fallback) = MusicConfig::default_sources().into_iter().find(|candidate| {
+                is_youtube_provider(candidate.kind)
+                    && !sources.iter().any(|src| {
+                        src.kind == candidate.kind || src.id.eq_ignore_ascii_case(&candidate.id)
+                    })
+            })
+        {
+            fallback.priority = u8::MAX;
+            sources.push(fallback);
+        }
+        for src in sources {
             if !src.enabled {
                 continue;
             }
@@ -3592,13 +3609,9 @@ impl MusicService {
     }
 
     pub fn default_provider_id(&self) -> Option<String> {
-        let explicit = self.default_provider.lock().unwrap().clone();
-        if let Some(ref raw) = explicit
-            && let Ok(p) = self.find_provider(raw)
-        {
-            return Some(p.id().to_string());
-        }
-        self.providers.first().map(|p| p.id().to_string())
+        self.resolve_household_provider(None)
+            .ok()
+            .map(|p| p.id().to_string())
     }
 
     pub fn default_account_name(&self) -> Option<String> {
@@ -3657,12 +3670,46 @@ impl MusicService {
         Err(MusicError::ProviderNotFound(raw.to_string()))
     }
 
+    fn household_account(&self, provider_id: &str) -> Option<MusicAccount> {
+        self.default_account_name()
+            .as_deref()
+            .and_then(|name| self.accounts.find_for(provider_id, name))
+            .or_else(|| self.accounts.active_for(provider_id))
+    }
+
+    fn resolve_household_provider(
+        &self,
+        explicit_account: Option<&str>,
+    ) -> Result<Arc<dyn MusicProvider>, MusicError> {
+        let explicit_default = self.default_provider.lock().unwrap().clone();
+        let preferred = explicit_default.as_deref().map(|raw| self.find_provider(raw));
+        let usable_backend = |p: &Arc<dyn MusicProvider>| {
+            let account = self.household_account(p.id());
+            p.has_usable_backend(account.as_ref())
+        };
+        match preferred {
+            Some(target)
+                if explicit_account.is_some() || target.as_ref().is_ok_and(usable_backend) =>
+            {
+                target
+            }
+            preferred => self
+                .providers
+                .iter()
+                .find(|p| usable_backend(p))
+                .cloned()
+                .map(Ok)
+                .or(preferred)
+                .unwrap_or_else(|| self.providers.first().cloned().ok_or(MusicError::NoProviders)),
+        }
+    }
+
     /// 4-tier voice routing:
     /// 1. Explicit provider + explicit account
     /// 2. Explicit provider + speaker-bound / active / default linked account
     /// 3. Matched `CAM++` speaker ID -> per-speaker provider/account (reverts to household default
     ///    after `idle_revert_minutes` idle; strictly music-only, never unlocks `VoiceMemory`)
-    /// 4. Unqualified -> default_provider (or highest priority) + household default account
+    /// 4. Unqualified -> usable default, or highest-priority usable provider + household account
     pub fn resolve_target(
         &self,
         explicit_provider: Option<&str>,
@@ -3702,27 +3749,10 @@ impl MusicService {
         {
             lp
         } else {
-            let explicit_default = self.default_provider.lock().unwrap().clone();
-            if let Some(ref raw) = explicit_default {
-                self.find_provider(raw)?
-            } else if let Some(usable) = self.providers.iter().find(|p| {
-                let acc = self.accounts.active_for(p.id());
-                p.has_usable_backend(acc.as_ref())
-            }) {
-                Arc::clone(usable)
-            } else {
-                let default_id = self
-                    .default_provider_id()
-                    .ok_or(MusicError::NoProviders)?;
-                self.find_provider(&default_id)?
-            }
+            self.resolve_household_provider(clean_exp_account)?
         };
 
-        let def_acc_name = self.default_account_name();
-        let household_acc = def_acc_name
-            .as_deref()
-            .and_then(|name| self.accounts.find_for(provider.id(), name))
-            .or_else(|| self.accounts.active_for(provider.id()));
+        let household_acc = self.household_account(provider.id());
 
         let mut override_acc: Option<MusicAccount> = None;
         let account = if let Some(acc_q) = clean_exp_account {
@@ -5860,6 +5890,52 @@ mod tests {
         assert!(svc.is_voice_configured());
     }
 
+    #[test]
+    fn implicit_music_uses_youtube_catalog_when_configured_sources_are_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = MusicConfig {
+            innertube_enabled: true,
+            default_provider: Some("spotify".into()),
+            sources: vec![MusicSourceConfig {
+                id: "spotify".into(),
+                kind: MusicProviderKind::Spotify,
+                enabled: false,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let svc = MusicService::from_config(&config, dir.path()).unwrap();
+        assert!(svc.has_catalog_provider());
+        assert_eq!(svc.default_provider_id().as_deref(), Some("youtube_music"));
+        let (provider, account) = svc.resolve_target(None, None).unwrap();
+        assert_eq!(provider.kind(), MusicProviderKind::YouTubeMusic);
+        assert!(account.is_none());
+        assert!(matches!(
+            svc.resolve_target(Some("spotify"), None),
+            Err(MusicError::ProviderNotFound(_))
+        ));
+
+        config.sources.push(MusicSourceConfig {
+            id: "youtube_music".into(),
+            kind: MusicProviderKind::YouTubeMusic,
+            enabled: false,
+            ..Default::default()
+        });
+        let svc = MusicService::from_config(&config, dir.path()).unwrap();
+        assert_eq!(
+            svc.resolve_target(None, None).unwrap().0.kind(),
+            MusicProviderKind::YouTube
+        );
+
+        config.innertube_enabled = false;
+        config.default_provider = None;
+        let svc = MusicService::from_config(&config, dir.path()).unwrap();
+        assert!(matches!(
+            svc.resolve_target(None, None),
+            Err(MusicError::NoProviders)
+        ));
+    }
+
     #[tokio::test]
     async fn active_airplay_and_spotify_connect_sessions_support_transport_without_catalog_token() {
         let dir = tempfile::tempdir().unwrap();
@@ -6002,6 +6078,7 @@ mod tests {
             .innertube_base_url = Some(format!("http://{addr}"));
         let cfg = MusicConfig {
             sources,
+            default_provider: Some("spotify".into()),
             allow_fixture_fallback: false,
             ..Default::default()
         };
@@ -6040,7 +6117,7 @@ mod tests {
         }
 
         let (track, dispatch, np) = svc
-            .play("midnight jazz", Some("ytm"), None)
+            .play("midnight jazz", None, None)
             .await
             .unwrap();
         assert_eq!(track.track_id, "ytmSong1234");

@@ -140,6 +140,9 @@ pub enum Vcnl4200Event {
     Wave { delta: u16 },
 }
 
+const WAVE_RISE_WINDOW: Duration = Duration::from_millis(300);
+const WAVE_WINDOW: Duration = Duration::from_millis(700);
+
 /// Adaptive rolling-baseline classifier for 16-bit VCNL4200 Active Force counts.
 ///
 /// Tracks slow cover-glass crosstalk drift while idle and freezes the baseline during active
@@ -152,6 +155,8 @@ pub struct Vcnl4200Classifier {
     near_confirm: u8,
     wave_cooldown: Duration,
     near_streak: u8,
+    near_since: Option<Instant>,
+    wave_peak: Option<u16>,
     last_wave: Option<Instant>,
 }
 
@@ -179,6 +184,8 @@ impl Vcnl4200Classifier {
             near_confirm: near_confirm.max(1),
             wave_cooldown,
             near_streak: 0,
+            near_since: None,
+            wave_peak: None,
             last_wave: None,
         }
     }
@@ -189,7 +196,13 @@ impl Vcnl4200Classifier {
 
     pub fn set_baseline(&mut self, baseline: f32) {
         self.baseline = Some(baseline.max(0.0));
+        self.clear_excursion();
+    }
+
+    fn clear_excursion(&mut self) {
         self.near_streak = 0;
+        self.near_since = None;
+        self.wave_peak = None;
     }
 
     pub fn feed(&mut self, raw: u16, now: Instant) -> Vcnl4200Event {
@@ -200,30 +213,37 @@ impl Vcnl4200Classifier {
 
         let delta = ((raw as f32) - base).max(0.0).round().min(u16::MAX as f32) as u16;
 
-        if delta >= self.wave_delta {
-            self.near_streak = 0;
-            let cooled = self
-                .last_wave
-                .is_none_or(|prev| now.saturating_duration_since(prev) >= self.wave_cooldown);
-            if cooled {
-                self.last_wave = Some(now);
-                return Vcnl4200Event::Wave { delta };
-            }
-            return Vcnl4200Event::Near { delta };
-        }
-
         if delta >= self.near_delta {
+            let started = *self.near_since.get_or_insert(now);
             self.near_streak = self.near_streak.saturating_add(1);
+            if delta >= self.wave_delta {
+                if self.wave_peak.is_some()
+                    || now.saturating_duration_since(started) <= WAVE_RISE_WINDOW
+                {
+                    self.wave_peak = Some(self.wave_peak.unwrap_or(0).max(delta));
+                }
+                self.near_streak = self.near_confirm;
+            }
             if self.near_streak >= self.near_confirm {
                 return Vcnl4200Event::Near { delta };
             }
             return Vcnl4200Event::Idle;
         }
 
-        self.near_streak = 0;
+        let wave = self.wave_peak.filter(|_| {
+            self.near_since
+                .is_some_and(|start| now.saturating_duration_since(start) <= WAVE_WINDOW)
+                && self.last_wave
+                    .is_none_or(|prev| now.saturating_duration_since(prev) >= self.wave_cooldown)
+        });
+        self.clear_excursion();
         // Slow EMA tracks gradual thermal/sunlight cover-glass crosstalk drift while idle.
         const BASELINE_ALPHA: f32 = 0.05;
         self.baseline = Some(base + (raw as f32 - base) * BASELINE_ALPHA);
+        if let Some(delta) = wave {
+            self.last_wave = Some(now);
+            return Vcnl4200Event::Wave { delta };
+        }
         Vcnl4200Event::Idle
     }
 }
@@ -443,7 +463,7 @@ impl AutoPresenceEngine {
                             self.handle_near("vcnl4200", None, policy, ctx, &mut actions);
                         }
                         Vcnl4200Event::Wave { .. } => {
-                            self.vcnl_near = true;
+                            self.vcnl_near = false;
                             self.handle_wave("vcnl4200_wave", policy, ctx, &mut actions);
                         }
                     }
@@ -651,6 +671,7 @@ impl AutoPresenceEngine {
             self.vcnl_active = Some(vcnl);
             if !vcnl {
                 self.vcnl_near = false;
+                self.classifier.clear_excursion();
             }
             actions.push(PresenceAction::SetVcnl4200Active(vcnl));
         }
@@ -949,18 +970,22 @@ mod tests {
             "baseline must freeze during active Near hover"
         );
 
-        // Hand wave (+400 counts) emits Wave once, then respects 1200ms cooldown.
+        // Withdraw from the long hover, then confirm a separate transient gesture.
+        clf.feed(base_before_hover.round() as u16, t0 + Duration::from_secs(4));
         let t_wave = t0 + Duration::from_secs(5);
-        assert!(matches!(clf.feed(540, t_wave), Vcnl4200Event::Wave { .. }));
+        let clear = base_before_hover.round() as u16;
+        assert!(matches!(clf.feed(540, t_wave), Vcnl4200Event::Near { .. }));
         assert!(matches!(
-            clf.feed(540, t_wave + Duration::from_millis(400)),
-            Vcnl4200Event::Near { .. }
-        ));
-        assert!(matches!(
-            clf.feed(540, t_wave + Duration::from_millis(1300)),
+            clf.feed(clear, t_wave + WAVE_WINDOW),
             Vcnl4200Event::Wave { .. }
         ));
-        assert_eq!(clf.baseline().unwrap(), base_before_hover);
+        clf.feed(540, t_wave + Duration::from_millis(800));
+        assert_eq!(clf.feed(clear, t_wave + Duration::from_millis(900)), Vcnl4200Event::Idle);
+        clf.feed(540, t_wave + Duration::from_millis(2_000));
+        assert!(matches!(
+            clf.feed(clear, t_wave + Duration::from_millis(2_100)),
+            Vcnl4200Event::Wave { .. }
+        ));
     }
 
     #[test]
@@ -1017,7 +1042,10 @@ mod tests {
         ctx.sleep_focus = true;
         ctx.screen_off = true;
 
-        let actions = engine.feed(PresenceSignal::Vcnl4200Raw(500), &policy, ctx);
+        engine.feed(PresenceSignal::Vcnl4200Raw(500), &policy, ctx);
+        ctx.now += Duration::from_millis(150);
+        let release = ctx.now;
+        let actions = engine.feed(PresenceSignal::Vcnl4200Raw(100), &policy, ctx);
         assert!(actions.contains(&PresenceAction::WakeScreen {
             source: "wave_peek",
             dim_peek_secs: Some(10),
@@ -1028,16 +1056,37 @@ mod tests {
         assert!(engine.snapshot().dim_peek_active);
 
         // Before 10s: stays in dim peek.
-        ctx.now = t0 + Duration::from_secs(9);
+        ctx.now = release + Duration::from_secs(9);
         assert!(engine.tick(&policy, ctx).is_empty());
 
         // At 10s: expires cleanly back to SoftSleepScreen.
-        ctx.now = t0 + Duration::from_secs(10);
+        ctx.now = release + Duration::from_secs(10);
         let actions = engine.tick(&policy, ctx);
         assert!(actions.contains(&PresenceAction::SoftSleepScreen {
             reason: "sleep_peek_ended",
         }));
         assert!(!engine.snapshot().dim_peek_active);
+    }
+
+    #[test]
+    fn walking_up_and_staying_near_never_pauses_playing_media() {
+        let t0 = Instant::now();
+        let mut engine = AutoPresenceEngine::new(t0);
+        let policy = PresencePolicy::default();
+        let mut ctx = base_ctx(t0);
+        ctx.media_playing = true;
+
+        for (ms, raw) in [
+            (0, 100), (100, 155), (250, 225), (550, 450), (650, 100),
+            (800, 450), (1_000, 500), (1_500, 500), (2_300, 450), (2_400, 100),
+        ] {
+            ctx.now = t0 + Duration::from_millis(ms);
+            let actions = engine.feed(PresenceSignal::Vcnl4200Raw(raw), &policy, ctx);
+            assert!(!actions.contains(&PresenceAction::ToggleMediaPause), "sample at {ms} ms");
+            if raw >= 450 {
+                assert_eq!(engine.snapshot().zone, PresenceZone::Near);
+            }
+        }
     }
 
     #[test]
@@ -1049,19 +1098,31 @@ mod tests {
 
         let mut ctx = base_ctx(t0);
         ctx.ringing = true;
-        let actions = engine.feed(PresenceSignal::Vcnl4200Raw(450), &policy, ctx);
+        let peak = engine.feed(PresenceSignal::Vcnl4200Raw(450), &policy, ctx);
+        assert!(!peak.contains(&PresenceAction::SnoozeRinging));
+        ctx.now += Duration::from_millis(150);
+        let actions = engine.feed(PresenceSignal::Vcnl4200Raw(100), &policy, ctx);
         assert!(actions.contains(&PresenceAction::SnoozeRinging));
         assert!(!actions.contains(&PresenceAction::ToggleMediaPause));
 
         ctx.ringing = false;
         ctx.media_playing = true;
         ctx.now = t0 + Duration::from_secs(2);
-        let actions = engine.feed(PresenceSignal::Vcnl4200Raw(450), &policy, ctx);
+        let rise = engine.feed(PresenceSignal::Vcnl4200Raw(180), &policy, ctx);
+        assert!(!rise.contains(&PresenceAction::ToggleMediaPause));
+        ctx.now += Duration::from_millis(250);
+        let peak = engine.feed(PresenceSignal::Vcnl4200Raw(450), &policy, ctx);
+        assert!(!peak.contains(&PresenceAction::ToggleMediaPause));
+        ctx.now += Duration::from_millis(250);
+        let actions = engine.feed(PresenceSignal::Vcnl4200Raw(100), &policy, ctx);
         assert!(actions.contains(&PresenceAction::ToggleMediaPause));
+        assert_eq!(engine.snapshot().zone, PresenceZone::Wave);
+        let idle = engine.feed(PresenceSignal::Vcnl4200Raw(100), &policy, ctx);
+        assert!(!idle.contains(&PresenceAction::ToggleMediaPause));
     }
 
     #[test]
-    fn wave_from_screen_off_wakes_and_wave_when_awake_shows_approach_ui() {
+    fn near_wakes_screen_and_withdrawal_confirms_wave() {
         let t0 = Instant::now();
         let mut engine = AutoPresenceEngine::new(t0);
         engine.classifier_mut().set_baseline(100.0);
@@ -1071,13 +1132,13 @@ mod tests {
         ctx.screen_off = true;
         let actions = engine.feed(PresenceSignal::Vcnl4200Raw(450), &policy, ctx);
         assert!(actions.contains(&PresenceAction::WakeScreen {
-            source: "vcnl4200_wave",
+            source: "vcnl4200",
             dim_peek_secs: None,
         }));
 
         ctx.screen_off = false;
-        ctx.now = t0 + Duration::from_secs(2);
-        let actions = engine.feed(PresenceSignal::Vcnl4200Raw(450), &policy, ctx);
+        ctx.now += Duration::from_millis(150);
+        let actions = engine.feed(PresenceSignal::Vcnl4200Raw(100), &policy, ctx);
         assert!(actions.contains(&PresenceAction::WakeScreen {
             source: "vcnl4200_wave",
             dim_peek_secs: None,

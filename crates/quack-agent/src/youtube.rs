@@ -965,21 +965,27 @@ fn parse_innertube_lockup_view_model(obj: &Value) -> Option<YouTubeVideo> {
         return None;
     }
     let mut duration_secs: Option<u64> = None;
-    if let Some(overlays) = obj
+    let overlays = obj
         .pointer("/contentImage/thumbnailViewModel/overlays")
         .and_then(Value::as_array)
-    {
-        for overlay in overlays {
+        .into_iter()
+        .flatten();
+    for overlay in std::iter::once(obj).chain(overlays) {
+        for path in [
+            "/thumbnailBottomOverlayViewModel/badges",
+            "/thumbnailOverlayBadgeViewModel/thumbnailBadges",
+        ] {
             if let Some(badges) = overlay
-                .pointer("/thumbnailOverlayBadgeViewModel/thumbnailBadges")
+                .pointer(path)
                 .and_then(Value::as_array)
             {
                 for badge in badges {
+                    let badge = badge.get("thumbnailBadgeViewModel").unwrap_or(badge);
                     let style = badge
-                        .pointer("/thumbnailBadgeViewModel/badgeStyle")
+                        .get("badgeStyle")
                         .and_then(Value::as_str)
                         .unwrap_or("");
-                    let txt = extract_innertube_text(badge.pointer("/thumbnailBadgeViewModel/text"));
+                    let txt = extract_innertube_text(badge.get("text"));
                     if style.to_ascii_uppercase().contains("LIVE")
                         || txt.trim().eq_ignore_ascii_case("LIVE")
                     {
@@ -992,20 +998,19 @@ fn parse_innertube_lockup_view_model(obj: &Value) -> Option<YouTubeVideo> {
                     }
                 }
             }
-            if let Some(txt) = overlay
-                .pointer("/thumbnailOverlayTimeStatusRenderer/text")
-                .map(|t| extract_innertube_text(Some(t)))
-            {
-                if txt.trim().eq_ignore_ascii_case("LIVE") {
-                    return None;
-                }
-                if duration_secs.is_none() {
-                    duration_secs = parse_duration_hms_or_ms(&txt);
-                }
+        }
+        if let Some(txt) = overlay
+            .pointer("/thumbnailOverlayTimeStatusRenderer/text")
+            .map(|t| extract_innertube_text(Some(t)))
+        {
+            if txt.trim().eq_ignore_ascii_case("LIVE") {
+                return None;
+            }
+            if duration_secs.is_none() {
+                duration_secs = parse_duration_hms_or_ms(&txt);
             }
         }
     }
-    let duration_secs = duration_secs?;
     let channel_raw = obj
         .pointer("/metadata/lockupMetadataViewModel/metadata/contentMetadataViewModel/metadataRows/0/metadataParts/0/text")
         .map(|v| sanitize_text(extract_innertube_text(Some(v)).trim(), 96))
@@ -1021,7 +1026,7 @@ fn parse_innertube_lockup_view_model(obj: &Value) -> Option<YouTubeVideo> {
         video_id,
         title,
         channel,
-        duration_secs,
+        duration_secs: duration_secs.unwrap_or(0),
         thumb_url,
     })
 }
@@ -1275,6 +1280,7 @@ pub struct YouTubeService {
     last_results: Mutex<Vec<YouTubeVideo>>,
     history: Mutex<Vec<YouTubeVideo>>,
     recent_ids: Mutex<Vec<String>>,
+    latest_played: Mutex<Vec<YouTubeVideo>>,
     stream_cache: Mutex<HashMap<String, (Instant, ResolvedYouTubeStreams)>>,
     browse_category: Mutex<String>,
     device_link: Mutex<DeviceLink>,
@@ -1334,6 +1340,7 @@ impl YouTubeService {
             last_results: Mutex::new(Vec::new()),
             history: Mutex::new(Vec::new()),
             recent_ids: Mutex::new(Vec::new()),
+            latest_played: Mutex::new(Vec::new()),
             stream_cache: Mutex::new(HashMap::new()),
             browse_category: Mutex::new("All".to_string()),
             device_link: Mutex::new(DeviceLink {
@@ -1389,6 +1396,18 @@ impl YouTubeService {
 
     pub fn last_results(&self) -> Vec<YouTubeVideo> {
         self.last_results.lock().unwrap().clone()
+    }
+
+    /// Distinct videos committed in this session, most recent first.
+    pub fn latest_played(&self, limit: usize) -> Vec<YouTubeVideo> {
+        self.latest_played
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .take(limit)
+            .cloned()
+            .collect()
     }
 
     pub fn browse_snapshot(&self) -> (Vec<YouTubeVideo>, String) {
@@ -2281,6 +2300,11 @@ impl YouTubeService {
 
         let autoplay_next = pb.autoplay_next;
         let up_next = self.filter_up_next_candidates(&pb.up_next, &video_id);
+        let recent_video = YouTubeVideo {
+            video_id: video_id.clone(),
+            thumb_url: thumb_url.clone(),
+            ..video.clone()
+        };
 
         *pb = YouTubePlaybackState {
             status: YouTubeStatus::Playing,
@@ -2297,6 +2321,14 @@ impl YouTubeService {
             eos_countdown_secs: None,
             pending_seek: None,
         };
+        {
+            let mut latest = self.latest_played.lock().unwrap();
+            latest.retain(|entry| entry.video_id != recent_video.video_id);
+            if latest.len() == MAX_YOUTUBE_HISTORY {
+                latest.remove(0);
+            }
+            latest.push(recent_video);
+        }
         self.launch_revision.fetch_add(1, Ordering::AcqRel);
         if clamped_pos > 0 {
             self.seek_revision.fetch_add(1, Ordering::AcqRel);
@@ -2781,8 +2813,8 @@ impl YouTubeService {
             .ok()
     }
 
-    /// Fetch Up-Next / related video suggestions via Innertube `/youtubei/v1/next`
-    /// (`compactVideoRenderer` items), falling back to `last_results` excluding current + history.
+    /// Fetch Up-Next / related video suggestions via Innertube `/youtubei/v1/next`.
+    /// Excludes current and recently played videos, including when falling back to `last_results`.
     pub async fn fetch_up_next(&self, video_id: &str) -> Vec<YouTubeVideo> {
         let vid = video_id.trim();
         let mut excluded: HashSet<String> = self.recent_ids.lock().unwrap().iter().cloned().collect();
@@ -2833,6 +2865,7 @@ impl YouTubeService {
             }
         }
 
+        log::warn!("YouTube Innertube up-next returned no playable suggestions; falling back to last_results");
         let results = self.last_results.lock().unwrap().clone();
         let mut seen = excluded;
         results
@@ -5252,7 +5285,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fetch_up_next_extracts_compact_renderers_and_excludes_current_and_history() {
+    async fn fetch_up_next_extracts_lockup_and_compact_renderers_excluding_watched_videos() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
@@ -5297,6 +5330,12 @@ mod tests {
                                                             "longBylineText": { "runs": [{ "text": "Fresh Channel" }] },
                                                             "lengthText": { "simpleText": "4:20" }
                                                         }
+                                                    },
+                                                    {
+                                                        "lockupViewModel": next_lockup("nextFresh02", Some("5:21"))
+                                                    },
+                                                    {
+                                                        "lockupViewModel": next_lockup("nextFresh03", None)
                                                     }
                                                 ]
                                             }
@@ -5325,11 +5364,67 @@ mod tests {
         let _ = yt.play(Some("qkLullaby02"), None).await.unwrap();
 
         let up_next = yt.fetch_up_next("qkLullaby02").await;
-        assert_eq!(up_next.len(), 1);
+        assert_eq!(up_next.len(), 3);
         assert_eq!(up_next[0].video_id, "nextFresh01");
         assert_eq!(up_next[0].title, "Fresh Up Next");
         assert_eq!(up_next[0].channel, "Fresh Channel");
         assert_eq!(up_next[0].duration_secs, 260);
+        assert_eq!(up_next[1].video_id, "nextFresh02");
+        assert_eq!(up_next[1].duration_secs, 321);
+        assert_eq!(up_next[2].video_id, "nextFresh03");
+        assert_eq!(up_next[2].duration_secs, 0);
+    }
+
+    fn next_lockup(id: &str, badge_text: Option<&str>) -> Value {
+        serde_json::json!({
+            "contentId": id,
+            "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+            "metadata": { "lockupMetadataViewModel": { "title": { "content": "Related Video" } } },
+            "contentImage": { "thumbnailViewModel": { "overlays": [{
+                "thumbnailBottomOverlayViewModel": { "badges": badge_text.into_iter().map(|text| {
+                    serde_json::json!({ "thumbnailBadgeViewModel": { "text": text } })
+                }).collect::<Vec<_>>() }
+            }] } }
+        })
+    }
+
+    #[test]
+    fn next_lockup_requires_identity_and_keeps_unknown_duration() {
+        let unknown = parse_innertube_lockup_view_model(&next_lockup("nextFresh02", Some("HD")))
+            .expect("valid video with an unknown duration");
+        assert_eq!(unknown.title, "Related Video");
+        assert_eq!(unknown.duration_secs, 0);
+        assert!(parse_innertube_lockup_view_model(&next_lockup("short", None)).is_none());
+        assert!(parse_innertube_lockup_view_model(&next_lockup("nextFresh02", Some("LIVE"))).is_none());
+        let mut untitled = next_lockup("nextFresh02", None);
+        untitled.as_object_mut().unwrap().remove("metadata");
+        assert!(parse_innertube_lockup_view_model(&untitled).is_none());
+    }
+
+    #[tokio::test]
+    async fn latest_played_is_bounded_unique_and_survives_back_and_stop() {
+        let yt = YouTubeService::with_fixture();
+        assert!(yt.latest_played(10).is_empty());
+        yt.play(Some("qkDuckSng01"), None).await.unwrap();
+        yt.play(Some("qkLullaby02"), None).await.unwrap();
+        yt.control("previous", None).unwrap();
+        assert!(yt.stop());
+        let latest = yt.latest_played(10);
+        assert_eq!(latest.len(), 2);
+        assert_eq!(latest[0].video_id, "qkDuckSng01");
+        assert_eq!(latest[1].video_id, "qkLullaby02");
+        assert_eq!(yt.latest_played(1).as_slice(), &latest[..1]);
+        assert!(yt.latest_played(0).is_empty());
+
+        for index in 0..=MAX_YOUTUBE_HISTORY {
+            let mut video = latest[0].clone();
+            video.video_id = format!("test{index:07}");
+            yt.commit_video_playback_internal(video, 0, true);
+        }
+        let capped = yt.latest_played(usize::MAX);
+        assert_eq!(capped.len(), MAX_YOUTUBE_HISTORY);
+        assert_eq!(capped[0].video_id, format!("test{MAX_YOUTUBE_HISTORY:07}"));
+        assert_eq!(capped.last().unwrap().video_id, "test0000001");
     }
 
     #[tokio::test]

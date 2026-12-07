@@ -17,7 +17,7 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
@@ -618,9 +618,20 @@ impl Drop for NativePlaybackSlot {
 /// Native audio-only music streamer feeding `MixBus` (`AudioRail::Media`) without WPE WebKit.
 ///
 /// Supports pure-Rust WAV/Ogg-Opus/Ogg-Vorbis direct decode with 250 ms startup prebuffer plus
-/// isolated (`env_clear()`) `gst-launch-1.0` / `ffmpeg` PCM fallback for MP4/AAC/WebM streams,
+/// isolated GStreamer, FFmpeg, and bundled libmpv PCM fallback for MP4/AAC/WebM streams,
 /// and instantaneous `< 1 ms` `pause()` / `stop()` on the local `Stream`.
 const DEFAULT_NATIVE_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NativeAudioDecoder {
+    GStreamer,
+    Ffmpeg,
+    Libmpv,
+}
+
+impl NativeAudioDecoder {
+    const ORDER: [Self; 3] = [Self::GStreamer, Self::Ffmpeg, Self::Libmpv];
+}
 
 pub struct NativeAudioPlayer {
     player: Player,
@@ -723,7 +734,7 @@ impl NativeAudioPlayer {
     }
 
     pub fn play_url(&self, url: &str) -> Result<(), String> {
-        let _ = validate_audio_stream_url(url, self.allow_loopback)?;
+        let url = validate_audio_stream_url(url, self.allow_loopback)?;
 
         let stop = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
@@ -924,78 +935,56 @@ impl NativeAudioPlayer {
             }
         }
 
-        // Subprocess pipe fallback for AAC/WebM/MP4 streams with sanitized env_clear().
-        if stop.load(Ordering::Acquire) {
-            return;
-        }
-        let mut child = Self::spawn_decoder_child(url);
-        let Some(ref mut proc_child) = child else {
-            log::warn!("native audio: no pure-Rust codec match or GStreamer/ffmpeg decoder for URL");
-            let _ = startup_tx.send(Err("native audio decoder unavailable for stream".into()));
-            stop.store(true, Ordering::Release);
-            return;
-        };
-        {
-            let mut pid_guard = child_pid.lock().unwrap();
-            if stop.load(Ordering::Acquire) {
-                drop(pid_guard);
-                let _ = proc_child.kill();
-                let _ = proc_child.wait();
-                return;
+        let mut pcm = [0u8; 4096];
+        let Some((mut child, mut stdout, first_len)) =
+            Self::start_decoder(stop, child_pid, &mut pcm, |decoder| {
+                Self::spawn_decoder_child(decoder, url)
+            })
+        else {
+            if !stop.swap(true, Ordering::AcqRel) {
+                log::warn!("native audio: GStreamer, FFmpeg, and libmpv could not produce PCM");
+                let _ = startup_tx.send(Err("no native audio decoder could play the stream".into()));
             }
-            *pid_guard = Some(proc_child.id());
-        }
-        let Some(mut stdout) = proc_child.stdout.take() else {
-            *child_pid.lock().unwrap() = None;
-            let _ = proc_child.kill();
-            let _ = proc_child.wait();
-            let _ = startup_tx.send(Err("native audio decoder stdout unavailable".into()));
-            stop.store(true, Ordering::Release);
             return;
         };
-
-        let mut started = false;
-        let mut buf = [0u8; 4096];
+        #[cfg(test)]
+        if let Some(hook) = before_ack.take() {
+            hook();
+        }
+        if !stop.load(Ordering::Acquire) {
+            let _ = startup_tx.send(Ok((NATIVE_AUDIO_STEREO_48K, pcm[..first_len].to_vec())));
+            if accept_rx.recv() != Ok(true) {
+                stop.store(true, Ordering::Release);
+            }
+        }
         while !stop.load(Ordering::Acquire) {
-            match stdout.read(&mut buf) {
+            // Decoders can write faster than real time. Bound MixBus lookahead without
+            // holding the stream lock while waiting for pause, stop, or mixer progress.
+            let full = stream_holder
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|stream| stream.queued() >= Duration::from_millis(500));
+            if paused.load(Ordering::Acquire) || full {
+                thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            match stdout.read(&mut pcm) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if !started {
-                        #[cfg(test)]
-                        if let Some(hook) = before_ack.take() {
-                            hook();
-                        }
-                        if stop.load(Ordering::Acquire) {
-                            break;
-                        }
-                        started = true;
-                        let _ = startup_tx.send(Ok((NATIVE_AUDIO_STEREO_48K, buf[..n].to_vec())));
-                        if accept_rx.recv() != Ok(true) || stop.load(Ordering::Acquire) {
-                            stop.store(true, Ordering::Release);
-                            break;
-                        }
-                    } else if let Some(ref stream) = *stream_holder.lock().unwrap() {
-                        stream.set_gain(if paused.load(Ordering::Acquire) {
-                            0.0
-                        } else {
-                            1.0
-                        });
-                        if stream.push(&buf[..n]).is_err() {
-                            break;
-                        }
-                    } else {
+                    let stream = stream_holder.lock().unwrap();
+                    if !stream.as_ref().is_some_and(|s| s.push(&pcm[..n]).is_ok()) {
                         break;
                     }
                 }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
             }
         }
-        if !started && !stop.load(Ordering::Acquire) {
-            let _ = startup_tx.send(Err("native audio decoder exited without producing audio".into()));
-        }
         *child_pid.lock().unwrap() = None;
-        let _ = proc_child.kill();
-        let _ = proc_child.wait();
+        drop(stdout);
+        let _ = child.kill();
+        let _ = child.wait();
         {
             let mut guard = stream_holder.lock().unwrap();
             if !stop.load(Ordering::Acquire) {
@@ -1009,61 +998,176 @@ impl NativeAudioPlayer {
         stop.store(true, Ordering::Release);
     }
 
-    fn spawn_decoder_child(url: &str) -> Option<Child> {
-        let mut gst = Command::new("gst-launch-1.0");
-        crate::airplay::apply_safe_subprocess_env(&mut gst, &[]);
-        if let Ok(c) = gst
-            .args([
-                "-q",
-                "souphttpsrc",
-                &format!("location={url}"),
-                "!",
-                "decodebin",
-                "!",
-                "audioconvert",
-                "!",
-                "audioresample",
-                "!",
-                "audio/x-raw,format=S16LE,rate=48000,channels=2",
-                "!",
-                "fdsink",
-                "fd=1",
-            ])
-            .stdin(Stdio::null())
+    fn start_decoder(
+        stop: &AtomicBool,
+        child_pid: &Mutex<Option<u32>>,
+        pcm: &mut [u8; 4096],
+        mut spawn: impl FnMut(NativeAudioDecoder) -> Option<Child>,
+    ) -> Option<(Child, ChildStdout, usize)> {
+        for decoder in NativeAudioDecoder::ORDER {
+            let mut pid = child_pid.lock().unwrap();
+            if stop.load(Ordering::Acquire) {
+                return None;
+            }
+            let Some(mut child) = spawn(decoder) else {
+                continue;
+            };
+            *pid = Some(child.id());
+            drop(pid);
+
+            if let Some(mut stdout) = child.stdout.take() {
+                let mut len = 0;
+                while len < 4 && !stop.load(Ordering::Acquire) {
+                    match stdout.read(&mut pcm[len..]) {
+                        Ok(0) => break,
+                        Ok(n) => len += n,
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+                if len >= 4 && !stop.load(Ordering::Acquire) {
+                    return Some((child, stdout, len));
+                }
+            }
+
+            *child_pid.lock().unwrap() = None;
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        None
+    }
+
+    fn spawn_decoder_child(decoder: NativeAudioDecoder, url: &str) -> Option<Child> {
+        let mut command = match decoder {
+            NativeAudioDecoder::GStreamer => {
+                let mut command = Command::new("gst-launch-1.0");
+                crate::airplay::apply_safe_subprocess_env(&mut command, &[]);
+                command.args([
+                    "-q",
+                    "souphttpsrc",
+                    &format!("location={url}"),
+                    "!",
+                    "decodebin",
+                    "!",
+                    "audioconvert",
+                    "!",
+                    "audioresample",
+                    "!",
+                    "audio/x-raw,format=S16LE,rate=48000,channels=2",
+                    "!",
+                    "fdsink",
+                    "fd=1",
+                ]);
+                command
+            }
+            NativeAudioDecoder::Ffmpeg => {
+                let mut command = Command::new("ffmpeg");
+                crate::airplay::apply_safe_subprocess_env(&mut command, &[]);
+                command.args([
+                    "-nostdin", "-loglevel", "error", "-i", url, "-vn", "-ac", "2", "-ar", "48000",
+                    "-f", "s16le", "pipe:1",
+                ]);
+                command
+            }
+            NativeAudioDecoder::Libmpv => {
+                let bin = std::env::var_os("QUACK_VIDEO_PLAYER_BIN")
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_file())
+                    .or_else(|| {
+                        let exe = std::env::current_exe().ok()?;
+                        let sibling = exe.with_file_name("quack-video-player");
+                        sibling.is_file().then_some(sibling)
+                    })
+                    .unwrap_or_else(|| PathBuf::from("/opt/quack/quack-video-player"));
+                let mut command = Command::new(bin);
+                crate::airplay::apply_safe_subprocess_env(&mut command, &[]);
+                command.arg("--decode-audio");
+                command
+            }
+        };
+        let stdin = if decoder == NativeAudioDecoder::Libmpv {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        };
+        let mut child = command
+            .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-        {
-            return Some(c);
+            .ok()?;
+        if decoder == NativeAudioDecoder::Libmpv {
+            let sent = child.stdin.take()
+                .is_some_and(|mut input| writeln!(input, "{url}").is_ok());
+            if !sent {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
         }
-        let mut ff = Command::new("ffmpeg");
-        crate::airplay::apply_safe_subprocess_env(&mut ff, &[]);
-        ff.args([
-            "-nostdin",
-            "-loglevel",
-            "error",
-            "-i",
-            url,
-            "-vn",
-            "-ac",
-            "2",
-            "-ar",
-            "48000",
-            "-f",
-            "s16le",
-            "pipe:1",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()
+        Some(child)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_audio_starts_libmpv_when_both_external_decoders_are_missing() {
+        let stop = AtomicBool::new(false);
+        let pid = Mutex::new(None);
+        let mut pcm = [0u8; 4096];
+        let mut attempted = Vec::new();
+        let (mut child, _, len) = NativeAudioPlayer::start_decoder(&stop, &pid, &mut pcm, |decoder| {
+            attempted.push(decoder);
+            match decoder {
+                NativeAudioDecoder::GStreamer | NativeAudioDecoder::Ffmpeg => None,
+                NativeAudioDecoder::Libmpv => Command::new("sh")
+                    .args(["-c", "printf '\\001\\002\\003\\004'"])
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .ok(),
+            }
+        }).expect("fallback decoder produced a stereo PCM frame");
+        assert_eq!(attempted, NativeAudioDecoder::ORDER);
+        assert_eq!(&pcm[..len], &[1, 2, 3, 4]);
+        assert!(child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn native_audio_tries_next_decoder_after_an_incomplete_start() {
+        let stop = AtomicBool::new(false);
+        let pid = Mutex::new(None);
+        let mut pcm = [0u8; 4096];
+        let mut attempted = Vec::new();
+        let (mut child, _, len) = NativeAudioPlayer::start_decoder(&stop, &pid, &mut pcm, |decoder| {
+            attempted.push(decoder);
+            let command = match decoder {
+                NativeAudioDecoder::GStreamer => "printf '\\001\\002'",
+                NativeAudioDecoder::Ffmpeg => "printf '\\005\\006\\007\\010'",
+                NativeAudioDecoder::Libmpv => panic!("ffmpeg should supply a complete frame"),
+            };
+            Command::new("sh").args(["-c", command]).stdout(Stdio::piped()).spawn().ok()
+        }).expect("second decoder produced a stereo PCM frame");
+        assert_eq!(attempted, [NativeAudioDecoder::GStreamer, NativeAudioDecoder::Ffmpeg]);
+        assert_eq!(&pcm[..len], &[5, 6, 7, 8]);
+        assert!(child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn native_audio_stops_decoder_selection_on_cancellation() {
+        let stop = AtomicBool::new(false);
+        let pid = Mutex::new(None);
+        let mut pcm = [0u8; 4096];
+        let result = NativeAudioPlayer::start_decoder(&stop, &pid, &mut pcm, |decoder| {
+            assert_eq!(decoder, NativeAudioDecoder::GStreamer);
+            stop.store(true, Ordering::Release);
+            None
+        });
+        assert!(result.is_none());
+        assert_eq!(*pid.lock().unwrap(), None);
+    }
     use quack_agent::music::{AuthMethod, MusicAccount, MusicConfig};
 
     #[test]
