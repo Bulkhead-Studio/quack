@@ -292,7 +292,7 @@ pub fn ha_setup(cfg: &Config, action: &str) -> Result<(), String> {
             }
             let _ = std::fs::remove_file(&sc.state_file);
             drop(api);
-            auth.unlink();
+            auth.unlink()?;
             println!("unlinked");
         }
         _ => unreachable!(),

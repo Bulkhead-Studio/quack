@@ -298,8 +298,15 @@ if [[ "$with_os" == true ]]; then
     cargo build --locked --profile "$profile" -j "${CARGO_BUILD_JOBS:-8}" \
         -p quack-boot-splash -p quack-fw-loader
 fi
+if pkg-config --exists mpv; then
+    cc -O2 -Wall -Wextra -Werror -o /tmp/quack-video-player.unstripped \
+        /work/tools/video/quack-video-player.c -lmpv -lgbm -lEGL -lGLESv2 -ldrm -lpthread -lm
+    strip -o /tmp/quack-video-player /tmp/quack-video-player.unstripped
+    install -m 0755 /tmp/quack-video-player "/target/$profile/quack-video-player"
+    rm -f /tmp/quack-video-player.unstripped /tmp/quack-video-player
+fi
 if [[ -d /host-bin ]]; then
-    for bin in quack quackctl; do
+    for bin in quack quackctl quack-video-player; do
         if [[ -f "/target/$profile/$bin" ]]; then
             install -m 0755 "/target/$profile/$bin" "/host-bin/$bin"
         fi
@@ -317,7 +324,7 @@ fi
         if [[ "$CONTAINER_RT" == "container" ]]; then
             run_in_builder '
 profile=$1
-for bin in quack quackctl; do
+for bin in quack quackctl quack-video-player; do
     if [[ -f "/target/$profile/$bin" ]]; then
         install -m 0755 "/target/$profile/$bin" "/host-bin/$bin"
     fi
@@ -330,7 +337,7 @@ fi
                 cp -f "$BIN_CACHE"/* "$dest/" 2>/dev/null || true
             fi
         else
-            for bin in quack quackctl; do
+            for bin in quack quackctl quack-video-player; do
                 if [[ -f "$TARGET_CACHE/$profile/$bin" ]]; then
                     install -m 0755 "$TARGET_CACHE/$profile/$bin" "$dest/$bin"
                 fi

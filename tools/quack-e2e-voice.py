@@ -367,33 +367,35 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
                 turn = executor.submit(client.call, "qa.voice_turn", utterance=utterance,
                                        reply=answer, speech_ms=3500)
                 try:
-                    client.call("qa.wait_for", page="quack-settings", state="speaking", timeout_ms=3500)
+                    bar_snap = client.call("qa.wait_for", page="quack-settings", state="speaking",
+                                           timeout_ms=3500)["snapshot"]
                     grab(f"09-voice-compact-{orientation}", annotate=False, expected_size=size)
                     require_label("Settings")
-                    require_label(answer)
+                    if bar_snap.get("voice_bar_height", 0) < 100:
+                        raise AssertionError(f"Settings must keep 112px docked Voice Top Bar, got {bar_snap}")
+                    if element(answer, "Text") or element(utterance, "Text"):
+                        raise AssertionError("live voice surface must remain text-free during active turn")
 
-                    def open_thread():
+                    def probe_app_bar():
                         tap("Voice bar")
-                        require_label(utterance)
-                        require_label(answer)
-                        if not negative_control:
-                            tap("Keep reading")
+                        after_tap = client.call("qa.snapshot")
+                        if after_tap.get("voice_bar_height", 0) < 100:
+                            raise AssertionError("tapping in-app Voice Top Bar must not expand Full Voice Display")
+                        if element(answer, "Text") or element(utterance, "Text"):
+                            raise AssertionError("tapping in-app Voice Top Bar leaked live transcript text")
                         grab(f"09-voice-thread-{orientation}", annotate=False, expected_size=size)
 
-                    record_clip(f"09-voice-thread-{orientation}", f"Voice thread · {orientation}",
-                                open_thread, fps=10, max_frames=16)
+                    record_clip(f"09-voice-thread-{orientation}", f"Voice top bar · {orientation}",
+                                probe_app_bar, fps=10, max_frames=16)
                 finally:
                     result = turn.result()
                 if not result["closed"] or result["audio_tap"]["nonzero_frames"] <= 2000:
                     raise AssertionError("scripted voice must close and reach the silent AudioTap")
 
             app_visible(portrait)
-            require_label(answer)
-            grab(f"09-voice-kept-{orientation}", annotate=False, expected_size=size)
-            tap("Close")
-            app_visible(portrait)
             if element(answer, "Text"):
-                raise AssertionError("Close left the voice answer visible")
+                raise AssertionError("completed voice turn left live answer text visible over Settings")
+            grab(f"09-voice-kept-{orientation}", annotate=False, expected_size=size)
 
             client.call("qa.voice", step="start")
             try:
@@ -402,7 +404,9 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
                 client.call("qa.act", action="swipe", dispatch=dispatch,
                             points=[[size[0] // 2, 18], [size[0] // 2, 66]],
                             duration_ms=180, settle_ms=240)
-                require_label("Current conversation")
+                after_down = client.call("qa.snapshot")
+                if after_down.get("voice_bar_height", 0) < 100:
+                    raise AssertionError("downward swipe on in-app Voice Top Bar must not expand Full Voice Display")
                 tap("Stop")
                 app_visible(portrait)
                 if element("Voice bar", "Button") or element("Keep reading", "Button") or element("Stop", "Button"):
@@ -412,9 +416,27 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
                 if client.call("qa.snapshot")["state"] != "home":
                     client.call("qa.voice", step="finish")
 
+            # Home tiles route active voice automatically to Full Voice Display (voice_bar_height == 0).
+            client.call("app.home")
+            client.call("qa.wait_for", page="home", settled=True, timeout_ms=3000)
+            client.call("qa.voice", step="start")
+            try:
+                home_voice = client.call("qa.wait_for", page="home", state="listening",
+                                         voice_bar_height=0.0, settled=True, timeout_ms=3000)["snapshot"]
+                if home_voice.get("voice_bar_height", -1) != 0:
+                    raise AssertionError(f"Home active voice must use Full Voice Display, got {home_voice}")
+                require_label("Stop")
+                grab(f"09-voice-home-fullscreen-{orientation}", annotate=False, expected_size=size)
+                tap("Stop")
+                client.call("qa.wait_for", page="home", state="home", settled=True, timeout_ms=3000)
+            finally:
+                if client.call("qa.snapshot")["state"] != "home":
+                    client.call("qa.voice", step="finish")
+            client.call("app.open", app="settings")
+            app_visible(portrait)
+
             check(f"09-voice-conversation-{orientation}", True,
-                  "underlying Settings stays visible with zero top-bar occlusion, current thread expands, "
-                  "reading survives completion, and Stop and Close restore Settings")
+                  "Settings keeps the text-free 112px Voice Top Bar across taps/swipes, Home opens Full Voice Display, and Stop restores cleanly")
 
             # Issue #47 (UI): Docked voice bar swipe-up-to-cancel (>= 28px) returns cleanly to Idle.
             client.call("qa.voice", step="start")

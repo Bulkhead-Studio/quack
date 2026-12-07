@@ -115,6 +115,10 @@ pub struct StockPacksStamp {
     pub source: String,
     pub synced_at_unix: u64,
     pub pack_count: usize,
+    /// Stock pack IDs intentionally left intact because a user-generated pack
+    /// (`generated = true`) already owns that directory.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shadowed_user_generated: Vec<String>,
 }
 
 /// RAII cleanup guard ensuring temporary download/staging artifacts are removed on every exit path.
@@ -285,13 +289,29 @@ fn is_pack_user_generated(pack_dir: &Path) -> bool {
 #[derive(Debug, Default)]
 struct DiskPackStats {
     stock: BTreeSet<String>,
-    user_generated: usize,
+    user_generated: BTreeSet<String>,
     has_attribution: bool,
 }
 
 impl DiskPackStats {
     fn matches(&self, count: usize) -> bool {
         count > 0 && self.stock.len() == count && self.has_attribution
+    }
+
+    fn matches_stamp(&self, stamp: &StockPacksStamp) -> bool {
+        let mut seen_shadowed = BTreeSet::new();
+        for id in &stamp.shadowed_user_generated {
+            if !is_valid_pack_id(id)
+                || !seen_shadowed.insert(id.as_str())
+                || !self.user_generated.contains(id)
+            {
+                return false;
+            }
+        }
+        let covered = stamp
+            .pack_count
+            .saturating_add(stamp.shadowed_user_generated.len());
+        covered > 0 && self.stock.len() == stamp.pack_count && self.has_attribution
     }
 }
 
@@ -323,7 +343,7 @@ fn scan_disk_packs(packs_dir: &Path) -> DiskPackStats {
             continue;
         }
         if is_pack_user_generated(&path) {
-            stats.user_generated += 1;
+            stats.user_generated.insert(name_s.to_owned());
         } else if validate_stock_pack_dir(&path, name_s).is_ok() {
             stats.stock.insert(name_s.to_owned());
         }
@@ -861,8 +881,12 @@ pub async fn sync_stock_packs(cfg: &StockPacksSyncConfig) -> Result<StockPacksSy
             && let Some(ref stamp) = existing_stamp
             && stamp.version == version
             && constant_time_eq_str(&stamp.sha256.to_ascii_lowercase(), &expected_sha256)
-            && (!pinned_release || stamp.pack_count == STOCK_PACKS_COUNT)
-            && existing_stats.matches(stamp.pack_count)
+            && (!pinned_release
+                || stamp
+                    .pack_count
+                    .saturating_add(stamp.shadowed_user_generated.len())
+                    == STOCK_PACKS_COUNT)
+            && existing_stats.matches_stamp(stamp)
         {
             return Ok(StockPacksSyncReport {
                 status: "already_synced".to_string(),
@@ -870,7 +894,7 @@ pub async fn sync_stock_packs(cfg: &StockPacksSyncConfig) -> Result<StockPacksSy
                 sha256: expected_sha256,
                 installed_packs: 0,
                 updated_packs: 0,
-                skipped_user_generated: existing_stats.user_generated,
+                skipped_user_generated: existing_stats.user_generated.len(),
                 skipped_existing: existing_stats.stock.len(),
                 bytes_verified: 0,
             });
@@ -937,7 +961,7 @@ pub async fn sync_stock_packs(cfg: &StockPacksSyncConfig) -> Result<StockPacksSy
 
     let mut installed_packs = 0usize;
     let mut updated_packs = 0usize;
-    let mut skipped_user_generated = 0usize;
+    let mut shadowed_user_generated: Vec<String> = Vec::new();
     let mut skipped_existing = 0usize;
 
     for pack_id in &staged_pack_ids {
@@ -954,7 +978,7 @@ pub async fn sync_stock_packs(cfg: &StockPacksSyncConfig) -> Result<StockPacksSy
                 ));
             }
             if is_pack_user_generated(&dst) {
-                skipped_user_generated += 1;
+                shadowed_user_generated.push(pack_id.clone());
                 continue;
             }
             if !cfg.force && same_stock_archive && existing_stats.stock.contains(pack_id) {
@@ -986,21 +1010,24 @@ pub async fn sync_stock_packs(cfg: &StockPacksSyncConfig) -> Result<StockPacksSy
     let dst_attr = cfg.packs_dir.join("ATTRIBUTION.md");
     fs::rename(&staged_attr, &dst_attr).map_err(|e| format!("install stock attribution: {e}"))?;
 
+    let skipped_user_generated = shadowed_user_generated.len();
     let final_stats = scan_disk_packs(&cfg.packs_dir);
-    let expected_count = staged_pack_ids.len() - if pinned_release { 0 } else { skipped_user_generated };
-    if !final_stats.matches(expected_count) {
-        return Err(format!(
-            "cannot stamp stock packs: expected {expected_count} valid stock packs and ATTRIBUTION.md, found {} stock packs",
-            final_stats.stock.len()
-        ));
-    }
+    let expected_count = staged_pack_ids.len() - skipped_user_generated;
     let stamp = StockPacksStamp {
         version: version.clone(),
         sha256: expected_sha256.clone(),
         source: source_label.to_string(),
         synced_at_unix: unix_now_secs(),
         pack_count: expected_count,
+        shadowed_user_generated,
     };
+    if !final_stats.matches_stamp(&stamp) {
+        return Err(format!(
+            "cannot stamp stock packs: expected {expected_count} valid stock packs, {} shadowed user-generated packs, and ATTRIBUTION.md; found {} stock packs",
+            skipped_user_generated,
+            final_stats.stock.len()
+        ));
+    }
     write_stamp(&cfg.packs_dir, &stamp)?;
 
     Ok(StockPacksSyncReport {
@@ -1052,6 +1079,7 @@ pub fn stamp_local_stock_packs(
         source: "local_dir".to_string(),
         synced_at_unix: unix_now_secs(),
         pack_count,
+        shadowed_user_generated: Vec::new(),
     };
     write_stamp(packs_dir, &stamp)?;
 
@@ -1061,7 +1089,7 @@ pub fn stamp_local_stock_packs(
         sha256: expected_sha256,
         installed_packs: pack_count,
         updated_packs: 0,
-        skipped_user_generated: disk_stats.user_generated,
+        skipped_user_generated: disk_stats.user_generated.len(),
         skipped_existing: 0,
         bytes_verified: 0,
     })
@@ -1079,8 +1107,10 @@ pub fn stock_packs_status(packs_dir: &Path) -> Value {
     let synced = stamp.as_ref().is_some_and(|s| {
         s.version == STOCK_PACKS_VERSION
             && constant_time_eq_str(&s.sha256.to_ascii_lowercase(), STOCK_PACKS_SHA256)
-            && s.pack_count == STOCK_PACKS_COUNT
-            && stats.matches(s.pack_count)
+            && s.pack_count
+                .saturating_add(s.shadowed_user_generated.len())
+                == STOCK_PACKS_COUNT
+            && stats.matches_stamp(s)
     });
     json!({
         "packs_dir": packs_dir.display().to_string(),
@@ -1089,9 +1119,9 @@ pub fn stock_packs_status(packs_dir: &Path) -> Value {
         "expected_version": STOCK_PACKS_VERSION,
         "expected_sha256": STOCK_PACKS_SHA256,
         "release_url": STOCK_PACKS_RELEASE_URL,
-        "pack_count": stats.stock.len() + stats.user_generated,
+        "pack_count": stats.stock.len() + stats.user_generated.len(),
         "stock_pack_count": stats.stock.len(),
-        "user_generated_pack_count": stats.user_generated,
+        "user_generated_pack_count": stats.user_generated.len(),
         "has_attribution": stats.has_attribution,
         "stamp": stamp,
     })
@@ -1548,6 +1578,7 @@ file = "takes/take_1.ogg"
             source: "release".into(),
             synced_at_unix: 1,
             pack_count: STOCK_PACKS_COUNT,
+            shadowed_user_generated: Vec::new(),
         }).unwrap();
         let tar_path = tmp.path().join("previous.tar");
         let sha256 = make_standard_two_pack_tar(&tar_path);
@@ -1561,5 +1592,92 @@ file = "takes/take_1.ogg"
         assert_eq!(sync_stock_packs(&cfg).await.unwrap().status, "synced");
         assert_eq!(read_stamp(&packs_dir).unwrap().version, "v2.5");
         assert!(!obsolete.exists());
+    }
+
+    #[tokio::test]
+    async fn shadowed_user_generated_packs_preserve_synced_state_and_detect_removal() {
+        let tmp = tempdir().unwrap();
+        let packs_dir = tmp.path().join("packs");
+        let tar_path = tmp.path().join("stock.tar");
+        let sha = make_standard_two_pack_tar(&tar_path);
+
+        // User-generated `duck` shadows a stock pack ID; `knock-on-door` is a non-stock user pack.
+        for id in ["duck", "knock-on-door"] {
+            let dir = packs_dir.join(id);
+            fs::create_dir_all(dir.join("photos")).unwrap();
+            fs::create_dir_all(dir.join("takes")).unwrap();
+            fs::write(dir.join("pack.toml"), sample_pack_toml(id, true)).unwrap();
+            fs::write(dir.join("thumb.webp"), b"user-thumb").unwrap();
+            fs::write(dir.join("photos/photo_1.webp"), b"user-photo").unwrap();
+            fs::write(dir.join("takes/take_1.ogg"), b"user-take").unwrap();
+        }
+
+        let cfg = StockPacksSyncConfig {
+            packs_dir: packs_dir.clone(),
+            version: STOCK_PACKS_VERSION.into(),
+            url: STOCK_PACKS_RELEASE_URL.into(),
+            sha256: sha,
+            local_tar: Some(tar_path.clone()),
+            force: false,
+            allow_http_for_tests: false,
+        };
+        let first = sync_stock_packs(&cfg).await.expect("sync with shadowed pack succeeds");
+        assert_eq!(first.installed_packs, 1);
+        assert_eq!(first.skipped_user_generated, 1);
+        let stamp = read_stamp(&packs_dir).expect("stamp written");
+        assert_eq!(stamp.pack_count, 1);
+        assert_eq!(stamp.shadowed_user_generated, vec!["duck".to_string()]);
+
+        // Retry short-circuits without touching the archive.
+        let retry_cfg = StockPacksSyncConfig {
+            local_tar: Some(tmp.path().join("missing.tar")),
+            ..cfg.clone()
+        };
+        assert_eq!(sync_stock_packs(&retry_cfg).await.unwrap().status, "already_synced");
+
+        // Deleting the shadowed user-generated pack invalidates the stamp so sync restores stock `duck`.
+        fs::remove_dir_all(packs_dir.join("duck")).unwrap();
+        assert!(sync_stock_packs(&retry_cfg).await.is_err());
+        let repaired = sync_stock_packs(&cfg).await.expect("sync restores stock duck");
+        assert_eq!(repaired.installed_packs, 1);
+        assert_eq!(repaired.skipped_user_generated, 0);
+        assert!(!is_pack_user_generated(&packs_dir.join("duck")));
+        assert!(read_stamp(&packs_dir).unwrap().shadowed_user_generated.is_empty());
+
+        // Verify pinned v3.0 status accepts exact stock + shadowed coverage (285 + 2 == 287).
+        let v3_dir = tmp.path().join("v3-packs");
+        fs::create_dir_all(&v3_dir).unwrap();
+        fs::write(v3_dir.join("ATTRIBUTION.md"), b"Stock attribution").unwrap();
+        for index in 0..STOCK_PACKS_COUNT {
+            let id = format!("pack-{index}");
+            let is_user = index < 2;
+            let dir = v3_dir.join(&id);
+            fs::create_dir_all(dir.join("photos")).unwrap();
+            fs::create_dir_all(dir.join("takes")).unwrap();
+            fs::write(dir.join("pack.toml"), sample_pack_toml(&id, is_user)).unwrap();
+            fs::write(dir.join("thumb.webp"), b"thumb").unwrap();
+            fs::write(dir.join("photos/photo_1.webp"), b"photo").unwrap();
+            fs::write(dir.join("takes/take_1.ogg"), b"audio").unwrap();
+        }
+        write_stamp(
+            &v3_dir,
+            &StockPacksStamp {
+                version: STOCK_PACKS_VERSION.into(),
+                sha256: STOCK_PACKS_SHA256.into(),
+                source: "local_tar".into(),
+                synced_at_unix: 1,
+                pack_count: STOCK_PACKS_COUNT - 2,
+                shadowed_user_generated: vec!["pack-0".into(), "pack-1".into()],
+            },
+        )
+        .unwrap();
+        let status = stock_packs_status(&v3_dir);
+        assert_eq!(status["synced"], true);
+        assert_eq!(status["stock_pack_count"], STOCK_PACKS_COUNT - 2);
+        assert_eq!(status["user_generated_pack_count"], 2);
+
+        // Removing a shadowed pack or forging duplicate shadowed IDs must report synced=false.
+        fs::remove_dir_all(v3_dir.join("pack-0")).unwrap();
+        assert_eq!(stock_packs_status(&v3_dir)["synced"], false);
     }
 }

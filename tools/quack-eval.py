@@ -120,7 +120,46 @@ def run_simple_gate(gate_id: str, cmd: list[str], repro_cmd: str) -> GateResult:
     )
 
 
+def _linux_host_script_cmd(
+    script_rel: str,
+    script_args: list[str],
+    *,
+    as_nobody: bool = False,
+) -> tuple[list[str], str]:
+    """Run Linux/Debian-targeted host checks in the ARM64 builder container on non-Linux hosts."""
+    local_cmd = [*_python_script_cmd(script_rel), *script_args]
+    local_repro = shlex.join(["uv", "run", "--script", script_rel, *script_args])
+    if platform.system() == "Linux":
+        return local_cmd, local_repro
+    rt = _container_runtime()
+    builder_image = os.environ.get("QUACK_BUILDER_IMAGE") or BUILDER_IMAGE_DEFAULT
+    if not (rt and _container_image_present(builder_image)):
+        return local_cmd, local_repro
+    inner_cmd = shlex.join(["python3", script_rel, *script_args])
+    if as_nobody:
+        inner_shell = f"HOME=/tmp su -s /bin/bash nobody -c {shlex.quote(inner_cmd)}"
+    else:
+        inner_shell = inner_cmd
+    cmd = [
+        rt,
+        "run",
+        "--rm",
+        "--platform",
+        "linux/arm64",
+        "-v",
+        f"{REPO_ROOT}:/work:ro",
+        "-w",
+        "/work",
+        builder_image,
+        "bash",
+        "-c",
+        inner_shell,
+    ]
+    return cmd, local_repro
+
+
 def run_hygiene_gates() -> list[GateResult]:
+    brand_cmd, brand_repro = _linux_host_script_cmd("tools/sync-brand-assets.py", ["--check"])
     return [
         run_simple_gate(
             "docs-check",
@@ -149,8 +188,8 @@ def run_hygiene_gates() -> list[GateResult]:
         ),
         run_simple_gate(
             "brand-assets-check",
-            [*_python_script_cmd("tools/sync-brand-assets.py"), "--check"],
-            "uv run --script tools/sync-brand-assets.py --check",
+            brand_cmd,
+            brand_repro,
         ),
         run_simple_gate(
             "knowledge-stack",
@@ -161,11 +200,14 @@ def run_hygiene_gates() -> list[GateResult]:
 
 
 def run_quackos_offline_gate(case_substr: str | None) -> GateResult:
-    cmd = [*_python_script_cmd("tools/test-quackos-offline.py"), "--json"]
-    repro_cmd = shlex.join(cmd)
+    script_args = ["--json"]
     if case_substr:
-        cmd.extend(["--case", case_substr])
-        repro_cmd += f" --case {shlex.quote(case_substr)}"
+        script_args.extend(["--case", case_substr])
+    cmd, repro_cmd = _linux_host_script_cmd(
+        "tools/test-quackos-offline.py",
+        script_args,
+        as_nobody=True,
+    )
 
     t0 = time.perf_counter()
     res = subprocess.run(

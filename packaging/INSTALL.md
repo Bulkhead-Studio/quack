@@ -9,14 +9,15 @@ Target hardware: a Linux ARM64 touchscreen appliance running Debian 13 with `mes
 ## 1. Build & Transfer a Release Bundle
 
 ```sh
-./tools/release/build-bundle.sh
-scp out/quack-<version>-arm64.tar.gz root@<device>:/tmp/
+./packaging/wake-pack/build-whisper-wake-pack.sh out/whisper-wake
+WHISPER_WAKE_PACK=out/whisper-wake ./tools/release/build-bundle.sh <version>
+scp out/release/quack-<version>-arm64.tar.gz root@<device>:/var/tmp/
 ssh root@<device>
-cd /tmp && tar xzf quack-<version>-arm64.tar.gz && cd quack-<version>-arm64
+cd /var/tmp && tar xzf quack-<version>-arm64.tar.gz && cd quack-<version>-arm64
 ./install.sh
 ```
 
-`install.sh` installs required Debian packages without replacing `mesa-freedreno`, deploys binaries under `/opt/quack`, installs hardened systemd units and default-drop `nftables` rules, and writes `/etc/quack/quack.toml` if absent (`./install.sh --help` lists all flags; `--dry-run` previews changes).
+`install.sh` installs required Debian packages without replacing `mesa-freedreno`, deploys binaries under `/opt/quack` and the verified WhisperWake v2 pack under `/usr/share/quack/wakewords/whisper-wake`, installs hardened systemd units and default-drop `nftables` rules, syncs `v3.0` stock Sound Packs (`quackctl packs sync-stock`), and writes `/etc/quack/quack.toml` if absent (`./install.sh --help` lists all flags; `--dry-run` previews changes).
 
 ## 2. Secrets, Validation & Pairing
 

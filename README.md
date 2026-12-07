@@ -23,7 +23,7 @@
 
 ---
 
-**Project Quack** turns affordable 2 GB Linux touchscreens (Reference Board #1: Lenovo ThinkSmart View on Debian 13 ARM64) into a calm, local-first, multilingual (**EN / HE / RU**) family voice hub—**pure Rust + 60 fps Slint**, standalone out of the box, with optional Home Assistant, RTSP/HTTP cameras, AirPlay, Music, YouTube, Photo Screen Saver, encrypted backups, and an embedded Phone Companion PWA + thin iOS shell.
+**Project Quack** turns affordable 2 GB Linux touchscreens (Reference Board #1: Lenovo ThinkSmart View on Debian 13 ARM64) into a calm, local-first, multilingual (**EN / HE / RU**) family voice hub—**pure Rust + 60 fps Slint** with **WhisperWake v2** (`12 MB MIT`) wake detection, dual-mic **STFT MVDR+CDR + WebRTC AEC3** spatial audio, optional Home Assistant (with Flock-wide sync), RTSP/HTTP cameras, AirPlay, Music, native `libmpv` YouTube, curated `v3.0` Sound Packs, Photo Screen Saver, encrypted backups, and a Phone Companion PWA + **100% native SwiftUI iOS Companion app** (`ios/QuackCompanion`).
 
 ## Quick Start
 
@@ -60,7 +60,7 @@ follow_spoken_language = true
 ```
 
 Validate config: `cargo run -p quack -- check-config --config /etc/quack/quack.toml`.
-Build ARM64 release: `cargo build --release --target aarch64-unknown-linux-gnu -p quack --no-default-features --features fbdev,gpu` (`./tools/release/build-bundle.sh` for device bundles; see [`packaging/INSTALL.md`](packaging/INSTALL.md)).
+Build ARM64 release: `./tools/quack-cargo.sh build-device --release` (or `./tools/release/build-bundle.sh <version>` for full device bundles; see [`packaging/INSTALL.md`](packaging/INSTALL.md)).
 
 ## Source-First Knowledge Map (No Prose `docs/`)
 
@@ -86,7 +86,7 @@ Project Quack originally forked Andrea Mattera's [**`m0s4ik/home-companion`**](h
 
 - **Project Quack & inherited `home-companion` code:** [**GPL-3.0-or-later**](LICENSE).
 - **Reference Character (`characters/alfred`):** CC0-1.0 (see [`characters/alfred/stopword/README.md`](characters/alfred/stopword/README.md) for the upstream non-commercial Piper dataset note on `basta`/`stop_alfred`).
-- **Core OSS Components:** Slint (GPL-3.0), femtovg (MIT/Apache-2.0), WPE WebKit, UxPlay (GPL-3.0), TensorFlow Lite Micro (Apache-2.0) + Rustpotter (pluggable wakeword), `btproxy`, MediaMTX, and modular `adk-rust` + `tokio-tungstenite`/`rustls` voice crates.
+- **Core OSS Components:** Slint (GPL-3.0), femtovg (MIT/Apache-2.0), libmpv (YouTube native playback), WPE WebKit, UxPlay (GPL-3.0), WhisperWake v2 (`whisper-tiny` INT8 ONNX, MIT) + TensorFlow Lite Micro (Apache-2.0, stopwords/fallback) + Rustpotter (pluggable wakeword), WebRTC Audio Processing 2 (AEC3/AGC2), `btproxy`, MediaMTX, and modular `adk-rust` + `tokio-tungstenite`/`rustls` voice crates.
 
 <p align="center">
   <img src="brand/quack-mark-gold.svg" alt="Quack" width="36">

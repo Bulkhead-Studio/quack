@@ -620,6 +620,25 @@ def generate_all(tokens: dict) -> dict[pathlib.Path, bytes]:
     }
 
 
+def _assets_equal(path: pathlib.Path, expected: bytes) -> bool:
+    if not path.is_file():
+        return False
+    actual = path.read_bytes()
+    if actual == expected:
+        return True
+    # Different libwebp/zlib builds across Debian/macOS can pack lossless rasters into
+    # slightly different byte lengths while decoding to bit-exact identical RGBA pixels.
+    if path.suffix.lower() in {".png", ".webp"}:
+        try:
+            with Image.open(io.BytesIO(actual)) as a_im, Image.open(io.BytesIO(expected)) as e_im:
+                if a_im.format != e_im.format or a_im.size != e_im.size or a_im.mode != e_im.mode:
+                    return False
+                return bool(np.array_equal(np.asarray(a_im.convert("RGBA")), np.asarray(e_im.convert("RGBA"))))
+        except Exception:
+            return False
+    return False
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Sync Project Quack brand assets from brand/tokens.json.")
     parser.add_argument("--check", action="store_true", help="Verify derived assets match brand/tokens.json without writing.")
@@ -632,7 +651,7 @@ def main() -> int:
     for path, expected in sorted(outputs.items()):
         rel = path.relative_to(ROOT)
         if args.check:
-            if not path.is_file() or path.read_bytes() != expected:
+            if not _assets_equal(path, expected):
                 drifted.append(str(rel))
         else:
             path.parent.mkdir(parents=True, exist_ok=True)
