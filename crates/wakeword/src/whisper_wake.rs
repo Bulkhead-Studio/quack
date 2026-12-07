@@ -1,0 +1,2081 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+//! High-accuracy, low-latency Multilingual Wake Engine (`WhisperWake`) built on the 12 MB MIT
+//! `whisper-tiny` ONNX encoder (`tiny-encoder.int8.onnx`).
+//!
+//! Architecture on ThinkSmart View (8x Cortex-A53 @ 1.8 GHz, 2 GB RAM):
+//! - **Acoustic Backbone:** `tiny-encoder.int8.onnx` (`12 MB`, `MIT`, trained on 680k h of noisy
+//!   multilingual audio) executed via `dlopen` ONNX Runtime (`~63 ms` per 1.2 s window — 4.7x
+//!   faster and 5.7x smaller than ZIPA-small).
+//! - **Representation:** 5-bin temporal pyramid (`3,840` dims, L2-normalized) over concatenated
+//!   top-2 encoder cross-V layers (`[cv[3], cv[2]]`, `768` dims/frame) across `1.0 s` windows
+//!   (`200 ms` hop).
+//! - **Phrase Probes (`.qwake`):** `~15.4 KB` L2-regularized logistic hyperplanes compiled from
+//!   multi-voice synthetic TTS + auto-generated phonetic hard negatives against a noise-matched
+//!   EN/HE/RU background negative bank (zero user recordings required).
+//! - **Online Household Adaptation:** Optional safety-gated MAP logistic refinement (`~40 ms` in
+//!   pure Rust) that tilts the local hyperplane toward confirmed household turns and suppresses
+//!   real `not_addressed` false wakes while verifying `0` false accepts against `neg_bank.qnb1`.
+
+use std::collections::HashMap;
+use std::f32::consts::PI;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use rustfft::num_complex::Complex;
+use rustfft::{Fft, FftPlanner};
+
+use crate::engine::{
+    WakeDetection, WakeDetectorGroup, WakeEngine, WakeEngineKind, WakeFeedback,
+    WakeSensitivityLevel, WakeSlotSpec,
+};
+use crate::fbank::window_rms_normalize;
+use crate::zipa_ffi::ZipaSession;
+use crate::{Error, SAMPLE_RATE, Stats};
+
+/// Whisper log-mel spectrogram constants (`16 kHz`, 25 ms FFT, 10 ms hop, 80 Slaney mel bins).
+pub const WHISPER_N_FFT: usize = 400;
+pub const WHISPER_HOP_LENGTH: usize = 160;
+pub const WHISPER_N_MELS: usize = 80;
+pub const WHISPER_PAD: usize = WHISPER_N_FFT / 2;
+
+/// Temporal-pyramid embedding geometry matching offline compiler (`5 bins x 768 dims = 3840`).
+pub const WHISPER_PYRAMID_BINS: usize = 5;
+pub const WHISPER_HIDDEN_DIMS: usize = 768;
+pub const WHISPER_EMBED_DIMS: usize = WHISPER_PYRAMID_BINS * WHISPER_HIDDEN_DIMS;
+
+/// Sliding window geometry (`1.00 s` = 100 mel frames = 50 encoder frames; `200 ms` hop = 10 enc).
+pub const WHISPER_WIN_MEL_FRAMES: usize = 100;
+pub const WHISPER_WIN_ENC_FRAMES: usize = WHISPER_WIN_MEL_FRAMES / 2;
+pub const WHISPER_HOP_ENC_FRAMES: usize = 10;
+
+/// Rolling ring buffer fed to the background encoder worker (`1.20 s` = `19,200` samples @ 16 kHz).
+pub const WHISPER_WAKE_WINDOW_SAMPLES: usize = 19_200;
+/// Minimum buffered speech before first evaluation (`0.70 s` = `11,200` samples).
+const MIN_DISPATCH_SAMPLES: usize = 11_200;
+/// Hop between consecutive active-speech evaluations (`200 ms` = `3,200` samples).
+const EVAL_HOP_SAMPLES: usize = 3_200;
+/// Post-speech settling tail (`120 ms` = `1,920` samples) for final end-of-utterance check.
+const POST_SPEECH_TAIL_SAMPLES: usize = 1_920;
+/// Per-slot refractory after emitting a detection (`1.8 s` = `28,800` samples).
+const WHISPER_REFRACTORY_SAMPLES: u64 = 28_800;
+/// Default ORT intra-op threads on 8-core Cortex-A53 (`4` threads -> ~63 ms per window).
+const DEFAULT_ORT_THREADS: usize = 4;
+/// Fallback RMS gate (`-48 dBFS`) when an external caller never calls `set_speech_active`.
+const FALLBACK_ACTIVE_RMS: f32 = 0.004;
+/// Near-miss `info` log band below threshold (rate-limited to once per `NEAR_MISS_LOG_COOLDOWN`).
+const NEAR_MISS_LOG_MARGIN: f32 = 0.55;
+const NEAR_MISS_LOG_COOLDOWN: Duration = Duration::from_secs(2);
+
+/// Maximum number of confirmed household positive turns and false-wake negatives retained per slot.
+const MAX_ADAPT_POSITIVES: usize = 24;
+const MAX_ADAPT_FALSE_WAKES: usize = 24;
+/// Maximum L2 drift from the shipped base hyperplane allowed during online adaptation.
+const MAX_ADAPT_DRIFT: f32 = 3.0;
+/// Maximum age of a pending wake embedding eligible to receive voice-turn feedback.
+const FEEDBACK_MAX_AGE: Duration = Duration::from_secs(90);
+
+const QWAKE_MAGIC: &[u8; 4] = b"QWK1";
+const QWAKE_VERSION: u32 = 1;
+const QNB_MAGIC: &[u8; 4] = b"QNB1";
+const QNB_VERSION: u32 = 1;
+
+/// Discovered WhisperWake model pack paths on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WhisperWakePack {
+    pub dir: PathBuf,
+    pub encoder_path: PathBuf,
+    pub neg_bank_path: Option<PathBuf>,
+    pub presets_dir: PathBuf,
+    pub adapted_dir: Option<PathBuf>,
+}
+
+/// Discovers an installed `whisper-wake` pack (`tiny-encoder.int8.onnx` + `presets/*.qwake`) in
+/// standard Quack locations or `QUACK_WHISPER_WAKE_DIR`.
+pub fn find_whisper_wake_pack(
+    state_dir: Option<&Path>,
+    character_dir: Option<&Path>,
+) -> Option<WhisperWakePack> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(env_dir) = std::env::var("QUACK_WHISPER_WAKE_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            dirs.push(PathBuf::from(trimmed));
+        }
+    }
+    if let Some(sd) = state_dir {
+        dirs.push(sd.join("wakewords/whisper-wake"));
+        dirs.push(sd.join("models/whisper-wake"));
+    }
+    if let Some(opt_root) = character_dir.and_then(|p| p.parent()).and_then(|p| p.parent()) {
+        dirs.push(opt_root.join("wakewords/whisper-wake"));
+    }
+    dirs.push(PathBuf::from("/opt/quack/wakewords/whisper-wake"));
+    dirs.push(PathBuf::from("/opt/home-companion/wakewords/whisper-wake"));
+    dirs.push(PathBuf::from("/usr/share/quack/wakewords/whisper-wake"));
+
+    let adapted_dir = state_dir.map(|sd| sd.join("wakewords/whisper-adapted"));
+
+    for d in dirs {
+        for name in ["tiny-encoder.int8.onnx", "encoder.int8.onnx", "model.int8.onnx"] {
+            let enc = d.join(name);
+            if enc.is_file() {
+                let neg_cand = d.join("neg_bank.qnb1");
+                let neg_bank_path = neg_cand.is_file().then_some(neg_cand);
+                let presets_dir = d.join("presets");
+                return Some(WhisperWakePack {
+                    dir: d,
+                    encoder_path: enc,
+                    neg_bank_path,
+                    presets_dir,
+                    adapted_dir,
+                });
+            }
+        }
+    }
+    None
+}
+
+impl WhisperWakePack {
+    /// Finds a compiled `.qwake` probe for `id` or canonicalized `phrase` (preferring an adapted
+    /// household probe in `adapted_dir` over the shipped preset in `presets_dir`).
+    pub fn find_probe_for(&self, id: &str, phrase: &str) -> Option<PathBuf> {
+        let mut names = Vec::new();
+        let slug_id = sanitize_probe_slug(id);
+        if !slug_id.is_empty() {
+            names.push(format!("{slug_id}.qwake"));
+        }
+        let slug_phrase = sanitize_probe_slug(phrase);
+        if !slug_phrase.is_empty() && slug_phrase != slug_id {
+            names.push(format!("{slug_phrase}.qwake"));
+        }
+        // Also match canonical custom_phrase_id (handles non-ASCII Hebrew/Russian hashes!).
+        let custom_id = crate::g2p::custom_phrase_id(phrase);
+        let custom_file = format!("{custom_id}.qwake");
+        if !names.contains(&custom_file) {
+            names.push(custom_file);
+        }
+
+        if let Some(ref adapted) = self.adapted_dir {
+            for f in &names {
+                let p = adapted.join(f);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+        for f in &names {
+            let p = self.presets_dir.join(f);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        // Fallback: scan presets_dir matching exact case-insensitive phrase header.
+        let target = phrase.trim().to_lowercase();
+        if !target.is_empty()
+            && let Ok(entries) = fs::read_dir(&self.presets_dir)
+        {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("qwake")
+                    && let Ok(probe) = WhisperPhraseProbe::load(&p)
+                    && probe.phrase.trim().to_lowercase() == target
+                {
+                    return Some(p);
+                }
+            }
+        }
+        None
+    }
+
+    /// Lists all valid shipped preset `.qwake` probes in `presets_dir` (sorted deterministically).
+    pub fn list_presets(&self) -> Vec<(PathBuf, WhisperPhraseProbe)> {
+        let mut paths = Vec::new();
+        if let Ok(entries) = fs::read_dir(&self.presets_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("qwake") {
+                    paths.push(p);
+                }
+            }
+        }
+        paths.sort();
+        let mut out = Vec::new();
+        for p in paths {
+            match WhisperPhraseProbe::load(&p) {
+                Ok(probe) => out.push((p, probe)),
+                Err(e) => log::warn!("skipping invalid WhisperWake preset {}: {e}", p.display()),
+            }
+        }
+        out
+    }
+}
+
+fn sanitize_probe_slug(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_us = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_us = false;
+        } else if !prev_us && !out.is_empty() {
+            out.push('_');
+            prev_us = true;
+        }
+    }
+    out.trim_matches('_').to_string()
+}
+
+/// Deterministic 64-bit FNV-1a checksum used to guard binary `.qwake` and `.qnb1` files.
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Compiled L2-regularized linear hyperplane for one wake phrase (`~15.4 KB` on disk).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WhisperPhraseProbe {
+    pub id: String,
+    pub phrase: String,
+    pub language_hint: Option<String>,
+    pub dims: usize,
+    pub n_bins: usize,
+    pub win_mel_frames: usize,
+    pub threshold: f32,
+    pub media_delta: f32,
+    pub sens_delta: f32,
+    pub bias: f32,
+    pub weights: Vec<f32>,
+}
+
+impl WhisperPhraseProbe {
+    /// Scores one L2-normalized temporal-pyramid embedding (`w · x + b`).
+    #[inline]
+    pub fn score_embedding(&self, emb: &[f32]) -> f32 {
+        if emb.len() != self.weights.len() {
+            return f32::NEG_INFINITY;
+        }
+        let mut acc = self.bias as f64;
+        for (&w, &x) in self.weights.iter().zip(emb.iter()) {
+            acc += (w as f64) * (x as f64);
+        }
+        acc as f32
+    }
+
+    /// Computes effective trigger threshold for the current household sensitivity and media state.
+    ///
+    /// Unlike clean-speech CTC (which required a harsh +0.22 media lockout), Whisper-tiny's noisy
+    /// training allows a gentle `+media_delta` (default `+0.10`) so YouTube/music wakes stay easy.
+    pub fn effective_threshold(
+        &self,
+        sensitivity: WakeSensitivityLevel,
+        media_playing: bool,
+    ) -> f32 {
+        let sens = match sensitivity {
+            WakeSensitivityLevel::Less => self.sens_delta,
+            WakeSensitivityLevel::Normal => 0.0,
+            WakeSensitivityLevel::More => -self.sens_delta,
+        };
+        let media = if media_playing { self.media_delta } else { 0.0 };
+        self.threshold + sens + media
+    }
+
+    /// Serializes this probe into the checksummed `QWK1` binary format.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
+        if self.weights.len() != self.dims || self.dims == 0 || self.dims > 16_384 {
+            return Err(format!("invalid probe dims {}", self.dims));
+        }
+        let id_b = self.id.as_bytes();
+        let ph_b = self.phrase.as_bytes();
+        let lg_b = self.language_hint.as_deref().unwrap_or("").as_bytes();
+        if id_b.len() > 128 || ph_b.len() > 256 || lg_b.len() > 32 {
+            return Err("probe metadata string exceeds length cap".into());
+        }
+        let mut buf = Vec::with_capacity(48 + id_b.len() + ph_b.len() + lg_b.len() + self.dims * 4 + 8);
+        buf.extend_from_slice(QWAKE_MAGIC);
+        buf.extend_from_slice(&QWAKE_VERSION.to_le_bytes());
+        buf.extend_from_slice(&(self.dims as u32).to_le_bytes());
+        buf.extend_from_slice(&(self.n_bins as u32).to_le_bytes());
+        buf.extend_from_slice(&(self.win_mel_frames as u32).to_le_bytes());
+        buf.extend_from_slice(&self.threshold.to_le_bytes());
+        buf.extend_from_slice(&self.media_delta.to_le_bytes());
+        buf.extend_from_slice(&self.sens_delta.to_le_bytes());
+        buf.extend_from_slice(&self.bias.to_le_bytes());
+        buf.extend_from_slice(&(id_b.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&(ph_b.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&(lg_b.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(id_b);
+        buf.extend_from_slice(ph_b);
+        buf.extend_from_slice(lg_b);
+        for &w in &self.weights {
+            buf.extend_from_slice(&w.to_le_bytes());
+        }
+        let csum = fnv1a_64(&buf);
+        buf.extend_from_slice(&csum.to_le_bytes());
+        Ok(buf)
+    }
+
+    /// Parses and checksum-verifies a `QWK1` binary probe.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() < 52 {
+            return Err("qwake file truncated".into());
+        }
+        if &bytes[0..4] != QWAKE_MAGIC {
+            return Err("invalid qwake magic".into());
+        }
+        let body = &bytes[..bytes.len() - 8];
+        let expected = u64::from_le_bytes(bytes[bytes.len() - 8..].try_into().unwrap());
+        let actual = fnv1a_64(body);
+        if actual != expected {
+            return Err(format!("qwake checksum mismatch ({actual:#x} != {expected:#x})"));
+        }
+        let rd_u32 = |o: usize| u32::from_le_bytes(body[o..o + 4].try_into().unwrap());
+        let rd_f32 = |o: usize| f32::from_le_bytes(body[o..o + 4].try_into().unwrap());
+        let rd_u16 = |o: usize| u16::from_le_bytes(body[o..o + 2].try_into().unwrap());
+
+        let version = rd_u32(4);
+        if version != QWAKE_VERSION {
+            return Err(format!("unsupported qwake version {version}"));
+        }
+        let dims = rd_u32(8) as usize;
+        let n_bins = rd_u32(12) as usize;
+        let win_mel_frames = rd_u32(16) as usize;
+        if dims == 0 || dims > 16_384 || n_bins == 0 || n_bins > 16 || win_mel_frames < 20 {
+            return Err(format!(
+                "invalid qwake geometry dims={dims} n_bins={n_bins} win={win_mel_frames}"
+            ));
+        }
+        let threshold = rd_f32(20);
+        let media_delta = rd_f32(24);
+        let sens_delta = rd_f32(28);
+        let bias = rd_f32(32);
+        if !threshold.is_finite()
+            || !media_delta.is_finite()
+            || !sens_delta.is_finite()
+            || !bias.is_finite()
+        {
+            return Err("non-finite scalar in qwake header".into());
+        }
+        let id_len = rd_u16(36) as usize;
+        let ph_len = rd_u16(38) as usize;
+        let lg_len = rd_u16(40) as usize;
+        let weights_bytes = dims
+            .checked_mul(4)
+            .ok_or_else(|| "qwake weights size overflow".to_string())?;
+        let need = 44usize
+            .checked_add(id_len)
+            .and_then(|v| v.checked_add(ph_len))
+            .and_then(|v| v.checked_add(lg_len))
+            .and_then(|v| v.checked_add(weights_bytes))
+            .ok_or_else(|| "qwake payload length overflow".to_string())?;
+        if body.len() != need {
+            return Err(format!("qwake payload size mismatch ({} != {need})", body.len()));
+        }
+        let mut off = 44;
+        let id = std::str::from_utf8(&body[off..off + id_len])
+            .map_err(|_| "invalid utf-8 in qwake id")?
+            .to_string();
+        off += id_len;
+        let phrase = std::str::from_utf8(&body[off..off + ph_len])
+            .map_err(|_| "invalid utf-8 in qwake phrase")?
+            .to_string();
+        off += ph_len;
+        let lang_raw = std::str::from_utf8(&body[off..off + lg_len])
+            .map_err(|_| "invalid utf-8 in qwake language_hint")?;
+        let language_hint = (!lang_raw.is_empty()).then(|| lang_raw.to_string());
+        off += lg_len;
+
+        let mut weights = Vec::with_capacity(dims);
+        for chunk in body[off..].chunks_exact(4) {
+            let w = f32::from_le_bytes(chunk.try_into().unwrap());
+            if !w.is_finite() {
+                return Err("non-finite weight in qwake".into());
+            }
+            weights.push(w);
+        }
+        Ok(Self {
+            id,
+            phrase,
+            language_hint,
+            dims,
+            n_bins,
+            win_mel_frames,
+            threshold,
+            media_delta,
+            sens_delta,
+            bias,
+            weights,
+        })
+    }
+
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let data = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        Self::from_bytes(&data)
+    }
+
+    /// Writes atomically (temp file + rename) so concurrent boots never read a half-written probe.
+    pub fn save_atomic(&self, path: &Path) -> Result<(), String> {
+        let bytes = self.to_bytes()?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+        }
+        let tmp = path.with_extension(format!("qwake.tmp.{}", std::process::id()));
+        fs::write(&tmp, &bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        fs::rename(&tmp, path).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("rename {} -> {}: {e}", tmp.display(), path.display())
+        })
+    }
+}
+
+/// Compact int8-quantized background negative embedding bank (`QNB1`, ~2 MB for 512 x 3840).
+/// Loaded lazily ONLY during online adaptation or custom-phrase compilation (0 MB idle RAM!).
+#[derive(Debug, Clone)]
+pub struct NegativeEmbeddingBank {
+    pub dims: usize,
+    pub scales: Vec<f32>,
+    /// Row-major `[num_rows * dims]` quantized values (`v ≈ q as f32 * scales[row]`).
+    pub data: Vec<i8>,
+}
+
+impl NegativeEmbeddingBank {
+    pub fn num_rows(&self) -> usize {
+        self.scales.len()
+    }
+
+    /// Quantizes float32 unit-norm embeddings `[num_rows][dims]` into a compact `QNB1` bank.
+    pub fn from_embeddings(embs: &[Vec<f32>]) -> Result<Self, String> {
+        let first = embs.first().ok_or_else(|| "empty negative bank".to_string())?;
+        let dims = first.len();
+        if dims == 0 || dims > 16_384 {
+            return Err(format!("invalid negative bank dims {dims}"));
+        }
+        let mut scales = Vec::with_capacity(embs.len());
+        let mut data = Vec::with_capacity(embs.len() * dims);
+        for row in embs {
+            if row.len() != dims {
+                return Err("inconsistent embedding dimension in negative bank".into());
+            }
+            let max_abs = row.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+            let scale = if max_abs > 1e-8 { max_abs / 127.0 } else { 1.0 };
+            scales.push(scale);
+            let inv = 1.0 / scale;
+            for &x in row {
+                let q = (x * inv).round().clamp(-127.0, 127.0) as i8;
+                data.push(q);
+            }
+        }
+        Ok(Self { dims, scales, data })
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let n = self.scales.len();
+        let mut buf = Vec::with_capacity(16 + n * (4 + self.dims) + 8);
+        buf.extend_from_slice(QNB_MAGIC);
+        buf.extend_from_slice(&QNB_VERSION.to_le_bytes());
+        buf.extend_from_slice(&(n as u32).to_le_bytes());
+        buf.extend_from_slice(&(self.dims as u32).to_le_bytes());
+        for (i, &sc) in self.scales.iter().enumerate() {
+            buf.extend_from_slice(&sc.to_le_bytes());
+            let row = &self.data[i * self.dims..(i + 1) * self.dims];
+            buf.extend(row.iter().map(|&q| q as u8));
+        }
+        let csum = fnv1a_64(&buf);
+        buf.extend_from_slice(&csum.to_le_bytes());
+        buf
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() < 24 || &bytes[0..4] != QNB_MAGIC {
+            return Err("invalid qnb1 header".into());
+        }
+        let body = &bytes[..bytes.len() - 8];
+        let expected = u64::from_le_bytes(bytes[bytes.len() - 8..].try_into().unwrap());
+        let actual = fnv1a_64(body);
+        if actual != expected {
+            return Err("qnb1 checksum mismatch".into());
+        }
+        let rd_u32 = |o: usize| u32::from_le_bytes(body[o..o + 4].try_into().unwrap());
+        if rd_u32(4) != QNB_VERSION {
+            return Err("unsupported qnb1 version".into());
+        }
+        let n = rd_u32(8) as usize;
+        let dims = rd_u32(12) as usize;
+        if n == 0 || n > 8192 || dims == 0 || dims > 16_384 {
+            return Err(format!("invalid qnb1 shape ({n}, {dims})"));
+        }
+        let row_bytes = 4usize.checked_add(dims).ok_or("qnb1 row overflow")?;
+        let need = 16usize
+            .checked_add(n.checked_mul(row_bytes).ok_or("qnb1 size overflow")?)
+            .ok_or("qnb1 size overflow")?;
+        if body.len() != need {
+            return Err(format!("qnb1 length mismatch ({} != {need})", body.len()));
+        }
+        let mut scales = Vec::with_capacity(n);
+        let mut data = Vec::with_capacity(n * dims);
+        let mut off = 16;
+        for _ in 0..n {
+            let sc = f32::from_le_bytes(body[off..off + 4].try_into().unwrap());
+            if !sc.is_finite() || sc < 0.0 {
+                return Err("invalid qnb1 row scale".into());
+            }
+            scales.push(sc);
+            off += 4;
+            data.extend(body[off..off + dims].iter().map(|&u| u as i8));
+            off += dims;
+        }
+        Ok(Self { dims, scales, data })
+    }
+
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let data = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        Self::from_bytes(&data)
+    }
+
+    /// Dot product of row `idx` against weight vector `w` plus `bias`.
+    #[inline]
+    pub fn score_row(&self, idx: usize, w: &[f32], bias: f32) -> f32 {
+        let row = &self.data[idx * self.dims..(idx + 1) * self.dims];
+        let mut acc = 0.0f64;
+        for (&q, &wi) in row.iter().zip(w.iter()) {
+            acc += (q as f64) * (wi as f64);
+        }
+        (acc * (self.scales[idx] as f64) + (bias as f64)) as f32
+    }
+
+    /// Maximum score achieved by any background negative row in the bank.
+    pub fn max_score(&self, w: &[f32], bias: f32) -> f32 {
+        let mut best = f32::NEG_INFINITY;
+        for i in 0..self.scales.len() {
+            let s = self.score_row(i, w, bias);
+            if s > best {
+                best = s;
+            }
+        }
+        best
+    }
+}
+
+/// Exact Whisper 80-bin Slaney log-mel spectrogram extractor (`16 kHz`, `n_fft=400`, `hop=160`).
+pub struct WhisperMelExtractor {
+    hann: [f32; WHISPER_N_FFT],
+    /// Sparse triangular Slaney mel filterbank weights: `(first_fft_bin, weights)` per mel bin.
+    mel_bins: Vec<(usize, Vec<f32>)>,
+    fft: Arc<dyn Fft<f32>>,
+}
+
+impl Default for WhisperMelExtractor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[inline]
+fn slaney_hz_to_mel(f: f32) -> f32 {
+    const F_SP: f32 = 200.0 / 3.0;
+    const MIN_LOG_HZ: f32 = 1000.0;
+    const MIN_LOG_MEL: f32 = MIN_LOG_HZ / F_SP;
+    let logstep = 6.4f32.ln() / 27.0;
+    if f >= MIN_LOG_HZ {
+        MIN_LOG_MEL + (f.max(1e-10) / MIN_LOG_HZ).ln() / logstep
+    } else {
+        f / F_SP
+    }
+}
+
+#[inline]
+fn slaney_mel_to_hz(m: f32) -> f32 {
+    const F_SP: f32 = 200.0 / 3.0;
+    const MIN_LOG_HZ: f32 = 1000.0;
+    const MIN_LOG_MEL: f32 = MIN_LOG_HZ / F_SP;
+    let logstep = 6.4f32.ln() / 27.0;
+    if m >= MIN_LOG_MEL {
+        MIN_LOG_HZ * (logstep * (m - MIN_LOG_MEL)).exp()
+    } else {
+        m * F_SP
+    }
+}
+
+/// Exact `numpy.pad(..., mode="reflect")` index mapping around array endpoints `0` and `n - 1`.
+#[inline]
+fn reflect_index(mut pos: i64, n: usize) -> usize {
+    if n <= 1 {
+        return 0;
+    }
+    let last = (n - 1) as i64;
+    while pos < 0 || pos > last {
+        if pos < 0 {
+            pos = -pos;
+        }
+        if pos > last {
+            pos = 2 * last - pos;
+        }
+    }
+    pos as usize
+}
+
+impl WhisperMelExtractor {
+    pub fn new() -> Self {
+        let mut hann = [0.0f32; WHISPER_N_FFT];
+        for (i, slot) in hann.iter_mut().enumerate() {
+            *slot = 0.5 - 0.5 * (2.0 * PI * (i as f32) / (WHISPER_N_FFT as f32)).cos();
+        }
+
+        let n_fft_bins = WHISPER_N_FFT / 2 + 1; // 201
+        let nyquist = (SAMPLE_RATE as f32) * 0.5;
+        let m_lo = slaney_hz_to_mel(0.0);
+        let m_hi = slaney_hz_to_mel(nyquist);
+        let mut f_pts = [0.0f32; WHISPER_N_MELS + 2];
+        for (i, slot) in f_pts.iter_mut().enumerate() {
+            let m = m_lo + (m_hi - m_lo) * (i as f32) / ((WHISPER_N_MELS + 1) as f32);
+            *slot = slaney_mel_to_hz(m);
+        }
+
+        let mut mel_bins = Vec::with_capacity(WHISPER_N_MELS);
+        for m in 0..WHISPER_N_MELS {
+            let f_l = f_pts[m];
+            let f_c = f_pts[m + 1];
+            let f_r = f_pts[m + 2];
+            let enorm = 2.0 / (f_r - f_l);
+            let mut first = None;
+            let mut weights = Vec::new();
+            for k in 0..n_fft_bins {
+                let fk = nyquist * (k as f32) / ((n_fft_bins - 1) as f32);
+                let lower = (fk - f_l) / (f_c - f_l);
+                let upper = (f_r - fk) / (f_r - f_c);
+                let w = lower.min(upper).max(0.0) * enorm;
+                if w > 0.0 {
+                    if first.is_none() {
+                        first = Some(k);
+                    }
+                    weights.push(w);
+                }
+            }
+            mel_bins.push((first.unwrap_or(0), weights));
+        }
+
+        let mut planner = FftPlanner::<f32>::new();
+        let fft = planner.plan_fft_forward(WHISPER_N_FFT);
+        Self { hann, mel_bins, fft }
+    }
+
+    /// Runs window RMS normalization (`target_rms=0.10`, `max_gain=16.0`) and computes exact
+    /// Whisper `[80, T_even]` row-major Slaney log-mel features. Returns `(T_even, flat_mel)`.
+    pub fn extract_pcm(&self, pcm: &[i16]) -> (usize, Vec<f32>) {
+        let norm = window_rms_normalize(pcm, 0.10, 16.0);
+        self.extract_f32(&norm)
+    }
+
+    /// Computes exact Whisper `[80, T_even]` row-major Slaney log-mel features on float32 audio.
+    pub fn extract_f32(&self, samples: &[f32]) -> (usize, Vec<f32>) {
+        let n = samples.len();
+        if n < 2 {
+            return (0, Vec::new());
+        }
+        let padded_len = n + 2 * WHISPER_PAD;
+        if padded_len < WHISPER_N_FFT {
+            return (0, Vec::new());
+        }
+        let raw_frames = (padded_len - WHISPER_N_FFT) / WHISPER_HOP_LENGTH + 1;
+        let t_even = (raw_frames & !1).min(600);
+        if t_even < 2 {
+            return (0, Vec::new());
+        }
+
+        let n_bins = WHISPER_N_FFT / 2 + 1;
+        let mut fft_buf = [Complex::new(0.0f32, 0.0f32); WHISPER_N_FFT];
+        let mut power = [0.0f32; WHISPER_N_FFT / 2 + 1];
+        let mut mel = vec![0.0f32; WHISPER_N_MELS * t_even];
+        let mut max_log = f32::NEG_INFINITY;
+
+        for t in 0..t_even {
+            let start = (t * WHISPER_HOP_LENGTH) as i64 - (WHISPER_PAD as i64);
+            for i in 0..WHISPER_N_FFT {
+                let s = samples[reflect_index(start + i as i64, n)];
+                fft_buf[i] = Complex::new(s * self.hann[i], 0.0);
+            }
+            self.fft.process(&mut fft_buf);
+            for k in 0..n_bins {
+                let c = fft_buf[k];
+                power[k] = c.re * c.re + c.im * c.im;
+            }
+            for (m, (first, weights)) in self.mel_bins.iter().enumerate() {
+                let mut e = 0.0f32;
+                for (j, &w) in weights.iter().enumerate() {
+                    e += power[*first + j] * w;
+                }
+                let ls = e.max(1e-10).log10();
+                if ls > max_log {
+                    max_log = ls;
+                }
+                mel[m * t_even + t] = ls;
+            }
+        }
+
+        let floor = max_log - 8.0;
+        for v in &mut mel {
+            *v = (v.max(floor) + 4.0) * 0.25;
+        }
+        (t_even, mel)
+    }
+}
+
+/// Extracts L2-normalized `n_bins`-bin temporal-pyramid embeddings from row-major encoder hidden
+/// frames `[te, hidden_dims]`, sliding `win_enc` windows by `hop_enc` frames.
+pub fn extract_pyramid_windows(
+    hidden: &[f32],
+    te: usize,
+    hidden_dims: usize,
+    win_enc: usize,
+    hop_enc: usize,
+    n_bins: usize,
+) -> Vec<(usize, usize, Vec<f32>)> {
+    if te == 0 || hidden_dims == 0 || n_bins == 0 || hidden.len() < te * hidden_dims {
+        return Vec::new();
+    }
+    let mut bounds: Vec<(usize, usize)> = Vec::new();
+    if te <= win_enc {
+        bounds.push((0, te));
+    } else {
+        let mut s = 0;
+        while s + win_enc <= te {
+            bounds.push((s, s + win_enc));
+            s += hop_enc.max(1);
+        }
+        if bounds.last().is_some_and(|&(_, end)| end < te) {
+            bounds.push((te - win_enc, te));
+        }
+    }
+
+    let embed_dims = n_bins * hidden_dims;
+    let mut out = Vec::with_capacity(bounds.len());
+    for (s, e) in bounds {
+        let n = e - s;
+        let mut v = vec![0.0f32; embed_dims];
+        for b in 0..n_bins {
+            let i0 = (b * n) / n_bins;
+            let i1 = (((b + 1) * n) / n_bins).max(i0 + 1).min(n);
+            let inv = 1.0 / ((i1 - i0) as f32);
+            let dst = &mut v[b * hidden_dims..(b + 1) * hidden_dims];
+            for t in i0..i1 {
+                let src = &hidden[(s + t) * hidden_dims..(s + t + 1) * hidden_dims];
+                for (d_slot, &sv) in dst.iter_mut().zip(src.iter()) {
+                    *d_slot += sv;
+                }
+            }
+            for d_slot in dst.iter_mut() {
+                *d_slot *= inv;
+            }
+        }
+        let norm = (v.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>()).sqrt() as f32;
+        let inv_norm = 1.0 / (norm + 1e-8);
+        for x in &mut v {
+            *x *= inv_norm;
+        }
+        out.push((s, e, v));
+    }
+    out
+}
+
+/// Pure-Rust margin-centered MAP logistic solver (Barzilai-Borwein gradient descent with Armijo
+/// backtracking). Zero BLAS dependencies; solves `512 x 3840` in `~25-50 ms` on Cortex-A53.
+///
+/// Minimizes the strictly convex objective anchored to `(w_prior, b_prior)`:
+/// - Prior: `0.5 * lam * (||w - w_prior||^2 + (b - b_prior)^2)`
+/// - Positives: `pos_weight * softplus(pos_margin - (x·w + b - threshold))`
+/// - False-wake hard negatives: `hard_neg_weight * softplus((x·w + b - threshold) + neg_margin)`
+/// - Background negative bank: quadratic barrier `0.5 * neg_bank_weight * max(0, x·w + b - (threshold - bank_margin))^2`
+///   so already-safe background rows exert zero downward bias drag while any encroaching negative
+///   hits a stiff wall.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_map_logreg(
+    dims: usize,
+    w_prior: &[f32],
+    b_prior: f32,
+    threshold: f32,
+    pos_embs: &[Vec<f32>],
+    pos_weight: f64,
+    hard_neg_embs: &[Vec<f32>],
+    hard_neg_weight: f64,
+    neg_bank: Option<&NegativeEmbeddingBank>,
+    neg_bank_weight: f64,
+    lam: f64,
+    max_iters: usize,
+) -> Result<(Vec<f32>, f32), String> {
+    if w_prior.len() != dims || dims == 0 {
+        return Err("invalid prior dimension".into());
+    }
+    if let Some(nb) = neg_bank
+        && nb.dims != dims
+    {
+        return Err(format!("neg_bank dims {} != probe dims {dims}", nb.dims));
+    }
+
+    const POS_MARGIN: f64 = 1.5;
+    const NEG_MARGIN: f64 = 1.0;
+    const BANK_MARGIN: f64 = 0.35;
+    let thr = threshold as f64;
+    let bank_cap = thr - BANK_MARGIN;
+
+    let mut w: Vec<f64> = w_prior.iter().map(|&x| x as f64).collect();
+    let mut b: f64 = b_prior as f64;
+    let mut grad_w = vec![0.0f64; dims];
+    let mut prev_w = vec![0.0f64; dims];
+    let mut prev_g = vec![0.0f64; dims];
+    let mut prev_b = b;
+    let mut prev_gb = 0.0f64;
+
+    let eval_obj_and_grad = |w_cur: &[f64], b_cur: f64, gw: &mut [f64]| -> (f64, f64) {
+        let b_diff = b_cur - b_prior as f64;
+        let mut obj = 0.5 * lam * b_diff * b_diff;
+        let mut gb = lam * b_diff;
+        for d in 0..dims {
+            let diff = w_cur[d] - w_prior[d] as f64;
+            obj += 0.5 * lam * diff * diff;
+            gw[d] = lam * diff;
+        }
+        // Confirmed household positives: push score >= threshold + POS_MARGIN.
+        for x in pos_embs {
+            if x.len() != dims {
+                continue;
+            }
+            let mut z = b_cur;
+            for d in 0..dims {
+                z += (x[d] as f64) * w_cur[d];
+            }
+            let u = POS_MARGIN - (z - thr); // want u <= 0
+            let uc = u.clamp(-30.0, 30.0);
+            let loss = if u > 0.0 {
+                u + (-u).exp().ln_1p()
+            } else {
+                u.exp().ln_1p()
+            };
+            let sig = 1.0 / (1.0 + (-uc).exp());
+            obj += pos_weight * loss;
+            let err = -pos_weight * sig;
+            gb += err;
+            for d in 0..dims {
+                gw[d] += err * (x[d] as f64);
+            }
+        }
+        // Real false-wake hard negatives: push score <= threshold - NEG_MARGIN.
+        for x in hard_neg_embs {
+            if x.len() != dims {
+                continue;
+            }
+            let mut z = b_cur;
+            for d in 0..dims {
+                z += (x[d] as f64) * w_cur[d];
+            }
+            let u = (z - thr) + NEG_MARGIN; // want u <= 0
+            let uc = u.clamp(-30.0, 30.0);
+            let loss = if u > 0.0 {
+                u + (-u).exp().ln_1p()
+            } else {
+                u.exp().ln_1p()
+            };
+            let sig = 1.0 / (1.0 + (-uc).exp());
+            obj += hard_neg_weight * loss;
+            let err = hard_neg_weight * sig;
+            gb += err;
+            for d in 0..dims {
+                gw[d] += err * (x[d] as f64);
+            }
+        }
+        // Background negative bank: quadratic barrier ONLY when score > threshold - BANK_MARGIN.
+        if let Some(nb) = neg_bank {
+            for r in 0..nb.num_rows() {
+                let row = &nb.data[r * dims..(r + 1) * dims];
+                let sc = nb.scales[r] as f64;
+                let mut dot = 0.0f64;
+                for d in 0..dims {
+                    dot += (row[d] as f64) * w_cur[d];
+                }
+                let z = dot * sc + b_cur;
+                let excess = z - bank_cap;
+                if excess > 0.0 {
+                    obj += 0.5 * neg_bank_weight * excess * excess;
+                    let err = neg_bank_weight * excess;
+                    gb += err;
+                    let err_sc = err * sc;
+                    for d in 0..dims {
+                        gw[d] += err_sc * (row[d] as f64);
+                    }
+                }
+            }
+        }
+        (obj, gb)
+    };
+
+    let (mut cur_obj, mut gb) = eval_obj_and_grad(&w, b, &mut grad_w);
+    let mut step = 1.0 / (lam + 10.0);
+    let mut cand_w = vec![0.0f64; dims];
+    let mut cand_g = vec![0.0f64; dims];
+
+    for iter in 0..max_iters.max(1) {
+        let gnorm2: f64 = grad_w.iter().map(|&g| g * g).sum::<f64>() + gb * gb;
+        if gnorm2.sqrt() < 1e-4 {
+            break;
+        }
+        if iter > 0 {
+            let mut sy = (b - prev_b) * (gb - prev_gb);
+            let mut ss = (b - prev_b) * (b - prev_b);
+            for d in 0..dims {
+                let ds = w[d] - prev_w[d];
+                let dy = grad_w[d] - prev_g[d];
+                sy += ds * dy;
+                ss += ds * ds;
+            }
+            if sy > 1e-12 && ss > 1e-16 {
+                step = (ss / sy).clamp(1e-5, 10.0);
+            }
+        }
+
+        // Backtracking line search ensuring strict monotone descent.
+        let mut alpha = step;
+        let mut accepted = false;
+        for _ in 0..8 {
+            for d in 0..dims {
+                cand_w[d] = w[d] - alpha * grad_w[d];
+            }
+            let cand_b = b - alpha * gb;
+            let (cand_obj, cand_gb) = eval_obj_and_grad(&cand_w, cand_b, &mut cand_g);
+            if cand_obj <= cur_obj - 1e-4 * alpha * gnorm2 {
+                prev_w.copy_from_slice(&w);
+                prev_g.copy_from_slice(&grad_w);
+                prev_b = b;
+                prev_gb = gb;
+                w.copy_from_slice(&cand_w);
+                grad_w.copy_from_slice(&cand_g);
+                b = cand_b;
+                gb = cand_gb;
+                cur_obj = cand_obj;
+                accepted = true;
+                break;
+            }
+            alpha *= 0.4;
+        }
+        if !accepted {
+            break;
+        }
+    }
+
+    Ok((w.into_iter().map(|x| x as f32).collect(), b as f32))
+}
+
+/// Outcome of a safety-gated online household adaptation step.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AdaptationOutcome {
+    Updated {
+        drift_l2: f32,
+        max_neg_score: f32,
+        threshold: f32,
+    },
+    RejectedSafetyGate(String),
+}
+
+/// Safety-gated MAP adaptation of `base_probe` using confirmed household positive turns and
+/// `not_addressed` false-wake embeddings against `neg_bank`.
+pub fn adapt_probe_online(
+    base_probe: &WhisperPhraseProbe,
+    pos_embs: &[Vec<f32>],
+    fp_embs: &[Vec<f32>],
+    neg_bank: Option<&NegativeEmbeddingBank>,
+) -> Result<(WhisperPhraseProbe, AdaptationOutcome), String> {
+    if pos_embs.is_empty() && fp_embs.is_empty() {
+        return Ok((
+            base_probe.clone(),
+            AdaptationOutcome::RejectedSafetyGate("no adaptation samples".into()),
+        ));
+    }
+    let (new_w, new_b) = solve_map_logreg(
+        base_probe.dims,
+        &base_probe.weights,
+        base_probe.bias,
+        base_probe.threshold,
+        pos_embs,
+        4.0,
+        fp_embs,
+        8.0,
+        neg_bank,
+        40.0,
+        12.0,
+        35,
+    )?;
+
+    // Safety Gate 1: L2 drift cap prevents runaway updates from noisy sessions.
+    let drift_l2 = new_w
+        .iter()
+        .zip(base_probe.weights.iter())
+        .map(|(&a, &b)| ((a - b) as f64).powi(2))
+        .sum::<f64>()
+        .sqrt() as f32;
+    if !drift_l2.is_finite() || drift_l2 > MAX_ADAPT_DRIFT {
+        return Ok((
+            base_probe.clone(),
+            AdaptationOutcome::RejectedSafetyGate(format!(
+                "drift {drift_l2:.3} exceeds cap {MAX_ADAPT_DRIFT:.1}"
+            )),
+        ));
+    }
+
+    // Safety Gate 2: Zero false accepts on the entire background negative bank with margin!
+    let max_neg = neg_bank.map_or(f32::NEG_INFINITY, |nb| nb.max_score(&new_w, new_b));
+    if max_neg >= base_probe.threshold - 0.05 {
+        return Ok((
+            base_probe.clone(),
+            AdaptationOutcome::RejectedSafetyGate(format!(
+                "neg_bank max {max_neg:.3} too close to thr {:.3}",
+                base_probe.threshold
+            )),
+        ));
+    }
+
+    let mut adapted = base_probe.clone();
+    adapted.weights = new_w;
+    adapted.bias = new_b;
+    Ok((
+        adapted,
+        AdaptationOutcome::Updated {
+            drift_l2,
+            max_neg_score: max_neg,
+            threshold: base_probe.threshold,
+        },
+    ))
+}
+
+/// Synchronous single-window evaluator for offline parity tests, CLI verification, and enrollment.
+pub struct WhisperWakeSyncEvaluator {
+    session: ZipaSession,
+    mel: WhisperMelExtractor,
+    hidden_buf: Vec<f32>,
+}
+
+impl WhisperWakeSyncEvaluator {
+    pub fn open(
+        encoder_path: &Path,
+        ort_lib_path: Option<&Path>,
+        intra_threads: usize,
+    ) -> Result<Self, String> {
+        let session = ZipaSession::open(encoder_path, ort_lib_path, intra_threads)?;
+        Ok(Self {
+            session,
+            mel: WhisperMelExtractor::new(),
+            hidden_buf: Vec::with_capacity(300 * WHISPER_HIDDEN_DIMS),
+        })
+    }
+
+    /// Encodes `pcm` (16 kHz mono) into 5-bin temporal-pyramid embeddings `(start_enc, end_enc, vec)`.
+    pub fn extract_embeddings(&mut self, pcm: &[i16]) -> Result<Vec<(usize, usize, Vec<f32>)>, String> {
+        let (t_even, mel) = self.mel.extract_pcm(pcm);
+        if t_even < 6 {
+            return Ok(Vec::new());
+        }
+        let (te, dims) = self
+            .session
+            .run_whisper_enc(&mel, t_even, &mut self.hidden_buf)?;
+        Ok(extract_pyramid_windows(
+            &self.hidden_buf[..te * dims],
+            te,
+            dims,
+            WHISPER_WIN_ENC_FRAMES,
+            WHISPER_HOP_ENC_FRAMES,
+            WHISPER_PYRAMID_BINS,
+        ))
+    }
+
+    /// Scores every probe against the max-scoring temporal-pyramid window in `pcm`.
+    /// Returns `(phrase_id, best_score, effective_threshold, best_end_enc_frame, best_embedding)`.
+    pub fn score_probes(
+        &mut self,
+        pcm: &[i16],
+        probes: &[WhisperPhraseProbe],
+        sensitivity: WakeSensitivityLevel,
+        media_playing: bool,
+    ) -> Result<Vec<(String, f32, f32, usize, Option<Vec<f32>>)>, String> {
+        let windows = self.extract_embeddings(pcm)?;
+        let mut out = Vec::with_capacity(probes.len());
+        for p in probes {
+            let thr = p.effective_threshold(sensitivity, media_playing);
+            let mut best_score = f32::NEG_INFINITY;
+            let mut best_end = 0usize;
+            let mut best_emb: Option<Vec<f32>> = None;
+            for &(_, end_enc, ref emb) in &windows {
+                let s = p.score_embedding(emb);
+                if s > best_score {
+                    best_score = s;
+                    best_end = end_enc;
+                    best_emb = Some(emb.clone());
+                }
+            }
+            out.push((p.id.clone(), best_score, thr, best_end, best_emb));
+        }
+        Ok(out)
+    }
+}
+
+struct WorkerJob {
+    pcm: Vec<i16>,
+    at_samples: u64,
+    generation: u64,
+    sensitivity: WakeSensitivityLevel,
+    media_playing: bool,
+}
+
+struct WorkerResult {
+    generation: u64,
+    detection: Option<(WakeDetection, Vec<f32>)>,
+    cpu_s: f64,
+    eval_ms: f64,
+}
+
+struct ProbeSlotState {
+    base: WhisperPhraseProbe,
+    active: WhisperPhraseProbe,
+    pos_embs: Vec<Vec<f32>>,
+    fp_embs: Vec<Vec<f32>>,
+    persist_path: Option<PathBuf>,
+}
+
+struct PendingTrigger {
+    phrase_id: String,
+    embedding: Vec<f32>,
+    captured_at: Instant,
+}
+
+struct SharedWhisperWakeState {
+    slots: RwLock<Vec<ProbeSlotState>>,
+    neg_bank_path: Option<PathBuf>,
+    in_flight: AtomicBool,
+    generation: AtomicU64,
+    last_trigger: Mutex<Option<PendingTrigger>>,
+    near_miss_log_at: Mutex<HashMap<String, Instant>>,
+}
+
+/// Streaming VAD-gated multi-phrase `WhisperWake` detector group (`WakeEngineKind::WhisperWake`).
+pub struct WhisperWakeGroup {
+    encoder_path: PathBuf,
+    shared: Arc<SharedWhisperWakeState>,
+    work_tx: Option<SyncSender<WorkerJob>>,
+    result_rx: Receiver<WorkerResult>,
+    worker: Option<JoinHandle<()>>,
+    ring: Vec<i16>,
+    ring_pos: usize,
+    ring_filled: usize,
+    speech_hint_seen: bool,
+    speech_active: bool,
+    samples_since_eval: usize,
+    samples_since_speech_end: usize,
+    pending_tail_eval: bool,
+    sensitivity: WakeSensitivityLevel,
+    media_playing: bool,
+    last_hit_samples: Option<u64>,
+    prev_hit_samples: Option<u64>,
+    stats: Stats,
+}
+
+impl WhisperWakeGroup {
+    /// Builds a `WhisperWakeGroup` from [`WakeSlotSpec`] slots whose `meta.path` points at
+    /// `tiny-encoder.int8.onnx` and `meta.cluster_paths[0]` points at the compiled `.qwake` probe
+    /// (with optional `cluster_paths[1]` = adapted probe persistence path).
+    pub fn new(slots: &[WakeSlotSpec]) -> Result<Self, Error> {
+        let first = slots.first().ok_or_else(|| {
+            Error::Model(PathBuf::from("whisper_wake"), "no whisper_wake slots".into())
+        })?;
+        let encoder_path = first.meta.path.clone();
+        let sensitivity = first.sensitivity;
+
+        let neg_bank_path = encoder_path
+            .parent()
+            .map(|p| p.join("neg_bank.qnb1"))
+            .filter(|p| p.is_file());
+
+        let mut loaded_slots = Vec::with_capacity(slots.len());
+        for spec in slots {
+            let probe_path = spec.meta.cluster_paths.first().ok_or_else(|| {
+                Error::Model(
+                    spec.meta.path.clone(),
+                    format!("whisper_wake slot {} missing .qwake probe path", spec.meta.id),
+                )
+            })?;
+            let persist_path = spec.meta.cluster_paths.get(1).cloned();
+            let mut base = WhisperPhraseProbe::load(probe_path)
+                .map_err(|e| Error::Model(probe_path.clone(), e))?;
+            if !spec.meta.id.trim().is_empty() {
+                base.id = spec.meta.id.clone();
+            }
+            if !spec.meta.phrase.trim().is_empty() {
+                base.phrase = spec.meta.phrase.clone();
+            }
+            if spec.meta.language_hint.is_some() {
+                base.language_hint = spec.meta.language_hint.clone();
+            }
+            let active = persist_path
+                .as_ref()
+                .filter(|p| p.is_file())
+                .and_then(|p| WhisperPhraseProbe::load(p).ok())
+                .filter(|p| p.dims == base.dims)
+                .unwrap_or_else(|| base.clone());
+            log::info!(
+                "wake slot {} (whisper_wake 12MB MIT): phrase=\"{}\" dims={} thr={:.2} media_delta=+{:.2} adapted={} lang={:?}",
+                base.id,
+                base.phrase,
+                base.dims,
+                active.threshold,
+                active.media_delta,
+                persist_path.as_ref().is_some_and(|p| p.is_file()),
+                base.language_hint
+            );
+            loaded_slots.push(ProbeSlotState {
+                base,
+                active,
+                pos_embs: Vec::new(),
+                fp_embs: Vec::new(),
+                persist_path,
+            });
+        }
+        if loaded_slots.is_empty() {
+            return Err(Error::Model(
+                encoder_path,
+                "no valid whisper_wake probes loaded".into(),
+            ));
+        }
+
+        let threads = std::env::var("QUACK_WHISPER_WAKE_THREADS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(DEFAULT_ORT_THREADS)
+            .clamp(1, 8);
+        let session = ZipaSession::open(&encoder_path, None, threads)
+            .map_err(|e| Error::Model(encoder_path.clone(), e))?;
+
+        let shared = Arc::new(SharedWhisperWakeState {
+            slots: RwLock::new(loaded_slots),
+            neg_bank_path,
+            in_flight: AtomicBool::new(false),
+            generation: AtomicU64::new(1),
+            last_trigger: Mutex::new(None),
+            near_miss_log_at: Mutex::new(HashMap::new()),
+        });
+        let worker_shared = Arc::clone(&shared);
+        let (work_tx, work_rx) = mpsc::sync_channel::<WorkerJob>(1);
+        let (result_tx, result_rx) = mpsc::channel::<WorkerResult>();
+
+        let worker = std::thread::Builder::new()
+            .name("wake-whisper".into())
+            .spawn(move || {
+                let mut session = session;
+                let mel_ext = WhisperMelExtractor::new();
+                let mut hidden_buf: Vec<f32> = Vec::with_capacity(128 * WHISPER_HIDDEN_DIMS);
+
+                while let Ok(job) = work_rx.recv() {
+                    if job.generation != worker_shared.generation.load(Ordering::Acquire) {
+                        worker_shared.in_flight.store(false, Ordering::Release);
+                        continue;
+                    }
+                    let t0 = Instant::now();
+                    let cpu0 = crate::cpu::thread_cpu_seconds();
+                    let mut best_det: Option<(WakeDetection, Vec<f32>)> = None;
+
+                    let (t_even, mel) = mel_ext.extract_pcm(&job.pcm);
+                    if t_even >= 6
+                        && job.generation == worker_shared.generation.load(Ordering::Acquire)
+                    {
+                        match session.run_whisper_enc(&mel, t_even, &mut hidden_buf) {
+                            Ok((te, dims))
+                                if job.generation
+                                    == worker_shared.generation.load(Ordering::Acquire) =>
+                            {
+                                let windows = extract_pyramid_windows(
+                                    &hidden_buf[..te * dims],
+                                    te,
+                                    dims,
+                                    WHISPER_WIN_ENC_FRAMES,
+                                    WHISPER_HOP_ENC_FRAMES,
+                                    WHISPER_PYRAMID_BINS,
+                                );
+                                let window_start_samples =
+                                    job.at_samples.saturating_sub(job.pcm.len() as u64);
+                                let slots = worker_shared
+                                    .slots
+                                    .read()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                for slot in slots.iter() {
+                                    let p = &slot.active;
+                                    let thr = p.effective_threshold(
+                                        job.sensitivity,
+                                        job.media_playing,
+                                    );
+                                    let mut best_score = f32::NEG_INFINITY;
+                                    let mut best_end_enc = 0usize;
+                                    let mut best_emb: Option<&[f32]> = None;
+                                    for &(_, end_enc, ref emb) in &windows {
+                                        let sc = p.score_embedding(emb);
+                                        if sc > best_score {
+                                            best_score = sc;
+                                            best_end_enc = end_enc;
+                                            best_emb = Some(emb.as_slice());
+                                        }
+                                    }
+                                    if best_score >= thr {
+                                        // 1 Whisper encoder frame = 20 ms = 320 samples @ 16 kHz.
+                                        let offset_samples = ((best_end_enc as u64) * 320)
+                                            .min(job.pcm.len() as u64);
+                                        let match_at_samples = window_start_samples + offset_samples;
+                                        let cand = WakeDetection {
+                                            id: p.id.clone(),
+                                            phrase: p.phrase.clone(),
+                                            engine: WakeEngineKind::WhisperWake,
+                                            language_hint: p.language_hint.clone(),
+                                            score: best_score,
+                                            threshold: thr,
+                                            at_samples: match_at_samples,
+                                            at: Duration::from_secs_f64(
+                                                match_at_samples as f64 / SAMPLE_RATE as f64,
+                                            ),
+                                        };
+                                        if best_det
+                                            .as_ref()
+                                            .is_none_or(|(cur, _)| cand.margin() > cur.margin())
+                                            && let Some(emb) = best_emb
+                                        {
+                                            best_det = Some((cand, emb.to_vec()));
+                                        }
+                                    } else if best_score >= thr - NEAR_MISS_LOG_MARGIN {
+                                        let now = Instant::now();
+                                        let mut should_log = false;
+                                        if let Ok(mut guard) = worker_shared.near_miss_log_at.lock()
+                                        {
+                                            let prev = guard.get(&p.id).copied();
+                                            if prev.is_none_or(|t| {
+                                                now.duration_since(t) >= NEAR_MISS_LOG_COOLDOWN
+                                            }) {
+                                                guard.insert(p.id.clone(), now);
+                                                should_log = true;
+                                            }
+                                        }
+                                        if should_log {
+                                            log::info!(
+                                                "wake word {} (whisper_wake): near miss score={:.3} thr={:.3} (margin={:+.3})",
+                                                p.id,
+                                                best_score,
+                                                thr,
+                                                best_score - thr
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                log::warn!("whisper_wake inference error: {e}");
+                            }
+                        }
+                    }
+
+                    let cpu_s = crate::cpu::thread_cpu_seconds() - cpu0;
+                    let eval_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    worker_shared.in_flight.store(false, Ordering::Release);
+                    if result_tx
+                        .send(WorkerResult {
+                            generation: job.generation,
+                            detection: best_det,
+                            cpu_s,
+                            eval_ms,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .map_err(Error::Io)?;
+
+        Ok(Self {
+            encoder_path,
+            shared,
+            work_tx: Some(work_tx),
+            result_rx,
+            worker: Some(worker),
+            ring: vec![0i16; WHISPER_WAKE_WINDOW_SAMPLES],
+            ring_pos: 0,
+            ring_filled: 0,
+            speech_hint_seen: false,
+            speech_active: false,
+            samples_since_eval: 0,
+            samples_since_speech_end: 0,
+            pending_tail_eval: false,
+            sensitivity,
+            media_playing: false,
+            last_hit_samples: None,
+            prev_hit_samples: None,
+            stats: Stats::default(),
+        })
+    }
+
+    fn push_ring(&mut self, samples: &[i16]) {
+        let cap = self.ring.len();
+        for &s in samples {
+            self.ring[self.ring_pos] = s;
+            self.ring_pos = (self.ring_pos + 1) % cap;
+        }
+        self.ring_filled = (self.ring_filled + samples.len()).min(cap);
+    }
+
+    fn snapshot_ring(&self) -> Vec<i16> {
+        let cap = self.ring.len();
+        if self.ring_filled < cap {
+            return self.ring[..self.ring_filled].to_vec();
+        }
+        let mut out = Vec::with_capacity(cap);
+        out.extend_from_slice(&self.ring[self.ring_pos..]);
+        out.extend_from_slice(&self.ring[..self.ring_pos]);
+        out
+    }
+
+    fn maybe_dispatch(&mut self, at_samples: u64) -> bool {
+        if self.ring_filled < MIN_DISPATCH_SAMPLES || self.shared.in_flight.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        let Some(tx) = &self.work_tx else {
+            return false;
+        };
+        let generation = self.shared.generation.load(Ordering::Acquire);
+        let job = WorkerJob {
+            pcm: self.snapshot_ring(),
+            at_samples,
+            generation,
+            sensitivity: self.sensitivity,
+            media_playing: self.media_playing,
+        };
+        self.shared.in_flight.store(true, Ordering::Release);
+        if tx.try_send(job).is_err() {
+            self.shared.in_flight.store(false, Ordering::Release);
+            false
+        } else {
+            self.samples_since_eval = 0;
+            true
+        }
+    }
+}
+
+impl Drop for WhisperWakeGroup {
+    fn drop(&mut self) {
+        self.shared.generation.fetch_add(1, Ordering::AcqRel);
+        self.work_tx.take();
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl WakeDetectorGroup for WhisperWakeGroup {
+    fn kind(&self) -> WakeEngineKind {
+        WakeEngineKind::WhisperWake
+    }
+
+    fn prefers_pre_agc(&self) -> bool {
+        true
+    }
+
+    fn try_update_phrases(&mut self, slots: &[WakeSlotSpec]) -> bool {
+        if slots.is_empty()
+            || slots
+                .iter()
+                .any(|s| s.meta.engine != WakeEngineKind::WhisperWake || s.meta.path != self.encoder_path)
+        {
+            return false;
+        }
+        let mut next = Vec::with_capacity(slots.len());
+        for spec in slots {
+            let Some(probe_path) = spec.meta.cluster_paths.first() else {
+                return false;
+            };
+            let Ok(mut base) = WhisperPhraseProbe::load(probe_path) else {
+                return false;
+            };
+            if !spec.meta.id.trim().is_empty() {
+                base.id = spec.meta.id.clone();
+            }
+            if !spec.meta.phrase.trim().is_empty() {
+                base.phrase = spec.meta.phrase.clone();
+            }
+            if spec.meta.language_hint.is_some() {
+                base.language_hint = spec.meta.language_hint.clone();
+            }
+            let persist_path = spec.meta.cluster_paths.get(1).cloned();
+            let active = persist_path
+                .as_ref()
+                .filter(|p| p.is_file())
+                .and_then(|p| WhisperPhraseProbe::load(p).ok())
+                .filter(|p| p.dims == base.dims)
+                .unwrap_or_else(|| base.clone());
+            next.push(ProbeSlotState {
+                base,
+                active,
+                pos_embs: Vec::new(),
+                fp_embs: Vec::new(),
+                persist_path,
+            });
+        }
+        if let Some(first) = slots.first() {
+            self.sensitivity = first.sensitivity;
+        }
+        if let Ok(mut guard) = self.shared.slots.write() {
+            *guard = next;
+        }
+        self.shared.generation.fetch_add(1, Ordering::AcqRel);
+        while self.result_rx.try_recv().is_ok() {}
+        true
+    }
+
+    fn record_feedback(&mut self, feedback: WakeFeedback) {
+        let (phrase_id, is_confirmed) = match feedback {
+            WakeFeedback::Confirmed { phrase_id } => (phrase_id, true),
+            WakeFeedback::RejectedFalseWake { phrase_id } => (phrase_id, false),
+        };
+        let pending = self
+            .shared
+            .last_trigger
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+            .filter(|t| {
+                t.phrase_id == phrase_id && t.captured_at.elapsed() <= FEEDBACK_MAX_AGE
+            });
+        let Some(trigger) = pending else {
+            return;
+        };
+
+        // Run the 40 ms MAP solve off the 20 ms real-time wake thread!
+        let shared = Arc::clone(&self.shared);
+        let _ = std::thread::Builder::new()
+            .name("wake-adapt".into())
+            .spawn(move || {
+                let snapshot = {
+                    let mut guard = shared.slots.write().unwrap_or_else(|e| e.into_inner());
+                    let Some(slot) = guard.iter_mut().find(|s| s.base.id == phrase_id) else {
+                        return;
+                    };
+                    if is_confirmed {
+                        if slot.pos_embs.len() >= MAX_ADAPT_POSITIVES {
+                            slot.pos_embs.remove(0);
+                        }
+                        slot.pos_embs.push(trigger.embedding);
+                    } else {
+                        if slot.fp_embs.len() >= MAX_ADAPT_FALSE_WAKES {
+                            slot.fp_embs.remove(0);
+                        }
+                        slot.fp_embs.push(trigger.embedding);
+                    }
+                    (
+                        slot.base.clone(),
+                        slot.pos_embs.clone(),
+                        slot.fp_embs.clone(),
+                        slot.persist_path.clone(),
+                    )
+                };
+                let (base, pos_embs, fp_embs, persist_path) = snapshot;
+                let neg_bank = shared
+                    .neg_bank_path
+                    .as_deref()
+                    .and_then(|p| NegativeEmbeddingBank::load(p).ok());
+                match adapt_probe_online(&base, &pos_embs, &fp_embs, neg_bank.as_ref()) {
+                    Ok((adapted, AdaptationOutcome::Updated { drift_l2, max_neg_score, threshold })) => {
+                        if let Some(ref p) = persist_path
+                            && let Err(e) = adapted.save_atomic(p)
+                        {
+                            log::warn!("whisper_wake persist adapted probe failed: {e}");
+                        }
+                        if let Ok(mut guard) = shared.slots.write()
+                            && let Some(slot) = guard.iter_mut().find(|s| s.base.id == phrase_id)
+                        {
+                            slot.active = adapted;
+                        }
+                        log::info!(
+                            "whisper_wake adapted {} (confirmed={}, pos={}, fp={}, drift={:.3}, max_neg={:.3} < thr={:.3})",
+                            phrase_id,
+                            is_confirmed,
+                            pos_embs.len(),
+                            fp_embs.len(),
+                            drift_l2,
+                            max_neg_score,
+                            threshold
+                        );
+                    }
+                    Ok((_, AdaptationOutcome::RejectedSafetyGate(reason))) => {
+                        log::info!(
+                            "whisper_wake skipped adaptation for {}: {reason}",
+                            phrase_id
+                        );
+                    }
+                    Err(e) => {
+                        log::warn!("whisper_wake online adaptation error for {phrase_id}: {e}");
+                    }
+                }
+            });
+    }
+
+    fn feed(&mut self, samples: &[i16], at_samples_start: u64) -> Result<Option<WakeDetection>, Error> {
+        self.push_ring(samples);
+        self.stats.samples += samples.len() as u64;
+        let at_end = at_samples_start + samples.len() as u64;
+        let cur_gen = self.shared.generation.load(Ordering::Acquire);
+
+        let mut winner: Option<WakeDetection> = None;
+        while let Ok(res) = self.result_rx.try_recv() {
+            self.stats.invocations += 1;
+            self.stats.cpu_s += res.cpu_s;
+            if res.generation != cur_gen {
+                continue;
+            }
+            if let Some((det, emb)) = res.detection {
+                let inside_ref = self.last_hit_samples.is_some_and(|last| {
+                    det.at_samples.saturating_sub(last) < WHISPER_REFRACTORY_SAMPLES
+                });
+                if !inside_ref {
+                    self.prev_hit_samples = self.last_hit_samples;
+                    self.last_hit_samples = Some(det.at_samples);
+                    self.stats.detections += 1;
+                    if let Ok(mut guard) = self.shared.last_trigger.lock() {
+                        *guard = Some(PendingTrigger {
+                            phrase_id: det.id.clone(),
+                            embedding: emb,
+                            captured_at: Instant::now(),
+                        });
+                    }
+                    log::info!(
+                        "wake word {} (whisper_wake 12MB): \"{}\" score={:.3} thr={:.3} eval={:.0}ms",
+                        det.id,
+                        det.phrase,
+                        det.score,
+                        det.threshold,
+                        res.eval_ms
+                    );
+                    if winner
+                        .as_ref()
+                        .is_none_or(|cur| det.margin() > cur.margin())
+                    {
+                        winner = Some(det);
+                    }
+                }
+            }
+        }
+
+        let active = if self.speech_hint_seen {
+            self.speech_active
+        } else {
+            let rms = if samples.is_empty() {
+                0.0
+            } else {
+                let sq: f64 = samples
+                    .iter()
+                    .map(|&s| {
+                        let f = s as f64 / 32768.0;
+                        f * f
+                    })
+                    .sum();
+                (sq / samples.len() as f64).sqrt() as f32
+            };
+            rms >= FALLBACK_ACTIVE_RMS
+        };
+
+        self.samples_since_eval = self.samples_since_eval.saturating_add(samples.len());
+        if active {
+            self.samples_since_speech_end = 0;
+            self.pending_tail_eval = true;
+            if self.samples_since_eval >= EVAL_HOP_SAMPLES {
+                let _ = self.maybe_dispatch(at_end);
+            }
+        } else if self.pending_tail_eval {
+            self.samples_since_speech_end =
+                self.samples_since_speech_end.saturating_add(samples.len());
+            if self.samples_since_speech_end >= POST_SPEECH_TAIL_SAMPLES
+                && (self.maybe_dispatch(at_end) || self.samples_since_speech_end >= 16_000)
+            {
+                self.pending_tail_eval = false;
+            }
+        }
+
+        Ok(winner)
+    }
+
+    fn set_sensitivity(&mut self, sensitivity: WakeSensitivityLevel) {
+        if self.sensitivity != sensitivity {
+            self.sensitivity = sensitivity;
+            self.shared.generation.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    fn set_media_playing(&mut self, playing: bool) {
+        if self.media_playing != playing {
+            self.media_playing = playing;
+            self.shared.generation.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    fn set_speech_active(&mut self, active: bool) {
+        self.speech_hint_seen = true;
+        self.speech_active = active;
+    }
+
+    fn reset(&mut self) {
+        self.shared.generation.fetch_add(1, Ordering::AcqRel);
+        self.ring.fill(0);
+        self.ring_pos = 0;
+        self.ring_filled = 0;
+        self.samples_since_eval = 0;
+        self.samples_since_speech_end = 0;
+        self.pending_tail_eval = false;
+        self.last_hit_samples = None;
+        self.prev_hit_samples = None;
+        while self.result_rx.try_recv().is_ok() {}
+    }
+
+    fn soft_reset(&mut self) {
+        self.reset();
+    }
+
+    fn cancel_last_refractory(&mut self) {
+        self.last_hit_samples = self.prev_hit_samples;
+        self.stats.detections = self.stats.detections.saturating_sub(1);
+    }
+
+    fn stats(&self) -> Stats {
+        self.stats
+    }
+
+    fn slot_count(&self) -> usize {
+        self.shared
+            .slots
+            .read()
+            .map(|g| g.len())
+            .unwrap_or(0)
+    }
+
+    fn recommended_pre_roll_frames(&self) -> usize {
+        20 // 400 ms pre-roll covers 200 ms hop + ~63 ms Whisper-tiny encoder + headroom cleanly
+    }
+}
+
+pub struct WhisperWakeEngine;
+
+impl WakeEngine for WhisperWakeEngine {
+    fn kind(&self) -> WakeEngineKind {
+        WakeEngineKind::WhisperWake
+    }
+
+    fn build_group(&self, slots: &[WakeSlotSpec]) -> Result<Box<dyn WakeDetectorGroup>, Error> {
+        Ok(Box::new(WhisperWakeGroup::new(slots)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reflect_index_matches_numpy_reflect_semantics() {
+        // numpy.pad([0, 1, 2, 3], (3, 3), mode="reflect") == [3, 2, 1, 0, 1, 2, 3, 2, 1, 0]
+        let got: Vec<usize> = (-3..=6).map(|p| reflect_index(p, 4)).collect();
+        assert_eq!(got, vec![3, 2, 1, 0, 1, 2, 3, 2, 1, 0]);
+    }
+
+    #[test]
+    fn whisper_mel_extractor_outputs_normalized_range_and_even_frames() {
+        let ext = WhisperMelExtractor::new();
+        let pcm: Vec<i16> = (0..16_000)
+            .map(|i| {
+                let t = i as f32 / 16_000.0;
+                ((2.0 * PI * 440.0 * t).sin() * 8_000.0) as i16
+            })
+            .collect();
+        let (t_even, mel) = ext.extract_pcm(&pcm);
+        assert_eq!(t_even, 100);
+        assert_eq!(mel.len(), WHISPER_N_MELS * t_even);
+        let max_v = mel.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let min_v = mel.iter().copied().fold(f32::INFINITY, f32::min);
+        // After max-8 clamp and (x + 4) / 4, dynamic range is strictly <= 2.0 and finite.
+        assert!(max_v.is_finite() && min_v.is_finite());
+        assert!((max_v - min_v) <= 2.001, "range [{min_v}, {max_v}]");
+        // Peak energy bin near 440 Hz (Slaney bin 11 -> ~447 Hz) must exceed 6 kHz quiet bins.
+        let e440: f32 = (0..t_even).map(|t| mel[11 * t_even + t]).sum::<f32>() / t_even as f32;
+        let e6k: f32 = (0..t_even).map(|t| mel[74 * t_even + t]).sum::<f32>() / t_even as f32;
+        assert!(e440 > e6k + 1.0, "440Hz={e440:.3} vs 6kHz={e6k:.3}");
+    }
+
+    #[test]
+    fn qwake_and_qnb1_roundtrip_and_reject_corruption() {
+        let probe = WhisperPhraseProbe {
+            id: "hey_quack".into(),
+            phrase: "Hey Quack".into(),
+            language_hint: None,
+            dims: 32,
+            n_bins: 4,
+            win_mel_frames: 100,
+            threshold: 0.55,
+            media_delta: 0.10,
+            sens_delta: 0.25,
+            bias: -0.42,
+            weights: (0..32).map(|i| (i as f32 - 16.0) * 0.05).collect(),
+        };
+        let mut bytes = probe.to_bytes().unwrap();
+        let parsed = WhisperPhraseProbe::from_bytes(&bytes).unwrap();
+        assert_eq!(parsed, probe);
+        // Flip one bit -> checksum must reject cleanly.
+        bytes[22] ^= 0x01;
+        assert!(WhisperPhraseProbe::from_bytes(&bytes).is_err());
+
+        let embs = vec![
+            vec![0.5f32, -0.5, 0.5, -0.5],
+            vec![-0.8f32, 0.2, 0.1, 0.5],
+        ];
+        let bank = NegativeEmbeddingBank::from_embeddings(&embs).unwrap();
+        let mut nb_bytes = bank.to_bytes();
+        let nb2 = NegativeEmbeddingBank::from_bytes(&nb_bytes).unwrap();
+        assert_eq!(nb2.num_rows(), 2);
+        assert_eq!(nb2.dims, 4);
+        let w = [1.0f32, -1.0, 0.5, -0.5];
+        let exact = 0.5 * 1.0 + (-0.5) * (-1.0) + 0.5 * 0.5 + (-0.5) * (-0.5);
+        assert!((nb2.score_row(0, &w, 0.0) - exact).abs() < 0.02);
+        nb_bytes[18] ^= 0x80;
+        assert!(NegativeEmbeddingBank::from_bytes(&nb_bytes).is_err());
+    }
+
+    #[test]
+    fn online_map_adaptation_boosts_confirmed_speaker_suppresses_false_wake_and_guards_neg_bank() {
+        let dims = 64;
+        let mut w_base = vec![0.0f32; dims];
+        w_base[0] = 2.0;
+        w_base[1] = 2.0;
+        let base = WhisperPhraseProbe {
+            id: "hey_quack".into(),
+            phrase: "Hey Quack".into(),
+            language_hint: None,
+            dims,
+            n_bins: 5,
+            win_mel_frames: 100,
+            threshold: 0.60,
+            media_delta: 0.10,
+            sens_delta: 0.25,
+            bias: -0.50,
+            weights: w_base,
+        };
+        let norm = |mut v: Vec<f32>| -> Vec<f32> {
+            let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            for x in &mut v {
+                *x /= n + 1e-8;
+            }
+            v
+        };
+        // Background negative bank lives on orthogonal axes 10..50 -> scores ~ -0.50 << 0.60.
+        let neg_rows: Vec<Vec<f32>> = (10..50)
+            .map(|k| {
+                let mut v = vec![0.0f32; dims];
+                v[k] = 1.0;
+                v
+            })
+            .collect();
+        let bank = NegativeEmbeddingBank::from_embeddings(&neg_rows).unwrap();
+
+        // Confirmed speaker has accented feature along axis 2 (+ axis 0/1); false wake triggers axis 3.
+        let mut pos_v = vec![0.0f32; dims];
+        pos_v[0] = 0.45;
+        pos_v[1] = 0.35;
+        pos_v[2] = 0.82;
+        let pos_emb = norm(pos_v);
+
+        let mut fp_v = vec![0.0f32; dims];
+        fp_v[0] = 0.55;
+        fp_v[1] = 0.10;
+        fp_v[3] = 0.83;
+        let fp_emb = norm(fp_v);
+
+        let before_pos = base.score_embedding(&pos_emb);
+        let before_fp = base.score_embedding(&fp_emb);
+
+        let (adapted, outcome) = adapt_probe_online(
+            &base,
+            &[pos_emb.clone(), pos_emb.clone(), pos_emb.clone()],
+            &[fp_emb.clone()],
+            Some(&bank),
+        )
+        .unwrap();
+        assert!(
+            matches!(outcome, AdaptationOutcome::Updated { .. }),
+            "expected safe update, got {outcome:?}"
+        );
+        let after_pos = adapted.score_embedding(&pos_emb);
+        let after_fp = adapted.score_embedding(&fp_emb);
+        assert!(
+            after_pos > before_pos + 0.15,
+            "confirmed speaker score must rise ({before_pos:.3} -> {after_pos:.3})"
+        );
+        assert!(
+            after_fp < before_fp - 0.15,
+            "false-wake sound score must drop ({before_fp:.3} -> {after_fp:.3})"
+        );
+        assert!(
+            bank.max_score(&adapted.weights, adapted.bias) < base.threshold - 0.05,
+            "negative bank must remain strictly below threshold"
+        );
+
+        // Safety gate test: if someone feeds a background-negative vector as a fake positive
+        // (even without the bank barrier, or with massive weight), the safety gate must reject
+        // any update where neg_bank breaches `threshold - 0.05`!
+        let mut strict_base = base.clone();
+        strict_base.threshold = -0.45; // right above existing neg_bank (-0.50)!
+        let bad_pos = vec![neg_rows[0].clone(); 8];
+        let (_kept, rejected) =
+            adapt_probe_online(&strict_base, &bad_pos, &[], Some(&bank)).unwrap();
+        assert!(
+            matches!(rejected, AdaptationOutcome::RejectedSafetyGate(_)),
+            "poisoning negative bank must be rejected by safety gate, got {rejected:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires QUACK_WHISPER_WAKE_DIR pointing at built WhisperWake pack + libonnxruntime"]
+    fn real_audio_whisper_wake_end_to_end_parity() {
+        let dir = PathBuf::from(
+            std::env::var("QUACK_WHISPER_WAKE_DIR")
+                .expect("set QUACK_WHISPER_WAKE_DIR to built whisper-wake pack"),
+        );
+        let enc_path = dir.join("tiny-encoder.int8.onnx");
+        let ort_lib = std::env::var("QUACK_ORT_LIB").ok().map(PathBuf::from);
+        let mut eval = WhisperWakeSyncEvaluator::open(&enc_path, ort_lib.as_deref(), 4)
+            .expect("open Whisper-tiny encoder ONNX session");
+
+        let pack = WhisperWakePack {
+            dir: dir.clone(),
+            encoder_path: enc_path,
+            neg_bank_path: Some(dir.join("neg_bank.qnb1")).filter(|p| p.is_file()),
+            presets_dir: dir.join("presets"),
+            adapted_dir: None,
+        };
+        let probes: Vec<WhisperPhraseProbe> =
+            pack.list_presets().into_iter().map(|(_, p)| p).collect();
+        assert!(!probes.is_empty(), "expected compiled .qwake presets in {}", dir.display());
+
+        // 1. Built-in repo positive WAVs ("Okay Alfred"): English speakers (`amy`, `lessac`, unseen
+        //    Piper voices) must hit `okay_alfred` cleanly; Italian-voice `paola` (which drops
+        //    `/fɹ/` -> `/s/`) must still rank `okay_alfred` #1 with zero cross-phrase FPs.
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        if let Some(alfred_idx) = probes.iter().position(|p| p.id == "okay_alfred") {
+            for (wav_rel, require_hit) in [
+                ("fixtures/alfred/amy_okay_alfred.wav", true),
+                ("fixtures/alfred/lessac_okay_alfred.wav", true),
+                ("fixtures/alfred/paola_okay_alfred.wav", false),
+            ] {
+                let pcm = crate::wav::read_16k(&root.join(wav_rel), Some(0)).unwrap();
+                let scores = eval
+                    .score_probes(&pcm, &probes, WakeSensitivityLevel::Normal, false)
+                    .expect("whisper_wake score");
+                let (_, sc, thr, _, _) = &scores[alfred_idx];
+                eprintln!("RUST WHISPER_WAKE POS [{wav_rel}]: okay_alfred={sc:.3} (thr={thr:.3})");
+                if require_hit {
+                    assert!(
+                        sc >= thr,
+                        "{wav_rel}: expected okay_alfred hit ({sc:.3} >= {thr:.3})"
+                    );
+                }
+                for (i, (id, other_sc, other_thr, _, _)) in scores.iter().enumerate() {
+                    if i != alfred_idx {
+                        assert!(
+                            sc > other_sc,
+                            "{wav_rel}: expected okay_alfred ({sc:.3}) to outrank {id} ({other_sc:.3})"
+                        );
+                        assert!(
+                            other_sc < other_thr,
+                            "{wav_rel}: unexpected cross-phrase FP on {id} ({other_sc:.3} >= {other_thr:.3})"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Repo negative WAVs: zero false accepts across ALL compiled probes.
+        let neg_dir = root.join("fixtures/negatives");
+        if neg_dir.is_dir() {
+            for entry in fs::read_dir(&neg_dir).unwrap().flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) != Some("wav") {
+                    continue;
+                }
+                let pcm = crate::wav::read_16k(&p, Some(0)).unwrap();
+                let mut off = 0usize;
+                while off < pcm.len() {
+                    let end = (off + WHISPER_WAKE_WINDOW_SAMPLES).min(pcm.len());
+                    let win = &pcm[off..end];
+                    if win.len() >= 8_000 {
+                        let scores = eval
+                            .score_probes(win, &probes, WakeSensitivityLevel::Normal, false)
+                            .expect("whisper_wake neg");
+                        for (id, sc, thr, _, _) in scores {
+                            assert!(
+                                sc < thr,
+                                "negative {} window [{off}..{end}] false-triggered {id} ({sc:.3} >= {thr:.3})",
+                                p.display()
+                            );
+                        }
+                    }
+                    if end == pcm.len() {
+                        break;
+                    }
+                    off += 9_600;
+                }
+            }
+        }
+
+        // 3. Optional extra unseen-accent / multilingual / noisy WAVs (`QUACK_WHISPER_EXTRA_WAVS_DIR`).
+        if let Ok(extra_dir) = std::env::var("QUACK_WHISPER_EXTRA_WAVS_DIR") {
+            let mut entries: Vec<PathBuf> = fs::read_dir(&extra_dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("wav"))
+                .collect();
+            entries.sort();
+            for p in entries {
+                let fname = p.file_stem().unwrap().to_string_lossy().to_string();
+                let pcm = crate::wav::read_16k(&p, Some(0)).unwrap();
+                let scores = eval
+                    .score_probes(&pcm, &probes, WakeSensitivityLevel::Normal, false)
+                    .expect("whisper_wake extra");
+                if let Some(rest) = fname.strip_prefix("pos__") {
+                    let target_id = rest.split("__").next().unwrap_or("");
+                    if let Some((_, sc, thr, _, _)) = scores.iter().find(|(id, ..)| id == target_id)
+                    {
+                        eprintln!("RUST WHISPER_WAKE EXTRA POS [{fname}]: {target_id}={sc:.3} (thr={thr:.3})");
+                        assert!(
+                            sc >= thr,
+                            "expected {target_id} hit on {fname} ({sc:.3} >= {thr:.3})"
+                        );
+                    }
+                } else if fname.starts_with("neg__") {
+                    for (id, sc, thr, _, _) in &scores {
+                        assert!(
+                            sc < thr,
+                            "negative {fname} false-triggered {id} ({sc:.3} >= {thr:.3})"
+                        );
+                    }
+                    let max_sc = scores.iter().map(|(_, s, ..)| *s).fold(f32::NEG_INFINITY, f32::max);
+                    eprintln!("RUST WHISPER_WAKE EXTRA NEG [{fname}]: max_score={max_sc:.3} (0 FP)");
+                }
+            }
+        }
+    }
+}

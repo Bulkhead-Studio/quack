@@ -120,7 +120,10 @@ impl WakeWordModelInfo {
             .as_deref()
             .map(language_label)
             .unwrap_or("Multilingual");
-        if self.engine == WakeEngineKind::OpenVocab {
+        if matches!(
+            self.engine,
+            WakeEngineKind::OpenVocab | WakeEngineKind::WhisperWake
+        ) {
             format!("{lang} · Instant · Any voice")
         } else if self.user_recorded {
             let voices = match self.voice_clusters {
@@ -456,6 +459,117 @@ pub fn apply_open_vocab_overlay(
     out
 }
 
+/// Overlays compiled `WhisperWake` (`12 MB MIT` `tiny-encoder.int8.onnx` + `.qwake` probes)
+/// on top of discovered/open-vocab models whenever a matching probe exists in `pack`.
+///
+/// Priority per phrase:
+/// 1. `WhisperWake` when `pack` contains a compiled `.qwake` probe (100% @ 0 FP, ~63 ms on A53)
+/// 2. `OpenVocab` (`ZIPA` CTC) for arbitrary newly-typed phrases without a `.qwake` probe yet
+/// 3. Built-in `microWakeWord` / user-recorded `Rustpotter` fallback when neither pack is present
+pub fn apply_neural_wake_overlays(
+    discovered: &[WakeWordModelInfo],
+    whisper_pack: Option<&wakeword::WhisperWakePack>,
+    zipa_model: Option<&Path>,
+    custom_phrases: &[String],
+) -> Vec<WakeWordModelInfo> {
+    let mut out = apply_open_vocab_overlay(discovered, zipa_model, custom_phrases);
+    let Some(pack) = whisper_pack else {
+        return out;
+    };
+
+    let make_cluster_paths = |probe_path: PathBuf, id: &str| -> Vec<PathBuf> {
+        let mut paths = vec![probe_path];
+        if let Some(ref adapted_dir) = pack.adapted_dir {
+            paths.push(adapted_dir.join(format!("{id}.qwake")));
+        }
+        paths
+    };
+
+    // 1. Upgrade any non-user-recorded entry (including default "Hey Quack" and ZIPA slots)
+    //    that has a compiled `.qwake` probe in `pack`.
+    for m in &mut out {
+        if m.user_recorded {
+            continue;
+        }
+        if let Some(probe_path) = pack.find_probe_for(&m.id, &m.phrase) {
+            m.engine = WakeEngineKind::WhisperWake;
+            m.manifest_path = pack.encoder_path.clone();
+            m.cluster_paths = make_cluster_paths(probe_path, &m.id);
+        }
+    }
+
+    // 2. When `custom_phrases` is non-empty and ZIPA was absent, still activate any custom phrase
+    //    that has a compiled `.qwake` probe in `pack`.
+    if !custom_phrases.is_empty() && zipa_model.is_none() {
+        let mut custom_entries = Vec::new();
+        for raw in custom_phrases.iter().take(MAX_ACTIVE_WAKE_WORDS) {
+            let trimmed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+            if trimmed.is_empty() {
+                continue;
+            }
+            let slug = if trimmed.eq_ignore_ascii_case("hey quack") {
+                "hey_quack".to_string()
+            } else {
+                wakeword::custom_phrase_id(&trimmed)
+            };
+            if let Some(probe_path) = pack.find_probe_for(&slug, &trimmed)
+                && let Ok(probe) = wakeword::WhisperPhraseProbe::load(&probe_path)
+            {
+                out.retain(|m| !m.id.eq_ignore_ascii_case(&probe.id));
+                let id = probe.id.clone();
+                custom_entries.push(WakeWordModelInfo {
+                    id: id.clone(),
+                    phrase: probe.phrase,
+                    manifest_path: pack.encoder_path.clone(),
+                    engine: WakeEngineKind::WhisperWake,
+                    cluster_paths: make_cluster_paths(probe_path, &id),
+                    language_hint: probe.language_hint,
+                    user_recorded: false,
+                    voice_clusters: 0,
+                    read_only: false,
+                    cutoff_override: None,
+                });
+            }
+        }
+        if !custom_entries.is_empty() {
+            custom_entries.extend(out);
+            out = custom_entries;
+        }
+    }
+
+    // 3. Ensure default "Hey Quack" upgrades to WhisperWake even when neither ZIPA nor a brand
+    //    microWakeWord slot was present in `discovered`.
+    if custom_phrases.is_empty()
+        && !out
+            .iter()
+            .any(|m| is_multilingual_brand_wake_id(&m.id) && m.engine == WakeEngineKind::WhisperWake)
+        && let Some(probe_path) = pack.find_probe_for("hey_quack", "Hey Quack")
+    {
+        let upgraded = WakeWordModelInfo {
+            id: "hey_quack".to_string(),
+            phrase: "Hey Quack".to_string(),
+            manifest_path: pack.encoder_path.clone(),
+            engine: WakeEngineKind::WhisperWake,
+            cluster_paths: make_cluster_paths(probe_path, "hey_quack"),
+            language_hint: None,
+            user_recorded: false,
+            voice_clusters: 0,
+            read_only: true,
+            cutoff_override: None,
+        };
+        if let Some(existing) = out
+            .iter_mut()
+            .find(|m| is_multilingual_brand_wake_id(&m.id) && !m.user_recorded)
+        {
+            *existing = upgraded;
+        } else {
+            out.insert(0, upgraded);
+        }
+    }
+
+    out
+}
+
 /// Discover all installed wake models AND overlay zero-training open-vocabulary (`ZIPA`) phrases.
 pub fn discover_wake_models_with_open_vocab(
     state_dir: &Path,
@@ -524,9 +638,11 @@ pub fn resolve_active_wake_models_with_custom(
                 wakeword::custom_phrase_id(&needle)
             };
             if let Some(found) = models.iter().find(|m| {
-                m.engine == WakeEngineKind::OpenVocab
-                    && (m.id.eq_ignore_ascii_case(&slug)
-                        || m.phrase.eq_ignore_ascii_case(&needle))
+                matches!(
+                    m.engine,
+                    WakeEngineKind::WhisperWake | WakeEngineKind::OpenVocab
+                ) && (m.id.eq_ignore_ascii_case(&slug)
+                    || m.phrase.eq_ignore_ascii_case(&needle))
             }) && seen.insert(found.id.clone())
             {
                 custom_active.push(found.clone());
@@ -1389,6 +1505,89 @@ mod tests {
         assert_eq!(active[1].language_hint.as_deref(), Some("he"));
         assert_eq!(active[2].phrase, "Привет Квак");
         assert_eq!(active[2].language_hint.as_deref(), Some("ru"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn neural_wake_overlay_prefers_whisper_wake_with_zipa_fallback_for_uncompiled_custom() {
+        let base = std::env::temp_dir().join(format!(
+            "quack-whisper-overlay-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let zipa_path = base.join("zipa/model.int8.onnx");
+        let wdir = base.join("whisper-wake");
+        let presets = wdir.join("presets");
+        let adapted = base.join("whisper-adapted");
+        std::fs::create_dir_all(zipa_path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&presets).unwrap();
+        std::fs::write(&zipa_path, b"stub").unwrap();
+        let enc_path = wdir.join("tiny-encoder.int8.onnx");
+        std::fs::write(&enc_path, b"stub").unwrap();
+
+        let hq_probe = wakeword::WhisperPhraseProbe {
+            id: "hey_quack".into(),
+            phrase: "Hey Quack".into(),
+            language_hint: None,
+            dims: 16,
+            n_bins: 5,
+            win_mel_frames: 100,
+            threshold: 0.50,
+            media_delta: 0.10,
+            sens_delta: 0.25,
+            bias: -0.20,
+            weights: vec![0.1; 16],
+        };
+        hq_probe.save_atomic(&presets.join("hey_quack.qwake")).unwrap();
+        let pack = wakeword::WhisperWakePack {
+            dir: wdir,
+            encoder_path: enc_path.clone(),
+            neg_bank_path: None,
+            presets_dir: presets,
+            adapted_dir: Some(adapted.clone()),
+        };
+        let fallback = vec![WakeWordModelInfo {
+            id: "hey_quack".into(),
+            phrase: "Hey Quack".into(),
+            manifest_path: base.join("hey_quack.json"),
+            engine: WakeEngineKind::MicroWakeWord,
+            cluster_paths: Vec::new(),
+            language_hint: None,
+            user_recorded: false,
+            voice_clusters: 0,
+            read_only: true,
+            cutoff_override: None,
+        }];
+
+        // 1. Default "Hey Quack" upgrades to WhisperWake (beats ZIPA & microWakeWord).
+        let def = apply_neural_wake_overlays(&fallback, Some(&pack), Some(&zipa_path), &[]);
+        assert_eq!(def[0].engine, WakeEngineKind::WhisperWake);
+        assert_eq!(def[0].manifest_path, enc_path);
+        assert_eq!(def[0].cluster_paths.len(), 2);
+        assert_eq!(def[0].cluster_paths[1], adapted.join("hey_quack.qwake"));
+
+        // 2. Uncompiled arbitrary custom phrase falls back seamlessly to ZIPA OpenVocab, while
+        //    compiled "Hey Quack" still uses WhisperWake!
+        let mixed = apply_neural_wake_overlays(
+            &fallback,
+            Some(&pack),
+            Some(&zipa_path),
+            &["Hey Quack".into(), "Banana Duck".into()],
+        );
+        let active = resolve_active_wake_models_with_custom(
+            &mixed,
+            &["Hey Quack".into(), "Banana Duck".into()],
+            &[],
+            None,
+            &[],
+            "",
+            4,
+        );
+        assert_eq!(active.len(), 2);
+        assert_eq!(active[0].engine, WakeEngineKind::WhisperWake);
+        assert_eq!(active[1].engine, WakeEngineKind::OpenVocab);
+        assert_eq!(active[1].phrase, "Banana Duck");
 
         let _ = std::fs::remove_dir_all(&base);
     }

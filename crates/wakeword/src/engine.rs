@@ -36,6 +36,7 @@ pub enum WakeEngineKind {
     MicroWakeWord,
     Rustpotter,
     OpenVocab,
+    WhisperWake,
     External,
 }
 
@@ -45,9 +46,19 @@ impl WakeEngineKind {
             Self::MicroWakeWord => "micro_wake_word",
             Self::Rustpotter => "rustpotter",
             Self::OpenVocab => "open_vocab",
+            Self::WhisperWake => "whisper_wake",
             Self::External => "external",
         }
     }
+}
+
+/// Post-turn household feedback routed back to adaptive wake engines (`WhisperWake`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WakeFeedback {
+    /// Wake-triggered turn succeeded as an addressed user command.
+    Confirmed { phrase_id: String },
+    /// Wake-triggered turn ended immediately as `not_addressed` (false wake / side-talk).
+    RejectedFalseWake { phrase_id: String },
 }
 
 /// Household-friendly 3-level wake sensitivity mapped consistently across engines.
@@ -178,6 +189,8 @@ pub trait WakeDetectorGroup: Send {
     fn try_update_phrases(&mut self, _slots: &[WakeSlotSpec]) -> bool {
         false
     }
+    /// Optional post-turn household feedback hook for safety-gated online adaptation.
+    fn record_feedback(&mut self, _feedback: WakeFeedback) {}
     fn stats(&self) -> Stats;
     fn slot_count(&self) -> usize;
     /// Recommended pre-roll frames (20 ms each) so the first word after the wake phrase isn't clipped.
@@ -913,9 +926,29 @@ impl WakeManager {
             .filter(|s| s.meta.engine == WakeEngineKind::OpenVocab)
             .cloned()
             .collect();
+        let ww_specs: Vec<WakeSlotSpec> = capped
+            .iter()
+            .filter(|s| s.meta.engine == WakeEngineKind::WhisperWake)
+            .cloned()
+            .collect();
 
         let mut groups: Vec<Box<dyn WakeDetectorGroup>> = Vec::new();
         let mut loaded_metas: Vec<WakeModelMeta> = Vec::new();
+        if !ww_specs.is_empty() {
+            match crate::whisper_wake::WhisperWakeEngine.build_group(&ww_specs) {
+                Ok(g) if g.slot_count() > 0 => {
+                    loaded_metas.extend(ww_specs.iter().map(|s| s.meta.clone()));
+                    groups.push(g);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    if mww_specs.is_empty() && rpw_specs.is_empty() && ov_specs.is_empty() {
+                        return Err(e);
+                    }
+                    log::warn!("wake manager: whisper_wake group unavailable, continuing with fallback engines: {e}");
+                }
+            }
+        }
         if !mww_specs.is_empty() {
             let g = MicroWakeWordEngine.build_group(&mww_specs)?;
             if g.slot_count() > 0 {
@@ -1031,9 +1064,14 @@ impl WakeManager {
     }
 
     /// Attempts an in-place zero-stall hot-update when both the current manager and the incoming
-    /// slots are purely `OpenVocab` sharing the same ONNX model path.
+    /// slots share a single hot-updatable engine group (`WhisperWake` or `OpenVocab`).
     pub fn try_hot_update_open_vocab(&mut self, slots: &[WakeSlotSpec]) -> bool {
-        if self.groups.len() != 1 || self.groups[0].kind() != WakeEngineKind::OpenVocab {
+        if self.groups.len() != 1
+            || !matches!(
+                self.groups[0].kind(),
+                WakeEngineKind::OpenVocab | WakeEngineKind::WhisperWake
+            )
+        {
             return false;
         }
         let capped = &slots[..slots.len().min(MAX_ACTIVE_WAKE_WORDS)];
@@ -1045,6 +1083,13 @@ impl WakeManager {
         self.prev_last_reported = None;
         self.last_winner_group = None;
         true
+    }
+
+    /// Delivers post-turn confirmation or false-wake feedback to adaptive wake groups.
+    pub fn record_feedback(&mut self, feedback: WakeFeedback) {
+        for g in &mut self.groups {
+            g.record_feedback(feedback.clone());
+        }
     }
 
     pub fn set_sensitivity(&mut self, sensitivity: WakeSensitivityLevel) {

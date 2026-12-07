@@ -682,6 +682,7 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                 let wf = raw_frame.into_wake_frame();
                 let frame = wf.frame;
                 let wake_samples = wf.pre_agc_samples;
+                let wake_level = wf.pre_agc_level;
                 if let Some(new_snooze) = mic.take_snooze_manager() {
                     snooze_manager = Some(new_snooze);
                     snooze_was_on = false;
@@ -779,6 +780,11 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                     wake_vad.reset();
                     utterance_rms.clear();
                 }
+                if let Some(m) = &mut manager {
+                    for fb in mic.take_wake_feedback() {
+                        m.record_feedback(fb);
+                    }
+                }
                 if let Some(level) = mic.take_wake_sensitivity_level() {
                     if let Some(m) = &mut manager {
                         m.set_sensitivity(level);
@@ -829,7 +835,9 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                 let run_wake_vad = matches!(mode, MicMode::Wake | MicMode::Stream)
                     && (manager.is_some() || stop_on);
                 let wake_vad_open = if run_wake_vad {
-                    let open = wake_vad.feed(&frame.samples);
+                    // Feed clean post-AEC3 pre-AGC2 audio to WakeVadGate so AGC2's +24 dB quiet-room
+                    // gain never lifts fridge/fan ambience above the VAD noise floor ceiling.
+                    let open = wake_vad.feed(&wake_samples);
                     utterance_rms.push(frame.level.rms_dbfs);
                     if mode == MicMode::Wake && frame.index % 10 == 0 {
                         mic.set_ambient_noise_floor_dbfs(wake_vad.noise_floor_dbfs());
@@ -838,6 +846,13 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                 } else {
                     false
                 };
+                // Allow quiet-room far-field whispers (-48..-42 dBFS with >= +6 dB SNR above pre-AGC
+                // ambient floor) to wake WhisperWake/OpenVocab while keeping steady noise closed.
+                let neural_speech_active = wake_vad_open
+                    || (!external_media_playing
+                        && wake_level.rms_dbfs.is_finite()
+                        && wake_level.rms_dbfs >= -48.0
+                        && wake_level.rms_dbfs >= wake_vad.noise_floor_dbfs() + 6.0);
 
                 // Local stop words (microWakeWord v2 + Rustpotter) while ringing or media plays,
                 // gated on WakeVadGate so unvoiced music/room transients never drop AirPlay.
@@ -974,7 +989,7 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                             stream_audio_ms = None;
                             let Some(m) = &mut manager else { continue };
                             m.set_media_playing(external_media_playing);
-                            m.set_speech_active(wake_vad_open);
+                            m.set_speech_active(neural_speech_active);
                             let result = m.feed_with_taps(&frame.samples, &wake_samples);
                             recent.push_back(frame);
                             while recent.len() > pre_roll_limit {
@@ -1044,7 +1059,7 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                             let mut rewake = None;
                             if let Some(m) = &mut manager {
                                 m.set_media_playing(external_media_playing);
-                                m.set_speech_active(wake_vad_open);
+                                m.set_speech_active(neural_speech_active);
                                 match m.feed_with_taps(&frame.samples, &wake_samples) {
                                     Ok(Some(_det)) if elapsed_ms < STREAM_REWAKE_GRACE_MS => {
                                         m.soft_reset();
@@ -1878,5 +1893,37 @@ mod tests {
             utt.push(-58.0);
         }
         assert!((utt.peak_dbfs() - (-58.0)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn wake_vad_uses_pre_agc_tap_so_agc_boosted_room_noise_stays_idle() {
+        // Real kitchen bug regression: AGC2 boosts -54 dBFS room noise up to -26 dBFS.
+        // WakeVadGate must stay closed when fed pre-AGC2 room noise, while still opening
+        // immediately on genuine speech.
+        let mut gate = WakeVadGate::new();
+        let pre_agc_quiet = synth_pink_noise_pcm(1500, 0xA050_0005, -54.0);
+        let post_agc_loud = synth_pink_noise_pcm(1500, 0xA050_0005, -26.0);
+        for (pre, post) in pre_agc_quiet
+            .chunks_exact(audio::FRAME_SAMPLES)
+            .zip(post_agc_loud.chunks_exact(audio::FRAME_SAMPLES))
+        {
+            assert!(audio::Level::of(post).rms_dbfs > -30.0);
+            assert!(
+                !gate.feed(pre),
+                "pre-AGC2 quiet kitchen noise must never open WakeVadGate"
+            );
+        }
+        let speech = load_speech_fixture();
+        let active_start = speech
+            .windows(audio::FRAME_SAMPLES)
+            .position(|w| audio::Level::of(w).rms_dbfs > -24.0)
+            .unwrap();
+        let mut opened = false;
+        for chunk in speech[active_start..(active_start + 6_400).min(speech.len())]
+            .chunks_exact(audio::FRAME_SAMPLES)
+        {
+            opened |= gate.feed(chunk);
+        }
+        assert!(opened, "real pre-AGC2 speech must open WakeVadGate cleanly");
     }
 }

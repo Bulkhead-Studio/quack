@@ -7,13 +7,15 @@
 use super::*;
 
 impl QuackApplianceController {
-    /// Cached list of installed wake-word models (mWW v2 + Rustpotter + live ZIPA open-vocab overlay).
+    /// Cached list of installed wake-word models (WhisperWake + ZIPA open-vocab + mWW v2 + Rustpotter).
     pub fn available_wake_models(&self) -> Vec<crate::wake_models::WakeWordModelInfo> {
         let base = self.wake_models.lock().unwrap().clone();
+        let whisper = self.whisper_wake_pack.lock().unwrap().clone();
         let zipa = self.zipa_model_path.lock().unwrap().clone();
         let settings = self.runtime.ctx.settings.get();
-        crate::wake_models::apply_open_vocab_overlay(
+        crate::wake_models::apply_neural_wake_overlays(
             &base,
+            whisper.as_ref(),
             zipa.as_deref(),
             &settings.custom_wake_phrases,
         )
@@ -34,6 +36,8 @@ impl QuackApplianceController {
             &self.wake_cfg,
         );
         *self.wake_models.lock().unwrap() = discovered;
+        *self.whisper_wake_pack.lock().unwrap() =
+            wakeword::find_whisper_wake_pack(Some(&self.state_dir), Some(&self.character_dir));
         *self.zipa_model_path.lock().unwrap() =
             wakeword::find_zipa_model(Some(&self.state_dir), Some(&self.character_dir));
         self.wake_reload_generation.fetch_add(1, Ordering::AcqRel);
@@ -266,9 +270,12 @@ impl quack_agent::state::WakeToolBackend for QuackWakeBackend {
             &self.wake_cfg,
         );
         let settings = self.runtime.ctx.settings.get();
+        let whisper =
+            wakeword::find_whisper_wake_pack(Some(&self.state_dir), Some(&self.character_dir));
         let zipa = wakeword::find_zipa_model(Some(&self.state_dir), Some(&self.character_dir));
-        let discovered = crate::wake_models::apply_open_vocab_overlay(
+        let discovered = crate::wake_models::apply_neural_wake_overlays(
             &base,
+            whisper.as_ref(),
             zipa.as_deref(),
             &settings.custom_wake_phrases,
         );
@@ -395,14 +402,29 @@ impl quack_agent::state::WakeToolBackend for QuackWakeBackend {
                 "this device allows up to {cap} active wake phrases at once"
             ));
         }
-        if wakeword::find_zipa_model(Some(&self.state_dir), Some(&self.character_dir)).is_none() {
+        let whisper =
+            wakeword::find_whisper_wake_pack(Some(&self.state_dir), Some(&self.character_dir));
+        let has_zipa =
+            wakeword::find_zipa_model(Some(&self.state_dir), Some(&self.character_dir)).is_some();
+        if !has_zipa && whisper.is_none() {
             return Err(
-                "open-vocabulary wake pack (ZIPA) is not installed on this device yet".to_string(),
+                "neural wake pack (WhisperWake / ZIPA) is not installed on this device yet"
+                    .to_string(),
             );
         }
         let mut seen_ids = std::collections::HashSet::new();
         for raw in phrases {
             let compiled = wakeword::compile_phrase(raw)?;
+            if !has_zipa
+                && whisper
+                    .as_ref()
+                    .is_none_or(|p| p.find_probe_for(&compiled.id, &compiled.phrase).is_none())
+            {
+                return Err(format!(
+                    "custom phrase '{}' requires ZIPA or a compiled .qwake probe",
+                    compiled.phrase
+                ));
+            }
             if !seen_ids.insert(compiled.id.clone()) {
                 return Err(format!(
                     "duplicate custom wake phrase '{}'",

@@ -181,12 +181,17 @@ pub fn build_quack_wake_manager(
         &cfg.wake_word.model,
         &cfg.quack.wake,
     );
+    let whisper_pack = wakeword::find_whisper_wake_pack(
+        Some(&cfg.state_dir()),
+        Some(std::path::Path::new(&cfg.character.dir)),
+    );
     let zipa_model = wakeword::find_zipa_model(
         Some(&cfg.state_dir()),
         Some(std::path::Path::new(&cfg.character.dir)),
     );
-    let all = wake_models::apply_open_vocab_overlay(
+    let all = wake_models::apply_neural_wake_overlays(
         &base_models,
+        whisper_pack.as_ref(),
         zipa_model.as_deref(),
         custom_phrases,
     );
@@ -211,9 +216,12 @@ pub fn build_quack_wake_manager(
         .map(|m| m.to_slot_spec(&base_cfg, sensitivity))
         .collect();
     let refractory = std::time::Duration::from_secs_f32(cfg.wake_word.refractory_seconds.max(0.0));
-    let has_open_vocab = active
-        .iter()
-        .any(|m| m.engine == wakeword::WakeEngineKind::OpenVocab);
+    let has_neural_overlay = active.iter().any(|m| {
+        matches!(
+            m.engine,
+            wakeword::WakeEngineKind::WhisperWake | wakeword::WakeEngineKind::OpenVocab
+        )
+    });
 
     match wakeword::WakeManager::from_slots(&specs, refractory) {
         Ok(manager) if manager.active_count() > 0 => {
@@ -228,14 +236,14 @@ pub fn build_quack_wake_manager(
                 .collect();
             Ok((manager, loaded_active, sensitivity))
         }
-        first_res if has_open_vocab => {
+        first_res if has_neural_overlay => {
             if let Err(ref e) = first_res {
                 log::warn!(
-                    "open-vocab ZIPA wake pack unavailable ({e}); falling back to built-in wake models"
+                    "neural wake pack unavailable ({e}); falling back to built-in wake models"
                 );
             } else {
                 log::warn!(
-                    "open-vocab ZIPA wake pack loaded 0 slots; falling back to built-in wake models"
+                    "neural wake pack loaded 0 slots; falling back to built-in wake models"
                 );
             }
             let fallback_active = wake_models::resolve_active_wake_models(

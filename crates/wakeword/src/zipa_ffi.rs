@@ -27,6 +27,15 @@ unsafe extern "C" {
         out_frames: *mut usize,
         out_vocab: *mut usize,
     ) -> i32;
+    fn whisper_enc_session_run(
+        sess: *mut ZipaSessionRaw,
+        mel: *const f32,
+        num_frames: i64,
+        out_hidden: *mut f32,
+        out_capacity: usize,
+        out_frames: *mut usize,
+        out_dims: *mut usize,
+    ) -> i32;
     fn zipa_last_error() -> *const std::ffi::c_char;
     fn zipa_session_free(sess: *mut ZipaSessionRaw);
 }
@@ -113,6 +122,46 @@ impl ZipaSession {
             return Err(last_error());
         }
         Ok((out_frames, out_vocab))
+    }
+
+    /// Runs one `[1, 80, num_frames]` Whisper Slaney log-mel window (`num_frames` even, `2..=3000`)
+    /// through `tiny-encoder.int8.onnx` and writes row-major `[out_frames, out_dims]` concatenated
+    /// top-2 layer cross-V representations (`[cv[3], cv[2]]`, `768` dims for Whisper-tiny) into
+    /// `out_buf`.
+    pub fn run_whisper_enc(
+        &mut self,
+        mel: &[f32],
+        num_frames: usize,
+        out_buf: &mut Vec<f32>,
+    ) -> Result<(usize, usize), String> {
+        if num_frames < 2 || (num_frames % 2) != 0 || num_frames > 3000 || mel.len() < 80 * num_frames
+        {
+            return Err(format!("invalid Whisper mel shape [80, {num_frames}]"));
+        }
+        // Whisper-tiny encoder halves time (`Te = num_frames / 2`) with `2 * 384 = 768` dims;
+        // reserve up to `1024` dims per frame for generous headroom.
+        let needed = (num_frames / 2 + 4) * 1024;
+        if out_buf.len() < needed {
+            out_buf.resize(needed, 0.0);
+        }
+        let mut out_frames = 0usize;
+        let mut out_dims = 0usize;
+        // SAFETY: valid handle, live mel buffer of length >= 80 * num_frames, live output buffer.
+        let rc = unsafe {
+            whisper_enc_session_run(
+                self.raw.as_ptr(),
+                mel.as_ptr(),
+                num_frames as i64,
+                out_buf.as_mut_ptr(),
+                out_buf.len(),
+                &mut out_frames,
+                &mut out_dims,
+            )
+        };
+        if rc != 0 {
+            return Err(last_error());
+        }
+        Ok((out_frames, out_dims))
     }
 }
 

@@ -104,6 +104,8 @@ pub struct DualMicBeamformer {
     ch1_healthy_streak: u32,
     health: MicArrayHealth,
     logged_fallback: bool,
+    inverted_polarity_streak: u32,
+    polarity_warned: bool,
 }
 
 impl DualMicBeamformer {
@@ -140,7 +142,14 @@ impl DualMicBeamformer {
             ch1_healthy_streak: 0,
             health: MicArrayHealth::DualSteered,
             logged_fallback: false,
+            inverted_polarity_streak: 0,
+            polarity_warned: false,
         }
+    }
+
+    /// Returns `true` when sustained directional speech showed inverted inter-mic polarity.
+    pub fn inverted_polarity_suspected(&self) -> bool {
+        self.polarity_warned
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -456,6 +465,7 @@ impl DualMicBeamformer {
         let ml = self.max_lag as i32;
         let mut best_lag = 0i32;
         let mut best_val = f32::NEG_INFINITY;
+        let mut min_val = f32::INFINITY;
         let lag_val = |cc: &[(f32, f32)], lag: i32| -> f32 {
             let idx = if lag >= 0 {
                 lag as usize
@@ -470,6 +480,22 @@ impl DualMicBeamformer {
                 best_val = v;
                 best_lag = lag;
             }
+            if v < min_val {
+                min_val = v;
+            }
+        }
+        if min_val < -0.55 && best_val < 0.25 {
+            self.inverted_polarity_streak = self.inverted_polarity_streak.saturating_add(1);
+            if self.inverted_polarity_streak >= 25 && !self.polarity_warned {
+                self.polarity_warned = true;
+                log::warn!(
+                    "dual-mic beamformer detected sustained inverted inter-channel polarity (min_corr={:.2}, max_corr={:.2}); inspect DMIC channel wiring",
+                    min_val,
+                    best_val
+                );
+            }
+        } else {
+            self.inverted_polarity_streak = 0;
         }
         let mut frac_lag = best_lag as f32;
         if best_lag > -ml && best_lag < ml {
@@ -703,5 +729,32 @@ mod tests {
         let mut out = Vec::new();
         bf.process_interleaved(&mono, 1, &mut out);
         assert_eq!(out.len(), mono.len());
+    }
+
+    #[test]
+    fn detects_sustained_inverted_mic_polarity_without_false_flagging_in_phase() {
+        let clean = speech_like_signal(960 * 40, 48_000.0);
+        let mut bf_ok = DualMicBeamformer::new(48_000);
+        let mut bf_inv = DualMicBeamformer::new(48_000);
+        let mut out = Vec::new();
+        let mut s_ok = Vec::with_capacity(960 * 2);
+        let mut s_inv = Vec::with_capacity(960 * 2);
+        for blk in 0..40 {
+            s_ok.clear();
+            s_inv.clear();
+            for j in 0..960 {
+                let v = (clean[blk * 960 + j] * 16_000.0) as i16;
+                s_ok.push(v);
+                s_ok.push(v);
+                s_inv.push(v);
+                s_inv.push(v.saturating_neg());
+            }
+            out.clear();
+            bf_ok.process_interleaved(&s_ok, 2, &mut out);
+            out.clear();
+            bf_inv.process_interleaved(&s_inv, 2, &mut out);
+        }
+        assert!(!bf_ok.inverted_polarity_suspected());
+        assert!(bf_inv.inverted_polarity_suspected());
     }
 }

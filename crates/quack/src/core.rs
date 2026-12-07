@@ -406,6 +406,9 @@ pub struct MicControl {
     snooze_manager: std::sync::Mutex<Option<wakeword::WakeManager>>,
     /// Latest ambient noise floor (dBFS bits; 0 = unset) measured by the wake-thread neural VAD.
     ambient_noise_floor_bits: AtomicU32,
+    /// Pending post-turn wake feedback (confirmed turns / `not_addressed` false wakes) for
+    /// safety-gated online household adaptation in `WhisperWake`.
+    wake_feedback: std::sync::Mutex<Vec<wakeword::WakeFeedback>>,
 }
 
 impl std::fmt::Debug for MicControl {
@@ -556,6 +559,23 @@ impl MicControl {
     pub fn ambient_noise_floor_dbfs(&self) -> Option<f32> {
         let bits = self.ambient_noise_floor_bits.load(Ordering::Acquire);
         (bits != 0).then(|| f32::from_bits(bits))
+    }
+
+    /// Queues post-turn wake confirmation or false-wake feedback for the wake thread (bounded).
+    pub fn push_wake_feedback(&self, feedback: wakeword::WakeFeedback) {
+        if let Ok(mut guard) = self.wake_feedback.lock() {
+            if guard.len() >= 8 {
+                guard.remove(0);
+            }
+            guard.push(feedback);
+        }
+    }
+
+    pub fn take_wake_feedback(&self) -> Vec<wakeword::WakeFeedback> {
+        self.wake_feedback
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default()
     }
 }
 
@@ -908,6 +928,8 @@ pub struct Core {
     core_tx: ChanSender<CoreEvent>,
     /// Active live direct-voice turn handle (streams PCM16 to Gemini Live and flushes on barge-in).
     quack_voice: Option<crate::quack_bridge::LiveVoiceTurnHandle>,
+    /// Phrase ID of the active `WhisperWake`-triggered voice turn awaiting confirmation feedback.
+    active_wake_phrase_id: Option<String>,
     /// Single-owner duplex turn & media state machine (replaces split follow-up / mic / sound flags).
     duplex: DuplexTurnController,
     /// Streaming pure-Rust neural VAD (`earshot`) for post-AEC3 Speaking barge-in, wake dead-air
@@ -1172,6 +1194,7 @@ impl Core {
             quack,
             core_tx,
             quack_voice: None,
+            active_wake_phrase_id: None,
             duplex: DuplexTurnController::default(),
             vad: audio::NeuralVad::new(audio::VadConfig::for_speaking_barge_in()),
             speaking_barge_in_preroll: VecDeque::with_capacity(50),
@@ -1591,6 +1614,22 @@ impl Core {
                         "Ignoring stale QuackVoiceDone for turn {turn_id}"
                     );
                 } else {
+                    let outcome = self
+                        .quack_voice
+                        .as_ref()
+                        .map_or(0, crate::quack_bridge::LiveVoiceTurnHandle::wake_outcome);
+                    if let Some(phrase_id) = self.active_wake_phrase_id.take() {
+                        match outcome {
+                            1 => self
+                                .d
+                                .mic
+                                .push_wake_feedback(wakeword::WakeFeedback::Confirmed { phrase_id }),
+                            2 => self.d.mic.push_wake_feedback(
+                                wakeword::WakeFeedback::RejectedFalseWake { phrase_id },
+                            ),
+                            _ => {}
+                        }
+                    }
                     self.quack_voice = None;
                     self.mic_pause_started_at = None;
                     self.duplex.on_voice_done();
@@ -2140,10 +2179,14 @@ impl Core {
             effective_wake_language_hint(&d.id, d.language_hint.as_deref(), spoken_languages_count);
         match self.phase {
             Phase::Home | Phase::Offline | Phase::Error => {
+                self.active_wake_phrase_id = (d.engine == wakeword::WakeEngineKind::WhisperWake)
+                    .then(|| d.id.clone());
                 self.start_conversation(VoiceTrigger::Wake, wake_language_hint);
             }
             Phase::Ringing => {
                 self.stop_bell();
+                self.active_wake_phrase_id = (d.engine == wakeword::WakeEngineKind::WhisperWake)
+                    .then(|| d.id.clone());
                 self.start_conversation(VoiceTrigger::Wake, wake_language_hint);
             }
             Phase::Listening => {

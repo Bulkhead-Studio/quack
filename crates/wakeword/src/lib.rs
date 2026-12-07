@@ -20,6 +20,7 @@ mod manifest;
 pub mod open_vocab;
 pub mod rustpotter_ref;
 pub mod wav;
+pub mod whisper_wake;
 mod window;
 pub mod zipa_ffi;
 
@@ -27,14 +28,19 @@ pub use ctc_kws::{CompiledPhrase, CtcScoreResult, PhoneSlot};
 pub use detector::{Detection, Detector, DetectorConfig, Stats};
 pub use engine::{
     MAX_ACTIVE_WAKE_WORDS, MicroWakeWordEngine, MicroWakeWordGroup, RustpotterEngine,
-    RustpotterGroup, WakeDetection, WakeDetectorGroup, WakeEngine, WakeEngineKind, WakeManager,
-    WakeModelMeta, WakeSensitivityLevel, WakeSlotSpec, inspect_mww_manifest,
+    RustpotterGroup, WakeDetection, WakeDetectorGroup, WakeEngine, WakeEngineKind, WakeFeedback,
+    WakeManager, WakeModelMeta, WakeSensitivityLevel, WakeSlotSpec, inspect_mww_manifest,
 };
 pub use g2p::{
     MAX_CUSTOM_WAKE_PHRASES, calibrated_threshold, compile_phrase, custom_phrase_id,
     normalize_custom_phrases,
 };
 pub use open_vocab::{OpenVocabEngine, OpenVocabGroup, ZipaSyncEvaluator, find_zipa_model};
+pub use whisper_wake::{
+    AdaptationOutcome, NegativeEmbeddingBank, WhisperMelExtractor, WhisperPhraseProbe,
+    WhisperWakeEngine, WhisperWakeGroup, WhisperWakePack, WhisperWakeSyncEvaluator,
+    adapt_probe_online, extract_pyramid_windows, find_whisper_wake_pack, solve_map_logreg,
+};
 pub use enroll::{
     ENROLL_TAKES_REQUIRED, EnrollRejectReason, MAX_VOICE_CLUSTERS, QUACK_WAKE_SIDECAR_VERSION,
     QuackWakeSidecar, ValidatedTake, WakeEnrollPreset, build_calibrated_cluster,
@@ -106,5 +112,6 @@ mod tests {
         send::<MicroWakeWordGroup>();
         send::<RustpotterGroup>();
         send::<OpenVocabGroup>();
+        send::<WhisperWakeGroup>();
     }
 }

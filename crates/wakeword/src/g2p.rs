@@ -129,7 +129,7 @@ pub fn calibrated_threshold(
         WakeSensitivityLevel::Normal => 0.0,
         WakeSensitivityLevel::More => -0.18,
     };
-    let media_delta: f32 = if media_playing { 0.22 } else { 0.0 };
+    let media_delta: f32 = if media_playing { 0.08 } else { 0.0 };
     (base + sens_delta + media_delta).clamp(-1.85, -0.45)
 }
 

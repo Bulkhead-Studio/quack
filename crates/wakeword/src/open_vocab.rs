@@ -15,10 +15,11 @@
 //!   mixed-script) compiles via [`crate::g2p::compile_phrase`] in `< 1 ms` and swaps atomically
 //!   without reloading the ONNX session.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -67,6 +68,7 @@ struct SharedOpenVocabState {
     /// Monotonic generation bumped on reset, sensitivity/media change, or phrase hot-reload
     /// so in-flight jobs computed on stale audio/config are discarded before updating refractory.
     generation: AtomicU64,
+    near_miss_log_at: Mutex<HashMap<String, Instant>>,
 }
 
 /// Discovers an installed ZIPA ONNX model file (`model.int8.onnx` or `model.onnx`) in standard
@@ -230,6 +232,7 @@ impl OpenVocabGroup {
             phrases: RwLock::new(compiled),
             in_flight: AtomicBool::new(false),
             generation: AtomicU64::new(1),
+            near_miss_log_at: Mutex::new(HashMap::new()),
         });
         let worker_shared = Arc::clone(&shared);
         let (work_tx, work_rx) = mpsc::sync_channel::<WorkerJob>(1);
@@ -305,14 +308,28 @@ impl OpenVocabGroup {
                                             best_det = Some(cand);
                                         }
                                     } else if res.score >= thr - 0.35 {
-                                        log::debug!(
-                                            "wake word {} (open_vocab): near miss score={:.3} (raw={:.3}, onset=-{:.3}, thr={:.3})",
-                                            cp.id,
-                                            res.score,
-                                            res.raw_ctc,
-                                            res.onset_penalty,
-                                            thr
-                                        );
+                                        let now = Instant::now();
+                                        let mut should_log = false;
+                                        if let Ok(mut guard) = worker_shared.near_miss_log_at.lock()
+                                        {
+                                            let prev = guard.get(&cp.id).copied();
+                                            if prev.is_none_or(|t| {
+                                                now.duration_since(t) >= Duration::from_secs(2)
+                                            }) {
+                                                guard.insert(cp.id.clone(), now);
+                                                should_log = true;
+                                            }
+                                        }
+                                        if should_log {
+                                            log::info!(
+                                                "wake word {} (open_vocab): near miss score={:.3} (raw={:.3}, onset=-{:.3}, thr={:.3})",
+                                                cp.id,
+                                                res.score,
+                                                res.raw_ctc,
+                                                res.onset_penalty,
+                                                thr
+                                            );
+                                        }
                                     }
                                 }
                             }

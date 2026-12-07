@@ -29,6 +29,15 @@ int zipa_session_run(ZipaSession* sess, const float* feats, int64_t num_frames,
                      float* out_log_probs, size_t out_capacity, size_t* out_frames,
                      size_t* out_vocab);
 
+// Runs one `[1, 80, num_frames]` float32 Whisper Slaney log-mel window (`num_frames` even,
+// 2..=3000) through `tiny-encoder.int8.onnx` requesting only `n_layer_cross_v` (`[L>=2, 1, Te, D]`),
+// and writes the concatenated top-2 layers (`[cv[L-1, 0], cv[L-2, 0]]`) per frame into
+// `out_hidden` as row-major `[out_frames, out_dims]` (`[Te, 2*D]`, 768 dims for Whisper-tiny).
+// Returns 0 on success, -1 on error.
+int whisper_enc_session_run(ZipaSession* sess, const float* mel, int64_t num_frames,
+                            float* out_hidden, size_t out_capacity, size_t* out_frames,
+                            size_t* out_dims);
+
 // Returns the last thread-local error message (NUL-terminated).
 const char* zipa_last_error(void);
 

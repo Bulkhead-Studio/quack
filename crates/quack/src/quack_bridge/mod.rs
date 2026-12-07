@@ -275,6 +275,7 @@ pub struct QuackApplianceController {
     wake_cfg: QuackWakeCfg,
     wake_detector_cfg: wakeword::DetectorConfig,
     wake_models: Arc<Mutex<Vec<crate::wake_models::WakeWordModelInfo>>>,
+    whisper_wake_pack: Arc<Mutex<Option<wakeword::WhisperWakePack>>>,
     zipa_model_path: Arc<Mutex<Option<PathBuf>>>,
     wake_reload_generation: Arc<AtomicU64>,
     wake_mic: Mutex<Option<Arc<MicControl>>>,
@@ -723,6 +724,10 @@ impl QuackApplianceController {
                     &cfg.quack.wake,
                 ),
             )),
+            whisper_wake_pack: Arc::new(Mutex::new(wakeword::find_whisper_wake_pack(
+                Some(&cfg.state_dir()),
+                Some(Path::new(&cfg.character.dir)),
+            ))),
             zipa_model_path: Arc::new(Mutex::new(wakeword::find_zipa_model(
                 Some(&cfg.state_dir()),
                 Some(Path::new(&cfg.character.dir)),

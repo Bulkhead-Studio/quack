@@ -484,6 +484,136 @@ cleanup:
   return rc;
 }
 
+int whisper_enc_session_run(ZipaSession* sess, const float* mel, int64_t num_frames,
+                            float* out_hidden, size_t out_capacity, size_t* out_frames,
+                            size_t* out_dims) {
+  g_err[0] = '\0';
+  if (sess == NULL || mel == NULL || num_frames < 2 || (num_frames % 2) != 0 ||
+      num_frames > 3000 || out_hidden == NULL || out_frames == NULL || out_dims == NULL) {
+    set_err("invalid arguments to whisper_enc_session_run (num_frames=%lld)",
+            (long long)num_frames);
+    return -1;
+  }
+
+  size_t nf = (size_t)num_frames;
+  if (nf > SIZE_MAX / (80 * sizeof(float))) {
+    set_err("num_frames overflow (%lld)", (long long)num_frames);
+    return -1;
+  }
+  size_t mel_bytes = nf * 80 * sizeof(float);
+  int64_t mel_shape[3] = {1, 80, num_frames};
+
+  OrtValue* mel_val = NULL;
+  OrtValue* outputs[1] = {NULL};
+  OrtTensorTypeAndShapeInfo* shape_info = NULL;
+  int rc = -1;
+
+  if (check_status(&g_api,
+                   g_api.CreateTensorWithData(sess->mem_info, (void*)mel, mel_bytes, mel_shape, 3,
+                                              QUACK_ONNX_TENSOR_FLOAT, &mel_val),
+                   "CreateTensor(mel)") != 0) {
+    goto cleanup;
+  }
+
+  const char* in_names[1] = {"mel"};
+  const OrtValue* in_vals[1] = {mel_val};
+  const char* out_names[1] = {"n_layer_cross_v"};
+
+  if (check_status(&g_api, g_api.Run(sess->session, NULL, in_names, in_vals, 1, out_names, 1,
+                                     outputs),
+                   "Run(whisper_enc)") != 0) {
+    goto cleanup;
+  }
+
+  if (outputs[0] == NULL) {
+    set_err("ORT returned NULL n_layer_cross_v tensor");
+    goto cleanup;
+  }
+  if (check_status(&g_api, g_api.GetTensorTypeAndShape(outputs[0], &shape_info),
+                   "GetTensorTypeAndShape(n_layer_cross_v)") != 0) {
+    goto cleanup;
+  }
+  int elem_type = 0;
+  if (check_status(&g_api, g_api.GetTensorElementType(shape_info, &elem_type),
+                   "GetTensorElementType(n_layer_cross_v)") != 0) {
+    goto cleanup;
+  }
+  if (elem_type != QUACK_ONNX_TENSOR_FLOAT) {
+    set_err("unexpected n_layer_cross_v element type %d (expected float32=%d)", elem_type,
+            QUACK_ONNX_TENSOR_FLOAT);
+    goto cleanup;
+  }
+  size_t ndims = 0;
+  if (check_status(&g_api, g_api.GetDimensionsCount(shape_info, &ndims), "GetDimensionsCount") !=
+          0 ||
+      ndims != 4) {
+    set_err("unexpected n_layer_cross_v rank %zu (expected 4)", ndims);
+    goto cleanup;
+  }
+  int64_t dims[4] = {0, 0, 0, 0};
+  if (check_status(&g_api, g_api.GetDimensions(shape_info, dims, 4), "GetDimensions") != 0) {
+    goto cleanup;
+  }
+  if (dims[0] < 2 || dims[1] != 1 || dims[2] <= 0 || dims[3] <= 0) {
+    set_err("invalid n_layer_cross_v dims [%lld, %lld, %lld, %lld]", (long long)dims[0],
+            (long long)dims[1], (long long)dims[2], (long long)dims[3]);
+    goto cleanup;
+  }
+
+  size_t n_layers = (size_t)dims[0];
+  size_t te = (size_t)dims[2];
+  size_t d = (size_t)dims[3];
+  if (d > SIZE_MAX / 2) {
+    set_err("hidden dim overflow (%zu)", d);
+    goto cleanup;
+  }
+  size_t out_d = d * 2;
+  if (te > SIZE_MAX / out_d) {
+    set_err("output element count overflow (%zu * %zu)", te, out_d);
+    goto cleanup;
+  }
+  size_t total_out = te * out_d;
+  if (total_out > out_capacity) {
+    set_err("whisper_enc output buffer too small (%zu < %zu)", out_capacity, total_out);
+    goto cleanup;
+  }
+  // Checked stride for layer indexing into `[n_layers, 1, te, d]`.
+  if (te > SIZE_MAX / d) {
+    set_err("layer stride overflow (%zu * %zu)", te, d);
+    goto cleanup;
+  }
+  size_t layer_stride = te * d;
+  if (n_layers > SIZE_MAX / layer_stride) {
+    set_err("tensor total size overflow");
+    goto cleanup;
+  }
+
+  void* cv_raw = NULL;
+  if (check_status(&g_api, g_api.GetTensorMutableData(outputs[0], &cv_raw),
+                   "GetTensorMutableData(n_layer_cross_v)") != 0 ||
+      cv_raw == NULL) {
+    goto cleanup;
+  }
+  const float* cv = (const float*)cv_raw;
+  const float* top = cv + (n_layers - 1) * layer_stride;
+  const float* prev = cv + (n_layers - 2) * layer_stride;
+  for (size_t t = 0; t < te; ++t) {
+    float* dst = out_hidden + t * out_d;
+    memcpy(dst, top + t * d, d * sizeof(float));
+    memcpy(dst + d, prev + t * d, d * sizeof(float));
+  }
+
+  *out_frames = te;
+  *out_dims = out_d;
+  rc = 0;
+
+cleanup:
+  if (shape_info != NULL) g_api.ReleaseTensorTypeAndShapeInfo(shape_info);
+  if (outputs[0] != NULL) g_api.ReleaseValue(outputs[0]);
+  if (mel_val != NULL) g_api.ReleaseValue(mel_val);
+  return rc;
+}
+
 void zipa_session_free(ZipaSession* sess) {
   if (sess == NULL) return;
   if (sess->mem_info != NULL) g_api.ReleaseMemoryInfo(sess->mem_info);

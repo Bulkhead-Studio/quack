@@ -554,10 +554,18 @@ pub struct LiveVoiceTurnHandle {
     pub(super) voice_stream: Arc<Mutex<Option<Arc<Stream>>>>,
     pub(super) dropped_pcm_frames: Arc<AtomicU64>,
     pub(super) user_pcm_admitted: Arc<AtomicBool>,
+    /// Final turn outcome for online wake-word adaptation:
+    /// `0` = unknown/aborted, `1` = confirmed addressed turn, `2` = `not_addressed` false wake.
+    pub(super) wake_outcome: Arc<std::sync::atomic::AtomicU8>,
     pub(super) turn_id: u64,
 }
 
 impl LiveVoiceTurnHandle {
+    /// Returns the recorded post-turn wake outcome (`1` = confirmed addressed, `2` = false wake).
+    pub fn wake_outcome(&self) -> u8 {
+        self.wake_outcome.load(Ordering::Acquire)
+    }
+
     /// Non-blocking enqueue of a 20 ms 16 kHz mono capture frame into the Gemini Live uplink.
     pub fn push_pcm(&self, samples: &[i16]) {
         self.queue_pcm(samples, None);
@@ -835,6 +843,8 @@ impl QuackApplianceController {
         let voice_stream: Arc<Mutex<Option<Arc<Stream>>>> = Arc::new(Mutex::new(None));
         let dropped_pcm_frames = Arc::new(AtomicU64::new(0));
         let user_pcm_admitted = Arc::new(AtomicBool::new(false));
+        let wake_outcome = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let wake_outcome_bg = Arc::clone(&wake_outcome);
 
         let runtime = Arc::clone(&self.runtime);
         let mut memory_request = runtime.ctx.voice_memory.begin_request();
@@ -3427,6 +3437,11 @@ impl QuackApplianceController {
                 idle_timeout_closed,
                 outcome_ok,
             );
+            if not_addressed_closed {
+                wake_outcome_bg.store(2, Ordering::Release);
+            } else if status == "ok" && timer.trace.end_of_speech_ms.is_some() {
+                wake_outcome_bg.store(1, Ordering::Release);
+            }
             timer.trace.dropped_pcm_frames = dropped;
             timer.trace.go_away = go_away_received;
             if !closed_for_terminal_action {
@@ -3457,6 +3472,7 @@ impl QuackApplianceController {
             voice_stream,
             dropped_pcm_frames,
             user_pcm_admitted,
+            wake_outcome,
             turn_id: initial_turn_id,
         })
     }
