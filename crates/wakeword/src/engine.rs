@@ -950,7 +950,10 @@ impl WakeManager {
                     if mww_specs.is_empty() && rpw_specs.is_empty() && ov_specs.is_empty() {
                         return Err(e);
                     }
-                    log::warn!("wake manager: whisper_wake group unavailable, continuing with fallback engines: {e}");
+                    log::warn!(
+                        "wake manager: whisper_wake group unavailable, continuing with fallback engines ({})",
+                        crate::redacted_error_kind(&e)
+                    );
                 }
             }
         }

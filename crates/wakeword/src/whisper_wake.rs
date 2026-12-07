@@ -210,7 +210,7 @@ impl WhisperWakePack {
         for p in paths {
             match WhisperPhraseProbe::load(&p) {
                 Ok(probe) => out.push((p, probe)),
-                Err(e) => log::warn!("skipping invalid WhisperWake preset {}: {e}", p.display()),
+                Err(_) => log::warn!("skipping invalid WhisperWake preset (load_error)"),
             }
         }
         out

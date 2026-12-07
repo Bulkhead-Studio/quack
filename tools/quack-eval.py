@@ -1317,7 +1317,7 @@ def _parse_spatial_scorecard_gate(
             parse_float=_strict_json_float,
             parse_constant=_reject_json_constant,
         )
-    except (OSError, UnicodeDecodeError, ValueError) as exc:
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
         return GateResult(
             id=gate_id,
             status="fail",

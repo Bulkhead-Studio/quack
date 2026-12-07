@@ -469,24 +469,22 @@ pub fn spawn(
                                 let cutoff = s.cutoff(new_det.base_cutoff());
                                 new_det.set_cutoff(cutoff);
                             }
+                            let safe_name = redacted_wake_id(&m.name);
                             log::info!(
                                 event = "wake_model_switched",
-                                name = m.name.as_str(),
-                                phrase = m.phrase();
-                                "wake word hot-swapped to {} \"{}\"",
-                                m.name,
-                                m.phrase()
+                                name = safe_name.as_str();
+                                "wake word hot-swapped to {}",
+                                safe_name
                             );
                             detector = Some(new_det);
                             wake_vad.reset();
                             utterance_rms.clear();
                             recent.clear();
                         }
-                        Err(e) => {
+                        Err(_) => {
                             log::warn!(
                                 event = "wake_model_switch_error";
-                                "wake word hot-swap {} failed: {e}",
-                                manifest_path.display()
+                                "wake word hot-swap failed"
                             );
                         }
                     }
@@ -504,9 +502,10 @@ pub fn spawn(
                     if let Some(d) = &mut detector {
                         let (was, cutoff) = (d.cutoff(), s.cutoff(d.base_cutoff()));
                         d.set_cutoff(cutoff);
+                        let safe_name = redacted_wake_id(d.name());
                         log::info!(
                             event = "wake_sensitivity", sensitivity = s.key(), cutoff = cutoff as f64;
-                            "wake word {}: {} sensitivity, cutoff {was:.2} -> {cutoff:.2}", d.name(), s.key()
+                            "wake word {}: {} sensitivity, cutoff {was:.2} -> {cutoff:.2}", safe_name, s.key()
                         );
                     }
                 }
