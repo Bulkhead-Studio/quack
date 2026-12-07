@@ -5523,6 +5523,14 @@ impl ScreensaverService {
         self.flush_shown_timestamps();
     }
 
+    /// Execute `f` with the live Photo Frame `active` state while holding `self.playback` so
+    /// `start` cannot activate Photo Frame and select a slide before `f` returns. `f` must be
+    /// synchronous and non-blocking.
+    pub fn with_playback_active_locked<R>(&self, f: impl FnOnce(bool) -> R) -> R {
+        let pb = self.playback.lock().unwrap();
+        f(pb.active)
+    }
+
     pub fn set_paused(&self, paused: Option<bool>) -> bool {
         let mut pb = self.playback.lock().unwrap();
         let next = paused.unwrap_or(!pb.paused);

@@ -117,7 +117,7 @@ wikidata_qid = "Q18339"
 titles = { en = "Ferret", he = "חמוס", ru = "Хорёк" }
 aliases = { en = ["ferret"], he = ["חמוס", "חמוסה"], ru = ["хорёк", "хорь", "фретка"] }
 photo_queries = ["domestic ferret portrait", "ferret outdoor grass"]
-audio_queries = ["ferret dooking", "ferret sound"]
+audio_queries = ["pet ferret excited playful chuckling dooking mammal noises", "ferret playful happy dooking chatter", "domestic ferret rapid rhythmic dooking vocalization"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
@@ -169,6 +169,19 @@ titles = { en = "Chinchilla", he = "צ'ינצ'ילה", ru = "Шиншилла" }
 aliases = { en = ["chinchilla"], he = ["צ'ינצ'ילה", "צינצילה"], ru = ["шиншилла"] }
 photo_queries = ["chinchilla lanigera portrait", "grey fluffy chinchilla", "chinchilla sitting wood", "pet chinchilla close up"]
 audio_queries = ["chinchilla squeak", "chinchilla chirping sound", "chinchilla vocalization"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "portuguese_water_dog"
+category = "animals"
+tags = ["pets", "dogs"]
+starter = true
+scientific_name = "Canis lupus familiaris"
+wikidata_qid = "Q38513"
+titles = { en = "Portuguese Water Dog", he = "כלב מים פורטוגזי", ru = "Португальская водяная собака" }
+aliases = { en = ["portuguese water dog", "water dog", "portie", "cao de agua"], he = ["כלב מים פורטוגזי", "כלב מים"], ru = ["португальская водяная собака", "водяная собака"] }
+photo_queries = ["black and white Portuguese Water Dog curly coat outdoor", "Portuguese Water Dog white chest paws portrait", "Portuguese Water Dog sitting grass", "Portuguese Water Dog swimming beach"]
+audio_queries = ["playful dog bark outdoor", "friendly medium dog barking", "happy dog woof"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
 # =============================================================================
@@ -301,7 +314,7 @@ wikidata_qid = "Q780"
 titles = { en = "Chicken", he = "תרנגולת", ru = "Курица" }
 aliases = { en = ["chicken", "hen"], he = ["תרנגולת"], ru = ["курица", "курочка", "наседка"] }
 photo_queries = ["brown hen chicken", "laying hen farm", "white hen grass"]
-audio_queries = ["chicken clucking", "hen cluck sound", "chickens clucking farm"]
+audio_queries = ["hen clucking farm", "laying hen cluck sound", "chickens clucking barn"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
@@ -408,7 +421,7 @@ wikidata_qid = "Q12055141"
 titles = { en = "Yak", he = "יאק", ru = "Як" }
 aliases = { en = ["yak"], he = ["יאק"], ru = ["як"] }
 photo_queries = ["tibetan yak mountain", "domestic yak meadow"]
-audio_queries = ["yak grunt", "yak sound"]
+audio_queries = ["tibetan yak deep throaty low grunting vocalization", "yak rhythmic guttural pig-like bovine grunt", "domestic yak low resonant snorting grunt"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
@@ -779,7 +792,7 @@ wikidata_qid = "Q33602"
 titles = { en = "Panda", he = "פנדה", ru = "Панда" }
 aliases = { en = ["panda", "giant panda", "panda bear"], he = ["פנדה", "דוב פנדה", "דב פנדה"], ru = ["панда", "большая панда"] }
 photo_queries = ["giant panda eating bamboo", "Ailuropoda melanoleuca"]
-audio_queries = ["giant panda bleat", "panda vocalization"]
+audio_queries = ["giant panda bear bleating and squeaking vocalization", "giant panda bear crunching fresh bamboo stalks and soft bleat", "giant panda bear playful honking chirp call"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
@@ -806,7 +819,7 @@ wikidata_qid = "Q5070208"
 titles = { en = "Kangaroo", he = "קנגורו", ru = "Кенгуру" }
 aliases = { en = ["kangaroo", "joey"], he = ["קנגורו", "קנגרו"], ru = ["кенгуру", "кенгурёнок"] }
 photo_queries = ["red kangaroo australia", "eastern grey kangaroo grass"]
-audio_queries = ["kangaroo sound", "kangaroo cough grunt"]
+audio_queries = ["red kangaroo deep throat clicking cough vocalization", "kangaroo rhythmic heavy hopping thumps and low grunt", "kangaroo sharp warning foot thump and guttural cluck"]
 preferred_photo_sources = ["wikimedia", "openverse", "inat"]
 
 [[packs]]
@@ -874,7 +887,7 @@ scientific_name = "Myrmecophaga tridactyla"
 titles = { en = "Anteater", he = "דוב נמלים", ru = "Муравьед" }
 aliases = { en = ["anteater", "giant anteater"], he = ["דוב נמלים", "דב נמלים"], ru = ["муравьед", "гигантский муравьед"] }
 photo_queries = ["giant anteater grassland", "Myrmecophaga tridactyla wildlife", "anteater walking savanna", "tamandua anteater branch"]
-audio_queries = ["giant anteater sound", "anteater sniff grunt", "anteater vocalization"]
+audio_queries = ["giant anteater low guttural growling hiss and snort vocalization", "anteater rhythmic low defensive huffing grunts and snorts", "giant anteater deep raspy roaring hiss vocalization"]
 preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
@@ -886,7 +899,7 @@ scientific_name = "Dasypus novemcinctus"
 titles = { en = "Armadillo", he = "ארמדילו", ru = "Броненосец" }
 aliases = { en = ["armadillo", "nine-banded armadillo"], he = ["ארמדילו", "ארמדיל"], ru = ["броненосец"] }
 photo_queries = ["nine banded armadillo grass", "Dasypus novemcinctus wildlife", "armadillo walking dirt", "three banded armadillo close up"]
-audio_queries = ["armadillo grunt", "armadillo digging snort", "armadillo sound"]
+audio_queries = ["armadillo snuffling breaths and low foraging grunts", "nine banded armadillo rapid snuffling breaths and soft grunts", "armadillo curious snuffling grunts and light foraging"]
 preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
@@ -1000,7 +1013,7 @@ wikidata_qid = "Q25438"
 titles = { en = "Vulture", he = "נשר", ru = "Гриф" }
 aliases = { en = ["vulture", "condor"], he = ["נשר"], ru = ["гриф", "стервятник"] }
 photo_queries = ["griffon vulture flying", "Gyps fulvus rock"]
-audio_queries = ["vulture hiss", "vulture sound"]
+audio_queries = ["large griffon vulture deep guttural hissing grunts and heavy dry wing flaps", "vulture low hoarse raspy hissing vocalization and heavy feathers rustle", "griffon vulture deep throaty croaking grunt and defensive hiss"]
 preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
@@ -1294,7 +1307,7 @@ scientific_name = "Pelecanus occidentalis"
 titles = { en = "Pelican", he = "שקנאי", ru = "Пеликан" }
 aliases = { en = ["pelican", "brown pelican", "white pelican"], he = ["שקנאי"], ru = ["пеликан"] }
 photo_queries = ["brown pelican coast water", "Pelecanus occidentalis flying", "white pelican swimming lake", "pelican standing pier"]
-audio_queries = ["pelican grunt call", "pelican flock sound", "pelican wing splash"]
+audio_queries = ["brown pelican rhythmic hollow wooden bill clacking snaps", "pelican loud beak clapping clack and guttural grunt", "white pelican rapid bill snapping clacks"]
 preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 # =============================================================================
@@ -1340,7 +1353,7 @@ wikidata_qid = "Q26843"
 titles = { en = "Orca", he = "אורקה", ru = "Косатка" }
 aliases = { en = ["orca", "killer whale"], he = ["אורקה", "קטלן", "לווייתן קטלן"], ru = ["косатка", "кит-убийца"] }
 photo_queries = ["orca killer whale ocean", "Orcinus orca swimming"]
-audio_queries = ["orca whale call", "killer whale underwater sound"]
+audio_queries = ["orca killer whale loud underwater high-pitched melodic whistles hydrophone immediately", "killer whale pod echolocation clicks and pulsed calls clear hydrophone", "orca whale crisp underwater vocalization calls and squeals"]
 preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
@@ -1423,7 +1436,7 @@ wikidata_qid = "Q132064"
 titles = { en = "Beluga Whale", he = "לבנתן", ru = "Белуха" }
 aliases = { en = ["beluga whale", "beluga", "white whale"], he = ["לבנתן", "בלוגה", "לווייתן לבן"], ru = ["белуха"] }
 photo_queries = ["beluga whale swimming", "Delphinapterus leucas"]
-audio_queries = ["beluga whale singing", "beluga whale chirps"]
+audio_queries = ["submerged hydrophone recording of arctic beluga whale underwater echolocation clicks and marine whistles", "underwater ocean hydrophone beluga whale playful dolphin-like squeals and pulsed clicks", "underwater marine mammal beluga whale resonant submerged chirps and sonar clicks"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
@@ -1436,7 +1449,7 @@ wikidata_qid = "Q7372"
 titles = { en = "Shark", he = "כריש", ru = "Акула" }
 aliases = { en = ["shark", "great white shark"], he = ["כריש", "כרישה"], ru = ["акула"] }
 photo_queries = ["great white shark underwater", "reef shark swimming ocean"]
-audio_queries = ["underwater ocean bubbles", "shark water splash"]
+audio_queries = ["underwater ocean bubbles", "shark water splash", "ocean wave splash underwater"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
@@ -1592,7 +1605,7 @@ wikidata_qid = "Q27066"
 titles = { en = "Badger", he = "גירית", ru = "Барсук" }
 aliases = { en = ["badger"], he = ["גירית"], ru = ["барсук", "барсучок"] }
 photo_queries = ["european badger woodland", "Meles meles"]
-audio_queries = ["badger growl", "badger sound"]
+audio_queries = ["european badger low guttural snarling growl and snort", "badger fierce defensive churring hiss and bark", "badger rhythmic snuffling grunt and growling vocalization"]
 preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
@@ -1606,7 +1619,7 @@ wikidata_qid = "Q47542"
 titles = { en = "Beaver", he = "בונה", ru = "Бобёр" }
 aliases = { en = ["beaver"], he = ["בונה"], ru = ["бобёр", "бобр", "бобрик"] }
 photo_queries = ["beaver pond wood", "Castor canadensis"]
-audio_queries = ["beaver tail slap", "beaver chewing wood"]
+audio_queries = ["beaver loud flat tail slapping water surface sharp splash", "beaver crisp rhythmic teeth gnawing hard wood log", "beaver high-pitched whimpering whine vocalization and water slap"]
 preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
@@ -1687,7 +1700,7 @@ scientific_name = "Mephitis mephitis"
 titles = { en = "Skunk", he = "בואש", ru = "Скунс" }
 aliases = { en = ["skunk", "striped skunk"], he = ["בואש"], ru = ["скунс"] }
 photo_queries = ["striped skunk grass wildlife", "Mephitis mephitis forest", "skunk walking meadow", "skunk tail black white"]
-audio_queries = ["skunk chatter", "skunk stomp hiss", "skunk vocalization"]
+audio_queries = ["striped skunk rapid front foot stamping and sharp defensive hiss", "skunk chattering screech and angry hissing vocalization", "skunk playful chirping squeak and warning stomp"]
 preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
@@ -1812,7 +1825,7 @@ wikidata_qid = "Q1705322"
 titles = { en = "Turtle", he = "צב", ru = "Черепаха" }
 aliases = { en = ["turtle", "tortoise", "sea turtle"], he = ["צב", "צבה", "צב ים"], ru = ["черепаха", "черепашка"] }
 photo_queries = ["green sea turtle swimming", "tortoise walking grass"]
-audio_queries = ["tortoise sound", "turtle vocalization"]
+audio_queries = ["giant galapagos tortoise rhythmic high-pitched open-mouth squeaking vocalization", "large land tortoise slow squeaking groan and gentle exhaling breath", "giant tortoise soft whistling squeak and rhythmic breathing vocalization"]
 preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
@@ -2122,6 +2135,18 @@ titles = { en = "Helicopter", he = "מסוק", ru = "Вертолёт" }
 aliases = { en = ["helicopter", "chopper", "heli", "whirlybird"], he = ["מסוק", "הליקופטר"], ru = ["вертолёт", "вертолет", "вертушка"] }
 photo_queries = ["rescue helicopter flying", "Bell 412 helicopter", "Eurocopter helicopter flight"]
 audio_queries = ["helicopter flying", "helicopter rotor blades", "helicopter hover sound"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "truck"
+category = "vehicles"
+tags = ["road"]
+starter = true
+wikidata_qid = "Q43193"
+titles = { en = "Truck", he = "משאית", ru = "Грузовик" }
+aliases = { en = ["truck", "semi truck", "semi-truck", "big rig", "lorry", "freight truck", "eighteen wheeler"], he = ["משאית", "סמיטריילר", "משאית גדולה"], ru = ["грузовик", "фура", "дальнобойщик", "большой грузовик"] }
+photo_queries = ["semi truck tractor trailer highway", "big rig freight truck road", "Scania cabover semi truck highway", "Peterbilt semi truck freight"]
+audio_queries = ["semi truck air horn", "big rig truck diesel engine", "heavy freight truck horn"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
@@ -2555,7 +2580,7 @@ wikidata_qid = "Q193762"
 titles = { en = "Tambourine", he = "תוף מרים", ru = "Бубен" }
 aliases = { en = ["tambourine"], he = ["תוף מרים", "טמבורין"], ru = ["бубен", "тамбурин"] }
 photo_queries = ["wooden tambourine percussion", "tambourine jingles photo", "hand tambourine drumhead", "percussion tambourine instrument"]
-audio_queries = ["tambourine shake rhythm", "tambourine hit"]
+audio_queries = ["tambourine shake rhythm", "wooden tambourine jingle shake", "handheld tambourine shake and palm hit"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
@@ -2787,7 +2812,7 @@ starter = false
 titles = { en = "Triangle", he = "משולש", ru = "Треугольник" }
 aliases = { en = ["triangle", "musical triangle", "percussion triangle"], he = ["משולש", "משולש מוסיקלי", "משולש מוזיקלי"], ru = ["треугольник", "музыкальный треугольник"] }
 photo_queries = ["steel musical triangle beater", "orchestral percussion triangle", "metal triangle instrument hanging", "percussion triangle close up"]
-audio_queries = ["musical triangle ring", "percussion triangle chime", "orchestral triangle ding"]
+audio_queries = ["orchestral steel triangle single bright crystalline strike ring", "musical triangle crisp metallic double ding and sustain", "percussion triangle clear shimmering rapid roll chime"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
@@ -2989,7 +3014,7 @@ tags = ["sleep", "ambient"]
 starter = false
 titles = { en = "White Noise", he = "רעש לבן", ru = "Белый шум" }
 aliases = { en = ["white noise", "static noise", "sleep white noise"], he = ["רעש לבן", "רעש לשינה"], ru = ["белый шум", "шум для сна"] }
-photo_queries = ["white clouds soft sky", "misty fog white morning", "white ocean foam shoreline", "snowy white landscape calm"]
+photo_queries = ["bedside white noise sound machine on wooden nightstand", "minimalist tabletop sleep sound machine soft light", "modern white noise speaker on cozy wooden bedside table", "compact bedside acoustic sleep machine warm bedroom"]
 audio_queries = ["white noise sleep sound", "smooth white noise ambience", "steady static white noise"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
@@ -3011,7 +3036,7 @@ tags = ["sleep", "ambient"]
 starter = false
 titles = { en = "Brown Noise", he = "רעש חום", ru = "Коричневый шум" }
 aliases = { en = ["brown noise", "brownian noise", "red noise", "deep noise"], he = ["רעש חום", "רעש עמוק"], ru = ["коричневый шум", "броуновский шум"] }
-photo_queries = ["brown autumn leaves forest", "warm wooden cabin interior", "deep canyon sandstone brown", "dark stormy ocean swell"]
+photo_queries = ["minimalist wooden bedside sleep sound machine glowing warm amber on nightstand", "modern round white noise sleep speaker on warm walnut bedside table", "cozy minimalist wooden acoustic sleep machine on bedroom side table", "modern tabletop sleep sound machine soft warm lamp light bedroom"]
 audio_queries = ["brown noise deep rumble", "brownian noise sleep sound", "low frequency brown noise"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
@@ -3121,6 +3146,40 @@ audio_queries = ["doorbell ding dong", "front door bell chime", "doorbell ring s
 preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
+canonical_id = "knock_on_door"
+category = "everyday"
+tags = ["household"]
+starter = false
+titles = { en = "Door Knock", he = "דפיקה בדלת", ru = "Стук в дверь" }
+aliases = { en = ["knock on door", "door knock", "knocking", "knock knock"], he = ["דפיקה בדלת", "נקישה בדלת", "טוק טוק"], ru = ["стук в дверь", "тук тук", "стучать в дверь"] }
+photo_queries = ["wooden front door brass knocker house", "hand knocking wooden front door", "classic home wooden door entrance"]
+audio_queries = ["wooden door knock three times", "knocking on wooden door sound", "door knock sound effect"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "dishwasher"
+category = "everyday"
+tags = ["household", "kitchen"]
+starter = false
+wikidata_qid = "Q186263"
+titles = { en = "Dishwasher", he = "מדיח כלים", ru = "Посудомоечная машина" }
+aliases = { en = ["dishwasher", "dish washer", "dish machine"], he = ["מדיח", "מדיח כלים"], ru = ["посудомойка", "посудомоечная машина"] }
+photo_queries = ["stainless steel dishwasher kitchen", "open dishwasher dishes kitchen", "built in kitchen dishwasher appliance"]
+audio_queries = ["dishwasher running water swishing", "dishwasher wash cycle sound", "kitchen dishwasher hum water"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
+canonical_id = "crying"
+category = "everyday"
+tags = ["household", "baby"]
+starter = false
+titles = { en = "Baby Crying", he = "תינוק בוכה", ru = "Плач ребёнка" }
+aliases = { en = ["crying", "baby crying", "baby cry", "crying baby"], he = ["בכי", "תינוק בוכה", "בכי תינוק"], ru = ["плач", "плач ребёнка", "ребёнок плачет"] }
+photo_queries = ["crying baby face close up expressive", "infant crying tears portrait", "baby crying nursery crib"]
+audio_queries = ["newborn baby crying sound", "infant crying vocalization", "baby crying wail"]
+preferred_photo_sources = ["wikimedia", "openverse"]
+
+[[packs]]
 canonical_id = "alarm_clock"
 category = "everyday"
 tags = ["household"]
@@ -3200,8 +3259,8 @@ starter = false
 wikidata_qid = "Q15328"
 titles = { en = "Camera Shutter", he = "מצלמה", ru = "Затвор камеры" }
 aliases = { en = ["camera shutter", "camera", "camera click", "shutter click", "taking a photo"], he = ["מצלמה", "תריס מצלמה", "קליק מצלמה", "צילום"], ru = ["фотоаппарат", "затвор камеры", "щелчок камеры", "щелчок фотоаппарата"] }
-photo_queries = ["dslr camera lens close up", "vintage slr film camera"]
-audio_queries = ["camera shutter click", "slr camera shutter"]
+photo_queries = ["macro close up of dark metallic focal plane shutter curtain blades inside open camera body", "camera focal plane mechanical metal shutter blades close up inside open mirrorless mount", "slr camera mechanical focal plane shutter curtain blades macro studio lighting", "close up mechanical leaf shutter blades inside camera lens barrel"]
+audio_queries = ["single mechanical DSLR camera shutter click snap", "vintage film SLR camera shutter click and film advance wind", "rapid burst mode DSLR camera shutter clicks"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
@@ -3272,7 +3331,7 @@ starter = false
 wikidata_qid = "Q35830"
 titles = { en = "Sneeze", he = "עיטוש", ru = "Чихание" }
 aliases = { en = ["sneeze", "sneezing", "achoo", "atishoo"], he = ["עיטוש", "אפצ'י", "להתעטש"], ru = ["чихание", "чих", "апчхи", "чихнуть"] }
-photo_queries = ["dandelion seeds blowing breeze", "tissues box table"]
+photo_queries = ["person sneezing into white tissue in sunlit living room", "child covering sneeze with elbow in warm daylight", "man sneezing into plain white handkerchief warm indoor light", "woman about to sneeze holding plain white tissue portrait"]
 audio_queries = ["human sneeze achoo", "sneeze sound effect"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
@@ -3363,7 +3422,7 @@ starter = false
 titles = { en = "Typewriter", he = "מכונת כתיבה", ru = "Печатная машинка" }
 aliases = { en = ["typewriter", "manual typewriter", "typing machine"], he = ["מכונת כתיבה"], ru = ["печатная машинка", "пишущая машинка"] }
 photo_queries = ["vintage manual typewriter keys", "antique mechanical typewriter desk", "classic typewriter ribbon paper", "retro typewriter keyboard"]
-audio_queries = ["manual typewriter typing ding", "vintage typewriter keys clack", "typewriter carriage return"]
+audio_queries = ["vintage manual typewriter rapid mechanical key clacking and carriage return bell ding", "antique typewriter crisp individual metal key strikes and roller advance", "mechanical manual typewriter brisk typing clack clack ending in clear brass bell ding"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
@@ -3385,7 +3444,7 @@ starter = false
 titles = { en = "Sleigh Bells", he = "פעמוני מזחלת", ru = "Бубенцы" }
 aliases = { en = ["sleigh bells", "jingle bells", "sleigh bell", "jingle bell"], he = ["פעמוני מזחלת", "פעמוני ג'ינגל"], ru = ["бубенцы", "колокольчики саней", "бубенчики"] }
 photo_queries = ["brass sleigh bells leather strap", "metal jingle bells winter", "traditional horse sleigh bells", "silver jingle bells pine"]
-audio_queries = ["sleigh bells jingling", "jingle bells shaking", "christmas sleigh bells rhythm"]
+audio_queries = ["sleigh bells shaking", "metal harness bells rattling", "horse sleigh bells jingle rattle"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]

@@ -31,6 +31,11 @@ pub const CANVAS_STAGE_IDLE_RETURN: Duration = Duration::from_secs(90);
 
 const LIBRARY_SYNC_INTERVAL: Duration = Duration::from_millis(500);
 
+/// Single shared monotonic counter across all accepted Canvas `State` and `Prompt` bridge
+/// events so rapid same-round updates never coalesce in `EventBus::record_screen_moment`.
+static CANVAS_BRIDGE_EVENT_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
 pub struct CanvasUiState {
     web: CanvasWebController,
     last_session_id: u64,
@@ -200,8 +205,28 @@ impl CanvasUiState {
         for evt in self.web.poll_events() {
             match evt {
                 CanvasBridgeEvent::State { round_id, payload } => {
-                    if let Err(err) = canvas_svc.handle_bridge_event("state", round_id, None, payload) {
-                        log::debug!("canvas bridge state ignored: {err}");
+                    match canvas_svc.handle_bridge_event("state", round_id, None, payload) {
+                        Err(err) => log::debug!("canvas bridge state ignored: {err}"),
+                        Ok(val)
+                            if val.get("status").and_then(Value::as_str)
+                                == Some("state_recorded") =>
+                        {
+                            let snap_now = canvas_svc.snapshot();
+                            if snap_now.active {
+                                let evt_seq = CANVAS_BRIDGE_EVENT_SEQ
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                controller.runtime().ctx.events.record_screen_moment(
+                                    "canvas",
+                                    format!(
+                                        "Canvas {} (round {}/{}, evt={evt_seq})",
+                                        snap_now.title,
+                                        snap_now.round_index + 1,
+                                        snap_now.total_rounds.max(1)
+                                    ),
+                                );
+                            }
+                        }
+                        Ok(_) => {}
                     }
                 }
                 CanvasBridgeEvent::Prompt {
@@ -209,10 +234,33 @@ impl CanvasUiState {
                     text,
                     payload,
                 } => {
-                    if let Err(err) =
-                        canvas_svc.handle_bridge_event("prompt", round_id, text.as_deref(), payload)
-                    {
-                        log::debug!("canvas bridge prompt ignored: {err}");
+                    match canvas_svc.handle_bridge_event(
+                        "prompt",
+                        round_id,
+                        text.as_deref(),
+                        payload,
+                    ) {
+                        Err(err) => log::debug!("canvas bridge prompt ignored: {err}"),
+                        Ok(val)
+                            if val.get("status").and_then(Value::as_str)
+                                == Some("prompt_forwarded") =>
+                        {
+                            let snap_now = canvas_svc.snapshot();
+                            if snap_now.active {
+                                let evt_seq = CANVAS_BRIDGE_EVENT_SEQ
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                controller.runtime().ctx.events.record_screen_moment(
+                                    "canvas",
+                                    format!(
+                                        "Canvas {} (round {}/{}, evt={evt_seq})",
+                                        snap_now.title,
+                                        snap_now.round_index + 1,
+                                        snap_now.total_rounds.max(1)
+                                    ),
+                                );
+                            }
+                        }
+                        Ok(_) => {}
                     }
                 }
                 CanvasBridgeEvent::Sfx { cue } => {

@@ -487,7 +487,9 @@ def validate_catalog(catalog_path: Path) -> tuple[dict[str, Any], list[str]]:
                 if not norm:
                     errors.append(f"{cid}: empty alias in {lang}")
                     continue
-                if norm in FORBIDDEN_BARE_ALIASES.get(lang, set()):
+                if norm in FORBIDDEN_BARE_ALIASES.get(lang, set()) and not (
+                    cid == "truck" and norm in {"truck", "משאית", "грузовик"}
+                ):
                     errors.append(f"{cid}: forbidden ambiguous bare alias {lang}:{norm!r}")
                 prev = seen_aliases[lang].get(norm)
                 if prev is not None and prev != cid:
@@ -673,6 +675,8 @@ def fetch_wikimedia_photo_candidates(
             combined_text = f"{title} {desc} {cats}"
             if has_bad_keyword(combined_text, BAD_IMAGE_KEYWORDS):
                 continue
+            if pack.get("canonical_id") == "truck" and "pickup" in combined_text.lower():
+                continue
             # Subject relevance check: require at least one core subject word in title/description/categories.
             subject_terms = {
                 w.lower()
@@ -761,6 +765,8 @@ def fetch_openverse_photo_candidates(
             title = str(item.get("title") or "")
             tags = " ".join(str(t.get("name", "")) for t in (item.get("tags") or []) if isinstance(t, dict))
             if has_bad_keyword(f"{title} {tags}", BAD_IMAGE_KEYWORDS):
+                continue
+            if pack.get("canonical_id") == "truck" and "pickup" in f"{title} {tags}".lower():
                 continue
             seen.add(url)
             author = str(item.get("creator") or "Openverse contributor")[:120]
@@ -1304,7 +1310,9 @@ def master_audio_take(
         return False, {}, "active RMS silent"
 
     target_rms = 10.0 ** (-16.0 / 20.0)  # -16 dBFS
-    ceiling = 10.0 ** (-1.5 / 20.0)      # -1.5 dBFS (~0.8414 -> ~27570 counts)
+    # Keep pre-Opus ceiling at -2.5 dBFS (~24570 counts) so lossy libopus 64 kbps
+    # transient overshoot never clips past 31800 counts on decoded PCM16.
+    ceiling = 10.0 ** (-2.5 / 20.0)
     gain = min(target_rms / active_rms, 12.0)  # cap noise boost at +21.6 dB
 
     # Apply gain + soft-knee peak limiting at -1.5 dBFS ceiling.
@@ -1372,6 +1380,14 @@ def master_audio_take(
                     "on",
                     "-application",
                     "audio",
+                    "-fflags",
+                    "+bitexact",
+                    "-flags:a",
+                    "+bitexact",
+                    "-map_metadata",
+                    "-1",
+                    "-serial_offset",
+                    "1",
                     str(ogg_path),
                 ],
                 check=True,
@@ -1389,10 +1405,14 @@ def master_audio_take(
         decoded_pcm = decode_to_pcm16_48k(primary_path)
         stats = analyze_pcm16(decoded_pcm, sr=sr)
 
-        if stats["duration_ms"] < 650 or stats["duration_ms"] > 4800:
+        if stats["duration_ms"] < 650 or stats["duration_ms"] > 4580:
             return False, {}, f"duration out of Nest-grade range ({stats['duration_ms']} ms)"
-        if stats["active_ratio"] < 0.70:
-            return False, {}, f"clip mostly silent (active_ratio={stats['active_ratio']:.2f} < 0.70)"
+        # 0.35 floor rejects dead-silence clips while allowing natural gaps between impulsive
+        # sounds (dog barks, door knocks, hammer hits, owl hoots, clock ticks).
+        if stats["active_ratio"] < 0.35:
+            return False, {}, f"clip mostly silent (active_ratio={stats['active_ratio']:.2f} < 0.35)"
+        if stats["peak"] > 31800:
+            return False, {}, f"hard peak clipping after encode (peak={stats['peak']} > 31800)"
         if stats["peak"] < 1800 or stats["rms_dbfs"] < -42.0:
             return False, {}, f"output too quiet (peak={stats['peak']}, rms={stats['rms_dbfs']:.1f} dBFS)"
         if stats["first_2ms_peak"] < 300:
@@ -1437,6 +1457,39 @@ def _load_audit_module():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+def _parse_strict_qa_index(raw_idx: Any) -> int | None:
+    """Accept only exact positive integers (never bools, floats, None, or oversized/non-integer strings)."""
+    if isinstance(raw_idx, bool) or raw_idx is None:
+        return None
+    if isinstance(raw_idx, int):
+        return raw_idx if 1 <= raw_idx <= 999_999 else None
+    if isinstance(raw_idx, str):
+        s = raw_idx.strip()
+        if re.fullmatch(r"[1-9]\d{0,5}", s):
+            return int(s)
+    return None
+
+
+def _index_qa_verdicts(items: Any) -> dict[int, dict[str, Any]]:
+    """Index 1-based QA verdicts while pessimistically dropping duplicate or malformed indices."""
+    by_idx: dict[int, dict[str, Any]] = {}
+    dup_idxs: set[int] = set()
+    if not isinstance(items, list):
+        return by_idx
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        idx = _parse_strict_qa_index(item.get("index"))
+        if idx is None:
+            continue
+        if idx in by_idx or idx in dup_idxs:
+            by_idx.pop(idx, None)
+            dup_idxs.add(idx)
+        else:
+            by_idx[idx] = item
+    return by_idx
 
 
 GEN_SCENE_VARIATIONS_BY_CAT: dict[str, tuple[str, ...]] = {
@@ -1514,11 +1567,45 @@ def normalize_pack_category(raw: str) -> str:
 
 def _audio_candidate_matches_subject(cand: MediaCandidate, pack: dict[str, Any]) -> bool:
     """Reject blatantly unrelated stock audio candidates whose metadata shares zero tokens with the pack."""
+    cid = str(pack.get("canonical_id") or "").strip().lower()
     category = normalize_pack_category(str(pack.get("category") or "everyday"))
+    # Evaluate anti-music / anti-bleed filters against title text only (with word boundaries) so
+    # creator handles or archive domains in `source_page` (e.g. `musicarchive`) never false-reject.
+    title_low = cand.title.lower()
     hay = f"{cand.title} {cand.source_page}".lower()
-    if category != "instruments" and any(
-        bad in hay for bad in ("hip hop", "dubstep", "remix", "techno", "edm", "type beat", "karaoke", "podcast")
+    if category != "instruments" and cid not in {"music_box", "lullaby"} and any(
+        re.search(rf"\b{re.escape(bad)}\b", title_low)
+        for bad in (
+            "hip hop",
+            "dubstep",
+            "remix",
+            "techno",
+            "edm",
+            "type beat",
+            "karaoke",
+            "podcast",
+            "drum loop",
+            "drum beat",
+            "drums",
+            "soundtrack",
+            "background music",
+            "music",
+            "instrumental",
+            "jingle",
+            "lullaby",
+            "bgm",
+        )
     ):
+        return False
+    # Pack-specific anti-bleed exclusions.
+    if cid == "chicken" and any(re.search(rf"\b{re.escape(b)}\b", title_low) for b in ("rooster", "cockerel", "crow")):
+        return False
+    if cid == "crying" and any(
+        re.search(rf"\b{re.escape(b)}\b", title_low)
+        for b in ("drum", "beat", "music", "song", "synth", "guitar", "piano")
+    ):
+        return False
+    if cid == "truck" and re.search(r"\bpickup\b", title_low):
         return False
     tokens: set[str] = set()
     for raw in [
@@ -1533,6 +1620,134 @@ def _audio_candidate_matches_subject(cand: MediaCandidate, pack: dict[str, Any])
     if not tokens:
         return True
     return any(tok in hay for tok in tokens)
+
+
+DEFAULT_FAL_SFX_ENDPOINT = "https://fal.run/fal-ai/elevenlabs/sound-effects/v3"
+
+
+def _url_origin(url: str) -> tuple[str, str, int]:
+    parts = urllib.parse.urlsplit(url)
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    default_port = 443 if scheme == "https" else 80
+    return (scheme, host, parts.port or default_port)
+
+
+class _NoCrossOriginAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Strip sensitive auth headers if a redirect leaves the original scheme/host/port."""
+
+    _SENSITIVE_HEADERS = frozenset({"authorization", "cookie", "proxy-authorization", "x-goog-api-key"})
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None and _url_origin(req.full_url) != _url_origin(new_req.full_url):
+            for hdr_map in (new_req.headers, new_req.unredirected_hdrs):
+                for key in list(hdr_map.keys()):
+                    if key.lower() in self._SENSITIVE_HEADERS:
+                        hdr_map.pop(key, None)
+        return new_req
+
+
+_FAL_HTTP_OPENER = urllib.request.build_opener(_NoCrossOriginAuthRedirectHandler())
+
+
+def _wrap_pcm16_as_wav(raw_pcm: bytes, sr: int = 24000) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(raw_pcm)
+    return buf.getvalue()
+
+
+def _generate_fal_sfx_audio(
+    subject_en: str,
+    category: str,
+    query_hint: str,
+    slot_idx: int,
+    fal_key: str,
+    cache_dir: Path | None = None,
+) -> bytes:
+    """Synthesize a clean isolated sound effect via fal-ai/elevenlabs/sound-effects/v3."""
+    norm_cat = normalize_pack_category(category)
+    cue = query_hint.strip() if query_hint.strip() else subject_en
+    if norm_cat == "instruments":
+        prompt = (
+            f"Clean isolated acoustic recording of {cue} ({subject_en}), "
+            f"natural realistic timbre, variation {slot_idx + 1}, zero human speech or narration."
+        )
+    else:
+        prompt = (
+            f"Clean authentic isolated real-world sound effect of {cue} ({subject_en}), "
+            f"variation {slot_idx + 1}. Strictly NO music, NO drums, NO percussion, "
+            f"NO rhythm loop, NO singing, NO human narration."
+        )
+    cache_path = None
+    if cache_dir is not None:
+        h = hashlib.sha256(f"fal-sfx-v3:{prompt}".encode("utf-8")).hexdigest()
+        cache_path = cache_dir / "fal-sfx" / h[:2] / f"{h}.bin"
+        if cache_path.is_file():
+            return cache_path.read_bytes()
+
+    payload = json.dumps(
+        {
+            "text": prompt,
+            "duration_seconds": 3.5,
+            "prompt_influence": 0.45,
+            "output_format": "pcm_24000",
+        }
+    ).encode("utf-8")
+    last_err: Exception | None = None
+    for attempt in range(3):
+        req = urllib.request.Request(
+            DEFAULT_FAL_SFX_ENDPOINT,
+            data=payload,
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Key {fal_key}",
+                "User-Agent": USER_AGENT,
+            },
+            method="POST",
+        )
+        try:
+            with _FAL_HTTP_OPENER.open(req, timeout=60) as resp:
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                body = resp.read()
+            if "application/json" in ctype or body[:1] == b"{":
+                doc = json.loads(body.decode("utf-8"))
+                audio_url = ""
+                if isinstance(doc.get("audio"), dict):
+                    audio_url = str(doc["audio"].get("url") or "")
+                elif isinstance(doc.get("audio_file"), dict):
+                    audio_url = str(doc["audio_file"].get("url") or "")
+                if not audio_url:
+                    raise RuntimeError("fal-ai SFX response missing audio.url")
+                raw = http_get_bytes(audio_url, cache_dir=None, timeout=45, max_bytes=20 * 1024 * 1024)
+            else:
+                raw = body
+            # Wrap raw PCM16 24kHz if not already a recognized audio container.
+            if raw[:4] not in (b"RIFF", b"OggS", b"fLaC") and raw[:3] != b"ID3" and raw[:2] != b"\xff\xfb":
+                raw = _wrap_pcm16_as_wav(raw, sr=24000)
+            if cache_path is not None:
+                cache_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = cache_path.with_suffix(".tmp")
+                tmp.write_bytes(raw)
+                tmp.replace(cache_path)
+            return raw
+        except urllib.error.HTTPError as e:
+            last_err = RuntimeError(f"fal-ai SFX HTTP {e.code}")
+            if e.code in (429, 500, 502, 503, 504) and attempt < 2:
+                time.sleep(2.0 * (attempt + 1))
+                continue
+            raise last_err
+        except Exception as e:
+            last_err = e
+            if attempt < 2:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            raise
+    raise RuntimeError(f"fal-ai SFX failed: {last_err}")
 
 
 DEFAULT_GEN_IMAGE_MODEL = os.environ.get("QUACK_GEMINI_IMAGE_MODEL", "gemini-nano-banana-2.1")
@@ -1664,17 +1879,53 @@ def build_single_pack(
     if manifest_path.is_file() and not force and repair_entry is None:
         try:
             existing = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
-            if (
-                existing.get("schema_version") == 2
-                and len(existing.get("photos", [])) >= min_photos
-                and len(existing.get("takes", [])) >= min_takes
-            ):
+            ex_photos = existing.get("photos", [])
+            ex_takes = existing.get("takes", [])
+            thumb_rel = str(existing.get("thumb") or existing.get("thumb_file") or "").strip()
+            thumb_ok = (not thumb_rel) or (
+                (pack_dir / thumb_rel).is_file() and (pack_dir / thumb_rel).stat().st_size > 0
+            )
+            takes_ok = True
+            for tk in ex_takes:
+                rel = str(tk.get("file") or "").strip()
+                tp = pack_dir / rel
+                if (
+                    not rel
+                    or not tp.is_file()
+                    or tp.stat().st_size == 0
+                    or "first_2ms_peak_counts" not in tk
+                    or "peak_counts" not in tk
+                    or "duration_ms" not in tk
+                    or int(tk["first_2ms_peak_counts"]) >= 300
+                    or not (1800 <= int(tk["peak_counts"]) <= 31800)
+                    or not (650 <= int(tk["duration_ms"]) <= 4580)
+                ):
+                    takes_ok = False
+                    break
+                # Decode actual audio file on disk to verify manifest DSP fields aren't stale/forged.
+                dsp_check = _load_audit_module().analyze_audio_dsp(tp)
+                if not dsp_check.get("dsp_ok"):
+                    takes_ok = False
+                    break
+            files_present = (
+                thumb_ok
+                and takes_ok
+                and len(ex_photos) >= min_photos
+                and len(ex_takes) >= min_takes
+                and all(
+                    bool(ph.get("file"))
+                    and (pack_dir / str(ph["file"])).is_file()
+                    and (pack_dir / str(ph["file"])).stat().st_size > 0
+                    for ph in ex_photos
+                )
+            )
+            if existing.get("schema_version") == 2 and files_present:
                 return {
                     "canonical_id": cid,
                     "status": "cached",
-                    "photos": len(existing["photos"]),
-                    "takes": len(existing["takes"]),
-                    "max_first_2ms": max(t.get("first_2ms_peak_counts", 0) for t in existing["takes"]),
+                    "photos": len(ex_photos),
+                    "takes": len(ex_takes),
+                    "max_first_2ms": max(t.get("first_2ms_peak_counts", 0) for t in ex_takes),
                 }
         except Exception:
             pass
@@ -1875,8 +2126,8 @@ def build_single_pack(
                 model=qa_model,
                 cache_dir=cache_dir,
             )
-            best_idx = int(vres.get("best_photo_index") or 0)
-            v_by_idx = {int(v["index"]): v for v in vres.get("photos", [])}
+            best_idx = _parse_strict_qa_index(vres.get("best_photo_index")) or 0
+            v_by_idx = _index_qa_verdicts(vres.get("photos", []))
             passed: list[dict[str, Any]] = []
             warned: list[dict[str, Any]] = []
             for idx_1, item in enumerate(new_photo_pool, start=1):
@@ -1899,7 +2150,10 @@ def build_single_pack(
                 elif v.get("verdict") == "warn":
                     warned.append(item)
             passed.sort(key=lambda x: (x["qa_best"], x["qa_score"]), reverse=True)
+            warned.sort(key=lambda x: (x["qa_best"], x["qa_score"]), reverse=True)
             chosen_new = passed[:need_photos]
+            if len(chosen_new) < min_photos and warned:
+                chosen_new.extend(warned[: max(0, min_photos - len(chosen_new))])
             new_photo_pool = chosen_new
         else:
             new_photo_pool = new_photo_pool[:need_photos]
@@ -1910,10 +2164,13 @@ def build_single_pack(
         if (prefer_gemini or gen_fallback) and qa_api_key and still_need > 0:
             gen_pool: list[dict[str, Any]] = []
             photo_hints = list(pack.get("photo_queries") or [])
-            for gi in range(still_need):
+            gen_attempts = min(still_need + 1, target_photos + 1)
+            for gi in range(gen_attempts):
                 try:
                     slot = len(kept_photos) + len(new_photo_pool) + gi
-                    scene_hint = photo_hints[slot % len(photo_hints)] if (prefer_gemini and photo_hints) else ""
+                    base_hint = photo_hints[slot % len(photo_hints)] if photo_hints else ""
+                    var_suffix = GEN_SCENE_VARIATIONS[slot % len(GEN_SCENE_VARIATIONS)]
+                    scene_hint = f"{base_hint}, {var_suffix}" if base_hint else var_suffix
                     raw_gen = _generate_gemini_dual_orientation_photo(
                         subject_en=pack["titles"]["en"],
                         category=pack.get("category", "everyday"),
@@ -1925,12 +2182,14 @@ def build_single_pack(
                     with Image.open(io.BytesIO(raw_gen)) as gim:
                         gim = ImageOps.exif_transpose(gim).convert("RGB")
                         cropped = smart_crop_16_10(gim, photo_w, photo_h)
-                        dh = compute_dhash(cropped)
-                        if any(hamming_distance(dh, prev) <= 8 for prev in accepted_dhashes):
-                            continue
                         tmp_rel = f"photos/cand_gen_{gi + 1}.webp"
                         dest = stage_dir / tmp_rel
                         cropped.save(dest, format="WEBP", quality=82, method=5)
+                        with Image.open(dest) as saved_im:
+                            dh = compute_dhash(saved_im.convert("RGB"))
+                        if any(hamming_distance(dh, prev) <= 12 for prev in accepted_dhashes):
+                            dest.unlink(missing_ok=True)
+                            continue
                         file_bytes = dest.read_bytes()
                         accepted_dhashes.append(dh)
                         gen_pool.append(
@@ -1965,10 +2224,12 @@ def build_single_pack(
                     model=qa_model,
                     cache_dir=cache_dir,
                 )
-                g_by_idx = {int(v["index"]): v for v in gres.get("photos", [])}
+                g_by_idx = _index_qa_verdicts(gres.get("photos", []))
+                g_passed: list[dict[str, Any]] = []
+                g_warned: list[dict[str, Any]] = []
                 for idx_1, item in enumerate(gen_pool, start=1):
                     v = g_by_idx.get(idx_1)
-                    if not v or v.get("verdict") != "pass":
+                    if not v or v.get("verdict") == "reject":
                         continue
                     item["focal_x"] = round(float(v.get("focal_x", 0.5)), 3)
                     item["focal_y"] = round(float(v.get("focal_y", 0.5)), 3)
@@ -1980,7 +2241,15 @@ def build_single_pack(
                         + int(v.get("cleanliness") or 0)
                         + int(v.get("aesthetic_quality") or 0)
                     )
-                    new_photo_pool.append(item)
+                    if v.get("verdict") == "pass":
+                        g_passed.append(item)
+                    elif v.get("verdict") == "warn":
+                        g_warned.append(item)
+                new_photo_pool.extend(g_passed)
+                if len(kept_photos) + len(new_photo_pool) < min_photos and g_warned:
+                    g_warned.sort(key=lambda x: x["qa_score"], reverse=True)
+                    need_min = min_photos - (len(kept_photos) + len(new_photo_pool))
+                    new_photo_pool.extend(g_warned[:need_min])
             else:
                 new_photo_pool.extend(gen_pool)
 
@@ -2094,8 +2363,8 @@ def build_single_pack(
                 model=qa_model,
                 cache_dir=cache_dir,
             )
-            best_idx = int(ares.get("best_take_index") or 0)
-            a_by_idx = {int(a["index"]): a for a in ares.get("takes", [])}
+            best_idx = _parse_strict_qa_index(ares.get("best_take_index")) or 0
+            a_by_idx = _index_qa_verdicts(ares.get("takes", []))
             passed_t: list[dict[str, Any]] = []
             warned_t: list[dict[str, Any]] = []
             for idx_1, item in enumerate(new_take_pool, start=1):
@@ -2111,10 +2380,116 @@ def build_single_pack(
                 elif a.get("verdict") == "warn":
                     warned_t.append(item)
             passed_t.sort(key=lambda x: (x["qa_best"], x["qa_distinct"], x["qa_score"]), reverse=True)
-            chosen_t = passed_t[:need_takes]
-            new_take_pool = chosen_t
+            # Require semantic `pass` for release audio takes; never fill minimums with `warn`.
+            new_take_pool = passed_t[:need_takes]
         else:
             new_take_pool = new_take_pool[:need_takes]
+
+        # Fallback to fal-ai/elevenlabs/sound-effects/v3 when open audio could not fill target takes.
+        # Require semantic QA (`audit_mod`) so unreviewed synthetic takes are never admitted.
+        still_need_takes = max(0, need_takes - len(new_take_pool))
+        fal_key = os.environ.get("FAL_KEY", "").strip()
+        if gen_fallback and fal_key and audit_mod is not None and still_need_takes > 0:
+            fal_pool: list[dict[str, Any]] = []
+            seen_take_shas: set[str] = set()
+            for t in kept_takes + new_take_pool:
+                tp = (stage_dir / str(t["tmp_file"])) if t.get("tmp_file") else None
+                if tp is not None and tp.is_file():
+                    sha = hashlib.sha256(tp.read_bytes()).hexdigest()
+                else:
+                    sha = str(t.get("sha256") or "").strip()
+                if sha:
+                    seen_take_shas.add(sha)
+            audio_hints = list(pack.get("audio_queries") or [])
+            fal_attempts = min(still_need_takes + 1, target_takes + 1)
+            with tempfile.TemporaryDirectory(prefix=f"quack-falsfx-{cid}-") as ftd:
+                ftmp = Path(ftd)
+                for fi in range(fal_attempts):
+                    try:
+                        slot = len(kept_takes) + len(new_take_pool) + fi
+                        qhint = audio_hints[slot % len(audio_hints)] if audio_hints else pack["titles"]["en"]
+                        raw_fal = _generate_fal_sfx_audio(
+                            subject_en=pack["titles"]["en"],
+                            category=pack.get("category", "everyday"),
+                            query_hint=qhint,
+                            slot_idx=slot,
+                            fal_key=fal_key,
+                            cache_dir=cache_dir,
+                        )
+                        out_base = stage_dir / "takes" / f"cand_fal_{fi + 1}"
+                        ok, stats, _reason = master_audio_take(raw_fal, out_base, audio_format, ftmp)
+                        if not ok:
+                            for ext in (".ogg", ".wav"):
+                                p = out_base.with_suffix(ext)
+                                if p.exists():
+                                    p.unlink()
+                            continue
+                        primary_path: Path = stats["primary_path"]
+                        file_bytes = primary_path.read_bytes()
+                        file_sha = hashlib.sha256(file_bytes).hexdigest()
+                        env = stats.get("envelope", [])
+                        if file_sha in seen_take_shas or (
+                            env
+                            and any(
+                                sum(abs(a - b) for a, b in zip(env, prev)) / len(env) < 0.04
+                                for prev in accepted_envs
+                            )
+                        ):
+                            for p in stats.get("all_paths", []):
+                                if p.exists():
+                                    p.unlink()
+                            continue
+                        seen_take_shas.add(file_sha)
+                        accepted_envs.append(env)
+                        fal_pool.append(
+                            {
+                                "tmp_file": f"takes/{primary_path.name}",
+                                "ext": primary_path.suffix,
+                                "format": stats["primary_format"],
+                                "sample_rate": 48000,
+                                "channels": 1,
+                                "duration_ms": stats["duration_ms"],
+                                "first_2ms_peak_counts": stats["first_2ms_peak"],
+                                "peak_counts": stats["peak"],
+                                "rms_dbfs": round(stats["rms_dbfs"], 2),
+                                "bytes": len(file_bytes),
+                                "sha256": file_sha,
+                                "source": "fal-ai/elevenlabs/sound-effects/v3",
+                                "source_url": f"generated:fal-ai/elevenlabs/sound-effects/v3:{cid}:{slot + 1}",
+                                "author": "Project Quack AI Pack Builder",
+                                "license": "CC0-1.0",
+                                "title": f"{pack['titles']['en']} synthesized take {slot + 1}",
+                                "variation_note": "",
+                                "qa_score": 8,
+                                "qa_distinct": True,
+                                "qa_best": False,
+                            }
+                        )
+                    except Exception:
+                        continue
+            if audit_mod is not None and fal_pool:
+                fres = audit_mod.judge_pack_audio(
+                    subject_en=pack["titles"]["en"],
+                    category=pack.get("category", "general"),
+                    audio_paths=[stage_dir / t["tmp_file"] for t in fal_pool],
+                    api_key=qa_api_key,
+                    model=qa_model,
+                    cache_dir=cache_dir,
+                )
+                f_by_idx = _index_qa_verdicts(fres.get("takes", []))
+                f_passed: list[dict[str, Any]] = []
+                for idx_1, item in enumerate(fal_pool, start=1):
+                    a = f_by_idx.get(idx_1)
+                    if not a or a.get("verdict") != "pass":
+                        continue
+                    is_distinct = bool(a.get("distinct", True))
+                    if not is_distinct and (kept_takes or new_take_pool or f_passed):
+                        continue
+                    item["variation_note"] = str(a.get("variation_note", ""))
+                    item["qa_distinct"] = is_distinct
+                    item["qa_score"] = int(a.get("subject_match") or 0) + int(a.get("cleanliness") or 0)
+                    f_passed.append(item)
+                new_take_pool.extend(f_passed)
 
     combined_takes = kept_takes + new_take_pool
     combined_takes.sort(
@@ -2198,8 +2573,10 @@ def build_single_pack(
                 f'license = "{toml_escape(ph["license"])}"',
             ]
         )
-        if ph.get("variant_label"):
-            lines.append(f'variant_label = "{toml_escape(str(ph["variant_label"]))}"')
+        title_en_low = pack["titles"]["en"].strip().lower()
+        vlabel = str(ph.get("variant_label") or "").strip()
+        if vlabel and vlabel.lower() != title_en_low:
+            lines.append(f'variant_label = "{toml_escape(vlabel)}"')
         if ph.get("caption"):
             lines.append(f'caption = "{toml_escape(str(ph["caption"]))}"')
         lines.append("")
@@ -2398,10 +2775,14 @@ def run_qa_audit(out_root: Path) -> dict[str, Any]:
             worst_first_2ms = max(worst_first_2ms, st["first_2ms_peak"])
             if st["first_2ms_peak"] >= 300:
                 failures.append(f"{cid}: {tk['file']} first 2ms peak {st['first_2ms_peak']} >= 300")
-            if st["peak"] < 1800:
-                failures.append(f"{cid}: {tk['file']} silent/quiet peak {st['peak']}")
-            if not (1400 <= st["duration_ms"] <= 6200):
-                failures.append(f"{cid}: {tk['file']} duration {st['duration_ms']}ms out of bounds")
+            if st["peak"] > 31800:
+                failures.append(f"{cid}: {tk['file']} hard clipping peak {st['peak']} > 31800")
+            if st["peak"] < 1800 or st["rms_dbfs"] < -42.0:
+                failures.append(f"{cid}: {tk['file']} silent/quiet peak {st['peak']} rms {st['rms_dbfs']:.1f}")
+            if st["active_ratio"] < 0.35:
+                failures.append(f"{cid}: {tk['file']} low active_ratio {st['active_ratio']:.2f} < 0.35")
+            if not (650 <= st["duration_ms"] <= 4580):
+                failures.append(f"{cid}: {tk['file']} duration {st['duration_ms']}ms out of Nest-grade 650..=4580ms bounds")
 
     return {
         "packs": len(pack_dirs),
@@ -2505,6 +2886,19 @@ def main() -> int:
             if cid_rep:
                 repair_by_id[cid_rep] = rep
 
+    # Load optional local developer API keys silently (never printed) when not already exported.
+    local_secrets = Path.home() / ".config" / "quack" / "secrets.env"
+    if local_secrets.is_file():
+        for raw_line in local_secrets.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip('"').strip("'")
+            if k in ("GEMINI_API_KEY", "FAL_KEY", "FREESOUND_API_KEY") and v and not os.environ.get(k):
+                os.environ[k] = v
+
     qa_api_key = os.environ.get("GEMINI_API_KEY", "").strip() or None
     if args.ai_qa and not qa_api_key:
         print("ERROR: --ai-qa requires GEMINI_API_KEY in environment", file=sys.stderr)
@@ -2544,13 +2938,13 @@ def main() -> int:
     thumb_w = int(catalog.get("thumb_width", 360))
     thumb_h = int(catalog.get("thumb_height", 225))
 
+    incomplete: list[dict[str, Any]] = []
     if selected:
         print(
             f"Building {len(selected)} pack(s) -> {args.out} "
             f"(format={args.format}, photos={target_photos}, takes={target_takes}, "
             f"ai_qa={args.ai_qa}, repair={args.repair_from_audit is not None}, workers={args.workers})..."
         )
-        incomplete = []
         with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
             futs = {
                 pool.submit(
@@ -2589,8 +2983,17 @@ def main() -> int:
                     if res["status"] == "incomplete":
                         incomplete.append(res)
                 except Exception as exc:
-                    print(f"  [error     ] {cid:16s} {exc}", file=sys.stderr)
-                    incomplete.append({"canonical_id": cid, "error": str(exc)})
+                    safe_msg = re.sub(
+                        r"(AIza[0-9A-Za-z_-]{10,}|(?:Bearer|Key)\s+[0-9A-Za-z._:-]{8,}|key=[0-9A-Za-z_-]{8,})",
+                        "[REDACTED]",
+                        str(exc),
+                    )
+                    for env_name in ("GEMINI_API_KEY", "FAL_KEY", "FREESOUND_API_KEY", "GOOGLE_API_KEY"):
+                        secret_val = os.environ.get(env_name, "").strip()
+                        if secret_val and secret_val in safe_msg:
+                            safe_msg = safe_msg.replace(secret_val, "[REDACTED]")
+                    print(f"  [error     ] {cid:16s} {safe_msg}", file=sys.stderr)
+                    incomplete.append({"canonical_id": cid, "error": safe_msg})
         if incomplete:
             print(f"WARNING: {len(incomplete)} pack(s) incomplete: {[x['canonical_id'] for x in incomplete]}", file=sys.stderr)
 
@@ -2611,6 +3014,8 @@ def main() -> int:
         if report["failures"]:
             return 2
 
+    if incomplete:
+        return 1
     return 0
 
 

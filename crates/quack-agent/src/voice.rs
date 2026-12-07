@@ -26,7 +26,7 @@ use adk_realtime::gemini::{GeminiLiveBackend, GeminiRealtimeModel};
 use adk_realtime::{BoxedSession, RealtimeModel};
 use async_trait::async_trait;
 use base64::Engine;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -597,6 +597,35 @@ pub trait VoiceSession: Send + Sync {
         _caption: &str,
     ) -> Result<(), String> {
         Ok(())
+    }
+    /// Atomically verify Screen Eyes authorization and enqueue the frame inside the same surface
+    /// lock (on live sessions, after `poll_ready` and before `poll_flush`, holding the WebSocket
+    /// sink lock) so AirPlay Mirroring, Photo Frame, Camera Wall, Sleep, or a committed unpin
+    /// cannot interleave between authorization and frame enqueueing.
+    async fn send_non_personal_screen_frame_guarded(
+        &self,
+        jpeg_bytes: &[u8],
+        caption: &str,
+        authorize_and_enqueue: &(dyn for<'a> Fn(
+            &'a mut (dyn FnMut() -> Result<(), String> + 'a),
+        ) -> Result<bool, String>
+              + Send
+              + Sync),
+    ) -> Result<bool, String> {
+        let mut allowed = false;
+        let ok = {
+            let mut enqueue = || {
+                allowed = true;
+                Ok(())
+            };
+            authorize_and_enqueue(&mut enqueue)?
+        };
+        if !ok || !allowed {
+            return Ok(false);
+        }
+        self.send_non_personal_screen_frame(jpeg_bytes, caption)
+            .await?;
+        Ok(true)
     }
     async fn send_tool_response(&self, call_id: &str, name: &str, response: Value)
     -> Result<(), String>;
@@ -1497,7 +1526,7 @@ impl VoiceSession for TungsteniteGeminiLiveSession {
     }
 
     async fn send_silent_context(&self, text: &str) -> Result<(), String> {
-        let clean = crate::policy::sanitize_text(text.trim(), 512);
+        let clean = crate::policy::sanitize_text(text.trim(), 1024);
         if clean.is_empty() {
             return Ok(());
         }
@@ -1518,15 +1547,30 @@ impl VoiceSession for TungsteniteGeminiLiveSession {
         jpeg_bytes: &[u8],
         caption: &str,
     ) -> Result<(), String> {
-        if jpeg_bytes.len() < 4 || jpeg_bytes.len() > 65_536 {
-            return Err(format!(
-                "screen frame size out of bounds ({} bytes; expected 4..=65536)",
-                jpeg_bytes.len()
-            ));
-        }
-        if jpeg_bytes[0] != 0xFF || jpeg_bytes[1] != 0xD8 {
-            return Err("screen frame must be a valid JPEG".into());
-        }
+        let _ = self
+            .send_non_personal_screen_frame_guarded(
+                jpeg_bytes,
+                caption,
+                &|enqueue: &mut (dyn FnMut() -> Result<(), String> + '_)| {
+                    enqueue()?;
+                    Ok(true)
+                },
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn send_non_personal_screen_frame_guarded(
+        &self,
+        jpeg_bytes: &[u8],
+        caption: &str,
+        authorize_and_enqueue: &(dyn for<'a> Fn(
+            &'a mut (dyn FnMut() -> Result<(), String> + 'a),
+        ) -> Result<bool, String>
+              + Send
+              + Sync),
+    ) -> Result<bool, String> {
+        crate::policy::validate_non_personal_screen_eye_jpeg(jpeg_bytes)?;
         let clean_caption = crate::policy::sanitize_text(caption.trim(), 256);
         let b64 = base64::engine::general_purpose::STANDARD.encode(jpeg_bytes);
         let mut parts = Vec::with_capacity(2);
@@ -1539,7 +1583,7 @@ impl VoiceSession for TungsteniteGeminiLiveSession {
                 "data": b64
             }
         }));
-        self.send_json(&json!({
+        let payload = json!({
             "clientContent": {
                 "turns": [{
                     "role": "user",
@@ -1547,8 +1591,32 @@ impl VoiceSession for TungsteniteGeminiLiveSession {
                 }],
                 "turnComplete": false
             }
-        }))
-        .await
+        })
+        .to_string();
+        let mut sink = self.sink.lock().await;
+        std::future::poll_fn(|cx| std::pin::Pin::new(&mut *sink).poll_ready(cx))
+            .await
+            .map_err(|e| format!("tungstenite ready: {e}"))?;
+        let mut payload_opt = Some(Message::Text(payload.into()));
+        let enqueued = {
+            let sink_ref = &mut *sink;
+            let mut enqueue = || {
+                let msg = payload_opt
+                    .take()
+                    .ok_or_else(|| "screen eye payload already taken".to_string())?;
+                std::pin::Pin::new(&mut *sink_ref)
+                    .start_send(msg)
+                    .map_err(|e| format!("tungstenite start_send: {e}"))
+            };
+            authorize_and_enqueue(&mut enqueue)?
+        };
+        if !enqueued {
+            return Ok(false);
+        }
+        std::future::poll_fn(|cx| std::pin::Pin::new(&mut *sink).poll_flush(cx))
+            .await
+            .map_err(|e| format!("tungstenite flush: {e}"))?;
+        Ok(true)
     }
 
     async fn send_tool_response(
@@ -4184,15 +4252,25 @@ mod tests {
         s.send_silent_context("active_app=sounds | sound=Sound Pack Tractor")
             .await
             .unwrap();
-        // Reject non-JPEG payload cleanly.
+        // Reject non-JPEG and truncated/undecodable JPEG payloads cleanly.
         assert!(
             s.send_non_personal_screen_frame(b"not-a-jpeg", "bad")
                 .await
                 .is_err()
         );
-        // Accept valid JPEG header.
         let fake_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xFF, 0xD9];
-        s.send_non_personal_screen_frame(&fake_jpeg, "Tractor (photo 2/4)")
+        assert!(
+            s.send_non_personal_screen_frame(&fake_jpeg, "truncated")
+                .await
+                .is_err()
+        );
+        // Accept real decodable bounded EXIF-free JPEG.
+        let mut real_jpeg = Vec::new();
+        let img = image::RgbImage::from_pixel(16, 16, image::Rgb([30, 120, 210]));
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut real_jpeg, 70)
+            .encode_image(&img)
+            .unwrap();
+        s.send_non_personal_screen_frame(&real_jpeg, "Tractor (photo 2/4)")
             .await
             .unwrap();
 

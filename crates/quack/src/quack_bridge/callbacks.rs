@@ -125,18 +125,34 @@ impl QuackApplianceController {
             let c = Arc::clone(&controller);
             screen.on_sounds_category_selected(move |category| {
                 c.set_sounds_category(&category);
+                let q = c.sounds_library_query();
+                let cat = q.category.as_deref().unwrap_or("all");
+                c.runtime.ctx.events.record_screen_moment(
+                    "sounds",
+                    format!("Sounds Library filter: category={cat}"),
+                );
             });
         }
         {
             let c = Arc::clone(&controller);
             screen.on_sounds_sort_cycled(move || {
                 c.cycle_sounds_sort();
+                let q = c.sounds_library_query();
+                c.runtime.ctx.events.record_screen_moment(
+                    "sounds",
+                    format!("Sounds Library sort: {}", q.sort.display_label()),
+                );
             });
         }
         {
             let c = Arc::clone(&controller);
             screen.on_sounds_source_cycled(move || {
                 c.cycle_sounds_source();
+                let q = c.sounds_library_query();
+                c.runtime.ctx.events.record_screen_moment(
+                    "sounds",
+                    format!("Sounds Library origin: {}", q.source.display_label()),
+                );
             });
         }
         {

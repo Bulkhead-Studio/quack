@@ -1707,17 +1707,24 @@ impl QuackApplianceController {
     pub(crate) fn set_airplay_mirror_seq(&self, seq: u64) {
         if seq == 0 {
             self.airplay_mirror_seq.store(0, Ordering::Release);
+            // Synchronously update RuntimeContext mirror flag from Core's authoritative owner
+            // (zero Slint-tick lag for Screen Eyes privacy authorization).
+            self.runtime.ctx.set_mirror_surface(false, None);
             self.mark_ui_dirty();
             return;
         }
         self.airplay_mirror_seen_seq.fetch_max(seq, Ordering::AcqRel);
         if seq > self.airplay_mirror_seq.load(Ordering::Acquire) {
+            // Publish sequence and lock Screen Eyes fail-closed BEFORE stopping media/UI.
+            self.airplay_mirror_seq.store(seq, Ordering::Release);
+            self.runtime.ctx.set_mirror_surface(true, None);
             self.stop_local_music();
             self.runtime.ctx.sounds.close();
             self.runtime.ctx.ambient.stop();
             self.runtime.ctx.screensaver.stop();
             let _ = self.stop_youtube_receiver();
-            self.airplay_mirror_seq.store(seq, Ordering::Release);
+        } else {
+            self.runtime.ctx.set_mirror_surface(true, None);
         }
         self.mark_ui_dirty();
     }

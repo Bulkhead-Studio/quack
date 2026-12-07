@@ -109,13 +109,13 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("sounds")
-            .with_description("Sounds & ambient.")
+            .with_description("Sounds, ambient & remix.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["play", "search", "ambient", "remix", "replay", "different", "close", "create"] },
                     "subject": { "type": "string" },
-                    "qualifier": { "type": "string" },
+                    "qualifier": { "type": "string", "description": "Subtype or remix edit." },
                     "category": { "type": "string" },
                     "ambient_bed": { "type": "string" },
                     "sleep_mins": { "type": "integer" },

@@ -1515,6 +1515,14 @@ impl SettingsStore {
         true
     }
 
+    /// Execute `f` against the live `DeviceSettings` while holding `self.inner` so no concurrent
+    /// route or focus-mode change (`sync_observed_active_app`, `set_active_app`, `patch`) can
+    /// interleave before `f` completes. `f` must be synchronous and non-blocking.
+    pub fn with_locked<R>(&self, f: impl FnOnce(&DeviceSettings) -> R) -> R {
+        let guard = self.inner.lock().unwrap();
+        f(&guard.current)
+    }
+
     pub fn undo(&self) -> Result<DeviceSettings, String> {
         self.undo_with_maintenance_access(true)
     }

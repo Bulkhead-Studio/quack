@@ -13,8 +13,8 @@
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-SRC_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/quack/sound-packs-v2.5"
-VERSION="v2.5"
+SRC_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/quack/sound-packs-v3.0"
+VERSION="v3.0"
 OUT_DIR="$ROOT/out/sound-packs"
 
 usage() {
@@ -22,8 +22,8 @@ usage() {
 usage: build-sound-packs-tar.sh [options]
 
   --src DIR       Source directory containing <pack_id>/pack.toml packs
-                  (default: ${XDG_DATA_HOME:-$HOME/.local/share}/quack/sound-packs-v2.5)
-  --version VER   Release version string, e.g. v2.5 (default: v2.5)
+                  (default: ${XDG_DATA_HOME:-$HOME/.local/share}/quack/sound-packs-v3.0)
+  --version VER   Release version string, e.g. v3.0 (default: v3.0)
   --out DIR       Output directory for .tar and .tar.sha256 (default: out/sound-packs)
   -h, --help      Show this help
 EOF
@@ -79,9 +79,9 @@ if [ ! -d "$SRC_DIR" ] || [ -L "$SRC_DIR" ]; then
     exit 1
 fi
 
-SRC_DIR=$(realpath -es -- "$SRC_DIR")
+SRC_DIR=$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).resolve(strict=True))' "$SRC_DIR")
 mkdir -p "$OUT_DIR"
-OUT_DIR=$(realpath -es -- "$OUT_DIR")
+OUT_DIR=$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).resolve(strict=True))' "$OUT_DIR")
 
 TAR_NAME="quack-sound-packs-${VERSION}.tar"
 OUT_TAR="$OUT_DIR/$TAR_NAME"
@@ -124,6 +124,9 @@ if not top_entries:
 
 for entry in top_entries:
     name = entry.name
+    if name == ".cache" and entry.is_dir() and not entry.is_symlink():
+        # Skip the builder's download/QA cache directory so `--src` can point directly at `--out`.
+        continue
     if name.startswith("."):
         errors.append(f"hidden top-level entry forbidden: {name}")
         continue
@@ -165,6 +168,30 @@ for entry in top_entries:
     if manifest.get("generated") is True:
         errors.append(f"{name}/pack.toml: stock release pack must not set generated = true")
 
+    def is_safe_rel_pack_path(rel: str) -> bool:
+        if not rel or rel.startswith("/") or rel.startswith("\\") or "\\" in rel:
+            return False
+        if any(part in ("", ".", "..") for part in rel.split("/")):
+            return False
+        p = pathlib.Path(rel)
+        if p.is_absolute():
+            return False
+        return True
+
+    thumb_rel = str(manifest.get("thumb") or manifest.get("thumb_file") or "").strip()
+    if thumb_rel:
+        if not is_safe_rel_pack_path(thumb_rel):
+            errors.append(f"{name}/pack.toml: nonportable thumb path (must be relative inside pack dir): {thumb_rel}")
+        else:
+            thumb_target = (entry / thumb_rel).resolve()
+            try:
+                thumb_target.relative_to(entry.resolve())
+            except ValueError:
+                errors.append(f"{name}/pack.toml: thumb escapes pack dir: {thumb_rel}")
+            else:
+                if not thumb_target.is_file() or thumb_target.stat().st_size == 0:
+                    errors.append(f"{name}/pack.toml: referenced thumb missing or empty on disk: {thumb_rel}")
+
     photos = manifest.get("photos") or manifest.get("images") or []
     takes = manifest.get("takes") or []
     if not photos:
@@ -180,6 +207,8 @@ for entry in top_entries:
             rel_file = str(item.get("file") or item.get("path") or "").strip()
             if not rel_file:
                 errors.append(f"{name}/pack.toml: {kind} entry missing file path")
+            elif not is_safe_rel_pack_path(rel_file):
+                errors.append(f"{name}/pack.toml: nonportable {kind} path (must be relative inside pack dir): {rel_file}")
             else:
                 target = (entry / rel_file).resolve()
                 try:
@@ -255,23 +284,62 @@ attribution_path.write_text("\n".join(lines), encoding="utf-8")
 pack_list_path.write_text("\n".join(pack_ids) + "\n", encoding="utf-8")
 PY
 
-mapfile -t PACK_IDS < "$PACK_LIST_FILE"
-PACK_COUNT=${#PACK_IDS[@]}
+PACK_COUNT=$(wc -l < "$PACK_LIST_FILE" | tr -d '[:space:]')
 
 TMP_TAR="$OUT_DIR/.${TAR_NAME}.tmp.$$"
 rm -f "$TMP_TAR"
 
-LC_ALL=C tar \
-    --format=gnu \
-    --owner=0 \
-    --group=0 \
-    --numeric-owner \
-    --mode='u+rwX,go+rX,go-w' \
-    --sort=name \
-    --mtime='UTC 2026-01-01' \
-    -cf "$TMP_TAR" \
-    -C "$TMP_META" ATTRIBUTION.md \
-    -C "$SRC_DIR" "${PACK_IDS[@]}"
+# Build a deterministic GNU-format plain uncompressed tar directly in Python so the
+# output is byte-identical across macOS (BSD tar) and Linux (GNU tar).
+python3 - "$TMP_TAR" "$TMP_META/ATTRIBUTION.md" "$SRC_DIR" "$PACK_LIST_FILE" <<'PY'
+from __future__ import annotations
+
+import os
+import pathlib
+import sys
+import tarfile
+
+tmp_tar = pathlib.Path(sys.argv[1])
+attribution_path = pathlib.Path(sys.argv[2])
+src_dir = pathlib.Path(sys.argv[3])
+pack_list_path = pathlib.Path(sys.argv[4])
+
+FIXED_MTIME = 1767225600  # 2026-01-01T00:00:00Z
+pack_ids = [line.strip() for line in pack_list_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+def add_deterministic(tf: tarfile.TarFile, disk_path: pathlib.Path, arcname: str) -> None:
+    st = os.lstat(disk_path)
+    if os.path.islink(disk_path):
+        sys.exit(f"error: refusing to archive symlink: {disk_path}")
+    ti = tarfile.TarInfo(name=arcname)
+    ti.uid = 0
+    ti.gid = 0
+    ti.uname = ""
+    ti.gname = ""
+    ti.mtime = FIXED_MTIME
+    if os.path.isdir(disk_path):
+        ti.type = tarfile.DIRTYPE
+        ti.mode = 0o755
+        ti.size = 0
+        tf.addfile(ti)
+        for child in sorted(disk_path.iterdir(), key=lambda p: p.name):
+            if child.name.startswith("."):
+                continue
+            add_deterministic(tf, child, f"{arcname}/{child.name}")
+    elif os.path.isfile(disk_path):
+        ti.type = tarfile.REGTYPE
+        ti.mode = 0o644
+        ti.size = st.st_size
+        with disk_path.open("rb") as fh:
+            tf.addfile(ti, fh)
+    else:
+        sys.exit(f"error: refusing to archive non-regular file: {disk_path}")
+
+with tarfile.open(tmp_tar, "w:", format=tarfile.GNU_FORMAT) as tf:
+    add_deterministic(tf, attribution_path, "ATTRIBUTION.md")
+    for pack_id in sorted(pack_ids):
+        add_deterministic(tf, src_dir / pack_id, pack_id)
+PY
 
 # Verify archive integrity, zero symlinks, zero '..' or hidden paths, and exact pack count.
 python3 - "$TMP_TAR" "$PACK_COUNT" <<'PY'
@@ -321,10 +389,29 @@ print(f"verified: {entry_count} tar entries, {len(seen_pack_tomls)} packs, ATTRI
 PY
 
 mv -f "$TMP_TAR" "$OUT_TAR"
-(cd "$OUT_DIR" && sha256sum "$TAR_NAME" > "${TAR_NAME}.sha256")
+python3 - "$OUT_TAR" "$OUT_SHA" "$TAR_NAME" <<'PY'
+from __future__ import annotations
+
+import hashlib
+import pathlib
+import sys
+
+tar_path = pathlib.Path(sys.argv[1])
+sha_path = pathlib.Path(sys.argv[2])
+tar_name = sys.argv[3]
+
+h = hashlib.sha256()
+with tar_path.open("rb") as fh:
+    while True:
+        chunk = fh.read(1024 * 1024)
+        if not chunk:
+            break
+        h.update(chunk)
+sha_path.write_text(f"{h.hexdigest()}  {tar_name}\n", encoding="utf-8")
+PY
 
 SHA256=$(awk '{print $1}' "$OUT_SHA")
-SIZE_BYTES=$(stat -c '%s' "$OUT_TAR")
+SIZE_BYTES=$(python3 -c "import os, sys; print(os.path.getsize(sys.argv[1]))" "$OUT_TAR")
 SIZE_MIB=$(python3 -c "print(f'{int($SIZE_BYTES) / (1024 * 1024):.2f}')")
 
 cat <<EOF

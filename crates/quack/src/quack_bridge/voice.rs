@@ -1058,6 +1058,40 @@ impl QuackApplianceController {
             timer.mark_ws_ready();
             runtime.ctx.sessions.mark_connected();
 
+            // Subscribe and push initial resumed silent context + Screen Eyes BEFORE spawning
+            // audio uplink so the provider receives current screen state ahead of user speech.
+            let mut job_rx = runtime.ctx.jobs.subscribe();
+            let mut event_rx = runtime.ctx.events.subscribe();
+            let initial_context = runtime.live_screen_context_delta();
+            let mut last_pushed_context = if timer.trace.resumed {
+                if !initial_context.is_empty() {
+                    match session.send_silent_context(&initial_context).await {
+                        Ok(()) => initial_context,
+                        Err(err) => {
+                            log::debug!(
+                                event = "quack_voice_resumed_context_error",
+                                turn_id = turn_id;
+                                "resumed silent_context push failed: {err}"
+                            );
+                            String::new()
+                        }
+                    }
+                } else {
+                    String::new()
+                }
+            } else {
+                initial_context
+            };
+            let mut last_pushed_visual_key: Option<(String, usize, String)> = None;
+            let mut pending_screen_sync = false;
+            maybe_push_non_personal_screen_eye(
+                &runtime,
+                &packs_dir_for_eyes,
+                session.as_ref(),
+                &mut last_pushed_visual_key,
+            )
+            .await;
+
             // Gate audio uplink on `setupComplete` (`SessionReady` or first non-error server
             // event for mocks), then coalesce queued one-shot connect backlog into bursts up to
             // `LIVE_VOICE_MAX_BURST_BYTES` (500 ms), while pacing post-`local_barge_in` pre-roll
@@ -1132,19 +1166,6 @@ impl QuackApplianceController {
                     }
                 }
             });
-
-            let mut job_rx = runtime.ctx.jobs.subscribe();
-            let mut event_rx = runtime.ctx.events.subscribe();
-            let mut last_pushed_context = runtime.live_screen_context_delta();
-            let mut last_pushed_visual_key: Option<(String, usize, String)> = None;
-            let mut pending_screen_sync = false;
-            maybe_push_non_personal_screen_eye(
-                &runtime,
-                &packs_dir_for_eyes,
-                session.as_ref(),
-                &mut last_pushed_visual_key,
-            )
-            .await;
 
             let (tool_start_tx, mut tool_start_rx) =
                 tokio::sync::mpsc::unbounded_channel::<StartedToolCall>();
@@ -1277,12 +1298,18 @@ impl QuackApplianceController {
             'live: loop {
                 // Flush any ScreenChanged context/Screen-Eye updates that arrived while a tool
                 // was in flight or TTS was speaking as soon as the session becomes eligible.
-                if pending_screen_sync && in_flight_tools.is_empty() && !speaking_notified {
+                // Also flush immediately after tool completion while a Sound Pack is queued so
+                // the model sees the new visual frame & state before speaking/follow-up.
+                if pending_screen_sync
+                    && in_flight_tools.is_empty()
+                    && (!speaking_notified || pending_sound.is_some())
+                {
                     pending_screen_sync = false;
                     let delta = runtime.live_screen_context_delta();
                     if delta != last_pushed_context {
-                        last_pushed_context = delta.clone();
-                        let _ = session.send_silent_context(&delta).await;
+                        if session.send_silent_context(&delta).await.is_ok() {
+                            last_pushed_context = delta;
+                        }
                     }
                     maybe_push_non_personal_screen_eye(
                         &runtime,
@@ -1310,6 +1337,23 @@ impl QuackApplianceController {
                 macro_rules! flush_pending_tool_responses {
                     () => {
                         if !pending_tool_responses.is_empty() {
+                            // Always sync screen state & non-personal visual BEFORE sending tool
+                            // responses (covers normal completion, Sound Packs, Canvas, Weather,
+                            // and ToolCallCancelled settlement uniformly).
+                            pending_screen_sync = false;
+                            let delta = runtime.live_screen_context_delta();
+                            if delta != last_pushed_context
+                                && session.send_silent_context(&delta).await.is_ok()
+                            {
+                                last_pushed_context = delta;
+                            }
+                            maybe_push_non_personal_screen_eye(
+                                &runtime,
+                                &packs_dir_for_eyes,
+                                session.as_ref(),
+                                &mut last_pushed_visual_key,
+                            )
+                            .await;
                             let batch = std::mem::take(&mut pending_tool_responses);
                             if let Err(err) = session.send_tool_response_batch(batch).await {
                                 log::warn!(event = "quack_voice_tool_response_error", turn_id = turn_id;
@@ -1749,9 +1793,10 @@ impl QuackApplianceController {
                             if in_flight_tools.is_empty() && !speaking_notified {
                                 pending_screen_sync = false;
                                 let delta = runtime.live_screen_context_delta();
-                                if delta != last_pushed_context {
-                                    last_pushed_context = delta.clone();
-                                    let _ = session.send_silent_context(&delta).await;
+                                if delta != last_pushed_context
+                                    && session.send_silent_context(&delta).await.is_ok()
+                                {
+                                    last_pushed_context = delta;
                                 }
                                 maybe_push_non_personal_screen_eye(
                                     &runtime,
@@ -2982,6 +3027,22 @@ impl QuackApplianceController {
                                     tool.handle.abort();
                                 }
                             }
+                            // Sync any screen state / Screen Eyes updates BEFORE cancellation
+                            // settlement flushes staged sibling tool responses onto the wire.
+                            let delta = runtime.live_screen_context_delta();
+                            if delta != last_pushed_context
+                                && session.send_silent_context(&delta).await.is_ok()
+                            {
+                                last_pushed_context = delta;
+                                pending_screen_sync = false;
+                            }
+                            maybe_push_non_personal_screen_eye(
+                                &runtime,
+                                &packs_dir_for_eyes,
+                                session.as_ref(),
+                                &mut last_pushed_visual_key,
+                            )
+                            .await;
                             if let Err(err) = session.settle_tool_call_batch(&ids).await {
                                 log::warn!(
                                     event = "quack_voice_tool_cancel_settle_error",
@@ -4150,91 +4211,312 @@ fn encode_non_personal_screen_jpeg_bytes(raw_bytes: &[u8]) -> Option<Vec<u8>> {
     (buf.len() >= 4 && buf.len() <= 65_536 && buf[0] == 0xFF && buf[1] == 0xD8).then_some(buf)
 }
 
-/// Push a non-personal Sound Pack artwork frame (`turnComplete: false`) into an active voice
-/// session when allowed by `policy::is_non_personal_screen_frame_allowed` + single-descriptor
-/// `open_validated_non_personal_visual`.
+/// Composite up to 4 validated non-personal Sound Library thumbnails (each opened via
+/// `open_validated_non_personal_visual` under `packs_dir`) into a compact `384x240` 2x2
+/// EXIF-free JPEG (`<= 64 KB`) for Sounds Library Screen Eyes, returning `(jpeg, included_titles)`
+/// so the caption strictly reflects only the thumbnails actually composited into the JPEG.
+fn encode_sounds_library_grid_jpeg(raw_images: &[(Vec<u8>, String)]) -> Option<(Vec<u8>, Vec<String>)> {
+    use image::codecs::jpeg::JpegEncoder;
+    use image::imageops::{self, FilterType};
+
+    if raw_images.is_empty() {
+        return None;
+    }
+    let mut canvas = image::RgbImage::from_pixel(384, 240, image::Rgb([16, 18, 24]));
+    let cells = [(0u32, 0u32), (192, 0), (0, 120), (192, 120)];
+    let mut included_titles: Vec<String> = Vec::new();
+    for (raw, title) in raw_images {
+        if included_titles.len() >= cells.len() {
+            break;
+        }
+        if quack_agent::sounds_pipeline::check_image_header_bounds(raw, "screen eye grid").is_err()
+        {
+            continue;
+        }
+        let Ok(img) = image::load_from_memory(raw) else {
+            continue;
+        };
+        let (ox, oy) = cells[included_titles.len()];
+        let tile = img.resize_to_fill(192, 120, FilterType::Triangle).to_rgb8();
+        imageops::overlay(&mut canvas, &tile, i64::from(ox), i64::from(oy));
+        included_titles.push(title.clone());
+    }
+    if included_titles.is_empty() {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(16_384);
+    let mut enc = JpegEncoder::new_with_quality(&mut buf, 70);
+    enc.encode_image(&canvas).ok()?;
+    quack_agent::policy::validate_non_personal_screen_eye_jpeg(&buf)
+        .ok()
+        .map(|_| (buf, included_titles))
+}
+
+/// Push a strictly non-personal Screen Eyes frame (`turnComplete: false`, `<= 384x240`, `<= 64 KB`)
+/// into an active voice session for:
+/// 1. Active Sound Pack full-bleed artwork (via `open_validated_non_personal_visual`), or
+/// 2. Sounds Library 2x2 visible pack thumbnail strip (each `img.path` validated 1:1 under `packs_dir`).
 ///
-/// Personal Photo Frame slides, iCloud albums, user uploads, unattributed images, and Camera
-/// Wall feeds are structurally blocked fail-closed and NEVER encoded or transmitted.
+/// Personal Photo Frame slides, iCloud albums, user uploads, custom character artwork, unattributed
+/// images, AirPlay screen mirroring, Sleep Focus Mode, and Camera Wall feeds are structurally
+/// blocked fail-closed both before decoding and inside the wire sink lock immediately before send.
 async fn maybe_push_non_personal_screen_eye(
     runtime: &QuackRuntime,
     packs_dir: &Path,
     session: &dyn VoiceSession,
     last_pushed_key: &mut Option<(String, usize, String)>,
 ) {
-    let settings = runtime.ctx.settings.get();
-    if runtime.ctx.screensaver.status_json(&settings)["active"] == true {
+    let (auth_gen, allowed, active_app) = runtime.ctx.screen_eye_surface_authorization();
+    if !allowed {
+        log::debug!(
+            event = "quack_screen_eye_blocked_surface",
+            active_app = active_app.as_str();
+            "Screen Eyes fail-closed: personal, mirroring, camera, or sleep surface"
+        );
         return;
     }
-    let active_app = settings.active_app;
-    let Some(pres) = runtime.ctx.sounds.active() else {
-        return;
-    };
-    let raw_path = pres.visual_path.trim();
-    if raw_path.is_empty() {
-        return;
-    }
-    let candidate_path = {
-        let p = PathBuf::from(raw_path);
-        if p.is_absolute() {
-            p
-        } else {
-            packs_dir.join(p)
+
+    // Priority 1: Active full-bleed Sound Pack artwork.
+    if let Some(pres) = runtime.ctx.sounds.active() {
+        let raw_path = pres.visual_path.trim();
+        if raw_path.is_empty() {
+            return;
         }
-    };
-    // Use the exact per-image provenance snapshotted onto `ActiveSoundPresentation` at commit time
-    // alongside `pres.visual_path` (never look up provenance by index from a mutable catalog, and
-    // never fabricate provenance from `pres.generated`, so unattributed images fail closed).
-    let provenance: Option<String> = pres.image_provenance.clone();
-    if !quack_agent::policy::is_non_personal_screen_frame_allowed(
-        &active_app,
-        packs_dir,
-        &candidate_path,
-        provenance.as_deref(),
-    ) {
+        let candidate_path = {
+            let p = PathBuf::from(raw_path);
+            if p.is_absolute() {
+                p
+            } else {
+                packs_dir.join(p)
+            }
+        };
+        // Use the exact per-image provenance snapshotted onto `ActiveSoundPresentation` at commit time
+        // alongside `pres.visual_path` (never look up provenance by index from a mutable catalog, and
+        // never fabricate provenance from `pres.generated`, so unattributed images fail closed).
+        let provenance: Option<String> = pres.image_provenance.clone();
+        if !quack_agent::policy::is_non_personal_screen_frame_allowed(
+            &active_app,
+            packs_dir,
+            &candidate_path,
+            provenance.as_deref(),
+        ) {
+            log::debug!(
+                event = "quack_screen_eye_denied",
+                pack_id = pres.pack_id.as_str(),
+                provenance = provenance.as_deref().unwrap_or("missing");
+                "Screen Eyes blocked Sound Pack frame by provenance/path privacy lock"
+            );
+            return;
+        }
+        let key = (
+            pres.pack_id.clone(),
+            pres.image_index,
+            candidate_path.to_string_lossy().to_string(),
+        );
+        if last_pushed_key.as_ref() == Some(&key) {
+            return;
+        }
+        let packs_root = packs_dir.to_path_buf();
+        let path_for_decode = candidate_path.clone();
+        let prov_for_decode = provenance.clone();
+        let Ok(Some(jpeg)) = tokio::task::spawn_blocking(move || {
+            let (_canon, raw_bytes) = quack_agent::policy::open_validated_non_personal_visual(
+                &packs_root,
+                &path_for_decode,
+                prov_for_decode.as_deref(),
+                12 * 1024 * 1024,
+            )
+            .ok()?;
+            let encoded = encode_non_personal_screen_jpeg_bytes(&raw_bytes)?;
+            quack_agent::policy::validate_non_personal_screen_eye_jpeg(&encoded)
+                .ok()
+                .map(|_| encoded)
+        })
+        .await
+        else {
+            log::debug!(
+                event = "quack_screen_eye_decode_skipped",
+                pack_id = pres.pack_id.as_str();
+                "Screen Eyes failed to open or encode validated Sound Pack frame"
+            );
+            return;
+        };
+        // Revalidate authoritative surface token & active pack INSIDE the wire sink lock so a
+        // mid-decode or mid-lock transition to Photo Frame, Camera Wall, Mirroring, or Sleep never leaks.
+        let expected_pack_id = pres.pack_id.clone();
+        let expected_image_index = pres.image_index;
+        let authorize_and_enqueue =
+            |enqueue: &mut (dyn FnMut() -> Result<(), String> + '_)| {
+                runtime.ctx.authorize_and_enqueue_screen_eye(
+                    &auth_gen,
+                    None,
+                    Some((expected_pack_id.as_str(), expected_image_index)),
+                    None,
+                    enqueue,
+                )
+            };
+        let safe_title = quack_agent::policy::redact_live_context_text(&pres.title, 64);
+        let mut caption = format!(
+            "Sound Pack {safe_title} (photo {}/{})",
+            pres.image_index + 1,
+            pres.image_count.max(1)
+        );
+        if let Some(v) = pres
+            .variant_label
+            .as_deref()
+            .map(|raw| quack_agent::policy::redact_live_context_text(raw, 48))
+            .filter(|v| !v.is_empty())
+        {
+            caption.push_str(&format!(" — {v}"));
+        }
+        match session
+            .send_non_personal_screen_frame_guarded(&jpeg, &caption, &authorize_and_enqueue)
+            .await
+        {
+            Ok(true) => {
+                log::debug!(
+                    event = "quack_screen_eye_sent",
+                    surface = "sound_pack",
+                    pack_id = pres.pack_id.as_str(),
+                    bytes = jpeg.len();
+                    "Screen Eyes pushed non-personal Sound Pack frame"
+                );
+                *last_pushed_key = Some(key);
+            }
+            Ok(false) => {
+                log::debug!(
+                    event = "quack_screen_eye_aborted_transition",
+                    surface = "sound_pack";
+                    "Screen Eyes aborted Sound Pack frame due to concurrent surface transition"
+                );
+            }
+            Err(err) => {
+                log::debug!(
+                    event = "quack_screen_eye_send_error",
+                    surface = "sound_pack";
+                    "Screen Eyes send failed: {err}"
+                );
+            }
+        }
         return;
     }
-    let key = (
-        pres.pack_id.clone(),
-        pres.image_index,
-        candidate_path.to_string_lossy().to_string(),
-    );
-    if last_pushed_key.as_ref() == Some(&key) {
-        return;
-    }
-    let packs_root = packs_dir.to_path_buf();
-    let path_for_decode = candidate_path.clone();
-    let prov_for_decode = provenance.clone();
-    let Ok(Some(jpeg)) = tokio::task::spawn_blocking(move || {
-        let (_canon, raw_bytes) = quack_agent::policy::open_validated_non_personal_visual(
-            &packs_root,
-            &path_for_decode,
-            prov_for_decode.as_deref(),
-            12 * 1024 * 1024,
-        )
-        .ok()?;
-        encode_non_personal_screen_jpeg_bytes(&raw_bytes)
-    })
-    .await
-    else {
-        return;
-    };
-    let safe_title = quack_agent::policy::redact_live_context_text(&pres.title, 64);
-    let mut caption = format!(
-        "Sound Pack {safe_title} (photo {}/{})",
-        pres.image_index + 1,
-        pres.image_count.max(1)
-    );
-    if let Some(v) = pres
-        .variant_label
-        .as_deref()
-        .map(|raw| quack_agent::policy::redact_live_context_text(raw, 48))
-        .filter(|v| !v.is_empty())
-    {
-        caption.push_str(&format!(" — {v}"));
-    }
-    if session.send_non_personal_screen_frame(&jpeg, &caption).await.is_ok() {
-        *last_pushed_key = Some(key);
+
+    // Priority 2: Sounds Library grid — 2x2 validated non-personal thumbnail preview.
+    if active_app == "sounds" {
+        let surface = runtime.ctx.live_surface_state();
+        let cur_packs_rev = runtime.ctx.sounds.packs_revision();
+        let mut target_ids = if surface.sounds_library_filter.is_some() {
+            // Fail closed if the catalog changed (e.g. unpinning the last Pinned pack or deleting
+            // a pack) before the UI driver refreshed `sounds_library_visible_ids`.
+            if surface.sounds_library_packs_revision != Some(cur_packs_rev) {
+                return;
+            }
+            // Preserve a known-empty filter result ("No sounds in this filter"): never substitute
+            // unfiltered packs when the active library filter returned zero matches.
+            surface.sounds_library_visible_ids
+        } else {
+            runtime
+                .ctx
+                .sounds
+                .list_packs()
+                .into_iter()
+                .take(4)
+                .map(|p| p.id)
+                .collect()
+        };
+        target_ids.truncate(4);
+        if target_ids.is_empty() {
+            return;
+        }
+        let filter_key = surface
+            .sounds_library_filter
+            .clone()
+            .unwrap_or_else(|| "all".to_string());
+        let key = (
+            "sounds-library".to_string(),
+            target_ids.len(),
+            format!("{filter_key}:{}", target_ids.join(",")),
+        );
+        if last_pushed_key.as_ref() == Some(&key) {
+            return;
+        }
+        let mut candidates: Vec<(PathBuf, Option<String>, String)> = Vec::new();
+        for pid in &target_ids {
+            if let Some(pack) = runtime.ctx.sounds.get_pack(pid)
+                && let Some(img) = pack.images.first()
+            {
+                // Open strictly `img.path` (never a separate `thumb_path`) so provenance is
+                // bound 1:1 to the exact file opened; `encode_sounds_library_grid_jpeg` downscales.
+                let p = PathBuf::from(&img.path);
+                let full = if p.is_absolute() { p } else { packs_dir.join(p) };
+                let safe_title = quack_agent::policy::redact_live_context_text(&pack.title, 32);
+                candidates.push((full, img.provenance.clone(), safe_title));
+            }
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        let packs_root = packs_dir.to_path_buf();
+        let Ok(Some((jpeg, included_titles))) = tokio::task::spawn_blocking(move || {
+            let mut raw_imgs: Vec<(Vec<u8>, String)> = Vec::new();
+            for (path, prov, title) in candidates {
+                if let Ok((_canon, bytes)) = quack_agent::policy::open_validated_non_personal_visual(
+                    &packs_root,
+                    &path,
+                    prov.as_deref(),
+                    4 * 1024 * 1024,
+                ) {
+                    raw_imgs.push((bytes, title));
+                }
+            }
+            encode_sounds_library_grid_jpeg(&raw_imgs)
+        })
+        .await
+        else {
+            return;
+        };
+        let authorize_and_enqueue =
+            |enqueue: &mut (dyn FnMut() -> Result<(), String> + '_)| {
+                runtime.ctx.authorize_and_enqueue_screen_eye(
+                    &auth_gen,
+                    Some("sounds"),
+                    None,
+                    Some(target_ids.as_slice()),
+                    enqueue,
+                )
+            };
+        let caption = format!(
+            "Sounds Library grid ({filter_key}): {}",
+            included_titles.join(", ")
+        );
+        match session
+            .send_non_personal_screen_frame_guarded(&jpeg, &caption, &authorize_and_enqueue)
+            .await
+        {
+            Ok(true) => {
+                log::debug!(
+                    event = "quack_screen_eye_sent",
+                    surface = "sounds_library",
+                    bytes = jpeg.len();
+                    "Screen Eyes pushed Sounds Library grid thumbnail frame"
+                );
+                *last_pushed_key = Some(key);
+            }
+            Ok(false) => {
+                log::debug!(
+                    event = "quack_screen_eye_aborted_transition",
+                    surface = "sounds_library";
+                    "Screen Eyes aborted Sounds Library frame due to concurrent surface transition"
+                );
+            }
+            Err(err) => {
+                log::debug!(
+                    event = "quack_screen_eye_send_error",
+                    surface = "sounds_library";
+                    "Screen Eyes Sounds Library send failed: {err}"
+                );
+            }
+        }
     }
 }
 
@@ -8016,6 +8298,131 @@ mod capture_tests {
             1,
             "unattributed photo inside packs_dir must fail closed with 0 screen-eye frames"
         );
+
+        // 5. Scope B: Sounds Library grid (populated vs known-empty filter) + real active WPE Canvas
+        // positive push + strict fail-closed negative controls (stale round, mirror overlay,
+        // Camera Wall, Sleep Focus Mode).
+        let _ = rt.ctx.sounds.close();
+        rt.ctx.settings.sync_observed_active_app("sounds");
+        rt.ctx
+            .set_sounds_library_surface("category=animals, source=all, sort=latest", vec!["duck".into()]);
+        last_key = None;
+        tokio_rt.block_on(maybe_push_non_personal_screen_eye(
+            &rt,
+            &packs_dir,
+            &session,
+            &mut last_key,
+        ));
+        assert_eq!(
+            session.frames.lock().unwrap().len(),
+            2,
+            "Sounds Library grid must emit a validated non-personal 2x2 thumbnail frame"
+        );
+        assert!(session.frames.lock().unwrap()[1].1.contains("Sounds Library grid"));
+
+        // Known-empty filter MUST emit 0 frames (never substitute unfiltered packs).
+        rt.ctx
+            .set_sounds_library_surface("category=fantasy, source=custom, sort=latest", vec![]);
+        last_key = None;
+        tokio_rt.block_on(maybe_push_non_personal_screen_eye(
+            &rt,
+            &packs_dir,
+            &session,
+            &mut last_key,
+        ));
+        assert_eq!(
+            session.frames.lock().unwrap().len(),
+            2,
+            "empty Sounds Library filter must not fall back to unfiltered packs"
+        );
+
+        // Mirror overlay MUST fail closed EVEN WHILE active_app still says "sounds"!
+        rt.ctx
+            .set_sounds_library_surface("category=animals, source=all, sort=latest", vec!["duck".into()]);
+        rt.ctx.set_mirror_surface(true, Some("Living Room iPad"));
+        assert!(!rt.ctx.screen_eye_surface_authorization().1);
+        last_key = None;
+        tokio_rt.block_on(maybe_push_non_personal_screen_eye(
+            &rt,
+            &packs_dir,
+            &session,
+            &mut last_key,
+        ));
+        assert_eq!(
+            session.frames.lock().unwrap().len(),
+            2,
+            "active AirPlay Mirroring overlay must fail closed even when active_app is sounds"
+        );
+        // `set_mirror_source` updates label without clearing `mirror_active`.
+        rt.ctx.set_mirror_source(Some("Office Mac"));
+        assert!(!rt.ctx.screen_eye_surface_authorization().1);
+        rt.ctx.set_mirror_surface(false, None);
+
+        // Stale Sounds Library visible IDs after catalog revision change (e.g. unpinning the last
+        // Pinned pack before the next UI tick) must fail closed with 0 frames.
+        rt.ctx.set_sounds_library_surface("category=all, source=pinned, sort=recent", vec!["dog".into()]);
+        rt.ctx.sounds.remove_pack("dog");
+        last_key = None;
+        tokio_rt.block_on(maybe_push_non_personal_screen_eye(
+            &rt,
+            &packs_dir,
+            &session,
+            &mut last_key,
+        ));
+        assert_eq!(
+            session.frames.lock().unwrap().len(),
+            2,
+            "stale Sounds Library visible IDs after catalog revision change must fail closed"
+        );
+
+        // Camera Wall active_app and Sleep Focus Mode MUST fail closed with 0 frames.
+        rt.ctx.settings.sync_observed_active_app("cameras");
+        last_key = None;
+        tokio_rt.block_on(maybe_push_non_personal_screen_eye(
+            &rt,
+            &packs_dir,
+            &session,
+            &mut last_key,
+        ));
+        assert_eq!(
+            session.frames.lock().unwrap().len(),
+            2,
+            "Camera Wall must be fail-closed with 0 screen-eye frames"
+        );
+        rt.ctx.settings.sync_observed_active_app("sounds");
+        let _ = rt.ctx.settings.patch(quack_agent::state::SettingsPatch {
+            focus_mode: Some(quack_agent::state::FocusMode::Sleep),
+            ..Default::default()
+        });
+        last_key = None;
+        tokio_rt.block_on(maybe_push_non_personal_screen_eye(
+            &rt,
+            &packs_dir,
+            &session,
+            &mut last_key,
+        ));
+        assert_eq!(
+            session.frames.lock().unwrap().len(),
+            2,
+            "Sleep Focus Mode must fail closed with 0 screen-eye frames"
+        );
+    }
+
+    #[test]
+    fn ui_sync_maps_cameras_photos_mirror_and_quack_aliases_bidirectionally() {
+        assert_eq!(quack_app_to_slint_page("cameras"), Some("cameras"));
+        // Photo Frame is an overlay over the current Slint page (never a page switch).
+        assert_eq!(quack_app_to_slint_page("photos"), None);
+        assert_eq!(quack_app_to_slint_page("mirror"), Some("mirror"));
+        assert_eq!(quack_app_to_slint_page("chat"), Some("chat"));
+        assert_eq!(slint_page_to_quack_app("quack-sounds"), "sounds");
+        assert_eq!(slint_page_to_quack_app("quack-home"), "home");
+        assert_eq!(slint_page_to_quack_app("ha"), "home");
+        assert_eq!(slint_page_to_quack_app("mirror"), "mirror");
+        assert_eq!(slint_page_to_quack_app("cameras"), "cameras");
+        // Verify sticky-cameras reset predicate (`driver.rs` compares `Some(visible_page) != quack_app_to_slint_page(&last_active_app)`).
+        assert_ne!(Some("home"), quack_app_to_slint_page("cameras"));
+        assert_eq!(slint_page_to_quack_app("home"), "clock");
     }
 
     #[test]

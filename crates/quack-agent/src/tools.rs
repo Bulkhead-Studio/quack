@@ -157,6 +157,39 @@ pub struct RuntimeContext {
     home_recent: Mutex<std::collections::VecDeque<String>>,
     /// Live runtime display orientation telemetry updated by the UI/board layer.
     orientation_status: std::sync::RwLock<DisplayOrientationSnapshot>,
+    /// Live non-personal UI surface metadata observed from Slint (Sounds Library filters,
+    /// AirPlay mirroring status, Weather detail drawer) for `# Live Device State` and silent deltas.
+    live_surface_state: Mutex<LiveScreenSurfaceState>,
+    /// Monotonic generation bumped on every Screen Eyes surface/overlay transition so async
+    /// frame decoders revalidate authorization before transmitting.
+    screen_surface_gen: std::sync::atomic::AtomicU64,
+}
+
+/// Live non-personal UI surface metadata mirrored from Slint into `QuackRuntime`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiveScreenSurfaceState {
+    pub sounds_library_filter: Option<String>,
+    pub sounds_library_visible_ids: Vec<String>,
+    pub sounds_library_packs_revision: Option<u64>,
+    pub sounds_library_query: Option<crate::pack_index::PackLibraryQuery>,
+    pub mirror_active: bool,
+    pub mirror_source: Option<String>,
+}
+
+/// Authoritative composite token capturing every live state that can affect Screen Eyes
+/// privacy authorization (`settings.revision`, `active_app`, `focus_mode`, `screensaver_active`,
+/// `mirror_active`, `cameras_open`, `surface_gen`, `sounds_packs_revision`, `active_sound_key`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenEyeSurfaceToken {
+    pub settings_revision: u64,
+    pub active_app: String,
+    pub focus_mode: crate::state::FocusMode,
+    pub screensaver_active: bool,
+    pub mirror_active: bool,
+    pub cameras_open: bool,
+    pub surface_gen: u64,
+    pub sounds_packs_revision: u64,
+    pub active_sound_key: Option<(String, usize)>,
 }
 
 #[derive(Clone, Default)]
@@ -207,6 +240,246 @@ impl RuntimeContext {
 
     pub fn set_orientation_snapshot(&self, snap: DisplayOrientationSnapshot) {
         *self.orientation_status.write().unwrap() = snap;
+    }
+
+    pub fn live_surface_state(&self) -> LiveScreenSurfaceState {
+        self.live_surface_state.lock().unwrap().clone()
+    }
+
+    pub fn set_sounds_library_surface(&self, filter: impl Into<String>, visible_ids: Vec<String>) {
+        let rev = self.sounds.packs_revision();
+        self.set_sounds_library_surface_query(filter, None, visible_ids, rev);
+    }
+
+    /// Update the live Sounds Library filter, structured SQLite query, & visible pack IDs ONLY if
+    /// the catalog revision has not advanced since `observed_packs_rev` was captured before
+    /// querying SQLite. Storing the `PackLibraryQuery` lets `authorize_and_enqueue_screen_eye`
+    /// verify the live SQLite rows atomically inside `live_surface_state` even before a committed
+    /// unpin finishes bumping `packs_revision`.
+    pub fn set_sounds_library_surface_query(
+        &self,
+        filter: impl Into<String>,
+        query: Option<crate::pack_index::PackLibraryQuery>,
+        visible_ids: Vec<String>,
+        observed_packs_rev: u64,
+    ) {
+        let clean_filter = crate::policy::redact_live_context_text(filter.into().trim(), 80);
+        let clean_ids: Vec<String> = visible_ids
+            .into_iter()
+            .map(|id| crate::policy::sanitize_text(id.trim(), 48))
+            .filter(|id| !id.is_empty())
+            .take(6)
+            .collect();
+        let mut st = self.live_surface_state.lock().unwrap();
+        let current_rev = self.sounds.packs_revision();
+        st.sounds_library_filter = (!clean_filter.is_empty()).then_some(clean_filter);
+        st.sounds_library_query = query;
+        if current_rev == observed_packs_rev {
+            st.sounds_library_visible_ids = clean_ids;
+            st.sounds_library_packs_revision = Some(observed_packs_rev);
+        } else {
+            st.sounds_library_visible_ids.clear();
+            st.sounds_library_packs_revision = None;
+        }
+        self.screen_surface_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn set_mirror_surface(&self, active: bool, source: Option<&str>) {
+        let clean_src = source
+            .map(|s| crate::policy::redact_live_context_text(s.trim(), 64))
+            .filter(|s| !s.is_empty());
+        let mut st = self.live_surface_state.lock().unwrap();
+        let next_src = if active {
+            clean_src.or_else(|| st.mirror_source.clone())
+        } else {
+            None
+        };
+        if st.mirror_active == active && st.mirror_source == next_src {
+            return;
+        }
+        st.mirror_active = active;
+        st.mirror_source = next_src;
+        self.screen_surface_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Update ONLY the display source label for an active AirPlay mirror session without mutating
+    /// `mirror_active` (used by the Slint driver when Core is the sole authoritative owner of
+    /// `mirror_active`, preventing a delayed UI stop from clearing Core's mirror block).
+    pub fn set_mirror_source(&self, source: Option<&str>) {
+        let clean_src = source
+            .map(|s| crate::policy::redact_live_context_text(s.trim(), 64))
+            .filter(|s| !s.is_empty());
+        let mut st = self.live_surface_state.lock().unwrap();
+        if !st.mirror_active || st.mirror_source == clean_src {
+            return;
+        }
+        st.mirror_source = clean_src;
+    }
+
+    /// Authoritative fail-closed Screen Eyes surface authorization snapshot: returns
+    /// `(token, allowed, active_app)` checking Photo Frame screensaver, AirPlay mirroring,
+    /// Camera Wall, Sleep Focus Mode, and active app in one place. Holds `live_surface_state`
+    /// across the entire snapshot so `set_mirror_surface` / `set_sounds_library_surface` cannot
+    /// mutate `mirror_active` or `screen_surface_gen` concurrently while settings, screensaver,
+    /// and cameras are sampled and re-verified (`live_surface_state` is a leaf lock).
+    fn evaluate_screen_eye_auth_with_locks(
+        &self,
+        st: &LiveScreenSurfaceState,
+        settings: &crate::state::DeviceSettings,
+        cameras_open: bool,
+        screensaver_active: bool,
+    ) -> (ScreenEyeSurfaceToken, bool, String) {
+        let gen_before = self
+            .screen_surface_gen
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let mirror_active = st.mirror_active;
+        let packs_rev_before = self.sounds.packs_revision();
+        let active_sound_before = self
+            .sounds
+            .active()
+            .map(|a| (a.pack_id, a.image_index));
+        let sleep_active = settings.focus_mode == crate::state::FocusMode::Sleep;
+        let packs_rev_after = self.sounds.packs_revision();
+        let active_sound_after = self
+            .sounds
+            .active()
+            .map(|a| (a.pack_id, a.image_index));
+        let gen_after = self
+            .screen_surface_gen
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let stable = gen_before == gen_after
+            && packs_rev_before == packs_rev_after
+            && active_sound_before == active_sound_after;
+        let allowed = stable
+            && crate::policy::is_non_personal_screen_surface_allowed_full(
+                &settings.active_app,
+                screensaver_active,
+                mirror_active,
+                cameras_open,
+                sleep_active,
+            );
+        let token = ScreenEyeSurfaceToken {
+            settings_revision: settings.revision,
+            active_app: settings.active_app.clone(),
+            focus_mode: settings.focus_mode,
+            screensaver_active,
+            mirror_active,
+            cameras_open,
+            surface_gen: gen_after,
+            sounds_packs_revision: packs_rev_after,
+            active_sound_key: active_sound_after,
+        };
+        (token, allowed, settings.active_app.clone())
+    }
+
+    pub fn screen_eye_surface_authorization(&self) -> (ScreenEyeSurfaceToken, bool, String) {
+        let st = self.live_surface_state.lock().unwrap();
+        self.settings.with_locked(|settings| {
+            let cams = self.cameras.lock().unwrap();
+            self.screensaver
+                .with_playback_active_locked(|screensaver_active| {
+                    self.evaluate_screen_eye_auth_with_locks(
+                        &st,
+                        settings,
+                        cams.is_open(),
+                        screensaver_active,
+                    )
+                })
+        })
+    }
+
+    /// Atomically verify Screen Eyes authorization (including live SQLite Sounds Library rows
+    /// when `expected_library_ids` is provided) while holding `live_surface_state`, `pack_index`
+    /// (for library sends), `settings`, `cameras`, and `screensaver.playback` locks together, and
+    /// invoke `enqueue` strictly INSIDE all of those locks. No concurrent AirPlay mirror start,
+    /// Photo Frame activation, route/focus change (`photos`/Sleep), Camera Wall open, or committed
+    /// SQLite unpin can interleave before `enqueue` runs.
+    pub fn authorize_and_enqueue_screen_eye<'a>(
+        &self,
+        expected: &ScreenEyeSurfaceToken,
+        expected_app: Option<&str>,
+        expected_sound: Option<(&str, usize)>,
+        expected_library_ids: Option<&[String]>,
+        enqueue: &'a mut (dyn FnMut() -> Result<(), String> + 'a),
+    ) -> Result<bool, String> {
+        let mut st = self.live_surface_state.lock().unwrap();
+        let verify_and_enqueue = |st_ref: &LiveScreenSurfaceState,
+                                  enqueue_cb: &mut (dyn FnMut() -> Result<(), String> + '_)|
+         -> Result<bool, String> {
+            self.settings.with_locked(|settings| {
+                let cams = self.cameras.lock().unwrap();
+                self.screensaver
+                    .with_playback_active_locked(|screensaver_active| {
+                        let (tok, allowed, app) = self.evaluate_screen_eye_auth_with_locks(
+                            st_ref,
+                            settings,
+                            cams.is_open(),
+                            screensaver_active,
+                        );
+                        if !allowed || tok != *expected {
+                            return Ok(false);
+                        }
+                        if let Some(req_app) = expected_app
+                            && app != req_app
+                        {
+                            return Ok(false);
+                        }
+                        if let Some((pack_id, img_idx)) = expected_sound
+                            && tok
+                                .active_sound_key
+                                .as_ref()
+                                .is_none_or(|(p, i)| p != pack_id || *i != img_idx)
+                        {
+                            return Ok(false);
+                        }
+                        enqueue_cb()?;
+                        Ok(true)
+                    })
+            })
+        };
+
+        if let Some(req_ids) = expected_library_ids {
+            if let Some(ref q) = st.sounds_library_query {
+                let mut sql_q = q.clone();
+                sql_q.limit = Some(6);
+                let mut mismatched_ids: Option<Vec<String>> = None;
+                let enqueued = self
+                    .pack_index
+                    .query_library_locked_and_then(&sql_q, |resp| {
+                        let live_ids: Vec<String> = resp
+                            .matches
+                            .into_iter()
+                            .take(4)
+                            .map(|h| h.canonical_id)
+                            .collect();
+                        if live_ids.as_slice() != req_ids {
+                            mismatched_ids = Some(live_ids);
+                            return Ok(false);
+                        }
+                        verify_and_enqueue(&st, enqueue)
+                    })?;
+                if let Some(live_ids) = mismatched_ids {
+                    st.sounds_library_visible_ids = live_ids;
+                    st.sounds_library_packs_revision = None;
+                    self.screen_surface_gen
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                return Ok(enqueued);
+            } else if st.sounds_library_filter.is_some()
+                && (st.sounds_library_packs_revision != Some(expected.sounds_packs_revision)
+                    || st
+                        .sounds_library_visible_ids
+                        .iter()
+                        .take(4)
+                        .collect::<Vec<_>>()
+                        != req_ids.iter().collect::<Vec<_>>())
+            {
+                return Ok(false);
+            }
+        }
+        verify_and_enqueue(&st, enqueue)
     }
     pub fn locale(&self) -> LocaleConfig {
         self.locale.read().unwrap().clone()
@@ -507,13 +780,17 @@ impl RuntimeContext {
                     if let Some(row) = &existing_row {
                         entry.pinned = row.pinned;
                     }
-                    let variant_labels_vec: Vec<String> = entry
+                    let mut variant_labels_vec: Vec<String> = Vec::new();
+                    for lbl in entry
                         .images
                         .iter()
                         .filter_map(|i| i.variant_label.as_deref().map(str::trim))
                         .filter(|s| !s.is_empty())
-                        .map(String::from)
-                        .collect();
+                    {
+                        if !variant_labels_vec.iter().any(|x| x.eq_ignore_ascii_case(lbl)) {
+                            variant_labels_vec.push(lbl.to_string());
+                        }
+                    }
                     let variant_labels = variant_labels_vec.join(", ");
                     let mut tags_vec = entry.tags.clone();
                     for lbl in &variant_labels_vec {
@@ -1491,6 +1768,8 @@ impl QuackRuntime {
             scene_selection: Mutex::default(),
             home_recent: Mutex::new(std::collections::VecDeque::new()),
             orientation_status: std::sync::RwLock::new(DisplayOrientationSnapshot::default()),
+            live_surface_state: Mutex::new(LiveScreenSurfaceState::default()),
+            screen_surface_gen: std::sync::atomic::AtomicU64::new(0),
         });
         if cfg.strict_disk_packs {
             runtime_ctx.reconcile_sound_packs(&packs_root)?;
@@ -1916,11 +2195,312 @@ impl QuackRuntime {
         }
     }
 
+    /// Extract compact, redacted visible content for the current round/scene/step of an active Canvas
+    /// so Gemini Live can see the exact choices, cards, story text, or step instructions on screen.
+    /// Prompt/body and selectable choice/branch IDs are budgeted separately so long prompts can never
+    /// crowd out selectable IDs.
+    /// Deterministically scrub a Canvas `latest_ui_state` JSON value field-by-field using a
+    /// fail-closed safe-key allowlist (dropping unknown keys like `Authorization`, `PIN`,
+    /// credentials, IPs, phones, emails, URLs, or paths by default), passing every isolated
+    /// string leaf through `redact_live_context_text`, hashing the ENTIRE redacted payload into
+    /// a deterministic 32-bit FNV-1a digest (no early item/char cutoff before hashing), and
+    /// capping the displayed summary to 200 chars + `[#{digest:08x}]` when truncated.
+    pub fn format_redacted_canvas_ui_state(val: &Value) -> (String, u32) {
+        fn is_allowed_canvas_ui_key(raw: &str) -> bool {
+            let norm = raw.trim().to_ascii_lowercase();
+            const SAFE_KEYS: &[&str] = &[
+                "prompt",
+                "question",
+                "title",
+                "subtitle",
+                "heading",
+                "body",
+                "label",
+                "text",
+                "message",
+                "status",
+                "phase",
+                "stage",
+                "mode",
+                "scene",
+                "step",
+                "round",
+                "score",
+                "progress",
+                "selected",
+                "choice",
+                "choices",
+                "option",
+                "options",
+                "answer",
+                "answers",
+                "hint",
+                "feedback",
+                "result",
+                "winner",
+                "turn",
+                "level",
+                "count",
+                "total",
+                "completed",
+                "done",
+                "active",
+                "matched",
+                "revealed",
+                "remaining",
+                "timer",
+                "seconds",
+                "item",
+                "items",
+                "card",
+                "cards",
+                "animal",
+                "sound",
+                "pack",
+                "category",
+                "color",
+                "shape",
+                "word",
+                "letter",
+                "number",
+                "index",
+                "id",
+                "name",
+            ];
+            SAFE_KEYS.contains(&norm.as_str())
+        }
+
+        struct HashAndPreview {
+            digest: u32,
+            has_any: bool,
+            preview: String,
+            preview_chars: usize,
+            needs_digest_tag: bool,
+        }
+
+        impl HashAndPreview {
+            fn new() -> Self {
+                Self {
+                    digest: 0x811c_9dc5,
+                    has_any: false,
+                    preview: String::new(),
+                    preview_chars: 0,
+                    needs_digest_tag: false,
+                }
+            }
+
+            fn feed_bytes(&mut self, bytes: &[u8]) {
+                for b in bytes {
+                    self.digest ^= u32::from(*b);
+                    self.digest = self.digest.wrapping_mul(0x0100_0193);
+                }
+            }
+
+            fn push_field(&mut self, type_tag: u8, prefix: &str, value: &str) {
+                if value.is_empty() {
+                    return;
+                }
+                // Structural type-tagged NUL/RS/US framing ensures distinct JSON types (`1` vs
+                // `"1"`) and trees (`text="ready, title=done"` vs `{text, title}`) never collide.
+                self.feed_bytes(&[0x1e, type_tag]);
+                self.feed_bytes(prefix.as_bytes());
+                self.feed_bytes(&[0x1f]);
+                self.feed_bytes(value.as_bytes());
+                self.feed_bytes(&[0x00]);
+                if type_tag != b's' || value.contains(',') || value.contains('=') {
+                    self.needs_digest_tag = true;
+                }
+                let entry = if prefix.is_empty() {
+                    value.to_string()
+                } else {
+                    format!("{prefix}={value}")
+                };
+                let sep = if self.has_any { ", " } else { "" };
+                self.has_any = true;
+                if self.preview_chars >= 200 {
+                    self.needs_digest_tag = true;
+                    return;
+                }
+                let sep_len = sep.chars().count();
+                let entry_len = entry.chars().count();
+                if self.preview_chars + sep_len + entry_len <= 200 {
+                    self.preview.push_str(sep);
+                    self.preview.push_str(&entry);
+                    self.preview_chars += sep_len + entry_len;
+                } else {
+                    let avail = 200usize.saturating_sub(self.preview_chars);
+                    if avail > sep_len {
+                        self.preview.push_str(sep);
+                        let take_n = avail - sep_len;
+                        self.preview.extend(entry.chars().take(take_n));
+                        self.preview_chars = 200;
+                    }
+                    self.needs_digest_tag = true;
+                }
+            }
+        }
+
+        // Iterative DFS traversal so arbitrarily deep allowlisted JSON trees are never dropped
+        // and never risk call-stack overflow.
+        let mut acc = HashAndPreview::new();
+        let mut stack: Vec<(&Value, String)> = vec![(val, String::new())];
+        while let Some((cur, prefix)) = stack.pop() {
+            match cur {
+                Value::Null => {}
+                Value::Bool(b) => acc.push_field(b'b', &prefix, if *b { "true" } else { "false" }),
+                Value::Number(n) => acc.push_field(b'n', &prefix, &n.to_string()),
+                Value::String(s) => {
+                    let clean = crate::policy::redact_live_context_text(s, s.chars().count().max(1));
+                    acc.push_field(b's', &prefix, &clean);
+                }
+                Value::Array(arr) => {
+                    for (idx, elem) in arr.iter().enumerate().rev() {
+                        let elem_prefix = if prefix.is_empty() {
+                            format!("[{idx}]")
+                        } else {
+                            format!("{prefix}[{idx}]")
+                        };
+                        stack.push((elem, elem_prefix));
+                    }
+                }
+                Value::Object(map) => {
+                    let mut keys: Vec<&String> = map.keys().collect();
+                    keys.sort();
+                    for k in keys.into_iter().rev() {
+                        if !is_allowed_canvas_ui_key(k) {
+                            continue;
+                        }
+                        let clean_k = k.trim().to_ascii_lowercase();
+                        let next_prefix = if prefix.is_empty() {
+                            clean_k
+                        } else {
+                            format!("{prefix}.{clean_k}")
+                        };
+                        if let Some(v) = map.get(k) {
+                            stack.push((v, next_prefix));
+                        }
+                    }
+                }
+            }
+        }
+        if !acc.has_any {
+            return (String::new(), 0);
+        }
+        let summary = if acc.needs_digest_tag {
+            let trimmed = acc.preview.trim_end_matches([',', ' ']);
+            format!("{trimmed} [#{:08x}]", acc.digest)
+        } else {
+            acc.preview
+        };
+        (summary, acc.digest)
+    }
+
+    fn format_canvas_visible_content(cs: &crate::canvas::CanvasSessionSnapshot) -> String {
+        let (ui_state_clean, _) = Self::format_redacted_canvas_ui_state(&cs.latest_ui_state);
+        let ui_state_summary = (!ui_state_clean.is_empty()).then_some(ui_state_clean);
+        let Some(ref payload) = cs.payload else {
+            return ui_state_summary
+                .map(|s| format!("ui_state={s}"))
+                .unwrap_or_default();
+        };
+        let idx = cs.round_index as usize;
+        let base = match payload {
+            crate::canvas_templates::FastPackPayload::ChoiceQuiz(q) => {
+                let Some(round) = q.rounds.get(idx).or_else(|| q.rounds.first()) else {
+                    return ui_state_summary
+                        .map(|s| format!("ui_state={s}"))
+                        .unwrap_or_default();
+                };
+                let prompt = crate::policy::redact_live_context_text(&round.prompt, 64);
+                let choices = round
+                    .choices
+                    .iter()
+                    .take(6)
+                    .map(|c| {
+                        let lbl = crate::policy::redact_live_context_text(&c.label, 24);
+                        format!("{}:{lbl}", crate::policy::sanitize_text(&c.id, 64))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let bounded_choices = crate::policy::redact_live_context_text(&choices, 560);
+                if bounded_choices.is_empty() {
+                    format!("prompt={prompt}")
+                } else {
+                    format!("prompt={prompt}; choices=[{bounded_choices}]")
+                }
+            }
+            crate::canvas_templates::FastPackPayload::MemoryGrid(m) => {
+                let labels = m
+                    .pairs
+                    .iter()
+                    .take(8)
+                    .map(|p| crate::policy::redact_live_context_text(&p.label, 24))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let bounded_labels = crate::policy::redact_live_context_text(&labels, 180);
+                format!(
+                    "revealed={}, matched={}/{}, pairs=[{bounded_labels}]",
+                    cs.memory_revealed.len(),
+                    cs.memory_matched.len() / 2,
+                    m.pairs.len()
+                )
+            }
+            crate::canvas_templates::FastPackPayload::SpotlightStory(s) => {
+                let Some(scene) = s.scenes.get(idx).or_else(|| s.scenes.first()) else {
+                    return ui_state_summary
+                        .map(|s| format!("ui_state={s}"))
+                        .unwrap_or_default();
+                };
+                let heading = crate::policy::redact_live_context_text(&scene.heading, 36);
+                let body = crate::policy::redact_live_context_text(&scene.body, 64);
+                let choices = scene
+                    .choices
+                    .iter()
+                    .take(4)
+                    .map(|c| {
+                        let lbl = crate::policy::redact_live_context_text(&c.label, 24);
+                        format!("{}:{lbl}", crate::policy::sanitize_text(&c.id, 64))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let bounded_choices = crate::policy::redact_live_context_text(&choices, 380);
+                if bounded_choices.is_empty() {
+                    format!("scene={heading}: {body}")
+                } else {
+                    format!("scene={heading}: {body}; branches=[{bounded_choices}]")
+                }
+            }
+            crate::canvas_templates::FastPackPayload::CookingGuide(g) => {
+                let Some(step) = g.steps.get(idx).or_else(|| g.steps.first()) else {
+                    return ui_state_summary
+                        .map(|s| format!("ui_state={s}"))
+                        .unwrap_or_default();
+                };
+                let heading = crate::policy::redact_live_context_text(&step.heading, 40);
+                let body = crate::policy::redact_live_context_text(&step.body, 80);
+                if let Some(secs) = step.timer_secs {
+                    format!("step={heading}: {body} (timer={secs}s)")
+                } else {
+                    format!("step={heading}: {body}")
+                }
+            }
+        };
+        if let Some(ui) = ui_state_summary {
+            format!("{base}; ui_state={ui}")
+        } else {
+            base
+        }
+    }
+
     /// Compact single-line summary of the live screen & media state for mid-session silent voice updates.
     /// Never contains personal photo filenames, album PII, or camera URLs/credentials.
     pub fn live_screen_context_delta(&self) -> String {
         let settings = self.ctx.settings.get();
+        let surface = self.ctx.live_surface_state();
         let mut parts = vec![format!("active_app={}", settings.active_app)];
+        if settings.focus_mode != crate::state::FocusMode::Off {
+            parts.push(format!("focus={}", settings.focus_mode.as_str()));
+        }
         if let Some(p) = self.ctx.sounds.active() {
             let safe_title = crate::policy::redact_live_context_text(&p.title, 64);
             let mut s = format!(
@@ -1943,12 +2523,29 @@ impl QuackRuntime {
                 s.push_str(&format!(", ambient_bed={bed}"));
             }
             parts.push(s);
+        } else if settings.active_app == "sounds"
+            && let Some(ref filter) = surface.sounds_library_filter
+        {
+            let rev_fresh =
+                surface.sounds_library_packs_revision == Some(self.ctx.sounds.packs_revision());
+            let vis = if !rev_fresh || surface.sounds_library_visible_ids.is_empty() {
+                String::new()
+            } else {
+                format!(", visible=[{}]", surface.sounds_library_visible_ids.join(", "))
+            };
+            parts.push(format!("sounds_library=({filter}{vis})"));
         }
         let cs = self.ctx.canvas.snapshot();
         if cs.active {
             let safe_canvas = crate::policy::redact_live_context_text(&cs.title, 64);
+            let vis = Self::format_canvas_visible_content(&cs);
+            let vis_suffix = if vis.is_empty() {
+                String::new()
+            } else {
+                format!(", {vis}")
+            };
             parts.push(format!(
-                "canvas={safe_canvas} (round={}/{})",
+                "canvas={safe_canvas} (round={}/{}{vis_suffix})",
                 cs.round_index + 1,
                 cs.total_rounds.max(1)
             ));
@@ -1956,9 +2553,16 @@ impl QuackRuntime {
         let np = self.ctx.music.now_playing();
         if !np.title.trim().is_empty() && (np.playing || np.paused) {
             let safe_music = crate::policy::redact_live_context_text(&np.title, 64);
+            let safe_artist = crate::policy::redact_live_context_text(&np.artist, 40);
             if !safe_music.is_empty() {
+                let artist = if safe_artist.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {safe_artist}")
+                };
+                let lyrics = if np.lyrics_visible { ", lyrics=open" } else { "" };
                 parts.push(format!(
-                    "music={safe_music} ({})",
+                    "music={safe_music}{artist} ({}{lyrics})",
                     if np.paused { "paused" } else { "playing" }
                 ));
             }
@@ -1971,7 +2575,70 @@ impl QuackRuntime {
                 .map(|raw| crate::policy::redact_live_context_text(raw, 64))
                 .filter(|t| !t.is_empty())
         {
-            parts.push(format!("youtube={title}"));
+            let st = if matches!(yt.status, crate::youtube::YouTubeStatus::Paused) {
+                "paused"
+            } else {
+                "playing"
+            };
+            parts.push(format!(
+                "youtube={title} ({st}, {}s/{}s)",
+                yt.position_secs, yt.duration_secs
+            ));
+        }
+        if surface.mirror_active {
+            let src = surface
+                .mirror_source
+                .as_deref()
+                .map(|s| format!(" ({s})"))
+                .unwrap_or_default();
+            parts.push(format!("mirror=AirPlay active{src}"));
+        }
+        let amb = self.ctx.ambient.state();
+        if amb.active {
+            let raw_label = amb.label.or(amb.preset_id).unwrap_or_else(|| "Ambient".into());
+            let safe_label = crate::policy::redact_live_context_text(&raw_label, 48);
+            if !safe_label.is_empty() {
+                parts.push(format!("ambient={safe_label}"));
+            }
+        }
+        {
+            let cams = self.ctx.cameras.lock().unwrap();
+            if cams.is_open() {
+                let slots: Vec<String> = cams
+                    .active_slots()
+                    .map(|c| crate::policy::redact_live_context_text(&c.name, 32))
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if slots.is_empty() {
+                    parts.push("cameras=Camera Wall open".into());
+                } else {
+                    parts.push(format!("cameras=[{}]", slots.join(", ")));
+                }
+            }
+        }
+        let timers = self.ctx.timers.list();
+        if !timers.is_empty() {
+            let t_summary = timers
+                .iter()
+                .take(3)
+                .map(|t| {
+                    let lbl = crate::policy::redact_live_context_text(&t.label, 32);
+                    let name = if lbl.is_empty() { "Timer" } else { lbl.as_str() };
+                    format!("{name}:{}s", t.remaining_secs())
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            parts.push(format!("timers=[{t_summary}]"));
+        }
+        if settings.active_app == "weather"
+            && let Some(w) = self.ctx.weather.snapshot()
+        {
+            let loc = crate::policy::redact_live_context_text(&w.location, 48);
+            let cond = crate::policy::redact_live_context_text(&w.condition, 40);
+            parts.push(format!(
+                "weather={loc}: {:.0}°{}, {cond}",
+                w.temperature, w.unit
+            ));
         }
         if self.ctx.screensaver.status_json(&settings)["active"] == true {
             parts.push("photos=Photo Frame active (personal photos stay strictly on-device)".into());
@@ -2052,10 +2719,19 @@ impl QuackRuntime {
             })
             .collect();
         let orient = self.ctx.orientation_snapshot();
-        let device_telemetry = Some(format!(
+        let surface = self.ctx.live_surface_state();
+        let mut telemetry_str = format!(
             "vol={}%, bright={}%, {}",
             settings.volume, settings.brightness, orient.active_stance
-        ));
+        );
+        if surface.mirror_active {
+            if let Some(ref src) = surface.mirror_source {
+                telemetry_str.push_str(&format!(", mirror=AirPlay({src})"));
+            } else {
+                telemetry_str.push_str(", mirror=AirPlay");
+            }
+        }
+        let device_telemetry = Some(telemetry_str);
         let active_music = {
             let np = self.ctx.music.now_playing();
             if !np.title.trim().is_empty() && (np.playing || np.paused) {
@@ -2121,10 +2797,17 @@ impl QuackRuntime {
             }
         };
         let weather_summary = self.ctx.weather.snapshot().map(|w| {
-            format!(
+            let mut s = format!(
                 "{}: {:.0}°{}, {}",
                 w.location, w.temperature, w.unit, w.condition
-            )
+            );
+            if let Some(today) = w.daily.first() {
+                s.push_str(&format!(" (hi {:.0}° / lo {:.0}°)", today.high, today.low));
+            }
+            if w.rain_expected_soon() {
+                s.push_str(", rain soon");
+            }
+            s
         });
         let active_ambient = {
             let amb = self.ctx.ambient.state();
@@ -2163,7 +2846,21 @@ impl QuackRuntime {
                 } else {
                     format!(" | recent/custom=[{}]", recent.join(", "))
                 };
-                Some(format!("categories=({cat_str}){recent_str}"))
+                let browse_str = if settings.active_app == "sounds"
+                    && let Some(ref filter) = surface.sounds_library_filter
+                {
+                    let rev_fresh = surface.sounds_library_packs_revision
+                        == Some(self.ctx.sounds.packs_revision());
+                    let vis = if !rev_fresh || surface.sounds_library_visible_ids.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", visible=[{}]", surface.sounds_library_visible_ids.join(", "))
+                    };
+                    format!(" | browsing=({filter}{vis})")
+                } else {
+                    String::new()
+                };
+                Some(format!("categories=({cat_str}){recent_str}{browse_str}"))
             },
         );
         let home_entities = self
@@ -2235,8 +2932,14 @@ impl QuackRuntime {
                     })
                     .unwrap_or_default();
                 let safe_canvas_title = crate::policy::redact_live_context_text(&cs.title, 80);
+                let visible_raw = Self::format_canvas_visible_content(&cs);
+                let visible_part = if visible_raw.is_empty() {
+                    String::new()
+                } else {
+                    format!(", visible={{{visible_raw}}}")
+                };
                 Some(format!(
-                    "{safe_canvas_title} (tier={}, round_id={}, score={}/{}, commands=[{}]{live_ui})",
+                    "{safe_canvas_title} (tier={}, round_id={}, score={}/{}, commands=[{}]{visible_part}{live_ui})",
                     cs.tier,
                     cs.round_id,
                     cs.score,
@@ -15020,5 +15723,247 @@ duration_ms = 3200
         assert_eq!(queued[0].0, rt.ctx.canvas.snapshot().session_id);
         assert_eq!(queued[0].2, "show_hint");
         assert!(rt.ctx.canvas.take_pending_bridge_commands().is_empty());
+    }
+
+    #[tokio::test]
+    async fn track7_scope_b_live_screen_context_delta_and_canvas_choices_are_complete() {
+        let dir = tempdir().unwrap();
+        let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path())).unwrap();
+
+        // 1. Sounds Library filter + visible pack IDs appear in both delta and system prompt.
+        rt.ctx.settings.sync_observed_active_app("sounds");
+        rt.ctx.set_sounds_library_surface(
+            "category=vehicles, source=all, sort=latest",
+            vec!["truck".into(), "tractor".into()],
+        );
+        rt.ctx.set_mirror_surface(true, Some("Living Room iPad"));
+        let delta = rt.live_screen_context_delta();
+        assert!(delta.contains("sounds_library=(category=vehicles"), "{delta}");
+        assert!(delta.contains("visible=[truck, tractor]"), "{delta}");
+        assert!(delta.contains("mirror=AirPlay active (Living Room iPad)"), "{delta}");
+
+        // 2. Active Canvas exposes visible quiz prompt & choices in both prompt and delta.
+        let show = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "canvas.show",
+                json!({ "pack_id": crate::canvas::BUILTIN_GUESS_SOUND_ID }),
+            )
+            .await;
+        assert!(show.ok, "{:?}", show.output);
+        let delta_canvas = rt.live_screen_context_delta();
+        assert!(delta_canvas.contains("canvas="), "{delta_canvas}");
+        assert!(delta_canvas.contains("choices=["), "{delta_canvas}");
+        let prompt = rt.prompt_preview_cached(None);
+        assert!(prompt.contains("mirror=AirPlay(Living Room iPad)"), "{prompt}");
+        assert!(prompt.contains("visible={prompt="), "{prompt}");
+        assert!(prompt.contains("choices=["), "{prompt}");
+
+        // 2b. Accepted bridge state updates appear in `live_screen_context_delta()` within the
+        // same round, strip structured sensitive fields (IP/phone/password), distinguish changes
+        // past char 220, and keep SpotlightStory branch IDs up to 64 chars distinct.
+        let bridge_ack = rt
+            .ctx
+            .canvas
+            .handle_bridge_event(
+                "state",
+                None,
+                None,
+                json!({
+                    "prompt": "Tap the big red tractor",
+                    "step": 2,
+                    "ip": "192.0.2.10",
+                    "phone": "555-234-5678",
+                    "password": "synthetic-password-val",
+                    "PIN": 1234,
+                    "Authorization": "qa-auth-canary",
+                    "text": "password: qa-canary and password = qa-spaced-canary and password =qa-attached PIN:1234 user.pin: 9876 config=/etc/secrets.env config=/private config=\"/Users/test/Example Name/private.jpg\" Opened \u{201C}folder/Private Album.pdf\u{201D}: \u{201C}Private Album.pdf\u{201D} \u{201C}Password:\u{201D} \u{2018}qa-smart-a qa-smart-b\u{2019} \"round=1/3. Use password = \\\"qa-first qa-last\\\" to continue\"",
+                    "note": "Call 555-234-5678 at 192.0.2.10"
+                }),
+            )
+            .unwrap();
+        assert_eq!(bridge_ack["status"], "state_recorded");
+        let delta_after_state = rt.live_screen_context_delta();
+        assert_ne!(delta_canvas, delta_after_state);
+        assert!(delta_after_state.contains("Tap the big red tractor"), "{delta_after_state}");
+        assert!(delta_after_state.contains("round=1/3"), "{delta_after_state}");
+        assert!(!delta_after_state.contains("192.0.2.10"), "{delta_after_state}");
+        assert!(!delta_after_state.contains("555-234-5678"), "{delta_after_state}");
+        assert!(!delta_after_state.contains("synthetic-password-val"), "{delta_after_state}");
+        assert!(!delta_after_state.contains("1234"), "{delta_after_state}");
+        assert!(!delta_after_state.contains("9876"), "{delta_after_state}");
+        assert!(!delta_after_state.contains("/etc/secrets.env"), "{delta_after_state}");
+        assert!(!delta_after_state.contains("/private"), "{delta_after_state}");
+        assert!(!delta_after_state.contains("Name/private.jpg"), "{delta_after_state}");
+        assert!(!delta_after_state.contains("Private Album.pdf"), "{delta_after_state}");
+        assert!(!delta_after_state.contains("folder/Private"), "{delta_after_state}");
+        assert!(!delta_after_state.contains("qa-smart-a"), "{delta_after_state}");
+        assert!(!delta_after_state.contains("qa-smart-b"), "{delta_after_state}");
+        assert!(!delta_after_state.contains("qa-first"), "{delta_after_state}");
+        assert!(!delta_after_state.contains("qa-last"), "{delta_after_state}");
+        let (r22_s, _) = QuackRuntime::format_redacted_canvas_ui_state(&json!({
+            "text": "Don't show password = 'qa-r22-a qa-r22-b' Opened \u{201F}folder/Private Album.pdf\u{201D} \u{201C}Password:\u{201D}. \u{2018}qa-r22-c qa-r22-d\u{2019} Authorization: \u{201C}Bearer\u{201D} qa-r22-cred round=1/3"
+        }));
+        assert!(r22_s.contains("Don't"), "{r22_s}");
+        assert!(r22_s.contains("round=1/3"), "{r22_s}");
+        assert!(!r22_s.contains("qa-r22-a"), "{r22_s}");
+        assert!(!r22_s.contains("qa-r22-b"), "{r22_s}");
+        assert!(!r22_s.contains("qa-r22-c"), "{r22_s}");
+        assert!(!r22_s.contains("qa-r22-d"), "{r22_s}");
+        assert!(!r22_s.contains("qa-r22-cred"), "{r22_s}");
+        assert!(!r22_s.contains("Private"), "{r22_s}");
+        let (r23_s, _) = QuackRuntime::format_redacted_canvas_ui_state(&json!({
+            "text": "Password: 'qa-r23-a don't qa-r23-b' Authorization:Bearer qa-r23-c Authorization: (\u{201C}Bearer.\u{201D}) qa-r23-d Opened \u{201E}folder/Private Album.pdf\u{201C} ready"
+        }));
+        assert!(r23_s.contains("ready"), "{r23_s}");
+        assert!(!r23_s.contains("qa-r23-a"), "{r23_s}");
+        assert!(!r23_s.contains("qa-r23-b"), "{r23_s}");
+        assert!(!r23_s.contains("qa-r23-c"), "{r23_s}");
+        assert!(!r23_s.contains("qa-r23-d"), "{r23_s}");
+        assert!(!r23_s.contains("Private"), "{r23_s}");
+        assert_eq!(
+            crate::policy::sanitize_for_cloud_visual("Basic blue", &[]).as_deref(),
+            Ok("Basic blue")
+        );
+        assert_eq!(
+            crate::policy::sanitize_for_cloud_visual("Draw a ring bearer holding flowers", &[])
+                .as_deref(),
+            Ok("Draw a ring bearer holding flowers")
+        );
+        assert_eq!(
+            crate::policy::sanitize_for_cloud_visual(
+                "Draw a ring bearer roller-skating down the aisle",
+                &[],
+            )
+            .as_deref(),
+            Ok("Draw a ring bearer roller-skating down the aisle")
+        );
+        let (r24_s, _) = QuackRuntime::format_redacted_canvas_ui_state(&json!({
+            "text": "Authorization :Basic qa-r24-cred Password: 'Cafe\u{0301}\u{2019}s qa-r24-last' ready"
+        }));
+        assert!(r24_s.contains("ready"), "{r24_s}");
+        assert!(!r24_s.contains("qa-r24-cred"), "{r24_s}");
+        assert!(!r24_s.contains("qa-r24-last"), "{r24_s}");
+        assert!(!delta_after_state.contains("qa-auth-canary"), "{delta_after_state}");
+        assert!(!delta_after_state.contains("qa-canary"), "{delta_after_state}");
+        assert!(!delta_after_state.contains("qa-spaced-canary"), "{delta_after_state}");
+        assert!(!delta_after_state.contains("qa-attached"), "{delta_after_state}");
+        assert!(!delta_after_state.contains("/Users/alice/private.jpg"), "{delta_after_state}");
+        let (num_s, num_h) = QuackRuntime::format_redacted_canvas_ui_state(&json!({ "step": 1 }));
+        let (str_s, str_h) = QuackRuntime::format_redacted_canvas_ui_state(&json!({ "step": "1" }));
+        assert_ne!(num_s, str_s);
+        assert_ne!(num_h, str_h);
+        let (st_a, st_ha) = QuackRuntime::format_redacted_canvas_ui_state(&json!({ "text": "ready, title=done" }));
+        let (st_b, st_hb) = QuackRuntime::format_redacted_canvas_ui_state(&json!({ "text": "ready", "title": "done" }));
+        assert_ne!(st_a, st_b);
+        assert_ne!(st_ha, st_hb);
+        let mut deep_a = json!("alpha");
+        let mut deep_b = json!("beta");
+        for _ in 0..18 {
+            deep_a = json!({ "item": deep_a });
+            deep_b = json!({ "item": deep_b });
+        }
+        let (da_s, da_h) = QuackRuntime::format_redacted_canvas_ui_state(&deep_a);
+        let (db_s, db_h) = QuackRuntime::format_redacted_canvas_ui_state(&deep_b);
+        assert!(!da_s.is_empty() && da_s != db_s && da_h != db_h);
+        let long_prefix = "a".repeat(520);
+        let (s1, h1) = QuackRuntime::format_redacted_canvas_ui_state(&json!({ "text": format!("{long_prefix} select A") }));
+        let (s2, h2) = QuackRuntime::format_redacted_canvas_ui_state(&json!({ "text": format!("{long_prefix} select B") }));
+        assert_ne!(s1, s2);
+        assert_ne!(h1, h2);
+        let mut items_a: Vec<Value> = (0..64).map(|i| json!(format!("item{i}"))).collect();
+        let mut items_b = items_a.clone();
+        items_a.push(json!("choose A"));
+        items_b.push(json!("choose B"));
+        let (arr_s1, arr_h1) = QuackRuntime::format_redacted_canvas_ui_state(&json!({ "items": items_a }));
+        let (arr_s2, arr_h2) = QuackRuntime::format_redacted_canvas_ui_state(&json!({ "items": items_b }));
+        assert_ne!(arr_s1, arr_s2);
+        assert_ne!(arr_h1, arr_h2);
+        // Stale observed packs revision must clear visible IDs and mark revision None.
+        let stale_rev = rt.ctx.sounds.packs_revision().wrapping_add(1);
+        rt.ctx.set_sounds_library_surface_query(
+            "category=all, source=pinned, sort=recent",
+            None,
+            vec!["dog".into()],
+            stale_rev,
+        );
+        let stale_surface = rt.ctx.live_surface_state();
+        assert!(stale_surface.sounds_library_visible_ids.is_empty());
+        assert_eq!(stale_surface.sounds_library_packs_revision, None);
+        let mut story_snap = rt.ctx.canvas.snapshot();
+        let branch_a = "branch_shared_prefix_0123456789_0123456789_option_alpha";
+        let branch_b = "branch_shared_prefix_0123456789_0123456789_option_beta";
+        story_snap.payload = Some(crate::canvas_templates::FastPackPayload::SpotlightStory(
+            crate::canvas_templates::SpotlightStoryPack {
+                title: "Story".into(),
+                subtitle: String::new(),
+                lang: "en".into(),
+                age_band: "3-6".into(),
+                host_mode: "voice_primary".into(),
+                character_id: None,
+                scenes: vec![crate::canvas_templates::StoryScene {
+                    id: "s1".into(),
+                    heading: "Forest".into(),
+                    body: "Choose a path.".into(),
+                    emoji: String::new(),
+                    image_uri: None,
+                    audio_cue: None,
+                    choices: vec![
+                        crate::canvas_templates::StoryChoice {
+                            id: branch_a.into(),
+                            label: "Left".into(),
+                            emoji: String::new(),
+                            next_scene_id: None,
+                        },
+                        crate::canvas_templates::StoryChoice {
+                            id: branch_b.into(),
+                            label: "Right".into(),
+                            emoji: String::new(),
+                            next_scene_id: None,
+                        },
+                    ],
+                }],
+            },
+        ));
+        let formatted_story = QuackRuntime::format_canvas_visible_content(&story_snap);
+        assert!(formatted_story.contains(branch_a), "{formatted_story}");
+        assert!(formatted_story.contains(branch_b), "{formatted_story}");
+
+        // 3. Authoritative Screen Eyes surface authorization blocks mirror even while active_app=="sounds".
+        assert!(!rt.ctx.screen_eye_surface_authorization().1);
+        rt.ctx.set_mirror_surface(false, None);
+        let (tok_before, allowed_before, _) = rt.ctx.screen_eye_surface_authorization();
+        assert!(allowed_before);
+        assert_eq!(rt.ctx.screen_eye_surface_authorization().0, tok_before);
+
+        // 4. Screen Eyes JPEG validator accepts a real decodable EXIF-free JPEG and rejects
+        // undecodable mock payloads and trailing APP1/EXIF bytes fail-closed.
+        let mut undecodable_jpeg = Vec::with_capacity(75);
+        undecodable_jpeg.extend_from_slice(&[0xFF, 0xD8]);
+        undecodable_jpeg.extend_from_slice(&[
+            0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01,
+            0x00, 0x01, 0x00, 0x00,
+        ]);
+        undecodable_jpeg.extend_from_slice(&[
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x10, 0x00, 0x10, 0x01, 0x01, 0x11, 0x00,
+        ]);
+        undecodable_jpeg
+            .extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00]);
+        undecodable_jpeg.extend_from_slice(&[0x00; 30]);
+        undecodable_jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        assert!(crate::policy::validate_non_personal_screen_eye_jpeg(&undecodable_jpeg).is_err());
+
+        let mut valid_jpeg = Vec::new();
+        let img = image::RgbImage::from_pixel(16, 16, image::Rgb([30, 120, 210]));
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut valid_jpeg, 70)
+            .encode_image(&img)
+            .unwrap();
+        assert!(crate::policy::validate_non_personal_screen_eye_jpeg(&valid_jpeg).is_ok());
+
+        // Trailing APP1 segment inserted before EOI must fail closed.
+        let mut with_trailing_app1 = valid_jpeg[..valid_jpeg.len() - 2].to_vec();
+        with_trailing_app1.extend_from_slice(&[0xFF, 0xE1, 0x00, 0x08, b'E', b'x', b'i', b'f', 0, 0]);
+        with_trailing_app1.extend_from_slice(&[0xFF, 0xD9]);
+        assert!(crate::policy::validate_non_personal_screen_eye_jpeg(&with_trailing_app1).is_err());
     }
 }

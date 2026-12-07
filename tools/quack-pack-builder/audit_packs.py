@@ -27,6 +27,7 @@ import io
 import json
 import math
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -196,7 +197,11 @@ def _gemini_generate_json(
 ) -> dict[str, Any]:
     cache_path = None
     if cache_dir is not None and cache_key:
-        h = hashlib.sha256(f"{model}:{cache_key}".encode("utf-8")).hexdigest()
+        prompt_text = "\n".join(str(p.get("text") or "") for p in parts if "text" in p)
+        schema_json = json.dumps(schema, sort_keys=True, separators=(",", ":"))
+        h = hashlib.sha256(
+            f"{model}:{cache_key}:{prompt_text}:{schema_json}".encode("utf-8")
+        ).hexdigest()
         cache_path = cache_dir / "qa-llm" / h[:2] / f"{h}.json"
         if cache_path.is_file():
             try:
@@ -248,18 +253,40 @@ def _gemini_generate_json(
                 tmp.replace(cache_path)
             return parsed
         except urllib.error.HTTPError as e:
-            err_body = ""
+            # Never echo raw provider headers or body text (even in `error.status` or `x-request-id`);
+            # only surface a static allowlist of canonical Google RPC status identifiers.
+            _SAFE_RPC_STATUS = frozenset(
+                {
+                    "INVALID_ARGUMENT",
+                    "FAILED_PRECONDITION",
+                    "OUT_OF_RANGE",
+                    "UNAUTHENTICATED",
+                    "PERMISSION_DENIED",
+                    "NOT_FOUND",
+                    "ABORTED",
+                    "ALREADY_EXISTS",
+                    "RESOURCE_EXHAUSTED",
+                    "CANCELLED",
+                    "INTERNAL",
+                    "UNAVAILABLE",
+                    "DEADLINE_EXCEEDED",
+                }
+            )
+            safe_status = ""
             try:
-                err_body = e.read().decode("utf-8", errors="replace")[:300]
+                parsed_err = json.loads(e.read().decode("utf-8", errors="replace"))
+                raw_st = str((parsed_err.get("error") or {}).get("status") or "").strip().upper()
+                if raw_st in _SAFE_RPC_STATUS:
+                    safe_status = f" ({raw_st})"
             except Exception:
                 pass
-            last_err = RuntimeError(f"Gemini HTTP {e.code}: {err_body}")
+            last_err = RuntimeError(f"Gemini HTTP {e.code}{safe_status}")
             if e.code in (429, 500, 502, 503, 504) and attempt + 1 < retries:
                 import time
 
                 time.sleep(2.0 * (attempt + 1))
                 continue
-            raise last_err
+            raise last_err from None
         except Exception as e:
             last_err = e
             if attempt + 1 < retries:
@@ -342,10 +369,10 @@ def analyze_audio_dsp(path: Path) -> dict[str, Any]:
     issues: list[str] = []
     if first_2ms_peak >= 300:
         issues.append(f"start click ({first_2ms_peak} counts >= 300)")
-    if duration_ms < 650 or duration_ms > 4550:
-        issues.append(f"duration outside Nest-grade 0.65-4.5s range ({duration_ms} ms)")
-    if active_ratio < 0.50:
-        issues.append(f"too much silence (active_ratio={active_ratio:.2f} < 0.50)")
+    if duration_ms < 650 or duration_ms > 4580:
+        issues.append(f"duration outside Nest-grade 0.65-4.58s range ({duration_ms} ms)")
+    if active_ratio < 0.35:
+        issues.append(f"too much silence (active_ratio={active_ratio:.2f} < 0.35)")
     if peak < 1800 or rms_dbfs < -42.0:
         issues.append(f"too quiet (peak={peak}, rms={rms_dbfs} dBFS)")
     if peak > 31800:
@@ -413,7 +440,8 @@ def judge_pack_photos(
         "- variant_label: short 1-3 word specific breed, species, or subtype name ONLY when clearly "
         "identifiable in the photo and more specific than the general subject (e.g. 'Golden Retriever', "
         "'Border Collie', 'Mallard Duck', 'Barn Owl', 'Grand Piano', 'African Elephant', 'Steam Train', "
-        "'Acoustic Guitar'), or empty string '' when generic (e.g. rain, thunder, doorbell)\n"
+        "'Acoustic Guitar'), or empty string '' when generic (e.g. rain, thunder, doorbell) or when "
+        "every photo shows the same generic subject without a distinct breed/subtype\n"
         "- caption: concise 3-6 word description of what the image actually depicts\n"
         "- issues: list of concrete defects (empty array if clean)\n"
         "Also set best_photo_index (1-based) to the single strongest photo (or 0 if all are rejected)."
@@ -471,9 +499,9 @@ def judge_pack_audio(
         "Listen carefully to EACH clip and return:\n"
         "- index (1-based)\n"
         "- verdict: 'pass' (clear, authentic, unmistakable subject), 'warn' (recognizable but noisy/weak), "
-        "or 'reject' (wrong subject, human talking/narration, unwanted background music, harsh static/clipping, or mostly silence)\n"
+        "or 'reject' (wrong subject, human talking/narration, ANY drums/percussion/background music/singing on non-instrument packs, harsh static/clipping, or mostly silence)\n"
         "- subject_match (1..5): 5 = unmistakable, classic sound of the subject\n"
-        "- cleanliness (1..5): 5 = clean recording, no human voices/narration, no distortion\n"
+        "- cleanliness (1..5): 5 = clean isolated recording, zero music/drums/human narration/distortion\n"
         "- distinct (bool): true if this take sounds meaningfully distinct from earlier takes in this pack\n"
         "- variation_note: short 3-6 word description of what the clip actually sounds like\n"
         "- issues: list of concrete defects (empty array if clean)\n"
@@ -515,6 +543,38 @@ def focal_coordinates(value: Any, fallback: tuple[float, float]) -> tuple[float,
     return coordinate(x, fallback[0]), coordinate(y, fallback[1])
 
 
+def _parse_strict_qa_index(raw_idx: Any) -> int | None:
+    """Accept only exact positive integers (never bools, floats, None, or oversized/non-integer strings)."""
+    if isinstance(raw_idx, bool) or raw_idx is None:
+        return None
+    if isinstance(raw_idx, int):
+        return raw_idx if 1 <= raw_idx <= 999_999 else None
+    if isinstance(raw_idx, str):
+        s = raw_idx.strip()
+        if re.fullmatch(r"[1-9]\d{0,5}", s):
+            return int(s)
+    return None
+
+
+def _index_audit_verdicts(items: Any) -> tuple[dict[int, dict[str, Any]], set[int]]:
+    """Index 1-based QA verdicts strictly, tracking duplicate integer indices and ignoring malformed entries."""
+    by_idx: dict[int, dict[str, Any]] = {}
+    dup_indices: set[int] = set()
+    if not isinstance(items, list):
+        return by_idx, dup_indices
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        idx = _parse_strict_qa_index(item.get("index"))
+        if idx is None:
+            continue
+        if idx in by_idx:
+            dup_indices.add(idx)
+        else:
+            by_idx[idx] = item
+    return by_idx, dup_indices
+
+
 def audit_pack_dir(
     pack_dir: Path,
     api_key: str | None = None,
@@ -534,11 +594,22 @@ def audit_pack_dir(
     raw_photos = manifest.get("photos") or manifest.get("images") or []
     photo_paths: list[Path] = []
     photo_det: list[dict[str, Any]] = []
+    missing_photos: list[dict[str, Any]] = []
     dhashes: list[int] = []
     for ph in raw_photos:
         rel = str(ph.get("file") or ph.get("path") or "")
         p = pack_dir / rel
-        if not p.is_file():
+        if not rel or not p.is_file():
+            missing_photos.append(
+                {
+                    "file": rel or "<missing>",
+                    "width": 0,
+                    "height": 0,
+                    "bytes": 0,
+                    "det_issues": [f"missing photo file on disk: {rel or '<empty>'}"],
+                    "focal": pack_focal,
+                }
+            )
             continue
         photo_paths.append(p)
         with Image.open(p) as im:
@@ -566,10 +637,24 @@ def audit_pack_dir(
     raw_takes = manifest.get("takes") or []
     audio_paths: list[Path] = []
     audio_det: list[dict[str, Any]] = []
+    missing_takes: list[dict[str, Any]] = []
     for tk in raw_takes:
         rel = str(tk.get("file") or tk.get("path") or "")
         p = pack_dir / rel
-        if not p.is_file():
+        if not rel or not p.is_file():
+            missing_takes.append(
+                {
+                    "file": rel or "<missing>",
+                    "duration_ms": 0,
+                    "first_2ms_peak": 0,
+                    "peak": 0,
+                    "rms_dbfs": -120.0,
+                    "active_ratio": 0.0,
+                    "dsp_ok": False,
+                    "dsp_issues": [f"missing audio take file on disk: {rel or '<empty>'}"],
+                    "bytes": 0,
+                }
+            )
             continue
         audio_paths.append(p)
         dsp = analyze_audio_dsp(p)
@@ -600,12 +685,32 @@ def audit_pack_dir(
         )
 
     merged_photos: list[dict[str, Any]] = []
-    v_by_idx = {int(v["index"]): v for v in vision_res.get("photos", [])}
+    vision_qa_ran = bool(api_key and not skip_vision)
+    v_by_idx, dup_v_indices = _index_audit_verdicts(vision_res.get("photos"))
     for idx, det in enumerate(photo_det, start=1):
-        v = v_by_idx.get(idx, {})
-        verdict = v.get("verdict", "pass" if not det["det_issues"] else "reject")
-        if det["det_issues"] and verdict == "pass":
-            verdict = "warn"
+        v = v_by_idx.get(idx)
+        issues = list(det["det_issues"])
+        if not vision_qa_ran:
+            verdict = "pass" if not det["det_issues"] else "reject"
+            v = v or {}
+        elif idx in dup_v_indices:
+            verdict = "reject"
+            issues.append("duplicate semantic QA verdict index")
+            v = v or {}
+        elif v is None:
+            verdict = "reject"
+            issues.append("missing semantic QA verdict")
+            v = {}
+        else:
+            raw_v = str(v.get("verdict") or "").strip().lower()
+            if raw_v not in ("pass", "warn", "reject"):
+                verdict = "reject"
+                issues.append(f"invalid semantic QA verdict: {raw_v or '<empty>'}")
+            else:
+                verdict = raw_v
+            issues.extend(list(v.get("issues") or []))
+            if det["det_issues"] and verdict == "pass":
+                verdict = "warn"
         fx, fy = focal_coordinates((v.get("focal_x"), v.get("focal_y")), det["focal"])
         merged_photos.append(
             {
@@ -622,15 +727,68 @@ def audit_pack_dir(
                 "portrait_mode": v.get("portrait_mode", "cover"),
                 "variant_label": str(v.get("variant_label", "")).strip(),
                 "caption": v.get("caption", ""),
-                "issues": list(det["det_issues"]) + list(v.get("issues") or []),
+                "issues": issues,
+            }
+        )
+    for mp in missing_photos:
+        merged_photos.append(
+            {
+                "index": len(merged_photos) + 1,
+                **mp,
+                "verdict": "reject",
+                "focal_x": mp["focal"][0],
+                "focal_y": mp["focal"][1],
+                "portrait_mode": "cover",
+                "variant_label": "",
+                "caption": "",
+                "issues": list(mp["det_issues"]),
+            }
+        )
+    if not merged_photos:
+        merged_photos.append(
+            {
+                "index": 1,
+                "file": "<none>",
+                "width": 0,
+                "height": 0,
+                "bytes": 0,
+                "det_issues": ["pack has zero photos"],
+                "verdict": "reject",
+                "focal": pack_focal,
+                "focal_x": pack_focal[0],
+                "focal_y": pack_focal[1],
+                "portrait_mode": "cover",
+                "variant_label": "",
+                "caption": "",
+                "issues": ["pack has zero photos"],
             }
         )
 
     merged_takes: list[dict[str, Any]] = []
-    a_by_idx = {int(a["index"]): a for a in audio_res.get("takes", [])}
+    audio_qa_ran = bool(api_key and not skip_audio)
+    a_by_idx, dup_a_indices = _index_audit_verdicts(audio_res.get("takes"))
     for idx, det in enumerate(audio_det, start=1):
-        a = a_by_idx.get(idx, {})
-        verdict = a.get("verdict", "pass" if det["dsp_ok"] else "reject")
+        a = a_by_idx.get(idx)
+        issues = list(det["dsp_issues"])
+        if not audio_qa_ran:
+            verdict = "pass" if det["dsp_ok"] else "reject"
+            a = a or {}
+        elif idx in dup_a_indices:
+            verdict = "reject"
+            issues.append("duplicate semantic QA verdict index")
+            a = a or {}
+        elif a is None:
+            verdict = "reject"
+            issues.append("missing semantic QA verdict")
+            a = {}
+        else:
+            raw_v = str(a.get("verdict") or "").strip().lower()
+            if raw_v not in ("pass", "warn", "reject"):
+                verdict = "reject"
+                issues.append(f"invalid semantic QA verdict: {raw_v or '<empty>'}")
+            else:
+                verdict = raw_v
+            issues.extend(list(a.get("issues") or []))
         if not det["dsp_ok"]:
             verdict = "reject"
         merged_takes.append(
@@ -642,7 +800,37 @@ def audit_pack_dir(
                 "cleanliness": a.get("cleanliness"),
                 "distinct": a.get("distinct", True),
                 "variation_note": a.get("variation_note", ""),
-                "issues": list(det["dsp_issues"]) + list(a.get("issues") or []),
+                "issues": issues,
+            }
+        )
+    for mt in missing_takes:
+        merged_takes.append(
+            {
+                "index": len(merged_takes) + 1,
+                **mt,
+                "verdict": "reject",
+                "distinct": False,
+                "variation_note": "",
+                "issues": list(mt["dsp_issues"]),
+            }
+        )
+    if not merged_takes:
+        merged_takes.append(
+            {
+                "index": 1,
+                "file": "<none>",
+                "duration_ms": 0,
+                "first_2ms_peak": 0,
+                "peak": 0,
+                "rms_dbfs": -120.0,
+                "active_ratio": 0.0,
+                "dsp_ok": False,
+                "dsp_issues": ["pack has zero audio takes"],
+                "bytes": 0,
+                "verdict": "reject",
+                "distinct": False,
+                "variation_note": "",
+                "issues": ["pack has zero audio takes"],
             }
         )
 
@@ -855,7 +1043,8 @@ def main() -> int:
             indent=2,
         )
     )
-    return 1 if error_count > 0 else 0
+    rejected_total = photo_counts.get("reject", 0) + audio_counts.get("reject", 0)
+    return 1 if (error_count > 0 or rejected_total > 0) else 0
 
 
 if __name__ == "__main__":

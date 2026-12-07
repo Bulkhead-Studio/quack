@@ -500,6 +500,9 @@ impl QuackUiDriver {
                         .sync_observed_active_app(observed_app);
                     self.last_active_app = observed_app.to_string();
                 }
+                if observed_app == "sounds" {
+                    self.controller.sync_sounds_library_surface_context(None);
+                }
                 let moment_label = match observed_app {
                     "photos" => "Photo Frame active".to_string(),
                     "sounds" => "Browsing Sounds Library".to_string(),
@@ -512,6 +515,10 @@ impl QuackUiDriver {
                     .events
                     .record_screen_moment(observed_app, moment_label);
             }
+        }
+        if self.last_active_app == "sounds" {
+            self.controller
+                .sync_sounds_library_surface_context_if_stale();
         }
         let revision_changed =
             self.projected_settings.as_ref().map(|s| s.revision) != Some(settings.revision);
@@ -527,9 +534,59 @@ impl QuackUiDriver {
         } else {
             Duration::from_millis(250)
         };
-        let mirror_changed = screen.get_mirror_active() != self.last_mirror_active;
+        let mirror_active_ui = screen.get_mirror_active();
+        let mirror_changed = mirror_active_ui != self.last_mirror_active;
+        if mirror_changed {
+            let src = screen.get_mirror_source();
+            let src_opt = (!src.trim().is_empty()).then_some(src.as_str());
+            // Single-writer invariant: when Core owns AirPlay mirroring, ONLY Core
+            // (`set_airplay_mirror_seq`) writes `mirror_active`; Slint updates only the
+            // display source label so a delayed UI stop can NEVER clear Core's mirror block.
+            if self.controller.airplay_mirror_managed_by_core() {
+                if mirror_active_ui {
+                    self.controller.runtime.ctx.set_mirror_source(src_opt);
+                }
+            } else {
+                self.controller
+                    .runtime
+                    .ctx
+                    .set_mirror_surface(mirror_active_ui, src_opt);
+            }
+            if mirror_active_ui {
+                let label = match src_opt {
+                    Some(s) => format!("AirPlay mirroring from {s}"),
+                    None => "AirPlay mirroring active".to_string(),
+                };
+                self.controller
+                    .runtime
+                    .ctx
+                    .events
+                    .record_screen_moment("mirror", label);
+            } else {
+                self.controller
+                    .runtime
+                    .ctx
+                    .events
+                    .record_screen_moment(&settings.active_app, "AirPlay mirroring stopped");
+            }
+        }
         let music_changed =
             self.controller.runtime.ctx.music.state_revision() != self.last_music_revision;
+        if music_changed {
+            let np = self.controller.runtime.ctx.music.now_playing();
+            if !np.title.trim().is_empty() && (np.playing || np.paused) {
+                let st = if np.paused { "Paused" } else { "Playing" };
+                let artist = if np.artist.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(" by {}", np.artist)
+                };
+                self.controller.runtime.ctx.events.record_screen_moment(
+                    "music",
+                    format!("Music ({st}): {}{artist}", np.title),
+                );
+            }
+        }
         let youtube_changed = self.controller.runtime.ctx.youtube.launch_revision()
             != self.last_youtube_launch_revision
             || self.controller.runtime.ctx.youtube.stop_revision() != self.last_youtube_stop_revision

@@ -918,6 +918,58 @@ pub fn check_family_safe(text: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+fn is_opening_quote(c: char) -> bool {
+    matches!(
+        c,
+        '"' | '\'' | '`' | '“' | '„' | '‟' | '‘' | '‚' | '‛' | '«' | '‹'
+    )
+}
+
+fn closing_quote_matches(open_q: char, ch: char) -> bool {
+    match open_q {
+        '"' => matches!(ch, '"' | '”'),
+        '\'' => matches!(ch, '\'' | '’'),
+        '`' => ch == '`',
+        '“' | '„' | '‟' => matches!(ch, '”' | '“' | '"'),
+        '‘' | '‚' | '‛' => matches!(ch, '’' | '‘' | '\''),
+        '«' => ch == '»',
+        '‹' => ch == '›',
+        _ => false,
+    }
+}
+
+fn is_quote_char(c: char) -> bool {
+    is_opening_quote(c) || matches!(c, '”' | '’' | '»' | '›')
+}
+
+fn trim_outer_quotes_and_brackets(s: &str) -> &str {
+    s.trim_matches(|c: char| {
+        is_quote_char(c) || matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';')
+    })
+}
+
+fn trim_outer_wrappers_and_sentence_punct(mut s: &str) -> &str {
+    loop {
+        let next = s.trim_matches(|c: char| {
+            is_quote_char(c) || matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';')
+        });
+        let next = next.trim_end_matches(|c: char| {
+            is_quote_char(c)
+                || matches!(
+                    c,
+                    '.' | '!' | '?' | ':' | ',' | ';' | ')' | ']' | '}' | '>'
+                )
+        });
+        let next = next.trim_matches(|c: char| {
+            is_quote_char(c) || matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';')
+        });
+        if next.len() == s.len() {
+            return next;
+        }
+        s = next;
+    }
+}
+
 fn token_has_private_or_secret_marker(raw_tok: &str) -> bool {
     let low = raw_tok.to_ascii_lowercase();
     let trimmed = raw_tok
@@ -943,28 +995,82 @@ fn token_has_private_or_secret_marker(raw_tok: &str) -> bool {
             .chars()
             .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '(' | ')' | '.' | ',' | ';'));
     let is_ip = trimmed.parse::<std::net::IpAddr>().is_ok();
-    let is_secret_kv = [
-        "token=",
-        "access_token=",
-        "refresh_token=",
-        "api_key=",
-        "apikey=",
-        "key=",
-        "password=",
-        "passwd=",
-        "pass=",
-        "secret=",
-        "auth=",
-        "bearer=",
-        "sig=",
-        "signature=",
-        "cookie=",
-        "session=",
-        "jwt=",
-    ]
-    .iter()
-    .any(|needle| low.contains(needle));
-    is_email || is_url || is_phone || is_ip || is_secret_kv
+    let is_fs_path_fragment = |frag: &str| -> bool {
+        let p_no_sent = trim_outer_wrappers_and_sentence_punct(frag);
+        let b = p_no_sent.as_bytes();
+        let is_win = b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && matches!(b[2], b'\\' | b'/');
+        let is_abs_unix = p_no_sent.starts_with('/')
+            && p_no_sent.len() > 1
+            && p_no_sent[1..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '-'));
+        let low_p = p_no_sent.to_ascii_lowercase();
+        let has_file_ext = [
+            ".jpg", ".jpeg", ".png", ".webp", ".heic", ".gif", ".bmp", ".pdf", ".env", ".key",
+            ".pem", ".p12", ".txt", ".json", ".toml", ".yaml", ".yml", ".db", ".sqlite", ".csv",
+            ".log",
+        ]
+        .iter()
+        .any(|ext| {
+            low_p
+                .strip_suffix(ext)
+                .is_some_and(|stem| stem.chars().any(char::is_alphanumeric))
+        });
+        p_no_sent.starts_with("~/")
+            || p_no_sent.starts_with("~\\")
+            || p_no_sent.starts_with("\\\\")
+            || is_win
+            || is_abs_unix
+            || has_file_ext
+    };
+    let path_tok = trim_outer_wrappers_and_sentence_punct(raw_tok);
+    let is_fs_path = is_fs_path_fragment(path_tok)
+        || path_tok
+            .split_once('=')
+            .or_else(|| path_tok.split_once(':'))
+            .is_some_and(|(_, rhs)| is_fs_path_fragment(rhs));
+    let is_kv_label = trimmed
+        .split_once('=')
+        .or_else(|| trimmed.split_once(':'))
+        .is_some_and(|(lhs, rhs)| !rhs.is_empty() && label_has_secret_word(lhs));
+    let is_secret_kv = is_kv_label
+        || [
+            "token=",
+            "token:",
+            "access_token=",
+            "access_token:",
+            "refresh_token=",
+            "refresh_token:",
+            "api_key=",
+            "api_key:",
+            "apikey=",
+            "apikey:",
+            "key=",
+            "password=",
+            "password:",
+            "passwd=",
+            "passwd:",
+            "pass=",
+            "secret=",
+            "secret:",
+            "auth=",
+            "auth:",
+            "bearer=",
+            "bearer:",
+            "sig=",
+            "signature=",
+            "cookie=",
+            "cookie:",
+            "session=",
+            "jwt=",
+        ]
+        .iter()
+        .any(|needle| low.contains(needle));
+    is_email || is_url || is_phone || is_ip || is_fs_path || is_secret_kv
 }
 
 fn is_phone_fragment(tok: &str) -> bool {
@@ -981,17 +1087,337 @@ fn is_phone_fragment(tok: &str) -> bool {
     digits > 0
 }
 
+fn is_secret_label_word(low: &str) -> bool {
+    matches!(
+        low,
+        "password"
+            | "passwd"
+            | "pass"
+            | "secret"
+            | "token"
+            | "access_token"
+            | "refresh_token"
+            | "api_key"
+            | "apikey"
+            | "auth"
+            | "authorization"
+            | "bearer"
+            | "cookie"
+            | "credential"
+            | "pin"
+            | "ssn"
+            | "jwt"
+            | "key"
+            | "sig"
+            | "signature"
+    )
+}
+
+fn label_has_secret_word(raw_label: &str) -> bool {
+    let low = raw_label.to_ascii_lowercase();
+    if is_secret_label_word(&low) {
+        return true;
+    }
+    low.split(|c: char| !c.is_ascii_alphanumeric())
+        .rfind(|seg| !seg.is_empty())
+        .is_some_and(is_secret_label_word)
+}
+
+fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0300}'..='\u{036F}'
+            | '\u{0483}'..='\u{0489}'
+            | '\u{0591}'..='\u{05BD}'
+            | '\u{05BF}'
+            | '\u{05C1}'..='\u{05C2}'
+            | '\u{05C4}'..='\u{05C5}'
+            | '\u{05C7}'
+            | '\u{0610}'..='\u{061A}'
+            | '\u{064B}'..='\u{065F}'
+            | '\u{0670}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE20}'..='\u{FE2F}'
+    )
+}
+
+fn looks_like_bearer_token(tok: &str) -> bool {
+    let t = trim_outer_wrappers_and_sentence_punct(tok);
+    if t.len() < 12 {
+        return false;
+    }
+    // Never treat hyphenated lowercase English words (e.g. `roller-skating`) as bearer tokens.
+    if t.chars().all(|c| c.is_ascii_lowercase() || c == '-') {
+        return false;
+    }
+    t.chars().any(|c| c.is_ascii_digit())
+        || (t.chars().any(|c| c.is_ascii_uppercase())
+            && t.chars().any(|c| matches!(c, '.' | '_' | '-' | '+' | '/')))
+}
+
+fn token_introduces_secret_value(raw_tok: &str) -> bool {
+    let trimmed = raw_tok
+        .trim_end_matches(|c: char| matches!(c, '.' | '!' | '?' | ',' | ';'));
+    let trimmed = trim_outer_quotes_and_brackets(trimmed);
+    let low = trimmed.to_ascii_lowercase();
+    if let Some(stem) = low.strip_suffix(':').or_else(|| low.strip_suffix('=')) {
+        return label_has_secret_word(trim_outer_quotes_and_brackets(stem));
+    }
+    // Handle attached header + auth scheme tokens like `Authorization:Bearer` or `Auth:Basic`
+    // where the secret credential follows in the next whitespace token.
+    if let Some((lhs, rhs)) = low.split_once(':').or_else(|| low.split_once('=')) {
+        let lhs_clean = trim_outer_wrappers_and_sentence_punct(lhs);
+        let rhs_clean = trim_outer_wrappers_and_sentence_punct(rhs);
+        if label_has_secret_word(lhs_clean)
+            && matches!(rhs_clean, "bearer" | "basic" | "digest" | "token" | "key")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_auth_scheme_or_sep(raw_tok: &str) -> bool {
+    let stripped = trim_outer_wrappers_and_sentence_punct(raw_tok);
+    if matches!(stripped, ":" | "=" | "") {
+        let raw_clean = trim_outer_quotes_and_brackets(raw_tok);
+        if matches!(raw_clean, ":" | "=") {
+            return true;
+        }
+    }
+    matches!(
+        stripped.to_ascii_lowercase().as_str(),
+        "bearer" | "basic" | "digest" | "token" | "key"
+    )
+}
+
+fn split_tokens_preserving_quotes(cleaned: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut open_quote: Option<char> = None;
+    let mut escaped = false;
+    let mut prev_is_word = false;
+    let mut iter = cleaned.char_indices().peekable();
+    while let Some((idx, ch)) = iter.next() {
+        let next_ch = iter.peek().map(|&(_, c)| c);
+        if let Some(oq) = open_quote {
+            if escaped {
+                escaped = false;
+                if !is_combining_mark(ch) {
+                    prev_is_word = ch.is_alphanumeric();
+                }
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                prev_is_word = false;
+                continue;
+            }
+            // Do not close a single-quoted span on a mid-word apostrophe (including after
+            // decomposed combining accents like `Cafe\u{301}’s`).
+            let is_mid_word_apostrophe = matches!(ch, '\'' | '’')
+                && prev_is_word
+                && next_ch.is_some_and(|n| n.is_alphanumeric() || is_combining_mark(n));
+            if !is_mid_word_apostrophe && closing_quote_matches(oq, ch) {
+                open_quote = None;
+            }
+            if !is_combining_mark(ch) {
+                prev_is_word = ch.is_alphanumeric();
+            }
+            continue;
+        }
+        if ch.is_whitespace() {
+            if let Some(s) = start.take() {
+                out.push(&cleaned[s..idx]);
+            }
+            prev_is_word = false;
+        } else {
+            if start.is_none() {
+                start = Some(idx);
+            }
+            // Do not treat apostrophes inside words (e.g. `Don't`, `Cafe\u{301}’s`) as opening quotes.
+            let is_mid_word_apostrophe = matches!(ch, '\'' | '’') && prev_is_word;
+            if !is_mid_word_apostrophe && is_opening_quote(ch) {
+                open_quote = Some(ch);
+            }
+            if !is_combining_mark(ch) {
+                prev_is_word = ch.is_alphanumeric();
+            }
+        }
+    }
+    if let Some(s) = start {
+        out.push(&cleaned[s..]);
+    }
+    out
+}
+
+fn unwrap_quoted_span(tok: &str) -> Option<(&str, char, &str, char, &str)> {
+    let mut prev_is_word = false;
+    for (open_idx, ch) in tok.char_indices() {
+        let is_mid_word_apostrophe = matches!(ch, '\'' | '’') && prev_is_word;
+        if !is_mid_word_apostrophe && is_opening_quote(ch) {
+            let after_open = &tok[open_idx + ch.len_utf8()..];
+            if let Some((rel_close, close_ch)) = after_open
+                .char_indices()
+                .rev()
+                .find(|&(_, c)| closing_quote_matches(ch, c))
+            {
+                let prefix = &tok[..open_idx];
+                let inner = &after_open[..rel_close];
+                let suffix = &after_open[rel_close + close_ch.len_utf8()..];
+                return Some((prefix, ch, inner, close_ch, suffix));
+            }
+        }
+        if !is_combining_mark(ch) {
+            prev_is_word = ch.is_alphanumeric();
+        }
+    }
+    None
+}
+
 fn scrub_private_tokens(cleaned: &str) -> String {
+    scrub_private_tokens_depth(cleaned, 0)
+}
+
+fn scrub_private_tokens_depth(cleaned: &str, depth: usize) -> String {
+    let words: Vec<&str> = split_tokens_preserving_quotes(cleaned);
+    let mut kept: Vec<String> = Vec::with_capacity(words.len());
+    let mut i = 0;
+    while i < words.len() {
+        let tok = words[i];
+        let trimmed_low = trim_outer_quotes_and_brackets(tok).to_ascii_lowercase();
+        let next_sep_tok = words.get(i + 1).copied();
+        let spaced_exact_sep = next_sep_tok.is_some_and(|n| matches!(n, ":" | "="))
+            && label_has_secret_word(&trimmed_low);
+        let spaced_attached_sep = next_sep_tok
+            .is_some_and(|n| (n.starts_with(':') || n.starts_with('=')) && n.len() > 1)
+            && label_has_secret_word(&trimmed_low);
+        if spaced_attached_sep {
+            // e.g. `password =qa-canary` drops both tokens; `Authorization :Basic qa-cred`
+            // recognizes the attached auth scheme and also drops the following credential.
+            let attached_rhs = next_sep_tok
+                .unwrap_or("")
+                .trim_start_matches([':', '=']);
+            i += 2;
+            if is_auth_scheme_or_sep(attached_rhs) {
+                while i < words.len() && is_auth_scheme_or_sep(words[i]) {
+                    i += 1;
+                }
+                if i < words.len() {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if trimmed_low == "bearer" && next_sep_tok.is_some_and(looks_like_bearer_token) {
+            i += 2;
+            continue;
+        }
+        if token_introduces_secret_value(tok) || spaced_exact_sep {
+            i += 1;
+            // Skip any following standalone separator or auth scheme (even quoted, e.g. `"Bearer"`) plus the secret value.
+            while i < words.len() && is_auth_scheme_or_sep(words[i]) {
+                i += 1;
+            }
+            if i < words.len() {
+                i += 1;
+            }
+            continue;
+        }
+        if token_has_private_or_secret_marker(tok) {
+            i += 1;
+            continue;
+        }
+        if tok.contains(char::is_whitespace) {
+            // Quoted phrase that was not itself a path/secret token: peel one outer quote layer,
+            // unescape nested `\"`/`\'` inside that quoted string, and recurse with quote-preserving
+            // tokenization so nested multi-word secret values are dropped completely.
+            let scrubbed = if depth < 4
+                && let Some((prefix, open_q, inner, close_q, suffix)) = unwrap_quoted_span(tok)
+            {
+                let unescaped = inner.replace("\\\"", "\"").replace("\\'", "'");
+                let clean_inner = scrub_private_tokens_depth(&unescaped, depth + 1);
+                if clean_inner.is_empty() {
+                    String::new()
+                } else {
+                    format!("{prefix}{open_q}{clean_inner}{close_q}{suffix}")
+                }
+            } else {
+                scrub_private_tokens_whitespace_only(tok)
+            };
+            if !scrubbed.is_empty() {
+                kept.push(scrubbed);
+            }
+            i += 1;
+            continue;
+        }
+        // Strip multi-token space-separated phone numbers (e.g. "+1 555 234 5678", "(555) 123-4567").
+        if is_phone_fragment(tok) {
+            let mut j = i;
+            let mut combined_digits = 0usize;
+            while j < words.len() && j - i < 5 && is_phone_fragment(words[j]) {
+                combined_digits += words[j].chars().filter(|c| c.is_ascii_digit()).count();
+                j += 1;
+            }
+            if combined_digits >= 7 {
+                i = j;
+                continue;
+            }
+        }
+        kept.push(tok.to_string());
+        i += 1;
+    }
+    kept.join(" ")
+}
+
+fn scrub_private_tokens_whitespace_only(cleaned: &str) -> String {
     let words: Vec<&str> = cleaned.split_whitespace().collect();
     let mut kept: Vec<&str> = Vec::with_capacity(words.len());
     let mut i = 0;
     while i < words.len() {
         let tok = words[i];
+        let trimmed_low = trim_outer_quotes_and_brackets(tok).to_ascii_lowercase();
+        let next_sep_tok = words.get(i + 1).copied();
+        let spaced_exact_sep = next_sep_tok.is_some_and(|n| matches!(n, ":" | "="))
+            && label_has_secret_word(&trimmed_low);
+        let spaced_attached_sep = next_sep_tok
+            .is_some_and(|n| (n.starts_with(':') || n.starts_with('=')) && n.len() > 1)
+            && label_has_secret_word(&trimmed_low);
+        if spaced_attached_sep {
+            let attached_rhs = next_sep_tok
+                .unwrap_or("")
+                .trim_start_matches([':', '=']);
+            i += 2;
+            if is_auth_scheme_or_sep(attached_rhs) {
+                while i < words.len() && is_auth_scheme_or_sep(words[i]) {
+                    i += 1;
+                }
+                if i < words.len() {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if trimmed_low == "bearer" && next_sep_tok.is_some_and(looks_like_bearer_token) {
+            i += 2;
+            continue;
+        }
+        if token_introduces_secret_value(tok) || spaced_exact_sep {
+            i += 1;
+            while i < words.len() && is_auth_scheme_or_sep(words[i]) {
+                i += 1;
+            }
+            if i < words.len() {
+                i += 1;
+            }
+            continue;
+        }
         if token_has_private_or_secret_marker(tok) {
             i += 1;
             continue;
         }
-        // Strip multi-token space-separated phone numbers (e.g. "+1 555 234 5678", "(555) 123-4567").
         if is_phone_fragment(tok) {
             let mut j = i;
             let mut combined_digits = 0usize;
@@ -1111,10 +1537,13 @@ pub fn is_trusted_non_personal_visual_provenance(provenance: Option<&str>) -> bo
         "fixture",
         "wikimedia",
         "inaturalist",
+        "openverse",
         "pexels",
         "unsplash",
         "pixabay",
         "openai",
+        "fal",
+        "elevenlabs",
         "curated",
         "stock",
         "builtin",
@@ -1923,6 +2352,156 @@ pub fn unlink_contained_file_nofollow(
     }
 }
 
+/// Fail-closed surface gate for non-personal Screen Eyes (Sound Packs, WPE Canvas, Sounds Library).
+///
+/// Returns `false` whenever the Photo Frame screensaver is active OR `active_app` is any personal /
+/// live-feed surface (Photo Frame, Cameras, AirPlay Mirroring). Only explicitly non-personal
+/// appliance surfaces are permitted.
+pub fn is_non_personal_screen_surface_allowed(active_app: &str, screensaver_active: bool) -> bool {
+    is_non_personal_screen_surface_allowed_full(active_app, screensaver_active, false, false, false)
+}
+
+/// Authoritative fail-closed surface gate for non-personal Screen Eyes across every live overlay
+/// and personal surface (screensaver, AirPlay mirroring, Camera Wall, sleep mode, and active app).
+pub fn is_non_personal_screen_surface_allowed_full(
+    active_app: &str,
+    screensaver_active: bool,
+    mirror_active: bool,
+    cameras_open: bool,
+    sleep_active: bool,
+) -> bool {
+    if screensaver_active || mirror_active || cameras_open || sleep_active {
+        return false;
+    }
+    let low_app = active_app.trim().to_ascii_lowercase();
+    if matches!(
+        low_app.as_str(),
+        "photos"
+            | "photo"
+            | "screensaver"
+            | "photo-frame"
+            | "photo_frame"
+            | "cameras"
+            | "camera"
+            | "camera-wall"
+            | "camera_wall"
+            | "mirror"
+            | "airplay-mirror"
+            | "airplay_mirror"
+    ) {
+        return false;
+    }
+    matches!(
+        low_app.as_str(),
+        "sounds"
+            | "sounds-library"
+            | "play"
+            | "canvas"
+            | "weather"
+            | "clock"
+            | "timers"
+            | "apps"
+            | "youtube"
+            | "music"
+            | "airplay"
+            | "home"
+            | "settings"
+    )
+}
+
+/// Strictly validate a bounded, decodable, EXIF-free Screen Eyes JPEG (`<= 64 KiB`, `<= 384x240`,
+/// valid SOI/EOI, zero APP1/EXIF metadata, and full `image` JPEG bitstream decode).
+pub fn validate_non_personal_screen_eye_jpeg(bytes: &[u8]) -> Result<(u16, u16), String> {
+    if bytes.len() < 64 || bytes.len() > 65_536 {
+        return Err(format!("invalid screen-eye jpeg byte length: {}", bytes.len()));
+    }
+    if bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return Err("screen-eye jpeg missing SOI marker".into());
+    }
+    if bytes[bytes.len() - 2] != 0xFF || bytes[bytes.len() - 1] != 0xD9 {
+        return Err("screen-eye jpeg missing EOI trailer".into());
+    }
+    let mut i = 2usize;
+    let mut saw_eoi = false;
+    while i + 1 < bytes.len() {
+        if bytes[i] != 0xFF {
+            return Err("screen-eye jpeg malformed marker stream".into());
+        }
+        while i < bytes.len() && bytes[i] == 0xFF {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return Err("screen-eye jpeg truncated marker".into());
+        }
+        let marker = bytes[i];
+        i += 1;
+        if marker == 0xD9 {
+            saw_eoi = true;
+            if i != bytes.len() {
+                return Err("screen-eye jpeg contains trailing bytes after EOI".into());
+            }
+            break;
+        }
+        if marker == 0x00 || marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+            continue;
+        }
+        if i + 2 > bytes.len() {
+            return Err("screen-eye jpeg truncated segment length".into());
+        }
+        let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+        if seg_len < 2 || i + seg_len > bytes.len() {
+            return Err("screen-eye jpeg invalid segment length".into());
+        }
+        // Reject APP1 (EXIF / XMP) anywhere in the file (before or after SOS).
+        if marker == 0xE1 {
+            return Err("screen-eye jpeg must not contain EXIF/APP1 metadata".into());
+        }
+        i += seg_len;
+        if marker == 0xDA {
+            // Walk entropy-coded scan until the next non-stuffed, non-restart 0xFF marker so
+            // trailing APP1 segments or post-EOI junk cannot hide after SOS.
+            while i + 1 < bytes.len() {
+                if bytes[i] == 0xFF {
+                    let mut next = i + 1;
+                    while next < bytes.len() && bytes[next] == 0xFF {
+                        next += 1;
+                    }
+                    if next >= bytes.len() {
+                        return Err("screen-eye jpeg truncated marker in scan".into());
+                    }
+                    let m = bytes[next];
+                    if m == 0x00 || (0xD0..=0xD7).contains(&m) {
+                        i = next + 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+        }
+    }
+    if !saw_eoi {
+        return Err("screen-eye jpeg missing terminating EOI marker".into());
+    }
+    let (hdr_w, hdr_h) = image::ImageReader::with_format(
+        std::io::Cursor::new(bytes),
+        image::ImageFormat::Jpeg,
+    )
+    .into_dimensions()
+    .map_err(|e| format!("screen-eye jpeg header dimensions failed: {e}"))?;
+    if hdr_w == 0 || hdr_h == 0 || hdr_w > 384 || hdr_h > 240 {
+        return Err(format!("screen-eye jpeg dimensions out of bounds: {hdr_w}x{hdr_h}"));
+    }
+    let decoded = image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg)
+        .map_err(|e| format!("screen-eye jpeg decode failed: {e}"))?;
+    let w = decoded.width();
+    let h = decoded.height();
+    if w == 0 || h == 0 || w > 384 || h > 240 {
+        return Err(format!("screen-eye jpeg dimensions out of bounds: {w}x{h}"));
+    }
+    Ok((w as u16, h as u16))
+}
+
 /// Hard structural privacy guard for mid-session non-personal Screen Eyes.
 ///
 /// Returns `true` ONLY when the active surface is NOT Photo Frame / Screensaver / Camera Wall
@@ -1934,11 +2513,7 @@ pub fn is_non_personal_screen_frame_allowed(
     visual_path: &std::path::Path,
     provenance: Option<&str>,
 ) -> bool {
-    let low_app = active_app.trim().to_ascii_lowercase();
-    if matches!(
-        low_app.as_str(),
-        "photos" | "screensaver" | "photo-frame" | "photo_frame" | "cameras" | "camera" | "camera-wall" | "camera_wall"
-    ) {
+    if !is_non_personal_screen_surface_allowed(active_app, false) {
         return false;
     }
     validate_remix_reference_path(packs_dir, visual_path, provenance).is_ok()
@@ -2451,9 +3026,21 @@ mod tests {
         std::fs::write(&ok_img, b"fakejpg").unwrap();
         std::fs::write(&personal_img, b"personaljpg").unwrap();
 
-        // Legitimate stock/generated sound pack passes.
+        // Legitimate stock/generated sound pack passes (including openverse).
         assert!(validate_remix_reference_path(&packs, &ok_img, Some("gemini-image:v2")).is_ok());
         assert!(validate_remix_reference_path(&packs, &ok_img, Some("wikimedia")).is_ok());
+        assert!(validate_remix_reference_path(&packs, &ok_img, Some("openverse")).is_ok());
+        assert!(is_non_personal_screen_surface_allowed("sounds", false));
+        assert!(is_non_personal_screen_surface_allowed("play", false));
+        assert!(is_non_personal_screen_surface_allowed("weather", false));
+        assert!(!is_non_personal_screen_surface_allowed("sounds", true));
+        assert!(!is_non_personal_screen_surface_allowed("photos", false));
+        assert!(!is_non_personal_screen_surface_allowed("cameras", false));
+        assert!(!is_non_personal_screen_surface_allowed("mirror", false));
+        assert!(!is_non_personal_screen_surface_allowed_full("sounds", false, true, false, false));
+        assert!(!is_non_personal_screen_surface_allowed_full("sounds", false, false, true, false));
+        assert!(!is_non_personal_screen_surface_allowed_full("sounds", false, false, false, true));
+        assert!(validate_non_personal_screen_eye_jpeg(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00]).is_err());
         // Fail closed on missing or untrusted provenance even inside packs_dir!
         assert!(validate_remix_reference_path(&packs, &ok_img, None).is_err());
         assert!(validate_remix_reference_path(&packs, &ok_img, Some("unknown-source")).is_err());

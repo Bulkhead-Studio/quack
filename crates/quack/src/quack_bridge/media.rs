@@ -400,6 +400,51 @@ impl QuackApplianceController {
         self.sounds_library_query.lock().unwrap().clone()
     }
 
+    pub(crate) fn sync_sounds_library_surface_context(&self, visible_ids: Option<Vec<String>>) {
+        let q = self.sounds_library_query();
+        let cat = q.category.as_deref().unwrap_or("all");
+        let filter = format!(
+            "category={cat}, source={}, sort={}",
+            q.source.as_str(),
+            q.sort.as_str()
+        );
+        // Capture `packs_revision` BEFORE querying SQLite so a concurrent pin/unpin/delete cannot
+        // stamp stale query rows with the new catalog revision.
+        let observed_rev = self.runtime.ctx.sounds.packs_revision();
+        let ids = visible_ids.unwrap_or_else(|| {
+            let mut sql_q = q.clone();
+            sql_q.limit = Some(6);
+            self.runtime
+                .ctx
+                .pack_index
+                .query_library(&sql_q)
+                .map(|resp| {
+                    resp.matches
+                        .into_iter()
+                        .take(6)
+                        .map(|h| h.canonical_id)
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
+        self.runtime.ctx.set_sounds_library_surface_query(
+            filter,
+            Some(q),
+            ids,
+            observed_rev,
+        );
+    }
+
+    pub(crate) fn sync_sounds_library_surface_context_if_stale(&self) {
+        let cur_rev = self.runtime.ctx.sounds.packs_revision();
+        let surface = self.runtime.ctx.live_surface_state();
+        if surface.sounds_library_filter.is_none()
+            || surface.sounds_library_packs_revision != Some(cur_rev)
+        {
+            self.sync_sounds_library_surface_context(None);
+        }
+    }
+
     pub(crate) fn set_sounds_category(&self, category: &str) {
         let trimmed = category.trim();
         let next = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all") {
@@ -411,6 +456,7 @@ impl QuackApplianceController {
         if q.category != next {
             q.category = next;
             drop(q);
+            self.sync_sounds_library_surface_context(None);
             self.mark_ui_dirty();
         }
     }
@@ -419,6 +465,7 @@ impl QuackApplianceController {
         let mut q = self.sounds_library_query.lock().unwrap();
         q.sort = q.sort.next();
         drop(q);
+        self.sync_sounds_library_surface_context(None);
         self.mark_ui_dirty();
     }
 
@@ -426,6 +473,7 @@ impl QuackApplianceController {
         let mut q = self.sounds_library_query.lock().unwrap();
         q.source = q.source.next();
         drop(q);
+        self.sync_sounds_library_surface_context(None);
         self.mark_ui_dirty();
     }
 

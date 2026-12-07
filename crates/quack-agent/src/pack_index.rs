@@ -673,6 +673,27 @@ impl PackIndex {
 
     /// Shared <2 ms SQLite query engine for Touch UI, Companion PWA, and voice `sounds.search`.
     pub fn query_library(&self, req: &PackLibraryQuery) -> Result<PackSearchResponse, String> {
+        let db = self.db.lock().unwrap();
+        Self::query_library_with_conn(&db, req)
+    }
+
+    /// Execute `query_library` and run `f` while holding the SQLite connection lock so no
+    /// concurrent `set_pinned` / `upsert` / `delete` can commit between verifying visible pack IDs
+    /// and synchronously enqueueing a Screen Eyes frame.
+    pub fn query_library_locked_and_then<R>(
+        &self,
+        req: &PackLibraryQuery,
+        f: impl FnOnce(PackSearchResponse) -> Result<R, String>,
+    ) -> Result<R, String> {
+        let db = self.db.lock().unwrap();
+        let resp = Self::query_library_with_conn(&db, req)?;
+        f(resp)
+    }
+
+    fn query_library_with_conn(
+        db: &Connection,
+        req: &PackLibraryQuery,
+    ) -> Result<PackSearchResponse, String> {
         let start = Instant::now();
         let limit = req.limit.unwrap_or(100).clamp(1, 500) as i64;
         let raw_query = req.query.as_deref().unwrap_or("").trim();
@@ -694,7 +715,6 @@ impl PackIndex {
             filters.push("p.category = ?2");
         }
 
-        let db = self.db.lock().unwrap();
         let records: Vec<PackRecord> = if !raw_query.is_empty() && raw_query != "*" {
             if let Some(fts) = build_pack_fts_query(raw_query) {
                 let mut where_parts = vec!["packs_fts MATCH ?1"];
