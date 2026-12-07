@@ -43,7 +43,7 @@ impl Fixture {
         cfg.quack.packs_dir = packs.display().to_string();
         let pack = packs.join("airplane");
         std::fs::create_dir_all(&pack).unwrap();
-        image::RgbImage::from_pixel(8, 8, image::Rgb([40, 90, 150]))
+        image::RgbImage::from_pixel(360, 225, image::Rgb([40, 90, 150]))
             .save(pack.join("visual.png"))
             .unwrap();
         for take in ["airplane-take-1.wav", "airplane-take-2.wav"] {
@@ -363,6 +363,77 @@ fn canvas_interaction_and_work_reset_the_90_second_window() {
     f.poll(540_000, Phase::Home);
     f.assert_canvas(false);
     f.assert_route("home", "clock");
+}
+
+#[test]
+fn canvas_expiry_returns_to_playing_music() {
+    use quack_agent::music::{ClockConfidence, MusicProviderKind};
+
+    let _guard = APPLIANCE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut f = Fixture::new();
+    f.controller.runtime().ctx.music.ingest_receiver_state(
+        "spotify",
+        MusicProviderKind::Spotify,
+        "Spotify",
+        "Fixture track",
+        "Fixture artist",
+        None,
+        None,
+        true,
+        0,
+        Some(300_000),
+        0,
+        ClockConfidence::Exact,
+        None,
+    );
+    f.call("app.open", json!({"app":"play"}));
+    f.call("canvas.show", json!({"pack_id": BUILTIN_GUESS_SOUND_ID}));
+    f.controller.runtime().ctx.canvas.take_pending_sfx();
+
+    f.poll(0, Phase::Home);
+    f.assert_canvas(true);
+    f.poll(89_999, Phase::Home);
+    f.assert_canvas(true);
+    f.poll(90_000, Phase::Home);
+
+    f.assert_canvas(false);
+    f.assert_route("airplay", "music");
+    assert!(f.controller.runtime().ctx.music.now_playing().playing);
+    assert!(f.ui.screen.get_music_playing());
+    f.poll(90_001, Phase::Home);
+    f.assert_route("airplay", "music");
+}
+
+#[test]
+fn cold_sounds_open_projects_six_native_thumbnails_in_first_frame() {
+    use quack_agent::state::SoundPackEntry;
+    use slint::Model as _;
+
+    let _guard = APPLIANCE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut f = Fixture::new();
+    let art = f.controller.packs_dir().join("airplane/visual.png");
+    for n in 0..7 {
+        let id = format!("cold-fixture-{n}");
+        f.controller.runtime().ctx.sounds.register_pack(SoundPackEntry {
+            id: id.clone(),
+            title: id,
+            visual_path: art.display().to_string(),
+            ..Default::default()
+        });
+    }
+    Screen::set_still(&f.ui.screen, true);
+    assert_eq!(f.ui.screen.get_sounds_library_packs().row_count(), 0);
+    f.call("app.open", json!({"app":"sounds"}));
+    f.poll(0, Phase::Home);
+    f.assert_route("sounds-library", "sounds");
+    let rows = f.ui.screen.get_sounds_library_packs();
+    assert!(rows.row_count() >= 6);
+    for row in rows.iter().take(6) {
+        let size = row.thumb.size();
+        assert_eq!((size.width, size.height), (360, 225), "{}", row.title);
+    }
+    let frame = f.ui.screen.window().take_snapshot().unwrap();
+    assert!(frame.as_slice().iter().any(|p| [p.r, p.g, p.b] == [40, 90, 150]));
 }
 
 #[test]

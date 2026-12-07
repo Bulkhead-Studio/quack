@@ -814,6 +814,8 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn on_app_opened(&self, f: impl Fn(String) + 'static);
     fn set_ha_configured(&self, configured: bool);
     fn set_voice_tool_pill(&self, text: &str, ok: bool, undo_shown: bool);
+    fn get_home_receipt_surface(&self) -> bool;
+    fn on_close_receipt(&self, f: impl Fn() + 'static);
     fn on_voice_tool_undo(&self, f: impl Fn() + 'static);
     fn is_voice_bar_settled(&self) -> bool {
         true
@@ -895,6 +897,7 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
         progress: f32,
         paused: bool,
     );
+    fn set_youtube_poster(&self, poster: Image);
     fn clear_youtube_frame(&self);
     fn on_youtube_video_clicked(&self, f: impl Fn(String) + 'static);
     fn on_youtube_category_changed(&self, f: impl Fn(String) + 'static);
@@ -2725,6 +2728,12 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_voice_tool_ok(self, ok);
                 $m::CompanionWindow::set_voice_tool_undo_shown(self, undo_shown);
             }
+            fn get_home_receipt_surface(&self) -> bool {
+                $m::CompanionWindow::get_home_receipt_surface(self)
+            }
+            fn on_close_receipt(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_close_receipt(self, f)
+            }
             fn on_voice_tool_undo(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_voice_tool_undo(self, f)
             }
@@ -3060,6 +3069,9 @@ macro_rules! impl_screen {
             ) {
                 $m::CompanionWindow::set_youtube_playing(self, playing);
                 let previous_title = $m::CompanionWindow::get_youtube_current_title(self);
+                if !playing || previous_title.as_str() != title {
+                    $m::CompanionWindow::set_youtube_poster(self, Image::default());
+                }
                 if !playing || frame.size().width > 0 || previous_title.as_str() != title {
                     $m::CompanionWindow::set_youtube_frame(self, frame);
                 }
@@ -3070,8 +3082,12 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_youtube_progress(self, progress.clamp(0.0, 1.0));
                 $m::CompanionWindow::set_youtube_paused(self, paused);
             }
+            fn set_youtube_poster(&self, poster: Image) {
+                $m::CompanionWindow::set_youtube_poster(self, poster);
+            }
             fn clear_youtube_frame(&self) {
                 $m::CompanionWindow::set_youtube_frame(self, Image::default());
+                $m::CompanionWindow::set_youtube_poster(self, Image::default());
             }
             fn set_youtube_playback_ext(
                 &self,

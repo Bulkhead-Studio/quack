@@ -2613,10 +2613,30 @@ fn lane_b_weather_overview_and_daily_view_both_orientations() {
         )
         .expect("save weather overview png");
 
-        let (x, y) = accessible_center(w, "Hourly forecast, Now", "Text");
-        lane_b_dispatch_tap(w.window(), x, y);
-        let after_hour = w.window().take_snapshot().expect("read-only hour");
-        assert!(overview_snap.as_bytes() == after_hour.as_bytes(), "{orient}: an hour opened a popup");
+        for night in [false, true] {
+            use slint::LogicalPosition;
+            use slint::platform::{PointerEventButton, WindowEvent};
+
+            Screen::set_night(w, night, "", false);
+            Screen::set_still(w, !night);
+            let idle = w.window().take_snapshot().expect("hourly at rest");
+            let (x, y) = accessible_center(w, "Hourly forecast, Now", "Text");
+            let position = LogicalPosition::new(x, y);
+            let button = PointerEventButton::Left;
+            w.window().dispatch_event(WindowEvent::PointerMoved { position });
+            w.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+            let pressed = w.window().take_snapshot().expect("pressed hour");
+            assert!(
+                count_diff(&idle, &pressed, 4) > 100,
+                "{orient} night={night}: holding an hour must paint pressed feedback"
+            );
+            assert_eq!((x, y), accessible_center(w, "Hourly forecast, Now", "Text"));
+            w.window().dispatch_event(WindowEvent::PointerReleased { position, button });
+            let released = w.window().take_snapshot().expect("released hour");
+            assert_eq!(idle.as_bytes(), released.as_bytes(), "{orient}: an hour opened a popup");
+        }
+        Screen::set_still(w, true);
+        Screen::set_night(w, false, "", false);
 
         // Use the daily row itself so both orientations exercise the same action.
         let (day_tap_x, day_tap_y) = accessible_center(w, "Daily forecast, Today", "Button");
@@ -4764,7 +4784,7 @@ fn wave_1d_home_tiles_clock_faces_and_live_voice_in_both_orientations() {
         assert_eq!(wave_ink(0.0), wave_ink(1.0), "reduced motion must freeze the waveform");
         w.set_voice_thread_open(false);
 
-        for app in ["youtube", "sounds-library", "weather", "quack-settings"] {
+        for app in ["youtube", "airplay", "sounds-library", "weather", "quack-settings"] {
             Screen::set_page(w, app);
             for (phase, color) in [
                 ("listening", [99, 215, 239]),
@@ -4787,7 +4807,6 @@ fn wave_1d_home_tiles_clock_faces_and_live_voice_in_both_orientations() {
             assert_rgb(&second, 3, 106, [255, 129, 0]);
         }
 
-        // Expanding the in-app voice bar to full-screen must hide the top bar (no duplicate voice surfaces).
         Screen::set_page(w, "quack-settings");
         Screen::set_state(w, "speaking");
         w.set_volume_hud_percent(55);
@@ -4796,10 +4815,15 @@ fn wave_1d_home_tiles_clock_faces_and_live_voice_in_both_orientations() {
         assert!(w.get_qa_top_push_inset() > 150.0, "volume HUD + voice bar must stack cleanly");
         capture("settings-volume-voice");
         w.set_volume_shown(false);
-        w.set_voice_thread_open(true);
+        let (x, y) = accessible_center(w, "Voice bar", "Button");
+        lane_b_dispatch_tap(w.window(), x, y);
+        lane_b_dispatch_swipe(w.window(), x, 24.0, x, 88.0, 4);
+        assert_eq!(w.get_qa_voice_bar_height(), 112.0);
+
+        Screen::set_page(w, "home");
+        Screen::set_state(w, "error");
         slint::platform::update_timers_and_animations();
-        assert_eq!(w.get_qa_voice_bar_height(), 0.0, "full-screen expanded voice must hide top bar");
-        w.set_voice_thread_open(false);
+        assert_eq!(w.get_qa_voice_bar_height(), 112.0, "Home errors use the top bar");
         Screen::set_state(w, "home");
     }
 }
@@ -4816,6 +4840,7 @@ fn wave_1d_loading_duck_and_youtube_controls_in_both_orientations() {
     std::fs::create_dir_all(&out).unwrap();
     Screen::set_still(w, true);
     Screen::set_state(w, "home");
+    w.set_youtube_dial_name("Fixture display".into());
     let yt_dir = repo_root().join("crates/spike-ui/fixtures/youtube");
     let rows = vec![
         YouTubeVideoView {
@@ -4879,10 +4904,27 @@ fn wave_1d_loading_duck_and_youtube_controls_in_both_orientations() {
         Screen::set_youtube_receiver_active(w, false);
         Screen::set_youtube_playback(w, true, Image::default(), "Pond birds", "", "", "", 0.0, false);
         loading("youtube-buffering");
+        Screen::set_youtube_poster(w, rows[0].thumb.clone());
+        loading("youtube-buffering-with-cached-poster");
+        assert_eq!(w.get_youtube_frame().size().width, 0);
+        accessible_center(w, "Stop YouTube", "Button");
         let frame = Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::new(32, 18));
         Screen::set_youtube_up_next(w, std::slice::from_ref(&next));
         Screen::set_youtube_playback(w, true, frame, "Pond birds", "", "", "", 0.0, true);
         let playlist = capture("youtube-playlist-icon");
+        assert_eq!(
+            gold_mark_pixels(&playlist),
+            0,
+            "the first decoded frame must remove the loading duck"
+        );
+        let (x, y) = accessible_center(w, "Cast", "Button");
+        lane_b_dispatch_tap(w.window(), x, y);
+        accessible_center(w, "Fixture display", "Text");
+        let (tree, _) = w.qa_ui_tree();
+        assert!(!tree["elements"].as_array().unwrap().iter().any(|el| {
+            el["label"].as_str().is_some_and(|label| label.contains("Cast from YouTube app"))
+        }));
+        lane_b_dispatch_tap(w.window(), x, y);
         let (x, y) = accessible_center(w, "Up next", "Button");
         // The top stroke crosses the icon center, where the old four-square glyph had a gap.
         let center_stroke = (7..=9).any(|dy| pixel_at(&playlist, x as usize, y as usize - dy).r > 190);
@@ -5313,6 +5355,21 @@ fn home_inplace_voice_exposes_false_wake_and_live_undo_and_gates_media_controls(
         tap_button("False wake");
         assert_eq!(false_wakes.get(), fw_before + 1);
 
+        let english_words = w.get_t();
+        for text in ["Fausse activation", ""] {
+            let mut words = english_words.clone();
+            words.false_wake = text.into();
+            w.set_t(words);
+            w.set_ui_lang("ru".into());
+            let expected = if text.is_empty() { "Ложное срабатывание" } else { text };
+            assert!(has_button(expected), "localized false wake missing on {label}");
+            assert!(!has_button("False wake"));
+            tap_button(expected);
+        }
+        assert_eq!(false_wakes.get(), fw_before + 3);
+        w.set_ui_lang("en".into());
+        w.set_t(english_words);
+
         // 2. Active-turn Undo + action pill reachable on Full Voice Display during speaking phase.
         w.set_false_wake_shown(false);
         Screen::set_state(w, "speaking");
@@ -5363,4 +5420,43 @@ fn home_inplace_voice_exposes_false_wake_and_live_undo_and_gates_media_controls(
     Screen::clear_youtube_frame(w);
     w.set_youtube_playback(true, Image::default(), "Same Title", "Channel B", "00:00", "01:00", 0.0, false);
     assert_eq!(w.get_youtube_frame().size().width, 0);
+}
+
+#[test]
+fn home_receipt_close_leaves_music_and_youtube_playing() {
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+    let w = &prepared.screen;
+    Screen::set_still(w, true);
+    let stops = std::rc::Rc::new(std::cell::Cell::new(0));
+    let closed = std::rc::Rc::new(std::cell::Cell::new(0));
+    let stop_calls = stops.clone();
+    Screen::on_stop_clicked(w, move || stop_calls.set(stop_calls.get() + 1));
+    let close_calls = closed.clone();
+    Screen::on_close_receipt(w, move || close_calls.set(close_calls.get() + 1));
+
+    for (width, height) in [(1280, 800), (800, 1280)] {
+        prepared.fb_window().unwrap().set_size(slint::PhysicalSize::new(width, height));
+        for music in [true, false] {
+            Screen::set_page(w, "home");
+            Screen::set_clock_standby(w, false);
+            Screen::set_music(w, music.then_some(&MusicView::default()));
+            Screen::set_youtube_receiver_active(w, !music);
+            Screen::set_youtube_playback(
+                w, !music, Image::default(), "Fixture video", "", "", "", 0.0, false,
+            );
+            Screen::set_state(w, "speaking");
+            w.set_voice_tool_pill("Light is on", true, true);
+            Screen::set_state(w, "home");
+            assert!(w.get_qa_voice_tool_pill_visible());
+            let (x, y) = accessible_center(w, "Close", "Button");
+            let previous_closes = closed.get();
+            lane_b_dispatch_tap(w.window(), x, y);
+            assert!(!w.get_qa_voice_tool_pill_visible());
+            assert_eq!(closed.get(), previous_closes + 1);
+            assert_eq!(stops.get(), 0, "closing a receipt must never dispatch global Stop");
+            assert_eq!(w.get_music_playing(), music);
+            assert_eq!(w.get_youtube_playing(), !music);
+            w.set_voice_tool_pill("", true, false);
+        }
+    }
 }

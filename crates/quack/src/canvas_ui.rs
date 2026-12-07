@@ -415,10 +415,8 @@ impl CanvasUiState {
                 *since = now;
             } else if now.duration_since(*since) >= CANVAS_STAGE_IDLE_RETURN {
                 canvas_svc.close();
-                let _ = controller.runtime().ctx.settings.set_active_app("clock");
                 self.clear_stage(screen);
-                screen.set_page("home");
-                controller.mark_ui_dirty();
+                controller.return_from_expired_canvas(screen);
                 return;
             }
             if changed {

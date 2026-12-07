@@ -1444,6 +1444,20 @@ impl QuackApplianceController {
         });
     }
 
+    /// Give a live confirmation the full Home receipt window after the voice surface closes.
+    pub(super) fn start_home_receipt(&self) {
+        const RECEIPT_TTL: Duration = Duration::from_secs(6);
+        let now = Instant::now();
+        {
+            let mut guard = self.voice_tool_pill.lock().unwrap();
+            let Some(pill) = guard.as_mut().filter(|pill| pill.expires_at > now) else {
+                return;
+            };
+            pill.expires_at = now + RECEIPT_TTL;
+        }
+        self.spawn_voice_tool_pill_expiry(RECEIPT_TTL);
+    }
+
     pub(crate) fn clear_voice_tool_pill(&self) {
         let had = self.voice_tool_pill.lock().unwrap().take().is_some();
         if had {

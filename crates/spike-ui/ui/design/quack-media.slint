@@ -476,6 +476,7 @@ export component QuackYouTubeApp inherits Rectangle {
     in-out property <bool> playing: false;
     in property <bool> loading: false;
     in property <image> frame;
+    in property <image> poster;
     in property <string> current-title: "";
     in property <string> current-channel: "";
     in property <string> position: "00:00";
@@ -784,11 +785,19 @@ export component QuackYouTubeApp inherits Rectangle {
         }
     }
 
-    // Buffering the first frame.
+    // A cached poster can sit behind the duck while the first frame buffers.
     if !root.playing && root.loading: Rectangle {
         width: parent.width;
         height: parent.height;
         background: Theme.screen-bg;
+
+        if root.poster.width > 0: Image {
+            width: parent.width;
+            height: parent.height;
+            source: root.poster;
+            image-fit: contain;
+            opacity: Theme.is-night ? 0.08 : 0.16;
+        }
 
         YouTubeCorner {
             x: root.portrait ? 16px : 22px;
@@ -996,7 +1005,8 @@ export component QuackYouTubeApp inherits Rectangle {
                 accessible-role: button; accessible-label: @tr("Cast"); clicked => { root.cast-help = !root.cast-help; root.bump-hud(); }
             }
             if root.cast-help && root.discoverable: Text {
-                x: parent.width - self.width - 24px; y: 82px; text: @tr("Cast from YouTube app") + " · " + root.dial-name;
+                x: parent.width - self.width - 24px; y: 82px; text: root.dial-name;
+                accessible-role: text; accessible-label: self.text;
                 color: white; font-weight: 700; font-size: 20px;
             }
             Text {

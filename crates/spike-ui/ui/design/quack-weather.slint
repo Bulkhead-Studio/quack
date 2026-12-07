@@ -120,6 +120,10 @@ component ForecastSlots inherits Flickable {
         role: root.daily ? (i == 0 ? "sky" : "lime") : !root.strip && i == 0 ? "butter" : "cream";
         background: root.strip ? transparent : self.surface-bg;
         accessible-name: root.daily ? "Daily forecast, " + root.days[i].day : "Hourly forecast, " + root.hours[i].time;
+        if !root.daily && slot.hour-pressed: Rectangle {
+            border-radius: root.strip ? 6px : Grid.card-radius;
+            background: slot.surface-ink.with-alpha(0.14);
+        }
         if root.strip: VerticalLayout {
             alignment: center; spacing: 4px;
             Text { text: root.hours[i].time; font-size: 19px; font-weight: 700; color: slot.surface-ink; horizontal-alignment: center; }

@@ -960,6 +960,7 @@ export component ShellVoiceBar inherits Rectangle {
     in property <string> title;
     in property <string> detail;
     in property <string> undo-label;
+    in property <string> close-label: "Close";
     in property <bool> undoable;
     in property <bool> dismissible;
     in property <bool> compact;
@@ -1005,7 +1006,7 @@ export component ShellVoiceBar inherits Rectangle {
     }
     if root.dismissible: ShellKey {
         x: parent.width - self.width - 16px; y: (root.height - self.height) / 2;
-        width: 48px; label: "×"; name: "Dismiss voice"; fill: #25211e; ink: #fff9dc; activated => { root.close(); }
+        width: 48px; label: "×"; name: root.close-label; fill: #25211e; ink: #fff9dc; activated => { root.close(); }
     }
 }
 

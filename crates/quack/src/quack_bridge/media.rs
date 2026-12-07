@@ -535,16 +535,17 @@ impl QuackApplianceController {
 }
 
 impl QuackUiDriver {
-    fn load_sound_library_assets(&mut self, first_visible: usize) {
+    fn load_sound_library_assets(&mut self, first_visible: usize, prewarm_first_page: bool) {
         let ordered = &self.sound_library_rows;
-        // Warm up to one cache's worth of this view. Touch the selected entries from lowest
-        // to highest priority so an incoming batch evicts images from previous viewports first.
+        // Touch the selected entries from lowest to highest priority so older viewports are evicted first.
         let priority: Vec<_> = sound_thumbnail_priority(ordered.len(), first_visible)
             .take(SOUND_THUMB_LIMIT)
             .collect();
-        let mut missing: Vec<_> = priority.into_iter().rev()
-            .filter(|&index| self.sound_thumbs.get(&ordered[index].id).is_none())
-            .map(|index| ordered[index].clone())
+        let mut missing: Vec<_> = priority
+            .into_iter()
+            .enumerate()
+            .rev()
+            .filter(|&(_, index)| self.sound_thumbs.get(&ordered[index].id).is_none())
             .collect();
         missing.reverse();
         self.asset_rx = None;
@@ -553,6 +554,23 @@ impl QuackUiDriver {
         }
 
         let packs_dir = self.controller.packs_dir().to_owned();
+        if prewarm_first_page {
+            let first_page = missing.partition_point(|&(rank, _)| rank < SOUND_THUMB_PAGE);
+            for (_, index) in missing.drain(..first_page) {
+                let pack = &ordered[index];
+                if let Some(image) = sound_thumbnail_for_pack(pack, &packs_dir) {
+                    self.sound_thumbs.insert(pack.id.clone(), image.into_image());
+                }
+            }
+        }
+        if missing.is_empty() {
+            return;
+        }
+
+        let missing = missing
+            .into_iter()
+            .map(|(_, index)| ordered[index].clone())
+            .collect();
         let ui_dirty = self.controller.ui_dirty.clone();
         let (tx, rx) = tokio::sync::mpsc::channel(2);
         self.asset_rx = Some(rx);
@@ -642,7 +660,8 @@ impl QuackUiDriver {
             self.sound_library_rows = ordered;
         }
         if self.sound_asset_request.as_ref() != Some(&asset_request) {
-            self.load_sound_library_assets(first_visible);
+            let opening_library = self.sound_library_projection.is_none();
+            self.load_sound_library_assets(first_visible, opening_library);
             self.sound_asset_request = Some(asset_request);
         }
         let thumbnails_changed = std::mem::take(&mut self.sound_thumbs_changed);
@@ -1631,6 +1650,7 @@ struct NativeYouTubeUiSync {
     last_up_next_sig: Option<(Vec<String>, u64)>,
     last_ext_sig: Option<(i32, i32, bool, i32)>,
     last_meta_sig: Option<(Option<String>, bool, u64, u64)>,
+    last_frame_revs: Option<(u64, u64)>,
     last_yt_playing: bool,
     last_thumb_rev: u64,
 }
@@ -1741,9 +1761,11 @@ impl QuackUiDriver {
                 st.controls.commit_seek(seek_rev);
             }
 
-            // Drop the previous helper's cached pixels when a different video is selected.
-            if st.last_meta_sig.as_ref().is_some_and(|(id, ..)| id != &pb.video_id) {
+            let video_changed = st.last_frame_revs != Some(revs)
+                || st.last_meta_sig.as_ref().is_some_and(|(id, ..)| id != &pb.video_id);
+            if video_changed {
                 st.video = None;
+                st.last_frame_revs = Some(revs);
             }
             let launch_projected = self.last_youtube_launch_revision == youtube.launch_revision();
             let video_sock = yt_player.video_sock();
@@ -1849,11 +1871,8 @@ impl QuackUiDriver {
                 pb.position_secs,
                 pb.duration_secs,
             );
-            let video_id_changed = st
-                .last_meta_sig
-                .as_ref()
-                .is_some_and(|(id, ..)| id != &pb.video_id);
-            let meta_changed = yt_playing && st.last_meta_sig.as_ref() != Some(&meta_sig);
+            let meta_changed =
+                yt_playing && (video_changed || st.last_meta_sig.as_ref() != Some(&meta_sig));
             let thumb_arrived =
                 frame.is_none() && fallback_thumb.is_some() && st.last_thumb_rev != thumb_rev;
             st.last_meta_sig = if yt_playing { Some(meta_sig) } else { None };
@@ -1869,7 +1888,7 @@ impl QuackUiDriver {
                 up_next_rows,
                 ext_update,
                 meta_changed,
-                video_id_changed,
+                video_changed,
                 thumb_arrived,
                 stopped_now,
             )
@@ -1882,7 +1901,7 @@ impl QuackUiDriver {
             up_next_rows,
             ext_update,
             meta_changed,
-            video_id_changed,
+            video_changed,
             thumb_arrived,
             stopped_now,
         ) = sync_out;
@@ -1908,6 +1927,9 @@ impl QuackUiDriver {
         } else {
             0.0
         };
+        if video_changed {
+            screen.clear_youtube_frame();
+        }
         if let Some((img, _, _)) = frame {
             screen.set_youtube_playback(
                 yt_playing,
@@ -1920,12 +1942,9 @@ impl QuackUiDriver {
                 yt_paused,
             );
         } else if meta_changed || thumb_arrived {
-            if video_id_changed && fallback_thumb.is_none() {
-                screen.clear_youtube_frame();
-            }
             screen.set_youtube_playback(
                 true,
-                fallback_thumb.unwrap_or_default(),
+                Image::default(),
                 pb.title.as_deref().unwrap_or(""),
                 pb.channel.as_deref().unwrap_or(""),
                 &fmt_mmss(pb.position_secs),
@@ -1933,6 +1952,9 @@ impl QuackUiDriver {
                 yt_progress,
                 yt_paused,
             );
+            if let Some(poster) = fallback_thumb {
+                screen.set_youtube_poster(poster);
+            }
         } else if stopped_now {
             screen.set_youtube_playback(
                 false,
@@ -2412,6 +2434,17 @@ fn sound_thumbnail_priority(count: usize, first_visible: usize) -> impl Iterator
     (first..count).chain((0..first).rev())
 }
 
+fn sound_thumbnail_for_pack(pack: &SoundPackEntry, packs_dir: &Path) -> Option<DecodedRgba> {
+    let dir = packs_dir.join(&pack.id);
+    let candidates = [
+        dir.join("thumb.webp"),
+        dir.join("thumb.png"),
+        dir.join("thumb.jpg"),
+        PathBuf::from(&pack.visual_path),
+    ];
+    choose_sound_thumbnail(&candidates, quack_agent::state::normalize_sound_focal(pack.focal))
+}
+
 /// Keep a bounded queue and wake the UI after each batch or a single first-row image.
 fn stream_sound_thumbnails(
     packs: Vec<SoundPackEntry>,
@@ -2424,15 +2457,7 @@ fn stream_sound_thumbnails(
         if tx.is_closed() {
             return;
         }
-        let dir = packs_dir.join(&pack.id);
-        let focal = quack_agent::state::normalize_sound_focal(pack.focal);
-        let candidates = [
-            dir.join("thumb.webp"),
-            dir.join("thumb.png"),
-            dir.join("thumb.jpg"),
-            PathBuf::from(pack.visual_path),
-        ];
-        if let Some(image) = choose_sound_thumbnail(&candidates, focal) {
+        if let Some(image) = sound_thumbnail_for_pack(&pack, packs_dir) {
             batch.push((pack.id, image));
         }
         if !batch.is_empty() && (index < SOUND_THUMB_PAGE || batch.len() == SOUND_THUMB_PAGE) {

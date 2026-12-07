@@ -339,6 +339,10 @@ impl QuackApplianceController {
         }
         {
             let c = Arc::clone(&controller);
+            screen.on_close_receipt(move || c.clear_voice_tool_pill());
+        }
+        {
+            let c = Arc::clone(&controller);
             screen.on_quack_clock_face_changed(move |face| {
                 c.invoke_touch("settings.patch", json!({ "clock_face": face }));
             });

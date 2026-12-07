@@ -437,6 +437,8 @@ export component CompanionWindow inherits Window {
     in property <bool> youtube-receiver-active;
     in-out property <bool> youtube-playing: false;
     in property <image> youtube-frame;
+    in property <image> youtube-poster;
+    private property <bool> youtube-frame-ready: root.youtube-frame.width > 0 && root.youtube-frame.height > 0;
     in property <string> youtube-current-title: "";
     in property <string> youtube-current-channel: "";
     in property <string> youtube-position: "00:00";
@@ -775,6 +777,7 @@ export component CompanionWindow inherits Window {
     in property <bool> voice-tool-ok: true;
     in property <bool> voice-tool-undo-shown: false;
     callback voice-tool-undo();
+    callback close-receipt();
     in property <bool> false-wake-shown: false;
     // Full-bleed 1280x800 Quack Voices (Sounds) overlay state.
     in property <bool> sounds-fullbleed: false;
@@ -863,6 +866,39 @@ export component CompanionWindow inherits Window {
         alarm: "Alarm",
         reminders-section: "REMINDERS",
         false-wake: "False wake",
+        home-compact: "Compact home",
+        home-compact-off: "3 cards",
+        home-compact-on: "4 cards",
+        wake-sensitivity: "Answers to his name",
+        wake-less: "Less often",
+        wake-normal: "Normal",
+        wake-more: "More often",
+        ha-intro: "Set up the Home Assistant connection for {name}. Existing settings are preserved.",
+        ha-configure: "Set up",
+        ha-check: "Check and repair",
+        ha-repair: "Repair",
+        ha-unlink: "Unlink",
+        ha-unlink-question: "Unlink {name} and remove items added by this connection?",
+        ha-working-short: "Working…",
+        ha-working: "Working on Home Assistant…",
+        ha-working-wait: "It takes a few seconds.",
+        mirror: "Screen mirroring",
+        mirror-back: "Tap to go back",
+        mirror-waiting: "The screen is on its way…",
+        mirror-stop: "Stop",
+        first-welcome: "Welcome",
+        yes: "Yes",
+        no: "No",
+        ask-executing: "Doing it…",
+        camera: "Camera",
+        camera-shoot: "Take",
+        camera-covered: "The camera's lens cover is closed: slide it open to see yourself.",
+        camera-starting: "Turning the camera on…",
+        photos: "Photos",
+        photos-empty: "No photos yet: take one from the camera page or say \"{wake}, take a photo\".",
+        photo-delete: "Delete",
+        photo-delete-question: "Delete this photo?",
+        dnd: "Do not disturb",
     };
     // The desk page: "home", "chat", "timers", "settings", "screen", "music", "setup", "ha",
     // a Quack app page, or "notice". A conversation and a ringing timer are drawn over any page
@@ -1170,8 +1206,7 @@ export component CompanionWindow inherits Window {
     // What the desk shows when nothing takes it over.
     property <bool> noticing: root.notice-shown && !root.conversation && !root.ringing && !root.starting;
     property <bool> desk: !root.ringing && !root.starting && !root.noticing;
-    property <bool> live-thread-visible: (root.voice-thread-open || root.auto-full-voice)
-        && root.conversation && root.desk && root.state != "error" && !root.voice-turn-suppressed;
+    property <bool> live-thread-visible: root.auto-full-voice;
     property <bool> voice-error-suppressed: root.state == "error" && root.voice-error-dismissed;
     property <bool> voice-turn-suppressed: root.state != "error" && root.voice-dismissed;
     property <bool> voice-surface-active: (root.conversation && !root.voice-error-suppressed && !root.voice-turn-suppressed) || root.live-thread-visible;
@@ -1221,13 +1256,13 @@ export component CompanionWindow inherits Window {
     property <bool> home-voice-surface: root.norm-page == "home" && !CasaBridge.visible && !root.mirroring
         && root.sounds-title == "" && !root.quack-screensaver-active && !root.quack-canvas-active
         && !root.has-back-overlay && !root.control-open && !root.sleep-clock;
-    property <bool> home-receipt-surface: root.home-voice-surface && !root.standby;
+    changed home-voice-surface => { root.voice-thread-open = false; }
+    changed full-screen-clock-active => { root.voice-thread-open = false; }
+    out property <bool> home-receipt-surface: root.home-voice-surface && !root.standby;
     property <bool> auto-full-voice: root.home-voice-surface && root.conversation && root.desk
         && root.state != "error" && !root.voice-turn-suppressed
         && !root.ask-shown && !root.ask-done && !(root.done-shown && root.done-popup) && !root.wake-enroll-open;
-    property <bool> full-voice: root.live-thread-visible
-        && !root.voice-turn-suppressed
-        && !root.ask-shown && !root.ask-done && !(root.done-shown && root.done-popup) && !root.wake-enroll-open;
+    property <bool> full-voice: root.live-thread-visible;
     property <float> voice-reveal: root.full-voice ? 1 : 0;
     animate voice-reveal { duration: root.quiet-motion ? 0ms : Motion.page-push-ms; easing: ease-out; }
     property <bool> show-home-receipt: !root.receipt-hidden && !root.voice-turn-suppressed && root.voice-tool-text != "" && !root.conversation;
@@ -1273,14 +1308,14 @@ export component CompanionWindow inherits Window {
     }
     function open-dock(index: int) {
         Feedback.tap();
-        root.page = index == 0 ? "sounds-library" : index == 1 ? "youtube" : index == 2 ? "airplay" : "apps";
+        // The appliance publishes Sounds only after its first thumbnails are ready.
+        if (index != 0) { root.page = index == 1 ? "youtube" : index == 2 ? "airplay" : "apps"; }
         if (index < 3) { root.app-opened(index == 0 ? "sounds" : index == 1 ? "youtube" : "airplay"); }
     }
     function show-tray() { root.control-refresh(); root.control-open = true; root.control-opened(); }
     function open-voice() {
         if (root.quack-voice-configured) { root.talk-clicked(); } else { root.quack-companion-open-requested(); }
     }
-    function close-receipt() { root.receipt-hidden = true; root.dismiss-voice(); }
     property <bool> night-home: root.sleep-clock && root.desk && root.desk-page == "home";
 
     // The mirrored screen is on: only a ringing timer, a due reminder or the start-up take its
@@ -1324,6 +1359,7 @@ export component CompanionWindow inherits Window {
         root.state-changed(root.state);
     }
     changed page => {
+        root.voice-thread-open = false;
         if (root.page != "home") { root.full-screen-clock-active = false; }
         root.dialog = "";
         root.control-open = false;
@@ -1502,7 +1538,7 @@ export component CompanionWindow inherits Window {
         && root.norm-page != "timers"
         && root.norm-page != "youtube"
         && root.timer-glance-page-allowed;
-    property <bool> floating-voice-tool-visible: !root.home-receipt-surface && !root.voice-bar-visible
+    property <bool> floating-voice-tool-visible: !root.receipt-hidden && !root.home-receipt-surface && !root.voice-bar-visible
         && !root.live-thread-visible
         && root.desk
         && !root.is-night
@@ -2212,7 +2248,8 @@ export component CompanionWindow inherits Window {
             title: home-view.home-media-is-youtube ? root.youtube-current-title : root.music-title;
             subtitle: home-view.home-media-is-youtube ? root.youtube-current-channel
                 : (root.music-artist != "" ? root.music-artist : root.music-album);
-            artwork: home-view.home-media-is-youtube ? root.youtube-frame : root.music-cover;
+            artwork: home-view.home-media-is-youtube
+                ? (root.youtube-frame-ready ? root.youtube-frame : root.youtube-poster) : root.music-cover;
             bands: root.music-bands;
             play-label: root.localized("Play","Пуск","נגן");
             pause-label: root.localized("Pause","Пауза","השהה");
@@ -2376,11 +2413,11 @@ export component CompanionWindow inherits Window {
             opacity: home-view.tiles-alpha;
             title: root.home-voice-title;
             undo-label: root.t.undo; undoable: root.show-home-receipt && root.voice-tool-undo-shown;
-            dismissible: root.show-home-receipt;
+            dismissible: root.show-home-receipt; close-label: root.t.close;
             speak => { root.open-voice(); }
             read => { root.open-voice(); }
             undo => { root.voice-tool-undo(); }
-            close => { root.close-receipt(); }
+            close => { root.receipt-hidden = true; root.close-receipt(); }
         }
         if home-view.tiles-alpha > 0.01: Rectangle {
             x: home-view.pad; y: parent.height - home-view.dock-h - 24px + 24px * home-view.tiles-ease; width: home-view.usable; height: home-view.dock-h;
@@ -2481,8 +2518,6 @@ export component CompanionWindow inherits Window {
                     youtube-app.bump-hud();
                 } else if (id == "weather") {
                     root.page = "weather";
-                } else if (id == "sounds") {
-                    root.page = "sounds-library";
                 }
                 root.app-opened(id);
             }
@@ -2655,9 +2690,10 @@ export component CompanionWindow inherits Window {
             receiver-available: root.youtube-receiver-available;
             discoverable: root.youtube-discoverable;
             receiver-active: root.youtube-receiver-active;
-            playing: root.youtube-playing && root.youtube-frame.width > 0;
-            loading: youtube-page.active && (root.youtube-playing || root.youtube-receiver-active) && root.youtube-frame.width == 0;
+            playing: root.youtube-playing && root.youtube-frame-ready;
+            loading: youtube-page.active && (root.youtube-playing || root.youtube-receiver-active) && !root.youtube-frame-ready;
             frame: root.youtube-frame;
+            poster: root.youtube-poster;
             current-title: root.youtube-current-title;
             current-channel: root.youtube-current-channel;
             position: root.youtube-position;
@@ -6055,12 +6091,13 @@ export component CompanionWindow inherits Window {
         }
     }
 
-    if root.voice-reveal > 0.001 && root.desk && !root.ask-shown && !root.ask-done && !(root.done-shown && root.done-popup): Rectangle {
+    if root.voice-reveal > 0.001 && root.home-voice-surface && root.state != "error"
+        && root.desk && !root.ask-shown && !root.ask-done && !(root.done-shown && root.done-popup): Rectangle {
         x: 0px; width: root.width;
         height: root.height - root.top-push-inset;
         y: root.top-push-inset + (1 - root.voice-reveal) * self.height;
         QuackLiveWave { phase: root.last-voice-phase; samples: root.wave; active: root.full-voice; still: root.quiet-motion; }
-        TouchArea { clicked => { if (!root.auto-full-voice) { root.voice-thread-open = false; } } }
+        TouchArea {}
         ShellKey {
             x: parent.width - 84px; y: 24px; width: 60px; height: 60px;
             name: root.t.stop; glyph: QuackIcons.stop-square;
@@ -6069,7 +6106,7 @@ export component CompanionWindow inherits Window {
         if root.show-false-wake: ShellKey {
             x: 24px; y: 24px;
             label: root.t.false-wake != "" ? root.t.false-wake : root.localized("False wake", "Ложное срабатывание", "זיהוי שווא");
-            name: "False wake";
+            name: self.label;
             activated => { root.false-wake-clicked(); }
         }
         if root.voice-tool-text != "": HorizontalLayout {
@@ -6123,40 +6160,13 @@ export component CompanionWindow inherits Window {
         TouchArea {
             accessible-role: button;
             accessible-label: "Voice bar";
-            property <bool> swiped-up: false;
-            property <bool> swiped-down: false;
             pointer-event(ev) => {
-                if (ev.kind == PointerEventKind.down) {
-                    self.swiped-up = false;
-                    self.swiped-down = false;
-                } else if (ev.kind == PointerEventKind.up) {
-                    let dy-up = self.pressed-y - self.mouse-y;
-                    let dy-down = self.mouse-y - self.pressed-y;
+                if (ev.kind == PointerEventKind.up) {
+                    let dy = self.pressed-y - self.mouse-y;
                     let dx = abs(self.mouse-x - self.pressed-x);
-                    if ((dy-up >= 28px || self.swiped-up) && dy-up >= 28px && dy-up > dx * 1.15) {
+                    if (dy >= 28px && dy > dx * 1.15) {
                         Feedback.back();
                         root.dismiss-voice();
-                    } else if (((dy-down >= 28px || self.swiped-down) && dy-down >= 28px && dy-down > dx * 1.15)
-                        || (!self.swiped-up && dx <= 14px && abs(self.mouse-y - self.pressed-y) <= 14px)) {
-                        Feedback.tap();
-                        root.voice-thread-open = true;
-                    }
-                    self.swiped-up = false;
-                    self.swiped-down = false;
-                } else if (ev.kind == PointerEventKind.cancel) {
-                    self.swiped-up = false;
-                    self.swiped-down = false;
-                }
-            }
-            moved => {
-                if (self.pressed) {
-                    let dy-up = self.pressed-y - self.mouse-y;
-                    let dy-down = self.mouse-y - self.pressed-y;
-                    let dx = abs(self.mouse-x - self.pressed-x);
-                    if (dy-up >= 28px && dy-up > dx * 1.15) {
-                        self.swiped-up = true;
-                    } else if (dy-down >= 28px && dy-down > dx * 1.15) {
-                        self.swiped-down = true;
                     }
                 }
             }

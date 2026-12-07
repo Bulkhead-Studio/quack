@@ -972,29 +972,25 @@ fn docked_top_voice_bar_hides_raw_heard_and_pushes_settings_below_bar() {
             "Settings header (y={hdr_y}) must sit cleanly below docked top bar ({bar_bottom})"
         );
 
-        // Stationary tap on Voice bar expands full-screen live wave stage and hides docked Voice bar;
-        // backdrop tap closes it back to the docked bar.
         let bar_cx = (voice_bar["bounds"][0].as_f64().unwrap() + voice_bar["bounds"][2].as_f64().unwrap() / 2.0) as f32;
         let bar_cy = (bar_y + voice_bar["bounds"][3].as_f64().unwrap() / 2.0) as f32;
         tap(bar_cx, bar_cy);
-        let (tree_thread, _) = w.qa_ui_tree();
-        assert!(w.get_voice_thread_open(), "tap on Voice bar must expand full-screen live wave");
-        assert!(
-            find_el(&tree_thread, "Voice bar", "Button").is_none(),
-            "expanded full-screen voice stage must hide docked Voice bar ({width}x{height})"
-        );
-        assert!(find_el(&tree_thread, "Current conversation", "Text").is_none());
-        assert!(find_el(&tree_thread, "Stop", "Button").is_some());
-        tap(12.0, height - 12.0);
-        assert!(!w.get_voice_thread_open(), "tapping full-screen voice stage must return to docked Voice bar");
-        let (tree_restored, _) = w.qa_ui_tree();
-        assert!(find_el(&tree_restored, "Voice bar", "Button").is_some());
-
-        // Swipe down on Voice bar also expands full-screen live wave stage.
+        assert_eq!(w.get_qa_voice_bar_height(), 112.0);
         swipe(bar_cx, 24.0, bar_cx, 88.0);
-        assert!(w.get_voice_thread_open(), "swipe down on Voice bar must expand full-screen live wave");
-        tap(12.0, height - 12.0);
         assert!(!w.get_voice_thread_open());
+        assert_eq!(w.get_qa_voice_bar_height(), 112.0);
+
+        for standby in [false, true] {
+            Screen::set_page(&w, "home");
+            Screen::set_clock_standby(&w, standby);
+            slint::platform::update_timers_and_animations();
+            assert_eq!(w.get_qa_voice_bar_height(), 0.0, "Home standby={standby}");
+            w.set_voice_thread_open(true);
+            Screen::set_page(&w, "quack-settings");
+            slint::platform::update_timers_and_animations();
+            assert!(!w.get_voice_thread_open(), "navigation must discard the old voice surface");
+            assert_eq!(w.get_qa_voice_bar_height(), 112.0);
+        }
 
         Screen::set_state(&w, "speaking");
         w.set_answer("Quack calm answer".into());
@@ -1023,6 +1019,28 @@ fn docked_top_voice_bar_hides_raw_heard_and_pushes_settings_below_bar() {
         Screen::set_state(&w, "home");
         w.set_voice_tool_text("".into());
     }
+}
+
+#[cfg(feature = "qa")]
+#[test]
+fn home_receipt_stays_visible_for_six_seconds_after_the_turn() {
+    use i_slint_backend_testing::{init_no_event_loop, mock_elapsed_time};
+    use slint::ComponentHandle as _;
+
+    init_no_event_loop();
+    let w = crate::ui::sw::CompanionWindow::new().unwrap();
+    w.set_still(true);
+    w.show().unwrap();
+    Screen::set_state(&w, "speaking");
+    w.set_voice_tool_pill("Light is on", true, true);
+    mock_elapsed_time(Duration::from_secs(3));
+    Screen::set_state(&w, "home");
+    mock_elapsed_time(Duration::ZERO);
+    assert!(w.get_qa_voice_tool_pill_visible());
+    mock_elapsed_time(Duration::from_millis(5_999));
+    assert!(w.get_qa_voice_tool_pill_visible());
+    mock_elapsed_time(Duration::from_millis(1));
+    assert!(!w.get_qa_voice_tool_pill_visible());
 }
 
 #[cfg(feature = "qa")]

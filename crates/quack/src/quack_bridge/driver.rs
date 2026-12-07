@@ -10,6 +10,49 @@ use super::*;
 pub const SOUND_OVERLAY_IDLE_RETURN: Duration = Duration::from_secs(45);
 
 impl QuackApplianceController {
+    pub(crate) fn return_from_expired_canvas(&self, screen: &impl Screen) {
+        use crate::core::ActiveMediaView;
+
+        let ctx = &self.runtime.ctx;
+        let youtube = ctx.youtube.playback_state().status;
+        let music = ctx.music.now_playing();
+        let media = if youtube == YouTubeStatus::Playing
+            || (youtube != YouTubeStatus::Paused && crate::ui::webview::youtube_active())
+        {
+            Some(ActiveMediaView::YouTube)
+        } else if music.playing && !music.paused {
+            Some(ActiveMediaView::Music)
+        } else if self
+            .airplay_music
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|np| np.playing)
+        {
+            Some(ActiveMediaView::AirPlay)
+        } else if ctx
+            .sounds
+            .active()
+            .is_some_and(|sound| sound.playing && !sound.audio_stopped)
+        {
+            Some(ActiveMediaView::SoundPack)
+        } else {
+            None
+        };
+        let app = media.map_or("clock", ActiveMediaView::app_id);
+        if let Err(err) = ctx.settings.set_active_app(app) {
+            log::warn!(event = "canvas_idle_return_failed", app; "Canvas idle return failed: {err}");
+            return;
+        }
+        if let Some(page) = quack_app_to_slint_page(app)
+            && !is_sound_library_page(page)
+        {
+            screen.set_page(page);
+        }
+        self.mark_ui_dirty();
+        log::info!(event = "canvas_idle_return", app; "Canvas expired and returned to {app}");
+    }
+
     pub(super) fn overlay_has_activity(
         &self,
         phase: crate::core::Phase,
@@ -371,6 +414,12 @@ impl QuackUiDriver {
         #[cfg(feature = "qa")]
         let poll_started = Instant::now();
         let visible_state_changed = phase != self.last_phase;
+        if phase == crate::core::Phase::Home
+            && self.last_phase.in_conversation()
+            && screen.get_home_receipt_surface()
+        {
+            self.controller.start_home_receipt();
+        }
         self.last_phase = phase;
         let size = screen.window().size();
         let portrait = size.width > 0 && size.height > 0 && size.width < size.height;
