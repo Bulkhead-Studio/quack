@@ -859,9 +859,30 @@ public struct MusicProviderSummary: Codable, Identifiable, Hashable, Sendable {
     }
 }
 
+public enum MusicLinkMethod: String, Codable, Hashable, Sendable {
+    case spotify = "pkce_bounce_qr"
+    case youtube = "device_code_qr"
+    case airplay = "air_play_direct"
+    case sameWifi = "same_wifi_zero_login"
+    case plugin = "plugin_qr"
+}
+
+public struct MusicLinkResult: Codable, Hashable, Sendable {
+    public enum Status: String, Codable, Hashable, Sendable {
+        case pending, linked
+    }
+
+    public let status: Status
+
+    public init(status: Status) {
+        self.status = status
+    }
+}
+
 public struct MusicLinkChallenge: Codable, Hashable, Sendable {
     public let challengeId: String?
     public let providerId: String
+    public let authMethod: MusicLinkMethod?
     public let qrUrl: String?
     public let userCode: String?
     public let expiresInSecs: UInt64?
@@ -870,6 +891,7 @@ public struct MusicLinkChallenge: Codable, Hashable, Sendable {
     enum CodingKeys: String, CodingKey {
         case challengeId = "challenge_id"
         case providerId = "provider_id"
+        case authMethod = "auth_method"
         case qrUrl = "qr_url"
         case userCode = "user_code"
         case expiresInSecs = "expires_in_secs"
@@ -879,6 +901,7 @@ public struct MusicLinkChallenge: Codable, Hashable, Sendable {
     public init(
         challengeId: String? = nil,
         providerId: String,
+        authMethod: MusicLinkMethod? = nil,
         qrUrl: String? = nil,
         userCode: String? = nil,
         expiresInSecs: UInt64? = nil,
@@ -886,6 +909,7 @@ public struct MusicLinkChallenge: Codable, Hashable, Sendable {
     ) {
         self.challengeId = challengeId
         self.providerId = providerId
+        self.authMethod = authMethod
         self.qrUrl = qrUrl
         self.userCode = userCode
         self.expiresInSecs = expiresInSecs
@@ -1258,6 +1282,64 @@ public struct BackupStatusSnapshot: Codable, Hashable, Sendable {
     }
 }
 
+public struct HomeAssistantFlockRevision: Codable, Hashable, Sendable {
+    public let timestampMs: UInt64
+    public let unitId: String
+
+    enum CodingKeys: String, CodingKey {
+        case timestampMs = "timestamp_ms"
+        case unitId = "unit_id"
+    }
+
+    public init(timestampMs: UInt64, unitId: String) {
+        self.timestampMs = timestampMs
+        self.unitId = unitId
+    }
+}
+
+public struct HomeAssistantFlockPeer: Codable, Hashable, Identifiable, Sendable {
+    public let unitId: String
+    public let name: String
+    public let secure: Bool
+    public let synced: Bool
+    public var id: String { unitId }
+
+    enum CodingKeys: String, CodingKey {
+        case unitId = "unit_id"
+        case name, secure, synced
+    }
+
+    public init(unitId: String, name: String, secure: Bool, synced: Bool) {
+        self.unitId = unitId
+        self.name = name
+        self.secure = secure
+        self.synced = synced
+    }
+
+    public enum SyncState: Sendable {
+        case secureLinkNeeded, ready, synced, pending
+
+        public var label: String {
+            switch self {
+            case .secureLinkNeeded: "Secure link needed"
+            case .ready: "Ready"
+            case .synced: "Synced"
+            case .pending: "Waiting to sync"
+            }
+        }
+    }
+
+    public func syncState(source: HomeAssistantFlockRevision?, peer: HomeAssistantStatusSnapshot?) -> SyncState {
+        guard secure else { return .secureLinkNeeded }
+        guard let source else { return .ready }
+        if let peerRevision = peer?.flockRevision,
+           (peerRevision.timestampMs, peerRevision.unitId) >= (source.timestampMs, source.unitId) {
+            return peerRevision == source ? .synced : .pending
+        }
+        return synced ? .synced : .pending
+    }
+}
+
 public struct HomeAssistantStatusSnapshot: Codable, Hashable, Sendable {
     public let configured: Bool
     public let linked: Bool
@@ -1267,6 +1349,8 @@ public struct HomeAssistantStatusSnapshot: Codable, Hashable, Sendable {
     public let runtimeAttached: Bool
     public let refreshFailed: Bool
     public let entityCount: Int
+    public let flockRevision: HomeAssistantFlockRevision?
+    public let flockPeers: [HomeAssistantFlockPeer]
 
     enum CodingKeys: String, CodingKey {
         case configured, linked, source
@@ -1275,6 +1359,8 @@ public struct HomeAssistantStatusSnapshot: Codable, Hashable, Sendable {
         case runtimeAttached = "runtime_attached"
         case refreshFailed = "refresh_failed"
         case entityCount = "entity_count"
+        case flockRevision = "flock_revision"
+        case flockPeers = "flock_peers"
     }
 
     public init(
@@ -1285,7 +1371,9 @@ public struct HomeAssistantStatusSnapshot: Codable, Hashable, Sendable {
         hasRefreshToken: Bool = false,
         runtimeAttached: Bool = false,
         refreshFailed: Bool = false,
-        entityCount: Int = 0
+        entityCount: Int = 0,
+        flockRevision: HomeAssistantFlockRevision? = nil,
+        flockPeers: [HomeAssistantFlockPeer] = []
     ) {
         self.configured = configured
         self.linked = linked
@@ -1295,6 +1383,8 @@ public struct HomeAssistantStatusSnapshot: Codable, Hashable, Sendable {
         self.runtimeAttached = runtimeAttached
         self.refreshFailed = refreshFailed
         self.entityCount = entityCount
+        self.flockRevision = flockRevision
+        self.flockPeers = flockPeers
     }
 
     public init(from decoder: Decoder) throws {
@@ -1307,6 +1397,8 @@ public struct HomeAssistantStatusSnapshot: Codable, Hashable, Sendable {
         runtimeAttached = try c.decodeIfPresent(Bool.self, forKey: .runtimeAttached) ?? false
         refreshFailed = try c.decodeIfPresent(Bool.self, forKey: .refreshFailed) ?? false
         entityCount = try c.decodeIfPresent(Int.self, forKey: .entityCount) ?? 0
+        flockRevision = try c.decodeIfPresent(HomeAssistantFlockRevision.self, forKey: .flockRevision)
+        flockPeers = try c.decodeIfPresent([HomeAssistantFlockPeer].self, forKey: .flockPeers) ?? []
     }
 
     public var sourceLabel: String {

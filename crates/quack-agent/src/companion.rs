@@ -42,13 +42,17 @@ use crate::backup::{
     RecoveryKeyReveal, RestoreSummary, RotateRecoveryKeyError,
 };
 use crate::family_link::{
-    AcceptInviteRequest, AuthenticatedPeer, CompanionEventInput, FamilyEventInput, LinkScope,
-    PeerCapabilitiesPatch, PeerSyncReport,
+    AcceptInviteRequest, AuthenticatedPeer, CompanionEventInput, FamilyEventInput, HaFlockRevision,
+    HaFlockUpdate, LinkScope, PeerCapabilitiesPatch, PeerSyncReport,
 };
 use crate::home_ha::{
     HA_AUTH_FILE, HA_DISABLED_FILE, HaOAuthError, HttpHomeAssistantAdapter, StoredHaAuth,
-    exchange_ha_oauth_code, load_stored_ha_auth, lock_ha_auth_file, refresh_ha_oauth_token_sync,
-    revoke_ha_oauth_token, verify_ha_token,
+    exchange_ha_oauth_code, load_stored_ha_auth, lock_ha_auth_file, refresh_ha_oauth_token,
+    refresh_ha_oauth_token_sync, revoke_ha_oauth_token, verify_ha_token,
+};
+use crate::music::{
+    AccountLinkChallenge, AuthMethod, MusicAccount, MusicProviderKind, OAuthRefreshConfig,
+    build_spotify_pkce_url, generate_pkce_verifier, pkce_s256_challenge,
 };
 use crate::policy::{CallerPrincipal, sanitize_text};
 use crate::screensaver::{
@@ -203,6 +207,8 @@ fn is_owner_only_route(method: &str, path: &str) -> bool {
             | ("POST", "/api/ha/oauth/start")
             | ("POST", "/api/ha/connect")
             | ("POST", "/api/ha/disconnect")
+            | ("POST", "/api/music/link/start")
+            | ("POST", "/api/music/link/finish")
             | ("POST", "/api/link/invite")
             | ("POST", "/api/link/join")
             | ("POST", "/api/link/update")
@@ -339,8 +345,26 @@ struct HaOAuthPendingEntry {
     hass_url: String,
     client_id: String,
     app_redirect_uri: String,
+    owner_id: String,
     disconnect_epoch: u64,
     expires_at: u64,
+}
+
+const SPOTIFY_IOS_REDIRECT: &str = "quack-spotify://oauth/callback";
+
+struct MusicOAuthPendingEntry {
+    id: String,
+    owner_id: String,
+    provider_id: String,
+    kind: MusicProviderKind,
+    config: OAuthRefreshConfig,
+    expires_at: u64,
+    flow: MusicOAuthFlow,
+}
+
+enum MusicOAuthFlow {
+    Spotify { verifier: String },
+    YouTube { device_code: String, next_poll: u64, interval: u64 },
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -395,6 +419,7 @@ struct CompanionState {
     ai_auth_path: PathBuf,
     ha_auth_path: PathBuf,
     ha_disabled_path: PathBuf,
+    ha_flock_path: PathBuf,
     photos_root: PathBuf,
     sessions: Mutex<Vec<StoredSessionRecord>>,
     qr_pairing: Mutex<Option<QrPairingState>>,
@@ -402,9 +427,12 @@ struct CompanionState {
     pair_failures: Mutex<HashMap<IpAddr, Vec<u64>>>,
     tap_requests: Mutex<HashMap<IpAddr, Vec<u64>>>,
     oauth_pending: Mutex<Vec<OAuthPendingEntry>>,
+    music_oauth_pending: Mutex<Vec<MusicOAuthPendingEntry>>,
     ha_oauth_pending: Mutex<Vec<HaOAuthPendingEntry>>,
     ha_disconnect_epoch: AtomicU64,
     ha_mutation_lock: AsyncMutex<()>,
+    ha_flock_sync_lock: AsyncMutex<()>,
+    ha_flock_delivered: Mutex<HashMap<String, HaFlockRevision>>,
     auth_file_lock: Arc<Mutex<()>>,
     photos_lock: AsyncMutex<()>,
     backup_op_sem: Arc<Semaphore>,
@@ -418,6 +446,10 @@ pub struct CompanionServerHandle {
 }
 
 impl CompanionServerHandle {
+    pub async fn sync_home_assistant_flock(&self) {
+        sync_ha_flock(&self.state).await;
+    }
+
     pub fn snapshot(&self) -> CompanionUiSnapshot {
         self.state.snapshot()
     }
@@ -548,6 +580,7 @@ pub async fn start_companion_server(
     let ai_auth_path = config.state_dir.join("ai-auth.json");
     let ha_auth_path = config.state_dir.join(HA_AUTH_FILE);
     let ha_disabled_path = config.state_dir.join(HA_DISABLED_FILE);
+    let ha_flock_path = config.state_dir.join("ha-flock.json");
     let photos_root = config.state_dir.join("companion-photos");
     std::fs::create_dir_all(&photos_root)
         .map_err(|e| format!("create companion-photos dir: {e}"))?;
@@ -569,6 +602,7 @@ pub async fn start_companion_server(
         ai_auth_path,
         ha_auth_path,
         ha_disabled_path,
+        ha_flock_path,
         photos_root,
         sessions: Mutex::new(loaded_sessions),
         qr_pairing: Mutex::new(None),
@@ -576,9 +610,12 @@ pub async fn start_companion_server(
         pair_failures: Mutex::new(HashMap::new()),
         tap_requests: Mutex::new(HashMap::new()),
         oauth_pending: Mutex::new(Vec::new()),
+        music_oauth_pending: Mutex::new(Vec::new()),
         ha_oauth_pending: Mutex::new(Vec::new()),
         ha_disconnect_epoch: AtomicU64::new(0),
         ha_mutation_lock: AsyncMutex::new(()),
+        ha_flock_sync_lock: AsyncMutex::new(()),
+        ha_flock_delivered: Mutex::new(HashMap::new()),
         auth_file_lock: Arc::new(Mutex::new(())),
         photos_lock: AsyncMutex::new(()),
         backup_op_sem: Arc::new(Semaphore::new(1)),
@@ -1129,10 +1166,12 @@ async fn handle_connection(
             | ("POST", "/api/link/note")
             | ("POST", "/api/link/focus")
             | ("POST", "/api/link/media-transfer")
+            | ("POST", "/api/link/ha")
     );
     if is_api && !is_public_api {
         if is_peer_route {
-            if authenticate_peer_headers(&state, &head.headers).is_none() {
+            let authenticated_peer = authenticate_peer_headers(&state, &head.headers);
+            if authenticated_peer.is_none() {
                 let mut stream = reader.into_inner();
                 return write_json_error(
                     &mut stream,
@@ -1141,6 +1180,15 @@ async fn handle_connection(
                     true,
                 )
                 .await;
+            }
+            if head.path == "/api/link/ha"
+                && (!ha_secure_transport(&state, &head.headers, peer)
+                    || !authenticated_peer.as_ref().is_some_and(|linked| {
+                        state.runtime.ctx.family_link.can_sync_ha(linked)
+                    }))
+            {
+                let mut stream = reader.into_inner();
+                return write_json_error(&mut stream, "403 Forbidden", "secure same-home link required", true).await;
             }
         } else if head.method == "GET" && head.path == "/api/backup/latest" {
             let auth_device = extract_auth_token(&head.headers)
@@ -1778,6 +1826,7 @@ async fn dispatch_request(
     // (`FamilyLinkService::authenticate_peer_token`). Peer tokens are NEVER accepted on any
     // paired-phone admin route below.
     match (req.method.as_str(), req.path.as_str()) {
+        ("POST", "/api/link/ha") => return handle_ha_flock_update(state, req, peer).await,
         ("GET", "/api/link/feed") => {
             let Some(auth_peer) = authenticate_peer_bearer(state, req) else {
                 return HttpResponse::json(
@@ -1984,9 +2033,11 @@ async fn dispatch_request(
         ("POST", "/api/auth/oauth/start") => handle_auth_oauth_start(state, req).await,
         ("POST", "/api/auth/oauth/exchange") => handle_auth_oauth_exchange(state, req).await,
         ("GET", "/api/ha/status") => HttpResponse::json("200 OK", build_ha_status(state)),
-        ("POST", "/api/ha/oauth/start") => handle_ha_oauth_start(state, req, peer).await,
-        ("POST", "/api/ha/connect") => handle_ha_connect(state, req).await,
-        ("POST", "/api/ha/disconnect") => handle_ha_disconnect(state).await,
+        ("POST", "/api/ha/oauth/start") => handle_ha_oauth_start(state, req, peer, &device.id).await,
+        ("POST", "/api/ha/connect") => handle_ha_connect(state, req, &device.id).await,
+        ("POST", "/api/ha/disconnect") => handle_ha_disconnect(state, &device.id).await,
+        ("POST", "/api/music/link/start") => handle_music_link_start(state, req, &device.id).await,
+        ("POST", "/api/music/link/finish") => handle_music_link_finish(state, req, &device.id).await,
         _ => HttpResponse::json("404 Not Found", json!({ "error": "not found" })),
     }
 }
@@ -3182,9 +3233,14 @@ async fn handle_link_accept(
         state.record_pair_failure(peer.ip());
         return HttpResponse::json("400 Bad Request", json!({ "error": "invalid json" }));
     };
-    match state.runtime.ctx.family_link.accept_invite(accept_req) {
+    let secure = ha_secure_transport(state, &req.headers, peer)
+        && read_header(&req.headers, "x-quack-ha-link") == Some("1");
+    match state.runtime.ctx.family_link.accept_invite_with_transport(accept_req, secure) {
         Ok(resp) => {
             state.mark_ui_dirty();
+            if resp.ha_sync_trusted {
+                schedule_ha_flock_sync(state);
+            }
             HttpResponse::json("200 OK", serde_json::to_value(resp).unwrap())
         }
         Err(e) => {
@@ -3582,11 +3638,12 @@ fn handle_link_invite(
         .filter(|s| !s.is_empty());
 
     let fl = &state.runtime.ctx.family_link;
+    let secure = ha_secure_transport(state, &req.headers, peer);
     let invite_res = if let Some(base) = explicit_base {
-        fl.create_invite(scope, ttl_secs, Some(base))
+        fl.create_invite_with_transport(scope, ttl_secs, Some(base), secure)
     } else {
         let inferred = effective_base_url(state, req, peer);
-        match fl.create_invite(scope, ttl_secs, Some(&inferred)) {
+        match fl.create_invite_with_transport(scope, ttl_secs, Some(&inferred), secure) {
             Ok(inv) => Ok(inv),
             Err(_) if scope == LinkScope::FamilyHome => fl.create_invite(scope, ttl_secs, None),
             Err(e) => Err(e),
@@ -3651,7 +3708,10 @@ async fn handle_link_join(
 
     let fl = &state.runtime.ctx.family_link;
     let joined = match fl
-        .join_peer(peer_url, invite_code, self_url.as_deref(), peer_name, scope)
+        .join_peer_with_transport(
+            peer_url, invite_code, self_url.as_deref(), peer_name, scope,
+            ha_secure_transport(state, &req.headers, peer),
+        )
         .await
     {
         Ok(p) => p,
@@ -3673,6 +3733,7 @@ async fn handle_link_join(
         apply_peer_focus_from_reports(state, std::slice::from_ref(report)).await;
     }
     state.mark_ui_dirty();
+    schedule_ha_flock_sync(state);
     HttpResponse::json(
         "200 OK",
         json!({
@@ -4401,6 +4462,246 @@ fn is_allowed_ha_app_redirect_uri(redirect_uri: &str, host_header: &str) -> bool
     auth.eq_ignore_ascii_case(host_header.trim())
 }
 
+fn is_current_owner(state: &CompanionState, id: &str) -> bool {
+    state.sessions.lock().unwrap().iter().any(|session| {
+        session.id == id && session.role == DeviceRole::Owner
+    })
+}
+
+fn ha_secure_transport(state: &CompanionState, headers: &[(String, String)], peer: SocketAddr) -> bool {
+    if !peer.ip().is_loopback() {
+        return false;
+    }
+    if state.runtime.ctx.allow_loopback_http() && state.local_addr.ip().is_loopback() {
+        return true;
+    }
+    let forwarded = |key| {
+        let mut values = headers.iter().filter(|(name, _)| name == key).map(|(_, value)| value.as_str());
+        let value = values.next()?;
+        values.next().is_none().then_some(value)
+    };
+    forwarded("x-forwarded-proto").is_some_and(|proto| proto.eq_ignore_ascii_case("https"))
+        && forwarded("x-forwarded-host").and_then(split_host_and_port)
+            .is_some_and(|(host, _)| is_valid_ts_net_host(&host))
+}
+
+#[derive(Serialize, Deserialize)]
+struct HaFlockReceipt {
+    revision: HaFlockRevision,
+    identity: Option<String>,
+}
+
+fn ha_now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+}
+
+fn ha_flock_receipt(state: &CompanionState) -> Option<HaFlockReceipt> {
+    serde_json::from_slice(&std::fs::read(&state.ha_flock_path).ok()?).ok()
+}
+
+fn persist_ha_flock_receipt(state: &CompanionState, update: &HaFlockUpdate) -> Result<(), String> {
+    let receipt = HaFlockReceipt {
+        revision: update.revision.clone(),
+        identity: update.credentials.as_ref().map(StoredHaAuth::flock_identity),
+    };
+    let bytes = serde_json::to_vec(&receipt).map_err(|e| format!("serialize Flock HA state: {e}"))?;
+    write_file_atomic_0600(&state.ha_flock_path, &bytes)
+}
+
+/// Caller holds the HA file lock, so the marker, credentials and receipt describe the same commit.
+fn ha_flock_snapshot_locked(state: &CompanionState) -> Result<Option<HaFlockUpdate>, String> {
+    let disabled = state.ha_disabled_path.exists();
+    let credentials = if disabled { None } else { load_stored_ha_auth(&state.ha_auth_path)? };
+    if !disabled && credentials.is_none() {
+        return Ok(None);
+    }
+    let previous = ha_flock_receipt(state);
+    let identity = credentials.as_ref().map(StoredHaAuth::flock_identity);
+    if let Some(receipt) = &previous && receipt.identity == identity {
+        return Ok(Some(HaFlockUpdate { revision: receipt.revision.clone(), credentials }));
+    }
+    // Existing files and writes from the display login path already have an ordering timestamp.
+    let changed_at = if disabled { &state.ha_disabled_path } else { &state.ha_auth_path };
+    let timestamp_ms = std::fs::metadata(changed_at).and_then(|meta| meta.modified())
+        .ok().and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map_or_else(ha_now_ms, |elapsed| elapsed.as_millis() as u64);
+    let update = HaFlockUpdate {
+        revision: HaFlockRevision {
+            timestamp_ms: previous.as_ref().map_or(timestamp_ms, |receipt| {
+                timestamp_ms.max(receipt.revision.timestamp_ms.saturating_add(1))
+            }),
+            unit_id: state.runtime.ctx.family_link.unit_id(),
+        },
+        credentials,
+    };
+    persist_ha_flock_receipt(state, &update)?;
+    Ok(Some(update))
+}
+
+fn remove_ha_file(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("remove Home Assistant state: {err}")),
+    }
+}
+
+fn save_ha_config_locked(state: &CompanionState, credentials: Option<&StoredHaAuth>) -> Result<(), String> {
+    if let Some(tokens) = credentials {
+        save_ha_auth_atomic(&state.ha_auth_path, tokens)?;
+        remove_ha_file(&state.ha_disabled_path)
+    } else {
+        write_file_atomic_0600(&state.ha_disabled_path, b"disabled
+")?;
+        remove_ha_file(&state.ha_auth_path)
+    }
+}
+
+fn commit_local_ha_change(
+    state: &CompanionState,
+    credentials: Option<StoredHaAuth>,
+) -> Result<Option<StoredHaAuth>, String> {
+    let _guard = lock_ha_auth_file(&state.ha_auth_path)
+        .map_err(|e| format!("lock Home Assistant credentials: {e}"))?;
+    let previous = if credentials.is_none() {
+        load_stored_ha_auth(&state.ha_auth_path).ok().flatten()
+    } else {
+        None
+    };
+    let update = HaFlockUpdate {
+        revision: HaFlockRevision {
+            timestamp_ms: ha_flock_receipt(state).map_or_else(ha_now_ms, |receipt| {
+                ha_now_ms().max(receipt.revision.timestamp_ms.saturating_add(1))
+            }),
+            unit_id: state.runtime.ctx.family_link.unit_id(),
+        },
+        credentials,
+    };
+    save_ha_config_locked(state, update.credentials.as_ref())?;
+    persist_ha_flock_receipt(state, &update)?;
+    state.ha_disconnect_epoch.fetch_add(1, Ordering::AcqRel);
+    state.ha_oauth_pending.lock().unwrap().clear();
+    Ok(previous)
+}
+
+fn schedule_ha_flock_sync(state: &Arc<CompanionState>) {
+    let state = Arc::clone(state);
+    tokio::spawn(async move { sync_ha_flock(&state).await });
+}
+
+async fn sync_ha_flock(state: &CompanionState) {
+    let fl = &state.runtime.ctx.family_link;
+    if !state.running.load(Ordering::Acquire) || !fl.ha_peers().iter().any(|(_, _, trusted)| *trusted) {
+        return;
+    }
+    let _sync = state.ha_flock_sync_lock.lock().await;
+    let update = {
+        let Ok(_file_guard) = lock_ha_auth_file(&state.ha_auth_path) else { return };
+        let Ok(Some(update)) = ha_flock_snapshot_locked(state) else { return };
+        update
+    };
+    for (id, delivered) in fl.push_ha_update(&update).await {
+        let mut reports = state.ha_flock_delivered.lock().unwrap();
+        if delivered {
+            reports.insert(id, update.revision.clone());
+        } else {
+            reports.remove(&id);
+        }
+    }
+    state.mark_ui_dirty();
+}
+
+fn ha_flock_peer(state: &CompanionState, req: &ParsedRequest, source: SocketAddr) -> bool {
+    ha_secure_transport(state, &req.headers, source)
+        && authenticate_peer_bearer(state, req)
+            .is_some_and(|peer| state.runtime.ctx.family_link.can_sync_ha(&peer))
+}
+
+async fn handle_ha_flock_update(state: &Arc<CompanionState>, req: &ParsedRequest, source: SocketAddr) -> HttpResponse {
+    let secured_link_required = || HttpResponse::json("403 Forbidden", json!({"error": "secure same-home link required"}));
+    if !ha_flock_peer(state, req, source) {
+        return secured_link_required();
+    }
+    let Ok(mut update) = serde_json::from_slice::<HaFlockUpdate>(&req.body) else {
+        return HttpResponse::json("400 Bad Request", json!({"error": "invalid HA sync payload"}));
+    };
+    if uuid::Uuid::parse_str(&update.revision.unit_id).is_err()
+        || update.revision.timestamp_ms == 0
+        || update.revision.timestamp_ms > ha_now_ms().saturating_add(3_600_000)
+    {
+        return HttpResponse::json("400 Bad Request", json!({"error": "invalid HA revision"}));
+    }
+    let compare_locked = || -> Result<_, String> {
+        Ok(ha_flock_snapshot_locked(state)?.map(|current| current.revision.cmp(&update.revision)))
+    };
+    let compare_response = |ordering| match ordering {
+        Some(std::cmp::Ordering::Equal) => Some(HttpResponse::json("200 OK", json!({"ok": true}))),
+        Some(std::cmp::Ordering::Greater) => Some(HttpResponse::json("409 Conflict", json!({"error": "newer HA change already applied"}))),
+        _ => None,
+    };
+    let read_error = || HttpResponse::json("500 Internal Server Error", json!({"error": "could not read HA sync state"}));
+    {
+        let Ok(_lock) = lock_ha_auth_file(&state.ha_auth_path) else { return read_error() };
+        match compare_locked() {
+            Ok(ordering) => if let Some(response) = compare_response(ordering) { return response },
+            Err(_) => return read_error(),
+        }
+    }
+
+    let allow_loopback = state.runtime.ctx.allow_loopback_http();
+    if let Some(tokens) = &mut update.credentials {
+        let Ok(origin) = validate_ha_base_url(&tokens.hass_url, allow_loopback) else {
+            return HttpResponse::json("400 Bad Request", json!({"error": "invalid HA origin"}));
+        };
+        tokens.hass_url = origin;
+        let valid_secret = |token: &str| !token.is_empty()
+            && token.len() <= MAX_API_KEY_BYTES && !token.chars().any(char::is_control);
+        if !valid_secret(&tokens.access_token) || (!tokens.is_llat()
+            && (!valid_secret(&tokens.refresh_token) || !valid_secret(&tokens.client_id)))
+        {
+            return HttpResponse::json("400 Bad Request", json!({"error": "invalid HA credentials"}));
+        }
+        if !tokens.is_llat() && tokens.expires_at <= now_epoch_u64() {
+            match refresh_ha_oauth_token(&tokens.hass_url, &tokens.client_id, &tokens.refresh_token, DEFAULT_IO_TIMEOUT, allow_loopback).await {
+                Ok(refreshed) => *tokens = refreshed,
+                Err(_) => return HttpResponse::json("502 Bad Gateway", json!({"error": "could not refresh HA credentials"})),
+            }
+        }
+        if verify_ha_token(&tokens.hass_url, &tokens.access_token, DEFAULT_IO_TIMEOUT, allow_loopback).await.is_err() {
+            return HttpResponse::json("502 Bad Gateway", json!({"error": "could not verify HA credentials"}));
+        }
+    }
+
+    let _mutation = state.ha_mutation_lock.lock().await;
+    if !ha_flock_peer(state, req, source) {
+        return secured_link_required();
+    }
+    {
+        let Ok(_lock) = lock_ha_auth_file(&state.ha_auth_path) else { return read_error() };
+        match compare_locked() {
+            Ok(ordering) => if let Some(response) = compare_response(ordering) { return response },
+            Err(_) => return read_error(),
+        }
+        if save_ha_config_locked(state, update.credentials.as_ref())
+            .and_then(|_| persist_ha_flock_receipt(state, &update)).is_err()
+        {
+            return HttpResponse::json("500 Internal Server Error", json!({"error": "could not save HA sync state"}));
+        }
+    }
+    state.ha_disconnect_epoch.fetch_add(1, Ordering::AcqRel);
+    state.ha_oauth_pending.lock().unwrap().clear();
+    if let Some(tokens) = update.credentials {
+        if apply_ha_connected(state, &tokens.hass_url).is_err() {
+            return HttpResponse::json("500 Internal Server Error", json!({"error": "could not attach HA integration"}));
+        }
+    } else {
+        state.runtime.ctx.detach_home();
+        state.mark_ui_dirty();
+    }
+    schedule_ha_flock_sync(state);
+    HttpResponse::json("200 OK", json!({"ok": true}))
+}
+
 fn ha_companion_origin(state: &CompanionState, req: &ParsedRequest, peer: SocketAddr) -> String {
     if is_loopback_https_proxy(req, peer) {
         let forwarded: Vec<&str> = req
@@ -4429,13 +4730,20 @@ fn save_ha_auth_atomic(path: &Path, tokens: &StoredHaAuth) -> Result<(), String>
 }
 
 fn build_ha_status(state: &CompanionState) -> Value {
-    let (stored, disabled) = {
-        let _g = lock_ha_auth_file(&state.ha_auth_path).ok();
-        (
+    let (stored, disabled, revision) = match lock_ha_auth_file(&state.ha_auth_path) {
+        Ok(_file_guard) => (
             load_stored_ha_auth(&state.ha_auth_path).ok().flatten(),
             state.ha_disabled_path.exists(),
-        )
+            ha_flock_receipt(state).map(|receipt| receipt.revision),
+        ),
+        Err(_) => (None, true, None),
     };
+    let delivered = state.ha_flock_delivered.lock().unwrap();
+    let flock_peers: Vec<_> = state.runtime.ctx.family_link.ha_peers().into_iter()
+        .map(|(unit_id, name, trusted)| {
+            let synced = revision.is_some() && delivered.get(&unit_id) == revision.as_ref();
+            json!({ "unit_id": unit_id, "name": name, "secure": trusted, "synced": synced })
+        }).collect();
     let runtime_attached = state.runtime.home_configured();
     let linked = !disabled && stored.is_some();
     let source = if disabled && !runtime_attached {
@@ -4457,6 +4765,8 @@ fn build_ha_status(state: &CompanionState) -> Value {
         "runtime_attached": runtime_attached,
         "refresh_failed": state.runtime.ctx.home_refresh_failed(),
         "entity_count": state.runtime.ctx.cached_home_entities().len(),
+        "flock_revision": revision,
+        "flock_peers": flock_peers,
     })
 }
 
@@ -4544,7 +4854,7 @@ fn apply_ha_connected(state: &Arc<CompanionState>, hass_url: &str) -> Result<(),
             if !same_record {
                 return Err("Home Assistant credentials changed during token refresh".into());
             }
-            let _ = save_ha_auth_atomic(&auth_path, &refreshed);
+            save_ha_auth_atomic(&auth_path, &refreshed)?;
         }
         Ok(refreshed.access_token)
     };
@@ -4589,6 +4899,7 @@ async fn handle_ha_oauth_start(
     state: &Arc<CompanionState>,
     req: &ParsedRequest,
     peer: SocketAddr,
+    owner_id: &str,
 ) -> HttpResponse {
     let Ok(payload) = serde_json::from_slice::<Value>(&req.body) else {
         return HttpResponse::json("400 Bad Request", json!({ "error": "invalid json" }));
@@ -4646,6 +4957,7 @@ async fn handle_ha_oauth_start(
             hass_url: hass_url.clone(),
             client_id: client_id.clone(),
             app_redirect_uri: app_redirect_uri.to_string(),
+            owner_id: owner_id.to_owned(),
             disconnect_epoch,
             expires_at,
         });
@@ -4756,25 +5068,20 @@ async fn handle_ha_oauth_callback(state: &Arc<CompanionState>, req: &ParsedReque
             Some("cancelled_by_disconnect"),
         );
     }
-
-    {
-        let Ok(_file_guard) = lock_ha_auth_file(&state.ha_auth_path) else {
-            return ha_callback_redirect(&entry.app_redirect_uri, "error", &entry.state, Some("save_failed"));
-        };
-        if save_ha_auth_atomic(&state.ha_auth_path, &tokens).is_err() {
-            return ha_callback_redirect(&entry.app_redirect_uri, "error", &entry.state, Some("save_failed"));
-        }
-        let _ = std::fs::remove_file(&state.ha_disabled_path);
+    if !is_current_owner(state, &entry.owner_id) {
+        return ha_callback_redirect(&entry.app_redirect_uri, "error", &entry.state, Some("owner_required"));
     }
-
+    if commit_local_ha_change(state, Some(tokens)).is_err() {
+        return ha_callback_redirect(&entry.app_redirect_uri, "error", &entry.state, Some("save_failed"));
+    }
     if apply_ha_connected(state, &entry.hass_url).is_err() {
         return ha_callback_redirect(&entry.app_redirect_uri, "error", &entry.state, Some("attach_failed"));
     }
-
+    schedule_ha_flock_sync(state);
     ha_callback_redirect(&entry.app_redirect_uri, "ok", &entry.state, None)
 }
 
-async fn handle_ha_connect(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpResponse {
+async fn handle_ha_connect(state: &Arc<CompanionState>, req: &ParsedRequest, owner_id: &str) -> HttpResponse {
     let Ok(payload) = serde_json::from_slice::<Value>(&req.body) else {
         return HttpResponse::json("400 Bad Request", json!({ "error": "invalid json" }));
     };
@@ -4822,25 +5129,16 @@ async fn handle_ha_connect(state: &Arc<CompanionState>, req: &ParsedRequest) -> 
             json!({ "error": "Home Assistant was disconnected while connecting; try again" }),
         );
     }
-    {
-        let _file_guard = match lock_ha_auth_file(&state.ha_auth_path) {
-            Ok(g) => g,
-            Err(e) => {
-                return HttpResponse::json(
-                    "500 Internal Server Error",
-                    json!({ "error": format!("lock Home Assistant credentials: {e}") }),
-                );
-            }
-        };
-        if let Err(e) = save_ha_auth_atomic(&state.ha_auth_path, &stored) {
-            return HttpResponse::json("500 Internal Server Error", json!({ "error": e }));
-        }
-        let _ = std::fs::remove_file(&state.ha_disabled_path);
+    if !is_current_owner(state, owner_id) {
+        return HttpResponse::json("403 Forbidden", json!({ "error": "owner role required" }));
     }
-
+    if let Err(e) = commit_local_ha_change(state, Some(stored)) {
+        return HttpResponse::json("500 Internal Server Error", json!({ "error": e }));
+    }
     if let Err(e) = apply_ha_connected(state, &hass_url) {
         return HttpResponse::json("500 Internal Server Error", json!({ "error": e }));
     }
+    schedule_ha_flock_sync(state);
 
     HttpResponse::json(
         "200 OK",
@@ -4851,45 +5149,24 @@ async fn handle_ha_connect(state: &Arc<CompanionState>, req: &ParsedRequest) -> 
     )
 }
 
-async fn handle_ha_disconnect(state: &Arc<CompanionState>) -> HttpResponse {
+async fn handle_ha_disconnect(state: &Arc<CompanionState>, owner_id: &str) -> HttpResponse {
     let allow_loopback = state.runtime.ctx.allow_loopback_http();
     let (existing, status_snapshot) = {
         let _mut_guard = state.ha_mutation_lock.lock().await;
-        state.ha_disconnect_epoch.fetch_add(1, Ordering::AcqRel);
-        state.ha_oauth_pending.lock().unwrap().clear();
-
-        let existing = {
-            let _file_guard = match lock_ha_auth_file(&state.ha_auth_path) {
-                Ok(g) => g,
-                Err(err) => {
-                    return HttpResponse::json(
-                        "500 Internal Server Error",
-                        json!({ "error": format!("lock Home Assistant credentials: {err}") }),
-                    );
-                }
-            };
-            let prev = load_stored_ha_auth(&state.ha_auth_path).ok().flatten();
-            if let Err(err) = std::fs::remove_file(&state.ha_auth_path)
-                && err.kind() != std::io::ErrorKind::NotFound
-            {
-                return HttpResponse::json(
-                    "500 Internal Server Error",
-                    json!({ "error": format!("remove Home Assistant credentials: {err}") }),
-                );
-            }
-            if let Err(err) = write_file_atomic_0600(&state.ha_disabled_path, b"disabled\n") {
-                return HttpResponse::json(
-                    "500 Internal Server Error",
-                    json!({ "error": format!("persist Home Assistant disconnect state: {err}") }),
-                );
-            }
-            prev
+        if !is_current_owner(state, owner_id) {
+            return HttpResponse::json("403 Forbidden", json!({ "error": "owner role required" }));
+        }
+        let existing = match commit_local_ha_change(state, None) {
+            Ok(existing) => existing,
+            Err(error) => return HttpResponse::json("500 Internal Server Error", json!({"error": error})),
         };
 
         state.runtime.ctx.detach_home();
         state.mark_ui_dirty();
         (existing, build_ha_status(state))
     };
+
+    schedule_ha_flock_sync(state);
 
     // Perform best-effort remote token revocation OUTSIDE `ha_mutation_lock` so a slow
     // network call can never detach a subsequent reconnect.
@@ -4912,6 +5189,224 @@ async fn handle_ha_disconnect(state: &Arc<CompanionState>) -> HttpResponse {
             "home_assistant": status_snapshot,
         }),
     )
+}
+
+fn music_oauth_url(raw: &str, hosts: &[&str], path: Option<&str>) -> Option<reqwest::Url> {
+    let url = reqwest::Url::parse(raw).ok()?;
+    (url.scheme() == "https"
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none()
+        && url.host_str().is_some_and(|host| hosts.contains(&host))
+        && path.is_none_or(|expected| url.path() == expected && url.query().is_none()))
+        .then_some(url)
+}
+
+fn music_token_url(kind: MusicProviderKind, raw: &str) -> Option<reqwest::Url> {
+    match kind {
+        MusicProviderKind::Spotify => music_oauth_url(raw, &["accounts.spotify.com"], Some("/api/token")),
+        MusicProviderKind::YouTubeMusic => music_oauth_url(raw, &["oauth2.googleapis.com"], Some("/token")),
+        _ => None,
+    }
+}
+
+async fn music_post_oauth(url: reqwest::Url, fields: &[(&str, &str)]) -> Result<Value, ()> {
+    let mut encoder = reqwest::Url::parse("https://example.com").expect("valid form encoder");
+    encoder.query_pairs_mut().extend_pairs(fields.iter().copied());
+    let client = reqwest::Client::builder().no_proxy()
+        .redirect(reqwest::redirect::Policy::none()).timeout(DEFAULT_IO_TIMEOUT)
+        .build().map_err(|_| ())?;
+    let mut response = client.post(url)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(encoder.query().unwrap_or_default().to_owned())
+        .send().await.map_err(|_| ())?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| ())? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_JSON_BODY {
+            return Err(());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| ())
+}
+
+fn music_link_error(status: &'static str, error: &'static str) -> HttpResponse {
+    HttpResponse::json(status, json!({ "error": error }))
+}
+
+async fn handle_music_link_start(state: &CompanionState, req: &ParsedRequest, owner_id: &str) -> HttpResponse {
+    let payload = serde_json::from_slice::<Value>(&req.body).unwrap_or_default();
+    let Some(provider_id) = payload.get("provider").and_then(Value::as_str) else {
+        return music_link_error("400 Bad Request", "music provider is required");
+    };
+    let Ok(provider) = state.runtime.ctx.music.find_provider(provider_id) else {
+        return music_link_error("404 Not Found", "music provider is unavailable");
+    };
+    let kind = provider.kind();
+    if !matches!(kind, MusicProviderKind::Spotify | MusicProviderKind::YouTubeMusic | MusicProviderKind::AppleMusic) {
+        return music_link_error("400 Bad Request", "native linking is unavailable for this music provider");
+    }
+    let config = provider.oauth_refresh_config();
+    if config.is_none() || kind == MusicProviderKind::AppleMusic {
+        return match provider.start_account_link(None, None).await {
+            Ok(challenge) => HttpResponse::json("200 OK", json!(challenge)),
+            Err(_) => music_link_error("502 Bad Gateway", "could not load music provider setup"),
+        };
+    }
+    let config = config.expect("configured OAuth provider");
+    if music_token_url(kind, &config.token_url).is_none() {
+        return music_link_error("400 Bad Request", "music token endpoint must use the provider HTTPS origin");
+    }
+
+    let id = generate_pkce_verifier();
+    let mut challenge = AccountLinkChallenge {
+        challenge_id: id.clone(),
+        provider_id: provider.id().to_owned(),
+        provider_kind: kind,
+        auth_method: AuthMethod::PkceBounceQr,
+        qr_url: None,
+        user_code: None,
+        expires_in_secs: 600,
+        instructions: "Sign in with Spotify to link your account to this display.".into(),
+    };
+    let flow = if kind == MusicProviderKind::Spotify {
+        let verifier = generate_pkce_verifier();
+        challenge.qr_url = Some(build_spotify_pkce_url(
+            &config.client_id, SPOTIFY_IOS_REDIRECT, &pkce_s256_challenge(&verifier), &id,
+        ));
+        MusicOAuthFlow::Spotify { verifier }
+    } else {
+        let url = reqwest::Url::parse("https://oauth2.googleapis.com/device/code").expect("valid Google OAuth URL");
+        let Ok(body) = music_post_oauth(url, &[
+            ("client_id", &config.client_id),
+            ("scope", crate::music::YOUTUBE_MUSIC_OAUTH_SCOPE),
+        ]).await else {
+            return music_link_error("502 Bad Gateway", "could not start YouTube sign-in");
+        };
+        let invalid_challenge = || music_link_error("502 Bad Gateway", "YouTube returned an invalid sign-in challenge");
+        let Some(code) = body["device_code"].as_str().filter(|code| is_music_oauth_value(code)) else {
+            return invalid_challenge();
+        };
+        let Some(user_code) = body["user_code"].as_str().filter(|code| code.len() <= 32 && is_music_oauth_value(code)) else {
+            return invalid_challenge();
+        };
+        let verification_url = ["verification_url", "verification_uri"].into_iter()
+            .find_map(|field| body[field].as_str())
+            .and_then(|url| music_oauth_url(url, &["google.com", "www.google.com", "accounts.google.com"], None));
+        let Some(url) = verification_url else { return invalid_challenge() };
+        let interval = body["interval"].as_u64().unwrap_or(5).max(5);
+        challenge.auth_method = AuthMethod::DeviceCodeQr;
+        challenge.qr_url = Some(url.to_string());
+        challenge.user_code = Some(user_code.to_owned());
+        challenge.expires_in_secs = body["expires_in"].as_u64().unwrap_or(600).clamp(1, 1800);
+        challenge.instructions = "Enter this code on Google’s sign-in page. Quack will check for approval.".into();
+        MusicOAuthFlow::YouTube { device_code: code.to_owned(), next_poll: now_epoch_u64().saturating_add(interval), interval }
+    };
+    let now = now_epoch_u64();
+    let mut pending = state.music_oauth_pending.lock().unwrap();
+    pending.retain(|entry| entry.expires_at > now && (entry.owner_id != owner_id || entry.provider_id != provider.id()));
+    if pending.len() >= MAX_OAUTH_PENDING {
+        pending.remove(0);
+    }
+    pending.push(MusicOAuthPendingEntry {
+        id, owner_id: owner_id.to_owned(), provider_id: provider.id().to_owned(),
+        kind, config, expires_at: now + challenge.expires_in_secs, flow,
+    });
+    HttpResponse::json("200 OK", json!(challenge))
+}
+
+fn is_music_oauth_value(raw: &str) -> bool {
+    !raw.is_empty() && raw.len() <= MAX_API_KEY_BYTES && !raw.chars().any(char::is_control)
+}
+
+async fn handle_music_link_finish(state: &CompanionState, req: &ParsedRequest, owner_id: &str) -> HttpResponse {
+    let payload = serde_json::from_slice::<Value>(&req.body).unwrap_or_default();
+    let id = payload["challenge_id"].as_str().unwrap_or_default();
+    let code = payload["code"].as_str().filter(|code| is_music_oauth_value(code));
+    let now = now_epoch_u64();
+    let pending_response = || HttpResponse::json("200 OK", json!({ "status": "pending" }));
+    let mut entry = {
+        let mut pending = state.music_oauth_pending.lock().unwrap();
+        pending.retain(|entry| entry.expires_at > now);
+        let Some(index) = pending.iter().position(|entry| {
+            entry.owner_id == owner_id && constant_time_eq(entry.id.as_bytes(), id.as_bytes())
+        }) else {
+            return music_link_error("400 Bad Request", "music sign-in session expired");
+        };
+        match pending[index].flow {
+            MusicOAuthFlow::YouTube { next_poll, .. } if now < next_poll => return pending_response(),
+            MusicOAuthFlow::Spotify { .. } if code.is_none() => return music_link_error("400 Bad Request", "Spotify authorization code is required"),
+            _ => {}
+        }
+        pending.remove(index)
+    };
+    let Some(url) = music_token_url(entry.kind, &entry.config.token_url) else {
+        return music_link_error("400 Bad Request", "music token endpoint must use the provider HTTPS origin");
+    };
+    let mut fields = vec![("client_id", entry.config.client_id.as_str())];
+    let (method, name) = match &entry.flow {
+        MusicOAuthFlow::Spotify { verifier } => {
+            fields.extend([
+                ("grant_type", "authorization_code"),
+                ("code", code.expect("validated code")),
+                ("redirect_uri", SPOTIFY_IOS_REDIRECT),
+                ("code_verifier", verifier.as_str()),
+            ]);
+            (AuthMethod::PkceBounceQr, "Spotify Account")
+        }
+        MusicOAuthFlow::YouTube { device_code, .. } => {
+            fields.extend([
+                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+                ("device_code", device_code.as_str()),
+            ]);
+            if let Some(secret) = &entry.config.client_secret {
+                fields.push(("client_secret", secret));
+            }
+            (AuthMethod::DeviceCodeQr, "YouTube Music Account")
+        }
+    };
+    let result = music_post_oauth(url, &fields).await;
+    let error = result.as_ref().ok().and_then(|body| body["error"].as_str());
+    if let MusicOAuthFlow::YouTube { ref mut next_poll, ref mut interval, .. } = entry.flow
+        && (result.is_err() || matches!(error, Some("authorization_pending" | "slow_down")))
+    {
+        if result.is_err() || error == Some("slow_down") {
+            *interval = interval.saturating_add(5);
+        }
+        *next_poll = now_epoch_u64().saturating_add(*interval);
+        let mut pending = state.music_oauth_pending.lock().unwrap();
+        if pending.len() < MAX_OAUTH_PENDING && !pending.iter().any(|other| {
+            other.owner_id == entry.owner_id && other.provider_id == entry.provider_id
+        }) {
+            pending.push(entry);
+        }
+        return pending_response();
+    }
+    let Ok(body) = result else {
+        return music_link_error("502 Bad Gateway", "could not complete music sign-in");
+    };
+    let Some(access_token) = body["access_token"].as_str().filter(|token| is_music_oauth_value(token)) else {
+        return music_link_error("400 Bad Request", "music provider declined sign-in");
+    };
+    if !is_current_owner(state, owner_id) {
+        return music_link_error("403 Forbidden", "owner role required");
+    }
+    let refresh_token = body["refresh_token"].as_str().filter(|token| is_music_oauth_value(token)).map(str::to_owned);
+    let expires_at_epoch = body["expires_in"].as_u64().map(|seconds| now_epoch_u64().saturating_add(seconds));
+    let result = state.runtime.ctx.music.accounts().upsert_and_activate(MusicAccount {
+        account_id: uuid::Uuid::new_v4().to_string(), provider_id: entry.provider_id,
+        provider_kind: entry.kind, display_name: name.into(), handle: None,
+        auth_method: method, active: true, linked_at_epoch: now_epoch_u64(),
+        access_token: Some(access_token.to_owned()), refresh_token, expires_at_epoch,
+    });
+    match result {
+        Ok(account) => {
+            state.mark_ui_dirty();
+            HttpResponse::json("200 OK", json!({ "status": "linked", "account": account }))
+        }
+        Err(_) => music_link_error("500 Internal Server Error", "could not save music account"),
+    }
 }
 
 fn parse_include_packs(query: &str) -> bool {
@@ -9474,6 +9969,114 @@ mod tests {
             }
         });
         (addr, handle)
+    }
+
+    #[test]
+    fn music_oauth_exchange_requires_the_exact_provider_endpoint() {
+        assert!(music_token_url(MusicProviderKind::Spotify, "https://accounts.spotify.com/api/token").is_some());
+        assert!(music_token_url(MusicProviderKind::YouTubeMusic, "https://oauth2.googleapis.com/token").is_some());
+        for url in [
+            "http://accounts.spotify.com/api/token",
+            "https://accounts.spotify.com:8443/api/token",
+            "https://accounts.spotify.com@ha.example/api/token",
+            "https://accounts.spotify.com.ha.example/api/token",
+            "https://accounts.spotify.com/api/token?other=1",
+            "https://accounts.spotify.com/authorize",
+            "https://accounts.spotify.com/api/token#fragment",
+        ] {
+            assert!(music_token_url(MusicProviderKind::Spotify, url).is_none(), "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ha_flock_applies_connect_update_and_disconnect_only_to_secure_same_home_peers() {
+        let dir_a = tempdir().unwrap();
+        let dir_b = tempdir().unwrap();
+        let dir_c = tempdir().unwrap();
+        let (rt_a, a, _) = spawn_link_test_server(dir_a.path(), "Kitchen", "kitchen").await;
+        let (rt_b, b, _) = spawn_link_test_server(dir_b.path(), "Living Room", "living-room").await;
+        let (rt_c, c, _) = spawn_link_test_server(dir_c.path(), "Second Home", "second-home").await;
+        let initial_b_generation = rt_b.ctx.home_config_generation();
+        let (ha_one, mock_one) = spawn_mock_ha_server("test-first-ha-token", Arc::new(AtomicBool::new(false))).await;
+        let (ha_two, mock_two) = spawn_mock_ha_server("test-next-ha-token", Arc::new(AtomicBool::new(false))).await;
+        let client = reqwest::Client::new();
+        let owner_a = pair_via_qr(&a, &client).await;
+        let owner_b = pair_via_qr(&b, &client).await;
+        let owner_c = pair_via_qr(&c, &client).await;
+        let base_a = format!("http://{}", a.local_addr());
+        let base_b = format!("http://{}", b.local_addr());
+
+        for (peer, owner, scope) in [
+            (&b, &owner_b, "same_home"),
+            (&c, &owner_c, "family_home"),
+        ] {
+            let invite: Value = client.post(format!("{base_a}/api/link/invite"))
+                .bearer_auth(&owner_a).json(&json!({ "scope": scope }))
+                .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+            let peer_base = format!("http://{}", peer.local_addr());
+            let result = client.post(format!("{peer_base}/api/link/join"))
+                .bearer_auth(owner).json(&json!({
+                    "peer_url": base_a, "self_url": peer_base, "scope": scope, "invite_code": invite["code"],
+                })).send().await.unwrap();
+            assert_eq!(result.status(), 200);
+        }
+        assert_eq!(build_ha_status(&a.state)["flock_peers"][0]["secure"], true);
+        assert_eq!(build_ha_status(&b.state)["flock_peers"][0]["secure"], true);
+
+        let connect = |base: &str, owner: &str, ha: SocketAddr, token: &str| {
+            client.post(format!("{base}/api/ha/connect")).bearer_auth(owner)
+                .json(&json!({ "hass_url": format!("http://{ha}"), "token": token }))
+        };
+        assert_eq!(
+            connect(&base_a, &owner_a, ha_one, "test-first-ha-token").send().await.unwrap().status(),
+            200,
+        );
+        a.sync_home_assistant_flock().await;
+        let first_update = {
+            let _lock = lock_ha_auth_file(&a.state.ha_auth_path).unwrap();
+            ha_flock_snapshot_locked(&a.state).unwrap().unwrap()
+        };
+        assert!(rt_a.home_configured());
+        assert!(rt_b.home_configured());
+        assert!(!rt_c.home_configured());
+        assert!(rt_b.ctx.home_config_generation() > initial_b_generation);
+        assert_eq!(load_stored_ha_auth(&b.state.ha_auth_path).unwrap(), first_update.credentials);
+        assert_eq!(build_ha_status(&a.state)["flock_peers"][0]["synced"], true);
+        assert!(!build_ha_status(&a.state).to_string().contains("test-first-ha-token"));
+
+        let family_token = read_outbound_token(&dir_c.path().join("runtime"), &rt_a.ctx.family_link.unit_id());
+        assert_eq!(client.post(format!("{base_a}/api/link/ha")).bearer_auth(family_token)
+            .json(&first_update).send().await.unwrap().status(), 403);
+        assert_eq!(client.post(format!("{base_a}/api/link/ha")).bearer_auth(&owner_a)
+            .json(&first_update).send().await.unwrap().status(), 401);
+
+        assert_eq!(
+            connect(&base_b, &owner_b, ha_two, "test-next-ha-token").send().await.unwrap().status(),
+            200,
+        );
+        b.sync_home_assistant_flock().await;
+        let updated = load_stored_ha_auth(&a.state.ha_auth_path).unwrap().unwrap();
+        assert_eq!(updated.hass_url, format!("http://{ha_two}"));
+        assert_eq!(updated.access_token, "test-next-ha-token");
+
+        assert_eq!(client.post(format!("{base_b}/api/ha/disconnect")).bearer_auth(&owner_b)
+            .json(&json!({})).send().await.unwrap().status(), 200);
+        b.sync_home_assistant_flock().await;
+        assert!(!rt_a.home_configured());
+        assert!(!rt_b.home_configured());
+        assert!(!a.state.ha_auth_path.exists());
+        assert!(a.state.ha_disabled_path.exists());
+
+        let same_home_token = read_outbound_token(&dir_b.path().join("runtime"), &rt_a.ctx.family_link.unit_id());
+        assert_eq!(client.post(format!("{base_a}/api/link/ha")).bearer_auth(same_home_token)
+            .json(&first_update).send().await.unwrap().status(), 409);
+        assert!(!rt_a.home_configured());
+        assert!(a.state.ha_disabled_path.exists());
+        a.shutdown();
+        b.shutdown();
+        c.shutdown();
+        mock_one.abort();
+        mock_two.abort();
     }
 
     #[tokio::test]

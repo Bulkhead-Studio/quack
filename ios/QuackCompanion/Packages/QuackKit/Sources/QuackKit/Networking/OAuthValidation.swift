@@ -46,6 +46,8 @@ public enum OAuthValidator {
             return ["openrouter.ai"]
         case "openai":
             return ["auth.openai.com"]
+        case "spotify":
+            return ["accounts.spotify.com"]
         default:
             return []
         }
@@ -71,6 +73,48 @@ public enum OAuthValidator {
             throw OAuthValidationError.unexpectedAuthorizeHost(host)
         }
         return url
+    }
+
+    public static let spotifyRedirectURI = "quack-spotify://oauth/callback"
+
+    public static func validateMusicLinkURL(_ challenge: MusicLinkChallenge) throws -> URL? {
+        switch challenge.authMethod {
+        case .spotify:
+            guard let raw = challenge.qrUrl, let state = challenge.challengeId, !state.isEmpty else {
+                throw OAuthValidationError.invalidAuthorizeURL
+            }
+            let url = try validateAuthorizeURL(raw, allowedHosts: allowedHosts(forProvider: "spotify"))
+            let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            let query = components?.queryItems ?? []
+            func matches(_ name: String, _ expected: String) -> Bool {
+                let values = query.filter { $0.name == name }
+                return values.count == 1 && values.first?.value == expected
+            }
+            let verifiers = query.filter { $0.name == "code_challenge" }
+            guard components?.percentEncodedPath == "/authorize", components?.fragment == nil,
+                  matches("state", state), matches("redirect_uri", spotifyRedirectURI),
+                  matches("response_type", "code"), matches("code_challenge_method", "S256"),
+                  verifiers.count == 1, let verifier = verifiers.first?.value,
+                  verifier.utf8.count == 43, verifier.utf8.allSatisfy({
+                      (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 || $0 == 95
+                  }) else {
+                throw OAuthValidationError.invalidAuthorizeURL
+            }
+            return url
+        case .youtube:
+            guard let raw = challenge.qrUrl, let id = challenge.challengeId, !id.isEmpty,
+                  let code = challenge.userCode, !code.isEmpty else {
+                throw OAuthValidationError.invalidAuthorizeURL
+            }
+            let url = try validateAuthorizeURL(raw, allowedHosts: ["google.com", "www.google.com", "accounts.google.com"])
+            guard url.fragment == nil else { throw OAuthValidationError.invalidAuthorizeURL }
+            return url
+        case .airplay, .sameWifi:
+            guard challenge.qrUrl == nil else { throw OAuthValidationError.invalidAuthorizeURL }
+            return nil
+        default:
+            throw OAuthValidationError.invalidAuthorizeURL
+        }
     }
 
     public static func validateCallback(

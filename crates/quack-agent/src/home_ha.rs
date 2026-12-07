@@ -1325,6 +1325,18 @@ impl StoredHaAuth {
     pub fn is_llat(&self) -> bool {
         self.refresh_token.trim().is_empty()
     }
+
+    /// Stable over ordinary access-token refreshes. A replacement grant or origin is a new link.
+    pub(crate) fn flock_identity(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let grant = if self.is_llat() { &self.access_token } else { &self.refresh_token };
+        let mut hash = Sha256::new();
+        for item in [&self.hass_url, &self.client_id, grant] {
+            hash.update((item.len() as u64).to_be_bytes());
+            hash.update(item.as_bytes());
+        }
+        format!("{:x}", hash.finalize())
+    }
 }
 
 impl fmt::Debug for StoredHaAuth {

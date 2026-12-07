@@ -37,6 +37,7 @@ use crate::backup::{
     backup_sidecar_path, write_file_atomic_durable, write_file_atomic_durable_with_bak,
 };
 use crate::calendar_ical::NextCalendarEvent;
+use crate::home_ha::StoredHaAuth;
 use crate::policy::sanitize_text;
 use crate::screensaver::{
     DEFAULT_MAX_LONG_EDGE, LocalPhotoMeta, ScreensaverService, process_and_strip_photo,
@@ -315,6 +316,8 @@ struct StoredPeer {
     capabilities: PeerCapabilities,
     incoming_token_sha256: String,
     outbound_token: Option<String>,
+    #[serde(default)]
+    ha_sync_trusted: bool,
     linked_at_unix: u64,
     last_synced_at_unix: Option<u64>,
     last_sync_error: Option<String>,
@@ -441,6 +444,7 @@ impl fmt::Debug for LinkInviteView {
 struct PendingInvite {
     code_sha256: [u8; 32],
     scope: LinkScope,
+    ha_sync_trusted: bool,
     expires_at_unix: u64,
 }
 
@@ -493,6 +497,8 @@ pub struct AcceptInviteResponse {
     pub scope: LinkScope,
     pub capabilities: PeerCapabilities,
     pub peer_token: String,
+    #[serde(default)]
+    pub ha_sync_trusted: bool,
 }
 
 impl fmt::Debug for AcceptInviteResponse {
@@ -506,6 +512,21 @@ impl fmt::Debug for AcceptInviteResponse {
             .field("peer_token", &"<redacted>")
             .finish()
     }
+}
+
+/// A durable Lamport-style order for concurrent Flock HA changes, including disconnects.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub(crate) struct HaFlockRevision {
+    pub(crate) timestamp_ms: u64,
+    pub(crate) unit_id: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct HaFlockUpdate {
+    pub(crate) revision: HaFlockRevision,
+    // A null record is a disconnect tombstone. A missing field is malformed.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub(crate) credentials: Option<StoredHaAuth>,
 }
 
 /// Category of a shared family event or milestone.
@@ -786,6 +807,7 @@ pub struct FamilyLinkService {
     state_dir: PathBuf,
     allow_loopback_http_for_tests: bool,
     http: Client,
+    ha_http: Client,
     link_state: Mutex<StoredLinkState>,
     events_state: Mutex<StoredEventsState>,
     pending_invites: Mutex<Vec<PendingInvite>>,
@@ -825,6 +847,13 @@ impl FamilyLinkService {
             .build()
             .expect("family link http client");
 
+        let ha_http = Client::builder()
+            .no_proxy()
+            .redirect(Policy::none())
+            .timeout(HTTP_TIMEOUT)
+            .build()
+            .expect("family link HA client");
+
         let clean_default_name = sanitize_label(&unit_name, 48).unwrap_or_else(|| "Quack".into());
         let link_path = state_dir.join(LINKED_UNITS_FILE);
         let loaded_links: Option<StoredLinkState> = load_json_with_bak(&link_path);
@@ -854,6 +883,7 @@ impl FamilyLinkService {
             state_dir,
             allow_loopback_http_for_tests,
             http,
+            ha_http,
             link_state: Mutex::new(link_state),
             events_state: Mutex::new(events_state),
             pending_invites: Mutex::new(Vec::new()),
@@ -922,6 +952,16 @@ impl FamilyLinkService {
         ttl_secs: Option<u64>,
         base_url: Option<&str>,
     ) -> Result<LinkInviteView, String> {
+        self.create_invite_with_transport(scope, ttl_secs, base_url, false)
+    }
+
+    pub(crate) fn create_invite_with_transport(
+        &self,
+        scope: LinkScope,
+        ttl_secs: Option<u64>,
+        base_url: Option<&str>,
+        secure: bool,
+    ) -> Result<LinkInviteView, String> {
         let now = now_unix_secs();
         let ttl = ttl_secs
             .unwrap_or(DEFAULT_INVITE_TTL_SECS)
@@ -942,6 +982,7 @@ impl FamilyLinkService {
             invites.push(PendingInvite {
                 code_sha256,
                 scope,
+                ha_sync_trusted: secure && scope == LinkScope::SameHome,
                 expires_at_unix,
             });
         }
@@ -972,6 +1013,14 @@ impl FamilyLinkService {
     /// Verify a single-use invite code in constant time, invalidate it immediately, and establish
     /// mutual per-peer tokens.
     pub fn accept_invite(&self, req: AcceptInviteRequest) -> Result<AcceptInviteResponse, String> {
+        self.accept_invite_with_transport(req, false)
+    }
+
+    pub(crate) fn accept_invite_with_transport(
+        &self,
+        req: AcceptInviteRequest,
+        secure: bool,
+    ) -> Result<AcceptInviteResponse, String> {
         let now = now_unix_secs();
         self.check_invite_rate_limit(now)?;
 
@@ -1029,6 +1078,10 @@ impl FamilyLinkService {
             .filter(|t| !t.is_empty() && !t.chars().any(char::is_control))
             .map(str::to_string);
 
+        let ha_sync_trusted = invite.ha_sync_trusted
+            && secure
+            && peer_url.as_deref().is_some_and(|url| self.ha_peer_url(url).is_some())
+            && outbound_token.as_deref().is_some_and(is_peer_token);
         let peer_token_bytes = random_bytes::<32>()?;
         let peer_token = URL_SAFE_NO_PAD.encode(peer_token_bytes);
         let incoming_token_sha256 = sha256_hex(peer_token.as_bytes());
@@ -1048,6 +1101,7 @@ impl FamilyLinkService {
             existing.capabilities = capabilities;
             existing.incoming_token_sha256 = incoming_token_sha256;
             existing.outbound_token = outbound_token;
+            existing.ha_sync_trusted = ha_sync_trusted;
             existing.linked_at_unix = now;
             existing.last_sync_error = None;
         } else {
@@ -1061,6 +1115,7 @@ impl FamilyLinkService {
                 capabilities,
                 incoming_token_sha256,
                 outbound_token,
+                ha_sync_trusted,
                 linked_at_unix: now,
                 last_synced_at_unix: None,
                 last_sync_error: None,
@@ -1077,6 +1132,7 @@ impl FamilyLinkService {
             scope: invite.scope,
             capabilities,
             peer_token,
+            ha_sync_trusted,
         })
     }
 
@@ -1088,6 +1144,18 @@ impl FamilyLinkService {
         self_url: Option<&str>,
         label_override: Option<&str>,
         requested_scope: Option<LinkScope>,
+    ) -> Result<LinkedPeerSummary, String> {
+        self.join_peer_with_transport(peer_url, invite_code, self_url, label_override, requested_scope, false).await
+    }
+
+    pub(crate) async fn join_peer_with_transport(
+        &self,
+        peer_url: &str,
+        invite_code: &str,
+        self_url: Option<&str>,
+        label_override: Option<&str>,
+        requested_scope: Option<LinkScope>,
+        secure: bool,
     ) -> Result<LinkedPeerSummary, String> {
         let code = invite_code.trim();
         if code.is_empty() || code.chars().any(char::is_control) {
@@ -1125,9 +1193,14 @@ impl FamilyLinkService {
         };
 
         let endpoint = format!("{normalized_peer_url}/api/link/accept");
-        let resp = self
-            .http
-            .post(&endpoint)
+        let ha_transport = secure
+            && self.ha_peer_url(&normalized_peer_url).is_some()
+            && validated_self_url.as_deref().is_some_and(|url| self.ha_peer_url(url).is_some());
+        let mut request = (if ha_transport { &self.ha_http } else { &self.http }).post(endpoint);
+        if ha_transport {
+            request = request.header("X-Quack-HA-Link", "1");
+        }
+        let resp = request
             .json(&accept_req)
             .send()
             .await
@@ -1179,6 +1252,10 @@ impl FamilyLinkService {
             .and_then(|l| sanitize_label(l, 48))
             .or_else(|| sanitize_label(&accepted.unit_name, 48))
             .unwrap_or_else(|| "Linked Unit".into());
+        let ha_sync_trusted = ha_transport
+            && accepted.scope == LinkScope::SameHome
+            && accepted.ha_sync_trusted
+            && is_peer_token(&accepted.peer_token);
         let mut caps = accepted.capabilities;
         if accepted.scope == LinkScope::FamilyHome {
             caps.sync_focus = false;
@@ -1195,6 +1272,7 @@ impl FamilyLinkService {
             existing.capabilities = caps;
             existing.incoming_token_sha256 = incoming_token_sha256;
             existing.outbound_token = Some(accepted.peer_token);
+            existing.ha_sync_trusted = ha_sync_trusted;
             existing.linked_at_unix = now;
             existing.last_sync_error = None;
             existing.to_summary()
@@ -1209,6 +1287,7 @@ impl FamilyLinkService {
                 capabilities: caps,
                 incoming_token_sha256,
                 outbound_token: Some(accepted.peer_token),
+                ha_sync_trusted,
                 linked_at_unix: now,
                 last_synced_at_unix: None,
                 last_sync_error: None,
@@ -1253,6 +1332,56 @@ impl FamilyLinkService {
             }
         }
         matched
+    }
+
+    fn ha_peer_url(&self, raw: &str) -> Option<Url> {
+        let url = validate_peer_url(raw, LinkScope::SameHome, self.allow_loopback_http_for_tests).ok()?;
+        let loopback_test = self.allow_loopback_http_for_tests
+            && url.host_str().and_then(crate::security::parse_url_host_ip)
+                .is_some_and(|ip| ip.is_loopback());
+        ((url.scheme() == "https" || loopback_test) && url.path() == "/").then_some(url)
+    }
+
+    pub(crate) fn can_sync_ha(&self, peer: &AuthenticatedPeer) -> bool {
+        peer.scope == LinkScope::SameHome && self.link_state.lock().unwrap().peers.iter().any(|stored| {
+            stored.id == peer.peer_id && stored.unit_id == peer.unit_id
+                && stored.scope == LinkScope::SameHome && stored.ha_sync_trusted
+        })
+    }
+
+    pub(crate) fn ha_peers(&self) -> Vec<(String, String, bool)> {
+        self.link_state.lock().unwrap().peers.iter()
+            .filter(|peer| peer.scope == LinkScope::SameHome)
+            .map(|peer| (peer.unit_id.clone(), peer.name.clone(), peer.ha_sync_trusted))
+            .collect()
+    }
+
+    pub(crate) async fn push_ha_update(&self, update: &HaFlockUpdate) -> Vec<(String, bool)> {
+        use futures_util::stream::{FuturesUnordered, StreamExt};
+
+        let peers: Vec<_> = self.link_state.lock().unwrap().peers.iter()
+            .filter(|peer| peer.scope == LinkScope::SameHome && peer.ha_sync_trusted)
+            .filter_map(|peer| Some((
+                peer.unit_id.clone(),
+                self.ha_peer_url(peer.peer_url.as_deref()?)?,
+                peer.outbound_token.clone()?,
+            )))
+            .collect();
+        let mut pending = FuturesUnordered::new();
+        for (id, base_url, token) in peers {
+            let client = &self.ha_http;
+            pending.push(async move {
+                let url = base_url.join("api/link/ha").expect("validated peer origin");
+                let delivered = client.post(url).bearer_auth(token).json(update)
+                    .send().await.is_ok_and(|response| response.status().is_success());
+                (id, delivered)
+            });
+        }
+        let mut reports = Vec::new();
+        while let Some(report) = pending.next().await {
+            reports.push(report);
+        }
+        reports
     }
 
     /// Update per-peer sharing capabilities (`sync_focus` is hard-blocked on `FamilyHome`).
@@ -3400,6 +3529,10 @@ fn unique_peer_id(unit_id: &str, peers: &[StoredPeer]) -> String {
 
 use crate::security::{constant_time_eq, sha256_hex};
 
+fn is_peer_token(token: &str) -> bool {
+    token.len() == 43 && URL_SAFE_NO_PAD.decode(token).is_ok_and(|bytes| bytes.len() == 32)
+}
+
 fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     constant_time_eq(a, b)
 }
@@ -3437,6 +3570,35 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
     use tempfile::tempdir;
+
+    #[test]
+    fn ha_flock_disconnect_requires_an_explicit_tombstone() {
+        let revision = json!({"timestamp_ms": 1, "unit_id": Uuid::nil()});
+        assert!(serde_json::from_value::<HaFlockUpdate>(json!({"revision": revision})).is_err());
+        let update = serde_json::from_value::<HaFlockUpdate>(
+            json!({"revision": revision, "credentials": null})
+        ).unwrap();
+        assert!(update.credentials.is_none());
+    }
+
+    #[test]
+    fn legacy_same_home_invites_cannot_enroll_ha_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = FamilyLinkService::new(dir.path().to_path_buf(), "Test".into(), false);
+        let invite = service.create_invite(LinkScope::SameHome, None, None).unwrap();
+        let response = service.accept_invite_with_transport(AcceptInviteRequest {
+            code: invite.code,
+            peer_unit_id: Uuid::new_v4().to_string(),
+            peer_name: "Peer".into(),
+            peer_url: Some("https://ha.example".into()),
+            return_token: Some(URL_SAFE_NO_PAD.encode([1; 32])),
+            scope: Some(LinkScope::SameHome),
+        }, true).unwrap();
+        assert!(!response.ha_sync_trusted);
+        let peer = service.authenticate_peer_token(&response.peer_token).unwrap();
+        assert!(!service.can_sync_ha(&peer));
+        assert!(service.ha_peer_url("http://192.0.2.10").is_none());
+    }
 
     #[test]
     fn leap_year_birthday_ages_ordering_and_clock_glance_focus_rules() {
@@ -4210,6 +4372,7 @@ mod tests {
             capabilities: PeerCapabilities::for_scope(scope),
             incoming_token_sha256: sha256_hex(b"unused-incoming"),
             outbound_token: Some(accepted.peer_token),
+            ha_sync_trusted: false,
             linked_at_unix: now_unix_secs(),
             last_synced_at_unix: None,
             last_sync_error: None,

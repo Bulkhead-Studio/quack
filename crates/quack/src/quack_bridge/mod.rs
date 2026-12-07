@@ -2060,6 +2060,7 @@ impl QuackApplianceController {
         };
         *self.companion_mdns_hostname.lock().unwrap() = mdns_hostname;
         *self.companion_avahi.lock().unwrap() = avahi;
+        let ha_sync_handle = handle.clone();
         if let Some(prev) = self.companion_server.lock().unwrap().replace(handle) {
             prev.shutdown();
         }
@@ -2073,7 +2074,10 @@ impl QuackApplianceController {
             tokio::time::sleep(Duration::from_secs(2)).await;
             loop {
                 if sync_ctx.family_link.linked_peer_count() > 0 {
-                    let reports = sync_ctx.family_link.sync_all_peers(&sync_ctx.screensaver).await;
+                    let ((), reports) = tokio::join!(
+                        ha_sync_handle.sync_home_assistant_flock(),
+                        sync_ctx.family_link.sync_all_peers(&sync_ctx.screensaver),
+                    );
                     let current_focus = sync_ctx.settings.get().focus_mode;
                     if let Some(peer_mode) = reports
                         .into_iter()

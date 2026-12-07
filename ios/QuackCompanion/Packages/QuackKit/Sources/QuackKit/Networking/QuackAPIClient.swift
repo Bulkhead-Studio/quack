@@ -292,6 +292,9 @@ public protocol QuackAPIClientProtocol: Sendable {
     func generateBackupPullToken(baseURL: URL, bearerToken: String) async throws -> PullTokenResponse
     func downloadLatestBackup(baseURL: URL, bearerToken: String, includePacks: Bool) async throws -> Data
     func restoreBackup(baseURL: URL, bearerToken: String, archiveData: Data, recoveryKey: String) async throws -> BackupRestoreResponse
+    func startMusicAccountLink(baseURL: URL, bearerToken: String, provider: String) async throws -> MusicLinkChallenge
+    func finishMusicAccountLink(baseURL: URL, bearerToken: String, challengeId: String, code: String?) async throws -> MusicLinkResult
+
     func fetchHomeAssistantStatus(baseURL: URL, bearerToken: String) async throws -> HomeAssistantStatusSnapshot
     func startHomeAssistantOAuth(
         baseURL: URL,
@@ -576,6 +579,33 @@ public actor QuackAPIClient: QuackAPIClientProtocol {
     }
 
     // MARK: - Home Assistant
+
+    public func startMusicAccountLink(
+        baseURL: URL, bearerToken: String, provider: String
+    ) async throws -> MusicLinkChallenge {
+        struct Payload: Encodable { let provider: String }
+        let challenge: MusicLinkChallenge = try await sendJSON(
+            method: "POST", url: try endpoint(baseURL, path: "api/music/link/start"),
+            bearerToken: bearerToken, body: Payload(provider: provider), allowRedirects: false
+        )
+        guard challenge.providerId == provider else { throw QuackAPIError.invalidEndpoint }
+        _ = try OAuthValidator.validateMusicLinkURL(challenge)
+        return challenge
+    }
+
+    public func finishMusicAccountLink(
+        baseURL: URL, bearerToken: String, challengeId: String, code: String?
+    ) async throws -> MusicLinkResult {
+        struct Payload: Encodable {
+            let challenge_id: String
+            let code: String?
+        }
+        return try await sendJSON(
+            method: "POST", url: try endpoint(baseURL, path: "api/music/link/finish"),
+            bearerToken: bearerToken, body: Payload(challenge_id: challengeId, code: code),
+            allowRedirects: false
+        )
+    }
 
     public func fetchHomeAssistantStatus(
         baseURL: URL,
@@ -1001,14 +1031,16 @@ public actor QuackAPIClient: QuackAPIClientProtocol {
         url: URL,
         bearerToken: String?,
         body: Body?,
-        timeout: TimeInterval = 12
+        timeout: TimeInterval = 12,
+        allowRedirects: Bool = true
     ) async throws -> Response {
         let data = try await sendRaw(
             method: method,
             url: url,
             bearerToken: bearerToken,
             body: body,
-            timeout: timeout
+            timeout: timeout,
+            allowRedirects: allowRedirects
         )
         return try decode(Response.self, from: data)
     }
@@ -1019,7 +1051,8 @@ public actor QuackAPIClient: QuackAPIClientProtocol {
         bearerToken: String?,
         body: Body?,
         accept: String = "application/json",
-        timeout: TimeInterval = 12
+        timeout: TimeInterval = 12,
+        allowRedirects: Bool = true
     ) async throws -> Data {
         var request = URLRequest(url: url)
         request.httpMethod = method
@@ -1034,18 +1067,30 @@ public actor QuackAPIClient: QuackAPIClientProtocol {
             request.httpBody = try encoder.encode(body)
         }
 
-        let (data, http) = try await executeRequest(request)
+        let (data, http) = try await executeRequest(request, allowRedirects: allowRedirects)
         if (200..<300).contains(http.statusCode) {
             return data
         }
         throw mapHTTPError(statusCode: http.statusCode, data: data, url: url)
     }
 
-    private func executeRequest(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    private final class RejectRedirects: NSObject, URLSessionTaskDelegate {
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping @Sendable (URLRequest?) -> Void
+        ) {
+            completionHandler(nil)
+        }
+    }
+
+    private func executeRequest(_ request: URLRequest, allowRedirects: Bool = true) async throws -> (Data, HTTPURLResponse) {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await session.data(for: request)
+            (data, response) = try await session.data(for: request, delegate: allowRedirects ? nil : RejectRedirects())
         } catch is CancellationError {
             throw CancellationError()
         } catch let urlError as URLError where urlError.code == .cancelled {

@@ -33,6 +33,7 @@
 			<key>CFBundleURLSchemes</key>
 			<array>
 				<string>quack</string>
+				<string>quack-spotify</string>
 			</array>
 		</dict>
 	</array>

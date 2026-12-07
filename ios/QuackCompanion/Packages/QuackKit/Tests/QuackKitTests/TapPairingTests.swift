@@ -69,6 +69,8 @@ private actor FakePairingAPI: QuackAPIClientProtocol {
     func generateBackupPullToken(baseURL: URL, bearerToken: String) async throws -> PullTokenResponse { PullTokenResponse(token: nil, pullToken: nil, pullUrl: nil) }
     func downloadLatestBackup(baseURL: URL, bearerToken: String, includePacks: Bool) async throws -> Data { Data() }
     func restoreBackup(baseURL: URL, bearerToken: String, archiveData: Data, recoveryKey: String) async throws -> BackupRestoreResponse { BackupRestoreResponse(ok: true) }
+    func startMusicAccountLink(baseURL: URL, bearerToken: String, provider: String) async throws -> MusicLinkChallenge { throw QuackAPIError.invalidEndpoint }
+    func finishMusicAccountLink(baseURL: URL, bearerToken: String, challengeId: String, code: String?) async throws -> MusicLinkResult { throw QuackAPIError.invalidEndpoint }
     func fetchHomeAssistantStatus(baseURL: URL, bearerToken: String) async throws -> HomeAssistantStatusSnapshot { HomeAssistantStatusSnapshot() }
     func startHomeAssistantOAuth(baseURL: URL, bearerToken: String, hassURL: String, redirectURI: String) async throws -> HAOAuthStartResponse {
         HAOAuthStartResponse(hassUrl: hassURL, authorizeUrl: "\(hassURL)/auth/authorize", clientId: baseURL.absoluteString, state: "s", expiresAt: 0)

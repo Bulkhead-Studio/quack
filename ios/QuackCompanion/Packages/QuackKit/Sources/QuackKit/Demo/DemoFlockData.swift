@@ -490,6 +490,21 @@ public actor DemoQuackAPIClient: QuackAPIClientProtocol {
     public func restoreBackup(baseURL: URL, bearerToken: String, archiveData: Data, recoveryKey: String) async throws -> BackupRestoreResponse {
         BackupRestoreResponse(ok: true, error: nil)
     }
+    public func startMusicAccountLink(baseURL: URL, bearerToken: String, provider: String) async throws -> MusicLinkChallenge {
+        switch provider {
+        case "apple_music":
+            return MusicLinkChallenge(providerId: provider, authMethod: .airplay, instructions: "Select this display from AirPlay in Apple Music.")
+        case "spotify":
+            return MusicLinkChallenge(providerId: provider, authMethod: .sameWifi, instructions: "Select this display from Spotify Connect.")
+        default:
+            return MusicLinkChallenge(providerId: provider, authMethod: .sameWifi, instructions: "Select this display using Cast in YouTube Music.")
+        }
+    }
+
+    public func finishMusicAccountLink(baseURL: URL, bearerToken: String, challengeId: String, code: String?) async throws -> MusicLinkResult {
+        MusicLinkResult(status: .linked)
+    }
+
     public func fetchHomeAssistantStatus(baseURL: URL, bearerToken: String) async throws -> HomeAssistantStatusSnapshot {
         (statesByHost[hostKey(baseURL)] ?? DemoFlockData.makeState(for: DemoFlockData.kitchenUnitId)).homeAssistant
     }

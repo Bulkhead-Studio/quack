@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 
+import AVKit
 import QuackKit
 import SwiftUI
 import UIKit
@@ -47,12 +48,28 @@ struct AccountsSyncTab: View {
         }
         .refreshable {
             await coordinator.refreshUnit(unit, includeSecondary: true)
+            if isOwner { await coordinator.refreshHomeAssistantFlock(from: unit) }
+        }
+        .task(id: isOwner) {
+            guard isOwner else { return }
+            while !Task.isCancelled {
+                await coordinator.refreshHomeAssistantFlock(from: unit)
+                do {
+                    let status = coordinator.homeAssistantStatus(for: unit.id)
+                    let pending = status?.flockPeers.contains {
+                        $0.syncState(source: status?.flockRevision, peer: coordinator.homeAssistantStatus(for: $0.id)) == .pending
+                    } ?? false
+                    try await Task.sleep(for: .seconds(pending ? 5 : 20))
+                } catch {
+                    return
+                }
+            }
         }
         .sheet(isPresented: $showHomeAssistantSheet) {
             HomeAssistantConnectSheet(
                 coordinator: coordinator,
                 unit: unit,
-                currentStatus: state?.homeAssistant ?? HomeAssistantStatusSnapshot(),
+                currentStatus: coordinator.homeAssistantStatus(for: unit.id) ?? HomeAssistantStatusSnapshot(),
                 onDismiss: { showHomeAssistantSheet = false }
             )
             .environment(\.quackPalette, palette)
@@ -97,9 +114,16 @@ struct AccountsSyncTab: View {
             get: { coordinator.activeMusicChallenge.map(IdentifiableMusicChallenge.init) },
             set: { if $0 == nil { coordinator.dismissMusicChallenge() } }
         )) { wrapped in
-            MusicChallengeSheet(challenge: wrapped.challenge) {
-                coordinator.dismissMusicChallenge()
-            }
+            MusicChallengeSheet(
+                challenge: wrapped.challenge,
+                onSpotifySignIn: { await coordinator.finishSpotifyLink(unit: unit, challenge: wrapped.challenge) },
+                onYouTubePoll: { await coordinator.pollYouTubeMusicLink(unit: unit, challenge: wrapped.challenge) },
+                onSetAppleMusicDefault: state?.music.defaultProvider == wrapped.challenge.providerId ? nil : {
+                    await coordinator.setDefaultMusicProvider(unit: unit, providerId: wrapped.challenge.providerId)
+                    coordinator.dismissMusicChallenge()
+                },
+                onDismiss: { coordinator.dismissMusicChallenge() }
+            )
             .environment(\.quackPalette, palette)
         }
         .alert("Erase Household Voice Memory?", isPresented: $showEraseVoiceConfirm) {
@@ -115,7 +139,10 @@ struct AccountsSyncTab: View {
     // MARK: - Home Assistant
 
     private var homeAssistantCard: some View {
-        let ha = state?.homeAssistant ?? HomeAssistantStatusSnapshot()
+        let ha = coordinator.homeAssistantStatus(for: unit.id) ?? HomeAssistantStatusSnapshot()
+        let synced = ha.flockPeers.filter {
+            $0.syncState(source: ha.flockRevision, peer: coordinator.homeAssistantStatus(for: $0.id)) == .synced
+        }.count
         return QuackBentoCard(role: .panel, padding: 16) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
@@ -170,6 +197,26 @@ struct AccountsSyncTab: View {
                             compact: true
                         ) {
                             showHomeAssistantSheet = true
+                        }
+                    }
+                }
+
+                if isOwner, !ha.flockPeers.isEmpty {
+                    Divider().overlay(palette.ruleTop.color)
+                    HStack {
+                        QuackSectionEyebrow(title: "Flock Sync")
+                        Spacer()
+                        if ha.flockRevision != nil {
+                            QuackStampBadge(text: "\(synced + 1)/\(ha.flockPeers.count + 1) synced")
+                        }
+                    }
+                    ForEach(ha.flockPeers) { peer in
+                        HStack {
+                            Text(peer.name).font(QuackFont.body())
+                            Spacer()
+                            Text(peer.syncState(source: ha.flockRevision, peer: coordinator.homeAssistantStatus(for: peer.id)).label)
+                                .font(QuackFont.caption())
+                                .foregroundStyle(palette.idleInk.color)
                         }
                     }
                 }
@@ -277,7 +324,7 @@ struct AccountsSyncTab: View {
                                     }
                                 }
                                 QuackActionButton(
-                                    title: provider.accounts.isEmpty ? "Link" : "Add",
+                                    title: provider.id == "apple_music" ? "Set Up" : (provider.accounts.isEmpty ? "Link" : "Add"),
                                     tone: provider.accounts.isEmpty ? .butter : .panel,
                                     compact: true
                                 ) {
@@ -922,10 +969,22 @@ private struct IdentifiableMusicChallenge: Identifiable {
     }
 }
 
+private struct MusicAirPlayPicker: UIViewRepresentable {
+    func makeUIView(context: Context) -> AVRoutePickerView {
+        AVRoutePickerView()
+    }
+
+    func updateUIView(_ view: AVRoutePickerView, context: Context) {}
+}
+
 private struct MusicChallengeSheet: View {
     @Environment(\.quackPalette) private var palette
     @Environment(\.openURL) private var openURL
+    @State private var signingIn = false
     let challenge: MusicLinkChallenge
+    let onSpotifySignIn: () async -> Void
+    let onYouTubePoll: () async -> Void
+    let onSetAppleMusicDefault: (() async -> Void)?
     let onDismiss: () -> Void
 
     var body: some View {
@@ -958,9 +1017,32 @@ private struct MusicChallengeSheet: View {
                                 UIPasteboard.general.string = code
                             }
                         }
-                        if let raw = challenge.qrUrl, let url = URL(string: raw) {
+                        if challenge.authMethod == .spotify {
+                            QuackActionButton(title: "Sign In", systemImage: "safari", tone: .butter, fullWidth: true) {
+                                Task {
+                                    signingIn = true
+                                    defer { signingIn = false }
+                                    await onSpotifySignIn()
+                                }
+                            }
+                            .disabled(signingIn)
+                        } else if let url = try? OAuthValidator.validateMusicLinkURL(challenge) {
                             QuackActionButton(title: "Open Sign-In", systemImage: "safari", tone: .butter, fullWidth: true) {
                                 openURL(url)
+                            }
+                        }
+                    }
+                    if challenge.authMethod == .airplay {
+                        HStack {
+                            Text("Choose an AirPlay display").font(QuackFont.body())
+                            Spacer()
+                            MusicAirPlayPicker()
+                                .frame(width: 44, height: 44)
+                                .accessibilityLabel("Choose an AirPlay display")
+                        }
+                        if let onSetAppleMusicDefault {
+                            QuackActionButton(title: "Use Apple Music by Default", tone: .panel, fullWidth: true) {
+                                Task { await onSetAppleMusicDefault() }
                             }
                         }
                     }
@@ -968,11 +1050,14 @@ private struct MusicChallengeSheet: View {
                 }
                 .padding(18)
             }
-            .navigationTitle("Link Music Account")
+            .navigationTitle(challenge.authMethod == .airplay ? "Set Up Apple Music" : "Link Music Account")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("Done", action: onDismiss) }
             }
+        }
+        .task {
+            if challenge.authMethod == .youtube { await onYouTubePoll() }
         }
         .presentationDetents([.medium])
         .presentationCornerRadius(QuackTokens.Radii.screen)
@@ -1108,7 +1193,7 @@ private struct HomeAssistantConnectSheet: View {
                                     .font(QuackFont.tabular(15, bold: false))
                                     .padding(12)
                                     .background(palette.trackBg.color, in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous))
-                                Text("Uses 1-tap Safari sign-in directly against your Home Assistant server. Credentials stay in \(unit.friendlyName)'s 0600 local vault and activate live without rebooting.")
+                                Text("Sign in to Home Assistant in Safari. Quack saves the connection on this display and syncs it across secure same-home Flock links.")
                                     .font(QuackFont.caption())
                                     .foregroundStyle(palette.idleInk.color)
                             }
@@ -1218,7 +1303,7 @@ private struct HomeAssistantConnectSheet: View {
                     }
                 }
             } message: {
-                Text("Removes Home Assistant credentials from \(unit.friendlyName) and disables Smart Home controls immediately.")
+                Text("Smart Home controls turn off on this display immediately and on secure same-home Flock displays as they sync.")
             }
         }
         .presentationDetents([.large])

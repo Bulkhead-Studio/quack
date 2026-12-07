@@ -49,6 +49,65 @@ struct APIClientTests {
 
     private let baseURL = URL(string: "http://192.0.2.10:8080/")!
 
+    @Test("Spotify links only with a trusted HTTPS PKCE challenge bound to the native redirect")
+    func musicSpotifyOriginAndState() throws {
+        let query = "response_type=code&code_challenge_method=S256&code_challenge=\(String(repeating: "a", count: 43))&state=abc&redirect_uri=quack-spotify%3A%2F%2Foauth%2Fcallback"
+        func challenge(_ raw: String) -> MusicLinkChallenge {
+            MusicLinkChallenge(challengeId: "abc", providerId: "spotify", authMethod: .spotify, qrUrl: raw)
+        }
+        let good = "https://accounts.spotify.com/authorize?\(query)"
+        #expect(try OAuthValidator.validateMusicLinkURL(challenge(good))?.host == "accounts.spotify.com")
+        for raw in [
+            "http://accounts.spotify.com/authorize?\(query)",
+            "https://accounts.spotify.com:8443/authorize?\(query)",
+            "https://accounts.spotify.com.ha.example/authorize?\(query)",
+            "https://user@accounts.spotify.com/authorize?\(query)",
+            "https://accounts.spotify.com/other?\(query)",
+            good + "&state=duplicate",
+            good.replacingOccurrences(of: "quack-spotify", with: "another-app")
+        ] {
+            #expect(throws: OAuthValidationError.self) {
+                try OAuthValidator.validateMusicLinkURL(challenge(raw))
+            }
+        }
+    }
+
+    @Test("Music link routes carry Owner credentials and keep the device code on the display")
+    func musicLinkRequests() async throws {
+        MockURLProtocol.setHandler { req in
+            #expect(req.httpMethod == "POST")
+            #expect(req.value(forHTTPHeaderField: "Authorization") == "Bearer owner-test")
+            let data: Data
+            switch req.url?.path {
+            case "/api/music/link/start":
+                data = Data(#"{"challenge_id":"session","provider_id":"youtube_music","auth_method":"device_code_qr","qr_url":"https://www.google.com/device","user_code":"ABCD-EFGH","instructions":"Enter your code."}"#.utf8)
+            case "/api/music/link/finish":
+                data = Data(#"{"status":"linked"}"#.utf8)
+            default:
+                throw URLError(.badURL)
+            }
+            return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, data)
+        }
+        defer { MockURLProtocol.setHandler(nil) }
+        let client = makeClient()
+        let challenge = try await client.startMusicAccountLink(baseURL: baseURL, bearerToken: "owner-test", provider: "youtube_music")
+        #expect(challenge.challengeId == "session")
+        #expect(challenge.userCode == "ABCD-EFGH")
+        let result = try await client.finishMusicAccountLink(baseURL: baseURL, bearerToken: "owner-test", challengeId: "session", code: nil)
+        #expect(result.status == .linked)
+    }
+
+    @Test("Flock status decodes secure links and per-unit revision acknowledgement")
+    func homeAssistantFlockStatus() throws {
+        let data = Data(#"{"configured":true,"flock_revision":{"timestamp_ms":123,"unit_id":"source"},"flock_peers":[{"unit_id":"peer","name":"Living Room","secure":true,"synced":false},{"unit_id":"old","name":"Guest Room","secure":false,"synced":false}]}"#.utf8)
+        let status = try JSONDecoder().decode(HomeAssistantStatusSnapshot.self, from: data)
+        let revision = try #require(status.flockRevision)
+        #expect(status.flockPeers[0].syncState(source: revision, peer: nil) == .pending)
+        #expect(status.flockPeers[0].syncState(source: revision, peer: .init(configured: true, flockRevision: revision)) == .synced)
+        #expect(status.flockPeers[1].syncState(source: revision, peer: nil) == .secureLinkNeeded)
+        #expect(try JSONDecoder().decode(HomeAssistantStatusSnapshot.self, from: Data("{}".utf8)).flockPeers.isEmpty)
+    }
+
     @Test("fetchInfo sends ios-native header and decodes version + capabilities")
     func fetchInfoDecodesRealPayload() async throws {
         MockURLProtocol.setHandler { req in

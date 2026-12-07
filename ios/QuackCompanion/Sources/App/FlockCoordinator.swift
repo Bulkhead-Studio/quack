@@ -26,11 +26,13 @@ final class FlockCoordinator {
     private(set) var authExpiredUnitIds: Set<String> = []
     private(set) var activeSyncProgress: SyncProgress?
     private(set) var activeMusicChallenge: MusicLinkChallenge?
+    private var haStatusesByUnitId: [String: HomeAssistantStatusSnapshot] = [:]
     var statusNotice: String?
     var errorMessage: String?
 
     private let oauthBridge = OAuthSessionBridge()
     private var refreshGenerations: [String: UInt64] = [:]
+    private var haRefreshGenerations: [String: UInt64] = [:]
 
     init(
         unitStore: UnitStore = UnitStore(),
@@ -157,6 +159,10 @@ final class FlockCoordinator {
             let state = try await apiClient.fetchState(baseURL: ctx.baseURL, bearerToken: ctx.token)
             guard !Task.isCancelled, refreshGenerations[unit.id] == nextGen else { return }
             statesByUnitId[unit.id] = state
+            if !state.isOwner {
+                haStatusesByUnitId.removeValue(forKey: unit.id)
+                haRefreshGenerations[unit.id, default: 0] &+= 1
+            }
             authExpiredUnitIds.remove(unit.id)
 
             let info = try? await apiClient.fetchInfo(baseURL: ctx.baseURL, bearerToken: ctx.token)
@@ -573,6 +579,48 @@ final class FlockCoordinator {
 
     // MARK: - Home Assistant Integration
 
+    func homeAssistantStatus(for unitId: String) -> HomeAssistantStatusSnapshot? {
+        let state = statesByUnitId[unitId]
+        guard state?.isOwner != false else { return state?.homeAssistant }
+        return haStatusesByUnitId[unitId] ?? state?.homeAssistant
+    }
+
+    func refreshHomeAssistantFlock(from unit: SavedUnit) async {
+        guard let context = connectionContext(for: unit) else { return }
+        let generation = (haRefreshGenerations[unit.id] ?? 0) &+ 1
+        haRefreshGenerations[unit.id] = generation
+        guard let status = try? await apiClient.fetchHomeAssistantStatus(baseURL: context.baseURL, bearerToken: context.token),
+              !Task.isCancelled, haRefreshGenerations[unit.id] == generation else { return }
+        haStatusesByUnitId[unit.id] = status
+
+        let eligible = Set(status.flockPeers.filter(\.secure).map(\.id))
+        let peers = unitStore.savedUnits.filter { eligible.contains($0.id) }
+        await withTaskGroup(of: Void.self) { group in
+            for peer in peers {
+                guard let context = connectionContext(for: peer) else { continue }
+                group.addTask { [apiClient, weak self] in
+                    guard let snapshot = try? await apiClient.fetchHomeAssistantStatus(
+                        baseURL: context.baseURL, bearerToken: context.token
+                    ) else { return }
+                    await self?.acceptFlockPeerStatus(snapshot, peerId: peer.id, sourceId: unit.id, generation: generation)
+                }
+            }
+        }
+    }
+
+    private func acceptFlockPeerStatus(
+        _ snapshot: HomeAssistantStatusSnapshot, peerId: String, sourceId: String, generation: UInt64
+    ) {
+        guard !Task.isCancelled, haRefreshGenerations[sourceId] == generation,
+              statesByUnitId[peerId]?.isOwner != false else { return }
+        if let incoming = snapshot.flockRevision,
+           let current = haStatusesByUnitId[peerId]?.flockRevision,
+           (incoming.timestampMs, incoming.unitId) < (current.timestampMs, current.unitId) {
+            return
+        }
+        haStatusesByUnitId[peerId] = snapshot
+    }
+
     func startHomeAssistantDiscovery() {
         if !isDemoMode {
             haDiscovery.start()
@@ -615,8 +663,8 @@ final class FlockCoordinator {
                 callbackHost: "ha",
                 callbackPath: "/callback"
             )
-            statusNotice = "Connected \(unit.friendlyName) to Home Assistant."
-            await refreshUnit(unit, includeSecondary: false)
+            statusNotice = "Home Assistant connected."
+            await refreshHomeAssistantFlock(from: unit)
             return true
         } catch OAuthSessionError.cancelled {
             return false
@@ -641,14 +689,15 @@ final class FlockCoordinator {
         }
         guard let ctx = connectionContext(for: unit) else { return false }
         do {
-            _ = try await apiClient.connectHomeAssistantToken(
+            let status = try await apiClient.connectHomeAssistantToken(
                 baseURL: ctx.baseURL,
                 bearerToken: ctx.token,
                 hassURL: normalizedURL.absoluteString,
                 token: cleanedToken
             )
-            statusNotice = "Connected \(unit.friendlyName) to Home Assistant."
-            await refreshUnit(unit, includeSecondary: false)
+            haStatusesByUnitId[unit.id] = status
+            statusNotice = "Home Assistant connected."
+            await refreshHomeAssistantFlock(from: unit)
             return true
         } catch {
             handleError(error, for: unit.id)
@@ -659,9 +708,10 @@ final class FlockCoordinator {
     func disconnectHomeAssistant(unit: SavedUnit) async {
         guard let ctx = connectionContext(for: unit) else { return }
         do {
-            _ = try await apiClient.disconnectHomeAssistant(baseURL: ctx.baseURL, bearerToken: ctx.token)
-            statusNotice = "Disconnected Home Assistant from \(unit.friendlyName)."
-            await refreshUnit(unit, includeSecondary: false)
+            let status = try await apiClient.disconnectHomeAssistant(baseURL: ctx.baseURL, bearerToken: ctx.token)
+            haStatusesByUnitId[unit.id] = status
+            statusNotice = "Home Assistant disconnected."
+            await refreshHomeAssistantFlock(from: unit)
         } catch {
             handleError(error, for: unit.id)
         }
@@ -683,25 +733,64 @@ final class FlockCoordinator {
     }
 
     func startMusicAccountLink(unit: SavedUnit, providerId: String) async {
-        guard let ctx = connectionContext(for: unit) else { return }
+        guard let context = connectionContext(for: unit) else { return }
         do {
-            let data = try await apiClient.invokeTool(
-                baseURL: ctx.baseURL,
-                bearerToken: ctx.token,
-                tool: "music.account_link",
-                args: ["provider": .string(providerId)]
+            activeMusicChallenge = try await apiClient.startMusicAccountLink(
+                baseURL: context.baseURL, bearerToken: context.token, provider: providerId
             )
-            struct ChallengeWrap: Decodable { let challenge: MusicLinkChallenge? }
-            if let wrapped = try? JSONDecoder().decode(ToolInvokeResponse<ChallengeWrap>.self, from: data),
-               let challenge = wrapped.result?.challenge {
-                activeMusicChallenge = challenge
-            } else {
-                statusNotice = "Started \(providerId) account linking."
-            }
-            await refreshUnit(unit, includeSecondary: false)
         } catch {
             handleError(error, for: unit.id)
         }
+    }
+
+    func finishSpotifyLink(unit: SavedUnit, challenge: MusicLinkChallenge) async {
+        guard let context = connectionContext(for: unit),
+              let rawURL = challenge.qrUrl, let id = challenge.challengeId else { return }
+        do {
+            _ = try OAuthValidator.validateMusicLinkURL(challenge)
+            let callback = try await oauthBridge.startOAuth(
+                authorizeURLString: rawURL, provider: "spotify", expectedState: id,
+                callbackScheme: "quack-spotify", callbackHost: "oauth", callbackPath: "/callback"
+            )
+            let result = try await apiClient.finishMusicAccountLink(
+                baseURL: context.baseURL, bearerToken: context.token, challengeId: id, code: callback.code
+            )
+            if result.status == .linked {
+                await musicAccountLinked(unit: unit, challenge: challenge)
+            }
+        } catch OAuthSessionError.cancelled {
+            return
+        } catch {
+            dismissMusicChallenge()
+            handleError(error, for: unit.id)
+        }
+    }
+
+    func pollYouTubeMusicLink(unit: SavedUnit, challenge: MusicLinkChallenge) async {
+        guard let context = connectionContext(for: unit), let id = challenge.challengeId else { return }
+        do {
+            while !Task.isCancelled, activeMusicChallenge == challenge {
+                let result = try await apiClient.finishMusicAccountLink(
+                    baseURL: context.baseURL, bearerToken: context.token, challengeId: id, code: nil
+                )
+                if result.status == .linked {
+                    await musicAccountLinked(unit: unit, challenge: challenge)
+                    return
+                }
+                try await Task.sleep(for: .seconds(5))
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            if activeMusicChallenge == challenge { dismissMusicChallenge() }
+            handleError(error, for: unit.id)
+        }
+    }
+
+    private func musicAccountLinked(unit: SavedUnit, challenge: MusicLinkChallenge) async {
+        if activeMusicChallenge == challenge { dismissMusicChallenge() }
+        statusNotice = "Music account linked to \(unit.friendlyName)."
+        await refreshUnit(unit, includeSecondary: false)
     }
 
     func dismissMusicChallenge() {
