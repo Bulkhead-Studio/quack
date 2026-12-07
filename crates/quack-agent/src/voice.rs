@@ -1575,7 +1575,7 @@ impl VoiceSession for TungsteniteGeminiLiveSession {
         let b64 = base64::engine::general_purpose::STANDARD.encode(jpeg_bytes);
         let mut parts = Vec::with_capacity(2);
         if !clean_caption.is_empty() {
-            parts.push(json!({ "text": format!("[Non-personal screen visual] {clean_caption}") }));
+            parts.push(json!({ "text": format!("[Non-personal screen visual] (silent background reference only; answer only if the user asks about the screen) {clean_caption}") }));
         }
         parts.push(json!({
             "inlineData": {
@@ -4230,7 +4230,13 @@ mod tests {
             assert_eq!(v2["clientContent"]["turnComplete"], json!(false));
             let parts = v2["clientContent"]["turns"][0]["parts"].as_array().unwrap();
             assert_eq!(parts.len(), 2);
-            assert!(parts[0]["text"].as_str().unwrap().contains("Tractor"));
+            let caption_text = parts[0]["text"].as_str().unwrap();
+            assert!(
+                caption_text.starts_with(
+                    "[Non-personal screen visual] (silent background reference only;"
+                ) && caption_text.contains("Tractor"),
+                "unexpected screen frame caption: {caption_text}"
+            );
             assert_eq!(parts[1]["inlineData"]["mimeType"], json!("image/jpeg"));
             assert!(!parts[1]["inlineData"]["data"].as_str().unwrap().is_empty());
         });

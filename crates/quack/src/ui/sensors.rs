@@ -348,14 +348,60 @@ pub fn spawn_motion_with_presence(
             let mut burst_until: Option<std::time::Instant> = None;
             let mut last_light = std::time::Instant::now() - Duration::from_secs(10);
             let mut last_prox = std::time::Instant::now() - Duration::from_secs(10);
+            let mut motion_suppress_until: Option<std::time::Instant> = None;
             let mut ps_configured = false;
             let mut was_vcnl_active = false;
             let light_interval = period.saturating_mul(LIGHT_EVERY);
             const PROX_INTERVAL: Duration = Duration::from_millis(250);
+            const CHASSIS_HANDLING_THRESHOLD: f32 = 0.30;
+            const MOTION_WAVE_SUPPRESS: Duration = Duration::from_millis(2500);
             loop {
-                let now = std::time::Instant::now();
-                if now.saturating_duration_since(last_light) >= light_interval {
-                    last_light = now;
+                // Read accelerometer FIRST so chassis pickup/rotation suppresses VCNL4200 wave
+                // sampling before the IR pulse fires on the same tick.
+                let sample_now = std::time::Instant::now();
+                if let Some(g) = read_accel(&dir, scale) {
+                    let did_move = threshold > 0.0 && moved(prev, g, threshold);
+                    let chassis_handled = moved(prev, g, CHASSIS_HANDLING_THRESHOLD);
+                    let mut orientation_committed = false;
+                    let mut has_pending_orient = false;
+                    if did_move {
+                        if let Some((_, _, _, _, burst_dur)) = &orient {
+                            burst_until = Some(sample_now + *burst_dur);
+                        }
+                        if tx.send(WakeSource::Motion).is_err() {
+                            return;
+                        }
+                    }
+                    if let Some((clf, otx, _, _, _)) = &mut orient {
+                        if let Some(new_rot) = clf.feed(g, sample_now) {
+                            orientation_committed = true;
+                            log::info!(
+                                event = "orientation_detected",
+                                rotation = new_rot,
+                                gx = g[0] as f64,
+                                gy = g[1] as f64,
+                                gz = g[2] as f64;
+                                "accelerometer orientation committed: {}° (g={:.2}, {:.2}, {:.2} m/s²)",
+                                new_rot,
+                                g[0],
+                                g[1],
+                                g[2]
+                            );
+                            if otx.send(new_rot).is_err() {
+                                return;
+                            }
+                        }
+                        has_pending_orient = clf.has_pending_candidate();
+                    }
+                    if did_move || chassis_handled || has_pending_orient || orientation_committed {
+                        super::light::mark_motion_activity();
+                        motion_suppress_until = Some(sample_now + MOTION_WAVE_SUPPRESS);
+                    }
+                    prev = g;
+                }
+
+                if sample_now.saturating_duration_since(last_light) >= light_interval {
+                    last_light = sample_now;
                     if let Some(lux) = light.as_ref().and_then(super::light::Als::read_lux) {
                         super::light::set_lux(lux);
                     }
@@ -373,8 +419,11 @@ pub fn spawn_motion_with_presence(
                             Err(err) => log::warn!("proximity configure: {err}"),
                         }
                     }
-                    if ps_configured && now.saturating_duration_since(last_prox) >= PROX_INTERVAL {
-                        last_prox = now;
+                    if ps_configured
+                        && sample_now.saturating_duration_since(last_prox) >= PROX_INTERVAL
+                        && motion_suppress_until.is_none_or(|until| sample_now >= until)
+                    {
+                        last_prox = sample_now;
                         if let Some(counts) = light
                             .as_ref()
                             .and_then(super::light::Als::trigger_and_read_proximity)
@@ -394,7 +443,7 @@ pub fn spawn_motion_with_presence(
                 let base_sleep = match &orient {
                     Some((clf, _, idle, burst, _)) => {
                         let in_burst = clf.has_pending_candidate()
-                            || burst_until.is_some_and(|until| now < until);
+                            || burst_until.is_some_and(|until| sample_now < until);
                         if in_burst { *burst } else { *idle }
                     }
                     None => period,
@@ -405,39 +454,6 @@ pub fn spawn_motion_with_presence(
                     base_sleep
                 };
                 std::thread::sleep(sleep_for);
-                let Some(g) = read_accel(&dir, scale) else {
-                    continue;
-                };
-                let sample_now = std::time::Instant::now();
-                let did_move = threshold > 0.0 && moved(prev, g, threshold);
-                if did_move {
-                    if let Some((_, _, _, _, burst_dur)) = &orient {
-                        burst_until = Some(sample_now + *burst_dur);
-                    }
-                    if tx.send(WakeSource::Motion).is_err() {
-                        return;
-                    }
-                }
-                if let Some((clf, otx, _, _, _)) = &mut orient
-                    && let Some(new_rot) = clf.feed(g, sample_now)
-                {
-                    log::info!(
-                        event = "orientation_detected",
-                        rotation = new_rot,
-                        gx = g[0] as f64,
-                        gy = g[1] as f64,
-                        gz = g[2] as f64;
-                        "accelerometer orientation committed: {}° (g={:.2}, {:.2}, {:.2} m/s²)",
-                        new_rot,
-                        g[0],
-                        g[1],
-                        g[2]
-                    );
-                    if otx.send(new_rot).is_err() {
-                        return;
-                    }
-                }
-                prev = g;
             }
         });
 }

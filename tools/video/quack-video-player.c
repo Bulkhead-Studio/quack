@@ -89,11 +89,11 @@
 #define NUM_SLOTS 3
 #define MAX_WIDTH 1280
 #define MAX_HEIGHT 720
-#define AUDIO_BYTES_PER_SEC 176400ULL
+#define AUDIO_BYTES_PER_SEC 192000ULL
 #define AUDIO_FRAME_BYTES 4
-#define AUDIO_PREBUFFER_BYTES (AUDIO_BYTES_PER_SEC * 80 / 1000)
+#define AUDIO_PREBUFFER_BYTES (AUDIO_BYTES_PER_SEC * 250 / 1000)
 #define AUDIO_SLICE_BYTES 4096
-#define AUDIO_PIPE_BYTES 32768
+#define AUDIO_PIPE_BYTES 131072
 
 _Static_assert(AUDIO_PREBUFFER_BYTES % AUDIO_FRAME_BYTES == 0, "whole PCM frames");
 _Static_assert(AUDIO_SLICE_BYTES % AUDIO_FRAME_BYTES == 0, "whole PCM frames");
@@ -190,6 +190,7 @@ typedef struct {
     double obs_pos;
     double obs_dur;
     bool obs_has_pos;
+    bool obs_audio_only;
 
     bool current_audio_only;
     bool split_audio_required;
@@ -1246,8 +1247,34 @@ static bool audio_buffer_ready(size_t used, bool paced, bool eof) {
     return complete_audio_bytes(used) >= ((paced || eof) ? AUDIO_FRAME_BYTES : AUDIO_PREBUFFER_BYTES);
 }
 
+static bool should_release_initial_audio(bool audio_only, int obs_vw,
+                                         uint64_t frame_count, int64_t elapsed_ms) {
+    return audio_only || (obs_vw > 0 && frame_count >= 2) || elapsed_ms >= 2500;
+}
+
+static bool video_audio_gate_ready(PlayerApp *app) {
+    pthread_mutex_lock(&app->stats_lock);
+    bool audio_only = app->obs_audio_only || app->cli_audio_only;
+    int obs_vw = app->obs_vw;
+    uint64_t frames = app->frame_count;
+    int64_t started = app->load_started_ms;
+    pthread_mutex_unlock(&app->stats_lock);
+    int64_t elapsed = started > 0 ? monotonic_ms() - started : 0;
+    return should_release_initial_audio(audio_only, obs_vw, frames, elapsed);
+}
+
 #ifdef QUACK_VIDEO_PLAYER_TEST
 static void test_audio_prebuffer_and_alignment(void) {
+    assert(AUDIO_BYTES_PER_SEC == 192000ULL);
+    assert(AUDIO_PREBUFFER_BYTES == 48000ULL);
+    assert(AUDIO_PIPE_BYTES == 131072);
+
+    assert(should_release_initial_audio(true, 0, 0, 0));
+    assert(!should_release_initial_audio(false, 0, 0, 0));
+    assert(!should_release_initial_audio(false, 1280, 1, 500));
+    assert(should_release_initial_audio(false, 1280, 2, 500));
+    assert(should_release_initial_audio(false, 0, 0, 2500));
+
     uint8_t input[AUDIO_PREBUFFER_BYTES] = {0};
     uint8_t buffered[AUDIO_PREBUFFER_BYTES + AUDIO_SLICE_BYTES];
     size_t phase = 0;
@@ -1282,6 +1309,7 @@ static void *audio_pacer_thread(void *arg) {
     struct timespec deadline = {0, 0};
 
     for (;;) {
+        bool video_ready = paced || video_audio_gate_ready(app);
         pthread_mutex_lock(&app->audio_lock);
         if (epoch != app->audio_epoch) {
             epoch = app->audio_epoch;
@@ -1306,8 +1334,9 @@ static void *audio_pacer_thread(void *arg) {
         ssize_t sent = 0;
         int wait_fd = -1;
         bool drained = app->audio_eof && received < 0;
+        bool release_ready = paced || drained || video_ready;
         if (drained && used < AUDIO_FRAME_BYTES) used = 0;
-        if (release && audio_buffer_ready(used, paced, drained)) {
+        if (release && release_ready && audio_buffer_ready(used, paced, drained)) {
             if (!paced) {
                 clock_gettime(CLOCK_MONOTONIC, &deadline);
                 paced = true;
@@ -1359,7 +1388,7 @@ static void *audio_pacer_thread(void *arg) {
             // Also observe flag changes when mpv has temporarily stopped writing.
             struct pollfd ready = { .fd = used >= AUDIO_PREBUFFER_BYTES ? -1 : app->apipe[0],
                                     .events = POLLIN };
-            (void)poll(&ready, 1, used ? 10 : -1);
+            (void)poll(&ready, 1, (used || !release_ready) ? 10 : -1);
         }
     }
     return NULL;
@@ -1469,6 +1498,7 @@ static void handle_load_command(PlayerApp *app, const char *json) {
     app->obs_pos = 0.0;
     app->obs_dur = 0.0;
     app->obs_has_pos = false;
+    app->obs_audio_only = app->current_audio_only;
     pthread_mutex_unlock(&app->stats_lock);
 
     char *primary_url;
@@ -1887,8 +1917,8 @@ int main(int argc, char **argv) {
 
     char pcm_path[64];
     snprintf(pcm_path, sizeof(pcm_path), "/dev/fd/%d", app.apipe[1]);
-    configure_pcm_output(app.mpv, pcm_path, "44100");
-    (void)mpv_set_option_string(app.mpv, "audio-buffer", "0.1");
+    configure_pcm_output(app.mpv, pcm_path, "48000");
+    (void)mpv_set_option_string(app.mpv, "audio-buffer", "0.5");
     (void)mpv_set_option_string(app.mpv, "demuxer-max-bytes", "32MiB");
     (void)mpv_set_option_string(app.mpv, "demuxer-max-back-bytes", "8MiB");
     (void)mpv_set_option_string(app.mpv, "keep-open", "no");

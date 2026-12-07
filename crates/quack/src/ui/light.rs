@@ -99,6 +99,17 @@ pub fn proximity_raw() -> Option<(u32, u16)> {
     }
 }
 
+/// Sequence number incremented whenever accelerometer handling or rotation is observed.
+static MOTION_SEQ: AtomicU32 = AtomicU32::new(0);
+
+pub fn mark_motion_activity() {
+    MOTION_SEQ.fetch_add(1, Ordering::Release);
+}
+
+pub fn motion_activity_seq() -> u32 {
+    MOTION_SEQ.load(Ordering::Acquire)
+}
+
 /// The curve: three points (lux, levels), from config `[screen]`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Curve {

@@ -1096,6 +1096,57 @@ pub struct HaAuthFileGuard {
     _in_process: std::sync::MutexGuard<'static, ()>,
 }
 
+#[cfg(unix)]
+fn resolve_trusted_lock_dir(
+    dir: &std::path::Path,
+    is_root: bool,
+) -> std::io::Result<(std::path::PathBuf, Option<(u32, u32)>)> {
+    use std::os::unix::fs::MetadataExt;
+
+    let dir_meta = std::fs::symlink_metadata(dir)?;
+    if !is_root {
+        if !dir_meta.file_type().is_dir() && !dir_meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "ha-auth lock parent is not a directory",
+            ));
+        }
+        return Ok((dir.to_path_buf(), None));
+    }
+
+    if dir_meta.file_type().is_symlink() {
+        let parent_dir = match dir.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => std::path::Path::new("."),
+        };
+        let parent_meta = std::fs::metadata(parent_dir)?;
+        let trusted_parent = parent_meta.uid() == 0 && (parent_meta.mode() & 0o002) == 0;
+        if dir_meta.uid() != 0 || !trusted_parent {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to chown ha-auth.lock under untrusted symlink directory",
+            ));
+        }
+        let real_dir = std::fs::canonicalize(dir)?;
+        let real_meta = std::fs::symlink_metadata(&real_dir)?;
+        if !real_meta.is_dir() || real_meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "resolved ha-auth directory is not a regular directory",
+            ));
+        }
+        return Ok((real_dir, Some((real_meta.uid(), real_meta.gid()))));
+    }
+
+    if !dir_meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "ha-auth lock parent is not a directory",
+        ));
+    }
+    Ok((dir.to_path_buf(), Some((dir_meta.uid(), dir_meta.gid()))))
+}
+
 /// Acquire both the in-process mutex and an exclusive cross-process `flock(LOCK_EX)` on
 /// `<state_dir>/ha-auth.lock` for the directory holding `auth_path`.
 pub fn lock_ha_auth_file(auth_path: &std::path::Path) -> std::io::Result<HaAuthFileGuard> {
@@ -1107,13 +1158,12 @@ pub fn lock_ha_auth_file(auth_path: &std::path::Path) -> std::io::Result<HaAuthF
         _ => std::path::Path::new("."),
     };
     std::fs::create_dir_all(dir)?;
-    let lock_path = dir.join(HA_AUTH_LOCK_FILE);
 
     #[cfg(unix)]
     let file = {
         use std::ffi::c_int;
         use std::os::fd::AsRawFd;
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        use std::os::unix::fs::OpenOptionsExt;
 
         const LOCK_EX: c_int = 2;
         #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
@@ -1129,6 +1179,11 @@ pub fn lock_ha_auth_file(auth_path: &std::path::Path) -> std::io::Result<HaAuthF
             fn fchown(fd: c_int, owner: u32, group: u32) -> c_int;
         }
 
+        // SAFETY: geteuid has no preconditions.
+        let is_root = unsafe { geteuid() } == 0;
+        let (lock_dir, chown_owner) = resolve_trusted_lock_dir(dir, is_root)?;
+        let lock_path = lock_dir.join(HA_AUTH_LOCK_FILE);
+
         let file = std::fs::OpenOptions::new()
             .create(true)
             .read(true)
@@ -1142,17 +1197,9 @@ pub fn lock_ha_auth_file(auth_path: &std::path::Path) -> std::io::Result<HaAuthF
                 "ha-auth.lock is not a regular file",
             ));
         }
-        // SAFETY: geteuid has no preconditions.
-        if unsafe { geteuid() } == 0 {
-            let dir_meta = std::fs::symlink_metadata(dir)?;
-            if dir_meta.file_type().is_symlink() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "refusing to chown ha-auth.lock under symlink directory",
-                ));
-            }
+        if let Some((uid, gid)) = chown_owner {
             // SAFETY: `file` is an open file descriptor owned by this function.
-            if unsafe { fchown(file.as_raw_fd(), dir_meta.uid(), dir_meta.gid()) } != 0 {
+            if unsafe { fchown(file.as_raw_fd(), uid, gid) } != 0 {
                 return Err(std::io::Error::last_os_error());
             }
         }
@@ -2326,5 +2373,32 @@ mod tests {
             lock_ha_auth_file(&auth_path).is_err(),
             "O_NOFOLLOW must atomically reject symlinked ha-auth.lock"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_trusted_lock_dir_rejects_untrusted_symlink_before_creating_lockfile() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+
+        let world_parent = dir.path().join("world");
+        std::fs::create_dir(&world_parent).unwrap();
+        std::fs::set_permissions(&world_parent, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let untrusted_link = world_parent.join("state");
+        std::os::unix::fs::symlink(&target, &untrusted_link).unwrap();
+
+        let err = resolve_trusted_lock_dir(&untrusted_link, true).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        // Must reject before opening/creating ha-auth.lock so no root:root file can ever be stranded.
+        assert!(!target.join(HA_AUTH_LOCK_FILE).exists());
+
+        // Regular non-symlink dir resolves directly with its own (uid, gid).
+        let (resolved, owner) = resolve_trusted_lock_dir(&target, true).unwrap();
+        assert_eq!(resolved, target);
+        let meta = std::fs::symlink_metadata(&target).unwrap();
+        assert_eq!(owner, Some((meta.uid(), meta.gid())));
     }
 }

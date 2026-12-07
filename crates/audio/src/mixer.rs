@@ -109,6 +109,8 @@ enum Kind {
         started: bool,
         /// The gain applied at the end of the last period (the ramp starts there).
         gain_now: f32,
+        /// Soft de-click fade-in armed on Media startup, flush reset, or starvation recovery.
+        needs_fade_in: bool,
     },
     Ambient(AmbientSynth),
     LoopClip {
@@ -516,6 +518,7 @@ impl MixBus {
                 shared,
                 started: false,
                 gain_now: 1.0,
+                needs_fade_in: rail == AudioRail::Media,
             },
             None,
         );
@@ -930,12 +933,16 @@ fn fill(
             (i, ended, produced)
         }
         Kind::Stream {
-            shared, started, ..
+            shared,
+            started,
+            needs_fade_in,
+            ..
         } => {
             let mut b = lock(&shared.buf);
             if b.flushed {
                 b.flushed = false;
                 *started = false;
+                *needs_fade_in = true;
             }
             if !*started {
                 if b.finished || b.data.len() >= min_start {
@@ -951,13 +958,30 @@ fn fill(
             if k > 0 && shared.max_frames.is_some() {
                 shared.space_cond.notify_all();
             }
-            if k < want {
-                if b.finished {
-                    (k, true, true)
-                } else {
-                    *starved = true;
-                    (want, false, true)
+            let is_starving = k < want && !b.finished;
+            if *needs_fade_in && k > 0 {
+                // Linear 5 ms (240 frames @ 48 kHz) de-click fade-in using `(i + 1) / ramp_len`
+                // so frame 0 remains strictly non-zero for non-zero inputs.
+                let ramp_len = k.min(240);
+                for (i, s) in out[..ramp_len].iter_mut().enumerate() {
+                    *s *= (i + 1) as f32 / ramp_len as f32;
                 }
+                *needs_fade_in = false;
+            }
+            if is_starving {
+                // Taper mid-period starvation onset and re-arm fade-in for recovery.
+                if k > 0 {
+                    let tail = k.min(128);
+                    let start = k - tail;
+                    for (i, s) in out[start..k].iter_mut().enumerate() {
+                        *s *= (tail - 1 - i) as f32 / tail as f32;
+                    }
+                }
+                *needs_fade_in = true;
+                *starved = true;
+                (want, false, true)
+            } else if k < want {
+                (k, true, true)
             } else {
                 (k, b.finished && b.data.is_empty(), true)
             }
@@ -1643,5 +1667,58 @@ mod tests {
             "foreground Earcon SFX must stand clearly above ducked -10 dB ambient bed"
         );
         m.set_silent_tap(false, 0);
+    }
+
+    #[test]
+    fn media_stream_starvation_and_recovery_avoid_hard_step_clicks() {
+        let m = MixBus::new(48_000, 1.0);
+        let id = m.next_id();
+        let sh = Arc::new(StreamShared::default());
+        m.add_stream_on_rail(id, sh.clone(), AudioRail::Media);
+
+        // Provide 2400 (50 ms min_start) + 400 extra frames so period 3 suffers mid-period starvation
+        // after starting cleanly.
+        lock(&sh.buf)
+            .data
+            .extend(std::iter::repeat_n(12_000.0, 2400));
+        let mut p1 = vec![0i16; 960];
+        let mut p2 = vec![0i16; 960];
+        let mut p3 = vec![0i16; 960];
+        assert!(!m.render(&mut p1, 1).starved);
+        assert!(!m.render(&mut p2, 1).starved);
+        assert!(m.render(&mut p3, 1).starved, "period 3 only had 480 frames");
+
+        // Startup ramp: starts softly (non-zero, far below 12000) and climbs smoothly to 12000.
+        assert!(p1[0] > 0 && p1[0] < 200, "first sample should fade in smoothly: {}", p1[0]);
+        assert_eq!(p1[239], 12_000);
+
+        // Starvation onset tail fade: sample 479 must ramp down near 0 before the zero gap.
+        assert_eq!(p3[479], 0, "starvation onset must taper down to 0");
+        assert!(p3[480..].iter().all(|&s| s == 0));
+
+        // Recovery after starvation: push new data and check zero hard-step jump.
+        lock(&sh.buf)
+            .data
+            .extend(std::iter::repeat_n(12_000.0, 960));
+        let mut p4 = vec![0i16; 960];
+        assert!(!m.render(&mut p4, 1).starved);
+        assert!(
+            p4[0] > 0 && p4[0] < 200,
+            "recovery after starvation must fade in without hard step: {}",
+            p4[0]
+        );
+        assert_eq!(p4[239], 12_000);
+
+        // Verify adjacent sample step delta across p1..p4 never jumps abruptly.
+        let all: Vec<i16> = [p1, p2, p3, p4].concat();
+        let max_step = all
+            .windows(2)
+            .map(|w| (w[0] as i32 - w[1] as i32).abs())
+            .max()
+            .unwrap();
+        assert!(
+            max_step <= 120,
+            "stream start, starvation taper, and recovery max step must be smooth, got {max_step}"
+        );
     }
 }

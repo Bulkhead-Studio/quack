@@ -960,39 +960,67 @@ export component ShellVoiceBar inherits Rectangle {
     in property <string> title;
     in property <string> detail;
     in property <string> undo-label;
+    in property <string> stop-label: "Stop";
+    in property <string> voice-phase: "listening";
     in property <bool> undoable;
     in property <bool> dismissible;
     in property <bool> listening;
     in property <bool> still: Feedback.reduced-motion;
     in property <bool> compact;
     in property <bool> active-turn;
-    in property <bool> show-mic: !root.undoable;
+    in property <bool> show-mic: !root.undoable && !root.active-turn;
     in property <[float]> wave;
     callback speak();
     callback read();
     callback undo();
     callback close();
-    background: Theme.orange;
+    callback stop-clicked();
+    background: root.active-turn
+        ? (root.voice-phase == "thinking" ? Theme.butter : root.voice-phase == "speaking" ? Theme.orange : Theme.sky)
+        : Theme.orange;
+    animate background { duration: (root.still || Theme.is-night) ? 0ms : 160ms; easing: ease-out; }
     border-radius: root.compact ? 0px : Grid.card-radius;
     property <length> circle-size: root.compact ? 48px : 60px;
-    property <bool> show-wave: root.detail == "" && !root.undoable;
-    property <length> wave-width: 162px;
-    property <length> trailing-x: root.width - 18px - (root.dismissible ? 58px : 0px) - (root.show-mic ? root.circle-size + 12px : 0px);
+    property <bool> show-wave: root.active-turn && !root.undoable;
+    property <bool> wave-frozen: root.still || Theme.is-night;
+    property <color> bar-ink: root.active-turn
+        ? (root.voice-phase == "thinking" ? Theme.butter-ink : root.voice-phase == "speaking" ? Theme.orange-ink : Theme.sky-ink)
+        : Theme.orange-ink;
+    property <angle> beat: root.wave-frozen ? 0deg : animation-tick() / (root.voice-phase == "thinking" ? 1400ms : 900ms) * 360deg;
+    property <bool> show-trailing-stop: root.active-turn && !root.undoable;
+    property <length> trailing-x: root.width - 18px - (root.dismissible ? 58px : 0px) - ((root.show-mic || root.show-trailing-stop) ? root.circle-size + 12px : 0px);
     ShellKey {
         x: 18px; y: (root.height - self.height) / 2;
         width: root.circle-size; height: self.width; border-radius: self.width / 2;
         fill: #151515; ink: #fff9dc; glyph: QuackIcons.brand-duck;
-        glyph-size: self.width * 0.64; name: "Voice"; activated => { root.speak(); }
+        glyph-size: self.width * 0.64; name: "Voice";
+        activated => { if (root.active-turn) { root.read(); } else { root.speak(); } }
     }
     Rectangle {
         x: root.circle-size + 32px; y: 0px;
         width: max(0px, root.trailing-x - self.x - (root.undoable ? 118px : 14px)); height: root.height;
-        VerticalLayout {
-            x: 0px;
-            width: root.show-wave ? max(0px, (root.width - root.wave-width) / 2 - parent.x - 12px) : parent.width;
-            alignment: center; spacing: 1px;
-            Text { text: root.title; font-size: root.compact || root.detail != "" ? 24px : 34px; font-weight: 700; color: Theme.orange-ink; overflow: elide; }
-            if root.detail != "": Text { text: root.detail; font-size: 19px; color: Theme.orange-ink; overflow: elide; }
+        if !root.show-wave: VerticalLayout {
+            x: 0px; width: parent.width; alignment: center; spacing: 1px;
+            Text { text: root.title; font-size: root.compact || root.detail != "" ? 24px : 34px; font-weight: 700; color: root.bar-ink; overflow: elide; }
+            if root.detail != "": Text { text: root.detail; font-size: 19px; color: root.bar-ink; overflow: elide; }
+        }
+        if root.show-wave: HorizontalLayout {
+            x: (parent.width - self.width) / 2; y: 0px;
+            width: min(360px, max(120px, parent.width - 12px)); height: parent.height;
+            alignment: center; spacing: 6px;
+            for i in 21: VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    property <float> envelope: 0.22 + 0.78 * sin((i + 0.5) / 21 * 180deg);
+                    property <float> sample: !Theme.is-night && root.wave.length > 0
+                        ? clamp(root.wave[min(root.wave.length - 1, floor(i * root.wave.length / 21))], 0, 1) : 0;
+                    property <float> pulse: root.wave-frozen ? 0
+                        : abs(sin(root.beat + i * (root.voice-phase == "thinking" ? 15deg : 39deg)));
+                    width: 6px;
+                    height: max(5px, (root.height - 20px) * self.envelope * (0.14 + 0.34 * self.pulse + 0.52 * self.sample));
+                    border-radius: 3px; background: root.bar-ink;
+                }
+            }
         }
         TouchArea {
             accessible-role: button;
@@ -1000,21 +1028,9 @@ export component ShellVoiceBar inherits Rectangle {
             pointer-event(ev) => {
                 if (ev.kind == PointerEventKind.up) {
                     let dy = self.mouse-y - self.pressed-y;
-                    if (root.active-turn && dy < -28px) { root.close(); }
+                    if (root.active-turn && dy < -28px) { root.stop-clicked(); }
                     else if (abs(self.mouse-x - self.pressed-x) < 18px) { root.read(); }
                 }
-            }
-        }
-    }
-    if root.show-wave: HorizontalLayout {
-        x: (root.width - self.width) / 2; y: 0px; height: root.height; width: root.wave-width; spacing: 7px;
-        for i in 13: VerticalLayout {
-            alignment: center;
-            Rectangle {
-                width: 6px; height: root.listening && root.wave.length > 0
-                    ? 5px + clamp(root.wave[min(root.wave.length - 1, floor(i * root.wave.length / 13))], 0, 1) * 38px : 5px;
-                border-radius: 2px; background: Theme.waveform;
-                animate height { duration: root.still || Theme.is-night ? 0ms : 90ms; }
             }
         }
     }
@@ -1028,9 +1044,229 @@ export component ShellVoiceBar inherits Rectangle {
         border-radius: self.width / 2; fill: #151515; ink: #fff9dc; glyph: Icons.microphone-32;
         name: "Microphone"; activated => { root.speak(); }
     }
+    if root.show-trailing-stop: ShellKey {
+        x: parent.width - self.width - 18px - (root.dismissible ? 60px : 0px);
+        y: (parent.height - self.height) / 2; width: root.circle-size; height: self.width;
+        border-radius: self.width / 2; fill: #151515; ink: #fff9dc; glyph: QuackIcons.stop-square;
+        name: root.stop-label; activated => { root.stop-clicked(); }
+    }
     if root.dismissible: ShellKey {
         x: parent.width - self.width - 16px; y: (root.height - self.height) / 2;
         width: 48px; label: "×"; name: "Dismiss voice"; fill: #25211e; ink: #fff9dc; activated => { root.close(); }
+    }
+}
+
+component MediaEqBars inherits HorizontalLayout {
+    in property <bool> playing;
+    in property <bool> still: Feedback.reduced-motion;
+    in property <[float]> bands;
+    in property <color> bar-color: Theme.orange;
+    property <bool> idle: Theme.is-night || !root.playing;
+    property <bool> motion-off: root.still || root.idle;
+    property <angle> tick: root.motion-off ? 0deg : animation-tick() / 640ms * 360deg;
+    width: 34px; height: 22px; spacing: 3px; alignment: center;
+    for i in 5: VerticalLayout {
+        alignment: end;
+        Rectangle {
+            property <float> band: !root.idle && root.bands.length > 0
+                ? clamp(root.bands[min(root.bands.length - 1, floor(i * root.bands.length / 5))], 0, 1)
+                : 0;
+            property <float> wave: root.idle ? 0
+                : root.still
+                    ? (i == 0 ? 0.42 : i == 1 ? 0.88 : i == 2 ? 0.62 : i == 3 ? 0.96 : 0.50)
+                    : 0.25 + 0.55 * abs(sin(root.tick + i * 52deg));
+            width: 4px;
+            height: root.idle ? 5px : max(5px, root.height * (0.20 + 0.80 * max(self.wave, self.band)));
+            border-radius: 2px;
+            background: root.bar-color;
+        }
+    }
+}
+
+export component HomeMediaCard inherits Rectangle {
+    in property <bool> playing;
+    in property <bool> paused;
+    in property <bool> is-youtube;
+    in property <bool> still: Feedback.reduced-motion;
+    in property <bool> rtl;
+    in property <string> source-label;
+    in property <string> title;
+    in property <string> subtitle;
+    in property <image> artwork;
+    in property <[float]> bands;
+    in property <string> play-label: "Play";
+    in property <string> pause-label: "Pause";
+    callback toggle();
+    callback next();
+    callback opened();
+
+    property <bool> compact: root.height < 300px;
+    property <length> thumb-w: root.compact
+        ? (root.is-youtube ? 104px : min(80px, max(56px, root.height - 92px)))
+        : (root.is-youtube ? max(120px, root.width - 40px) : clamp(min(root.width - 40px, root.height - 208px), 96px, 210px));
+    property <length> thumb-h: root.compact
+        ? (root.is-youtube ? 60px : self.thumb-w)
+        : (root.is-youtube ? min(self.thumb-w * 0.5625, max(80px, root.height - 208px)) : self.thumb-w);
+    background: Theme.raised-bg;
+    border-radius: Grid.card-radius;
+    border-width: 1px;
+    border-color: Theme.tile-outline;
+    clip: true;
+
+    if !root.compact: Rectangle {
+        width: parent.width; height: parent.height;
+        TouchArea {
+            x: 0px; y: 0px; width: parent.width; height: parent.height - 76px;
+            accessible-role: button;
+            accessible-label: "Open " + (root.title != "" ? root.title : root.source-label);
+            clicked => { root.opened(); }
+        }
+        HorizontalLayout {
+            x: 20px; y: 16px; width: parent.width - 40px; height: 26px; spacing: 8px;
+            Text {
+                text: root.source-label; font-size: 18px; font-weight: 700;
+                color: Theme.idle-ink; vertical-alignment: center; overflow: elide;
+                horizontal-stretch: 1; horizontal-alignment: root.rtl ? right : left;
+            }
+            MediaEqBars {
+                playing: root.playing && !root.paused; still: root.still;
+                bands: root.bands; bar-color: Theme.orange;
+            }
+        }
+        Rectangle {
+            x: (parent.width - root.thumb-w) / 2;
+            y: 52px;
+            width: root.thumb-w; height: root.thumb-h;
+            border-radius: Grid.tile-radius;
+            background: Theme.plate-upper;
+            border-width: 1px; border-color: Theme.tile-outline;
+            clip: true;
+            if root.artwork.width > 0: Image {
+                width: parent.width; height: parent.height;
+                source: root.artwork; image-fit: ImageFit.cover;
+            }
+            if root.artwork.width == 0: Icon {
+                x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                width: 44px; height: 44px;
+                source: root.is-youtube ? QuackIcons.youtube-play : Icons.music-note-48;
+                color: root.is-youtube ? Theme.orange : Theme.clock-cyan;
+            }
+        }
+        Text {
+            x: 20px; y: 52px + root.thumb-h + 14px;
+            width: parent.width - 40px;
+            text: root.title != "" ? root.title : root.source-label;
+            font-size: 24px; font-weight: 700; color: Theme.ink-white;
+            horizontal-alignment: root.rtl ? right : left; overflow: elide;
+        }
+        if root.subtitle != "": Text {
+            x: 20px; y: 52px + root.thumb-h + 46px;
+            width: parent.width - 40px;
+            text: root.subtitle; font-size: 18px; font-weight: 500;
+            color: Theme.idle-ink; horizontal-alignment: root.rtl ? right : left; overflow: elide;
+        }
+        HorizontalLayout {
+            x: 20px; y: parent.height - 70px; width: parent.width - 40px; height: 52px; spacing: 12px;
+            ShellKey {
+                width: min(156px, parent.width * 0.48); height: 52px;
+                glyph: root.paused ? Icons.play-28 : Icons.pause-28;
+                label: root.paused ? root.play-label : root.pause-label;
+                name: root.paused ? "Play media" : "Pause media";
+                fill: Theme.orange; ink: Theme.orange-ink;
+                activated => { root.toggle(); }
+            }
+            ShellKey {
+                width: 52px; height: 52px; glyph: Icons.skip-next-36;
+                name: "Next media"; fill: Theme.track-bg; ink: Theme.ink-white;
+                activated => { root.next(); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            ShellKey {
+                width: 52px; height: 52px; glyph: Icons.chevron-right-28;
+                name: "Open media player"; fill: Theme.track-bg; ink: Theme.idle-ink;
+                activated => { root.opened(); }
+            }
+        }
+    }
+
+    if root.compact: Rectangle {
+        width: parent.width; height: parent.height;
+        TouchArea {
+            x: 0px; y: 0px; width: parent.width; height: parent.height - 64px;
+            accessible-role: button;
+            accessible-label: "Open " + (root.title != "" ? root.title : root.source-label);
+            clicked => { root.opened(); }
+        }
+        Rectangle {
+            x: root.rtl ? parent.width - 16px - self.width : 16px;
+            y: 16px;
+            width: root.thumb-w; height: root.thumb-h;
+            border-radius: Grid.track-radius;
+            background: Theme.plate-upper;
+            border-width: 1px; border-color: Theme.tile-outline;
+            clip: true;
+            if root.artwork.width > 0: Image {
+                width: parent.width; height: parent.height;
+                source: root.artwork; image-fit: ImageFit.cover;
+            }
+            if root.artwork.width == 0: Icon {
+                x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                width: 32px; height: 32px;
+                source: root.is-youtube ? QuackIcons.youtube-play : Icons.music-note-32;
+                color: root.is-youtube ? Theme.orange : Theme.clock-cyan;
+            }
+        }
+        Rectangle {
+            x: root.rtl ? 16px : 16px + root.thumb-w + 14px;
+            y: 14px;
+            width: max(40px, parent.width - root.thumb-w - 46px);
+            height: 82px;
+            HorizontalLayout {
+                x: 0px; y: 0px; width: parent.width; height: 22px; spacing: 8px;
+                Text {
+                    text: root.source-label; font-size: 15px; font-weight: 700;
+                    color: Theme.idle-ink; vertical-alignment: center; overflow: elide;
+                    horizontal-stretch: 1; horizontal-alignment: root.rtl ? right : left;
+                }
+                MediaEqBars {
+                    playing: root.playing && !root.paused; still: root.still;
+                    bands: root.bands; bar-color: Theme.orange;
+                }
+            }
+            Text {
+                x: 0px; y: 24px; width: parent.width;
+                text: root.title != "" ? root.title : root.source-label;
+                font-size: 21px; font-weight: 700; color: Theme.ink-white;
+                horizontal-alignment: root.rtl ? right : left; overflow: elide;
+            }
+            if root.subtitle != "": Text {
+                x: 0px; y: 52px; width: parent.width;
+                text: root.subtitle; font-size: 16px; font-weight: 500;
+                color: Theme.idle-ink; horizontal-alignment: root.rtl ? right : left; overflow: elide;
+            }
+        }
+        HorizontalLayout {
+            x: 16px; y: parent.height - 62px; width: parent.width - 32px; height: 48px; spacing: 10px;
+            ShellKey {
+                width: min(144px, parent.width * 0.46); height: 48px;
+                glyph: root.paused ? Icons.play-28 : Icons.pause-28;
+                label: root.paused ? root.play-label : root.pause-label;
+                name: root.paused ? "Play media" : "Pause media";
+                fill: Theme.orange; ink: Theme.orange-ink;
+                activated => { root.toggle(); }
+            }
+            ShellKey {
+                width: 48px; height: 48px; glyph: Icons.skip-next-36;
+                name: "Next media"; fill: Theme.track-bg; ink: Theme.ink-white;
+                activated => { root.next(); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            ShellKey {
+                width: 48px; height: 48px; glyph: Icons.chevron-right-28;
+                name: "Open media player"; fill: Theme.track-bg; ink: Theme.idle-ink;
+                activated => { root.opened(); }
+            }
+        }
     }
 }
 

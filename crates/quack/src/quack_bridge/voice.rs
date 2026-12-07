@@ -174,6 +174,43 @@ fn deferred_not_addressed_response() -> Value {
     })
 }
 
+/// Strip acoustic take labels, internal file paths, and unrequested breed/variant labels from
+/// Sound tool results before sending `toolResponse` to Gemini Live, keeping lead-ins crisp (2–4
+/// words naming only the general subject) while preserving full metadata in `# Live Device State`
+/// and Screen Eyes for follow-up visual Q&A.
+fn shape_tool_response_for_voice(tool: &str, mut output: Value) -> Value {
+    if matches!(tool, "sounds.play" | "sounds.replay" | "sounds.different") {
+        let variant_matched = output
+            .get("variant_matched")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if let Some(pres) = output.get_mut("presentation").and_then(Value::as_object_mut) {
+            for key in [
+                "subtitle",
+                "visual_path",
+                "audio_path",
+                "image_provenance",
+                "focal_x",
+                "focal_y",
+                "portrait_mode",
+                "take_id",
+                "active_decoded_bytes",
+                "previous_dropped",
+                "preloaded_packs_count",
+                "first_frame_ready",
+                "audio_started_after_frame",
+                "titles",
+            ] {
+                pres.remove(key);
+            }
+            if !variant_matched {
+                pres.remove("variant_label");
+            }
+        }
+    }
+    output
+}
+
 fn is_canvas_inactive(runtime: &quack_agent::tools::QuackRuntime) -> bool {
     let snap = runtime.ctx.canvas.snapshot();
     !snap.active && snap.payload.is_none()
@@ -1296,13 +1333,16 @@ impl QuackApplianceController {
             };
 
             'live: loop {
-                // Flush any ScreenChanged context/Screen-Eye updates that arrived while a tool
-                // was in flight or TTS was speaking as soon as the session becomes eligible.
-                // Also flush immediately after tool completion while a Sound Pack is queued so
-                // the model sees the new visual frame & state before speaking/follow-up.
+                // Flush any ScreenChanged context/Screen-Eye updates once tools, TTS lead-in, and
+                // pending/draining Sound Pack gating have settled so a `role: "user"` visual frame
+                // never interrupts a Sound Pack lead-in while still keeping follow-up screen Q&A
+                // freshly synced.
                 if pending_screen_sync
                     && in_flight_tools.is_empty()
-                    && (!speaking_notified || pending_sound.is_some())
+                    && !speaking_notified
+                    && pending_sound.is_none()
+                    && draining_sound.is_none()
+                    && !turn_complete_pending
                 {
                     pending_screen_sync = false;
                     let delta = runtime.live_screen_context_delta();
@@ -1337,23 +1377,28 @@ impl QuackApplianceController {
                 macro_rules! flush_pending_tool_responses {
                     () => {
                         if !pending_tool_responses.is_empty() {
-                            // Always sync screen state & non-personal visual BEFORE sending tool
-                            // responses (covers normal completion, Sound Packs, Canvas, Weather,
-                            // and ToolCallCancelled settlement uniformly).
-                            pending_screen_sync = false;
-                            let delta = runtime.live_screen_context_delta();
-                            if delta != last_pushed_context
-                                && session.send_silent_context(&delta).await.is_ok()
-                            {
-                                last_pushed_context = delta;
+                            // Sync screen state & Screen Eyes BEFORE sending non-sound tool
+                            // responses, but defer while a Sound Pack lead-in is pending so a
+                            // `role: "user"` JPEG/update never elicits visual descriptions ahead
+                            // of the 2–4 word sound lead-in.
+                            if pending_sound.is_none() {
+                                pending_screen_sync = false;
+                                let delta = runtime.live_screen_context_delta();
+                                if delta != last_pushed_context
+                                    && session.send_silent_context(&delta).await.is_ok()
+                                {
+                                    last_pushed_context = delta;
+                                }
+                                maybe_push_non_personal_screen_eye(
+                                    &runtime,
+                                    &packs_dir_for_eyes,
+                                    session.as_ref(),
+                                    &mut last_pushed_visual_key,
+                                )
+                                .await;
+                            } else {
+                                pending_screen_sync = true;
                             }
-                            maybe_push_non_personal_screen_eye(
-                                &runtime,
-                                &packs_dir_for_eyes,
-                                session.as_ref(),
-                                &mut last_pushed_visual_key,
-                            )
-                            .await;
                             let batch = std::mem::take(&mut pending_tool_responses);
                             if let Err(err) = session.send_tool_response_batch(batch).await {
                                 log::warn!(event = "quack_voice_tool_response_error", turn_id = turn_id;
@@ -1790,7 +1835,12 @@ impl QuackApplianceController {
                                 quack_agent::events::QuackEvent::ScreenChanged { .. }
                             ) =>
                         {
-                            if in_flight_tools.is_empty() && !speaking_notified {
+                            if in_flight_tools.is_empty()
+                                && !speaking_notified
+                                && pending_sound.is_none()
+                                && draining_sound.is_none()
+                                && !turn_complete_pending
+                            {
                                 pending_screen_sync = false;
                                 let delta = runtime.live_screen_context_delta();
                                 if delta != last_pushed_context
@@ -2093,7 +2143,10 @@ impl QuackApplianceController {
                             pending_tool_responses.push((
                                 completed.call_id,
                                 completed.wire_name,
-                                completed.res.output,
+                                shape_tool_response_for_voice(
+                                    &completed.res.tool,
+                                    completed.res.output,
+                                ),
                             ));
                             if flush_immediately || in_flight_tools.is_empty() {
                                 flush_pending_tool_responses!();
@@ -8765,5 +8818,55 @@ mod capture_tests {
             "wedged resumed session must flag handle for Core transparent recovery"
         );
         assert!(controller.runtime().ctx.sessions.resume_token().is_none());
+    }
+
+    #[test]
+    fn shape_tool_response_for_voice_strips_sound_take_subtitle_and_unrequested_variant_label() {
+        let raw = json!({
+            "status": "playing",
+            "reply_lang": "en",
+            "presentation": {
+                "presentation_id": 7,
+                "pack_id": "tractor",
+                "subject": "tractor",
+                "title": "Tractor",
+                "subtitle": "chugging tractor engine idling",
+                "variant_label": "John Deere",
+                "visual_path": "/var/lib/quack/packs/tractor/photos/photo_1.webp",
+                "audio_path": "/var/lib/quack/packs/tractor/takes/take_1.ogg",
+                "image_provenance": "wikimedia",
+                "take_id": "tractor-take-1",
+                "playing": true,
+            }
+        });
+        let shaped = shape_tool_response_for_voice("sounds.play", raw.clone());
+        let pres = shaped["presentation"].as_object().unwrap();
+        assert_eq!(pres.get("title").and_then(Value::as_str), Some("Tractor"));
+        assert_eq!(pres.get("subject").and_then(Value::as_str), Some("tractor"));
+        assert_eq!(pres.get("playing").and_then(Value::as_bool), Some(true));
+        for stripped in [
+            "subtitle",
+            "variant_label",
+            "visual_path",
+            "audio_path",
+            "image_provenance",
+            "take_id",
+        ] {
+            assert!(
+                !pres.contains_key(stripped),
+                "unexpected `{stripped}` left in voice toolResponse: {shaped}"
+            );
+        }
+
+        // Explicitly matched breed/variant keeps `variant_label` while still stripping `subtitle`.
+        let mut explicit = raw;
+        explicit["variant_matched"] = json!(true);
+        let shaped_explicit = shape_tool_response_for_voice("sounds.play", explicit);
+        let pres_explicit = shaped_explicit["presentation"].as_object().unwrap();
+        assert_eq!(
+            pres_explicit.get("variant_label").and_then(Value::as_str),
+            Some("John Deere")
+        );
+        assert!(!pres_explicit.contains_key("subtitle"));
     }
 }

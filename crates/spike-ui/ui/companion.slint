@@ -37,7 +37,7 @@ import {
 } from "design/quack-primitives.slint";
 export { QuackSegmentOption } from "design/quack-primitives.slint";
 import {
-    QuackPageHeader, QuackLoadingStage, ShellKey, ShellVoiceBar, TrayLevel, TrayNotice, QuackStartupOverlay,
+    QuackPageHeader, QuackLoadingStage, ShellKey, ShellVoiceBar, HomeMediaCard, TrayLevel, TrayNotice, QuackStartupOverlay,
     QuackVoiceToolPill, QuackCalendarGlanceCard, GlassActionButton,
     QuackTimerGlancePill, QuackNowPlayingMiniPill
 } from "design/quack-components.slint";
@@ -578,6 +578,7 @@ export component CompanionWindow inherits Window {
     in property <bool> gpu-renderer: false;
     in property <float> flip-debug-t: -1.0;
     in property <string> flip-debug-prev-minutes: "";
+    in property <float> standby-debug-t: -1.0;
     // Chime-only startup welcome & staggered main-screen entrance (`0.0..1.64 s`, `-1.0` = settled, brand/tokens.json).
     in property <float> startup-t: -1.0;
     in property <float> startup-rms: 0.0;
@@ -1212,11 +1213,11 @@ export component CompanionWindow inherits Window {
         }
     }
     property <bool> sleep-clock: root.quack-focus-mode == "sleep";
-    property <bool> integrated-voice: root.norm-page == "home" && !CasaBridge.visible && !root.mirroring
+    property <bool> integrated-voice: root.norm-page == "home" && !root.standby && !CasaBridge.visible && !root.mirroring
         && root.sounds-title == "" && !root.quack-screensaver-active && !root.quack-canvas-active
         && !root.has-back-overlay && !root.control-open && !root.sleep-clock;
-    property <bool> full-voice: root.conversation && root.desk && root.state != "error"
-        && !root.voice-turn-suppressed && (root.integrated-voice || root.live-thread-visible)
+    property <bool> full-voice: root.live-thread-visible
+        && !root.voice-turn-suppressed
         && !root.ask-shown && !root.ask-done && !(root.done-shown && root.done-popup) && !root.wake-enroll-open;
     property <float> voice-reveal: root.full-voice ? 1 : 0;
     animate voice-reveal { duration: root.quiet-motion ? 0ms : Motion.page-push-ms; easing: ease-out; }
@@ -2043,26 +2044,39 @@ export component CompanionWindow inherits Window {
         property <bool> home-active: root.desk && root.norm-page == "home" && !root.sleep-clock;
         property <bool> lp-armed: false;
         property <bool> standby: root.standby;
+        property <bool> home-media-active: root.music-playing || root.youtube-receiver-active;
+        property <bool> home-media-is-youtube: root.youtube-receiver-active && !root.music-playing;
+        property <bool> home-media-playing: self.home-media-is-youtube ? !root.youtube-paused : (root.music-playing && !root.music-paused);
         property <length> pad: 26px;
         property <length> gap: 16px;
         property <length> usable: self.width - 2 * self.pad;
-        property <float> timer-share: root.timer-count > 0 ? 1 : 0;
+        property <float> middle-share: (root.timer-count > 0 || self.home-media-active) ? 1 : 0;
         property <float> home-share: root.ha-configured ? 1 : 0;
-        property <float> expanded: self.standby ? 1 : 0;
-        property <length> tiles-dx: root.portrait ? 0px : self.width * self.expanded;
-        property <length> tiles-dy: root.portrait ? self.height * self.expanded : 0px;
+        property <float> expanded-anim: self.standby ? 1 : 0;
+        animate middle-share, home-share { duration: home-view.transition-ms; easing: ease-out; }
+        animate expanded-anim { duration: root.quiet-motion || root.orient-snapping ? 0ms : 360ms; easing: linear; }
+        property <float> expanded: root.standby-debug-t >= 0 ? clamp(root.standby-debug-t, 0, 1) : self.expanded-anim;
+        property <float> tiles-out: clamp(self.expanded / 0.28, 0, 1);
+        property <float> tiles-ease: self.tiles-out * self.tiles-out * (3 - 2 * self.tiles-out);
+        property <float> tiles-alpha: 1.0 - self.tiles-ease;
+        property <float> standby-chrome-alpha: clamp((self.expanded - 0.65) / 0.35, 0, 1);
+        property <length> tiles-dx: root.portrait ? 0px : 32px * self.tiles-ease;
+        property <length> tiles-dy: root.portrait ? 32px * self.tiles-ease : 0px;
         property <duration> transition-ms: root.quiet-motion || root.orient-snapping ? 0ms : Motion.page-push-ms;
-        animate timer-share, home-share, expanded { duration: home-view.transition-ms; easing: ease-out; }
-        property <length> unit-col: (self.usable - (1 + self.timer-share) * self.gap) / (2.05 + self.timer-share);
+        property <length> unit-col: (self.usable - (1 + self.middle-share) * self.gap) / (2.05 + self.middle-share);
         property <length> clock-w: root.portrait ? self.usable : self.unit-col * 1.05;
         property <length> grid-y: 88px;
         property <length> dock-h: 104px;
         property <length> voice-h: 90px;
         property <length> grid-h: self.height - self.grid-y - self.dock-h - self.voice-h - 3 * self.gap - 24px;
         property <length> clock-h: root.portrait ? self.grid-h * 0.37 : self.grid-h;
+        property <length> standby-h: self.height - self.grid-y - 100px;
         property <length> card-y: self.grid-y + (root.portrait ? self.clock-h + self.gap : 0px);
         property <length> card-h: self.grid-y + self.grid-h - self.card-y;
-        property <length> card-w: root.portrait ? (self.usable - self.timer-share * self.gap) / (1 + self.timer-share) : self.unit-col;
+        property <length> card-w: root.portrait ? (self.usable - self.middle-share * self.gap) / (1 + self.middle-share) : self.unit-col;
+        property <length> timer-h: root.timer-count > 0 ? (self.home-media-active ? (self.card-h - self.gap) * 0.57 : self.card-h) : 0px;
+        property <length> media-y: self.card-y + (root.timer-count > 0 ? self.timer-h + self.gap : 0px);
+        property <length> media-h: self.home-media-active ? (root.timer-count > 0 ? self.card-h - self.timer-h - self.gap : self.card-h) : 0px;
         property <bool> tray-cover-active: control.visible && root.orient-settle == 1.0 && root.covered == 0.0 && root.top-push-inset == 0px;
         property <length> tray-opaque-bottom: self.tray-cover-active ? control.y + control.height - control.bottom-radius : 0px;
         width: parent.width; height: parent.height;
@@ -2105,55 +2119,18 @@ export component CompanionWindow inherits Window {
                 TouchArea { accessible-role: button; accessible-label: "Control Tray"; clicked => { root.show-tray(); } }
             }
         }
-        if !home-view.standby: Rectangle { visible: !(home-view.tray-cover-active && self.y + self.height + 2px <= home-view.tray-opaque-bottom); x: home-view.pad; y: 71px; height: 2px; width: home-view.usable; background: Theme.rule-top; }
-        face := Rectangle {
-            x: home-view.pad; y: home-view.grid-y;
-            width: home-view.clock-w + home-view.expanded * (home-view.usable - home-view.clock-w);
-            height: home-view.clock-h + home-view.expanded * (parent.height - self.y - 100px - home-view.clock-h);
-            if root.clock-face == "flip" || root.clock-face == "night": QuackFlipClock {
-                width: parent.width; height: parent.height; fill-slot: true; big: true;
-                hours: root.display-hours; minutes: root.clock-minutes;
-                stacked: home-view.standby ? root.portrait : !root.portrait;
-                slot-gap: self.stacked ? 10px : 26px;
-                still: root.quiet-motion || root.orient-snapping;
-                plate-radius: Grid.plate-radius;
-                digit-size: home-view.standby ? min((self.stacked ? self.width : (self.width - self.slot-gap) / 2) * 0.66, (self.stacked ? (self.height - self.slot-gap) / 2 : self.height) * 0.89) : 0px; gpu-transforms: root.gpu-renderer;
-                debug-flip-t: root.flip-debug-t; debug-prev-minutes: root.flip-debug-prev-minutes;
-                opaque-cover: home-view.tray-cover-active && home-view.tray-opaque-bottom > face.y
-                    ? {left: control.x + 14px - face.x, top: max(0px, control.y + 38px) - face.y, right: control.x + control.width - 14px - face.x,
-                       bottom: home-view.tray-opaque-bottom - face.y}
-                    : {left: 0px, top: 0px, right: 0px, bottom: 0px};
-            }
-            if root.clock-face == "minimal": QuackMinimalClock {
-                x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
-                hours: root.display-hours; minutes: root.clock-minutes;
-                stacked: home-view.standby ? root.portrait : !root.portrait;
-                digit-size: min(parent.width * 0.34, parent.height * 0.72);
-                stacked-size: min(parent.width * 0.58, parent.height * 0.39);
-                still: root.quiet-motion;
-            }
-            if root.clock-face == "analog": QuackAnalogClock {
-                dial-size: min(parent.width,parent.height) * 0.94;
-                x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
-                hours: root.clock-hours; minutes: root.clock-minutes; still: root.quiet-motion;
-            }
-            if !home-view.standby: ShellKey {
-                visible: !(home-view.tray-cover-active && face.y + self.y + self.height + 2px <= home-view.tray-opaque-bottom);
-                x: parent.width - self.width - 8px; y: 8px; width: 48px;
-                name: "Expand clock"; fill: Theme.plate-upper; ink: Theme.clock-min;
-                Path { x: 15px; y: 15px; width: 18px; height: 18px; viewbox-width: 18; viewbox-height: 18; stroke: Theme.clock-min; stroke-width: 2px; commands: "M1 6V1H6 M12 1H17V6 M17 12V17H12 M6 17H1V12"; }
-                activated => { root.hide-clock-controls(); }
-            }
-        }
-        if home-view.expanded < 0.999 && home-view.timer-share > 0.001: timer-card := Rectangle {
+        if home-view.tiles-alpha > 0.01: Rectangle { visible: !(home-view.tray-cover-active && self.y + self.height + 2px <= home-view.tray-opaque-bottom); x: home-view.pad; y: 71px; height: 2px; width: home-view.usable; opacity: home-view.tiles-alpha; background: Theme.rule-top; }
+        if home-view.tiles-alpha > 0.01 && root.timer-count > 0 && home-view.middle-share > 0.001: timer-card := Rectangle {
             visible: !(home-view.tray-cover-active && self.y + self.height + 2px <= home-view.tray-opaque-bottom);
+            property <bool> ultra-compact: self.height < 280px;
             property <bool> compact: self.height < 360px;
             x: (root.portrait ? home-view.pad : home-view.pad + home-view.clock-w + home-view.gap) + home-view.tiles-dx;
-            y: home-view.card-y + home-view.tiles-dy; width: home-view.card-w * home-view.timer-share; height: home-view.card-h;
+            y: home-view.card-y + home-view.tiles-dy; width: home-view.card-w * home-view.middle-share; height: home-view.timer-h;
+            opacity: home-view.tiles-alpha;
             clip: true;
             Rectangle { background: Theme.cream; border-radius: Grid.card-radius; }
             TouchArea {
-                x: 0px; y: 0px; width: parent.width; height: 114px;
+                x: 0px; y: 0px; width: parent.width; height: timer-card.ultra-compact ? 110px : 114px;
                 accessible-role: button;
                 accessible-label: "Open Timers";
                 accessible-action-default => { Feedback.tap(); root.page = "timers"; }
@@ -2166,38 +2143,38 @@ export component CompanionWindow inherits Window {
                     }
                 }
             }
-            Text { x: 20px; y: timer-card.compact ? 15px : 24px; text: root.localized("Timers","Таймеры","טיימרים"); font-size: 23px; font-weight: 700; color: Theme.cream-ink; }
-            ShellKey { x: parent.width - self.width - 18px; y: 14px; width: 48px; label: "+"; name: "Add timer"; fill: Theme.cream-ink.with-alpha(0.10); ink: Theme.cream-ink; activated => { root.dialog = "new-timer"; } }
+            Text { x: 20px; y: timer-card.ultra-compact ? 12px : timer-card.compact ? 15px : 24px; text: root.localized("Timers","Таймеры","טיימרים"); font-size: timer-card.ultra-compact ? 18px : 23px; font-weight: 700; color: Theme.cream-ink; }
+            ShellKey { x: parent.width - self.width - 14px; y: timer-card.ultra-compact ? 8px : 14px; width: 48px; label: "+"; name: "Add timer"; fill: Theme.cream-ink.with-alpha(0.10); ink: Theme.cream-ink; activated => { root.dialog = "new-timer"; } }
             Text {
-                x: 20px; y: timer-card.compact ? 52px : 66px; width: parent.width - 40px;
+                x: 20px; y: timer-card.ultra-compact ? 36px : timer-card.compact ? 52px : 66px; width: parent.width - 84px;
                 text: root.timer-count > 0 ? root.front-timer.name : root.localized("No timers","Нет таймеров","אין טיימרים");
-                color: Theme.cream-ink; font-size: timer-card.compact ? 30px : root.timer-count > 0 ? 40px : 32px; font-weight: 700; overflow: elide;
+                color: Theme.cream-ink; font-size: timer-card.ultra-compact ? 22px : timer-card.compact ? 30px : root.timer-count > 0 ? 40px : 32px; font-weight: 700; overflow: elide;
             }
             if root.timer-count > 0: Text {
-                x: 18px; y: timer-card.compact ? 88px : 111px; width: parent.width - 36px; text: root.front-timer.left;
-                font-family: "DM Sans Tnum"; font-size: timer-card.compact ? 46px : 68px; letter-spacing: -3px; color: Theme.cream-ink;
+                x: 18px; y: timer-card.ultra-compact ? 62px : timer-card.compact ? 88px : 111px; width: parent.width - 36px; text: root.front-timer.left;
+                font-family: "DM Sans Tnum"; font-size: timer-card.ultra-compact ? 36px : timer-card.compact ? 46px : 68px; letter-spacing: timer-card.ultra-compact ? -2px : -3px; color: Theme.cream-ink;
             }
             if root.timer-count > 0: HorizontalLayout {
-                x: 20px; y: parent.height - self.height - (root.timer-count > 1 ? 84px : 20px);
-                width: parent.width - 40px; height: 60px; spacing: 12px;
-                ShellKey { width: min(152px, parent.width * 0.43); height: timer-card.compact ? 48px : 60px; label: root.front-timer.paused ? root.localized("Resume","Пуск","המשך") : root.localized("Pause","Пауза","השהיה");
+                x: 20px; y: parent.height - self.height - (root.timer-count > 1 ? (timer-card.ultra-compact ? 68px : 84px) : (timer-card.ultra-compact ? 12px : 20px));
+                width: parent.width - 40px; height: (timer-card.compact || timer-card.ultra-compact) ? 48px : 60px; spacing: 10px;
+                ShellKey { width: min(148px, parent.width * 0.43); height: (timer-card.compact || timer-card.ultra-compact) ? 48px : 60px; label: root.front-timer.paused ? root.localized("Resume","Пуск","המשך") : root.localized("Pause","Пауза","השהיה");
                     glyph: root.front-timer.paused ? Icons.play-28 : Icons.pause-28; fill: #25211e; ink: #fff9dc;
                     activated => { root.timer-action(root.primary-index, "toggle"); } }
                 if root.primary-index < root.quack-timer-rows.length: ShellKey {
-                    width: 72px; height: timer-card.compact ? 48px : 60px; label: "+1m"; name: "Add one minute"; fill: Theme.cream-ink.with-alpha(0.12); ink: Theme.cream-ink;
+                    width: 68px; height: (timer-card.compact || timer-card.ultra-compact) ? 48px : 60px; label: "+1m"; name: "Add one minute"; fill: Theme.cream-ink.with-alpha(0.12); ink: Theme.cream-ink;
                     activated => { root.timer-action(root.primary-index, "extend"); }
                 }
                 Rectangle { horizontal-stretch: 1; }
-                ShellKey { width: 48px; label: "×"; name: "Dismiss timer"; fill: Theme.cream-ink.with-alpha(0.10); ink: Theme.cream-ink; activated => { root.timer-action(root.primary-index, "cancel"); } }
+                ShellKey { width: 48px; height: 48px; label: "×"; name: "Dismiss timer"; fill: Theme.cream-ink.with-alpha(0.10); ink: Theme.cream-ink; activated => { root.timer-action(root.primary-index, "cancel"); } }
             }
-            if root.timer-count > 1: Rectangle { x: 20px; y: parent.height - 72px; width: parent.width - 40px; height: 1px; background: Theme.cream-ink.with-alpha(0.20); }
+            if root.timer-count > 1: Rectangle { x: 20px; y: parent.height - (timer-card.ultra-compact ? 58px : 72px); width: parent.width - 40px; height: 1px; background: Theme.cream-ink.with-alpha(0.20); }
             if root.timer-count > 1: HorizontalLayout {
-                x: 20px; y: parent.height - 62px; width: parent.width - 40px; height: 48px; spacing: 10px;
+                x: 20px; y: parent.height - (timer-card.ultra-compact ? 52px : 62px); width: parent.width - 40px; height: 48px; spacing: 10px;
                 Rectangle {
                     horizontal-stretch: 1; background: Theme.cream-ink.with-alpha(0.09); border-radius: Grid.control-radius;
                     HorizontalLayout { padding-left: 10px; padding-right: 10px; spacing: 8px;
-                        Text { text: root.second-timer.name; font-size: 19px; font-weight: 700; color: Theme.cream-ink; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
-                        Text { text: root.second-timer.left; font-family: "DM Sans Tnum"; font-size: 19px; font-weight: 700; color: Theme.cream-ink; vertical-alignment: center; }
+                        Text { text: root.second-timer.name; font-size: timer-card.ultra-compact ? 17px : 19px; font-weight: 700; color: Theme.cream-ink; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                        Text { text: root.second-timer.left; font-family: "DM Sans Tnum"; font-size: timer-card.ultra-compact ? 17px : 19px; font-weight: 700; color: Theme.cream-ink; vertical-alignment: center; }
                     }
                     TouchArea { clicked => { root.selected-timer-id = root.second-timer.id; } }
                 }
@@ -2205,10 +2182,52 @@ export component CompanionWindow inherits Window {
                 ShellKey { width: 48px; label: "×"; name: "Dismiss second timer"; fill: Theme.cream-ink.with-alpha(0.10); ink: Theme.cream-ink; activated => { root.timer-action(root.secondary-index, "cancel"); } }
             }
         }
-        if home-view.expanded < 0.999: Rectangle {
+        if home-view.tiles-alpha > 0.01 && home-view.home-media-active && home-view.middle-share > 0.001: media-card := HomeMediaCard {
+            visible: !(home-view.tray-cover-active && self.y + self.height + 2px <= home-view.tray-opaque-bottom);
+            x: (root.portrait ? home-view.pad : home-view.pad + home-view.clock-w + home-view.gap) + home-view.tiles-dx;
+            y: home-view.media-y + home-view.tiles-dy;
+            width: home-view.card-w * home-view.middle-share;
+            height: home-view.media-h;
+            opacity: home-view.tiles-alpha;
+            playing: home-view.home-media-playing;
+            paused: home-view.home-media-is-youtube ? root.youtube-paused : root.music-paused;
+            is-youtube: home-view.home-media-is-youtube;
+            still: root.quiet-motion;
+            rtl: root.ui-rtl;
+            source-label: home-view.home-media-is-youtube ? "YouTube"
+                : (root.music-source != "" ? root.music-source : root.localized("Music","Музыка","מוזיקה"));
+            title: home-view.home-media-is-youtube ? root.youtube-current-title : root.music-title;
+            subtitle: home-view.home-media-is-youtube ? root.youtube-current-channel
+                : (root.music-artist != "" ? root.music-artist : root.music-album);
+            artwork: home-view.home-media-is-youtube ? root.youtube-frame : root.music-cover;
+            bands: root.music-bands;
+            play-label: root.localized("Play","Пуск","נגן");
+            pause-label: root.localized("Pause","Пауза","השהה");
+            toggle => {
+                if (home-view.home-media-is-youtube) { root.youtube-toggle-play(); }
+                else { root.music-toggle(); }
+            }
+            next => {
+                if (home-view.home-media-is-youtube) { root.youtube-next-video(); }
+                else { root.music-next(); }
+            }
+            opened => {
+                Feedback.tap();
+                if (home-view.home-media-is-youtube) {
+                    root.page = "youtube";
+                    youtube-app.bump-hud();
+                    root.youtube-viewer-clicked();
+                } else {
+                    root.page = "airplay";
+                    root.app-opened("airplay");
+                }
+            }
+        }
+        if home-view.tiles-alpha > 0.01: Rectangle {
             visible: !(home-view.tray-cover-active && self.y + self.height + 2px <= home-view.tray-opaque-bottom);
             x: parent.width - home-view.pad - home-view.card-w + home-view.tiles-dx; y: home-view.card-y + home-view.tiles-dy;
             width: home-view.card-w; height: home-view.card-h;
+            opacity: home-view.tiles-alpha;
             property <length> switches-height: (self.height - home-view.gap) * 0.61 * home-view.home-share;
             if home-view.home-share > 0.001: QuackRecentSwitches {
                 y: 0px; width: parent.width; height: parent.switches-height;
@@ -2289,19 +2308,75 @@ export component CompanionWindow inherits Window {
                 }
             }
         }
-        if home-view.expanded < 0.999: ShellVoiceBar {
+        face := Rectangle {
+            x: home-view.pad; y: home-view.grid-y;
+            width: home-view.clock-w + home-view.expanded * (home-view.usable - home-view.clock-w);
+            height: home-view.clock-h + home-view.expanded * (home-view.standby-h - home-view.clock-h);
+            if root.clock-face == "flip" || root.clock-face == "night": QuackFlipClock {
+                width: parent.width; height: parent.height; fill-slot: true; big: true;
+                hours: root.display-hours; minutes: root.clock-minutes;
+                stacked: home-view.standby ? root.portrait : !root.portrait;
+                slot-gap: self.stacked ? 10px : 26px;
+                morph-enabled: true;
+                morph-t: home-view.expanded;
+                morph-portrait: root.portrait;
+                tile-start-w: home-view.clock-w;
+                tile-start-h: home-view.clock-h;
+                tile-end-w: home-view.usable;
+                tile-end-h: home-view.standby-h;
+                still: root.quiet-motion || root.orient-snapping;
+                plate-radius: Grid.plate-radius;
+                digit-size: 0px; gpu-transforms: root.gpu-renderer;
+                debug-flip-t: root.flip-debug-t; debug-prev-minutes: root.flip-debug-prev-minutes;
+                opaque-cover: home-view.tray-cover-active && home-view.tray-opaque-bottom > face.y
+                    ? {left: control.x + 14px - face.x, top: max(0px, control.y + 38px) - face.y, right: control.x + control.width - 14px - face.x,
+                       bottom: home-view.tray-opaque-bottom - face.y}
+                    : {left: 0px, top: 0px, right: 0px, bottom: 0px};
+            }
+            if root.clock-face == "minimal": QuackMinimalClock {
+                x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                hours: root.display-hours; minutes: root.clock-minutes;
+                stacked: home-view.expanded >= 0.5 ? root.portrait : !root.portrait;
+                digit-size: min(parent.width * 0.34, parent.height * 0.72);
+                stacked-size: min(parent.width * 0.58, parent.height * 0.39);
+                opacity: home-view.expanded > 0.001 && home-view.expanded < 0.999 ? clamp(abs(home-view.expanded - 0.5) * 2.4, 0, 1) : 1.0;
+                still: root.quiet-motion;
+            }
+            if root.clock-face == "analog": QuackAnalogClock {
+                dial-size: min(parent.width,parent.height) * 0.94;
+                x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                hours: root.clock-hours; minutes: root.clock-minutes; still: root.quiet-motion;
+            }
+            if home-view.tiles-alpha > 0.01: ShellKey {
+                visible: !(home-view.tray-cover-active && face.y + self.y + self.height + 2px <= home-view.tray-opaque-bottom);
+                x: parent.width - self.width - 8px; y: 8px; width: 48px;
+                opacity: home-view.tiles-alpha;
+                name: "Expand clock"; fill: Theme.plate-upper; ink: Theme.clock-min;
+                Path { x: 15px; y: 15px; width: 18px; height: 18px; viewbox-width: 18; viewbox-height: 18; stroke: Theme.clock-min; stroke-width: 2px; commands: "M1 6V1H6 M12 1H17V6 M17 12V17H12 M6 17H1V12"; }
+                activated => { root.hide-clock-controls(); }
+            }
+        }
+        if home-view.tiles-alpha > 0.01: ShellVoiceBar {
             visible: !(home-view.tray-cover-active && self.y + self.height + 2px <= home-view.tray-opaque-bottom);
-            x: home-view.pad; y: home-view.grid-y + home-view.grid-h + home-view.gap + parent.height * home-view.expanded;
+            x: home-view.pad; y: home-view.grid-y + home-view.grid-h + home-view.gap + 24px * home-view.tiles-ease;
             width: home-view.usable; height: home-view.voice-h;
+            opacity: home-view.tiles-alpha;
             title: root.home-voice-title;
+            voice-phase: root.last-voice-phase;
+            stop-label: root.t.stop;
             listening: root.state == "listening"; wave: root.wave; still: root.quiet-motion;
             undo-label: root.t.undo; undoable: root.show-home-receipt && root.voice-tool-undo-shown;
-            active-turn: root.voice-surface-active && !root.voice-bar-visible; dismissible: root.show-home-receipt; speak => { root.open-voice(); }
+            active-turn: root.integrated-voice && root.conversation && root.desk && root.state != "error" && !root.voice-turn-suppressed && !root.live-thread-visible;
+            dismissible: root.show-home-receipt;
+            speak => { root.open-voice(); }
             read => { if (root.conversation) { root.voice-thread-open = true; } else { root.open-voice(); } }
-            undo => { root.voice-tool-undo(); } close => { root.close-receipt(); }
+            undo => { root.voice-tool-undo(); }
+            close => { root.close-receipt(); }
+            stop-clicked => { root.dismiss-voice(); }
         }
-        if home-view.expanded < 0.999: Rectangle {
-            x: home-view.pad; y: parent.height - home-view.dock-h - 24px + parent.height * home-view.expanded; width: home-view.usable; height: home-view.dock-h;
+        if home-view.tiles-alpha > 0.01: Rectangle {
+            x: home-view.pad; y: parent.height - home-view.dock-h - 24px + 24px * home-view.tiles-ease; width: home-view.usable; height: home-view.dock-h;
+            opacity: home-view.tiles-alpha;
             Rectangle { y: -9px; width: parent.width; height: 2px; background: Theme.rule-bottom; }
             for item[i] in [root.localized("Sounds","Звуки","צלילים"), "YouTube", root.localized("Music","Музыка","מוזיקה"), root.localized("Apps","Приложения","יישומים")]: dock-card := Rectangle {
                 width: (parent.width - 3 * home-view.gap) / 4; x: (root.ui-rtl ? 3 - i : i) * (self.width + home-view.gap); height: parent.height;
@@ -2318,8 +2393,9 @@ export component CompanionWindow inherits Window {
                 TouchArea { accessible-role: button; accessible-label: item; clicked => { root.open-dock(i); } }
             }
         }
-        if home-view.expanded > 0.001: HorizontalLayout {
-            x: home-view.pad; y: parent.height - 72px + (1 - home-view.expanded) * 96px; width: home-view.usable; height: 48px; spacing: 12px;
+        if home-view.standby-chrome-alpha > 0.01: HorizontalLayout {
+            x: home-view.pad; y: parent.height - 72px + (1.0 - home-view.standby-chrome-alpha) * 14px; width: home-view.usable; height: 48px; spacing: 12px;
+            opacity: home-view.standby-chrome-alpha;
             if root.timer-count > 0: Rectangle {
                 width: timer-status.preferred-width; height: 48px; border-radius: Grid.control-radius;
                 background: Theme.raised-bg; border-width: 1px; border-color: Theme.rule-top;

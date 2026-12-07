@@ -4187,10 +4187,10 @@ fn wave1_unified_top_push_inset_and_volume_drag_rescue() {
     let _ = w.window().take_snapshot().expect("integrated Home snap");
     assert_eq!(Screen::get_qa_top_push_inset(w), 70.0);
 
-    // Standby uses the full voice stage. Apps reserve space for both bars.
+    // Standby uses the docked top voice bar cleanly stacked under VolumeHud (64 + 112 = 176px).
     w.set_standby(true);
     let _ = w.window().take_snapshot().expect("standby voice snap");
-    assert_eq!(Screen::get_qa_top_push_inset(w), 70.0);
+    assert_eq!(Screen::get_qa_top_push_inset(w), 176.0);
     Screen::set_page(w, "quack-settings");
     let _ = w.window().take_snapshot().expect("stacked snap");
     assert!(
@@ -4380,6 +4380,7 @@ fn render_bento_shell_reference_states() {
             render_and_save_at_size(w, &out, &format!("bento-{orientation}-{name}.png"), size)
         };
         Screen::set_page(w, "home");
+        Screen::set_music(w, None);
         Screen::set_quack_timer_rows(w, &timers);
         w.set_standby(false);
         for (palette, background, cream) in [
@@ -4419,7 +4420,22 @@ fn render_bento_shell_reference_states() {
         assert_eq!(cancellations.take(), ["cookies"]);
         Screen::set_quack_timer_rows(w, &[]);
         capture("home-idle");
+        Screen::set_music(
+            w,
+            Some(&MusicView {
+                title: "Midnight in the Greenhouse".into(),
+                artist: "Nils Frahm".into(),
+                ..Default::default()
+            }),
+        );
+        Screen::set_music_cover(
+            w,
+            Some(load_fullbleed_png(&photos.join("mallard-duck.png"))),
+            false,
+        );
+        capture("home-music");
         Screen::set_quack_timer_rows(w, &timers);
+        capture("home-timer-music");
         Screen::set_night(w, true, "", false);
         assert_rgb(&capture("home-night"), 2, 2, [0, 0, 0]);
         Screen::set_night(w, false, "", false);
@@ -4435,11 +4451,15 @@ fn render_bento_shell_reference_states() {
         Screen::set_state(w, "listening");
         capture("standby-volume-voice");
         Screen::set_clock_face(w, "night");
-        assert_rgb(&capture("standby-night-volume-voice"), 2, 180, [30,45,53]);
+        let standby_night = capture("standby-night-volume-voice");
+        assert_eq!(w.get_qa_voice_bar_height(), 112.0);
+        assert_rgb(&standby_night, 2, 160, [30, 45, 53]);
         Screen::set_clock_face(w, "flip");
         w.set_standby(false);
         let listening = capture("home-volume-voice");
-        assert_rgb(&listening, 8, size.1 as usize - 24, [99, 215, 239]);
+        assert_eq!(w.get_qa_voice_bar_height(), 0.0);
+        assert_rgb(&listening, 40, size.1 as usize - 190, [99, 215, 239]);
+        assert_rgb(&listening, 8, size.1 as usize - 24, [36, 33, 30]);
         Screen::set_volume_shown(w, false);
         Screen::set_state(w, "home");
         w.set_standby(false);
@@ -4701,18 +4721,39 @@ fn wave_1d_home_tiles_clock_faces_and_live_voice_in_both_orientations() {
         slint::platform::update_timers_and_animations();
         assert!(w.get_full_screen_clock_active(), "idle return lost the selected clock mode");
 
-        for expanded in [false, true] {
-            Screen::set_clock_standby(w, expanded);
-            for (phase, color) in [
-                ("listening", [99, 215, 239]), ("thinking", [255, 218, 135]), ("speaking", [255, 129, 0]),
-            ] {
-                Screen::set_state(w, phase);
-                let stage = capture(&format!("{phase}-fullscreen-{expanded}"));
-                assert_rgb(&stage, 6, height as usize - 6, color);
-                assert_eq!(w.get_qa_voice_bar_height(), 0.0);
-            }
+        Screen::set_clock_standby(w, false);
+        let idle_home = capture("home-voice-idle");
+        assert_rgb(&idle_home, 40, height as usize - 190, [255, 129, 0]);
+        assert_rgb(&idle_home, width as usize / 2, height as usize - 165, [255, 129, 0]);
+        for (phase, color) in [
+            ("listening", [99, 215, 239]),
+            ("thinking", [255, 218, 135]),
+            ("speaking", [255, 129, 0]),
+        ] {
+            Screen::set_state(w, phase);
+            let home_stage = capture(&format!("{phase}-home-inplace"));
+            assert_eq!(w.get_qa_voice_bar_height(), 0.0);
+            assert_rgb(&home_stage, 6, height as usize - 6, [36, 33, 30]);
+            assert_rgb(&home_stage, 40, height as usize - 190, color);
         }
+
+        Screen::set_clock_standby(w, true);
+        for (phase, color) in [
+            ("listening", [99, 215, 239]),
+            ("thinking", [255, 218, 135]),
+            ("speaking", [255, 129, 0]),
+        ] {
+            Screen::set_state(w, phase);
+            let stage = capture(&format!("{phase}-standby-bar"));
+            assert_eq!(w.get_qa_voice_bar_height(), 112.0);
+            assert_rgb(&stage, 3, 106, color);
+        }
+
+        Screen::set_clock_standby(w, false);
         Screen::set_state(w, "listening");
+        w.set_voice_thread_open(true);
+        slint::platform::update_timers_and_animations();
+        assert_rgb(&capture("listening-explicit-fullscreen"), 6, height as usize - 6, [99, 215, 239]);
         Screen::set_still(w, false);
         let wave_ink = |level: f32| {
             Screen::set_wave(w, &[level; 72]);
@@ -4723,6 +4764,7 @@ fn wave_1d_home_tiles_clock_faces_and_live_voice_in_both_orientations() {
         assert!(wave_ink(1.0) > quiet + 10_000, "waveform did not respond to input energy");
         Screen::set_still(w, true);
         assert_eq!(wave_ink(0.0), wave_ink(1.0), "reduced motion must freeze the waveform");
+        w.set_voice_thread_open(false);
 
         for app in ["youtube", "sounds-library", "weather", "quack-settings"] {
             Screen::set_page(w, app);
@@ -4891,4 +4933,299 @@ fn wave_1d_loading_duck_and_youtube_controls_in_both_orientations() {
         loading("sounds-generating");
         Screen::set_jobs(w, &[]);
     }
+}
+
+#[test]
+fn home_voice_media_tile_and_flip_clock_morph_in_both_orientations() {
+    use quack::ui::TimerLineView;
+
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).expect("headless framebuffer");
+    let w = &prepared.screen;
+    let out = qa_output_dir(&repo_root());
+    std::fs::create_dir_all(&out).unwrap();
+    Screen::set_still(w, true);
+    Screen::set_clock(w, "07:24");
+    Screen::set_clock_face(w, "flip");
+    Screen::set_date(w, "Monday 7 December");
+    Screen::set_weather(w, Some(("partlycloudy", "Partly cloudy", "22°")));
+    Screen::set_ha_configured(w, true);
+    Screen::set_home_tiles(
+        w,
+        &["Kitchen", "Office"].map(|name| HomeTileView {
+            id: format!("light.{}", name.to_lowercase()),
+            name: name.into(),
+            kind: "light".into(),
+            available: true,
+            on: name == "Kitchen",
+            ..Default::default()
+        }),
+    );
+
+    let photos = repo_root().join("crates/spike-ui/fixtures/sounds");
+    let yt_dir = repo_root().join("crates/spike-ui/fixtures/youtube");
+    let music_toggles = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let music_nexts = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let yt_toggles = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let yt_nexts = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    {
+        let c = std::rc::Rc::clone(&music_toggles);
+        w.on_music_toggle(move || c.set(c.get() + 1));
+    }
+    {
+        let c = std::rc::Rc::clone(&music_nexts);
+        w.on_music_next(move || c.set(c.get() + 1));
+    }
+    {
+        let c = std::rc::Rc::clone(&yt_toggles);
+        w.on_youtube_toggle_play(move || c.set(c.get() + 1));
+    }
+    {
+        let c = std::rc::Rc::clone(&yt_nexts);
+        w.on_youtube_next_video(move || c.set(c.get() + 1));
+    }
+
+    let timers = [
+        TimerLineView {
+            id: "pasta".into(),
+            name: "Pasta".into(),
+            detail: String::new(),
+            left: "08:15".into(),
+            remaining: 0.55,
+            paused: false,
+        },
+        TimerLineView {
+            id: "cookies".into(),
+            name: "Cookies".into(),
+            detail: String::new(),
+            left: "14:20".into(),
+            remaining: 0.80,
+            paused: false,
+        },
+    ];
+
+    let tap_button = |label: &str| {
+        let (x, y) = accessible_center(w, label, "Button");
+        lane_b_dispatch_tap(w.window(), x, y);
+    };
+
+    for (label, width, height) in [("landscape", 1280u32, 800u32), ("portrait", 800u32, 1280u32)] {
+        prepared
+            .fb_window()
+            .unwrap()
+            .set_size(slint::PhysicalSize::new(width, height));
+        let capture = |name: &str| {
+            slint::platform::update_timers_and_animations();
+            render_and_save_at_size(w, &out, &format!("fx-{label}-{name}.png"), (width, height))
+        };
+
+        // 1. Idle Home: clean orange Voice bar with zero static waveform dots.
+        Screen::set_page(w, "home");
+        Screen::set_state(w, "home");
+        Screen::set_clock_standby(w, false);
+        Screen::set_standby_debug_t(w, -1.0);
+        Screen::set_quack_timer_rows(w, &[]);
+        Screen::set_music(w, None);
+        Screen::set_youtube_receiver_active(w, false);
+        let idle = capture("home-idle-clean");
+        let bar_y = height as usize - 165;
+        assert_eq!(
+            ((width as usize / 2 - 80)..(width as usize / 2 + 80))
+                .filter(|&x| pixel_at(&idle, x, bar_y).r < 100)
+                .count(),
+            0,
+            "idle Home Voice bar must not draw static soundbars ({label})"
+        );
+
+        // 2. Active voice on Home animates in-place without jumping full-screen, with Stop button.
+        Screen::set_wave(w, &tapered_wave(55, 0.78));
+        for (phase, color) in [
+            ("listening", [99, 215, 239]),
+            ("thinking", [255, 218, 135]),
+            ("speaking", [255, 129, 0]),
+        ] {
+            Screen::set_state(w, phase);
+            let active = capture(&format!("home-voice-{phase}"));
+            assert_eq!(w.get_qa_voice_bar_height(), 0.0);
+            assert_rgb(&active, 6, height as usize - 6, [36, 33, 30]);
+            assert_rgb(&active, 40, height as usize - 190, color);
+        }
+        tap_button("Stop");
+        Screen::set_state(w, "home");
+
+        // 3. Dedicated Media tile solo (Music), solo (YouTube), and paired cleanly with 2 Timers.
+        Screen::set_music(
+            w,
+            Some(&MusicView {
+                title: "Midnight in the Greenhouse".into(),
+                artist: "Nils Frahm".into(),
+                source: "AirPlay".into(),
+                ..Default::default()
+            }),
+        );
+        Screen::set_music_cover(
+            w,
+            Some(load_fullbleed_png(&photos.join("mallard-duck.png"))),
+            false,
+        );
+        capture("home-media-music");
+        let mt_before = music_toggles.get();
+        let mn_before = music_nexts.get();
+        tap_button("Pause media");
+        tap_button("Next media");
+        assert_eq!(music_toggles.get(), mt_before + 1);
+        assert_eq!(music_nexts.get(), mn_before + 1);
+
+        Screen::set_quack_timer_rows(w, &timers);
+        capture("home-timer-and-media");
+        accessible_center(w, "Pause", "Button");
+        accessible_center(w, "Pause media", "Button");
+
+        Screen::set_quack_timer_rows(w, &[]);
+        Screen::set_music(w, None);
+        Screen::set_youtube_receiver_active(w, true);
+        Screen::set_youtube_playback(
+            w,
+            true,
+            load_rgba_png(&yt_dir.join("pond-morning.png")),
+            "Pond birds at dawn",
+            "Field notes",
+            "01:10",
+            "04:20",
+            0.27,
+            false,
+        );
+        capture("home-media-youtube");
+        let yt_before = yt_toggles.get();
+        let yn_before = yt_nexts.get();
+        tap_button("Pause media");
+        tap_button("Next media");
+        assert_eq!(yt_toggles.get(), yt_before + 1);
+        assert_eq!(yt_nexts.get(), yn_before + 1);
+
+        Screen::set_youtube_playback(w, false, Image::default(), "", "", "", "", 0.0, false);
+        Screen::set_youtube_receiver_active(w, false);
+
+        // 4. Rethought 2-phase Flip Clock morph keyframes from Home tile (0.0) to Standby (1.0).
+        Screen::set_quack_timer_rows(w, &timers);
+        for (tag, t) in [
+            ("t000", 0.0_f32),
+            ("t025", 0.25),
+            ("t050", 0.50),
+            ("t075", 0.75),
+            ("t100", 1.0),
+        ] {
+            Screen::set_standby_debug_t(w, t);
+            let morph_img = capture(&format!("flip-morph-{tag}"));
+            if (t - 1.0).abs() < 0.01 {
+                assert!(
+                    count_bright_pixels(
+                        &morph_img,
+                        40,
+                        120,
+                        width as usize - 40,
+                        height as usize - 140,
+                        160
+                    ) > 10_000,
+                    "full-screen flip digits must stay bright ({label})"
+                );
+            }
+        }
+        Screen::set_standby_debug_t(w, -1.0);
+    }
+}
+
+#[test]
+fn youtube_playing_preserves_16_9_aspect_in_portrait_and_landscape() {
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).expect("headless framebuffer");
+    let w = &prepared.screen;
+    let out = std::env::var_os("QUACK_UI_QA_OUT")
+        .or_else(|| std::env::var_os("QUACK_UI_QA_DIR"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| qa_output_dir(&repo_root()));
+    std::fs::create_dir_all(&out).unwrap();
+    Screen::set_still(w, true);
+    Screen::set_page(w, "youtube");
+    Screen::set_youtube_receiver_available(w, true, true);
+
+    // 16:9 test frame with bright cyan left edge, warm yellow center, and bright magenta right edge
+    // so any cover-crop zooming in Portrait immediately loses the outer stripes.
+    let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(1280, 720);
+    for (idx, px) in buf.make_mut_slice().iter_mut().enumerate() {
+        let x = idx % 1280;
+        *px = if x < 100 {
+            Rgba8Pixel { r: 40, g: 220, b: 230, a: 255 }
+        } else if x >= 1180 {
+            Rgba8Pixel { r: 230, g: 60, b: 210, a: 255 }
+        } else {
+            Rgba8Pixel { r: 230, g: 170, b: 50, a: 255 }
+        };
+    }
+    let frame = Image::from_rgba8(buf);
+    w.set_youtube_playback(
+        true,
+        frame,
+        "16:9 Aspect Test Video",
+        "Channel · 720p",
+        "01:00",
+        "03:00",
+        0.33,
+        false,
+    );
+
+    // Portrait (800x1280): 16:9 fits cleanly at 800x450 (y=415..865) with black letterbox bands.
+    prepared
+        .fb_window()
+        .unwrap()
+        .set_size(slint::PhysicalSize::new(800, 1280));
+    slint::platform::update_timers_and_animations();
+    let port = render_and_save_at_size(w, &out, "youtube-16x9-portrait.png", (800, 1280));
+    let top_bar = pixel_at(&port, 400, 220);
+    let bot_bar = pixel_at(&port, 400, 960);
+    assert!(
+        top_bar.r < 12 && top_bar.g < 12 && top_bar.b < 12,
+        "Portrait top letterbox must stay black, got {top_bar:?}"
+    );
+    assert!(
+        bot_bar.r < 12 && bot_bar.g < 12 && bot_bar.b < 12,
+        "Portrait bottom letterbox must stay black, got {bot_bar:?}"
+    );
+    let p_left = pixel_at(&port, 20, 640);
+    let p_mid = pixel_at(&port, 400, 640);
+    let p_right = pixel_at(&port, 780, 640);
+    assert!(
+        p_left.b > 150 && p_left.g > 150 && p_left.r < 100,
+        "Portrait left 16:9 edge must remain uncropped cyan, got {p_left:?}"
+    );
+    assert!(
+        p_mid.r > 150 && p_mid.g > 110 && p_mid.b < 100,
+        "Portrait center must stay warm yellow, got {p_mid:?}"
+    );
+    assert!(
+        p_right.r > 150 && p_right.b > 140 && p_right.g < 120,
+        "Portrait right 16:9 edge must remain uncropped magenta, got {p_right:?}"
+    );
+
+    // Landscape (1280x800): full width preserved with clean 40px letterbox.
+    prepared
+        .fb_window()
+        .unwrap()
+        .set_size(slint::PhysicalSize::new(1280, 800));
+    slint::platform::update_timers_and_animations();
+    let land = render_and_save_at_size(w, &out, "youtube-16x9-landscape.png", (1280, 800));
+    let l_left = pixel_at(&land, 20, 400);
+    let l_mid = pixel_at(&land, 640, 400);
+    let l_right = pixel_at(&land, 1260, 400);
+    assert!(
+        l_left.b > 150 && l_left.g > 150 && l_left.r < 100,
+        "Landscape left 16:9 edge must remain cyan, got {l_left:?}"
+    );
+    assert!(
+        l_mid.r > 150 && l_mid.g > 110 && l_mid.b < 100,
+        "Landscape center must stay warm yellow, got {l_mid:?}"
+    );
+    assert!(
+        l_right.r > 150 && l_right.b > 140 && l_right.g < 120,
+        "Landscape right 16:9 edge must remain magenta, got {l_right:?}"
+    );
+    w.set_youtube_playback(false, Image::default(), "", "", "00:00", "00:00", 0.0, false);
 }

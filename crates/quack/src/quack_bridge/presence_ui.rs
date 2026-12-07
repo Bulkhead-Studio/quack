@@ -135,11 +135,23 @@ impl QuackUiDriver {
                 }
                 PresenceAction::SnoozeRinging => {
                     names.push("snooze_ringing");
+                    log::info!(
+                        event = "presence_wave_action",
+                        action = "snooze_ringing";
+                        "presence wave snoozed ringing"
+                    );
                     let _ = self.core_tx.send(CoreEvent::Ui(UiEvent::Stop));
                 }
                 PresenceAction::ToggleMediaPause => {
                     names.push("toggle_media_pause");
                     if self.quack_music_active {
+                        log::info!(
+                            event = "presence_wave_action",
+                            action = "toggle_media_pause",
+                            target = "music",
+                            media_action = "toggle";
+                            "presence wave toggled media playback"
+                        );
                         self.controller
                             .invoke_touch("music.control", json!({ "action": "toggle" }));
                     } else {
@@ -149,6 +161,13 @@ impl QuackUiDriver {
                             _ => None,
                         };
                         if let Some(action) = action {
+                            log::info!(
+                                event = "presence_wave_action",
+                                action = "toggle_media_pause",
+                                target = "youtube",
+                                media_action = action;
+                                "presence wave toggled media playback"
+                            );
                             self.controller.invoke_touch("youtube.control", json!({ "action": action }));
                         }
                     }
@@ -234,13 +253,14 @@ impl QuackUiDriver {
                     .feed(PresenceSignal::AmbientLux(lux), &policy, ctx),
             );
         }
-        if let Some((seq, raw)) = crate::ui::light::proximity_raw()
-            && seq != self.last_prox_seq
-        {
-            self.last_prox_seq = seq;
+        // Feed chassis motion and touch activity BEFORE VCNL4200 proximity so pickup/rotation
+        // or touchscreen taps suppress in-flight wave excursions on the same poll tick.
+        let motion_seq = crate::ui::light::motion_activity_seq();
+        if motion_seq != self.last_motion_seq {
+            self.last_motion_seq = motion_seq;
             actions.extend(
                 self.auto_presence
-                    .feed(PresenceSignal::Vcnl4200Raw(raw), &policy, ctx),
+                    .feed(PresenceSignal::DeviceMotion, &policy, ctx),
             );
         }
         let act_seq = crate::ui::screen::user_activity_seq();
@@ -249,6 +269,15 @@ impl QuackUiDriver {
             actions.extend(
                 self.auto_presence
                     .feed(PresenceSignal::UserActivity, &policy, ctx),
+            );
+        }
+        if let Some((seq, raw)) = crate::ui::light::proximity_raw()
+            && seq != self.last_prox_seq
+        {
+            self.last_prox_seq = seq;
+            actions.extend(
+                self.auto_presence
+                    .feed(PresenceSignal::Vcnl4200Raw(raw), &policy, ctx),
             );
         }
         if let Some(obs) = self.presence_ultrasonic_obs.as_ref().and_then(|f| f())

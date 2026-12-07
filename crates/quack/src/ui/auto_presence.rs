@@ -142,6 +142,8 @@ pub enum Vcnl4200Event {
 
 const WAVE_RISE_WINDOW: Duration = Duration::from_millis(300);
 const WAVE_WINDOW: Duration = Duration::from_millis(700);
+const WAVE_TOUCH_SUPPRESS: Duration = Duration::from_millis(1500);
+const WAVE_MOTION_SUPPRESS: Duration = Duration::from_millis(2500);
 
 /// Adaptive rolling-baseline classifier for 16-bit VCNL4200 Active Force counts.
 ///
@@ -265,6 +267,7 @@ pub enum PresenceSignal {
         active: bool,
     },
     UserActivity,
+    DeviceMotion,
     QaOverride(Option<PresenceZone>),
 }
 
@@ -381,6 +384,7 @@ pub struct AutoPresenceEngine {
     approach_hold_until: Option<Instant>,
     dim_peek_until: Option<Instant>,
     wave_zone_until: Option<Instant>,
+    wave_suppressed_until: Option<Instant>,
     vcnl_near: bool,
     ultrasonic_room: bool,
     ultrasonic_near: bool,
@@ -412,6 +416,7 @@ impl AutoPresenceEngine {
             approach_hold_until: None,
             dim_peek_until: None,
             wave_zone_until: None,
+            wave_suppressed_until: None,
             vcnl_near: false,
             ultrasonic_room: false,
             ultrasonic_near: false,
@@ -464,7 +469,9 @@ impl AutoPresenceEngine {
                         }
                         Vcnl4200Event::Wave { .. } => {
                             self.vcnl_near = false;
-                            self.handle_wave("vcnl4200_wave", policy, ctx, &mut actions);
+                            if self.wave_suppressed_until.is_none_or(|until| ctx.now >= until) {
+                                self.handle_wave("vcnl4200_wave", policy, ctx, &mut actions);
+                            }
                         }
                     }
                 }
@@ -521,6 +528,10 @@ impl AutoPresenceEngine {
                 if !ctx.sleep_focus {
                     self.dim_peek_until = None;
                 }
+                self.suppress_waves_until(ctx.now + WAVE_TOUCH_SUPPRESS);
+            }
+            PresenceSignal::DeviceMotion => {
+                self.suppress_waves_until(ctx.now + WAVE_MOTION_SUPPRESS);
             }
             PresenceSignal::QaOverride(zone) => {
                 self.apply_qa_override(zone, policy, ctx, &mut actions);
@@ -620,6 +631,12 @@ impl AutoPresenceEngine {
         }
 
         actions
+    }
+
+    fn suppress_waves_until(&mut self, until: Instant) {
+        self.vcnl_near = false;
+        self.classifier.clear_excursion();
+        self.wave_suppressed_until = Some(self.wave_suppressed_until.map_or(until, |cur| cur.max(until)));
     }
 
     fn source_enabled(&self, kind: AutoPresenceSourceKind) -> bool {
@@ -1455,5 +1472,52 @@ mod tests {
         assert!(policy.ultrasonic);
         assert!(!policy.ultrasonic_pet_pause);
         assert_eq!(policy.empty_sleep_secs, 30);
+    }
+
+    #[test]
+    fn device_motion_and_touch_suppress_false_wave_media_pause() {
+        let t0 = Instant::now();
+        let mut engine = AutoPresenceEngine::new(t0);
+        engine.classifier_mut().set_baseline(100.0);
+        let policy = PresencePolicy::default();
+        let mut ctx = base_ctx(t0);
+        ctx.media_playing = true;
+
+        // (a) A VCNL4200 hand/object peak followed by `DeviceMotion` (grabbing/rotating the unit)
+        // before withdrawal must clear the in-progress excursion and emit ZERO ToggleMediaPause.
+        let _ = engine.feed(PresenceSignal::Vcnl4200Raw(460), &policy, ctx);
+        ctx.now += Duration::from_millis(120);
+        let motion_actions = engine.feed(PresenceSignal::DeviceMotion, &policy, ctx);
+        assert!(!motion_actions.contains(&PresenceAction::ToggleMediaPause));
+        ctx.now += Duration::from_millis(100);
+        let withdraw = engine.feed(PresenceSignal::Vcnl4200Raw(100), &policy, ctx);
+        assert!(
+            !withdraw.contains(&PresenceAction::ToggleMediaPause),
+            "withdrawal after DeviceMotion must never pause media: {withdraw:?}"
+        );
+
+        // (b) A full wave inside the 2.5s DeviceMotion suppression window emits ZERO ToggleMediaPause.
+        ctx.now += Duration::from_millis(150);
+        let _ = engine.feed(PresenceSignal::Vcnl4200Raw(460), &policy, ctx);
+        ctx.now += Duration::from_millis(180);
+        let blocked_motion_wave = engine.feed(PresenceSignal::Vcnl4200Raw(100), &policy, ctx);
+        assert!(!blocked_motion_wave.contains(&PresenceAction::ToggleMediaPause));
+
+        // After 2.5s passes, UserActivity starts a 1.5s suppression window blocking touchscreen taps
+        // from triggering false wave pauses.
+        ctx.now = t0 + Duration::from_secs(4);
+        let _ = engine.feed(PresenceSignal::UserActivity, &policy, ctx);
+        ctx.now += Duration::from_millis(100);
+        let _ = engine.feed(PresenceSignal::Vcnl4200Raw(460), &policy, ctx);
+        ctx.now += Duration::from_millis(180);
+        let blocked_touch_wave = engine.feed(PresenceSignal::Vcnl4200Raw(100), &policy, ctx);
+        assert!(!blocked_touch_wave.contains(&PresenceAction::ToggleMediaPause));
+
+        // (c) Once both suppression windows expire, a stationary wave still pauses media cleanly.
+        ctx.now = t0 + Duration::from_secs(8);
+        let _ = engine.feed(PresenceSignal::Vcnl4200Raw(460), &policy, ctx);
+        ctx.now += Duration::from_millis(180);
+        let clean_wave = engine.feed(PresenceSignal::Vcnl4200Raw(100), &policy, ctx);
+        assert!(clean_wave.contains(&PresenceAction::ToggleMediaPause));
     }
 }

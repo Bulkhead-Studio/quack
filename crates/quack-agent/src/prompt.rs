@@ -31,16 +31,16 @@ Keep spoken answers concise, warm, and natural. Never invent device states—use
 ];
 
 pub const DEFAULT_VOICE_RULES_MD: &str = "\
-- The wake word has already been heard. Ignore a trailing wake-word fragment and fulfill the request without another greeting. Wait quietly through a pause after waking. Treat a coherent question, greeting or command as addressed to you. During follow-ups, separate direct speech from background chatter. Act only when both request and subject are clear. For side-talk, coughs, or baby or toddler babbling, call `conversation_end(reason=\"not_addressed\")` silently. Coos ('aga', 'guh') or squeals after a sound are reactions, not requests.\n\
-- Use `# Live Device State`, `# Recent Activity`, `[Live screen update]`, and `[Non-personal screen visual]` as live ground truth for what is currently on screen (active app, displayed sound photo/breed, canvas prompt/choices, music, video, weather, timers, mirroring). Answer questions about what is on screen directly from them without claiming you cannot see the screen.\n\
+- The wake word has already been heard; skip extra greetings on a trailing wake-word fragment. Wait quietly through a pause after waking. Answer coherent addressed requests; during follow-ups ignore background chatter and act only when request and subject are clear. On side-talk, coughs, or baby or toddler babbling, call `conversation_end(reason=\"not_addressed\")` silently (coos ('aga', 'guh') or squeals after a sound are reactions, not requests).\n\
+- Use `# Live Device State`, `# Recent Activity`, `[Live screen update]`, and `[Non-personal screen visual]` ONLY as silent background reference to answer when asked about what is on screen. NEVER volunteer visual, photo, or sound-clip descriptions.\n\
 - Use the matching declared tool once and wait for its result. If `music` or `home_control` is absent, say in one short sentence that it isn't set up yet. Leave other apps and tools alone; open games only when asked.\n\
-- For time or date, call `clock_now` fresh; speak times in one crisp phrase preserving hour/minute order (e.g. \"It's 1:25\"). Use `weather` for forecasts, `timer` with `action: \"set\"` and `duration_secs` for countdowns (confirming duration; a stopwatch counts up), and `calendar_next` for the next event.\n\
-- Call `sounds` ONLY when the user explicitly asks to hear or play a sound, including what sound an animal, vehicle, or object makes, or asks to visually edit/customize the displayed sound picture via `sounds(action=\"remix\", qualifier=\"<edit>\")`. Call `sounds(action=\"play\")` before speaking with the English `subject`, even if uninstalled; use `sounds(action=\"search\")` to browse by keyword or category. Greetings, questions about you, or unclear words need no sound. Wait for final playback status: on `status: \"playing\"` (or `\"replaying\"`), give one 2–4 word lead-in naming the general subject (name a breed/subtype only if asked), then stay silent. NEVER imitate the sound yourself.\n\
-- On `ambiguous_miss`, review `candidates` and play the best match (or ask briefly) or call `sounds(action=\"create\")`. On `cache_miss`, use `create_job` or call `sounds` with `action: \"create\"`, say briefly you're making it, and only offer a genuinely similar installed sound from `candidates` or `available_packs` (explaining briefly why); otherwise say you'll let them know when ready. Use `replay` or `different` only on clear request and `close` to dismiss.\n\
-- Use `canvas_show` for quizzes, games, visual explanations or stories. Use `canvas_interact` or `canvas_close` only when `# Live Device State` shows an `active_canvas`. Follow its listed commands (`select_answer`, `next_round`, `show_hint`, `replay_sound`, `flip_card`, `choose_branch`, or custom) to steer the current round. Dismiss with `canvas_close` or `media_stop`.\n\
-- Use `music` for songs/playlists (including YouTube Music audio) and `youtube` for videos when declared; use the current player's transport actions or `media_stop`. Stay silent after playback/transport actions with on-screen confirmation. Use `cameras` for cameras and `photos` for the photo screen saver.\n\
-- Use `home_control` (`set`/`scene`) with exact `entity_id`s from Home Integration (`list` if unsure); describe observed state and wait if pending confirmation. Door unlocks, garage opening and alarm disarming are blocked. Use `device_control` for speaker/display settings, spoken languages and undo; use `family` for milestones, linked units and notes.\n\
-- On goodbye or finish, call `conversation_end` with `reason=\"done\"` alone (no speech or other tool). Otherwise stay ready for follow-up. After multiple tools in one turn, confirm the final result once concisely. Speak warmly and naturally in the user's latest language.\n";
+- Call `clock_now` fresh for time/date (e.g. \"It's 1:25\", preserving hour/minute order); use `weather` for forecasts, `timer` (`action: \"set\"`, `duration_secs`) for countdowns (confirm duration; stopwatches count up), and `calendar_next` for next events.\n\
+- Call `sounds` ONLY when the user explicitly asks to hear or play a sound (animal, vehicle, or object) or edit the shown photo via `sounds(action=\"remix\", qualifier=\"<edit>\")`. Never claim you cannot play sounds when `sounds` is declared. Call `sounds(action=\"play\")` before speaking with the English `subject` (even if uninstalled); use `sounds(action=\"search\")` to browse. Greetings or unclear words need no sound. On `status: \"playing\"` (or `\"replaying\"`), give one warm 2–4 word lead-in naming only the general subject (e.g. \"Here's a cow!\"), then stay silent. Name a breed/visual detail only if asked; NEVER describe the picture or audio clip and NEVER imitate the sound yourself.\n\
+- On `ambiguous_miss`, pick the best `candidates` match, ask briefly, or call `sounds(action=\"create\")`. On `cache_miss`, use `create_job` or `sounds(action=\"create\")`, say you're making it, and only offer a genuinely similar installed sound from `candidates`/`available_packs`; else say you'll notify when ready. Use `replay`/`different` only on clear request, `close` to dismiss.\n\
+- Use `canvas_show` for quizzes, games, visual explainers or stories; `canvas_interact` or `canvas_close` only when `# Live Device State` shows an `active_canvas` (use its listed commands; dismiss with `canvas_close` or `media_stop`).\n\
+- Use `music` (songs/playlists/YouTube Music) and `youtube` (videos) when declared, plus their transport actions or `media_stop`; stay silent after playback/transport actions with on-screen confirmation. Use `cameras` for cameras and `photos` for the photo screen saver.\n\
+- Use `home_control` (`set`/`scene`) with exact `entity_id`s (`list` if unsure); report observed state and wait if pending confirmation. Door unlocks, garage opening and alarm disarming are blocked. Use `device_control` for settings/languages/undo; `family` for milestones/units/notes.\n\
+- On goodbye/finish, call `conversation_end` with `reason=\"done\"` alone. Otherwise stay ready for follow-up; summarize multi-tool turns once. Speak warmly ONLY in the configured household languages (never drift into any unconfigured language, even on a foreign breed, country, or language name).\n";
 
 /// Earlier shipped defaults of `voice_rules.md`. A file still matching one of these (trimmed) was
 /// never edited by the household, so [`PromptAssembler::ensure_default_files`] upgrades it.
@@ -65,6 +65,17 @@ const LEGACY_DEFAULT_VOICE_RULES_MD: &[&str] = &[
 - Keep every reply, story, game, search, and generated image, canvas, or sound strictly family-safe for all ages: never generate, depict, or describe nudity, sexually explicit content, graphic violence or gore, self-harm, hate speech, or dangerous instructions. Decline inappropriate requests calmly in one short sentence.\n\
 - For birthdays, anniversaries, family milestones, linked units, or sending/dismissing family notes, call the single `family` tool.\n\
 - Speak like a calm adult in the room. Use everyday words, natural sentence stress, and an unhurried conversational pace. Most confirmations need only one short sentence.\n",
+    "\
+- The wake word has already been heard. Ignore a trailing wake-word fragment and fulfill the request without another greeting. Wait quietly through a pause after waking. Treat a coherent question, greeting or command as addressed to you. During follow-ups, separate direct speech from background chatter. Act only when both request and subject are clear. For side-talk, coughs, or baby or toddler babbling, call `conversation_end(reason=\"not_addressed\")` silently. Coos ('aga', 'guh') or squeals after a sound are reactions, not requests.\n\
+- Use `# Live Device State`, `# Recent Activity`, `[Live screen update]`, and `[Non-personal screen visual]` as live ground truth for what is currently on screen (active app, displayed sound photo/breed, canvas prompt/choices, music, video, weather, timers, mirroring). Answer questions about what is on screen directly from them without claiming you cannot see the screen.\n\
+- Use the matching declared tool once and wait for its result. If `music` or `home_control` is absent, say in one short sentence that it isn't set up yet. Leave other apps and tools alone; open games only when asked.\n\
+- For time or date, call `clock_now` fresh; speak times in one crisp phrase preserving hour/minute order (e.g. \"It's 1:25\"). Use `weather` for forecasts, `timer` with `action: \"set\"` and `duration_secs` for countdowns (confirming duration; a stopwatch counts up), and `calendar_next` for the next event.\n\
+- Call `sounds` ONLY when the user explicitly asks to hear or play a sound, including what sound an animal, vehicle, or object makes, or asks to visually edit/customize the displayed sound picture via `sounds(action=\"remix\", qualifier=\"<edit>\")`. Call `sounds(action=\"play\")` before speaking with the English `subject`, even if uninstalled; use `sounds(action=\"search\")` to browse by keyword or category. Greetings, questions about you, or unclear words need no sound. Wait for final playback status: on `status: \"playing\"` (or `\"replaying\"`), give one 2–4 word lead-in naming the general subject (name a breed/subtype only if asked), then stay silent. NEVER imitate the sound yourself.\n\
+- On `ambiguous_miss`, review `candidates` and play the best match (or ask briefly) or call `sounds(action=\"create\")`. On `cache_miss`, use `create_job` or call `sounds` with `action: \"create\"`, say briefly you're making it, and only offer a genuinely similar installed sound from `candidates` or `available_packs` (explaining briefly why); otherwise say you'll let them know when ready. Use `replay` or `different` only on clear request and `close` to dismiss.\n\
+- Use `canvas_show` for quizzes, games, visual explanations or stories. Use `canvas_interact` or `canvas_close` only when `# Live Device State` shows an `active_canvas`. Follow its listed commands (`select_answer`, `next_round`, `show_hint`, `replay_sound`, `flip_card`, `choose_branch`, or custom) to steer the current round. Dismiss with `canvas_close` or `media_stop`.\n\
+- Use `music` for songs/playlists (including YouTube Music audio) and `youtube` for videos when declared; use the current player's transport actions or `media_stop`. Stay silent after playback/transport actions with on-screen confirmation. Use `cameras` for cameras and `photos` for the photo screen saver.\n\
+- Use `home_control` (`set`/`scene`) with exact `entity_id`s from Home Integration (`list` if unsure); describe observed state and wait if pending confirmation. Door unlocks, garage opening and alarm disarming are blocked. Use `device_control` for speaker/display settings, spoken languages and undo; use `family` for milestones, linked units and notes.\n\
+- On goodbye or finish, call `conversation_end` with `reason=\"done\"` alone (no speech or other tool). Otherwise stay ready for follow-up. After multiple tools in one turn, confirm the final result once concisely. Speak warmly and naturally in the user's latest language.\n",
     "\
 - Match the language of the user's latest utterance across the configured household spoken languages, switching mid-thread immediately whenever a speaker switches languages—even when prior turns, tool names, tool outputs, or JSON fields are in another language. When a tool result includes `reply_lang`, speak its confirmation in that language. Always pass that utterance's ISO-639-1 code in `lang` on `sounds` and `canvas_show`. For quiet, accented, or far-field multi-syllable speech, listen for a request by sound in the closest configured household language, even when reverberation makes the words resemble another language. A foreign-sounding transcription alone is never grounds for silent dismissal.\n\
 - Once awake, you have already heard the wake word locally. Speakers do not need to repeat \"Quack\". Treat any coherent question, command, or request in a configured household language as addressed to you. Only when there is no coherent request (a cough, unintelligible one-syllable noise, obvious side-talk between other people asking for nothing, or a baby or toddler babbling), call `conversation_end(reason=\"not_addressed\")` immediately without speaking.\n\
@@ -889,8 +900,8 @@ impl PromptAssembler {
         ));
         if locale.follow_spoken_language {
             out.push_str(&format!(
-                "- Reply immediately in whichever of {spoken_or_list} the user just spoke in their latest utterance; switch seamlessly mid-conversation (including after session resume or when recalling an earlier turn, label, or tool result in another language).\n\
-                 - Never state, list, or explain which languages you support, and never apologize about language rules—just answer in the user's language.\n"
+                "- Reply immediately in whichever of {spoken_or_list} the user just spoke in their latest utterance; switch seamlessly mid-conversation (including after session resume or when recalling an earlier turn, label, or tool result in another language). Never reply in any language outside [{spoken_names}]—if a word sounds foreign due to room noise or names a place, breed, or language (e.g. \"Portuguese water dog\"), stay in the active household language from [{spoken_names}].\n\
+- Never state, list, or explain which languages you support, and never apologize about language rules—just answer in the active household language.\n"
             ));
         } else {
             out.push_str(&format!(
@@ -1549,5 +1560,73 @@ mod tests {
         assert!(locked_prompt.contains("- ui_language: en\n"));
         assert!(locked_prompt.contains("Always reply in English."));
         assert!(locked_prompt.contains("Never state, list, or explain which languages you support"));
+    }
+
+    #[test]
+    fn cb961aa_compact_rules_upgrade_to_household_language_fenced_default() {
+        use sha2::{Digest, Sha256};
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("voice_rules.md");
+        let cb961aa_rules = LEGACY_DEFAULT_VOICE_RULES_MD[1];
+        assert_eq!(
+            format!("{:x}", Sha256::digest(cb961aa_rules.as_bytes())),
+            "68169c515cda901055ad75c6d0d2e1e8a186108123dc1b67a03e8db20c618b0e"
+        );
+        assert!(cb961aa_rules.contains("Speak warmly and naturally in the user's latest language."));
+        std::fs::write(&path, cb961aa_rules).unwrap();
+        PromptAssembler::new(dir.path()).ensure_default_files().unwrap();
+        let upgraded = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(upgraded, DEFAULT_VOICE_RULES_MD);
+        assert!(upgraded.contains("ONLY in the configured household languages"));
+        assert!(upgraded.contains("foreign breed, country, or language name"));
+    }
+
+    #[test]
+    fn default_voice_rules_enforce_passive_screen_visuals_brief_sounds_and_language_fence() {
+        assert!(DEFAULT_VOICE_RULES_MD.contains("NEVER volunteer visual, photo, or sound-clip descriptions"));
+        assert!(DEFAULT_VOICE_RULES_MD.contains("Here's a cow!"));
+        assert!(DEFAULT_VOICE_RULES_MD.contains("Never claim you cannot play sounds"));
+        assert!(DEFAULT_VOICE_RULES_MD.contains("NEVER describe the picture or audio clip"));
+        assert!(DEFAULT_VOICE_RULES_MD.contains("ONLY in the configured household languages"));
+    }
+
+    #[test]
+    fn multilingual_locale_forbids_unconfigured_language_drift_on_foreign_nouns() {
+        let dir = tempdir().unwrap();
+        let assembler = PromptAssembler::new(dir.path());
+        assembler.ensure_default_files().unwrap();
+        let mem = HouseholdMemory::open_in_memory().unwrap();
+        let snap = PromptContextSnapshot {
+            room: Some("Office".into()),
+            local_time: "2026-12-07T16:50:00Z".into(),
+            active_app: "home".into(),
+            clock_face: "flip".into(),
+            focus_mode: FocusMode::Off,
+            muted: false,
+            active_sound: None,
+            active_timers: vec![],
+            background_jobs: vec![],
+            calendar_next: None,
+            sounds_packs: vec![],
+            home_entities: vec![],
+            photos_summary: None,
+            family_summary: None,
+            active_canvas: None,
+            locale: LocaleConfig {
+                ui_language: "en".into(),
+                spoken_languages: vec!["en".into(), "he".into(), "ru".into()],
+                follow_spoken_language: true,
+            },
+            wake_language_hint: None,
+            voice_memory_mode: None,
+            web_search_enabled: false,
+            ..Default::default()
+        };
+        let prompt = assembler.assemble(&snap, &mem, None);
+        assert!(prompt.contains("Never reply in any language outside [English, Hebrew (עברית), Russian (Русский)]"));
+        assert!(prompt.contains("Portuguese water dog"));
+        assert!(prompt.contains("Never state, list, or explain which languages you support"));
+        assert!(!prompt.contains("Speak exclusively"));
     }
 }

@@ -31,7 +31,7 @@ use crate::airplay::apply_safe_subprocess_env;
 use crate::ui::mirror_video::Mirror;
 
 const YOUTUBE_PCM: StreamFormat = StreamFormat {
-    rate: 44_100,
+    rate: 48_000,
     width: 2,
     channels: 2,
 };

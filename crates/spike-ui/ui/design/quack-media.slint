@@ -825,16 +825,37 @@ export component QuackYouTubeApp inherits Rectangle {
         }
     }
 
-    // ---- Playback stage: Landscape (16:9 full-bleed + auto-hiding 4s HUD + double-tap seek) ----
+    // ---- Playback stage: Aspect-preserving (16:9 contain + auto-hiding 4s HUD + double-tap seek) ----
     if root.playing: Rectangle {
         width: parent.width;
         height: parent.height;
         background: #000000;
         clip: true;
 
-        QuackPhotoCard {
-            source: root.frame; radius: 0px; still: root.still;
-            focal-y: 0.32; cinema-vignette: true; show-scrim: root.hud-shown;
+        if root.frame.width > 0 && root.frame.height > 0: Image {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            source: root.frame;
+            image-fit: contain;
+            opacity: Theme.is-night ? 0.42 : 1.0;
+        }
+
+        if root.hud-shown: Rectangle {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            background: @linear-gradient(
+                180deg,
+                Theme.cinema-scrim-top 0%,
+                Theme.cinema-scrim-top-mid 18%,
+                Theme.photo-scrim-clear 36%,
+                Theme.photo-scrim-clear 60%,
+                Theme.photo-scrim-84 84%,
+                Theme.cinema-scrim-bottom 100%
+            );
         }
 
         // Video stage single-tap (center toggles HUD immediately) & double-tap (left/right 35% seek +/-10s).

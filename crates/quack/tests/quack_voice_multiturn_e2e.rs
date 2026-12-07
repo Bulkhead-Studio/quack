@@ -1029,3 +1029,251 @@ fn delayed_speech_after_terminal_silent_ack_never_reaches_the_mix() {
     assert!(!app.ui.screen.get_answer().contains("Stale reply"));
     assert!(app.pcm.iter().all(|s| *s == 0));
 }
+
+#[test]
+fn sounds_play_strips_take_subtitle_and_defers_screen_eye_until_after_leadin() {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+    use quack::core::{CoreEvent, UiEvent};
+    use quack_agent::state::{SoundImage, SoundPackEntry, SoundTake};
+    use quack_agent::voice::VoiceSession;
+
+    #[derive(Debug, Clone)]
+    enum WireRecord {
+        SilentContext(String),
+        ScreenFrame(String),
+        ToolResponse { name: String, response: Value },
+    }
+
+    struct RecordingVoiceSession {
+        events_tx: tokio::sync::mpsc::UnboundedSender<VoiceEvent>,
+        events_rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<VoiceEvent>>,
+        records: Mutex<Vec<WireRecord>>,
+        closed: std::sync::atomic::AtomicBool,
+    }
+
+    impl RecordingVoiceSession {
+        fn new() -> Self {
+            let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
+            Self {
+                events_tx,
+                events_rx: tokio::sync::Mutex::new(events_rx),
+                records: Mutex::new(Vec::new()),
+                closed: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+        fn push(&self, ev: VoiceEvent) {
+            let _ = self.events_tx.send(ev);
+        }
+        fn records(&self) -> Vec<WireRecord> {
+            self.records.lock().unwrap().clone()
+        }
+        fn closed(&self) -> bool {
+            self.closed.load(std::sync::atomic::Ordering::Acquire)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl VoiceSession for RecordingVoiceSession {
+        fn backend_name(&self) -> &'static str {
+            "recording-e2e"
+        }
+        async fn send_pcm16_16k(&self, _: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+        async fn commit_audio(&self) -> Result<(), String> {
+            Ok(())
+        }
+        async fn send_text(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn send_silent_context(&self, text: &str) -> Result<(), String> {
+            self.records
+                .lock()
+                .unwrap()
+                .push(WireRecord::SilentContext(text.to_string()));
+            Ok(())
+        }
+        async fn send_non_personal_screen_frame(
+            &self,
+            jpeg_bytes: &[u8],
+            caption: &str,
+        ) -> Result<(), String> {
+            assert!(jpeg_bytes.len() <= 65_536 && jpeg_bytes.starts_with(&[0xFF, 0xD8]));
+            self.records
+                .lock()
+                .unwrap()
+                .push(WireRecord::ScreenFrame(caption.to_string()));
+            Ok(())
+        }
+        async fn send_tool_response(
+            &self,
+            _: &str,
+            name: &str,
+            response: Value,
+        ) -> Result<(), String> {
+            self.records.lock().unwrap().push(WireRecord::ToolResponse {
+                name: name.to_string(),
+                response,
+            });
+            Ok(())
+        }
+        async fn interrupt(&self) -> Result<(), String> {
+            Ok(())
+        }
+        async fn next_event(&self, timeout: Duration) -> Result<Option<VoiceEvent>, String> {
+            let mut rx = self.events_rx.lock().await;
+            Ok(tokio::time::timeout(timeout, rx.recv()).await.ok().flatten())
+        }
+        async fn close(&self) -> Result<(), String> {
+            self.closed
+                .store(true, std::sync::atomic::Ordering::Release);
+            Ok(())
+        }
+    }
+
+    let mut app = Appliance::new(false);
+    app.player.set_silent_tap(true, 48_000 * 8);
+
+    // Install a v3.0-shaped Sound Pack (`tractor`) with validated `wikimedia` JPEG + descriptive take subtitle.
+    let pack_dir = app.controller.packs_dir().join("tractor");
+    std::fs::create_dir_all(&pack_dir).unwrap();
+    let visual = pack_dir.join("photo_1.jpg");
+    image::RgbImage::from_pixel(64, 48, image::Rgb([40, 140, 60]))
+        .save(&visual)
+        .unwrap();
+    let wav_path = pack_dir.join("take_1.wav");
+    {
+        let mut wave = hound::WavWriter::create(
+            &wav_path,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 48_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for i in 0..24_000 {
+            let s = if i % 80 < 40 { 16_000i16 } else { -16_000 };
+            wave.write_sample(s).unwrap();
+        }
+        wave.finalize().unwrap();
+    }
+    let mut take = SoundTake::new("tractor-take-1", wav_path.display().to_string());
+    take.labels = BTreeMap::from([("en".into(), "chugging tractor engine idling".into())]);
+    let mut img = SoundImage::new("tractor-img-1", visual.display().to_string());
+    img.variant_label = Some("John Deere".into());
+    img.provenance = Some("wikimedia".into());
+    app.controller.runtime().ctx.sounds.register_pack(SoundPackEntry {
+        id: "tractor".into(),
+        subject: "tractor".into(),
+        title: "Tractor".into(),
+        titles: BTreeMap::from([("en".into(), "Tractor".into())]),
+        category: Some("vehicles".into()),
+        tags: vec!["farm".into()],
+        qualifier: None,
+        generated: false,
+        pinned: true,
+        visual_path: visual.display().to_string(),
+        images: vec![img],
+        takes: vec![take],
+        focal: None,
+    });
+
+    let voice = Arc::new(RecordingVoiceSession::new());
+    app.controller.inject_qa_voice(voice.clone());
+    app.core_tx.send(CoreEvent::Ui(UiEvent::Talk)).unwrap();
+    assert!(app.wait(WAIT, |a| a.snap()["state"] == "listening"));
+    app.settle(Duration::from_millis(350));
+
+    voice.push(VoiceEvent::InputTranscriptComplete(Some(
+        "What sound does a tractor make?".into(),
+    )));
+    voice.push(tool(
+        "t-tractor",
+        "sounds",
+        json!({ "action": "play", "subject": "tractor" }),
+    ));
+    assert!(app.wait(WAIT, |_| {
+        voice
+            .records()
+            .iter()
+            .any(|r| matches!(r, WireRecord::ToolResponse { .. }))
+    }));
+
+    // Provider emits brief 2-4 word lead-in and finishes turn.
+    voice.push(VoiceEvent::OutputTranscript("Here's a tractor!".into()));
+    let lead_pcm = (0..2_400)
+        .flat_map(|i| (if i % 100 < 50 { 6_000i16 } else { -6_000 }).to_le_bytes())
+        .collect();
+    voice.push(VoiceEvent::AudioPcm24k(lead_pcm));
+    voice.push(VoiceEvent::TurnComplete);
+
+    // Wait until lead-in completes, sound starts playing, and post-lead-in Screen Eyes flushes.
+    assert!(
+        app.wait(WAIT, |a| {
+            a.snap()["sound_playing"] == true
+                && voice.records().iter().any(|r| {
+                    matches!(r, WireRecord::ScreenFrame(cap) if cap.contains("Tractor"))
+                })
+        }),
+        "expected deferred Screen Eyes after lead-in; records={:?}",
+        voice.records()
+    );
+
+    voice.push(tool("t-end", "conversation_end", json!({ "reason": "done" })));
+    assert!(app.wait(WAIT, |_| voice.closed()));
+
+    let records = voice.records();
+    let tool_idx = records
+        .iter()
+        .position(|r| matches!(r, WireRecord::ToolResponse { name, .. } if name == "sounds"))
+        .expect("sounds tool response index");
+    let WireRecord::ToolResponse { response, .. } = &records[tool_idx] else {
+        unreachable!();
+    };
+    assert_eq!(response["status"], "playing");
+    assert_eq!(response["presentation"]["title"], "Tractor");
+    let pres = response["presentation"].as_object().unwrap();
+    assert!(
+        !pres.contains_key("subtitle")
+            && !pres.contains_key("variant_label")
+            && !pres.contains_key("visual_path")
+            && !pres.contains_key("audio_path"),
+        "sounds.play toolResponse leaked subtitle/variant_label/paths: {response}"
+    );
+
+    // Neither ScreenFrame nor Tractor SilentContext may appear before `tool_idx`.
+    for (idx, rec) in records.iter().take(tool_idx).enumerate() {
+        match rec {
+            WireRecord::ScreenFrame(cap) => {
+                panic!("ScreenFrame arrived before/during sounds.play toolResponse at {idx}: {cap}");
+            }
+            WireRecord::SilentContext(txt) if txt.contains("Tractor") => {
+                panic!("Tractor SilentContext arrived before sounds.play toolResponse at {idx}: {txt}");
+            }
+            _ => {}
+        }
+    }
+
+    // Both Tractor SilentContext (with variant=John Deere) and ScreenFrame must arrive AFTER `tool_idx`.
+    let has_post_ctx = records[tool_idx + 1..].iter().any(|r| {
+        matches!(
+            r,
+            WireRecord::SilentContext(txt)
+                if txt.contains("sound=Tractor") && txt.contains("variant=John Deere")
+        )
+    });
+    let has_post_eye = records[tool_idx + 1..].iter().any(|r| {
+        matches!(
+            r,
+            WireRecord::ScreenFrame(cap)
+                if cap.contains("Sound Pack Tractor") && cap.contains("John Deere")
+        )
+    });
+    assert!(
+        has_post_ctx && has_post_eye,
+        "post-lead-in silent context ({has_post_ctx}) and Screen Eyes ({has_post_eye}) must both arrive for visual follow-up Q&A; records={records:?}"
+    );
+}
