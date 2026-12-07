@@ -4755,10 +4755,11 @@ fn closed_loop_positive_wake_over_active_music_and_ducking() {
     .expect("spawn wake_thread");
     let mut wake_tx_opt = Some(wake_tx);
 
-    // 1. Start active -14 dBFS multi-harmonic music on AudioRail::Media and warm AEC3 for 1.5 s.
+    // 1. Start active -14 dBFS multi-harmonic music on AudioRail::Media and warm AEC3 for 2.5 s
+    //    (past `COLD_CONVERGENCE_TOTAL_FRAMES_10MS = 135` non-tonal 10 ms frames on chordal music).
     app.start_background_music(-14.0);
     app.core.tick_timers();
-    for tick in 0..75usize {
+    for tick in 0..125usize {
         tick_20ms_realtime(&mut app, &[], Some(&monitor), wake_tx_opt.as_ref(), None);
         if tick % 25 == 0 {
             app.core.tick_timers();

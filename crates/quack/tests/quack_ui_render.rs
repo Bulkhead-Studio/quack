@@ -2625,6 +2625,9 @@ fn lane_b_weather_overview_and_daily_view_both_orientations() {
             let button = PointerEventButton::Left;
             w.window().dispatch_event(WindowEvent::PointerMoved { position });
             w.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+            // Flickable holds PointerPressed briefly (~100 ms) to disambiguate drags from holds.
+            std::thread::sleep(Duration::from_millis(120));
+            slint::platform::update_timers_and_animations();
             let pressed = w.window().take_snapshot().expect("pressed hour");
             assert!(
                 count_diff(&idle, &pressed, 4) > 100,

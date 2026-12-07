@@ -902,6 +902,11 @@ impl QuackUiDriver {
 
 impl Drop for QuackUiDriver {
     fn drop(&mut self) {
+        // Close bounded/oneshot receivers before `controller` (and its Tokio runtime) drops,
+        // otherwise `spawn_blocking(stream_sound_thumbnails)` can block forever in `blocking_send`.
+        self.asset_rx = None;
+        self.music_cover_rx = None;
+        self.music_lyrics_rx = None;
         #[cfg(target_os = "linux")]
         drop(self.camera_wall.take());
     }

@@ -7644,7 +7644,8 @@ mod tests {
         let stream = core.d.player.open_voice_stream(audio::StreamFormat {
             rate: 48_000, width: 2, channels: 1,
         });
-        stream.push(&8000i16.to_le_bytes().repeat(960)).unwrap();
+        // Push > 50 ms (2,400 frames at 48 kHz) so the voice stream clears its prebuffer.
+        stream.push(&8000i16.to_le_bytes().repeat(2_880)).unwrap();
         core.d.player.render_frames(480, 1);
         assert!(core.d.player.voice_output_rms_dbfs() > -40.0);
         let samples: Arc<[i16]> = vec![100i16; 320].into();

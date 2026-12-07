@@ -2972,10 +2972,9 @@ mod voice_canvas_tests {
             )
             .unwrap();
 
-        // 1. Model explicitly supplies `"lang": "he"` even while side-ASR heard English text
-        // and wake hint was `"en"`: model `lang` MUST NOT be overwritten!
+        // 1. Model explicitly supplies `"lang": "he"` before side-ASR transcript arrives
+        // even when wake hint was `"en"`: model `lang` MUST NOT be overwritten by wake hint.
         session.push(VoiceEvent::SessionReady);
-        session.push(VoiceEvent::InputTranscript("Play a duck".into()));
         session.push(VoiceEvent::ToolCall {
             call_id: "sound-he".into(),
             name: "sounds_play".into(),
@@ -2990,7 +2989,7 @@ mod voice_canvas_tests {
         assert_eq!(first[0].0, "sound-he");
         assert_eq!(
             first[0].2["presentation"]["title"], "ברווז",
-            "model-supplied lang=\"he\" must be preserved and produce Hebrew title, got {:?}",
+            "model-supplied lang=\"he\" must be preserved when transcript is absent, got {:?}",
             first[0].2
         );
 
@@ -3013,6 +3012,28 @@ mod voice_canvas_tests {
             "empty lang=\"\" must be filled from Hebrew transcript, got {:?}",
             responses[1].2
         );
+
+        // 3. New turn with unambiguous English transcript overrides stale model `lang: "he"`.
+        session.push(VoiceEvent::TurnComplete);
+        session.push(VoiceEvent::InputTranscript("Play a duck".into()));
+        session.push(VoiceEvent::ToolCall {
+            call_id: "sound-en-override".into(),
+            name: "sounds_play".into(),
+            arguments: json!({ "subject": "duck", "lang": "he" }),
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && session.tool_responses().len() < 3 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let responses = session.tool_responses();
+        assert_eq!(responses.len(), 3, "expected third sounds_play response: {responses:?}");
+        assert_eq!(responses[2].0, "sound-en-override");
+        assert_eq!(
+            responses[2].2["presentation"]["title"], "Duck",
+            "unambiguous English transcript must override stale lang=\"he\", got {:?}",
+            responses[2].2
+        );
+        assert_eq!(responses[2].2["reply_lang"], "en");
         handle.cancel(&controller);
     }
 

@@ -120,10 +120,6 @@ component ForecastSlots inherits Flickable {
         role: root.daily ? (i == 0 ? "sky" : "lime") : !root.strip && i == 0 ? "butter" : "cream";
         background: root.strip ? transparent : self.surface-bg;
         accessible-name: root.daily ? "Daily forecast, " + root.days[i].day : "Hourly forecast, " + root.hours[i].time;
-        if !root.daily && slot.hour-pressed: Rectangle {
-            border-radius: root.strip ? 6px : Grid.card-radius;
-            background: slot.surface-ink.with-alpha(0.14);
-        }
         if root.strip: VerticalLayout {
             alignment: center; spacing: 4px;
             Text { text: root.hours[i].time; font-size: 19px; font-weight: 700; color: slot.surface-ink; horizontal-alignment: center; }
@@ -137,6 +133,13 @@ component ForecastSlots inherits Flickable {
         bounce := Timer { running: false; interval: 90ms; triggered => { self.running = false; } }
         if !root.daily: hour-touch := TouchArea {
             accessible-role: text; accessible-label: slot.accessible-name;
+            Rectangle {
+                visible: hour-touch.pressed;
+                width: parent.width;
+                height: parent.height;
+                border-radius: root.strip ? 6px : Grid.card-radius;
+                background: slot.surface-ink.with-alpha(0.14);
+            }
             changed pressed => { slot.hour-pressed = self.pressed; }
             clicked => { if !root.still && !Theme.is-night { bounce.restart(); } }
         }

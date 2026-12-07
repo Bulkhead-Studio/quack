@@ -412,6 +412,13 @@ fn cold_sounds_open_projects_six_native_thumbnails_in_first_frame() {
     let _guard = APPLIANCE.lock().unwrap_or_else(|e| e.into_inner());
     let mut f = Fixture::new();
     let art = f.controller.packs_dir().join("airplane/visual.png");
+    for pack in f.controller.runtime().ctx.sounds.list_packs() {
+        let dir = f.controller.packs_dir().join(&pack.id);
+        std::fs::create_dir_all(&dir).unwrap();
+        if !dir.join("thumb.png").exists() && !dir.join("visual.png").exists() {
+            std::fs::copy(&art, dir.join("thumb.png")).unwrap();
+        }
+    }
     for n in 0..7 {
         let id = format!("cold-fixture-{n}");
         f.controller.runtime().ctx.sounds.register_pack(SoundPackEntry {

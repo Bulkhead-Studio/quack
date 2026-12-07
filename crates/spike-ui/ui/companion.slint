@@ -1266,7 +1266,7 @@ export component CompanionWindow inherits Window {
     property <float> voice-reveal: root.full-voice ? 1 : 0;
     animate voice-reveal { duration: root.quiet-motion ? 0ms : Motion.page-push-ms; easing: ease-out; }
     property <bool> show-home-receipt: !root.receipt-hidden && !root.voice-turn-suppressed && root.voice-tool-text != "" && !root.conversation;
-    property <bool> receipt-hidden;
+    in-out property <bool> receipt-hidden: false;
     changed voice-tool-text => { root.receipt-hidden = false; }
     Timer {
         running: root.show-home-receipt && root.home-receipt-surface && !root.conversation;
