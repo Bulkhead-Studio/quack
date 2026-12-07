@@ -31,6 +31,7 @@ mod player;
 pub mod probe;
 mod recorder;
 mod resample;
+pub mod spatial;
 mod stats;
 pub mod ultrasonic;
 pub mod vad;
@@ -41,7 +42,10 @@ pub use ambient::{AmbientKind, AmbientSynth, GaplessLoopClip};
 pub use apm::{
     AEC_FRAME_SAMPLES, AEC_REVERB_TAIL_MS, Aec3, AecRefBus, AecStats, Agc, Decimator48To16,
 };
-pub use beamform::{DualMicBeamformer, MicArrayHealth};
+pub use beamform::{
+    DualMicBeamformer, DualMicSpatialProcessor, MicArrayHealth, SPATIAL_LATENCY_SAMPLES,
+    SpatialConfig, SpatialTelemetry,
+};
 pub use mixer::{AudioRail, TapStats};
 pub use player::{Clip, Player, Stream, StreamFormat, VOICE_STREAM_MAX_QUEUED};
 pub use recorder::Recorder;
@@ -54,7 +58,7 @@ pub use vad::{
     NeuralVad, VAD_FRAME_MS, VAD_FRAME_SAMPLES, VAD_SAMPLE_RATE, VadConfig, VadFrameUpdate,
 };
 pub use virtual_room::{
-    Downmixer48To16, VirtualAcousticRoom, VirtualRoomProfile,
+    Downmixer48To16, VirtualAcousticRoom, VirtualRoomProfile, VirtualSpatialKitchen,
     double_talk_correlation_and_retention, downmix_48k_stereo_to_16k_mono, erle_db,
     synth_broadband_jet_16k, synth_speech_band_16k,
 };
@@ -221,16 +225,32 @@ pub struct CaptureFrame {
 }
 
 /// Extended capture frame for the wake-word pipeline: carries the standard post-AGC
-/// [`CaptureFrame`] (for pre-roll / uplink handoff) alongside the clean post-beamformer,
-/// post-AEC3, **pre-AGC2** 16 kHz audio and dual-mic directional coherence (`0.0..=1.0`).
+/// [`CaptureFrame`] (for pre-roll / uplink handoff) alongside the clean post-AEC3,
+/// post-spatial-front-end, **pre-AGC2** 16 kHz audio and zero-PII spatial telemetry.
 #[derive(Debug, Clone)]
 pub struct WakeCaptureFrame {
     pub frame: CaptureFrame,
-    /// Post-beamformer, post-AEC3, pre-AGC2 16 kHz mono samples (320 samples = 20 ms).
+    /// Post-AEC3, post-spatial-front-end, pre-AGC2 16 kHz mono samples (320 samples = 20 ms).
     pub pre_agc_samples: Arc<[i16]>,
     pub pre_agc_level: Level,
     /// Band-limited GCC-PHAT inter-mic directional coherence (`0.0..=1.0`).
     pub coherence: f32,
+    /// Smoothed sub-sample inter-mic TDOA lag in 16 kHz samples (`-8.0..=+8.0`).
+    pub tdoa_samples: f32,
+    /// Estimated broadband MVDR directional noise suppression over DAS in dB (`>= 0.0`).
+    pub mvdr_suppression_db: f32,
+    /// Optional lock-free feedback flag shared with the capture thread's spatial front-end so
+    /// wake-thread VAD (`WakeVadGate` / `MicMode::Stream`) can freeze MVDR covariance updates.
+    pub speech_gate: Option<Arc<AtomicBool>>,
+}
+
+impl WakeCaptureFrame {
+    /// Updates the capture spatial front-end's speech-freeze gate (no-op when unbound).
+    pub fn set_speech_active(&self, active: bool) {
+        if let Some(gate) = &self.speech_gate {
+            gate.store(active, Ordering::Release);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -306,7 +326,14 @@ impl Audio {
             None
         };
         let aec_proc = if cfg.aec {
-            Some(apm::Aec3::new(CAPTURE_RATE)?)
+            let aec_l = apm::Aec3::new(CAPTURE_RATE)?;
+            let aec_r = if cfg.capture_channels == 2 && cfg.capture_channel == ChannelPick::Beamform
+            {
+                Some(apm::Aec3::new(CAPTURE_RATE)?)
+            } else {
+                None
+            };
+            Some((aec_l, aec_r))
         } else {
             None
         };
@@ -359,7 +386,7 @@ impl Audio {
             let ccfg = capture::CapThreadCfg {
                 pick: cfg.capture_channel,
                 agc,
-                aec: aec_proc.zip(aec_bus),
+                aec: aec_proc.zip(aec_bus).map(|((l, r), b)| (l, r, b)),
                 ultrasonic: ultrasonic_shared.clone(),
                 realtime_prio: cfg.realtime,
             };
@@ -440,9 +467,21 @@ impl Audio {
     }
 
     /// Subscribes to [`WakeCaptureFrame`]s carrying both the standard post-AGC [`CaptureFrame`]
-    /// and the clean post-AEC3 pre-AGC2 samples + dual-mic directional coherence.
+    /// and the clean post-AEC3 pre-AGC2 samples + zero-PII spatial telemetry.
     pub fn subscribe_wake(&self, capacity_frames: usize) -> Receiver<WakeCaptureFrame> {
         self.capture.subscribe_wake(capacity_frames.max(1))
+    }
+
+    /// Notifies the capture spatial front-end whether household speech is currently active
+    /// (e.g. from `WakeVadGate` or `MicMode::Stream`) so MVDR noise-covariance adaptation freezes
+    /// immediately and triggers 80 ms pre-onset rollback.
+    pub fn set_wake_speech_active(&self, active: bool) {
+        self.capture.set_wake_speech_active(active);
+    }
+
+    /// Lock-free handle to the capture spatial front-end's speech-freeze gate.
+    pub fn wake_speech_active_flag(&self) -> Arc<AtomicBool> {
+        self.capture.wake_speech_active_flag()
     }
 
     pub fn recorder(&self) -> Option<Recorder> {

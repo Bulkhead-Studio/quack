@@ -94,14 +94,27 @@ impl Decimator48To16 {
         Self { kind }
     }
 
-    /// Decimates channel 0 of interleaved `i16` playback frames into normalized `[-1.0, 1.0]`
+    /// Decimates channel 0 of interleaved `i16` frames into normalized `[-1.0, 1.0]`
     /// 16 kHz mono `f32` samples appended to `out`.
     pub fn push_interleaved(&mut self, interleaved: &[i16], channels: usize, out: &mut Vec<f32>) {
+        self.push_interleaved_channel(interleaved, channels, 0, out);
+    }
+
+    /// Decimates `channel_idx` of interleaved `i16` frames into normalized `[-1.0, 1.0]`
+    /// 16 kHz mono `f32` samples appended to `out`.
+    pub fn push_interleaved_channel(
+        &mut self,
+        interleaved: &[i16],
+        channels: usize,
+        channel_idx: usize,
+        out: &mut Vec<f32>,
+    ) {
         let ch = channels.max(1);
+        let idx = channel_idx.min(ch - 1);
         match &mut self.kind {
             DecimatorKind::Fir3x { ring, pos, phase } => {
                 for frame in interleaved.chunks_exact(ch) {
-                    ring[*pos] = frame[0] as f32 / 32768.0;
+                    ring[*pos] = frame[idx] as f32 / 32768.0;
                     *pos = (*pos + 1) % FIR3_TAPS_LEN;
                     *phase += 1;
                     if *phase == 3 {
@@ -118,13 +131,13 @@ impl Decimator48To16 {
                 out.extend(
                     interleaved
                         .chunks_exact(ch)
-                        .map(|frame| frame[0] as f32 / 32768.0),
+                        .map(|frame| frame[idx] as f32 / 32768.0),
                 );
             }
             DecimatorKind::Resampler(rs) => {
                 let mono: Vec<f32> = interleaved
                     .chunks_exact(ch)
-                    .map(|frame| frame[0] as f32 / 32768.0)
+                    .map(|frame| frame[idx] as f32 / 32768.0)
                     .collect();
                 rs.push(&mono);
                 let avail = rs.available();
@@ -133,6 +146,48 @@ impl Decimator48To16 {
                     out.resize(start + avail, 0.0);
                     rs.pop(&mut out[start..]);
                 }
+            }
+        }
+    }
+
+    /// Decimates `channel_idx` of interleaved `i16` frames directly into 16 kHz `i16` samples
+    /// appended to `out` (zero intermediate `Vec<f32>` on the 48->16 kHz FIR path).
+    pub fn push_interleaved_channel_i16(
+        &mut self,
+        interleaved: &[i16],
+        channels: usize,
+        channel_idx: usize,
+        out: &mut Vec<i16>,
+    ) {
+        let ch = channels.max(1);
+        let idx = channel_idx.min(ch - 1);
+        match &mut self.kind {
+            DecimatorKind::Fir3x { ring, pos, phase } => {
+                out.reserve(interleaved.len() / (ch * 3) + 1);
+                for frame in interleaved.chunks_exact(ch) {
+                    ring[*pos] = frame[idx] as f32 / 32768.0;
+                    *pos = (*pos + 1) % FIR3_TAPS_LEN;
+                    *phase += 1;
+                    if *phase == 3 {
+                        *phase = 0;
+                        let mut acc = 0.0f32;
+                        for (k, &w) in FIR3_TAPS.iter().enumerate() {
+                            acc += ring[(*pos + k) % FIR3_TAPS_LEN] * w;
+                        }
+                        out.push((acc * 32768.0).round().clamp(-32768.0, 32767.0) as i16);
+                    }
+                }
+            }
+            DecimatorKind::Passthrough => {
+                out.extend(interleaved.chunks_exact(ch).map(|frame| frame[idx]));
+            }
+            DecimatorKind::Resampler(_) => {
+                let mut tmp = Vec::new();
+                self.push_interleaved_channel(interleaved, channels, channel_idx, &mut tmp);
+                out.extend(
+                    tmp.iter()
+                        .map(|&s| (s * 32768.0).round().clamp(-32768.0, 32767.0) as i16),
+                );
             }
         }
     }
@@ -658,6 +713,34 @@ mod imp {
             }
         }
 
+        /// Runs one 10 ms AEC3 step given a pre-popped far-end reference frame and delay hint.
+        fn process_10ms_ref(
+            &mut self,
+            ref_frame: &[f32; AEC_FRAME_SAMPLES],
+            cap_chunk: &mut [i16],
+            stream_delay_ms: Option<u16>,
+        ) -> Result<(), Error> {
+            self.ref_frame = *ref_frame;
+            self.maybe_update_stream_delay(stream_delay_ms);
+            self.gate_cold_leading_render_noise();
+            self.push_cold_far_hist();
+            self.p
+                .analyze_render_frame([self.ref_frame.as_slice()])
+                .map_err(|e| Error::Device(format!("webrtc aec3 render: {e}")))?;
+            for (f, &s) in self.cap_frame.iter_mut().zip(cap_chunk.iter()) {
+                *f = s as f32 / 32768.0;
+            }
+            self.p
+                .process_capture_frame([self.cap_frame.as_mut_slice()])
+                .map_err(|e| Error::Device(format!("webrtc aec3 capture: {e}")))?;
+            self.suppress_cold_unconverged_echo_leak();
+            for (s, &f) in cap_chunk.iter_mut().zip(self.cap_frame.iter()) {
+                *s = (f * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
+            }
+            self.track_cold_burst_frame()?;
+            Ok(())
+        }
+
         /// Runs AEC3 in place if and only if playback (or its 450 ms reverb tail) is active.
         /// Returns `Ok(true)` when AEC3 processed the frame, `Ok(false)` when bypassed at 0% CPU.
         pub fn process_if_active(
@@ -669,27 +752,63 @@ mod imp {
                 self.finish_cold_burst_on_silence()?;
                 return Ok(false);
             }
+            let mut ref_frame = [0.0f32; AEC_FRAME_SAMPLES];
             for chunk in samples.chunks_exact_mut(AEC_FRAME_SAMPLES) {
-                let delay_ms = bus.pop_render_frame(&mut self.ref_frame);
-                self.maybe_update_stream_delay(Some(delay_ms));
-                self.gate_cold_leading_render_noise();
-                self.push_cold_far_hist();
-                self.p
-                    .analyze_render_frame([self.ref_frame.as_slice()])
-                    .map_err(|e| Error::Device(format!("webrtc aec3 render: {e}")))?;
-                for (f, &s) in self.cap_frame.iter_mut().zip(chunk.iter()) {
-                    *f = s as f32 / 32768.0;
-                }
-                self.p
-                    .process_capture_frame([self.cap_frame.as_mut_slice()])
-                    .map_err(|e| Error::Device(format!("webrtc aec3 capture: {e}")))?;
-                self.suppress_cold_unconverged_echo_leak();
-                for (s, &f) in chunk.iter_mut().zip(self.cap_frame.iter()) {
-                    *s = (f * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
-                }
-                self.track_cold_burst_frame()?;
+                let delay_ms = bus.pop_render_frame(&mut ref_frame);
+                self.process_10ms_ref(&ref_frame, chunk, Some(delay_ms))?;
             }
             Ok(true)
+        }
+
+        /// Runs a stereo pair of playback-gated 16 kHz AEC3 processors (`DMIC1` + `DMIC2`)
+        /// sharing one [`AecRefBus`]: pops each 10 ms render frame **once** and feeds the
+        /// identical reference frame and delay hint to both channels before spatial processing.
+        ///
+        /// Returns `Ok(true)` when AEC3 ran, `Ok(false)` when bypassed at `0%` CPU while silent.
+        pub fn process_stereo_if_active(
+            aec_l: &mut Self,
+            aec_r: &mut Self,
+            left: &mut [i16],
+            right: &mut [i16],
+            bus: &AecRefBus,
+        ) -> Result<bool, Error> {
+            if !bus.is_active() {
+                aec_l.finish_cold_burst_on_silence()?;
+                aec_r.finish_cold_burst_on_silence()?;
+                return Ok(false);
+            }
+            if left.len() != right.len() || left.len() % AEC_FRAME_SAMPLES != 0 {
+                return Err(Error::Unsupported(format!(
+                    "stereo webrtc aec3 expects equal-length multiples of {AEC_FRAME_SAMPLES} samples, got left={} right={}",
+                    left.len(),
+                    right.len()
+                )));
+            }
+            let mut ref_frame = [0.0f32; AEC_FRAME_SAMPLES];
+            for (l_chunk, r_chunk) in left
+                .chunks_exact_mut(AEC_FRAME_SAMPLES)
+                .zip(right.chunks_exact_mut(AEC_FRAME_SAMPLES))
+            {
+                let delay_ms = bus.pop_render_frame(&mut ref_frame);
+                aec_l.process_10ms_ref(&ref_frame, l_chunk, Some(delay_ms))?;
+                aec_r.process_10ms_ref(&ref_frame, r_chunk, Some(delay_ms))?;
+            }
+            Ok(true)
+        }
+
+        /// Directly processes matching 16 kHz stereo capture frames against one far-end render
+        /// stream in place (for offline / in-process dual-mic acoustic harnesses).
+        pub fn process_stereo_frame(
+            aec_l: &mut Self,
+            aec_r: &mut Self,
+            far_end_16k: &[i16],
+            left_16k: &mut [i16],
+            right_16k: &mut [i16],
+            stream_delay_ms: Option<u16>,
+        ) -> Result<(), Error> {
+            aec_l.process_frame(far_end_16k, left_16k, stream_delay_ms)?;
+            aec_r.process_frame(far_end_16k, right_16k, stream_delay_ms)?;
+            Ok(())
         }
 
         /// Directly processes matching 16 kHz mono far-end render and near-end capture frames in
@@ -870,6 +989,27 @@ mod imp {
             _bus: &AecRefBus,
         ) -> Result<bool, Error> {
             match self.0 {}
+        }
+
+        pub fn process_stereo_if_active(
+            aec_l: &mut Self,
+            _aec_r: &mut Self,
+            _left: &mut [i16],
+            _right: &mut [i16],
+            _bus: &AecRefBus,
+        ) -> Result<bool, Error> {
+            match aec_l.0 {}
+        }
+
+        pub fn process_stereo_frame(
+            aec_l: &mut Self,
+            _aec_r: &mut Self,
+            _far_end_16k: &[i16],
+            _left_16k: &mut [i16],
+            _right_16k: &mut [i16],
+            _stream_delay_ms: Option<u16>,
+        ) -> Result<(), Error> {
+            match aec_l.0 {}
         }
 
         pub fn process_frame(

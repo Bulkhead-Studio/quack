@@ -26,16 +26,16 @@ commands:
             mix for N seconds; --cues: an answer stream (22050 Hz, pushed in 2048-byte chunks as
             Home Assistant does) with an 880 Hz beep on top at 1.0 s and 2.5 s, then the wake,
             done and bell cues at 3.5, 4.2 and 4.9 s
-  duplex    [--seconds N] [--agc] [--record DIR] [--cues]
+  duplex    [--seconds N] [--agc] [--aec] [--record DIR] [--cues]
             capture (and play silence, or the cues) for N seconds of audio; prints the capture
-            thread's CPU per second of audio (with --agc: WebRTC AGC2)
+            thread's CPU per second of audio (with --agc: WebRTC AGC2; --aec: WebRTC AEC3)
   levels    --seconds N [--every S]
             microphone RMS/peak per channel (left, right, average) every S seconds (default 1)
 
 backend options (all commands but probe):
   --backend null|file|alsa|cpal       (default null)
   --playback-device D --capture-device D    (alsa: hw:0,0 / hw:0,1)
-  --capture-channels N                (default 2) --channel left|right|average (default left)
+  --capture-channels N                (default 2) --channel left|right|average|beamform (default left)
   --period-ms N                       (default 20)
   --playback-file F --capture-file F  (file backend)
   --no-realtime                       file backend: as fast as possible (deterministic)
@@ -61,6 +61,7 @@ struct Args {
     answer: Option<PathBuf>,
     volume: f32,
     agc: bool,
+    aec: bool,
     record: Option<PathBuf>,
     every: f64,
     device: String,
@@ -92,6 +93,7 @@ fn parse() -> Result<Args, String> {
         answer: None,
         volume: 1.0,
         agc: false,
+        aec: false,
         record: None,
         every: 1.0,
         device: "hw:0,0".into(),
@@ -134,6 +136,7 @@ fn parse() -> Result<Args, String> {
             "--answer" => a.answer = Some(val()?.into()),
             "--volume" => a.volume = num(val()?)? as f32,
             "--agc" => a.agc = true,
+            "--aec" => a.aec = true,
             "--record" => a.record = Some(val()?.into()),
             "--every" => a.every = num(val()?)?,
             "-v" | "--verbose" => a.verbose = true,
@@ -187,7 +190,7 @@ fn config(a: &Args) -> Result<AudioConfig, String> {
         keep_open: a.keep_open,
         idle_close: Duration::from_secs(1),
         agc: a.agc,
-        aec: false,
+        aec: a.aec,
         realtime: a.rt,
         volume: a.volume,
         recorder: a.record.clone().map(|dir| RecorderConfig {

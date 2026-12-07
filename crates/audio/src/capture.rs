@@ -21,6 +21,9 @@ use std::time::{Duration, Instant};
 pub(crate) struct CaptureShared {
     subscribers: Mutex<Vec<SyncSender<CaptureFrame>>>,
     wake_subscribers: Mutex<Vec<SyncSender<WakeCaptureFrame>>>,
+    /// Lock-free speech-activity gate driven by `WakeVadGate` / `MicMode::Stream` (or
+    /// `Audio::set_wake_speech_active`) to freeze MVDR noise-covariance updates on speech.
+    wake_speech_active: Arc<AtomicBool>,
     /// File backend in non-real-time mode: wait (up to 1 s) for room instead of dropping.
     patient: bool,
 }
@@ -30,8 +33,17 @@ impl CaptureShared {
         Self {
             subscribers: Mutex::new(Vec::new()),
             wake_subscribers: Mutex::new(Vec::new()),
+            wake_speech_active: Arc::new(AtomicBool::new(false)),
             patient,
         }
+    }
+
+    pub fn set_wake_speech_active(&self, active: bool) {
+        self.wake_speech_active.store(active, Ordering::Release);
+    }
+
+    pub fn wake_speech_active_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.wake_speech_active)
     }
 
     pub fn subscribe(&self, capacity: usize) -> Receiver<CaptureFrame> {
@@ -170,7 +182,8 @@ impl Injector {
 pub(crate) struct CapThreadCfg {
     pub pick: ChannelPick,
     pub agc: Option<Agc>,
-    pub aec: Option<(Aec3, Arc<AecRefBus>)>,
+    /// `(aec_left, optional aec_right for dual-mic pre-beamform AEC3, shared render ref bus)`.
+    pub aec: Option<(Aec3, Option<Aec3>, Arc<AecRefBus>)>,
     pub ultrasonic: Option<Arc<crate::ultrasonic::UltrasonicShared>>,
     pub realtime_prio: bool,
 }
@@ -251,14 +264,25 @@ fn capture_loop(
     let ch = be.channels();
     let cap_rate = be.sample_rate();
     let mut buf = vec![0i16; be.period_frames() * ch];
-    let mut decimator =
-        (cap_rate != crate::CAPTURE_RATE).then(|| crate::apm::Decimator48To16::new(cap_rate));
-    let mut beamformer = (cfg.pick == ChannelPick::Beamform).then(|| DualMicBeamformer::new(cap_rate));
-    let mut chunks = Rechunker::new(if decimator.is_some() || beamformer.is_some() {
+    let stereo_beamform = ch == 2 && cfg.pick == ChannelPick::Beamform;
+    let mono_beamform = ch == 1 && cfg.pick == ChannelPick::Beamform;
+
+    let mut dec_l = (cap_rate != crate::CAPTURE_RATE)
+        .then(|| crate::apm::Decimator48To16::new(cap_rate));
+    let mut dec_r = (stereo_beamform && cap_rate != crate::CAPTURE_RATE)
+        .then(|| crate::apm::Decimator48To16::new(cap_rate));
+    let mut beamformer = stereo_beamform.then(|| DualMicBeamformer::new(crate::CAPTURE_RATE));
+    let mut mono_dc = mono_beamform.then(|| crate::spatial::DcBlocker::new(crate::CAPTURE_RATE));
+
+    let mut chunks = Rechunker::new(if dec_l.is_some() {
         ChannelPick::Left
     } else {
         cfg.pick
     });
+    let mut acc_l: Vec<i16> = Vec::with_capacity(FRAME_SAMPLES * 4);
+    let mut acc_r: Vec<i16> = Vec::with_capacity(FRAME_SAMPLES * 4);
+    let mut frame_l = [0i16; FRAME_SAMPLES];
+    let mut frame_r = [0i16; FRAME_SAMPLES];
     let mut picked_raw = Vec::new();
     let mut dec_f32 = Vec::new();
     let mut dec_i16 = Vec::new();
@@ -269,17 +293,127 @@ fn capture_loop(
     let mut last_overruns = 0u64;
     let mut inject = Injector::from_env();
 
+    let mut emit_frame = |mut samples: Vec<i16>,
+                          coherence: f32,
+                          tdoa_samples: f32,
+                          mvdr_suppression_db: f32,
+                          agc: &mut Option<Agc>|
+     -> Result<(), crate::Error> {
+        let (pre_agc_samples, pre_agc_level) = if agc.is_some() {
+            let pre: Arc<[i16]> = Arc::from(samples.as_slice());
+            let lvl = Level::of(&pre);
+            (Some(pre), lvl)
+        } else {
+            (None, Level::default())
+        };
+        if let Some(agc_proc) = agc.as_mut() {
+            agc_proc.process(&mut samples)?;
+        }
+        let level = Level::of(&samples);
+        if let Some(r) = recorder {
+            r.tap(&samples);
+        }
+        let samples_arc: Arc<[i16]> = Arc::from(samples);
+        let frame = CaptureFrame {
+            samples: Arc::clone(&samples_arc),
+            index,
+            level,
+        };
+        let wake_frame = WakeCaptureFrame {
+            pre_agc_samples: pre_agc_samples.unwrap_or(samples_arc),
+            pre_agc_level: if agc.is_some() { pre_agc_level } else { level },
+            coherence,
+            tdoa_samples,
+            mvdr_suppression_db,
+            speech_gate: Some(shared.wake_speech_active_flag()),
+            frame,
+        };
+        index += 1;
+        dropped_total += shared.fan_out(&wake_frame, stop);
+        stats.capture_frames.store(index, Ordering::Relaxed);
+        stats
+            .capture_dropped
+            .store(dropped_total, Ordering::Relaxed);
+        if dropped_total > reported_dropped && last_drop_event.elapsed() >= Duration::from_secs(1) {
+            reported_dropped = dropped_total;
+            last_drop_event = Instant::now();
+            log::warn!("capture: subscriber queue full, {dropped_total} frames dropped so far");
+            events(AudioEvent::CaptureDropped {
+                total: dropped_total,
+            });
+        }
+        if index % 25 == 0 {
+            stats.capture_cpu_s.set(thread_cpu_seconds());
+        }
+        Ok(())
+    };
+
     while !stop.load(Ordering::Relaxed) {
         be.read(&mut buf)?;
+        // Raw 48 kHz 2-ch ultrasonic sonar tap stays strictly untouched before decimation.
         if cap_rate == crate::OUTPUT_RATE
             && let Some(us) = cfg.ultrasonic.as_ref()
         {
             us.process_capture_48k(&buf, ch);
         }
-        let coherence = if let Some(bf) = beamformer.as_mut() {
-            picked_raw.clear();
-            bf.process_interleaved(&buf, ch, &mut picked_raw);
-            if let Some(dec) = decimator.as_mut() {
+
+        if let Some(bf) = beamformer.as_mut() {
+            // AEC3-First dual-mic pipeline:
+            // 1. Decimate DMIC1 and DMIC2 independently 48 -> 16 kHz via matched 63-tap Kaiser FIRs.
+            if let (Some(dl), Some(dr)) = (dec_l.as_mut(), dec_r.as_mut()) {
+                dl.push_interleaved_channel_i16(&buf, ch, 0, &mut acc_l);
+                dr.push_interleaved_channel_i16(&buf, ch, 1, &mut acc_r);
+            } else {
+                for f in buf.chunks_exact(ch) {
+                    acc_l.push(f[0]);
+                    acc_r.push(f[1]);
+                }
+            }
+            while acc_l.len() >= FRAME_SAMPLES && acc_r.len() >= FRAME_SAMPLES {
+                frame_l.copy_from_slice(&acc_l[..FRAME_SAMPLES]);
+                frame_r.copy_from_slice(&acc_r[..FRAME_SAMPLES]);
+                acc_l.drain(..FRAME_SAMPLES);
+                acc_r.drain(..FRAME_SAMPLES);
+
+                // 2. Per-mic 16 kHz playback-gated AEC3 sharing one AecRefBus (0% CPU when idle).
+                let aec_active = if let Some((aec_l, aec_r_opt, bus)) = cfg.aec.as_mut() {
+                    if let Some(aec_r) = aec_r_opt.as_mut() {
+                        Aec3::process_stereo_if_active(
+                            aec_l,
+                            aec_r,
+                            &mut frame_l,
+                            &mut frame_r,
+                            bus,
+                        )?
+                    } else {
+                        aec_l.process_if_active(&mut frame_l, bus)?
+                    }
+                } else {
+                    false
+                };
+
+                // 3. Unified 16 kHz STFT spatial front-end (GCC-PHAT + VAD-frozen MVDR + CDR).
+                let ext_speech = shared.wake_speech_active.load(Ordering::Acquire);
+                bf.set_external_speech_active(ext_speech);
+                bf.set_playback_active(aec_active);
+                let mut samples = vec![0i16; FRAME_SAMPLES];
+                bf.process_stereo_16k_into(&frame_l, &frame_r, &mut samples);
+                if let Some(i) = inject.as_mut() {
+                    i.replace(&mut samples);
+                }
+                let telem = bf.telemetry();
+                emit_frame(
+                    samples,
+                    telem.coherence,
+                    telem.tdoa_samples,
+                    telem.mvdr_suppression_db,
+                    &mut cfg.agc,
+                )?;
+            }
+        } else {
+            if let Some(dec) = dec_l.as_mut() {
+                picked_raw.clear();
+                picked_raw.extend(buf.chunks_exact(ch.max(1)).map(|f| pick_frame(f, cfg.pick)));
                 dec_f32.clear();
                 dec.push_interleaved(&picked_raw, 1, &mut dec_f32);
                 dec_i16.clear();
@@ -290,81 +424,22 @@ fn capture_loop(
                 );
                 chunks.push(&dec_i16, 1);
             } else {
-                chunks.push(&picked_raw, 1);
+                chunks.push(&buf, ch);
             }
-            bf.last_coherence()
-        } else if let Some(dec) = decimator.as_mut() {
-            picked_raw.clear();
-            picked_raw.extend(buf.chunks_exact(ch.max(1)).map(|f| pick_frame(f, cfg.pick)));
-            dec_f32.clear();
-            dec.push_interleaved(&picked_raw, 1, &mut dec_f32);
-            dec_i16.clear();
-            dec_i16.extend(
-                dec_f32
-                    .iter()
-                    .map(|&s| (s * 32768.0).round().clamp(-32768.0, 32767.0) as i16),
-            );
-            chunks.push(&dec_i16, 1);
-            1.0
-        } else {
-            chunks.push(&buf, ch);
-            1.0
-        };
-        while let Some(mut samples) = chunks.next_frame() {
-            if let Some(i) = inject.as_mut() {
-                i.replace(&mut samples);
-            }
-            if let Some((aec, bus)) = cfg.aec.as_mut() {
-                aec.process_if_active(&mut samples, bus)?;
-            }
-            let (pre_agc_samples, pre_agc_level) = if cfg.agc.is_some() {
-                let pre: Arc<[i16]> = Arc::from(samples.as_slice());
-                let lvl = Level::of(&pre);
-                (Some(pre), lvl)
-            } else {
-                (None, Level::default())
-            };
-            if let Some(agc) = cfg.agc.as_mut() {
-                agc.process(&mut samples)?;
-            }
-            let level = Level::of(&samples);
-            if let Some(r) = recorder {
-                r.tap(&samples);
-            }
-            let samples_arc: Arc<[i16]> = Arc::from(samples);
-            let frame = CaptureFrame {
-                samples: Arc::clone(&samples_arc),
-                index,
-                level,
-            };
-            let wake_frame = WakeCaptureFrame {
-                pre_agc_samples: pre_agc_samples.unwrap_or(samples_arc),
-                pre_agc_level: if cfg.agc.is_some() {
-                    pre_agc_level
-                } else {
-                    level
-                },
-                coherence,
-                frame,
-            };
-            index += 1;
-            dropped_total += shared.fan_out(&wake_frame, stop);
-            stats.capture_frames.store(index, Ordering::Relaxed);
-            stats
-                .capture_dropped
-                .store(dropped_total, Ordering::Relaxed);
-            if dropped_total > reported_dropped
-                && last_drop_event.elapsed() >= Duration::from_secs(1)
-            {
-                reported_dropped = dropped_total;
-                last_drop_event = Instant::now();
-                log::warn!("capture: subscriber queue full, {dropped_total} frames dropped so far");
-                events(AudioEvent::CaptureDropped {
-                    total: dropped_total,
-                });
-            }
-            if index % 25 == 0 {
-                stats.capture_cpu_s.set(thread_cpu_seconds());
+            while let Some(mut samples) = chunks.next_frame() {
+                if let Some(i) = inject.as_mut() {
+                    i.replace(&mut samples);
+                }
+                if let Some((aec_l, _, bus)) = cfg.aec.as_mut() {
+                    aec_l.process_if_active(&mut samples, bus)?;
+                }
+                if let Some(dc) = mono_dc.as_mut() {
+                    for s in &mut samples {
+                        let y = dc.step(*s as f32 / 32768.0);
+                        *s = (y * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
+                    }
+                }
+                emit_frame(samples, 1.0, 0.0, 0.0, &mut cfg.agc)?;
             }
         }
         let xr = be.xruns();
@@ -399,5 +474,37 @@ mod tests {
         assert_eq!(got[0][0], 1);
         // Frame 1 starts at sample 320; sample 347 is the first of period 1 (right = odd index).
         assert_eq!(got[1][27], 1001);
+    }
+
+    #[test]
+    fn capture_shared_speech_gate_round_trips_through_wake_frame() {
+        let shared = CaptureShared::new(false);
+        assert!(!shared.wake_speech_active.load(Ordering::Acquire));
+
+        let rx = shared.subscribe_wake(4);
+        let stop = AtomicBool::new(false);
+        let samples: Arc<[i16]> = vec![0i16; FRAME_SAMPLES].into();
+        let wf = WakeCaptureFrame {
+            frame: CaptureFrame {
+                samples: Arc::clone(&samples),
+                index: 0,
+                level: Level::default(),
+            },
+            pre_agc_samples: samples,
+            pre_agc_level: Level::default(),
+            coherence: 0.9,
+            tdoa_samples: 2.75,
+            mvdr_suppression_db: 11.4,
+            speech_gate: Some(shared.wake_speech_active_flag()),
+        };
+        assert_eq!(shared.fan_out(&wf, &stop), 0);
+
+        let recv = rx.recv().unwrap();
+        assert!((recv.tdoa_samples - 2.75).abs() < 1e-6);
+        assert!((recv.mvdr_suppression_db - 11.4).abs() < 1e-6);
+        recv.set_speech_active(true);
+        assert!(shared.wake_speech_active.load(Ordering::Acquire));
+        shared.set_wake_speech_active(false);
+        assert!(!shared.wake_speech_active.load(Ordering::Acquire));
     }
 }

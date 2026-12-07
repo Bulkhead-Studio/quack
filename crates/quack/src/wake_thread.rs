@@ -42,6 +42,11 @@ const WAKE_VAD_MIN_STREAK_FRAMES: u32 = 2;
 /// fire, ensuring the triggering wake utterance tail never double-fires while allowing a user
 /// to say "Hey Quack" again during a stale `Listening` or follow-up window.
 const STREAM_REWAKE_GRACE_MS: u64 = 2_000;
+/// Consecutive non-speech window (ms, on top of `WakeVadGate`'s 650 ms hangover = ~1.65 s total)
+/// during `MicMode::Stream` before relaxing the MVDR covariance freeze so long Gemini Live
+/// conversations seamlessly adapt if a range hood or kitchen faucet turns on/off mid-chat, while
+/// keeping `Wake -> Stream` transitions and natural spoken pauses 100% frozen.
+const STREAM_SPATIAL_UNFREEZE_SILENCE_MS: u64 = 1_000;
 
 /// ESPHome-style dual-stage neural VAD gate: requires `NeuralVad` to observe genuine
 /// RMS + SNR-qualified human speech (`update.voice_active`) within the last `450 ms` before a
@@ -156,6 +161,9 @@ impl IntoWakeFrame for CaptureFrame {
             pre_agc_samples,
             pre_agc_level,
             coherence: 1.0,
+            tdoa_samples: 0.0,
+            mvdr_suppression_db: 0.0,
+            speech_gate: None,
         }
     }
 }
@@ -677,9 +685,17 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                 .as_ref()
                 .map_or(PRE_ROLL_FRAMES, wakeword::WakeManager::recommended_pre_roll_frames);
             let mut recent: VecDeque<CaptureFrame> = VecDeque::with_capacity(pre_roll_limit.max(40));
+            let mut speech_gate: Option<Arc<std::sync::atomic::AtomicBool>> = None;
+            let mut last_spatial_speech = false;
+            let mut stream_silence_ms: u64 = 0;
 
             while let Ok(raw_frame) = frames.recv() {
                 let wf = raw_frame.into_wake_frame();
+                if speech_gate.is_none()
+                    && let Some(g) = &wf.speech_gate
+                {
+                    speech_gate = Some(Arc::clone(g));
+                }
                 let frame = wf.frame;
                 let wake_samples = wf.pre_agc_samples;
                 let wake_level = wf.pre_agc_level;
@@ -814,6 +830,7 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                 match mode {
                     MicMode::Wake => {
                         stream_audio_ms = None;
+                        stream_silence_ms = 0;
                     }
                     MicMode::Stream => {
                         recent.clear();
@@ -824,16 +841,18 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                             wake_vad.reset();
                             utterance_rms.clear();
                             stream_audio_ms = Some(0);
+                            stream_silence_ms = 0;
                         }
                     }
                     MicMode::Enroll | MicMode::Off => {
                         stream_audio_ms = None;
+                        stream_silence_ms = 0;
                         wake_vad.reset();
                         utterance_rms.clear();
                     }
                 }
                 let run_wake_vad = matches!(mode, MicMode::Wake | MicMode::Stream)
-                    && (manager.is_some() || stop_on);
+                    && (manager.is_some() || stop_on || speech_gate.is_some());
                 let wake_vad_open = if run_wake_vad {
                     // Feed clean post-AEC3 pre-AGC2 audio to WakeVadGate so AGC2's +24 dB quiet-room
                     // gain never lifts fridge/fan ambience above the VAD noise floor ceiling.
@@ -853,6 +872,32 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                         && wake_level.rms_dbfs.is_finite()
                         && wake_level.rms_dbfs >= -48.0
                         && wake_level.rms_dbfs >= wake_vad.noise_floor_dbfs() + 6.0);
+                let frame_ms = (frame.samples.len() as u64 * 1000) / audio::CAPTURE_RATE as u64;
+                if mode == MicMode::Stream {
+                    if neural_speech_active {
+                        stream_silence_ms = 0;
+                    } else {
+                        stream_silence_ms = stream_silence_ms.saturating_add(frame_ms);
+                    }
+                }
+                // Freeze capture MVDR noise-covariance updates on real household speech, across
+                // Wake->Stream wake_vad.reset() gaps and normal spoken pauses, while relaxing after
+                // sustained non-speech (~1.65 s total) during long MicMode::Stream conversations so
+                // mid-chat appliance changes (range hood / sink) still adapt cleanly.
+                let spatial_speech_active = match mode {
+                    MicMode::Wake => neural_speech_active,
+                    MicMode::Stream => {
+                        neural_speech_active
+                            || stream_silence_ms < STREAM_SPATIAL_UNFREEZE_SILENCE_MS
+                    }
+                    MicMode::Enroll | MicMode::Off => false,
+                };
+                if spatial_speech_active != last_spatial_speech {
+                    last_spatial_speech = spatial_speech_active;
+                    if let Some(gate) = &speech_gate {
+                        gate.store(spatial_speech_active, std::sync::atomic::Ordering::Release);
+                    }
+                }
 
                 // Local stop words (microWakeWord v2 + Rustpotter) while ringing or media plays,
                 // gated on WakeVadGate so unvoiced music/room transients never drop AirPlay.
@@ -945,12 +990,17 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                         if let Some((peak_prob, sustained_ms, preroll)) = barge_in.feed(&frame) {
                             mic.set_local_barge_in(false);
                             mic.set(MicMode::Stream);
+                            last_spatial_speech = true;
+                            if let Some(gate) = &speech_gate {
+                                gate.store(true, std::sync::atomic::Ordering::Release);
+                            }
                             if let Some(m) = &mut manager {
                                 m.soft_reset();
                             }
                             wake_vad.reset();
                             utterance_rms.clear();
                             stream_audio_ms = Some(0);
+                            stream_silence_ms = 0;
                             recent.clear();
                             if core
                                 .send(CoreEvent::LocalBargeIn {
@@ -1028,10 +1078,15 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                                 }
                                 Ok(Some(det)) => {
                                     mic.set(MicMode::Stream);
+                                    last_spatial_speech = true;
+                                    if let Some(gate) = &speech_gate {
+                                        gate.store(true, std::sync::atomic::Ordering::Release);
+                                    }
                                     m.soft_reset();
                                     wake_vad.reset();
                                     utterance_rms.clear();
                                     stream_audio_ms = Some(0);
+                                    stream_silence_ms = 0;
                                     if core.send(CoreEvent::QuackWakeDetected(det)).is_err() {
                                         break;
                                     }
@@ -1111,6 +1166,7 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                                 wake_vad.reset();
                                 utterance_rms.clear();
                                 stream_audio_ms = Some(0);
+                                stream_silence_ms = 0;
                                 if core.send(CoreEvent::QuackWakeDetected(det)).is_err() {
                                     break;
                                 }
@@ -1141,6 +1197,9 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                         *s = Some(m.stats());
                     }
                 }
+            }
+            if let Some(gate) = &speech_gate {
+                gate.store(false, std::sync::atomic::Ordering::Release);
             }
             if let (Some(m), Ok(mut s)) = (&manager, stats.lock()) {
                 *s = Some(m.stats());
@@ -1925,5 +1984,272 @@ mod tests {
             opened |= gate.feed(chunk);
         }
         assert!(opened, "real pre-AGC2 speech must open WakeVadGate cleanly");
+    }
+
+    #[test]
+    fn wake_thread_drives_spatial_speech_freeze_gate_across_idle_speech_and_stream() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let gate = Arc::new(AtomicBool::new(false));
+        let quiet = synth_pink_noise_pcm(800, 0xA050_0099, -54.0);
+        let speech = load_speech_fixture();
+        let active_start = speech
+            .windows(audio::FRAME_SAMPLES)
+            .position(|w| audio::Level::of(w).rms_dbfs > -24.0)
+            .unwrap();
+        let speech_clip = &speech[active_start..(active_start + 8_000).min(speech.len())];
+
+        let (tx, rx) = mpsc::sync_channel::<WakeCaptureFrame>(16);
+        let mic = Arc::new(MicControl::default());
+        mic.set(MicMode::Wake);
+        let (core_tx, core_rx) = mpsc::channel();
+        let h = spawn_manager_wake(
+            rx,
+            None,
+            None,
+            None,
+            Duration::from_secs(2),
+            Arc::clone(&mic),
+            core_tx,
+            None,
+            Arc::new(Mutex::new(None)),
+        )
+        .unwrap();
+
+        let make_wf = |idx: u64, chunk: &[i16], gate: &Arc<AtomicBool>| -> WakeCaptureFrame {
+            let arc: Arc<[i16]> = chunk.to_vec().into();
+            let level = audio::Level::of(chunk);
+            WakeCaptureFrame {
+                frame: CaptureFrame {
+                    samples: Arc::clone(&arc),
+                    index: idx,
+                    level,
+                },
+                pre_agc_samples: arc,
+                pre_agc_level: level,
+                coherence: 0.8,
+                tdoa_samples: 0.0,
+                mvdr_suppression_db: 0.0,
+                speech_gate: Some(Arc::clone(gate)),
+            }
+        };
+
+        let mut idx = 0u64;
+        // 1. Quiet kitchen idle in MicMode::Wake -> speech_gate must stay false (MVDR adapts).
+        for chunk in quiet.chunks_exact(audio::FRAME_SAMPLES) {
+            tx.send(make_wf(idx, chunk, &gate)).unwrap();
+            idx += 1;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(
+            !gate.load(Ordering::Acquire),
+            "quiet kitchen idle must keep MVDR speech_gate false so noise covariance adapts"
+        );
+
+        // 2. Real household speech in MicMode::Wake -> speech_gate must flip true (MVDR freezes).
+        for chunk in speech_clip.chunks_exact(audio::FRAME_SAMPLES) {
+            tx.send(make_wf(idx, chunk, &gate)).unwrap();
+            idx += 1;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(
+            gate.load(Ordering::Acquire),
+            "real household speech must freeze MVDR speech_gate to true"
+        );
+
+        // 3. MicMode::Stream -> speech_gate stays frozen across short spoken pauses (< 1.0 s),
+        //    then relaxes after sustained non-speech (>= 1.0 s) so long Gemini Live conversations
+        //    adapt if a kitchen range hood / faucet starts mid-chat, and re-freezes on speech!
+        mic.set(MicMode::Stream);
+        for chunk in quiet.chunks_exact(audio::FRAME_SAMPLES) {
+            tx.send(make_wf(idx, chunk, &gate)).unwrap();
+            idx += 1;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(
+            gate.load(Ordering::Acquire),
+            "MicMode::Stream must keep MVDR speech_gate frozen across short spoken pauses (800 ms)"
+        );
+
+        // Send another 600 ms of quiet (total 1.4 s >= 1.0 s stream unfreeze threshold).
+        for chunk in quiet.chunks_exact(audio::FRAME_SAMPLES).take(30) {
+            tx.send(make_wf(idx, chunk, &gate)).unwrap();
+            idx += 1;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(
+            !gate.load(Ordering::Acquire),
+            "MicMode::Stream must relax MVDR speech_gate after sustained non-speech (> 1.0 s) so mid-conversation kitchen noise changes adapt"
+        );
+
+        // Speaking again mid-conversation must immediately re-freeze MVDR speech_gate.
+        for chunk in speech_clip.chunks_exact(audio::FRAME_SAMPLES) {
+            tx.send(make_wf(idx, chunk, &gate)).unwrap();
+            idx += 1;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(
+            gate.load(Ordering::Acquire),
+            "resumed conversation speech in MicMode::Stream must immediately re-freeze MVDR speech_gate"
+        );
+
+        // 4. MicMode::Off -> speech_gate clears back to false.
+        mic.set(MicMode::Off);
+        for chunk in quiet.chunks_exact(audio::FRAME_SAMPLES).take(4) {
+            tx.send(make_wf(idx, chunk, &gate)).unwrap();
+            idx += 1;
+        }
+        drop(tx);
+        h.join().unwrap();
+        let _ = core_rx;
+        assert!(
+            !gate.load(Ordering::Acquire),
+            "MicMode::Off / thread stop must release MVDR speech_gate back to false"
+        );
+    }
+
+    #[test]
+    fn spatial_frontend_preserves_wake_detection_across_clean_hood_and_reverb_kitchen() {
+        let alfred_manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../characters/alfred/wakeword/okay_alfred.json");
+        let model = wakeword::Model::load(&alfred_manifest).unwrap();
+        let speech = load_speech_fixture();
+        let kitchen = audio::VirtualSpatialKitchen::thinksmart_kitchen();
+
+        let idle_len = audio::CAPTURE_RATE as usize; // 1.0 s idle
+        let total = idle_len + speech.len();
+        let mut speech_full = vec![0.0f32; total];
+        for (dst, &s) in speech_full[idle_len..].iter_mut().zip(speech.iter()) {
+            *dst = s as f32 / 32768.0;
+        }
+        let active_rms = {
+            let active: Vec<f32> = speech
+                .iter()
+                .map(|&s| s as f32 / 32768.0)
+                .filter(|x| x.abs() > 0.01)
+                .collect();
+            (active.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>()
+                / active.len().max(1) as f64)
+                .sqrt() as f32
+        };
+
+        let eval_wake = |label: &str, left: &[i16], right: &[i16], cfg: audio::SpatialConfig| -> (bool, f32) {
+            let mut proc = audio::DualMicSpatialProcessor::with_config(cfg);
+            let mut vad = WakeVadGate::new();
+            let mut det = wakeword::Detector::new(&model, &wakeword::DetectorConfig::default()).unwrap();
+            let mut out = [0i16; audio::FRAME_SAMPLES];
+            let mut detected = false;
+            let mut max_prob = 0.0f32;
+            let mut peak_tdoa = 0.0f32;
+            let mut peak_supp = 0.0f32;
+            let mut vad_open = false;
+            for start in (0..(left.len() / audio::FRAME_SAMPLES) * audio::FRAME_SAMPLES)
+                .step_by(audio::FRAME_SAMPLES)
+            {
+                // Drive external speech freeze from the real production WakeVadGate feedback loop!
+                proc.process_stereo_16k_into(
+                    &left[start..start + audio::FRAME_SAMPLES],
+                    &right[start..start + audio::FRAME_SAMPLES],
+                    vad_open,
+                    false,
+                    &mut out,
+                );
+                vad_open = vad.feed(&out);
+                if let Ok(Some(_)) = det.feed(&out) {
+                    detected = true;
+                }
+                let p = det.last_probability();
+                if p > max_prob {
+                    max_prob = p;
+                    let t = proc.telemetry();
+                    peak_tdoa = t.tdoa_samples;
+                    peak_supp = t.mvdr_suppression_db;
+                }
+            }
+            eprintln!(
+                "Wake Kitchen A/B [{label}]: detected={detected}, max_prob={max_prob:.3}, \
+                 peak_tdoa={peak_tdoa:.2}, peak_mvdr_supp={peak_supp:.1} dB, \
+                 noise_hops={}, rollbacks={}",
+                proc.noise_hops_learned(),
+                proc.rollback_count()
+            );
+            (detected, max_prob)
+        };
+
+        let to_i16 = |xs: &[f32]| -> Vec<i16> {
+            xs.iter()
+                .map(|&x| (x * 32768.0).round().clamp(-32768.0, 32767.0) as i16)
+                .collect()
+        };
+
+        // Scenario A: Clean off-axis (+40°) real wake fixture.
+        let (clean_l, clean_r) = kitchen.place_point_source(&speech_full, 40.0);
+        let (det_clean, prob_clean) =
+            eval_wake("clean +40°", &to_i16(&clean_l), &to_i16(&clean_r), audio::SpatialConfig::default());
+        assert!(
+            det_clean,
+            "production spatial front-end must preserve clean off-axis wake detection (max_prob={prob_clean:.3})"
+        );
+
+        // Scenario B: Reverberant tiled kitchen (RT60=500ms, DRR=+3dB) + diffuse noise.
+        let (rev_l, rev_r, _) = kitchen.render_reverberant_source(&speech_full, 25.0, 500, 3.0, 0x7701);
+        let (diff_l, diff_r) = kitchen.synth_diffuse_noise(total, 0x7702, active_rms * 0.12);
+        let rev_l_i16: Vec<i16> = rev_l
+            .iter()
+            .zip(diff_l.iter())
+            .map(|(&a, &b)| ((a + b) * 32768.0).round().clamp(-32768.0, 32767.0) as i16)
+            .collect();
+        let rev_r_i16: Vec<i16> = rev_r
+            .iter()
+            .zip(diff_r.iter())
+            .map(|(&a, &b)| ((a + b) * 32768.0).round().clamp(-32768.0, 32767.0) as i16)
+            .collect();
+        let (det_rev, prob_rev) =
+            eval_wake("reverb RT60=500ms", &rev_l_i16, &rev_r_i16, audio::SpatialConfig::default());
+        assert!(
+            det_rev,
+            "production spatial front-end with CDR must preserve reverberant wake detection (max_prob={prob_rev:.3})"
+        );
+
+        // Scenario C: Loud directional range hood (-55°) while talker is at +25°.
+        let (talk_l, talk_r) = kitchen.place_point_source(&speech_full, 25.0);
+        let hood = kitchen.synth_range_hood(total, 0x7703, active_rms * 0.45);
+        let (hood_l, hood_r) = kitchen.place_point_source(&hood, -55.0);
+        let hood_l_i16: Vec<i16> = talk_l
+            .iter()
+            .zip(hood_l.iter())
+            .map(|(&a, &b)| ((a + b) * 32768.0).round().clamp(-32768.0, 32767.0) as i16)
+            .collect();
+        let hood_r_i16: Vec<i16> = talk_r
+            .iter()
+            .zip(hood_r.iter())
+            .map(|(&a, &b)| ((a + b) * 32768.0).round().clamp(-32768.0, 32767.0) as i16)
+            .collect();
+        let (det_hood, prob_hood) = eval_wake(
+            "range hood -55° MVDR+CDR (g_min=0.32)",
+            &hood_l_i16,
+            &hood_r_i16,
+            audio::SpatialConfig::default(),
+        );
+        let _ = eval_wake(
+            "range hood -55° MVDR-only",
+            &hood_l_i16,
+            &hood_r_i16,
+            audio::SpatialConfig::mvdr_only(),
+        );
+        let mut cfg_035 = audio::SpatialConfig::default();
+        cfg_035.cdr_g_min = 0.35;
+        let _ = eval_wake("range hood -55° MVDR+CDR (g_min=0.35)", &hood_l_i16, &hood_r_i16, cfg_035);
+        let (det_das, prob_das) = eval_wake(
+            "range hood -55° DAS baseline",
+            &hood_l_i16,
+            &hood_r_i16,
+            audio::SpatialConfig::das_only(),
+        );
+        assert!(
+            det_hood && prob_hood >= prob_das,
+            "MVDR+CDR must recover real wake detection under directional range hood and beat DAS \
+             (mvdr_cdr={prob_hood:.3} det={det_hood}, das={prob_das:.3} det={det_das})"
+        );
     }
 }
