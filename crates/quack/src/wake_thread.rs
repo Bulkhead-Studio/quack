@@ -472,7 +472,7 @@ pub fn spawn(
                             let safe_name = redacted_wake_id(&m.name);
                             log::info!(
                                 event = "wake_model_switched",
-                                name = safe_name.as_str();
+                                name = safe_name;
                                 "wake word hot-swapped to {}",
                                 safe_name
                             );
