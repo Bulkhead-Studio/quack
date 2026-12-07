@@ -15,7 +15,7 @@
 pub use crate::spatial::{
     DEFAULT_MIC_SPACING_M, DualMicSpatialProcessor, MAX_TDOA_SAMPLES, MicArrayHealth,
     SPATIAL_LATENCY_SAMPLES, SPATIAL_SAMPLE_RATE, STFT_BINS, STFT_HOP, STFT_NFFT, SpatialConfig,
-    SpatialTelemetry,
+    SpatialTelemetry, SpatialTurnWindow,
 };
 
 /// Stateful 16 kHz dual-microphone spatial beamformer (GCC-PHAT + VAD-frozen 2×2 MVDR +
@@ -758,5 +758,113 @@ mod tests {
             MicArrayHealth::RightFallback,
             "raw 48 kHz Nyquist alternating rail failure on DMIC1 must trigger RightFallback even after FIR attenuation"
         );
+    }
+
+    #[test]
+    fn sudden_directional_noise_reacquire_never_locks_raw_steering_onto_hood() {
+        use crate::virtual_room::VirtualSpatialKitchen;
+
+        let kitchen = VirtualSpatialKitchen::thinksmart_kitchen();
+        let mut bf = DualMicBeamformer::new(SPATIAL_SAMPLE_RATE);
+        let mut lcg_quiet_l = Lcg(0xAA01_0001);
+        let mut lcg_quiet_r = Lcg(0xBB02_0002);
+        let mut left = [0i16; 320];
+        let mut right = [0i16; 320];
+        let mut out = [0i16; 320];
+
+        bf.set_external_speech_active(false);
+        bf.set_playback_active(false);
+
+        // 1. 1.0 s (50 frames) of quiet ambient room noise.
+        for _ in 0..50 {
+            for i in 0..320 {
+                left[i] = (lcg_quiet_l.next_f32() * 55.0) as i16;
+                right[i] = (lcg_quiet_r.next_f32() * 55.0) as i16;
+            }
+            bf.process_stereo_16k_into(&left, &right, &mut out);
+        }
+
+        // 2. Sudden loud stationary directional range hood at -55° for 3.0 s (150 frames =
+        //    750 hops > 375 STATIONARY_REACQUIRE_HOPS) with zero human speech.
+        let sr = SPATIAL_SAMPLE_RATE as usize;
+        let hood_mono = kitchen.synth_range_hood(sr * 3, 0xCC03_0003, 0.08);
+        let (hood_l_f, hood_r_f) = kitchen.place_point_source(&hood_mono, -55.0);
+        let mut saw_reacquire_reset = false;
+        let mut min_hops_post_reacquire = u32::MAX;
+        let mut post_reacquire_blocks = 0usize;
+        for blk in 0..150 {
+            let base = blk * 320;
+            for i in 0..320 {
+                left[i] = (hood_l_f[base + i] * 32_768.0).round().clamp(-32768.0, 32767.0) as i16;
+                right[i] = (hood_r_f[base + i] * 32_768.0).round().clamp(-32768.0, 32767.0) as i16;
+            }
+            bf.process_stereo_16k_into(&left, &right, &mut out);
+            let hops = bf.processor().noise_hops_learned();
+            // After 1.5 s (blk >= 75), stationary reacquisition resets `noise_hops_learned` and
+            // must hold `smoothed_lag` at broadside across the entire 20-hop MVDR relearn window
+            // AND steady state afterward.
+            if blk >= 74 && hops < 50 {
+                saw_reacquire_reset = true;
+            }
+            if saw_reacquire_reset {
+                min_hops_post_reacquire = min_hops_post_reacquire.min(hops);
+                post_reacquire_blocks += 1;
+                assert!(
+                    bf.last_lag_samples().abs() < 0.25,
+                    "stationary directional hood reacquisition must never lock raw steering onto hood at blk {blk} (hops={hops}), got lag={:.2}",
+                    bf.last_lag_samples()
+                );
+            }
+        }
+        assert!(
+            saw_reacquire_reset && min_hops_post_reacquire < 20 && post_reacquire_blocks >= 25,
+            "expected stationary reacquisition window (hops < 20) followed by MVDR steady state; min_hops={min_hops_post_reacquire}, blocks={post_reacquire_blocks}"
+        );
+    }
+
+    #[test]
+    fn playback_steering_with_trained_hood_rejects_inverted_polarity_sidelobe() {
+        let mut bf = DualMicBeamformer::new(SPATIAL_SAMPLE_RATE);
+        let mut lcg_hood = Lcg(0xDD04_0004);
+        let delay = 5usize;
+        let hood_seq: Vec<f32> = (0..(20 * 320 + delay)).map(|_| lcg_hood.next_f32()).collect();
+        let mut left = [0i16; 320];
+        let mut right = [0i16; 320];
+        let mut out = [0i16; 320];
+
+        // 1. Train directional range hood (`noise_is_directional = true`) for 400 ms.
+        bf.set_external_speech_active(false);
+        bf.set_playback_active(false);
+        for blk in 0..20 {
+            let base = blk * 320;
+            for i in 0..320 {
+                left[i] = (hood_seq[base + i + delay] * 1_200.0).clamp(-32768.0, 32767.0) as i16;
+                right[i] = (hood_seq[base + i] * 1_200.0).clamp(-32768.0, 32767.0) as i16;
+            }
+            bf.process_stereo_16k_into(&left, &right, &mut out);
+        }
+
+        // 2. Active playback + speech (`estimate_gcc_phat_512(false, true)`) with 8-bin
+        //    inverted-polarity narrowband speech must refuse positive sidelobes (`±6.5`).
+        bf.set_external_speech_active(true);
+        bf.set_playback_active(true);
+        for blk in 0..25 {
+            for j in 0..320 {
+                let n = (blk * 320 + j) as f32;
+                let mut v = 0.0f32;
+                for k in 16..=23 {
+                    v += (2.0 * PI * (k as f32 * 62.5) * n / 16_000.0 + k as f32 * 0.37).sin();
+                }
+                let s = (v * 1_800.0).round().clamp(-32768.0, 32767.0) as i16;
+                left[j] = s;
+                right[j] = s.saturating_neg();
+            }
+            bf.process_stereo_16k_into(&left, &right, &mut out);
+            assert!(
+                bf.last_lag_samples().abs() < 0.1,
+                "playback steering must reject inverted-polarity positive sidelobe at blk {blk}, got lag={:.2}",
+                bf.last_lag_samples()
+            );
+        }
     }
 }

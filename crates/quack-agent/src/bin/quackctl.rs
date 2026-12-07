@@ -742,8 +742,26 @@ fn format_traces_output(
                 label
             })
             .collect();
+        let spatial_str = t.spatial.as_ref().map_or_else(String::new, |sp| {
+            format!(
+                " spatial[health={} tdoa={:+.2}(pk={:+.2}) coh={:.3}(pk={:.3}) mvdr={:.2}(pk={:.2})dB cdr={:.3}(min={:.3}) aec={}(any={}) fail={} rb=+{}]",
+                sp.health,
+                sp.tdoa_samples,
+                sp.tdoa_at_peak_coherence,
+                sp.coherence,
+                sp.peak_coherence,
+                sp.mvdr_suppression_db,
+                sp.peak_mvdr_suppression_db,
+                sp.cdr_avg_gain,
+                sp.min_cdr_gain,
+                sp.aec_active,
+                sp.aec_active_any,
+                sp.failover_any,
+                sp.rollbacks_delta,
+            )
+        });
         out.push_str(&format!(
-            "turn={} at={} status={} resumed={} lang={} ws={:?}ms eos={:?}ms audio={:?}ms total={:?}ms chunks=pre:{}/post:{} dup_suppressed={} dropped_pcm={} ws_close={:?} go_away={} err={:?} tools=[{}]\n",
+            "turn={} at={} status={} resumed={} lang={} ws={:?}ms eos={:?}ms audio={:?}ms total={:?}ms chunks=pre:{}/post:{} dup_suppressed={} dropped_pcm={} ws_close={:?} go_away={} err={:?}{} tools=[{}]\n",
             t.turn_id,
             t.started_at.to_rfc3339(),
             t.status,
@@ -760,6 +778,7 @@ fn format_traces_output(
             t.ws_close_code,
             t.go_away,
             t.error_kind,
+            spatial_str,
             tools_str.join(", "),
         ));
     }

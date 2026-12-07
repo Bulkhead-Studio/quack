@@ -104,6 +104,10 @@ impl WakeVadGate {
         self.hangover_remaining_ms > 0
     }
 
+    pub fn hangover_remaining_ms(&self) -> u64 {
+        u64::from(self.hangover_remaining_ms)
+    }
+
     pub fn noise_floor_dbfs(&self) -> f32 {
         self.vad.noise_floor_dbfs()
     }
@@ -146,6 +150,164 @@ impl UtterancePeakRms {
         self.next = 0;
         self.len = 0;
     }
+}
+
+fn mode_name(mode: MicMode) -> &'static str {
+    match mode {
+        MicMode::Wake => "wake",
+        MicMode::Stream => "stream",
+        MicMode::Enroll => "enroll",
+        MicMode::Off => "off",
+    }
+}
+
+#[derive(Clone, Copy)]
+struct WakeSpatialLogCtx {
+    tdoa_samples: f64,
+    coherence: f64,
+    mvdr_suppression_db: f64,
+    pre_agc_rms_dbfs: f64,
+    noise_floor_dbfs: f64,
+    speech_gate: bool,
+    media_playing: bool,
+}
+
+fn log_spatial_speech_gate_transition(
+    speech_gate: bool,
+    mode: MicMode,
+    ctx: WakeSpatialLogCtx,
+) {
+    let mode_str = mode_name(mode);
+    log::debug!(
+        event = "spatial_speech_gate",
+        speech_gate = speech_gate,
+        mode = mode_str,
+        tdoa_samples = ctx.tdoa_samples,
+        coherence = ctx.coherence,
+        mvdr_suppression_db = ctx.mvdr_suppression_db,
+        pre_agc_rms_dbfs = ctx.pre_agc_rms_dbfs,
+        noise_floor_dbfs = ctx.noise_floor_dbfs,
+        media_playing = ctx.media_playing;
+        "spatial speech gate -> {} (mode={}, tdoa={:+.2}, coh={:.3}, mvdr={:.2}dB, pre_agc={:.1}dBFS, floor={:.1}dBFS, media={})",
+        speech_gate,
+        mode_str,
+        ctx.tdoa_samples,
+        ctx.coherence,
+        ctx.mvdr_suppression_db,
+        ctx.pre_agc_rms_dbfs,
+        ctx.noise_floor_dbfs,
+        ctx.media_playing
+    );
+}
+
+fn log_keyword_action_spatial(
+    event_name: &'static str,
+    det: &wakeword::WakeDetection,
+    ctx: WakeSpatialLogCtx,
+) {
+    log::info!(
+        event = event_name,
+        id = det.id.as_str(),
+        engine = det.engine.as_str(),
+        score = det.score as f64,
+        threshold = det.threshold as f64,
+        tdoa_samples = ctx.tdoa_samples,
+        coherence = ctx.coherence,
+        mvdr_suppression_db = ctx.mvdr_suppression_db,
+        pre_agc_rms_dbfs = ctx.pre_agc_rms_dbfs,
+        noise_floor_dbfs = ctx.noise_floor_dbfs,
+        speech_gate = ctx.speech_gate,
+        media_playing = ctx.media_playing;
+        "{} {} ({}, score={:.3}, thr={:.3}, tdoa={:+.2}, coh={:.3}, mvdr={:.2}dB, pre_agc={:.1}dBFS, floor={:.1}dBFS, gate={}, media={})",
+        event_name,
+        det.id,
+        det.engine.as_str(),
+        det.score,
+        det.threshold,
+        ctx.tdoa_samples,
+        ctx.coherence,
+        ctx.mvdr_suppression_db,
+        ctx.pre_agc_rms_dbfs,
+        ctx.noise_floor_dbfs,
+        ctx.speech_gate,
+        ctx.media_playing
+    );
+}
+
+fn log_wake_spatial(
+    det: &wakeword::WakeDetection,
+    mode: &'static str,
+    ctx: WakeSpatialLogCtx,
+) {
+    log::info!(
+        event = "wake_spatial",
+        id = det.id.as_str(),
+        engine = det.engine.as_str(),
+        score = det.score as f64,
+        threshold = det.threshold as f64,
+        mode = mode,
+        tdoa_samples = ctx.tdoa_samples,
+        coherence = ctx.coherence,
+        mvdr_suppression_db = ctx.mvdr_suppression_db,
+        pre_agc_rms_dbfs = ctx.pre_agc_rms_dbfs,
+        noise_floor_dbfs = ctx.noise_floor_dbfs,
+        speech_gate = ctx.speech_gate,
+        media_playing = ctx.media_playing;
+        "wake spatial {} ({}, mode={}, score={:.3}, thr={:.3}, tdoa={:+.2}, coh={:.3}, mvdr={:.2}dB, pre_agc={:.1}dBFS, floor={:.1}dBFS, gate={}, media={})",
+        det.id,
+        det.engine.as_str(),
+        mode,
+        det.score,
+        det.threshold,
+        ctx.tdoa_samples,
+        ctx.coherence,
+        ctx.mvdr_suppression_db,
+        ctx.pre_agc_rms_dbfs,
+        ctx.noise_floor_dbfs,
+        ctx.speech_gate,
+        ctx.media_playing
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn log_wake_vad_suppressed(
+    det: &wakeword::WakeDetection,
+    mode: &'static str,
+    utterance_rms_dbfs: f32,
+    frame_rms_dbfs: f32,
+    ctx: WakeSpatialLogCtx,
+) {
+    log::info!(
+        event = "wake_vad_suppressed",
+        id = det.id.as_str(),
+        engine = det.engine.as_str(),
+        score = det.score as f64,
+        threshold = det.threshold as f64,
+        rms_dbfs = utterance_rms_dbfs as f64,
+        frame_rms_dbfs = frame_rms_dbfs as f64,
+        noise_floor_dbfs = ctx.noise_floor_dbfs,
+        tdoa_samples = ctx.tdoa_samples,
+        coherence = ctx.coherence,
+        mvdr_suppression_db = ctx.mvdr_suppression_db,
+        pre_agc_rms_dbfs = ctx.pre_agc_rms_dbfs,
+        speech_gate = ctx.speech_gate,
+        media_playing = ctx.media_playing,
+        mode = mode;
+        "wake word {} suppressed by WakeVadGate (mode={}, score={:.3}, thr={:.3}, utt_rms={:.1} dBFS, frame_rms={:.1} dBFS, pre_agc={:.1} dBFS, floor={:.1} dBFS, tdoa={:+.2}, coh={:.3}, mvdr={:.2}dB, gate={}, media={})",
+        det.id,
+        mode,
+        det.score,
+        det.threshold,
+        utterance_rms_dbfs,
+        frame_rms_dbfs,
+        ctx.pre_agc_rms_dbfs,
+        ctx.noise_floor_dbfs,
+        ctx.tdoa_samples,
+        ctx.coherence,
+        ctx.mvdr_suppression_db,
+        ctx.speech_gate,
+        ctx.media_playing
+    );
 }
 
 trait IntoWakeFrame: Send + 'static {
@@ -688,6 +850,7 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
             let mut speech_gate: Option<Arc<std::sync::atomic::AtomicBool>> = None;
             let mut last_spatial_speech = false;
             let mut stream_silence_ms: u64 = 0;
+            let mut stream_hangover_carry_ms: u64 = 0;
 
             while let Ok(raw_frame) = frames.recv() {
                 let wf = raw_frame.into_wake_frame();
@@ -699,6 +862,10 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                 let frame = wf.frame;
                 let wake_samples = wf.pre_agc_samples;
                 let wake_level = wf.pre_agc_level;
+                let wake_tdoa_samples = wf.tdoa_samples as f64;
+                let wake_coherence = wf.coherence as f64;
+                let wake_mvdr_suppression_db = wf.mvdr_suppression_db as f64;
+                let pre_agc_rms_dbfs = wake_level.rms_dbfs as f64;
                 if let Some(new_snooze) = mic.take_snooze_manager() {
                     snooze_manager = Some(new_snooze);
                     snooze_was_on = false;
@@ -728,6 +895,7 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                             sens.as_str()
                         );
                         wake_vad.reset();
+                        stream_hangover_carry_ms = 0;
                         utterance_rms.clear();
                         recent.clear();
                     } else {
@@ -755,6 +923,7 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                                         .spawn(move || drop(old_mgr));
                                 }
                                 wake_vad.reset();
+                                stream_hangover_carry_ms = 0;
                                 utterance_rms.clear();
                                 recent.clear();
                             }
@@ -782,6 +951,7 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                                 pre_roll_limit = new_mgr.recommended_pre_roll_frames();
                                 manager = Some(new_mgr);
                                 wake_vad.reset();
+                                stream_hangover_carry_ms = 0;
                                 utterance_rms.clear();
                                 recent.clear();
                             }
@@ -794,6 +964,7 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                         m.soft_reset();
                     }
                     wake_vad.reset();
+                    stream_hangover_carry_ms = 0;
                     utterance_rms.clear();
                 }
                 if let Some(m) = &mut manager {
@@ -831,6 +1002,7 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                     MicMode::Wake => {
                         stream_audio_ms = None;
                         stream_silence_ms = 0;
+                        stream_hangover_carry_ms = 0;
                     }
                     MicMode::Stream => {
                         recent.clear();
@@ -838,6 +1010,7 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                             if let Some(m) = &mut manager {
                                 m.soft_reset();
                             }
+                            stream_hangover_carry_ms = wake_vad.hangover_remaining_ms();
                             wake_vad.reset();
                             utterance_rms.clear();
                             stream_audio_ms = Some(0);
@@ -847,6 +1020,7 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                     MicMode::Enroll | MicMode::Off => {
                         stream_audio_ms = None;
                         stream_silence_ms = 0;
+                        stream_hangover_carry_ms = 0;
                         wake_vad.reset();
                         utterance_rms.clear();
                     }
@@ -878,23 +1052,39 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                 let frame_ms = (frame.samples.len() as u64 * 1000) / audio::CAPTURE_RATE as u64;
                 if mode == MicMode::Stream {
                     if wake_vad_open {
+                        stream_hangover_carry_ms = 0;
                         stream_silence_ms = 0;
                     } else {
-                        stream_silence_ms = stream_silence_ms.saturating_add(frame_ms);
+                        let used = frame_ms.min(stream_hangover_carry_ms);
+                        stream_hangover_carry_ms -= used;
+                        stream_silence_ms = stream_silence_ms.saturating_add(frame_ms - used);
                     }
                 }
                 let spatial_speech_active = match mode {
                     MicMode::Wake => wake_vad_open,
                     MicMode::Stream => {
-                        wake_vad_open || stream_silence_ms < STREAM_SPATIAL_UNFREEZE_SILENCE_MS
+                        wake_vad_open
+                            || stream_hangover_carry_ms > 0
+                            || stream_silence_ms < STREAM_SPATIAL_UNFREEZE_SILENCE_MS
                     }
                     MicMode::Enroll | MicMode::Off => false,
+                };
+                let noise_floor_dbfs = wake_vad.noise_floor_dbfs();
+                let mut spatial_log_ctx = WakeSpatialLogCtx {
+                    tdoa_samples: wake_tdoa_samples,
+                    coherence: wake_coherence,
+                    mvdr_suppression_db: wake_mvdr_suppression_db,
+                    pre_agc_rms_dbfs,
+                    noise_floor_dbfs: noise_floor_dbfs as f64,
+                    speech_gate: spatial_speech_active,
+                    media_playing: external_media_playing,
                 };
                 if spatial_speech_active != last_spatial_speech {
                     last_spatial_speech = spatial_speech_active;
                     if let Some(gate) = &speech_gate {
                         gate.store(spatial_speech_active, std::sync::atomic::Ordering::Release);
                     }
+                    log_spatial_speech_gate_transition(spatial_speech_active, mode, spatial_log_ctx);
                 }
 
                 // Local stop words (microWakeWord v2 + Rustpotter) while ringing or media plays,
@@ -916,14 +1106,29 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                                     id = det.id.as_str(),
                                     engine = det.engine.as_str(),
                                     score = det.score as f64,
-                                    threshold = det.threshold as f64;
-                                    "stop word {} suppressed by WakeVadGate (no voiced speech in last {} ms)",
+                                    threshold = det.threshold as f64,
+                                    tdoa_samples = spatial_log_ctx.tdoa_samples,
+                                    coherence = spatial_log_ctx.coherence,
+                                    mvdr_suppression_db = spatial_log_ctx.mvdr_suppression_db,
+                                    pre_agc_rms_dbfs = spatial_log_ctx.pre_agc_rms_dbfs,
+                                    noise_floor_dbfs = spatial_log_ctx.noise_floor_dbfs,
+                                    speech_gate = spatial_log_ctx.speech_gate,
+                                    media_playing = spatial_log_ctx.media_playing;
+                                    "stop word {} suppressed by WakeVadGate (no voiced speech in last {} ms, tdoa={:+.2}, coh={:.3}, mvdr={:.2}dB, pre_agc={:.1}dBFS, floor={:.1}dBFS, gate={}, media={})",
                                     det.id,
-                                    WAKE_VAD_HANGOVER_MS
+                                    WAKE_VAD_HANGOVER_MS,
+                                    spatial_log_ctx.tdoa_samples,
+                                    spatial_log_ctx.coherence,
+                                    spatial_log_ctx.mvdr_suppression_db,
+                                    spatial_log_ctx.pre_agc_rms_dbfs,
+                                    spatial_log_ctx.noise_floor_dbfs,
+                                    spatial_log_ctx.speech_gate,
+                                    spatial_log_ctx.media_playing
                                 );
                             }
                             Ok(Some(det)) => {
                                 stop_fired = true;
+                                log_keyword_action_spatial("stop_spatial", &det, spatial_log_ctx);
                                 let legacy = wakeword::Detection {
                                     name: det.id,
                                     probability: det.score,
@@ -955,6 +1160,7 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                         match snz.feed(&frame.samples) {
                             Ok(Some(det)) => {
                                 snooze_fired = true;
+                                log_keyword_action_spatial("snooze_spatial", &det, spatial_log_ctx);
                                 let legacy = wakeword::Detection {
                                     name: det.id,
                                     probability: det.score,
@@ -978,6 +1184,8 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                 if stop_fired || snooze_fired {
                     barge_in.disarm();
                     wake_vad.reset();
+                    stream_hangover_carry_ms = 0;
+                    stream_silence_ms = 0;
                     utterance_rms.clear();
                     if let Some(m) = &mut manager {
                         m.soft_reset();
@@ -988,13 +1196,45 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                         if let Some((peak_prob, sustained_ms, preroll)) = barge_in.feed(&frame) {
                             mic.set_local_barge_in(false);
                             mic.set(MicMode::Stream);
-                            last_spatial_speech = true;
+                            spatial_log_ctx.speech_gate = true;
+                            if !last_spatial_speech {
+                                last_spatial_speech = true;
+                                log_spatial_speech_gate_transition(
+                                    true,
+                                    MicMode::Stream,
+                                    spatial_log_ctx,
+                                );
+                            }
                             if let Some(gate) = &speech_gate {
                                 gate.store(true, std::sync::atomic::Ordering::Release);
                             }
+                            log::info!(
+                                event = "barge_in_spatial",
+                                peak_prob = peak_prob as f64,
+                                sustained_ms = sustained_ms as u64,
+                                tdoa_samples = spatial_log_ctx.tdoa_samples,
+                                coherence = spatial_log_ctx.coherence,
+                                mvdr_suppression_db = spatial_log_ctx.mvdr_suppression_db,
+                                pre_agc_rms_dbfs = spatial_log_ctx.pre_agc_rms_dbfs,
+                                noise_floor_dbfs = spatial_log_ctx.noise_floor_dbfs,
+                                speech_gate = true,
+                                media_playing = spatial_log_ctx.media_playing;
+                                "barge-in spatial (prob={:.3}, dur={}ms, tdoa={:+.2}, coh={:.3}, mvdr={:.2}dB, pre_agc={:.1}dBFS, floor={:.1}dBFS, gate=true, media={})",
+                                peak_prob,
+                                sustained_ms,
+                                spatial_log_ctx.tdoa_samples,
+                                spatial_log_ctx.coherence,
+                                spatial_log_ctx.mvdr_suppression_db,
+                                spatial_log_ctx.pre_agc_rms_dbfs,
+                                spatial_log_ctx.noise_floor_dbfs,
+                                spatial_log_ctx.media_playing
+                            );
                             if let Some(m) = &mut manager {
                                 m.soft_reset();
                             }
+                            stream_hangover_carry_ms = wake_vad
+                                .hangover_remaining_ms()
+                                .max(u64::from(WAKE_VAD_HANGOVER_MS));
                             wake_vad.reset();
                             utterance_rms.clear();
                             stream_audio_ms = Some(0);
@@ -1031,7 +1271,6 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                     }
                     let frame_rms_dbfs = frame.level.rms_dbfs;
                     let utterance_rms_dbfs = utterance_rms.peak_dbfs();
-                    let noise_floor_dbfs = wake_vad.noise_floor_dbfs();
                     match mode {
                         MicMode::Wake => {
                             stream_audio_ms = None;
@@ -1055,36 +1294,35 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                                         ) =>
                                 {
                                     m.cancel_last_refractory();
-                                    log::info!(
-                                        event = "wake_vad_suppressed",
-                                        id = det.id.as_str(),
-                                        engine = det.engine.as_str(),
-                                        score = det.score as f64,
-                                        threshold = det.threshold as f64,
-                                        rms_dbfs = utterance_rms_dbfs as f64,
-                                        frame_rms_dbfs = frame_rms_dbfs as f64,
-                                        noise_floor_dbfs = noise_floor_dbfs as f64,
-                                        mode = "wake";
-                                        "wake word {} suppressed by WakeVadGate (score={:.3}, thr={:.3}, utt_rms={:.1} dBFS, frame_rms={:.1} dBFS, floor={:.1} dBFS)",
-                                        det.id,
-                                        det.score,
-                                        det.threshold,
+                                    log_wake_vad_suppressed(
+                                        &det,
+                                        "wake",
                                         utterance_rms_dbfs,
                                         frame_rms_dbfs,
-                                        noise_floor_dbfs
+                                        spatial_log_ctx,
                                     );
                                 }
                                 Ok(Some(det)) => {
                                     mic.set(MicMode::Stream);
-                                    last_spatial_speech = true;
+                                    spatial_log_ctx.speech_gate = true;
+                                    if !last_spatial_speech {
+                                        last_spatial_speech = true;
+                                        log_spatial_speech_gate_transition(
+                                            true,
+                                            MicMode::Stream,
+                                            spatial_log_ctx,
+                                        );
+                                    }
                                     if let Some(gate) = &speech_gate {
                                         gate.store(true, std::sync::atomic::Ordering::Release);
                                     }
                                     m.soft_reset();
+                                    stream_hangover_carry_ms = wake_vad.hangover_remaining_ms();
                                     wake_vad.reset();
                                     utterance_rms.clear();
                                     stream_audio_ms = Some(0);
                                     stream_silence_ms = 0;
+                                    log_wake_spatial(&det, "wake", spatial_log_ctx);
                                     if core.send(CoreEvent::QuackWakeDetected(det)).is_err() {
                                         break;
                                     }
@@ -1128,23 +1366,12 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                                             ) =>
                                     {
                                         m.cancel_last_refractory();
-                                        log::info!(
-                                            event = "wake_vad_suppressed",
-                                            id = det.id.as_str(),
-                                            engine = det.engine.as_str(),
-                                            score = det.score as f64,
-                                            threshold = det.threshold as f64,
-                                            rms_dbfs = utterance_rms_dbfs as f64,
-                                            frame_rms_dbfs = frame_rms_dbfs as f64,
-                                            noise_floor_dbfs = noise_floor_dbfs as f64,
-                                            mode = "stream";
-                                            "stream re-wake {} suppressed by WakeVadGate (score={:.3}, thr={:.3}, utt_rms={:.1} dBFS, frame_rms={:.1} dBFS, floor={:.1} dBFS)",
-                                            det.id,
-                                            det.score,
-                                            det.threshold,
+                                        log_wake_vad_suppressed(
+                                            &det,
+                                            "stream",
                                             utterance_rms_dbfs,
                                             frame_rms_dbfs,
-                                            noise_floor_dbfs
+                                            spatial_log_ctx,
                                         );
                                     }
                                     Ok(Some(det)) => {
@@ -1161,10 +1388,24 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                                 if let Some(m) = &mut manager {
                                     m.soft_reset();
                                 }
+                                spatial_log_ctx.speech_gate = true;
+                                if !last_spatial_speech {
+                                    last_spatial_speech = true;
+                                    log_spatial_speech_gate_transition(
+                                        true,
+                                        MicMode::Stream,
+                                        spatial_log_ctx,
+                                    );
+                                }
+                                if let Some(gate) = &speech_gate {
+                                    gate.store(true, std::sync::atomic::Ordering::Release);
+                                }
+                                stream_hangover_carry_ms = wake_vad.hangover_remaining_ms();
                                 wake_vad.reset();
                                 utterance_rms.clear();
                                 stream_audio_ms = Some(0);
                                 stream_silence_ms = 0;
+                                log_wake_spatial(&det, "stream", spatial_log_ctx);
                                 if core.send(CoreEvent::QuackWakeDetected(det)).is_err() {
                                     break;
                                 }
@@ -2068,9 +2309,10 @@ mod tests {
             "real household speech must freeze MVDR speech_gate to true"
         );
 
-        // 3. MicMode::Stream -> speech_gate stays frozen across short spoken pauses (< 1.0 s),
-        //    then relaxes after sustained non-speech (>= 1.0 s) so long Gemini Live conversations
-        //    adapt if a kitchen range hood / faucet starts mid-chat, and re-freezes on speech!
+        // 3. MicMode::Stream -> speech_gate carries over WakeVadGate's trailing hangover past
+        //    1.0 s of stream silence, then relaxes after hangover + 1.0 s (<= 1.65 s total) so
+        //    long Gemini Live conversations adapt if a kitchen appliance turns on/off mid-chat,
+        //    and re-freezes immediately on speech!
         mic.set(MicMode::Stream);
         for chunk in quiet.chunks_exact(audio::FRAME_SAMPLES) {
             tx.send(make_wf(idx, chunk, &gate)).unwrap();
@@ -2082,15 +2324,27 @@ mod tests {
             "MicMode::Stream must keep MVDR speech_gate frozen across short spoken pauses (800 ms)"
         );
 
-        // Send another 600 ms of quiet (total 1.4 s >= 1.0 s stream unfreeze threshold).
-        for chunk in quiet.chunks_exact(audio::FRAME_SAMPLES).take(30) {
+        // Send another 220 ms of quiet (total 1.02 s > 1.0 s unfreeze window alone): carried-over
+        // WakeVadGate hangover must keep the freeze gate closed past 1.0 s.
+        for chunk in quiet.chunks_exact(audio::FRAME_SAMPLES).take(11) {
+            tx.send(make_wf(idx, chunk, &gate)).unwrap();
+            idx += 1;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(
+            gate.load(Ordering::Acquire),
+            "MicMode::Stream must carry WakeVadGate hangover across Wake->Stream beyond 1.0 s (total 1.02 s)"
+        );
+
+        // Send another 780 ms of quiet (total 1.80 s > 650 ms max hangover + 1.0 s unfreeze threshold).
+        for chunk in quiet.chunks_exact(audio::FRAME_SAMPLES).take(39) {
             tx.send(make_wf(idx, chunk, &gate)).unwrap();
             idx += 1;
         }
         std::thread::sleep(Duration::from_millis(30));
         assert!(
             !gate.load(Ordering::Acquire),
-            "MicMode::Stream must relax MVDR speech_gate after sustained non-speech (> 1.0 s) so mid-conversation kitchen noise changes adapt"
+            "MicMode::Stream must relax MVDR speech_gate after carried hangover + 1.0 s silence (1.80 s)"
         );
 
         // Speaking again mid-conversation must immediately re-freeze MVDR speech_gate.

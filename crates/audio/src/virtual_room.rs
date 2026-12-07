@@ -29,7 +29,7 @@ use std::f32::consts::PI;
 pub const MAX_DELAY_MS: u32 = 1_000;
 /// Maximum supported reverberation time (`RT60`) in milliseconds.
 pub const MAX_RT60_MS: u32 = 2_000;
-/// Maximum causal lag (in 16 kHz samples, 20 ms) searched when aligning AEC3 output to near-end
+/// Maximum causal lag (in 16 kHz samples, 25 ms) searched when aligning AEC3 output to near-end
 /// speech in [`double_talk_correlation_and_retention`].
 const DOUBLE_TALK_MAX_LAG_SAMPLES: usize = 400;
 /// Velvet-noise late reverb grid spacing in 16 kHz samples (6 samples = 0.375 ms, ~2667 pulses/s).
@@ -1785,7 +1785,7 @@ mod tests {
                 &frame_l,
                 &frame_r,
                 start >= dt_start,
-                true,
+                false,
                 &mut frame_out,
             );
             if start >= erle_start && start < dt_start {
@@ -1803,7 +1803,7 @@ mod tests {
         let legacy_echo_tdoa =
             legacy_echo_tdoas.iter().sum::<f32>() / legacy_echo_tdoas.len().max(1) as f32;
         eprintln!(
-            "Kitchen Gate 4 [A/B Legacy Beamform-First]: ERLE={legacy_erle:.2} dB, \
+            "Kitchen Gate 4 [A/B Legacy Beamform-First (DAS before mono AEC3)]: ERLE={legacy_erle:.2} dB, \
              near_corr={legacy_corr:.3}, near_ret={legacy_ret:.3}, \
              playback_tdoa={legacy_echo_tdoa:+.2} (pulled onto +6.50 speaker!)"
         );

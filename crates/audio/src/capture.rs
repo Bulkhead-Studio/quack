@@ -7,6 +7,7 @@
 use crate::apm::{Aec3, AecRefBus, Agc};
 use crate::backend::Capture;
 use crate::beamform::DualMicBeamformer;
+use crate::spatial::{MicArrayHealth, SpatialTelemetry, SpatialTurnWindow};
 use crate::stats::{StatsShared, thread_cpu_seconds, try_realtime};
 use crate::wav::pick_frame;
 use crate::{
@@ -18,12 +19,87 @@ use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+const SPATIAL_LOG_ACTIVE_INTERVAL: Duration = Duration::from_secs(5);
+const SPATIAL_LOG_IDLE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Rate-limits zero-PII `spatial_telemetry` logs to every 5 s when active, 60 s when idle,
+/// plus immediate emission on `MicArrayHealth` failover/recovery or `aec_active` transitions.
+struct SpatialLogGate {
+    last_emit: Option<Instant>,
+    last_health: Option<MicArrayHealth>,
+    last_aec_active: Option<bool>,
+}
+
+impl SpatialLogGate {
+    fn new() -> Self {
+        Self {
+            last_emit: None,
+            last_health: None,
+            last_aec_active: None,
+        }
+    }
+
+    fn poll(
+        &mut self,
+        now: Instant,
+        telem: &SpatialTelemetry,
+        ext_speech: bool,
+    ) -> Option<&'static str> {
+        let active = telem.aec_active
+            || ext_speech
+            || telem.mvdr_suppression_db >= 2.0
+            || telem.health != MicArrayHealth::DualSteered;
+
+        let reason = if self.last_health.is_some_and(|prev| prev != telem.health) {
+            Some("health_change")
+        } else if self
+            .last_aec_active
+            .is_some_and(|prev| prev != telem.aec_active)
+        {
+            Some(if telem.aec_active {
+                "aec_start"
+            } else {
+                "aec_end"
+            })
+        } else {
+            let interval = if active {
+                SPATIAL_LOG_ACTIVE_INTERVAL
+            } else {
+                SPATIAL_LOG_IDLE_INTERVAL
+            };
+            let due = self
+                .last_emit
+                .is_none_or(|t| now.saturating_duration_since(t) >= interval);
+            due.then_some(if active {
+                "active_heartbeat"
+            } else {
+                "idle_heartbeat"
+            })
+        };
+
+        if reason.is_some() {
+            self.last_emit = Some(now);
+        }
+        self.last_health = Some(telem.health);
+        self.last_aec_active = Some(telem.aec_active);
+        reason
+    }
+}
+
+#[derive(Default)]
+struct SpatialCaptureState {
+    latest: Option<SpatialTelemetry>,
+    turn_window: Option<SpatialTurnWindow>,
+}
+
 pub(crate) struct CaptureShared {
     subscribers: Mutex<Vec<SyncSender<CaptureFrame>>>,
     wake_subscribers: Mutex<Vec<SyncSender<WakeCaptureFrame>>>,
     /// Lock-free speech-activity gate driven by `WakeVadGate` / `MicMode::Stream` (or
     /// `Audio::set_wake_speech_active`) to freeze MVDR noise-covariance updates on speech.
     wake_speech_active: Arc<AtomicBool>,
+    /// Latest spatial telemetry + bounded per-turn rollup window (stereo Beamform only).
+    spatial_state: Mutex<SpatialCaptureState>,
     /// File backend in non-real-time mode: wait (up to 1 s) for room instead of dropping.
     patient: bool,
 }
@@ -34,8 +110,34 @@ impl CaptureShared {
             subscribers: Mutex::new(Vec::new()),
             wake_subscribers: Mutex::new(Vec::new()),
             wake_speech_active: Arc::new(AtomicBool::new(false)),
+            spatial_state: Mutex::new(SpatialCaptureState::default()),
             patient,
         }
+    }
+
+    pub fn record_spatial(&self, telem: SpatialTelemetry) {
+        let mut st = lock(&self.spatial_state);
+        st.latest = Some(telem);
+        match &mut st.turn_window {
+            Some(w) => w.observe(telem),
+            None => st.turn_window = Some(SpatialTurnWindow::from_telemetry(telem)),
+        }
+    }
+
+    pub fn latest_spatial(&self) -> Option<SpatialTelemetry> {
+        lock(&self.spatial_state).latest
+    }
+
+    pub fn reset_spatial_turn_window(&self) {
+        let mut st = lock(&self.spatial_state);
+        st.turn_window = st.latest.map(SpatialTurnWindow::from_telemetry);
+    }
+
+    pub fn take_spatial_turn_window(&self) -> Option<SpatialTurnWindow> {
+        let mut st = lock(&self.spatial_state);
+        let out = st.turn_window.take();
+        st.turn_window = st.latest.map(SpatialTurnWindow::from_telemetry);
+        out
     }
 
     pub fn set_wake_speech_active(&self, active: bool) {
@@ -252,6 +354,49 @@ impl Rechunker {
     }
 }
 
+/// Bit-packed queue tracking raw per-channel rail clipping (`>= 32_760`) aligned with
+/// `FRAME_SAMPLES * ratio` raw input frames per 20 ms 16 kHz output frame.
+struct RawClipQueue {
+    bits: std::collections::VecDeque<u8>,
+    max_backlog: usize,
+}
+
+impl RawClipQueue {
+    fn new(raw_per_frame: usize) -> Self {
+        let cap = raw_per_frame.max(FRAME_SAMPLES) * 8;
+        Self {
+            bits: std::collections::VecDeque::with_capacity(cap),
+            max_backlog: raw_per_frame.max(FRAME_SAMPLES) * 16,
+        }
+    }
+
+    fn push_interleaved(&mut self, interleaved: &[i16], channels: usize) {
+        if channels < 2 {
+            return;
+        }
+        for f in interleaved.chunks_exact(channels) {
+            let b0 = u8::from(f[0].unsigned_abs() >= 32_760);
+            let b1 = u8::from(f[1].unsigned_abs() >= 32_760);
+            self.bits.push_back(b0 | (b1 << 1));
+        }
+        if self.bits.len() > self.max_backlog {
+            let excess = self.bits.len() - self.max_backlog / 2;
+            self.bits.drain(..excess);
+        }
+    }
+
+    fn take_counts(&mut self, max_frames: usize) -> (usize, usize, usize) {
+        let take = self.bits.len().min(max_frames);
+        let mut c0 = 0usize;
+        let mut c1 = 0usize;
+        for b in self.bits.drain(..take) {
+            c0 += usize::from(b & 1);
+            c1 += usize::from((b >> 1) & 1);
+        }
+        (c0, c1, take)
+    }
+}
+
 fn capture_loop(
     be: &mut dyn Capture,
     shared: &CaptureShared,
@@ -284,9 +429,9 @@ fn capture_loop(
     let mut frame_l = [0i16; FRAME_SAMPLES];
     let mut frame_r = [0i16; FRAME_SAMPLES];
     let mut out_frame = [0i16; FRAME_SAMPLES];
-    let mut raw_clip0_pending = 0usize;
-    let mut raw_clip1_pending = 0usize;
-    let mut raw_clip_frames_pending = 0usize;
+    let raw_per_frame =
+        ((FRAME_SAMPLES * cap_rate as usize) / crate::CAPTURE_RATE as usize).max(FRAME_SAMPLES);
+    let mut raw_clips = RawClipQueue::new(raw_per_frame);
     let mut picked_raw = Vec::new();
     let mut dec_f32 = Vec::new();
     let mut dec_i16 = Vec::new();
@@ -296,6 +441,7 @@ fn capture_loop(
     let mut last_drop_event = Instant::now() - Duration::from_secs(10);
     let mut last_overruns = 0u64;
     let mut inject = Injector::from_env();
+    let mut spatial_log = SpatialLogGate::new();
 
     let mut emit_frame = |samples: &mut [i16],
                           coherence: f32,
@@ -363,19 +509,12 @@ fn capture_loop(
 
         if let Some(bf) = beamformer.as_mut() {
             // AEC3-First dual-mic pipeline:
-            // 1. Track raw 48 kHz rail clipping BEFORE the 63-tap Kaiser FIR (so Nyquist rail
-            //    oscillations attenuated by the FIR still trigger single-mic failover) and
-            //    decimate DMIC1 and DMIC2 independently 48 -> 16 kHz.
+            // 1. Track raw pre-FIR rail clipping per exact 20 ms window (so Nyquist rail
+            //    oscillations attenuated by the 63-tap Kaiser FIR still trigger single-mic
+            //    failover without bleeding across adjacent 20 ms frames) and decimate DMIC1
+            //    and DMIC2 independently 48 -> 16 kHz.
             if dec_l.is_some() {
-                for f in buf.chunks_exact(ch) {
-                    if f[0].unsigned_abs() >= 32_760 {
-                        raw_clip0_pending += 1;
-                    }
-                    if f[1].unsigned_abs() >= 32_760 {
-                        raw_clip1_pending += 1;
-                    }
-                    raw_clip_frames_pending += 1;
-                }
+                raw_clips.push_interleaved(&buf, ch);
             }
             if let (Some(dl), Some(dr)) = (dec_l.as_mut(), dec_r.as_mut()) {
                 dl.push_interleaved_channel_i16(&buf, ch, 0, &mut acc_l);
@@ -386,9 +525,7 @@ fn capture_loop(
                     acc_r.push(f[1]);
                 }
             }
-            let mut emitted_any = false;
             while acc_l.len() >= FRAME_SAMPLES && acc_r.len() >= FRAME_SAMPLES {
-                emitted_any = true;
                 frame_l.copy_from_slice(&acc_l[..FRAME_SAMPLES]);
                 frame_r.copy_from_slice(&acc_r[..FRAME_SAMPLES]);
                 acc_l.drain(..FRAME_SAMPLES);
@@ -412,12 +549,11 @@ fn capture_loop(
                 };
 
                 // 3. Unified 16 kHz STFT spatial front-end (GCC-PHAT + VAD-frozen MVDR + CDR).
-                if raw_clip_frames_pending > 0 {
-                    bf.note_raw_clip_counts(
-                        raw_clip0_pending,
-                        raw_clip1_pending,
-                        raw_clip_frames_pending,
-                    );
+                if dec_l.is_some() {
+                    let (c0, c1, take) = raw_clips.take_counts(raw_per_frame);
+                    if take > 0 {
+                        bf.note_raw_clip_counts(c0, c1, take);
+                    }
                 }
                 let ext_speech = shared.wake_speech_active.load(Ordering::Acquire);
                 bf.set_external_speech_active(ext_speech);
@@ -427,6 +563,33 @@ fn capture_loop(
                     i.replace(&mut out_frame);
                 }
                 let telem = bf.telemetry();
+                shared.record_spatial(telem);
+                if let Some(reason) = spatial_log.poll(Instant::now(), &telem, ext_speech) {
+                    log::info!(
+                        event = "spatial_telemetry",
+                        reason = reason,
+                        health = telem.health.as_str(),
+                        tdoa_samples = (telem.tdoa_samples * 100.0).round() / 100.0,
+                        coherence = (telem.coherence * 1000.0).round() / 1000.0,
+                        mvdr_suppression_db = (telem.mvdr_suppression_db * 100.0).round() / 100.0,
+                        cdr_avg_gain = (telem.cdr_avg_gain * 1000.0).round() / 1000.0,
+                        noise_frozen = telem.noise_frozen,
+                        aec_active = telem.aec_active,
+                        noise_hops = telem.noise_hops,
+                        rollbacks = telem.rollbacks;
+                        "spatial: reason={} health={} tdoa={:+.2} coh={:.3} mvdr={:.2} dB cdr={:.3} frozen={} aec={} hops={} rollbacks={}",
+                        reason,
+                        telem.health.as_str(),
+                        telem.tdoa_samples,
+                        telem.coherence,
+                        telem.mvdr_suppression_db,
+                        telem.cdr_avg_gain,
+                        telem.noise_frozen,
+                        telem.aec_active,
+                        telem.noise_hops,
+                        telem.rollbacks
+                    );
+                }
                 emit_frame(
                     &mut out_frame,
                     telem.coherence,
@@ -434,11 +597,6 @@ fn capture_loop(
                     telem.mvdr_suppression_db,
                     &mut cfg.agc,
                 )?;
-            }
-            if emitted_any {
-                raw_clip0_pending = 0;
-                raw_clip1_pending = 0;
-                raw_clip_frames_pending = 0;
             }
         } else {
             if let Some(dec) = dec_l.as_mut() {
@@ -536,5 +694,154 @@ mod tests {
         assert!(shared.wake_speech_active.load(Ordering::Acquire));
         shared.set_wake_speech_active(false);
         assert!(!shared.wake_speech_active.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn raw_clip_queue_attributes_exact_20ms_windows_across_30ms_and_40ms_periods() {
+        const RAW_20MS: usize = FRAME_SAMPLES * 3; // 960 stereo frames at 48 kHz
+
+        // 1. 40 ms period: 960 clean frames followed by 960 rail-clipped ch0 frames must report
+        //    0/960 on frame 0 and 960/960 on frame 1 (never 50% on both).
+        let mut q40 = RawClipQueue::new(RAW_20MS);
+        let mut period40 = Vec::with_capacity(RAW_20MS * 2 * 2);
+        for _ in 0..RAW_20MS {
+            period40.extend_from_slice(&[100, 100]);
+        }
+        for _ in 0..RAW_20MS {
+            period40.extend_from_slice(&[32_767, 100]);
+        }
+        q40.push_interleaved(&period40, 2);
+        assert_eq!(q40.take_counts(RAW_20MS), (0, 0, RAW_20MS));
+        assert_eq!(q40.take_counts(RAW_20MS), (RAW_20MS, 0, RAW_20MS));
+        assert_eq!(q40.take_counts(RAW_20MS), (0, 0, 0));
+
+        // 2. 30 ms periods: period 0 has 960 clean + 480 clipped ch0; period 1 has 1440 clean.
+        //    Exact 20 ms attribution: frame 0 -> 0/960, frame 1 -> 480/960, frame 2 -> 0/960.
+        let mut q30 = RawClipQueue::new(RAW_20MS);
+        let mut p0 = Vec::with_capacity(1440 * 2);
+        for _ in 0..960 {
+            p0.extend_from_slice(&[100, 100]);
+        }
+        for _ in 0..480 {
+            p0.extend_from_slice(&[-32_768, 100]);
+        }
+        q30.push_interleaved(&p0, 2);
+        assert_eq!(q30.take_counts(RAW_20MS), (0, 0, RAW_20MS));
+
+        let p1 = vec![100i16; 1440 * 2];
+        q30.push_interleaved(&p1, 2);
+        assert_eq!(q30.take_counts(RAW_20MS), (480, 0, RAW_20MS));
+        assert_eq!(q30.take_counts(RAW_20MS), (0, 0, RAW_20MS));
+        assert_eq!(q30.take_counts(RAW_20MS), (0, 0, 0));
+    }
+
+    #[test]
+    fn spatial_log_gate_enforces_active_idle_intervals_and_immediate_transitions() {
+        let mut gate = SpatialLogGate::new();
+        let t0 = Instant::now();
+        let idle = SpatialTelemetry {
+            coherence: 0.12,
+            tdoa_samples: 0.0,
+            mvdr_suppression_db: 0.4,
+            cdr_avg_gain: 0.62,
+            noise_frozen: false,
+            health: MicArrayHealth::DualSteered,
+            noise_hops: 50,
+            rollbacks: 0,
+            aec_active: false,
+        };
+
+        assert_eq!(gate.poll(t0, &idle, false), Some("idle_heartbeat"));
+        assert_eq!(gate.poll(t0 + Duration::from_secs(10), &idle, false), None);
+        assert_eq!(gate.poll(t0 + Duration::from_secs(59), &idle, false), None);
+        assert_eq!(
+            gate.poll(t0 + Duration::from_secs(60), &idle, false),
+            Some("idle_heartbeat")
+        );
+
+        let t1 = t0 + Duration::from_secs(61);
+        let mut aec_on = idle;
+        aec_on.aec_active = true;
+        assert_eq!(gate.poll(t1, &aec_on, false), Some("aec_start"));
+        assert_eq!(gate.poll(t1 + Duration::from_secs(4), &aec_on, false), None);
+        assert_eq!(
+            gate.poll(t1 + Duration::from_secs(5), &aec_on, false),
+            Some("active_heartbeat")
+        );
+
+        let mut health_flip = aec_on;
+        health_flip.health = MicArrayHealth::RightFallback;
+        assert_eq!(
+            gate.poll(t1 + Duration::from_secs(6), &health_flip, false),
+            Some("health_change")
+        );
+
+        let mut aec_off = health_flip;
+        aec_off.aec_active = false;
+        assert_eq!(
+            gate.poll(t1 + Duration::from_secs(7), &aec_off, false),
+            Some("aec_end")
+        );
+    }
+
+    #[test]
+    fn spatial_turn_window_tracks_rollups_and_resets_cleanly_across_turns() {
+        let shared = CaptureShared::new(false);
+        assert!(shared.take_spatial_turn_window().is_none());
+
+        let base = SpatialTelemetry {
+            coherence: 0.25,
+            tdoa_samples: 0.0,
+            mvdr_suppression_db: 1.5,
+            cdr_avg_gain: 0.72,
+            noise_frozen: false,
+            health: MicArrayHealth::DualSteered,
+            noise_hops: 40,
+            rollbacks: 2,
+            aec_active: false,
+        };
+        shared.record_spatial(base);
+        shared.reset_spatial_turn_window();
+
+        let mut peak_speech = base;
+        peak_speech.coherence = 0.91;
+        peak_speech.tdoa_samples = -4.25;
+        peak_speech.mvdr_suppression_db = 14.8;
+        peak_speech.cdr_avg_gain = 0.36;
+        peak_speech.noise_frozen = true;
+        peak_speech.rollbacks = 4;
+        peak_speech.aec_active = true;
+        shared.record_spatial(peak_speech);
+
+        let mut failover = base;
+        failover.health = MicArrayHealth::RightFallback;
+        shared.record_spatial(failover);
+
+        // Turn settled back to quiet idle before TurnTrace completion.
+        let mut quiet_end = base;
+        quiet_end.rollbacks = 4;
+        shared.record_spatial(quiet_end);
+
+        let w1 = shared
+            .take_spatial_turn_window()
+            .expect("expected active spatial turn window");
+        assert_eq!(w1.latest, quiet_end);
+        assert!((w1.peak_mvdr_suppression_db - 14.8).abs() < 1e-5);
+        assert!((w1.peak_coherence - 0.91).abs() < 1e-5);
+        assert!((w1.tdoa_at_peak_coherence + 4.25).abs() < 1e-5);
+        assert!((w1.min_cdr_gain - 0.36).abs() < 1e-5);
+        assert!(w1.aec_active_any);
+        assert!(w1.failover_any);
+        assert_eq!(w1.start_rollbacks, 2);
+        assert_eq!(w1.rollbacks_delta(), 2);
+
+        // Next turn starts cleanly re-seeded from quiet_end (`rollbacks = 4`, no stale flags).
+        let w2 = shared
+            .take_spatial_turn_window()
+            .expect("expected re-seeded turn window");
+        assert!((w2.peak_mvdr_suppression_db - 1.5).abs() < 1e-5);
+        assert!(!w2.aec_active_any);
+        assert!(!w2.failover_any);
+        assert_eq!(w2.rollbacks_delta(), 0);
     }
 }

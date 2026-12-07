@@ -98,6 +98,17 @@ pub enum MicArrayHealth {
     RightFallback,
 }
 
+impl MicArrayHealth {
+    /// Canonical lowercase identifier for zero-PII structured logs and turn traces.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DualSteered => "dual_steered",
+            Self::LeftFallback => "left_fallback",
+            Self::RightFallback => "right_fallback",
+        }
+    }
+}
+
 /// Configuration for [`DualMicSpatialProcessor`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SpatialConfig {
@@ -199,6 +210,68 @@ pub struct SpatialTelemetry {
     pub noise_frozen: bool,
     /// Current hardware health state of the dual-mic array.
     pub health: MicArrayHealth,
+    /// Learned idle noise-only hops currently backing MVDR covariance (`0` until settled).
+    pub noise_hops: u32,
+    /// Total `80 ms` pre-onset covariance rollbacks executed on speech transitions.
+    pub rollbacks: u64,
+    /// True when per-mic playback-gated AEC3 was active for this frame.
+    pub aec_active: bool,
+}
+
+/// Bounded per-turn rollup tracking peak/worst-case spatial DSP metrics across an entire voice
+/// turn so turn completion preserves barge-in AEC3 activity, peak MVDR nulling, TDOA at peak
+/// coherence, minimum CDR gain, and hardware failovers even if quiet settles before turn finish.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpatialTurnWindow {
+    pub latest: SpatialTelemetry,
+    pub peak_mvdr_suppression_db: f32,
+    pub peak_coherence: f32,
+    pub tdoa_at_peak_coherence: f32,
+    pub min_cdr_gain: f32,
+    pub aec_active_any: bool,
+    pub failover_any: bool,
+    pub start_rollbacks: u64,
+    pub frames: u64,
+}
+
+impl SpatialTurnWindow {
+    /// Seeds a new turn rollup window from the first observed [`SpatialTelemetry`] sample.
+    pub fn from_telemetry(t: SpatialTelemetry) -> Self {
+        Self {
+            latest: t,
+            peak_mvdr_suppression_db: t.mvdr_suppression_db,
+            peak_coherence: t.coherence,
+            tdoa_at_peak_coherence: t.tdoa_samples,
+            min_cdr_gain: t.cdr_avg_gain,
+            aec_active_any: t.aec_active,
+            failover_any: t.health != MicArrayHealth::DualSteered,
+            start_rollbacks: t.rollbacks,
+            frames: 1,
+        }
+    }
+
+    /// Accumulates one 20 ms [`SpatialTelemetry`] sample into the active turn window.
+    pub fn observe(&mut self, t: SpatialTelemetry) {
+        self.latest = t;
+        if t.mvdr_suppression_db > self.peak_mvdr_suppression_db {
+            self.peak_mvdr_suppression_db = t.mvdr_suppression_db;
+        }
+        if t.coherence >= self.peak_coherence {
+            self.peak_coherence = t.coherence;
+            self.tdoa_at_peak_coherence = t.tdoa_samples;
+        }
+        if t.cdr_avg_gain < self.min_cdr_gain {
+            self.min_cdr_gain = t.cdr_avg_gain;
+        }
+        self.aec_active_any |= t.aec_active;
+        self.failover_any |= t.health != MicArrayHealth::DualSteered;
+        self.frames = self.frames.saturating_add(1);
+    }
+
+    /// Additional 80 ms pre-onset covariance rollbacks triggered during this turn window.
+    pub fn rollbacks_delta(&self) -> u64 {
+        self.latest.rollbacks.saturating_sub(self.start_rollbacks)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -398,6 +471,7 @@ pub struct DualMicSpatialProcessor {
     internal_speech_hangover: u32,
     internal_high_streak: u32,
     internal_init_hops: u32,
+    reacquire_hold_until_mvdr: bool,
 
     // Steering, health, and telemetry
     smoothed_lag: f32,
@@ -407,6 +481,7 @@ pub struct DualMicSpatialProcessor {
     last_mvdr_suppression_db: f32,
     last_cdr_avg_gain: f32,
     last_noise_frozen: bool,
+    last_playback_active: bool,
     ch0_dead_streak: u32,
     ch1_dead_streak: u32,
     ch0_healthy_streak: u32,
@@ -523,6 +598,7 @@ impl DualMicSpatialProcessor {
             internal_speech_hangover: 0,
             internal_high_streak: 0,
             internal_init_hops: 0,
+            reacquire_hold_until_mvdr: false,
             smoothed_lag: 0.0,
             has_lag_lock: false,
             onset_fast_steer_blocks: 0,
@@ -530,6 +606,7 @@ impl DualMicSpatialProcessor {
             last_mvdr_suppression_db: 0.0,
             last_cdr_avg_gain: 1.0,
             last_noise_frozen: false,
+            last_playback_active: false,
             ch0_dead_streak: 0,
             ch1_dead_streak: 0,
             ch0_healthy_streak: 0,
@@ -560,6 +637,9 @@ impl DualMicSpatialProcessor {
             cdr_avg_gain: self.last_cdr_avg_gain,
             noise_frozen: self.last_noise_frozen,
             health: self.health,
+            noise_hops: self.noise_hops_learned,
+            rollbacks: self.rollback_count,
+            aec_active: self.last_playback_active,
         }
     }
 
@@ -609,6 +689,9 @@ impl DualMicSpatialProcessor {
         out: &mut [i16],
     ) {
         let n = left.len().min(right.len()).min(out.len());
+        if n > 0 {
+            self.last_playback_active = playback_active;
+        }
         let mut i = 0usize;
 
         // Loop invariant: `self.out_avail + self.hop_fill == STFT_HOP` before every sample,
@@ -715,6 +798,7 @@ impl DualMicSpatialProcessor {
         if frames == 0 {
             return;
         }
+        self.last_playback_active = playback_active;
         out.reserve(frames);
         let mut i = 0usize;
         while self.hop_fill == 0
@@ -775,6 +859,7 @@ impl DualMicSpatialProcessor {
 
     /// Processes exactly one 64-sample (`4 ms`) STFT hop with zero heap allocations.
     fn process_hop(&mut self, external_speech_active: bool, playback_active: bool) {
+        self.last_playback_active = playback_active;
         // 1. Slide 256-sample analysis buffers by 64 samples.
         self.in_l.copy_within(STFT_HOP.., 0);
         self.in_l[STFT_NFFT - STFT_HOP..].copy_from_slice(&self.hop_l);
@@ -887,6 +972,12 @@ impl DualMicSpatialProcessor {
         let mvdr_ready = self.cfg.mvdr_enabled
             && self.noise_hops_learned >= MIN_NOISE_HOPS_FOR_MVDR
             && self.health == MicArrayHealth::DualSteered;
+        if mvdr_ready
+            || (!self.cfg.mvdr_enabled && self.noise_hops_learned >= MIN_NOISE_HOPS_FOR_MVDR)
+            || external_speech_active
+        {
+            self.reacquire_hold_until_mvdr = false;
+        }
         for (bi, k) in (SPEECH_BIN_LO..=SPEECH_BIN_HI).enumerate() {
             let (x0r, x0i) = self.x0_spec[k];
             let (x1r, x1i) = self.x1_spec[k];
@@ -1294,6 +1385,7 @@ impl DualMicSpatialProcessor {
                 self.has_lag_lock = false;
                 self.smoothed_lag = 0.0;
                 self.ema_initialized = false;
+                self.reacquire_hold_until_mvdr = true;
                 return false;
             }
             self.internal_speech_hangover = INTERNAL_GUARD_HANGOVER_HOPS;
@@ -1459,7 +1551,9 @@ impl DualMicSpatialProcessor {
                         0.25
                     };
                 }
-            } else if raw_coh >= MIN_COHERENCE_UPDATE {
+            } else if !(self.reacquire_hold_until_mvdr && !speech_active)
+                && raw_coh >= MIN_COHERENCE_UPDATE
+            {
                 let jump = (raw_lag - self.smoothed_lag).abs();
                 chosen_lag = Some(raw_lag);
                 chosen_alpha = if !self.has_lag_lock && raw_coh >= 0.35 {
@@ -1614,10 +1708,10 @@ impl DualMicSpatialProcessor {
             }
             if exclude_noise && ((m as f32) * 0.5 - self.noise_lag).abs() >= 1.5 && v > best_other_val
             {
-                // Require a true local maximum outside the interferer notch so the sloping
-                // shoulder of a residual interferer peak on the notch edge never hijacks DOA.
-                let is_local_max = v >= val_at(&self.gcc_buf, m - 1)
-                    && v >= val_at(&self.gcc_buf, m + 1);
+                // Require a strict local maximum outside the interferer notch so flat shoulders or
+                // plateaus on the notch edge never hijack DOA.
+                let is_local_max = v > val_at(&self.gcc_buf, m - 1)
+                    && v > val_at(&self.gcc_buf, m + 1);
                 if is_local_max {
                     best_other_val = v;
                     best_other_m = m;
@@ -1627,10 +1721,32 @@ impl DualMicSpatialProcessor {
                 min_val = v;
             }
         }
+        // Check inverted inter-channel polarity against the un-notched global GCC-PHAT peak BEFORE
+        // `exclude_noise` mutates `best_val`/`best_m` so neither normal nor playback steering can
+        // select an inverted-polarity positive sidelobe.
+        if !subtract_noise && min_val < -0.55 && (-min_val) > best_val.max(0.0) * 1.05 {
+            if !exclude_noise {
+                self.inverted_polarity_streak = self.inverted_polarity_streak.saturating_add(1);
+                if self.inverted_polarity_streak >= DEAD_HOLD_BLOCKS && !self.polarity_warned {
+                    self.polarity_warned = true;
+                    log::warn!(
+                        "dual-mic spatial front-end detected sustained inverted inter-channel polarity \
+                         (min_corr={:.2}, max_corr={:.2}); inspect DMIC channel wiring",
+                        min_val,
+                        best_val
+                    );
+                }
+            }
+            return (self.smoothed_lag, 0.0);
+        } else if !subtract_noise && !exclude_noise {
+            self.inverted_polarity_streak = 0;
+        }
+
         // When a stationary directional interferer (e.g. range hood) is present, prefer a genuine
-        // local-maximum target peak outside the ±1.5-sample interferer notch so stochastic hood
-        // surges or residual shoulders never pull DOA onto the hood, while still allowing a clear
-        // co-located/near-hood talker (>1.65x hood broadband power) to steer without self-nulling.
+        // strict-local-maximum target peak outside the ±1.5-sample interferer notch so stochastic
+        // hood surges or residual shoulders never pull DOA onto the hood, while still allowing a
+        // clear co-located/near-hood talker (>1.65x hood broadband power & >=0.42 peak) to steer
+        // without self-nulling.
         let mut stayed_outside_notch = false;
         if exclude_noise {
             let allow_colocated = if subtract_noise {
@@ -1652,29 +1768,9 @@ impl DualMicSpatialProcessor {
                     best_m = best_other_m;
                     best_val = best_other_val;
                     stayed_outside_notch = true;
-                } else if !allow_colocated {
+                } else {
                     return (self.smoothed_lag, 0.0);
                 }
-            }
-        }
-
-        if !subtract_noise && !exclude_noise {
-            // Exact 512-pt GCC-PHAT on 8-bin narrowband inverted speech yields (-min_val)/best_val
-            // >= 1.071 vs <= 1.035 worst-case in-phase; refuse steering onto the positive sidelobe.
-            if min_val < -0.55 && (-min_val) > best_val.max(0.0) * 1.05 {
-                self.inverted_polarity_streak = self.inverted_polarity_streak.saturating_add(1);
-                if self.inverted_polarity_streak >= DEAD_HOLD_BLOCKS && !self.polarity_warned {
-                    self.polarity_warned = true;
-                    log::warn!(
-                        "dual-mic spatial front-end detected sustained inverted inter-channel polarity \
-                         (min_corr={:.2}, max_corr={:.2}); inspect DMIC channel wiring",
-                        min_val,
-                        best_val
-                    );
-                }
-                return (self.smoothed_lag, 0.0);
-            } else {
-                self.inverted_polarity_streak = 0;
             }
         }
 
@@ -1820,6 +1916,7 @@ impl DualMicSpatialProcessor {
             self.noise_is_directional = false;
             self.has_speech_lag_lock = false;
             self.ema_initialized = false;
+            self.reacquire_hold_until_mvdr = false;
             if next != MicArrayHealth::DualSteered && !self.logged_fallback {
                 self.logged_fallback = true;
                 log::warn!("spatial: microphone channel fault detected; switching to {next:?}");
@@ -1845,4 +1942,82 @@ fn quad_form_2x2(w0r: f32, w0i: f32, w1r: f32, w1i: f32, phi: Cov2x2) -> f32 {
 #[inline]
 fn f32_to_i16(x: f32) -> i16 {
     (x * 32768.0).round().clamp(-32768.0, 32767.0) as i16
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::virtual_room::VirtualSpatialKitchen;
+
+    #[test]
+    fn colocated_weak_in_notch_peak_never_bypasses_strength_gate() {
+        let kitchen = VirtualSpatialKitchen::thinksmart_kitchen();
+        let mut proc = DualMicSpatialProcessor::with_config(SpatialConfig::default());
+        let hood_mono = kitchen.synth_range_hood(320 * 25, 0xC010_CA7E, 0.04);
+        let (hood_l_f, hood_r_f) = kitchen.place_point_source(&hood_mono, -55.0);
+        let mut left = [0i16; 320];
+        let mut right = [0i16; 320];
+        let mut out = [0i16; 320];
+
+        // 1. Learn directional range hood (`noise_is_directional = true`, `noise_lag` ~ -5.5).
+        for blk in 0..25 {
+            let base = blk * 320;
+            for i in 0..320 {
+                left[i] = (hood_l_f[base + i] * 32_768.0).round().clamp(-32768.0, 32767.0) as i16;
+                right[i] = (hood_r_f[base + i] * 32_768.0).round().clamp(-32768.0, 32767.0) as i16;
+            }
+            proc.process_stereo_16k_into(&left, &right, false, false, &mut out);
+        }
+        assert!(proc.noise_is_directional);
+        assert!(proc.noise_lag.abs() >= 3.0);
+
+        // 2. Construct observed excess cross-spectrum inside the notch (`noise_lag`) with
+        //    `obs_tot > noise_tot * 1.65` (`allow_colocated = true`), zero peak outside the notch,
+        //    and weak ~0.35 normalized GCC-PHAT peak inside the notch (46 aligned + 22 opposite-phase
+        //    speech bins -> (46 - 22) / 68 = 0.353 < 0.42 threshold). Must be rejected to 0.0.
+        proc.smoothed_lag = 0.0;
+        for bi in 0..SPEECH_BAND_BINS {
+            let k = SPEECH_BIN_LO + bi;
+            let cov = proc.noise_cov[k];
+            let p_scale = (cov.r00 + cov.r11).max(1e-6);
+            proc.ema_p00[bi] = 2.5 * p_scale;
+            proc.ema_p11[bi] = 2.5 * p_scale;
+            let omega = 2.0 * PI * (k as f32) / (STFT_NFFT as f32);
+            let angle = -omega * proc.noise_lag;
+            // Alternate +1 / -1 every 3 bins so spatial grating lobes sit at ±85 samples
+            // (well outside ±8.0), leaving a clean single in-notch peak at (45 - 23) / 68 ≈ 0.324
+            // with zero peaks outside the ±1.5-sample notch.
+            let sign = if bi % 3 != 0 { 1.0f32 } else { -1.0f32 };
+            let ex_re = sign * p_scale * angle.cos();
+            let ex_im = sign * p_scale * angle.sin();
+            proc.ema_p10[bi] = (cov.r01_re + ex_re, -cov.r01_im + ex_im);
+        }
+        let (lag_weak, coh_weak) = proc.estimate_gcc_phat_512(true, true);
+        assert_eq!(
+            coh_weak, 0.0,
+            "weak in-notch peak (<0.42) even with allow_colocated=true must be rejected (got lag={lag_weak:.2}, coh={coh_weak:.3})"
+        );
+        assert!(
+            lag_weak.abs() < 1e-4,
+            "rejected weak in-notch peak must keep smoothed_lag=0.0, got {lag_weak:.2}"
+        );
+
+        // 3. Positive control: all 68 bins aligned at noise_lag -> strong_in_notch_talker fires.
+        for bi in 0..SPEECH_BAND_BINS {
+            let k = SPEECH_BIN_LO + bi;
+            let cov = proc.noise_cov[k];
+            let p_scale = (cov.r00 + cov.r11).max(1e-6);
+            let omega = 2.0 * PI * (k as f32) / (STFT_NFFT as f32);
+            let angle = -omega * proc.noise_lag;
+            let ex_re = p_scale * angle.cos();
+            let ex_im = p_scale * angle.sin();
+            proc.ema_p10[bi] = (cov.r01_re + ex_re, -cov.r01_im + ex_im);
+        }
+        let (lag_strong, coh_strong) = proc.estimate_gcc_phat_512(true, true);
+        assert!(
+            coh_strong >= 0.42 && (lag_strong - proc.noise_lag).abs() < 0.75,
+            "strong co-located talker (>1.65x power & >=0.42 coh) must still break out to noise_lag {:.2}, got lag={lag_strong:.2} coh={coh_strong:.3}",
+            proc.noise_lag
+        );
+    }
 }

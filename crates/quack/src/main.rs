@@ -632,6 +632,51 @@ fn go<S: Screen>(
 
     let capture_rate = audio.ultrasonic_capture_rate();
     let shared_audio = Arc::new(Mutex::new(Some(audio)));
+    let snapshot_from_telem = |telem: audio::SpatialTelemetry,
+                               win: Option<audio::SpatialTurnWindow>|
+     -> quack_agent::trace::SpatialTurnSnapshot {
+        let w = win.unwrap_or_else(|| audio::SpatialTurnWindow::from_telemetry(telem));
+        quack_agent::trace::SpatialTurnSnapshot {
+            tdoa_samples: telem.tdoa_samples,
+            coherence: telem.coherence,
+            mvdr_suppression_db: telem.mvdr_suppression_db,
+            cdr_avg_gain: telem.cdr_avg_gain,
+            noise_frozen: telem.noise_frozen,
+            noise_hops: telem.noise_hops,
+            rollbacks: telem.rollbacks,
+            health: telem.health.as_str().to_string(),
+            aec_active: telem.aec_active,
+            peak_mvdr_suppression_db: w.peak_mvdr_suppression_db,
+            peak_coherence: w.peak_coherence,
+            tdoa_at_peak_coherence: w.tdoa_at_peak_coherence,
+            min_cdr_gain: w.min_cdr_gain,
+            aec_active_any: w.aec_active_any,
+            failover_any: w.failover_any,
+            rollbacks_delta: w.rollbacks_delta(),
+        }
+    };
+    let qa_spatial_live = Arc::clone(&shared_audio);
+    let qa_spatial_turn = Arc::clone(&shared_audio);
+    let qa_spatial_begin = Arc::clone(&shared_audio);
+    quack_controller.runtime().ctx.traces.set_spatial_hooks(
+        Arc::new(move || {
+            let guard = qa_spatial_live.lock().ok()?;
+            let telem = guard.as_ref()?.spatial_telemetry()?;
+            Some(snapshot_from_telem(telem, None))
+        }),
+        Arc::new(move || {
+            let guard = qa_spatial_turn.lock().ok()?;
+            let win = guard.as_ref()?.take_spatial_turn_window()?;
+            Some(snapshot_from_telem(win.latest, Some(win)))
+        }),
+        Arc::new(move || {
+            if let Ok(guard) = qa_spatial_begin.lock()
+                && let Some(a) = guard.as_ref()
+            {
+                a.reset_spatial_turn_window();
+            }
+        }),
+    );
     let qa_set = Arc::clone(&shared_audio);
     let qa_obs = Arc::clone(&shared_audio);
     quack_controller.attach_presence_hardware(

@@ -409,7 +409,7 @@ fn cmd_duplex(a: &Args) -> Result<(), String> {
     };
     let (t0, cpu0) = (Instant::now(), audio::process_cpu_seconds());
     let (audio, seen, _rx) = start(&cfg)?;
-    let frames_rx = audio.subscribe(50);
+    let frames_rx = audio.subscribe_wake(50);
     if let Some(r) = audio.recorder() {
         r.start("bench");
     }
@@ -419,25 +419,69 @@ fn cmd_duplex(a: &Args) -> Result<(), String> {
         p.play_repeated(&cues::bell(), 2, Duration::from_millis(500));
     }
     let want = (seconds * 1000.0 / audio::FRAME_MS as f64).round() as u64;
-    let (mut got, mut sum_db, mut peak) = (0u64, 0f64, 0f32);
+    let (mut got, mut sum_db, mut peak, mut sum_coh, mut sum_mvdr) =
+        (0u64, 0f64, 0f32, 0f64, 0f64);
+    let mut prev_health: Option<audio::MicArrayHealth> = None;
+    let mut health_transitions = 0u64;
     let deadline = Instant::now() + Duration::from_secs_f64(seconds * 2.0 + 5.0);
     while got < want && Instant::now() < deadline {
         match frames_rx.recv_timeout(Duration::from_millis(200)) {
-            Ok(f) => {
+            Ok(wf) => {
                 got += 1;
-                sum_db += f.level.rms_dbfs as f64;
-                peak = peak.max(f.level.peak);
+                sum_db += wf.frame.level.rms_dbfs as f64;
+                peak = peak.max(wf.frame.level.peak);
+                sum_coh += wf.coherence as f64;
+                sum_mvdr += wf.mvdr_suppression_db as f64;
+                if let Some(st) = audio.spatial_telemetry() {
+                    if prev_health.is_some_and(|h| h != st.health) {
+                        health_transitions += 1;
+                    }
+                    prev_health = Some(st.health);
+                }
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
     let recorded = audio.recorder().and_then(|r| r.stop());
+    let last_spatial = audio.spatial_telemetry();
+    let spatial_win = audio.take_spatial_turn_window();
+    let channel_str = match a.channel {
+        ChannelPick::Left => "left",
+        ChannelPick::Right => "right",
+        ChannelPick::Average => "average",
+        ChannelPick::Beamform => "beamform",
+    };
+    let spatial_json = last_spatial.map(|st| {
+        let win = spatial_win.unwrap_or_else(|| audio::SpatialTurnWindow::from_telemetry(st));
+        serde_json::json!({
+            "health": st.health.as_str(),
+            "tdoa_samples": r3(st.tdoa_samples as f64),
+            "coherence": r3(st.coherence as f64),
+            "mean_coherence": if got > 0 { r3(sum_coh / got as f64) } else { 0.0 },
+            "peak_coherence": r3(win.peak_coherence as f64),
+            "tdoa_at_peak_coherence": r3(win.tdoa_at_peak_coherence as f64),
+            "mvdr_suppression_db": r3(st.mvdr_suppression_db as f64),
+            "mean_mvdr_suppression_db": if got > 0 { r3(sum_mvdr / got as f64) } else { 0.0 },
+            "peak_mvdr_suppression_db": r3(win.peak_mvdr_suppression_db as f64),
+            "cdr_avg_gain": r3(st.cdr_avg_gain as f64),
+            "min_cdr_gain": r3(win.min_cdr_gain as f64),
+            "noise_frozen": st.noise_frozen,
+            "aec_active": st.aec_active,
+            "aec_active_any": win.aec_active_any,
+            "failover_any": win.failover_any,
+            "noise_hops": st.noise_hops,
+            "rollbacks": st.rollbacks,
+            "rollbacks_delta": win.rollbacks_delta(),
+            "health_transitions": health_transitions,
+        })
+    });
     let s = seen.lock().unwrap_or_else(|e| e.into_inner());
     let v = serde_json::json!({
-        "cmd": "duplex", "backend": a.backend, "seconds": seconds, "agc": a.agc,
+        "cmd": "duplex", "backend": a.backend, "seconds": seconds, "agc": a.agc, "aec": a.aec,
+        "channel": channel_str,
         "frames": got, "mean_frame_rms_dbfs": if got > 0 { r3(sum_db / got as f64) } else { -120.0 },
-        "peak": r3(peak as f64), "recorded": recorded, "errors": s.errors,
+        "peak": r3(peak as f64), "spatial": spatial_json, "recorded": recorded, "errors": s.errors,
     });
     drop(s);
     result(v, &audio, t0, cpu0);

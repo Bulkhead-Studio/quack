@@ -44,7 +44,7 @@ pub use apm::{
 };
 pub use beamform::{
     DualMicBeamformer, DualMicSpatialProcessor, MicArrayHealth, SPATIAL_LATENCY_SAMPLES,
-    SpatialConfig, SpatialTelemetry,
+    SpatialConfig, SpatialTelemetry, SpatialTurnWindow,
 };
 pub use mixer::{AudioRail, TapStats};
 pub use player::{Clip, Player, Stream, StreamFormat, VOICE_STREAM_MAX_QUEUED};
@@ -341,6 +341,25 @@ impl Audio {
         let opened = backend::open_with_capture_rate(cfg, ultrasonic.is_some(), stop.clone())?;
         let output_rate = opened.output_rate;
         let capture_rate = opened.capture.sample_rate();
+        let actual_capture_channels = opened.capture.channels();
+        let aec_mode = if aec_proc.is_none() {
+            "off"
+        } else if actual_capture_channels == 2 && matches!(&aec_proc, Some((_, Some(_)))) {
+            "dual_pre_beamform"
+        } else {
+            "mono"
+        };
+        let spatial_frontend =
+            if actual_capture_channels == 2 && cfg.capture_channel == ChannelPick::Beamform {
+                "stft_mvdr_cdr_256"
+            } else {
+                "passthrough"
+            };
+        let spatial_latency_ms = if spatial_frontend == "stft_mvdr_cdr_256" {
+            16.0
+        } else {
+            0.0
+        };
         let ultrasonic_shared = ultrasonic
             .map(|ucfg| Arc::new(ultrasonic::UltrasonicShared::new(ucfg, capture_rate)));
         let aec_bus = aec_proc
@@ -407,14 +426,21 @@ impl Audio {
             threads.push((h, done_rx));
         }
         log::info!(
-            "audio: started ({}), output {} Hz, capture {} Hz {} ch -> {:?}, agc {}, aec {}, keep_open {}, ultrasonic {}",
+            event = "audio_started",
+            aec_mode = aec_mode,
+            spatial_frontend = spatial_frontend,
+            spatial_latency_ms = spatial_latency_ms;
+            "audio: started ({}), output {} Hz, capture {} Hz {} ch -> {:?}, agc {}, aec {} ({}), spatial {} ({:.1} ms), keep_open {}, ultrasonic {}",
             opened.description,
             output_rate,
             capture_rate,
-            cfg.capture_channels,
+            actual_capture_channels,
             cfg.capture_channel,
             cfg.agc,
             cfg.aec,
+            aec_mode,
+            spatial_frontend,
+            spatial_latency_ms,
             cfg.keep_open,
             ultrasonic_shared.is_some()
         );
@@ -482,6 +508,21 @@ impl Audio {
     /// Lock-free handle to the capture spatial front-end's speech-freeze gate.
     pub fn wake_speech_active_flag(&self) -> Arc<AtomicBool> {
         self.capture.wake_speech_active_flag()
+    }
+
+    /// Latest zero-PII spatial front-end telemetry snapshot (`None` unless stereo Beamform is active).
+    pub fn spatial_telemetry(&self) -> Option<SpatialTelemetry> {
+        self.capture.latest_spatial()
+    }
+
+    /// Resets the bounded per-turn spatial rollup window at voice turn onset.
+    pub fn reset_spatial_turn_window(&self) {
+        self.capture.reset_spatial_turn_window();
+    }
+
+    /// Captures and resets the bounded per-turn spatial rollup window on voice turn completion.
+    pub fn take_spatial_turn_window(&self) -> Option<SpatialTurnWindow> {
+        self.capture.take_spatial_turn_window()
     }
 
     pub fn recorder(&self) -> Option<Recorder> {

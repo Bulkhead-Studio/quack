@@ -383,4 +383,174 @@ mod tests {
         assert_eq!(logfmt("two words"), "\"two words\"");
         assert_eq!(logfmt(""), "\"\"");
     }
+
+    #[test]
+    fn spatial_events_format_cleanly_in_journal_and_json_with_zero_pii() {
+        const FORBIDDEN_KEYS: &[&str] = &[
+            "transcript",
+            "utterance",
+            "prompt",
+            "text",
+            "heard",
+            "answer",
+            "email",
+            "token",
+            "secret",
+        ];
+        let journal = Logger {
+            format: Format::Journal,
+            default: LevelFilter::Info,
+            targets: vec![],
+            out: Mutex::new(Box::new(std::io::sink())),
+        };
+        let json = Logger {
+            format: Format::Json,
+            default: LevelFilter::Info,
+            targets: vec![],
+            out: Mutex::new(Box::new(std::io::sink())),
+        };
+
+        let events: &[(&str, &[(&str, Value)])] = &[
+            (
+                "audio_started",
+                &[
+                    ("event", Value::from("audio_started")),
+                    ("aec_mode", Value::from("dual_pre_beamform")),
+                    ("spatial_frontend", Value::from("stft_mvdr_cdr_256")),
+                    ("spatial_latency_ms", Value::from(16.0f64)),
+                ],
+            ),
+            (
+                "spatial_telemetry",
+                &[
+                    ("event", Value::from("spatial_telemetry")),
+                    ("reason", Value::from("active_heartbeat")),
+                    ("health", Value::from("dual_steered")),
+                    ("tdoa_samples", Value::from(-4.25f64)),
+                    ("coherence", Value::from(0.89f64)),
+                    ("mvdr_suppression_db", Value::from(14.12f64)),
+                    ("cdr_avg_gain", Value::from(0.58f64)),
+                    ("noise_frozen", Value::from(true)),
+                    ("aec_active", Value::from(true)),
+                    ("noise_hops", Value::from(120u64)),
+                    ("rollbacks", Value::from(3u64)),
+                ],
+            ),
+            (
+                "wake_spatial",
+                &[
+                    ("event", Value::from("wake_spatial")),
+                    ("id", Value::from("hey_quack")),
+                    ("engine", Value::from("whisper_wake")),
+                    ("score", Value::from(0.91f64)),
+                    ("threshold", Value::from(0.55f64)),
+                    ("mode", Value::from("wake")),
+                    ("tdoa_samples", Value::from(-3.1f64)),
+                    ("coherence", Value::from(0.86f64)),
+                    ("mvdr_suppression_db", Value::from(11.3f64)),
+                    ("pre_agc_rms_dbfs", Value::from(-28.5f64)),
+                    ("noise_floor_dbfs", Value::from(-46.2f64)),
+                    ("speech_gate", Value::from(true)),
+                    ("media_playing", Value::from(false)),
+                ],
+            ),
+            (
+                "barge_in_spatial",
+                &[
+                    ("event", Value::from("barge_in_spatial")),
+                    ("peak_prob", Value::from(0.95f64)),
+                    ("sustained_ms", Value::from(180u64)),
+                    ("tdoa_samples", Value::from(-4.4f64)),
+                    ("coherence", Value::from(0.82f64)),
+                    ("mvdr_suppression_db", Value::from(10.5f64)),
+                    ("pre_agc_rms_dbfs", Value::from(-22.0f64)),
+                    ("noise_floor_dbfs", Value::from(-45.0f64)),
+                    ("speech_gate", Value::from(true)),
+                    ("media_playing", Value::from(true)),
+                ],
+            ),
+            (
+                "stop_spatial",
+                &[
+                    ("event", Value::from("stop_spatial")),
+                    ("id", Value::from("stop_alfred")),
+                    ("engine", Value::from("micro_wake_word")),
+                    ("score", Value::from(0.93f64)),
+                    ("threshold", Value::from(0.75f64)),
+                    ("tdoa_samples", Value::from(-2.0f64)),
+                    ("coherence", Value::from(0.80f64)),
+                    ("mvdr_suppression_db", Value::from(8.4f64)),
+                    ("pre_agc_rms_dbfs", Value::from(-24.0f64)),
+                    ("noise_floor_dbfs", Value::from(-44.0f64)),
+                    ("speech_gate", Value::from(false)),
+                    ("media_playing", Value::from(true)),
+                ],
+            ),
+            (
+                "snooze_spatial",
+                &[
+                    ("event", Value::from("snooze_spatial")),
+                    ("id", Value::from("snooze")),
+                    ("engine", Value::from("micro_wake_word")),
+                    ("score", Value::from(0.91f64)),
+                    ("threshold", Value::from(0.75f64)),
+                    ("tdoa_samples", Value::from(1.2f64)),
+                    ("coherence", Value::from(0.83f64)),
+                    ("mvdr_suppression_db", Value::from(7.1f64)),
+                    ("pre_agc_rms_dbfs", Value::from(-25.0f64)),
+                    ("noise_floor_dbfs", Value::from(-47.0f64)),
+                    ("speech_gate", Value::from(false)),
+                    ("media_playing", Value::from(false)),
+                ],
+            ),
+            (
+                "wake_vad_suppressed",
+                &[
+                    ("event", Value::from("wake_vad_suppressed")),
+                    ("id", Value::from("hey_quack")),
+                    ("engine", Value::from("micro_wake_word")),
+                    ("score", Value::from(0.61f64)),
+                    ("threshold", Value::from(0.72f64)),
+                    ("mode", Value::from("wake")),
+                    ("tdoa_samples", Value::from(6.5f64)),
+                    ("coherence", Value::from(0.31f64)),
+                    ("mvdr_suppression_db", Value::from(0.5f64)),
+                    ("pre_agc_rms_dbfs", Value::from(-52.0f64)),
+                    ("noise_floor_dbfs", Value::from(-50.0f64)),
+                    ("speech_gate", Value::from(false)),
+                    ("media_playing", Value::from(false)),
+                ],
+            ),
+        ];
+
+        for &(name, kvs) in events {
+            let check = |rec: &Record| {
+                let jline = journal.format(rec);
+                assert!(jline.starts_with("<6>ts="), "{name}: {jline}");
+                assert!(jline.contains(&format!("event={name}")), "{name}: {jline}");
+
+                let val: serde_json::Value = serde_json::from_str(&json.format(rec)).unwrap();
+                let obj = val.as_object().unwrap();
+                assert_eq!(obj["event"], name);
+                for (k, v) in obj {
+                    let kl = k.to_ascii_lowercase();
+                    assert!(
+                        !FORBIDDEN_KEYS.iter().any(|bad| kl == *bad),
+                        "forbidden PII key {k} in {name}"
+                    );
+                    if let Some(n) = v.as_f64() {
+                        assert!(n.is_finite(), "non-finite float in {name}.{k}");
+                    }
+                }
+            };
+            check(
+                &Record::builder()
+                    .args(format_args!("spatial check {name}"))
+                    .level(Level::Info)
+                    .target("quack::spatial")
+                    .key_values(&kvs)
+                    .build(),
+            );
+        }
+    }
 }
