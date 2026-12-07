@@ -1976,7 +1976,12 @@ impl YouTubeService {
     pub async fn search_category(
         &self, query: &str, limit: usize, category: Option<&str>,
     ) -> Result<Vec<YouTubeVideo>, String> {
-        let results = self.provider.search(query, limit.clamp(1, 20)).await?;
+        let clamped = limit.clamp(1, 20);
+        let results = if category == Some("Latest played") {
+            self.latest_played(clamped)
+        } else {
+            self.provider.search(query, clamped).await?
+        };
         let mut pb = self.playback.lock().unwrap();
         self.apply_search_results_locked(&mut pb, &results, category);
         Ok(results)
@@ -1994,7 +1999,12 @@ impl YouTubeService {
         if self.stop_revision.load(Ordering::Acquire) != expected_stop_rev {
             return Ok(None);
         }
-        let results = self.provider.search(query, limit.clamp(1, 20)).await?;
+        let clamped = limit.clamp(1, 20);
+        let results = if category == Some("Latest played") {
+            self.latest_played(clamped)
+        } else {
+            self.provider.search(query, clamped).await?
+        };
         #[cfg(test)]
         if let Some(hook) = self.before_commit_lock_hook.lock().unwrap().take() {
             hook();
@@ -5425,6 +5435,33 @@ mod tests {
         assert_eq!(capped.len(), MAX_YOUTUBE_HISTORY);
         assert_eq!(capped[0].video_id, format!("test{MAX_YOUTUBE_HISTORY:07}"));
         assert_eq!(capped.last().unwrap().video_id, "test0000001");
+    }
+
+    #[tokio::test]
+    async fn search_category_latest_played_uses_watch_history_without_provider_search() {
+        let yt = YouTubeService::new(Arc::new(UnconfiguredYouTubeProvider), None).unwrap();
+        yt.commit_video_playback_internal(
+            YouTubeVideo {
+                category: "Kids".into(),
+                video_id: "qkDuckSng01".into(),
+                title: "Five Little Ducks".into(),
+                channel: "Little Pond".into(),
+                duration_secs: 185,
+                thumb_url: "https://i.ytimg.com/vi/qkDuckSng01/hqdefault.jpg".into(),
+            },
+            0,
+            true,
+        );
+        let stop_rev = yt.stop_revision();
+        let results = yt
+            .search_category_if_stop_unmodified("", 12, Some("Latest played"), stop_rev)
+            .await
+            .expect("Latest played must not invoke unconfigured search provider")
+            .expect("stop revision unchanged");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].video_id, "qkDuckSng01");
+        assert_eq!(yt.browse_category(), "Latest played");
+        assert_eq!(yt.last_results(), results);
     }
 
     #[tokio::test]
