@@ -182,6 +182,24 @@ struct APIClientTests {
         #expect(state.isOwner == true)
     }
 
+    @Test("Music rows offer account linking only when the provider supports it")
+    func musicProviderAccountLinkCapability() throws {
+        let providers = try JSONDecoder().decode([MusicProviderSummary].self, from: Data(#"""
+        [
+          {"id":"youtube","supports_account_link":false},
+          {"id":"youtube"},
+          {"id":"spotify"},
+          {"id":"custom-youtube-music","kind":"youtube_music"},
+          {"id":"apple_music","supports_account_link":true},
+          {"id":"spotify","supports_account_link":false}
+        ]
+        """#.utf8))
+        #expect(providers.map(\.supportsAccountLink) == [false, false, true, true, true, false])
+        #expect(providers.map(\.accountLinkTitle) == [nil, nil, "Link", "Link", "Set Up", nil])
+        #expect(providers[0].accountStatusText == "Built in")
+        #expect(providers[2].accountStatusText == "Not linked")
+    }
+
     @Test("HTTP 401, 403 owner-only, and 429 map to structured QuackAPIError")
     func mapsErrorStatusesCleanly() async throws {
         let client = makeClient()

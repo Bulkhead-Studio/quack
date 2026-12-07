@@ -837,17 +837,37 @@ public struct MusicProviderSummary: Codable, Identifiable, Hashable, Sendable {
     public let name: String
     public let isDefault: Bool
     public let accounts: [MusicAccountPublic]
+    public let supportsAccountLink: Bool
+    private let kind: String?
 
-    enum CodingKeys: String, CodingKey {
-        case id, name, accounts
-        case isDefault = "is_default"
+    public var accountLinkTitle: String? {
+        guard supportsAccountLink else { return nil }
+        if (kind ?? id) == "apple_music" { return "Set Up" }
+        return accounts.isEmpty ? "Link" : "Add"
     }
 
-    public init(id: String, name: String, isDefault: Bool = false, accounts: [MusicAccountPublic] = []) {
+    public var accountStatusText: String {
+        if !accounts.isEmpty { return accounts.map(\.displayName).joined(separator: ", ") }
+        if (kind ?? id) == "youtube" { return "Built in" }
+        return supportsAccountLink ? "Not linked" : "Ready"
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, accounts, kind
+        case isDefault = "is_default"
+        case supportsAccountLink = "supports_account_link"
+    }
+
+    public init(
+        id: String, name: String, isDefault: Bool = false,
+        accounts: [MusicAccountPublic] = [], supportsAccountLink: Bool? = nil
+    ) {
         self.id = id
         self.name = name
         self.isDefault = isDefault
         self.accounts = accounts
+        self.kind = nil
+        self.supportsAccountLink = supportsAccountLink ?? Self.legacySupportsAccountLink(id)
     }
 
     public init(from decoder: Decoder) throws {
@@ -856,6 +876,13 @@ public struct MusicProviderSummary: Codable, Identifiable, Hashable, Sendable {
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? id
         isDefault = try c.decodeIfPresent(Bool.self, forKey: .isDefault) ?? false
         accounts = try c.decodeIfPresent([MusicAccountPublic].self, forKey: .accounts) ?? []
+        kind = try c.decodeIfPresent(String.self, forKey: .kind)
+        supportsAccountLink = try c.decodeIfPresent(Bool.self, forKey: .supportsAccountLink)
+            ?? Self.legacySupportsAccountLink(kind ?? id)
+    }
+
+    private static func legacySupportsAccountLink(_ provider: String) -> Bool {
+        ["spotify", "youtube_music", "apple_music"].contains(provider)
     }
 }
 

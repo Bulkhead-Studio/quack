@@ -21,6 +21,8 @@
 #   VIDEO_PLAYER=<file>  prebuilt arm64 quack-video-player (else built when libmpv-dev is present)
 #   SOUND_PACKS_DIR=<dir>  optional directory of prebuilt stock Sound Packs (<id>/pack.toml) to
 #                          stage into sound-packs/ inside the bundle (off by default)
+#   WHISPER_WAKE_PACK=<dir>  verified WhisperWake pack (auto-discovers out/whisper-wake)
+#                           set to build to create out/whisper-wake if it does not exist
 #   JOBS=<n>           cargo's jobs (default 6)
 set -eu
 
@@ -46,6 +48,20 @@ if [ -n "${SOUND_PACKS_DIR:-}" ]; then
     [ -d "$SOUND_PACKS_DIR" ] || { echo "SOUND_PACKS_DIR not found: $SOUND_PACKS_DIR" >&2; exit 1; }
     SOUND_PACKS_DIR=$(realpath -es -- "$SOUND_PACKS_DIR")
 fi
+WAKE_PACK_DEFAULT=$ROOT/out/whisper-wake
+case "${WHISPER_WAKE_PACK:-}" in
+    build)
+        if [ ! -e "$WAKE_PACK_DEFAULT" ]; then
+            mkdir -p "$ROOT/out"
+            "$ROOT/packaging/wake-pack/build-whisper-wake-pack.sh" "$WAKE_PACK_DEFAULT"
+        fi
+        WHISPER_WAKE_PACK=$WAKE_PACK_DEFAULT
+        ;;
+    '')
+        if [ -d "$WAKE_PACK_DEFAULT" ]; then WHISPER_WAKE_PACK=$WAKE_PACK_DEFAULT; fi
+        ;;
+    *) WHISPER_WAKE_PACK=$(realpath -es -- "$WHISPER_WAKE_PACK") ;;
+esac
 cd "$ROOT"
 COMMIT=$(git rev-parse --short HEAD)
 DIRTY=
@@ -129,6 +145,27 @@ mkdir -p "$STAGE/opt/wakewords"
 for file in hey_quack.json hey_quack.tflite LICENSE-hey-quack; do
     install -m 0644 "wakewords/$file" "$STAGE/opt/wakewords/$file"
 done
+if [ -n "${WHISPER_WAKE_PACK:-}" ]; then
+    wake_stage=$STAGE/opt/wakewords/whisper-wake
+    if [ ! -d "$WHISPER_WAKE_PACK" ] || [ -n "$(find "$WHISPER_WAKE_PACK" ! -type d ! -type f -print)" ]; then
+        echo "WHISPER_WAKE_PACK must contain only directories and regular files" >&2
+        exit 1
+    fi
+    cp -R -- "$WHISPER_WAKE_PACK" "$wake_stage"
+    (
+        cd "$wake_stage"
+        for file in tiny-encoder.int8.onnx neg_bank.qnb1 presets/hey_quack.qwake; do
+            if [ ! -s "$file" ] || ! awk -v file="$file" '
+                $2 == file || $2 == "*" file { found = 1 }
+                END { exit !found }
+            ' SHA256SUMS; then
+                echo "WhisperWake pack is missing a checksummed $file" >&2
+                exit 1
+            fi
+        done
+        sha256sum --strict -c SHA256SUMS
+    )
+fi
 mkdir -p "$STAGE/opt/stopwords"
 for file in stop.json stop.tflite LICENSE-stop; do
     install -m 0644 "wakewords/en/$file" "$STAGE/opt/stopwords/$file"
@@ -142,7 +179,7 @@ if [ -n "${SOUND_PACKS_DIR:-}" ]; then
     _bundled_packs=0
     for _pack in "$SOUND_PACKS_DIR"/*; do
         [ -d "$_pack" ] && [ ! -L "$_pack" ] || continue
-        [ -f "$_pack/pack.toml" ] || [ -f "$_pack/manifest.json" ] || continue
+        [ -f "$_pack/pack.toml" ] || continue
         _pack_id=$(basename "$_pack")
         case "$_pack_id" in
         "" | .* | *[!A-Za-z0-9_-]*)
@@ -162,6 +199,7 @@ if [ -n "${SOUND_PACKS_DIR:-}" ]; then
         echo "SOUND_PACKS_DIR has no valid Sound Packs (<id>/pack.toml): $SOUND_PACKS_DIR" >&2
         exit 1
     fi
+    install -m 0644 "$SOUND_PACKS_DIR/ATTRIBUTION.md" "$STAGE/sound-packs/ATTRIBUTION.md"
 fi
 cp packaging/quack.service packaging/quack-web.service packaging/quack-sound-packs.service \
     packaging/quack.nft packaging/btproxy.nft packaging/btproxy-limits.conf \
@@ -186,6 +224,10 @@ cp tools/airplay/uxplay-1.73.7-home-companion.patch tools/airplay/uxplay-1.73.7-
     echo "synthetic voices that include Piper voices under non-commercial licences)."
     echo
     echo "- opt/wakewords/hey_quack.tflite: Project Quack built-in multi-accent Hey Quack microWakeWord v2 model, CC0-1.0 (opt/wakewords/LICENSE-hey-quack)."
+    if [ -n "${WHISPER_WAKE_PACK:-}" ]; then
+        echo "- opt/wakewords/whisper-wake: MIT-licensed OpenAI Whisper tiny encoder, exported by sherpa-onnx."
+        echo "  See opt/wakewords/whisper-wake/SOURCES and opt/wakewords/whisper-wake/licenses/ATTRIBUTION.txt."
+    fi
     echo "- opt/characters/alfred/quickword/snooze.tflite: Project Quack built-in Snooze microWakeWord v2 quick-phrase model, CC0-1.0 (opt/characters/alfred/quickword/LICENSE-snooze)."
     echo "- opt/stopwords/stop.tflite: Kevin Ahrendt's Stop beta (https://github.com/OHF-Voice/micro-wake-word/releases/tag/stop), Apache-2.0 (opt/stopwords/LICENSE-stop)."
     echo "- opt/airplay/uxplay: UxPlay 1.73.7 (https://github.com/FDH2/UxPlay, tag v1.73.7), GPL-3.0 (LICENSE), with"

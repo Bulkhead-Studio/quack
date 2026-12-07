@@ -419,7 +419,6 @@ struct CompanionState {
     ai_auth_path: PathBuf,
     ha_auth_path: PathBuf,
     ha_disabled_path: PathBuf,
-    ha_flock_path: PathBuf,
     photos_root: PathBuf,
     sessions: Mutex<Vec<StoredSessionRecord>>,
     qr_pairing: Mutex<Option<QrPairingState>>,
@@ -433,6 +432,9 @@ struct CompanionState {
     ha_mutation_lock: AsyncMutex<()>,
     ha_flock_sync_lock: AsyncMutex<()>,
     ha_flock_delivered: Mutex<HashMap<String, HaFlockRevision>>,
+    ha_flock_active: Mutex<Option<(HaFlockRevision, u64)>>,
+    #[cfg(test)]
+    ha_attach_failure_once: AtomicBool,
     auth_file_lock: Arc<Mutex<()>>,
     photos_lock: AsyncMutex<()>,
     backup_op_sem: Arc<Semaphore>,
@@ -580,7 +582,6 @@ pub async fn start_companion_server(
     let ai_auth_path = config.state_dir.join("ai-auth.json");
     let ha_auth_path = config.state_dir.join(HA_AUTH_FILE);
     let ha_disabled_path = config.state_dir.join(HA_DISABLED_FILE);
-    let ha_flock_path = config.state_dir.join("ha-flock.json");
     let photos_root = config.state_dir.join("companion-photos");
     std::fs::create_dir_all(&photos_root)
         .map_err(|e| format!("create companion-photos dir: {e}"))?;
@@ -602,7 +603,6 @@ pub async fn start_companion_server(
         ai_auth_path,
         ha_auth_path,
         ha_disabled_path,
-        ha_flock_path,
         photos_root,
         sessions: Mutex::new(loaded_sessions),
         qr_pairing: Mutex::new(None),
@@ -616,6 +616,9 @@ pub async fn start_companion_server(
         ha_mutation_lock: AsyncMutex::new(()),
         ha_flock_sync_lock: AsyncMutex::new(()),
         ha_flock_delivered: Mutex::new(HashMap::new()),
+        ha_flock_active: Mutex::new(None),
+        #[cfg(test)]
+        ha_attach_failure_once: AtomicBool::new(false),
         auth_file_lock: Arc::new(Mutex::new(())),
         photos_lock: AsyncMutex::new(()),
         backup_op_sem: Arc::new(Semaphore::new(1)),
@@ -4495,46 +4498,92 @@ fn ha_now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
 
-fn ha_flock_receipt(state: &CompanionState) -> Option<HaFlockReceipt> {
-    serde_json::from_slice(&std::fs::read(&state.ha_flock_path).ok()?).ok()
+const HA_FLOCK_FILE: &str = "ha-flock.json";
+
+/// The marker is written before credentials are removed and survives a failed receipt write.
+#[derive(Serialize, Deserialize)]
+struct HaDisconnectTombstone {
+    timestamp_ms: u64,
+    // Display unlink commits the timestamp without needing a running Flock service.
+    // The local service supplies its unit ID when it publishes the tombstone.
+    unit_id: Option<String>,
 }
 
-fn persist_ha_flock_receipt(state: &CompanionState, update: &HaFlockUpdate) -> Result<(), String> {
+fn read_ha_state_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!("read Home Assistant state: {err}")),
+    }
+}
+
+fn ha_flock_receipt(auth_path: &Path) -> Result<Option<HaFlockReceipt>, String> {
+    read_ha_state_file(&auth_path.with_file_name(HA_FLOCK_FILE))?
+        .map(|bytes| serde_json::from_slice(&bytes).map_err(|e| format!("parse Flock HA receipt: {e}")))
+        .transpose()
+}
+
+fn ha_disconnect_tombstone(auth_path: &Path) -> Result<Option<HaDisconnectTombstone>, String> {
+    read_ha_state_file(&auth_path.with_file_name(HA_DISABLED_FILE))?
+        .filter(|bytes| !bytes.is_empty() && bytes.as_slice() != b"disabled" && bytes.as_slice() != b"disabled\n")
+        .map(|bytes| serde_json::from_slice(&bytes).map_err(|e| format!("parse HA disconnect tombstone: {e}")))
+        .transpose()
+}
+
+fn persist_ha_flock_receipt(auth_path: &Path, update: &HaFlockUpdate) -> Result<(), String> {
     let receipt = HaFlockReceipt {
         revision: update.revision.clone(),
         identity: update.credentials.as_ref().map(StoredHaAuth::flock_identity),
     };
     let bytes = serde_json::to_vec(&receipt).map_err(|e| format!("serialize Flock HA state: {e}"))?;
-    write_file_atomic_0600(&state.ha_flock_path, &bytes)
+    backup::write_file_atomic_durable(&auth_path.with_file_name(HA_FLOCK_FILE), &bytes, 0o600)
+        .map_err(|e| format!("write Flock HA receipt: {e}"))
+}
+
+fn next_ha_flock_timestamp(auth_path: &Path, now: u64) -> Result<u64, String> {
+    let receipt = ha_flock_receipt(auth_path)?.map_or(0, |r| r.revision.timestamp_ms);
+    let tombstone = ha_disconnect_tombstone(auth_path)?.map_or(0, |t| t.timestamp_ms);
+    receipt.max(tombstone).checked_add(1).map(|next| next.max(now))
+        .ok_or_else(|| "Home Assistant revision exhausted".into())
 }
 
 /// Caller holds the HA file lock, so the marker, credentials and receipt describe the same commit.
 fn ha_flock_snapshot_locked(state: &CompanionState) -> Result<Option<HaFlockUpdate>, String> {
+    let auth_path = &state.ha_auth_path;
     let disabled = state.ha_disabled_path.exists();
-    let credentials = if disabled { None } else { load_stored_ha_auth(&state.ha_auth_path)? };
+    let previous = ha_flock_receipt(auth_path)?;
+    let credentials = if disabled { None } else { load_stored_ha_auth(auth_path)? };
+    let identity = credentials.as_ref().map(StoredHaAuth::flock_identity);
+    if disabled && let Some(tombstone) = ha_disconnect_tombstone(auth_path)? {
+        let revision = HaFlockRevision {
+            timestamp_ms: tombstone.timestamp_ms,
+            unit_id: tombstone.unit_id.unwrap_or_else(|| state.runtime.ctx.family_link.unit_id()),
+        };
+        let update = HaFlockUpdate { revision, credentials: None };
+        if !previous.is_some_and(|receipt| receipt.identity.is_none() && receipt.revision == update.revision) {
+            persist_ha_flock_receipt(auth_path, &update)?;
+        }
+        return Ok(Some(update));
+    }
     if !disabled && credentials.is_none() {
         return Ok(None);
     }
-    let previous = ha_flock_receipt(state);
-    let identity = credentials.as_ref().map(StoredHaAuth::flock_identity);
     if let Some(receipt) = &previous && receipt.identity == identity {
         return Ok(Some(HaFlockUpdate { revision: receipt.revision.clone(), credentials }));
     }
-    // Existing files and writes from the display login path already have an ordering timestamp.
-    let changed_at = if disabled { &state.ha_disabled_path } else { &state.ha_auth_path };
-    let timestamp_ms = std::fs::metadata(changed_at).and_then(|meta| meta.modified())
+    // Legacy markers and credentials written by the display login flow have only an mtime.
+    let changed_at = if disabled { &state.ha_disabled_path } else { auth_path };
+    let changed_at_ms = std::fs::metadata(changed_at).and_then(|meta| meta.modified())
         .ok().and_then(|time| time.duration_since(UNIX_EPOCH).ok())
         .map_or_else(ha_now_ms, |elapsed| elapsed.as_millis() as u64);
     let update = HaFlockUpdate {
         revision: HaFlockRevision {
-            timestamp_ms: previous.as_ref().map_or(timestamp_ms, |receipt| {
-                timestamp_ms.max(receipt.revision.timestamp_ms.saturating_add(1))
-            }),
+            timestamp_ms: next_ha_flock_timestamp(auth_path, changed_at_ms)?,
             unit_id: state.runtime.ctx.family_link.unit_id(),
         },
         credentials,
     };
-    persist_ha_flock_receipt(state, &update)?;
+    persist_ha_flock_receipt(auth_path, &update)?;
     Ok(Some(update))
 }
 
@@ -4546,15 +4595,33 @@ fn remove_ha_file(path: &Path) -> Result<(), String> {
     }
 }
 
-fn save_ha_config_locked(state: &CompanionState, credentials: Option<&StoredHaAuth>) -> Result<(), String> {
-    if let Some(tokens) = credentials {
+fn write_ha_disconnect_locked(auth_path: &Path, tombstone: HaDisconnectTombstone) -> Result<(), String> {
+    let bytes = serde_json::to_vec(&tombstone).map_err(|e| format!("serialize HA disconnect tombstone: {e}"))?;
+    backup::write_file_atomic_durable(&auth_path.with_file_name(HA_DISABLED_FILE), &bytes, 0o600)
+        .map_err(|e| format!("write HA disconnect tombstone: {e}"))?;
+    remove_ha_file(auth_path)
+}
+
+/// Commit a local display unlink under the same HA file lock used by the Companion.
+pub fn commit_display_ha_disconnect(
+    auth_path: &Path,
+    _lock: &crate::home_ha::HaAuthFileGuard,
+) -> Result<(), String> {
+    let timestamp_ms = next_ha_flock_timestamp(auth_path, ha_now_ms())?;
+    write_ha_disconnect_locked(auth_path, HaDisconnectTombstone { timestamp_ms, unit_id: None })
+}
+
+fn save_ha_config_locked(state: &CompanionState, update: &HaFlockUpdate) -> Result<(), String> {
+    if let Some(tokens) = &update.credentials {
         save_ha_auth_atomic(&state.ha_auth_path, tokens)?;
-        remove_ha_file(&state.ha_disabled_path)
+        remove_ha_file(&state.ha_disabled_path)?;
     } else {
-        write_file_atomic_0600(&state.ha_disabled_path, b"disabled
-")?;
-        remove_ha_file(&state.ha_auth_path)
+        write_ha_disconnect_locked(&state.ha_auth_path, HaDisconnectTombstone {
+            timestamp_ms: update.revision.timestamp_ms,
+            unit_id: Some(update.revision.unit_id.clone()),
+        })?;
     }
+    persist_ha_flock_receipt(&state.ha_auth_path, update)
 }
 
 fn commit_local_ha_change(
@@ -4570,15 +4637,12 @@ fn commit_local_ha_change(
     };
     let update = HaFlockUpdate {
         revision: HaFlockRevision {
-            timestamp_ms: ha_flock_receipt(state).map_or_else(ha_now_ms, |receipt| {
-                ha_now_ms().max(receipt.revision.timestamp_ms.saturating_add(1))
-            }),
+            timestamp_ms: next_ha_flock_timestamp(&state.ha_auth_path, ha_now_ms())?,
             unit_id: state.runtime.ctx.family_link.unit_id(),
         },
         credentials,
     };
-    save_ha_config_locked(state, update.credentials.as_ref())?;
-    persist_ha_flock_receipt(state, &update)?;
+    save_ha_config_locked(state, &update)?;
     state.ha_disconnect_epoch.fetch_add(1, Ordering::AcqRel);
     state.ha_oauth_pending.lock().unwrap().clear();
     Ok(previous)
@@ -4631,25 +4695,20 @@ async fn handle_ha_flock_update(state: &Arc<CompanionState>, req: &ParsedRequest
     {
         return HttpResponse::json("400 Bad Request", json!({"error": "invalid HA revision"}));
     }
-    let compare_locked = || -> Result<_, String> {
-        Ok(ha_flock_snapshot_locked(state)?.map(|current| current.revision.cmp(&update.revision)))
-    };
-    let compare_response = |ordering| match ordering {
-        Some(std::cmp::Ordering::Equal) => Some(HttpResponse::json("200 OK", json!({"ok": true}))),
-        Some(std::cmp::Ordering::Greater) => Some(HttpResponse::json("409 Conflict", json!({"error": "newer HA change already applied"}))),
-        _ => None,
-    };
+    let conflict = || HttpResponse::json("409 Conflict", json!({"error": "newer HA change already applied"}));
     let read_error = || HttpResponse::json("500 Internal Server Error", json!({"error": "could not read HA sync state"}));
-    {
+    let already_persisted = {
         let Ok(_lock) = lock_ha_auth_file(&state.ha_auth_path) else { return read_error() };
-        match compare_locked() {
-            Ok(ordering) => if let Some(response) = compare_response(ordering) { return response },
+        match ha_flock_snapshot_locked(state) {
+            Ok(Some(current)) if current.revision > update.revision => return conflict(),
+            Ok(Some(current)) => current.revision == update.revision,
+            Ok(None) => false,
             Err(_) => return read_error(),
         }
-    }
+    };
 
     let allow_loopback = state.runtime.ctx.allow_loopback_http();
-    if let Some(tokens) = &mut update.credentials {
+    if !already_persisted && let Some(tokens) = &mut update.credentials {
         let Ok(origin) = validate_ha_base_url(&tokens.hass_url, allow_loopback) else {
             return HttpResponse::json("400 Bad Request", json!({"error": "invalid HA origin"}));
         };
@@ -4678,25 +4737,41 @@ async fn handle_ha_flock_update(state: &Arc<CompanionState>, req: &ParsedRequest
     }
     {
         let Ok(_lock) = lock_ha_auth_file(&state.ha_auth_path) else { return read_error() };
-        match compare_locked() {
-            Ok(ordering) => if let Some(response) = compare_response(ordering) { return response },
+        let effective = match ha_flock_snapshot_locked(state) {
+            Ok(Some(current)) if current.revision > update.revision => return conflict(),
+            Ok(Some(current)) if current.revision == update.revision => current,
+            // An equal-revision retry did not validate the peer's submitted credentials.
+            Ok(_) if already_persisted => return conflict(),
+            Ok(_) => {
+                if save_ha_config_locked(state, &update).is_err() {
+                    return HttpResponse::json("500 Internal Server Error", json!({"error": "could not save HA sync state"}));
+                }
+                state.ha_disconnect_epoch.fetch_add(1, Ordering::AcqRel);
+                state.ha_oauth_pending.lock().unwrap().clear();
+                update
+            }
             Err(_) => return read_error(),
+        };
+
+        let ctx = &state.runtime.ctx;
+        let mut active = state.ha_flock_active.lock().unwrap();
+        let generation = ctx.home_config_generation();
+        if active.as_ref().is_some_and(|(revision, attached_generation)| {
+            *revision == effective.revision && *attached_generation == generation
+                && ctx.home_configured() == effective.credentials.is_some()
+        }) {
+            return HttpResponse::json("200 OK", json!({"ok": true}));
         }
-        if save_ha_config_locked(state, update.credentials.as_ref())
-            .and_then(|_| persist_ha_flock_receipt(state, &update)).is_err()
-        {
-            return HttpResponse::json("500 Internal Server Error", json!({"error": "could not save HA sync state"}));
+        if let Some(tokens) = effective.credentials {
+            if apply_ha_connected(state, &tokens.hass_url).is_err() {
+                tracing::warn!(event = "ha_flock_attach_failed", "could not attach synced Home Assistant");
+                return HttpResponse::json("500 Internal Server Error", json!({"error": "could not attach HA integration"}));
+            }
+        } else {
+            ctx.detach_home();
+            state.mark_ui_dirty();
         }
-    }
-    state.ha_disconnect_epoch.fetch_add(1, Ordering::AcqRel);
-    state.ha_oauth_pending.lock().unwrap().clear();
-    if let Some(tokens) = update.credentials {
-        if apply_ha_connected(state, &tokens.hass_url).is_err() {
-            return HttpResponse::json("500 Internal Server Error", json!({"error": "could not attach HA integration"}));
-        }
-    } else {
-        state.runtime.ctx.detach_home();
-        state.mark_ui_dirty();
+        *active = Some((effective.revision, ctx.home_config_generation()));
     }
     schedule_ha_flock_sync(state);
     HttpResponse::json("200 OK", json!({"ok": true}))
@@ -4734,7 +4809,7 @@ fn build_ha_status(state: &CompanionState) -> Value {
         Ok(_file_guard) => (
             load_stored_ha_auth(&state.ha_auth_path).ok().flatten(),
             state.ha_disabled_path.exists(),
-            ha_flock_receipt(state).map(|receipt| receipt.revision),
+            ha_flock_snapshot_locked(state).ok().flatten().map(|update| update.revision),
         ),
         Err(_) => (None, true, None),
     };
@@ -4785,6 +4860,10 @@ fn build_ha_status_redacted(state: &CompanionState) -> Value {
 }
 
 fn apply_ha_connected(state: &Arc<CompanionState>, hass_url: &str) -> Result<(), String> {
+    #[cfg(test)]
+    if state.ha_attach_failure_once.swap(false, Ordering::AcqRel) {
+        return Err("injected attachment failure".into());
+    }
     let auth_path = state.ha_auth_path.clone();
     let disabled_path = state.ha_disabled_path.clone();
     let expected_origin = hass_url.trim().trim_end_matches('/').to_string();
@@ -5244,7 +5323,7 @@ async fn handle_music_link_start(state: &CompanionState, req: &ParsedRequest, ow
         return music_link_error("404 Not Found", "music provider is unavailable");
     };
     let kind = provider.kind();
-    if !matches!(kind, MusicProviderKind::Spotify | MusicProviderKind::YouTubeMusic | MusicProviderKind::AppleMusic) {
+    if !kind.supports_account_link() {
         return music_link_error("400 Bad Request", "native linking is unavailable for this music provider");
     }
     let config = provider.oauth_refresh_config();
@@ -10027,15 +10106,29 @@ mod tests {
             client.post(format!("{base}/api/ha/connect")).bearer_auth(owner)
                 .json(&json!({ "hass_url": format!("http://{ha}"), "token": token }))
         };
+        // Hold back the automatic sender so the first receiver failure is deterministic.
+        let push_guard = a.state.ha_flock_sync_lock.lock().await;
         assert_eq!(
             connect(&base_a, &owner_a, ha_one, "test-first-ha-token").send().await.unwrap().status(),
             200,
         );
-        a.sync_home_assistant_flock().await;
         let first_update = {
             let _lock = lock_ha_auth_file(&a.state.ha_auth_path).unwrap();
             ha_flock_snapshot_locked(&a.state).unwrap().unwrap()
         };
+        let a_to_b = read_outbound_token(&dir_a.path().join("runtime"), &rt_b.ctx.family_link.unit_id());
+        b.state.ha_attach_failure_once.store(true, Ordering::Release);
+        let first_push = client.post(format!("{base_b}/api/link/ha"))
+            .bearer_auth(a_to_b).json(&first_update).send().await.unwrap();
+        assert_eq!(first_push.status(), 500);
+        assert_eq!(first_push.json::<Value>().await.unwrap()["error"], "could not attach HA integration");
+        assert!(!rt_b.home_configured());
+        assert_eq!(ha_flock_receipt(&b.state.ha_auth_path).unwrap().unwrap().revision, first_update.revision);
+        assert_eq!(build_ha_status(&a.state)["flock_peers"][0]["synced"], false);
+        drop(push_guard);
+        // Retry the same revision through the real sender. It marks the peer synced only
+        // after the receiver reconstructs its adapter and returns HTTP 200.
+        a.sync_home_assistant_flock().await;
         assert!(rt_a.home_configured());
         assert!(rt_b.home_configured());
         assert!(!rt_c.home_configured());
@@ -10068,10 +10161,33 @@ mod tests {
         assert!(a.state.ha_disabled_path.exists());
 
         let same_home_token = read_outbound_token(&dir_b.path().join("runtime"), &rt_a.ctx.family_link.unit_id());
-        assert_eq!(client.post(format!("{base_a}/api/link/ha")).bearer_auth(same_home_token)
+        assert_eq!(client.post(format!("{base_a}/api/link/ha")).bearer_auth(&same_home_token)
             .json(&first_update).send().await.unwrap().status(), 409);
         assert!(!rt_a.home_configured());
         assert!(a.state.ha_disabled_path.exists());
+        // Display unlink shares the file commit path. Simulate a previously accepted
+        // peer timestamp ahead of the clock so wall time alone cannot supersede it.
+        let future = HaFlockUpdate {
+            revision: HaFlockRevision {
+                timestamp_ms: ha_now_ms() + 120_000,
+                unit_id: rt_b.ctx.family_link.unit_id(),
+            },
+            credentials: first_update.credentials.clone(),
+        };
+        {
+            let lock = lock_ha_auth_file(&a.state.ha_auth_path).unwrap();
+            save_ha_config_locked(&a.state, &future).unwrap();
+            commit_display_ha_disconnect(&a.state.ha_auth_path, &lock).unwrap();
+        }
+        assert_eq!(client.post(format!("{base_a}/api/link/ha"))
+            .bearer_auth(&same_home_token).json(&future).send().await.unwrap().status(), 409);
+        assert!(!a.state.ha_auth_path.exists());
+        assert!(!rt_a.home_configured());
+        let receipt = ha_flock_receipt(&a.state.ha_auth_path).unwrap().unwrap();
+        assert_eq!(receipt.revision.timestamp_ms, future.revision.timestamp_ms + 1);
+        assert_eq!(receipt.revision.unit_id, rt_a.ctx.family_link.unit_id());
+        assert!(receipt.identity.is_none());
+
         a.shutdown();
         b.shutdown();
         c.shutdown();

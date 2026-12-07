@@ -175,6 +175,10 @@ pub enum MusicProviderKind {
 }
 
 impl MusicProviderKind {
+    pub const fn supports_account_link(self) -> bool {
+        matches!(self, Self::Spotify | Self::YouTubeMusic | Self::AppleMusic)
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Spotify => "spotify",
@@ -2780,6 +2784,7 @@ pub struct ProviderSummary {
     pub name: String,
     pub priority: u8,
     pub is_default: bool,
+    pub supports_account_link: bool,
     pub capabilities: MusicCapabilities,
     pub discovery: DiscoveryAdvertisement,
     pub accounts: Vec<MusicAccountPublic>,
@@ -3642,6 +3647,7 @@ impl MusicService {
                 name: p.display_name().to_string(),
                 priority: p.priority(),
                 is_default: default_id.as_deref() == Some(p.id()),
+                supports_account_link: p.kind().supports_account_link(),
                 capabilities: p.capabilities(),
                 discovery: p.discovery_info(),
                 accounts: all_accounts
@@ -5898,6 +5904,19 @@ mod tests {
             })
             .unwrap();
         assert!(svc.is_voice_configured());
+    }
+
+    #[test]
+    fn account_link_capability_matches_native_provider_kinds() {
+        for (kind, supports) in [
+            (MusicProviderKind::Spotify, true),
+            (MusicProviderKind::YouTubeMusic, true),
+            (MusicProviderKind::AppleMusic, true),
+            (MusicProviderKind::YouTube, false),
+            (MusicProviderKind::HttpPlugin, false),
+        ] {
+            assert_eq!(kind.supports_account_link(), supports);
+        }
     }
 
     #[test]

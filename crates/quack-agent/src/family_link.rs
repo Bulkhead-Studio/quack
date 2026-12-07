@@ -1373,7 +1373,7 @@ impl FamilyLinkService {
             pending.push(async move {
                 let url = base_url.join("api/link/ha").expect("validated peer origin");
                 let delivered = client.post(url).bearer_auth(token).json(update)
-                    .send().await.is_ok_and(|response| response.status().is_success());
+                    .send().await.is_ok_and(|response| response.status() == reqwest::StatusCode::OK);
                 (id, delivered)
             });
         }

@@ -245,7 +245,7 @@ static int load_ort_locked(const char* explicit_lib) {
     }
 
     OrtEnv* cand_env = NULL;
-    if (check_status(&cand_api, cand_api.CreateEnv(QUACK_ORT_LOG_WARNING, "quack-zipa", &cand_env),
+    if (check_status(&cand_api, cand_api.CreateEnv(QUACK_ORT_LOG_WARNING, "quack-ort", &cand_env),
                      "CreateEnv") != 0) {
       snprintf(last_err, sizeof(last_err), "%.200s: %.280s", candidates[i], g_err);
       dlclose(handle);

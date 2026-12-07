@@ -96,50 +96,60 @@ pub struct WhisperWakePack {
     pub adapted_dir: Option<PathBuf>,
 }
 
-/// Discovers an installed `whisper-wake` pack (`tiny-encoder.int8.onnx` + `presets/*.qwake`) in
-/// standard Quack locations or `QUACK_WHISPER_WAKE_DIR`.
+/// Discovers a complete WhisperWake pack. An explicit override takes priority over
+/// the two canonical installation directories and the development locations.
 pub fn find_whisper_wake_pack(
     state_dir: Option<&Path>,
     character_dir: Option<&Path>,
 ) -> Option<WhisperWakePack> {
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    if let Ok(env_dir) = std::env::var("QUACK_WHISPER_WAKE_DIR") {
-        let trimmed = env_dir.trim();
-        if !trimmed.is_empty() {
-            dirs.push(PathBuf::from(trimmed));
-        }
-    }
+    let override_dir = std::env::var("QUACK_WHISPER_WAKE_DIR").ok();
+    let override_dir = override_dir.as_deref().map(str::trim)
+        .filter(|dir| !dir.is_empty()).map(Path::new);
+    discover_whisper_wake_pack(
+        override_dir,
+        ["/usr/share/quack", "/opt/quack"].map(Path::new),
+        state_dir,
+        character_dir,
+    )
+}
+
+fn discover_whisper_wake_pack(
+    override_dir: Option<&Path>,
+    canonical_roots: [&Path; 2],
+    state_dir: Option<&Path>,
+    character_dir: Option<&Path>,
+) -> Option<WhisperWakePack> {
+    let mut dirs = Vec::new();
+    dirs.extend(override_dir.map(Path::to_path_buf));
+    dirs.extend(canonical_roots.map(|root| root.join("wakewords/whisper-wake")));
     if let Some(sd) = state_dir {
         dirs.push(sd.join("wakewords/whisper-wake"));
         dirs.push(sd.join("models/whisper-wake"));
     }
-    if let Some(opt_root) = character_dir.and_then(|p| p.parent()).and_then(|p| p.parent()) {
+    if let Some(opt_root) = character_dir.and_then(Path::parent).and_then(Path::parent) {
         dirs.push(opt_root.join("wakewords/whisper-wake"));
     }
-    dirs.push(PathBuf::from("/opt/quack/wakewords/whisper-wake"));
-    dirs.push(PathBuf::from("/opt/home-companion/wakewords/whisper-wake"));
-    dirs.push(PathBuf::from("/usr/share/quack/wakewords/whisper-wake"));
 
-    let adapted_dir = state_dir.map(|sd| sd.join("wakewords/whisper-adapted"));
-
-    for d in dirs {
-        for name in ["tiny-encoder.int8.onnx", "encoder.int8.onnx", "model.int8.onnx"] {
-            let enc = d.join(name);
-            if enc.is_file() {
-                let neg_cand = d.join("neg_bank.qnb1");
-                let neg_bank_path = neg_cand.is_file().then_some(neg_cand);
-                let presets_dir = d.join("presets");
-                return Some(WhisperWakePack {
-                    dir: d,
-                    encoder_path: enc,
-                    neg_bank_path,
-                    presets_dir,
-                    adapted_dir,
-                });
-            }
+    let nonempty_file = |p: &Path| p.metadata().is_ok_and(|m| m.is_file() && m.len() > 0);
+    dirs.into_iter().find_map(|dir| {
+        let encoder_path = dir.join("tiny-encoder.int8.onnx");
+        let neg_bank_path = dir.join("neg_bank.qnb1");
+        let presets_dir = dir.join("presets");
+        if !nonempty_file(&encoder_path) || !nonempty_file(&neg_bank_path) {
+            return None;
         }
-    }
-    None
+        let has_preset = fs::read_dir(&presets_dir).ok()?.flatten().any(|entry| {
+            let path = entry.path();
+            path.extension().is_some_and(|ext| ext == "qwake") && nonempty_file(&path)
+        });
+        has_preset.then(|| WhisperWakePack {
+            dir,
+            encoder_path,
+            neg_bank_path: Some(neg_bank_path),
+            presets_dir,
+            adapted_dir: state_dir.map(|sd| sd.join("wakewords/whisper-adapted")),
+        })
+    })
 }
 
 impl WhisperWakePack {
@@ -1790,6 +1800,74 @@ impl WakeEngine for WhisperWakeEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_requires_an_encoder_negative_bank_and_preset() {
+        let temp = DiscoveryFixture::new();
+        let root = &temp.0;
+        let share = root.join("share");
+        let opt = root.join("opt");
+        let incomplete = root.join("incomplete");
+        let complete = opt.join("wakewords/whisper-wake");
+        fs::create_dir_all(incomplete.join("presets")).unwrap();
+        fs::write(incomplete.join("tiny-encoder.int8.onnx"), b"encoder").unwrap();
+        let discover = || discover_whisper_wake_pack(Some(&incomplete), [&share, &opt], None, None);
+        assert!(discover().is_none());
+        fs::write(incomplete.join("neg_bank.qnb1"), b"").unwrap();
+        fs::write(incomplete.join("presets/hey_quack.qwake"), b"preset").unwrap();
+        assert!(discover().is_none());
+
+        write_discovery_pack(&complete);
+        fs::write(incomplete.join("neg_bank.qnb1"), b"bank").unwrap();
+        fs::remove_file(incomplete.join("presets/hey_quack.qwake")).unwrap();
+        assert_eq!(discover().unwrap().dir, complete);
+    }
+
+    #[test]
+    fn canonical_installations_take_priority_over_development_locations() {
+        let temp = DiscoveryFixture::new();
+        let root = &temp.0;
+        let share = root.join("share");
+        let opt = root.join("opt");
+        let state = root.join("state");
+        let char_root = root.join("character-root");
+        let char_dir = char_root.join("characters/quack");
+        let share_pack = share.join("wakewords/whisper-wake");
+        let opt_pack = opt.join("wakewords/whisper-wake");
+        for pack in [&share_pack, &opt_pack, &state.join("wakewords/whisper-wake"),
+            &char_root.join("wakewords/whisper-wake")] {
+            write_discovery_pack(pack);
+        }
+        let discover = || discover_whisper_wake_pack(None, [&share, &opt], Some(&state), Some(&char_dir));
+        assert_eq!(discover().unwrap().dir, share_pack);
+        fs::remove_file(share_pack.join("neg_bank.qnb1")).unwrap();
+        assert_eq!(discover().unwrap().dir, opt_pack);
+    }
+
+    struct DiscoveryFixture(PathBuf);
+
+    impl DiscoveryFixture {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "quack-whisper-discovery-{}-{:?}", std::process::id(), std::thread::current().id(),
+            ));
+            fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for DiscoveryFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_discovery_pack(dir: &Path) {
+        fs::create_dir_all(dir.join("presets")).unwrap();
+        fs::write(dir.join("tiny-encoder.int8.onnx"), b"encoder").unwrap();
+        fs::write(dir.join("neg_bank.qnb1"), b"bank").unwrap();
+        fs::write(dir.join("presets/hey_quack.qwake"), b"preset").unwrap();
+    }
 
     #[test]
     fn reflect_index_matches_numpy_reflect_semantics() {

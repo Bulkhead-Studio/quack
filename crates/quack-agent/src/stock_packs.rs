@@ -8,8 +8,8 @@
 //! On first install (or stock library upgrades), `quack-sound-packs.service` invokes
 //! `quackctl packs sync-stock`, which:
 //!
-//! 1. Short-circuits in `<1 ms` with zero network I/O when `.stock-packs-sync.json`
-//!    already matches the target `(version, sha256)` and at least one valid pack exists.
+//! 1. Skips network I/O when the stamp matches the target and the installed stock
+//!    inventory still matches its recorded pack count and includes attribution.
 //! 2. Streams the HTTPS release tarball (or reads a local `--file` archive) into a
 //!    temporary file while computing streaming SHA-256 and enforcing strict size bounds.
 //! 3. Verifies the SHA-256 digest in constant time **before** extracting a single byte.
@@ -35,15 +35,17 @@ use crate::security::{HttpSchemePolicy, SsrfPolicy, constant_time_eq_str, valida
 use crate::state::SoundPackTomlManifest;
 
 /// Pinned stock Sound Pack library release version.
-pub const STOCK_PACKS_VERSION: &str = "v2.5";
+pub const STOCK_PACKS_VERSION: &str = "v3.0";
 
 /// Immutable GitHub Release download URL for the plain uncompressed stock packs `.tar`.
 pub const STOCK_PACKS_RELEASE_URL: &str =
-    "https://github.com/Guydada/quack/releases/download/sound-packs-v2.5/quack-sound-packs-v2.5.tar";
+    "https://github.com/Guydada/quack/releases/download/sound-packs-v3.0/quack-sound-packs-v3.0.tar";
 
-/// Exact lowercase SHA-256 hex digest of `quack-sound-packs-v2.5.tar` (282 packs, 156,979,200 bytes).
+/// Exact lowercase SHA-256 hex digest of `quack-sound-packs-v3.0.tar` (287 packs, 177,848,320 bytes).
 pub const STOCK_PACKS_SHA256: &str =
-    "21df9799eb6369e7bb5f000362a90a5d0e30b972d2854fc44106c84755c154db";
+    "78c124021dea28e939887790904b6b53aba7cebeab99e7c5b3bab537633738fb";
+
+pub const STOCK_PACKS_COUNT: usize = 287;
 
 /// Stamp file written atomically inside `<packs_dir>` once stock packs are synced or stamped.
 pub const STOCK_PACKS_STAMP_FILE: &str = ".stock-packs-sync.json";
@@ -180,6 +182,36 @@ fn validate_version(version: &str) -> Result<String, String> {
     Ok(v.to_string())
 }
 
+// Stock releases use vMAJOR.MINOR with an optional patch, prerelease and build metadata.
+fn compare_release_versions(left: &str, right: &str) -> Option<std::cmp::Ordering> {
+    fn parts(raw: &str) -> Option<([u64; 3], Option<&str>)> {
+        let release = raw.strip_prefix('v').unwrap_or(raw);
+        let release = release.split('+').next()?;
+        let (core, prerelease) = release.split_once('-')
+            .map_or((release, None), |(core, pre)| (core, Some(pre)));
+        let mut fields = core.split('.');
+        let numbers = [
+            fields.next()?.parse().ok()?,
+            fields.next()?.parse().ok()?,
+            fields.next().unwrap_or("0").parse().ok()?,
+        ];
+        fields.next().is_none().then_some((numbers, prerelease))
+    }
+
+    let (left_core, left_pre) = parts(left)?;
+    let (right_core, right_pre) = parts(right)?;
+    Some(left_core.cmp(&right_core).then_with(|| match (left_pre, right_pre) {
+        (None, None) => std::cmp::Ordering::Equal,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (Some(left), Some(right)) => left.split('.').map(|id| {
+            id.parse::<u64>().map_or((true, 0, id), |n| (false, n, ""))
+        }).cmp(right.split('.').map(|id| {
+            id.parse::<u64>().map_or((true, 0, id), |n| (false, n, ""))
+        })),
+    }))
+}
+
 fn is_valid_pack_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
@@ -228,8 +260,7 @@ fn write_stamp(packs_dir: &Path, stamp: &StockPacksStamp) -> Result<(), String> 
         .map_err(|e| format!("write stock stamp {}: {e}", path.display()))
 }
 
-/// Inspect `<pack_dir>/pack.toml` and return `Ok(true)` if it is a user-generated pack
-/// (`generated = true`), `Ok(false)` if it is a stock/non-generated pack, or `Err` if unreadable.
+/// Check the user-generated flag before ever replacing a pack.
 fn is_pack_user_generated(pack_dir: &Path) -> bool {
     let toml_path = pack_dir.join("pack.toml");
     let Ok(meta) = fs::symlink_metadata(&toml_path) else {
@@ -253,13 +284,26 @@ fn is_pack_user_generated(pack_dir: &Path) -> bool {
 
 #[derive(Debug, Default)]
 struct DiskPackStats {
-    total: usize,
-    stock: usize,
+    stock: BTreeSet<String>,
     user_generated: usize,
+    has_attribution: bool,
+}
+
+impl DiskPackStats {
+    fn matches(&self, count: usize) -> bool {
+        count > 0 && self.stock.len() == count && self.has_attribution
+    }
+}
+
+fn nonempty_regular_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file() && m.len() > 0)
 }
 
 fn scan_disk_packs(packs_dir: &Path) -> DiskPackStats {
-    let mut stats = DiskPackStats::default();
+    let mut stats = DiskPackStats {
+        has_attribution: nonempty_regular_file(&packs_dir.join("ATTRIBUTION.md")),
+        ..Default::default()
+    };
     let Ok(entries) = fs::read_dir(packs_dir) else {
         return stats;
     };
@@ -278,17 +322,10 @@ fn scan_disk_packs(packs_dir: &Path) -> DiskPackStats {
         if !meta.file_type().is_dir() {
             continue;
         }
-        let pack_toml = path.join("pack.toml");
-        if fs::symlink_metadata(&pack_toml)
-            .map(|m| m.file_type().is_file())
-            .unwrap_or(false)
-        {
-            stats.total += 1;
-            if is_pack_user_generated(&path) {
-                stats.user_generated += 1;
-            } else {
-                stats.stock += 1;
-            }
+        if is_pack_user_generated(&path) {
+            stats.user_generated += 1;
+        } else if validate_stock_pack_dir(&path, name_s).is_ok() {
+            stats.stock.insert(name_s.to_owned());
         }
     }
     stats
@@ -709,17 +746,35 @@ fn write_bounded_entry<R: Read>(
     Ok(written)
 }
 
-fn validate_staged_pack_dir(dir: &Path, pack_id: &str) -> Result<(), String> {
+fn validate_stock_pack_dir(dir: &Path, pack_id: &str) -> Result<(), String> {
     let toml_path = dir.join("pack.toml");
     let meta = fs::symlink_metadata(&toml_path)
-        .map_err(|_| format!("staged pack '{pack_id}' is missing pack.toml"))?;
+        .map_err(|_| format!("stock pack '{pack_id}' is missing pack.toml"))?;
     if !meta.file_type().is_file() {
-        return Err(format!("staged pack '{pack_id}' pack.toml is not a regular file"));
+        return Err(format!("stock pack '{pack_id}' pack.toml is not a regular file"));
     }
     let raw = fs::read_to_string(&toml_path)
-        .map_err(|e| format!("read staged {pack_id}/pack.toml: {e}"))?;
-    toml::from_str::<SoundPackTomlManifest>(&raw)
-        .map_err(|e| format!("parse staged {pack_id}/pack.toml: {e}"))?;
+        .map_err(|e| format!("read stock {pack_id}/pack.toml: {e}"))?;
+    let manifest = toml::from_str::<SoundPackTomlManifest>(&raw)
+        .map_err(|e| format!("parse stock {pack_id}/pack.toml: {e}"))?;
+    if manifest.generated || manifest.id != pack_id || manifest.images.is_empty() || manifest.takes.is_empty() {
+        return Err(format!("invalid stock manifest for '{pack_id}'"));
+    }
+    let files = manifest.thumb.as_deref().into_iter()
+        .chain(manifest.images.iter().flat_map(|img| {
+            std::iter::once(img.path.as_str()).chain(img.thumb_path.as_deref())
+        }))
+        .chain(manifest.takes.iter().map(|take| take.path.as_str()));
+    for file in files {
+        let path = Path::new(file);
+        if path.as_os_str().is_empty()
+            || path.components().any(|component| !matches!(component, std::path::Component::Normal(_)))
+            || ensure_no_symlink_components(dir, path).is_err()
+            || !nonempty_regular_file(&dir.join(path))
+        {
+            return Err(format!("stock pack '{pack_id}' has a missing or invalid referenced file"));
+        }
+    }
     Ok(())
 }
 
@@ -743,32 +798,83 @@ fn atomic_swap_dir(staged_src: &Path, dst: &Path, backup_path: &Path) -> Result<
     Ok(())
 }
 
+fn checked_sync_stamp(
+    cfg: &StockPacksSyncConfig,
+    version: &str,
+) -> Result<Option<StockPacksStamp>, String> {
+    let stamp = read_stamp(&cfg.packs_dir);
+    if !cfg.force
+        && let Some(stamp) = &stamp
+        && compare_release_versions(&stamp.version, version).is_some_and(|order| order.is_gt())
+    {
+        return Err(format!(
+            "refusing stock packs downgrade from {} to {version}; use --force to downgrade",
+            stamp.version
+        ));
+    }
+    Ok(stamp)
+}
+
+#[cfg(unix)]
+fn lock_stock_packs(packs_dir: &Path) -> Result<File, String> {
+    use std::os::fd::AsRawFd;
+
+    unsafe extern "C" {
+        fn flock(fd: std::ffi::c_int, operation: std::ffi::c_int) -> std::ffi::c_int;
+    }
+
+    // Hold the lock on the directory itself. Both the service and the root installer
+    // can open it without introducing a lock-file ownership dependency.
+    let file = File::open(packs_dir).map_err(|e| format!("open stock packs directory: {e}"))?;
+    loop {
+        const LOCK_EX: std::ffi::c_int = 2;
+        // The file owns the descriptor and keeps the lock until it is dropped.
+        if unsafe { flock(file.as_raw_fd(), LOCK_EX) } == 0 {
+            return Ok(file);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(format!("lock stock packs: {err}"));
+        }
+    }
+}
+#[cfg(not(unix))]
+fn lock_stock_packs(_packs_dir: &Path) -> Result<std::sync::MutexGuard<'static, ()>, String> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().map_err(|_| "stock packs lock poisoned".into())
+}
+
 /// Synchronize the verified stock Sound Packs archive into `cfg.packs_dir`.
 pub async fn sync_stock_packs(cfg: &StockPacksSyncConfig) -> Result<StockPacksSyncReport, String> {
     let version = validate_version(&cfg.version)?;
     let expected_sha256 = normalize_sha256(&cfg.sha256)?;
     ensure_real_packs_dir(&cfg.packs_dir)?;
 
-    let existing_stamp = read_stamp(&cfg.packs_dir);
-    let existing_stats = scan_disk_packs(&cfg.packs_dir);
-
-    // 1. Fast-path idempotency: zero network or disk extraction when already synced.
-    if !cfg.force
-        && let Some(ref stamp) = existing_stamp
-        && stamp.version == version
-        && constant_time_eq_str(&stamp.sha256.to_ascii_lowercase(), &expected_sha256)
-        && existing_stats.total > 0
+    let pinned_release = version == STOCK_PACKS_VERSION && expected_sha256 == STOCK_PACKS_SHA256;
     {
-        return Ok(StockPacksSyncReport {
-            status: "already_synced".to_string(),
-            version,
-            sha256: expected_sha256,
-            installed_packs: 0,
-            updated_packs: 0,
-            skipped_user_generated: existing_stats.user_generated,
-            skipped_existing: existing_stats.stock,
-            bytes_verified: 0,
-        });
+        let _lock = lock_stock_packs(&cfg.packs_dir)?;
+        let existing_stamp = checked_sync_stamp(cfg, &version)?;
+        let existing_stats = scan_disk_packs(&cfg.packs_dir);
+
+        // 1. Fast-path idempotency: zero network or disk extraction when already synced.
+        if !cfg.force
+            && let Some(ref stamp) = existing_stamp
+            && stamp.version == version
+            && constant_time_eq_str(&stamp.sha256.to_ascii_lowercase(), &expected_sha256)
+            && (!pinned_release || stamp.pack_count == STOCK_PACKS_COUNT)
+            && existing_stats.matches(stamp.pack_count)
+        {
+            return Ok(StockPacksSyncReport {
+                status: "already_synced".to_string(),
+                version,
+                sha256: expected_sha256,
+                installed_packs: 0,
+                updated_packs: 0,
+                skipped_user_generated: existing_stats.user_generated,
+                skipped_existing: existing_stats.stock.len(),
+                bytes_verified: 0,
+            });
+        }
     }
 
     let mut guard = CleanupGuard::new();
@@ -805,27 +911,36 @@ pub async fn sync_stock_packs(cfg: &StockPacksSyncConfig) -> Result<StockPacksSy
     let (staged_pack_ids, has_attribution) = extract_tar_to_staging(&tar_path, &staging_dir)?;
 
     // Validate all staged packs before touching any live pack directory.
-    let mut valid_staged_packs: Vec<String> = Vec::new();
     for pack_id in &staged_pack_ids {
-        let pack_dir = staging_dir.join(pack_id);
-        validate_staged_pack_dir(&pack_dir, pack_id)?;
-        valid_staged_packs.push(pack_id.clone());
+        validate_stock_pack_dir(&staging_dir.join(pack_id), pack_id)?;
     }
-    if valid_staged_packs.is_empty() {
+    if staged_pack_ids.is_empty() {
         return Err("stock packs archive contained zero valid <pack_id>/pack.toml packs".into());
     }
+    let staged_attr = staging_dir.join("ATTRIBUTION.md");
+    if !has_attribution || !nonempty_regular_file(&staged_attr) {
+        return Err("stock packs archive is missing ATTRIBUTION.md".into());
+    }
+    if pinned_release && staged_pack_ids.len() != STOCK_PACKS_COUNT {
+        return Err(format!("pinned stock archive must contain {STOCK_PACKS_COUNT} packs"));
+    }
+
+    // Recheck under the lock after I/O. A concurrent sync may have installed a newer release.
+    let _lock = lock_stock_packs(&cfg.packs_dir)?;
+    let existing_stamp = checked_sync_stamp(cfg, &version)?;
+    let existing_stats = scan_disk_packs(&cfg.packs_dir);
 
     // 5. Atomically install each pack while NEVER overwriting user-generated packs.
-    let same_stock_version = existing_stamp
+    let same_stock_archive = existing_stamp
         .as_ref()
-        .is_some_and(|s| s.version == version);
+        .is_some_and(|s| s.version == version && s.sha256.eq_ignore_ascii_case(&expected_sha256));
 
     let mut installed_packs = 0usize;
     let mut updated_packs = 0usize;
     let mut skipped_user_generated = 0usize;
     let mut skipped_existing = 0usize;
 
-    for pack_id in &valid_staged_packs {
+    for pack_id in &staged_pack_ids {
         let staged_pack = staging_dir.join(pack_id);
         let dst = cfg.packs_dir.join(pack_id);
 
@@ -842,7 +957,7 @@ pub async fn sync_stock_packs(cfg: &StockPacksSyncConfig) -> Result<StockPacksSy
                 skipped_user_generated += 1;
                 continue;
             }
-            if !cfg.force && same_stock_version {
+            if !cfg.force && same_stock_archive && existing_stats.stock.contains(pack_id) {
                 skipped_existing += 1;
                 continue;
             }
@@ -861,27 +976,30 @@ pub async fn sync_stock_packs(cfg: &StockPacksSyncConfig) -> Result<StockPacksSy
         }
     }
 
-    if has_attribution {
-        let staged_attr = staging_dir.join("ATTRIBUTION.md");
-        if staged_attr.is_file() {
-            let dst_attr = cfg.packs_dir.join("ATTRIBUTION.md");
-            fs::rename(&staged_attr, &dst_attr).map_err(|e| {
-                format!(
-                    "install {} -> {}: {e}",
-                    staged_attr.display(),
-                    dst_attr.display()
-                )
-            })?;
+    for obsolete in existing_stats.stock.difference(&staged_pack_ids) {
+        let dir = cfg.packs_dir.join(obsolete);
+        if !is_pack_user_generated(&dir) {
+            fs::remove_dir_all(&dir)
+                .map_err(|e| format!("remove obsolete stock pack '{obsolete}': {e}"))?;
         }
     }
+    let dst_attr = cfg.packs_dir.join("ATTRIBUTION.md");
+    fs::rename(&staged_attr, &dst_attr).map_err(|e| format!("install stock attribution: {e}"))?;
 
     let final_stats = scan_disk_packs(&cfg.packs_dir);
+    let expected_count = staged_pack_ids.len() - if pinned_release { 0 } else { skipped_user_generated };
+    if !final_stats.matches(expected_count) {
+        return Err(format!(
+            "cannot stamp stock packs: expected {expected_count} valid stock packs and ATTRIBUTION.md, found {} stock packs",
+            final_stats.stock.len()
+        ));
+    }
     let stamp = StockPacksStamp {
         version: version.clone(),
         sha256: expected_sha256.clone(),
         source: source_label.to_string(),
         synced_at_unix: unix_now_secs(),
-        pack_count: final_stats.total,
+        pack_count: expected_count,
     };
     write_stamp(&cfg.packs_dir, &stamp)?;
 
@@ -908,20 +1026,32 @@ pub fn stamp_local_stock_packs(
     let version = validate_version(version)?;
     let expected_sha256 = normalize_sha256(sha256)?;
     ensure_real_packs_dir(packs_dir)?;
+    let _lock = lock_stock_packs(packs_dir)?;
 
     let disk_stats = scan_disk_packs(packs_dir);
-    let effective_count = if pack_count > 0 {
-        pack_count
-    } else {
-        disk_stats.total
-    };
+    if version == STOCK_PACKS_VERSION
+        && (expected_sha256 != STOCK_PACKS_SHA256 || pack_count != STOCK_PACKS_COUNT)
+    {
+        return Err(format!("stamping {version} requires the pinned SHA-256 and {STOCK_PACKS_COUNT} stock packs"));
+    }
+    if let Some(stamp) = read_stamp(packs_dir)
+        && compare_release_versions(&stamp.version, &version).is_some_and(|order| order.is_gt())
+    {
+        return Err(format!("refusing to replace the newer {} stock stamp", stamp.version));
+    }
+    if !disk_stats.matches(pack_count) {
+        return Err(format!(
+            "cannot stamp stock packs: expected {pack_count} valid stock packs and ATTRIBUTION.md, found {} stock packs",
+            disk_stats.stock.len()
+        ));
+    }
 
     let stamp = StockPacksStamp {
         version: version.clone(),
         sha256: expected_sha256.clone(),
         source: "local_dir".to_string(),
         synced_at_unix: unix_now_secs(),
-        pack_count: effective_count,
+        pack_count,
     };
     write_stamp(packs_dir, &stamp)?;
 
@@ -929,7 +1059,7 @@ pub fn stamp_local_stock_packs(
         status: "stamped".to_string(),
         version,
         sha256: expected_sha256,
-        installed_packs: effective_count,
+        installed_packs: pack_count,
         updated_packs: 0,
         skipped_user_generated: disk_stats.user_generated,
         skipped_existing: 0,
@@ -939,7 +1069,7 @@ pub fn stamp_local_stock_packs(
 
 /// Return a structured JSON status summary for `<packs_dir>` and its stock sync stamp.
 pub fn stock_packs_status(packs_dir: &Path) -> Value {
-    let exists = packs_dir.is_dir();
+    let exists = fs::symlink_metadata(packs_dir).is_ok_and(|m| m.file_type().is_dir());
     let stamp = if exists { read_stamp(packs_dir) } else { None };
     let stats = if exists {
         scan_disk_packs(packs_dir)
@@ -949,7 +1079,8 @@ pub fn stock_packs_status(packs_dir: &Path) -> Value {
     let synced = stamp.as_ref().is_some_and(|s| {
         s.version == STOCK_PACKS_VERSION
             && constant_time_eq_str(&s.sha256.to_ascii_lowercase(), STOCK_PACKS_SHA256)
-            && stats.total > 0
+            && s.pack_count == STOCK_PACKS_COUNT
+            && stats.matches(s.pack_count)
     });
     json!({
         "packs_dir": packs_dir.display().to_string(),
@@ -958,10 +1089,10 @@ pub fn stock_packs_status(packs_dir: &Path) -> Value {
         "expected_version": STOCK_PACKS_VERSION,
         "expected_sha256": STOCK_PACKS_SHA256,
         "release_url": STOCK_PACKS_RELEASE_URL,
-        "pack_count": stats.total,
-        "stock_pack_count": stats.stock,
+        "pack_count": stats.stock.len() + stats.user_generated,
+        "stock_pack_count": stats.stock.len(),
         "user_generated_pack_count": stats.user_generated,
-        "has_attribution": exists && packs_dir.join("ATTRIBUTION.md").is_file(),
+        "has_attribution": stats.has_attribution,
         "stamp": stamp,
     })
 }
@@ -1092,7 +1223,7 @@ file = "takes/take_1.ogg"
 
         let cfg = StockPacksSyncConfig {
             packs_dir: packs_dir.clone(),
-            version: "v2.5".into(),
+            version: STOCK_PACKS_VERSION.into(),
             url: STOCK_PACKS_RELEASE_URL.into(),
             sha256: sha.clone(),
             local_tar: Some(tar_path.clone()),
@@ -1141,7 +1272,7 @@ file = "takes/take_1.ogg"
 
         let cfg = StockPacksSyncConfig {
             packs_dir: packs_dir.clone(),
-            version: "v2.5".into(),
+            version: STOCK_PACKS_VERSION.into(),
             url: STOCK_PACKS_RELEASE_URL.into(),
             sha256: sha,
             local_tar: Some(tar_path),
@@ -1176,7 +1307,7 @@ file = "takes/take_1.ogg"
 
         let cfg = StockPacksSyncConfig {
             packs_dir: packs_dir.clone(),
-            version: "v2.5".into(),
+            version: STOCK_PACKS_VERSION.into(),
             url: STOCK_PACKS_RELEASE_URL.into(),
             sha256: expected_sha,
             local_tar: Some(tar_path),
@@ -1210,7 +1341,7 @@ file = "takes/take_1.ogg"
 
         let cfg = StockPacksSyncConfig {
             packs_dir: packs_dir.clone(),
-            version: "v2.5".into(),
+            version: STOCK_PACKS_VERSION.into(),
             url: STOCK_PACKS_RELEASE_URL.into(),
             sha256: sha,
             local_tar: Some(tar_path),
@@ -1245,7 +1376,7 @@ file = "takes/take_1.ogg"
 
             let cfg = StockPacksSyncConfig {
                 packs_dir: packs_dir.clone(),
-                version: "v2.5".into(),
+                version: STOCK_PACKS_VERSION.into(),
                 url: STOCK_PACKS_RELEASE_URL.into(),
                 sha256: sha,
                 local_tar: Some(tar_path),
@@ -1278,8 +1409,8 @@ file = "takes/take_1.ogg"
 
         let cfg = StockPacksSyncConfig {
             packs_dir: packs_dir.clone(),
-            version: "v2.5".into(),
-            url: "http://example.invalid/quack-sound-packs-v2.5.tar".into(),
+            version: STOCK_PACKS_VERSION.into(),
+            url: "http://example.invalid/quack-sound-packs-v3.0.tar".into(),
             sha256: STOCK_PACKS_SHA256.into(),
             local_tar: None,
             force: false,
@@ -1295,32 +1426,36 @@ file = "takes/take_1.ogg"
     #[tokio::test]
     async fn sync_supports_leading_strip_component_and_version_upgrade() {
         let tmp = tempdir().unwrap();
-        let tar_v1 = tmp.path().join("v2.4.tar");
-        let tar_v2 = tmp.path().join("v2.5.tar");
+        let tar_v1 = tmp.path().join("v2.5.tar");
+        let tar_v2 = tmp.path().join("v3.0.tar");
         let packs_dir = tmp.path().join("packs");
 
         let duck_toml = sample_pack_toml("duck", false);
         let sha_v1 = build_tar_file(
             &tar_v1,
             &[
-                ("quack-sound-packs-v2.4/", tar::EntryType::Directory, &[], None),
-                ("quack-sound-packs-v2.4/ATTRIBUTION.md", tar::EntryType::Regular, b"v2.4\n", None),
-                ("quack-sound-packs-v2.4/duck/pack.toml", tar::EntryType::Regular, duck_toml.as_bytes(), None),
-                ("quack-sound-packs-v2.4/duck/photos/photo_1.webp", tar::EntryType::Regular, b"old-v24", None),
+                ("quack-sound-packs-v2.5/", tar::EntryType::Directory, &[], None),
+                ("quack-sound-packs-v2.5/ATTRIBUTION.md", tar::EntryType::Regular, b"v2.5\n", None),
+                ("quack-sound-packs-v2.5/duck/pack.toml", tar::EntryType::Regular, duck_toml.as_bytes(), None),
+                ("quack-sound-packs-v2.5/duck/photos/photo_1.webp", tar::EntryType::Regular, b"old-v25", None),
+                ("quack-sound-packs-v2.5/duck/takes/take_1.ogg", tar::EntryType::Regular, b"take", None),
+                ("quack-sound-packs-v2.5/duck/thumb.webp", tar::EntryType::Regular, b"thumb", None),
             ],
         );
         let sha_v2 = build_tar_file(
             &tar_v2,
             &[
-                ("ATTRIBUTION.md", tar::EntryType::Regular, b"v2.5\n", None),
+                ("ATTRIBUTION.md", tar::EntryType::Regular, b"v3.0\n", None),
                 ("duck/pack.toml", tar::EntryType::Regular, duck_toml.as_bytes(), None),
-                ("duck/photos/photo_1.webp", tar::EntryType::Regular, b"new-v25", None),
+                ("duck/photos/photo_1.webp", tar::EntryType::Regular, b"new-v30", None),
+                ("duck/takes/take_1.ogg", tar::EntryType::Regular, b"take", None),
+                ("duck/thumb.webp", tar::EntryType::Regular, b"thumb", None),
             ],
         );
 
         let r1 = sync_stock_packs(&StockPacksSyncConfig {
             packs_dir: packs_dir.clone(),
-            version: "v2.4".into(),
+            version: "v2.5".into(),
             url: STOCK_PACKS_RELEASE_URL.into(),
             sha256: sha_v1,
             local_tar: Some(tar_v1),
@@ -1328,14 +1463,14 @@ file = "takes/take_1.ogg"
             allow_http_for_tests: false,
         })
         .await
-        .expect("v2.4 install succeeds");
+        .expect("v2.5 install succeeds");
         assert_eq!(r1.installed_packs, 1);
-        assert_eq!(fs::read(packs_dir.join("duck/photos/photo_1.webp")).unwrap(), b"old-v24");
+        assert_eq!(fs::read(packs_dir.join("duck/photos/photo_1.webp")).unwrap(), b"old-v25");
 
-        // Upgrading to v2.5 atomically swaps the existing stock pack without --force.
+        // Upgrading to v3.0 atomically swaps the existing stock pack without --force.
         let r2 = sync_stock_packs(&StockPacksSyncConfig {
             packs_dir: packs_dir.clone(),
-            version: "v2.5".into(),
+            version: STOCK_PACKS_VERSION.into(),
             url: STOCK_PACKS_RELEASE_URL.into(),
             sha256: sha_v2,
             local_tar: Some(tar_v2),
@@ -1343,38 +1478,88 @@ file = "takes/take_1.ogg"
             allow_http_for_tests: false,
         })
         .await
-        .expect("v2.5 upgrade succeeds");
+        .expect("v3.0 upgrade succeeds");
         assert_eq!(r2.installed_packs, 0);
         assert_eq!(r2.updated_packs, 1);
-        assert_eq!(fs::read(packs_dir.join("duck/photos/photo_1.webp")).unwrap(), b"new-v25");
-        assert_eq!(fs::read_to_string(packs_dir.join("ATTRIBUTION.md")).unwrap(), "v2.5\n");
+        assert_eq!(fs::read(packs_dir.join("duck/photos/photo_1.webp")).unwrap(), b"new-v30");
+        assert_eq!(fs::read_to_string(packs_dir.join("ATTRIBUTION.md")).unwrap(), "v3.0\n");
     }
 
     #[tokio::test]
-    async fn stamp_local_stock_packs_short_circuits_sync_and_reports_status() {
+    async fn v3_inventory_requires_the_full_stock_count_and_assets() {
         let tmp = tempdir().unwrap();
         let packs_dir = tmp.path().join("packs");
-        let duck_dir = packs_dir.join("duck");
-        fs::create_dir_all(&duck_dir).unwrap();
-        fs::write(duck_dir.join("pack.toml"), sample_pack_toml("duck", false)).unwrap();
+        for index in 0..STOCK_PACKS_COUNT {
+            let id = format!("pack-{index}");
+            let dir = packs_dir.join(&id);
+            fs::create_dir_all(dir.join("photos")).unwrap();
+            fs::create_dir_all(dir.join("takes")).unwrap();
+            fs::write(dir.join("pack.toml"), sample_pack_toml(&id, false)).unwrap();
+            fs::write(dir.join("thumb.webp"), b"thumbnail").unwrap();
+            fs::write(dir.join("photos/photo_1.webp"), b"photo").unwrap();
+            fs::write(dir.join("takes/take_1.ogg"), b"audio").unwrap();
+        }
+        assert!(stamp_local_stock_packs(
+            &packs_dir, STOCK_PACKS_VERSION, STOCK_PACKS_SHA256, STOCK_PACKS_COUNT,
+        ).is_err(), "attribution is required");
 
-        let stamped =
-            stamp_local_stock_packs(&packs_dir, STOCK_PACKS_VERSION, STOCK_PACKS_SHA256, 1)
-                .expect("stamp succeeds");
-        assert_eq!(stamped.status, "stamped");
-        assert_eq!(stamped.installed_packs, 1);
+        fs::write(packs_dir.join("ATTRIBUTION.md"), b"Stock attribution").unwrap();
+        let stamped = stamp_local_stock_packs(
+            &packs_dir, STOCK_PACKS_VERSION, STOCK_PACKS_SHA256, STOCK_PACKS_COUNT,
+        ).expect("complete v3.0 stock inventory can be stamped");
+        assert_eq!(stamped.installed_packs, STOCK_PACKS_COUNT);
+        assert_eq!(stock_packs_status(&packs_dir)["synced"], true);
 
-        let status = stock_packs_status(&packs_dir);
-        assert_eq!(status["synced"], json!(true));
-        assert_eq!(status["pack_count"], json!(1));
-        assert_eq!(status["stock_pack_count"], json!(1));
-        assert_eq!(status["user_generated_pack_count"], json!(0));
+        let mut cfg = StockPacksSyncConfig::default_for(packs_dir.clone());
+        cfg.local_tar = Some(tmp.path().join("missing.tar"));
+        assert_eq!(sync_stock_packs(&cfg).await.unwrap().status, "already_synced");
 
-        // Subsequent sync_stock_packs with default URL must short-circuit with zero network I/O.
-        let report = sync_stock_packs(&StockPacksSyncConfig::default_for(packs_dir))
-            .await
-            .expect("stamped local dir skips remote download");
-        assert_eq!(report.status, "already_synced");
-        assert_eq!(report.bytes_verified, 0);
+        let copied_stamp = tmp.path().join("partial");
+        fs::create_dir(&copied_stamp).unwrap();
+        fs::copy(packs_dir.join(STOCK_PACKS_STAMP_FILE), copied_stamp.join(STOCK_PACKS_STAMP_FILE)).unwrap();
+        fs::copy(packs_dir.join("ATTRIBUTION.md"), copied_stamp.join("ATTRIBUTION.md")).unwrap();
+        fs::rename(packs_dir.join("pack-0"), copied_stamp.join("pack-0")).unwrap();
+        assert_eq!(stock_packs_status(&copied_stamp)["synced"], false);
+        assert!(stamp_local_stock_packs(
+            &copied_stamp, STOCK_PACKS_VERSION, STOCK_PACKS_SHA256, 1,
+        ).is_err());
+
+        fs::rename(copied_stamp.join("pack-0"), packs_dir.join("pack-0")).unwrap();
+        fs::remove_file(packs_dir.join("pack-1/takes/take_1.ogg")).unwrap();
+        assert_eq!(stock_packs_status(&packs_dir)["synced"], false);
+        assert!(sync_stock_packs(&cfg).await.is_err(), "a missing take triggers a repair");
+    }
+
+    #[tokio::test]
+    async fn downgrade_requires_force_even_if_the_newer_install_is_partial() {
+        let tmp = tempdir().unwrap();
+        let packs_dir = tmp.path().join("packs");
+        fs::create_dir(&packs_dir).unwrap();
+        let obsolete = packs_dir.join("obsolete");
+        fs::create_dir_all(obsolete.join("photos")).unwrap();
+        fs::create_dir_all(obsolete.join("takes")).unwrap();
+        fs::write(obsolete.join("pack.toml"), sample_pack_toml("obsolete", false)).unwrap();
+        for file in ["thumb.webp", "photos/photo_1.webp", "takes/take_1.ogg"] {
+            fs::write(obsolete.join(file), b"media").unwrap();
+        }
+        write_stamp(&packs_dir, &StockPacksStamp {
+            version: "v3.10.1".into(),
+            sha256: STOCK_PACKS_SHA256.into(),
+            source: "release".into(),
+            synced_at_unix: 1,
+            pack_count: STOCK_PACKS_COUNT,
+        }).unwrap();
+        let tar_path = tmp.path().join("previous.tar");
+        let sha256 = make_standard_two_pack_tar(&tar_path);
+        let mut cfg = StockPacksSyncConfig::default_for(packs_dir.clone());
+        cfg.version = "v2.5".into();
+        cfg.sha256 = sha256;
+        cfg.local_tar = Some(tar_path);
+        assert!(sync_stock_packs(&cfg).await.unwrap_err().contains("--force"));
+        assert_eq!(read_stamp(&packs_dir).unwrap().version, "v3.10.1");
+        cfg.force = true;
+        assert_eq!(sync_stock_packs(&cfg).await.unwrap().status, "synced");
+        assert_eq!(read_stamp(&packs_dir).unwrap().version, "v2.5");
+        assert!(!obsolete.exists());
     }
 }

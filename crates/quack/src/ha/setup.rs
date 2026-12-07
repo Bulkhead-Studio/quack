@@ -490,9 +490,9 @@ fn run(cfg: SetupConfig, cmds: Receiver<SetupCmd>, ev: Sender<SetupEvent>, stop:
             return;
         }
         let result = (|| -> Result<(), String> {
-            let mut api = connect(&cfg)?;
             match &cmd {
                 SetupCmd::Check | SetupCmd::Repair => {
+                    let mut api = connect(&cfg)?;
                     let row = check_link(&mut api)?;
                     let _ = ev.send(SetupEvent::Rows(vec![row]));
                     let _ = ev.send(SetupEvent::Attention(false));
@@ -505,12 +505,17 @@ fn run(cfg: SetupConfig, cmds: Receiver<SetupCmd>, ev: Sender<SetupEvent>, stop:
                     }
                 }
                 SetupCmd::Unlink => {
-                    let errors = unlink(&mut api, &st, &cfg.name);
-                    if errors.is_empty() {
+                    let cleaned = match connect(&cfg) {
+                        Ok(mut api) => unlink(&mut api, &st, &cfg.name).is_empty(),
+                        Err(e) => {
+                            log::warn!(event = "ha_setup"; "unlink: Home Assistant cleanup unavailable: {e}");
+                            false
+                        }
+                    };
+                    cfg.auth.unlink()?;
+                    if cleaned {
                         let _ = std::fs::remove_file(&cfg.state_file);
                     }
-                    drop(api);
-                    cfg.auth.unlink();
                     let _ = ev.send(SetupEvent::Unlinked);
                 }
             }
@@ -519,12 +524,6 @@ fn run(cfg: SetupConfig, cmds: Receiver<SetupCmd>, ev: Sender<SetupEvent>, stop:
         if let Err(e) = result {
             log::warn!(event = "ha_setup"; "{cmd:?}: {e}");
             let _ = ev.send(SetupEvent::Failed(format!("ha_failed\u{1f}{e}")));
-            if cmd == SetupCmd::Unlink {
-                // Home Assistant away: the link goes anyway (what was made stays, listed in
-                // the log), so the user is never stuck.
-                cfg.auth.unlink();
-                let _ = ev.send(SetupEvent::Unlinked);
-            }
         }
         if ev.send(SetupEvent::Busy(false)).is_err() {
             return;
@@ -548,6 +547,38 @@ fn background(cfg: &SetupConfig, st: &mut State, ev: &Sender<SetupEvent>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unlink_reports_file_lock_failure_without_emitting_unlinked() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = Arc::new(Auth::new("https://ha.example", &dir.path().join("token"), dir.path()));
+        let tokens = auth::Tokens {
+            hass_url: "https://ha.example".into(),
+            client_id: String::new(),
+            access_token: "test-ha-llat".into(),
+            refresh_token: String::new(),
+            expires_at: 0,
+        };
+        auth::save(auth.auth_file(), &tokens).unwrap();
+        let lock = dir.path().join(quack_agent::home_ha::HA_AUTH_LOCK_FILE);
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::create_dir(&lock).unwrap();
+
+        let setup = spawn(SetupConfig {
+            url: "https://ha.example".into(),
+            auth: Arc::clone(&auth),
+            state_file: dir.path().join("ha-setup.json"),
+            name: "Appliance".into(),
+        }, || false).unwrap();
+        setup.tx.send(SetupCmd::Unlink).unwrap();
+        let recv = || setup.rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(recv(), SetupEvent::Busy(true));
+        assert!(matches!(recv(), SetupEvent::Failed(message) if message.contains("lock Home Assistant credentials")));
+        assert_eq!(recv(), SetupEvent::Busy(false));
+        assert!(setup.rx.try_recv().is_err());
+        assert_eq!(auth::load(auth.auth_file()).unwrap(), Some(tokens));
+        assert!(!dir.path().join(quack_agent::home_ha::HA_DISABLED_FILE).exists());
+    }
 
     /// Home Assistant in memory: every call is recorded; config entries can be deleted.
     #[derive(Default)]

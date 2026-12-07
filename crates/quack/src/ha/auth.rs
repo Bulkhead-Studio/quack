@@ -720,15 +720,14 @@ impl Auth {
         }
     }
 
-    /// Settings → Home Assistant → unlink: revoked in Home Assistant (best effort), file removed.
-    pub fn unlink(&self) {
-        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+    /// Commit the local disconnect before attempting remote revocation.
+    pub fn unlink(&self) -> Result<(), String> {
         let prev = {
-            let Ok(_file_g) = quack_agent::home_ha::lock_ha_auth_file(&self.auth_file) else {
-                return;
-            };
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            let file_guard = quack_agent::home_ha::lock_ha_auth_file(&self.auth_file)
+                .map_err(|e| format!("lock Home Assistant credentials: {e}"))?;
             let prev = load(&self.auth_file).ok().flatten();
-            let _ = std::fs::remove_file(&self.auth_file);
+            quack_agent::companion::commit_display_ha_disconnect(&self.auth_file, &file_guard)?;
             prev
         };
         if let Some(t) = prev
@@ -736,6 +735,7 @@ impl Auth {
         {
             log::warn!(event = "ha_auth"; "Home Assistant: revoke: {e}");
         }
+        Ok(())
     }
 }
 
@@ -973,8 +973,9 @@ pub(crate) mod tests {
         );
         assert!(matches!(auth.force_refresh(), Err(TokenError::Refused(_))));
         assert!(auth.is_linked(), "LLAT file must not be deleted on force_refresh");
-        auth.unlink();
+        auth.unlink().unwrap();
         assert!(!auth.is_linked());
+        assert!(auth.disabled_path().is_file());
         let _ = std::fs::remove_dir_all(&d);
     }
 }

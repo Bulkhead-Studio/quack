@@ -72,7 +72,7 @@ USAGE:
   quackctl cameras <sources|list|test <id>|presets [list|save|delete]> [--config <path>]
   quackctl backup <keygen [--rotate]|hash|export|restore> [--state-dir <dir>] [--config <path>] [--out <file>] [--in <file>] [--key <recovery_key>] [--no-packs]
   quackctl live-spike [--model <id>] [--out-dir <path>]
-  quackctl packs <sync-stock|stamp-stock|status> [--packs-dir <dir>] [--file <tar>] [--url <url>] [--sha256 <hex>] [--version <ver>] [--force] [--json]
+  quackctl packs <sync-stock|stamp-stock|status> [--packs-dir <dir>] [--file <tar>] [--url <url>] [--sha256 <hex>] [--version <ver>] [--pack-count <n>] [--force] [--json]
 "
     );
 }
@@ -805,7 +805,8 @@ fn run_traces_cli(args: &[String]) -> Result<(), String> {
 
 async fn run_packs_cli(args: &[String]) -> Result<(), String> {
     use quack_agent::stock_packs::{
-        DEFAULT_STOCK_PACKS_DIR, STOCK_PACKS_RELEASE_URL, STOCK_PACKS_SHA256, STOCK_PACKS_VERSION,
+        DEFAULT_STOCK_PACKS_DIR, STOCK_PACKS_COUNT, STOCK_PACKS_RELEASE_URL, STOCK_PACKS_SHA256,
+        STOCK_PACKS_VERSION,
         StockPacksSyncConfig, stamp_local_stock_packs, stock_packs_status, sync_stock_packs,
     };
 
@@ -856,9 +857,12 @@ async fn run_packs_cli(args: &[String]) -> Result<(), String> {
                 .unwrap_or_else(|| STOCK_PACKS_VERSION.to_string());
             let sha256 =
                 parse_flag(args, "--sha256").unwrap_or_else(|| STOCK_PACKS_SHA256.to_string());
-            let pack_count = parse_flag(args, "--pack-count")
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(0);
+            let pack_count = match parse_flag(args, "--pack-count") {
+                Some(count) => count.parse().map_err(|_| "invalid --pack-count".to_string())?,
+                None if has_flag(args, "--pack-count") => return Err("missing --pack-count".into()),
+                None if version == STOCK_PACKS_VERSION => STOCK_PACKS_COUNT,
+                None => return Err("--pack-count is required for a custom stock release".into()),
+            };
             let report = stamp_local_stock_packs(&packs_dir, &version, &sha256, pack_count)?;
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&report).unwrap());
@@ -892,7 +896,7 @@ async fn run_packs_cli(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         _ => Err(
-            "usage: quackctl packs <sync-stock|stamp-stock|status> [--packs-dir <dir>] [--file <tar>] [--url <url>] [--sha256 <hex>] [--version <ver>] [--force] [--json]"
+            "usage: quackctl packs <sync-stock|stamp-stock|status> [--packs-dir <dir>] [--file <tar>] [--url <url>] [--sha256 <hex>] [--version <ver>] [--pack-count <n>] [--force] [--json]"
                 .to_string(),
         ),
     }

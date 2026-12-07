@@ -82,6 +82,8 @@ impl QuackApplianceController {
         let configured_wake_model = self.configured_wake_model.clone();
         let wake_cfg = self.wake_cfg.clone();
         let wake_models = Arc::clone(&self.wake_models);
+        let whisper_wake_pack = Arc::clone(&self.whisper_wake_pack);
+        let zipa_model_path = Arc::clone(&self.zipa_model_path);
         let wake_reload_generation = Arc::clone(&self.wake_reload_generation);
         let runtime = Arc::clone(&self.runtime);
         let touch_tx = self.touch_tx.clone();
@@ -96,17 +98,12 @@ impl QuackApplianceController {
                 &wake_cfg,
             );
             let settings = runtime.ctx.settings.get();
-            let mut active: Vec<String> = crate::wake_models::resolve_active_wake_models(
-                &discovered,
-                &settings.active_wake_words,
-                settings.wake_word.as_deref(),
-                &wake_cfg.active,
-                &configured_wake_model,
-                wake_cfg.max_active,
-            )
-            .into_iter()
-            .map(|m| m.id)
-            .collect();
+            let whisper = whisper_wake_pack.lock().unwrap().clone();
+            let zipa = zipa_model_path.lock().unwrap().clone();
+            let mut active = enrollment_active_ids(
+                &discovered, whisper.as_ref(), zipa.as_deref(), &settings,
+                &wake_cfg, &configured_wake_model,
+            );
             *wake_models.lock().unwrap() = discovered;
             let max_cap = wake_cfg.max_active.clamp(1, wakeword::MAX_ACTIVE_WAKE_WORDS);
             if active.contains(&saved_id) {
@@ -246,6 +243,31 @@ impl QuackApplianceController {
             self.invoke_touch("wake.set_active", json!({ "ids": [next.id] }));
         }
     }
+}
+
+fn enrollment_active_ids(
+    discovered: &[crate::wake_models::WakeWordModelInfo],
+    whisper: Option<&wakeword::WhisperWakePack>,
+    zipa: Option<&Path>,
+    settings: &quack_agent::state::DeviceSettings,
+    wake_cfg: &QuackWakeCfg,
+    configured_model: &str,
+) -> Vec<String> {
+    let models = crate::wake_models::apply_neural_wake_overlays(
+        discovered, whisper, zipa, &settings.custom_wake_phrases,
+    );
+    crate::wake_models::resolve_active_wake_models_with_custom(
+        &models,
+        &settings.custom_wake_phrases,
+        &settings.active_wake_words,
+        settings.wake_word.as_deref(),
+        &wake_cfg.active,
+        configured_model,
+        wake_cfg.max_active,
+    )
+    .into_iter()
+    .map(|model| model.id)
+    .collect()
 }
 
 /// Pluggable backend connecting `quack-agent` `wake.*` tools to `home-companion`.
@@ -433,5 +455,51 @@ impl quack_agent::state::WakeToolBackend for QuackWakeBackend {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enrollment_keeps_selected_whisper_and_open_vocab_custom_phrases() {
+        let dir = tempfile::tempdir().unwrap();
+        let presets_dir = dir.path().join("presets");
+        std::fs::create_dir(&presets_dir).unwrap();
+        let whispered = "Hello Computer";
+        let open_vocab = "Okay Quack";
+        let whisper_id = wakeword::custom_phrase_id(whispered);
+        let open_vocab_id = wakeword::custom_phrase_id(open_vocab);
+        std::fs::write(presets_dir.join(format!("{whisper_id}.qwake")), b"probe").unwrap();
+        let whisper = wakeword::WhisperWakePack {
+            dir: dir.path().to_owned(),
+            encoder_path: dir.path().join("tiny-encoder.int8.onnx"),
+            neg_bank_path: Some(dir.path().join("neg_bank.qnb1")),
+            presets_dir,
+            adapted_dir: None,
+        };
+        let saved = crate::wake_models::WakeWordModelInfo {
+            id: "recorded".into(),
+            phrase: "Recorded Phrase".into(),
+            manifest_path: dir.path().join("recorded.rpw"),
+            engine: wakeword::WakeEngineKind::Rustpotter,
+            cluster_paths: Vec::new(),
+            language_hint: None,
+            user_recorded: true,
+            voice_clusters: 1,
+            read_only: false,
+            cutoff_override: None,
+        };
+        let settings = quack_agent::state::DeviceSettings {
+            custom_wake_phrases: vec![whispered.into(), open_vocab.into()],
+            active_wake_words: vec![whisper_id, open_vocab_id, saved.id.clone()],
+            ..Default::default()
+        };
+        let ids = enrollment_active_ids(
+            &[saved], Some(&whisper), Some(&dir.path().join("zipa.onnx")),
+            &settings, &QuackWakeCfg::default(), "",
+        );
+        assert_eq!(ids, settings.active_wake_words);
     }
 }

@@ -310,8 +310,7 @@ struct AccountsSyncTab: View {
                                         QuackStampBadge(text: "Default", color: QuackTokens.Semantic.ok.color)
                                     }
                                 }
-                                let accountNames = provider.accounts.map(\.displayName).joined(separator: ", ")
-                                Text(accountNames.isEmpty ? "Not linked" : accountNames)
+                                Text(provider.accountStatusText)
                                     .font(QuackFont.caption())
                                     .foregroundStyle(palette.idleInk.color)
                                     .lineLimit(1)
@@ -323,12 +322,14 @@ struct AccountsSyncTab: View {
                                         Task { await coordinator.setDefaultMusicProvider(unit: unit, providerId: provider.id) }
                                     }
                                 }
-                                QuackActionButton(
-                                    title: provider.id == "apple_music" ? "Set Up" : (provider.accounts.isEmpty ? "Link" : "Add"),
-                                    tone: provider.accounts.isEmpty ? .butter : .panel,
-                                    compact: true
-                                ) {
-                                    Task { await coordinator.startMusicAccountLink(unit: unit, providerId: provider.id) }
+                                if let linkTitle = provider.accountLinkTitle {
+                                    QuackActionButton(
+                                        title: linkTitle,
+                                        tone: provider.accounts.isEmpty ? .butter : .panel,
+                                        compact: true
+                                    ) {
+                                        Task { await coordinator.startMusicAccountLink(unit: unit, providerId: provider.id) }
+                                    }
                                 }
                             }
                         }

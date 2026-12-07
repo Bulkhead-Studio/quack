@@ -524,6 +524,32 @@ if [ -d "$HERE/opt/wakewords" ]; then
         put "$f" "$PREFIX/wakewords/${f##*/}" 0644
     done
 fi
+if [ -d "$HERE/opt/wakewords/whisper-wake" ]; then
+    whisper_src=$HERE/opt/wakewords/whisper-wake
+    whisper_dst=/usr/share/quack/wakewords/whisper-wake
+    [ -z "$(find "$whisper_src" ! -type d ! -type f -print)" ] \
+        || die "WhisperWake pack must contain only directories and regular files"
+    for file in tiny-encoder.int8.onnx neg_bank.qnb1 presets/hey_quack.qwake; do
+        [ -s "$whisper_src/$file" ] && awk -v file="$file" '
+            $2 == file || $2 == "*" file { found = 1 }
+            END { exit !found }
+        ' "$whisper_src/SHA256SUMS" || die "WhisperWake pack is missing a checksummed $file"
+    done
+    run sh -c 'cd "$1" && sha256sum --strict -c SHA256SUMS' sh "$whisper_src"
+    run install -d -m 0755 "${whisper_dst%/*}"
+    run rm -rf "$whisper_dst.new" "$whisper_dst.old"
+    run cp -R -- "$whisper_src" "$whisper_dst.new"
+    run find "$whisper_dst.new" -type d -exec chmod 0755 {} +
+    run find "$whisper_dst.new" -type f -exec chmod 0644 {} +
+    [ ! -e "$whisper_dst" ] || run mv "$whisper_dst" "$whisper_dst.old"
+    if ! run mv "$whisper_dst.new" "$whisper_dst" ||
+       ! run sh -c 'cd "$1" && sha256sum --strict -c SHA256SUMS' sh "$whisper_dst"; then
+        run rm -rf "$whisper_dst"
+        [ ! -e "$whisper_dst.old" ] || run mv "$whisper_dst.old" "$whisper_dst"
+        die "could not install and verify WhisperWake pack"
+    fi
+    run rm -rf "$whisper_dst.old"
+fi
 if [ -d "$HERE/opt/stopwords" ]; then
     run install -d -m 0755 "$PREFIX/stopwords"
     for file in stop.json stop.tflite LICENSE-stop; do
@@ -553,7 +579,7 @@ if [ -n "$_sound_packs_src" ]; then
     _sound_pack_count=0
     for _pack in "$_sound_packs_src"/*; do
         [ -d "$_pack" ] && [ ! -L "$_pack" ] || continue
-        [ -f "$_pack/pack.toml" ] || [ -f "$_pack/manifest.json" ] || continue
+        [ -f "$_pack/pack.toml" ] || continue
         _pack_id=$(basename "$_pack")
         case "$_pack_id" in
         "" | .* | *[!A-Za-z0-9_-]*)
@@ -583,8 +609,8 @@ if [ -n "$_sound_packs_src" ]; then
         run install -m 0644 -o quack -g quack "$_sound_packs_src/ATTRIBUTION.md" /var/lib/quack/packs/ATTRIBUTION.md
     fi
     note "installed $_sound_pack_count stock sound pack(s) from $_sound_packs_src"
-    if [ "$_sound_pack_count" -gt 0 ]; then
-        _sound_packs_installed_local=yes
+    if [ "$_sound_pack_count" -gt 0 ] && [ -s "$_sound_packs_src/ATTRIBUTION.md" ] &&
+       [ ! -L "$_sound_packs_src/ATTRIBUTION.md" ]; then
         _quackctl=''
         if [ -x /usr/local/bin/quackctl ]; then
             _quackctl=/usr/local/bin/quackctl
@@ -595,11 +621,11 @@ if [ -n "$_sound_packs_src" ]; then
         elif [ -n "$DRY" ] && [ -x "$HERE/opt/quackctl" ]; then
             _quackctl=/usr/local/bin/quackctl
         fi
-        if [ -n "$_quackctl" ]; then
-            run "$_quackctl" packs stamp-stock --packs-dir /var/lib/quack/packs --pack-count "$_sound_pack_count"
+        if [ -n "$_quackctl" ] && run "$_quackctl" packs stamp-stock --packs-dir /var/lib/quack/packs --pack-count "$_sound_pack_count"; then
             run chown quack:quack /var/lib/quack/packs/.stock-packs-sync.json
+            _sound_packs_installed_local=yes
         else
-            warn "quackctl not found; skipping .stock-packs-sync.json stamp"
+            warn "local stock sound packs could not be verified; leaving background sync available"
         fi
     fi
 fi

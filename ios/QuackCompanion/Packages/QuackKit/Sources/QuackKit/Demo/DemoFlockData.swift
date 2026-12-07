@@ -230,7 +230,8 @@ public enum DemoFlockData {
                         ]
                     ),
                     MusicProviderSummary(id: "youtube_music", name: "YouTube Music", isDefault: false, accounts: []),
-                    MusicProviderSummary(id: "apple_music", name: "Apple Music", isDefault: false, accounts: [])
+                    MusicProviderSummary(id: "apple_music", name: "Apple Music", isDefault: false, accounts: []),
+                    MusicProviderSummary(id: "youtube", name: "YouTube", supportsAccountLink: false)
                 ]
             ),
             wake: WakeStatusSnapshot(
