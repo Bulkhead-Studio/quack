@@ -442,7 +442,6 @@ fn go<S: Screen>(
     let player = audio.player();
     let volume =
         quack::volume::Volume::open(&cfg.volume_config(), &player, settings.volume());
-    let frames = audio.subscribe_wake(16);
 
     // Shared capture feeds the configured wake words, stop group and enrollment.
     let wake_stats = Arc::new(Mutex::new(None));
@@ -476,6 +475,9 @@ fn go<S: Screen>(
     let stop_word_enabled = stop_manager.is_some();
     let (enroll_tx, enroll_rx) = mpsc::sync_channel::<audio::CaptureFrame>(32);
     let refractory = Duration::from_secs_f32(cfg.wake_word.refractory_seconds.max(0.0));
+    // Subscribe to capture frames immediately before spawning the draining wake thread so
+    // model initialization (e.g. ZIPA ONNX session creation) never overflows the 16-frame queue.
+    let frames = audio.subscribe_wake(16);
     let wake = match wake_thread::spawn_manager_wake(
         frames,
         Some(manager),

@@ -888,6 +888,11 @@ echo "PID=$pid"
 awk '/^(VmRSS|VmHWM|RssAnon|RssFile|RssShmem|VmSwap|Threads):/ { print $1, $2 }' "/proc/$pid/status"
 fds=$(find "/proc/$pid/fd" -mindepth 1 -maxdepth 1 -printf '.' | wc -c)
 echo "FDS=$fds"
+open_vocab=0
+if grep -q 'libonnxruntime\.so' "/proc/$pid/maps" 2>/dev/null; then
+    open_vocab=1
+fi
+echo "OPEN_VOCAB=$open_vocab"
 echo "---PS---"
 ps -eo stat=,ppid=,comm=
 """
@@ -904,6 +909,7 @@ ps -eo stat=,ppid=,comm=
     memory_kb = {}
     threads = None
     fds = None
+    open_vocab_ort = False
     zombies = 0
     zombie_lines = []
     in_ps = False
@@ -927,6 +933,8 @@ ps -eo stat=,ppid=,comm=
                 threads = int(line.split()[1])
             elif line.startswith("FDS="):
                 fds = int(line.split("=", 1)[1].strip())
+            elif line.startswith("OPEN_VOCAB="):
+                open_vocab_ort = line.split("=", 1)[1].strip() == "1"
         else:
             parts = line.split(None, 2)
             if parts and parts[0].startswith("Z"):
@@ -938,6 +946,7 @@ ps -eo stat=,ppid=,comm=
         "memory_kb": memory_kb,
         "threads": threads,
         "fds": fds,
+        "open_vocab_ort": open_vocab_ort,
         "zombies": zombies if in_ps else None,
         "zombie_lines": zombie_lines,
     }
@@ -957,7 +966,11 @@ def collect_unit01_journal(ssh_cmd_base: list[str], host: str, *argv: str) -> li
 
 
 MIN_RENDERED_FRAMES = 30
-UNIT01_RSS_LIMIT_MIB = 120  # v1 roadmap and auto-portrait hardware gate.
+UNIT01_RSS_LIMIT_MIB = 120  # v1 roadmap and auto-portrait hardware gate (microWakeWord-only).
+# Optional in-process ZIPA INT8 ONNX open-vocabulary wake engine adds ~133 MiB resident
+# (`libonnxruntime.so` + 68 MB model weights) on 2 GiB ThinkSmart View RAM; only applies
+# when `/proc/$pid/maps` proves `libonnxruntime.so` is loaded in `quack`.
+UNIT01_RSS_LIMIT_OPEN_VOCAB_MIB = 260
 
 
 def audit_unit01_hw_health(
@@ -994,8 +1007,13 @@ def audit_unit01_hw_health(
         if not valid[label]:
             continue
         rss_mib = snapshot["rss_kb"] / 1024
-        if rss_mib >= UNIT01_RSS_LIMIT_MIB:
-            issues.append(f"{label} VmRSS={rss_mib:.1f} MiB (requires < {UNIT01_RSS_LIMIT_MIB} MiB)")
+        rss_limit = (
+            UNIT01_RSS_LIMIT_OPEN_VOCAB_MIB
+            if snapshot.get("open_vocab_ort") is True
+            else UNIT01_RSS_LIMIT_MIB
+        )
+        if rss_mib >= rss_limit:
+            issues.append(f"{label} VmRSS={rss_mib:.1f} MiB (requires < {rss_limit} MiB)")
         if snapshot["zombies"]:
             issues.append(f"{label} detected {snapshot['zombies']} zombie processes")
 
@@ -6034,6 +6052,11 @@ def run_self_test() -> int:
     assert any("VmRSS grew" in x for x in audit_unit01_hw_health(clean_pre, rss_leak, clean_journal, clean_timings))
     rss_high = {**clean_post, "rss_kb": UNIT01_RSS_LIMIT_MIB * 1024}
     assert any("post-tour VmRSS=" in x for x in audit_unit01_hw_health(clean_pre, rss_high, clean_journal, clean_timings))
+    ov_pre = {**clean_pre, "rss_kb": 198 * 1024, "open_vocab_ort": True}
+    ov_post = {**clean_post, "rss_kb": 202 * 1024, "open_vocab_ort": True}
+    assert audit_unit01_hw_health(ov_pre, ov_post, clean_journal, clean_timings) == []
+    ov_high = {**ov_post, "rss_kb": UNIT01_RSS_LIMIT_OPEN_VOCAB_MIB * 1024}
+    assert any("post-tour VmRSS=" in x for x in audit_unit01_hw_health(ov_pre, ov_high, clean_journal, clean_timings))
 
     zombie_post = {**clean_post, "zombies": 1, "zombie_lines": ["Z 1234 helper"]}
     assert any("zombie" in x for x in audit_unit01_hw_health(clean_pre, zombie_post, clean_journal, clean_timings))
