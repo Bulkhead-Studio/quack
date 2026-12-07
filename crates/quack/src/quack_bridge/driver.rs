@@ -36,14 +36,16 @@ pub struct QuackUiDriver {
     pub(super) controller: Arc<QuackApplianceController>,
     pub(super) player: Player,
     pub(super) core_tx: std::sync::mpsc::Sender<CoreEvent>,
-    pub(super) sound_thumbs: HashMap<String, Image>,
+    pub(super) sound_thumbs: SoundThumbCache,
     pub(super) sound_library_projection:
         Option<(u64, Option<u64>, LocaleConfig, quack_agent::pack_index::PackLibraryQuery)>,
-    pub(super) sound_assets_revision: Option<u64>,
+    pub(super) sound_asset_request: Option<(u64, quack_agent::pack_index::PackLibraryQuery, usize)>,
+    pub(super) sound_library_rows: Vec<SoundPackEntry>,
+    pub(super) sound_thumbs_changed: bool,
     pub(super) last_sync: Instant,
     pub(super) sound: super::media::SoundPresentationState,
     pub(super) sound_ducked_media_rail: bool,
-    pub(super) asset_rx: Option<tokio::sync::mpsc::UnboundedReceiver<Vec<(String, DecodedRgba)>>>,
+    pub(super) asset_rx: Option<tokio::sync::mpsc::Receiver<Vec<(String, DecodedRgba)>>>,
     pub(super) last_library_page: String,
     pub(super) home_projection: Option<HomeProjection>,
     pub(super) camera_wall_open: bool,
@@ -170,9 +172,11 @@ impl QuackUiDriver {
             controller,
             player,
             core_tx,
-            sound_thumbs: HashMap::new(),
+            sound_thumbs: SoundThumbCache::default(),
             sound_library_projection: None,
-            sound_assets_revision: None,
+            sound_asset_request: None,
+            sound_library_rows: Vec::new(),
+            sound_thumbs_changed: false,
             last_sync: Instant::now() - Duration::from_secs(10),
             sound: super::media::SoundPresentationState::new(),
             sound_ducked_media_rail: false,
@@ -382,9 +386,7 @@ impl QuackUiDriver {
         let page_changed = page != self.last_library_page;
         if page_changed {
             if is_sound_library_page(&self.last_library_page) && !on_sounds_library {
-                // Evict decoded grid thumbnails on exit so 280+ pack libraries stay at 0 MiB
-                // RGBA residency while idle on Clock / Home / Voice.
-                self.evict_sound_library_assets(screen);
+                self.pause_sound_library_assets();
             }
             self.last_library_page = page.clone();
         }
@@ -418,15 +420,10 @@ impl QuackUiDriver {
         }
         if streamed_thumbs {
             ready = true;
-            self.sound_library_projection = None;
+            self.sound_thumbs_changed = true;
         }
         if on_sounds_library {
             self.project_sound_library_if_changed(screen);
-        } else if !self.sound_thumbs.is_empty()
-            || self.sound_library_projection.is_some()
-            || self.asset_rx.is_some()
-        {
-            self.evict_sound_library_assets(screen);
         }
         // A disconnected decode worker has no pending asset and must release the idle hold.
         if self.sound.poll_pending_assets() {
@@ -554,11 +551,9 @@ impl QuackUiDriver {
             self.last_sync = Instant::now();
             let post_page = screen.get_page();
             if !is_sound_library_page(&post_page)
-                && (!self.sound_thumbs.is_empty()
-                    || self.sound_library_projection.is_some()
-                    || self.asset_rx.is_some())
+                && is_sound_library_page(&self.last_library_page)
             {
-                self.evict_sound_library_assets(screen);
+                self.pause_sound_library_assets();
                 self.last_library_page = post_page;
             }
         } else if volume_only {

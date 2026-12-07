@@ -387,6 +387,7 @@ export component CompanionWindow inherits Window {
     // Quack Voices Grid Library packs (320x200 thumbnails only; sorted/filtered via SQLite PackIndex).
     in property <[SoundPackFraming]> sounds-pack-framing: [];
     in property <[SoundPackTile]> sounds-library-packs: [];
+    in-out property <int> sounds-first-visible: 0;
     in property <string> sounds-active-category: "all";
     in property <string> sounds-sort-label: "Sort: Latest";
     in property <string> sounds-source-label: "All packs";
@@ -2452,6 +2453,7 @@ export component CompanionWindow inherits Window {
             width: parent.width;
             height: parent.height - sound-jobs.height;
             scroll-y <=> sounds-library-page.scroll-y;
+            changed first-visible => { root.sounds-first-visible = self.first-visible; }
             packs: root.sounds-library-packs;
             active-category: root.sounds-active-category;
             sort-label: root.sounds-sort-label;

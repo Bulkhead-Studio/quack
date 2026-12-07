@@ -780,6 +780,7 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn set_outgoing_pose(&self, i: Image);
     fn set_character_swap_t(&self, t: f32);
     fn set_sounds_library_packs(&self, packs: &[SoundPackTileView]);
+    fn sounds_first_visible(&self) -> usize;
     fn set_sounds_library_filters(&self, category: &str, sort_label: &str, source_label: &str);
     fn upsert_sounds_tile(&self, tile: SoundPackTileView) -> usize;
     fn sounds_tile_count(&self) -> usize;
@@ -2515,6 +2516,9 @@ macro_rules! impl_screen {
             }
             fn set_character_swap_t(&self, t: f32) {
                 $m::CompanionWindow::set_character_swap_t(self, t)
+            }
+            fn sounds_first_visible(&self) -> usize {
+                $m::CompanionWindow::get_sounds_first_visible(self).max(0) as usize
             }
             fn set_sounds_library_packs(&self, packs: &[SoundPackTileView]) {
                 let framing: Vec<_> = packs.iter().map(SoundPackTileView::framing).collect();

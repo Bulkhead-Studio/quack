@@ -484,8 +484,6 @@ component SoundLibraryCard inherits Rectangle {
     in property <bool> still: false;
     in property <bool> rtl: false;
     in property <string> stamp;
-    in property <float> focal-x: 0.5;
-    in property <float> focal-y: 0.25;
     callback opened(string);
     callback pin-toggled(string);
 
@@ -493,10 +491,20 @@ component SoundLibraryCard inherits Rectangle {
     background: Theme.panel;
     border-radius: Grid.card-radius;
 
-    QuackPhotoCard {
+    clip: true;
+
+    if root.pack.thumb.width > 0: Image {
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        width: min(root.width, root.pack.thumb.width * 1px);
+        height: min(root.height, root.pack.thumb.height * 1px);
         source: root.pack.thumb;
-        focal-x: root.focal-x;
-        focal-y: root.focal-y;
+        image-fit: cover;
+        opacity: Theme.is-night ? 0.42 : 1.0;
+    }
+
+    QuackPhotoCard {
+        background: transparent;
         radius: 26px;
         still: root.still;
         interactive: !root.pack.generating;
@@ -646,6 +654,7 @@ export component QuackSoundsLibrary inherits Rectangle {
     in property <string> sort-label: "Sort: Latest";
     in property <string> source-label: "All packs";
     in-out property <length> scroll-y: 0px;
+    out property <int> first-visible: max(0, floor(-root.scroll-y / (root.card-h + root.card-gap))) * root.grid-cols;
     in property <bool> still: false;
     in property <string> talk-label: "Talk";
     in property <string> language: "en";
@@ -707,15 +716,22 @@ export component QuackSoundsLibrary inherits Rectangle {
     ];
 
     property <bool> portrait: root.width < root.height;
-    property <int> grid-cols: 2;
-    property <length> grid-x: 24px;
-    property <length> grid-w: root.width - 2 * root.grid-x;
+    property <int> grid-cols: root.portrait ? 2 : 3;
+    property <length> rail-inset: 24px;
+    property <length> rail-width: root.width - 2 * root.rail-inset;
     property <length> card-gap: 16px;
-    property <length> card-w: (root.grid-w - root.card-gap) / 2;
     property <length> rail-y: root.portrait ? 140px : 80px;
-    property <length> grid-y: root.rail-y + 64px;
     property <int> rows: root.portrait ? 3 : 2;
-    property <length> card-h: max(80px,(root.height - root.grid-y - 24px - (root.rows - 1) * root.card-gap) / root.rows);
+    property <length> content-y: root.rail-y + 64px;
+    property <length> content-height: max(0px, root.height - root.content-y - 24px);
+    property <length> card-w: max(1px, min(360px, min(
+        (root.rail-width - (root.grid-cols - 1) * root.card-gap) / root.grid-cols,
+        (root.content-height - (root.rows - 1) * root.card-gap) / root.rows * 1.6)));
+    property <length> card-h: root.card-w / 1.6;
+    property <length> grid-w: root.grid-cols * root.card-w + (root.grid-cols - 1) * root.card-gap;
+    property <length> grid-h: root.rows * root.card-h + (root.rows - 1) * root.card-gap;
+    property <length> grid-x: (root.width - root.grid-w) / 2;
+    property <length> grid-y: root.content-y + max(0px, (root.content-height - root.grid-h) / 2);
     background: Theme.screen-bg;
     AppHeader { title: root.tri("Sounds", "צלילים", "Звуки"); rtl: root.rtl; back => { root.back(); } }
     sort-key := SoundLibraryKey {
@@ -726,7 +742,7 @@ export component QuackSoundsLibrary inherits Rectangle {
         clicked => { root.sort-open = !root.sort-open; }
     }
     source-track := QuackSegmentedTrack {
-        width: min(440px, root.grid-w - sort-key.width - 18px);
+        width: min(440px, root.rail-width - sort-key.width - 18px);
         x: root.portrait ? (root.rtl ? root.width - self.width - 24px : 24px)
             : (root.rtl ? sort-key.x + sort-key.width + 16px : sort-key.x - self.width - 16px);
         y: sort-key.y;
@@ -750,9 +766,9 @@ export component QuackSoundsLibrary inherits Rectangle {
 
     // 7-category horizontal chip rail (+ All); fits on one row in Landscape, scrolls in Portrait.
     Flickable {
-        x: root.grid-x;
+        x: root.rail-inset;
         y: root.rail-y;
-        width: root.grid-w;
+        width: root.rail-width;
         height: 44px;
         content-width: max(self.width, category-row.preferred-width);
         content-height: 44px;
@@ -785,7 +801,7 @@ export component QuackSoundsLibrary inherits Rectangle {
         x: root.grid-x;
         y: root.grid-y;
         width: root.grid-w;
-        height: root.height - root.grid-y - 24px;
+        height: root.grid-h;
         alignment: center;
         spacing: 10px;
 
@@ -805,14 +821,13 @@ export component QuackSoundsLibrary inherits Rectangle {
         }
     }
 
-    // The viewport always contains two columns and two or three complete rows.
+    // Both orientations fit six native-resolution images before scrolling.
     if root.packs.length > 0: Flickable {
         x: root.grid-x;
         y: root.grid-y;
         width: root.grid-w;
-        height: max(0px, min(root.height - root.grid-y - 24px,
-            root.portrait ? 3 * root.card-h + 2 * root.card-gap : root.height));
-        content-height: max(self.height, ceil(root.packs.length / root.grid-cols) * (root.card-h + root.card-gap) - root.card-gap);
+        height: root.grid-h;
+        content-height: max(self.height, ceil(root.packs.length * 1.0 / root.grid-cols) * (root.card-h + root.card-gap) - root.card-gap);
         content-y <=> root.scroll-y;
 
         for p[i] in root.packs: SoundLibraryCard {
@@ -821,8 +836,6 @@ export component QuackSoundsLibrary inherits Rectangle {
             x: (root.rtl ? root.grid-cols - 1 - mod(i, root.grid-cols) : mod(i, root.grid-cols)) * (root.card-w + root.card-gap);
             y: floor(i / root.grid-cols) * (root.card-h + root.card-gap);
             property <bool> has-framing: i < root.pack-framing.length && root.pack-framing[i].id == p.id;
-            focal-x: self.has-framing ? root.pack-framing[i].focal-x : 0.5;
-            focal-y: self.has-framing ? root.pack-framing[i].focal-y : 0.25;
             rtl: root.rtl;
             stamp: p.generated ? root.tri("CUSTOM ✦", "מותאם ✦", "СВОИ ✦")
                 : self.has-framing && root.pack-framing[i].category != "" ? root.pack-framing[i].category

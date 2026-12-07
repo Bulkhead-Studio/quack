@@ -436,6 +436,18 @@ impl QuackApplianceController {
         locale: &LocaleConfig,
         query: &quack_agent::pack_index::PackLibraryQuery,
     ) {
+        Self::project_sound_library_with_thumbs(screen, &packs, locale, query, |id| {
+            sound_thumbs.get(id).cloned().unwrap_or_default()
+        });
+    }
+
+    fn project_sound_library_with_thumbs(
+        screen: &impl Screen,
+        packs: &[SoundPackEntry],
+        locale: &LocaleConfig,
+        query: &quack_agent::pack_index::PackLibraryQuery,
+        thumbnail: impl Fn(&str) -> Image,
+    ) {
         let active_category = query.category.as_deref().unwrap_or("all");
         let sort_label = format!("Sort: {}", query.sort.display_label());
         let source_label = match query.source {
@@ -444,9 +456,9 @@ impl QuackApplianceController {
         };
         screen.set_sounds_library_filters(active_category, &sort_label, source_label);
         let sound_tiles: Vec<SoundPackTileView> = packs
-            .into_iter()
+            .iter()
             .map(|p| {
-                let thumb = sound_thumbs.get(&p.id).cloned().unwrap_or_default();
+                let thumb = thumbnail(&p.id);
                 let title = p.title_for_lang(&locale.ui_language);
                 let subtitle = quack_agent::state::multilingual_subtitle(
                     &p.titles,
@@ -456,8 +468,8 @@ impl QuackApplianceController {
                 );
                 SoundPackTileView {
                     focal: quack_agent::state::normalize_sound_focal(p.focal),
-                    category: p.category.unwrap_or_default(),
-                    id: p.id,
+                    category: p.category.clone().unwrap_or_default(),
+                    id: p.id.clone(),
                     title,
                     subtitle,
                     thumb,
@@ -475,34 +487,35 @@ impl QuackApplianceController {
 }
 
 impl QuackUiDriver {
-    pub(super) fn load_sound_library_assets(&mut self) {
+    fn load_sound_library_assets(&mut self, first_visible: usize) {
+        let ordered = &self.sound_library_rows;
+        // Warm up to one cache's worth of this view. Touch the selected entries from lowest
+        // to highest priority so an incoming batch evicts images from previous viewports first.
+        let priority: Vec<_> = sound_thumbnail_priority(ordered.len(), first_visible)
+            .take(SOUND_THUMB_LIMIT)
+            .collect();
+        let mut missing: Vec<_> = priority.into_iter().rev()
+            .filter(|&index| self.sound_thumbs.get(&ordered[index].id).is_none())
+            .map(|index| ordered[index].clone())
+            .collect();
+        missing.reverse();
+        self.asset_rx = None;
+        if missing.is_empty() {
+            return;
+        }
+
         let packs_dir = self.controller.packs_dir().to_owned();
-        let sounds = Arc::clone(&self.controller.runtime().ctx.sounds);
         let ui_dirty = self.controller.ui_dirty.clone();
-        let cached = self.sound_thumbs.keys().cloned().collect();
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
         self.asset_rx = Some(rx);
         self.controller.tokio_handle().spawn_blocking(move || {
-            stream_sound_thumbnails(sounds.list_packs(), &packs_dir, &cached, &tx, &ui_dirty);
+            stream_sound_thumbnails(missing, &packs_dir, &tx, &ui_dirty);
         });
     }
 
-    /// Release all decoded Sounds Library grid thumbnails and clear the Slint model when
-    /// leaving the Sounds Library page so large pack catalogs (280+ packs) hold 0 MiB of
-    /// uncompressed RGBA bitmaps while idle on Clock/Home/Voice.
-    pub(super) fn evict_sound_library_assets(&mut self, screen: &impl Screen) {
-        let had_data = !self.sound_thumbs.is_empty()
-            || self.sound_library_projection.is_some()
-            || self.asset_rx.is_some();
+    pub(super) fn pause_sound_library_assets(&mut self) {
         self.asset_rx = None;
-        self.sound_thumbs.clear();
-        self.sound_thumbs.shrink_to_fit();
-        self.sound_library_projection = None;
-        self.sound_assets_revision = None;
-        if had_data {
-            screen.set_sounds_library_packs(&[]);
-            trim_allocator_heap();
-        }
+        self.sound_asset_request = None;
     }
 
     pub(super) fn project_sound_library_if_changed(&mut self, screen: &impl Screen) {
@@ -513,10 +526,13 @@ impl QuackUiDriver {
         let active_pres = ctx.sounds.active().map(|a| a.presentation_id);
         let query = self.controller.sounds_library_query();
         let projection = (revision, active_pres, ctx.locale(), query.clone());
-        if self.sound_library_projection.as_ref() != Some(&projection) {
+        let first_visible = screen.sounds_first_visible();
+        let asset_request = (revision, query.clone(), first_visible);
+        let rows_changed = self.sound_library_projection.as_ref() != Some(&projection);
+        if rows_changed {
             let all_packs = ctx.sounds.list_packs();
-            self.sound_thumbs
-                .retain(|id, _| all_packs.binary_search_by(|pack| pack.id.cmp(id)).is_ok());
+            self.sound_thumbs.entries
+                .retain(|(id, _)| all_packs.binary_search_by(|pack| pack.id.cmp(id)).is_ok());
             let mut by_id: HashMap<String, SoundPackEntry> = all_packs
                 .into_iter()
                 .map(|p| (p.id.clone(), p))
@@ -572,18 +588,22 @@ impl QuackUiDriver {
                 });
                 ordered.extend(extra);
             }
-            QuackApplianceController::project_sound_library(
+            self.sound_library_rows = ordered;
+        }
+        if self.sound_asset_request.as_ref() != Some(&asset_request) {
+            self.load_sound_library_assets(first_visible);
+            self.sound_asset_request = Some(asset_request);
+        }
+        let thumbnails_changed = std::mem::take(&mut self.sound_thumbs_changed);
+        if rows_changed || thumbnails_changed {
+            QuackApplianceController::project_sound_library_with_thumbs(
                 screen,
-                ordered,
-                &self.sound_thumbs,
+                &self.sound_library_rows,
                 &projection.2,
                 &query,
+                |id| self.sound_thumbs.image(id),
             );
             self.sound_library_projection = Some(projection);
-        }
-        if self.sound_assets_revision != Some(revision) && self.asset_rx.is_none() {
-            self.load_sound_library_assets();
-            self.sound_assets_revision = Some(revision);
         }
     }
 
@@ -2255,46 +2275,132 @@ pub(super) fn trim_allocator_heap() {
     }
 }
 
-/// Stream decoded Sounds Library thumbnails in small viewport-sized batches so the visible
-/// grid paints within ~150 ms even on 280+ pack libraries, and stop immediately if the user
-/// leaves the page (`tx.is_closed()`).
-pub(super) fn stream_sound_thumbnails(
+const SOUND_THUMB_SIZE: (u32, u32) = (360, 225);
+const SOUND_THUMB_LIMIT: usize = 48;
+const SOUND_THUMB_PAGE: usize = 6;
+
+/// At most 48 decoded RGBA thumbnails (14.84 MiB at native tile resolution).
+/// The front of the deque contains the least recently used thumbnail.
+#[derive(Default)]
+pub(super) struct SoundThumbCache {
+    entries: std::collections::VecDeque<(String, Image)>,
+}
+
+impl SoundThumbCache {
+    pub(super) fn insert(&mut self, id: String, image: Image) {
+        self.remove(&id);
+        if self.entries.len() == SOUND_THUMB_LIMIT {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((id, image));
+    }
+
+    fn remove(&mut self, id: &str) -> Option<(String, Image)> {
+        let index = self.entries.iter().position(|(key, _)| key == id)?;
+        self.entries.remove(index)
+    }
+
+    fn get(&mut self, id: &str) -> Option<&Image> {
+        let entry = self.remove(id)?;
+        self.entries.push_back(entry);
+        self.entries.back().map(|(_, image)| image)
+    }
+
+    fn image(&self, id: &str) -> Image {
+        self.entries.iter().find(|(key, _)| key == id)
+            .map(|(_, image)| image.clone())
+            .unwrap_or_default()
+    }
+}
+
+fn sound_thumbnail_priority(count: usize, first_visible: usize) -> impl Iterator<Item = usize> {
+    let first = if first_visible < count { first_visible } else { 0 };
+    (first..count).chain((0..first).rev())
+}
+
+/// Keep a bounded queue and wake the UI after each batch or a single first-row image.
+fn stream_sound_thumbnails(
     packs: Vec<SoundPackEntry>,
     packs_dir: &Path,
-    cached: &std::collections::HashSet<String>,
-    tx: &tokio::sync::mpsc::UnboundedSender<Vec<(String, DecodedRgba)>>,
+    tx: &tokio::sync::mpsc::Sender<Vec<(String, DecodedRgba)>>,
     ui_dirty: &UiDirtyWake,
 ) {
-    const BATCH_SIZE: usize = 12;
-    let mut batch = Vec::with_capacity(BATCH_SIZE);
-    for pack in packs {
+    let mut batch = Vec::with_capacity(SOUND_THUMB_PAGE);
+    for (index, pack) in packs.into_iter().enumerate() {
         if tx.is_closed() {
             return;
         }
-        if cached.contains(&pack.id) {
-            continue;
-        }
         let dir = packs_dir.join(&pack.id);
-        let Some(image) = [
+        let focal = quack_agent::state::normalize_sound_focal(pack.focal);
+        let candidates = [
             dir.join("thumb.webp"),
             dir.join("thumb.png"),
             dir.join("thumb.jpg"),
             PathBuf::from(pack.visual_path),
-        ]
-        .iter()
-        .find_map(|path| decode_pack_image(path, (200, 125))) else {
-            continue;
-        };
-        batch.push((pack.id, image));
-        if batch.len() >= BATCH_SIZE {
-            if tx.send(std::mem::take(&mut batch)).is_err() {
+        ];
+        if let Some(image) = choose_sound_thumbnail(&candidates, focal) {
+            batch.push((pack.id, image));
+        }
+        if !batch.is_empty() && (index < SOUND_THUMB_PAGE || batch.len() == SOUND_THUMB_PAGE) {
+            if tx.blocking_send(std::mem::take(&mut batch)).is_err() {
                 return;
             }
             ui_dirty.mark();
         }
     }
-    if !batch.is_empty() && tx.send(batch).is_ok() {
+    if !batch.is_empty() && tx.blocking_send(batch).is_ok() {
         ui_dirty.mark();
+    }
+}
+
+#[cfg(test)]
+mod sound_thumbnail_tests {
+    use super::*;
+
+    #[test]
+    fn retained_thumbnails_evict_the_least_recently_used_entry() {
+        let mut cache = SoundThumbCache::default();
+        for id in 0..SOUND_THUMB_LIMIT {
+            cache.insert(id.to_string(), Image::default());
+        }
+        assert!(cache.get("0").is_some());
+        cache.insert("next".into(), Image::default());
+        assert!(cache.get("0").is_some());
+        assert!(cache.get("1").is_none());
+        assert!(cache.get("next").is_some());
+        assert_eq!(cache.entries.len(), SOUND_THUMB_LIMIT);
+    }
+
+    #[test]
+    fn thumbnails_crop_to_native_resolution_without_enlarging_small_images() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("source.png");
+        let tall = image::RgbaImage::from_fn(360, 450, |_, y| {
+            if y < 225 { image::Rgba([255, 0, 0, 255]) } else { image::Rgba([0, 0, 255, 255]) }
+        });
+        tall.save(&path).unwrap();
+        let top = decode_sound_thumbnail(&path, [0.5, 0.0]).unwrap();
+        let bottom = decode_sound_thumbnail(&path, [0.5, 1.0]).unwrap();
+        assert_eq!((top.width, top.height), SOUND_THUMB_SIZE);
+        assert_eq!(&top.pixels[..4], &[255, 0, 0, 255]);
+        assert_eq!(&bottom.pixels[..4], &[0, 0, 255, 255]);
+
+        image::RgbaImage::new(200, 125).save(&path).unwrap();
+        let small = decode_sound_thumbnail(&path, [0.5, 0.5]).unwrap();
+        assert_eq!((small.width, small.height), (200, 125));
+        let visual = folder.path().join("full.png");
+        tall.save(&visual).unwrap();
+        let preferred = choose_sound_thumbnail(&[path, visual], [0.5, 0.5]).unwrap();
+        assert_eq!((preferred.width, preferred.height), SOUND_THUMB_SIZE);
+    }
+
+    #[test]
+    fn visible_sorted_rows_precede_the_rest_after_a_scroll() {
+        assert_eq!(
+            sound_thumbnail_priority(15, 6).collect::<Vec<_>>(),
+            vec![6, 7, 8, 9, 10, 11, 12, 13, 14, 5, 4, 3, 2, 1, 0]
+        );
+        assert_eq!(sound_thumbnail_priority(4, 9).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
     }
 }
 
@@ -2368,7 +2474,37 @@ pub(super) fn image_dimensions_allowed(width: u32, height: u32) -> bool {
         && u64::from(width) * u64::from(height) <= MAX_DECODE_IMAGE_PIXELS
 }
 
-pub(super) fn decode_pack_image(path: &Path, (width, height): (u32, u32)) -> Option<DecodedRgba> {
+fn choose_sound_thumbnail(candidates: &[PathBuf], focal: [f32; 2]) -> Option<DecodedRgba> {
+    let mut small = None;
+    for path in candidates {
+        if let Some(image) = decode_sound_thumbnail(path, focal) {
+            if (image.width, image.height) == SOUND_THUMB_SIZE {
+                return Some(image);
+            }
+            small.get_or_insert(image);
+        }
+    }
+    small
+}
+
+fn decode_sound_thumbnail(path: &Path, focal: [f32; 2]) -> Option<DecodedRgba> {
+    let image = read_pack_image(path)?;
+    let (target_w, target_h) = SOUND_THUMB_SIZE;
+    let (width, height) = (image.width(), image.height());
+    let crop_w = width.min((height as u64 * target_w as u64 / target_h as u64) as u32).max(1);
+    let crop_h = height.min((width as u64 * target_h as u64 / target_w as u64) as u32).max(1);
+    let origin = |size: u32, crop: u32, focus: f32| {
+        (size as f32 * focus - crop as f32 / 2.0).round().clamp(0.0, (size - crop) as f32) as u32
+    };
+    let crop = image.crop_imm(origin(width, crop_w, focal[0]), origin(height, crop_h, focal[1]), crop_w, crop_h);
+    Some(pack_image_rgba(crop, SOUND_THUMB_SIZE))
+}
+
+pub(super) fn decode_pack_image(path: &Path, size: (u32, u32)) -> Option<DecodedRgba> {
+    Some(pack_image_rgba(read_pack_image(path)?, size))
+}
+
+fn read_pack_image(path: &Path) -> Option<image::DynamicImage> {
     use std::io::Read as _;
 
     let file = std::fs::File::open(path).ok()?;
@@ -2418,18 +2554,21 @@ pub(super) fn decode_pack_image(path: &Path, (width, height): (u32, u32)) -> Opt
     }
     let mut decoder = image::ImageReader::new(std::io::Cursor::new(&bytes));
     decoder.set_format(format);
-    let image = decoder.decode().ok()?;
+    decoder.decode().ok()
+}
+
+fn pack_image_rgba(image: image::DynamicImage, (width, height): (u32, u32)) -> DecodedRgba {
     let rgba = if image.width() > width || image.height() > height {
         image.thumbnail(width, height).into_rgba8()
     } else {
         image.into_rgba8()
     };
     let (width, height) = rgba.dimensions();
-    Some(DecodedRgba {
+    DecodedRgba {
         width,
         height,
         pixels: rgba.into_raw(),
-    })
+    }
 }
 
 pub(super) fn decode_image_bytes(bytes: &[u8], bounds: Option<(u32, u32)>) -> Option<DecodedRgba> {
