@@ -480,6 +480,7 @@ pub fn run<S: Screen>(p: Prepared<S>, ctx: UiContext) -> Result<(), String> {
                     raw.push(ev);
                 }
                 for ev in super::touch::coalesce_events(raw) {
+                    super::auto_presence::set_touch_held(ev.kind != TouchKind::Up);
                     match ev.kind {
                         TouchKind::Down => {
                             booster.pulse(Duration::from_millis(2500));
@@ -523,6 +524,7 @@ pub fn run<S: Screen>(p: Prepared<S>, ctx: UiContext) -> Result<(), String> {
     struct TouchDrainGuard;
     impl Drop for TouchDrainGuard {
         fn drop(&mut self) {
+            super::auto_presence::set_touch_held(false);
             TOUCH_DRAIN_CB.with(|cell| {
                 *cell.borrow_mut() = None;
             });

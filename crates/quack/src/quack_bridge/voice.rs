@@ -255,23 +255,41 @@ fn resolve_initial_household_lang(
         .cloned()
 }
 
-fn set_tool_reply_language(
-    output: &mut Value,
-    args: &Value,
-    heard: &str,
-    spoken: &[String],
-) {
-    let Some(result) = output.as_object_mut() else { return };
-    let lang = args["lang"]
-        .as_str()
-        .map(str::trim)
-        .filter(|tag| spoken.iter().any(|s| s == tag))
-        .or_else(|| quack_agent::asr_filter::transcript_reply_language(heard, spoken));
-    if let Some(lang) = lang {
-        result.insert("reply_lang".into(), Value::from(lang));
-    } else {
-        // A tool may have localized its UI using the default household language.
-        result.remove("reply_lang");
+#[derive(Default)]
+struct TurnReplyLanguage(Option<String>);
+
+impl TurnReplyLanguage {
+    fn resolve(&mut self, heard: &str, locale: &quack_agent::state::LocaleConfig) -> Option<&str> {
+        if self.0.is_none() {
+            self.0 = if locale.follow_spoken_language {
+                quack_agent::asr_filter::transcript_reply_language(heard, &locale.spoken_languages)
+                    .map(str::to_owned)
+            } else {
+                Some(locale.ui_language.clone())
+            };
+        }
+        self.0.as_deref()
+    }
+
+    fn tool_language(&mut self, args: &Value, heard: &str, locale: &quack_agent::state::LocaleConfig) -> Option<String> {
+        self.resolve(heard, locale).map(str::to_owned).or_else(|| {
+            let tag = args["lang"].as_str()?.trim();
+            locale.spoken_languages.iter().find(|lang| lang.as_str() == tag).cloned()
+        })
+    }
+
+    fn caption_languages<'a>(&'a self, locale: &'a quack_agent::state::LocaleConfig) -> &'a [String] {
+        self.0.as_ref().map_or(locale.spoken_languages.as_slice(), std::slice::from_ref)
+    }
+}
+
+fn set_tool_reply_language(output: &mut Value, language: Option<&str>) {
+    if let Some(result) = output.as_object_mut() {
+        if let Some(language) = language {
+            result.insert("reply_lang".into(), Value::from(language));
+        } else {
+            result.remove("reply_lang");
+        }
     }
 }
 
@@ -992,6 +1010,7 @@ impl QuackApplianceController {
                 previous_home: Option<PreviousHomeSnapshot>,
                 started_ms: u64,
                 arguments: Value,
+                reply_lang: Option<String>,
                 res: ToolInvocationResult,
                 memory_request: Arc<VoiceMemoryRequest>,
             }
@@ -1266,6 +1285,7 @@ impl QuackApplianceController {
             let mut saw_user_input_transcript = false;
             let mut spurious_pre_output_interrupt = false;
             let mut resume_temporarily_unavailable = false;
+            let mut reply_language = TurnReplyLanguage::default();
             let mut opening_guard = OpeningResponseAudioGuard::default();
             let mut consecutive_zero_pcm_bytes = 0usize;
             let mut silent_ack_close_deadline: Option<tokio::time::Instant> = None;
@@ -1295,6 +1315,26 @@ impl QuackApplianceController {
                         answer,
                         spoken_languages,
                     );
+                }
+            };
+            let complete_exchange = |heard: &str, answer: &str, receipt: Option<String>,
+                                     delivered_audio: bool, playback_pending: bool,
+                                     save_shared_history: bool, suppressed: bool,
+                                     output_languages: &[String]| {
+                let spoken = runtime.ctx.locale().spoken_languages;
+                let heard = quack_agent::sanitize_input_transcript(heard, &spoken).unwrap_or_default();
+                let caption = quack_agent::asr_filter::sanitize_output_caption_for_locale(
+                    &quack_agent::voice::sanitize_transcript_text(answer), output_languages,
+                ).unwrap_or_default();
+                let spoken_answer = delivered_audio && !caption.is_empty() && !suppressed;
+                let has_receipt = receipt.is_some();
+                let answer = if caption.is_empty() { receipt.unwrap_or_default() } else { caption };
+                if !heard.is_empty() || (!answer.is_empty() && !suppressed && !has_receipt) {
+                    // An answer-only exchange uses History's existing answer/title fallback.
+                    let save = save_shared_history && (!heard.is_empty() || spoken_answer);
+                    finish_dialogue(heard, answer, playback_pending, save, spoken);
+                } else if suppressed || has_receipt {
+                    dialogue(DialogueUpdate::Heard(String::new()));
                 }
             };
             let mut youtube_play_hold_deadline: Option<tokio::time::Instant> = None;
@@ -1374,14 +1414,14 @@ impl QuackApplianceController {
                         }
                     };
                 }
-                macro_rules! flush_pending_tool_responses {
-                    () => {
-                        if !pending_tool_responses.is_empty() {
+                macro_rules! finalize_tool_batch {
+                    ($force:expr) => {
+                        if ($force || in_flight_tools.is_empty()) && !pending_tool_responses.is_empty() {
                             // Sync screen state & Screen Eyes BEFORE sending non-sound tool
                             // responses, but defer while a Sound Pack lead-in is pending so a
                             // `role: "user"` JPEG/update never elicits visual descriptions ahead
                             // of the 2–4 word sound lead-in.
-                            if pending_sound.is_none() {
+                            if pending_sound.is_none() && draining_sound.is_none() && !turn_complete_pending {
                                 pending_screen_sync = false;
                                 let delta = runtime.live_screen_context_delta();
                                 if delta != last_pushed_context
@@ -1410,7 +1450,66 @@ impl QuackApplianceController {
                                 break 'live;
                             }
                         }
+                        if pending_sound.is_some()
+                            && in_flight_tools.is_empty()
+                            && audio_feeder.is_none()
+                            && audio_drain_rx.is_none()
+                            && stream_bg.lock().unwrap().is_none()
+                        {
+                            pending_sound_release_deadline.get_or_insert_with(||
+                                tokio::time::Instant::now() + Duration::from_millis(1_200)
+                            );
+                        }
+                        if close_on_terminal_turn
+                            && silent_ack_request_end.is_some()
+                            && in_flight_tools.is_empty()
+                            && suppress_post_tool_chime_audio
+                            && post_tool_output_suppressed
+                            && pending_turn_closure
+                                == Some(crate::duplex::TurnClosurePolicy::CloseMicPreserveSession)
+                            && pending_sound.is_none()
+                            && draining_sound.is_none()
+                            && audio_feeder.is_none()
+                            && audio_drain_rx.is_none()
+                            && stream_bg.lock().unwrap().is_none()
+                        {
+                            silent_ack_close_deadline = Some(
+                                tokio::time::Instant::now() + Duration::from_millis(600),
+                            );
+                        }
                     };
+                }
+                macro_rules! replay_deferred_reply {
+                    () => {{
+                        let captions = std::mem::take(&mut pending_not_addressed_captions);
+                        let audio = std::mem::take(&mut pending_not_addressed_audio);
+                        if !suppress_post_tool_sound_audio && !suppress_post_tool_chime_audio
+                            && !suppress_post_tool_noise_output
+                        {
+                            let locale = runtime.ctx.locale();
+                            reply_language.resolve(&heard, &locale);
+                            let langs = reply_language.caption_languages(&locale);
+                            let mut pcm = Vec::new();
+                            for delta in captions {
+                                pcm.extend(opening_guard.on_output_transcript(
+                                    &delta, session.take_suppressed_meta_asr_output(), langs,
+                                ));
+                                if !opening_guard.suppressed {
+                                    append_live_caption(&mut answer, &delta);
+                                    if let Some(safe) = quack_agent::asr_filter::sanitize_output_caption_for_locale(&answer, langs) {
+                                        dialogue(DialogueUpdate::Answer(safe));
+                                    }
+                                }
+                            }
+                            for bytes in audio {
+                                pcm.extend(opening_guard.on_pcm(bytes, session.take_suppressed_meta_asr_output()));
+                            }
+                            for bytes in pcm {
+                                push_voice_pcm_chunk(&player, &stream_bg, &mut audio_feeder, &core_tx,
+                                    &mut speaking_notified, &mut timer, bytes);
+                            }
+                        }
+                    }};
                 }
                 macro_rules! settle_pending_not_addressed_if_ready {
                     () => {
@@ -1432,36 +1531,7 @@ impl QuackApplianceController {
                                         deferred_not_addressed_response(),
                                     );
                                 }
-                                let buffered_captions =
-                                    std::mem::take(&mut pending_not_addressed_captions);
-                                let buffered_audio =
-                                    std::mem::take(&mut pending_not_addressed_audio);
-                                if !suppress_post_tool_sound_audio
-                                    && !suppress_post_tool_chime_audio
-                                    && !suppress_post_tool_noise_output
-                                {
-                                    let spoken_langs = runtime.ctx.locale().spoken_languages;
-                                    for delta in buffered_captions {
-                                        append_live_caption(&mut answer, &delta);
-                                        let safe = quack_agent::asr_filter::sanitize_output_caption_for_locale(
-                                            &answer,
-                                            &spoken_langs,
-                                        )
-                                        .unwrap_or_default();
-                                        dialogue(DialogueUpdate::Answer(safe));
-                                    }
-                                    for bytes in buffered_audio {
-                                        push_voice_pcm_chunk(
-                                            &player,
-                                            &stream_bg,
-                                            &mut audio_feeder,
-                                            &core_tx,
-                                            &mut speaking_notified,
-                                            &mut timer,
-                                            bytes,
-                                        );
-                                    }
-                                }
+                                replay_deferred_reply!();
                             } else {
                                 pending_not_addressed_captions.clear();
                                 pending_not_addressed_audio.clear();
@@ -1695,7 +1765,7 @@ impl QuackApplianceController {
                                 continue;
                             }
                             youtube_play_hold_deadline = None;
-                            pill_bridge.tighten_expiry(Duration::from_millis(2200));
+                            pill_bridge.finish_receipt(&runtime.ctx.settings.get().active_app);
                             if silent_ack_request_end.is_some() {
                                 let save_shared_history = memory_request.allows_shared_history();
                                 let spoken_langs = runtime.ctx.locale().spoken_languages;
@@ -2052,7 +2122,9 @@ impl QuackApplianceController {
                                 && ack_mode == crate::duplex::VoiceAckMode::ChimeOnly;
                             let silent_ack = in_flight_tools.is_empty()
                                 && ack_mode == crate::duplex::VoiceAckMode::Silent;
-                            let pill_ttl = if silent_ack {
+                            let pill_ttl = if crate::core::is_home_app(&runtime.ctx.settings.get().active_app) {
+                                Duration::from_secs(6)
+                            } else if silent_ack {
                                 crate::duplex::SILENT_ACK_PILL_TTL
                             } else if chime_ack {
                                 Duration::from_millis(2200)
@@ -2130,15 +2202,13 @@ impl QuackApplianceController {
                                 restart_confirmation_requested = true;
                                 let _ = ui_tx.send(UiCommand::QuackRestartRequested);
                             }
-                            let locale = runtime.ctx.locale();
-                            if locale.follow_spoken_language {
-                                set_tool_reply_language(
-                                    &mut completed.res.output,
-                                    &completed.arguments,
-                                    &heard,
-                                    &locale.spoken_languages,
-                                );
-                            }
+                            let lang = if late {
+                                completed.reply_lang.as_deref()
+                            } else {
+                                reply_language.resolve(&heard, &runtime.ctx.locale())
+                                    .or(completed.reply_lang.as_deref())
+                            };
+                            set_tool_reply_language(&mut completed.res.output, lang);
                             let flush_immediately = completed.res.tool == "media.stop";
                             pending_tool_responses.push((
                                 completed.call_id,
@@ -2148,36 +2218,7 @@ impl QuackApplianceController {
                                     completed.res.output,
                                 ),
                             ));
-                            if flush_immediately || in_flight_tools.is_empty() {
-                                flush_pending_tool_responses!();
-                            }
-                            if pending_sound.is_some()
-                                && in_flight_tools.is_empty()
-                                && audio_feeder.is_none()
-                                && audio_drain_rx.is_none()
-                                && stream_bg.lock().unwrap().is_none()
-                            {
-                                pending_sound_release_deadline = Some(
-                                    tokio::time::Instant::now() + Duration::from_millis(1_200),
-                                );
-                            }
-                            if close_on_terminal_turn
-                                && silent_ack_request_end.is_some()
-                                && in_flight_tools.is_empty()
-                                && suppress_post_tool_chime_audio
-                                && post_tool_output_suppressed
-                                && pending_turn_closure
-                                    == Some(crate::duplex::TurnClosurePolicy::CloseMicPreserveSession)
-                                && pending_sound.is_none()
-                                && draining_sound.is_none()
-                                && audio_feeder.is_none()
-                                && audio_drain_rx.is_none()
-                                && stream_bg.lock().unwrap().is_none()
-                            {
-                                silent_ack_close_deadline = Some(
-                                    tokio::time::Instant::now() + Duration::from_millis(600),
-                                );
-                            }
+                            finalize_tool_batch!(flush_immediately);
                         }
                         let pending_na_ids: Vec<&str> = pending_not_addressed_calls
                             .iter()
@@ -2201,36 +2242,7 @@ impl QuackApplianceController {
                                             );
                                     }
                                 }
-                                let buffered_captions =
-                                    std::mem::take(&mut pending_not_addressed_captions);
-                                let buffered_audio =
-                                    std::mem::take(&mut pending_not_addressed_audio);
-                                if !suppress_post_tool_sound_audio
-                                    && !suppress_post_tool_chime_audio
-                                    && !suppress_post_tool_noise_output
-                                {
-                                    let spoken_langs = runtime.ctx.locale().spoken_languages;
-                                    for delta in buffered_captions {
-                                        append_live_caption(&mut answer, &delta);
-                                        let safe = quack_agent::asr_filter::sanitize_output_caption_for_locale(
-                                            &answer,
-                                            &spoken_langs,
-                                        )
-                                        .unwrap_or_default();
-                                        dialogue(DialogueUpdate::Answer(safe));
-                                    }
-                                    for bytes in buffered_audio {
-                                        push_voice_pcm_chunk(
-                                            &player,
-                                            &stream_bg,
-                                            &mut audio_feeder,
-                                            &core_tx,
-                                            &mut speaking_notified,
-                                            &mut timer,
-                                            bytes,
-                                        );
-                                    }
-                                }
+                                replay_deferred_reply!();
                             } else {
                                 pending_not_addressed_captions.clear();
                                 pending_not_addressed_audio.clear();
@@ -2291,6 +2303,16 @@ impl QuackApplianceController {
                                     break;
                                 }
                             } else {
+                                let locale = runtime.ctx.locale();
+                                reply_language.resolve(&heard, &locale);
+                                if !suppress_post_tool_noise_output && !opening_guard.suppressed {
+                                    complete_exchange(
+                                        &heard, &answer, None, timer.trace.first_audio_ms.is_some(),
+                                        audio_feeder.is_some() || audio_drain_rx.is_some(),
+                                        !memory_socket_used && memory_request.allows_shared_history(),
+                                        false, reply_language.caption_languages(&locale),
+                                    );
+                                }
                                 break;
                             }
                         }
@@ -2537,9 +2559,13 @@ impl QuackApplianceController {
                                 local_barge_in_generation = None;
                             }
                             let delta = event.spoken_caption_delta().unwrap();
+                            let locale = runtime.ctx.locale();
+                            reply_language.resolve(&heard, &locale);
+                            let caption_languages = reply_language.caption_languages(&locale);
                             let flushed_opening_pcm = opening_guard.on_output_transcript(
                                 delta,
                                 session.take_suppressed_meta_asr_output(),
+                                caption_languages,
                             );
                             if opening_guard.suppressed {
                                 if quack_agent::voice::sanitize_transcript_text(&answer).is_empty() {
@@ -2549,10 +2575,9 @@ impl QuackApplianceController {
                                 continue;
                             }
                             append_live_caption(&mut answer, delta);
-                            let spoken_langs = runtime.ctx.locale().spoken_languages;
                             let safe_live = quack_agent::asr_filter::sanitize_output_caption_for_locale(
                                 &answer,
-                                &spoken_langs,
+                                caption_languages,
                             )
                             .unwrap_or_default();
                             if safe_live.trim().is_empty()
@@ -3012,6 +3037,7 @@ impl QuackApplianceController {
                                     canonical_args: canonical_args.clone(),
                                 });
                             }
+                            let reply_lang = reply_language.tool_language(&arguments, &heard, &runtime.ctx.locale());
                             if matches!(
                                 canonical_tool.as_str(),
                                 "sounds.play"
@@ -3020,15 +3046,7 @@ impl QuackApplianceController {
                                     | "web.search"
                                     | "canvas.show"
                             ) && let Some(obj) = arguments.as_object_mut()
-                                && obj
-                                    .get("lang")
-                                    .and_then(Value::as_str)
-                                    .is_none_or(|s| s.trim().is_empty())
-                                && let Some(lang) =
-                                    quack_agent::asr_filter::transcript_reply_language(
-                                        &heard,
-                                        &runtime.ctx.locale().spoken_languages,
-                                    )
+                                && let Some(lang) = reply_lang.as_deref()
                             {
                                 obj.insert("lang".to_string(), json!(lang));
                             }
@@ -3054,6 +3072,7 @@ impl QuackApplianceController {
                                     previous_home,
                                     started_ms,
                                     arguments: args_bg,
+                                    reply_lang,
                                     res,
                                     memory_request: request_bg,
                                 });
@@ -3080,30 +3099,7 @@ impl QuackApplianceController {
                                     tool.handle.abort();
                                 }
                             }
-                            // Defer screen state / Screen Eyes updates across cancellation if a
-                            // Sound Pack lead-in or turn completion is pending so a `role: "user"`
-                            // visual update never arrives ahead of `sounds.play`'s 2–4 word lead-in.
-                            if pending_sound.is_none()
-                                && draining_sound.is_none()
-                                && !turn_complete_pending
-                            {
-                                let delta = runtime.live_screen_context_delta();
-                                if delta != last_pushed_context
-                                    && session.send_silent_context(&delta).await.is_ok()
-                                {
-                                    last_pushed_context = delta;
-                                    pending_screen_sync = false;
-                                }
-                                maybe_push_non_personal_screen_eye(
-                                    &runtime,
-                                    &packs_dir_for_eyes,
-                                    session.as_ref(),
-                                    &mut last_pushed_visual_key,
-                                )
-                                .await;
-                            } else {
-                                pending_screen_sync = true;
-                            }
+                            pending_screen_sync = true;
                             if let Err(err) = session.settle_tool_call_batch(&ids).await {
                                 log::warn!(
                                     event = "quack_voice_tool_cancel_settle_error",
@@ -3116,9 +3112,7 @@ impl QuackApplianceController {
                                 outcome_ok = false;
                                 break;
                             }
-                            if in_flight_tools.is_empty() {
-                                flush_pending_tool_responses!();
-                            }
+                            finalize_tool_batch!(false);
                             if in_flight_tools.is_empty()
                                 && !speaking_notified
                                 && audio_drain_rx.is_none()
@@ -3189,6 +3183,7 @@ impl QuackApplianceController {
                             timer.trace.go_away = go_away_received;
                             turn_complete_pending = false;
                             provider_turn = provider_turn.wrapping_add(1);
+                            reply_language = TurnReplyLanguage::default();
                             local_barge_in_generation = is_local_barge_in.then_some(provider_turn);
                             barge_in_fence_until_input =
                                 is_local_barge_in || preserve_barge_in_fence;
@@ -3426,6 +3421,7 @@ impl QuackApplianceController {
                                 );
                                 timer.trace.scrubbed_summary = Some(summary);
                             }
+                            let delivered_audio = timer.trace.first_audio_ms.is_some();
                             runtime.ctx.traces.push(timer.finish("ok"));
                             timer = ActiveTurnTimer::start(
                                 turn_id,
@@ -3447,7 +3443,7 @@ impl QuackApplianceController {
                             silent_ack_request_end = None;
                             silent_ack_uttr_finalized = false;
                             media_stop_succeeded_turn = None;
-                            pending_tool_responses.clear();
+                            // Siblings can settle after TurnComplete while the spoken lead-in drains.
                             user_pcm_admitted_bg.store(false, Ordering::Release);
                             spurious_pre_output_interrupt = false;
                             tool_completed_in_turn = false;
@@ -3487,7 +3483,7 @@ impl QuackApplianceController {
                                 );
                             }
                             turn_tool_outcomes.clear();
-                            pill_bridge.tighten_expiry(Duration::from_millis(2200));
+                            pill_bridge.finish_receipt(&runtime.ctx.settings.get().active_app);
                             let (heard, answer) =
                                 (std::mem::take(&mut heard), std::mem::take(&mut answer));
                             let save_shared_history = memory_request.allows_shared_history();
@@ -3503,53 +3499,22 @@ impl QuackApplianceController {
                                 memory_input_blocked_bg.clone(),
                                 CaptureWindow::WaitingForPlayback,
                             );
-                            let spoken_langs = runtime.ctx.locale().spoken_languages;
-                            let safe_heard =
-                                quack_agent::sanitize_input_transcript(&heard, &spoken_langs)
-                                    .unwrap_or_default();
-                            let safe_answer = quack_agent::asr_filter::sanitize_output_caption_for_locale(
-                                &quack_agent::voice::sanitize_transcript_text(&answer),
-                                &spoken_langs,
-                            )
-                            .unwrap_or_default();
-                            let heard_empty = safe_heard.trim().is_empty();
-                            let answer_empty = safe_answer.is_empty();
+                            let locale = runtime.ctx.locale();
+                            reply_language.resolve(&heard, &locale);
                             let committed_pill = std::mem::take(&mut last_turn_pill_text);
                             if youtube_play_recheck_at(youtube_play_hold_deadline).is_none() {
                                 youtube_play_hold_deadline = None;
                             }
-                            let effective_answer = if !answer_empty {
-                                safe_answer
-                            } else if (turn_had_chime_ack || turn_output_suppressed)
-                                && !meta_asr_suppressed_turn
-                            {
-                                committed_pill
-                            } else {
-                                String::new()
-                            };
-                            let effective_answer_empty = effective_answer.trim().is_empty();
-                            // Never pollute `conversations.json` with empty `said: ""` junk turns
-                            // (e.g. ASR-filtered noise), while preserving valid user-spoken
-                            // tool-action turns (youtube.play, chime-ack, silent-ack) cleanly.
-                            let save_shared_history = save_shared_history
-                                && !heard_empty
-                                && !meta_asr_suppressed_turn;
-                            if !heard_empty
-                                || (!effective_answer_empty
-                                    && !turn_output_suppressed
-                                    && !turn_had_chime_ack)
-                            {
-                                finish_dialogue(
-                                    safe_heard,
-                                    effective_answer,
-                                    playback_pending || audio_drain_rx.is_some(),
-                                    save_shared_history,
-                                    spoken_langs,
-                                );
-                            } else if turn_had_sound || turn_had_chime_ack || turn_output_suppressed
-                            {
-                                dialogue(DialogueUpdate::Heard(String::new()));
-                            }
+                            let receipt = ((turn_had_chime_ack || turn_output_suppressed)
+                                && !meta_asr_suppressed_turn).then_some(committed_pill);
+                            complete_exchange(
+                                &heard, &answer, receipt, delivered_audio,
+                                playback_pending || audio_drain_rx.is_some(),
+                                save_shared_history && !memory_socket_used && !meta_asr_suppressed_turn,
+                                turn_output_suppressed || turn_had_chime_ack,
+                                reply_language.caption_languages(&locale),
+                            );
+                            reply_language = TurnReplyLanguage::default();
                             next_input_complete = false;
                             if memory_socket_used {
                                 // Teardown drains the existing reply and keeps touch Stop usable.
@@ -4045,6 +4010,7 @@ impl OpeningResponseAudioGuard {
         &mut self,
         delta: &str,
         transport_meta_asr_only: bool,
+        languages: &[String],
     ) -> Option<Vec<u8>> {
         if transport_meta_asr_only && !self.released && self.raw_transcript.trim().is_empty() {
             self.suppress_as_meta_asr();
@@ -4062,6 +4028,10 @@ impl OpeningResponseAudioGuard {
             return None;
         }
         if quack_agent::voice::is_meta_asr_partial_prefix(&cleaned) {
+            return None;
+        }
+        if quack_agent::asr_filter::sanitize_output_caption_for_locale(&cleaned, languages).is_none() {
+            self.suppress_as_meta_asr();
             return None;
         }
         // Genuine spoken words confirmed: un-suppress if an earlier empty token preceded text.
@@ -4661,17 +4631,19 @@ impl VoicePillBridge {
         self.ui_dirty.mark();
     }
 
-    fn tighten_expiry(&self, max_remaining: Duration) {
-        let target = Instant::now() + max_remaining;
+    fn finish_receipt(&self, active_app: &str) {
+        let now = Instant::now();
         let delay = {
             let mut guard = self.pill.lock().unwrap();
             let Some(ref mut pill) = *guard else {
                 return;
             };
-            if pill.expires_at > target {
-                pill.expires_at = target;
-            }
-            pill.expires_at.saturating_duration_since(Instant::now())
+            pill.expires_at = if crate::core::is_home_app(active_app) {
+                now + Duration::from_secs(6)
+            } else {
+                pill.expires_at.min(now + Duration::from_millis(2200))
+            };
+            pill.expires_at.saturating_duration_since(now)
         };
         self.spawn_expiry(delay);
     }
@@ -5097,34 +5069,60 @@ mod capture_tests {
 
     #[test]
     fn tool_reply_language_uses_only_unambiguous_current_turn_evidence() {
-        let spoken = vec!["en".into(), "he".into(), "ru".into()];
-        for (heard, expected) in [
-            ("Поставь таймер на три минуты", Some("ru")),
-            ("הפעל טיימר לשלוש דקות", Some("he")),
-            ("Set a timer", Some("en")),
-            ("Esos celos se mató a", None),
-            ("ما شاء الله", None),
-            ("123", None),
+        let mut locale = quack_agent::state::LocaleConfig {
+            spoken_languages: vec!["en".into(), "he".into(), "ru".into()],
+            ..Default::default()
+        };
+        for (heard, hint, expected) in [
+            ("Поставь таймер на три минуты", "en", Some("ru")),
+            ("הפעל טיימר לשלוש דקות", "en", Some("he")),
+            ("Set a timer", "he", Some("en")),
+            ("Portuguese water dog", "pt", Some("en")),
+            ("", "ru", Some("ru")),
+            ("Esos celos se mató a", "fr", None),
         ] {
-            let mut output = json!({"timer": {"duration_secs": 180}});
-            set_tool_reply_language(&mut output, &json!({}), heard, &spoken);
+            let mut output = json!({"reply_lang":"fr"});
+            let lang = TurnReplyLanguage::default().tool_language(&json!({"lang": hint}), heard, &locale);
+            set_tool_reply_language(&mut output, lang.as_deref());
             assert_eq!(output["reply_lang"].as_str(), expected, "{heard}");
         }
-        let mut output = json!({});
-        set_tool_reply_language(&mut output, &json!({"lang": "he"}), "Set a timer", &spoken);
-        assert_eq!(output["reply_lang"], "he");
-        set_tool_reply_language(&mut output, &json!({"lang": "ru"}), "", &spoken);
-        assert_eq!(output["reply_lang"], "ru");
-        set_tool_reply_language(&mut output, &json!({}), "", &spoken);
-        assert!(output.get("reply_lang").is_none());
-        let mut ambiguous = json!({});
-        set_tool_reply_language(
-            &mut ambiguous,
-            &json!({"lang": "fr"}),
-            "Tre minuti",
-            &["it".into(), "en".into()],
-        );
-        assert!(ambiguous.get("reply_lang").is_none());
+        locale.follow_spoken_language = false;
+        locale.ui_language = "he".into();
+        let mut lock = TurnReplyLanguage::default();
+        let lang = lock.tool_language(&json!({"lang":"ru"}), "Set a timer", &locale);
+        let mut result = json!({"reply_lang":"ru"});
+        set_tool_reply_language(&mut result, lang.as_deref());
+        assert_eq!(result["reply_lang"], "he");
+        assert_eq!(lock.resolve("Поставь таймер", &locale), Some("he"));
+    }
+
+    #[tokio::test]
+    async fn home_receipt_gets_six_seconds_from_the_turn_boundary() {
+        let bridge = VoicePillBridge {
+            pill: Arc::new(Mutex::new(None)), ui_dirty: UiDirtyWake::new(false),
+            tokio_handle: tokio::runtime::Handle::current(),
+        };
+        bridge.set_committed("Timer set".into(), true, None, Duration::from_secs(1));
+        let before = Instant::now() + Duration::from_secs(6);
+        bridge.finish_receipt("clock");
+        let after = Instant::now() + Duration::from_secs(6);
+        let expires = bridge.pill.lock().unwrap().as_ref().unwrap().expires_at;
+        assert!((before..=after).contains(&expires));
+        bridge.clear();
+        bridge.finish_receipt("clock");
+        assert!(bridge.pill.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn foreign_opening_caption_discards_buffered_and_subsequent_pcm() {
+        for caption in ["Guten Abend.", "Olá, obrigado!"] {
+            let mut guard = OpeningResponseAudioGuard::default();
+            assert!(guard.on_pcm(vec![42; 640], false).is_none());
+            assert!(guard.on_output_transcript(caption, false, &["en".into()]).is_none());
+            assert!(!guard.released && guard.suppressed, "{caption}");
+            assert!(guard.on_pcm(vec![42; OPENING_AUDIO_GUARD_BYTES + 2], false).is_none());
+            assert!(guard.flush_if_ready(false).is_none());
+        }
     }
 
     #[test]
@@ -5137,7 +5135,7 @@ mod capture_tests {
         assert_eq!(resolve_initial_household_lang(Some("he"), &locale).as_deref(), Some("he"));
         assert_eq!(resolve_initial_household_lang(Some("en"), &locale), resolve_initial_household_lang(None, &locale));
         let mut reply = json!({});
-        set_tool_reply_language(&mut reply, &json!({}), "", &locale.spoken_languages);
+        set_tool_reply_language(&mut reply, TurnReplyLanguage::default().resolve("", &locale));
         assert!(reply.get("reply_lang").is_none());
     }
 
@@ -6482,9 +6480,9 @@ mod capture_tests {
         let small = vec![12u8; 4_800]; // 100 ms (< 280 ms)
         assert!(g.on_pcm(small.clone(), false).is_none());
         // Split meta-ASR `"No"` + `" speech"` must discard buffered PCM cleanly.
-        assert!(g.on_output_transcript("No", false).is_none());
+        assert!(g.on_output_transcript("No", false, &["en".into()]).is_none());
         assert!(!g.suppressed);
-        assert!(g.on_output_transcript(" speech", false).is_none());
+        assert!(g.on_output_transcript(" speech", false, &["en".into()]).is_none());
         assert!(g.suppressed);
         assert!(g.buf.is_empty());
         assert!(g.flush_if_ready(false).is_none());
@@ -6501,7 +6499,7 @@ mod capture_tests {
         // Real spoken delta flushes < 280 ms buffered opening audio immediately.
         g.reset();
         assert!(g.on_pcm(small.clone(), false).is_none());
-        let flushed = g.on_output_transcript("Here is", false).unwrap();
+        let flushed = g.on_output_transcript("Here is", false, &["en".into()]).unwrap();
         assert_eq!(flushed.len(), small.len());
         assert!(g.released);
         // Subsequent audio chunks stream straight through.

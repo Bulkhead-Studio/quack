@@ -263,6 +263,16 @@ impl Vcnl4200Classifier {
     }
 }
 
+thread_local! {
+    static TOUCH_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn set_touch_held(held: bool) {
+    if TOUCH_HELD.replace(held) && !held {
+        super::screen::record_user_activity();
+    }
+}
+
 /// Sensor or simulator signal fed into [`AutoPresenceEngine`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum PresenceSignal {
@@ -472,7 +482,7 @@ impl AutoPresenceEngine {
             PresenceSignal::Vcnl4200Raw(raw) => {
                 if self.source_enabled(AutoPresenceSourceKind::Vcnl4200) && self.vcnl_active == Some(true)
                 {
-                    if self.wave_suppressed_until.is_some_and(|until| ctx.now < until) {
+                    if TOUCH_HELD.get() || self.wave_suppressed_until.is_some_and(|until| ctx.now < until) {
                         self.classifier.feed_suppressed(raw);
                         self.vcnl_near = false;
                     } else {
@@ -1488,6 +1498,31 @@ mod tests {
         assert!(policy.ultrasonic);
         assert!(!policy.ultrasonic_pet_pause);
         assert_eq!(policy.empty_sleep_secs, 30);
+    }
+
+    #[test]
+    fn held_contact_blocks_waves_until_release_and_cooldown() {
+        let t0 = Instant::now();
+        let mut engine = AutoPresenceEngine::new(t0);
+        engine.classifier_mut().set_baseline(100.0);
+        let mut ctx = base_ctx(t0);
+        ctx.media_playing = true;
+        let policy = PresencePolicy::default();
+        set_touch_held(true);
+        engine.feed(PresenceSignal::UserActivity, &policy, ctx);
+        for (ms, raw) in [(1600, 460), (1850, 100)] {
+            ctx.now = t0 + Duration::from_millis(ms);
+            assert!(!engine.feed(PresenceSignal::Vcnl4200Raw(raw), &policy, ctx)
+                .contains(&PresenceAction::ToggleMediaPause));
+        }
+        set_touch_held(false);
+        engine.feed(PresenceSignal::UserActivity, &policy, ctx);
+        for (ms, raw, wave) in [(1900, 460, false), (2100, 100, false),
+                                (3400, 460, false), (3650, 100, true)] {
+            ctx.now = t0 + Duration::from_millis(ms);
+            assert_eq!(engine.feed(PresenceSignal::Vcnl4200Raw(raw), &policy, ctx)
+                .contains(&PresenceAction::ToggleMediaPause), wave);
+        }
     }
 
     #[test]

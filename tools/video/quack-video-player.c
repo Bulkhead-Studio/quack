@@ -171,6 +171,7 @@ typedef struct {
     bool audio_eof_drained;
     bool quitting;
     uint64_t audio_epoch;
+    uint64_t pcm_bytes_written; /* cumulative fd 3 writes, protected by audio_lock */
     uint64_t audio_pacer_polls;
     size_t audio_read_phase;
 
@@ -1328,7 +1329,7 @@ static void test_audio_prebuffer_and_alignment(void) {
     assert(used == 4 && phase == 0);
     assert(memcmp(buffered, split_frame + 3, 4) == 0);
 
-    // Real thread test 1: 200 ms clip (< 250 ms prebuffer) stays buffered until EOF, then
+    // Real thread test 1: a short clip (< 250 ms prebuffer) stays buffered until EOF, then
     // drains completely BEFORE audio_eof_cond wakes the main thread to emit EOS.
     PlayerApp app;
     memset(&app, 0, sizeof(app));
@@ -1343,7 +1344,13 @@ static void test_audio_prebuffer_and_alignment(void) {
     assert(init_audio_sync(&app));
     assert(pthread_create(&app.a_thr, NULL, audio_pacer_thread, &app) == 0);
 
-    const size_t short_clip_bytes = AUDIO_BYTES_PER_SEC * 200 / 1000;
+    // The producer writes before the test starts its reader. Fit even two-page kernel pipes.
+    int input_capacity = fcntl(app.apipe[1], F_GETPIPE_SZ);
+    int output_capacity = fcntl(out_pipe[1], F_GETPIPE_SZ);
+    assert(input_capacity > 0 && output_capacity > 0);
+    size_t short_clip_bytes = AUDIO_BYTES_PER_SEC * 200 / 1000;
+    if (short_clip_bytes > (size_t)input_capacity) short_clip_bytes = (size_t)input_capacity;
+    if (short_clip_bytes > (size_t)output_capacity) short_clip_bytes = (size_t)output_capacity;
     uint8_t *short_pcm = calloc(1, short_clip_bytes);
     assert(short_pcm != NULL);
     for (size_t i = 0; i < short_clip_bytes; ++i) {
@@ -1370,6 +1377,7 @@ static void test_audio_prebuffer_and_alignment(void) {
     while (!app.audio_eof_drained) {
         assert(pthread_cond_timedwait(&app.audio_eof_cond, &app.audio_lock, &until) == 0);
     }
+    assert(app.pcm_bytes_written == short_clip_bytes);
     pthread_mutex_unlock(&app.audio_lock);
 
     uint8_t *got_pcm = calloc(1, short_clip_bytes);
@@ -1485,6 +1493,9 @@ static void *audio_pacer_thread(void *arg) {
             sent = app->audio_fd < 0 || output_closed
                 ? (ssize_t)bytes : write(app->audio_fd, buffer, bytes);
             if (sent > 0) {
+                if (app->audio_fd >= 0 && !output_closed) {
+                    app->pcm_bytes_written += (uint64_t)sent;
+                }
                 used -= (size_t)sent;
                 memmove(buffer, buffer + sent, used);
             } else if (sent < 0 && errno == EAGAIN) {
@@ -1869,9 +1880,17 @@ static void process_mpv_events(PlayerApp *app) {
                         break;
                     }
                 }
+                bool drained = app->audio_eof_drained;
+                unsigned long long pcm_bytes = (unsigned long long)app->pcm_bytes_written;
                 pthread_mutex_unlock(&app->audio_lock);
+                if (!drained) {
+                    set_audio_flags(app, 0, 0, 1);
+                    emit_error(app, "PCM drain timed out");
+                    emit_state(app, "stopped");
+                    break;
+                }
                 pthread_mutex_lock(&app->stdout_lock);
-                fputs("@yt {\"event\":\"eos\"}\n", stdout);
+                fprintf(stdout, "@yt {\"event\":\"eos\",\"pcm_bytes\":%llu}\n", pcm_bytes);
                 fflush(stdout);
                 pthread_mutex_unlock(&app->stdout_lock);
                 if (app->client_fd >= 0) {

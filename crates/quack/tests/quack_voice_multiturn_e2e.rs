@@ -59,55 +59,64 @@ fn model_tool_arguments_cannot_confirm_cover_movement() {
 fn test_voice_no_text_delta_leak_and_no_stop_error_flash() {
     let mut app = Appliance::new(false);
     app.player.set_silent_tap(true, 48_000 * 8);
-    let voice = app.start_voice();
-    assert!(app.wait(WAIT, |h| h.snap()["state"] == "listening"));
-    voice.push(VoiceEvent::InputTranscriptComplete(Some(
-        "What time is it?".into(),
-    )));
-    voice.push(VoiceEvent::TextDelta("Thinking: call tool...".into()));
-    let delta_visible = app.wait(Duration::from_millis(150), |h| {
-        h.ui.screen.get_answer().contains("Thinking")
-    });
-    voice.push(VoiceEvent::OutputTranscript("It is 2:30 PM.".into()));
-    voice.push(VoiceEvent::AudioPcm24k(vec![0; 4800]));
-    assert!(app.wait(WAIT, |h| {
-        h.snap()["state"] == "speaking"
-            && h.ui.screen.get_answer().contains("2:30 PM")
-    }));
-    let answer = app.ui.screen.get_answer();
-    app.settle(Duration::from_millis(300));
-    let tree = app.ui.screen.qa_ui_tree().0;
-    let voice_bar = tree["elements"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|e| e["role"] == "Button" && e["label"] == "Voice bar")
-        .expect("Voice bar dismiss target");
-    let center: [f32; 2] = serde_json::from_value(voice_bar["center"].clone()).unwrap();
-    let bounds: [f32; 4] = serde_json::from_value(voice_bar["bounds"].clone()).unwrap();
-    let start_y = (bounds[1] + bounds[3] - 12.0).min(bounds[1] + 64.0);
-    let end_y = bounds[1] + 10.0;
-    app.gesture(&[[center[0], start_y], [center[0], end_y]]);
-    let mut errors = Vec::new();
-    app.wait(Duration::from_millis(520), |a| {
-        let snapshot = a.snap();
-        if snapshot["voice_error_visible"] == true || snapshot["voice_error"] != "" {
-            errors.push(snapshot["voice_error"].clone());
+    for (page, label) in [("clock", "Stop"), ("settings", "Voice bar")] {
+        app.app(page);
+        let route = if page == "clock" { "home" } else { "quack-settings" };
+        assert!(app.wait(WAIT, |a| a.ui.screen.get_page() == route));
+        let voice = app.start_voice();
+        assert!(app.wait(WAIT, |h| h.snap()["state"] == "listening"));
+        voice.push(VoiceEvent::InputTranscriptComplete(Some(
+            "What time is it?".into(),
+        )));
+        voice.push(VoiceEvent::TextDelta("Thinking: call tool...".into()));
+        let delta_visible = app.wait(Duration::from_millis(150), |h| {
+            h.ui.screen.get_answer().contains("Thinking")
+        });
+        voice.push(VoiceEvent::OutputTranscript("It is 2:30 PM.".into()));
+        voice.push(VoiceEvent::AudioPcm24k(vec![0; 4800]));
+        assert!(app.wait(WAIT, |h| {
+            h.snap()["state"] == "speaking"
+                && h.ui.screen.get_answer().contains("2:30 PM")
+        }));
+        let answer = app.ui.screen.get_answer();
+        app.settle(Duration::from_millis(300));
+        let tree = app.ui.screen.qa_ui_tree().0;
+        let control = tree["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["role"] == "Button" && e["label"] == label)
+            .unwrap_or_else(|| panic!("missing {label} on {page}"));
+        let center: [f32; 2] = serde_json::from_value(control["center"].clone()).unwrap();
+        if page == "clock" {
+            app.gesture(&[center]);
+        } else {
+            let bounds: [f32; 4] = serde_json::from_value(control["bounds"].clone()).unwrap();
+            let start_y = (bounds[1] + bounds[3] - 12.0).min(bounds[1] + 64.0);
+            let end_y = bounds[1] + 10.0;
+            app.gesture(&[[center[0], start_y], [center[0], end_y]]);
         }
-        false
-    });
-    assert!(
-        voice.closed(),
-        "Stop did not close the scripted voice transport"
-    );
-    let stopped = app.snap();
-    assert_eq!(stopped["state"], "home");
-    assert!(app.ui.screen.get_heard().is_empty());
-    assert!(app.ui.screen.get_answer().is_empty());
-    assert!(
-        !delta_visible && answer == "It is 2:30 PM." && errors.is_empty(),
-        "delta visibly flashed={delta_visible}, visible answer={answer}, Stop fade errors={errors:?}"
-    );
+        let mut errors = Vec::new();
+        app.wait(Duration::from_millis(520), |a| {
+            let snapshot = a.snap();
+            if snapshot["voice_error_visible"] == true || snapshot["voice_error"] != "" {
+                errors.push(snapshot["voice_error"].clone());
+            }
+            false
+        });
+        assert!(
+            voice.closed(),
+            "Stop did not close the scripted voice transport"
+        );
+        let stopped = app.snap();
+        assert_eq!(stopped["state"], "home");
+        assert!(app.ui.screen.get_heard().is_empty());
+        assert!(app.ui.screen.get_answer().is_empty());
+        assert!(
+            !delta_visible && answer == "It is 2:30 PM." && errors.is_empty(),
+            "delta visibly flashed={delta_visible}, visible answer={answer}, Stop fade errors={errors:?}"
+        );
+    }
 }
 
 #[test]
@@ -179,6 +188,34 @@ fn test_voice_multiturn_stays_open_across_sound_until_end_tool() {
         played && pcm_present && resumed && stayed_open && second_answer && ended,
         "duck playing={played}, duck PCM={pcm_present}, resumed Listening={resumed}, session stayed open={stayed_open}, turn 2 answer={second_answer}, end tool acknowledged and closed={ended}"
     );
+}
+
+#[test]
+fn completed_answers_and_explicit_goodbye_persist_once() {
+    let mut app = Appliance::new(false);
+    app.player.set_silent_tap(true, 48_000 * 8);
+    app.ui.screen.invoke_save_chat_toggled(true);
+    let path = app.backlight.with_file_name("conversations.json");
+    let load = || -> Vec<Value> {
+        std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    };
+    let voice = app.start_voice();
+    assert!(app.wait(WAIT, |a| a.snap()["state"] == "listening"));
+    voice.push(VoiceEvent::OutputTranscript("It is seven.".into()));
+    voice.push(VoiceEvent::AudioPcm24k(vec![25; 4800]));
+    voice.push(VoiceEvent::TurnComplete);
+    assert!(app.wait(WAIT, |a| a.snap()["state"] == "listening" && load().len() == 1));
+    voice.push(VoiceEvent::InputTranscriptComplete(Some("Goodbye.".into())));
+    voice.push(VoiceEvent::OutputTranscript("See you soon.".into()));
+    voice.push(VoiceEvent::AudioPcm24k(vec![32; 4800]));
+    voice.push(tool("end", "conversation_end", json!({"reason": "done"})));
+    assert!(app.wait(WAIT, |_| voice.closed() && load().len() == 2));
+    let rows = load();
+    assert_eq!(rows[0]["said"], "");
+    assert_eq!(rows[0]["answer"], "It is seven.");
+    assert_eq!(rows[1]["said"], "Goodbye.");
+    assert_eq!(rows[1]["answer"], "See you soon.");
 }
 
 #[test]
@@ -1278,8 +1315,29 @@ fn sounds_play_strips_take_subtitle_and_defers_screen_eye_until_after_leadin() {
     );
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum SiblingCancel {
+    BeforeLeadIn,
+    DuringDrain,
+    Silent,
+}
+
 #[test]
-fn sounds_play_sibling_tool_cancel_defers_screen_context_and_eye_until_after_leadin() {
+fn sibling_cancel_before_leadin_defers_screen_eye_until_pcm_drains() {
+    sound_batch_with_cancelled_sibling(SiblingCancel::BeforeLeadIn);
+}
+
+#[test]
+fn sibling_cancel_during_drain_defers_screen_eye_until_pcm_drains() {
+    sound_batch_with_cancelled_sibling(SiblingCancel::DuringDrain);
+}
+
+#[test]
+fn sibling_cancel_releases_silent_sound_without_turn_complete() {
+    sound_batch_with_cancelled_sibling(SiblingCancel::Silent);
+}
+
+fn sound_batch_with_cancelled_sibling(order: SiblingCancel) {
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
     use quack::core::{CoreEvent, UiEvent};
@@ -1297,16 +1355,29 @@ fn sounds_play_sibling_tool_cancel_defers_screen_context_and_eye_until_after_lea
         events_tx: tokio::sync::mpsc::UnboundedSender<VoiceEvent>,
         events_rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<VoiceEvent>>,
         records: Mutex<Vec<WireRecord>>,
+        player: audio::Player,
+        expect_pcm_tail: bool,
         closed: std::sync::atomic::AtomicBool,
     }
     impl RecordingVoiceSession {
-        fn new() -> Self {
+        fn new(player: audio::Player, expect_pcm_tail: bool) -> Self {
             let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
             Self {
                 events_tx,
                 events_rx: tokio::sync::Mutex::new(events_rx),
                 records: Mutex::new(Vec::new()),
+                player,
+                expect_pcm_tail,
                 closed: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+        fn assert_tail_rendered(&self, description: &str) {
+            if self.expect_pcm_tail && description.contains("Tractor") {
+                // Only the end of this lead-in has a sustained positive plateau. The
+                // fixture's tractor alternates sign every 40 samples.
+                let samples = self.player.tap_samples(0);
+                assert!(samples.split(|sample| *sample < 1_000).any(|run| run.len() >= 1_500),
+                    "visual context sent before final lead-in PCM reached the mixer tap");
             }
         }
         fn push(&self, ev: VoiceEvent) {
@@ -1326,11 +1397,13 @@ fn sounds_play_sibling_tool_cancel_defers_screen_context_and_eye_until_after_lea
         async fn commit_audio(&self) -> Result<(), String> { Ok(()) }
         async fn send_text(&self, _: &str) -> Result<(), String> { Ok(()) }
         async fn send_silent_context(&self, text: &str) -> Result<(), String> {
+            self.assert_tail_rendered(text);
             self.records.lock().unwrap().push(WireRecord::SilentContext(text.to_string()));
             Ok(())
         }
         async fn send_non_personal_screen_frame(&self, jpeg_bytes: &[u8], caption: &str) -> Result<(), String> {
             assert!(jpeg_bytes.len() <= 65_536 && jpeg_bytes.starts_with(&[0xFF, 0xD8]));
+            self.assert_tail_rendered(caption);
             self.records.lock().unwrap().push(WireRecord::ScreenFrame(caption.to_string()));
             Ok(())
         }
@@ -1359,7 +1432,7 @@ fn sounds_play_sibling_tool_cancel_defers_screen_context_and_eye_until_after_lea
         fn get_entity(&self, id: &str) -> Option<HomeEntity> { self.inner.get_entity(id) }
         fn set_entity(&self, entity_id: &str, action: &str, params: &Value) -> Result<HomeEntity, String> {
             self.entered.store(true, std::sync::atomic::Ordering::Release);
-            let _ = self.release_rx.lock().unwrap().recv_timeout(Duration::from_secs(2));
+            let _ = self.release_rx.lock().unwrap().recv_timeout(Duration::from_secs(10));
             self.inner.set_entity(entity_id, action, params)
         }
         fn activate_scene(&self, scene_id: &str) -> Result<HomeEntity, String> {
@@ -1425,33 +1498,44 @@ fn sounds_play_sibling_tool_cancel_defers_screen_context_and_eye_until_after_lea
         focal: None,
     });
 
-    let voice = Arc::new(RecordingVoiceSession::new());
+    let voice = Arc::new(RecordingVoiceSession::new(app.player.clone(), order != SiblingCancel::Silent));
     app.controller.inject_qa_voice(voice.clone());
     app.core_tx.send(CoreEvent::Ui(UiEvent::Talk)).unwrap();
     assert!(app.wait(WAIT, |a| a.snap()["state"] == "listening"));
     app.settle(Duration::from_millis(200));
 
+    app.player.clear_tap();
     voice.push(VoiceEvent::InputTranscriptComplete(Some("Play a tractor and turn on the lamp.".into())));
-    voice.push(tool("t-tractor", "sounds", json!({ "action": "play", "subject": "tractor" })));
     voice.push(tool("t-home", "home_set", json!({ "entity_id": "light.living_room", "action": "on" })));
-
-    assert!(app.wait(WAIT, |a| {
-        home.entered.load(std::sync::atomic::Ordering::Acquire)
-            && a.controller.runtime().ctx.sounds.active().is_some()
-    }));
-    voice.push(VoiceEvent::ToolCallCancelled(vec!["t-home".into()]));
-
-    assert!(app.wait(WAIT, |_| {
-        voice.records().iter().any(|r| matches!(r, WireRecord::ToolResponse { name, .. } if name == "sounds"))
-    }));
+    assert!(app.wait(WAIT, |_| home.entered.load(std::sync::atomic::Ordering::Acquire)));
+    voice.push(tool("t-tractor", "sounds", json!({ "action": "play", "subject": "tractor" })));
+    assert!(app.wait(WAIT, |a| a.controller.runtime().ctx.sounds.active().is_some()));
+    let cancel_at = std::time::Instant::now();
+    let cancel = || voice.push(VoiceEvent::ToolCallCancelled(vec!["t-home".into()]));
+    let has_sound_response = || voice.records().iter().any(|r|
+        matches!(r, WireRecord::ToolResponse { name } if name == "sounds"));
+    if order != SiblingCancel::DuringDrain {
+        cancel();
+        assert!(app.wait(WAIT, |_| has_sound_response()));
+    }
+    if order != SiblingCancel::Silent {
+        voice.push(VoiceEvent::OutputTranscript("Here's a tractor!".into()));
+        let lead_pcm = (0..14_400)
+            .flat_map(|i| {
+                let s = if i >= 13_440 { 12_000i16 } else if i % 100 < 50 { 6_000 } else { -6_000 };
+                s.to_le_bytes()
+            }).collect();
+        voice.push(VoiceEvent::AudioPcm24k(lead_pcm));
+        voice.push(VoiceEvent::TurnComplete);
+    }
+    if order == SiblingCancel::DuringDrain {
+        assert!(app.wait(WAIT, |a| a.controller.runtime().ctx.traces.recent(1)
+            .iter().any(|t| t.status == "ok" && t.first_audio_ms.is_some())));
+        assert!(!has_sound_response(), "sibling must still hold the tool batch");
+        cancel();
+        assert!(app.wait(WAIT, |_| has_sound_response()));
+    }
     let _ = release_tx.send(());
-
-    voice.push(VoiceEvent::OutputTranscript("Here's a tractor!".into()));
-    let lead_pcm = (0..2_400)
-        .flat_map(|i| (if i % 100 < 50 { 6_000i16 } else { -6_000 }).to_le_bytes())
-        .collect();
-    voice.push(VoiceEvent::AudioPcm24k(lead_pcm));
-    voice.push(VoiceEvent::TurnComplete);
 
     assert!(
         app.wait(WAIT, |a| {
@@ -1464,6 +1548,10 @@ fn sounds_play_sibling_tool_cancel_defers_screen_context_and_eye_until_after_lea
         voice.records()
     );
 
+    if order == SiblingCancel::Silent {
+        assert!(cancel_at.elapsed() >= Duration::from_millis(1200),
+            "silent pack released before the provider lead-in window");
+    }
     voice.push(tool("t-end", "conversation_end", json!({ "reason": "done" })));
     assert!(app.wait(WAIT, |_| voice.closed()));
 

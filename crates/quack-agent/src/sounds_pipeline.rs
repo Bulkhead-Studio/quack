@@ -610,6 +610,7 @@ pub struct SoundsPipeline {
     /// Shared per-pipeline lock serializing ALL `pack.toml` mutations (`remix_pack_visual`,
     /// `set_pinned`) so concurrent remixes and pin toggles can never clobber each other.
     pack_manifest_lock: Arc<Mutex<()>>,
+    publication_lock: tokio::sync::Mutex<()>,
 }
 
 impl SoundsPipeline {
@@ -653,6 +654,7 @@ impl SoundsPipeline {
             ready_tx,
             pending_ready: Arc::new(Mutex::new(VecDeque::new())),
             pack_manifest_lock: Arc::new(Mutex::new(())),
+            publication_lock: tokio::sync::Mutex::new(()),
         };
         // Crash recovery: discard any orphaned staging directories left from prior crashes.
         let _ = pipeline.recover_staging();
@@ -1078,6 +1080,7 @@ impl SoundsPipeline {
         {
             return Err(format!("invalid canonical pack id '{canonical_id}'"));
         }
+        let _publication = self.publication_lock.lock().await;
         let rec = self
             .pack_index
             .get(canonical_id)?
@@ -1717,7 +1720,10 @@ impl SoundsPipeline {
             let mut jobs = self.jobs.lock().unwrap();
             if let Some(rec) = jobs.get_mut(job_id) {
                 let preference = pending.get(&rec.dedupe_key)
-                    .map_or(ReadyPreference::Default, |entry| entry.ready_preference);
+                    .filter(|entry| entry.job_id == job_id)
+                    .map(|entry| entry.ready_preference);
+                let owns_key = preference.is_some();
+                let preference = preference.unwrap_or(ReadyPreference::Quiet);
                 if let Ok((manifest, _, _)) = &result {
                     self.job_registry.mark_ready(job_id, &manifest.id);
                 }
@@ -1729,7 +1735,7 @@ impl SoundsPipeline {
                 let delivery = self.decisions.as_ref().filter(|_| {
                     result.is_ok() && preference == ReadyPreference::WhenConvenient
                 });
-                if delivery.is_none() {
+                if owns_key && delivery.is_none() {
                     pending.remove(&rec.dedupe_key);
                 }
                 match result {
@@ -2040,6 +2046,12 @@ impl SoundsPipeline {
             None => base_title,
         };
 
+        // Builds may fetch concurrently. Publication reads the previous manifest and mutates
+        // the shared LRU budget, archive, installed directory and index as one ordered operation.
+        let _publication = self.publication_lock.lock().await;
+        if self.is_cancelled(job_id) {
+            return Err("cancelled".into());
+        }
         let existing_dest = self.installed_dir().join(&pack_id);
         let mut toml_images: Vec<SoundImage> = Vec::new();
         let mut toml_takes: Vec<SoundTake> = Vec::new();
@@ -2352,12 +2364,12 @@ impl SoundsPipeline {
         let archive_uri = if let Some(ref adir) = self.archive_dir {
             let arch_dest = adir.join(&pack_id);
             let arch_tmp = adir.join(format!(".{pack_id}.tmp-{}", uuid::Uuid::new_v4()));
-            copy_dir_files(stage_path, &arch_tmp)?;
-            if arch_dest.exists() {
-                let _ = std::fs::remove_dir_all(&arch_dest);
-            }
-            std::fs::rename(&arch_tmp, &arch_dest)
-                .map_err(|e| format!("atomic archive sync: {e}"))?;
+            let result = copy_dir_files(stage_path, &arch_tmp)
+                .and_then(|()| publish_archive(&arch_tmp, &arch_dest)
+                    .map_err(|e| format!("atomic archive sync: {e}")));
+            // After an exchange this path holds the previous archive. On failure it holds staging.
+            let _ = std::fs::remove_dir_all(&arch_tmp);
+            result?;
             Some(format!("file://{}", arch_dest.display()))
         } else {
             None
@@ -3301,6 +3313,37 @@ pub fn bundle_sha256(visual_sha: &str, audio_sha: &str) -> String {
     sha256_hex(format!("{visual_sha}:{audio_sha}").as_bytes())
 }
 
+/// Directory replacement must switch two nonempty directories without an unlink window.
+fn publish_archive(staged: &Path, destination: &Path) -> std::io::Result<()> {
+    if !destination.try_exists()? {
+        return std::fs::rename(staged, destination);
+    }
+    use std::ffi::{CString, c_char, c_int};
+    use std::os::unix::ffi::OsStrExt;
+    let src = CString::new(staged.as_os_str().as_bytes())?;
+    let dst = CString::new(destination.as_os_str().as_bytes())?;
+    #[cfg(target_os = "linux")]
+    let rc = {
+        unsafe extern "C" {
+            fn renameat2(oldfd: c_int, old: *const c_char, newfd: c_int, new: *const c_char, flags: u32) -> c_int;
+        }
+        // AT_FDCWD and RENAME_EXCHANGE. Both C strings remain live across the syscall.
+        unsafe { renameat2(-100, src.as_ptr(), -100, dst.as_ptr(), 2) }
+    };
+    #[cfg(target_os = "macos")]
+    let rc = {
+        unsafe extern "C" {
+            fn renamex_np(old: *const c_char, new: *const c_char, flags: u32) -> c_int;
+        }
+        // RENAME_SWAP is Darwin's atomic directory exchange.
+        unsafe { renamex_np(src.as_ptr(), dst.as_ptr(), 2) }
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    return Err(std::io::ErrorKind::Unsupported.into());
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
 fn copy_dir_files(src: &Path, dst: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dst).map_err(|e| format!("create dir {}: {e}", dst.display()))?;
     for entry in std::fs::read_dir(src)
@@ -3417,6 +3460,46 @@ mod tests {
         let ainfo = validate_audio_bytes(&ogg).unwrap();
         assert_eq!(ainfo.format, "opus");
         assert_eq!(ainfo.extension, "ogg");
+    }
+
+    #[test]
+    fn archive_exchange_preserves_previous_directory_on_failure() {
+        let dir = tempdir().unwrap();
+        let dest = dir.path().join("duck");
+        let staged = dir.path().join("staged");
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::write(dest.join("take"), b"old").unwrap();
+        assert!(publish_archive(&staged, &dest).is_err());
+        assert_eq!(std::fs::read(dest.join("take")).unwrap(), b"old");
+        std::fs::create_dir(&staged).unwrap();
+        std::fs::write(staged.join("take"), b"new").unwrap();
+        publish_archive(&staged, &dest).unwrap();
+        assert_eq!(std::fs::read(dest.join("take")).unwrap(), b"new");
+        assert_eq!(std::fs::read(staged.join("take")).unwrap(), b"old");
+    }
+
+    #[tokio::test]
+    async fn cancelled_job_cannot_remove_retry_dedup_entry() {
+        let dir = tempdir().unwrap();
+        let pipeline = Arc::new(SoundsPipeline::new(
+            dir.path(), None, PackBudget::default(),
+            Arc::new(SlowVisualProvider(Duration::from_secs(5))), Arc::new(OggAudioProvider),
+            Arc::new(SoundsCatalog::with_default_packs()), Arc::new(PackIndex::open_in_memory().unwrap()),
+            Arc::new(SessionManager::default()), Arc::new(JobRegistry::new()),
+        ).unwrap());
+        // No yield on this current-thread runtime until both jobs have registered.
+        let (a, _) = pipeline.enqueue_create("duck", None, false).unwrap();
+        pipeline.job_registry.cancel(&a.job_id).unwrap();
+        let (b, reused) = pipeline.enqueue_create("duck", None, false).unwrap();
+        assert!(!reused);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !matches!(pipeline.job_status(&a.job_id).unwrap().state, CreateJobState::Cancelled) {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        let (c, reused) = pipeline.enqueue_create("duck", None, false).unwrap();
+        assert!(reused);
+        assert_eq!(b.job_id, c.job_id);
     }
 
     #[tokio::test]

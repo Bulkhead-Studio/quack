@@ -1071,7 +1071,7 @@ pub struct CoreState {
     pub active_media: Option<ActiveMediaView>,
 }
 
-fn is_home_app(app: &str) -> bool {
+pub(crate) fn is_home_app(app: &str) -> bool {
     matches!(
         app.trim().to_ascii_lowercase().as_str(),
         "" | "clock" | "home_clock"
@@ -2270,6 +2270,11 @@ impl Core {
         tr
     }
 
+    #[cfg(feature = "qa")]
+    pub fn speaking_barge_in_streak_ms(&self) -> u32 {
+        self.vad.barge_in_speech_ms()
+    }
+
     /// Currently actively playing media view (`None` when media is paused, browsing, or stopped).
     pub fn active_media_view(&self) -> Option<ActiveMediaView> {
         let yt = self.quack.runtime().ctx.youtube.playback_state();
@@ -2311,12 +2316,15 @@ impl Core {
     pub fn step_idle_state_at(&mut self, now: Instant) -> IdleTransition {
         let settings = self.quack.runtime().ctx.settings.get();
         let photo_screensaver_active = settings.active_app == "photos";
+        let overlay_active = self.phase == Phase::Error
+            || self.quack.runtime().ctx.canvas.snapshot().active
+            || (settings.active_app == "sounds" && self.quack.runtime().ctx.sounds.active().is_some());
         let obs = IdleObservation {
             active_app: settings.active_app,
             voice_active: self.phase.in_conversation()
                 || self.quack_voice.is_some()
                 || self.phase == Phase::Ringing,
-            overlay_active: self.phase == Phase::Error,
+            overlay_active,
             active_media: self.active_media_view(),
             photo_screensaver_active,
         };
@@ -2938,6 +2946,11 @@ impl Core {
                 .last_playback_active_at
                 .is_some_and(|t| now.duration_since(t) < Duration::from_millis(500));
         if in_speaking && voice_audible && self.duplex.on_speaking_render_started(now) {
+            // AEC can suppress room noise during the quiet gap between the request and
+            // the first rendered reply. Freeze the measured room floor for double-talk.
+            if let Some(ambient) = self.d.mic.ambient_noise_floor_dbfs() {
+                self.vad.seed_noise_floor_dbfs(ambient.max(self.vad.noise_floor_dbfs()));
+            }
             self.vad.reset();
         }
         let thinking_render = self.phase == Phase::Thinking && non_media_audible;
@@ -2983,6 +2996,8 @@ impl Core {
                     let replay_count = self.speaking_barge_in_preroll.len().saturating_sub(start_idx);
                     log::info!(
                         event = "quack_local_barge_in_speaking",
+                        capture_rms_dbfs = f.level.rms_dbfs as f64,
+                        noise_floor_dbfs = self.vad.noise_floor_dbfs() as f64,
                         epoch = epoch,
                         peak_prob = update.peak_prob as f64,
                         sustained_ms = update.sustained_speech_ms as u64,
@@ -7621,6 +7636,24 @@ mod tests {
 
     #[cfg(feature = "qa")]
     #[test]
+    fn rendered_reply_uses_the_ambient_room_floor_for_double_talk() {
+        let (_dir, mut core, _voice) = spawn_pcm_tap_core();
+        core.d.mic.set_ambient_noise_floor_dbfs(-34.0);
+        core.handle(CoreEvent::QuackVoiceSpeaking);
+        core.vad.seed_noise_floor_dbfs(-58.0);
+        let stream = core.d.player.open_voice_stream(audio::StreamFormat {
+            rate: 48_000, width: 2, channels: 1,
+        });
+        stream.push(&8000i16.to_le_bytes().repeat(960)).unwrap();
+        core.d.player.render_frames(480, 1);
+        assert!(core.d.player.voice_output_rms_dbfs() > -40.0);
+        let samples: Arc<[i16]> = vec![100i16; 320].into();
+        core.on_mic(CaptureFrame { level: audio::Level::of(&samples), samples, index: 0 }, false);
+        assert!(core.vad.noise_floor_dbfs() >= -34.0);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
     fn thinking_holds_render_echo_until_the_mixer_is_quiet() {
         let (_dir, mut core, voice) = spawn_pcm_tap_core();
         core.handle(CoreEvent::QuackVoiceThinking);
@@ -9142,6 +9175,30 @@ mod tests {
             );
             assert!(!sm.is_full_screen_clock());
         }
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn canvas_owns_idle_route_until_it_closes_over_playing_music() {
+        use quack_agent::music::{ExternalPlaybackSummary, MusicProviderKind};
+        let (_dir, mut core, _ui) = spawn_plain_test_core();
+        let controller = Arc::clone(&core.quack);
+        let ctx = &controller.runtime().ctx;
+        ctx.music.set_external_session(Some(ExternalPlaybackSummary {
+            provider_id: "fixture".into(), provider_kind: MusicProviderKind::AppleMusic,
+            source_label: "Music".into(), title: "Track".into(), artist: String::new(),
+            album: None, playing: true, paused: false, position_ms: 0, duration_ms: None,
+        }));
+        let _ = ctx.settings.set_active_app("clock");
+        ctx.canvas.open_builtin_or_pack(quack_agent::canvas::BUILTIN_DUCK_STORY_ID, "en", None).unwrap();
+        let now = Instant::now();
+        assert_eq!(core.step_idle_state_at(now), IdleTransition::None);
+        assert_eq!(core.step_idle_state_at(now + Duration::from_secs(180)), IdleTransition::None);
+        assert_eq!(ctx.settings.get().active_app, "clock");
+        ctx.canvas.close();
+        assert_eq!(core.step_idle_state_at(now + Duration::from_secs(181)),
+            IdleTransition::ReturnToMedia(ActiveMediaView::Music));
+        assert_eq!(ctx.settings.get().active_app, ActiveMediaView::Music.app_id());
     }
 
     #[cfg(feature = "qa")]

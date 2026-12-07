@@ -101,6 +101,55 @@ pub fn take_stop_requested_generation() -> Option<u64> {
     (target_gen != 0 && target_gen != STOP_REQUEST_UNSCOPED_SENTINEL).then_some(target_gen)
 }
 
+/// One per child process. Count bytes only after the mixer callback returns.
+#[derive(Default)]
+struct PcmDrain {
+    state: Mutex<PcmProgress>,
+    changed: std::sync::Condvar,
+    #[cfg(test)]
+    wait_started: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+}
+
+#[derive(Default)]
+struct PcmProgress {
+    consumed: u64,
+    closed: bool,
+}
+
+impl PcmDrain {
+    fn consumed(&self, n: usize) {
+        lock(&self.state).consumed += n as u64;
+        self.changed.notify_one();
+    }
+
+    fn close(&self) {
+        lock(&self.state).closed = true;
+        self.changed.notify_one();
+    }
+
+    fn before_dispatch(&self, event: &YouTubePlayerEvent) {
+        let YouTubePlayerEvent::Eos { pcm_bytes: target } = event else {
+            return;
+        };
+        let (progress, _) = self.changed.wait_timeout_while(
+            lock(&self.state),
+            Duration::from_secs(1),
+            |progress| {
+                let pending = !progress.closed && target.is_none_or(|bytes| progress.consumed < bytes);
+                #[cfg(test)]
+                if pending && let Some(signal) = lock(&self.wait_started).take() {
+                    let _ = signal.send(());
+                }
+                pending
+            },
+        ).unwrap();
+        if let Some(target) = target.filter(|bytes| progress.consumed < *bytes) {
+            log::warn!(event = "yt_pcm_drain_incomplete", expected = target, consumed = progress.consumed;
+                "YouTube PCM pipe did not reach its EOS byte count");
+        }
+    }
+}
+
 /// Structured telemetry/lifecycle events emitted by `quack-video-player` on stdout as `@yt <json>`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum YouTubePlayerEvent {
@@ -127,7 +176,7 @@ pub enum YouTubePlayerEvent {
     State {
         state: String,
     },
-    Eos,
+    Eos { pcm_bytes: Option<u64> },
     Error {
         message: String,
     },
@@ -169,7 +218,7 @@ pub fn parse_yt_event(line: &str) -> Option<YouTubePlayerEvent> {
             .map(|s| YouTubePlayerEvent::State {
                 state: s.to_string(),
             }),
-        "eos" => Some(YouTubePlayerEvent::Eos),
+        "eos" => Some(YouTubePlayerEvent::Eos { pcm_bytes: val["pcm_bytes"].as_u64() }),
         "error" => Some(YouTubePlayerEvent::Error {
             message: val
                 .get("message")
@@ -1437,12 +1486,14 @@ impl YouTubePlayer {
             return Err(format!("start quack-video-player command writer: {err}"));
         }
 
+        let pcm_drain = Arc::new(PcmDrain::default());
+        let stdout_drain = Arc::clone(&pcm_drain);
         let expected_vid = video_id.to_owned();
         let this_out = self.clone();
         let _ = std::thread::Builder::new()
             .name("yt-player-stdout".into())
             .spawn(move || {
-                this_out.read_stdout(stdout, generation, child_seq, expected_vid, expected_revs)
+                this_out.read_stdout(stdout, generation, child_seq, expected_vid, expected_revs, &stdout_drain)
             });
 
         let _ = std::thread::Builder::new()
@@ -1452,7 +1503,10 @@ impl YouTubePlayer {
         let this_pcm = self.clone();
         let _ = std::thread::Builder::new()
             .name("yt-player-pcm".into())
-            .spawn(move || this_pcm.read_pcm(audio_rd, generation, child_seq));
+            .spawn(move || {
+                this_pcm.read_pcm(audio_rd, generation, child_seq, &pcm_drain);
+                pcm_drain.close();
+            });
 
         Ok(())
     }
@@ -1464,6 +1518,7 @@ impl YouTubePlayer {
         child_seq: u64,
         expected_vid: String,
         expected_revs: (u64, u64),
+        pcm_drain: &PcmDrain,
     ) {
         let reader = BufReader::new(stdout);
         let mut reader = reader;
@@ -1485,6 +1540,7 @@ impl YouTubePlayer {
             }
             let line = String::from_utf8_lossy(&raw_line);
             if let Some(ev) = parse_yt_event(&line) {
+                pcm_drain.before_dispatch(&ev);
                 self.on_event_for_child(
                     ev,
                     generation,
@@ -1803,7 +1859,7 @@ impl YouTubePlayer {
                     _ => {}
                 }
             }
-            YouTubePlayerEvent::Eos => {
+            YouTubePlayerEvent::Eos { .. } => {
                 let Some((vid, launch_rev, stop_rev, audio_only)) = ({
                     let mut st = lock(&self.0.state);
                     if !self.child_matches_locked(&st, generation, child_seq) {
@@ -2098,7 +2154,7 @@ impl YouTubePlayer {
         }))
     }
 
-    fn read_pcm(&self, audio_rd: OwnedFd, generation: u64, child_seq: u64) {
+    fn read_pcm(&self, audio_rd: OwnedFd, generation: u64, child_seq: u64, drain: &PcmDrain) {
         let mut file = std::fs::File::from(audio_rd);
         let mut buf = vec![0u8; 8192];
         loop {
@@ -2109,9 +2165,11 @@ impl YouTubePlayer {
                 }
             }
             match file.read(&mut buf) {
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                 Ok(0) | Err(_) => return,
                 Ok(n) => {
                     self.on_pcm_for_child(generation, Some(child_seq), &buf[..n]);
+                    drain.consumed(n);
                 }
             }
         }
@@ -2432,6 +2490,42 @@ pub fn build_load_command_line(
 mod tests {
     use super::*;
 
+    #[cfg(feature = "qa")]
+    #[tokio::test]
+    async fn eos_waits_for_last_pcm_callback_before_finishing_mixer_stream() {
+        let _guard = NATIVE_YT_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let yt = Arc::new(YouTubeService::with_fixture());
+        yt.play(Some("qkDuckSng01"), None).await.unwrap();
+        yt.control("autoplay_off", None).unwrap();
+        let audio = Player::headless(48_000);
+        audio.set_silent_tap(true, 2048);
+        let player = YouTubePlayer::new(dir.path().into(), yt, Some(audio.clone()),
+            tokio::runtime::Handle::current(), 1.0, Arc::new(|| {}));
+        let generation = player.0.generation.load(Ordering::Acquire);
+        lock(&player.0.state).active_video_id = Some("qkDuckSng01".into());
+        let drain = PcmDrain::default();
+        let (waiting, eos_read) = std::sync::mpsc::channel();
+        *lock(&drain.wait_started) = Some(waiting);
+        let event = parse_yt_event(r#"@yt {"event":"eos","pcm_bytes":2048}"#).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                drain.before_dispatch(&event);
+                player.on_event(event, generation);
+            });
+            eos_read.recv_timeout(Duration::from_secs(1)).expect("stdout must wait for fd 3");
+            player.on_pcm(generation, &[0; 1024]);
+            drain.consumed(1024);
+            let marker = 8000i16.to_le_bytes().repeat(512);
+            player.on_pcm(generation, &marker);
+            drain.consumed(marker.len());
+        });
+        assert!(lock(&player.0.state).active_video_id.is_none());
+        let (hardware, _) = audio.render_frames_with_events(1024, 1);
+        assert!(hardware.iter().all(|s| *s == 0));
+        assert!(audio.tap_samples(0).iter().any(|s| *s > 1000), "last PCM lost at EOS");
+    }
+
     #[test]
     fn parses_yt_telemetry_events_safely() {
         assert_eq!(
@@ -2481,7 +2575,7 @@ mod tests {
         );
         assert_eq!(
             parse_yt_event("@yt {\"event\":\"eos\"}"),
-            Some(YouTubePlayerEvent::Eos)
+            Some(YouTubePlayerEvent::Eos { pcm_bytes: None })
         );
         assert_eq!(
             parse_yt_event("@yt {\"event\":\"error\",\"message\":\"HTTP 403\"}"),
@@ -2763,7 +2857,7 @@ mod tests {
 
         let gen1 = player.0.generation.load(Ordering::Acquire);
         NATIVE_YT_ACTIVE.store(true, Ordering::Release);
-        player.on_event(YouTubePlayerEvent::Eos, gen1);
+        player.on_event(YouTubePlayerEvent::Eos { pcm_bytes: None }, gen1);
         player.on_event(
             YouTubePlayerEvent::State {
                 state: "stopped".into(),
@@ -2789,7 +2883,7 @@ mod tests {
         let _ = yt.control("autoplay_off", None).unwrap();
         let gen2 = player.0.generation.load(Ordering::Acquire);
         NATIVE_YT_ACTIVE.store(true, Ordering::Release);
-        player.on_event(YouTubePlayerEvent::Eos, gen2);
+        player.on_event(YouTubePlayerEvent::Eos { pcm_bytes: None }, gen2);
         player.on_event(
             YouTubePlayerEvent::State {
                 state: "stopped".into(),
@@ -2957,7 +3051,7 @@ mod tests {
             },
             gen1,
         );
-        player.on_event(YouTubePlayerEvent::Eos, gen1);
+        player.on_event(YouTubePlayerEvent::Eos { pcm_bytes: None }, gen1);
         player.on_event(
             YouTubePlayerEvent::State {
                 state: "stopped".into(),
@@ -3629,7 +3723,7 @@ mod tests {
         // Stale EOS followed by State("stopped") for superseded (rev2, stop2) must keep active,
         // visible, and active_video_id untouched.
         player.on_event_for_child(
-            YouTubePlayerEvent::Eos,
+            YouTubePlayerEvent::Eos { pcm_bytes: None },
             gen2,
             Some(99),
             Some("qkLullaby02"),
@@ -3923,7 +4017,7 @@ mod tests {
             .unwrap();
         }));
         player.on_event_for_child(
-            YouTubePlayerEvent::Eos,
+            YouTubePlayerEvent::Eos { pcm_bytes: None },
             gen1,
             None,
             Some("qkLullaby02"),
@@ -4005,7 +4099,7 @@ mod tests {
             *replay_handle_hook.lock().unwrap() = Some(h);
         }));
         player.on_event_for_child(
-            YouTubePlayerEvent::Eos,
+            YouTubePlayerEvent::Eos { pcm_bytes: None },
             gen3,
             None,
             Some("qkLullaby02"),
@@ -4349,7 +4443,7 @@ mod tests {
 
         // Eos clears visibility and starts 5s EOS countdown on service.
         player.on_event_for_child(
-            YouTubePlayerEvent::Eos,
+            YouTubePlayerEvent::Eos { pcm_bytes: None },
             gen1,
             Some(77),
             Some("qkLullaby02"),

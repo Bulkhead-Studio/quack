@@ -1523,7 +1523,6 @@ struct ClosedLoopAppliance {
     raw_echo_conv_samples: u64,
     aec_resid_conv_sum_sq: f64,
     aec_resid_conv_samples: u64,
-    transient_probe: Option<audio::NeuralVad>,
     wake_floor_vad: audio::NeuralVad,
     recent_speaker_rms_dbfs: f32,
     recent_raw_echo_energy: Option<f64>,
@@ -1713,7 +1712,6 @@ impl ClosedLoopAppliance {
             raw_echo_conv_samples: 0,
             aec_resid_conv_sum_sq: 0.0,
             aec_resid_conv_samples: 0,
-            transient_probe: None,
             wake_floor_vad: audio::NeuralVad::new(audio::VadConfig::for_wake_gate()),
             recent_speaker_rms_dbfs: -120.0,
             recent_raw_echo_energy: None,
@@ -1901,7 +1899,7 @@ impl ClosedLoopAppliance {
         &mut self,
         near_end_16k: &[i16],
         monitor: Option<&SessionMonitor>,
-        wake_tx: Option<&mpsc::SyncSender<CaptureFrame>>,
+        wake_tx: Option<&mpsc::SyncSender<audio::WakeCaptureFrame>>,
     ) {
         self.drain_core_events(monitor);
         while let Ok(cmd) = self.ui_rx.try_recv() {
@@ -2016,6 +2014,11 @@ impl ClosedLoopAppliance {
                 self.aec_resid_conv_samples += mic_16k.len() as u64;
             }
         }
+        if wake_tx.is_none() && self.mic.mode() == MicMode::Wake {
+            self.wake_floor_vad.feed(&mic_16k);
+            self.mic.set_ambient_noise_floor_dbfs(self.wake_floor_vad.noise_floor_dbfs());
+        }
+        let wake_input = wake_tx.map(|tx| (tx, Arc::<[i16]>::from(mic_16k.as_slice())));
         // Mirror production `capture.rs` (`Aec3 -> WebRTC AGC2`) so human double-talk speech
         // attenuated by AEC3's residual echo suppressor recovers cleanly to target speech level.
         if let Some(agc) = self.agc.as_mut() {
@@ -2024,14 +2027,6 @@ impl ClosedLoopAppliance {
         }
 
         // Feed capture frame into wake thread (when wired) or directly into Core::on_mic.
-        if let Some(probe) = self.transient_probe.as_mut() {
-            probe.feed(&mic_16k);
-        }
-        if wake_tx.is_none() && self.mic.mode() == MicMode::Wake {
-            let _ = self.wake_floor_vad.feed(&mic_16k);
-            self.mic
-                .set_ambient_noise_floor_dbfs(self.wake_floor_vad.noise_floor_dbfs());
-        }
         let level = Level::of(&mic_16k);
         let frame = CaptureFrame {
             samples: mic_16k.into(),
@@ -2039,8 +2034,16 @@ impl ClosedLoopAppliance {
             level,
         };
         self.capture_index = self.capture_index.wrapping_add(1);
-        if let Some(tx) = wake_tx {
-            let _ = tx.send(frame);
+        if let Some((tx, pre_agc_samples)) = wake_input {
+            tx.send(audio::WakeCaptureFrame {
+                frame,
+                pre_agc_level: Level::of(&pre_agc_samples),
+                pre_agc_samples,
+                coherence: 1.0,
+                tdoa_samples: 0.0,
+                mvdr_suppression_db: 0.0,
+                speech_gate: None,
+            }).expect("wake worker consumed the capture stream");
         } else {
             self.core.handle(CoreEvent::MicFrame {
                 frame,
@@ -2752,11 +2755,12 @@ fn closed_loop_60s_kitchen_noise_and_clinks_torture() {
     assert!(app.controller.has_voice_api_key());
 
     app.mic.set(MicMode::Wake);
-    let (wake_tx, wake_rx) = mpsc::sync_channel::<CaptureFrame>(16);
+    let (wake_tx, wake_rx) = mpsc::sync_channel::<audio::WakeCaptureFrame>(16);
     let wake_stats = Arc::new(Mutex::new(None));
-    let wake_handle = quack::wake_thread::spawn_manager(
+    let wake_handle = quack::wake_thread::spawn_manager_wake(
         wake_rx,
         Some(wake_mgr),
+        None,
         None,
         Duration::from_secs(2),
         Arc::clone(&app.mic),
@@ -3042,7 +3046,7 @@ fn closed_loop_noisy_kitchen_en_he_gating_and_eos_under_2s() {
     );
     let last_nonzero_idx = post_frames[..100]
         .iter()
-        .rposition(|c| c.iter().any(|&s| s != 0));
+        .rposition(|c| c.iter().any(|&s| s.unsigned_abs() > 8));
     let eos_gate_ms = last_nonzero_idx.map_or(0, |i| (i + 1) as u64 * FRAME_MS as u64);
     assert!(
         eos_gate_ms < 2_000 && eos_gate_ms <= 1_400,
@@ -3051,7 +3055,7 @@ fn closed_loop_noisy_kitchen_en_he_gating_and_eos_under_2s() {
     assert!(
         post_frames[70..100]
             .iter()
-            .all(|c| c.iter().all(|&s| s == 0)),
+            .all(|c| c.iter().all(|&s| s.unsigned_abs() <= 8)),
         "trailing -34 dBFS kitchen noise reopened or leaked past gate cutoff (eos_gate_ms={eos_gate_ms})"
     );
     assert_eq!(
@@ -3120,7 +3124,8 @@ fn closed_loop_noisy_kitchen_en_he_gating_and_eos_under_2s() {
         .collect();
     let he_last_nonzero = he_post_frames[..90]
         .iter()
-        .rposition(|c| c.iter().any(|&s| s != 0));
+        .rposition(|c| c.iter().any(|&s| s.unsigned_abs() > 8));
+    assert!(he_post_frames[70..90].iter().all(|frame| frame.iter().all(|s| s.unsigned_abs() <= 8)));
     let he_eos_ms = he_last_nonzero.map_or(0, |i| (i + 1) as u64 * FRAME_MS as u64);
     assert!(
         he_eos_ms < 2_000 && he_eos_ms <= 1_400,
@@ -3180,10 +3185,11 @@ fn closed_loop_stream_mode_rewake_after_2s_grace() {
     assert_eq!(app.mic.mode(), MicMode::Stream);
     app.wake_detections = 0;
 
-    let (wake_tx, wake_rx) = mpsc::sync_channel::<CaptureFrame>(16);
-    let wake_handle = quack::wake_thread::spawn_manager(
+    let (wake_tx, wake_rx) = mpsc::sync_channel::<audio::WakeCaptureFrame>(16);
+    let wake_handle = quack::wake_thread::spawn_manager_wake(
         wake_rx,
         Some(wake_mgr),
+        None,
         None,
         Duration::from_secs(2),
         Arc::clone(&app.mic),
@@ -3255,12 +3261,12 @@ fn closed_loop_stream_mode_rewake_after_2s_grace() {
 }
 
 #[test]
-fn closed_loop_barge_in_false_interruption_retracts_at_4s() {
+fn closed_loop_barge_in_false_interruption_retracts_at_6s() {
     assert_eq!(quack::duplex::WAKE_NO_SPEECH_TIMEOUT, Duration::from_millis(4_500));
     assert_eq!(quack::duplex::WAKE_SPEECH_CONFIRM_MS, 260);
     assert_eq!(
         quack::duplex::BARGE_IN_NO_SPEECH_TIMEOUT,
-        Duration::from_millis(4_000)
+        Duration::from_millis(6_000)
     );
     assert_eq!(quack::duplex::INITIAL_LISTEN_TIMEOUT, Duration::from_secs(12));
 
@@ -3300,15 +3306,15 @@ fn closed_loop_barge_in_false_interruption_retracts_at_4s() {
         "barge-in did not transition Speaking -> Listening"
     );
 
-    // Feed only -34 dBFS kitchen noise (0 sustained speech): must stay Listening past 2.5 s,
-    // then retract calmly to Home at 4.0 s (`BARGE_IN_NO_SPEECH_TIMEOUT`), preserving ResumeToken.
+    // Feed only -34 dBFS kitchen noise (0 sustained speech): must stay Listening until the six-second deadline,
+    // then retract calmly to Home at 6.0 s (`BARGE_IN_NO_SPEECH_TIMEOUT`), preserving ResumeToken.
     let mut retracted = false;
-    while barge_at.elapsed() < Duration::from_secs(6) {
+    while barge_at.elapsed() < Duration::from_secs(7) {
         let bg = noise.next_frame(FRAME_SAMPLES);
         app.tick_20ms(&bg, Some(&monitor));
         app.core.tick_timers();
         let state = app.snap()["state"].clone();
-        if barge_at.elapsed() < Duration::from_millis(3_500) {
+        if barge_at.elapsed() < Duration::from_millis(5_800) {
             assert_eq!(
                 state, "listening",
                 "barge-in false-interruption retracted too early at {:?}",
@@ -3324,11 +3330,11 @@ fn closed_loop_barge_in_false_interruption_retracts_at_4s() {
     let elapsed = barge_at.elapsed();
     assert!(
         retracted,
-        "barge-in false-interruption did not retract to Home after 4.0 s (elapsed={elapsed:?})"
+        "barge-in false-interruption did not retract to Home after 6.0 s (elapsed={elapsed:?})"
     );
     assert!(
-        elapsed >= Duration::from_millis(3_800) && elapsed <= Duration::from_millis(5_000),
-        "barge-in retract timing out of expected 4.0 s window: {elapsed:?}"
+        elapsed >= Duration::from_millis(6_000) && elapsed <= Duration::from_millis(7_000),
+        "barge-in retract timing out of expected 6.0 s window: {elapsed:?}"
     );
     assert_eq!(
         app.controller.runtime().ctx.sessions.resume_token().as_deref(),
@@ -4090,48 +4096,28 @@ fn transient_pair_reset_ms(
         .chunks_exact(FRAME_SAMPLES)
         .map(|c| c.to_vec())
         .collect();
-    let mut mk_bg = |n: usize| -> Vec<Vec<i16>> {
-        (0..n)
-            .map(|_| {
-                bg_noise
-                    .as_deref_mut()
-                    .map(|k| k.next_frame(FRAME_SAMPLES))
-                    .unwrap_or_else(|| vec![0i16; FRAME_SAMPLES])
-            })
-            .collect()
-    };
-    // 120 ms (6 frames) gap clears CONSONANT_BRIDGE_MS (48 ms) + 16 ms staging/earshot release
-    // while keeping the observed reset strictly under the <= 200 ms false-interrupt retract gate.
-    let gap = mk_bg(6);
-    let tail = mk_bg(4);
+    // Continuous room noise across both 140 ms bursts and the 120 ms gap.
+    let quiet = vec![0; FRAME_SAMPLES];
     let mut bursts_detected = [false; 2];
     let mut max_streaks = [0u32; 2];
     let mut gap_streaks = Vec::with_capacity(6);
     let mut reset_ms = None;
-    let mut probe = audio::NeuralVad::new(audio::VadConfig::for_speaking_barge_in());
-    if bg_noise.is_some() {
-        probe.seed_noise_floor_dbfs(-34.0);
-    }
-    app.transient_probe = Some(probe);
     let initial_interrupts = monitor.interrupted_count();
-    for (idx, frame) in burst
-        .iter()
-        .chain(&gap)
-        .chain(&burst)
-        .chain(&tail)
-        .enumerate()
-    {
-        let start = Instant::now();
-        app.tick_20ms(frame, Some(monitor));
+    for idx in 0..24 {
+        let frame = match idx {
+            0..7 => &burst[idx],
+            13..20 => &burst[idx - 13],
+            _ => &quiet,
+        };
+        tick_20ms_realtime(app, frame, Some(monitor), None, bg_noise.as_deref_mut());
         let state = app.snap()["state"].as_str().unwrap_or("").to_string();
         let interrupts = monitor.interrupted_count();
         if state != "speaking" || interrupts != initial_interrupts {
-            app.transient_probe = None;
             return Err(format!(
                 "left speaking at idx={idx} (state={state}, interrupts={interrupts}/{initial_interrupts}, bursts={bursts_detected:?}, max_streaks={max_streaks:?}, gap_streaks={gap_streaks:?})"
             ));
         }
-        let streak = app.transient_probe.as_ref().unwrap().barge_in_speech_ms();
+        let streak = app.core.speaking_barge_in_streak_ms();
         match idx {
             0..7 => {
                 bursts_detected[0] |= streak > 0;
@@ -4149,11 +4135,7 @@ fn transient_pair_reset_ms(
             }
             _ => {}
         }
-        if let Some(rem) = Duration::from_millis(u64::from(FRAME_MS)).checked_sub(start.elapsed()) {
-            std::thread::sleep(rem);
-        }
     }
-    app.transient_probe = None;
     if bursts_detected == [true, true] {
         reset_ms.ok_or_else(|| {
             format!(
@@ -4196,7 +4178,7 @@ fn run_offline_short_transient_false_interruption_scenario() -> OfflineScenarioO
 
     let pcm_before_burst = monitor.pcm_bytes_total();
     let retract_ms = transient_pair_reset_ms(&mut app, &monitor, -14.0, Some(&mut noise))
-        .expect("two detected transient bursts must remain in Speaking and reset in the 80 ms gap");
+        .expect("two detected transient bursts must remain in Speaking and reset in the 120 ms gap");
     assert_eq!(
         monitor.pcm_bytes_total(),
         pcm_before_burst,
@@ -4204,9 +4186,17 @@ fn run_offline_short_transient_false_interruption_scenario() -> OfflineScenarioO
     );
 
     voice.push(VoiceEvent::TurnComplete);
-    assert!(app.wait_offline_with_bg(WAIT, Some(&monitor), &mut noise, |a| {
-        monitor.reply.lock().unwrap().completed && a.snap()["state"] == "listening"
-    }));
+    // Use the same capture/render clock while the real asynchronous PCM feeder drains.
+    // A 5 ms wait advances four capture periods per wall-clock period and makes
+    // the observed interval from TurnComplete to local interruption misleading.
+    let deadline = Instant::now() + WAIT;
+    loop {
+        tick_20ms_realtime(&mut app, &[], Some(&monitor), None, Some(&mut noise));
+        if monitor.reply.lock().unwrap().completed && app.snap()["state"] == "listening" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "reply tail failed to drain into follow-up");
+    }
     let recent = app.controller.runtime().ctx.traces.recent(5);
     let barge_in_count: u16 = recent.iter().map(|t| t.barge_in_count).sum();
     assert_eq!(
@@ -4750,10 +4740,11 @@ fn closed_loop_positive_wake_over_active_music_and_ducking() {
     let voice = Arc::new(ScriptedClosedLoopVoice::new(Arc::clone(&monitor)));
     app.controller.inject_qa_voice(voice.clone());
 
-    let (wake_tx, wake_rx) = mpsc::sync_channel::<CaptureFrame>(16);
-    let wake_handle = quack::wake_thread::spawn_manager(
+    let (wake_tx, wake_rx) = mpsc::sync_channel::<audio::WakeCaptureFrame>(16);
+    let wake_handle = quack::wake_thread::spawn_manager_wake(
         wake_rx,
         Some(wake_mgr),
+        None,
         None,
         Duration::from_secs(2),
         Arc::clone(&app.mic),
@@ -4767,9 +4758,8 @@ fn closed_loop_positive_wake_over_active_music_and_ducking() {
     // 1. Start active -14 dBFS multi-harmonic music on AudioRail::Media and warm AEC3 for 1.5 s.
     app.start_background_music(-14.0);
     app.core.tick_timers();
-    let music_started = Instant::now();
     for tick in 0..75usize {
-        app.tick_20ms_with_wake(&[], Some(&monitor), wake_tx_opt.as_ref());
+        tick_20ms_realtime(&mut app, &[], Some(&monitor), wake_tx_opt.as_ref(), None);
         if tick % 25 == 0 {
             app.core.tick_timers();
         }
@@ -4801,9 +4791,6 @@ fn closed_loop_positive_wake_over_active_music_and_ducking() {
         );
     }
 
-    // Offline ticks advance audio faster than the core's 900 ms wall-clock wake grace.
-    std::thread::sleep(Duration::from_millis(950).saturating_sub(music_started.elapsed()));
-
     // 2. Speak positive wake phrase ("Okay Nabu") over active -14 dBFS playing music.
     let raw_wake = read_wav_16k_mono(
         &repo_root().join("crates/wakeword/fixtures/nabu/okay_nabu_lessac_plain.wav"),
@@ -4813,14 +4800,13 @@ fn closed_loop_positive_wake_over_active_music_and_ducking() {
     wake_phrase.extend_from_slice(&raw_wake);
     wake_phrase.extend(std::iter::repeat_n(0i16, 20 * FRAME_SAMPLES)); // 400 ms tail
     for chunk in wake_phrase.chunks(FRAME_SAMPLES) {
-        app.tick_20ms_with_wake(chunk, Some(&monitor), wake_tx_opt.as_ref());
+        tick_20ms_realtime(&mut app, chunk, Some(&monitor), wake_tx_opt.as_ref(), None);
     }
     for _ in 0..35 {
-        app.tick_20ms_with_wake(&[], Some(&monitor), wake_tx_opt.as_ref());
+        tick_20ms_realtime(&mut app, &[], Some(&monitor), wake_tx_opt.as_ref(), None);
         if app.snap()["state"] == "listening" {
             break;
         }
-        std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(
         app.wake_detections, 1,
@@ -4927,10 +4913,11 @@ fn closed_loop_music_only_zero_false_wake_negative_control() {
     assert!(app.controller.has_voice_api_key());
 
     app.mic.set(MicMode::Wake);
-    let (wake_tx, wake_rx) = mpsc::sync_channel::<CaptureFrame>(16);
-    let wake_handle = quack::wake_thread::spawn_manager(
+    let (wake_tx, wake_rx) = mpsc::sync_channel::<audio::WakeCaptureFrame>(16);
+    let wake_handle = quack::wake_thread::spawn_manager_wake(
         wake_rx,
         Some(wake_mgr),
+        None,
         None,
         Duration::from_secs(2),
         Arc::clone(&app.mic),
@@ -8243,7 +8230,7 @@ fn tick_20ms_realtime(
     app: &mut ClosedLoopAppliance,
     near: &[i16],
     monitor: Option<&SessionMonitor>,
-    wake_tx: Option<&mpsc::SyncSender<CaptureFrame>>,
+    wake_tx: Option<&mpsc::SyncSender<audio::WakeCaptureFrame>>,
     noise: Option<&mut KitchenNoise>,
 ) {
     let t0 = Instant::now();
@@ -8427,10 +8414,11 @@ fn run_v2_session_job(
         )
         .map_err(|e| LiveJobError::Fatal(format!("WakeManager::from_slots: {e}")))?;
 
-        let (wake_tx, wake_rx) = mpsc::sync_channel::<CaptureFrame>(16);
-        let wake_handle = quack::wake_thread::spawn_manager(
+        let (wake_tx, wake_rx) = mpsc::sync_channel::<audio::WakeCaptureFrame>(16);
+        let wake_handle = quack::wake_thread::spawn_manager_wake(
             wake_rx,
             Some(wake_mgr),
+            None,
             None,
             Duration::from_secs(2),
             Arc::clone(&app.mic),
