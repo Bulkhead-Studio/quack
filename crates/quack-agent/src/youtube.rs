@@ -2865,7 +2865,7 @@ impl YouTubeService {
             }
         }
 
-        log::warn!("YouTube Innertube up-next returned no playable suggestions; falling back to last_results");
+        tracing::warn!(video_id = vid, "YouTube Innertube up-next returned no playable suggestions; falling back to last_results");
         let results = self.last_results.lock().unwrap().clone();
         let mut seen = excluded;
         results
