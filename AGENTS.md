@@ -13,10 +13,13 @@ Code, Rust types, tests, `brand/tokens.json`, `os/boards/*`, and `tools/check-in
 ./tools/check-docs.sh && ./tools/check-spdx.sh && ./tools/check-private.sh
 ./tools/quack-cargo.sh cargo test --locked -p quack-agent
 ./tools/quack-cargo.sh cargo test --locked -p quack --lib --no-default-features --features fbdev,gpu,qa,webrtc-system
+python3 tools/quack-eval.py --scope <os|voice|spatial|media|ui|all> --json
+quackctl traces --last 10 --json   # inspect TurnTrace / --export-eval
 ```
 
 ## Rules Automated Checks Cannot Catch
 
 - Keep automated QA strictly `0 dB` silent (`--allow-speaker-audio` is human opt-in only, blocked `20:00–09:00`).
 - Ship regression tests for behavior changes and inspect Landscape (`1280×800`) + Portrait (`800×1280`) visual output for UI edits.
+- Treat observability as part of done: ship zero-PII `log::kv` events (`event="..."`), `TurnTrace`/`device.diagnostics` telemetry, and `tools/quack-eval.py` scorecards with behavior changes, and use real logs, traces, and evals to validate and debug.
 - Keep commits English-only with zero private data (`ha.example`, `192.0.2.x` only); never merge/rebase upstream `m0s4ik/home-companion`.
