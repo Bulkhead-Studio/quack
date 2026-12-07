@@ -960,103 +960,48 @@ export component ShellVoiceBar inherits Rectangle {
     in property <string> title;
     in property <string> detail;
     in property <string> undo-label;
-    in property <string> stop-label: "Stop";
-    in property <string> false-wake-label: "False wake";
-    in property <bool> false-wake-shown;
-    in property <string> voice-phase: "listening";
     in property <bool> undoable;
     in property <bool> dismissible;
-    in property <bool> listening;
-    in property <bool> still: Feedback.reduced-motion;
     in property <bool> compact;
-    in property <bool> active-turn;
-    in property <bool> show-mic: !root.undoable && !root.active-turn;
-    in property <[float]> wave;
+    in property <bool> show-mic: !root.undoable;
     callback speak();
     callback read();
     callback undo();
     callback close();
-    callback stop-clicked();
-    callback false-wake-clicked();
-    background: root.active-turn
-        ? (root.voice-phase == "thinking" ? Theme.butter : root.voice-phase == "speaking" ? Theme.orange : Theme.sky)
-        : Theme.orange;
-    animate background { duration: (root.still || Theme.is-night) ? 0ms : 160ms; easing: ease-out; }
+    background: Theme.orange;
     border-radius: root.compact ? 0px : Grid.card-radius;
     property <length> circle-size: root.compact ? 48px : 60px;
-    property <bool> show-wave: root.active-turn && !root.undoable;
-    property <bool> wave-frozen: root.still || Theme.is-night;
-    property <color> bar-ink: root.active-turn
-        ? (root.voice-phase == "thinking" ? Theme.butter-ink : root.voice-phase == "speaking" ? Theme.orange-ink : Theme.sky-ink)
-        : Theme.orange-ink;
-    property <angle> beat: root.wave-frozen ? 0deg : animation-tick() / (root.voice-phase == "thinking" ? 1400ms : 900ms) * 360deg;
-    property <bool> show-trailing-stop: root.active-turn;
-    property <length> trailing-x: root.width - 18px - (root.dismissible ? 58px : 0px) - ((root.show-mic || root.show-trailing-stop) ? root.circle-size + 12px : 0px);
+    property <length> trailing-x: root.width - 18px - (root.dismissible ? 58px : 0px) - (root.show-mic ? root.circle-size + 12px : 0px);
     ShellKey {
         x: 18px; y: (root.height - self.height) / 2;
         width: root.circle-size; height: self.width; border-radius: self.width / 2;
         fill: #151515; ink: #fff9dc; glyph: QuackIcons.brand-duck;
         glyph-size: self.width * 0.64; name: "Voice";
-        activated => { if (root.active-turn) { root.read(); } else { root.speak(); } }
+        activated => { root.speak(); }
     }
     Rectangle {
         x: root.circle-size + 32px; y: 0px;
-        width: max(0px, root.trailing-x - self.x - (root.undoable ? 118px : root.false-wake-shown ? 156px : 14px)); height: root.height;
-        if !root.show-wave: VerticalLayout {
+        width: max(0px, root.trailing-x - self.x - (root.undoable ? 118px : 14px)); height: root.height;
+        VerticalLayout {
             x: 0px; width: parent.width; alignment: center; spacing: 1px;
-            Text { text: root.title; font-size: root.compact || root.detail != "" ? 24px : 34px; font-weight: 700; color: root.bar-ink; overflow: elide; }
-            if root.detail != "": Text { text: root.detail; font-size: 19px; color: root.bar-ink; overflow: elide; }
-        }
-        if root.show-wave: HorizontalLayout {
-            x: (parent.width - self.width) / 2; y: 0px;
-            width: min(360px, max(120px, parent.width - 12px)); height: parent.height;
-            alignment: center; spacing: 6px;
-            for i in 21: VerticalLayout {
-                alignment: center;
-                Rectangle {
-                    property <float> envelope: 0.22 + 0.78 * sin((i + 0.5) / 21 * 180deg);
-                    property <float> sample: !Theme.is-night && root.wave.length > 0
-                        ? clamp(root.wave[min(root.wave.length - 1, floor(i * root.wave.length / 21))], 0, 1) : 0;
-                    property <float> pulse: root.wave-frozen ? 0
-                        : abs(sin(root.beat + i * (root.voice-phase == "thinking" ? 15deg : 39deg)));
-                    width: 6px;
-                    height: max(5px, (root.height - 20px) * self.envelope * (0.14 + 0.34 * self.pulse + 0.52 * self.sample));
-                    border-radius: 3px; background: root.bar-ink;
-                }
-            }
+            Text { text: root.title; font-size: root.compact || root.detail != "" ? 24px : 34px; font-weight: 700; color: Theme.orange-ink; overflow: elide; }
+            if root.detail != "": Text { text: root.detail; font-size: 19px; color: Theme.orange-ink; overflow: elide; }
         }
         TouchArea {
             accessible-role: button;
-            accessible-label: root.active-turn ? "Voice bar" : root.title;
-            pointer-event(ev) => {
-                if (ev.kind == PointerEventKind.up) {
-                    let dy = self.mouse-y - self.pressed-y;
-                    if (root.active-turn && dy < -28px) { root.stop-clicked(); }
-                    else if (abs(self.mouse-x - self.pressed-x) < 18px) { root.read(); }
-                }
-            }
+            accessible-label: root.title;
+            clicked => { root.read(); }
         }
     }
     if root.undoable: ShellKey {
         x: root.trailing-x - self.width; y: (root.height - self.height) / 2;
         label: root.undo-label; fill: #25211e; ink: #fff9dc; activated => { root.undo(); }
     }
-    if root.false-wake-shown && !root.undoable: ShellKey {
-        x: root.trailing-x - self.width; y: (root.height - self.height) / 2;
-        label: root.false-wake-label; name: "False wake"; fill: #25211e; ink: #fff9dc;
-        activated => { root.false-wake-clicked(); }
-    }
     if root.show-mic: ShellKey {
         x: parent.width - self.width - 18px - (root.dismissible ? 60px : 0px);
         y: (root.height - self.height) / 2; width: root.circle-size; height: self.width;
         border-radius: self.width / 2; fill: #151515; ink: #fff9dc; glyph: Icons.microphone-32;
         name: "Microphone"; activated => { root.speak(); }
-    }
-    if root.show-trailing-stop: ShellKey {
-        x: parent.width - self.width - 18px - (root.dismissible ? 60px : 0px);
-        y: (parent.height - self.height) / 2; width: root.circle-size; height: self.width;
-        border-radius: self.width / 2; fill: #151515; ink: #fff9dc; glyph: QuackIcons.stop-square;
-        name: root.stop-label; activated => { root.stop-clicked(); }
     }
     if root.dismissible: ShellKey {
         x: parent.width - self.width - 16px; y: (root.height - self.height) / 2;

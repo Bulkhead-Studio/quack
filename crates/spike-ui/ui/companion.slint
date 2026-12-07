@@ -1170,12 +1170,14 @@ export component CompanionWindow inherits Window {
     // What the desk shows when nothing takes it over.
     property <bool> noticing: root.notice-shown && !root.conversation && !root.ringing && !root.starting;
     property <bool> desk: !root.ringing && !root.starting && !root.noticing;
-    property <bool> live-thread-visible: root.voice-thread-open && root.conversation && root.desk && root.state != "error";
+    property <bool> live-thread-visible: (root.voice-thread-open || root.auto-full-voice)
+        && root.conversation && root.desk && root.state != "error" && !root.voice-turn-suppressed;
     property <bool> voice-error-suppressed: root.state == "error" && root.voice-error-dismissed;
     property <bool> voice-turn-suppressed: root.state != "error" && root.voice-dismissed;
     property <bool> voice-surface-active: (root.conversation && !root.voice-error-suppressed && !root.voice-turn-suppressed) || root.live-thread-visible;
     private property <string> last-voice-phase: "listening";
-    property <bool> voice-bar-visible: (!root.integrated-voice || root.state == "error") && root.conversation && root.desk && !root.live-thread-visible && !root.voice-error-suppressed && !root.voice-turn-suppressed;
+    property <bool> voice-bar-visible: !root.live-thread-visible && root.conversation && root.desk
+        && !root.voice-error-suppressed && !root.voice-turn-suppressed;
     property <length> voice-bar-target-height: 112px;
     property <length> volume-hud-inset: volume-hud.inset-height;
     property <length> voice-bar-height: voice-bar.inset-height;
@@ -1214,24 +1216,29 @@ export component CompanionWindow inherits Window {
         }
     }
     property <bool> sleep-clock: root.quack-focus-mode == "sleep";
-    property <bool> integrated-voice: root.norm-page == "home" && !root.standby && !CasaBridge.visible && !root.mirroring
+    // Home tiles or Full Screen Clock (uncovered by overlays/apps/sleep-clock):
+    // active voice takes Full Voice Display automatically; all other surfaces use the 112px top bar.
+    property <bool> home-voice-surface: root.norm-page == "home" && !CasaBridge.visible && !root.mirroring
         && root.sounds-title == "" && !root.quack-screensaver-active && !root.quack-canvas-active
         && !root.has-back-overlay && !root.control-open && !root.sleep-clock;
+    property <bool> home-receipt-surface: root.home-voice-surface && !root.standby;
+    property <bool> auto-full-voice: root.home-voice-surface && root.conversation && root.desk
+        && root.state != "error" && !root.voice-turn-suppressed
+        && !root.ask-shown && !root.ask-done && !(root.done-shown && root.done-popup) && !root.wake-enroll-open;
     property <bool> full-voice: root.live-thread-visible
         && !root.voice-turn-suppressed
         && !root.ask-shown && !root.ask-done && !(root.done-shown && root.done-popup) && !root.wake-enroll-open;
     property <float> voice-reveal: root.full-voice ? 1 : 0;
     animate voice-reveal { duration: root.quiet-motion ? 0ms : Motion.page-push-ms; easing: ease-out; }
     property <bool> show-home-receipt: !root.receipt-hidden && !root.voice-turn-suppressed && root.voice-tool-text != "" && !root.conversation;
-    property <bool> show-home-active-undo: root.integrated-voice && root.conversation && root.desk && !root.voice-turn-suppressed && !root.live-thread-visible && root.voice-tool-text != "" && root.voice-tool-undo-shown;
     property <bool> receipt-hidden;
     changed voice-tool-text => { root.receipt-hidden = false; }
     Timer {
-        running: root.show-home-receipt && root.integrated-voice && !root.conversation;
+        running: root.show-home-receipt && root.home-receipt-surface && !root.conversation;
         interval: 6s;
         triggered => { root.receipt-hidden = true; }
     }
-    property <string> home-voice-title: (root.show-home-receipt || root.show-home-active-undo) ? root.voice-tool-text
+    property <string> home-voice-title: root.show-home-receipt ? root.voice-tool-text
         : !root.quack-voice-configured ? root.localized("Set up voice", "Настроить голос", "הגדרת קול")
         : root.localized("Voice","Голос","קול");
     property <int> timer-count: root.quack-timer-rows.length + root.timer-rows.length;
@@ -1495,7 +1502,7 @@ export component CompanionWindow inherits Window {
         && root.norm-page != "timers"
         && root.norm-page != "youtube"
         && root.timer-glance-page-allowed;
-    property <bool> floating-voice-tool-visible: !root.integrated-voice && !root.voice-bar-visible
+    property <bool> floating-voice-tool-visible: !root.home-receipt-surface && !root.voice-bar-visible
         && !root.live-thread-visible
         && root.desk
         && !root.is-night
@@ -1548,7 +1555,8 @@ export component CompanionWindow inherits Window {
     out property <bool> qa-timer-glance-visible: root.timer-glance-visible;
     out property <bool> qa-voice-tool-pill-visible: root.floating-voice-tool-visible
         || (root.voice-bar-visible && root.voice-tool-text != "")
-        || (root.integrated-voice && root.desk && !root.voice-turn-suppressed && root.voice-tool-text != "" && (root.show-home-receipt || root.show-home-active-undo));
+        || (root.full-voice && root.voice-tool-text != "")
+        || (root.home-receipt-surface && root.desk && !root.voice-turn-suppressed && root.voice-tool-text != "" && root.show-home-receipt);
     out property <bool> qa-now-playing-mini-pill-visible: root.now-playing-mini-pill-visible;
     out property <string> qa-now-playing-mini-pill-text: root.now-playing-mini-pill-visible ? root.now-playing-mini-pill-text : "";
     property <bool> control-open-notified: false;
@@ -2367,20 +2375,12 @@ export component CompanionWindow inherits Window {
             width: home-view.usable; height: home-view.voice-h;
             opacity: home-view.tiles-alpha;
             title: root.home-voice-title;
-            voice-phase: root.last-voice-phase;
-            stop-label: root.t.stop;
-            false-wake-label: root.t.false-wake != "" ? root.t.false-wake : root.localized("False wake", "Ложное срабатывание", "זיהוי שווא");
-            false-wake-shown: root.integrated-voice && root.show-false-wake && root.desk && !root.voice-turn-suppressed && !root.live-thread-visible;
-            listening: root.state == "listening"; wave: root.wave; still: root.quiet-motion;
-            undo-label: root.t.undo; undoable: (root.show-home-receipt || root.show-home-active-undo) && root.voice-tool-undo-shown;
-            active-turn: root.integrated-voice && root.conversation && root.desk && root.state != "error" && !root.voice-turn-suppressed && !root.live-thread-visible;
+            undo-label: root.t.undo; undoable: root.show-home-receipt && root.voice-tool-undo-shown;
             dismissible: root.show-home-receipt;
             speak => { root.open-voice(); }
-            read => { if (root.conversation) { root.voice-thread-open = true; } else { root.open-voice(); } }
+            read => { root.open-voice(); }
             undo => { root.voice-tool-undo(); }
             close => { root.close-receipt(); }
-            stop-clicked => { root.dismiss-voice(); }
-            false-wake-clicked => { root.false-wake-clicked(); }
         }
         if home-view.tiles-alpha > 0.01: Rectangle {
             x: home-view.pad; y: parent.height - home-view.dock-h - 24px + 24px * home-view.tiles-ease; width: home-view.usable; height: home-view.dock-h;
@@ -6060,17 +6060,49 @@ export component CompanionWindow inherits Window {
         height: root.height - root.top-push-inset;
         y: root.top-push-inset + (1 - root.voice-reveal) * self.height;
         QuackLiveWave { phase: root.last-voice-phase; samples: root.wave; active: root.full-voice; still: root.quiet-motion; }
-        TouchArea { clicked => { root.voice-thread-open = false; } }
+        TouchArea { clicked => { if (!root.auto-full-voice) { root.voice-thread-open = false; } } }
         ShellKey {
             x: parent.width - 84px; y: 24px; width: 60px; height: 60px;
             name: root.t.stop; glyph: QuackIcons.stop-square;
             activated => { root.dismiss-voice(); }
         }
         if root.show-false-wake: ShellKey {
-            x: 24px; y: 24px; label: root.t.false-wake; activated => { root.false-wake-clicked(); }
+            x: 24px; y: 24px;
+            label: root.t.false-wake != "" ? root.t.false-wake : root.localized("False wake", "Ложное срабатывание", "זיהוי שווא");
+            name: "False wake";
+            activated => { root.false-wake-clicked(); }
         }
-        if root.voice-tool-undo-shown && root.voice-tool-text != "": ShellKey {
-            x: 24px; y: parent.height - 76px; label: root.t.undo; activated => { root.voice-tool-undo(); }
+        if root.voice-tool-text != "": HorizontalLayout {
+            x: 24px; y: parent.height - 76px;
+            width: min(parent.width - 48px, self.preferred-width);
+            height: 52px;
+            spacing: 10px;
+            Rectangle {
+                horizontal-stretch: 1;
+                min-width: 140px;
+                height: 52px;
+                border-radius: Grid.control-radius;
+                background: #25211e;
+                HorizontalLayout {
+                    padding-left: 16px; padding-right: 16px;
+                    Text {
+                        text: root.voice-tool-text;
+                        color: #fff9dc;
+                        font-size: 20px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+            }
+            if root.voice-tool-undo-shown: ShellKey {
+                height: 52px;
+                label: root.t.undo;
+                name: root.t.undo;
+                fill: #25211e;
+                ink: #fff9dc;
+                activated => { root.voice-tool-undo(); }
+            }
         }
     }
 

@@ -4182,15 +4182,16 @@ fn wave1_unified_top_push_inset_and_volume_drag_rescue() {
         Screen::get_qa_top_push_inset(w)
     );
 
-    // Home already owns a listening card. Volume takes only its own inset.
+    // Home and Full Screen Clock (standby) take Full Voice Display; Volume takes only its own 70px inset.
     Screen::set_state(w, "listening");
-    let _ = w.window().take_snapshot().expect("integrated Home snap");
+    let _ = w.window().take_snapshot().expect("home full-voice snap");
     assert_eq!(Screen::get_qa_top_push_inset(w), 70.0);
 
-    // Standby uses the docked top voice bar cleanly stacked under VolumeHud (64 + 112 = 176px).
     w.set_standby(true);
-    let _ = w.window().take_snapshot().expect("standby voice snap");
-    assert_eq!(Screen::get_qa_top_push_inset(w), 176.0);
+    let _ = w.window().take_snapshot().expect("standby full-voice snap");
+    assert_eq!(Screen::get_qa_top_push_inset(w), 70.0);
+
+    // Other apps use the docked 112px top voice bar cleanly stacked under VolumeHud (64 + 112 = 176px).
     Screen::set_page(w, "quack-settings");
     let _ = w.window().take_snapshot().expect("stacked snap");
     assert!(
@@ -4452,14 +4453,13 @@ fn render_bento_shell_reference_states() {
         capture("standby-volume-voice");
         Screen::set_clock_face(w, "night");
         let standby_night = capture("standby-night-volume-voice");
-        assert_eq!(w.get_qa_voice_bar_height(), 112.0);
-        assert_rgb(&standby_night, 2, 160, [30, 45, 53]);
+        assert_eq!(w.get_qa_voice_bar_height(), 0.0);
+        assert_rgb(&standby_night, 6, size.1 as usize - 6, [30, 45, 53]);
         Screen::set_clock_face(w, "flip");
         w.set_standby(false);
         let listening = capture("home-volume-voice");
         assert_eq!(w.get_qa_voice_bar_height(), 0.0);
-        assert_rgb(&listening, 40, size.1 as usize - 190, [99, 215, 239]);
-        assert_rgb(&listening, 8, size.1 as usize - 24, [36, 33, 30]);
+        assert_rgb(&listening, 6, size.1 as usize - 6, [99, 215, 239]);
         Screen::set_volume_shown(w, false);
         Screen::set_state(w, "home");
         w.set_standby(false);
@@ -4731,10 +4731,9 @@ fn wave_1d_home_tiles_clock_faces_and_live_voice_in_both_orientations() {
             ("speaking", [255, 129, 0]),
         ] {
             Screen::set_state(w, phase);
-            let home_stage = capture(&format!("{phase}-home-inplace"));
+            let home_stage = capture(&format!("{phase}-home-fullscreen"));
             assert_eq!(w.get_qa_voice_bar_height(), 0.0);
-            assert_rgb(&home_stage, 6, height as usize - 6, [36, 33, 30]);
-            assert_rgb(&home_stage, 40, height as usize - 190, color);
+            assert_rgb(&home_stage, 6, height as usize - 6, color);
         }
 
         Screen::set_clock_standby(w, true);
@@ -4744,14 +4743,13 @@ fn wave_1d_home_tiles_clock_faces_and_live_voice_in_both_orientations() {
             ("speaking", [255, 129, 0]),
         ] {
             Screen::set_state(w, phase);
-            let stage = capture(&format!("{phase}-standby-bar"));
-            assert_eq!(w.get_qa_voice_bar_height(), 112.0);
-            assert_rgb(&stage, 3, 106, color);
+            let stage = capture(&format!("{phase}-standby-fullscreen"));
+            assert_eq!(w.get_qa_voice_bar_height(), 0.0);
+            assert_rgb(&stage, 6, height as usize - 6, color);
         }
 
         Screen::set_clock_standby(w, false);
         Screen::set_state(w, "listening");
-        w.set_voice_thread_open(true);
         slint::platform::update_timers_and_animations();
         assert_rgb(&capture("listening-explicit-fullscreen"), 6, height as usize - 6, [99, 215, 239]);
         Screen::set_still(w, false);
@@ -5036,7 +5034,7 @@ fn home_voice_media_tile_and_flip_clock_morph_in_both_orientations() {
             "idle Home Voice bar must not draw static soundbars ({label})"
         );
 
-        // 2. Active voice on Home animates in-place without jumping full-screen, with Stop button.
+        // 2. Active voice on Home and Full Screen Clock takes Full Voice Display with Stop button.
         Screen::set_wave(w, &tapered_wave(55, 0.78));
         for (phase, color) in [
             ("listening", [99, 215, 239]),
@@ -5046,10 +5044,15 @@ fn home_voice_media_tile_and_flip_clock_morph_in_both_orientations() {
             Screen::set_state(w, phase);
             let active = capture(&format!("home-voice-{phase}"));
             assert_eq!(w.get_qa_voice_bar_height(), 0.0);
-            assert_rgb(&active, 6, height as usize - 6, [36, 33, 30]);
-            assert_rgb(&active, 40, height as usize - 190, color);
+            assert_rgb(&active, 6, height as usize - 6, color);
         }
+        Screen::set_clock_standby(w, true);
+        Screen::set_state(w, "listening");
+        let standby_active = capture("standby-voice-listening");
+        assert_eq!(w.get_qa_voice_bar_height(), 0.0);
+        assert_rgb(&standby_active, 6, height as usize - 6, [99, 215, 239]);
         tap_button("Stop");
+        Screen::set_clock_standby(w, false);
         Screen::set_state(w, "home");
 
         // 3. Dedicated Media tile solo (Music), solo (YouTube), and paired cleanly with 2 Timers.
@@ -5297,28 +5300,32 @@ fn home_inplace_voice_exposes_false_wake_and_live_undo_and_gates_media_controls(
         Screen::set_music(w, None);
         Screen::set_youtube_receiver_active(w, false);
 
-        // 1. False wake reachable in-place on Home during listening phase.
+        // 1. False wake reachable on Full Voice Display from Home during listening phase.
         w.set_voice_tool_pill("", true, false);
         Screen::set_state(w, "listening");
         w.set_false_wake_shown(true);
-        capture("home-voice-false-wake");
-        assert!(has_button("False wake"), "False wake missing on Home ({label})");
+        let fw_img = capture("home-voice-false-wake");
+        assert_eq!(w.get_qa_voice_bar_height(), 0.0);
+        assert_rgb(&fw_img, 6, height as usize - 6, [99, 215, 239]);
+        assert!(has_button("False wake"), "False wake missing on Full Voice Display ({label})");
         assert!(has_button("Stop"), "Stop missing alongside False wake ({label})");
         let fw_before = false_wakes.get();
         tap_button("False wake");
         assert_eq!(false_wakes.get(), fw_before + 1);
 
-        // 2. Active-turn Undo + receipt text reachable in-place on Home during speaking phase.
+        // 2. Active-turn Undo + action pill reachable on Full Voice Display during speaking phase.
         w.set_false_wake_shown(false);
         Screen::set_state(w, "speaking");
         w.set_voice_tool_pill("Kitchen light · On", true, true);
-        capture("home-voice-live-undo");
+        let undo_img = capture("home-voice-live-undo");
+        assert_eq!(w.get_qa_voice_bar_height(), 0.0);
+        assert_rgb(&undo_img, 6, height as usize - 6, [255, 129, 0]);
         assert!(
             w.get_qa_voice_tool_pill_visible(),
-            "qa_voice_tool_pill_visible must be true during live Home Undo ({label})"
+            "qa_voice_tool_pill_visible must be true during Full Voice Undo ({label})"
         );
-        assert!(has_button("Undo"), "Undo missing during active Home reply ({label})");
-        assert!(has_button("Stop"), "Stop missing alongside live Home Undo ({label})");
+        assert!(has_button("Undo"), "Undo missing during active Full Voice reply ({label})");
+        assert!(has_button("Stop"), "Stop missing alongside Full Voice Undo ({label})");
         let undo_before = undos.get();
         tap_button("Undo");
         assert_eq!(undos.get(), undo_before + 1);
