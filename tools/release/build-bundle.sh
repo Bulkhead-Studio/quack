@@ -99,7 +99,7 @@ elif PKG_CONFIG_LIBDIR=/usr/lib/aarch64-linux-gnu/pkgconfig pkg-config --exists 
     if ! command -v "$CC_VIDEO" >/dev/null 2>&1 && [ "$(uname -m)" = aarch64 ]; then
         CC_VIDEO=cc
     fi
-    "$CC_VIDEO" -O2 -Wall -Wextra -o "$OUT/quack-video-player.unstripped" \
+    "$CC_VIDEO" -O2 -Wall -Wextra -Werror -o "$OUT/quack-video-player.unstripped" \
         tools/video/quack-video-player.c -lmpv -lgbm -lEGL -lGLESv2 -ldrm -lpthread -lm
     $STRIP -o "$STAGE/opt/quack-video-player" "$OUT/quack-video-player.unstripped"
     rm -f "$OUT/quack-video-player.unstripped"

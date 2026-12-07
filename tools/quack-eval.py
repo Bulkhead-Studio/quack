@@ -1705,6 +1705,7 @@ REQUIRED_C1_GATE_IDS: tuple[str, ...] = (
     "c1-out-of-household-lang",
     "c1-naturalness-mos",
     "c1-timbre-fit",
+    "c1-conciseness",
     "c1-groundedness-hallucinations",
     "c1-tool-accuracy",
     "c1-premature-turn-complete",

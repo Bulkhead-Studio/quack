@@ -3080,22 +3080,30 @@ impl QuackApplianceController {
                                     tool.handle.abort();
                                 }
                             }
-                            // Sync any screen state / Screen Eyes updates BEFORE cancellation
-                            // settlement flushes staged sibling tool responses onto the wire.
-                            let delta = runtime.live_screen_context_delta();
-                            if delta != last_pushed_context
-                                && session.send_silent_context(&delta).await.is_ok()
+                            // Defer screen state / Screen Eyes updates across cancellation if a
+                            // Sound Pack lead-in or turn completion is pending so a `role: "user"`
+                            // visual update never arrives ahead of `sounds.play`'s 2–4 word lead-in.
+                            if pending_sound.is_none()
+                                && draining_sound.is_none()
+                                && !turn_complete_pending
                             {
-                                last_pushed_context = delta;
-                                pending_screen_sync = false;
+                                let delta = runtime.live_screen_context_delta();
+                                if delta != last_pushed_context
+                                    && session.send_silent_context(&delta).await.is_ok()
+                                {
+                                    last_pushed_context = delta;
+                                    pending_screen_sync = false;
+                                }
+                                maybe_push_non_personal_screen_eye(
+                                    &runtime,
+                                    &packs_dir_for_eyes,
+                                    session.as_ref(),
+                                    &mut last_pushed_visual_key,
+                                )
+                                .await;
+                            } else {
+                                pending_screen_sync = true;
                             }
-                            maybe_push_non_personal_screen_eye(
-                                &runtime,
-                                &packs_dir_for_eyes,
-                                session.as_ref(),
-                                &mut last_pushed_visual_key,
-                            )
-                            .await;
                             if let Err(err) = session.settle_tool_call_batch(&ids).await {
                                 log::warn!(
                                     event = "quack_voice_tool_cancel_settle_error",

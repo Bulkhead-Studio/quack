@@ -1277,3 +1277,220 @@ fn sounds_play_strips_take_subtitle_and_defers_screen_eye_until_after_leadin() {
         "post-lead-in silent context ({has_post_ctx}) and Screen Eyes ({has_post_eye}) must both arrive for visual follow-up Q&A; records={records:?}"
     );
 }
+
+#[test]
+fn sounds_play_sibling_tool_cancel_defers_screen_context_and_eye_until_after_leadin() {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+    use quack::core::{CoreEvent, UiEvent};
+    use quack_agent::state::{HomeEntity, SoundImage, SoundPackEntry, SoundTake};
+    use quack_agent::voice::VoiceSession;
+
+    #[derive(Debug, Clone)]
+    enum WireRecord {
+        SilentContext(String),
+        ScreenFrame(String),
+        ToolResponse { name: String },
+    }
+
+    struct RecordingVoiceSession {
+        events_tx: tokio::sync::mpsc::UnboundedSender<VoiceEvent>,
+        events_rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<VoiceEvent>>,
+        records: Mutex<Vec<WireRecord>>,
+        closed: std::sync::atomic::AtomicBool,
+    }
+    impl RecordingVoiceSession {
+        fn new() -> Self {
+            let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
+            Self {
+                events_tx,
+                events_rx: tokio::sync::Mutex::new(events_rx),
+                records: Mutex::new(Vec::new()),
+                closed: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+        fn push(&self, ev: VoiceEvent) {
+            let _ = self.events_tx.send(ev);
+        }
+        fn records(&self) -> Vec<WireRecord> {
+            self.records.lock().unwrap().clone()
+        }
+        fn closed(&self) -> bool {
+            self.closed.load(std::sync::atomic::Ordering::Acquire)
+        }
+    }
+    #[async_trait::async_trait]
+    impl VoiceSession for RecordingVoiceSession {
+        fn backend_name(&self) -> &'static str { "recording-e2e-cancel" }
+        async fn send_pcm16_16k(&self, _: &[u8]) -> Result<(), String> { Ok(()) }
+        async fn commit_audio(&self) -> Result<(), String> { Ok(()) }
+        async fn send_text(&self, _: &str) -> Result<(), String> { Ok(()) }
+        async fn send_silent_context(&self, text: &str) -> Result<(), String> {
+            self.records.lock().unwrap().push(WireRecord::SilentContext(text.to_string()));
+            Ok(())
+        }
+        async fn send_non_personal_screen_frame(&self, jpeg_bytes: &[u8], caption: &str) -> Result<(), String> {
+            assert!(jpeg_bytes.len() <= 65_536 && jpeg_bytes.starts_with(&[0xFF, 0xD8]));
+            self.records.lock().unwrap().push(WireRecord::ScreenFrame(caption.to_string()));
+            Ok(())
+        }
+        async fn send_tool_response(&self, _: &str, name: &str, _: Value) -> Result<(), String> {
+            self.records.lock().unwrap().push(WireRecord::ToolResponse { name: name.to_string() });
+            Ok(())
+        }
+        async fn interrupt(&self) -> Result<(), String> { Ok(()) }
+        async fn next_event(&self, timeout: Duration) -> Result<Option<VoiceEvent>, String> {
+            let mut rx = self.events_rx.lock().await;
+            Ok(tokio::time::timeout(timeout, rx.recv()).await.ok().flatten())
+        }
+        async fn close(&self) -> Result<(), String> {
+            self.closed.store(true, std::sync::atomic::Ordering::Release);
+            Ok(())
+        }
+    }
+
+    struct SlowHomeAdapter {
+        inner: MockHomeAdapter,
+        entered: std::sync::atomic::AtomicBool,
+        release_rx: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+    impl HomeAdapter for SlowHomeAdapter {
+        fn list_entities(&self) -> Vec<HomeEntity> { self.inner.list_entities() }
+        fn get_entity(&self, id: &str) -> Option<HomeEntity> { self.inner.get_entity(id) }
+        fn set_entity(&self, entity_id: &str, action: &str, params: &Value) -> Result<HomeEntity, String> {
+            self.entered.store(true, std::sync::atomic::Ordering::Release);
+            let _ = self.release_rx.lock().unwrap().recv_timeout(Duration::from_secs(2));
+            self.inner.set_entity(entity_id, action, params)
+        }
+        fn activate_scene(&self, scene_id: &str) -> Result<HomeEntity, String> {
+            self.inner.activate_scene(scene_id)
+        }
+    }
+
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let home = Arc::new(SlowHomeAdapter {
+        inner: MockHomeAdapter::sample_household(),
+        entered: std::sync::atomic::AtomicBool::new(false),
+        release_rx: std::sync::Mutex::new(release_rx),
+    });
+    let mut app = Appliance::new_with_home(Some(home.clone()), "");
+    app.player.set_silent_tap(true, 48_000 * 8);
+    app.controller
+        .runtime()
+        .ctx
+        .safety
+        .lock()
+        .unwrap()
+        .allowed_ha_entities
+        .insert("light.living_room".into());
+
+    let pack_dir = app.controller.packs_dir().join("tractor");
+    std::fs::create_dir_all(&pack_dir).unwrap();
+    let visual = pack_dir.join("photo_1.jpg");
+    image::RgbImage::from_pixel(64, 48, image::Rgb([40, 140, 60])).save(&visual).unwrap();
+    let wav_path = pack_dir.join("take_1.wav");
+    {
+        let mut wave = hound::WavWriter::create(
+            &wav_path,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 48_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        ).unwrap();
+        for i in 0..24_000 {
+            wave.write_sample(if i % 80 < 40 { 16_000i16 } else { -16_000 }).unwrap();
+        }
+        wave.finalize().unwrap();
+    }
+    let mut take = SoundTake::new("tractor-take-1", wav_path.display().to_string());
+    take.labels = BTreeMap::from([("en".into(), "chugging tractor engine idling".into())]);
+    let mut img = SoundImage::new("tractor-img-1", visual.display().to_string());
+    img.variant_label = Some("John Deere".into());
+    img.provenance = Some("wikimedia".into());
+    app.controller.runtime().ctx.sounds.register_pack(SoundPackEntry {
+        id: "tractor".into(),
+        subject: "tractor".into(),
+        title: "Tractor".into(),
+        titles: BTreeMap::from([("en".into(), "Tractor".into())]),
+        category: Some("vehicles".into()),
+        tags: vec!["farm".into()],
+        qualifier: None,
+        generated: false,
+        pinned: true,
+        visual_path: visual.display().to_string(),
+        images: vec![img],
+        takes: vec![take],
+        focal: None,
+    });
+
+    let voice = Arc::new(RecordingVoiceSession::new());
+    app.controller.inject_qa_voice(voice.clone());
+    app.core_tx.send(CoreEvent::Ui(UiEvent::Talk)).unwrap();
+    assert!(app.wait(WAIT, |a| a.snap()["state"] == "listening"));
+    app.settle(Duration::from_millis(200));
+
+    voice.push(VoiceEvent::InputTranscriptComplete(Some("Play a tractor and turn on the lamp.".into())));
+    voice.push(tool("t-tractor", "sounds", json!({ "action": "play", "subject": "tractor" })));
+    voice.push(tool("t-home", "home_set", json!({ "entity_id": "light.living_room", "action": "on" })));
+
+    assert!(app.wait(WAIT, |a| {
+        home.entered.load(std::sync::atomic::Ordering::Acquire)
+            && a.controller.runtime().ctx.sounds.active().is_some()
+    }));
+    voice.push(VoiceEvent::ToolCallCancelled(vec!["t-home".into()]));
+
+    assert!(app.wait(WAIT, |_| {
+        voice.records().iter().any(|r| matches!(r, WireRecord::ToolResponse { name, .. } if name == "sounds"))
+    }));
+    let _ = release_tx.send(());
+
+    voice.push(VoiceEvent::OutputTranscript("Here's a tractor!".into()));
+    let lead_pcm = (0..2_400)
+        .flat_map(|i| (if i % 100 < 50 { 6_000i16 } else { -6_000 }).to_le_bytes())
+        .collect();
+    voice.push(VoiceEvent::AudioPcm24k(lead_pcm));
+    voice.push(VoiceEvent::TurnComplete);
+
+    assert!(
+        app.wait(WAIT, |a| {
+            a.snap()["sound_playing"] == true
+                && voice.records().iter().any(|r| {
+                    matches!(r, WireRecord::ScreenFrame(cap) if cap.contains("Tractor"))
+                })
+        }),
+        "expected deferred Screen Eyes after lead-in; records={:?}",
+        voice.records()
+    );
+
+    voice.push(tool("t-end", "conversation_end", json!({ "reason": "done" })));
+    assert!(app.wait(WAIT, |_| voice.closed()));
+
+    let records = voice.records();
+    let tool_idx = records
+        .iter()
+        .position(|r| matches!(r, WireRecord::ToolResponse { name, .. } if name == "sounds"))
+        .expect("sounds tool response index");
+    for (idx, rec) in records.iter().take(tool_idx).enumerate() {
+        match rec {
+            WireRecord::ScreenFrame(cap) => {
+                panic!("ScreenFrame leaked before sounds.play toolResponse at {idx}: {cap}");
+            }
+            WireRecord::SilentContext(txt) if txt.contains("Tractor") => {
+                panic!("Tractor SilentContext leaked before sounds.play toolResponse at {idx}: {txt}");
+            }
+            _ => {}
+        }
+    }
+    let has_post_ctx = records[tool_idx + 1..].iter().any(|r| {
+        matches!(r, WireRecord::SilentContext(txt) if txt.contains("sound=Tractor") && txt.contains("variant=John Deere"))
+    });
+    let has_post_eye = records[tool_idx + 1..].iter().any(|r| {
+        matches!(r, WireRecord::ScreenFrame(cap) if cap.contains("Sound Pack Tractor") && cap.contains("John Deere"))
+    });
+    assert!(
+        has_post_ctx && has_post_eye,
+        "post-lead-in silent context ({has_post_ctx}) and Screen Eyes ({has_post_eye}) missing after cancellation; records={records:?}"
+    );
+}

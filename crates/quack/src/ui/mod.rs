@@ -895,6 +895,7 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
         progress: f32,
         paused: bool,
     );
+    fn clear_youtube_frame(&self);
     fn on_youtube_video_clicked(&self, f: impl Fn(String) + 'static);
     fn on_youtube_category_changed(&self, f: impl Fn(String) + 'static);
     fn on_youtube_toggle_play(&self, f: impl Fn() + 'static);
@@ -3068,6 +3069,9 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_youtube_duration(self, duration.into());
                 $m::CompanionWindow::set_youtube_progress(self, progress.clamp(0.0, 1.0));
                 $m::CompanionWindow::set_youtube_paused(self, paused);
+            }
+            fn clear_youtube_frame(&self) {
+                $m::CompanionWindow::set_youtube_frame(self, Image::default());
             }
             fn set_youtube_playback_ext(
                 &self,

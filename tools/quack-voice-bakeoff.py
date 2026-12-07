@@ -101,6 +101,7 @@ GATE_MIN_LANG_MATCH = 0.98
 GATE_MAX_OUT_OF_HOUSEHOLD_LANG = 0
 GATE_MIN_MOS = 4.0
 GATE_MIN_TIMBRE = 4.0
+GATE_MIN_CONCISENESS = 3.5
 GATE_MAX_HALLUCINATIONS = 0
 GATE_MIN_TOOL_ACCURACY = 0.90
 GATE_MAX_PREMATURE_TURN_COMPLETE = 0
@@ -4071,6 +4072,17 @@ def evaluate_release_gates(
             artifacts=arts,
         ),
         GateResult(
+            id="c1-conciseness",
+            status=_status(conciseness_avg >= GATE_MIN_CONCISENESS, bool(spoken)),
+            duration_ms=elapsed_ms,
+            details=(
+                f"conciseness_avg={conciseness_avg:.2f} "
+                f"(threshold >= {GATE_MIN_CONCISENESS:.1f})"
+            ),
+            repro_cmd=repro_cmd,
+            artifacts=arts,
+        ),
+        GateResult(
             id="c1-groundedness-hallucinations",
             status=_status(
                 groundedness_hallucinations <= GATE_MAX_HALLUCINATIONS and not wrong_subject_turns, bool(scored_turns)
@@ -5025,6 +5037,11 @@ def run_self_test() -> dict[str, Any]:
     g_ttfa, m_ttfa = evaluate_release_gates([slow_turn])
     g_ttfa_map = {g.id: g.status for g in g_ttfa}
 
+    verbose_turn = _mk_turn("en_duck")
+    verbose_turn["judge"]["conciseness"] = 2.0
+    g_concise, m_concise = evaluate_release_gates([verbose_turn])
+    g_concise_map = {g.id: g.status for g in g_concise}
+
     promoted_ok = (
         g_tool_map.get("c1-tool-accuracy") == "fail"
         and not m_tool["all_gates_passed"]
@@ -5036,6 +5053,8 @@ def run_self_test() -> dict[str, Any]:
         and not m_trunc["all_gates_passed"]
         and g_ttfa_map.get("c1-ttfa-avg") == "fail"
         and not m_ttfa["all_gates_passed"]
+        and g_concise_map.get("c1-conciseness") == "fail"
+        and not m_concise["all_gates_passed"]
     )
     gate_sub.append(
         {
@@ -5046,7 +5065,8 @@ def run_self_test() -> dict[str, Any]:
                 f"premature={g_prem_map.get('c1-premature-turn-complete')}, "
                 f"clip={g_clip_map.get('c1-audio-clipping')}, "
                 f"trunc={g_trunc_map.get('c1-audio-truncation')}, "
-                f"ttfa={g_ttfa_map.get('c1-ttfa-avg')}"
+                f"ttfa={g_ttfa_map.get('c1-ttfa-avg')}, "
+                f"concise={g_concise_map.get('c1-conciseness')}"
             ),
         }
     )

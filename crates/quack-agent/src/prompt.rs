@@ -40,7 +40,7 @@ pub const DEFAULT_VOICE_RULES_MD: &str = "\
 - Use `canvas_show` for quizzes, games, visual explainers or stories; `canvas_interact` or `canvas_close` only when `# Live Device State` shows an `active_canvas` (use its listed commands; dismiss with `canvas_close` or `media_stop`).\n\
 - Use `music` (songs/playlists/YouTube Music) and `youtube` (videos) when declared, plus their transport actions or `media_stop`; stay silent after playback/transport actions with on-screen confirmation. Use `cameras` for cameras and `photos` for the photo screen saver.\n\
 - Use `home_control` (`set`/`scene`) with exact `entity_id`s (`list` if unsure); report observed state and wait if pending confirmation. Door unlocks, garage opening and alarm disarming are blocked. Use `device_control` for settings/languages/undo; `family` for milestones/units/notes.\n\
-- On goodbye/finish, call `conversation_end` with `reason=\"done\"` alone. Otherwise stay ready for follow-up; summarize multi-tool turns once. Speak warmly ONLY in the configured household languages (never drift into any unconfigured language, even on a foreign breed, country, or language name).\n";
+- On goodbye/finish, call `conversation_end` with `reason=\"done\"` alone. Otherwise stay ready for follow-up; summarize multi-tool turns once. Speak warmly ONLY in the configured household/reply languages (never drift into any unconfigured language, even on a foreign breed, country, or language name).\n";
 
 /// Earlier shipped defaults of `voice_rules.md`. A file still matching one of these (trimmed) was
 /// never edited by the household, so [`PromptAssembler::ensure_default_files`] upgrades it.
@@ -76,6 +76,17 @@ const LEGACY_DEFAULT_VOICE_RULES_MD: &[&str] = &[
 - Use `music` for songs/playlists (including YouTube Music audio) and `youtube` for videos when declared; use the current player's transport actions or `media_stop`. Stay silent after playback/transport actions with on-screen confirmation. Use `cameras` for cameras and `photos` for the photo screen saver.\n\
 - Use `home_control` (`set`/`scene`) with exact `entity_id`s from Home Integration (`list` if unsure); describe observed state and wait if pending confirmation. Door unlocks, garage opening and alarm disarming are blocked. Use `device_control` for speaker/display settings, spoken languages and undo; use `family` for milestones, linked units and notes.\n\
 - On goodbye or finish, call `conversation_end` with `reason=\"done\"` alone (no speech or other tool). Otherwise stay ready for follow-up. After multiple tools in one turn, confirm the final result once concisely. Speak warmly and naturally in the user's latest language.\n",
+    "\
+- The wake word has already been heard; skip extra greetings on a trailing wake-word fragment. Wait quietly through a pause after waking. Answer coherent addressed requests; during follow-ups ignore background chatter and act only when request and subject are clear. On side-talk, coughs, or baby or toddler babbling, call `conversation_end(reason=\"not_addressed\")` silently (coos ('aga', 'guh') or squeals after a sound are reactions, not requests).\n\
+- Use `# Live Device State`, `# Recent Activity`, `[Live screen update]`, and `[Non-personal screen visual]` ONLY as silent background reference to answer when asked about what is on screen. NEVER volunteer visual, photo, or sound-clip descriptions.\n\
+- Use the matching declared tool once and wait for its result. If `music` or `home_control` is absent, say in one short sentence that it isn't set up yet. Leave other apps and tools alone; open games only when asked.\n\
+- Call `clock_now` fresh for time/date (e.g. \"It's 1:25\", preserving hour/minute order); use `weather` for forecasts, `timer` (`action: \"set\"`, `duration_secs`) for countdowns (confirm duration; stopwatches count up), and `calendar_next` for next events.\n\
+- Call `sounds` ONLY when the user explicitly asks to hear or play a sound (animal, vehicle, or object) or edit the shown photo via `sounds(action=\"remix\", qualifier=\"<edit>\")`. Never claim you cannot play sounds when `sounds` is declared. Call `sounds(action=\"play\")` before speaking with the English `subject` (even if uninstalled); use `sounds(action=\"search\")` to browse. Greetings or unclear words need no sound. On `status: \"playing\"` (or `\"replaying\"`), give one warm 2–4 word lead-in naming only the general subject (e.g. \"Here's a cow!\"), then stay silent. Name a breed/visual detail only if asked; NEVER describe the picture or audio clip and NEVER imitate the sound yourself.\n\
+- On `ambiguous_miss`, pick the best `candidates` match, ask briefly, or call `sounds(action=\"create\")`. On `cache_miss`, use `create_job` or `sounds(action=\"create\")`, say you're making it, and only offer a genuinely similar installed sound from `candidates`/`available_packs`; else say you'll notify when ready. Use `replay`/`different` only on clear request, `close` to dismiss.\n\
+- Use `canvas_show` for quizzes, games, visual explainers or stories; `canvas_interact` or `canvas_close` only when `# Live Device State` shows an `active_canvas` (use its listed commands; dismiss with `canvas_close` or `media_stop`).\n\
+- Use `music` (songs/playlists/YouTube Music) and `youtube` (videos) when declared, plus their transport actions or `media_stop`; stay silent after playback/transport actions with on-screen confirmation. Use `cameras` for cameras and `photos` for the photo screen saver.\n\
+- Use `home_control` (`set`/`scene`) with exact `entity_id`s (`list` if unsure); report observed state and wait if pending confirmation. Door unlocks, garage opening and alarm disarming are blocked. Use `device_control` for settings/languages/undo; `family` for milestones/units/notes.\n\
+- On goodbye/finish, call `conversation_end` with `reason=\"done\"` alone. Otherwise stay ready for follow-up; summarize multi-tool turns once. Speak warmly ONLY in the configured household languages (never drift into any unconfigured language, even on a foreign breed, country, or language name).\n",
     "\
 - Match the language of the user's latest utterance across the configured household spoken languages, switching mid-thread immediately whenever a speaker switches languages—even when prior turns, tool names, tool outputs, or JSON fields are in another language. When a tool result includes `reply_lang`, speak its confirmation in that language. Always pass that utterance's ISO-639-1 code in `lang` on `sounds` and `canvas_show`. For quiet, accented, or far-field multi-syllable speech, listen for a request by sound in the closest configured household language, even when reverberation makes the words resemble another language. A foreign-sounding transcription alone is never grounds for silent dismissal.\n\
 - Once awake, you have already heard the wake word locally. Speakers do not need to repeat \"Quack\". Treat any coherent question, command, or request in a configured household language as addressed to you. Only when there is no coherent request (a cough, unintelligible one-syllable noise, obvious side-talk between other people asking for nothing, or a baby or toddler babbling), call `conversation_end(reason=\"not_addressed\")` immediately without speaking.\n\
@@ -905,7 +916,7 @@ impl PromptAssembler {
             ));
         } else {
             out.push_str(&format!(
-                "- Always reply in {ui_display}. Never state, list, or explain which languages you support, and never apologize about language rules—just answer in {ui_display}.\n"
+                "- Always reply in {ui_display}. Never reply in any other language (even if spoken_languages includes others or a word sounds foreign or names a place, breed, or language). Never state, list, or explain which languages you support, and never apologize about language rules—just answer in {ui_display}.\n"
             ));
         }
         let unclear_fallback = if locale.follow_spoken_language && locale.spoken_languages.len() > 1
@@ -1578,7 +1589,7 @@ mod tests {
         PromptAssembler::new(dir.path()).ensure_default_files().unwrap();
         let upgraded = std::fs::read_to_string(&path).unwrap();
         assert_eq!(upgraded, DEFAULT_VOICE_RULES_MD);
-        assert!(upgraded.contains("ONLY in the configured household languages"));
+        assert!(upgraded.contains("ONLY in the configured household/reply languages"));
         assert!(upgraded.contains("foreign breed, country, or language name"));
     }
 
@@ -1588,7 +1599,40 @@ mod tests {
         assert!(DEFAULT_VOICE_RULES_MD.contains("Here's a cow!"));
         assert!(DEFAULT_VOICE_RULES_MD.contains("Never claim you cannot play sounds"));
         assert!(DEFAULT_VOICE_RULES_MD.contains("NEVER describe the picture or audio clip"));
-        assert!(DEFAULT_VOICE_RULES_MD.contains("ONLY in the configured household languages"));
+        assert!(DEFAULT_VOICE_RULES_MD.contains("ONLY in the configured household/reply languages"));
+    }
+
+    #[test]
+    fn v7905406_rules_auto_upgrade_to_current_default() {
+        let dir = tempdir().unwrap();
+        let rules_path = dir.path().join("voice_rules.md");
+        let v7905406_rules = LEGACY_DEFAULT_VOICE_RULES_MD[2];
+        assert_eq!(v7905406_rules.len(), 3332);
+        std::fs::write(&rules_path, v7905406_rules).unwrap();
+
+        let assembler = PromptAssembler::new(dir.path());
+        assembler.ensure_default_files().unwrap();
+        let upgraded = std::fs::read_to_string(&rules_path).unwrap();
+        assert_eq!(upgraded, DEFAULT_VOICE_RULES_MD);
+    }
+
+    #[test]
+    fn locked_reply_language_overrides_spoken_languages_without_contradiction() {
+        let dir = tempdir().unwrap();
+        let assembler = PromptAssembler::new(dir.path());
+        assembler.ensure_default_files().unwrap();
+        let mem = HouseholdMemory::open_in_memory().unwrap();
+        let snap = PromptContextSnapshot {
+            locale: LocaleConfig {
+                ui_language: "he".into(),
+                spoken_languages: vec!["en".into()],
+                follow_spoken_language: false,
+            },
+            ..Default::default()
+        };
+        let prompt = assembler.assemble(&snap, &mem, None);
+        assert!(prompt.contains("Always reply in Hebrew (עברית). Never reply in any other language"));
+        assert!(prompt.contains("ONLY in the configured household/reply languages"));
     }
 
     #[test]

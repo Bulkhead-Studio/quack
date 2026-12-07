@@ -124,6 +124,7 @@ typedef struct {
     int wakeup_pipe[2];
     int sig_pipe[2];
     int apipe[2];
+    int audio_wake_pipe[2];
 
     /* Render backend state (owned by render_thread after startup check) */
     bool use_sw;
@@ -162,12 +163,15 @@ typedef struct {
     bool render_stop;
 
     pthread_mutex_t audio_lock;
+    pthread_cond_t audio_eof_cond;
     bool playing;
     bool paused;
     bool discard_audio;
     bool audio_eof;
+    bool audio_eof_drained;
     bool quitting;
     uint64_t audio_epoch;
+    uint64_t audio_pacer_polls;
     size_t audio_read_phase;
 
     pthread_mutex_t stdout_lock;
@@ -1263,6 +1267,35 @@ static bool video_audio_gate_ready(PlayerApp *app) {
     return should_release_initial_audio(audio_only, obs_vw, frames, elapsed);
 }
 
+static bool set_nonblocking(int fd);
+
+static void wake_audio_pacer(PlayerApp *app) {
+    if (app->audio_wake_pipe[1] >= 0) {
+        uint8_t b = 1;
+        ssize_t r = write(app->audio_wake_pipe[1], &b, 1);
+        (void)r;
+    }
+}
+
+static bool init_audio_sync(PlayerApp *app) {
+    app->audio_wake_pipe[0] = app->audio_wake_pipe[1] = -1;
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+    (void)pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    pthread_cond_init(&app->audio_eof_cond, &attr);
+    pthread_condattr_destroy(&attr);
+    return pipe2(app->audio_wake_pipe, O_CLOEXEC | O_NONBLOCK) == 0;
+}
+
+static void destroy_audio_sync(PlayerApp *app) {
+    if (app->audio_wake_pipe[0] >= 0) close(app->audio_wake_pipe[0]);
+    if (app->audio_wake_pipe[1] >= 0) close(app->audio_wake_pipe[1]);
+    app->audio_wake_pipe[0] = app->audio_wake_pipe[1] = -1;
+    pthread_cond_destroy(&app->audio_eof_cond);
+}
+
+static void *audio_pacer_thread(void *arg);
+
 #ifdef QUACK_VIDEO_PLAYER_TEST
 static void test_audio_prebuffer_and_alignment(void) {
     assert(AUDIO_BYTES_PER_SEC == 192000ULL);
@@ -1294,6 +1327,99 @@ static void test_audio_prebuffer_and_alignment(void) {
     used = buffer_audio_input(buffered, used, split_frame + 2, 5, &phase, true);
     assert(used == 4 && phase == 0);
     assert(memcmp(buffered, split_frame + 3, 4) == 0);
+
+    // Real thread test 1: 200 ms clip (< 250 ms prebuffer) stays buffered until EOF, then
+    // drains completely BEFORE audio_eof_cond wakes the main thread to emit EOS.
+    PlayerApp app;
+    memset(&app, 0, sizeof(app));
+    app.playing = true;
+    app.cli_audio_only = true;
+    int out_pipe[2] = { -1, -1 };
+    assert(pipe2(app.apipe, O_CLOEXEC | O_NONBLOCK) == 0);
+    assert(pipe2(out_pipe, O_CLOEXEC | O_NONBLOCK) == 0);
+    app.audio_fd = out_pipe[1];
+    pthread_mutex_init(&app.audio_lock, NULL);
+    pthread_mutex_init(&app.stats_lock, NULL);
+    assert(init_audio_sync(&app));
+    assert(pthread_create(&app.a_thr, NULL, audio_pacer_thread, &app) == 0);
+
+    const size_t short_clip_bytes = AUDIO_BYTES_PER_SEC * 200 / 1000;
+    uint8_t *short_pcm = calloc(1, short_clip_bytes);
+    assert(short_pcm != NULL);
+    for (size_t i = 0; i < short_clip_bytes; ++i) {
+        short_pcm[i] = (uint8_t)((i * 7 + 3) & 0xff);
+    }
+    size_t fed = 0;
+    while (fed < short_clip_bytes) {
+        ssize_t w = write(app.apipe[1], short_pcm + fed, short_clip_bytes - fed);
+        assert(w > 0);
+        fed += (size_t)w;
+    }
+    usleep(30000);
+    uint8_t probe = 0;
+    assert(read(out_pipe[0], &probe, 1) < 0 && errno == EAGAIN);
+
+    pthread_mutex_lock(&app.audio_lock);
+    app.playing = false;
+    app.audio_eof = true;
+    app.audio_eof_drained = false;
+    wake_audio_pacer(&app);
+    struct timespec until;
+    clock_gettime(CLOCK_MONOTONIC, &until);
+    until.tv_sec += 1;
+    while (!app.audio_eof_drained) {
+        assert(pthread_cond_timedwait(&app.audio_eof_cond, &app.audio_lock, &until) == 0);
+    }
+    pthread_mutex_unlock(&app.audio_lock);
+
+    uint8_t *got_pcm = calloc(1, short_clip_bytes);
+    assert(got_pcm != NULL);
+    size_t got = 0;
+    while (got < short_clip_bytes) {
+        ssize_t r = read(out_pipe[0], got_pcm + got, short_clip_bytes - got);
+        assert(r > 0);
+        got += (size_t)r;
+    }
+    assert(memcmp(short_pcm, got_pcm, short_clip_bytes) == 0);
+    free(short_pcm);
+    free(got_pcm);
+
+    pthread_mutex_lock(&app.audio_lock);
+    app.quitting = true;
+    wake_audio_pacer(&app);
+    pthread_mutex_unlock(&app.audio_lock);
+    close(app.apipe[1]);
+    pthread_join(app.a_thr, NULL);
+    close(app.apipe[0]);
+    close(out_pipe[0]);
+    close(out_pipe[1]);
+    destroy_audio_sync(&app);
+    pthread_mutex_destroy(&app.audio_lock);
+    pthread_mutex_destroy(&app.stats_lock);
+
+    // Real thread test 2: Idle video mode must block in poll(-1) with zero ~100 Hz wakeups.
+    PlayerApp idle_app;
+    memset(&idle_app, 0, sizeof(idle_app));
+    idle_app.discard_audio = true;
+    idle_app.audio_fd = -1;
+    assert(pipe2(idle_app.apipe, O_CLOEXEC | O_NONBLOCK) == 0);
+    pthread_mutex_init(&idle_app.audio_lock, NULL);
+    pthread_mutex_init(&idle_app.stats_lock, NULL);
+    assert(init_audio_sync(&idle_app));
+    assert(pthread_create(&idle_app.a_thr, NULL, audio_pacer_thread, &idle_app) == 0);
+    usleep(120000);
+    pthread_mutex_lock(&idle_app.audio_lock);
+    uint64_t polls = idle_app.audio_pacer_polls;
+    idle_app.quitting = true;
+    wake_audio_pacer(&idle_app);
+    pthread_mutex_unlock(&idle_app.audio_lock);
+    close(idle_app.apipe[1]);
+    pthread_join(idle_app.a_thr, NULL);
+    assert(polls <= 2);
+    close(idle_app.apipe[0]);
+    destroy_audio_sync(&idle_app);
+    pthread_mutex_destroy(&idle_app.audio_lock);
+    pthread_mutex_destroy(&idle_app.stats_lock);
 }
 #endif
 
@@ -1311,17 +1437,26 @@ static void *audio_pacer_thread(void *arg) {
     for (;;) {
         bool video_ready = paced || video_audio_gate_ready(app);
         pthread_mutex_lock(&app->audio_lock);
+        if (app->quitting) {
+            app->audio_eof_drained = true;
+            pthread_cond_broadcast(&app->audio_eof_cond);
+            pthread_mutex_unlock(&app->audio_lock);
+            break;
+        }
         if (epoch != app->audio_epoch) {
             epoch = app->audio_epoch;
             used = 0;
             paced = false;
         }
         bool keep = !app->quitting && !app->discard_audio && !app->paused;
-        bool release = keep && (app->playing || app->audio_eof);
+        bool eof_now = app->audio_eof;
+        bool release = keep && (app->playing || eof_now);
         ssize_t received = -1;
         if (!keep || used < AUDIO_PREBUFFER_BYTES) {
             received = read(app->apipe[0], input, sizeof(input));
             if (received == 0 || (received < 0 && errno != EAGAIN && errno != EINTR)) {
+                app->audio_eof_drained = true;
+                pthread_cond_broadcast(&app->audio_eof_cond);
                 pthread_mutex_unlock(&app->audio_lock);
                 break;
             }
@@ -1333,7 +1468,7 @@ static void *audio_pacer_thread(void *arg) {
 
         ssize_t sent = 0;
         int wait_fd = -1;
-        bool drained = app->audio_eof && received < 0;
+        bool drained = eof_now && received < 0;
         bool release_ready = paced || drained || video_ready;
         if (drained && used < AUDIO_FRAME_BYTES) used = 0;
         if (release && release_ready && audio_buffer_ready(used, paced, drained)) {
@@ -1358,12 +1493,19 @@ static void *audio_pacer_thread(void *arg) {
                 output_closed = true;
             }
         }
+        if (eof_now && !app->audio_eof_drained &&
+            (!keep || output_closed || (received < 0 && complete_audio_bytes(used) == 0))) {
+            app->audio_eof_drained = true;
+            pthread_cond_broadcast(&app->audio_eof_cond);
+        }
+        bool still_eof_draining = eof_now && release && keep && !output_closed &&
+            (complete_audio_bytes(used) > 0 || received > 0);
         pthread_mutex_unlock(&app->audio_lock);
 
         if (sent > 0) {
             bool priming = startup_left > 0;
             if (priming) startup_left -= (size_t)sent;
-            if (startup_left > 0) continue;
+            if (startup_left > 0 || still_eof_draining || eof_now) continue;
 
             // Keep the initial lead over MixBus by scheduling the next write one
             // slice later. Rebase after a stalled supplier instead of catching up.
@@ -1385,10 +1527,19 @@ static void *audio_pacer_thread(void *arg) {
             struct pollfd ready = { .fd = wait_fd, .events = POLLOUT };
             (void)poll(&ready, 1, 10);
         } else if (received <= 0) {
-            // Also observe flag changes when mpv has temporarily stopped writing.
-            struct pollfd ready = { .fd = used >= AUDIO_PREBUFFER_BYTES ? -1 : app->apipe[0],
-                                    .events = POLLIN };
-            (void)poll(&ready, 1, (used || !release_ready) ? 10 : -1);
+            if (still_eof_draining) continue;
+            struct pollfd ready[2] = {
+                { .fd = used >= AUDIO_PREBUFFER_BYTES ? -1 : app->apipe[0], .events = POLLIN },
+                { .fd = app->audio_wake_pipe[0], .events = POLLIN },
+            };
+            (void)poll(ready, 2, used ? 10 : -1);
+            if (ready[1].revents & POLLIN) {
+                uint8_t drain[64];
+                while (read(app->audio_wake_pipe[0], drain, sizeof(drain)) > 0) {}
+            }
+            pthread_mutex_lock(&app->audio_lock);
+            app->audio_pacer_polls++;
+            pthread_mutex_unlock(&app->audio_lock);
         }
     }
     return NULL;
@@ -1407,9 +1558,11 @@ static void set_audio_flags(PlayerApp *app, int playing, int paused, int discard
         if (discard) {
             app->audio_epoch++;
             app->audio_eof = false;
+            app->audio_eof_drained = false;
         }
         app->discard_audio = discard != 0;
     }
+    wake_audio_pacer(app);
     pthread_mutex_unlock(&app->audio_lock);
 }
 
@@ -1702,6 +1855,20 @@ static void process_mpv_events(PlayerApp *app) {
                 pthread_mutex_lock(&app->audio_lock);
                 app->playing = false;
                 app->audio_eof = true;
+                app->audio_eof_drained = false;
+                wake_audio_pacer(app);
+                struct timespec wait_until;
+                clock_gettime(CLOCK_MONOTONIC, &wait_until);
+                wait_until.tv_nsec += 500000000L;
+                if (wait_until.tv_nsec >= 1000000000L) {
+                    wait_until.tv_sec += 1;
+                    wait_until.tv_nsec -= 1000000000L;
+                }
+                while (!app->audio_eof_drained && !app->quitting) {
+                    if (pthread_cond_timedwait(&app->audio_eof_cond, &app->audio_lock, &wait_until) == ETIMEDOUT) {
+                        break;
+                    }
+                }
                 pthread_mutex_unlock(&app->audio_lock);
                 pthread_mutex_lock(&app->stdout_lock);
                 fputs("@yt {\"event\":\"eos\"}\n", stdout);
@@ -1879,7 +2046,8 @@ int main(int argc, char **argv) {
 
     if (pipe2(app.wakeup_pipe, O_CLOEXEC | O_NONBLOCK) != 0 ||
         pipe2(app.sig_pipe, O_CLOEXEC | O_NONBLOCK) != 0 ||
-        pipe2(app.apipe, O_CLOEXEC) != 0) {
+        pipe2(app.apipe, O_CLOEXEC) != 0 ||
+        !init_audio_sync(&app)) {
         fprintf(stderr, "quack-video-player: pipe2 failed: %s\n", strerror(errno));
         return 1;
     }
@@ -2084,6 +2252,7 @@ int main(int argc, char **argv) {
     set_audio_flags(&app, 0, 0, 1);
     pthread_mutex_lock(&app.audio_lock);
     app.quitting = true;
+    wake_audio_pacer(&app);
     pthread_mutex_unlock(&app.audio_lock);
 
     if (app.mpv) {
@@ -2131,6 +2300,7 @@ int main(int argc, char **argv) {
     if (app.audio_fd >= 0) close(app.audio_fd);
 
     free(app.video_sock);
+    destroy_audio_sync(&app);
     pthread_mutex_destroy(&app.slot_lock);
     pthread_mutex_destroy(&app.render_lock);
     pthread_cond_destroy(&app.render_cond);

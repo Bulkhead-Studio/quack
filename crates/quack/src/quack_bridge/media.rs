@@ -1632,6 +1632,7 @@ struct NativeYouTubeUiSync {
     last_ext_sig: Option<(i32, i32, bool, i32)>,
     last_meta_sig: Option<(Option<String>, bool, u64, u64)>,
     last_yt_playing: bool,
+    last_thumb_rev: u64,
 }
 
 thread_local! {
@@ -1711,7 +1712,7 @@ impl QuackUiDriver {
         #[cfg(not(feature = "qa"))]
         let qa_frame: Option<(Image, u32, u32)> = None;
 
-        let (frame, browse_rows, up_next_rows, ext_update, meta_changed, stopped_now) = NATIVE_YT_UI.with(|cell| {
+        let sync_out = NATIVE_YT_UI.with(|cell| {
             let mut st = cell.borrow_mut();
             let revs = (launch_rev, stop_rev);
             let (status, seek) = st
@@ -1759,23 +1760,35 @@ impl QuackUiDriver {
             let mut to_fetch = Vec::new();
             let thumb_rev = {
                 let mut cache = thumbs_arc.lock().unwrap();
-                for v in results.iter().chain(up_next.iter()) {
-                    if !is_valid_youtube_video_id(&v.video_id) || cache.contains(&v.video_id) {
+                let current_vid = yt_playing.then(|| pb.video_id.as_deref()).flatten();
+                for vid in current_vid
+                    .into_iter()
+                    .chain(results.iter().chain(up_next.iter()).map(|v| v.video_id.as_str()))
+                {
+                    if !is_valid_youtube_video_id(vid) || cache.contains(vid) {
                         continue;
                     }
                     #[cfg(feature = "qa")]
-                    if quack_agent::youtube::FixtureYouTubeProvider::is_fixture_video_id(&v.video_id) {
+                    if quack_agent::youtube::FixtureYouTubeProvider::is_fixture_video_id(vid) {
                         cache.insert_state(
-                            v.video_id.clone(),
-                            CachedThumbState::Ready(make_qa_youtube_thumb(&v.video_id)),
+                            vid.to_string(),
+                            CachedThumbState::Ready(make_qa_youtube_thumb(vid)),
                         );
                         continue;
                     }
-                    if cache.mark_pending(v.video_id.clone()) {
-                        to_fetch.push(v.video_id.clone());
+                    if cache.mark_pending(vid.to_string()) {
+                        to_fetch.push(vid.to_string());
                     }
                 }
                 cache.rev()
+            };
+            let fallback_thumb = if yt_playing && frame.is_none() {
+                pb.video_id.as_deref().and_then(|vid| {
+                    let img = thumbs_arc.lock().unwrap().get_image(vid);
+                    (img.size().width > 0).then_some(img)
+                })
+            } else {
+                None
             };
 
             for vid in to_fetch {
@@ -1836,21 +1849,43 @@ impl QuackUiDriver {
                 pb.position_secs,
                 pb.duration_secs,
             );
+            let video_id_changed = st
+                .last_meta_sig
+                .as_ref()
+                .is_some_and(|(id, ..)| id != &pb.video_id);
             let meta_changed = yt_playing && st.last_meta_sig.as_ref() != Some(&meta_sig);
+            let thumb_arrived =
+                frame.is_none() && fallback_thumb.is_some() && st.last_thumb_rev != thumb_rev;
             st.last_meta_sig = if yt_playing { Some(meta_sig) } else { None };
+            st.last_thumb_rev = thumb_rev;
 
             let stopped_now = !yt_playing && st.last_yt_playing;
             st.last_yt_playing = yt_playing || frame.is_some();
 
             (
                 frame,
+                fallback_thumb,
                 browse_rows,
                 up_next_rows,
                 ext_update,
                 meta_changed,
+                video_id_changed,
+                thumb_arrived,
                 stopped_now,
             )
         });
+
+        let (
+            frame,
+            fallback_thumb,
+            browse_rows,
+            up_next_rows,
+            ext_update,
+            meta_changed,
+            video_id_changed,
+            thumb_arrived,
+            stopped_now,
+        ) = sync_out;
 
         if let Some((rows, category)) = browse_rows {
             screen.set_youtube_browse(&rows, &category);
@@ -1884,10 +1919,13 @@ impl QuackUiDriver {
                 yt_progress,
                 yt_paused,
             );
-        } else if meta_changed {
+        } else if meta_changed || thumb_arrived {
+            if video_id_changed && fallback_thumb.is_none() {
+                screen.clear_youtube_frame();
+            }
             screen.set_youtube_playback(
                 true,
-                Image::default(),
+                fallback_thumb.unwrap_or_default(),
                 pb.title.as_deref().unwrap_or(""),
                 pb.channel.as_deref().unwrap_or(""),
                 &fmt_mmss(pb.position_secs),

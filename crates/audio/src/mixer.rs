@@ -111,6 +111,10 @@ enum Kind {
         gain_now: f32,
         /// Soft de-click fade-in armed on Media startup, flush reset, or starvation recovery.
         needs_fade_in: bool,
+        /// Smooth exact-boundary underrun decay (enabled on Media rail streams).
+        smooth_boundary_underrun: bool,
+        /// Final sample value emitted on the previous period for smooth exact-boundary starvation decay.
+        last_sample: f32,
     },
     Ambient(AmbientSynth),
     LoopClip {
@@ -519,6 +523,8 @@ impl MixBus {
                 started: false,
                 gain_now: 1.0,
                 needs_fade_in: rail == AudioRail::Media,
+                smooth_boundary_underrun: rail == AudioRail::Media,
+                last_sample: 0.0,
             },
             None,
         );
@@ -936,6 +942,8 @@ fn fill(
             shared,
             started,
             needs_fade_in,
+            smooth_boundary_underrun,
+            last_sample,
             ..
         } => {
             let mut b = lock(&shared.buf);
@@ -943,6 +951,7 @@ fn fill(
                 b.flushed = false;
                 *started = false;
                 *needs_fade_in = true;
+                *last_sample = 0.0;
             }
             if !*started {
                 if b.finished || b.data.len() >= min_start {
@@ -969,20 +978,33 @@ fn fill(
                 *needs_fade_in = false;
             }
             if is_starving {
-                // Taper mid-period starvation onset and re-arm fade-in for recovery.
+                // Taper starvation onset cleanly even when starvation hits on an exact period boundary.
                 if k > 0 {
                     let tail = k.min(128);
                     let start = k - tail;
                     for (i, s) in out[start..k].iter_mut().enumerate() {
                         *s *= (tail - 1 - i) as f32 / tail as f32;
                     }
+                    *last_sample = out[k - 1];
+                } else if *smooth_boundary_underrun && last_sample.abs() > 1.0 {
+                    let tail = want.min(128);
+                    for (i, s) in out[..tail].iter_mut().enumerate() {
+                        *s = *last_sample * (tail - 1 - i) as f32 / tail as f32;
+                    }
+                    *last_sample = 0.0;
                 }
                 *needs_fade_in = true;
                 *starved = true;
                 (want, false, true)
             } else if k < want {
+                *last_sample = 0.0;
                 (k, true, true)
             } else {
+                *last_sample = if b.finished && b.data.is_empty() {
+                    0.0
+                } else {
+                    out[k - 1]
+                };
                 (k, b.finished && b.data.is_empty(), true)
             }
         }
@@ -1719,6 +1741,42 @@ mod tests {
         assert!(
             max_step <= 120,
             "stream start, starvation taper, and recovery max step must be smooth, got {max_step}"
+        );
+    }
+
+    #[test]
+    fn media_stream_exact_period_underrun_avoids_hard_step_click() {
+        let m = MixBus::new(48_000, 1.0);
+        let id = m.next_id();
+        let sh = Arc::new(StreamShared::default());
+        m.add_stream_on_rail(id, sh.clone(), AudioRail::Media);
+
+        // Exact 3-period payload (3 * 960 = 2880 frames): period 3 drains the last sample without
+        // mid-period starvation, and period 4 starts with zero frames.
+        lock(&sh.buf).data.extend(std::iter::repeat_n(12_000.0, 2880));
+        let mut p1 = vec![0i16; 960];
+        let mut p2 = vec![0i16; 960];
+        let mut p3 = vec![0i16; 960];
+        let mut p4 = vec![0i16; 960];
+        assert!(!m.render(&mut p1, 1).starved);
+        assert!(!m.render(&mut p2, 1).starved);
+        assert!(!m.render(&mut p3, 1).starved);
+        assert!(m.render(&mut p4, 1).starved);
+        assert_eq!(p4[127], 0, "exact-boundary starvation must taper cleanly to 0");
+
+        lock(&sh.buf).data.extend(std::iter::repeat_n(12_000.0, 960));
+        let mut p5 = vec![0i16; 960];
+        assert!(!m.render(&mut p5, 1).starved);
+
+        let all: Vec<i16> = [p1, p2, p3, p4, p5].concat();
+        let max_step = all
+            .windows(2)
+            .map(|w| (w[0] as i32 - w[1] as i32).abs())
+            .max()
+            .unwrap();
+        assert!(
+            max_step <= 120,
+            "exact-boundary underrun and recovery max step must be smooth, got {max_step}"
         );
     }
 }

@@ -5229,3 +5229,131 @@ fn youtube_playing_preserves_16_9_aspect_in_portrait_and_landscape() {
     );
     w.set_youtube_playback(false, Image::default(), "", "", "00:00", "00:00", 0.0, false);
 }
+
+#[test]
+fn home_inplace_voice_exposes_false_wake_and_live_undo_and_gates_media_controls() {
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).expect("headless framebuffer");
+    let w = &prepared.screen;
+    let out = std::env::var_os("QUACK_UI_QA_OUT")
+        .or_else(|| std::env::var_os("QUACK_UI_QA_DIR"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| qa_output_dir(&repo_root()));
+    std::fs::create_dir_all(&out).unwrap();
+
+    Screen::set_still(w, true);
+    Screen::set_quack_voice_configured(w, true);
+    Screen::set_ha_configured(w, true);
+    Screen::set_weather(w, Some(("partlycloudy", "Partly cloudy", "22°")));
+    Screen::set_home_tiles(
+        w,
+        &[HomeTileView {
+            id: "light.kitchen".into(),
+            name: "Kitchen".into(),
+            kind: "light".into(),
+            available: true,
+            on: true,
+            ..Default::default()
+        }],
+    );
+
+    let false_wakes = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let undos = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    {
+        let c = std::rc::Rc::clone(&false_wakes);
+        Screen::on_false_wake_clicked(w, move || c.set(c.get() + 1));
+    }
+    {
+        let c = std::rc::Rc::clone(&undos);
+        Screen::on_voice_tool_undo(w, move || c.set(c.get() + 1));
+    }
+
+    let has_button = |label: &str| {
+        let (tree, _) = w.qa_ui_tree();
+        tree["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|el| el["label"] == label && el["role"] == "Button" && el["enabled"] != false)
+    };
+    let tap_button = |label: &str| {
+        let (x, y) = accessible_center(w, label, "Button");
+        lane_b_dispatch_tap(w.window(), x, y);
+    };
+
+    for (label, width, height) in [("landscape", 1280u32, 800u32), ("portrait", 800u32, 1280u32)] {
+        prepared
+            .fb_window()
+            .unwrap()
+            .set_size(slint::PhysicalSize::new(width, height));
+        let capture = |name: &str| {
+            slint::platform::update_timers_and_animations();
+            render_and_save_at_size(w, &out, &format!("fx-{label}-{name}.png"), (width, height))
+        };
+
+        Screen::set_page(w, "home");
+        Screen::set_clock_standby(w, false);
+        Screen::set_standby_debug_t(w, -1.0);
+        Screen::set_quack_timer_rows(w, &[]);
+        Screen::set_music(w, None);
+        Screen::set_youtube_receiver_active(w, false);
+
+        // 1. False wake reachable in-place on Home during listening phase.
+        w.set_voice_tool_pill("", true, false);
+        Screen::set_state(w, "listening");
+        w.set_false_wake_shown(true);
+        capture("home-voice-false-wake");
+        assert!(has_button("False wake"), "False wake missing on Home ({label})");
+        assert!(has_button("Stop"), "Stop missing alongside False wake ({label})");
+        let fw_before = false_wakes.get();
+        tap_button("False wake");
+        assert_eq!(false_wakes.get(), fw_before + 1);
+
+        // 2. Active-turn Undo + receipt text reachable in-place on Home during speaking phase.
+        w.set_false_wake_shown(false);
+        Screen::set_state(w, "speaking");
+        w.set_voice_tool_pill("Kitchen light · On", true, true);
+        capture("home-voice-live-undo");
+        assert!(
+            w.get_qa_voice_tool_pill_visible(),
+            "qa_voice_tool_pill_visible must be true during live Home Undo ({label})"
+        );
+        assert!(has_button("Undo"), "Undo missing during active Home reply ({label})");
+        assert!(has_button("Stop"), "Stop missing alongside live Home Undo ({label})");
+        let undo_before = undos.get();
+        tap_button("Undo");
+        assert_eq!(undos.get(), undo_before + 1);
+        w.set_voice_tool_pill("", true, false);
+        Screen::set_state(w, "home");
+
+        // 3. HomeMediaCard hides Pause/Next when music_control_target == "" and restores them on "airplay".
+        Screen::set_music(
+            w,
+            Some(&MusicView {
+                title: "Spotify Jam".into(),
+                artist: "Artist".into(),
+                source: "Spotify Connect".into(),
+                ..Default::default()
+            }),
+        );
+        w.set_music_control_target("".into());
+        capture("home-media-nocontrol");
+        assert!(!has_button("Pause media"), "Pause media must hide when target is empty ({label})");
+        assert!(!has_button("Next media"), "Next media must hide when target is empty ({label})");
+        assert!(has_button("Open media player"), "Open button must remain reachable ({label})");
+
+        w.set_music_control_target("airplay".into());
+        slint::platform::update_timers_and_animations();
+        assert!(has_button("Pause media"), "Pause media must appear for controllable target ({label})");
+        assert!(has_button("Next media"), "Next media must appear for controllable target ({label})");
+        Screen::set_music(w, None);
+    }
+
+    // 4. Clearing YouTube frame resets stale pixels even when the next video shares the same title.
+    let mut px = SharedPixelBuffer::<Rgba8Pixel>::new(32, 18);
+    px.make_mut_slice().fill(Rgba8Pixel { r: 220, g: 110, b: 40, a: 255 });
+    w.set_youtube_playback(true, Image::from_rgba8(px), "Same Title", "Channel A", "00:05", "01:00", 0.08, false);
+    assert_eq!(w.get_youtube_frame().size().width, 32);
+    Screen::clear_youtube_frame(w);
+    w.set_youtube_playback(true, Image::default(), "Same Title", "Channel B", "00:00", "01:00", 0.0, false);
+    assert_eq!(w.get_youtube_frame().size().width, 0);
+}

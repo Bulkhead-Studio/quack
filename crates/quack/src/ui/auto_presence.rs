@@ -207,6 +207,19 @@ impl Vcnl4200Classifier {
         self.wave_peak = None;
     }
 
+    fn feed_suppressed(&mut self, raw: u16) {
+        self.clear_excursion();
+        let Some(base) = self.baseline else {
+            self.baseline = Some(raw as f32);
+            return;
+        };
+        let delta = ((raw as f32) - base).max(0.0).round().min(u16::MAX as f32) as u16;
+        if delta < self.near_delta {
+            const BASELINE_ALPHA: f32 = 0.05;
+            self.baseline = Some(base + (raw as f32 - base) * BASELINE_ALPHA);
+        }
+    }
+
     pub fn feed(&mut self, raw: u16, now: Instant) -> Vcnl4200Event {
         let Some(base) = self.baseline else {
             self.baseline = Some(raw as f32);
@@ -459,17 +472,20 @@ impl AutoPresenceEngine {
             PresenceSignal::Vcnl4200Raw(raw) => {
                 if self.source_enabled(AutoPresenceSourceKind::Vcnl4200) && self.vcnl_active == Some(true)
                 {
-                    match self.classifier.feed(raw, ctx.now) {
-                        Vcnl4200Event::Idle => {
-                            self.vcnl_near = false;
-                        }
-                        Vcnl4200Event::Near { .. } => {
-                            self.vcnl_near = true;
-                            self.handle_near("vcnl4200", None, policy, ctx, &mut actions);
-                        }
-                        Vcnl4200Event::Wave { .. } => {
-                            self.vcnl_near = false;
-                            if self.wave_suppressed_until.is_none_or(|until| ctx.now >= until) {
+                    if self.wave_suppressed_until.is_some_and(|until| ctx.now < until) {
+                        self.classifier.feed_suppressed(raw);
+                        self.vcnl_near = false;
+                    } else {
+                        match self.classifier.feed(raw, ctx.now) {
+                            Vcnl4200Event::Idle => {
+                                self.vcnl_near = false;
+                            }
+                            Vcnl4200Event::Near { .. } => {
+                                self.vcnl_near = true;
+                                self.handle_near("vcnl4200", None, policy, ctx, &mut actions);
+                            }
+                            Vcnl4200Event::Wave { .. } => {
+                                self.vcnl_near = false;
                                 self.handle_wave("vcnl4200_wave", policy, ctx, &mut actions);
                             }
                         }
@@ -1519,5 +1535,40 @@ mod tests {
         ctx.now += Duration::from_millis(180);
         let clean_wave = engine.feed(PresenceSignal::Vcnl4200Raw(100), &policy, ctx);
         assert!(clean_wave.contains(&PresenceAction::ToggleMediaPause));
+
+        // (d) Boundary excursion inside touch suppression must never trigger on expiry, nor
+        // poison the classifier's 1.2 s wave cooldown against a real subsequent wave.
+        let mut eng_boundary = AutoPresenceEngine::new(t0);
+        eng_boundary.classifier_mut().set_baseline(100.0);
+        let mut bctx = base_ctx(t0);
+        bctx.media_playing = true;
+        let _ = eng_boundary.feed(PresenceSignal::UserActivity, &policy, bctx);
+        bctx.now = t0 + Duration::from_millis(1_250);
+        let _ = eng_boundary.feed(PresenceSignal::Vcnl4200Raw(460), &policy, bctx);
+        bctx.now = t0 + Duration::from_millis(1_500);
+        let at_expiry = eng_boundary.feed(PresenceSignal::Vcnl4200Raw(100), &policy, bctx);
+        assert!(
+            !at_expiry.contains(&PresenceAction::ToggleMediaPause),
+            "suppressed touch-window excursion must not emit ToggleMediaPause at expiry: {at_expiry:?}"
+        );
+
+        let mut eng_cooldown = AutoPresenceEngine::new(t0);
+        eng_cooldown.classifier_mut().set_baseline(100.0);
+        let mut cctx = base_ctx(t0);
+        cctx.media_playing = true;
+        let _ = eng_cooldown.feed(PresenceSignal::UserActivity, &policy, cctx);
+        cctx.now = t0 + Duration::from_millis(750);
+        let _ = eng_cooldown.feed(PresenceSignal::Vcnl4200Raw(460), &policy, cctx);
+        cctx.now = t0 + Duration::from_millis(1_000);
+        let suppressed_wave = eng_cooldown.feed(PresenceSignal::Vcnl4200Raw(100), &policy, cctx);
+        assert!(!suppressed_wave.contains(&PresenceAction::ToggleMediaPause));
+        cctx.now = t0 + Duration::from_millis(1_500);
+        let _ = eng_cooldown.feed(PresenceSignal::Vcnl4200Raw(460), &policy, cctx);
+        cctx.now = t0 + Duration::from_millis(1_750);
+        let real_post_touch = eng_cooldown.feed(PresenceSignal::Vcnl4200Raw(100), &policy, cctx);
+        assert!(
+            real_post_touch.contains(&PresenceAction::ToggleMediaPause),
+            "suppressed wave must not consume real post-touch wave cooldown: {real_post_touch:?}"
+        );
     }
 }

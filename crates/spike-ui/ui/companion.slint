@@ -862,6 +862,7 @@ export component CompanionWindow inherits Window {
         error-hint: "Say it again? Just say \"Okay Quack\"",
         alarm: "Alarm",
         reminders-section: "REMINDERS",
+        false-wake: "False wake",
     };
     // The desk page: "home", "chat", "timers", "settings", "screen", "music", "setup", "ha",
     // a Quack app page, or "notice". A conversation and a ringing timer are drawn over any page
@@ -1222,6 +1223,7 @@ export component CompanionWindow inherits Window {
     property <float> voice-reveal: root.full-voice ? 1 : 0;
     animate voice-reveal { duration: root.quiet-motion ? 0ms : Motion.page-push-ms; easing: ease-out; }
     property <bool> show-home-receipt: !root.receipt-hidden && !root.voice-turn-suppressed && root.voice-tool-text != "" && !root.conversation;
+    property <bool> show-home-active-undo: root.integrated-voice && root.conversation && root.desk && !root.voice-turn-suppressed && !root.live-thread-visible && root.voice-tool-text != "" && root.voice-tool-undo-shown;
     property <bool> receipt-hidden;
     changed voice-tool-text => { root.receipt-hidden = false; }
     Timer {
@@ -1229,7 +1231,7 @@ export component CompanionWindow inherits Window {
         interval: 6s;
         triggered => { root.receipt-hidden = true; }
     }
-    property <string> home-voice-title: root.show-home-receipt ? root.voice-tool-text
+    property <string> home-voice-title: (root.show-home-receipt || root.show-home-active-undo) ? root.voice-tool-text
         : !root.quack-voice-configured ? root.localized("Set up voice", "Настроить голос", "הגדרת קול")
         : root.localized("Voice","Голос","קול");
     property <int> timer-count: root.quack-timer-rows.length + root.timer-rows.length;
@@ -1544,7 +1546,9 @@ export component CompanionWindow inherits Window {
             : "Now Playing")
         : (root.youtube-current-title != "" ? "YouTube · " + root.youtube-current-title : "YouTube");
     out property <bool> qa-timer-glance-visible: root.timer-glance-visible;
-    out property <bool> qa-voice-tool-pill-visible: root.floating-voice-tool-visible || (root.voice-bar-visible && root.voice-tool-text != "");
+    out property <bool> qa-voice-tool-pill-visible: root.floating-voice-tool-visible
+        || (root.voice-bar-visible && root.voice-tool-text != "")
+        || (root.integrated-voice && root.desk && !root.voice-turn-suppressed && root.voice-tool-text != "" && (root.show-home-receipt || root.show-home-active-undo));
     out property <bool> qa-now-playing-mini-pill-visible: root.now-playing-mini-pill-visible;
     out property <string> qa-now-playing-mini-pill-text: root.now-playing-mini-pill-visible ? root.now-playing-mini-pill-text : "";
     property <bool> control-open-notified: false;
@@ -2192,6 +2196,7 @@ export component CompanionWindow inherits Window {
             playing: home-view.home-media-playing;
             paused: home-view.home-media-is-youtube ? root.youtube-paused : root.music-paused;
             is-youtube: home-view.home-media-is-youtube;
+            can-control: home-view.home-media-is-youtube || root.music-remote-controls;
             still: root.quiet-motion;
             rtl: root.ui-rtl;
             source-label: home-view.home-media-is-youtube ? "YouTube"
@@ -2364,8 +2369,10 @@ export component CompanionWindow inherits Window {
             title: root.home-voice-title;
             voice-phase: root.last-voice-phase;
             stop-label: root.t.stop;
+            false-wake-label: root.t.false-wake != "" ? root.t.false-wake : root.localized("False wake", "Ложное срабатывание", "זיהוי שווא");
+            false-wake-shown: root.integrated-voice && root.show-false-wake && root.desk && !root.voice-turn-suppressed && !root.live-thread-visible;
             listening: root.state == "listening"; wave: root.wave; still: root.quiet-motion;
-            undo-label: root.t.undo; undoable: root.show-home-receipt && root.voice-tool-undo-shown;
+            undo-label: root.t.undo; undoable: (root.show-home-receipt || root.show-home-active-undo) && root.voice-tool-undo-shown;
             active-turn: root.integrated-voice && root.conversation && root.desk && root.state != "error" && !root.voice-turn-suppressed && !root.live-thread-visible;
             dismissible: root.show-home-receipt;
             speak => { root.open-voice(); }
@@ -2373,6 +2380,7 @@ export component CompanionWindow inherits Window {
             undo => { root.voice-tool-undo(); }
             close => { root.close-receipt(); }
             stop-clicked => { root.dismiss-voice(); }
+            false-wake-clicked => { root.false-wake-clicked(); }
         }
         if home-view.tiles-alpha > 0.01: Rectangle {
             x: home-view.pad; y: parent.height - home-view.dock-h - 24px + 24px * home-view.tiles-ease; width: home-view.usable; height: home-view.dock-h;

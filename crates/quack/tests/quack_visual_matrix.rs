@@ -546,3 +546,27 @@ fn render_portrait_800x1280_matrix() {
         "incorrect portrait screens: {failures:#?}"
     );
 }
+
+#[test]
+fn render_portrait_800x1280_youtube_active() {
+    let mut app = Appliance::new(true);
+    app.call("display.orientation_set", json!({"mode": "portrait"}));
+    assert!(app.wait(Duration::from_secs(2), |a| {
+        let s = a.snap();
+        s["portrait"] == true && s["viewport_width"] == 800 && s["viewport_height"] == 1280
+    }));
+    let dir = std::env::var_os("QUACK_PORTRAIT_QA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp/quack-qa-matrix/portrait"));
+    std::fs::create_dir_all(&dir).unwrap();
+    app.app("youtube");
+    app.settle(TRANSITION);
+    let path = dir.join("p13-youtube-active.png");
+    app.save(&path);
+    let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&path).unwrap()));
+    let reader = decoder.read_info().unwrap();
+    assert_eq!((reader.info().width, reader.info().height), (800, 1280));
+    let snap = app.snap();
+    assert_eq!(snap["portrait"], true);
+    assert_eq!(snap["page"], "youtube");
+}

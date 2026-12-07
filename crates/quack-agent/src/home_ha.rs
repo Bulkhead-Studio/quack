@@ -1217,11 +1217,14 @@ pub fn lock_ha_auth_file(auth_path: &std::path::Path) -> std::io::Result<HaAuthF
     };
 
     #[cfg(not(unix))]
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .open(&lock_path)?;
+    let file = {
+        let lock_path = dir.join(HA_AUTH_LOCK_FILE);
+        std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&lock_path)?
+    };
 
     Ok(HaAuthFileGuard {
         _file: file,

@@ -830,6 +830,7 @@ fn has_spanish_or_portuguese_hallucination(text: &str) -> bool {
             c,
             'ñ' | 'Ñ' | '¿' | '¡' | 'ã' | 'Ã' | 'õ' | 'Õ' | 'ç' | 'Ç'
                 | 'á' | 'é' | 'í' | 'ó' | 'ú' | 'Á' | 'É' | 'Í' | 'Ó' | 'Ú'
+                | 'ä' | 'Ä' | 'ö' | 'Ö' | 'ü' | 'Ü' | 'ß'
         )
     }) {
         return true;
@@ -854,8 +855,26 @@ fn has_spanish_or_portuguese_hallucination(text: &str) -> bool {
                 | "entendido"
                 | "español"
                 | "português"
+                | "danke"
+                | "gerne"
+                | "natürlich"
+                | "guten"
+                | "bitte"
+                | "entschuldigung"
+                | "deutsch"
         )
     })
+}
+
+#[test]
+fn out_of_household_drift_detector_flags_german_spanish_and_portuguese() {
+    assert!(has_spanish_or_portuguese_hallucination("Danke schön, gerne!"));
+    assert!(has_spanish_or_portuguese_hallucination("Ich verstehe kein Deutsch."));
+    assert!(has_spanish_or_portuguese_hallucination("Claro, gracias amigo."));
+    assert!(has_spanish_or_portuguese_hallucination("Olá, obrigado!"));
+    assert!(!has_spanish_or_portuguese_hallucination("Here's a cow!"));
+    assert!(!has_spanish_or_portuguese_hallucination("הנה פרה!"));
+    assert!(!has_spanish_or_portuguese_hallucination("Вот корова!"));
 }
 
 #[test]
