@@ -298,7 +298,7 @@ if [[ "$with_os" == true ]]; then
     cargo build --locked --profile "$profile" -j "${CARGO_BUILD_JOBS:-8}" \
         -p quack-boot-splash -p quack-fw-loader
 fi
-if pkg-config --exists mpv; then
+if pkg-config --exists mpv gbm egl glesv2 libdrm; then
     cc -O2 -Wall -Wextra -Werror -o /tmp/quack-video-player.unstripped \
         /work/tools/video/quack-video-player.c -lmpv -lgbm -lEGL -lGLESv2 -ldrm -lpthread -lm
     strip -o /tmp/quack-video-player /tmp/quack-video-player.unstripped

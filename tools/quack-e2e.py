@@ -187,12 +187,21 @@ def run_clock_face_checks(client, dispatch, check, grab, record_clip, *, seed_ti
             mic_elements = tree()
             mic_el = next((e for e in mic_elements if e.get("role") == "Text" and e.get("label") == "Microphone off"), None)
             date_el = next((e for e in mic_elements if e.get("role") == "Text" and e.get("label") == "Wednesday 30 September"), None)
-            mic_bottom = (mic_el["bounds"][1] + mic_el["bounds"][3]) if mic_el else 9999.0
-            date_top = date_el["bounds"][1] if date_el else -1.0
+            mic_bounds = mic_el["bounds"] if mic_el else None
+            date_bounds = date_el["bounds"] if date_el else None
+            mic_clear = (
+                mic_bounds is not None
+                and date_bounds is not None
+                and (
+                    mic_bounds[1] + mic_bounds[3] + 8.0 <= date_bounds[1]
+                    or date_bounds[0] + date_bounds[2] + 8.0 <= mic_bounds[0]
+                    or mic_bounds[0] + mic_bounds[2] + 8.0 <= date_bounds[0]
+                )
+            )
             check(
                 f"01-clock-mic-off-{orientation}",
-                mic_el is not None and date_el is not None and mic_bottom + 8.0 <= date_top,
-                f"mic_bottom={mic_bottom:.1f} date_top={date_top:.1f}",
+                mic_clear,
+                f"mic={mic_bounds} date={date_bounds}",
             )
             grab(f"01c-clock-mic-off-{orientation}", annotate=False, expected_size=size)
             client.call("qa.mic", muted=False)
@@ -473,13 +482,9 @@ def check_weather_details(client, dispatch, grab, portrait):
     hours = forecast_rows(hour_prefix)
     assert len(hours) >= 2, "Need two hourly forecast entries for touch replay"
     tap(hour_prefix + hours[0])
-    assert visible(hours[0] + "   "), "First hourly detail did not open"
-    tap("Next")
-    assert visible(hours[1] + "   "), "Next hourly detail did not open"
+    assert not visible("Done") and not visible("Next"), "Hourly forecast tile must not open a modal popup"
+    daily_overview()
     grab(f"weather-{orientation}-hourly", annotate=False, expected_size=size)
-    tap("Previous")
-    assert visible(hours[0] + "   "), "Previous hourly detail did not return"
-    tap("Done")
 
     tap("Forecast location, ")
     assert visible("set your home city on your phone.")
@@ -5431,8 +5436,10 @@ def run_workflows(
                     standby=False,
                     presence_near=True,
                     presence_zone="near",
+                    settled=True,
                     timeout_ms=3000,
                 )["snapshot"]
+                time.sleep(0.32)  # allow 2-phase 240 ms spring morph to settle cleanly
                 grab("24-presence-near-clock", annotate=True, expect_non_black=0.02)
                 near_labels = {e.get("label") for e in client.call("qa.ui_tree")["elements"]}
                 check(

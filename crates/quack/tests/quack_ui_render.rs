@@ -5456,6 +5456,11 @@ fn home_receipt_close_leaves_music_and_youtube_playing() {
             lane_b_dispatch_tap(w.window(), x, y);
             assert!(!w.get_qa_voice_tool_pill_visible());
             assert_eq!(closed.get(), previous_closes + 1);
+            w.set_voice_tool_pill("Light is on", true, true);
+            assert!(
+                !w.get_qa_voice_tool_pill_visible(),
+                "redundant projection tick must not re-show dismissed receipt"
+            );
             assert_eq!(stops.get(), 0, "closing a receipt must never dispatch global Stop");
             assert_eq!(w.get_music_playing(), music);
             assert_eq!(w.get_youtube_playing(), !music);

@@ -2724,7 +2724,12 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_ha_configured(self, configured)
             }
             fn set_voice_tool_pill(&self, text: &str, ok: bool, undo_shown: bool) {
-                $m::CompanionWindow::set_receipt_hidden(self, false);
+                let changed = $m::CompanionWindow::get_voice_tool_text(self).as_str() != text
+                    || $m::CompanionWindow::get_voice_tool_ok(self) != ok
+                    || $m::CompanionWindow::get_voice_tool_undo_shown(self) != undo_shown;
+                if changed && !text.is_empty() {
+                    $m::CompanionWindow::set_receipt_hidden(self, false);
+                }
                 $m::CompanionWindow::set_voice_tool_text(self, text.into());
                 $m::CompanionWindow::set_voice_tool_ok(self, ok);
                 $m::CompanionWindow::set_voice_tool_undo_shown(self, undo_shown);

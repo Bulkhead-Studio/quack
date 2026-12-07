@@ -1271,7 +1271,7 @@ export component CompanionWindow inherits Window {
     Timer {
         running: root.show-home-receipt && root.home-receipt-surface && !root.conversation;
         interval: 6s;
-        triggered => { root.receipt-hidden = true; }
+        triggered => { root.receipt-hidden = true; root.close-receipt(); }
     }
     property <string> home-voice-title: root.show-home-receipt ? root.voice-tool-text
         : !root.quack-voice-configured ? root.localized("Set up voice", "Настроить голос", "הגדרת קול")

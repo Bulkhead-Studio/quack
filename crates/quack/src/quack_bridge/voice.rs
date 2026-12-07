@@ -260,26 +260,43 @@ struct TurnReplyLanguage(Option<String>);
 
 impl TurnReplyLanguage {
     fn resolve(&mut self, heard: &str, locale: &quack_agent::state::LocaleConfig) -> Option<&str> {
-        if self.0.is_none() {
-            self.0 = if locale.follow_spoken_language {
-                quack_agent::asr_filter::transcript_reply_language(heard, &locale.spoken_languages)
-                    .map(str::to_owned)
-            } else {
-                Some(locale.ui_language.clone())
-            };
+        if !locale.follow_spoken_language {
+            self.0 = Some(locale.ui_language.clone());
+            return self.0.as_deref();
+        }
+        // Re-evaluate against the latest cumulative transcript so a streaming Latin wake/prefix
+        // fragment never permanently latches English before Hebrew/Russian words arrive.
+        if let Some(detected) =
+            quack_agent::asr_filter::transcript_reply_language(heard, &locale.spoken_languages)
+        {
+            self.0 = Some(detected.to_owned());
         }
         self.0.as_deref()
     }
 
-    fn tool_language(&mut self, args: &Value, heard: &str, locale: &quack_agent::state::LocaleConfig) -> Option<String> {
+    fn tool_language(
+        &mut self,
+        args: &Value,
+        heard: &str,
+        locale: &quack_agent::state::LocaleConfig,
+    ) -> Option<String> {
         self.resolve(heard, locale).map(str::to_owned).or_else(|| {
             let tag = args["lang"].as_str()?.trim();
-            locale.spoken_languages.iter().find(|lang| lang.as_str() == tag).cloned()
+            locale
+                .spoken_languages
+                .iter()
+                .find(|lang| lang.as_str() == tag)
+                .cloned()
         })
     }
 
-    fn caption_languages<'a>(&'a self, locale: &'a quack_agent::state::LocaleConfig) -> &'a [String] {
-        self.0.as_ref().map_or(locale.spoken_languages.as_slice(), std::slice::from_ref)
+    fn caption_languages<'a>(
+        &'a self,
+        locale: &'a quack_agent::state::LocaleConfig,
+    ) -> &'a [String] {
+        // Guard against unconfigured foreign scripts/languages without silently muting or
+        // stripping legitimate multilingual replies in the household's configured languages.
+        locale.spoken_languages.as_slice()
     }
 }
 
@@ -2123,7 +2140,9 @@ impl QuackApplianceController {
                             let silent_ack = in_flight_tools.is_empty()
                                 && ack_mode == crate::duplex::VoiceAckMode::Silent;
                             let pill_ttl = if crate::core::is_home_app(&runtime.ctx.settings.get().active_app) {
-                                Duration::from_secs(6)
+                                // Keep the Home receipt alive across long spoken turns; `finish_receipt`
+                                // clamps it to the exact 6 s post-turn window once the turn ends.
+                                Duration::from_secs(60)
                             } else if silent_ack {
                                 crate::duplex::SILENT_ACK_PILL_TTL
                             } else if chime_ack {
@@ -5094,6 +5113,49 @@ mod capture_tests {
         set_tool_reply_language(&mut result, lang.as_deref());
         assert_eq!(result["reply_lang"], "he");
         assert_eq!(lock.resolve("Поставь таймер", &locale), Some("he"));
+    }
+
+    #[test]
+    fn streaming_wake_prefix_and_multilingual_replies_never_latch_or_mute_household_scripts() {
+        let locale = quack_agent::state::LocaleConfig {
+            spoken_languages: vec!["en".into(), "he".into(), "ru".into()],
+            follow_spoken_language: true,
+            ..Default::default()
+        };
+        let mut turn_lang = TurnReplyLanguage::default();
+        // Streaming wake prefix `"Hey Quack"` must not prematurely latch English.
+        assert_eq!(turn_lang.resolve("Hey Quack", &locale), None);
+        assert_eq!(
+            turn_lang.tool_language(&json!({"lang": "he"}), "Hey Quack", &locale).as_deref(),
+            Some("he")
+        );
+        // Even if an early Latin word latched English, arriving Hebrew supersedes it cleanly.
+        assert_eq!(turn_lang.resolve("Play", &locale), Some("en"));
+        assert_eq!(turn_lang.resolve("Play ברווז", &locale), Some("he"));
+        assert_eq!(turn_lang.resolve("Quack, מה השעה?", &locale), Some("he"));
+
+        // An English question in a trilingual household must never mute a configured Hebrew
+        // translation opening caption, while still blocking unconfigured foreign languages.
+        let mut en_turn = TurnReplyLanguage::default();
+        assert_eq!(en_turn.resolve("How do you say good morning in Hebrew?", &locale), Some("en"));
+        let mut guard = OpeningResponseAudioGuard::default();
+        assert!(guard.on_pcm(vec![42; 640], false).is_none());
+        let flushed = guard.on_output_transcript(
+            "בוקר טוב! That means good morning.",
+            false,
+            en_turn.caption_languages(&locale),
+        );
+        assert!(flushed.is_some(), "configured Hebrew opening must not be muted");
+        assert!(!guard.suppressed);
+
+        let mut foreign_guard = OpeningResponseAudioGuard::default();
+        assert!(foreign_guard.on_pcm(vec![42; 640], false).is_none());
+        assert!(
+            foreign_guard
+                .on_output_transcript("Guten Abend.", false, en_turn.caption_languages(&locale))
+                .is_none()
+        );
+        assert!(foreign_guard.suppressed, "unconfigured German must remain muted");
     }
 
     #[tokio::test]

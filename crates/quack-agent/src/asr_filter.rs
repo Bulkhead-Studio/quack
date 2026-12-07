@@ -876,8 +876,12 @@ pub fn transcript_reply_language<'a>(raw: &str, spoken: &'a [String]) -> Option<
         return None;
     }
     if spoken.len() > 1 && script == ScriptKind::Latin {
-        let word = clean.trim_matches(|c: char| !c.is_alphabetic());
-        if word.eq_ignore_ascii_case("stop") || word.eq_ignore_ascii_case("ok") {
+        let words = extract_lowercase_alpha_words(&clean);
+        if words.is_empty()
+            || words
+                .iter()
+                .all(|w| matches!(w.as_str(), "stop" | "ok" | "okay" | "hey" | "quack"))
+        {
             return None;
         }
     }

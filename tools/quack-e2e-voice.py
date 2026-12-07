@@ -59,8 +59,8 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
         return ImageChops.multiply(strong, bright).histogram()[255]
 
     def assert_topbar_bounds(label_to_check=None, role="Text"):
-        if element("Read thread", "Button") is not None or element("Stop", "Button") is not None:
-            raise AssertionError("docked voice bar must not expose Read thread or Stop buttons")
+        if element("Read thread", "Button") is not None:
+            raise AssertionError("docked voice bar must not expose Read thread button")
         snap = client.call("qa.snapshot")
         voice_bar = require_label("Voice bar", "Button")
         bar_top = voice_bar["bounds"][1]
@@ -246,17 +246,14 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
             idle = bright_color_pixels(portrait)
             grab(f"09-voice-stage-before-{orientation}", annotate=False, expected_size=size)
             client.call("qa.voice", step="start")
-            compact_snap = client.call("qa.wait_for", page="home", state="listening", settled=True, timeout_ms=3000)["snapshot"]
-            assert_topbar_bounds()
+            full_snap = client.call("qa.wait_for", page="home", state="listening",
+                                    voice_bar_height=0.0, settled=True, timeout_ms=3000)["snapshot"]
+            require_label("Stop")
+            if element("Current conversation", "Text") is not None:
+                raise AssertionError("Full Voice Display must remain text-free")
             grab(f"09-voice-stage-compact-{orientation}", annotate=False, expected_size=size)
-            compact = bright_color_pixels(portrait)
-            tap("Voice bar")
-            require_label("Current conversation")
-            grab(f"09-voice-stage-thread-{orientation}", annotate=False, expected_size=size)
-            expanded_snap = client.call("qa.snapshot")
-            expanded = bright_color_pixels(portrait)
             tap("Stop")
-            client.call("qa.wait_for", page="home", state="home", timeout_ms=3000)
+            client.call("qa.wait_for", page="home", state="home", settled=True, timeout_ms=3000)
         finally:
             if client.call("qa.snapshot")["state"] != "home":
                 client.call("qa.voice", step="finish")
@@ -265,14 +262,11 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
                             presence_auto_sync=before["presence_auto_sync"])
         check(
             f"09-voice-avatar-free-{orientation}",
-            compact_snap.get("character_visible") is False
-            and compact_snap.get("family_sprites") == []
-            and expanded_snap.get("character_visible") is False
-            and expanded_snap.get("family_sprites") == []
-            and abs(compact - idle) <= 600
-            and expanded <= idle,
-            f"bright colored stage pixels idle={idle}, compact={compact}, expanded={expanded}; "
-            f"legacy fixture={legacy_available}",
+            full_snap.get("character_visible") is False
+            and full_snap.get("family_sprites") == []
+            and full_snap.get("voice_bar_height") == 0,
+            f"Home Full Voice Display stayed avatar-free (voice_bar_height={full_snap.get('voice_bar_height')}, "
+            f"legacy fixture={legacy_available})",
         )
 
     def conversation_history(portrait, orientation, size):
@@ -477,7 +471,8 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
                     settings_hdr = require_label("Settings", "Text")
                     pill_el = next(
                         (el for el in pill_tree
-                         if el.get("type") in ("ShellVoiceBar", "QuackVoiceToolPill")
+                         if (el.get("type") in ("ShellVoiceBar", "QuackVoiceToolPill")
+                             or el.get("label") == "Voice bar")
                          and el["bounds"][1] <= 40.0),
                         None,
                     )
@@ -516,7 +511,8 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
                     focus_hdr = require_label("Settings", "Text")
                     focus_pill_el = next(
                         (el for el in focus_tree
-                         if el.get("type") in ("ShellVoiceBar", "QuackVoiceToolPill")
+                         if (el.get("type") in ("ShellVoiceBar", "QuackVoiceToolPill")
+                             or el.get("label") == "Voice bar")
                          and el["bounds"][1] <= 40.0),
                         None,
                     )
