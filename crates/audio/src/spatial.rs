@@ -8,8 +8,8 @@
 //! without heavy neural denoisers:
 //!
 //! - **Low-latency WOLA STFT:** `NFFT = 256` (`16 ms`), `HOP = 64` (`4 ms`, 75% overlap periodic
-//!   sqrt-Hann COLA, `129` bins @ `62.5 Hz`, `12.0 ms` algorithmic latency, zero steady-state
-//!   heap allocations).
+//!   sqrt-Hann COLA, `129` bins @ `62.5 Hz`, exact `16.0 ms` chunk-invariant algorithmic latency,
+//!   zero steady-state heap allocations).
 //! - **Hardware safety invariants:** per-channel 20 Hz DC blocker, dead/clipped single-mic
 //!   failover (`LeftFallback` / `RightFallback` at `1.0×` unity gain surviving quiet pauses),
 //!   and sustained inverted-polarity warning.
@@ -34,8 +34,9 @@ pub const STFT_NFFT: usize = 256;
 pub const STFT_HOP: usize = 64;
 /// Number of unique positive-frequency bins (`NFFT / 2 + 1 = 129`, `62.5 Hz` spacing).
 pub const STFT_BINS: usize = STFT_NFFT / 2 + 1;
-/// Algorithmic WOLA latency in 16 kHz samples (`NFFT - HOP = 192` samples = `12.0 ms`).
-pub const SPATIAL_LATENCY_SAMPLES: usize = STFT_NFFT - STFT_HOP;
+/// Algorithmic WOLA + streaming hop-buffer latency in 16 kHz samples (`NFFT = 256` = `16.0 ms`).
+/// Constant and bit-identical across arbitrary call chunk sizes (`1`, `17`, `64`, `160`, `320`, `513`).
+pub const SPATIAL_LATENCY_SAMPLES: usize = STFT_NFFT;
 /// Zero-padded GCC-PHAT IFFT size (`512` points -> exact `0.5`-sample lag resolution).
 const GCC_NFFT: usize = 512;
 /// Maximum physical + margin inter-mic TDOA at 16 kHz (`±8` samples = `±500 µs` for `d = 14 cm`).
@@ -147,6 +148,34 @@ impl SpatialConfig {
             cdr_enabled: false,
             ..Self::default()
         }
+    }
+
+    /// Replaces any non-finite (`NaN`/`±Inf`) numeric field with its safe default and clamps all
+    /// float parameters to valid physical and numerical bounds so `.clamp()` and downstream DSP
+    /// arithmetic can never panic or emit `NaN`s (even when CDR is disabled).
+    pub fn sanitized(mut self) -> Self {
+        let def = Self::default();
+        self.mic_spacing_m = if self.mic_spacing_m.is_finite() {
+            self.mic_spacing_m.clamp(0.02, 0.50)
+        } else {
+            def.mic_spacing_m
+        };
+        self.wng_min_db = if self.wng_min_db.is_finite() {
+            self.wng_min_db.clamp(-12.0, 2.5)
+        } else {
+            def.wng_min_db
+        };
+        self.cdr_g_min = if self.cdr_g_min.is_finite() {
+            self.cdr_g_min.clamp(0.15, 1.0)
+        } else {
+            def.cdr_g_min
+        };
+        self.cdr_mu = if self.cdr_mu.is_finite() {
+            self.cdr_mu.clamp(0.05, 2.0)
+        } else {
+            def.cdr_mu
+        };
+        self
     }
 
     fn wng_max_norm_sq(&self) -> f32 {
@@ -330,6 +359,7 @@ pub struct DualMicSpatialProcessor {
     // Noise cross-spectral covariance & 80 ms circular pre-onset rollback ring
     noise_cov: [Cov2x2; STFT_BINS],
     cov_ring: Box<[[Cov2x2; STFT_BINS]; ROLLBACK_FRAMES]>,
+    cov_ring_hops: [u32; ROLLBACK_FRAMES],
     cov_ring_wr: usize,
     cov_ring_valid: usize,
     noise_hops_learned: u32,
@@ -349,6 +379,9 @@ pub struct DualMicSpatialProcessor {
     block_clip0: usize,
     block_clip1: usize,
     block_samples: usize,
+    raw_clip0: usize,
+    raw_clip1: usize,
+    raw_clip_frames: usize,
     acc_p10: [(f32, f32); SPEECH_BAND_BINS],
     acc_p00: [f32; SPEECH_BAND_BINS],
     acc_p11: [f32; SPEECH_BAND_BINS],
@@ -399,6 +432,7 @@ impl DualMicSpatialProcessor {
 
     /// Creates a 16 kHz spatial front-end with explicit configuration (for A/B benchmarks).
     pub fn with_config(cfg: SpatialConfig) -> Self {
+        let cfg = cfg.sanitized();
         let mut win_a = [0.0f32; STFT_NFFT];
         let mut win_s = [0.0f32; STFT_NFFT];
         for n in 0..STFT_NFFT {
@@ -447,7 +481,7 @@ impl DualMicSpatialProcessor {
             hop_fill: 0,
             out_fifo: [0; STFT_HOP],
             out_read: 0,
-            out_avail: 0,
+            out_avail: STFT_HOP,
             fft_buf: [(0.0, 0.0); STFT_NFFT],
             gcc_buf: [(0.0, 0.0); GCC_NFFT],
             x0_spec: [(0.0, 0.0); STFT_BINS],
@@ -456,6 +490,7 @@ impl DualMicSpatialProcessor {
             cdr_gain_smooth: [1.0; STFT_BINS],
             noise_cov: [Cov2x2::default(); STFT_BINS],
             cov_ring: Box::new([[Cov2x2::default(); STFT_BINS]; ROLLBACK_FRAMES]),
+            cov_ring_hops: [0; ROLLBACK_FRAMES],
             cov_ring_wr: 0,
             cov_ring_valid: 0,
             noise_hops_learned: 0,
@@ -471,6 +506,9 @@ impl DualMicSpatialProcessor {
             block_clip0: 0,
             block_clip1: 0,
             block_samples: 0,
+            raw_clip0: 0,
+            raw_clip1: 0,
+            raw_clip_frames: 0,
             acc_p10: [(0.0, 0.0); SPEECH_BAND_BINS],
             acc_p00: [0.0; SPEECH_BAND_BINS],
             acc_p11: [0.0; SPEECH_BAND_BINS],
@@ -508,7 +546,7 @@ impl DualMicSpatialProcessor {
         self.cfg
     }
 
-    /// Algorithmic processing latency in 16 kHz samples (`192` samples = `12.0 ms`).
+    /// Algorithmic processing latency in 16 kHz samples (`256` samples = `16.0 ms`).
     pub const fn algorithmic_latency_samples(&self) -> usize {
         SPATIAL_LATENCY_SAMPLES
     }
@@ -551,8 +589,17 @@ impl DualMicSpatialProcessor {
         self.noise_hops_learned
     }
 
+    /// Records raw pre-decimation (e.g. 48 kHz) per-channel rail-clipping counts so alternating
+    /// Nyquist rail faults (`32767 / -32768`) attenuated by the 63-tap Kaiser FIR still trigger
+    /// clean single-mic failover.
+    pub fn note_raw_clip_counts(&mut self, clip0: usize, clip1: usize, frames: usize) {
+        self.raw_clip0 = self.raw_clip0.saturating_add(clip0);
+        self.raw_clip1 = self.raw_clip1.saturating_add(clip1);
+        self.raw_clip_frames = self.raw_clip_frames.saturating_add(frames);
+    }
+
     /// Zero-allocation stereo 16 kHz processing writing exact `left.len().min(right.len())`
-    /// samples into `out` with `12.0 ms` (`192`-sample) algorithmic latency for hop-aligned frames.
+    /// samples into `out` with constant `16.0 ms` (`256`-sample) chunk-invariant algorithmic latency.
     pub fn process_stereo_16k_into(
         &mut self,
         left: &[i16],
@@ -564,7 +611,14 @@ impl DualMicSpatialProcessor {
         let n = left.len().min(right.len()).min(out.len());
         let mut i = 0usize;
 
-        while self.hop_fill == 0 && self.out_avail == 0 && i + STFT_HOP <= n {
+        // Loop invariant: `self.out_avail + self.hop_fill == STFT_HOP` before every sample,
+        // guaranteeing bit-identical output and constant 256-sample latency for any chunking.
+        while self.hop_fill == 0
+            && self.out_read == 0
+            && self.out_avail == STFT_HOP
+            && i + STFT_HOP <= n
+        {
+            out[i..i + STFT_HOP].copy_from_slice(&self.out_fifo);
             for j in 0..STFT_HOP {
                 let s0 = left[i + j];
                 let s1 = right[i + j];
@@ -583,9 +637,6 @@ impl DualMicSpatialProcessor {
             }
             self.block_samples += STFT_HOP;
             self.process_hop(external_speech_active, playback_active);
-            out[i..i + STFT_HOP].copy_from_slice(&self.out_fifo);
-            self.out_read = 0;
-            self.out_avail = 0;
             i += STFT_HOP;
         }
 
@@ -604,6 +655,10 @@ impl DualMicSpatialProcessor {
             self.block_e1 += (y1 as f64) * (y1 as f64);
             self.block_samples += 1;
 
+            out[i] = self.out_fifo[self.out_read];
+            self.out_read += 1;
+            self.out_avail -= 1;
+
             self.hop_l[self.hop_fill] = y0;
             self.hop_r[self.hop_fill] = y1;
             self.hop_fill += 1;
@@ -611,14 +666,6 @@ impl DualMicSpatialProcessor {
             if self.hop_fill == STFT_HOP {
                 self.hop_fill = 0;
                 self.process_hop(external_speech_active, playback_active);
-            }
-
-            if self.out_avail > 0 {
-                out[i] = self.out_fifo[self.out_read];
-                self.out_read += 1;
-                self.out_avail -= 1;
-            } else {
-                out[i] = 0;
             }
             i += 1;
         }
@@ -670,7 +717,12 @@ impl DualMicSpatialProcessor {
         }
         out.reserve(frames);
         let mut i = 0usize;
-        while self.hop_fill == 0 && self.out_avail == 0 && i + STFT_HOP <= frames {
+        while self.hop_fill == 0
+            && self.out_read == 0
+            && self.out_avail == STFT_HOP
+            && i + STFT_HOP <= frames
+        {
+            out.extend_from_slice(&self.out_fifo);
             for j in 0..STFT_HOP {
                 let base = (i + j) * ch;
                 let s0 = interleaved[base];
@@ -690,9 +742,6 @@ impl DualMicSpatialProcessor {
             }
             self.block_samples += STFT_HOP;
             self.process_hop(external_speech_active, playback_active);
-            out.extend_from_slice(&self.out_fifo);
-            self.out_read = 0;
-            self.out_avail = 0;
             i += STFT_HOP;
         }
         for chunk in interleaved[i * ch..].chunks_exact(ch) {
@@ -710,19 +759,16 @@ impl DualMicSpatialProcessor {
             self.block_e1 += (y1 as f64) * (y1 as f64);
             self.block_samples += 1;
 
+            out.push(self.out_fifo[self.out_read]);
+            self.out_read += 1;
+            self.out_avail -= 1;
+
             self.hop_l[self.hop_fill] = y0;
             self.hop_r[self.hop_fill] = y1;
             self.hop_fill += 1;
             if self.hop_fill == STFT_HOP {
                 self.hop_fill = 0;
                 self.process_hop(external_speech_active, playback_active);
-            }
-            if self.out_avail > 0 {
-                out.push(self.out_fifo[self.out_read]);
-                self.out_read += 1;
-                self.out_avail -= 1;
-            } else {
-                out.push(0);
             }
         }
     }
@@ -774,6 +820,11 @@ impl DualMicSpatialProcessor {
                     0
                 };
                 self.noise_cov.copy_from_slice(&self.cov_ring[restore_idx]);
+                self.noise_hops_learned = self.cov_ring_hops[restore_idx];
+                // Invalidate newer speech-contaminated snapshots so a second onset shortly
+                // afterward can never restore discarded hops from onset 1.
+                self.cov_ring_valid = 0;
+                self.cov_ring_wr = 0;
                 self.rollback_count = self.rollback_count.saturating_add(1);
             }
         }
@@ -787,8 +838,10 @@ impl DualMicSpatialProcessor {
         if allow_noise_update {
             let init = self.noise_hops_learned == 0;
             if !init {
-                // Snapshot non-zero pre-update covariance so oldest ring entry is 80 ms earlier.
+                // Snapshot non-zero pre-update covariance and hop count so oldest ring entry is
+                // 80 ms earlier.
                 self.cov_ring[self.cov_ring_wr].copy_from_slice(&self.noise_cov);
+                self.cov_ring_hops[self.cov_ring_wr] = self.noise_hops_learned;
                 self.cov_ring_wr = (self.cov_ring_wr + 1) % ROLLBACK_FRAMES;
                 if self.cov_ring_valid < ROLLBACK_FRAMES {
                     self.cov_ring_valid += 1;
@@ -821,12 +874,13 @@ impl DualMicSpatialProcessor {
                     c.r01_im = a * c.r01_im + b * p01_im;
                 }
             }
+            self.noise_hops_learned = self.noise_hops_learned.saturating_add(1);
             if init {
                 self.cov_ring[0].copy_from_slice(&self.noise_cov);
+                self.cov_ring_hops[0] = self.noise_hops_learned;
                 self.cov_ring_wr = 1 % ROLLBACK_FRAMES;
                 self.cov_ring_valid = 1;
             }
-            self.noise_hops_learned = self.noise_hops_learned.saturating_add(1);
         }
 
         // 6. Accumulate 20 ms speech-band cross-spectrum and per-channel PSD for DOA tracking.
@@ -981,23 +1035,28 @@ impl DualMicSpatialProcessor {
             self.last_mvdr_suppression_db *= 0.9;
         }
 
-        // Second pass: 3-bin frequency smoothing + asymmetric temporal smoothing on CDR gain.
+        // Second pass: 3-bin frequency smoothing + asymmetric temporal smoothing on CDR gain
+        // (snaps straight to 1.0 unity on hop 0 when CDR is bypassed for playback or failover).
         let mut cdr_band_sum = 0.0f32;
         for k in 0..STFT_BINS {
-            let g_freq = if use_cdr && k >= 1 && k + 1 < STFT_BINS {
-                0.15 * self.cdr_gain_raw[k - 1]
-                    + 0.70 * self.cdr_gain_raw[k]
-                    + 0.15 * self.cdr_gain_raw[k + 1]
+            let g = if use_cdr {
+                let g_freq = if k >= 1 && k + 1 < STFT_BINS {
+                    0.15 * self.cdr_gain_raw[k - 1]
+                        + 0.70 * self.cdr_gain_raw[k]
+                        + 0.15 * self.cdr_gain_raw[k + 1]
+                } else {
+                    self.cdr_gain_raw[k]
+                };
+                let prev = self.cdr_gain_smooth[k];
+                let alpha = if g_freq > prev {
+                    CDR_GAIN_ATTACK_ALPHA
+                } else {
+                    CDR_GAIN_RELEASE_ALPHA
+                };
+                (alpha * prev + (1.0 - alpha) * g_freq).clamp(g_min_eff, 1.0)
             } else {
-                self.cdr_gain_raw[k]
+                1.0
             };
-            let prev = self.cdr_gain_smooth[k];
-            let alpha = if g_freq > prev {
-                CDR_GAIN_ATTACK_ALPHA
-            } else {
-                CDR_GAIN_RELEASE_ALPHA
-            };
-            let g = (alpha * prev + (1.0 - alpha) * g_freq).clamp(g_min_eff, 1.0);
             self.cdr_gain_smooth[k] = g;
 
             if (SPEECH_BIN_LO..=SPEECH_BIN_HI).contains(&k) {
@@ -1229,6 +1288,12 @@ impl DualMicSpatialProcessor {
                 self.internal_speech_hangover = 0;
                 self.noise_hops_learned = 0;
                 self.cov_ring_valid = 0;
+                self.cov_ring_wr = 0;
+                self.noise_is_directional = false;
+                self.has_speech_lag_lock = false;
+                self.has_lag_lock = false;
+                self.smoothed_lag = 0.0;
+                self.ema_initialized = false;
                 return false;
             }
             self.internal_speech_hangover = INTERNAL_GUARD_HANGOVER_HOPS;
@@ -1257,7 +1322,16 @@ impl DualMicSpatialProcessor {
         let samples = self.block_samples.max(1);
         let ms0 = (self.block_e0 / samples as f64) as f32;
         let ms1 = (self.block_e1 / samples as f64) as f32;
-        self.update_health(ms0, ms1, self.block_clip0, self.block_clip1, samples);
+        self.update_health(
+            ms0,
+            ms1,
+            self.block_clip0,
+            self.block_clip1,
+            samples,
+            self.raw_clip0,
+            self.raw_clip1,
+            self.raw_clip_frames,
+        );
 
         // Normalize 5-hop sum to exact per-hop PSD units matching `noise_cov`, then EMA-smooth.
         let inv_hops = 1.0 / (self.hops_in_block.max(1) as f32);
@@ -1307,10 +1381,14 @@ impl DualMicSpatialProcessor {
                     self.noise_lag = nl;
                 }
             }
-            // If cold-start raw GCC-PHAT temporarily latched onto a stationary directional
-            // appliance before MVDR finished learning, park the idle look direction at broadside
-            // (0.0) so MVDR immediately nulls the range hood before the user even starts speaking!
-            if self.noise_is_directional && !self.has_speech_lag_lock && !speech_active {
+            // Park idle steering at broadside (0.0) whenever a directional stationary appliance is
+            // learned and either no human speech lock exists or the current look direction points
+            // straight at the appliance (e.g. after step-on reacquisition or co-located speech).
+            if self.noise_is_directional
+                && !speech_active
+                && (!self.has_speech_lag_lock || (self.smoothed_lag - self.noise_lag).abs() < 1.5)
+            {
+                self.has_speech_lag_lock = false;
                 self.smoothed_lag = 0.0;
             }
         } else {
@@ -1412,6 +1490,9 @@ impl DualMicSpatialProcessor {
         self.block_clip0 = 0;
         self.block_clip1 = 0;
         self.block_samples = 0;
+        self.raw_clip0 = 0;
+        self.raw_clip1 = 0;
+        self.raw_clip_frames = 0;
         self.acc_p10.fill((0.0, 0.0));
         self.acc_p00.fill(0.0);
         self.acc_p11.fill(0.0);
@@ -1533,22 +1614,26 @@ impl DualMicSpatialProcessor {
             }
             if exclude_noise && ((m as f32) * 0.5 - self.noise_lag).abs() >= 1.5 && v > best_other_val
             {
-                best_other_val = v;
-                best_other_m = m;
+                // Require a true local maximum outside the interferer notch so the sloping
+                // shoulder of a residual interferer peak on the notch edge never hijacks DOA.
+                let is_local_max = v >= val_at(&self.gcc_buf, m - 1)
+                    && v >= val_at(&self.gcc_buf, m + 1);
+                if is_local_max {
+                    best_other_val = v;
+                    best_other_m = m;
+                }
             }
             if v < min_val {
                 min_val = v;
             }
         }
         // When a stationary directional interferer (e.g. range hood) is present, prefer a genuine
-        // target peak outside the ±1.5-sample interferer notch so stochastic hood amplitude surges
-        // (or un-subtracted range hood during active AEC3 playback) never pull DOA onto the hood.
+        // local-maximum target peak outside the ±1.5-sample interferer notch so stochastic hood
+        // surges or residual shoulders never pull DOA onto the hood, while still allowing a clear
+        // co-located/near-hood talker (>1.65x hood broadband power) to steer without self-nulling.
+        let mut stayed_outside_notch = false;
         if exclude_noise {
-            if best_other_val >= MIN_SUBTRACTED_COHERENCE_UPDATE {
-                best_m = best_other_m;
-                best_val = best_other_val;
-            } else if subtract_noise {
-                // Only accept a target co-located with the hood if broadband energy is >3x hood.
+            let allow_colocated = if subtract_noise {
                 let mut obs_tot = 0.0f32;
                 let mut noise_tot = 0.0f32;
                 for bi in 0..SPEECH_BAND_BINS {
@@ -1556,16 +1641,27 @@ impl DualMicSpatialProcessor {
                     obs_tot += self.ema_p00[bi] + self.ema_p11[bi];
                     noise_tot += c.r00 + c.r11;
                 }
-                if obs_tot <= noise_tot * 3.0 {
+                obs_tot > noise_tot * 1.65
+            } else {
+                false
+            };
+            let strong_in_notch_talker =
+                allow_colocated && best_val >= 0.42 && best_val > best_other_val * 1.35;
+            if !strong_in_notch_talker {
+                if best_other_val >= MIN_SUBTRACTED_COHERENCE_UPDATE {
+                    best_m = best_other_m;
+                    best_val = best_other_val;
+                    stayed_outside_notch = true;
+                } else if !allow_colocated {
                     return (self.smoothed_lag, 0.0);
                 }
-            } else {
-                return (self.smoothed_lag, 0.0);
             }
         }
 
         if !subtract_noise && !exclude_noise {
-            if min_val < -0.55 && best_val < 0.25 {
+            // Exact 512-pt GCC-PHAT on 8-bin narrowband inverted speech yields (-min_val)/best_val
+            // >= 1.071 vs <= 1.035 worst-case in-phase; refuse steering onto the positive sidelobe.
+            if min_val < -0.55 && (-min_val) > best_val.max(0.0) * 1.05 {
                 self.inverted_polarity_streak = self.inverted_polarity_streak.saturating_add(1);
                 if self.inverted_polarity_streak >= DEAD_HOLD_BLOCKS && !self.polarity_warned {
                     self.polarity_warned = true;
@@ -1576,6 +1672,7 @@ impl DualMicSpatialProcessor {
                         best_val
                     );
                 }
+                return (self.smoothed_lag, 0.0);
             } else {
                 self.inverted_polarity_streak = 0;
             }
@@ -1587,9 +1684,12 @@ impl DualMicSpatialProcessor {
             let y1 = best_val;
             let y2 = val_at(&self.gcc_buf, best_m + 1);
             let denom = y0 - 2.0 * y1 + y2;
-            if denom.abs() > 1e-6 {
+            if denom < -1e-6 {
                 let delta = (0.5 * (y0 - y2) / denom).clamp(-0.5, 0.5);
-                frac_m += delta;
+                let cand_lag = (frac_m + delta) * 0.5;
+                if !stayed_outside_notch || (cand_lag - self.noise_lag).abs() >= 1.5 {
+                    frac_m += delta;
+                }
             }
         }
         let lag_samples = (frac_m * 0.5).clamp(-MAX_TDOA_SAMPLES, MAX_TDOA_SAMPLES);
@@ -1635,9 +1735,24 @@ impl DualMicSpatialProcessor {
         ((best_m as f32) * 0.5, best_val.clamp(0.0, 1.0))
     }
 
-    fn update_health(&mut self, ms0: f32, ms1: f32, clip0: usize, clip1: usize, frames: usize) {
-        let ch0_clipped = clip0 * 4 > frames && clip1 * 10 < frames;
-        let ch1_clipped = clip1 * 4 > frames && clip0 * 10 < frames;
+    #[allow(clippy::too_many_arguments)]
+    fn update_health(
+        &mut self,
+        ms0: f32,
+        ms1: f32,
+        clip0: usize,
+        clip1: usize,
+        frames: usize,
+        raw_clip0: usize,
+        raw_clip1: usize,
+        raw_frames: usize,
+    ) {
+        let raw_ch0_clipped =
+            raw_frames > 0 && raw_clip0 * 4 > raw_frames && raw_clip1 * 10 < raw_frames;
+        let raw_ch1_clipped =
+            raw_frames > 0 && raw_clip1 * 4 > raw_frames && raw_clip0 * 10 < raw_frames;
+        let ch0_clipped = (clip0 * 4 > frames && clip1 * 10 < frames) || raw_ch0_clipped;
+        let ch1_clipped = (clip1 * 4 > frames && clip0 * 10 < frames) || raw_ch1_clipped;
         if ms0 <= 3e-6 && ms1 <= 3e-6 && !ch0_clipped && !ch1_clipped {
             return;
         }
@@ -1673,14 +1788,22 @@ impl DualMicSpatialProcessor {
                 }
             }
             MicArrayHealth::RightFallback => {
-                if self.ch0_healthy_streak >= DEAD_HOLD_BLOCKS && self.ch1_dead_streak == 0 {
+                if self.ch1_dead_streak >= DEAD_HOLD_BLOCKS
+                    && self.ch0_healthy_streak >= DEAD_HOLD_BLOCKS
+                {
+                    MicArrayHealth::LeftFallback
+                } else if self.ch0_healthy_streak >= DEAD_HOLD_BLOCKS && self.ch1_dead_streak == 0 {
                     MicArrayHealth::DualSteered
                 } else {
                     MicArrayHealth::RightFallback
                 }
             }
             MicArrayHealth::LeftFallback => {
-                if self.ch1_healthy_streak >= DEAD_HOLD_BLOCKS && self.ch0_dead_streak == 0 {
+                if self.ch0_dead_streak >= DEAD_HOLD_BLOCKS
+                    && self.ch1_healthy_streak >= DEAD_HOLD_BLOCKS
+                {
+                    MicArrayHealth::RightFallback
+                } else if self.ch1_healthy_streak >= DEAD_HOLD_BLOCKS && self.ch0_dead_streak == 0 {
                     MicArrayHealth::DualSteered
                 } else {
                     MicArrayHealth::LeftFallback
@@ -1689,6 +1812,14 @@ impl DualMicSpatialProcessor {
         };
         if next != self.health {
             self.health = next;
+            // Discard any covariance learned across the fault-detection transition window so
+            // single-channel dead/clipped garbage never contaminates MVDR upon recovery.
+            self.noise_hops_learned = 0;
+            self.cov_ring_valid = 0;
+            self.cov_ring_wr = 0;
+            self.noise_is_directional = false;
+            self.has_speech_lag_lock = false;
+            self.ema_initialized = false;
             if next != MicArrayHealth::DualSteered && !self.logged_fallback {
                 self.logged_fallback = true;
                 log::warn!("spatial: microphone channel fault detected; switching to {next:?}");

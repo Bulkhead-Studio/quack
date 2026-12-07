@@ -58,7 +58,7 @@ impl DualMicBeamformer {
         SPATIAL_SAMPLE_RATE
     }
 
-    /// Algorithmic STFT WOLA latency in 16 kHz samples (`192` samples = `12.0 ms`).
+    /// Algorithmic STFT WOLA + hop-buffer latency in 16 kHz samples (`256` samples = `16.0 ms`).
     pub const fn algorithmic_latency_samples(&self) -> usize {
         SPATIAL_LATENCY_SAMPLES
     }
@@ -101,6 +101,12 @@ impl DualMicBeamformer {
     /// Underlying 16 kHz spatial processor (for fine-grained benchmark / telemetry inspection).
     pub fn processor(&self) -> &DualMicSpatialProcessor {
         &self.inner
+    }
+
+    /// Records raw pre-decimation (e.g. 48 kHz) per-channel rail-clipping counts before the
+    /// 63-tap Kaiser FIR so alternating Nyquist rail faults still trigger single-mic failover.
+    pub fn note_raw_clip_counts(&mut self, clip0: usize, clip1: usize, frames: usize) {
+        self.inner.note_raw_clip_counts(clip0, clip1, frames);
     }
 
     /// Zero-allocation stereo 16 kHz processing into `out` (`left.len() == right.len() == out.len()`).
@@ -191,9 +197,9 @@ mod tests {
     }
 
     #[test]
-    fn stft_wola_unity_reconstruction_has_exact_12ms_latency() {
+    fn stft_wola_unity_reconstruction_has_exact_16ms_chunk_invariant_latency() {
         let mut proc = DualMicSpatialProcessor::with_config(SpatialConfig::das_only());
-        assert_eq!(proc.algorithmic_latency_samples(), 192);
+        assert_eq!(proc.algorithmic_latency_samples(), 256);
         assert!(
             (proc.algorithmic_latency_samples() as f32 / SPATIAL_SAMPLE_RATE as f32) * 1000.0
                 <= 16.0
@@ -215,7 +221,7 @@ mod tests {
             );
         }
 
-        // Compare settled region against identically DC-blocked reference delayed by 192 samples.
+        // Compare settled region against identically DC-blocked reference delayed by 256 samples.
         let mut dc = DcBlocker::new(SPATIAL_SAMPLE_RATE);
         let clean_dc: Vec<f32> = pcm.iter().map(|&s| dc.step(s as f32 / 32768.0)).collect();
         let lat = SPATIAL_LATENCY_SAMPLES;
@@ -230,8 +236,58 @@ mod tests {
         let snr_db = 10.0 * (sig_e / err_e.max(1e-12)).log10();
         assert!(
             snr_db > 55.0,
-            "expected near-exact WOLA unity reconstruction (>55 dB SNR at 192-sample latency), got {snr_db:.2} dB"
+            "expected near-exact WOLA unity reconstruction (>55 dB SNR at 256-sample latency), got {snr_db:.2} dB"
         );
+
+        // Bit-for-bit chunk invariance across arbitrary call sizes (1, 17, 64, 160, 320, 513)
+        // in both planar and interleaved entry points, with zero midstream latency shift.
+        let sample_len = 4096usize;
+        let mut interleaved = Vec::with_capacity(sample_len * 2);
+        for &s in &pcm[..sample_len] {
+            interleaved.push(s);
+            interleaved.push(s);
+        }
+        let mut ref_out = vec![0i16; sample_len];
+        DualMicSpatialProcessor::with_config(SpatialConfig::default()).process_stereo_16k_into(
+            &pcm[..sample_len],
+            &pcm[..sample_len],
+            false,
+            false,
+            &mut ref_out,
+        );
+        for chunk in [1usize, 17, 64, 160, 320, 513] {
+            let mut p_planar = DualMicSpatialProcessor::with_config(SpatialConfig::default());
+            let mut p_inter = DualMicSpatialProcessor::with_config(SpatialConfig::default());
+            let mut out_planar = vec![0i16; sample_len];
+            let mut out_inter = Vec::with_capacity(sample_len);
+            let mut off = 0usize;
+            while off < sample_len {
+                let end = (off + chunk).min(sample_len);
+                p_planar.process_stereo_16k_into(
+                    &pcm[off..end],
+                    &pcm[off..end],
+                    false,
+                    false,
+                    &mut out_planar[off..end],
+                );
+                p_inter.process_interleaved_16k(
+                    &interleaved[off * 2..end * 2],
+                    2,
+                    false,
+                    false,
+                    &mut out_inter,
+                );
+                off = end;
+            }
+            assert_eq!(
+                out_planar, ref_out,
+                "planar chunk={chunk} diverged from whole-buffer streaming"
+            );
+            assert_eq!(
+                out_inter, ref_out,
+                "interleaved chunk={chunk} diverged from whole-buffer streaming"
+            );
+        }
     }
 
     #[test]
@@ -302,7 +358,7 @@ mod tests {
             let snr_left = snr_of(&out_left, &clean, 0);
             let snr_avg =
                 snr_of(&out_avg, &clean, 0).max(snr_of(&out_avg, &clean, (true_lag / 2.0).round() as isize));
-            // Continuous-phase STFT output stays aligned to ch0 at fixed 192-sample latency.
+            // Continuous-phase STFT output stays aligned to ch0 at fixed 256-sample latency.
             let snr_bf = snr_of(&out_bf, &clean_dc, lat as isize);
             assert!(
                 snr_bf >= snr_left + 2.2,
@@ -432,5 +488,275 @@ mod tests {
         }
         assert!(!bf_ok.inverted_polarity_suspected());
         assert!(bf_inv.inverted_polarity_suspected());
+    }
+
+    #[test]
+    fn failover_switches_directly_between_right_and_left_fallback_when_active_mic_dies() {
+        let mut bf = DualMicBeamformer::new(SPATIAL_SAMPLE_RATE);
+        let tone: Vec<i16> = (0..320 * 40)
+            .map(|i| ((2.0 * PI * 750.0 * i as f32 / 16_000.0).sin() * 6_000.0) as i16)
+            .collect();
+        let mut out = Vec::new();
+        let mut stereo = Vec::with_capacity(640);
+
+        // 1. Left clipped -> enters RightFallback.
+        for chunk in tone.chunks_exact(320) {
+            stereo.clear();
+            for &s in chunk {
+                stereo.push(32_767);
+                stereo.push(s);
+            }
+            bf.process_interleaved(&stereo, 2, &mut out);
+        }
+        assert_eq!(bf.health(), MicArrayHealth::RightFallback);
+
+        // 2. Left recovers healthy while Right goes dead -> must switch directly to LeftFallback
+        //    instead of staying stuck outputting digital silence from dead Right.
+        out.clear();
+        for chunk in tone.chunks_exact(320) {
+            stereo.clear();
+            for &s in chunk {
+                stereo.push(s);
+                stereo.push(0);
+            }
+            bf.process_interleaved(&stereo, 2, &mut out);
+        }
+        assert_eq!(bf.health(), MicArrayHealth::LeftFallback);
+        let tail = &out[out.len() - 320 * 5..];
+        let rms = (tail.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>() / tail.len() as f64)
+            .sqrt();
+        assert!(
+            rms > 3_500.0,
+            "expected healthy Left audio after RightFallback -> LeftFallback switch, got rms={rms:.1}"
+        );
+    }
+
+    #[test]
+    fn step_on_range_hood_unparks_from_appliance_and_cdr_bypasses_immediately_on_playback() {
+        use crate::virtual_room::VirtualSpatialKitchen;
+
+        let kitchen = VirtualSpatialKitchen::thinksmart_kitchen();
+        let sr = SPATIAL_SAMPLE_RATE as usize;
+        let mut proc = DualMicSpatialProcessor::with_config(SpatialConfig::default());
+
+        // 1. 1.0 s quiet room floor (-60 dBFS), then 5.0 s sudden -32 dBFS range hood at -55°.
+        let mut rng = Lcg(0x57E9_0001);
+        let quiet_l: Vec<i16> = (0..sr).map(|_| (rng.next_f32() * 55.0) as i16).collect();
+        let quiet_r: Vec<i16> = (0..sr).map(|_| (rng.next_f32() * 55.0) as i16).collect();
+        let hood_mono = kitchen.synth_range_hood(sr * 5, 0x57E9_0002, 0.025);
+        let (hood_l_f, hood_r_f) = kitchen.place_point_source(&hood_mono, -55.0);
+        let to_i16 = |xs: &[f32]| -> Vec<i16> {
+            xs.iter()
+                .map(|&x| (x * 32768.0).round().clamp(-32768.0, 32767.0) as i16)
+                .collect()
+        };
+        let hood_l = to_i16(&hood_l_f);
+        let hood_r = to_i16(&hood_r_f);
+
+        let mut frame_out = [0i16; 320];
+        for (l, r) in quiet_l.chunks_exact(320).zip(quiet_r.chunks_exact(320)) {
+            proc.process_stereo_16k_into(l, r, false, false, &mut frame_out);
+        }
+        let mut hood_out_tail = Vec::new();
+        for (idx, (l, r)) in hood_l
+            .chunks_exact(320)
+            .zip(hood_r.chunks_exact(320))
+            .enumerate()
+        {
+            proc.process_stereo_16k_into(l, r, false, false, &mut frame_out);
+            if idx >= 175 {
+                hood_out_tail.extend_from_slice(&frame_out);
+            }
+        }
+        let telem_before_pb = proc.telemetry();
+        let in_tail = &hood_l[175 * 320..];
+        let rms = |xs: &[i16]| {
+            (xs.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>() / xs.len() as f64).sqrt()
+        };
+        let rej_db = 20.0 * (rms(in_tail) / rms(&hood_out_tail).max(1.0)).log10();
+        assert!(
+            telem_before_pb.tdoa_samples.abs() < 0.5,
+            "step-on range hood must un-park from appliance direction back to broadside (0.0), got lag={:.3}",
+            telem_before_pb.tdoa_samples
+        );
+        assert!(
+            rej_db >= 6.0,
+            "expected >= 6 dB stationary rejection after step-on hood reacquisition, got {rej_db:.2} dB"
+        );
+        assert!(
+            telem_before_pb.cdr_avg_gain < 0.85,
+            "expected active CDR attenuation before playback starts, got {:.3}",
+            telem_before_pb.cdr_avg_gain
+        );
+
+        // 2. First 64-sample hop with playback_active=true must snap CDR immediately to unity 1.0.
+        let mut hop_out = [0i16; 64];
+        proc.process_stereo_16k_into(&hood_l[..64], &hood_r[..64], false, true, &mut hop_out);
+        assert!(
+            (proc.telemetry().cdr_avg_gain - 1.0).abs() < 1e-4,
+            "CDR must snap to exact 1.0 unity on the very first playback hop, got {:.4}",
+            proc.telemetry().cdr_avg_gain
+        );
+    }
+
+    #[test]
+    fn rollback_restores_hop_count_and_invalidates_stale_speech_contaminated_ring() {
+        let mut proc = DualMicSpatialProcessor::with_config(SpatialConfig {
+            internal_onset_guard: false,
+            ..SpatialConfig::default()
+        });
+        let noise: Vec<i16> = (0..64)
+            .map(|i| ((2.0 * PI * 500.0 * i as f32 / 16_000.0).sin() * 400.0) as i16)
+            .collect();
+        let speech: Vec<i16> = (0..64)
+            .map(|i| ((2.0 * PI * 900.0 * i as f32 / 16_000.0).sin() * 14_000.0) as i16)
+            .collect();
+        let mut out = [0i16; 64];
+
+        // Learn 30 noise-only hops (120 ms), then 10 speech-contaminated hops before external VAD fires.
+        for _ in 0..30 {
+            proc.process_stereo_16k_into(&noise, &noise, false, false, &mut out);
+        }
+        assert_eq!(proc.noise_hops_learned(), 30);
+        for _ in 0..10 {
+            proc.process_stereo_16k_into(&speech, &speech, false, false, &mut out);
+        }
+        assert_eq!(proc.noise_hops_learned(), 40);
+
+        // Onset 1 -> rolls back 20 hops (40 -> 20) and invalidates newer contaminated slots.
+        proc.process_stereo_16k_into(&speech, &speech, true, false, &mut out);
+        assert_eq!(proc.rollback_count(), 1);
+        assert_eq!(proc.noise_hops_learned(), 20);
+
+        // Brief 1-hop gap then Onset 2 -> must NOT restore any discarded >21 hop speech snapshot.
+        proc.process_stereo_16k_into(&noise, &noise, false, false, &mut out);
+        assert_eq!(proc.noise_hops_learned(), 21);
+        proc.process_stereo_16k_into(&speech, &speech, true, false, &mut out);
+        assert_eq!(proc.rollback_count(), 2);
+        assert!(
+            proc.noise_hops_learned() <= 20,
+            "second onset must not restore discarded speech-contaminated ring slots, got hops={}",
+            proc.noise_hops_learned()
+        );
+    }
+
+    #[test]
+    fn nonfinite_spatial_config_sanitizes_without_panic_or_nan() {
+        for cdr_enabled in [true, false] {
+            let mut proc = DualMicSpatialProcessor::with_config(SpatialConfig {
+                mic_spacing_m: f32::NAN,
+                mvdr_enabled: true,
+                cdr_enabled,
+                cdr_g_min: f32::INFINITY,
+                cdr_mu: f32::NEG_INFINITY,
+                wng_min_db: f32::NAN,
+                internal_onset_guard: true,
+            });
+            let tone: Vec<i16> = (0..320)
+                .map(|i| ((2.0 * PI * 800.0 * i as f32 / 16_000.0).sin() * 8_000.0) as i16)
+                .collect();
+            let mut out = [0i16; 320];
+            for _ in 0..10 {
+                proc.process_stereo_16k_into(&tone, &tone, false, false, &mut out);
+            }
+            let t = proc.telemetry();
+            assert!(
+                t.coherence.is_finite()
+                    && t.tdoa_samples.is_finite()
+                    && t.mvdr_suppression_db.is_finite()
+                    && t.cdr_avg_gain.is_finite(),
+                "telemetry must stay 100% finite for non-finite SpatialConfig (cdr_enabled={cdr_enabled}): {t:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn narrowband_inverted_polarity_triggers_warning_and_refuses_sidelobe_steering() {
+        let mut bf_ok = DualMicBeamformer::new(SPATIAL_SAMPLE_RATE);
+        let mut bf_inv = DualMicBeamformer::new(SPATIAL_SAMPLE_RATE);
+        let mut out = Vec::new();
+        let mut s_ok = Vec::with_capacity(640);
+        let mut s_inv = Vec::with_capacity(640);
+
+        // 8-bin narrowband signal (bins 16..=23 = 1000..1437.5 Hz at 62.5 Hz/bin).
+        for blk in 0..40 {
+            s_ok.clear();
+            s_inv.clear();
+            for j in 0..320 {
+                let n = (blk * 320 + j) as f32;
+                let mut v = 0.0f32;
+                for k in 16..=23 {
+                    v += (2.0 * PI * (k as f32 * 62.5) * n / 16_000.0 + k as f32 * 0.37).sin();
+                }
+                let sample = (v * 1_800.0).round().clamp(-32768.0, 32767.0) as i16;
+                s_ok.push(sample);
+                s_ok.push(sample);
+                s_inv.push(sample);
+                s_inv.push(sample.saturating_neg());
+            }
+            out.clear();
+            bf_ok.process_interleaved(&s_ok, 2, &mut out);
+            out.clear();
+            bf_inv.process_interleaved(&s_inv, 2, &mut out);
+        }
+        assert!(
+            !bf_ok.inverted_polarity_suspected(),
+            "in-phase 8-bin narrowband speech must not false-trigger polarity warning"
+        );
+        assert!(
+            bf_inv.inverted_polarity_suspected(),
+            "inverted 8-bin narrowband speech must trigger polarity warning"
+        );
+        assert!(
+            bf_inv.last_lag_samples().abs() < 0.1,
+            "inverted narrowband signal must not steer onto its positive sidelobe, got lag={:.2}",
+            bf_inv.last_lag_samples()
+        );
+    }
+
+    #[test]
+    fn raw_48k_nyquist_rail_clip_triggers_failover_despite_fir_attenuation() {
+        use crate::apm::Decimator48To16;
+
+        let mut dec_l = Decimator48To16::new(48_000);
+        let mut dec_r = Decimator48To16::new(48_000);
+        let mut bf = DualMicBeamformer::new(SPATIAL_SAMPLE_RATE);
+        let mut acc_l = Vec::new();
+        let mut acc_r = Vec::new();
+        let mut out = [0i16; 320];
+
+        // 48 kHz stereo: DMIC1 stuck oscillating at Nyquist (+32767 / -32768 -> heavily attenuated
+        // by 63-tap Kaiser FIR!), DMIC2 carries healthy 700 Hz speech tone.
+        let mut buf48 = vec![0i16; 960 * 2];
+        for period in 0..40 {
+            let mut raw_c0 = 0usize;
+            let mut raw_c1 = 0usize;
+            for i in 0..960 {
+                let n = period * 960 + i;
+                let s0 = if n % 2 == 0 { 32_767i16 } else { -32_768i16 };
+                let s1 = ((2.0 * PI * 700.0 * n as f32 / 48_000.0).sin() * 8_000.0) as i16;
+                if s0.unsigned_abs() >= 32_760 {
+                    raw_c0 += 1;
+                }
+                if s1.unsigned_abs() >= 32_760 {
+                    raw_c1 += 1;
+                }
+                buf48[i * 2] = s0;
+                buf48[i * 2 + 1] = s1;
+            }
+            dec_l.push_interleaved_channel_i16(&buf48, 2, 0, &mut acc_l);
+            dec_r.push_interleaved_channel_i16(&buf48, 2, 1, &mut acc_r);
+            while acc_l.len() >= 320 && acc_r.len() >= 320 {
+                bf.note_raw_clip_counts(raw_c0, raw_c1, 960);
+                bf.process_stereo_16k_into(&acc_l[..320], &acc_r[..320], &mut out);
+                acc_l.drain(..320);
+                acc_r.drain(..320);
+            }
+        }
+        assert_eq!(
+            bf.health(),
+            MicArrayHealth::RightFallback,
+            "raw 48 kHz Nyquist alternating rail failure on DMIC1 must trigger RightFallback even after FIR attenuation"
+        );
     }
 }

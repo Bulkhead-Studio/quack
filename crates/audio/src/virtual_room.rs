@@ -31,7 +31,7 @@ pub const MAX_DELAY_MS: u32 = 1_000;
 pub const MAX_RT60_MS: u32 = 2_000;
 /// Maximum causal lag (in 16 kHz samples, 20 ms) searched when aligning AEC3 output to near-end
 /// speech in [`double_talk_correlation_and_retention`].
-const DOUBLE_TALK_MAX_LAG_SAMPLES: usize = 320;
+const DOUBLE_TALK_MAX_LAG_SAMPLES: usize = 400;
 /// Velvet-noise late reverb grid spacing in 16 kHz samples (6 samples = 0.375 ms, ~2667 pulses/s).
 const VELVET_GRID_SAMPLES: usize = 6;
 /// `ln(1000)` so `exp(-LN_1000 * t / rt60)` decays by exactly `-60 dB` at `t = rt60`.
@@ -1759,13 +1759,14 @@ mod tests {
             "expected smooth human TDOA tracking with zero lag-jump spikes, got max_jump={max_tdoa_jump:.2}"
         );
 
-        // A/B comparison against legacy Beamform-Before-AEC3 on the exact same asymmetric scene:
-        // confirms why AEC3-First is strictly superior (in Beamform-First, the coherent internal
-        // speaker pulls GCC-PHAT to +6.5 samples during playback, and steering shifts on barge-in).
+        // A/B comparison against legacy Beamform-Before-AEC3 (pure DAS before mono AEC3) on the
+        // exact same asymmetric scene: confirms why AEC3-First is strictly superior (in
+        // Beamform-First, the coherent internal speaker pulls GCC-PHAT to +6.5 samples during
+        // playback, and steering shifts on barge-in).
         let bus_legacy = AecRefBus::new(48_000);
         let mut play_dec_legacy = Decimator48To16::new(48_000);
         let mut aec_legacy = Aec3::new(CAPTURE_RATE).expect("init legacy aec");
-        let mut spatial_legacy = DualMicSpatialProcessor::with_config(SpatialConfig::default());
+        let mut spatial_legacy = DualMicSpatialProcessor::with_config(SpatialConfig::das_only());
         let mut legacy_out = Vec::with_capacity(total_16k);
         let mut legacy_echo_tdoas = Vec::new();
         for (period, start) in (0..total_16k).step_by(FRAME_SAMPLES).enumerate() {

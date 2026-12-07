@@ -283,6 +283,10 @@ fn capture_loop(
     let mut acc_r: Vec<i16> = Vec::with_capacity(FRAME_SAMPLES * 4);
     let mut frame_l = [0i16; FRAME_SAMPLES];
     let mut frame_r = [0i16; FRAME_SAMPLES];
+    let mut out_frame = [0i16; FRAME_SAMPLES];
+    let mut raw_clip0_pending = 0usize;
+    let mut raw_clip1_pending = 0usize;
+    let mut raw_clip_frames_pending = 0usize;
     let mut picked_raw = Vec::new();
     let mut dec_f32 = Vec::new();
     let mut dec_i16 = Vec::new();
@@ -293,27 +297,27 @@ fn capture_loop(
     let mut last_overruns = 0u64;
     let mut inject = Injector::from_env();
 
-    let mut emit_frame = |mut samples: Vec<i16>,
+    let mut emit_frame = |samples: &mut [i16],
                           coherence: f32,
                           tdoa_samples: f32,
                           mvdr_suppression_db: f32,
                           agc: &mut Option<Agc>|
      -> Result<(), crate::Error> {
         let (pre_agc_samples, pre_agc_level) = if agc.is_some() {
-            let pre: Arc<[i16]> = Arc::from(samples.as_slice());
+            let pre: Arc<[i16]> = Arc::from(&*samples);
             let lvl = Level::of(&pre);
             (Some(pre), lvl)
         } else {
             (None, Level::default())
         };
         if let Some(agc_proc) = agc.as_mut() {
-            agc_proc.process(&mut samples)?;
+            agc_proc.process(samples)?;
         }
-        let level = Level::of(&samples);
+        let level = Level::of(samples);
         if let Some(r) = recorder {
-            r.tap(&samples);
+            r.tap(samples);
         }
-        let samples_arc: Arc<[i16]> = Arc::from(samples);
+        let samples_arc: Arc<[i16]> = Arc::from(&*samples);
         let frame = CaptureFrame {
             samples: Arc::clone(&samples_arc),
             index,
@@ -359,7 +363,20 @@ fn capture_loop(
 
         if let Some(bf) = beamformer.as_mut() {
             // AEC3-First dual-mic pipeline:
-            // 1. Decimate DMIC1 and DMIC2 independently 48 -> 16 kHz via matched 63-tap Kaiser FIRs.
+            // 1. Track raw 48 kHz rail clipping BEFORE the 63-tap Kaiser FIR (so Nyquist rail
+            //    oscillations attenuated by the FIR still trigger single-mic failover) and
+            //    decimate DMIC1 and DMIC2 independently 48 -> 16 kHz.
+            if dec_l.is_some() {
+                for f in buf.chunks_exact(ch) {
+                    if f[0].unsigned_abs() >= 32_760 {
+                        raw_clip0_pending += 1;
+                    }
+                    if f[1].unsigned_abs() >= 32_760 {
+                        raw_clip1_pending += 1;
+                    }
+                    raw_clip_frames_pending += 1;
+                }
+            }
             if let (Some(dl), Some(dr)) = (dec_l.as_mut(), dec_r.as_mut()) {
                 dl.push_interleaved_channel_i16(&buf, ch, 0, &mut acc_l);
                 dr.push_interleaved_channel_i16(&buf, ch, 1, &mut acc_r);
@@ -369,7 +386,9 @@ fn capture_loop(
                     acc_r.push(f[1]);
                 }
             }
+            let mut emitted_any = false;
             while acc_l.len() >= FRAME_SAMPLES && acc_r.len() >= FRAME_SAMPLES {
+                emitted_any = true;
                 frame_l.copy_from_slice(&acc_l[..FRAME_SAMPLES]);
                 frame_r.copy_from_slice(&acc_r[..FRAME_SAMPLES]);
                 acc_l.drain(..FRAME_SAMPLES);
@@ -393,22 +412,33 @@ fn capture_loop(
                 };
 
                 // 3. Unified 16 kHz STFT spatial front-end (GCC-PHAT + VAD-frozen MVDR + CDR).
+                if raw_clip_frames_pending > 0 {
+                    bf.note_raw_clip_counts(
+                        raw_clip0_pending,
+                        raw_clip1_pending,
+                        raw_clip_frames_pending,
+                    );
+                }
                 let ext_speech = shared.wake_speech_active.load(Ordering::Acquire);
                 bf.set_external_speech_active(ext_speech);
                 bf.set_playback_active(aec_active);
-                let mut samples = vec![0i16; FRAME_SAMPLES];
-                bf.process_stereo_16k_into(&frame_l, &frame_r, &mut samples);
+                bf.process_stereo_16k_into(&frame_l, &frame_r, &mut out_frame);
                 if let Some(i) = inject.as_mut() {
-                    i.replace(&mut samples);
+                    i.replace(&mut out_frame);
                 }
                 let telem = bf.telemetry();
                 emit_frame(
-                    samples,
+                    &mut out_frame,
                     telem.coherence,
                     telem.tdoa_samples,
                     telem.mvdr_suppression_db,
                     &mut cfg.agc,
                 )?;
+            }
+            if emitted_any {
+                raw_clip0_pending = 0;
+                raw_clip1_pending = 0;
+                raw_clip_frames_pending = 0;
             }
         } else {
             if let Some(dec) = dec_l.as_mut() {
@@ -439,7 +469,7 @@ fn capture_loop(
                         *s = (y * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
                     }
                 }
-                emit_frame(samples, 1.0, 0.0, 0.0, &mut cfg.agc)?;
+                emit_frame(&mut samples, 1.0, 0.0, 0.0, &mut cfg.agc)?;
             }
         }
         let xr = be.xruns();

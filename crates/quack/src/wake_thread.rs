@@ -865,30 +865,28 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                 } else {
                     false
                 };
-                // Allow quiet-room far-field whispers (-48..-42 dBFS with >= +6 dB SNR above pre-AGC
-                // ambient floor) to wake WhisperWake/OpenVocab while keeping steady noise closed.
-                let neural_speech_active = wake_vad_open
-                    || (!external_media_playing
-                        && wake_level.rms_dbfs.is_finite()
-                        && wake_level.rms_dbfs >= -48.0
-                        && wake_level.rms_dbfs >= wake_vad.noise_floor_dbfs() + 6.0);
+                // Allow quiet-room far-field whispers (-48..-38 dBFS with >= +6 dB SNR above pre-AGC
+                // ambient floor) to wake WhisperWake/OpenVocab strictly for wake evaluation; keep
+                // MVDR spatial speech-freeze decoupled from the -30 dBFS-capped RMS override so
+                // steady loud appliances never pin covariance frozen, relying on true neural
+                // `wake_vad_open` (plus `STREAM_SPATIAL_UNFREEZE_SILENCE_MS` across Wake->Stream).
+                let quiet_whisper_active = !external_media_playing
+                    && wake_level.rms_dbfs.is_finite()
+                    && (-48.0..=-38.0).contains(&wake_level.rms_dbfs)
+                    && wake_level.rms_dbfs >= wake_vad.noise_floor_dbfs() + 6.0;
+                let neural_speech_active = wake_vad_open || quiet_whisper_active;
                 let frame_ms = (frame.samples.len() as u64 * 1000) / audio::CAPTURE_RATE as u64;
                 if mode == MicMode::Stream {
-                    if neural_speech_active {
+                    if wake_vad_open {
                         stream_silence_ms = 0;
                     } else {
                         stream_silence_ms = stream_silence_ms.saturating_add(frame_ms);
                     }
                 }
-                // Freeze capture MVDR noise-covariance updates on real household speech, across
-                // Wake->Stream wake_vad.reset() gaps and normal spoken pauses, while relaxing after
-                // sustained non-speech (~1.65 s total) during long MicMode::Stream conversations so
-                // mid-chat appliance changes (range hood / sink) still adapt cleanly.
                 let spatial_speech_active = match mode {
-                    MicMode::Wake => neural_speech_active,
+                    MicMode::Wake => wake_vad_open,
                     MicMode::Stream => {
-                        neural_speech_active
-                            || stream_silence_ms < STREAM_SPATIAL_UNFREEZE_SILENCE_MS
+                        wake_vad_open || stream_silence_ms < STREAM_SPATIAL_UNFREEZE_SILENCE_MS
                     }
                     MicMode::Enroll | MicMode::Off => false,
                 };
@@ -2046,6 +2044,19 @@ mod tests {
             "quiet kitchen idle must keep MVDR speech_gate false so noise covariance adapts"
         );
 
+        // 1b. Loud unvoiced kitchen range hood (-20 dBFS, well above WakeVadGate's -30 dBFS floor
+        //     cap) in MicMode::Wake must NOT falsely freeze MVDR speech_gate to true!
+        let loud_hood = synth_pink_noise_pcm(800, 0xA050_00AA, -20.0);
+        for chunk in loud_hood.chunks_exact(audio::FRAME_SAMPLES) {
+            tx.send(make_wf(idx, chunk, &gate)).unwrap();
+            idx += 1;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(
+            !gate.load(Ordering::Acquire),
+            "loud unvoiced kitchen range hood (-20 dBFS) must not falsely freeze MVDR speech_gate"
+        );
+
         // 2. Real household speech in MicMode::Wake -> speech_gate must flip true (MVDR freezes).
         for chunk in speech_clip.chunks_exact(audio::FRAME_SAMPLES) {
             tx.send(make_wf(idx, chunk, &gate)).unwrap();
@@ -2250,6 +2261,30 @@ mod tests {
             det_hood && prob_hood >= prob_das,
             "MVDR+CDR must recover real wake detection under directional range hood and beat DAS \
              (mvdr_cdr={prob_hood:.3} det={det_hood}, das={prob_das:.3} det={det_das})"
+        );
+
+        // Scenario D: Talker standing co-located beside the -55° range hood must also wake cleanly
+        // (regression guard ensuring the ±1.5-sample interferer notch never self-nulls a co-located user).
+        let (co_talk_l, co_talk_r) = kitchen.place_point_source(&speech_full, -55.0);
+        let co_l_i16: Vec<i16> = co_talk_l
+            .iter()
+            .zip(hood_l.iter())
+            .map(|(&a, &b)| ((a + b) * 32768.0).round().clamp(-32768.0, 32767.0) as i16)
+            .collect();
+        let co_r_i16: Vec<i16> = co_talk_r
+            .iter()
+            .zip(hood_r.iter())
+            .map(|(&a, &b)| ((a + b) * 32768.0).round().clamp(-32768.0, 32767.0) as i16)
+            .collect();
+        let (det_co, prob_co) = eval_wake(
+            "co-located hood -55° MVDR+CDR",
+            &co_l_i16,
+            &co_r_i16,
+            audio::SpatialConfig::default(),
+        );
+        assert!(
+            det_co,
+            "MVDR+CDR must preserve wake detection when talker stands co-located beside the -55° hood (max_prob={prob_co:.3})"
         );
     }
 }
