@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -1008,10 +1009,19 @@ def _run_quack_cargo_test(
                     lock_path = os.environ.get("QUACK_CARGO_LOCK") or "/tmp/quack-apple-container-cargo.lock"
                     lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
                     fcntl.flock(lock_fd, fcntl.LOCK_EX)
-                except OSError:
+                except OSError as exc:
                     if lock_fd is not None:
                         os.close(lock_fd)
                         lock_fd = None
+                    return (
+                        subprocess.CompletedProcess(
+                            args=cmd,
+                            returncode=1,
+                            stdout="",
+                            stderr=f"apple container cargo lock failed: {exc}",
+                        ),
+                        None,
+                    )
             res = subprocess.run(
                 cmd,
                 cwd=REPO_ROOT,
@@ -1304,15 +1314,43 @@ def _parse_spatial_scorecard_gate(
             artifacts=[str(scorecard_path)],
         )
 
-    hw_nonzero = int(sc.get("hw_nonzero_samples", -1))
-    webrtc_enabled = bool(sc.get("webrtc_enabled"))
-    gates_passed = bool(sc.get("gates_passed"))
-    failed_gates = list(sc.get("failed_gates") or [])
-    latency_samples = int(sc.get("latency_samples", -1))
-    latency_ms = float(sc.get("latency_ms", -1.0))
-    cpu_ms_per_sec = float(sc.get("cpu_ms_per_sec", -1.0))
-    idle_aec_ok = bool(sc.get("idle_aec_cpu_bypass_ok"))
-    entries = list(sc.get("gates") or [])
+    if not isinstance(sc, dict):
+        return GateResult(
+            id=gate_id,
+            status="fail",
+            duration_ms=duration_ms,
+            details=f"invalid spatial-scorecard.json root type at {scorecard_path}: expected object",
+            repro_cmd=repro_cmd,
+            artifacts=[str(scorecard_path)],
+        )
+
+    def _req_bool(obj: dict, key: str) -> tuple[bool, bool]:
+        val = obj.get(key)
+        return (val, True) if type(val) is bool else (False, False)
+
+    def _req_int(obj: dict, key: str) -> tuple[int, bool]:
+        val = obj.get(key)
+        return (val, True) if type(val) is int else (-1, False)
+
+    def _req_float(obj: dict, key: str) -> tuple[float, bool]:
+        val = obj.get(key)
+        if type(val) not in (int, float) or not math.isfinite(float(val)):
+            return (-1.0, False)
+        return (float(val), True)
+
+    hw_nonzero, hw_type_ok = _req_int(sc, "hw_nonzero_samples")
+    webrtc_enabled, webrtc_type_ok = _req_bool(sc, "webrtc_enabled")
+    gates_passed, gates_passed_type_ok = _req_bool(sc, "gates_passed")
+    raw_failed = sc.get("failed_gates")
+    failed_list_ok = isinstance(raw_failed, list) and all(isinstance(x, str) for x in raw_failed)
+    failed_gates = list(raw_failed) if isinstance(raw_failed, list) else ["<invalid-failed_gates>"]
+    latency_samples, ls_type_ok = _req_int(sc, "latency_samples")
+    latency_ms, lm_type_ok = _req_float(sc, "latency_ms")
+    cpu_ms_per_sec, cpu_type_ok = _req_float(sc, "cpu_ms_per_sec")
+    idle_aec_ok, idle_type_ok = _req_bool(sc, "idle_aec_cpu_bypass_ok")
+    raw_entries = sc.get("gates")
+    entries_list_ok = isinstance(raw_entries, list)
+    entries = list(raw_entries) if entries_list_ok else []
 
     expected_gate_ids = {
         "gate1_clean_and_off_axis",
@@ -1323,44 +1361,67 @@ def _parse_spatial_scorecard_gate(
         "gate5_fault_failover_and_polarity",
         "gate6_latency_chunk_invariance_and_cpu",
     }
-    observed_ids = {str(e.get("id") or "") for e in entries if isinstance(e, dict)}
+    valid_entry_dicts = (
+        entries_list_ok
+        and all(
+            isinstance(e, dict)
+            and isinstance(e.get("id"), str)
+            and bool(e.get("id"))
+            and type(e.get("passed")) is bool
+            for e in entries
+        )
+    )
+    observed_list = [e["id"] for e in entries if isinstance(e, dict) and isinstance(e.get("id"), str)]
+    observed_ids = set(observed_list)
     missing_ids = sorted(expected_gate_ids - observed_ids)
+    extra_ids = sorted(observed_ids - expected_gate_ids)
+    has_duplicates = len(observed_list) != len(observed_ids)
 
-    latency_ok = latency_samples == 256 and 0.0 < latency_ms <= 16.0
-    cpu_ok = 0.0 <= cpu_ms_per_sec < 500.0
+    latency_ok = (
+        ls_type_ok
+        and lm_type_ok
+        and latency_samples == 256
+        and abs(latency_ms - 16.0) <= 1e-3
+    )
+    cpu_ok = cpu_type_ok and 0.0 <= cpu_ms_per_sec < 500.0
     all_entries_ok = (
-        bool(entries)
+        valid_entry_dicts
+        and len(entries) == len(expected_gate_ids)
+        and not has_duplicates
         and not missing_ids
-        and all(isinstance(e, dict) and bool(e.get("passed")) for e in entries)
+        and not extra_ids
+        and all(e["passed"] is True for e in entries)
     )
 
     subchecks: list[dict] = [
         {
             "id": "invariant:zero-db-silence",
-            "status": "pass" if hw_nonzero == 0 else "fail",
-            "details": f"hw_nonzero_samples={hw_nonzero}",
+            "status": "pass" if (hw_type_ok and hw_nonzero == 0) else "fail",
+            "details": f"hw_nonzero_samples={sc.get('hw_nonzero_samples')!r}",
         },
         {
             "id": "invariant:webrtc-aec3-enabled",
-            "status": "pass" if webrtc_enabled and idle_aec_ok else "fail",
-            "details": f"webrtc_enabled={webrtc_enabled}, idle_aec_cpu_bypass_ok={idle_aec_ok}",
+            "status": "pass"
+            if (webrtc_type_ok and idle_type_ok and webrtc_enabled and idle_aec_ok)
+            else "fail",
+            "details": f"webrtc_enabled={sc.get('webrtc_enabled')!r}, idle_aec_cpu_bypass_ok={sc.get('idle_aec_cpu_bypass_ok')!r}",
         },
         {
             "id": "invariant:latency-16ms-exact",
             "status": "pass" if latency_ok else "fail",
-            "details": f"latency_samples={latency_samples}, latency_ms={latency_ms:.1f} ms (<=16.0 ms)",
+            "details": f"latency_samples={sc.get('latency_samples')!r}, latency_ms={sc.get('latency_ms')!r} (exact 16.0 ms +-1e-3)",
         },
         {
             "id": "invariant:steady-state-cpu-budget",
             "status": "pass" if cpu_ok else "fail",
-            "details": f"cpu_ms_per_sec={cpu_ms_per_sec:.2f} ms (<500.0 ms debug budget)",
+            "details": f"cpu_ms_per_sec={sc.get('cpu_ms_per_sec')!r} ms (<500.0 ms debug budget)",
         },
     ]
     for e in entries:
         if not isinstance(e, dict):
             continue
         e_id = str(e.get("id") or "unnamed")
-        e_ok = bool(e.get("passed"))
+        e_ok = e.get("passed") is True
         subchecks.append(
             {
                 "id": f"spatial:{e_id}",
@@ -1369,27 +1430,35 @@ def _parse_spatial_scorecard_gate(
                 "metrics": e.get("metrics"),
             }
         )
-    if missing_ids:
+    if missing_ids or extra_ids or has_duplicates or not valid_entry_dicts:
         subchecks.append(
             {
                 "id": "invariant:all-7-gates-present",
                 "status": "fail",
-                "details": f"missing gates: {', '.join(missing_ids)}",
+                "details": (
+                    f"entries={len(entries)}/{len(expected_gate_ids)}, "
+                    f"missing={missing_ids}, extra={extra_ids}, duplicates={has_duplicates}, valid={valid_entry_dicts}"
+                ),
             }
         )
 
     passed = (
         run_rc == 0
+        and gates_passed_type_ok
         and gates_passed
+        and failed_list_ok
         and not failed_gates
+        and hw_type_ok
         and hw_nonzero == 0
+        and webrtc_type_ok
         and webrtc_enabled
+        and idle_type_ok
         and idle_aec_ok
         and latency_ok
         and cpu_ok
         and all_entries_ok
     )
-    gate_pass_count = sum(1 for e in entries if isinstance(e, dict) and e.get("passed"))
+    gate_pass_count = sum(1 for e in entries if isinstance(e, dict) and e.get("passed") is True)
     summary_parts = [
         f"hw_nonzero={hw_nonzero}",
         f"latency={latency_samples}samp/{latency_ms:.1f}ms",
@@ -1401,6 +1470,10 @@ def _parse_spatial_scorecard_gate(
         summary_parts.append(f"failed_gates={failed_gates}")
     if missing_ids:
         summary_parts.append(f"missing={missing_ids}")
+    if extra_ids:
+        summary_parts.append(f"extra={extra_ids}")
+    if has_duplicates:
+        summary_parts.append("duplicate_gate_ids=True")
     details = ", ".join(summary_parts)
     if not passed and run_rc != 0:
         details = f"rc={run_rc}: {details} ({run_tail})"
@@ -1429,8 +1502,7 @@ def run_spatial_scorecard_gate(
     else:
         scorecard_path = (DEFAULT_VOICE_OFFLINE_OUT / "spatial-scorecard.json").resolve()
     scorecard_path.parent.mkdir(parents=True, exist_ok=True)
-    if scorecard_path.exists():
-        scorecard_path.unlink()
+    run_path = scorecard_path.parent / f".spatial-scorecard.{os.getpid()}.{uuid.uuid4().hex}.json"
 
     cargo_args = [
         "cargo",
@@ -1445,34 +1517,46 @@ def run_spatial_scorecard_gate(
         "--",
         "--nocapture",
     ]
-    container_out = f"/spatial-out/{scorecard_path.name}"
-    host_out = str(scorecard_path)
-    res, unavailable_reason = _run_quack_cargo_test(
-        cargo_args,
-        extra_env={
-            "QUACK_SPATIAL_SCORECARD_OUT": host_out if _use_host_cargo() else container_out,
-        },
-        out_mount=(scorecard_path.parent, "/spatial-out"),
-    )
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    if res is None:
-        return GateResult(
-            id="spatial-acoustic-scorecard",
-            status=unavailable_status,
+    container_out = f"/spatial-out/{run_path.name}"
+    host_out = str(run_path)
+    try:
+        res, unavailable_reason = _run_quack_cargo_test(
+            cargo_args,
+            extra_env={
+                "QUACK_SPATIAL_SCORECARD_OUT": host_out if _use_host_cargo() else container_out,
+            },
+            out_mount=(scorecard_path.parent, "/spatial-out"),
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        if res is None:
+            return GateResult(
+                id="spatial-acoustic-scorecard",
+                status=unavailable_status,
+                duration_ms=elapsed_ms,
+                details=unavailable_reason or "builder runtime unavailable",
+                repro_cmd=SPATIAL_SCORECARD_REPRO,
+            )
+
+        combined = (res.stdout or "") + ("\n" + res.stderr if res.stderr else "")
+        parsed = _parse_spatial_scorecard_gate(
+            "spatial-acoustic-scorecard",
+            run_path,
+            run_rc=res.returncode,
             duration_ms=elapsed_ms,
-            details=unavailable_reason or "builder runtime unavailable",
+            run_tail=_tail_line(combined, f"exit {res.returncode}"),
             repro_cmd=SPATIAL_SCORECARD_REPRO,
         )
-
-    combined = (res.stdout or "") + ("\n" + res.stderr if res.stderr else "")
-    return _parse_spatial_scorecard_gate(
-        "spatial-acoustic-scorecard",
-        scorecard_path,
-        run_rc=res.returncode,
-        duration_ms=elapsed_ms,
-        run_tail=_tail_line(combined, f"exit {res.returncode}"),
-        repro_cmd=SPATIAL_SCORECARD_REPRO,
-    )
+        if run_path.is_file():
+            os.replace(run_path, scorecard_path)
+            parsed.artifacts = [str(scorecard_path)]
+        else:
+            parsed.artifacts = []
+        return parsed
+    finally:
+        try:
+            run_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def run_media_gate(require_runnable: bool = False) -> GateResult:

@@ -200,14 +200,28 @@ fn log_spatial_speech_gate_transition(
     );
 }
 
+pub(crate) fn redacted_wake_id(id: &str) -> &'static str {
+    match id.trim().to_ascii_lowercase().as_str() {
+        "hey_quack" => "hey_quack",
+        "okay_alfred" => "okay_alfred",
+        "stop_alfred" => "stop_alfred",
+        "snooze" => "snooze",
+        "basta" => "basta",
+        "alfred" => "alfred",
+        "quack" => "quack",
+        _ => "custom_phrase",
+    }
+}
+
 fn log_keyword_action_spatial(
     event_name: &'static str,
     det: &wakeword::WakeDetection,
     ctx: WakeSpatialLogCtx,
 ) {
+    let safe_id = redacted_wake_id(&det.id);
     log::info!(
         event = event_name,
-        id = det.id.as_str(),
+        id = safe_id,
         engine = det.engine.as_str(),
         score = det.score as f64,
         threshold = det.threshold as f64,
@@ -220,7 +234,7 @@ fn log_keyword_action_spatial(
         media_playing = ctx.media_playing;
         "{} {} ({}, score={:.3}, thr={:.3}, tdoa={:+.2}, coh={:.3}, mvdr={:.2}dB, pre_agc={:.1}dBFS, floor={:.1}dBFS, gate={}, media={})",
         event_name,
-        det.id,
+        safe_id,
         det.engine.as_str(),
         det.score,
         det.threshold,
@@ -239,9 +253,10 @@ fn log_wake_spatial(
     mode: &'static str,
     ctx: WakeSpatialLogCtx,
 ) {
+    let safe_id = redacted_wake_id(&det.id);
     log::info!(
         event = "wake_spatial",
-        id = det.id.as_str(),
+        id = safe_id,
         engine = det.engine.as_str(),
         score = det.score as f64,
         threshold = det.threshold as f64,
@@ -254,7 +269,7 @@ fn log_wake_spatial(
         speech_gate = ctx.speech_gate,
         media_playing = ctx.media_playing;
         "wake spatial {} ({}, mode={}, score={:.3}, thr={:.3}, tdoa={:+.2}, coh={:.3}, mvdr={:.2}dB, pre_agc={:.1}dBFS, floor={:.1}dBFS, gate={}, media={})",
-        det.id,
+        safe_id,
         det.engine.as_str(),
         mode,
         det.score,
@@ -277,9 +292,10 @@ fn log_wake_vad_suppressed(
     frame_rms_dbfs: f32,
     ctx: WakeSpatialLogCtx,
 ) {
+    let safe_id = redacted_wake_id(&det.id);
     log::info!(
         event = "wake_vad_suppressed",
-        id = det.id.as_str(),
+        id = safe_id,
         engine = det.engine.as_str(),
         score = det.score as f64,
         threshold = det.threshold as f64,
@@ -294,7 +310,7 @@ fn log_wake_vad_suppressed(
         media_playing = ctx.media_playing,
         mode = mode;
         "wake word {} suppressed by WakeVadGate (mode={}, score={:.3}, thr={:.3}, utt_rms={:.1} dBFS, frame_rms={:.1} dBFS, pre_agc={:.1} dBFS, floor={:.1} dBFS, tdoa={:+.2}, coh={:.3}, mvdr={:.2}dB, gate={}, media={})",
-        det.id,
+        safe_id,
         mode,
         det.score,
         det.threshold,
@@ -1101,9 +1117,10 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                         match sm.feed(&frame.samples) {
                             Ok(Some(det)) if !wake_vad_open => {
                                 sm.cancel_last_refractory();
+                                let safe_id = redacted_wake_id(&det.id);
                                 log::debug!(
                                     event = "stop_vad_suppressed",
-                                    id = det.id.as_str(),
+                                    id = safe_id,
                                     engine = det.engine.as_str(),
                                     score = det.score as f64,
                                     threshold = det.threshold as f64,
@@ -1115,7 +1132,7 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                                     speech_gate = spatial_log_ctx.speech_gate,
                                     media_playing = spatial_log_ctx.media_playing;
                                     "stop word {} suppressed by WakeVadGate (no voiced speech in last {} ms, tdoa={:+.2}, coh={:.3}, mvdr={:.2}dB, pre_agc={:.1}dBFS, floor={:.1}dBFS, gate={}, media={})",
-                                    det.id,
+                                    safe_id,
                                     WAKE_VAD_HANGOVER_MS,
                                     spatial_log_ctx.tdoa_samples,
                                     spatial_log_ctx.coherence,

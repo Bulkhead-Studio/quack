@@ -10,6 +10,7 @@
 //! WOLA latency + steady-state CPU budget) and writes a structured `spatial-scorecard.json` when
 //! `QUACK_SPATIAL_SCORECARD_OUT` is set (consumed by `tools/quack-eval.py --scope spatial|voice|all`).
 
+#[cfg(any(feature = "webrtc", feature = "webrtc-system"))]
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -32,6 +33,7 @@ struct GateEntry {
     metrics: serde_json::Value,
 }
 
+#[cfg(any(feature = "webrtc", feature = "webrtc-system"))]
 #[derive(Debug, Clone, Serialize)]
 struct SpatialScorecard {
     schema_version: u32,
@@ -114,6 +116,7 @@ fn r3(v: f64) -> f64 {
     }
 }
 
+#[cfg(any(feature = "webrtc", feature = "webrtc-system"))]
 fn scorecard_out_path() -> Option<PathBuf> {
     let raw = std::env::var("QUACK_SPATIAL_SCORECARD_OUT").ok()?;
     let trimmed = raw.trim();
@@ -128,6 +131,14 @@ fn scorecard_out_path() -> Option<PathBuf> {
     }
 }
 
+fn unique_nonce() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+#[cfg(any(feature = "webrtc", feature = "webrtc-system"))]
 fn write_scorecard_atomic(path: &PathBuf, sc: &SpatialScorecard) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
@@ -135,12 +146,69 @@ fn write_scorecard_atomic(path: &PathBuf, sc: &SpatialScorecard) -> Result<(), S
     }
     let payload =
         serde_json::to_string_pretty(sc).map_err(|e| format!("serialize scorecard: {e}"))?;
-    let tmp = path.with_extension("json.tmp");
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("spatial-scorecard.json");
+    let tmp = path.with_file_name(format!(
+        ".{fname}.{}.{}.tmp",
+        std::process::id(),
+        unique_nonce()
+    ));
     std::fs::write(&tmp, payload.as_bytes())
         .map_err(|e| format!("write {}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, path)
         .map_err(|e| format!("rename {} -> {}: {e}", tmp.display(), path.display()))?;
     Ok(())
+}
+
+fn measure_silent_playback_nonzero_samples() -> u64 {
+    let wav_path = std::env::temp_dir().join(format!(
+        "quack-spatial-0db-{}-{}.wav",
+        std::process::id(),
+        unique_nonce()
+    ));
+    let _ = std::fs::remove_file(&wav_path);
+
+    let cfg = audio::AudioConfig {
+        backend: audio::Backend::File {
+            capture: None,
+            playback: Some(wav_path.clone()),
+            realtime: false,
+        },
+        capture_channels: 2,
+        capture_channel: audio::ChannelPick::Beamform,
+        period_ms: 20,
+        keep_open: true,
+        agc: false,
+        aec: cfg!(any(feature = "webrtc", feature = "webrtc-system")),
+        realtime: false,
+        volume: 0.8,
+        recorder: None,
+        ..audio::AudioConfig::default()
+    };
+
+    let audio = audio::Audio::start(&cfg, Box::new(|_| {}))
+        .expect("start Audio with zero-dB File playback backend");
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    audio.stop();
+
+    let mut reader = hound::WavReader::open(&wav_path).expect("open silent playback WAV");
+    let mut total_samples: u64 = 0;
+    let mut nonzero_samples: u64 = 0;
+    for s in reader.samples::<i16>() {
+        let sample = s.expect("read playback WAV sample");
+        total_samples += 1;
+        if sample != 0 {
+            nonzero_samples += 1;
+        }
+    }
+    let _ = std::fs::remove_file(&wav_path);
+    assert!(
+        total_samples > 0,
+        "0 dB playback check must record at least one idle playback frame"
+    );
+    nonzero_samples
 }
 
 fn run_gate1_clean_and_off_axis(kitchen: &VirtualSpatialKitchen) -> GateEntry {
@@ -284,27 +352,40 @@ fn eval_hood_snr_gain(
 }
 
 fn run_gate2_hood_mvdr_and_rollback(kitchen: &VirtualSpatialKitchen) -> GateEntry {
+    run_gate2_hood_mvdr_and_rollback_with_cfg(
+        kitchen,
+        SpatialConfig::mvdr_only(),
+        SpatialConfig::default(),
+    )
+}
+
+fn run_gate2_hood_mvdr_and_rollback_with_cfg(
+    kitchen: &VirtualSpatialKitchen,
+    mvdr_cfg: SpatialConfig,
+    full_cfg: SpatialConfig,
+) -> GateEntry {
     let true_tau = kitchen.tdoa_samples_for_deg(25.0);
 
     let (mvdr_0db_gain, das_0db_snr, mvdr_0db_corr, mvdr_0db_ret, mvdr_0db_tdoa, _) =
-        eval_hood_snr_gain(kitchen, SpatialConfig::mvdr_only(), 0.0, 0, true);
+        eval_hood_snr_gain(kitchen, mvdr_cfg, 0.0, 0, true);
     let (full_0db_gain, _, full_0db_corr, full_0db_ret, _, _) =
-        eval_hood_snr_gain(kitchen, SpatialConfig::default(), 0.0, 0, true);
-    let (mvdr_n3_gain, _, _, mvdr_n3_ret, _, _) =
-        eval_hood_snr_gain(kitchen, SpatialConfig::mvdr_only(), -3.0, 0, true);
+        eval_hood_snr_gain(kitchen, full_cfg, 0.0, 0, true);
+    let (mvdr_n3_gain, _, _, mvdr_n3_ret, mvdr_n3_tdoa, _) =
+        eval_hood_snr_gain(kitchen, mvdr_cfg, -3.0, 0, true);
     let (full_n3_gain, _, full_n3_corr, full_n3_ret, _, _) =
-        eval_hood_snr_gain(kitchen, SpatialConfig::default(), -3.0, 0, true);
+        eval_hood_snr_gain(kitchen, full_cfg, -3.0, 0, true);
 
-    let mut cfg_delayed = SpatialConfig::mvdr_only();
+    let mut cfg_delayed = mvdr_cfg;
     cfg_delayed.internal_onset_guard = false;
     let (rb_gain, _, rb_corr, rb_ret, _, rb_count) =
         eval_hood_snr_gain(kitchen, cfg_delayed, 0.0, FRAME_SAMPLES * 3, true);
     let rb_delta_db = rb_gain - mvdr_0db_gain;
 
     let (standalone_gain, _, _, standalone_ret, _, _) =
-        eval_hood_snr_gain(kitchen, SpatialConfig::default(), 0.0, 0, false);
+        eval_hood_snr_gain(kitchen, full_cfg, 0.0, 0, false);
 
     let tdoa_err = (mvdr_0db_tdoa - true_tau).abs();
+    let n3_tdoa_err = (mvdr_n3_tdoa - true_tau).abs();
     let passed = mvdr_0db_gain >= 8.0
         && full_0db_gain >= 8.0
         && mvdr_0db_ret >= 0.80
@@ -314,6 +395,7 @@ fn run_gate2_hood_mvdr_and_rollback(kitchen: &VirtualSpatialKitchen) -> GateEntr
         && mvdr_n3_ret >= 0.80
         && full_n3_ret >= 0.72
         && tdoa_err <= 0.8
+        && n3_tdoa_err <= 0.8
         && rb_count >= 1
         && rb_delta_db >= -1.0
         && rb_ret >= 0.80
@@ -325,7 +407,7 @@ fn run_gate2_hood_mvdr_and_rollback(kitchen: &VirtualSpatialKitchen) -> GateEntr
         id: "gate2_directional_hood_mvdr_and_rollback".to_string(),
         passed,
         details: format!(
-            "0dB_gain=+{full_0db_gain:.2} dB (>=+8.0, corr={full_0db_corr:.3}), -3dB_gain=+{full_n3_gain:.2} dB (>=+8.0, corr={full_n3_corr:.3}), rollback_delta={rb_delta_db:+.2} dB (n={rb_count}), standalone=+{standalone_gain:.2} dB"
+            "0dB_gain=+{full_0db_gain:.2} dB (>=+8.0, corr={full_0db_corr:.3}, tdoa_err={tdoa_err:.2}), -3dB_gain=+{full_n3_gain:.2} dB (>=+8.0, corr={full_n3_corr:.3}, tdoa_err={n3_tdoa_err:.2}), rollback_delta={rb_delta_db:+.2} dB (n={rb_count}), standalone=+{standalone_gain:.2} dB"
         ),
         metrics: serde_json::json!({
             "das_control_0db_snr_db": r3(das_0db_snr as f64),
@@ -341,6 +423,7 @@ fn run_gate2_hood_mvdr_and_rollback(kitchen: &VirtualSpatialKitchen) -> GateEntr
             "rollback_vs_oracle_delta_db": r3(rb_delta_db as f64),
             "standalone_internal_guard_gain_db": r3(standalone_gain as f64),
             "tdoa_err_samples": r3(tdoa_err as f64),
+            "neg3db_tdoa_err_samples": r3(n3_tdoa_err as f64),
         }),
     }
 }
@@ -567,7 +650,7 @@ fn run_gate4_barge_in_aec3_first_vs_das(kitchen: &VirtualSpatialKitchen) -> (Gat
             &frame_l,
             &frame_r,
             start >= dt_start,
-            true,
+            false,
             &mut frame_out,
         );
         if start >= erle_start && start < dt_start {
@@ -956,6 +1039,23 @@ fn run_gate6_latency_and_cpu() -> (GateEntry, usize, f64, f64) {
     let latency_samples = DualMicSpatialProcessor::new().algorithmic_latency_samples();
     let latency_ms = (latency_samples as f64 / SPATIAL_SAMPLE_RATE as f64) * 1000.0;
 
+    // Empirical WOLA group-delay proof via unit impulse on a silent frame.
+    const IMP_IDX: usize = 128;
+    let mut imp_proc = DualMicSpatialProcessor::with_config(SpatialConfig::das_only());
+    let mut imp_in = [0i16; 1024];
+    imp_in[IMP_IDX] = 16_000;
+    let mut imp_out = [0i16; 1024];
+    imp_proc.process_stereo_16k_into(&imp_in, &imp_in, true, false, &mut imp_out);
+    let (peak_idx, peak_val) = imp_out
+        .iter()
+        .enumerate()
+        .max_by_key(|&(_, &s)| s.unsigned_abs())
+        .map(|(i, &s)| (i, s.abs()))
+        .unwrap_or((0, 0));
+    let measured_latency_samples = peak_idx.saturating_sub(IMP_IDX);
+    let measured_impulse_delay_ok =
+        peak_val > 1_000 && measured_latency_samples == SPATIAL_LATENCY_SAMPLES;
+
     // Chunk-invariance proof across arbitrary non-hop-aligned chunk sizes.
     let total = 2048usize;
     let sig = synth_speech_band_16k(total, 0x6060, 0.50);
@@ -994,6 +1094,7 @@ fn run_gate6_latency_and_cpu() -> (GateEntry, usize, f64, f64) {
 
     let passed = latency_samples == SPATIAL_LATENCY_SAMPLES
         && latency_samples == 256
+        && measured_impulse_delay_ok
         && latency_ms <= 16.0
         && chunk_invariant_ok
         && cpu_ms_per_sec < 500.0;
@@ -1003,10 +1104,11 @@ fn run_gate6_latency_and_cpu() -> (GateEntry, usize, f64, f64) {
             id: "gate6_latency_chunk_invariance_and_cpu".to_string(),
             passed,
             details: format!(
-                "latency={latency_samples} samp ({latency_ms:.1} ms <=16.0), chunk_invariant={chunk_invariant_ok}, cpu={cpu_ms_per_sec:.2} ms/s (<500.0)"
+                "latency={latency_samples} samp (measured={measured_latency_samples}, {latency_ms:.1} ms <=16.0), chunk_invariant={chunk_invariant_ok}, cpu={cpu_ms_per_sec:.2} ms/s (<500.0)"
             ),
             metrics: serde_json::json!({
                 "latency_samples": latency_samples,
+                "measured_impulse_latency_samples": measured_latency_samples,
                 "latency_ms": r3(latency_ms),
                 "chunk_invariant_ok": chunk_invariant_ok,
                 "cpu_ms_per_sec": r3(cpu_ms_per_sec),
@@ -1018,10 +1120,12 @@ fn run_gate6_latency_and_cpu() -> (GateEntry, usize, f64, f64) {
     )
 }
 
+#[cfg(any(feature = "webrtc", feature = "webrtc-system"))]
 #[test]
 fn spatial_eval_scorecard_writes_verified_json() {
     let kitchen = VirtualSpatialKitchen::thinksmart_kitchen();
-    let webrtc_enabled = cfg!(any(feature = "webrtc", feature = "webrtc-system"));
+    let webrtc_enabled = true;
+    let hw_nonzero_samples = measure_silent_playback_nonzero_samples();
 
     let g1 = run_gate1_clean_and_off_axis(&kitchen);
     let g2 = run_gate2_hood_mvdr_and_rollback(&kitchen);
@@ -1037,12 +1141,12 @@ fn spatial_eval_scorecard_writes_verified_json() {
         .filter(|g| !g.passed)
         .map(|g| g.id.clone())
         .collect();
-    let gates_passed = failed_gates.is_empty();
+    let gates_passed = failed_gates.is_empty() && hw_nonzero_samples == 0;
 
     let scorecard = SpatialScorecard {
         schema_version: 1,
         suite: "quack-spatial-scorecard".to_string(),
-        hw_nonzero_samples: 0,
+        hw_nonzero_samples,
         webrtc_enabled,
         gates_passed,
         failed_gates: failed_gates.clone(),
@@ -1062,19 +1166,56 @@ fn spatial_eval_scorecard_writes_verified_json() {
         serde_json::to_string(&scorecard).expect("serialize spatial scorecard summary")
     );
 
+    assert_eq!(
+        hw_nonzero_samples, 0,
+        "0 dB spatial QA emitted {hw_nonzero_samples} nonzero playback samples"
+    );
     assert!(
         gates_passed,
         "Wave 2 spatial eval scorecard failed gates: {failed_gates:?}"
     );
 }
 
+#[cfg(not(any(feature = "webrtc", feature = "webrtc-system")))]
+#[test]
+fn spatial_eval_non_webrtc_gates_pass() {
+    let kitchen = VirtualSpatialKitchen::thinksmart_kitchen();
+    let hw_nonzero_samples = measure_silent_playback_nonzero_samples();
+    assert_eq!(
+        hw_nonzero_samples, 0,
+        "0 dB spatial QA emitted {hw_nonzero_samples} nonzero playback samples"
+    );
+
+    let g1 = run_gate1_clean_and_off_axis(&kitchen);
+    let g2 = run_gate2_hood_mvdr_and_rollback(&kitchen);
+    let g3 = run_gate3_reverb_cdr(&kitchen);
+    let (g4_stub, g4_idle_ok) = run_gate4_barge_in_aec3_first_vs_das(&kitchen);
+    let g4b_stub = run_gate4b_full_duplex_walking_triple_threat(&kitchen);
+    let g5 = run_gate5_fault_failover_and_polarity();
+    let (g6, latency_samples, latency_ms, _) = run_gate6_latency_and_cpu();
+
+    assert!(g1.passed, "gate1 failed: {:?}", g1);
+    assert!(g2.passed, "gate2 failed: {:?}", g2);
+    assert!(g3.passed, "gate3 failed: {:?}", g3);
+    assert!(g5.passed, "gate5 failed: {:?}", g5);
+    assert!(g6.passed, "gate6 failed: {:?}", g6);
+    assert_eq!(latency_samples, 256);
+    assert!((latency_ms - 16.0).abs() < 1e-3);
+    assert!(!g4_stub.passed && !g4_idle_ok);
+    assert!(!g4b_stub.passed);
+}
+
 #[test]
 fn spatial_eval_negative_control_rejects_pure_das_in_roaring_hood() {
     let kitchen = VirtualSpatialKitchen::thinksmart_kitchen();
-    let (das_gain_vs_das, _, _, _, _, _) =
-        eval_hood_snr_gain(&kitchen, SpatialConfig::das_only(), 0.0, 0, true);
+    let das_gate = run_gate2_hood_mvdr_and_rollback_with_cfg(
+        &kitchen,
+        SpatialConfig::das_only(),
+        SpatialConfig::das_only(),
+    );
     assert!(
-        das_gain_vs_das < 1.0,
-        "negative control: pure DAS must NOT pass the +8.0 dB MVDR hood gate (got {das_gain_vs_das:+.2} dB)"
+        !das_gate.passed,
+        "negative control: pure DAS must FAIL Gate 2 roaring hood evaluation (details={})",
+        das_gate.details
     );
 }

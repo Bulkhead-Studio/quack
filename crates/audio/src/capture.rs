@@ -90,6 +90,7 @@ impl SpatialLogGate {
 struct SpatialCaptureState {
     latest: Option<SpatialTelemetry>,
     turn_window: Option<SpatialTurnWindow>,
+    pending_start_rollbacks: Option<u64>,
 }
 
 pub(crate) struct CaptureShared {
@@ -120,7 +121,13 @@ impl CaptureShared {
         st.latest = Some(telem);
         match &mut st.turn_window {
             Some(w) => w.observe(telem),
-            None => st.turn_window = Some(SpatialTurnWindow::from_telemetry(telem)),
+            None => {
+                let mut w = SpatialTurnWindow::from_telemetry(telem);
+                if let Some(base_rollbacks) = st.pending_start_rollbacks.take() {
+                    w.start_rollbacks = base_rollbacks;
+                }
+                st.turn_window = Some(w);
+            }
         }
     }
 
@@ -130,13 +137,14 @@ impl CaptureShared {
 
     pub fn reset_spatial_turn_window(&self) {
         let mut st = lock(&self.spatial_state);
-        st.turn_window = st.latest.map(SpatialTurnWindow::from_telemetry);
+        st.turn_window = None;
+        st.pending_start_rollbacks = st.latest.map(|t| t.rollbacks);
     }
 
     pub fn take_spatial_turn_window(&self) -> Option<SpatialTurnWindow> {
         let mut st = lock(&self.spatial_state);
         let out = st.turn_window.take();
-        st.turn_window = st.latest.map(SpatialTurnWindow::from_telemetry);
+        st.pending_start_rollbacks = st.latest.map(|t| t.rollbacks);
         out
     }
 
@@ -835,13 +843,31 @@ mod tests {
         assert_eq!(w1.start_rollbacks, 2);
         assert_eq!(w1.rollbacks_delta(), 2);
 
-        // Next turn starts cleanly re-seeded from quiet_end (`rollbacks = 4`, no stale flags).
+        // Taking again with no newly recorded frame returns None (never re-seeds from latest).
+        assert!(shared.take_spatial_turn_window().is_none());
+
+        // Barge-in / new-turn reset immediately after dirty telemetry must not inherit prior
+        // turn's peak suppression, AEC flag, or failover while preserving rollback delta.
+        shared.record_spatial(failover);
+        let dirty_peak = SpatialTelemetry {
+            aec_active: true,
+            rollbacks: 4,
+            ..peak_speech
+        };
+        shared.record_spatial(dirty_peak);
+        shared.reset_spatial_turn_window();
+
+        let mut next_turn = base;
+        next_turn.rollbacks = 5;
+        shared.record_spatial(next_turn);
         let w2 = shared
             .take_spatial_turn_window()
-            .expect("expected re-seeded turn window");
+            .expect("expected isolated second turn window");
         assert!((w2.peak_mvdr_suppression_db - 1.5).abs() < 1e-5);
+        assert!((w2.peak_coherence - 0.25).abs() < 1e-5);
         assert!(!w2.aec_active_any);
         assert!(!w2.failover_any);
-        assert_eq!(w2.rollbacks_delta(), 0);
+        assert_eq!(w2.start_rollbacks, 4);
+        assert_eq!(w2.rollbacks_delta(), 1);
     }
 }

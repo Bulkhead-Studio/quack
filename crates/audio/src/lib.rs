@@ -425,13 +425,16 @@ impl Audio {
                 })?;
             threads.push((h, done_rx));
         }
+        let (backend_kind, started_desc) =
+            started_backend_summary(&cfg.backend, &opened.description);
         log::info!(
             event = "audio_started",
+            backend = backend_kind,
             aec_mode = aec_mode,
             spatial_frontend = spatial_frontend,
             spatial_latency_ms = spatial_latency_ms;
             "audio: started ({}), output {} Hz, capture {} Hz {} ch -> {:?}, agc {}, aec {} ({}), spatial {} ({:.1} ms), keep_open {}, ultrasonic {}",
-            opened.description,
+            started_desc,
             output_rate,
             capture_rate,
             actual_capture_channels,
@@ -571,8 +574,42 @@ impl Drop for Audio {
     }
 }
 
+fn started_backend_summary<'a>(
+    backend: &Backend,
+    description: &'a str,
+) -> (&'static str, &'a str) {
+    match backend {
+        Backend::Alsa => ("alsa", description),
+        Backend::Cpal => ("cpal", description),
+        Backend::Null => ("null", description),
+        Backend::File { .. } => ("file", "file"),
+    }
+}
+
 /// Locks a mutex, recovering the data of a poisoned one (an audio thread must not die
 /// because another one panicked while holding a lock).
 pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_started_redacts_file_backend_paths() {
+        let file_backend = Backend::File {
+            capture: Some(PathBuf::from("/tmp/private/user/capture.wav")),
+            playback: Some(PathBuf::from("/tmp/private/user/playback.wav")),
+            realtime: false,
+        };
+        let (kind, desc) = started_backend_summary(
+            &file_backend,
+            "file in /tmp/private/user/capture.wav (16000 Hz) out /tmp/private/user/playback.wav",
+        );
+        assert_eq!(kind, "file");
+        assert_eq!(desc, "file");
+        assert!(!desc.contains("/tmp/"));
+        assert_eq!(started_backend_summary(&Backend::Alsa, "alsa hw:0"), ("alsa", "alsa hw:0"));
+    }
 }

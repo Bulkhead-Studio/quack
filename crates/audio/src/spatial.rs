@@ -1722,10 +1722,10 @@ impl DualMicSpatialProcessor {
             }
         }
         // Check inverted inter-channel polarity against the un-notched global GCC-PHAT peak BEFORE
-        // `exclude_noise` mutates `best_val`/`best_m` so neither normal nor playback steering can
-        // select an inverted-polarity positive sidelobe.
-        if !subtract_noise && min_val < -0.55 && (-min_val) > best_val.max(0.0) * 1.05 {
-            if !exclude_noise {
+        // `exclude_noise` mutates `best_val`/`best_m` across all `(subtract_noise, exclude_noise)`
+        // combinations so neither normal MVDR nor playback steering selects an inverted sidelobe.
+        if min_val < -0.55 && (-min_val) > best_val.max(0.0) * 1.05 {
+            if !subtract_noise && !exclude_noise {
                 self.inverted_polarity_streak = self.inverted_polarity_streak.saturating_add(1);
                 if self.inverted_polarity_streak >= DEAD_HOLD_BLOCKS && !self.polarity_warned {
                     self.polarity_warned = true;
@@ -1761,8 +1761,14 @@ impl DualMicSpatialProcessor {
             } else {
                 false
             };
-            let strong_in_notch_talker =
-                allow_colocated && best_val >= 0.42 && best_val > best_other_val * 1.35;
+            let best_in_notch = ((best_m as f32) * 0.5 - self.noise_lag).abs() < 1.5;
+            let best_is_local_max = best_val > val_at(&self.gcc_buf, best_m - 1)
+                && best_val > val_at(&self.gcc_buf, best_m + 1);
+            let strong_in_notch_talker = allow_colocated
+                && best_in_notch
+                && best_is_local_max
+                && best_val >= 0.42
+                && best_val > best_other_val * 1.35;
             if !strong_in_notch_talker {
                 if best_other_val >= MIN_SUBTRACTED_COHERENCE_UPDATE {
                     best_m = best_other_m;
@@ -2018,6 +2024,85 @@ mod tests {
             coh_strong >= 0.42 && (lag_strong - proc.noise_lag).abs() < 0.75,
             "strong co-located talker (>1.65x power & >=0.42 coh) must still break out to noise_lag {:.2}, got lag={lag_strong:.2} coh={coh_strong:.3}",
             proc.noise_lag
+        );
+    }
+
+    #[test]
+    fn outside_notch_non_local_max_and_subtracted_inverted_polarity_are_rejected() {
+        let kitchen = VirtualSpatialKitchen::thinksmart_kitchen();
+        let mut proc = DualMicSpatialProcessor::with_config(SpatialConfig::default());
+        let hood_mono = kitchen.synth_range_hood(320 * 25, 0xB07C_1234, 0.04);
+        let (hood_l_f, hood_r_f) = kitchen.place_point_source(&hood_mono, -55.0);
+        let mut left = [0i16; 320];
+        let mut right = [0i16; 320];
+        let mut out = [0i16; 320];
+
+        // 1. Train directional range hood (`noise_is_directional = true`, `noise_lag` ~ -5.5).
+        for blk in 0..25 {
+            let base = blk * 320;
+            for i in 0..320 {
+                left[i] = (hood_l_f[base + i] * 32_768.0).round().clamp(-32768.0, 32767.0) as i16;
+                right[i] = (hood_r_f[base + i] * 32_768.0).round().clamp(-32768.0, 32767.0) as i16;
+            }
+            proc.process_stereo_16k_into(&left, &right, false, false, &mut out);
+        }
+        assert!(proc.noise_is_directional);
+
+        // 2. Construct excess energy OUTSIDE the notch at boundary lag `+8.0` (`+MAX_HALF_LAG`),
+        //    which is not a strict interior local maximum, with `obs_tot > noise_tot * 1.65`.
+        //    `best_in_notch` is false, so `strong_in_notch_talker` must NOT bypass `is_local_max`.
+        proc.smoothed_lag = 0.0;
+        for bi in 0..SPEECH_BAND_BINS {
+            let k = SPEECH_BIN_LO + bi;
+            let cov = proc.noise_cov[k];
+            let p_scale = (cov.r00 + cov.r11).max(1e-6);
+            proc.ema_p00[bi] = 3.0 * p_scale;
+            proc.ema_p11[bi] = 3.0 * p_scale;
+            // Peak beyond `+8.0` at `+8.35` produces a rising boundary slope at `+8.0` with
+            // coherence >= 0.42 and zero interior strict local maxima above threshold.
+            let omega = 2.0 * PI * (k as f32) / (STFT_NFFT as f32);
+            let angle = -omega * 8.35;
+            let ex_re = 2.0 * p_scale * angle.cos();
+            let ex_im = 2.0 * p_scale * angle.sin();
+            proc.ema_p10[bi] = (cov.r01_re + ex_re, -cov.r01_im + ex_im);
+        }
+        let (lag_raw, coh_raw) = proc.estimate_gcc_phat_512(true, false);
+        assert!(
+            coh_raw >= 0.42 && lag_raw >= 7.5,
+            "boundary setup must reach >=0.42 at +8.0 without notch exclusion (got lag={lag_raw:.2}, coh={coh_raw:.3})"
+        );
+        proc.smoothed_lag = 0.0;
+        let (lag_bnd, coh_bnd) = proc.estimate_gcc_phat_512(true, true);
+        assert_eq!(
+            coh_bnd, 0.0,
+            "outside-notch boundary peak must not bypass local-max filter via strong_in_notch_talker (lag={lag_bnd:.2}, coh={coh_bnd:.3})"
+        );
+
+        // 3. Inverted-polarity narrowband excess under subtracted mode `(true, false)` and
+        //    `(true, true)` must be rejected without setting `polarity_warned`.
+        for bi in 0..SPEECH_BAND_BINS {
+            let k = SPEECH_BIN_LO + bi;
+            let cov = proc.noise_cov[k];
+            let p_scale = (cov.r00 + cov.r11).max(1e-6);
+            proc.ema_p00[bi] = 3.0 * p_scale;
+            proc.ema_p11[bi] = 3.0 * p_scale;
+            if (16..=23).contains(&k) {
+                // Opposite-polarity coherent cross-spectrum (`ema_p10 = cov + negative real excess`).
+                proc.ema_p10[bi] = (cov.r01_re - 2.0 * p_scale, -cov.r01_im);
+            } else {
+                proc.ema_p10[bi] = (cov.r01_re, -cov.r01_im);
+            }
+        }
+        for exclude in [false, true] {
+            let (lag_pol, coh_pol) = proc.estimate_gcc_phat_512(true, exclude);
+            assert_eq!(
+                coh_pol, 0.0,
+                "subtracted mode (exclude={exclude}) must reject inverted-polarity sidelobe (got lag={lag_pol:.2}, coh={coh_pol:.3})"
+            );
+        }
+        assert!(
+            !proc.polarity_warned,
+            "subtracted-mode polarity rejection must not trip hardware polarity_warned"
         );
     }
 }

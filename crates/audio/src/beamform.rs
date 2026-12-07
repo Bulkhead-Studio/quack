@@ -867,4 +867,48 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn normal_mvdr_speech_steering_with_trained_hood_rejects_inverted_polarity_sidelobe() {
+        let mut bf = DualMicBeamformer::new(SPATIAL_SAMPLE_RATE);
+        let delay = 5usize;
+        let mut lcg_hood = Lcg(0x1337_5AFE_9999_AAAA);
+        let hood_seq: Vec<f32> = (0..(20 * 320 + delay)).map(|_| lcg_hood.next_f32()).collect();
+        let mut left = [0i16; 320];
+        let mut right = [0i16; 320];
+        let mut out = [0i16; 320];
+
+        bf.set_external_speech_active(false);
+        bf.set_playback_active(false);
+        for blk in 0..20 {
+            let base = blk * 320;
+            for i in 0..320 {
+                left[i] = (hood_seq[base + i + delay] * 1_200.0).clamp(-32768.0, 32767.0) as i16;
+                right[i] = (hood_seq[base + i] * 1_200.0).clamp(-32768.0, 32767.0) as i16;
+            }
+            bf.process_stereo_16k_into(&left, &right, &mut out);
+        }
+
+        // Normal non-playback MVDR speech steering (`subtract_noise=true, exclude_noise=true`).
+        bf.set_external_speech_active(true);
+        bf.set_playback_active(false);
+        for blk in 0..25 {
+            for j in 0..320 {
+                let n = (blk * 320 + j) as f32;
+                let mut v = 0.0f32;
+                for k in 16..=23 {
+                    v += (2.0 * PI * (k as f32 * 62.5) * n / 16_000.0 + k as f32 * 0.37).sin();
+                }
+                let s = (v * 2_400.0).round().clamp(-32768.0, 32767.0) as i16;
+                left[j] = s;
+                right[j] = s.saturating_neg();
+            }
+            bf.process_stereo_16k_into(&left, &right, &mut out);
+            assert!(
+                bf.last_lag_samples().abs() < 0.1,
+                "normal MVDR steering must reject inverted-polarity positive sidelobe at blk {blk}, got lag={:.2}",
+                bf.last_lag_samples()
+            );
+        }
+    }
 }

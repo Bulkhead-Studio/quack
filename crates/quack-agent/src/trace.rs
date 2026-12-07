@@ -326,6 +326,8 @@ pub struct TraceStore {
     capacity: usize,
     persist: std::sync::Arc<TracePersist>,
     spatial_hooks: Mutex<Option<SpatialTraceHooks>>,
+    spatial_turn_lock: Mutex<()>,
+    active_turn_watermark: AtomicU64,
     reconnect_count: AtomicU64,
     aec_active: AtomicBool,
     underrun_count: AtomicU64,
@@ -345,6 +347,8 @@ impl TraceStore {
                 jsonl_path: None,
             }),
             spatial_hooks: Mutex::new(None),
+            spatial_turn_lock: Mutex::new(()),
+            active_turn_watermark: AtomicU64::new(0),
             reconnect_count: AtomicU64::new(0),
             aec_active: AtomicBool::new(true),
             underrun_count: AtomicU64::new(0),
@@ -378,6 +382,8 @@ impl TraceStore {
                 jsonl_path: Some(path),
             }),
             spatial_hooks: Mutex::new(None),
+            spatial_turn_lock: Mutex::new(()),
+            active_turn_watermark: AtomicU64::new(0),
             reconnect_count: AtomicU64::new(0),
             aec_active: AtomicBool::new(true),
             underrun_count: AtomicU64::new(0),
@@ -441,8 +447,12 @@ impl TraceStore {
         });
     }
 
-    /// Signals start of a new voice turn so the spatial front-end resets its turn rollup window.
-    pub fn begin_turn(&self) {
+    /// Signals start of a new voice turn with `turn_id > min_turn_id`, resetting the spatial
+    /// turn rollup window and preventing stale/cancelled prior turns from consuming it.
+    pub fn begin_turn_after(&self, min_turn_id: u64) {
+        let _turn_guard = self.spatial_turn_lock.lock().unwrap();
+        self.active_turn_watermark
+            .store(min_turn_id, Ordering::SeqCst);
         let cb = self
             .spatial_hooks
             .lock()
@@ -452,6 +462,11 @@ impl TraceStore {
         if let Some(f) = cb {
             f();
         }
+    }
+
+    /// Signals start of a new voice turn so the spatial front-end resets its turn rollup window.
+    pub fn begin_turn(&self) {
+        self.begin_turn_after(0);
     }
 
     /// Samples current live spatial telemetry via the registered provider (outside locks).
@@ -466,15 +481,19 @@ impl TraceStore {
     }
 
     pub fn push(&self, mut trace: TurnTrace) {
-        if trace.spatial.is_none() {
-            let cb = self
-                .spatial_hooks
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|h| std::sync::Arc::clone(&h.take_turn));
-            if let Some(f) = cb {
-                trace.spatial = f();
+        if trace.spatial.is_none() && trace.status != "cancelled" {
+            let _turn_guard = self.spatial_turn_lock.lock().unwrap();
+            let watermark = self.active_turn_watermark.load(Ordering::Acquire);
+            if trace.turn_id > watermark {
+                let cb = self
+                    .spatial_hooks
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|h| std::sync::Arc::clone(&h.take_turn));
+                if let Some(f) = cb {
+                    trace.spatial = f();
+                }
             }
         }
         self.total_turns.fetch_add(1, Ordering::Relaxed);
@@ -859,5 +878,63 @@ mod tests {
         let stub = loaded[1].to_golden_eval_stub();
         assert_eq!(stub["spatial"]["aec_active_any"], true);
         assert_eq!(stub["spatial"]["rollbacks_delta"], 2);
+    }
+
+    #[test]
+    fn begin_turn_after_prevents_cancelled_and_stale_turns_from_stealing_spatial_window() {
+        let store = TraceStore::new(8);
+        let takes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let takes_c = std::sync::Arc::clone(&takes);
+        store.set_spatial_hooks(
+            std::sync::Arc::new(|| None),
+            std::sync::Arc::new(move || {
+                takes_c.fetch_add(1, Ordering::Relaxed);
+                Some(SpatialTurnSnapshot {
+                    tdoa_samples: -2.0,
+                    coherence: 0.85,
+                    mvdr_suppression_db: 11.0,
+                    cdr_avg_gain: 0.4,
+                    noise_frozen: true,
+                    noise_hops: 50,
+                    rollbacks: 1,
+                    health: "dual_steered".to_string(),
+                    aec_active: true,
+                    peak_mvdr_suppression_db: 11.0,
+                    peak_coherence: 0.85,
+                    tdoa_at_peak_coherence: -2.0,
+                    min_cdr_gain: 0.4,
+                    aec_active_any: true,
+                    failover_any: false,
+                    rollbacks_delta: 0,
+                })
+            }),
+            std::sync::Arc::new(|| {}),
+        );
+
+        store.begin_turn_after(10);
+
+        // Stale cancelled turn 10 and late-finishing stale turn 10 must both be ignored.
+        let cancelled = ActiveTurnTimer::start(10, 1).finish("cancelled");
+        store.push(cancelled);
+        let stale_late = ActiveTurnTimer::start(10, 2).finish("ok");
+        store.push(stale_late);
+        assert_eq!(takes.load(Ordering::Relaxed), 0);
+
+        // Even a newly bumped cancelled turn must not consume the active turn window.
+        let new_cancelled = ActiveTurnTimer::start(11, 3).finish("cancelled");
+        store.push(new_cancelled);
+        assert_eq!(takes.load(Ordering::Relaxed), 0);
+
+        // Active turn 12 claims the window cleanly.
+        let active = ActiveTurnTimer::start(12, 4).finish("ok");
+        store.push(active);
+        assert_eq!(takes.load(Ordering::Relaxed), 1);
+
+        let recent = store.recent(4);
+        assert_eq!(recent.len(), 4);
+        assert!(recent[0].spatial.is_some());
+        assert!(recent[1].spatial.is_none());
+        assert!(recent[2].spatial.is_none());
+        assert!(recent[3].spatial.is_none());
     }
 }

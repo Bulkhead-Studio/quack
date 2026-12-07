@@ -2182,7 +2182,12 @@ impl Core {
         self.quack.runtime().ctx.clear_resume_token();
         let replay: Vec<CaptureFrame> = self.wedged_retry_audio.drain(..).collect();
         let wake_hint = self.last_wake_language_hint.clone();
-        self.quack.runtime().ctx.traces.begin_turn();
+        let turn_watermark = self.quack.runtime().ctx.sessions.current_turn_id();
+        self.quack
+            .runtime()
+            .ctx
+            .traces
+            .begin_turn_after(turn_watermark);
         match self.quack.start_live_voice_turn(
             self.d.player.clone(),
             self.core_tx.clone(),
@@ -2488,7 +2493,12 @@ impl Core {
         if self.should_play_wake_chime(trigger) {
             self.cue("wake");
         }
-        self.quack.runtime().ctx.traces.begin_turn();
+        let turn_watermark = self.quack.runtime().ctx.sessions.current_turn_id();
+        self.quack
+            .runtime()
+            .ctx
+            .traces
+            .begin_turn_after(turn_watermark);
         match self.quack.start_live_voice_turn(
             self.d.player.clone(),
             self.core_tx.clone(),

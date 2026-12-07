@@ -415,6 +415,7 @@ mod tests {
                 "audio_started",
                 &[
                     ("event", Value::from("audio_started")),
+                    ("backend", Value::from("file")),
                     ("aec_mode", Value::from("dual_pre_beamform")),
                     ("spatial_frontend", Value::from("stft_mvdr_cdr_256")),
                     ("spatial_latency_ms", Value::from(16.0f64)),
@@ -522,6 +523,19 @@ mod tests {
                 ],
             ),
         ];
+
+        assert_eq!(crate::wake_thread::redacted_wake_id("hey_quack"), "hey_quack");
+        assert_eq!(crate::wake_thread::redacted_wake_id("okay_alfred"), "okay_alfred");
+        assert_eq!(crate::wake_thread::redacted_wake_id("stop_alfred"), "stop_alfred");
+        assert_eq!(crate::wake_thread::redacted_wake_id("snooze"), "snooze");
+        assert_eq!(crate::wake_thread::redacted_wake_id("basta"), "basta");
+        assert_eq!(crate::wake_thread::redacted_wake_id("alfred"), "alfred");
+        assert_eq!(crate::wake_thread::redacted_wake_id("quack"), "quack");
+        assert_eq!(crate::wake_thread::redacted_wake_id("hey_dana"), "custom_phrase");
+        assert_eq!(
+            crate::wake_thread::redacted_wake_id("Open the coffee jar"),
+            "custom_phrase"
+        );
 
         for &(name, kvs) in events {
             let check = |rec: &Record| {
