@@ -910,6 +910,7 @@ impl QuackApplianceController {
         )));
         let capture_bg = memory_capture.clone();
         let initial_turn_id = runtime.ctx.sessions.begin_turn();
+        let spatial_epoch = runtime.ctx.traces.begin_spatial_turn();
         let dialogue_tx = ui_tx.clone();
         let worker_dialogue = dialogue_tx.clone();
         let dialogue = move |update| {
@@ -979,6 +980,7 @@ impl QuackApplianceController {
 
             let mut turn_id = initial_turn_id;
             let mut timer = ActiveTurnTimer::start(turn_id, presentation_id);
+            timer.trace.spatial_epoch = Some(spatial_epoch);
             timer.trace.trigger = Some("live".to_string());
             timer.trace.language_hint = wake_language_hint.clone();
             let turn_lang_key =
@@ -3090,6 +3092,7 @@ impl QuackApplianceController {
                                 turn_id,
                                 runtime.ctx.sessions.current_presentation_id(),
                             );
+                            timer.trace.spatial_epoch = Some(spatial_epoch);
                             timer.trace.trigger = Some("barge_in".to_string());
                             timer.trace.language_hint = wake_language_hint.clone();
                             timer.trace.resumed = true;
@@ -3305,6 +3308,7 @@ impl QuackApplianceController {
                                 turn_id,
                                 runtime.ctx.sessions.current_presentation_id(),
                             );
+                            timer.trace.spatial_epoch = Some(spatial_epoch);
                             timer.trace.trigger = Some("followup".to_string());
                             timer.trace.language_hint = wake_language_hint.clone();
                             timer.trace.resumed = true;
@@ -3702,8 +3706,10 @@ impl QuackApplianceController {
         self.tokio_rt.block_on(async {
             let sessions = &self.runtime.ctx.sessions;
             let turn_id = sessions.begin_turn();
+            let spatial_epoch = self.runtime.ctx.traces.begin_spatial_turn();
             let presentation_id = sessions.current_presentation_id();
             let mut timer = ActiveTurnTimer::start(turn_id, presentation_id);
+            timer.trace.spatial_epoch = Some(spatial_epoch);
 
             // Stream optional 16 kHz PCM16 audio fixture directly (zero Vosk reflex buffering).
             if let Some(pcm) = pcm_fixture {

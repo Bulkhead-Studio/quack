@@ -393,6 +393,7 @@ mod tests {
             "text",
             "heard",
             "answer",
+            "phrase",
             "email",
             "token",
             "secret",
@@ -522,12 +523,24 @@ mod tests {
                     ("media_playing", Value::from(false)),
                 ],
             ),
+            (
+                "wake_word",
+                &[
+                    ("event", Value::from("wake_word")),
+                    ("name", Value::from("custom_phrase")),
+                    ("engine", Value::from("whisper_wake")),
+                    ("probability", Value::from(0.91f64)),
+                    ("language_hint", Value::from("en")),
+                    ("at_s", Value::from(1.25f64)),
+                ],
+            ),
         ];
 
         assert_eq!(crate::wake_thread::redacted_wake_id("hey_quack"), "hey_quack");
         assert_eq!(crate::wake_thread::redacted_wake_id("okay_alfred"), "okay_alfred");
         assert_eq!(crate::wake_thread::redacted_wake_id("stop_alfred"), "stop_alfred");
         assert_eq!(crate::wake_thread::redacted_wake_id("snooze"), "snooze");
+        assert_eq!(crate::wake_thread::redacted_wake_id("stop"), "stop");
         assert_eq!(crate::wake_thread::redacted_wake_id("basta"), "basta");
         assert_eq!(crate::wake_thread::redacted_wake_id("alfred"), "alfred");
         assert_eq!(crate::wake_thread::redacted_wake_id("quack"), "quack");

@@ -371,10 +371,10 @@ struct RawClipQueue {
 
 impl RawClipQueue {
     fn new(raw_per_frame: usize) -> Self {
-        let cap = raw_per_frame.max(FRAME_SAMPLES) * 8;
+        let max_backlog = raw_per_frame.max(FRAME_SAMPLES) * 16;
         Self {
-            bits: std::collections::VecDeque::with_capacity(cap),
-            max_backlog: raw_per_frame.max(FRAME_SAMPLES) * 16,
+            bits: std::collections::VecDeque::with_capacity(max_backlog),
+            max_backlog,
         }
     }
 
@@ -382,14 +382,17 @@ impl RawClipQueue {
         if channels < 2 {
             return;
         }
-        for f in interleaved.chunks_exact(channels) {
+        let incoming = interleaved.len() / channels;
+        let skip = incoming.saturating_sub(self.max_backlog);
+        let keep = incoming - skip;
+        let total = self.bits.len() + keep;
+        if total > self.max_backlog {
+            self.bits.drain(..(total - self.max_backlog));
+        }
+        for f in interleaved[skip * channels..].chunks_exact(channels) {
             let b0 = u8::from(f[0].unsigned_abs() >= 32_760);
             let b1 = u8::from(f[1].unsigned_abs() >= 32_760);
             self.bits.push_back(b0 | (b1 << 1));
-        }
-        if self.bits.len() > self.max_backlog {
-            let excess = self.bits.len() - self.max_backlog / 2;
-            self.bits.drain(..excess);
         }
     }
 
@@ -869,5 +872,31 @@ mod tests {
         assert!(!w2.failover_any);
         assert_eq!(w2.start_rollbacks, 4);
         assert_eq!(w2.rollbacks_delta(), 1);
+    }
+
+    #[test]
+    fn raw_clip_queue_never_reallocates_on_200ms_48khz_period() {
+        // Largest supported period at 48 kHz: 200 ms = 9,600 stereo frames (`raw_per_frame = 960`,
+        // `max_backlog = 15_360`). Initial capacity must absorb multiple 200 ms periods and even
+        // oversized bursts without ever reallocating the underlying VecDeque buffer.
+        let mut q = RawClipQueue::new(FRAME_SAMPLES * 3);
+        let init_cap = q.bits.capacity();
+        assert!(init_cap >= 15_360, "init_cap={init_cap}");
+
+        let mut period_200ms = vec![100i16; 9_600 * 2];
+        period_200ms[9_599 * 2] = 32_767;
+        q.push_interleaved(&period_200ms, 2);
+        assert_eq!(q.bits.capacity(), init_cap, "reallocated on first 200 ms period");
+
+        // Second 200 ms period exceeds 15,360 total; bounded drain before push prevents growth.
+        q.push_interleaved(&period_200ms, 2);
+        assert_eq!(q.bits.capacity(), init_cap, "reallocated on second 200 ms period");
+        assert!(q.bits.len() <= 15_360);
+
+        // Extreme burst (> max_backlog) also never reallocates.
+        let burst = vec![-32_768i16; 20_000 * 2];
+        q.push_interleaved(&burst, 2);
+        assert_eq!(q.bits.capacity(), init_cap, "reallocated on oversized burst");
+        assert_eq!(q.bits.len(), 15_360);
     }
 }

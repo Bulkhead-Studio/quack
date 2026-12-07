@@ -131,6 +131,10 @@ pub struct TurnTrace {
     /// Zero-PII dual-mic spatial DSP state sampled on turn completion (`None` when inactive).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spatial: Option<SpatialTurnSnapshot>,
+    /// In-memory ownership epoch matching [`TraceStore::begin_spatial_turn`] so old cancelled
+    /// workers cannot claim a newer turn's spatial rollup window.
+    #[serde(skip)]
+    pub spatial_epoch: Option<u64>,
     /// Populated ONLY when `QUACK_TRACE_TRANSCRIPTS=1` (explicit debug opt-in) on non-private turns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scrubbed_summary: Option<String>,
@@ -230,6 +234,7 @@ impl ActiveTurnTimer {
                 error_kind: None,
                 tools: Vec::new(),
                 spatial: None,
+                spatial_epoch: None,
                 scrubbed_summary: None,
             },
         }
@@ -327,7 +332,7 @@ pub struct TraceStore {
     persist: std::sync::Arc<TracePersist>,
     spatial_hooks: Mutex<Option<SpatialTraceHooks>>,
     spatial_turn_lock: Mutex<()>,
-    active_turn_watermark: AtomicU64,
+    active_spatial_epoch: AtomicU64,
     reconnect_count: AtomicU64,
     aec_active: AtomicBool,
     underrun_count: AtomicU64,
@@ -348,7 +353,7 @@ impl TraceStore {
             }),
             spatial_hooks: Mutex::new(None),
             spatial_turn_lock: Mutex::new(()),
-            active_turn_watermark: AtomicU64::new(0),
+            active_spatial_epoch: AtomicU64::new(0),
             reconnect_count: AtomicU64::new(0),
             aec_active: AtomicBool::new(true),
             underrun_count: AtomicU64::new(0),
@@ -383,7 +388,7 @@ impl TraceStore {
             }),
             spatial_hooks: Mutex::new(None),
             spatial_turn_lock: Mutex::new(()),
-            active_turn_watermark: AtomicU64::new(0),
+            active_spatial_epoch: AtomicU64::new(0),
             reconnect_count: AtomicU64::new(0),
             aec_active: AtomicBool::new(true),
             underrun_count: AtomicU64::new(0),
@@ -447,12 +452,11 @@ impl TraceStore {
         });
     }
 
-    /// Signals start of a new voice turn with `turn_id > min_turn_id`, resetting the spatial
-    /// turn rollup window and preventing stale/cancelled prior turns from consuming it.
-    pub fn begin_turn_after(&self, min_turn_id: u64) {
+    /// Signals start of a new voice turn, resetting the spatial turn rollup window and returning
+    /// the monotonic ownership epoch for that session's [`TurnTrace`].
+    pub fn begin_spatial_turn(&self) -> u64 {
         let _turn_guard = self.spatial_turn_lock.lock().unwrap();
-        self.active_turn_watermark
-            .store(min_turn_id, Ordering::SeqCst);
+        let epoch = self.active_spatial_epoch.fetch_add(1, Ordering::SeqCst) + 1;
         let cb = self
             .spatial_hooks
             .lock()
@@ -462,11 +466,12 @@ impl TraceStore {
         if let Some(f) = cb {
             f();
         }
+        epoch
     }
 
     /// Signals start of a new voice turn so the spatial front-end resets its turn rollup window.
     pub fn begin_turn(&self) {
-        self.begin_turn_after(0);
+        let _ = self.begin_spatial_turn();
     }
 
     /// Samples current live spatial telemetry via the registered provider (outside locks).
@@ -481,10 +486,16 @@ impl TraceStore {
     }
 
     pub fn push(&self, mut trace: TurnTrace) {
-        if trace.spatial.is_none() && trace.status != "cancelled" {
+        if trace.spatial.is_none()
+            && !matches!(trace.status.as_str(), "cancelled" | "interrupted")
+        {
             let _turn_guard = self.spatial_turn_lock.lock().unwrap();
-            let watermark = self.active_turn_watermark.load(Ordering::Acquire);
-            if trace.turn_id > watermark {
+            let current_epoch = self.active_spatial_epoch.load(Ordering::Acquire);
+            let eligible = match trace.spatial_epoch {
+                Some(ep) => ep != 0 && ep == current_epoch,
+                None => current_epoch == 0,
+            };
+            if eligible {
                 let cb = self
                     .spatial_hooks
                     .lock()
@@ -860,10 +871,11 @@ mod tests {
         assert!(!diag_live.counters.aec_active);
         assert_eq!(diag_live.spatial.as_ref().unwrap().noise_hops, 80);
 
-        store.begin_turn();
+        let ep = store.begin_spatial_turn();
         assert_eq!(begins.load(Ordering::Relaxed), 1);
 
-        let timer = ActiveTurnTimer::start(99, 7);
+        let mut timer = ActiveTurnTimer::start(99, 7);
+        timer.trace.spatial_epoch = Some(ep);
         store.push(timer.finish("ok"));
 
         let loaded = TraceStore::load_jsonl(&path, 4).unwrap();
@@ -881,7 +893,7 @@ mod tests {
     }
 
     #[test]
-    fn begin_turn_after_prevents_cancelled_and_stale_turns_from_stealing_spatial_window() {
+    fn begin_spatial_turn_prevents_old_worker_barge_in_and_interrupted_from_stealing_window() {
         let store = TraceStore::new(8);
         let takes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let takes_c = std::sync::Arc::clone(&takes);
@@ -911,30 +923,42 @@ mod tests {
             std::sync::Arc::new(|| {}),
         );
 
-        store.begin_turn_after(10);
+        let ep1 = store.begin_spatial_turn();
+        let ep2 = store.begin_spatial_turn();
+        assert_eq!(ep1, 1);
+        assert_eq!(ep2, 2);
 
-        // Stale cancelled turn 10 and late-finishing stale turn 10 must both be ignored.
-        let cancelled = ActiveTurnTimer::start(10, 1).finish("cancelled");
-        store.push(cancelled);
-        let stale_late = ActiveTurnTimer::start(10, 2).finish("ok");
-        store.push(stale_late);
+        // Old worker (ep1) pushing even with a high bumped turn_id (`999`) under any status
+        // must never steal ep2's active spatial window.
+        for status in ["ok", "error", "idle_timeout", "interrupted"] {
+            let mut old = ActiveTurnTimer::start(999, 1);
+            old.trace.spatial_epoch = Some(ep1);
+            store.push(old.finish(status));
+        }
+
+        // Unstamped trace (`spatial_epoch: None`) after begin_spatial_turn() is also rejected.
+        let unstamped = ActiveTurnTimer::start(1000, 2).finish("ok");
+        store.push(unstamped);
+
+        // Current worker (`ep2`) pushing terminal `"interrupted"` or `"cancelled"` also skips take.
+        for status in ["interrupted", "cancelled"] {
+            let mut intr = ActiveTurnTimer::start(1001, 3);
+            intr.trace.spatial_epoch = Some(ep2);
+            store.push(intr.finish(status));
+        }
         assert_eq!(takes.load(Ordering::Relaxed), 0);
 
-        // Even a newly bumped cancelled turn must not consume the active turn window.
-        let new_cancelled = ActiveTurnTimer::start(11, 3).finish("cancelled");
-        store.push(new_cancelled);
-        assert_eq!(takes.load(Ordering::Relaxed), 0);
-
-        // Active turn 12 claims the window cleanly.
-        let active = ActiveTurnTimer::start(12, 4).finish("ok");
-        store.push(active);
+        // Current worker (`ep2`) pushing `"ok"` claims the window cleanly.
+        let mut active = ActiveTurnTimer::start(1002, 4);
+        active.trace.spatial_epoch = Some(ep2);
+        store.push(active.finish("ok"));
         assert_eq!(takes.load(Ordering::Relaxed), 1);
 
-        let recent = store.recent(4);
-        assert_eq!(recent.len(), 4);
+        let recent = store.recent(8);
+        assert_eq!(recent.len(), 8);
         assert!(recent[0].spatial.is_some());
-        assert!(recent[1].spatial.is_none());
-        assert!(recent[2].spatial.is_none());
-        assert!(recent[3].spatial.is_none());
+        for older in &recent[1..] {
+            assert!(older.spatial.is_none());
+        }
     }
 }

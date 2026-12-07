@@ -206,6 +206,7 @@ pub(crate) fn redacted_wake_id(id: &str) -> &'static str {
         "okay_alfred" => "okay_alfred",
         "stop_alfred" => "stop_alfred",
         "snooze" => "snooze",
+        "stop" => "stop",
         "basta" => "basta",
         "alfred" => "alfred",
         "quack" => "quack",

@@ -2182,12 +2182,6 @@ impl Core {
         self.quack.runtime().ctx.clear_resume_token();
         let replay: Vec<CaptureFrame> = self.wedged_retry_audio.drain(..).collect();
         let wake_hint = self.last_wake_language_hint.clone();
-        let turn_watermark = self.quack.runtime().ctx.sessions.current_turn_id();
-        self.quack
-            .runtime()
-            .ctx
-            .traces
-            .begin_turn_after(turn_watermark);
         match self.quack.start_live_voice_turn(
             self.d.player.clone(),
             self.core_tx.clone(),
@@ -2493,12 +2487,6 @@ impl Core {
         if self.should_play_wake_chime(trigger) {
             self.cue("wake");
         }
-        let turn_watermark = self.quack.runtime().ctx.sessions.current_turn_id();
-        self.quack
-            .runtime()
-            .ctx
-            .traces
-            .begin_turn_after(turn_watermark);
         match self.quack.start_live_voice_turn(
             self.d.player.clone(),
             self.core_tx.clone(),
@@ -2595,11 +2583,12 @@ impl Core {
         if !self.snooze_wanted(self.phase) || self.mic_muted || self.mic_switch_off {
             return;
         }
+        let safe_word = crate::wake_thread::redacted_wake_id(&d.name);
         log::info!(
             event = "bell_snoozed",
             by = "snooze_word",
-            word = d.name.as_str();
-            "bell snoozed by voice quick phrase {}", d.name
+            word = safe_word;
+            "bell snoozed by voice quick phrase {}", safe_word
         );
         self.on_snooze();
     }
@@ -2608,12 +2597,13 @@ impl Core {
         if !self.stop_wanted(self.phase) || self.mic_muted || self.mic_switch_off {
             return;
         }
+        let safe_word = crate::wake_thread::redacted_wake_id(&d.name);
         if self.phase == Phase::Ringing {
             log::info!(
                 event = "bell_stopped",
                 by = "stop_word",
-                word = d.name.as_str();
-                "bell stopped by voice stop word {}", d.name
+                word = safe_word;
+                "bell stopped by voice stop word {}", safe_word
             );
             self.stop_bell();
         } else if let Some(sid) = self
@@ -2623,9 +2613,9 @@ impl Core {
             log::info!(
                 event = "sound_stopped",
                 by = "stop_word",
-                word = d.name.as_str(),
+                word = safe_word,
                 source = sid.0;
-                "sound pack stopped by voice stop word {}", d.name
+                "sound pack stopped by voice stop word {}", safe_word
             );
             self.d.player.stop(sid);
             // Atomically fence presentations, stop active sound, and stop any Sound Pack-owned
@@ -2645,8 +2635,8 @@ impl Core {
             log::info!(
                 event = "media_stopped",
                 by = "stop_word",
-                word = d.name.as_str();
-                "media playback stopped offline by voice stop word {}", d.name
+                word = safe_word;
+                "media playback stopped offline by voice stop word {}", safe_word
             );
             if let Some(m) = self.d.music.as_ref() {
                 m.drop_session();
@@ -2692,9 +2682,10 @@ impl Core {
     }
 
     fn on_wake(&mut self, d: wakeword::Detection) {
-        log::info!(event = "wake_word", name = d.name.as_str(), probability = d.probability as f64, at_s = d.at.as_secs_f64(); "wake word {} ({:.3})", d.name, d.probability);
+        let safe_name = crate::wake_thread::redacted_wake_id(&d.name);
+        log::info!(event = "wake_word", name = safe_name, probability = d.probability as f64, at_s = d.at.as_secs_f64(); "wake word {} ({:.3})", safe_name, d.probability);
         if self.mic_muted || self.mic_switch_off {
-            log::debug!("wake word {} ignored while microphone muted", d.name);
+            log::debug!("wake word {} ignored while microphone muted", safe_name);
             if !self.phase.in_conversation() || self.mic_switch_off {
                 self.mic_idle();
                 self.d.mic.request_reset();
@@ -2706,11 +2697,11 @@ impl Core {
         {
             log::info!(
                 event = "wake_word_rejected_media_grace",
-                id = d.name.as_str(),
+                id = safe_name,
                 score = d.probability as f64,
                 threshold = 0.85f64;
                 "wake word {} rejected inside {} ms external-media AEC3 grace (score={:.3}, thr=0.850)",
-                d.name,
+                safe_name,
                 EXTERNAL_MEDIA_WAKE_GRACE.as_millis(),
                 d.probability
             );
@@ -2743,23 +2734,22 @@ impl Core {
     }
 
     fn on_quack_wake(&mut self, d: wakeword::WakeDetection) {
+        let safe_id = crate::wake_thread::redacted_wake_id(&d.id);
         log::info!(
             event = "wake_word",
-            name = d.id.as_str(),
-            phrase = d.phrase.as_str(),
+            name = safe_id,
             engine = d.engine.as_str(),
             probability = d.score as f64,
             language_hint = d.language_hint.as_deref().unwrap_or(""),
             at_s = d.at.as_secs_f64();
-            "wake word {} \"{}\" ({}, score {:.3}, lang={:?})",
-            d.id,
-            d.phrase,
+            "wake word {} ({}, score {:.3}, lang={:?})",
+            safe_id,
             d.engine.as_str(),
             d.score,
             d.language_hint
         );
         if self.mic_muted || self.mic_switch_off {
-            log::debug!("wake word {} ignored while microphone muted", d.id);
+            log::debug!("wake word {} ignored while microphone muted", safe_id);
             if !self.phase.in_conversation() || self.mic_switch_off {
                 self.mic_idle();
                 self.d.mic.request_reset();
@@ -2771,11 +2761,11 @@ impl Core {
         {
             log::info!(
                 event = "wake_word_rejected_media_grace",
-                id = d.id.as_str(),
+                id = safe_id,
                 score = d.score as f64,
                 threshold = d.threshold as f64;
                 "wake word {} rejected inside {} ms external-media AEC3 grace (score={:.3}, thr={:.3})",
-                d.id,
+                safe_id,
                 EXTERNAL_MEDIA_WAKE_GRACE.as_millis(),
                 d.score,
                 d.threshold

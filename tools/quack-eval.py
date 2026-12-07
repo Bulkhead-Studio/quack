@@ -1304,7 +1304,7 @@ def _parse_spatial_scorecard_gate(
         )
     try:
         sc = json.loads(scorecard_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         return GateResult(
             id=gate_id,
             status="fail",
@@ -1334,9 +1334,20 @@ def _parse_spatial_scorecard_gate(
 
     def _req_float(obj: dict, key: str) -> tuple[float, bool]:
         val = obj.get(key)
-        if type(val) not in (int, float) or not math.isfinite(float(val)):
+        if type(val) not in (int, float):
             return (-1.0, False)
-        return (float(val), True)
+        try:
+            num = float(val)
+        except (OverflowError, ValueError):
+            return (-1.0, False)
+        if not math.isfinite(num):
+            return (-1.0, False)
+        return (num, True)
+
+    schema_ver, schema_type_ok = _req_int(sc, "schema_version")
+    schema_ok = schema_type_ok and schema_ver == 1
+    suite_val = sc.get("suite")
+    suite_ok = type(suite_val) is str and suite_val == "quack-spatial-scorecard"
 
     hw_nonzero, hw_type_ok = _req_int(sc, "hw_nonzero_samples")
     webrtc_enabled, webrtc_type_ok = _req_bool(sc, "webrtc_enabled")
@@ -1368,6 +1379,9 @@ def _parse_spatial_scorecard_gate(
             and isinstance(e.get("id"), str)
             and bool(e.get("id"))
             and type(e.get("passed")) is bool
+            and isinstance(e.get("details"), str)
+            and bool(e.get("details").strip())
+            and isinstance(e.get("metrics"), dict)
             for e in entries
         )
     )
@@ -1377,11 +1391,39 @@ def _parse_spatial_scorecard_gate(
     extra_ids = sorted(observed_ids - expected_gate_ids)
     has_duplicates = len(observed_list) != len(observed_ids)
 
+    entry_by_id = {
+        e["id"]: e
+        for e in entries
+        if isinstance(e, dict) and isinstance(e.get("id"), str)
+    }
+    g6 = entry_by_id.get("gate6_latency_chunk_invariance_and_cpu")
+    g6m = g6.get("metrics") if isinstance(g6, dict) and isinstance(g6.get("metrics"), dict) else {}
+    g6_meas, g6_meas_ok = _req_int(g6m, "measured_impulse_latency_samples")
+    g6_ls, g6_ls_ok = _req_int(g6m, "latency_samples")
+    g6_lm, g6_lm_ok = _req_float(g6m, "latency_ms")
+    g6_chunk, g6_chunk_ok = _req_bool(g6m, "chunk_invariant_ok")
+    g6_metrics_ok = (
+        g6_meas_ok
+        and g6_meas == 256
+        and g6_ls_ok
+        and g6_ls == 256
+        and g6_lm_ok
+        and abs(g6_lm - 16.0) <= 1e-3
+        and g6_chunk_ok
+        and g6_chunk is True
+    )
+
+    g4 = entry_by_id.get("gate4_barge_in_aec3_first_vs_das")
+    g4m = g4.get("metrics") if isinstance(g4, dict) and isinstance(g4.get("metrics"), dict) else {}
+    g4_idle, g4_idle_ok = _req_bool(g4m, "idle_aec_cpu_bypass_ok")
+    g4_metrics_ok = g4_idle_ok and g4_idle is True
+
     latency_ok = (
         ls_type_ok
         and lm_type_ok
         and latency_samples == 256
         and abs(latency_ms - 16.0) <= 1e-3
+        and g6_metrics_ok
     )
     cpu_ok = cpu_type_ok and 0.0 <= cpu_ms_per_sec < 500.0
     all_entries_ok = (
@@ -1395,6 +1437,11 @@ def _parse_spatial_scorecard_gate(
 
     subchecks: list[dict] = [
         {
+            "id": "invariant:schema-version-and-suite",
+            "status": "pass" if (schema_ok and suite_ok) else "fail",
+            "details": f"schema_version={sc.get('schema_version')!r}, suite={sc.get('suite')!r}",
+        },
+        {
             "id": "invariant:zero-db-silence",
             "status": "pass" if (hw_type_ok and hw_nonzero == 0) else "fail",
             "details": f"hw_nonzero_samples={sc.get('hw_nonzero_samples')!r}",
@@ -1402,14 +1449,14 @@ def _parse_spatial_scorecard_gate(
         {
             "id": "invariant:webrtc-aec3-enabled",
             "status": "pass"
-            if (webrtc_type_ok and idle_type_ok and webrtc_enabled and idle_aec_ok)
+            if (webrtc_type_ok and idle_type_ok and webrtc_enabled and idle_aec_ok and g4_metrics_ok)
             else "fail",
-            "details": f"webrtc_enabled={sc.get('webrtc_enabled')!r}, idle_aec_cpu_bypass_ok={sc.get('idle_aec_cpu_bypass_ok')!r}",
+            "details": f"webrtc_enabled={sc.get('webrtc_enabled')!r}, idle_aec_cpu_bypass_ok={sc.get('idle_aec_cpu_bypass_ok')!r}, g4_idle={g4m.get('idle_aec_cpu_bypass_ok')!r}",
         },
         {
             "id": "invariant:latency-16ms-exact",
             "status": "pass" if latency_ok else "fail",
-            "details": f"latency_samples={sc.get('latency_samples')!r}, latency_ms={sc.get('latency_ms')!r} (exact 16.0 ms +-1e-3)",
+            "details": f"latency_samples={sc.get('latency_samples')!r}, latency_ms={sc.get('latency_ms')!r}, g6_measured={g6m.get('measured_impulse_latency_samples')!r} (exact 256 / 16.0 ms +-1e-3)",
         },
         {
             "id": "invariant:steady-state-cpu-budget",
@@ -1444,6 +1491,8 @@ def _parse_spatial_scorecard_gate(
 
     passed = (
         run_rc == 0
+        and schema_ok
+        and suite_ok
         and gates_passed_type_ok
         and gates_passed
         and failed_list_ok
@@ -1454,6 +1503,7 @@ def _parse_spatial_scorecard_gate(
         and webrtc_enabled
         and idle_type_ok
         and idle_aec_ok
+        and g4_metrics_ok
         and latency_ok
         and cpu_ok
         and all_entries_ok
