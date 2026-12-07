@@ -17,13 +17,20 @@ if [[ $# != 1 ]]; then
     exit 2
 fi
 
-dest=$(realpath -ms -- "$1")
-if [[ -e "$dest" || -L "$dest" || ! -d $(dirname -- "$dest") ]]; then
+dest=$(python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$1")
+parent=$(dirname -- "$dest")
+if [[ -e "$dest" || -L "$dest" || ! -d "$parent" ]]; then
     echo "Output must be a new directory with an existing parent." >&2
     exit 2
 fi
 
-scratch=$(mktemp -d --tmpdir="$(dirname -- "$dest")" .quack-zipa.XXXXXXXX)
+if command -v sha256sum >/dev/null 2>&1; then
+    sha_cmd=(sha256sum)
+else
+    sha_cmd=(shasum -a 256)
+fi
+
+scratch=$(mktemp -d "$parent/.quack-zipa.XXXXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
 cd -- "$scratch"
 
@@ -37,12 +44,12 @@ curl --proto '=https' --proto-redir '=https' -fsSL --retry 2 --max-time 300 \
     -o "${pkg}.tar.bz2" "$url"
 
 # Authenticate archive SHA-256 strictly BEFORE invoking tar.
-printf '%s  %s.tar.bz2\n' "$archive_sha" "$pkg" | sha256sum -c -
+printf '%s  %s.tar.bz2\n' "$archive_sha" "$pkg" | "${sha_cmd[@]}" -c -
 
 tar -xjf "${pkg}.tar.bz2" "${pkg}/model.int8.onnx" "${pkg}/tokens.txt" "${pkg}/README.md"
 
-printf '%s  %s/model.int8.onnx\n' "$model_sha" "$pkg" | sha256sum -c -
-printf '%s  %s/tokens.txt\n' "$tokens_sha" "$pkg" | sha256sum -c -
+printf '%s  %s/model.int8.onnx\n' "$model_sha" "$pkg" | "${sha_cmd[@]}" -c -
+printf '%s  %s/tokens.txt\n' "$tokens_sha" "$pkg" | "${sha_cmd[@]}" -c -
 
 mkdir -p bundle/licenses
 install -m 0644 "${pkg}/model.int8.onnx" bundle/model.int8.onnx
@@ -63,9 +70,10 @@ printf '%s  tokens.txt  extracted\n' "$tokens_sha" >> bundle/SOURCES
 
 (
     cd bundle
-    sha256sum SOURCES model.int8.onnx tokens.txt licenses/zipa-README.md licenses/ATTRIBUTION.txt > SHA256SUMS
+    "${sha_cmd[@]}" SOURCES model.int8.onnx tokens.txt licenses/zipa-README.md licenses/ATTRIBUTION.txt > SHA256SUMS
 )
 
 chmod 0755 bundle
-mv -T --no-clobber -- bundle "$dest"
+mv -n -- bundle "$dest"
+[[ -f "$dest/model.int8.onnx" ]] || { echo "Failed to move bundle into $dest" >&2; exit 1; }
 printf 'Built %s/model.int8.onnx\n' "$dest"
