@@ -359,16 +359,18 @@ impl MicroWakeWordGroup {
                         Ok(slot) => by_step.entry(step_ms).or_default().push(slot),
                         Err(e) => {
                             log::warn!(
-                                "wake_slot_load_error: skipping microWakeWord slot {}: {e}",
-                                crate::redacted_wake_id(&spec.meta.id)
+                                "wake_slot_load_error: skipping microWakeWord slot {} ({})",
+                                crate::redacted_wake_id(&spec.meta.id),
+                                crate::redacted_error_kind(&e)
                             );
                         }
                     }
                 }
                 Err(e) => {
                     log::warn!(
-                        "wake_slot_load_error: skipping microWakeWord slot {}: {e}",
-                        crate::redacted_wake_id(&spec.meta.id)
+                        "wake_slot_load_error: skipping microWakeWord slot {} ({})",
+                        crate::redacted_wake_id(&spec.meta.id),
+                        crate::redacted_error_kind(&e)
                     );
                 }
             }
@@ -686,9 +688,9 @@ impl RustpotterGroup {
                         }
                         clusters.push(rpw);
                     }
-                    Err(e) => {
+                    Err(_) => {
                         log::warn!(
-                            "wake_slot_load_error: skipping rustpotter cluster for {}: {e}",
+                            "wake_slot_load_error: skipping rustpotter cluster for {} (cluster_load_error)",
                             crate::redacted_wake_id(&spec.meta.id)
                         );
                     }
@@ -721,9 +723,9 @@ impl RustpotterGroup {
                     .and_then(|c| c.threshold)
                     .unwrap_or(RPW_SPEECH_SAFE_THRESHOLD_FLOOR);
                 let first_avg = clusters.first().and_then(|c| c.avg_threshold).unwrap_or(0.42);
-                if let Err(e) = spotter.add_slot(clusters) {
+                if spotter.add_slot(clusters).is_err() {
                     log::warn!(
-                        "wake_slot_load_error: skipping rustpotter slot {}: {e}",
+                        "wake_slot_load_error: skipping rustpotter slot {} (slot_init_error)",
                         crate::redacted_wake_id(&meta.id)
                     );
                     continue;
@@ -978,7 +980,10 @@ impl WakeManager {
                     if groups.is_empty() {
                         return Err(e);
                     }
-                    log::warn!("wake manager: open_vocab group unavailable, continuing with fallback engines: {e}");
+                    log::warn!(
+                        "wake manager: open_vocab group unavailable, continuing with fallback engines ({})",
+                        crate::redacted_error_kind(&e)
+                    );
                 }
             }
         }

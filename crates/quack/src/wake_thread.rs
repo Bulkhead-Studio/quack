@@ -606,9 +606,10 @@ pub fn spawn(
                                     ) =>
                             {
                                 d.cancel_last_refractory();
+                                let safe_name = redacted_wake_id(&det.name);
                                 log::info!(
                                     event = "wake_vad_suppressed",
-                                    id = det.name.as_str(),
+                                    id = safe_name,
                                     score = det.probability as f64,
                                     threshold = d.cutoff() as f64,
                                     rms_dbfs = utterance_rms_dbfs as f64,
@@ -616,7 +617,7 @@ pub fn spawn(
                                     noise_floor_dbfs = noise_floor_dbfs as f64,
                                     mode = "wake";
                                     "wake word {} suppressed by WakeVadGate (score={:.3}, thr={:.3}, utt_rms={:.1} dBFS, frame_rms={:.1} dBFS, floor={:.1} dBFS)",
-                                    det.name,
+                                    safe_name,
                                     det.probability,
                                     d.cutoff(),
                                     utterance_rms_dbfs,
@@ -683,9 +684,10 @@ pub fn spawn(
                                         ) =>
                                 {
                                     d.cancel_last_refractory();
+                                    let safe_name = redacted_wake_id(&det.name);
                                     log::info!(
                                         event = "wake_vad_suppressed",
-                                        id = det.name.as_str(),
+                                        id = safe_name,
                                         score = det.probability as f64,
                                         threshold = d.cutoff() as f64,
                                         rms_dbfs = utterance_rms_dbfs as f64,
@@ -693,7 +695,7 @@ pub fn spawn(
                                         noise_floor_dbfs = noise_floor_dbfs as f64,
                                         mode = "stream";
                                         "stream re-wake {} suppressed by WakeVadGate (score={:.3}, thr={:.3}, utt_rms={:.1} dBFS, frame_rms={:.1} dBFS, floor={:.1} dBFS)",
-                                        det.name,
+                                        safe_name,
                                         det.probability,
                                         d.cutoff(),
                                         utterance_rms_dbfs,
@@ -936,8 +938,10 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                             }
                             Err(e) => {
                                 log::warn!(
-                                    event = "wake_slots_switch_error";
-                                    "wake word multi-slot hot-swap failed: {e}"
+                                    event = "wake_slots_switch_error",
+                                    error_kind = wakeword::redacted_error_kind(&e);
+                                    "wake word multi-slot hot-swap failed ({})",
+                                    wakeword::redacted_error_kind(&e)
                                 );
                             }
                         }
@@ -962,7 +966,10 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                                 utterance_rms.clear();
                                 recent.clear();
                             }
-                            Err(e) => log::warn!("single wake swap failed: {e}"),
+                            Err(e) => log::warn!(
+                                "single wake swap failed ({})",
+                                wakeword::redacted_error_kind(&e)
+                            ),
                         }
                     }
                 }

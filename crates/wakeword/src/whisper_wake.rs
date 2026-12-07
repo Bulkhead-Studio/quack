@@ -1368,7 +1368,7 @@ impl WhisperWakeGroup {
                                         if should_log {
                                             log::info!(
                                                 "wake word {} (whisper_wake): near miss score={:.3} thr={:.3} (margin={:+.3})",
-                                                p.id,
+                                                crate::redacted_wake_id(&p.id),
                                                 best_score,
                                                 thr,
                                                 best_score - thr
@@ -1595,9 +1595,12 @@ impl WakeDetectorGroup for WhisperWakeGroup {
                 match adapt_probe_online(&base, &pos_embs, &fp_embs, neg_bank.as_ref()) {
                     Ok((adapted, AdaptationOutcome::Updated { drift_l2, max_neg_score, threshold })) => {
                         if let Some(ref p) = persist_path
-                            && let Err(e) = adapted.save_atomic(p)
+                            && adapted.save_atomic(p).is_err()
                         {
-                            log::warn!("whisper_wake persist adapted probe failed: {e}");
+                            log::warn!(
+                                "whisper_wake persist adapted probe failed for {} (io_error)",
+                                crate::redacted_wake_id(&phrase_id)
+                            );
                         }
                         if let Ok(mut guard) = shared.slots.write()
                             && let Some(slot) = guard.iter_mut().find(|s| s.base.id == phrase_id)
@@ -1621,9 +1624,9 @@ impl WakeDetectorGroup for WhisperWakeGroup {
                             crate::redacted_wake_id(&phrase_id)
                         );
                     }
-                    Err(e) => {
+                    Err(_) => {
                         log::warn!(
-                            "whisper_wake online adaptation error for {}: {e}",
+                            "whisper_wake online adaptation error for {}",
                             crate::redacted_wake_id(&phrase_id)
                         );
                     }

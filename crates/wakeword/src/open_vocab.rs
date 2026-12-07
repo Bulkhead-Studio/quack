@@ -204,9 +204,9 @@ impl OpenVocabGroup {
                     );
                     compiled.push(cp);
                 }
-                Err(e) => {
+                Err(_) => {
                     log::warn!(
-                        "wake_slot_load_error: skipping open-vocab slot {}: {e}",
+                        "wake_slot_load_error: skipping open-vocab slot {} (invalid_phrase)",
                         crate::redacted_wake_id(&spec.meta.id)
                     );
                 }
@@ -322,7 +322,7 @@ impl OpenVocabGroup {
                                         if should_log {
                                             log::info!(
                                                 "wake word {} (open_vocab): near miss score={:.3} (raw={:.3}, onset=-{:.3}, thr={:.3})",
-                                                cp.id,
+                                                crate::redacted_wake_id(&cp.id),
                                                 res.score,
                                                 res.raw_ctc,
                                                 res.onset_penalty,
@@ -475,9 +475,9 @@ impl WakeDetectorGroup for OpenVocabGroup {
                     }
                     compiled.push(cp);
                 }
-                Err(e) => {
+                Err(_) => {
                     log::warn!(
-                        "open_vocab hot-reload skipped invalid slot {}: {e}",
+                        "open_vocab hot-reload skipped invalid slot {}",
                         crate::redacted_wake_id(&spec.meta.id)
                     );
                 }

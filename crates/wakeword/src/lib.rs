@@ -90,6 +90,18 @@ pub fn redacted_wake_id(id: &str) -> &'static str {
     }
 }
 
+/// Zero-PII error category label for `wakeword::Error`, stripping embedded filesystem paths
+/// and raw wake phrases carried in `Error::Manifest`/`Error::Model`/`Error::Io` display text.
+pub fn redacted_error_kind(err: &Error) -> &'static str {
+    match err {
+        Error::Manifest(..) => "manifest_error",
+        Error::Model(..) => "model_error",
+        Error::Arena(_) => "arena_too_small",
+        Error::Invoke => "invoke_error",
+        Error::Io(_) => "io_error",
+    }
+}
+
 /// ESPHome's quantization of one front-end value to the model's int8 input:
 /// `round(value * 256 / 666) - 128`, clamped (666 ~ 25.6 * 26.0, the scale used in training).
 pub fn scale_feature(value: u16) -> i8 {

@@ -1302,8 +1302,21 @@ def _parse_spatial_scorecard_gate(
             details=f"rc={run_rc}: missing spatial-scorecard.json at {scorecard_path} ({run_tail})",
             repro_cmd=repro_cmd,
         )
+    def _strict_json_float(raw: str) -> float:
+        val = float(raw)
+        if not math.isfinite(val):
+            raise ValueError(f"non-finite float in scorecard JSON: {raw}")
+        return val
+
+    def _reject_json_constant(raw: str) -> None:
+        raise ValueError(f"non-finite JSON constant in scorecard: {raw}")
+
     try:
-        sc = json.loads(scorecard_path.read_text(encoding="utf-8"))
+        sc = json.loads(
+            scorecard_path.read_text(encoding="utf-8"),
+            parse_float=_strict_json_float,
+            parse_constant=_reject_json_constant,
+        )
     except (OSError, UnicodeDecodeError, ValueError) as exc:
         return GateResult(
             id=gate_id,
