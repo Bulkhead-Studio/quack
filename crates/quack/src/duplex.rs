@@ -312,8 +312,9 @@ pub const WAKE_NO_SPEECH_TIMEOUT: Duration = Duration::from_millis(4_500);
 /// False-interruption dead-air retract window after a `Speaking` or `MediaPlaying` barge-in
 /// (`LocalBargeInSpeaking` / `on_interrupted` / `on_media_barge_in`) when zero sustained human
 /// speech (`>= 260 ms`) or provider `InputTranscript` arrives (matches LiveKit
-/// `false_interruption_timeout` so accidental bumps retract calmly instead of hanging 12–45 s).
-pub const BARGE_IN_NO_SPEECH_TIMEOUT: Duration = Duration::from_millis(4_000);
+/// `false_interruption_timeout` with headroom for multi-turn Sounds sessions so accidental bumps
+/// retract calmly instead of hanging 12–45 s).
+pub const BARGE_IN_NO_SPEECH_TIMEOUT: Duration = Duration::from_millis(6_000);
 
 /// Sustained neural-VAD speech streak (ms) that clears [`WAKE_NO_SPEECH_TIMEOUT`] during initial
 /// wake-triggered `Listening` and [`BARGE_IN_NO_SPEECH_TIMEOUT`] after barge-in, promoting the
@@ -370,9 +371,9 @@ impl Default for FollowupPolicy {
             conversation_base: Duration::from_secs(7),
             conversation_extend: Duration::from_secs(5),
             conversation_max: Duration::from_secs(20),
-            media_base: Duration::from_millis(4_500),
+            media_base: Duration::from_secs(9),
             media_extend: Duration::from_millis(3_500),
-            media_max: Duration::from_secs(8),
+            media_max: Duration::from_secs(14),
             speaking_barge_in_grace: Duration::from_millis(220),
             media_barge_in_grace: Duration::from_millis(450),
             // After 420 ms of FIFO/reverb mute, buffer the onset of a quick "again"
@@ -1217,7 +1218,7 @@ mod tests {
     }
 
     #[test]
-    fn post_sound_pack_followup_is_4_5s_ignores_ambient_vad_and_caps_user_activity_at_8s() {
+    fn post_sound_pack_followup_is_9s_ignores_ambient_vad_and_caps_user_activity_at_14s() {
         let t0 = Instant::now();
         let mut ctrl = DuplexTurnController::default();
         let sid = SourceId(10);
@@ -1229,8 +1230,10 @@ mod tests {
         assert!(ctrl.is_media_origin_followup());
         assert_eq!(
             ctrl.listen_deadline(),
-            Some(t_done + Duration::from_millis(4_500))
+            Some(t_done + Duration::from_secs(9))
         );
+        assert!(!ctrl.is_listen_expired(t_done + Duration::from_millis(8_999)));
+        assert!(ctrl.is_listen_expired(t_done + Duration::from_secs(9)));
 
         // <260 ms ambient grunt MUST NOT confirm or extend a post-Sound-Pack window!
         let grunt = VadFrameUpdate {
@@ -1246,12 +1249,12 @@ mod tests {
         );
         assert_eq!(
             ctrl.listen_deadline(),
-            Some(t_done + Duration::from_millis(4_500))
+            Some(t_done + Duration::from_secs(9))
         );
 
-        // First >=260 ms confirmed speech grants ONE bounded completion grace (`5.5 s`), then
-        // subsequent local VAD speech frames NEVER extend again.
-        let confirm_at = t_done + Duration::from_secs(2);
+        // First >=260 ms confirmed speech near the end of the 9 s window grants ONE bounded
+        // completion grace (`10.5 s`), then subsequent local VAD speech frames NEVER extend again.
+        let confirm_at = t_done + Duration::from_secs(7);
         let confirm_deadline = confirm_at + MEDIA_SPEECH_CONFIRM_GRACE;
         assert_eq!(
             ctrl.on_vad_frame(confirm_at, vad_speech(false, true), true),
@@ -1261,20 +1264,20 @@ mod tests {
             }
         );
         let act = ctrl.on_vad_frame(
-            t_done + Duration::from_secs(3),
+            t_done + Duration::from_secs(8),
             vad_speech(true, true),
             true,
         );
         assert_eq!(act, DuplexVadAction::None);
         assert_eq!(ctrl.listen_deadline(), Some(confirm_deadline));
 
-        // Confirmed Gemini InputTranscript (`on_user_activity`) extends tightly up to 8 s max.
-        let ext1 = ctrl.on_user_activity(t_done + Duration::from_secs(4));
-        assert_eq!(ext1, Some(t_done + Duration::from_millis(7_500)));
-        let ext2 = ctrl.on_user_activity(t_done + Duration::from_secs(6));
-        assert_eq!(ext2, Some(t_done + Duration::from_secs(8)));
-        assert_eq!(ctrl.on_user_activity(t_done + Duration::from_secs(7)), None);
-        assert_eq!(ctrl.listen_deadline(), Some(t_done + Duration::from_secs(8)));
+        // Confirmed Gemini InputTranscript (`on_user_activity`) extends tightly up to 14 s max.
+        let ext1 = ctrl.on_user_activity(t_done + Duration::from_secs(9));
+        assert_eq!(ext1, Some(t_done + Duration::from_millis(12_500)));
+        let ext2 = ctrl.on_user_activity(t_done + Duration::from_secs(12));
+        assert_eq!(ext2, Some(t_done + Duration::from_secs(14)));
+        assert_eq!(ctrl.on_user_activity(t_done + Duration::from_secs(13)), None);
+        assert_eq!(ctrl.listen_deadline(), Some(t_done + Duration::from_secs(14)));
     }
 
     #[test]
@@ -1795,11 +1798,11 @@ mod tests {
     }
 
     #[test]
-    fn barge_in_no_speech_retract_expires_at_4_0s_and_clears_on_260ms_speech_or_activity() {
+    fn barge_in_no_speech_retract_expires_at_6_0s_and_clears_on_260ms_speech_or_activity() {
         let t0 = Instant::now();
         let mut ctrl = DuplexTurnController::default();
 
-        // 1. LocalBargeInSpeaking arms BARGE_IN_NO_SPEECH_TIMEOUT (4.0 s).
+        // 1. LocalBargeInSpeaking arms BARGE_IN_NO_SPEECH_TIMEOUT (6.0 s).
         assert!(ctrl.on_speaking(t0, true));
         let t_barge = t0 + Duration::from_millis(500);
         assert!(matches!(
@@ -1811,13 +1814,14 @@ mod tests {
             ctrl.no_speech_deadline(),
             Some(t_barge + BARGE_IN_NO_SPEECH_TIMEOUT)
         );
-        assert!(!ctrl.is_listen_expired(t_barge + Duration::from_millis(3_999)));
-        assert!(!ctrl.is_barge_in_no_speech_expired(t_barge + Duration::from_millis(3_999)));
+        assert_eq!(BARGE_IN_NO_SPEECH_TIMEOUT, Duration::from_secs(6));
+        assert!(!ctrl.is_listen_expired(t_barge + Duration::from_millis(5_999)));
+        assert!(!ctrl.is_barge_in_no_speech_expired(t_barge + Duration::from_millis(5_999)));
         assert!(ctrl.is_listen_expired(t_barge + BARGE_IN_NO_SPEECH_TIMEOUT));
         assert!(ctrl.is_barge_in_no_speech_expired(t_barge + BARGE_IN_NO_SPEECH_TIMEOUT));
         assert!(!ctrl.is_wake_no_speech_expired(t_barge + BARGE_IN_NO_SPEECH_TIMEOUT));
 
-        // 2. Provider `on_interrupted` also arms 4.0 s; < 260 ms bumps do NOT clear it,
+        // 2. Provider `on_interrupted` also arms 6.0 s; < 260 ms bumps do NOT clear it,
         //    whereas >= 260 ms sustained speech clears it.
         assert!(ctrl.on_speaking(t0, true));
         ctrl.on_interrupted(t_barge);
@@ -1889,9 +1893,10 @@ mod tests {
         assert!(!ctrl.is_followup_speech_confirmed());
         assert_eq!(ctrl.listen_deadline(), Some(initial_deadline));
 
-        // 260 ms speech onset at t = 2.0 s confirms follow-up speech (releasing pre-roll) and
-        // grants ONE bounded completion grace (`t0 + 2.0 s + 3.5 s`, capped at `media_max`).
-        let confirm_at = t0 + Duration::from_secs(2);
+        // 260 ms speech onset at t = 7.0 s (near end of 9 s window) confirms follow-up speech
+        // (releasing pre-roll) and grants ONE bounded completion grace (`t0 + 7.0 s + 3.5 s`,
+        // capped at `media_max`).
+        let confirm_at = t0 + Duration::from_secs(7);
         let expected_grace = (confirm_at + MEDIA_SPEECH_CONFIRM_GRACE)
             .min(t0 + ctrl.policy().media_max);
         let onset = VadFrameUpdate {
@@ -1920,17 +1925,17 @@ mod tests {
             followup_speech_triggered: true,
         };
         assert_eq!(
-            ctrl.on_vad_frame(t0 + Duration::from_secs(3), sustained, true),
+            ctrl.on_vad_frame(t0 + Duration::from_secs(8), sustained, true),
             DuplexVadAction::None
         );
         assert_eq!(ctrl.listen_deadline(), Some(expected_grace));
 
         // Mid-utterance barge-in transitions start already confirmed so active speech streams
         // continuously with zero re-gating delay.
-        ctrl.on_speaking(t0 + Duration::from_secs(3), true);
+        ctrl.on_speaking(t0 + Duration::from_secs(9), true);
         assert_eq!(
             ctrl.on_vad_frame(
-                t0 + Duration::from_secs(4),
+                t0 + Duration::from_secs(10),
                 vad_speech(true, false),
                 true
             ),

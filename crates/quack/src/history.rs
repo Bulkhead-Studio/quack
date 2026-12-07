@@ -3,17 +3,394 @@
 
 //! Opt-in local history of finalized voice exchanges. Live partials stay in the conversation UI.
 
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
+use quack_agent::system2::{System2Request, System2Role, System2Router};
 use serde::{Deserialize, Serialize};
 
 pub const KEEP_SECONDS: i64 = 7 * 24 * 3600;
-pub const KEEP_EXCHANGES: usize = 50;
+pub const KEEP_EXCHANGES: usize = 500;
 /// A pause longer than this starts a new session (a separator line on the page).
 pub const SESSION_GAP: i64 = 10 * 60;
+/// Timeout budget for async System-2 post-turn transcript cleanup so slow/offline endpoints
+/// fall back quickly to deterministic local cleanup without stalling background tasks.
+const SYSTEM2_CLEANUP_TIMEOUT: Duration = Duration::from_secs(6);
+const MAX_PENDING_CLEANUPS_PER_PATH: usize = 32;
+
+static WAKE_ACTIVATION_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Notify disk-backed [`History`] instances that a distinct wake-word activation has started
+/// a new conversation session so exchanges are never coalesced across separate wakes.
+pub fn notify_wake_activation() -> u64 {
+    WAKE_ACTIVATION_EPOCH
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1)
+}
+
+/// Cleaned post-turn transcript and concise summary produced by System 2 or the deterministic
+/// local cleanup fallback.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanedExchange {
+    pub said: String,
+    pub answer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingCleanup {
+    raw_said: String,
+    raw_answer: String,
+    cleaned: CleanedExchange,
+}
+
+fn pending_cleanups_map() -> &'static Mutex<HashMap<PathBuf, Vec<PendingCleanup>>> {
+    static MAP: OnceLock<Mutex<HashMap<PathBuf, Vec<PendingCleanup>>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn enqueue_pending_cleanup(path: &Path, entry: PendingCleanup) {
+    let mut map = pending_cleanups_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let list = map.entry(path.to_path_buf()).or_default();
+    if list.len() >= MAX_PENDING_CLEANUPS_PER_PATH {
+        list.remove(0);
+    }
+    list.push(entry);
+}
+
+fn clear_pending_cleanups(path: &Path) {
+    let mut map = pending_cleanups_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.remove(path);
+}
+
+fn apply_pending_cleanups_to_list(path: &Path, list: &mut [Exchange]) -> usize {
+    let mut map = pending_cleanups_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(pending) = map.get_mut(path) else {
+        return 0;
+    };
+    let mut applied = 0usize;
+    pending.retain(|item| {
+        if apply_cleaned_entry(list, &item.raw_said, &item.raw_answer, &item.cleaned) {
+            applied += 1;
+            false
+        } else {
+            true
+        }
+    });
+    if pending.is_empty() {
+        map.remove(path);
+    }
+    applied
+}
+
+fn apply_cleaned_entry(
+    list: &mut [Exchange],
+    raw_said: &str,
+    raw_answer: &str,
+    cleaned: &CleanedExchange,
+) -> bool {
+    let raw_s = raw_said.trim();
+    let raw_a = raw_answer.trim();
+    let local_raw = clean_transcript_local(raw_s, raw_a);
+    let Some(target) = list.iter_mut().rev().find(|e| {
+        (e.said == raw_s && e.answer == raw_a)
+            || (e.said == local_raw.said && e.answer == local_raw.answer)
+    }) else {
+        return false;
+    };
+    if !cleaned.said.trim().is_empty() {
+        target.said = cleaned.said.trim().to_string();
+    }
+    if !cleaned.answer.trim().is_empty() {
+        target.answer = cleaned.answer.trim().to_string();
+    }
+    if let Some(ref summary) = cleaned.summary
+        && !summary.trim().is_empty()
+    {
+        target.summary = Some(summary.trim().to_string());
+    }
+    true
+}
+
+fn strip_stt_noise_tokens(input: &str) -> String {
+    const NOISE_MARKERS: &[&str] = &[
+        "<noise>",
+        "<unk>",
+        "<silence>",
+        "[noise]",
+        "[inaudible]",
+        "[music]",
+        "[laughter]",
+        "[silence]",
+        "(noise)",
+        "(inaudible)",
+        "(silence)",
+    ];
+    let mut text = input
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>();
+    for marker in NOISE_MARKERS {
+        let lower = text.to_ascii_lowercase();
+        let mut out = String::with_capacity(text.len());
+        let mut cursor = 0usize;
+        while let Some(pos) = lower[cursor..].find(marker) {
+            let abs = cursor + pos;
+            out.push_str(&text[cursor..abs]);
+            out.push(' ');
+            cursor = abs + marker.len();
+        }
+        out.push_str(&text[cursor..]);
+        text = out;
+    }
+    text
+}
+
+fn strip_leading_wake_fragment(text: &str) -> &str {
+    let trimmed = text.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in [
+        "hey quack,",
+        "hey quack ",
+        "ok quack,",
+        "okay quack,",
+        "quack,",
+    ] {
+        if lower.starts_with(prefix) {
+            let rest = trimmed[prefix.len()..].trim_start_matches([' ', ',', '.', '!', '?']);
+            if !rest.is_empty() {
+                return rest;
+            }
+        }
+    }
+    trimmed
+}
+
+fn collapse_whitespace_and_stutters(input: &str, dedupe_stutters: bool) -> String {
+    let mut words: Vec<&str> = Vec::new();
+    for tok in input.split_whitespace() {
+        if dedupe_stutters
+            && let Some(prev) = words.last()
+            && prev.eq_ignore_ascii_case(tok)
+            && tok.chars().all(|c| c.is_alphabetic())
+        {
+            continue;
+        }
+        words.push(tok);
+    }
+    let mut joined = words.join(" ");
+    for punct in [" ,", " .", " ?", " !", " ;", " :"] {
+        while joined.contains(punct) {
+            joined = joined.replace(punct, &punct[1..]);
+        }
+    }
+    joined.trim().to_string()
+}
+
+fn clean_tts_markdown(input: &str) -> String {
+    let stripped = strip_stt_noise_tokens(input)
+        .replace("**", "")
+        .replace("__", "")
+        .replace('`', "");
+    collapse_whitespace_and_stutters(&stripped, false)
+}
+
+fn truncate_summary(text: &str, max_chars: usize) -> Option<String> {
+    let clean = text.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let mut chars = clean.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        let trimmed = prefix.trim_end();
+        Some(format!("{trimmed}…"))
+    } else {
+        Some(prefix)
+    }
+}
+
+/// Deterministic local post-turn transcript cleanup & summary fallback (used offline, when
+/// System 2 is unconfigured, or when System 2 times out/errors).
+pub fn clean_transcript_local(said: &str, answer: &str) -> CleanedExchange {
+    let raw_said = strip_stt_noise_tokens(said);
+    let without_wake = strip_leading_wake_fragment(&raw_said);
+    let clean_said = collapse_whitespace_and_stutters(without_wake, true);
+    let clean_answer = clean_tts_markdown(answer);
+    let summary_source = if !clean_said.is_empty() {
+        clean_said.as_str()
+    } else {
+        clean_answer.as_str()
+    };
+    let summary = truncate_summary(summary_source, 96);
+    CleanedExchange {
+        said: clean_said,
+        answer: clean_answer,
+        summary,
+    }
+}
+
+/// Async, non-blocking System-2 post-turn transcript cleanup and summarizer hook.
+/// Corrects minor STT/TTS noise while strictly preserving the original language(s), falling
+/// back deterministically to [`clean_transcript_local`] when offline, unconfigured, or timed out.
+pub async fn clean_exchange_with_system2(
+    system2: Option<&System2Router>,
+    said: &str,
+    answer: &str,
+    spoken_languages: &[String],
+) -> CleanedExchange {
+    let local = clean_transcript_local(said, answer);
+    let Some(router) = system2 else {
+        return local;
+    };
+    if local.said.is_empty() && local.answer.is_empty() {
+        return local;
+    }
+    let langs = if spoken_languages.is_empty() {
+        "en".to_string()
+    } else {
+        spoken_languages.join(", ")
+    };
+    let prompt = format!(
+        "Clean minor speech-to-text / text-to-speech artifacts from one household voice exchange.\n\
+         Household languages: [{langs}]. Preserve the exact original language(s); NEVER translate or invent facts.\n\
+         Return strict JSON with keys `said`, `answer`, and `summary` (3-8 words).\n\
+         User said: {}\n\
+         Assistant answered: {}",
+        local.said, local.answer
+    );
+    let schema = serde_json::json!({
+        "type": "OBJECT",
+        "properties": {
+            "said": { "type": "STRING" },
+            "answer": { "type": "STRING" },
+            "summary": { "type": "STRING" }
+        },
+        "required": ["said", "answer", "summary"]
+    });
+    let req = System2Request::new(System2Role::FastTemplate, prompt)
+        .with_system_prompt(
+            "You clean household voice transcripts for local history. Keep edits minimal and faithful.",
+        )
+        .with_json_schema(schema)
+        .with_max_output_bytes(4096);
+
+    let Ok(Ok(resp)) = tokio::time::timeout(SYSTEM2_CLEANUP_TIMEOUT, router.generate(&req)).await
+    else {
+        return local;
+    };
+    let parsed = resp
+        .json
+        .or_else(|| serde_json::from_str::<serde_json::Value>(&resp.text).ok());
+    let Some(val) = parsed else {
+        return local;
+    };
+    let next_said = val
+        .get("said")
+        .and_then(serde_json::Value::as_str)
+        .map(|s| collapse_whitespace_and_stutters(&strip_stt_noise_tokens(s), false))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| local.said.clone());
+    let next_answer = val
+        .get("answer")
+        .and_then(serde_json::Value::as_str)
+        .map(clean_tts_markdown)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| local.answer.clone());
+    let next_summary = val
+        .get("summary")
+        .and_then(serde_json::Value::as_str)
+        .map(|s| collapse_whitespace_and_stutters(&strip_stt_noise_tokens(s), false))
+        .and_then(|s| truncate_summary(&s, 96))
+        .or(local.summary);
+
+    CleanedExchange {
+        said: next_said,
+        answer: next_answer,
+        summary: next_summary,
+    }
+}
+
+/// Spawn an async, non-blocking System-2 post-turn cleanup job that updates the saved
+/// `conversations.json` history entry cleanly (without ever recreating a revoked/deleted file)
+/// and queues the patch for any active [`History`] instance sharing `history_path`.
+pub fn spawn_system2_cleanup(
+    rt: &tokio::runtime::Handle,
+    system2: Option<Arc<System2Router>>,
+    history_path: Option<PathBuf>,
+    raw_said: String,
+    raw_answer: String,
+    spoken_languages: Vec<String>,
+) -> tokio::task::JoinHandle<CleanedExchange> {
+    rt.spawn(async move {
+        let cleaned = clean_exchange_with_system2(
+            system2.as_deref(),
+            &raw_said,
+            &raw_answer,
+            &spoken_languages,
+        )
+        .await;
+        if let Some(path) = history_path {
+            enqueue_pending_cleanup(
+                &path,
+                PendingCleanup {
+                    raw_said: raw_said.clone(),
+                    raw_answer: raw_answer.clone(),
+                    cleaned: cleaned.clone(),
+                },
+            );
+            let patch_path = path.clone();
+            let patch_said = raw_said.clone();
+            let patch_answer = raw_answer.clone();
+            let patch_cleaned = cleaned.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = patch_history_file_if_present(
+                    &patch_path,
+                    &patch_said,
+                    &patch_answer,
+                    &patch_cleaned,
+                );
+            })
+            .await;
+        }
+        cleaned
+    })
+}
+
+fn patch_history_file_if_present(
+    path: &Path,
+    raw_said: &str,
+    raw_answer: &str,
+    cleaned: &CleanedExchange,
+) -> io::Result<bool> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let mut list: Vec<Exchange> = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(_) => return Ok(false),
+    };
+    if !apply_cleaned_entry(&mut list, raw_said, raw_answer, cleaned) {
+        return Ok(false);
+    }
+    let bytes = serde_json::to_vec(&list).map_err(io::Error::other)?;
+    quack_agent::backup::write_file_atomic_durable(path, &bytes, 0o600)?;
+    Ok(true)
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Exchange {
@@ -29,6 +406,9 @@ pub struct Exchange {
     /// Stable monotonic session ID preserved across pruning and deletions.
     #[serde(default)]
     pub session_id: Option<u64>,
+    /// Optional concise summary produced by System-2 post-turn cleanup or local fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,12 +434,18 @@ pub struct SessionSummary {
 #[derive(Debug, Default)]
 pub struct History {
     list: Vec<Exchange>,
+    path: Option<PathBuf>,
     writer: Option<HistoryWriter>,
     keep: bool,
     /// The next exchange starts a new session ("Da capo").
     fresh: bool,
     /// Monotonic counter for assigning non-shifting session IDs.
     next_session_id: u64,
+    /// Last observed process-wide wake-activation epoch (for disk-backed `History::load`).
+    last_wake_epoch: u64,
+    /// When `true`, distinct wake-word activations observed via [`notify_wake_activation`]
+    /// automatically mark the next pushed exchange as `new_session: true`.
+    track_global_wake: bool,
 }
 
 /// Persist only the latest bounded snapshot. A slow disk never queues additional copies or
@@ -94,9 +480,12 @@ impl HistoryWriter {
                         .inspect(|_| saved_keep = keep)
                 };
                 let result = if !keep || list.is_empty() {
+                    clear_pending_cleanups(&path);
                     remove_file(&path).and(consent)
                 } else {
                     consent.and_then(|_| {
+                        let mut list = list;
+                        apply_pending_cleanups_to_list(&path, &mut list);
                         let bytes = serde_json::to_vec(&list).map_err(io::Error::other)?;
                         quack_agent::backup::write_file_atomic_durable(&path, &bytes, 0o600)
                     })
@@ -186,10 +575,13 @@ impl History {
     pub fn load(path: &Path, keep: bool, now: i64) -> History {
         let mut h = History {
             list: Vec::new(),
+            path: Some(path.to_path_buf()),
             writer: Some(HistoryWriter::new(path.to_path_buf(), keep)),
             keep,
             fresh: false,
             next_session_id: 0,
+            last_wake_epoch: WAKE_ACTIVATION_EPOCH.load(Ordering::Acquire),
+            track_global_wake: true,
         };
         if let Err(err) = remove_history_scratch(path) {
             log::warn!(
@@ -204,11 +596,13 @@ impl History {
                     Vec::new()
                 });
                 h.reconcile_session_ids();
+                apply_pending_cleanups_to_list(path, &mut h.list);
                 // Migrate older file permissions and remove expired exchanges from disk too.
                 h.prune(now);
                 h.save();
             }
         } else {
+            clear_pending_cleanups(path);
             if let Err(err) = remove_file(path) {
                 log::warn!("Could not delete disabled history ({:?})", err.kind());
             }
@@ -248,6 +642,9 @@ impl History {
         self.keep = keep;
         if !keep {
             self.list.clear();
+            if let Some(ref path) = self.path {
+                clear_pending_cleanups(path);
+            }
         }
         self.save();
     }
@@ -256,7 +653,20 @@ impl History {
         if !self.keep || (said.trim().is_empty() && answer.trim().is_empty()) {
             return;
         }
-        let new_session = std::mem::take(&mut self.fresh);
+        self.reconcile_pending_cleanups();
+        let wake_boundary = if self.track_global_wake {
+            let cur = WAKE_ACTIVATION_EPOCH.load(Ordering::Acquire);
+            if cur != self.last_wake_epoch {
+                self.last_wake_epoch = cur;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let new_session =
+            std::mem::take(&mut self.fresh) || (wake_boundary && !self.list.is_empty());
         let starts_new = match self.list.last() {
             None => true,
             Some(prev) => new_session || at - prev.at > SESSION_GAP || brain != prev.brain,
@@ -280,6 +690,7 @@ impl History {
             answer: answer.trim().to_string(),
             new_session,
             session_id: Some(session_id),
+            summary: None,
         });
         self.prune(at);
         self.save();
@@ -290,8 +701,44 @@ impl History {
         self.fresh = true;
     }
 
+    /// Explicit wake-word session boundary: guarantees the next recorded exchange starts a
+    /// fresh session (`new_session: true`) instead of coalescing with a previous wake within
+    /// [`SESSION_GAP`].
+    pub fn start_wake_session(&mut self) {
+        self.fresh = true;
+    }
+
+    /// Apply a System-2 (or local fallback) cleaned transcript/summary to the matching latest
+    /// exchange and persist the updated history snapshot.
+    pub fn update_exchange_cleaned(
+        &mut self,
+        raw_said: &str,
+        raw_answer: &str,
+        cleaned: &CleanedExchange,
+    ) -> bool {
+        if !self.keep {
+            return false;
+        }
+        let updated = apply_cleaned_entry(&mut self.list, raw_said, raw_answer, cleaned);
+        if updated {
+            self.save();
+        }
+        updated
+    }
+
+    /// Apply any completed async System-2 cleanup updates queued for this history's disk path.
+    pub fn reconcile_pending_cleanups(&mut self) -> usize {
+        let Some(ref path) = self.path else {
+            return 0;
+        };
+        apply_pending_cleanups_to_list(path, &mut self.list)
+    }
+
     pub fn clear(&mut self) {
         self.list.clear();
+        if let Some(ref path) = self.path {
+            clear_pending_cleanups(path);
+        }
         self.save();
     }
 
@@ -490,14 +937,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn keeps_7_days_or_50_exchanges() {
+    fn keeps_7_days_or_500_exchanges() {
+        assert_eq!(KEEP_EXCHANGES, 500);
         let mut h = History::in_memory();
-        for i in 0..60 {
+        for i in 0..(KEEP_EXCHANGES as i64 + 10) {
             h.push(1000 + i, "HA", &format!("q{i}"), "a");
         }
         assert_eq!(h.exchanges().len(), KEEP_EXCHANGES);
         assert_eq!(h.exchanges()[0].said, "q10");
-        h.push(1000 + KEEP_SECONDS + 100, "HA", "late", "a");
+        h.push(1000 + KEEP_SECONDS + 1000, "HA", "late", "a");
         assert_eq!(h.exchanges().len(), 1);
     }
 
@@ -565,6 +1013,7 @@ mod tests {
             answer: "".into(),
             new_session: false,
             session_id: None,
+            summary: None,
         };
         std::fs::write(&path, serde_json::to_vec(&[old]).unwrap()).unwrap();
         drop(History::load(&path, true, KEEP_SECONDS + 1));
@@ -663,5 +1112,188 @@ mod tests {
         }
         let summaries = h.session_summaries();
         assert!(summaries.iter().all(|s| s.id > 1));
+    }
+
+    #[test]
+    fn distinct_wake_activations_start_fresh_sessions_even_within_10_minutes() {
+        let mut h = History::in_memory();
+        h.start_wake_session();
+        h.push(1000, "Quack", "What time is it?", "It's 9:00.");
+        // Multi-turn follow-up within the same wake stays in session 0.
+        h.push(1010, "Quack", "Set a 5 minute timer", "Timer set for 5 minutes.");
+        // Distinct wake activation 20 seconds later (well inside SESSION_GAP = 600 s) starts a fresh session.
+        h.start_wake_session();
+        h.push(1030, "Quack", "Play ducks on YouTube", "YouTube · Playing");
+        // Another distinct wake 15 seconds later starts session 2.
+        h.start_wake_session();
+        h.push(1045, "Quack", "Turn off kitchen light", "Kitchen Light · Off");
+
+        let summaries = h.session_summaries();
+        assert_eq!(summaries.len(), 3);
+        assert_eq!(summaries[0].exchange_count, 2);
+        assert_eq!(summaries[1].exchange_count, 1);
+        assert_eq!(summaries[2].exchange_count, 1);
+        assert!(h.exchanges()[2].new_session);
+        assert!(h.exchanges()[3].new_session);
+    }
+
+    #[test]
+    fn disk_backed_history_splits_sessions_on_global_wake_notification() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conversations.json");
+        let mut h = History::load(&path, true, 100);
+        h.push(100, "Quack", "First wake turn 1", "Reply 1");
+        h.push(105, "Quack", "First wake follow-up", "Reply 2");
+        notify_wake_activation();
+        h.push(120, "Quack", "Second wake turn 1", "Reply 3");
+
+        let summaries = h.session_summaries();
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[0].exchange_count, 2);
+        assert_eq!(summaries[1].exchange_count, 1);
+        assert!(h.exchanges()[2].new_session);
+    }
+
+    #[test]
+    fn local_transcript_cleanup_strips_stt_tts_noise_and_preserves_multilingual_text() {
+        let cleaned = clean_transcript_local(
+            "Hey Quack, <noise> the the weather in Tel Aviv [inaudible] ?",
+            "**Sunny** and `24` degrees .",
+        );
+        assert_eq!(cleaned.said, "the weather in Tel Aviv?");
+        assert_eq!(cleaned.answer, "Sunny and 24 degrees.");
+        assert_eq!(
+            cleaned.summary.as_deref(),
+            Some("the weather in Tel Aviv?")
+        );
+
+        let he = clean_transcript_local("  מה השעה <silence>  ", "השעה שלוש.");
+        assert_eq!(he.said, "מה השעה");
+        assert_eq!(he.answer, "השעה שלוש.");
+    }
+
+    #[test]
+    fn system2_async_cleanup_updates_saved_history_and_falls_back_when_offline() {
+        use quack_agent::system2::{System2Error, System2Provider, System2Response};
+
+        struct MockCleanProvider {
+            fail: bool,
+        }
+
+        #[async_trait::async_trait]
+        impl System2Provider for MockCleanProvider {
+            fn id(&self) -> &str {
+                "mock-clean"
+            }
+
+            fn roles(&self) -> &[System2Role] {
+                &[System2Role::FastTemplate]
+            }
+
+            async fn generate(
+                &self,
+                _req: &System2Request,
+            ) -> Result<System2Response, System2Error> {
+                if self.fail {
+                    return Err(System2Error::ProviderFailed {
+                        provider_id: "mock-clean".into(),
+                        message: "offline".into(),
+                    });
+                }
+                Ok(System2Response {
+                    provider_id: "mock-clean".into(),
+                    model: "mock-clean".into(),
+                    text: String::new(),
+                    json: Some(serde_json::json!({
+                        "said": "Play Portuguese Water Dog sound",
+                        "answer": "Playing Portuguese Water Dog.",
+                        "summary": "Portuguese Water Dog sound"
+                    })),
+                    latency_ms: 5,
+                })
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+
+        // 1. Offline / error fallback returns deterministic local cleanup cleanly.
+        let offline_router = Arc::new(System2Router::with_providers(
+            vec![Arc::new(MockCleanProvider { fail: true })],
+            1,
+            5,
+        ));
+        let fallback = rt.block_on(clean_exchange_with_system2(
+            Some(offline_router.as_ref()),
+            "Hey Quack, <noise> play play ducks",
+            "**YouTube** · Playing",
+            &["en".into()],
+        ));
+        assert_eq!(fallback.said, "play ducks");
+        assert_eq!(fallback.answer, "YouTube · Playing");
+
+        // 2. Live System-2 cleanup updates persisted conversations.json asynchronously.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conversations.json");
+        let mut h = History::load(&path, true, 100);
+        h.push(
+            100,
+            "Quack",
+            "play portugese water dog <noise>",
+            "Playing Portuguese Water Dog.",
+        );
+        drop(h); // Flush initial write to disk.
+
+        let live_router = Arc::new(System2Router::with_providers(
+            vec![Arc::new(MockCleanProvider { fail: false })],
+            1,
+            5,
+        ));
+        let cleaned = rt.block_on(async {
+            spawn_system2_cleanup(
+                &tokio::runtime::Handle::current(),
+                Some(live_router),
+                Some(path.clone()),
+                "play portugese water dog <noise>".into(),
+                "Playing Portuguese Water Dog.".into(),
+                vec!["en".into(), "he".into()],
+            )
+            .await
+            .unwrap()
+        });
+        assert_eq!(cleaned.said, "Play Portuguese Water Dog sound");
+        assert_eq!(
+            cleaned.summary.as_deref(),
+            Some("Portuguese Water Dog sound")
+        );
+
+        let reloaded = History::load(&path, true, 120);
+        assert_eq!(reloaded.exchanges().len(), 1);
+        assert_eq!(reloaded.exchanges()[0].said, "Play Portuguese Water Dog sound");
+        assert_eq!(
+            reloaded.exchanges()[0].summary.as_deref(),
+            Some("Portuguese Water Dog sound")
+        );
+
+        // 3. Revoked history (`set_keep(false)`) is never recreated by an async cleanup task.
+        let mut revoked = reloaded;
+        revoked.set_keep(false);
+        drop(revoked);
+        assert!(!path.exists());
+        let _ = rt.block_on(async {
+            spawn_system2_cleanup(
+                &tokio::runtime::Handle::current(),
+                None,
+                Some(path.clone()),
+                "should not recreate".into(),
+                "no".into(),
+                vec!["en".into()],
+            )
+            .await
+            .unwrap()
+        });
+        assert!(!path.exists(), "async cleanup must never recreate revoked history");
     }
 }

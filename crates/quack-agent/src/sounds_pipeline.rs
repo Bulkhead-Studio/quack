@@ -205,6 +205,12 @@ pub trait AudioProvider: Send + Sync {
     ) -> Result<AudioAsset, String> {
         self.fetch_audio_for_job(subject, qualifier, cancelled).await
     }
+
+    /// Optional provider-readiness diagnostic surfaced when audio retrieval fails
+    /// (e.g., listing configured providers and missing optional SFX credentials).
+    fn readiness_diagnostics(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Deterministic local fixture visual provider (generates a valid 1280x800 image in memory).
@@ -663,6 +669,11 @@ impl SoundsPipeline {
         self
     }
 
+    /// Explicit audio-provider readiness summary (configured chain + missing recommended keys).
+    pub fn audio_provider_readiness(&self) -> Option<String> {
+        self.audio_provider.readiness_diagnostics()
+    }
+
     async fn plan_with_system2(
         &self,
         subject: &str,
@@ -701,7 +712,7 @@ impl SoundsPipeline {
              - duration_secs: ideal Google-Nest-style sound bite length in seconds between 1.8 and 4.2 (e.g. 2.2 for bark/meow/hammer, 3.5 for tractor/truck/train, 4.0 for guitar/piano riff)\n\
              - visual_query: ALWAYS IN ENGLISH, clean 3-5 word Wikimedia/photo search query of ONE whole intact standalone subject (NO people/players/disassembled parts/diagrams/engravings/logos/drawings/white background)\n\
              - visual_prompt: ALWAYS IN ENGLISH, single unbroken edge-to-edge full-bleed photorealistic editorial wildlife and nature widescreen 16:10 photograph with NO black letterbox bars, NO split panels, and NO vertical seam lines (for clearly mythical/fantasy subjects like dragons, unicorns, aliens, or whimsical scenes, use rich cinematic fantasy illustration — NEVER black-and-white engraving, labeled diagram, or white studio cutout). Centered dual-orientation composition: frame ONE whole intact healthy subject in its natural upright orientation (musical instruments standing upright naturally with bell/keys clearly visible, never upside-down) centered in the middle of the frame with generous continuous seamless real-world background extending smoothly across both the left and right sides (indoor concert hall/room for instruments, workshop/home for household tools, natural habitat for animals) with warm natural lighting and shallow depth of field, so both landscape and center-cropped portrait keep the whole subject intact without chopping. Never mention numeric pixel percentages or crop zones in the prompt. Immediately recognizable at a single glance, no bystanders/players (unless the subject itself is a person), no disassembled parts, no text or watermarks.\n\
-             - audio_query: ALWAYS IN ENGLISH, clean 2-4 word authentic field-recording search query (no speech, no human voice imitation, no music unless musical instrument)\n\
+             - audio_query: ALWAYS IN ENGLISH, clean 2-3 word authentic field-recording search query using the core acoustic animal/object noun plus its sound (e.g. 'dog bark' for any dog breed, 'horse neigh' for 'neigh', 'car engine' for 'engine'; no breed adjectives, no speech, no human voice imitation, no music unless musical instrument)\n\
              - audio_prompt: ALWAYS IN ENGLISH, concise realistic close-up foreground sound-effect generation prompt describing the concrete unmistakable physical acoustic sound (for subtle animals, specify exact non-human chirps, clicks, whistles, purrs, or calls — never human speech, human voice, or throat imitation) with minimal background noise\n\
              - portrait_mode: 'cover' when the subject fits cleanly in the center of the frame for both landscape and portrait (default for generated centered shots and animals/upright instruments), or 'matte' only for ultra-wide side-profile scenes (full side-view airplane, train, grand piano, whale)\n\
              - variant_label: short 1-3 word English breed, species, or specific subtype ONLY when more specific than the general subject (e.g. 'Golden Retriever', 'Bengal Cat', 'Barn Owl', 'Grand Piano', 'Electric Guitar'), or empty string '' if generic\n\
@@ -1930,10 +1941,30 @@ impl SoundsPipeline {
         let (visual, audio) = match (visual_res, audio_res) {
             (Ok(v), Ok(a)) => (v, a),
             (Err(ve), Err(ae)) => {
-                return Err(format!("visual failed ({ve}); audio failed ({ae})"));
+                let diag = self
+                    .audio_provider
+                    .readiness_diagnostics()
+                    .filter(|d| !ae.contains(d))
+                    .map(|d| format!(" [{d}]"))
+                    .unwrap_or_default();
+                return Err(format!("visual failed ({ve}); audio failed ({ae}){diag}"));
             }
             (Err(ve), Ok(_)) => return Err(ve),
-            (Ok(_), Err(ae)) => return Err(ae),
+            (Ok(v), Err(ae)) => {
+                let diag = self.audio_provider.readiness_diagnostics();
+                tracing::warn!(
+                    subject,
+                    visual_provenance = %v.provenance,
+                    audio_error = %ae,
+                    readiness = diag.as_deref().unwrap_or(""),
+                    "sounds.create visual succeeded but audio chain failed"
+                );
+                let suffix = diag
+                    .filter(|d| !ae.contains(d))
+                    .map(|d| format!(" [{d}]"))
+                    .unwrap_or_default();
+                return Err(format!("{ae}{suffix}"));
+            }
         };
 
         if self.is_cancelled(job_id) {
@@ -4262,6 +4293,55 @@ mod tests {
         .unwrap();
         let err = provider.fetch_visual("duck", None).await.unwrap_err();
         assert!(err.contains("exceeds max_bytes"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn audio_failure_surfaces_provider_readiness_diagnostics() {
+        struct FailingAudioWithReadiness;
+        #[async_trait]
+        impl AudioProvider for FailingAudioWithReadiness {
+            async fn fetch_audio(&self, subject: &str, _q: Option<&str>) -> Result<AudioAsset, String> {
+                Err(format!("no free recording matched '{subject}'"))
+            }
+
+            fn readiness_diagnostics(&self) -> Option<String> {
+                Some("audio chain=[openverse-audio, wikimedia-audio] (free Openverse/Wikimedia search only; set FREESOUND_API_KEY, ELEVENLABS_API_KEY, FAL_KEY for generative/broader SFX)".into())
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let catalog = Arc::new(SoundsCatalog::default());
+        let pack_index = Arc::new(PackIndex::open(&dir.path().join("packs.db")).unwrap());
+        let pipeline = SoundsPipeline::new(
+            dir.path().join("packs"),
+            None,
+            PackBudget::default(),
+            Arc::new(FixtureVisualProvider::default()),
+            Arc::new(FailingAudioWithReadiness),
+            catalog,
+            pack_index,
+            Arc::new(SessionManager::default()),
+            Arc::new(JobRegistry::new()),
+        )
+        .unwrap();
+
+        let diag = pipeline
+            .audio_provider_readiness()
+            .expect("readiness summary present");
+        assert!(diag.contains("FREESOUND_API_KEY"));
+
+        let err = pipeline
+            .create_and_wait("Portuguese Water Dog", None, false)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("no free recording matched 'Portuguese Water Dog'"),
+            "missing root audio error: {err}"
+        );
+        assert!(
+            err.contains("FREESOUND_API_KEY"),
+            "audio failure must surface provider readiness diagnostics: {err}"
+        );
     }
 }
 

@@ -683,9 +683,16 @@ const POST_SPEECH_HOLD_FRAMES: usize = 28;
 /// Shorter trailing raw hold (`10 × 20 ms = 200 ms`) for unconfirmed (`< 120 ms`) transients
 /// before re-arming pre-speech digital silence (`0i16`).
 const UNCONFIRMED_TRAILING_HOLD_FRAMES: usize = 10;
-/// Raw rolling lookback (`2 × 20 ms = 40 ms`) flushed when the speaker resumes talking after
-/// [`ListeningAudioGate`] has gated room noise to digital silence.
-const POST_SPEECH_LOOKBACK_FRAMES: usize = 2;
+/// Raw rolling lookback (`7 × 20 ms = 140 ms`) flushed when the speaker resumes talking after
+/// [`ListeningAudioGate`] has gated room noise so soft Hebrew prefixes (`ת־/ש־/ל־/ב־`) and
+/// Russian fricatives are preserved intact.
+const POST_SPEECH_LOOKBACK_FRAMES: usize = 7;
+/// Ultra-low triangular-dithered comfort-noise peak (`±8` PCM16 ≈ `-75 dBFS`) emitted during
+/// `PostSpeechGated` instead of abrupt `0i16` digital cliffs.
+const COMFORT_NOISE_PEAK: i16 = 8;
+/// Smooth fade-in length (`128` samples = `8 ms` at 16 kHz) applied to the leading edge of the
+/// first flushed lookback/pre-roll frame when transitioning out of gated silence.
+const EDGE_FADE_IN_SAMPLES: usize = 128;
 
 #[derive(Debug)]
 enum ListeningGateOutput {
@@ -706,8 +713,9 @@ enum ListeningGateOutput {
 ///   re-arms `PreSpeechBuffering` while preserving the `320 ms` raw ring without redoing warmup.
 /// - **Confirmed (`SpeechConfirmed` / `PostSpeechGated` at `120 ms`):** passes raw PCM during
 ///   sustained speech (`sustained_speech_ms > 0`) and for `560 ms` (`28` frames) of trailing
-///   non-speech, then replaces steady non-speech room noise with digital silence (`0i16`) while
-///   keeping a `40 ms` (`2`-frame) raw lookback flushed if speech resumes.
+///   non-speech, then crossfades smoothly into a low comfort-noise floor (`~ -75 dBFS`) instead
+///   of an abrupt `0i16` cliff while keeping a `140 ms` (`7`-frame) raw lookback flushed if
+///   speech resumes.
 #[derive(Debug)]
 enum ListeningAudioGate {
     PreSpeechBuffering {
@@ -723,6 +731,7 @@ enum ListeningAudioGate {
     },
     PostSpeechGated {
         lookback: VecDeque<CaptureFrame>,
+        cng_state: u64,
     },
 }
 
@@ -759,7 +768,7 @@ impl ListeningAudioGate {
     fn mark_speech_seen(&mut self) -> Vec<CaptureFrame> {
         let flushed = match self {
             Self::PreSpeechBuffering { preroll, .. } => preroll.drain(..).collect(),
-            Self::PostSpeechGated { lookback } => lookback.drain(..).collect(),
+            Self::PostSpeechGated { lookback, .. } => lookback.drain(..).collect(),
             Self::UnconfirmedTransient { .. } | Self::SpeechConfirmed { .. } => Vec::new(),
         };
         *self = Self::SpeechConfirmed {
@@ -775,6 +784,64 @@ impl ListeningAudioGate {
             samples: zeros.into(),
             index: frame.index,
         }
+    }
+
+    #[inline]
+    fn next_cng_sample(state: &mut u64) -> i16 {
+        let mut step = || -> i32 {
+            *state ^= *state >> 12;
+            *state ^= *state << 25;
+            *state ^= *state >> 27;
+            let raw = (*state).wrapping_mul(0x2545_f491_4f6c_dd1d) >> 56;
+            (raw as i32) - 128
+        };
+        // Triangular-dithered low-amplitude comfort noise bounded within ±COMFORT_NOISE_PEAK.
+        let tri = (step() + step()) * i32::from(COMFORT_NOISE_PEAK) / 256;
+        tri.clamp(-i32::from(COMFORT_NOISE_PEAK), i32::from(COMFORT_NOISE_PEAK)) as i16
+    }
+
+    fn comfort_noise_frame_like(frame: &CaptureFrame, cng_state: &mut u64, fade_from_raw: bool) -> CaptureFrame {
+        let n = frame.samples.len();
+        let mut out = Vec::with_capacity(n);
+        let denom = n.saturating_sub(1).max(1) as f32;
+        for (i, &raw) in frame.samples.iter().enumerate() {
+            let cng = Self::next_cng_sample(cng_state);
+            let sample = if fade_from_raw {
+                // Smooth 20 ms cosine fade-out from raw PCM into low comfort-noise floor.
+                let t = i as f32 / denom;
+                let w = 0.5 * (1.0 + (std::f32::consts::PI * t).cos());
+                (raw as f32 * w + cng as f32 * (1.0 - w))
+                    .round()
+                    .clamp(-32768.0, 32767.0) as i16
+            } else {
+                cng
+            };
+            out.push(sample);
+        }
+        CaptureFrame {
+            level: audio::Level::of(&out),
+            samples: out.into(),
+            index: frame.index,
+        }
+    }
+
+    fn apply_edge_fade_in(flushed: &mut [CaptureFrame]) {
+        let Some(first) = flushed.first_mut() else {
+            return;
+        };
+        let n = first.samples.len().min(EDGE_FADE_IN_SAMPLES);
+        if n <= 1 {
+            return;
+        }
+        let mut samples = first.samples.to_vec();
+        let denom = (n - 1) as f32;
+        for (i, s) in samples.iter_mut().take(n).enumerate() {
+            let t = i as f32 / denom;
+            let gain = 0.5 * (1.0 - (std::f32::consts::PI * t).cos());
+            *s = (*s as f32 * gain).round().clamp(-32768.0, 32767.0) as i16;
+        }
+        first.level = audio::Level::of(&samples);
+        first.samples = samples.into();
     }
 
     fn push_ring(ring: &mut VecDeque<CaptureFrame>, frame: &CaptureFrame, cap: usize) {
@@ -863,21 +930,291 @@ impl ListeningAudioGate {
                 }
                 let mut lookback = VecDeque::with_capacity(POST_SPEECH_LOOKBACK_FRAMES);
                 Self::push_ring(&mut lookback, frame, POST_SPEECH_LOOKBACK_FRAMES);
-                *self = Self::PostSpeechGated { lookback };
-                ListeningGateOutput::Zeroed(Self::zero_frame_like(frame))
+                let mut cng_state = frame.index.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x51a7_c0de_2026_u64;
+                if cng_state == 0 {
+                    cng_state = 0x51a7_c0de_2026_u64;
+                }
+                let faded = Self::comfort_noise_frame_like(frame, &mut cng_state, true);
+                *self = Self::PostSpeechGated {
+                    lookback,
+                    cng_state,
+                };
+                ListeningGateOutput::Zeroed(faded)
             }
-            Self::PostSpeechGated { lookback } => {
+            Self::PostSpeechGated {
+                lookback,
+                cng_state,
+            } => {
                 if update.sustained_speech_ms > 0 {
-                    let flushed: Vec<CaptureFrame> = lookback.drain(..).collect();
+                    let mut flushed: Vec<CaptureFrame> = lookback.drain(..).collect();
+                    Self::apply_edge_fade_in(&mut flushed);
                     *self = Self::SpeechConfirmed {
                         trailing_nonspeech: 0,
                     };
                     return Self::flush_or_raw(flushed);
                 }
                 Self::push_ring(lookback, frame, POST_SPEECH_LOOKBACK_FRAMES);
-                ListeningGateOutput::Zeroed(Self::zero_frame_like(frame))
+                ListeningGateOutput::Zeroed(Self::comfort_noise_frame_like(frame, cng_state, false))
             }
         }
+    }
+}
+
+/// Primary inactivity period before returning a non-home page with NO active media playing
+/// (e.g. paused YouTube, YouTube browse, Sounds, Weather, Settings) back to `home`.
+pub const DEFAULT_IDLE_RETURN_TO_HOME_SECS: u64 = 45;
+/// Secondary inactivity period on `home` (with NO active media playing) before transitioning
+/// `home` -> `full_screen_clock` (waking back on presence, touch, or voice).
+pub const DEFAULT_HOME_TO_FULL_SCREEN_CLOCK_SECS: u64 = 90;
+/// Maximum confirmed listening PCM frames (`250 × 20 ms = 5.0 s`) retained for transparent
+/// wedged resumed-session recovery replay.
+const WEDGED_RETRY_AUDIO_MAX_FRAMES: usize = 250;
+
+/// Actively playing media view that should regain focus when a transient overlay or voice
+/// interaction subsides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveMediaView {
+    YouTube,
+    Music,
+    AirPlay,
+    SoundPack,
+}
+
+impl ActiveMediaView {
+    pub fn app_id(self) -> &'static str {
+        match self {
+            Self::YouTube => "youtube",
+            Self::Music => "music",
+            Self::AirPlay => "airplay",
+            Self::SoundPack => "sounds",
+        }
+    }
+
+    pub fn matches_app(self, app: &str) -> bool {
+        let norm = app.trim().to_ascii_lowercase();
+        match self {
+            Self::YouTube => norm == "youtube",
+            Self::Music | Self::AirPlay => matches!(norm.as_str(), "music" | "airplay"),
+            Self::SoundPack => matches!(norm.as_str(), "sounds" | "sounds-library"),
+        }
+    }
+}
+
+/// Unified idle screen state emitted by [`IdleReturnStateMachine`] and exposed via [`CoreState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IdleScreenState {
+    ActiveApp,
+    #[default]
+    Home,
+    FullScreenClock,
+    MediaView(ActiveMediaView),
+}
+
+/// Wake trigger that exits `full_screen_clock` back to `home` and resets idle countdowns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdleWakeSource {
+    Touch,
+    Presence,
+    Voice,
+}
+
+/// Timing policy for [`IdleReturnStateMachine`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdlePolicy {
+    pub return_to_home: Duration,
+    pub home_to_full_screen_clock: Duration,
+}
+
+impl Default for IdlePolicy {
+    fn default() -> Self {
+        Self {
+            return_to_home: Duration::from_secs(DEFAULT_IDLE_RETURN_TO_HOME_SECS),
+            home_to_full_screen_clock: Duration::from_secs(DEFAULT_HOME_TO_FULL_SCREEN_CLOCK_SECS),
+        }
+    }
+}
+
+/// Explicit state transition emitted by [`IdleReturnStateMachine`] for Core + Lane D UI hooks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdleTransition {
+    None,
+    ReturnToHome,
+    EnterFullScreenClock,
+    WakeFromFullScreenClock,
+    ReturnToMedia(ActiveMediaView),
+}
+
+/// Pure observation snapshot fed into [`IdleReturnStateMachine::evaluate`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdleObservation {
+    pub active_app: String,
+    pub voice_active: bool,
+    pub overlay_active: bool,
+    pub active_media: Option<ActiveMediaView>,
+    pub photo_screensaver_active: bool,
+}
+
+/// Read-only snapshot of Core's voice phase, idle screen state, and active media target
+/// for Lane D UI integration and deterministic tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreState {
+    pub phase: Phase,
+    pub voice_session_live: bool,
+    pub idle_screen: IdleScreenState,
+    pub full_screen_clock: bool,
+    pub active_media: Option<ActiveMediaView>,
+}
+
+fn is_home_app(app: &str) -> bool {
+    matches!(
+        app.trim().to_ascii_lowercase().as_str(),
+        "" | "clock" | "home_clock"
+    )
+}
+
+/// Deterministic unified idle return-to-home / return-to-media / full-screen-clock state machine.
+#[derive(Debug, Clone)]
+pub struct IdleReturnStateMachine {
+    policy: IdlePolicy,
+    state: IdleScreenState,
+    idle_since: Option<Instant>,
+    home_since: Option<Instant>,
+    last_observed_app: String,
+    was_transient_active: bool,
+}
+
+impl Default for IdleReturnStateMachine {
+    fn default() -> Self {
+        Self::new(IdlePolicy::default())
+    }
+}
+
+impl IdleReturnStateMachine {
+    pub fn new(policy: IdlePolicy) -> Self {
+        Self {
+            policy,
+            state: IdleScreenState::Home,
+            idle_since: None,
+            home_since: None,
+            last_observed_app: "clock".into(),
+            was_transient_active: false,
+        }
+    }
+
+    pub fn policy(&self) -> IdlePolicy {
+        self.policy
+    }
+
+    pub fn set_policy(&mut self, policy: IdlePolicy) {
+        self.policy = policy;
+    }
+
+    pub fn state(&self) -> IdleScreenState {
+        self.state
+    }
+
+    pub fn is_full_screen_clock(&self) -> bool {
+        self.state == IdleScreenState::FullScreenClock
+    }
+
+    /// Notify user presence, touch, or voice activity: wakes from `FullScreenClock` -> `Home`
+    /// and resets both primary and secondary inactivity timers.
+    pub fn on_activity(&mut self, now: Instant, _source: IdleWakeSource) -> IdleTransition {
+        self.idle_since = Some(now);
+        self.home_since = Some(now);
+        if self.state == IdleScreenState::FullScreenClock {
+            self.state = IdleScreenState::Home;
+            self.last_observed_app = "clock".into();
+            return IdleTransition::WakeFromFullScreenClock;
+        }
+        IdleTransition::None
+    }
+
+    /// Evaluate the current screen/media/voice observation at timestamp `now`.
+    pub fn evaluate(&mut self, now: Instant, obs: &IdleObservation) -> IdleTransition {
+        if obs.voice_active || obs.overlay_active {
+            self.was_transient_active = true;
+            self.idle_since = None;
+            self.home_since = None;
+            if self.state == IdleScreenState::FullScreenClock {
+                self.state = IdleScreenState::Home;
+                return IdleTransition::WakeFromFullScreenClock;
+            }
+            return IdleTransition::None;
+        }
+
+        if let Some(media) = obs.active_media {
+            let transient_subsided = std::mem::take(&mut self.was_transient_active);
+            self.home_since = None;
+            let on_media_view = media.matches_app(&obs.active_app);
+            if on_media_view {
+                self.idle_since = None;
+                self.state = IdleScreenState::MediaView(media);
+                self.last_observed_app = obs.active_app.clone();
+                return IdleTransition::None;
+            }
+            if transient_subsided {
+                self.idle_since = None;
+                self.state = IdleScreenState::MediaView(media);
+                self.last_observed_app = media.app_id().into();
+                return IdleTransition::ReturnToMedia(media);
+            }
+            if self.last_observed_app != obs.active_app {
+                self.last_observed_app = obs.active_app.clone();
+                self.idle_since = Some(now);
+            }
+            let since = *self.idle_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= self.policy.return_to_home {
+                self.idle_since = None;
+                self.state = IdleScreenState::MediaView(media);
+                self.last_observed_app = media.app_id().into();
+                return IdleTransition::ReturnToMedia(media);
+            }
+            self.state = if is_home_app(&obs.active_app) {
+                IdleScreenState::Home
+            } else {
+                IdleScreenState::ActiveApp
+            };
+            return IdleTransition::None;
+        }
+
+        self.was_transient_active = false;
+        if obs.photo_screensaver_active {
+            self.idle_since = None;
+            self.home_since = None;
+            return IdleTransition::None;
+        }
+
+        if !is_home_app(&obs.active_app) {
+            if self.last_observed_app != obs.active_app {
+                self.last_observed_app = obs.active_app.clone();
+                self.idle_since = Some(now);
+            }
+            self.state = IdleScreenState::ActiveApp;
+            self.home_since = None;
+            let since = *self.idle_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= self.policy.return_to_home {
+                self.state = IdleScreenState::Home;
+                self.idle_since = None;
+                self.home_since = Some(now);
+                self.last_observed_app = "clock".into();
+                return IdleTransition::ReturnToHome;
+            }
+            return IdleTransition::None;
+        }
+
+        self.last_observed_app = "clock".into();
+        self.idle_since = None;
+        if self.state == IdleScreenState::FullScreenClock {
+            return IdleTransition::None;
+        }
+        self.state = IdleScreenState::Home;
+        let since = *self.home_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= self.policy.home_to_full_screen_clock {
+            self.state = IdleScreenState::FullScreenClock;
+            return IdleTransition::EnterFullScreenClock;
+        }
+        IdleTransition::None
     }
 }
 
@@ -928,6 +1265,17 @@ pub struct Core {
     core_tx: ChanSender<CoreEvent>,
     /// Active live direct-voice turn handle (streams PCM16 to Gemini Live and flushes on barge-in).
     quack_voice: Option<crate::quack_bridge::LiveVoiceTurnHandle>,
+    /// Most recent wake-word language hint preserved for transparent wedged-resume recovery.
+    last_wake_language_hint: Option<String>,
+    /// Bounded single-retry guard preventing infinite reconnect loops on wedged resumed sessions.
+    wedged_resume_retried: bool,
+    /// Confirmed listening PCM buffered during the current listening turn so a wedged resumed
+    /// session can transparently reconnect fresh and replay the user's speech.
+    wedged_retry_audio: VecDeque<CaptureFrame>,
+    /// Unified idle return-to-home / return-to-media / full-screen-clock state machine.
+    idle_sm: IdleReturnStateMachine,
+    /// Optional Lane D UI observer hook fired whenever [`IdleReturnStateMachine`] transitions.
+    idle_state_hook: Option<Arc<dyn Fn(&CoreState, &IdleTransition) + Send + Sync>>,
     /// Phrase ID of the active `WhisperWake`-triggered voice turn awaiting confirmation feedback.
     active_wake_phrase_id: Option<String>,
     /// Single-owner duplex turn & media state machine (replaces split follow-up / mic / sound flags).
@@ -1194,6 +1542,11 @@ impl Core {
             quack,
             core_tx,
             quack_voice: None,
+            last_wake_language_hint: None,
+            wedged_resume_retried: false,
+            wedged_retry_audio: VecDeque::with_capacity(WEDGED_RETRY_AUDIO_MAX_FRAMES),
+            idle_sm: IdleReturnStateMachine::default(),
+            idle_state_hook: None,
             active_wake_phrase_id: None,
             duplex: DuplexTurnController::default(),
             vad: audio::NeuralVad::new(audio::VadConfig::for_speaking_barge_in()),
@@ -1465,6 +1818,7 @@ impl Core {
             CoreEvent::Music(e) => self.on_music(e),
             CoreEvent::MicSwitch { on, initial } => self.on_mic_switch(on, initial),
             CoreEvent::QuackVoiceUserActivity => {
+                self.wedged_resume_retried = false;
                 if !self.duplex.is_media_playing() {
                     let was_unconfirmed =
                         self.duplex.is_followup() && !self.duplex.is_followup_speech_confirmed();
@@ -1489,6 +1843,8 @@ impl Core {
                 {
                     // No `mic_idle()` here: the turn is still live and the realtime session
                     // keeps receiving microphone audio until the model starts speaking.
+                    self.wedged_resume_retried = false;
+                    self.wedged_retry_audio.clear();
                     self.mic_pause_started_at = None;
                     self.vad.reset();
                     self.listening_gate.reset();
@@ -1501,6 +1857,8 @@ impl Core {
             }
             CoreEvent::QuackVoiceSpeaking => {
                 if self.quack_voice.is_some() {
+                    self.wedged_resume_retried = false;
+                    self.wedged_retry_audio.clear();
                     self.mic_pause_started_at = None;
                     if self.duplex.on_speaking(Instant::now(), self.cfg.aec_enabled) {
                         self.vad.reset();
@@ -1614,6 +1972,18 @@ impl Core {
                         "Ignoring stale QuackVoiceDone for turn {turn_id}"
                     );
                 } else {
+                    let wedged_detected = self
+                        .quack_voice
+                        .as_ref()
+                        .is_some_and(crate::quack_bridge::LiveVoiceTurnHandle::wedged_resume_detected);
+                    if wedged_detected
+                        && !self.wedged_resume_retried
+                        && self.phase.in_conversation()
+                        && self.quack.has_voice_api_key()
+                    {
+                        self.recover_wedged_resumed_session();
+                        return;
+                    }
                     let outcome = self
                         .quack_voice
                         .as_ref()
@@ -1771,6 +2141,8 @@ impl Core {
     fn go_idle(&mut self) {
         self.mic_pause_started_at = None;
         self.thinking_started_at = None;
+        self.wedged_resume_retried = false;
+        self.wedged_retry_audio.clear();
         self.mic_idle();
         self.d.mic.request_reset();
         self.vad.reset();
@@ -1782,14 +2154,219 @@ impl Core {
         self.ring_due();
     }
 
+    fn record_wedged_retry_frame(&mut self, frame: &CaptureFrame) {
+        if self.wedged_retry_audio.len() >= WEDGED_RETRY_AUDIO_MAX_FRAMES {
+            self.wedged_retry_audio.pop_front();
+        }
+        self.wedged_retry_audio.push_back(frame.clone());
+    }
+
+    /// Transparently recover a wedged resumed Gemini Live session after confirmed speech got
+    /// zero server events: clears the stale `ResumeToken`, closes the wedged handle quietly,
+    /// reconnects fresh without dropping `phase -> home`, and replays the buffered speech.
+    fn recover_wedged_resumed_session(&mut self) {
+        self.wedged_resume_retried = true;
+        if let Some(handle) = self.quack_voice.take() {
+            handle.finish_idle_with_speech_seen(&self.quack, true);
+        }
+        self.quack.runtime().ctx.clear_resume_token();
+        let replay: Vec<CaptureFrame> = self.wedged_retry_audio.drain(..).collect();
+        let wake_hint = self.last_wake_language_hint.clone();
+        match self.quack.start_live_voice_turn(
+            self.d.player.clone(),
+            self.core_tx.clone(),
+            self.d.ui.clone(),
+            wake_hint,
+        ) {
+            Ok(handle) => {
+                for frame in &replay {
+                    handle.push_capture_frame(frame, true);
+                }
+                self.quack_voice = Some(handle);
+                self.mic_pause_started_at = None;
+                self.duplex.start_listening_for(Instant::now(), false);
+                self.reset_vad_for_listening();
+                self.listening_gate.reset();
+                if !replay.is_empty() {
+                    let _ = self.listening_gate.mark_speech_seen();
+                }
+                self.followup_preroll.clear();
+                self.set_mic_stream();
+                self.sync_mic_guards();
+                self.set_phase(Phase::Listening);
+                log::info!(
+                    event = "quack_voice_resumed_session_recovered",
+                    replayed_frames = replay.len() as u64;
+                    "Transparently recovered wedged resumed Gemini Live session on fresh connection (replayed {} frames)",
+                    replay.len()
+                );
+            }
+            Err(err) => {
+                log::warn!(
+                    event = "quack_voice_resumed_session_recovery_failed",
+                    error = err.as_str();
+                    "Wedged resumed session fresh reconnect failed ({err}); returning to idle"
+                );
+                self.duplex.reset_idle();
+                self.go_idle();
+            }
+        }
+    }
+
+    /// Read-only snapshot of Core's voice phase, idle screen state, and active media view
+    /// for Lane D UI integration.
+    pub fn state_snapshot(&self) -> CoreState {
+        CoreState {
+            phase: self.phase,
+            voice_session_live: self.quack_voice.is_some(),
+            idle_screen: self.idle_sm.state(),
+            full_screen_clock: self.idle_sm.is_full_screen_clock(),
+            active_media: self.active_media_view(),
+        }
+    }
+
+    pub fn idle_screen_state(&self) -> IdleScreenState {
+        self.idle_sm.state()
+    }
+
+    pub fn set_idle_policy(&mut self, policy: IdlePolicy) {
+        self.idle_sm.set_policy(policy);
+    }
+
+    /// Attach a Lane D UI observer callback fired whenever [`IdleReturnStateMachine`] transitions.
+    pub fn set_idle_state_hook(
+        &mut self,
+        hook: Arc<dyn Fn(&CoreState, &IdleTransition) + Send + Sync>,
+    ) {
+        self.idle_state_hook = Some(hook);
+    }
+
+    /// Notify presence detection (mmWave / ultrasonic / radar): wakes `full_screen_clock -> home`
+    /// and resets idle countdowns.
+    pub fn on_presence_wake(&mut self) -> IdleTransition {
+        let tr = self
+            .idle_sm
+            .on_activity(Instant::now(), IdleWakeSource::Presence);
+        self.apply_idle_transition(tr);
+        tr
+    }
+
+    /// Notify touch activity: wakes `full_screen_clock -> home` and resets idle countdowns.
+    pub fn on_touch_activity(&mut self) -> IdleTransition {
+        let tr = self
+            .idle_sm
+            .on_activity(Instant::now(), IdleWakeSource::Touch);
+        self.apply_idle_transition(tr);
+        tr
+    }
+
+    /// Currently actively playing media view (`None` when media is paused, browsing, or stopped).
+    pub fn active_media_view(&self) -> Option<ActiveMediaView> {
+        let yt = self.quack.runtime().ctx.youtube.playback_state();
+        if matches!(yt.status, quack_agent::youtube::YouTubeStatus::Playing)
+            || crate::ui::webview::youtube_active()
+        {
+            return Some(ActiveMediaView::YouTube);
+        }
+        let music = self.quack.runtime().ctx.music.now_playing();
+        if music.playing && !music.paused {
+            return Some(ActiveMediaView::Music);
+        }
+        if self.now_playing.as_ref().is_some_and(|n| n.playing)
+            || self.d.music.as_ref().is_some_and(|m| m.playing())
+        {
+            return Some(ActiveMediaView::AirPlay);
+        }
+        if self
+            .quack
+            .runtime()
+            .ctx
+            .sounds
+            .active()
+            .is_some_and(|s| s.playing && !s.audio_stopped)
+            || self.duplex.is_media_playing()
+        {
+            return Some(ActiveMediaView::SoundPack);
+        }
+        None
+    }
+
+    /// Evaluate the unified idle return-to-home / return-to-media / full-screen-clock state
+    /// machine at timestamp `now` and apply any resulting `active_app` / hook transitions.
+    pub fn step_idle_state_at(&mut self, now: Instant) -> IdleTransition {
+        let settings = self.quack.runtime().ctx.settings.get();
+        let photo_screensaver_active = settings.active_app == "photos";
+        let obs = IdleObservation {
+            active_app: settings.active_app,
+            voice_active: self.phase.in_conversation()
+                || self.quack_voice.is_some()
+                || self.phase == Phase::Ringing,
+            overlay_active: self.phase == Phase::Error,
+            active_media: self.active_media_view(),
+            photo_screensaver_active,
+        };
+        let tr = self.idle_sm.evaluate(now, &obs);
+        self.apply_idle_transition(tr);
+        tr
+    }
+
+    fn apply_idle_transition(&mut self, tr: IdleTransition) {
+        match tr {
+            IdleTransition::None => return,
+            IdleTransition::ReturnToHome => {
+                let _ = self.quack.runtime().ctx.settings.set_active_app("clock");
+                self.quack.mark_ui_dirty();
+                log::info!(
+                    event = "core_idle_return_home";
+                    "Idle with no active media playing: returning screen to home"
+                );
+            }
+            IdleTransition::ReturnToMedia(media) => {
+                let _ = self
+                    .quack
+                    .runtime()
+                    .ctx
+                    .settings
+                    .set_active_app(media.app_id());
+                self.quack.mark_ui_dirty();
+                log::info!(
+                    event = "core_idle_return_media",
+                    media = media.app_id();
+                    "Returning screen to active playing media view ({})",
+                    media.app_id()
+                );
+            }
+            IdleTransition::EnterFullScreenClock => {
+                self.quack.mark_ui_dirty();
+                log::info!(
+                    event = "core_enter_full_screen_clock";
+                    "Secondary home inactivity elapsed: entering full_screen_clock"
+                );
+            }
+            IdleTransition::WakeFromFullScreenClock => {
+                self.quack.mark_ui_dirty();
+                log::info!(
+                    event = "core_wake_full_screen_clock";
+                    "Waking from full_screen_clock back to home"
+                );
+            }
+        }
+        if let Some(hook) = self.idle_state_hook.as_ref() {
+            let snap = self.state_snapshot();
+            hook(&snap, &tr);
+        }
+    }
+
     fn flush_followup_preroll(&mut self) {
+        let frames: Vec<CaptureFrame> = self.followup_preroll.drain(..).collect();
         if let Some(handle) = self.quack_voice.as_ref() {
-            for pre in self.followup_preroll.drain(..) {
-                handle.push_capture_frame(&pre, true);
+            for pre in &frames {
+                handle.push_capture_frame(pre, true);
+            }
+            for pre in &frames {
+                self.record_wedged_retry_frame(pre);
             }
             let _ = self.listening_gate.mark_speech_seen();
-        } else {
-            self.followup_preroll.clear();
         }
     }
 
@@ -1861,6 +2438,10 @@ impl Core {
 
     /// Starts a live voice turn, optionally using a language hint from the wake word.
     fn start_conversation(&mut self, trigger: VoiceTrigger, wake_language_hint: Option<String>) {
+        let tr = self
+            .idle_sm
+            .on_activity(Instant::now(), IdleWakeSource::Voice);
+        self.apply_idle_transition(tr);
         if !self.quack.has_voice_api_key() {
             let notice = self.quack.voice_api_key_setup_notice();
             log::info!(
@@ -1871,6 +2452,12 @@ impl Core {
             self.ui(UiCommand::PackReady(notice));
             return;
         }
+        // Start a fresh conversation history session on every distinct wake-word or Talk
+        // activation instead of coalescing separate wakes within 10 minutes.
+        crate::history::notify_wake_activation();
+        self.last_wake_language_hint = wake_language_hint.clone();
+        self.wedged_resume_retried = false;
+        self.wedged_retry_audio.clear();
         if let Some(sid) = self.duplex.active_sound() {
             self.d.player.stop(sid);
             self.quack.runtime().ctx.sounds.stop_audio();
@@ -2453,20 +3040,30 @@ impl Core {
                     self.vad.feed(&f.samples)
                 };
                 let _ = self.duplex.on_vad_frame(now, update, self.cfg.aec_enabled);
-                if let Some(handle) = self.quack_voice.as_ref() {
-                    match self.listening_gate.process(&f, update) {
-                        ListeningGateOutput::Raw => {
+                let gate_out = self.listening_gate.process(&f, update);
+                match gate_out {
+                    ListeningGateOutput::Raw => {
+                        if let Some(handle) = self.quack_voice.as_ref() {
                             handle.push_capture_frame(&f, true);
                         }
-                        ListeningGateOutput::Zeroed(zero_frame) => {
+                        self.record_wedged_retry_frame(&f);
+                    }
+                    ListeningGateOutput::Zeroed(zero_frame) => {
+                        if let Some(handle) = self.quack_voice.as_ref() {
                             handle.push_capture_frame(&zero_frame, true);
                         }
-                        ListeningGateOutput::FlushWithPreRoll(preroll) => {
-                            for pre in preroll {
-                                handle.push_capture_frame(&pre, true);
+                    }
+                    ListeningGateOutput::FlushWithPreRoll(preroll) => {
+                        if let Some(handle) = self.quack_voice.as_ref() {
+                            for pre in &preroll {
+                                handle.push_capture_frame(pre, true);
                             }
                             handle.push_capture_frame(&f, true);
                         }
+                        for pre in &preroll {
+                            self.record_wedged_retry_frame(pre);
+                        }
+                        self.record_wedged_retry_frame(&f);
                     }
                 }
             }
@@ -2711,6 +3308,7 @@ impl Core {
 
     fn on_ui(&mut self, e: UiEvent) {
         log::debug!("ui: {e:?}");
+        let _ = self.on_touch_activity();
         match e {
             UiEvent::Talk if self.mic_switch_off => {
                 // It would listen to silence: the card says why.
@@ -2900,9 +3498,10 @@ impl Core {
     }
 
     /// Resume multi-turn Quack listening cleanly with the bounded follow-up window
-    /// (`media_origin = false` -> 7 s calm conversational; `media_origin = true` -> 4.5 s brief).
+    /// (`media_origin = false` -> 7 s calm conversational; `media_origin = true` -> 9 s post-sound).
     fn resume_quack_listening(&mut self, media_origin: bool) {
         self.mic_pause_started_at = None;
+        self.wedged_retry_audio.clear();
         self.duplex.resume_followup(Instant::now(), media_origin);
         self.reset_vad_for_listening();
         self.listening_gate.reset();
@@ -3628,6 +4227,27 @@ impl Core {
             self.duplex.on_voice_done();
             self.go_idle();
         }
+        // Keep UI voice phase strictly synced with live session state so the voice bar is never
+        // invisible while a live voice session is active.
+        if self.quack_voice.is_some()
+            && !self.phase.in_conversation()
+            && self.phase != Phase::Ringing
+        {
+            let synced_phase = match self.duplex.state() {
+                crate::duplex::DuplexState::Speaking { .. } => Phase::Speaking,
+                crate::duplex::DuplexState::Thinking { .. } => Phase::Thinking,
+                _ => Phase::Listening,
+            };
+            log::warn!(
+                event = "quack_voice_phase_resynced",
+                from = self.phase.name(),
+                to = synced_phase.name();
+                "Resyncing UI voice phase {} -> {} while live voice session is active",
+                self.phase.name(),
+                synced_phase.name()
+            );
+            self.set_phase(synced_phase);
+        }
         if self.phase == Phase::Listening && self.duplex.is_listen_expired(now) {
             let speech_seen_without_reply = if self.duplex.is_wake_no_speech_expired(now) {
                 log::info!(
@@ -3649,8 +4269,20 @@ impl Core {
                 );
                 !self.duplex.is_followup() || self.listening_gate.is_speech_seen()
             };
-            self.finish_quack_idle_with_speech_seen(speech_seen_without_reply);
+            let should_auto_recover = speech_seen_without_reply
+                && !self.wedged_resume_retried
+                && self
+                    .quack_voice
+                    .as_ref()
+                    .is_some_and(crate::quack_bridge::LiveVoiceTurnHandle::was_resumed)
+                && self.quack.has_voice_api_key();
+            if should_auto_recover {
+                self.recover_wedged_resumed_session();
+            } else {
+                self.finish_quack_idle_with_speech_seen(speech_seen_without_reply);
+            }
         }
+        let _ = self.step_idle_state_at(now);
         if now.duration_since(self.last_stats) >= self.cfg.stats_every {
             self.stats_line();
         }
@@ -6150,36 +6782,57 @@ mod tests {
                 "hold frame {i} within 560 ms must pass raw"
             );
         }
-        let mut last_two_raw_indices = Vec::new();
-        for i in 0..6u64 {
+        let mut last_seven_raw_indices = Vec::new();
+        for i in 0..10u64 {
             let idx = 100 + i;
             let f = noise_frame(idx);
             match gate.process(&f, nonspeech_update) {
                 ListeningGateOutput::Zeroed(zf) => {
                     assert_eq!(zf.index, idx);
-                    assert!(
-                        zf.samples.iter().all(|&s| s == 0),
-                        "gated kitchen noise frame {idx} must be pure digital 0i16 silence"
-                    );
+                    if i == 0 {
+                        // First post-speech gated frame applies a smooth 20 ms cosine fade-out
+                        // from raw audio down into the low comfort-noise floor (no abrupt cliff).
+                        let tail_peak = zf.samples[zf.samples.len() - 8..]
+                            .iter()
+                            .map(|&s| s.unsigned_abs())
+                            .max()
+                            .unwrap_or(0);
+                        assert!(
+                            tail_peak <= (COMFORT_NOISE_PEAK as u16) * 4,
+                            "post-speech fade-out tail should settle near comfort noise floor (tail_peak={tail_peak})"
+                        );
+                    } else {
+                        assert!(
+                            zf.samples
+                                .iter()
+                                .all(|&s| s.unsigned_abs() <= COMFORT_NOISE_PEAK as u16),
+                            "gated post-speech frame {idx} must stay within ±{COMFORT_NOISE_PEAK} comfort-noise floor"
+                        );
+                        assert!(
+                            zf.samples.iter().any(|&s| s != 0),
+                            "post-speech comfort-noise floor should avoid abrupt 0i16 cliff"
+                        );
+                    }
                 }
                 other => panic!("expected Zeroed after 560 ms hold, got {other:?}"),
             }
-            if i >= 4 {
-                last_two_raw_indices.push(idx);
+            if i >= 10 - POST_SPEECH_LOOKBACK_FRAMES as u64 {
+                last_seven_raw_indices.push(idx);
             }
         }
 
-        // 6. User speaks another clause while gated: flushes 2-frame (40 ms) raw lookback cleanly!
+        // 6. User speaks another clause while gated: flushes 7-frame (140 ms) raw lookback cleanly!
         match gate.process(&noise_frame(200), speech_update(20)) {
             ListeningGateOutput::FlushWithPreRoll(lookback) => {
                 let got_indices: Vec<u64> = lookback.iter().map(|f| f.index).collect();
-                assert_eq!(got_indices, last_two_raw_indices);
+                assert_eq!(got_indices, last_seven_raw_indices);
+                assert_eq!(lookback.len(), POST_SPEECH_LOOKBACK_FRAMES);
                 assert!(
                     lookback.iter().all(|f| f.samples.iter().any(|&s| s != 0)),
                     "flushed lookback frames must preserve raw un-zeroed PCM"
                 );
             }
-            other => panic!("expected FlushWithPreRoll(40ms lookback) on resumed speech, got {other:?}"),
+            other => panic!("expected FlushWithPreRoll(140ms lookback) on resumed speech, got {other:?}"),
         }
         assert!(matches!(
             gate.process(&noise_frame(201), speech_update(40)),
@@ -6911,21 +7564,21 @@ mod tests {
                 ListeningGateOutput::Raw
             ));
         }
-        // Entering PostSpeechGated zeros output and records 2 lookback frames (indices 47, 48).
-        for idx in 47..=49u64 {
+        // Entering PostSpeechGated crossfades to comfort noise and records 7 lookback frames (indices 48..=54).
+        for idx in 47..=54u64 {
             assert!(matches!(
                 gate.process(&mk_frame(idx, 30 + idx as i16), mk_vad(false, 0)),
                 ListeningGateOutput::Zeroed(_)
             ));
         }
         assert!(matches!(gate, ListeningAudioGate::PostSpeechGated { .. }));
-        match gate.process(&mk_frame(50, 950), mk_vad(true, 20)) {
+        match gate.process(&mk_frame(55, 950), mk_vad(true, 20)) {
             ListeningGateOutput::FlushWithPreRoll(flushed) => {
                 assert_eq!(flushed.len(), POST_SPEECH_LOOKBACK_FRAMES);
                 assert_eq!(flushed[0].index, 48);
-                assert_eq!(flushed[1].index, 49);
+                assert_eq!(flushed[6].index, 54);
             }
-            other => panic!("expected 40 ms lookback flush on speech resume, got {other:?}"),
+            other => panic!("expected 140 ms lookback flush on speech resume, got {other:?}"),
         }
         assert!(matches!(
             gate,
@@ -8338,5 +8991,299 @@ mod tests {
             "stale drop_mirror_for_gen({m_gen1}) must not drop Mirror 2 ({m_gen2})"
         );
         assert!(music.is_mirroring());
+    }
+
+    #[test]
+    fn idle_return_state_machine_handles_home_clock_media_and_wake_sources() {
+        let policy = IdlePolicy {
+            return_to_home: Duration::from_secs(45),
+            home_to_full_screen_clock: Duration::from_secs(90),
+        };
+        let t0 = Instant::now();
+
+        // 1. Every non-home screen with NO active media playing (paused YouTube, YouTube browse,
+        //    Sounds, Weather, Settings) returns to `home`, then transitions to `full_screen_clock`.
+        for app in ["youtube", "sounds", "weather", "settings", "apps"] {
+            let mut sm = IdleReturnStateMachine::new(policy);
+            let obs_app = IdleObservation {
+                active_app: app.into(),
+                voice_active: false,
+                overlay_active: false,
+                active_media: None,
+                photo_screensaver_active: false,
+            };
+            assert_eq!(sm.evaluate(t0, &obs_app), IdleTransition::None);
+            assert_eq!(sm.state(), IdleScreenState::ActiveApp);
+            assert_eq!(
+                sm.evaluate(t0 + Duration::from_secs(44), &obs_app),
+                IdleTransition::None
+            );
+            assert_eq!(
+                sm.evaluate(t0 + Duration::from_secs(45), &obs_app),
+                IdleTransition::ReturnToHome,
+                "idle app '{app}' with no active media must return to home"
+            );
+            assert_eq!(sm.state(), IdleScreenState::Home);
+
+            let obs_home = IdleObservation {
+                active_app: "clock".into(),
+                voice_active: false,
+                overlay_active: false,
+                active_media: None,
+                photo_screensaver_active: false,
+            };
+            assert_eq!(
+                sm.evaluate(t0 + Duration::from_secs(134), &obs_home),
+                IdleTransition::None
+            );
+            assert_eq!(
+                sm.evaluate(t0 + Duration::from_secs(135), &obs_home),
+                IdleTransition::EnterFullScreenClock,
+                "home after secondary inactivity must enter full_screen_clock"
+            );
+            assert!(sm.is_full_screen_clock());
+        }
+
+        // 2. Presence, Touch, and Voice all wake `full_screen_clock -> home`.
+        for source in [
+            IdleWakeSource::Presence,
+            IdleWakeSource::Touch,
+            IdleWakeSource::Voice,
+        ] {
+            let mut sm = IdleReturnStateMachine::new(policy);
+            let obs_home = IdleObservation {
+                active_app: "clock".into(),
+                voice_active: false,
+                overlay_active: false,
+                active_media: None,
+                photo_screensaver_active: false,
+            };
+            assert_eq!(sm.evaluate(t0, &obs_home), IdleTransition::None);
+            assert_eq!(
+                sm.evaluate(t0 + Duration::from_secs(90), &obs_home),
+                IdleTransition::EnterFullScreenClock
+            );
+            assert_eq!(
+                sm.on_activity(t0 + Duration::from_secs(95), source),
+                IdleTransition::WakeFromFullScreenClock,
+                "wake source {source:?} must exit full_screen_clock"
+            );
+            assert_eq!(sm.state(), IdleScreenState::Home);
+            assert!(!sm.is_full_screen_clock());
+        }
+
+        // 3. When active media IS playing and a voice interaction or transient overlay subsides,
+        //    return to the playing media view by default (never entering full_screen_clock).
+        for media in [
+            ActiveMediaView::YouTube,
+            ActiveMediaView::Music,
+            ActiveMediaView::AirPlay,
+            ActiveMediaView::SoundPack,
+        ] {
+            let mut sm = IdleReturnStateMachine::new(policy);
+            let obs_voice = IdleObservation {
+                active_app: "weather".into(),
+                voice_active: true,
+                overlay_active: false,
+                active_media: Some(media),
+                photo_screensaver_active: false,
+            };
+            assert_eq!(sm.evaluate(t0, &obs_voice), IdleTransition::None);
+
+            let obs_subsided = IdleObservation {
+                active_app: "weather".into(),
+                voice_active: false,
+                overlay_active: false,
+                active_media: Some(media),
+                photo_screensaver_active: false,
+            };
+            assert_eq!(
+                sm.evaluate(t0 + Duration::from_secs(1), &obs_subsided),
+                IdleTransition::ReturnToMedia(media),
+                "after voice subsides with active {media:?}, must return to playing media view"
+            );
+            assert_eq!(sm.state(), IdleScreenState::MediaView(media));
+
+            let obs_on_media = IdleObservation {
+                active_app: media.app_id().into(),
+                voice_active: false,
+                overlay_active: false,
+                active_media: Some(media),
+                photo_screensaver_active: false,
+            };
+            assert_eq!(
+                sm.evaluate(t0 + Duration::from_secs(600), &obs_on_media),
+                IdleTransition::None,
+                "playing media must never enter full_screen_clock"
+            );
+            assert!(!sm.is_full_screen_clock());
+        }
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn core_idle_state_machine_returns_paused_youtube_home_and_fires_hook() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.paths.state_dir = dir.path().display().to_string();
+        let mut runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        runtime.youtube_service = Some(Arc::new(quack_agent::youtube::YouTubeService::with_fixture()));
+        let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
+            &config,
+            Some(runtime),
+        )
+        .unwrap();
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui, _commands) = std::sync::mpsc::channel();
+        let mut core = Core::new(
+            CoreConfig::default(),
+            Deps {
+                player: audio::Player::headless(48_000),
+                ui,
+                mic: Arc::new(MicControl::default()),
+                audio: None,
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: None,
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            Arc::clone(&quack),
+            core_tx,
+        );
+        core.set_idle_policy(IdlePolicy {
+            return_to_home: Duration::from_secs(10),
+            home_to_full_screen_clock: Duration::from_secs(20),
+        });
+        let seen = Arc::new(Mutex::new(Vec::<(IdleScreenState, IdleTransition)>::new()));
+        let seen_cb = Arc::clone(&seen);
+        core.set_idle_state_hook(Arc::new(move |snap, tr| {
+            seen_cb.lock().unwrap().push((snap.idle_screen, *tr));
+        }));
+
+        // Paused YouTube has NO active playing media -> returns to `clock` (home), then `full_screen_clock`.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(quack.runtime().ctx.youtube.play(None, Some("lofi")))
+            .unwrap();
+        let _ = quack.runtime().ctx.youtube.pause();
+        let _ = quack.runtime().ctx.settings.set_active_app("youtube");
+        assert!(core.active_media_view().is_none());
+
+        let t0 = Instant::now();
+        assert_eq!(core.step_idle_state_at(t0), IdleTransition::None);
+        assert_eq!(
+            core.step_idle_state_at(t0 + Duration::from_secs(10)),
+            IdleTransition::ReturnToHome
+        );
+        assert_eq!(quack.runtime().ctx.settings.get().active_app, "clock");
+        assert_eq!(
+            core.step_idle_state_at(t0 + Duration::from_secs(30)),
+            IdleTransition::EnterFullScreenClock
+        );
+        assert!(core.state_snapshot().full_screen_clock);
+        assert_eq!(core.on_presence_wake(), IdleTransition::WakeFromFullScreenClock);
+        assert!(!core.state_snapshot().full_screen_clock);
+        assert_eq!(seen.lock().unwrap().len(), 3);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn wedged_resumed_session_auto_recovers_and_live_phase_stays_synced() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.paths.state_dir = dir.path().display().to_string();
+        let runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
+            &config,
+            Some(runtime),
+        )
+        .unwrap();
+        quack
+            .runtime()
+            .ctx
+            .sessions
+            .set_resume_token("stale-wedged-token");
+
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui, _commands) = std::sync::mpsc::channel();
+        let mut core = Core::new(
+            CoreConfig {
+                aec_enabled: true,
+                ..Default::default()
+            },
+            Deps {
+                player: audio::Player::headless(48_000),
+                ui,
+                mic: Arc::new(MicControl::default()),
+                audio: None,
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: None,
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            Arc::clone(&quack),
+            core_tx,
+        );
+
+        // Start a resumed voice session, feed confirmed speech, and force listen expiry with 0 server events.
+        let wedged_voice = Arc::new(crate::quack_qa::ScriptedVoice::default());
+        quack.inject_qa_voice(wedged_voice);
+        core.handle(CoreEvent::Ui(UiEvent::Talk));
+        assert_eq!(core.phase, Phase::Listening);
+        let first_turn_id = core.quack_voice.as_ref().unwrap().turn_id();
+
+        // Wait briefly for the spawned voice task to mark `was_resumed`.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && !core.quack_voice.as_ref().unwrap().was_resumed()
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(core.quack_voice.as_ref().unwrap().was_resumed());
+
+        // Inject fresh replacement transport for transparent recovery.
+        let recovered_voice = Arc::new(crate::quack_qa::ScriptedVoice::default());
+        quack.inject_qa_voice(recovered_voice);
+        let _ = core.listening_gate.mark_speech_seen();
+        let sample_frame = CaptureFrame {
+            level: audio::Level::of(&[1200i16; 320]),
+            samples: vec![1200i16; 320].into(),
+            index: 1,
+        };
+        core.record_wedged_retry_frame(&sample_frame);
+        let past = Instant::now() - Duration::from_secs(15);
+        core.duplex
+            .set_listen_window_for_test(past, Instant::now() - Duration::from_millis(1));
+        core.tick();
+
+        // Must have cleared the stale ResumeToken and transparently reconnected WITHOUT dropping to Home!
+        assert_eq!(
+            core.phase,
+            Phase::Listening,
+            "wedged resumed session must recover transparently instead of dropping phase -> home"
+        );
+        assert!(
+            quack.runtime().ctx.sessions.resume_token().is_none(),
+            "stale ResumeToken must be cleared on wedged recovery"
+        );
+        let recovered_turn_id = core.quack_voice.as_ref().unwrap().turn_id();
+        assert_ne!(recovered_turn_id, first_turn_id);
+
+        // Live voice phase sync: if phase ever drifts out of conversation while `quack_voice.is_some()`,
+        // tick() resyncs it so the voice bar is never invisible while a session is live.
+        core.phase = Phase::Home;
+        core.tick();
+        assert_eq!(core.phase, Phase::Listening);
+        assert!(core.state_snapshot().voice_session_live);
+
+        core.handle(CoreEvent::Ui(UiEvent::Stop));
     }
 }

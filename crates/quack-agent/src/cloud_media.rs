@@ -1648,53 +1648,113 @@ impl HttpAudioProvider {
                 })
             }
             AudioBackend::OpenverseAudioSearch { endpoint } => {
-                let query = if hint.search_query.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-                    search_subject.to_string()
-                } else {
-                    match qualifier.map(str::trim).filter(|q| !q.is_empty()) {
-                        Some(q) => format!("{subject} {q}"),
-                        None => format!("{subject} sound"),
+                let queries = build_audio_search_queries(
+                    subject,
+                    qualifier,
+                    hint.search_query.as_deref(),
+                );
+                let mut last_err = String::new();
+                for query in &queries {
+                    self.check_cancelled()?;
+                    let resp = match self
+                        .client
+                        .get(endpoint)
+                        .query(&[
+                            ("q", query.as_str()),
+                            ("license_type", "commercial,modification"),
+                            ("mature", "false"),
+                            ("page_size", "20"),
+                        ])
+                        .send()
+                        .await
+                    {
+                        Ok(r) if r.status().is_success() => r,
+                        Ok(r) => {
+                            last_err = format!("Openverse audio HTTP status {} for '{query}'", r.status());
+                            continue;
+                        }
+                        Err(e) => {
+                            last_err = format!("Openverse audio HTTP error: {e}");
+                            continue;
+                        }
+                    };
+                    let body =
+                        match read_bounded_body(resp, 1024 * 1024, self.cancel_flag.as_deref()).await
+                        {
+                            Ok(b) => b,
+                            Err(e) if e == "cancelled" => return Err(e),
+                            Err(e) => {
+                                last_err = e;
+                                continue;
+                            }
+                        };
+                    let v: Value = match serde_json::from_slice(&body) {
+                        Ok(val) => val,
+                        Err(e) => {
+                            last_err = format!("Openverse audio JSON decode: {e}");
+                            continue;
+                        }
+                    };
+                    let candidates = pick_openverse_audio_urls(&v, query, 5);
+                    if candidates.is_empty() {
+                        last_err = format!("Openverse found no matching audio for '{query}'");
+                        continue;
                     }
-                };
-                let resp = self
-                    .client
-                    .get(endpoint)
-                    .query(&[
-                        ("q", query.as_str()),
-                        ("license_type", "commercial,modification"),
-                        ("mature", "false"),
-                        ("page_size", "15"),
-                    ])
-                    .send()
-                    .await
-                    .map_err(|e| format!("Openverse audio HTTP error: {e}"))?;
-                if !resp.status().is_success() {
-                    return Err(format!("Openverse audio HTTP status {}", resp.status()));
+                    for audio_url in candidates {
+                        self.check_cancelled()?;
+                        let validated = match validate_cloud_download_url(&audio_url, cfg!(test)) {
+                            Ok(u) => u,
+                            Err(e) => {
+                                last_err = e;
+                                continue;
+                            }
+                        };
+                        let audio_resp = match self.client.get(validated).send().await {
+                            Ok(r) if r.status().is_success() => r,
+                            Ok(r) => {
+                                last_err = format!("Openverse audio download HTTP {}", r.status());
+                                continue;
+                            }
+                            Err(e) => {
+                                last_err = format!("Openverse audio download error: {e}");
+                                continue;
+                            }
+                        };
+                        let raw = match read_bounded_body(
+                            audio_resp,
+                            self.max_bytes,
+                            self.cancel_flag.as_deref(),
+                        )
+                        .await
+                        {
+                            Ok(b) => b,
+                            Err(e) if e == "cancelled" => return Err(e),
+                            Err(e) => {
+                                last_err = e;
+                                continue;
+                            }
+                        };
+                        match normalize_audio_to_nest_pcm16_wav(raw, hint.target_duration_secs) {
+                            Ok(bytes) => {
+                                return Ok(AudioAsset {
+                                    bytes,
+                                    generated: false,
+                                    provenance: format!("openverse:{audio_url}"),
+                                });
+                            }
+                            Err(e) => {
+                                last_err = format!("Openverse audio master failed: {e}");
+                            }
+                        }
+                    }
                 }
-                let body =
-                    read_bounded_body(resp, 1024 * 1024, self.cancel_flag.as_deref()).await?;
-                let v: Value = serde_json::from_slice(&body)
-                    .map_err(|e| format!("Openverse audio JSON decode: {e}"))?;
-                let audio_url = pick_openverse_audio_url(&v, search_subject)
-                    .ok_or_else(|| format!("Openverse found no matching OGG/WAV audio for '{subject}'"))?;
-                let validated = validate_cloud_download_url(&audio_url, cfg!(test))?;
-                let audio_resp = self
-                    .client
-                    .get(validated)
-                    .send()
-                    .await
-                    .map_err(|e| format!("Openverse audio download error: {e}"))?;
-                if !audio_resp.status().is_success() {
-                    return Err(format!("Openverse audio download HTTP {}", audio_resp.status()));
-                }
-                let raw =
-                    read_bounded_body(audio_resp, self.max_bytes, self.cancel_flag.as_deref())
-                        .await?;
-                let bytes = normalize_audio_to_nest_pcm16_wav(raw, hint.target_duration_secs)?;
-                Ok(AudioAsset {
-                    bytes,
-                    generated: false,
-                    provenance: format!("openverse:{audio_url}"),
+                Err(if last_err.is_empty() {
+                    format!(
+                        "Openverse found no matching OGG/WAV/MP3/FLAC audio for '{subject}' (tried queries: {})",
+                        queries.join(", ")
+                    )
+                } else {
+                    format!("{last_err} (tried queries: {})", queries.join(", "))
                 })
             }
             AudioBackend::FreesoundSearch { endpoint, api_key } => {
@@ -1749,57 +1809,119 @@ impl HttpAudioProvider {
                 })
             }
             AudioBackend::WikimediaAudioSearch { endpoint } => {
-                let query = if hint.search_query.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-                    format!("{search_subject} filetype:audio")
-                } else {
-                    match qualifier.map(str::trim).filter(|q| !q.is_empty()) {
-                        Some(q) => format!("{subject} {q} filetype:audio"),
-                        None => format!("{subject} sound OR call filetype:audio"),
+                let queries = build_audio_search_queries(
+                    subject,
+                    qualifier,
+                    hint.search_query.as_deref(),
+                );
+                let mut last_err = String::new();
+                for query in &queries {
+                    self.check_cancelled()?;
+                    let gsr = format!("{query} filetype:audio");
+                    let resp = match self
+                        .client
+                        .get(endpoint)
+                        .query(&[
+                            ("action", "query"),
+                            ("generator", "search"),
+                            ("gsrnamespace", "6"),
+                            ("gsrsearch", gsr.as_str()),
+                            ("gsrlimit", "15"),
+                            ("prop", "imageinfo"),
+                            ("iiprop", "url|mime|size"),
+                            ("format", "json"),
+                        ])
+                        .send()
+                        .await
+                    {
+                        Ok(r) if r.status().is_success() => r,
+                        Ok(r) => {
+                            last_err = format!("Wikimedia audio search HTTP {} for '{query}'", r.status());
+                            continue;
+                        }
+                        Err(e) => {
+                            last_err = format!("Wikimedia audio search HTTP error: {e}");
+                            continue;
+                        }
+                    };
+                    let body =
+                        match read_bounded_body(resp, 1024 * 1024, self.cancel_flag.as_deref()).await
+                        {
+                            Ok(b) => b,
+                            Err(e) if e == "cancelled" => return Err(e),
+                            Err(e) => {
+                                last_err = e;
+                                continue;
+                            }
+                        };
+                    let v: Value = match serde_json::from_slice(&body) {
+                        Ok(val) => val,
+                        Err(e) => {
+                            last_err = format!("Wikimedia audio JSON decode: {e}");
+                            continue;
+                        }
+                    };
+                    let candidates =
+                        pick_wikimedia_audio_urls(&v, self.max_bytes as u64, query, 5);
+                    if candidates.is_empty() {
+                        last_err = format!("Wikimedia Commons found no matching audio for '{query}'");
+                        continue;
                     }
-                };
-                let resp = self
-                    .client
-                    .get(endpoint)
-                    .query(&[
-                        ("action", "query"),
-                        ("generator", "search"),
-                        ("gsrnamespace", "6"),
-                        ("gsrsearch", query.as_str()),
-                        ("gsrlimit", "12"),
-                        ("prop", "imageinfo"),
-                        ("iiprop", "url|mime|size"),
-                        ("format", "json"),
-                    ])
-                    .send()
-                    .await
-                    .map_err(|e| format!("Wikimedia audio search HTTP error: {e}"))?;
-                if !resp.status().is_success() {
-                    return Err(format!("Wikimedia audio search HTTP {}", resp.status()));
+                    for url in candidates {
+                        self.check_cancelled()?;
+                        let validated = match validate_cloud_download_url(&url, cfg!(test)) {
+                            Ok(u) => u,
+                            Err(e) => {
+                                last_err = e;
+                                continue;
+                            }
+                        };
+                        let audio_resp = match self.client.get(validated).send().await {
+                            Ok(r) if r.status().is_success() => r,
+                            Ok(r) => {
+                                last_err = format!("Wikimedia audio download HTTP {}", r.status());
+                                continue;
+                            }
+                            Err(e) => {
+                                last_err = format!("Wikimedia audio download error: {e}");
+                                continue;
+                            }
+                        };
+                        let raw = match read_bounded_body(
+                            audio_resp,
+                            self.max_bytes,
+                            self.cancel_flag.as_deref(),
+                        )
+                        .await
+                        {
+                            Ok(b) => b,
+                            Err(e) if e == "cancelled" => return Err(e),
+                            Err(e) => {
+                                last_err = e;
+                                continue;
+                            }
+                        };
+                        match normalize_audio_to_nest_pcm16_wav(raw, hint.target_duration_secs) {
+                            Ok(bytes) => {
+                                return Ok(AudioAsset {
+                                    bytes,
+                                    generated: false,
+                                    provenance: format!("wikimedia-commons-audio:{url}"),
+                                });
+                            }
+                            Err(e) => {
+                                last_err = format!("Wikimedia audio master failed: {e}");
+                            }
+                        }
+                    }
                 }
-                let body =
-                    read_bounded_body(resp, 1024 * 1024, self.cancel_flag.as_deref()).await?;
-                let v: Value = serde_json::from_slice(&body)
-                    .map_err(|e| format!("Wikimedia audio JSON decode: {e}"))?;
-                let url = pick_wikimedia_audio_url(&v, self.max_bytes as u64, search_subject)
-                    .ok_or_else(|| format!("Wikimedia Commons found no matching Ogg/WAV audio for '{subject}'"))?;
-                let validated = validate_cloud_download_url(&url, cfg!(test))?;
-                let audio_resp = self
-                    .client
-                    .get(validated)
-                    .send()
-                    .await
-                    .map_err(|e| format!("Wikimedia audio download error: {e}"))?;
-                if !audio_resp.status().is_success() {
-                    return Err(format!("Wikimedia audio download HTTP {}", audio_resp.status()));
-                }
-                let raw =
-                    read_bounded_body(audio_resp, self.max_bytes, self.cancel_flag.as_deref())
-                        .await?;
-                let bytes = normalize_audio_to_nest_pcm16_wav(raw, hint.target_duration_secs)?;
-                Ok(AudioAsset {
-                    bytes,
-                    generated: false,
-                    provenance: format!("wikimedia-commons-audio:{url}"),
+                Err(if last_err.is_empty() {
+                    format!(
+                        "Wikimedia Commons found no matching OGG/WAV/MP3/FLAC audio for '{subject}' (tried queries: {})",
+                        queries.join(", ")
+                    )
+                } else {
+                    format!("{last_err} (tried queries: {})", queries.join(", "))
                 })
             }
             AudioBackend::ElevenLabsSfx {
@@ -2314,6 +2436,7 @@ fn decode_wav_to_mono_f32(raw: &[u8]) -> Result<(Vec<f32>, u32), String> {
         for ch in 0..channels as usize {
             let pos = f * frame_bytes + ch * bytes_per_sample;
             let sample_f = match (audio_format, bits_per_sample) {
+                (1, 8) => (data[pos] as f32 - 128.0) / 128.0,
                 (1, 16) => i16::from_le_bytes([data[pos], data[pos + 1]]) as f32 / 32768.0,
                 (1, 24) => {
                     let sign = if (data[pos + 2] & 0x80) != 0 { 0xFF } else { 0x00 };
@@ -2348,20 +2471,145 @@ fn decode_wav_to_mono_f32(raw: &[u8]) -> Result<(Vec<f32>, u32), String> {
     Ok((mono, sample_rate))
 }
 
-/// Master ANY RIFF/WAVE or Ogg (Opus/Vorbis) payload into a Nest-Hub-grade click-free mono
-/// 16-bit PCM WAV (`<= 4.5 s` hard cap, median/P75-floor active windowing so loud ignition
-/// transients never chop steady tractor/engine sounds, `-16 dBFS` active RMS, `-1.5 dBFS`
-/// soft-knee tanh limiter, 15 ms cubic click-free attack, 80 ms smooth Hann fade-out).
+/// Recognized cloud audio container formats for `sounds.create` mastering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioContainerKind {
+    Ogg,
+    Wav,
+    Flac,
+    Mp3,
+}
+
+/// Inspect magic bytes to classify OGG, WAV, FLAC, or MP3 audio payloads.
+pub fn detect_audio_container(raw: &[u8]) -> Option<AudioContainerKind> {
+    if raw.len() >= 4 && &raw[0..4] == b"OggS" {
+        Some(AudioContainerKind::Ogg)
+    } else if raw.len() >= 44 && &raw[0..4] == b"RIFF" && &raw[8..12] == b"WAVE" {
+        Some(AudioContainerKind::Wav)
+    } else if raw.len() >= 4 && &raw[0..4] == b"fLaC" {
+        Some(AudioContainerKind::Flac)
+    } else if raw.len() >= 3
+        && (&raw[0..3] == b"ID3" || (raw[0] == 0xFF && (raw[1] & 0xE0) == 0xE0))
+    {
+        Some(AudioContainerKind::Mp3)
+    } else {
+        None
+    }
+}
+
+/// Bounded, secret-isolated (`env_clear`) transcode fallback for FLAC/MP3 payloads downloaded
+/// from Openverse/Wikimedia when Symphonia is compiled with only `ogg`+`vorbis` features.
+fn transcode_compressed_audio_to_wav(
+    raw: Vec<u8>,
+    kind: AudioContainerKind,
+) -> Result<Vec<u8>, String> {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+
+    let fmt = match kind {
+        AudioContainerKind::Flac => "flac",
+        AudioContainerKind::Mp3 => "mp3",
+        AudioContainerKind::Ogg | AudioContainerKind::Wav => return Ok(raw),
+    };
+    let mut child = Command::new("ffmpeg")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/local/bin")
+        .args([
+            "-hide_banner",
+            "-v",
+            "error",
+            "-f",
+            fmt,
+            "-i",
+            "pipe:0",
+            "-t",
+            "30",
+            "-ac",
+            "1",
+            "-ar",
+            "24000",
+            "-f",
+            "wav",
+            "pipe:1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{fmt} decode unavailable (ffmpeg spawn failed: {e})"))?;
+
+    let mut stdin = child.stdin.take();
+    let writer = std::thread::spawn(move || {
+        if let Some(mut pipe) = stdin.take() {
+            let _ = pipe.write_all(&raw);
+        }
+    });
+
+    let mut wav = Vec::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let mut buf = [0u8; 8192];
+        loop {
+            match stdout.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if wav.len().saturating_add(n) > MAX_AUDIO_BODY_BYTES {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = writer.join();
+                        return Err(format!(
+                            "{fmt} transcoded WAV exceeded {MAX_AUDIO_BODY_BYTES} bytes"
+                        ));
+                    }
+                    wav.extend_from_slice(&buf[..n]);
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = writer.join();
+                    return Err(format!("{fmt} transcode stdout read error: {e}"));
+                }
+            }
+        }
+    }
+    let _ = writer.join();
+    let status = child
+        .wait()
+        .map_err(|e| format!("{fmt} transcode wait error: {e}"))?;
+    if !status.success() {
+        let mut stderr_buf = String::new();
+        if let Some(mut stderr) = child.stderr.take() {
+            let _ = stderr.take(512).read_to_string(&mut stderr_buf);
+        }
+        return Err(format!(
+            "{fmt} transcode failed ({status}): {}",
+            stderr_buf.trim()
+        ));
+    }
+    if wav.len() < 44 {
+        return Err(format!("{fmt} transcode produced empty WAV output"));
+    }
+    Ok(wav)
+}
+
+/// Master ANY OGG (Opus/Vorbis), RIFF/WAVE (8/16/24/32 PCM or 32-bit float), FLAC, or MP3
+/// payload into a Nest-Hub-grade click-free mono 16-bit PCM WAV (`<= 4.5 s` hard cap,
+/// median/P75-floor active windowing so loud ignition transients never chop steady
+/// tractor/engine sounds, `-16 dBFS` active RMS, `-1.5 dBFS` soft-knee tanh limiter, 20 ms
+/// cubic click-free attack, 80 ms smooth Hann fade-out).
 pub fn normalize_audio_to_nest_pcm16_wav(
     raw: Vec<u8>,
     target_duration_secs: Option<f32>,
 ) -> Result<Vec<u8>, String> {
-    let (mut mono, sample_rate) = if raw.len() >= 4 && &raw[0..4] == b"OggS" {
-        decode_ogg_to_mono_f32(raw)?
-    } else if raw.len() >= 44 && &raw[0..4] == b"RIFF" && &raw[8..12] == b"WAVE" {
-        decode_wav_to_mono_f32(&raw)?
-    } else {
-        return Err("unsupported audio container (expected RIFF/WAVE or OggS)".into());
+    let (mut mono, sample_rate) = match detect_audio_container(&raw) {
+        Some(AudioContainerKind::Ogg) => decode_ogg_to_mono_f32(raw)?,
+        Some(AudioContainerKind::Wav) => decode_wav_to_mono_f32(&raw)?,
+        Some(kind @ (AudioContainerKind::Flac | AudioContainerKind::Mp3)) => {
+            let wav = transcode_compressed_audio_to_wav(raw, kind)?;
+            decode_wav_to_mono_f32(&wav)?
+        }
+        None => {
+            return Err("unsupported audio container (expected OGG, WAV, MP3, or FLAC)".into());
+        }
     };
 
     if mono.is_empty() {
@@ -2671,24 +2919,214 @@ fn contains_bad_term(text: &str, terms: &[&str]) -> bool {
     terms.iter().any(|t| low.contains(t))
 }
 
+/// Build a deduplicated, ordered multi-stage acoustic query fallback sequence for Openverse
+/// and Wikimedia Commons audio searches so specific breeds, sound verbs, and unadorned nouns
+/// (e.g. `"Portuguese Water Dog"`, `"neigh"`, `"engine"`) gracefully broaden to authentic
+/// field recordings (`"dog bark"` / `"dog"`, `"horse neigh"` / `"horse"`, `"car engine"` / `"motor"`).
+pub fn build_audio_search_queries(
+    subject: &str,
+    qualifier: Option<&str>,
+    hint_query: Option<&str>,
+) -> Vec<String> {
+    const SOUND_VERB_EXPANSIONS: &[(&str, &[&str])] = &[
+        ("neigh", &["horse neigh", "horse whinny", "horse"]),
+        ("whinny", &["horse whinny", "horse neigh", "horse"]),
+        ("bark", &["dog bark", "dog"]),
+        ("woof", &["dog bark", "dog"]),
+        ("meow", &["cat meow", "cat"]),
+        ("purr", &["cat purr", "cat"]),
+        ("moo", &["cow moo", "cow"]),
+        ("quack", &["duck quack", "duck"]),
+        ("oink", &["pig oink", "pig"]),
+        ("baa", &["sheep bleat", "sheep"]),
+        ("bleat", &["sheep bleat", "sheep"]),
+        ("roar", &["lion roar", "lion"]),
+        ("chirp", &["bird chirp", "bird"]),
+        ("tweet", &["bird chirp", "bird"]),
+        ("ribbit", &["frog croak", "frog"]),
+        ("croak", &["frog croak", "frog"]),
+        ("hiss", &["snake hiss", "snake"]),
+        ("howl", &["wolf howl", "wolf"]),
+        ("hoot", &["owl hoot", "owl"]),
+        ("buzz", &["bee buzz", "bee"]),
+        ("honk", &["car horn", "goose honk"]),
+        ("engine", &["car engine", "engine revving", "motor"]),
+        ("motor", &["car engine", "motor"]),
+        ("siren", &["police siren", "siren"]),
+        ("thunder", &["thunderclap", "thunder"]),
+    ];
+    const CORE_NOUN_SOUNDS: &[(&str, &str)] = &[
+        ("dog", "dog bark"),
+        ("puppy", "dog bark"),
+        ("hound", "dog bark"),
+        ("retriever", "dog bark"),
+        ("terrier", "dog bark"),
+        ("shepherd", "dog bark"),
+        ("poodle", "dog bark"),
+        ("husky", "dog bark"),
+        ("beagle", "dog bark"),
+        ("bulldog", "dog bark"),
+        ("cat", "cat meow"),
+        ("kitten", "cat meow"),
+        ("horse", "horse neigh"),
+        ("pony", "horse neigh"),
+        ("mustang", "horse neigh"),
+        ("stallion", "horse neigh"),
+        ("cow", "cow moo"),
+        ("duck", "duck quack"),
+        ("pig", "pig oink"),
+        ("sheep", "sheep bleat"),
+        ("goat", "goat bleat"),
+        ("chicken", "chicken cluck"),
+        ("rooster", "rooster crow"),
+        ("bird", "bird chirp"),
+        ("parrot", "parrot squawk"),
+        ("owl", "owl hoot"),
+        ("lion", "lion roar"),
+        ("tiger", "tiger roar"),
+        ("wolf", "wolf howl"),
+        ("elephant", "elephant trumpet"),
+        ("monkey", "monkey chatter"),
+        ("whale", "whale song"),
+        ("dolphin", "dolphin clicks"),
+        ("frog", "frog croak"),
+        ("snake", "snake hiss"),
+        ("bee", "bee buzz"),
+        ("engine", "car engine"),
+        ("truck", "truck engine"),
+        ("car", "car engine"),
+        ("train", "train whistle"),
+        ("plane", "airplane"),
+        ("airplane", "airplane"),
+        ("helicopter", "helicopter"),
+        ("motorcycle", "motorcycle engine"),
+        ("guitar", "guitar"),
+        ("piano", "piano"),
+        ("drum", "drum"),
+        ("trumpet", "trumpet"),
+        ("violin", "violin"),
+    ];
+    const BREED_AND_MODIFIER_WORDS: &[&str] = &[
+        "portuguese", "water", "golden", "labrador", "german", "french", "english",
+        "american", "russian", "siberian", "african", "asian", "arabian", "persian",
+        "bengal", "siamese", "scottish", "irish", "australian", "border", "cocker",
+        "miniature", "giant", "little", "small", "big", "baby", "cute", "happy",
+        "angry", "red", "blue", "green", "black", "white", "brown", "yellow",
+        "spotted", "striped", "fluffy", "wild", "old", "vintage", "classic",
+        "modern", "fast", "loud", "soft", "mini", "super", "diesel", "steam",
+        "electric", "acoustic", "grand", "upright",
+    ];
+
+    let mut out: Vec<String> = Vec::new();
+    let mut push_unique = |candidate: &str| {
+        let clean: String = candidate
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if clean.is_empty() {
+            return;
+        }
+        if !out.iter().any(|existing| existing.eq_ignore_ascii_case(&clean)) {
+            out.push(clean);
+        }
+    };
+
+    if let Some(h) = hint_query.map(str::trim).filter(|s| !s.is_empty()) {
+        push_unique(h);
+    }
+    let subj = subject.trim();
+    if let Some(q) = qualifier.map(str::trim).filter(|s| !s.is_empty()) {
+        if !subj.is_empty() {
+            push_unique(&format!("{subj} {q}"));
+        }
+    }
+    if !subj.is_empty() {
+        push_unique(subj);
+    }
+
+    let tokens: Vec<String> = subj
+        .split(|c: char| !c.is_alphanumeric())
+        .map(|t| t.to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    // Stage 2: Exact onomatopoeia / sound-verb / acoustic-noun expansions.
+    for tok in &tokens {
+        for &(verb, expansions) in SOUND_VERB_EXPANSIONS {
+            if tok == verb {
+                for &exp in expansions {
+                    push_unique(exp);
+                }
+            }
+        }
+    }
+
+    // Stage 3: Breed / adjective stripping + trailing core acoustic noun fallback.
+    let stripped: Vec<&str> = tokens
+        .iter()
+        .map(String::as_str)
+        .filter(|t| !BREED_AND_MODIFIER_WORDS.contains(t))
+        .collect();
+    if !stripped.is_empty() && stripped.len() < tokens.len() {
+        push_unique(&stripped.join(" "));
+    }
+    for tok in tokens.iter().rev() {
+        if let Some(&(_, canonical_sound)) =
+            CORE_NOUN_SOUNDS.iter().find(|&&(noun, _)| noun == tok.as_str())
+        {
+            push_unique(canonical_sound);
+            let base_noun = canonical_sound.split_whitespace().next().unwrap_or(tok.as_str());
+            push_unique(base_noun);
+            break;
+        }
+    }
+    if let Some(last_tok) = stripped.last() {
+        push_unique(last_tok);
+    }
+
+    out.truncate(6);
+    out
+}
+
 /// Verify at least one significant (>2 char, non-generic) subject token appears in candidate
 /// metadata so multi-word queries like `"farm tractor diesel"` never match unrelated birds/wind.
 fn audio_metadata_matches_subject(meta: &str, subject_query: &str) -> bool {
-    const GENERIC_AUDIO_WORDS: &[&str] = &[
+    const ALWAYS_GENERIC: &[&str] = &[
         "sound", "sounds", "effect", "sfx", "audio", "noise", "call", "clip", "recording",
-        "field", "farm", "engine", "diesel", "idling", "driving", "real", "natural", "loud",
-        "the", "and", "for", "with", "from", "file",
+        "field", "real", "natural", "loud", "the", "and", "for", "with", "from", "file",
     ];
+    const SECONDARY_MODIFIERS: &[&str] = &["farm", "diesel", "idling", "driving", "revving"];
     let meta_low = meta.to_ascii_lowercase();
-    let specific_tokens: Vec<String> = subject_query
+    let candidate_tokens: Vec<String> = subject_query
         .split(|c: char| !c.is_alphanumeric())
         .map(|t| t.to_ascii_lowercase())
-        .filter(|t| t.chars().count() >= 3 && !GENERIC_AUDIO_WORDS.contains(&t.as_str()))
+        .filter(|t| t.chars().count() >= 3 && !ALWAYS_GENERIC.contains(&t.as_str()))
         .collect();
-    if specific_tokens.is_empty() {
+    let specific_tokens: Vec<String> = candidate_tokens
+        .iter()
+        .filter(|t| !SECONDARY_MODIFIERS.contains(&t.as_str()))
+        .cloned()
+        .collect();
+    let active_tokens = if specific_tokens.is_empty() {
+        &candidate_tokens
+    } else {
+        &specific_tokens
+    };
+    if active_tokens.is_empty() {
         return true;
     }
-    specific_tokens.iter().any(|tok| meta_low.contains(tok))
+    active_tokens.iter().any(|tok| {
+        if meta_low.contains(tok.as_str()) {
+            return true;
+        }
+        if let Some(stem) = tok.strip_suffix('s')
+            && stem.len() >= 3
+            && meta_low.contains(stem)
+        {
+            return true;
+        }
+        false
+    })
 }
 
 fn pick_wikimedia_landscape_image_urls(v: &Value, max_results: usize) -> Vec<String> {
@@ -2742,8 +3180,12 @@ fn pick_wikimedia_landscape_image_url(v: &Value) -> Option<String> {
     pick_wikimedia_landscape_image_urls(v, 1).into_iter().next()
 }
 
-fn pick_openverse_audio_url(v: &Value, subject_query: &str) -> Option<String> {
-    let results = v.get("results")?.as_array()?;
+fn pick_openverse_audio_urls(v: &Value, subject_query: &str, max_results: usize) -> Vec<String> {
+    let Some(results) = v.get("results").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut primary = Vec::new();
+    let mut secondary = Vec::new();
     for item in results {
         let title = item.get("title").and_then(Value::as_str).unwrap_or("");
         if contains_bad_term(title, BAD_AUDIO_TERMS) {
@@ -2763,30 +3205,52 @@ fn pick_openverse_audio_url(v: &Value, subject_query: &str) -> Option<String> {
             continue;
         }
         let dur_ms = item.get("duration").and_then(Value::as_u64).unwrap_or(0);
-        if dur_ms > 0 && !(800..=15_000).contains(&dur_ms) {
+        if dur_ms > 0 && !(500..=30_000).contains(&dur_ms) {
             continue;
         }
+        let mut pushed_primary = false;
         if let Some(alts) = item.get("alt_files").and_then(Value::as_array) {
             for af in alts {
                 if let Some(u) = af.get("url").and_then(Value::as_str) {
                     let low = u.to_ascii_lowercase();
                     if low.ends_with(".ogg") || low.ends_with(".oga") || low.ends_with(".wav") {
-                        return Some(u.to_string());
+                        primary.push(u.to_string());
+                        pushed_primary = true;
+                        break;
+                    } else if low.ends_with(".flac") || low.ends_with(".mp3") {
+                        secondary.push(u.to_string());
                     }
                 }
             }
         }
-        if let Some(url) = item.get("url").and_then(Value::as_str) {
+        if !pushed_primary && let Some(url) = item.get("url").and_then(Value::as_str) {
             let low = url.to_ascii_lowercase();
             if low.ends_with(".ogg") || low.ends_with(".oga") || low.ends_with(".wav") {
-                return Some(url.to_string());
-            }
-            if low.contains("cdn.freesound.org/previews/") && low.ends_with(".mp3") {
-                return Some(format!("{}.ogg", &url[..url.len() - 4]));
+                primary.push(url.to_string());
+            } else if low.contains("cdn.freesound.org/previews/") && low.ends_with(".mp3") {
+                primary.push(format!("{}.ogg", &url[..url.len() - 4]));
+                secondary.push(url.to_string());
+            } else if low.ends_with(".flac") || low.ends_with(".mp3") {
+                secondary.push(url.to_string());
             }
         }
     }
-    None
+    primary.extend(secondary);
+    let mut deduped = Vec::new();
+    for u in primary {
+        if !deduped.contains(&u) {
+            deduped.push(u);
+            if deduped.len() >= max_results {
+                break;
+            }
+        }
+    }
+    deduped
+}
+
+#[cfg(test)]
+fn pick_openverse_audio_url(v: &Value, subject_query: &str) -> Option<String> {
+    pick_openverse_audio_urls(v, subject_query, 1).into_iter().next()
 }
 
 fn pick_inaturalist_photo_urls(v: &Value, max_results: usize) -> Vec<String> {
@@ -2839,8 +3303,17 @@ fn pick_freesound_ogg_url(v: &Value, subject_query: &str) -> Option<String> {
     None
 }
 
-fn pick_wikimedia_audio_url(v: &Value, max_bytes: u64, subject_query: &str) -> Option<String> {
-    let pages = v.pointer("/query/pages")?.as_object()?;
+fn pick_wikimedia_audio_urls(
+    v: &Value,
+    max_bytes: u64,
+    subject_query: &str,
+    max_results: usize,
+) -> Vec<String> {
+    let Some(pages) = v.pointer("/query/pages").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut primary = Vec::new();
+    let mut secondary = Vec::new();
     for page in pages.values() {
         let title = page.get("title").and_then(Value::as_str).unwrap_or("");
         if contains_bad_term(title, BAD_AUDIO_TERMS) {
@@ -2861,18 +3334,32 @@ fn pick_wikimedia_audio_url(v: &Value, max_bytes: u64, subject_query: &str) -> O
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_ascii_lowercase();
-        let ok_mime = mime.contains("ogg") || mime.contains("wav");
+        let is_primary = mime.contains("ogg") || mime.contains("wav");
+        let is_secondary = mime.contains("flac") || mime.contains("mpeg") || mime.contains("mp3");
         let size = info.get("size").and_then(Value::as_u64).unwrap_or(0);
-        if !ok_mime || size > max_bytes {
+        if (!is_primary && !is_secondary) || size > max_bytes {
             continue;
         }
         if let Some(url) = info.get("url").and_then(Value::as_str)
             && !url.trim().is_empty()
         {
-            return Some(url.to_string());
+            if is_primary {
+                primary.push(url.to_string());
+            } else {
+                secondary.push(url.to_string());
+            }
         }
     }
-    None
+    primary.extend(secondary);
+    primary.truncate(max_results);
+    primary
+}
+
+#[cfg(test)]
+fn pick_wikimedia_audio_url(v: &Value, max_bytes: u64, subject_query: &str) -> Option<String> {
+    pick_wikimedia_audio_urls(v, max_bytes, subject_query, 1)
+        .into_iter()
+        .next()
 }
 
 /// Verdict returned by a pre-display multimodal visual safety and subject-match critic.
@@ -3444,6 +3931,29 @@ impl VisualProvider for ChainedVisualProvider {
     }
 }
 
+/// Explicit readiness report for the configured `sounds.create` audio provider chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioProviderReadiness {
+    pub configured_providers: Vec<String>,
+    pub has_generative_sfx: bool,
+    pub has_freesound: bool,
+    pub missing_recommended_keys: Vec<&'static str>,
+}
+
+impl AudioProviderReadiness {
+    pub fn summary(&self) -> String {
+        let providers = self.configured_providers.join(", ");
+        if self.has_generative_sfx || self.has_freesound {
+            format!("audio chain=[{providers}]")
+        } else {
+            format!(
+                "audio chain=[{providers}] (free Openverse/Wikimedia search only; set {} for generative/broader SFX)",
+                self.missing_recommended_keys.join(", ")
+            )
+        }
+    }
+}
+
 /// Ordered fallback chain of real `AudioProvider`s (e.g. Freesound / Wikimedia Commons
 /// lookup -> ElevenLabs SFX PCM-wrapped-in-WAV fallback). Never emits a 440 Hz tone fixture.
 pub struct ChainedAudioProvider {
@@ -3554,11 +4064,45 @@ impl ChainedAudioProvider {
                 Arc::new(HttpAudioProvider::direct_url(url)?),
             ));
         }
-        Ok(Self::new(chain))
+        let chained = Self::new(chain);
+        let readiness = chained.readiness();
+        if !readiness.has_generative_sfx && !readiness.has_freesound {
+            tracing::info!(
+                readiness = %readiness.summary(),
+                "sounds.create audio chain running in free Openverse/Wikimedia search-only mode"
+            );
+        }
+        Ok(chained)
     }
 
     pub fn provider_names(&self) -> Vec<&str> {
         self.providers.iter().map(|(n, _)| n.as_str()).collect()
+    }
+
+    /// Explicit readiness diagnostics for operators and `sounds.create` failure reports.
+    pub fn readiness(&self) -> AudioProviderReadiness {
+        let configured_providers: Vec<String> =
+            self.providers.iter().map(|(n, _)| n.clone()).collect();
+        let has_freesound = configured_providers.iter().any(|n| n == "freesound");
+        let has_elevenlabs = configured_providers.iter().any(|n| n == "elevenlabs-sfx");
+        let has_fal = configured_providers.iter().any(|n| n == "fal-ai-sfx");
+        let has_generative_sfx = has_elevenlabs || has_fal;
+        let mut missing_recommended_keys = Vec::new();
+        if !has_freesound {
+            missing_recommended_keys.push("FREESOUND_API_KEY");
+        }
+        if !has_elevenlabs {
+            missing_recommended_keys.push("ELEVENLABS_API_KEY");
+        }
+        if !has_fal {
+            missing_recommended_keys.push("FAL_KEY");
+        }
+        AudioProviderReadiness {
+            configured_providers,
+            has_generative_sfx,
+            has_freesound,
+            missing_recommended_keys,
+        }
     }
 }
 
@@ -3636,9 +4180,14 @@ impl AudioProvider for ChainedAudioProvider {
             }
         }
         Err(format!(
-            "all audio providers failed for '{subject}': {}",
-            errors.join("; ")
+            "all audio providers failed for '{subject}': {} [{}]",
+            errors.join("; "),
+            self.readiness().summary()
         ))
+    }
+
+    fn readiness_diagnostics(&self) -> Option<String> {
+        Some(self.readiness().summary())
     }
 }
 
@@ -4840,5 +5389,156 @@ mod tests {
             base_jpg.len(),
             remix_jpg.len()
         );
+    }
+
+    #[test]
+    fn audio_query_normalization_broadens_portuguese_water_dog_neigh_and_engine() {
+        let pwd = build_audio_search_queries("Portuguese Water Dog", None, None);
+        assert_eq!(pwd[0], "Portuguese Water Dog");
+        assert!(
+            pwd.iter().any(|q| q == "dog bark"),
+            "Portuguese Water Dog must fall back to 'dog bark': {pwd:?}"
+        );
+        assert!(
+            pwd.iter().any(|q| q == "dog"),
+            "Portuguese Water Dog must fall back to 'dog': {pwd:?}"
+        );
+
+        let neigh = build_audio_search_queries("neigh", None, None);
+        assert_eq!(neigh[0], "neigh");
+        assert!(
+            neigh.iter().any(|q| q == "horse neigh"),
+            "neigh must expand to 'horse neigh': {neigh:?}"
+        );
+        assert!(
+            neigh.iter().any(|q| q == "horse"),
+            "neigh must fall back to 'horse': {neigh:?}"
+        );
+
+        let engine = build_audio_search_queries("engine", None, None);
+        assert_eq!(engine[0], "engine");
+        assert!(
+            engine.iter().any(|q| q == "car engine"),
+            "engine must expand to 'car engine': {engine:?}"
+        );
+        assert!(
+            engine.iter().any(|q| q == "motor"),
+            "engine must fall back to 'motor': {engine:?}"
+        );
+
+        // Openverse/Wikimedia candidate matching accepts fallback recordings and ranks OGG/WAV before MP3/FLAC.
+        let dog_openverse = json!({
+            "results": [
+                { "title": "Dog barking outdoors", "duration": 2400, "url": "https://example.org/dog_bark.mp3" },
+                { "title": "Excited dog bark field recording", "duration": 2200, "url": "https://example.org/dog_bark.ogg" }
+            ]
+        });
+        let dog_urls = pick_openverse_audio_urls(&dog_openverse, "dog bark", 5);
+        assert_eq!(
+            dog_urls,
+            vec![
+                "https://example.org/dog_bark.ogg".to_string(),
+                "https://example.org/dog_bark.mp3".to_string()
+            ]
+        );
+
+        let horse_wiki = json!({
+            "query": {
+                "pages": {
+                    "1": {
+                        "title": "File:Horse_neigh_whinny.flac",
+                        "imageinfo": [{ "mime": "audio/flac", "size": 120000, "url": "https://upload.wikimedia.org/horse.flac" }]
+                    },
+                    "2": {
+                        "title": "File:Horse_neigh.ogg",
+                        "imageinfo": [{ "mime": "audio/ogg", "size": 90000, "url": "https://upload.wikimedia.org/horse.ogg" }]
+                    }
+                }
+            }
+        });
+        let horse_urls = pick_wikimedia_audio_urls(&horse_wiki, 6 * 1024 * 1024, "horse neigh", 5);
+        assert_eq!(
+            horse_urls,
+            vec![
+                "https://upload.wikimedia.org/horse.ogg".to_string(),
+                "https://upload.wikimedia.org/horse.flac".to_string()
+            ]
+        );
+
+        let engine_openverse = json!({
+            "results": [
+                { "title": "Car engine revving closeup", "duration": 3500, "url": "https://example.org/engine.wav" }
+            ]
+        });
+        assert_eq!(
+            pick_openverse_audio_url(&engine_openverse, "car engine").as_deref(),
+            Some("https://example.org/engine.wav")
+        );
+    }
+
+    #[test]
+    fn audio_container_detection_and_8bit_wav_decode_work() {
+        assert_eq!(detect_audio_container(b"OggS\x00\x02"), Some(AudioContainerKind::Ogg));
+        assert_eq!(detect_audio_container(b"fLaC\x00\x00"), Some(AudioContainerKind::Flac));
+        assert_eq!(detect_audio_container(b"ID3\x03\x00\x00"), Some(AudioContainerKind::Mp3));
+        assert_eq!(detect_audio_container(&[0xFF, 0xFB, 0x90, 0x00]), Some(AudioContainerKind::Mp3));
+        assert_eq!(detect_audio_container(b"NOTAUDIO"), None);
+
+        // Build a minimal 8-bit unsigned mono PCM WAV (1.2 s at 16 kHz) and verify mastering succeeds.
+        let sr = 16_000u32;
+        let n = 19_200usize;
+        let mut data = Vec::with_capacity(n);
+        for i in 0..n {
+            let s = (2.0 * std::f32::consts::PI * 330.0 * i as f32 / sr as f32).sin();
+            data.push(((s * 90.0) + 128.0).round().clamp(0.0, 255.0) as u8);
+        }
+        let mut wav = Vec::with_capacity(44 + n);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&((36 + n) as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&sr.to_le_bytes());
+        wav.extend_from_slice(&sr.to_le_bytes()); // byte rate
+        wav.extend_from_slice(&1u16.to_le_bytes()); // block align
+        wav.extend_from_slice(&8u16.to_le_bytes()); // 8-bit unsigned
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(n as u32).to_le_bytes());
+        wav.extend_from_slice(&data);
+
+        assert_eq!(detect_audio_container(&wav), Some(AudioContainerKind::Wav));
+        let mastered = normalize_audio_to_nest_pcm16_wav(wav, Some(1.5)).unwrap();
+        let info = crate::sounds_pipeline::validate_wav_bytes(&mastered).unwrap();
+        assert_eq!(info.sample_rate, 16_000);
+        assert_eq!(info.channels, 1);
+    }
+
+    #[tokio::test]
+    async fn audio_chain_readiness_diagnostics_flags_gemini_only_kitchen_units() {
+        let free_only = ChainedAudioProvider::from_resolved_keys(None, None, None).unwrap();
+        let readiness = free_only.readiness();
+        assert!(!readiness.has_generative_sfx);
+        assert!(!readiness.has_freesound);
+        assert_eq!(
+            readiness.missing_recommended_keys,
+            vec!["FREESOUND_API_KEY", "ELEVENLABS_API_KEY", "FAL_KEY"]
+        );
+        let summary = readiness.summary();
+        assert!(summary.contains("openverse-audio"));
+        assert!(summary.contains("wikimedia-audio"));
+        assert!(summary.contains("FREESOUND_API_KEY"));
+        assert!(summary.contains("ELEVENLABS_API_KEY"));
+        assert!(summary.contains("FAL_KEY"));
+        assert_eq!(free_only.readiness_diagnostics().as_deref(), Some(summary.as_str()));
+
+        let with_fal = ChainedAudioProvider::from_resolved_keys(
+            None,
+            None,
+            Some("test-fal-key".into()),
+        )
+        .unwrap();
+        assert!(with_fal.readiness().has_generative_sfx);
+        assert!(!with_fal.readiness().summary().contains("free Openverse/Wikimedia search only"));
     }
 }

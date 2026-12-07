@@ -86,6 +86,26 @@ pub(crate) fn take_superseded_media_tools(
     removed
 }
 
+/// Maximum grace window to keep the voice bar alive after `youtube.play` while waiting for the
+/// native `quack-video-player` helper to connect (`yt_player_ready` / first visible frame) so
+/// `quack_voice_terminal_close` never hides the voice bar 200-700 ms before playback connects.
+const YOUTUBE_PLAY_READY_HOLD_MAX: Duration = Duration::from_millis(2_500);
+
+fn should_defer_youtube_play_terminal_close(
+    hold_deadline: Option<tokio::time::Instant>,
+    has_native_youtube_player: bool,
+    youtube_status: quack_agent::youtube::YouTubeStatus,
+    native_video_visible: bool,
+    webview_youtube_active: bool,
+    now: tokio::time::Instant,
+) -> bool {
+    has_native_youtube_player
+        && matches!(youtube_status, quack_agent::youtube::YouTubeStatus::Playing)
+        && !native_video_visible
+        && !webview_youtube_active
+        && hold_deadline.is_some_and(|cap| now < cap)
+}
+
 /// Final trace status label recorded when a live voice turn closes.
 pub(crate) fn live_voice_trace_status(
     cancelled: bool,
@@ -557,6 +577,11 @@ pub struct LiveVoiceTurnHandle {
     /// Final turn outcome for online wake-word adaptation:
     /// `0` = unknown/aborted, `1` = confirmed addressed turn, `2` = `not_addressed` false wake.
     pub(super) wake_outcome: Arc<std::sync::atomic::AtomicU8>,
+    /// True once this live session is running on a resumed or multi-turn provider session.
+    pub(super) was_resumed: Arc<AtomicBool>,
+    /// Set when the live session detected a wedged/non-resumable `ResumeToken` so `Core` can
+    /// transparently reconnect on a fresh session instead of dropping `phase -> home`.
+    pub(super) wedged_resume: Arc<AtomicBool>,
     pub(super) turn_id: u64,
 }
 
@@ -564,6 +589,17 @@ impl LiveVoiceTurnHandle {
     /// Returns the recorded post-turn wake outcome (`1` = confirmed addressed, `2` = false wake).
     pub fn wake_outcome(&self) -> u8 {
         self.wake_outcome.load(Ordering::Acquire)
+    }
+
+    /// True if this live voice session connected with a resumed session token or entered a
+    /// follow-up turn.
+    pub fn was_resumed(&self) -> bool {
+        self.was_resumed.load(Ordering::Acquire)
+    }
+
+    /// True if this live voice session exited after detecting a wedged resumed session.
+    pub fn wedged_resume_detected(&self) -> bool {
+        self.wedged_resume.load(Ordering::Acquire)
     }
 
     /// Non-blocking enqueue of a 20 ms 16 kHz mono capture frame into the Gemini Live uplink.
@@ -845,6 +881,12 @@ impl QuackApplianceController {
         let user_pcm_admitted = Arc::new(AtomicBool::new(false));
         let wake_outcome = Arc::new(std::sync::atomic::AtomicU8::new(0));
         let wake_outcome_bg = Arc::clone(&wake_outcome);
+        let was_resumed = Arc::new(AtomicBool::new(false));
+        let was_resumed_bg = Arc::clone(&was_resumed);
+        let wedged_resume = Arc::new(AtomicBool::new(false));
+        let wedged_resume_bg = Arc::clone(&wedged_resume);
+        let history_path = self.state_dir.join("conversations.json");
+        let has_native_youtube_player = self.youtube_player.lock().unwrap().is_some();
 
         let runtime = Arc::clone(&self.runtime);
         let mut memory_request = runtime.ctx.voice_memory.begin_request();
@@ -1147,6 +1189,7 @@ impl QuackApplianceController {
             let mut idle_timeout_closed = false;
             let mut outcome_ok = true;
             let mut turn_was_resumed = timer.trace.resumed;
+            was_resumed_bg.store(turn_was_resumed, Ordering::Release);
             let mut provider_responded_in_turn = false;
             let mut saw_user_input_transcript = false;
             let mut spurious_pre_output_interrupt = false;
@@ -1154,6 +1197,8 @@ impl QuackApplianceController {
             let mut opening_guard = OpeningResponseAudioGuard::default();
             let mut consecutive_zero_pcm_bytes = 0usize;
             let mut silent_ack_close_deadline: Option<tokio::time::Instant> = None;
+            let mut youtube_play_hold_deadline: Option<tokio::time::Instant> = None;
+            let mut last_turn_pill_text = String::new();
             // Input up to the accepted call belongs to the acknowledged request. Keep it
             // for language selection and memory. New speech invalidates this boundary.
             let mut silent_ack_request_end: Option<usize> = None;
@@ -1497,8 +1542,54 @@ impl QuackApplianceController {
                             && stream_bg.lock().unwrap().is_none()
                             && !go_away_received
                         {
+                            // Keep the voice bar visible while native YouTube (`youtube.play`)
+                            // launches `quack-video-player` so `quack_voice_terminal_close` does
+                            // not hide the voice bar 200-700 ms before `yt_player_ready` connects.
+                            let now = tokio::time::Instant::now();
+                            if should_defer_youtube_play_terminal_close(
+                                youtube_play_hold_deadline,
+                                has_native_youtube_player,
+                                runtime.ctx.youtube.playback_state().status,
+                                crate::youtube_player::is_visible(),
+                                crate::ui::webview::youtube_active(),
+                                now,
+                            ) {
+                                if let Some(cap) = youtube_play_hold_deadline {
+                                    silent_ack_close_deadline =
+                                        Some((now + Duration::from_millis(100)).min(cap));
+                                    continue;
+                                }
+                            }
+                            youtube_play_hold_deadline = None;
                             pill_bridge.tighten_expiry(Duration::from_millis(2200));
-                            dialogue(DialogueUpdate::Heard(String::new()));
+                            let save_shared_history = memory_request.allows_shared_history();
+                            let spoken_langs = runtime.ctx.locale().spoken_languages;
+                            let safe_heard =
+                                quack_agent::sanitize_input_transcript(&heard, &spoken_langs)
+                                    .unwrap_or_default();
+                            let action_answer = std::mem::take(&mut last_turn_pill_text);
+                            if !safe_heard.trim().is_empty() {
+                                let cleanup_heard = safe_heard.clone();
+                                let cleanup_answer = action_answer.clone();
+                                dialogue(DialogueUpdate::Complete {
+                                    heard: safe_heard,
+                                    answer: action_answer,
+                                    playback_pending: false,
+                                    save_shared_history,
+                                });
+                                if save_shared_history {
+                                    crate::history::spawn_system2_cleanup(
+                                        &tokio::runtime::Handle::current(),
+                                        Some(Arc::clone(&runtime.ctx.system2)),
+                                        Some(history_path.clone()),
+                                        cleanup_heard,
+                                        cleanup_answer,
+                                        spoken_langs,
+                                    );
+                                }
+                            } else {
+                                dialogue(DialogueUpdate::Heard(String::new()));
+                            }
                             if std::mem::take(&mut finalized_input) {
                                 memory_request.finish(&heard);
                             } else {
@@ -1829,7 +1920,18 @@ impl QuackApplianceController {
                                 Duration::from_secs(6)
                             };
                             if !preserve_resume_on_end && !is_inactive_canvas_misfire && !pill_text.is_empty() {
+                                last_turn_pill_text = pill_text.clone();
                                 pill_bridge.set_committed(pill_text, pill_ok, undo_action, pill_ttl);
+                            }
+                            if completed.res.ok
+                                && completed.res.tool == "youtube.play"
+                                && has_native_youtube_player
+                                && !crate::youtube_player::is_visible()
+                                && !crate::ui::webview::youtube_active()
+                            {
+                                youtube_play_hold_deadline = Some(
+                                    tokio::time::Instant::now() + YOUTUBE_PLAY_READY_HOLD_MAX,
+                                );
                             }
                             if silent_ack {
                                 suppress_post_tool_chime_audio = true;
@@ -2905,6 +3007,7 @@ impl QuackApplianceController {
                                 spurious_pre_output_interrupt = true;
                             } else {
                                 turn_was_resumed = true;
+                                was_resumed_bg.store(true, Ordering::Release);
                                 provider_responded_in_turn = false;
                                 saw_user_input_transcript = false;
                                 spurious_pre_output_interrupt = false;
@@ -2945,8 +3048,54 @@ impl QuackApplianceController {
                             timer.trace.language_hint = wake_language_hint.clone();
                             timer.trace.resumed = true;
                             timer.mark_ws_ready();
-                            heard.clear();
-                            answer.clear();
+                            let interrupted_heard = std::mem::take(&mut heard);
+                            let interrupted_answer = std::mem::take(&mut answer);
+                            let interrupted_pill = std::mem::take(&mut last_turn_pill_text);
+                            youtube_play_hold_deadline = None;
+                            if !memory_socket_used && memory_request.allows_shared_history() {
+                                let spoken_langs = runtime.ctx.locale().spoken_languages;
+                                let safe_heard = quack_agent::sanitize_input_transcript(
+                                    &interrupted_heard,
+                                    &spoken_langs,
+                                )
+                                .unwrap_or_default();
+                                let safe_answer =
+                                    quack_agent::asr_filter::sanitize_output_caption_for_locale(
+                                        &quack_agent::voice::sanitize_transcript_text(
+                                            &interrupted_answer,
+                                        ),
+                                        &spoken_langs,
+                                    )
+                                    .unwrap_or_default();
+                                let effective_answer = if !safe_answer.is_empty() {
+                                    safe_answer
+                                } else if succeeded_domain_tool_in_turn {
+                                    interrupted_pill
+                                } else {
+                                    String::new()
+                                };
+                                if !safe_heard.trim().is_empty()
+                                    && (!effective_answer.is_empty()
+                                        || succeeded_domain_tool_in_turn)
+                                {
+                                    let cleanup_heard = safe_heard.clone();
+                                    let cleanup_answer = effective_answer.clone();
+                                    dialogue(DialogueUpdate::Complete {
+                                        heard: safe_heard,
+                                        answer: effective_answer,
+                                        playback_pending: false,
+                                        save_shared_history: true,
+                                    });
+                                    crate::history::spawn_system2_cleanup(
+                                        &tokio::runtime::Handle::current(),
+                                        Some(Arc::clone(&runtime.ctx.system2)),
+                                        Some(history_path.clone()),
+                                        cleanup_heard,
+                                        cleanup_answer,
+                                        spoken_langs,
+                                    );
+                                }
+                            }
                             thinking_notified = false;
                             speaking_notified = false;
                             restart_confirmation_requested = false;
@@ -3124,6 +3273,7 @@ impl QuackApplianceController {
                             timer.trace.resumed = true;
                             timer.mark_ws_ready();
                             turn_was_resumed = true;
+                            was_resumed_bg.store(true, Ordering::Release);
                             let preserve_barge_in_fence = barge_in_fence_until_input
                                 && !saw_user_input_transcript
                                 && !provider_responded_in_turn;
@@ -3200,24 +3350,47 @@ impl QuackApplianceController {
                             .unwrap_or_default();
                             let heard_empty = safe_heard.trim().is_empty();
                             let answer_empty = safe_answer.is_empty();
+                            let committed_pill = std::mem::take(&mut last_turn_pill_text);
+                            youtube_play_hold_deadline = None;
+                            let effective_answer = if !answer_empty {
+                                safe_answer
+                            } else if (turn_had_chime_ack || turn_output_suppressed)
+                                && !meta_asr_suppressed_turn
+                            {
+                                committed_pill
+                            } else {
+                                String::new()
+                            };
+                            let effective_answer_empty = effective_answer.trim().is_empty();
                             // Never pollute `conversations.json` with empty `said: ""` junk turns
-                            // (e.g. ASR-filtered noise, chime-only utility mutations, or suppressed
-                            // duplicate lead-ins).
+                            // (e.g. ASR-filtered noise), while preserving valid user-spoken
+                            // tool-action turns (youtube.play, chime-ack, silent-ack) cleanly.
                             let save_shared_history = save_shared_history
                                 && !heard_empty
-                                && !turn_output_suppressed
-                                && !turn_had_chime_ack;
+                                && !meta_asr_suppressed_turn;
                             if !heard_empty
-                                || (!answer_empty
+                                || (!effective_answer_empty
                                     && !turn_output_suppressed
                                     && !turn_had_chime_ack)
                             {
+                                let cleanup_heard = safe_heard.clone();
+                                let cleanup_answer = effective_answer.clone();
                                 dialogue(DialogueUpdate::Complete {
                                     heard: safe_heard,
-                                    answer: safe_answer,
+                                    answer: effective_answer,
                                     playback_pending: playback_pending || audio_drain_rx.is_some(),
                                     save_shared_history,
                                 });
+                                if save_shared_history {
+                                    crate::history::spawn_system2_cleanup(
+                                        &tokio::runtime::Handle::current(),
+                                        Some(Arc::clone(&runtime.ctx.system2)),
+                                        Some(history_path.clone()),
+                                        cleanup_heard,
+                                        cleanup_answer,
+                                        spoken_langs,
+                                    );
+                                }
                             } else if turn_had_sound || turn_had_chime_ack || turn_output_suppressed
                             {
                                 dialogue(DialogueUpdate::Heard(String::new()));
@@ -3364,8 +3537,11 @@ impl QuackApplianceController {
                     && !not_addressed_closed
                     && (spurious_pre_output_interrupt
                         || saw_user_input_transcript
-                        || (idle_after_confirmed_speech && !last_completed_turn_had_sound)));
+                        || (idle_after_confirmed_speech
+                            && (!last_completed_turn_had_sound
+                                || user_pcm_admitted_bg.load(Ordering::Acquire)))));
             if clear_wedged_resume {
+                wedged_resume_bg.store(true, Ordering::Release);
                 log::warn!(
                     event = "quack_voice_resumed_session_wedged",
                     turn_id = turn_id,
@@ -3373,7 +3549,7 @@ impl QuackApplianceController {
                     saw_transcript = saw_user_input_transcript,
                     idle_after_speech = idle_after_confirmed_speech,
                     resume_unavailable = resume_temporarily_unavailable;
-                    "Clearing wedged/non-resumable Gemini Live ResumeToken so next turn connects fresh"
+                    "Clearing wedged/non-resumable Gemini Live ResumeToken so session recovers fresh"
                 );
             }
             if runtime.ctx.sessions.is_turn_current(turn_id) {
@@ -3473,6 +3649,8 @@ impl QuackApplianceController {
             dropped_pcm_frames,
             user_pcm_admitted,
             wake_outcome,
+            was_resumed,
+            wedged_resume,
             turn_id: initial_turn_id,
         })
     }
@@ -7799,5 +7977,207 @@ mod capture_tests {
             1,
             "unattributed photo inside packs_dir must fail closed with 0 screen-eye frames"
         );
+    }
+
+    #[test]
+    fn youtube_play_terminal_close_defers_until_player_visible_or_cap_expires() {
+        let now = tokio::time::Instant::now();
+        let cap = Some(now + YOUTUBE_PLAY_READY_HOLD_MAX);
+        // Native YouTube launching (`Playing`, not yet visible): hold voice bar open!
+        assert!(should_defer_youtube_play_terminal_close(
+            cap,
+            true,
+            quack_agent::youtube::YouTubeStatus::Playing,
+            false,
+            false,
+            now + Duration::from_millis(600),
+        ));
+        // Once `yt_player_ready` / first visible frame connects, release immediately.
+        assert!(!should_defer_youtube_play_terminal_close(
+            cap,
+            true,
+            quack_agent::youtube::YouTubeStatus::Playing,
+            true,
+            false,
+            now + Duration::from_millis(600),
+        ));
+        // Bounded cap expiry always releases so a broken player never hangs the voice bar.
+        assert!(!should_defer_youtube_play_terminal_close(
+            cap,
+            true,
+            quack_agent::youtube::YouTubeStatus::Playing,
+            false,
+            false,
+            now + YOUTUBE_PLAY_READY_HOLD_MAX,
+        ));
+        // Without a native player attached (e.g. fixture tests), do not defer.
+        assert!(!should_defer_youtube_play_terminal_close(
+            cap,
+            false,
+            quack_agent::youtube::YouTubeStatus::Playing,
+            false,
+            false,
+            now + Duration::from_millis(600),
+        ));
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn youtube_play_chime_ack_and_barge_in_turns_record_into_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        cfg.quack.room = "Kitchen".into();
+        let mut rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        rt_cfg.youtube_service = Some(Arc::new(quack_agent::youtube::YouTubeService::with_fixture()));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+        controller.set_qa_close_on_terminal_turn(true);
+
+        // 1. `youtube.play` silent-ack terminal close emits `DialogueUpdate::Complete` with `save_shared_history: true`.
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        let yt_session = Arc::new(ScriptedResultVoiceSession::new());
+        yt_session.push_ok(VoiceEvent::SessionReady);
+        yt_session.push_ok(VoiceEvent::InputTranscriptComplete(Some(
+            "Play ducks on YouTube".into(),
+        )));
+        yt_session.push_ok(VoiceEvent::ToolCall {
+            call_id: "yt-hist-1".into(),
+            name: "youtube".into(),
+            arguments: json!({ "action": "play", "query": "ducks" }),
+        });
+        controller.inject_qa_voice(yt_session);
+        let _handle = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_done = false;
+        while Instant::now() < deadline {
+            if matches!(core_rx.try_recv(), Ok(CoreEvent::QuackVoiceDone { ok: true, .. })) {
+                saw_done = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_done, "youtube.play silent-ack turn must finish cleanly");
+        let yt_recorded = ui_rx.try_iter().any(|cmd| {
+            matches!(
+                cmd,
+                UiCommand::Dialogue {
+                    update: DialogueUpdate::Complete {
+                        ref heard,
+                        ref answer,
+                        save_shared_history: true,
+                        ..
+                    },
+                    ..
+                } if heard.contains("Play ducks on YouTube") && !answer.is_empty()
+            )
+        });
+        assert!(
+            yt_recorded,
+            "youtube.play terminal-close turn must emit DialogueUpdate::Complete with save_shared_history=true"
+        );
+
+        // 2. Chime-ack turn with valid spoken request + barge-in finalized turn both record cleanly.
+        let (core_tx2, _core_rx2) = std::sync::mpsc::channel();
+        let (ui_tx2, ui_rx2) = std::sync::mpsc::channel();
+        let session2 = Arc::new(ScriptedResultVoiceSession::new());
+        session2.push_ok(VoiceEvent::SessionReady);
+        session2.push_ok(VoiceEvent::InputTranscriptComplete(Some(
+            "Set brightness to 60".into(),
+        )));
+        session2.push_ok(VoiceEvent::ToolCall {
+            call_id: "bright-hist-1".into(),
+            name: "settings_patch".into(),
+            arguments: json!({ "brightness": 60 }),
+        });
+        session2.push_ok(VoiceEvent::TurnComplete);
+        session2.push_ok(VoiceEvent::InputTranscriptComplete(Some(
+            "Tell me about whales".into(),
+        )));
+        session2.push_ok(VoiceEvent::OutputTranscript(
+            "Blue whales are the largest animals on Earth.".into(),
+        ));
+        session2.push_ok(VoiceEvent::Interrupted);
+        controller.set_qa_close_on_terminal_turn(false);
+        controller.inject_qa_voice(session2);
+        let handle2 = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx2, ui_tx2, None)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_chime_hist = false;
+        let mut saw_barge_hist = false;
+        while Instant::now() < deadline && !(saw_chime_hist && saw_barge_hist) {
+            for cmd in ui_rx2.try_iter() {
+                if let UiCommand::Dialogue {
+                    update:
+                        DialogueUpdate::Complete {
+                            heard,
+                            answer,
+                            save_shared_history: true,
+                            ..
+                        },
+                    ..
+                } = cmd
+                {
+                    if heard.contains("Set brightness to 60") {
+                        saw_chime_hist = true;
+                    }
+                    if heard.contains("Tell me about whales") && answer.contains("Blue whales") {
+                        saw_barge_hist = true;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        handle2.cancel(&controller);
+        assert!(
+            saw_chime_hist,
+            "chime-ack turn with valid user speech must record into History"
+        );
+        assert!(
+            saw_barge_hist,
+            "barge-in interrupted turn with user speech and reply must record into History"
+        );
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn wedged_resumed_session_flags_handle_for_auto_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+        controller
+            .runtime()
+            .ctx
+            .sessions
+            .set_resume_token("wedged-handle-recover");
+
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(ScriptedResultVoiceSession::new());
+        session.push_ok(VoiceEvent::SessionReady);
+        session.push_ok(VoiceEvent::InputTranscript("follow up speech".into()));
+        session.push_err("tungstenite next_event timed out");
+        controller.inject_qa_voice(session);
+
+        let handle = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !handle.wedged_resume_detected() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(handle.was_resumed());
+        assert!(
+            handle.wedged_resume_detected(),
+            "wedged resumed session must flag handle for Core transparent recovery"
+        );
+        assert!(controller.runtime().ctx.sessions.resume_token().is_none());
     }
 }

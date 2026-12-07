@@ -852,23 +852,48 @@ impl PromptAssembler {
         out.push_str("# Persona\n");
         out.push_str(persona.trim());
         out.push_str("\n\n# Language & Locale\n");
+        let ui_display = crate::state::language_display_name(&locale.ui_language);
+        let spoken_display_list = locale.spoken_language_display_names();
+        let spoken_or_list = match spoken_display_list.as_slice() {
+            [] => ui_display.to_string(),
+            [only] => only.clone(),
+            [first, second] => format!("{first} or {second}"),
+            many => {
+                let head = many[..many.len() - 1].join(", ");
+                let tail = &many[many.len() - 1];
+                format!("{head}, or {tail}")
+            }
+        };
+        if !locale.follow_spoken_language || locale.spoken_languages.len() <= 1 {
+            out.push_str(&format!(
+                "- ui_language: {}\n",
+                sanitize_text(&locale.ui_language, 16),
+            ));
+        }
         out.push_str(&format!(
-            "- ui_language: {}\n- spoken_languages: {} ({})\n- follow_spoken_language: {}\n",
-            sanitize_text(&locale.ui_language, 16),
+            "- spoken_languages: {} ({})\n- follow_spoken_language: {}\n",
             sanitize_text(&spoken_names, 160),
             sanitize_text(&spoken_codes, 64),
             locale.follow_spoken_language,
         ));
-        let ui_display = crate::state::language_display_name(&locale.ui_language);
         if locale.follow_spoken_language {
             out.push_str(&format!(
-                "- Speak exclusively in [{spoken_names}]. ALWAYS reply in the exact language of the user's latest utterance—switch immediately mid-thread (including after session resume or when recalling an earlier turn, label, or tool result in another language).\n"
+                "- Reply immediately in whichever of {spoken_or_list} the user just spoke in their latest utterance; switch seamlessly mid-conversation (including after session resume or when recalling an earlier turn, label, or tool result in another language).\n\
+                 - Never state, list, or explain which languages you support, and never apologize about language rules—just answer in the user's language.\n"
             ));
         } else {
-            out.push_str(&format!("- Always reply in {ui_display}.\n"));
+            out.push_str(&format!(
+                "- Always reply in {ui_display}. Never state, list, or explain which languages you support, and never apologize about language rules—just answer in {ui_display}.\n"
+            ));
         }
+        let unclear_fallback = if locale.follow_spoken_language && locale.spoken_languages.len() > 1
+        {
+            "the active conversation language".to_string()
+        } else {
+            format!("the active conversation language (or {ui_display})")
+        };
         out.push_str(&format!(
-            "- Keep one consistent adult voice with authentic native pronunciation. Listen to the raw audio across [{spoken_names}], even when short, accented or child speech looks odd in text; never force-fit non-speech or baby vocalizations into words. If an addressed request is unclear, ask in 2–4 natural words in the active conversation language (or {ui_display}) without explaining capabilities or listing languages.\n- Pass the utterance's ISO-639-1 code in `lang` on `sounds`, `canvas_show` and `web_search`. Localize created packs for [{spoken_codes}]. Honor `reply_lang` only for that tool call's confirmation, never for later turns.\n"
+            "- Keep one consistent adult voice with authentic native pronunciation. Listen to the raw audio across [{spoken_names}], even when short, accented or child speech looks odd in text; never force-fit non-speech or baby vocalizations into words. If an addressed request is unclear, ask in 2–4 natural words in {unclear_fallback}.\n- Pass the utterance's ISO-639-1 code in `lang` on `sounds`, `canvas_show` and `web_search`. Localize created packs for [{spoken_codes}]. Honor `reply_lang` only for that tool call's confirmation, never for later turns.\n"
         ));
         if let Some(hint) = snapshot
             .wake_language_hint
@@ -1415,5 +1440,84 @@ mod tests {
         std::fs::write(&path, previous).unwrap();
         PromptAssembler::new(dir.path()).ensure_default_files().unwrap();
         assert_eq!(std::fs::read_to_string(path).unwrap(), DEFAULT_VOICE_RULES_MD);
+    }
+
+    #[test]
+    fn multilingual_locale_avoids_english_ui_bias_and_forbids_language_lecturing() {
+        let dir = tempdir().unwrap();
+        let assembler = PromptAssembler::new(dir.path());
+        assembler.ensure_default_files().unwrap();
+        let mem = HouseholdMemory::open_in_memory().unwrap();
+
+        let snap = PromptContextSnapshot {
+            room: Some("Kitchen".into()),
+            local_time: "2026-12-07T09:00:00Z".into(),
+            active_app: "clock".into(),
+            clock_face: "minimal".into(),
+            focus_mode: FocusMode::Off,
+            muted: false,
+            active_sound: None,
+            active_timers: vec![],
+            background_jobs: vec![],
+            calendar_next: None,
+            sounds_packs: vec![],
+            home_entities: vec![],
+            photos_summary: None,
+            family_summary: None,
+            active_canvas: None,
+            locale: LocaleConfig {
+                ui_language: "en".into(),
+                spoken_languages: vec!["en".into(), "he".into(), "ru".into()],
+                follow_spoken_language: true,
+            },
+            wake_language_hint: None,
+            voice_memory_mode: None,
+            web_search_enabled: false,
+            ..Default::default()
+        };
+
+        let prompt = assembler.assemble(&snap, &mem, None);
+        let locale_section = prompt
+            .split("# Language & Locale\n")
+            .nth(1)
+            .and_then(|s| s.split("\n# Voice Rules\n").next())
+            .expect("Language & Locale section");
+
+        assert!(
+            !locale_section.contains("ui_language:"),
+            "multilingual follow_spoken_language must not inject ui_language bias: {locale_section}"
+        );
+        assert!(
+            !locale_section.contains("Speak exclusively"),
+            "negative exclusive framing must be removed: {locale_section}"
+        );
+        assert!(
+            !locale_section.contains("(or English)"),
+            "unclear fallback must not bias toward English ui_language: {locale_section}"
+        );
+        assert!(
+            locale_section.contains(
+                "Reply immediately in whichever of English, Hebrew (עברית), or Russian (Русский) the user just spoke"
+            ),
+            "expected affirmative multilingual reply instruction: {locale_section}"
+        );
+        assert!(
+            locale_section.contains("switch seamlessly mid-conversation"),
+            "expected seamless mid-conversation switch guidance: {locale_section}"
+        );
+        assert!(
+            locale_section.contains(
+                "Never state, list, or explain which languages you support, and never apologize about language rules"
+            ),
+            "expected explicit anti-lecturing rule: {locale_section}"
+        );
+
+        // When follow_spoken_language is false, ui_language is respected and anti-lecturing still applies.
+        let mut locked = snap;
+        locked.locale.follow_spoken_language = false;
+        let locked_prompt = assembler.assemble(&locked, &mem, None);
+        assert!(locked_prompt.contains("- ui_language: en\n"));
+        assert!(locked_prompt.contains("Always reply in English."));
+        assert!(locked_prompt.contains("Never state, list, or explain which languages you support"));
     }
 }

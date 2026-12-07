@@ -90,6 +90,16 @@ pub struct DualMicBeamformer {
     smoothed_lag: f32,
     active_lag: i32,
     last_coherence: f32,
+    /// Per-channel tracked non-speech noise-floor power for inverse-noise-variance weighting.
+    noise_floor0: f32,
+    noise_floor1: f32,
+    noise_floor_initialized: bool,
+    /// Most recent dual-mic combination weights `(w0, w1)` summing to `1.0`.
+    last_weights: (f32, f32),
+    /// Whether the most recent block passed speech-band VAD gating for DOA updates.
+    last_vad_speech: bool,
+    /// Optional external neural-VAD speech gate overriding the internal speech-band VAD.
+    external_vad_gate: Option<bool>,
     /// Scratch buffers (allocated once, zero per-period heap churn).
     ch0_buf: Vec<f32>,
     ch1_buf: Vec<f32>,
@@ -130,6 +140,12 @@ impl DualMicBeamformer {
             smoothed_lag: 0.0,
             active_lag: 0,
             last_coherence: 0.0,
+            noise_floor0: 0.0,
+            noise_floor1: 0.0,
+            noise_floor_initialized: false,
+            last_weights: (0.5, 0.5),
+            last_vad_speech: false,
+            external_vad_gate: None,
             ch0_buf: Vec::with_capacity(1024),
             ch1_buf: Vec::with_capacity(1024),
             fft0: vec![(0.0, 0.0); NFFT],
@@ -172,9 +188,38 @@ impl DualMicBeamformer {
         self.health
     }
 
+    /// Most recent dual-mic combining weights `(w0, w1)` (`w0 + w1 ≈ 1.0`).
+    pub fn last_channel_weights(&self) -> (f32, f32) {
+        self.last_weights
+    }
+
+    /// Whether the most recent processed block passed VAD gating for DOA steering updates.
+    pub fn last_vad_speech_active(&self) -> bool {
+        self.last_vad_speech
+    }
+
+    /// Override the built-in speech-band VAD gate with an external neural VAD decision
+    /// (`Some(true)` allows DOA updates, `Some(false)` freezes DOA during speech pauses,
+    /// `None` uses the built-in speech-band spectral VAD).
+    pub fn set_external_vad_gate(&mut self, active: Option<bool>) {
+        self.external_vad_gate = active;
+    }
+
     /// Processes an interleaved capture period (`channels == 1` or `2`) and appends DC-blocked,
     /// coherently steered mono `i16` samples to `out`.
     pub fn process_interleaved(&mut self, interleaved: &[i16], channels: usize, out: &mut Vec<i16>) {
+        self.process_interleaved_with_vad(interleaved, channels, self.external_vad_gate, out);
+    }
+
+    /// Processes an interleaved capture period with an explicit optional VAD gate for DOA lag
+    /// updates so directional kitchen noise never pulls beam steering during speech pauses.
+    pub fn process_interleaved_with_vad(
+        &mut self,
+        interleaved: &[i16],
+        channels: usize,
+        speech_active: Option<bool>,
+        out: &mut Vec<i16>,
+    ) {
         let ch = channels.max(1);
         if ch == 1 {
             out.reserve(interleaved.len());
@@ -220,15 +265,30 @@ impl DualMicBeamformer {
         let ms1 = (e1 / frames as f64) as f32;
         self.update_health(ms0, ms1, clip0, clip1, frames);
 
-        // Estimate speech-band GCC-PHAT lag when both mics are healthy and carrying signal.
+        // Estimate speech-band GCC-PHAT lag when both mics are healthy and carrying signal,
+        // gating DOA lag updates on speech activity so directional kitchen noise never pulls
+        // beam steering during speech pauses.
         let prev_lag = self.active_lag;
         if self.health == MicArrayHealth::DualSteered
             && ms0 >= MIN_STEER_ENERGY
             && ms1 >= MIN_STEER_ENERGY
         {
-            let (est_lag, coh) = self.estimate_gcc_phat_lag();
+            let (est_lag, coh, speech_band_ratio, peak_to_mean) = self.estimate_gcc_phat_lag();
             self.last_coherence = coh;
-            if coh >= MIN_COHERENCE_UPDATE {
+            let vad_speech = match speech_active {
+                Some(active) => active,
+                None => {
+                    let snr_ok = self.noise_floor_initialized
+                        && ((ms0 / self.noise_floor0.max(1e-9)) >= 2.0
+                            || (ms1 / self.noise_floor1.max(1e-9)) >= 2.0);
+                    speech_band_ratio >= 0.30
+                        && (peak_to_mean >= 3.2
+                            || (self.noise_floor_initialized && snr_ok && peak_to_mean >= 2.2))
+                }
+            };
+            self.last_vad_speech = vad_speech;
+            self.update_noise_floors(ms0, ms1, vad_speech);
+            if vad_speech && coh >= MIN_COHERENCE_UPDATE {
                 // Fast initial acquisition on strong directional speech, smooth tracking afterward.
                 let alpha = if coh >= 0.35 { 0.45 } else { 0.25 };
                 self.smoothed_lag = (1.0 - alpha) * self.smoothed_lag + alpha * est_lag;
@@ -237,32 +297,51 @@ impl DualMicBeamformer {
             }
         } else {
             self.last_coherence *= 0.85;
+            self.last_vad_speech = false;
+            if self.health == MicArrayHealth::DualSteered && (ms0 > 1e-10 || ms1 > 1e-10) {
+                self.update_noise_floors(ms0, ms1, false);
+            }
         }
 
         out.reserve(frames);
         let ml = self.max_lag;
         match self.health {
             MicArrayHealth::LeftFallback => {
+                self.last_weights = (1.0, 0.0);
                 for &y in &self.ch0_buf {
                     out.push((y * 32768.0).round().clamp(-32768.0, 32767.0) as i16);
                 }
             }
             MicArrayHealth::RightFallback => {
+                self.last_weights = (0.0, 1.0);
                 for &y in &self.ch1_buf {
                     out.push((y * 32768.0).round().clamp(-32768.0, 32767.0) as i16);
                 }
             }
             MicArrayHealth::DualSteered => {
-                // Relative gain equalization (bounded to +/-3 dB) prevents slight mic sensitivity
-                // mismatch from tilting the beam while keeping noise floors balanced.
+                // Inverse-noise-variance weighting (bounded MRC): favor the higher-SNR /
+                // lower-noise microphone instead of weighting toward the louder noisy channel.
                 let (w0, w1) = if ms0 > 1e-8 && ms1 > 1e-8 {
-                    let ratio = (ms0 / ms1).sqrt().clamp(0.7, 1.4);
-                    // Weight slightly toward the cleaner/stronger channel (gentle MRC).
+                    let incoh_scale = (1.0 - self.last_coherence).clamp(0.20, 1.0);
+                    let excess0 = (ms0 - ms1).max(0.0) * incoh_scale;
+                    let excess1 = (ms1 - ms0).max(0.0) * incoh_scale;
+                    let eff_noise0 = if self.noise_floor_initialized {
+                        self.noise_floor0.max(1e-9) + excess0
+                    } else {
+                        ms0 * 0.15 + excess0
+                    };
+                    let eff_noise1 = if self.noise_floor_initialized {
+                        self.noise_floor1.max(1e-9) + excess1
+                    } else {
+                        ms1 * 0.15 + excess1
+                    };
+                    let ratio = (eff_noise1 / eff_noise0).sqrt().clamp(0.35, 2.85);
                     let sum = 1.0 + ratio;
                     (ratio / sum, 1.0 / sum)
                 } else {
                     (0.5, 0.5)
                 };
+                self.last_weights = (w0, w1);
                 // Wait: for equal-sensitivity mics (ratio ≈ 1.0), w0 ≈ 0.5, w1 ≈ 0.5.
                 // Both channels are read from `[hist (ml samples) || cur (frames samples)]`
                 // with fixed total delay `ml` on the lagging side:
@@ -394,7 +473,30 @@ impl DualMicBeamformer {
         }
     }
 
-    fn estimate_gcc_phat_lag(&mut self) -> (f32, f32) {
+    fn update_noise_floors(&mut self, ms0: f32, ms1: f32, speech_active: bool) {
+        if !speech_active {
+            if !self.noise_floor_initialized {
+                self.noise_floor0 = ms0.max(1e-9);
+                self.noise_floor1 = ms1.max(1e-9);
+                self.noise_floor_initialized = true;
+            } else {
+                let a0 = if ms0 < self.noise_floor0 { 0.15 } else { 0.06 };
+                let a1 = if ms1 < self.noise_floor1 { 0.15 } else { 0.06 };
+                self.noise_floor0 = ((1.0 - a0) * self.noise_floor0 + a0 * ms0).max(1e-9);
+                self.noise_floor1 = ((1.0 - a1) * self.noise_floor1 + a1 * ms1).max(1e-9);
+            }
+        } else if self.noise_floor_initialized {
+            // During active speech only allow slow downward drift so speech never inflates noise floors.
+            if ms0 < self.noise_floor0 {
+                self.noise_floor0 = (0.95 * self.noise_floor0 + 0.05 * ms0).max(1e-9);
+            }
+            if ms1 < self.noise_floor1 {
+                self.noise_floor1 = (0.95 * self.noise_floor1 + 0.05 * ms1).max(1e-9);
+            }
+        }
+    }
+
+    fn estimate_gcc_phat_lag(&mut self) -> (f32, f32, f32, f32) {
         let n = self.ch0_buf.len().min(NFFT / 2);
         if self.hann.len() != n {
             self.hann.clear();
@@ -416,21 +518,40 @@ impl DualMicBeamformer {
         fft_in_place(&mut self.fft0, false);
         fft_in_place(&mut self.fft1, false);
 
+        let mut total_pow = 0.0f32;
+        let mut speech_pow = 0.0f32;
+        for k in 1..(NFFT / 2) {
+            let (a, b) = self.fft0[k];
+            let (c, d) = self.fft1[k];
+            let p = a * a + b * b + c * c + d * d;
+            total_pow += p;
+            if k >= self.bin_lo && k <= self.bin_hi {
+                speech_pow += p;
+            }
+        }
+        let speech_band_ratio = speech_pow / total_pow.max(1e-12);
+
         for slot in &mut self.cc {
             *slot = (0.0, 0.0);
         }
         // Compute mean cross-spectral magnitude in the speech band for regularized PHAT
         // (suppresses pure white-noise bins between formants while keeping phase whitening sharp).
         let mut mag_sum = 0.0f32;
+        let mut max_bin_mag = 0.0f32;
         let band_bins = self.bin_hi.saturating_sub(self.bin_lo) + 1;
         for k in self.bin_lo..=self.bin_hi {
             let (a, b) = self.fft0[k];
             let (c, d) = self.fft1[k];
             let re = a * c + b * d;
             let im = a * d - b * c;
-            mag_sum += (re * re + im * im).sqrt();
+            let mag = (re * re + im * im).sqrt();
+            mag_sum += mag;
+            if mag > max_bin_mag {
+                max_bin_mag = mag;
+            }
         }
         let mean_mag = mag_sum / (band_bins.max(1) as f32);
+        let peak_to_mean = max_bin_mag / mean_mag.max(1e-9);
         let reg = 0.15 * mean_mag + 1e-7;
 
         let mut weight_sum = 0.0f32;
@@ -455,7 +576,7 @@ impl DualMicBeamformer {
             }
         }
         if active_bins < 8 || weight_sum <= 1e-6 {
-            return (self.smoothed_lag, 0.0);
+            return (self.smoothed_lag, 0.0, speech_band_ratio, peak_to_mean);
         }
         fft_in_place(&mut self.cc, true);
 
@@ -508,7 +629,12 @@ impl DualMicBeamformer {
                 frac_lag += delta;
             }
         }
-        (frac_lag, best_val.clamp(0.0, 1.0))
+        (
+            frac_lag,
+            best_val.clamp(0.0, 1.0),
+            speech_band_ratio,
+            peak_to_mean,
+        )
     }
 }
 
@@ -756,5 +882,175 @@ mod tests {
         }
         assert!(!bf_ok.inverted_polarity_suspected());
         assert!(bf_inv.inverted_polarity_suspected());
+    }
+
+    #[test]
+    fn channel_weighting_favors_higher_snr_cleaner_mic_over_louder_noisy_mic() {
+        let rate = 48_000usize;
+        let period = 960usize;
+        let blocks = 35usize;
+        let total = period * blocks;
+        let clean = speech_like_signal(total + 64, rate as f32);
+
+        for noisy_ch0 in [true, false] {
+            let mut rng = Lcg(if noisy_ch0 { 0xCAFE_1111 } else { 0xCAFE_2222 });
+            let mut bf = DualMicBeamformer::new(48_000);
+            let mut out_bf = Vec::with_capacity(total);
+            let mut out_avg = Vec::with_capacity(total);
+            let mut stereo = Vec::with_capacity(period * 2);
+
+            // Brief pause with asymmetric localized noise (e.g. kettle/hood closer to one DMIC).
+            for _ in 0..10 {
+                stereo.clear();
+                for _ in 0..period {
+                    let n_hi = rng.next_f32() * 0.28;
+                    let n_lo = rng.next_f32() * 0.02;
+                    let (s0, s1) = if noisy_ch0 { (n_hi, n_lo) } else { (n_lo, n_hi) };
+                    stereo.push((s0 * 32768.0).clamp(-32768.0, 32767.0) as i16);
+                    stereo.push((s1 * 32768.0).clamp(-32768.0, 32767.0) as i16);
+                }
+                let mut tmp = Vec::new();
+                bf.process_interleaved_with_vad(&stereo, 2, Some(false), &mut tmp);
+            }
+
+            // Now directional speech arrives with the same asymmetric noise floor.
+            for blk in 0..blocks {
+                stereo.clear();
+                for j in 0..period {
+                    let i = blk * period + j;
+                    let sig = clean[32 + i];
+                    let n_hi = rng.next_f32() * 0.28;
+                    let n_lo = rng.next_f32() * 0.02;
+                    let (s0, s1) = if noisy_ch0 {
+                        (sig + n_hi, sig + n_lo)
+                    } else {
+                        (sig + n_lo, sig + n_hi)
+                    };
+                    let i0 = (s0 * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
+                    let i1 = (s1 * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
+                    stereo.push(i0);
+                    stereo.push(i1);
+                    out_avg.push(((i0 as i32 + i1 as i32) >> 1) as i16);
+                }
+                bf.process_interleaved_with_vad(&stereo, 2, Some(true), &mut out_bf);
+            }
+
+            let (w0, w1) = bf.last_channel_weights();
+            if noisy_ch0 {
+                assert!(
+                    w1 > w0 + 0.15,
+                    "noisy ch0 must yield higher weight for clean ch1 (got w0={w0:.3}, w1={w1:.3})"
+                );
+            } else {
+                assert!(
+                    w0 > w1 + 0.15,
+                    "noisy ch1 must yield higher weight for clean ch0 (got w0={w0:.3}, w1={w1:.3})"
+                );
+            }
+
+            let mut ref_dc = DcBlocker::new(rate as u32);
+            let clean_dc: Vec<f32> = clean.iter().map(|&x| ref_dc.step(x)).collect();
+            let eval_start = total / 2;
+            let eval_end = total - period;
+            let snr_of = |est: &[i16], ref_sig: &[f32]| -> f32 {
+                let mut sig_p = 0.0f64;
+                let mut err_p = 0.0f64;
+                for i in eval_start..eval_end {
+                    let r = ref_sig[32 + i] as f64;
+                    let e = est[i] as f64 / 32768.0 - r;
+                    sig_p += r * r;
+                    err_p += e * e;
+                }
+                10.0 * (sig_p / err_p.max(1e-12)).log10() as f32
+            };
+            let snr_bf = snr_of(&out_bf, &clean_dc);
+            let snr_avg = snr_of(&out_avg, &clean);
+            assert!(
+                snr_bf > snr_avg + 1.5,
+                "noisy_ch0={noisy_ch0}: SNR-weighted beamformer ({snr_bf:.2} dB) must beat naive 50/50 ({snr_avg:.2} dB)"
+            );
+        }
+    }
+
+    #[test]
+    fn vad_gate_prevents_directional_kitchen_noise_from_pulling_doa_during_pauses() {
+        let rate = 48_000usize;
+        let period = 960usize;
+        let clean = speech_like_signal(period * 40 + 64, rate as f32);
+        let mut bf = DualMicBeamformer::new(48_000);
+        let mut out = Vec::new();
+        let mut stereo = Vec::with_capacity(period * 2);
+
+        // 1. Acquire speaker DOA at lag = +12 during active speech.
+        let speaker_lag = 12i32;
+        for blk in 0..25 {
+            stereo.clear();
+            for j in 0..period {
+                let i = blk * period + j;
+                let s0 = clean[32 + i];
+                let s1 = clean[(32 + i as i32 - speaker_lag) as usize];
+                stereo.push((s0 * 24_000.0) as i16);
+                stereo.push((s1 * 24_000.0) as i16);
+            }
+            out.clear();
+            bf.process_interleaved(&stereo, 2, &mut out);
+        }
+        assert!(
+            (bf.last_lag_samples() - speaker_lag as f32).abs() <= 1.2,
+            "expected speaker DOA lock near +12, got {:.2}",
+            bf.last_lag_samples()
+        );
+        let locked_lag = bf.last_lag_samples();
+
+        // 2. During a speech pause with explicit VAD = Some(false), loud directional noise at
+        //    lag = -14 must NOT pull the beam steering.
+        let noise_lag = -14i32;
+        for blk in 0..20 {
+            stereo.clear();
+            for j in 0..period {
+                let i = blk * period + j;
+                let s0 = clean[32 + i];
+                let s1 = clean[(32 + i as i32 - noise_lag) as usize];
+                stereo.push((s0 * 24_000.0) as i16);
+                stereo.push((s1 * 24_000.0) as i16);
+            }
+            out.clear();
+            bf.process_interleaved_with_vad(&stereo, 2, Some(false), &mut out);
+        }
+        assert!(
+            (bf.last_lag_samples() - locked_lag).abs() < 0.01,
+            "explicit VAD pause must freeze DOA lag (was {locked_lag:.2}, now {:.2})",
+            bf.last_lag_samples()
+        );
+
+        // 3. With automatic built-in VAD (`process_interleaved`), directional broadband kitchen
+        //    hood/faucet noise at lag = -14 must also be rejected and keep DOA near +12.
+        let mut rng = Lcg(0xDEAD_BEEF_1234_5678);
+        let hood: Vec<f32> = (0..(period * 25 + 64))
+            .map(|i| {
+                let t = i as f32 / rate as f32;
+                let rumble = 0.25 * (2.0 * PI * 120.0 * t).sin()
+                    + 0.18 * (2.0 * PI * 180.0 * t).sin();
+                let hiss = rng.next_f32() * 0.08;
+                rumble + hiss
+            })
+            .collect();
+        for blk in 0..20 {
+            stereo.clear();
+            for j in 0..period {
+                let i = blk * period + j;
+                let s0 = hood[32 + i];
+                let s1 = hood[(32 + i as i32 - noise_lag) as usize];
+                stereo.push((s0 * 24_000.0).clamp(-32768.0, 32767.0) as i16);
+                stereo.push((s1 * 24_000.0).clamp(-32768.0, 32767.0) as i16);
+            }
+            out.clear();
+            bf.process_interleaved(&stereo, 2, &mut out);
+        }
+        assert!(
+            (bf.last_lag_samples() - locked_lag).abs() <= 0.5,
+            "directional kitchen hood noise must not pull DOA lag during pause (was {locked_lag:.2}, now {:.2})",
+            bf.last_lag_samples()
+        );
     }
 }
