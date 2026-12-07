@@ -247,11 +247,11 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
             client.call("qa.voice", step="start")
             full_snap = client.call("qa.wait_for", page="home", state="listening",
                                     voice_bar_height=0.0, settled=True, timeout_ms=3000)["snapshot"]
-            require_label("Stop")
+            require_label("Stop", "Button")
             if element("Current conversation", "Text") is not None:
                 raise AssertionError("Full Voice Display must remain text-free")
             grab(f"09-voice-stage-compact-{orientation}", annotate=False, expected_size=size)
-            tap("Stop")
+            tap("Stop", "Button")
             client.call("qa.wait_for", page="home", state="home", settled=True, timeout_ms=3000)
         finally:
             if client.call("qa.snapshot")["state"] != "home":
@@ -410,7 +410,7 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
                     client.call("qa.voice", step="finish")
 
             # Home tiles route active voice automatically to Full Voice Display (voice_bar_height == 0).
-            client.call("app.home")
+            client.call("app.open", app="clock")
             client.call("qa.wait_for", page="home", settled=True, timeout_ms=3000)
             client.call("qa.voice", step="start")
             try:
@@ -418,9 +418,9 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
                                          voice_bar_height=0.0, settled=True, timeout_ms=3000)["snapshot"]
                 if home_voice.get("voice_bar_height", -1) != 0:
                     raise AssertionError(f"Home active voice must use Full Voice Display, got {home_voice}")
-                require_label("Stop")
+                require_label("Stop", "Button")
                 grab(f"09-voice-home-fullscreen-{orientation}", annotate=False, expected_size=size)
-                tap("Stop")
+                tap("Stop", "Button")
                 client.call("qa.wait_for", page="home", state="home", settled=True, timeout_ms=3000)
             finally:
                 if client.call("qa.snapshot")["state"] != "home":

@@ -3632,15 +3632,20 @@ def run_workflows(
                             client.call("display.orientation_set", mode=orientation)
                             client.call("qa.wait_for", portrait=orientation == "portrait", settled=True, timeout_ms=4000)
                             reset_clock()
-                            zero_snap = client.call("qa.wait_for", page="home", timer_count=0,
-                                                    active_timer_glance_visible=False, timeout_ms=3000)["snapshot"]
+                            client.call("qa.act", action="standby", standby=False)
+                            zero_snap = client.call("qa.wait_for", page="home", standby=False, timer_count=0,
+                                                    active_timer_glance_visible=False, settled=True, timeout_ms=3000)["snapshot"]
                             t1 = client.call("timer.set", label="Pasta", duration_secs=462)["timer"]["id"]
                             t_ids.append(t1)
-                            one_clock = client.call("qa.wait_for", page="home", timer_count=1,
-                                                    timeout_ms=3000)["snapshot"]
-                            home_timer_visible = any(
-                                e.get("label") == "Pasta" for e in client.call("qa.ui_tree")["elements"]
-                            )
+                            one_clock = client.call("qa.wait_for", page="home", standby=False, timer_count=1,
+                                                    settled=True, timeout_ms=3000)["snapshot"]
+                            home_timer_visible = False
+                            deadline_home_timer = time.monotonic() + 1.5
+                            while time.monotonic() < deadline_home_timer:
+                                if any(e.get("label") == "Pasta" for e in client.call("qa.ui_tree")["elements"]):
+                                    home_timer_visible = True
+                                    break
+                                time.sleep(0.06)
                             client.call("app.open", app="apps")
                             one_sub = client.call("qa.wait_for", page="apps",
                                                   active_timer_glance_visible=True, timeout_ms=3000)["snapshot"]
@@ -3710,6 +3715,7 @@ def run_workflows(
                                 and on_saver["screensaver_active"] is True
                                 and saver_timer_ok,
                                 f"1={one_clock.get('active_timer_glance_text')!r} "
+                                f"home_timer={home_timer_visible} "
                                 f"3={multi_sub.get('active_timer_glance_text')!r} "
                                 f"urgent={multi_sub.get('active_timer_glance_urgent')} "
                                 f"no_hdr_overlap={no_hdr_overlap} saver_timer={saver_timer_ok}",
