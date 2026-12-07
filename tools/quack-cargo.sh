@@ -28,7 +28,7 @@ SCCACHE_CACHE=${QUACK_SCCACHE_CACHE:-"$HOME/.cache/quack-sccache"}
 WEBRTC_CACHE=${QUACK_WEBRTC_CACHE:-"$HOME/.cache/quack-webrtc-aarch64"}
 BIN_CACHE=${QUACK_BIN_CACHE:-"$HOME/.cache/quack-bin"}
 if [[ "$CONTAINER_RT" == "container" ]]; then
-    BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
+    BUILD_JOBS=${CARGO_BUILD_JOBS:-1}
     NO_SCCACHE=${QUACK_NO_SCCACHE:-1}
 else
     BUILD_JOBS=${CARGO_BUILD_JOBS:-8}
@@ -55,7 +55,7 @@ Environment:
   QUACK_SCCACHE_CACHE     Docker sccache dir (default: ~/.cache/quack-sccache)
   QUACK_WEBRTC_CACHE      Docker WebRTC AEC3 cache (default: ~/.cache/quack-webrtc-aarch64)
   QUACK_BIN_CACHE         Host binary export dir for Apple container (default: ~/.cache/quack-bin)
-  CARGO_BUILD_JOBS        Parallel rustc jobs (default: 8 on Docker, 2 on Apple container)
+  CARGO_BUILD_JOBS        Parallel rustc jobs (default: 8 on Docker, 1 on Apple container)
   QUACK_NO_SCCACHE=1      Disable sccache wrapper (default 1 on Apple container, 0 on Docker)
   QUACK_CARGO_WORK_RO=0   Mount /work read-write (e.g. for cargo update/lockfile)
 EOF
@@ -143,7 +143,7 @@ run_in_builder() {
     if [[ "${QUACK_CARGO_MOUNT_SECRETS:-0}" == "1" && -f "$HOME/.config/quack/secrets.env" ]]; then
         rt_args+=(-v "$HOME/.config/quack/secrets.env:/root/.config/quack/secrets.env:ro")
     fi
-    for _var in QUACK_0DB_QA QUACK_VOICE_LIVE_EVAL QUACK_VOICE_V2_MANIFEST QUACK_VOICE_V2_OUT QUACK_VOICE_V2_CONCURRENCY QUACK_VOICE_MODEL QUACK_VOICE_NAME; do
+    for _var in QUACK_0DB_QA QUACK_VOICE_LIVE_EVAL QUACK_VOICE_V2_MANIFEST QUACK_VOICE_V2_OUT QUACK_VOICE_V2_CONCURRENCY QUACK_VOICE_MODEL QUACK_VOICE_NAME QUACK_UI_QA_DIR QUACK_UI_QA_OUT QUACK_PORTRAIT_QA_DIR; do
         if [[ -n "${!_var:-}" ]]; then
             extra_env+=(-e "${_var}=${!_var}")
         fi
@@ -167,6 +167,8 @@ run_in_builder() {
     local payload
     payload=$(cat <<EOF
 set -euo pipefail
+export QUACK_UI_QA_DIR="\${QUACK_UI_QA_DIR:-/target/quack-ui-qa}"
+export QUACK_PORTRAIT_QA_DIR="\${QUACK_PORTRAIT_QA_DIR:-/target/quack-ui-qa}"
 if [[ "\${QUACK_NO_SCCACHE:-0}" != 1 ]] && command -v sccache >/dev/null; then
     export RUSTC_WRAPPER=sccache
 fi
@@ -392,8 +394,15 @@ exec cargo "$@"
 ' "$@"
         ;;
     exec)
-        (( $# >= 1 )) || { usage >&2; exit 2; }
+        if (( $# != 1 )); then
+            printf 'Error: quack-cargo.sh exec requires exactly 1 single-quoted shell string argument (got %d). Example: ./tools/quack-cargo.sh exec '\''<cmd>'\''\n' "$#" >&2
+            exit 2
+        fi
         run_in_builder '
+if [[ "${QUACK_CONTAINER_RT:-}" == container ]]; then
+    source /work/tools/lib/container-runtime.sh
+    quack_ensure_apple_target_headroom debug
+fi
 if command -v mold >/dev/null; then
     export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=mold"
 elif command -v ld.lld >/dev/null; then

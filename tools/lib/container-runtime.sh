@@ -119,8 +119,11 @@ quack_prune_target_debug() {
         rm -rf /target/debug
     else
         rm -rf /target/debug/build/quack-* /target/debug/build/quack_* \
+            /target/debug/build/quack*/*/out \
             /target/debug/incremental /target/debug/deps/libquack* \
-            /target/debug/deps/quack* /target/debug/quack /target/debug/quackctl
+            /target/debug/deps/quack* /target/debug/deps/quack_* \
+            /target/debug/quack /target/debug/quackctl \
+            /target/release-canary /target/quack-ui-qa
     fi
 }
 
