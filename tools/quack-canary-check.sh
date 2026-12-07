@@ -116,4 +116,27 @@ if echo "$logs" | grep -q "ha-auth.json: Permission denied (os error 13)"; then
   exit 1
 fi
 echo "  journal audio_started + HA permissions: clean"
+
+pack_dir="/usr/share/quack/wakewords/whisper-wake"
+if [ ! -f "$pack_dir/tiny-encoder.int8.onnx" ] || [ ! -s "$pack_dir/presets/hey_quack.qwake" ] || [ ! -s "$pack_dir/neg_bank.qnb1" ]; then
+  echo "FAIL: WhisperWake pack missing or incomplete under $pack_dir" >&2
+  exit 1
+fi
+if ! (cd "$pack_dir" && sha256sum -c SHA256SUMS >/dev/null 2>&1); then
+  echo "FAIL: WhisperWake pack SHA256SUMS verification failed under $pack_dir" >&2
+  exit 1
+fi
+if echo "$logs" | grep -q "wake slot hey_quack (open_vocab ZIPA"; then
+  echo "FAIL: hey_quack fell back to legacy open_vocab ZIPA for invocation $inv_id" >&2
+  exit 1
+fi
+if echo "$logs" | grep -q "neural wake pack unavailable"; then
+  echo "FAIL: neural wake pack unavailable fallback logged for invocation $inv_id" >&2
+  exit 1
+fi
+if ! echo "$logs" | grep -q "target=wakeword::whisper_wake"; then
+  echo "FAIL: WhisperWake engine did not load for invocation $inv_id" >&2
+  exit 1
+fi
+echo "  wake engine: WhisperWake active (pack SHA256SUMS ok, zero ZIPA fallback)"
 REMOTE
