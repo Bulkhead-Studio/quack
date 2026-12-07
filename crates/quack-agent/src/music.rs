@@ -5926,8 +5926,9 @@ mod tests {
         ));
 
         // Unlinked explicit provider must never poison personal_lease against subsequent implicit playback.
-        config.sources[0].enabled = true;
-        let svc_unlinked_sp = MusicService::from_config(&config, dir.path()).unwrap();
+        let mut cfg_unlinked_sp = config.clone();
+        cfg_unlinked_sp.sources[0].enabled = true;
+        let svc_unlinked_sp = MusicService::from_config(&cfg_unlinked_sp, dir.path()).unwrap();
         assert_eq!(
             svc_unlinked_sp.resolve_target(Some("spotify"), None).unwrap().0.kind(),
             MusicProviderKind::Spotify

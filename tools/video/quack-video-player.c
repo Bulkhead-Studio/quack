@@ -1768,6 +1768,10 @@ static int decode_audio(void) {
     size_t end = strcspn(url, "\n");
     if (url[end] != '\n') return 1;
     url[end] = '\0';
+    for (size_t i = 0; i < end; i++) {
+        unsigned char c = (unsigned char)url[i];
+        if (c < 0x20 || c == 0x7f) return 1;
+    }
     if (strncmp(url, "https://", 8) != 0 && strncmp(url, "http://", 7) != 0) return 1;
 
     mpv_handle *mpv = mpv_create();

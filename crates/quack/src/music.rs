@@ -1078,9 +1078,22 @@ impl NativeAudioPlayer {
                         let sibling = exe.with_file_name("quack-video-player");
                         sibling.is_file().then_some(sibling)
                     })
+                    .or_else(|| {
+                        [
+                            "/opt/quack/quack-video-player",
+                            "/usr/local/bin/quack-video-player",
+                            "/usr/bin/quack-video-player",
+                        ]
+                        .into_iter()
+                        .map(PathBuf::from)
+                        .find(|path| path.is_file())
+                    })
                     .unwrap_or_else(|| PathBuf::from("/opt/quack/quack-video-player"));
                 let mut command = Command::new(bin);
                 crate::airplay::apply_safe_subprocess_env(&mut command, &[]);
+                if let Some(ld) = std::env::var_os("LD_LIBRARY_PATH") {
+                    command.env("LD_LIBRARY_PATH", ld);
+                }
                 command.arg("--decode-audio");
                 command
             }
