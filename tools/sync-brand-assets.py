@@ -2,6 +2,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Andrea Mattera
 # SPDX-FileCopyrightText: 2026 Guy Dahan
+# /// script
+# requires-python = ">=3.11,<3.13"
+# dependencies = ["numpy", "pillow==10.2.0"]
+# ///
 """Deterministic single-source-of-truth generator for Project Quack brand assets.
 
 Reads `brand/tokens.json` and emits all canonical and derived brand artifacts across:
@@ -12,7 +16,9 @@ Reads `brand/tokens.json` and emits all canonical and derived brand artifacts ac
     `favicon.ico`, `apple-touch-icon.png`, `icon-192.png`, `icon-512.png`)
   - `ios/QuackCompanion/Resources/Assets.xcassets/AppIcon.appiconset/`
 
-Uses only Python stdlib + Pillow + NumPy (zero Inkscape/rsvg-convert dependency).
+Pillow 10.2 matches the committed image encodings and publishes wheels through Python 3.12.
+The banner uses Raqm text shaping. On macOS, install FriBidi and expose
+`$(brew --prefix fribidi)/lib` on DYLD_FALLBACK_LIBRARY_PATH for the Pillow wheel.
 Pass `--check` in CI or pre-commit to fail if any generated asset has drifted.
 """
 

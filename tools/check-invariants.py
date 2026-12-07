@@ -940,7 +940,46 @@ def check_brand_token_parity_and_pure_mark(root: pathlib.Path) -> list[str]:
     return errs
 
 
+def check_slint_words_nonempty_defaults(root: pathlib.Path) -> list[str]:
+    ui = pathlib.Path("crates/spike-ui/ui")
+    types = ui / "design/companion-types.slint"
+    component = ui / "companion.slint"
+    ident = r"[\w-]+"
+    string = r'"(?:\\.|[^"\\])*"'
+    # Match whole literals so braces, commas and apparent fields inside copy are inert.
+    body = rf'((?:{string}|[^{{}}"])*)'
+    blocks = []
+    for path, pattern in [
+        (types, r"\bexport\s+struct\s+Words\s*\{"),
+        (component, r"\bin\s+property\s*<\s*Words\s*>\s+t\s*:\s*\{"),
+    ]:
+        if not (root / path).is_file():
+            return [f"{path}: missing Slint source for Words defaults"]
+        source = _strip_rust_comments((root / path).read_text(encoding="utf-8"))
+        match = re.search(pattern + body + r"\}", source)
+        if not match:
+            return [f"{path}: cannot find Words declaration or default initializer"]
+        blocks.append(match[1])
+
+    fields = re.findall(rf"(?:^|,)\s*({ident})\s*:\s*string\b", blocks[0])
+    if not fields:
+        return [f"{types}: Words declares no string fields"]
+    defaults = {}
+    for entry in re.finditer(rf"({ident})\s*:\s*({string})|{string}", blocks[1]):
+        if entry[1]:
+            defaults[entry[1].replace("_", "-")] = entry[2][1:-1]
+    errors = []
+    for field in fields:
+        key = field.replace("_", "-")
+        if key not in defaults:
+            errors.append(f"{component}: missing string default for Words.{key} in t")
+        elif not re.sub(r"\\[nrt]", " ", defaults[key]).strip():
+            errors.append(f"{component}: empty default for Words.{key} in t")
+    return errors
+
+
 CHECKS: list[tuple[str, Callable[[pathlib.Path], list[str]]]] = [
+    ("slint_words_nonempty_defaults", check_slint_words_nonempty_defaults),
     ("no_swallowed_invoke_sync", check_no_swallowed_invoke_sync),
     ("no_danger_accept_invalid_certs", check_no_danger_accept_invalid_certs),
     ("guarded_image_decode", check_guarded_image_decode),
@@ -1290,6 +1329,23 @@ def run_self_test() -> int:
         ))
 
     failed = 0
+    for value, diagnostic in [
+        ('talk: "false-wake: done"', "missing"),
+        ('false-wake: ""', "empty"),
+        ('false-wake: "   "', "empty"),
+        ('false-wake: "False wake"', None),
+    ]:
+        with tempfile.TemporaryDirectory(prefix="inv-words-") as td:
+            root = pathlib.Path(td)
+            ui = root / "crates/spike-ui/ui"
+            _write_file(ui / "design/companion-types.slint", "export struct Words { false_wake: string, }")
+            _write_file(ui / "companion.slint", f'in property <Words> t: {{ /* false-wake: "ignored" */ {value} }};')
+            errors = check_slint_words_nonempty_defaults(root)
+            if (diagnostic is None and errors) or (diagnostic and not any(
+                "false-wake" in err and diagnostic in err for err in errors
+            )):
+                print(f"self-test FAIL: Words default {value!r}: {errors!r}", file=sys.stderr)
+                failed += 1
     with tempfile.TemporaryDirectory(prefix="inv-quoted-radius-") as td:
         root = pathlib.Path(td)
         _write_file(root / "crates/spike-ui/ui/test.slint",
@@ -1311,7 +1367,7 @@ def run_self_test() -> int:
                 failed += 1
     if failed:
         return 1
-    print(f"check-invariants self-test: ok ({len(cases)}/{len(cases)} negative controls caught, quoted radius accepted)")
+    print(f"check-invariants self-test: ok ({len(cases)+3}/{len(cases)+3} negative controls caught, quoted radius and Words default accepted)")
     return 0
 
 

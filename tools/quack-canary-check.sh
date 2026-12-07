@@ -74,9 +74,9 @@ if [ "$EXPECT_WEB" = "1" ]; then
 fi
 
 for bin in /opt/quack/quack /opt/quack/quackctl /opt/quack/quack-video-player; do
-  if ldd "$bin" | grep -q "not found"; then
-    echo "FAIL: missing shared lib in $bin" >&2
-    ldd "$bin" | grep "not found" >&2
+  [ -x "$bin" ] || { echo "FAIL: missing or non-executable $bin" >&2; exit 1; }
+  if ! ldd_out="$(ldd "$bin" 2>&1)" || [[ "$ldd_out" == *"not found"* ]]; then
+    echo "FAIL: dynamic link check failed for $bin: $ldd_out" >&2
     exit 1
   fi
 done
@@ -107,11 +107,11 @@ fi
 inv_id="$(systemctl show -p InvocationID --value quack.service)"
 [ -n "$inv_id" ] || { echo "FAIL: empty InvocationID for quack.service" >&2; exit 1; }
 logs="$(journalctl -u quack.service _SYSTEMD_INVOCATION_ID="$inv_id" --no-pager)"
-echo "$logs" | grep -q "event=audio_started" || {
+grep -qw "event=audio_started" <<<"$logs" || {
   echo "FAIL: missing event=audio_started for invocation $inv_id" >&2
   exit 1
 }
-if echo "$logs" | grep -q "ha-auth.json: Permission denied (os error 13)"; then
+if grep -Fq "ha-auth.json: Permission denied (os error 13)" <<<"$logs"; then
   echo "FAIL: HA lock Permission denied logged for invocation $inv_id" >&2
   exit 1
 fi
@@ -126,17 +126,31 @@ if ! (cd "$pack_dir" && sha256sum -c SHA256SUMS >/dev/null 2>&1); then
   echo "FAIL: WhisperWake pack SHA256SUMS verification failed under $pack_dir" >&2
   exit 1
 fi
-if echo "$logs" | grep -q "wake slot hey_quack (open_vocab ZIPA"; then
+if grep -Fq "wake slot hey_quack (open_vocab ZIPA" <<<"$logs"; then
   echo "FAIL: hey_quack fell back to legacy open_vocab ZIPA for invocation $inv_id" >&2
   exit 1
 fi
-if echo "$logs" | grep -q "neural wake pack unavailable"; then
+if grep -Fq "neural wake pack unavailable" <<<"$logs"; then
   echo "FAIL: neural wake pack unavailable fallback logged for invocation $inv_id" >&2
   exit 1
 fi
-if ! echo "$logs" | grep -q "target=wakeword::whisper_wake"; then
-  echo "FAIL: WhisperWake engine did not load for invocation $inv_id" >&2
+if ! grep -Eq ' level=info .*wake slot hey_quack \(whisper_wake ' <<<"$logs" ||
+   ! grep -Eq ' level=info .*event=wake_manager_started([[:space:]]|$)' <<<"$logs"; then
+  echo "FAIL: missing loaded hey_quack WhisperWake slot or wake manager start in invocation $inv_id" >&2
   exit 1
 fi
 echo "  wake engine: WhisperWake active (pack SHA256SUMS ok, zero ZIPA fallback)"
+
+packs=/var/lib/quack/packs
+if ! python3 -c 'import json, sys; sys.exit(json.load(open(sys.argv[1]))["version"] != "v3.0")' \
+    "$packs/.stock-packs-sync.json"; then
+  echo "FAIL: missing or invalid v3.0 stock Sound Packs stamp under $packs" >&2
+  exit 1
+fi
+if ! /opt/quack/quackctl packs status --packs-dir "$packs" --json |
+    python3 -c 'import json, sys; s = json.load(sys.stdin); sys.exit(s.get("synced") is not True or s.get("expected_version") != "v3.0")'; then
+  echo "FAIL: stock Sound Packs must report synced=true and expected_version=v3.0" >&2
+  exit 1
+fi
+echo "  stock Sound Packs: synced v3.0"
 REMOTE

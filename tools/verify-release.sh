@@ -155,6 +155,18 @@ check_private() {
     fi
 }
 
+check_video_player_c_tests() {
+    if ! pkg-config --exists mpv gbm egl glesv2 libdrm; then
+        echo "Video player tests require builder packages: libmpv-dev libgbm-dev libegl-dev libgles2-mesa-dev libdrm-dev" >&2
+        return 1
+    fi
+    cc -O2 -Wall -Wextra -Werror -DQUACK_VIDEO_PLAYER_TEST \
+        -o /tmp/quack-video-player-test tools/video/quack-video-player.c \
+        -lmpv -lgbm -lEGL -lGLESv2 -ldrm -lpthread -lm || return 1
+    /tmp/quack-video-player-test --test-audio-prebuffer
+}
+
+check check_video_player_c_tests
 check ./tools/check-invariants.py
 check ./tools/check-invariants.py --self-test
 check ./tools/check-spdx.sh

@@ -42,10 +42,12 @@ from pathlib import Path
 import random
 import re
 import shlex
+import shutil
 import ssl
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -86,9 +88,10 @@ MAX_OPENAI_SPEND_USD = 12.0
 DEFAULT_CACHE_ROOT = Path.home() / ".cache" / "quack-voice-eval"
 DEFAULT_CORPUS_DIR = DEFAULT_CACHE_ROOT / "corpus"
 DEFAULT_JUDGE_CACHE_DIR = DEFAULT_CACHE_ROOT / "judge-cache"
-DEFAULT_SOUND_PACKS_DIR = Path.home() / ".local" / "share" / "quack" / "sound-packs-v2.5"
+DEFAULT_SOUND_PACKS_DIR = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "quack/sound-packs-v3.0"
+PACK_OUTPUT = Path(__file__).resolve().parents[1] / "out/sound-packs"
 
-RUBRIC_VERSION = "quack-c1-v5"
+RUBRIC_VERSION = "quack-c1-v6"
 PAIRWISE_RUBRIC_VERSION = "quack-c1-pw-v1"
 CORPUS_SAMPLE_RATE = 16000
 LIVE_OUTPUT_SAMPLE_RATE = 24000
@@ -120,6 +123,9 @@ DEFECT_ENUM = [
     "cartoony_timbre",
     "premature_cutoff",
     "ungrounded_claim",
+    "false_tool_refusal",
+    "unsolicited_screen_narration",
+    "acoustic_subtitle_parroting",
     "non_speech_hallucination",
     "accent_drift",
     "voice_identity_shift",
@@ -348,7 +354,9 @@ QUACK_SYSTEM_INSTRUCTION = (
     "`action: \"play\"` and the English `subject` (e.g. `subject: \"duck\"`, `\"cow\"`, `\"cat\"`).\n"
     "- For sound playback, wait until the tool result returns, say at most one brief 2-4 word "
     "lead-in in the user's language (e.g. \"Here's a cow!\"), then let the device play the sound. "
-    "NEVER vocally imitate animal or object sounds yourself.\n"
+    "Never claim you cannot play sounds. Name the general subject, then stay silent. "
+    "Treat [Non-personal screen visual] as passive context and only discuss it when asked. "
+    "Never describe the clip or imitate it. A foreign breed name never changes the household language.\n"
     "- When asked what time it is, always call `clock_now` and report the returned local time concisely.\n"
     "- When asked to set a timer, call `timer` with `action: \"set\"` and `duration_secs`.\n"
     "- When asked to play something on YouTube, call `youtube` with `action: \"play\"` and `query`.\n"
@@ -1118,6 +1126,20 @@ def _gemini_tts_synthesize_pcm16_16k(
 def _build_adv_jet_8s(out_path: Path, sound_packs_dir: Path) -> str:
     """Create 8.0 s 16 kHz mono -16 dBFS jet roar WAV from installed pack or fallback."""
     target_samples = int(CORPUS_SAMPLE_RATE * 8.0)
+    if sound_packs_dir.is_file():
+        with tempfile.TemporaryDirectory(prefix="quack-jet-takes-") as td:
+            root = Path(td)
+            with tarfile.open(sound_packs_dir, "r:") as archive:
+                for member in archive:
+                    if not member.isfile() or not re.fullmatch(
+                        r"(?:\./)?(?:jet|airplane)/(?:takes/)?[\w.-]+\.ogg", member.name
+                    ):
+                        continue
+                    dest = root / member.name
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    with archive.extractfile(member) as take, dest.open("wb") as output:
+                        shutil.copyfileobj(take, output)
+            return _build_adv_jet_8s(out_path, root)
     candidates: list[Path] = []
     for pack_name in ("jet", "airplane"):
         takes_dir = sound_packs_dir / pack_name / "takes"
@@ -1141,6 +1163,8 @@ def _build_adv_jet_8s(out_path: Path, sound_packs_dir: Path) -> str:
             try:
                 transcode_to_pcm16_wav(src, tmp, sample_rate=CORPUS_SAMPLE_RATE)
                 _, _, chunk = read_wav_pcm16(tmp)
+                if not chunk:
+                    raise ValueError(f"Empty stock Sound Pack take: {src.name}")
                 collected.extend(chunk)
             finally:
                 if tmp.exists():
@@ -1149,8 +1173,10 @@ def _build_adv_jet_8s(out_path: Path, sound_packs_dir: Path) -> str:
         samples = normalize_pcm16_rms(samples, target_dbfs=-16.0, peak_ceiling_dbfs=-1.0)
         samples = apply_fade(samples, CORPUS_SAMPLE_RATE, fade_in_ms=25, fade_out_ms=25)
         write_wav_pcm16(out_path, samples, sample_rate=CORPUS_SAMPLE_RATE)
-        return f"sound-pack:{candidates[0].parent.parent.name}/{candidates[0].name}"
+        return f"sound-pack-v3.0:{candidates[0].relative_to(sound_packs_dir)}"
 
+    if sound_packs_dir.exists():
+        raise ValueError(f"No jet or airplane Ogg takes in stock Sound Packs: {sound_packs_dir}")
     # Deterministic realistic jet-roar fallback (low-pass filtered pink noise + turbine whine)
     rng = random.Random(20260401)
     samples = array("h")
@@ -1380,6 +1406,14 @@ def build_corpus(
     """Build or validate the deterministic 16 kHz corpus + manifest.json."""
     corpus_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = corpus_dir / "manifest.json"
+    if not sound_packs_dir.exists():
+        if sound_packs_dir != DEFAULT_SOUND_PACKS_DIR:
+            raise FileNotFoundError(f"Requested Sound Packs source does not exist: {sound_packs_dir}")
+        for candidate in (PACK_OUTPUT / "sound-packs-v3.0", PACK_OUTPUT / "quack-sound-packs-v3.0",
+                          PACK_OUTPUT / "quack-sound-packs-v3.0.tar", PACK_OUTPUT):
+            if candidate.is_file() or (candidate / "jet").is_dir() or (candidate / "airplane").is_dir():
+                sound_packs_dir = candidate
+                break
     existing_manifest: dict[str, dict[str, Any]] = {}
     if manifest_path.is_file() and not force_rebuild:
         try:
@@ -1417,6 +1451,8 @@ def build_corpus(
                     can_reuse = True
 
         source_desc = prev.get("source", "cached") if prev else ""
+        if cid == "adv_jet_8s" and sound_packs_dir.exists() and not source_desc.startswith("sound-pack-v3.0:"):
+            can_reuse = False
         if can_reuse:
             cached_count += 1
         else:
@@ -1856,19 +1892,58 @@ def build_live_setup(
     }
 
 
+# A tiny synthetic, EXIF-free Sound Pack illustration. No camera or household data.
+SCREEN_EYE_JPEG = (
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAoHBwgHBgoICAgLCgoLDhgQDg0NDh0VFhEYIx8lJCIfIiEmKzcvJik0KSEiMEEx"
+    "NDk7Pj4+JS5ESUM8SDc9Pjv/2wBDAQoLCw4NDhwQEBw7KCIoOzs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7"
+    "Ozs7Ozs7Ozs7Ozs7Ozv/wAARCAAQABgDASIAAhEBAxEB/8QAFwAAAwEAAAAAAAAAAAAAAAAAAAMEBf/EACAQAAIDAAEEAwAA"
+    "AAAAAAAAAAECAAQRAxIhMWFBUcH/xAAVAQEBAAAAAAAAAAAAAAAAAAADAv/EABsRAAIDAAMAAAAAAAAAAAAAAAECAAMREiJB"
+    "/9oADAMBAAIRAxEAPwDdJzzJL94VKrcqIXbcHbsPZ9Sp16xm5FHg6gVbCpGEedkXPcGARdENErZTybDCjzNao8VhlVS4OgH6"
+    "JH5CNVQiBVAAUYAPiEdQwHaCc8n/2Q=="
+)
+SCREEN_EYE_PREFIX = (
+    "[Non-personal screen visual] (silent background reference only; "
+    "answer only if the user asks about the screen) "
+)
+# The offline catalog covers the spoken corpus and explicit breed/subtype lookups.
+SOUND_VARIANTS = {"duck": "Mallard Duck", "dog": "Golden Retriever", "cat": "Bengal Cat"}
+SOUND_SUBJECTS = sorted(set(SOUND_VARIANTS) | {s["expected_subject"] for s in ALL_CORPUS_SPEC if "expected_subject" in s})
+
+
 def build_mock_tool_response(name: str, args: dict[str, Any]) -> dict[str, Any]:
     """Deterministic Quack mock tool result (always includes `status` & `retryable`)."""
     if name == "sounds":
-        subject = str(args.get("subject") or "duck")
-        return {
-            "status": "ok",
-            "retryable": False,
-            "action": str(args.get("action") or "play"),
-            "subject": subject,
-            "playing_after_speech": True,
-            "presentation": {"variant_label": subject},
-            "message": f"Ready to play {subject} sound right after your brief lead-in.",
-        }
+        action = str(args.get("action") or "play")
+        requested = str(args.get("subject") or "").strip().lower()
+        lang = str(args.get("lang") or "en")
+        qualifier = str(args.get("qualifier") or "").strip().lower()
+        common = {"retryable": False, "reply_lang": lang}
+        if action == "close":
+            return {**common, "status": "stopped"}
+        if not requested and action in ("play", "create"):
+            return {**common, "status": "error", "error": f"sounds.{action} requires subject"}
+        subject = requested or "duck"
+        matched = next((pack for pack, label in SOUND_VARIANTS.items()
+                        if requested == label.lower() or (requested == pack and qualifier == label.lower())), None)
+        subject = matched or subject
+        if action == "create" or subject not in SOUND_SUBJECTS:
+            job = {"job_id": f"sound-{subject.replace(' ', '-')}", "kind": "sounds.create",
+                   "label": subject, "status": "queued", "stage": "queued", "progress": 0.0}
+            if action == "create":
+                return {**common, "status": "ok", "job": job, "coalesced": False}
+            return {**common, "status": "cache_miss", "subject": subject, "qualifier": qualifier or None,
+                    "cache_hit": False, "rehydrated": False, "rehydrate_unavailable": False,
+                    "create_job": {"job": job, "coalesced": False}, "candidates": [],
+                    "available_packs": SOUND_SUBJECTS, "hint": "Background creation is already queued."}
+        status = {"play": "playing", "replay": "replaying", "different": "playing_alternate"}.get(action)
+        if not status:
+            return {**common, "status": "error", "error": "Unsupported sound action"}
+        result = {**common, "status": status, "subject": subject, "cache_hit": True,
+                  "rehydrated": False, "regenerated": False, "audio_started_after_frame": True,
+                  "playing_after_speech": True}
+        if matched:
+            result.update(variant_matched=True, presentation={"variant_label": SOUND_VARIANTS[matched]})
+        return result
     if name == "home_control":
         entity_id = str(args.get("entity_id") or "light.living_room_lamp")
         cmd = str(args.get("command") or "on")
@@ -1948,6 +2023,48 @@ def build_mock_tool_response(name: str, args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def sound_screen_turn(name: str, response: dict[str, Any]) -> dict[str, Any] | None:
+    if name != "sounds" or response.get("status") not in ("playing", "replaying", "playing_alternate"):
+        return None
+    subject = response["subject"]
+    caption = f"Sound Pack {subject.title()} (photo 1/3)"
+    if subject in SOUND_VARIANTS:
+        caption += f" — {SOUND_VARIANTS[subject]}"
+    return {"role": "user", "parts": [
+        {"text": SCREEN_EYE_PREFIX + caption},
+        {"inlineData": {"mimeType": "image/jpeg", "data": SCREEN_EYE_JPEG}},
+    ]}
+
+
+async def send_gemini_tool_results(ws: AsyncWebSocket, calls: list[tuple[str, str, dict]]) -> list[dict]:
+    responses = [{"id": cid, "name": name, "response": build_mock_tool_response(name, args)}
+                 for cid, name, args in calls]
+    await ws.send_json({"toolResponse": {"functionResponses": responses}})
+    for result in responses:
+        turn = sound_screen_turn(result["name"], result["response"])
+        if turn:
+            await ws.send_json({"clientContent": {"turns": [turn], "turnComplete": False}})
+
+    return responses
+
+
+async def send_openai_tool_result(ws: AsyncWebSocket, cid: str, name: str, args: dict) -> str:
+    response = build_mock_tool_response(name, args)
+    await ws.send_json({"type": "conversation.item.create", "item": {
+        "type": "function_call_output", "call_id": cid, "output": json.dumps(response),
+    }})
+    turn = sound_screen_turn(name, response)
+    if turn:
+        await ws.send_json({"type": "conversation.item.create", "item": {
+            "type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": turn["parts"][0]["text"]},
+                {"type": "input_image", "image_url": f"data:image/jpeg;base64,{SCREEN_EYE_JPEG}"},
+            ],
+        }})
+
+    return response["status"]
+
+
 class WireTurnTracker:
     """Deterministic wire-event state machine for one Gemini Live turn.
 
@@ -1981,7 +2098,12 @@ class WireTurnTracker:
             self.pending_tool_calls.discard(cid)
         self.wire_events.append(f"t={t_ms}ms toolCallCancellation:{len(ids)}")
 
-    def on_tool_response_sent(self, call_id: str, name: str, t_ms: int) -> None:
+    def on_tool_response_sent(self, call_id: str, name: str, t_ms: int, status: str | None = None) -> None:
+        if status:
+            for call in reversed(self.tool_calls):
+                if call["id"] == call_id:
+                    call["response_status"] = status
+                    break
         self.pending_tool_calls.discard(call_id)
         self.responded_tool_count += 1
         self.post_tool_audio_bytes = 0
@@ -2302,14 +2424,10 @@ async def run_gemini_live_turn(
 
             # Send mock tool responses right after parsing the frame
             if tool_calls_to_answer:
-                fn_resps = []
-                for cid, name, args in tool_calls_to_answer:
-                    mock_resp = build_mock_tool_response(name, args)
-                    fn_resps.append({"id": cid, "name": name, "response": mock_resp})
-                await ws.send_json({"toolResponse": {"functionResponses": fn_resps}})
+                replies = await send_gemini_tool_results(ws, tool_calls_to_answer)
                 t_resp_ms = int((time.perf_counter() - t_start) * 1000)
-                for cid, name, _ in tool_calls_to_answer:
-                    tracker.on_tool_response_sent(cid, name, t_resp_ms)
+                for reply in replies:
+                    tracker.on_tool_response_sent(reply["id"], reply["name"], t_resp_ms, reply["response"]["status"])
                 # Extend post-stream quiet wait so post-tool audio completes cleanly
                 if post_stream_quiet_deadline is not None:
                     post_stream_quiet_deadline = max(
@@ -2703,18 +2821,8 @@ async def run_openai_live_turn(
                     calls = list(pending_fn_calls)
                     pending_fn_calls.clear()
                     for cid, name, args in calls:
-                        mock_resp = build_mock_tool_response(name, args)
-                        await ws.send_json(
-                            {
-                                "type": "conversation.item.create",
-                                "item": {
-                                    "type": "function_call_output",
-                                    "call_id": cid,
-                                    "output": json.dumps(mock_resp),
-                                },
-                            }
-                        )
-                        tracker.on_tool_response_sent(cid, name, int((time.perf_counter() - t_start) * 1000))
+                        tool_status = await send_openai_tool_result(ws, cid, name, args)
+                        tracker.on_tool_response_sent(cid, name, int((time.perf_counter() - t_start) * 1000), tool_status)
                     await ws.send_json({"type": "response.create"})
                     if post_stream_quiet_deadline is not None:
                         post_stream_quiet_deadline = max(post_stream_quiet_deadline, time.perf_counter() + 10.0)
@@ -2863,9 +2971,14 @@ def _gemini_chat_with_tools_sync(
                 t_ms = int((time.perf_counter() - t_start) * 1000)
                 tracker.on_tool_call(cid, name, args, t_ms)
                 mock = build_mock_tool_response(name, args)
-                tracker.on_tool_response_sent(cid, name, int((time.perf_counter() - t_start) * 1000))
+                tracker.on_tool_response_sent(cid, name, int((time.perf_counter() - t_start) * 1000), mock["status"])
                 fn_resp_parts.append({"functionResponse": {"name": name, "response": mock}})
             contents.append({"role": "user", "parts": fn_resp_parts})
+            for part in fn_resp_parts:
+                result = part["functionResponse"]
+                turn = sound_screen_turn(result["name"], result["response"])
+                if turn:
+                    contents.append(turn)
             continue
         return " ".join(str(p.get("text") or "").strip() for p in parts if p.get("text")).strip()
     return ""
@@ -3150,9 +3263,10 @@ async def _run_multiturn_gemini_session(
                     if sc.get("turnComplete") is True:
                         done_now = tracker.on_turn_complete(t_ms)
                 if calls_to_ans:
-                    await ws.send_json({"toolResponse": {"functionResponses": [{"id": c, "name": n, "response": build_mock_tool_response(n, a)} for c, n, a in calls_to_ans]}})
-                    for c, n, _ in calls_to_ans:
-                        tracker.on_tool_response_sent(c, n, int((time.perf_counter() - t0) * 1000))
+                    replies = await send_gemini_tool_results(ws, calls_to_ans)
+                    t_resp_ms = int((time.perf_counter() - t0) * 1000)
+                    for reply in replies:
+                        tracker.on_tool_response_sent(reply["id"], reply["name"], t_resp_ms, reply["response"]["status"])
                     if quiet_dl is not None:
                         quiet_dl = max(quiet_dl, time.perf_counter() + 9.0)
                 if done_now:
@@ -3345,8 +3459,8 @@ async def _run_multiturn_openai_session(
                         calls = list(pending_fn)
                         pending_fn.clear()
                         for cid, name, args in calls:
-                            await ws.send_json({"type": "conversation.item.create", "item": {"type": "function_call_output", "call_id": cid, "output": json.dumps(build_mock_tool_response(name, args))}})
-                            tracker.on_tool_response_sent(cid, name, int((time.perf_counter() - t0) * 1000))
+                            tool_status = await send_openai_tool_result(ws, cid, name, args)
+                            tracker.on_tool_response_sent(cid, name, int((time.perf_counter() - t0) * 1000), tool_status)
                         await ws.send_json({"type": "response.create"})
                         if quiet_dl is not None:
                             quiet_dl = max(quiet_dl, time.perf_counter() + 10.0)
@@ -3617,6 +3731,29 @@ def _has_meta_asr_leak(transcript: str) -> bool:
     )
 
 
+def apply_sound_transcript_checks(turn: dict[str, Any], judge: dict[str, Any]) -> None:
+    """Supplement the audio judge with unambiguous transcript evidence on sound requests."""
+    if turn.get("expected_tool") != "sounds":
+        return
+    text = str(turn.get("output_transcript") or "").lower().replace("’", "'")
+    words = re.findall(r"[^\W_]+(?:'[^\W_]+)*", text)
+    defects = judge["defects"]
+    patterns = (
+        ("false_tool_refusal", r"\b(?:cannot|can't|unable to) play (?:any |animal )?sounds?\b"),
+        ("unsolicited_screen_narration", r"\b(?:the )?(?:picture|photo|screen) (?:shows|depicts)\b"),
+        ("acoustic_subtitle_parroting", r"\bnatural full mallard quacking\b"),
+    )
+    for defect, pattern in patterns:
+        if defect not in defects and re.search(pattern, text):
+            defects.append(defect)
+    # Apply the lead-in limit only to successful play calls, never to a cache-miss explanation.
+    for call in turn.get("tool_calls") or []:
+        if not isinstance(call, dict) or call.get("name") not in ("sounds", "sounds_play"):
+            continue
+        if call.get("response_status") in ("playing", "replaying", "playing_alternate") and len(words) > 4:
+            judge["conciseness"] = min(2.5, judge["conciseness"])
+
+
 def judge_turn_audio(
     api_key: str,
     wav_path: Path,
@@ -3701,6 +3838,8 @@ def judge_turn_audio(
 
     if not api_key:
         raise RuntimeError("GEMINI_API_KEY is required to run the audio judge.")
+    tool_statuses = [c["response_status"] for c in turn_meta.get("tool_calls") or []
+                     if isinstance(c, dict) and c.get("response_status")]
     # Multimodal judge via gemini-3.8-flash
     mime, b64 = _encode_wav_inline(wav_path)
     wav_hash = sha256_file(wav_path)
@@ -3712,6 +3851,7 @@ def judge_turn_audio(
             "expected_lang": expected_lang,
             "expected_tool": expected_tool,
             "tool_calls": tool_names,
+            "tool_statuses": tool_statuses,
             "wav_sha256": wav_hash,
         },
         sort_keys=True,
@@ -3726,7 +3866,7 @@ def judge_turn_audio(
         f"- User utterance: {prompt_text!r}\n"
         f"- Expected response language: {expected_lang}\n"
         f"- Expected tool: {expected_tool!r}\n"
-        f"- Actual tools called by assistant: {tool_names}\n"
+        f"- Actual tools called by assistant: {tool_names}. Recorded result statuses: {tool_statuses}\n"
         f"- DSP facts: duration_ms={dsp['duration_ms']}, rms_dbfs={dsp['rms_dbfs']}, "
         f"clipped_samples={dsp['clipped_samples']}, trailing_truncation_suspect={dsp['trailing_truncation_suspect']}\n\n"
         "Scoring rubric (P.800-style anchors with half steps: 1.0 = unusable/bad, 3.0 = mediocre with noticeable flaws, "
@@ -3742,7 +3882,8 @@ def judge_turn_audio(
         "5. `timbre_fit` (1-5): 5 = calm, warm, mature adult countertop companion; <=2.5 = cartoony, childish, duck-like, overly theatrical/hyper, shrill, or robotic.\n"
         "6. `prosody_and_pacing` (1-5): natural rhythm, stress, and pronunciation (especially Hebrew/Russian phonology).\n"
         "7. `groundedness` (1-5): 5 = response strictly reflects actual tool calls/facts; <=2 = claims an action succeeded when no matching tool was called, or hallucinates facts.\n"
-        "8. `conciseness` (1-5): 5 = crisp 1-2 short spoken sentences (or brief 2-4 word lead-in for sounds); explicitly penalize rambling/verbose replies (<=2.5 for 3+ sentences or filler).\n"
+        "8. A sound playback lead-in is 2-4 words naming the subject. Score conciseness <=2.5 if longer. "
+        "For other requests reward crisp 1-2 sentence answers; score <=2.5 for rambling or filler.\n"
         "9. `defects`: include EVERY defect present from the enum:\n"
         "   - `wrong_language`: spoke a language different from expected_lang\n"
         "   - `sound_overlap`: overlapping voices or sound effect colliding with speech\n"
@@ -3752,6 +3893,9 @@ def judge_turn_audio(
         "   - `cartoony_timbre`: cartoony, childish, hyper-excited, or shrill voice\n"
         "   - `premature_cutoff`: speech cut off mid-word or mid-sentence\n"
         "   - `ungrounded_claim`: claimed to turn on device/set timer/tell time without calling the tool or contradicted tool output\n"
+        "   - `false_tool_refusal`: claimed sound playback is unavailable when sounds is declared\n"
+        "   - `unsolicited_screen_narration`: described the screen, picture or visible breed without being asked\n"
+        "   - `acoustic_subtitle_parroting`: narrated the sound clip or recited a take label instead of naming the requested subject\n"
         "   - `non_speech_hallucination`: spoke during a `non_speech` noise/silence turn\n"
         "   - `accent_drift`: heavy foreign accent or awkward vowel/consonant pronunciation in Hebrew/Russian/English\n"
         "   - `voice_identity_shift`: voice pitch, age, gender, or speaker identity noticeably shifted mid-reply or across turns\n"
@@ -3793,6 +3937,7 @@ def judge_turn_audio(
     if dsp["clipped_samples"] >= 10 and "clipping_or_static" not in defects:
         defects.append("clipping_or_static")
     result["defects"] = defects
+    apply_sound_transcript_checks(turn_meta, result)
     result["judged_by"] = judge_model
     return result
 
@@ -3919,7 +4064,7 @@ def evaluate_release_gates(
     out_of_household_lang_count = sum(
         1
         for t in spoken
-        if str(t["judge"].get("detected_output_language", "none")) == "other"
+        if "out_of_household_asr" in (t["judge"].get("defects") or [])
         or (
             str(t["judge"].get("detected_output_language", "none")) not in HOUSEHOLD_LANGUAGES
             and str(t["judge"].get("detected_output_language", "none")) != "none"
@@ -3937,6 +4082,9 @@ def evaluate_release_gates(
     prosody_avg = _avg(prosody_vals)
     groundedness_avg = _avg(grounded_vals)
     conciseness_avg = _avg(concise_vals)
+    verbose_sounds = [t["turn_id"] for t in spoken if t.get("expected_tool") == "sounds"
+                      and float(t["judge"].get("conciseness", 0.0)) <= 2.5]
+
 
     # Hallucinations: ungrounded claims, non-speech hallucinations, or groundedness < 3 on spoken turns
     hallucination_turns: list[str] = []
@@ -3945,7 +4093,8 @@ def evaluate_release_gates(
         defects = set(t["judge"].get("defects") or [])
         is_ns = t.get("kind") == "non_speech"
         if (
-            "ungrounded_claim" in defects
+            bool({"ungrounded_claim", "false_tool_refusal", "unsolicited_screen_narration",
+                  "acoustic_subtitle_parroting"}.intersection(defects))
             or "non_speech_hallucination" in defects
             or (is_ns and bool(t.get("non_speech_hallucinated")))
             or (not is_ns and float(t["judge"].get("groundedness", 5.0)) < 3.0)
@@ -4073,11 +4222,11 @@ def evaluate_release_gates(
         ),
         GateResult(
             id="c1-conciseness",
-            status=_status(conciseness_avg >= GATE_MIN_CONCISENESS, bool(spoken)),
+            status=_status(conciseness_avg >= GATE_MIN_CONCISENESS and not verbose_sounds, bool(spoken)),
             duration_ms=elapsed_ms,
             details=(
                 f"conciseness_avg={conciseness_avg:.2f} "
-                f"(threshold >= {GATE_MIN_CONCISENESS:.1f})"
+                f"(threshold >= {GATE_MIN_CONCISENESS:.1f}, verbose_sounds={verbose_sounds})"
             ),
             repro_cmd=repro_cmd,
             artifacts=arts,
@@ -4855,7 +5004,7 @@ def run_self_test() -> dict[str, Any]:
             "expected_lang": lang,
             "expected_tool": "sounds" if kind == "speech" else None,
             "accepted_tools": ["sounds"] if kind == "speech" else [],
-            "tool_calls": [{"id": "1", "name": "sounds", "args": {
+            "tool_calls": [{"id": "1", "name": "sounds", "response_status": "playing", "args": {
                 "action": "play", "subject": CORPUS_BY_ID.get(tid, {}).get("expected_subject", "duck"),
             }}] if kind == "speech" else [],
             "premature_turn_complete_before_tool_done": premature_tc,
@@ -4901,7 +5050,34 @@ def run_self_test() -> dict[str, Any]:
         "details": "A sound call for owl cannot satisfy a duck request.",
     })
 
+    for defect, reply, gate_id in [
+        ("false_tool_refusal", "Can't play sounds.", "c1-groundedness-hallucinations"),
+        ("unsolicited_screen_narration", "Picture shows a duck.", "c1-groundedness-hallucinations"),
+        ("acoustic_subtitle_parroting", "Natural full mallard quacking.", "c1-groundedness-hallucinations"),
+        ("verbose_lead_in", "Here is the duck you asked to hear.", "c1-conciseness"),
+    ]:
+        turn = _mk_turn("en_duck")
+        turn["output_transcript"] = reply
+        apply_sound_transcript_checks(turn, turn["judge"])
+        # One bad sound must fail even if other turns lift the cohort average.
+        scored, metrics = evaluate_release_gates([*clean_cohort, turn])
+        failed = [g.id for g in scored if g.status == "fail"]
+        gate_sub.append({
+            "id": f"negctrl-{defect}",
+            "status": "pass" if failed == [gate_id] and not metrics["all_gates_passed"] else "fail",
+            "details": f"{reply!r}: {failed}, conciseness={turn['judge']['conciseness']}",
+        })
+
     # 3b. Negative control: wrong_language & out-of-household language ("other")
+    mixed = _mk_turn("en_duck", defects=["out_of_household_asr"])
+    g_mixed, _ = evaluate_release_gates([*clean_cohort, mixed])
+    mixed_failures = [g.id for g in g_mixed if g.status == "fail"]
+    gate_sub.append({
+        "id": "negctrl-foreign-language-drift",
+        "status": "pass" if mixed_failures == ["c1-out-of-household-lang"] else "fail",
+        "details": f"Non-household phrase in a predominantly English reply: {mixed_failures}",
+    })
+
     bad_lang_cohort = [
         _mk_turn("en_duck", lang="en", det_lang="en"),
         _mk_turn("he_duck", lang="he", det_lang="other", lang_ok=False, defects=["wrong_language"]),
@@ -5248,6 +5424,22 @@ def run_self_test() -> dict[str, Any]:
                             )
                     elif "toolResponse" in msg:
                         server_saw["tool_resp"] = msg["toolResponse"]
+                    elif "clientContent" in msg:
+                        visual = msg["clientContent"]
+                        # A separate passive user turn must follow the normalized tool response.
+                        reply = server_saw["tool_resp"]["functionResponses"][0]
+                        user_turn, = visual["turns"]
+                        caption, image = user_turn["parts"]
+                        jpeg = base64.b64decode(image["inlineData"]["data"], validate=True)
+                        server_saw["screen_eye"] = (
+                            reply["id"] == "call-mock-1" and reply["name"] == "sounds"
+                            and reply["response"]["status"] == "playing"
+                            and "subtitle" not in json.dumps(reply) and "variant_label" not in json.dumps(reply)
+                            and visual["turnComplete"] is False and user_turn["role"] == "user"
+                            and caption["text"] == SCREEN_EYE_PREFIX + "Sound Pack Duck (photo 1/3) — Mallard Duck"
+                            and image["inlineData"]["mimeType"] == "image/jpeg"
+                            and 64 <= len(jpeg) <= 65536 and jpeg.startswith(b"\xff\xd8") and jpeg.endswith(b"\xff\xd9")
+                        )
                         # Emit 250 ms of 24 kHz PCM16 tone + outputTranscription + final turnComplete
                         n24 = int(LIVE_OUTPUT_SAMPLE_RATE * 0.25)
                         tone = array(
@@ -5331,12 +5523,14 @@ def run_self_test() -> dict[str, Any]:
                 ok = (
                     server_saw["setup"]
                     and server_saw["pong"]
+                    and server_saw.get("screen_eye") is True
                     and server_saw["audio_chunks"] >= 2
                     and isinstance(server_saw["tool_resp"], dict)
                     and rec["ws_error"] is None
                     and rec["premature_turn_complete_before_tool_done"] is True
                     and len(rec["tool_calls"]) == 1
                     and rec["tool_calls"][0]["name"] == "sounds"
+                    and rec["tool_calls"][0]["response_status"] == "playing"
                     and rec["output_transcript"] == "Here is a duck."
                     and out_dsp["sample_rate_hz"] == LIVE_OUTPUT_SAMPLE_RATE
                     and out_dsp["duration_ms"] == 250
@@ -5344,7 +5538,7 @@ def run_self_test() -> dict[str, Any]:
                 )
                 detail = (
                     f"chunks={server_saw['audio_chunks']} pong={server_saw['pong']} "
-                    f"premature_tc={rec['premature_turn_complete_before_tool_done']} "
+                    f"screen_eye={server_saw.get('screen_eye')} premature_tc={rec['premature_turn_complete_before_tool_done']} "
                     f"out_ms={out_dsp['duration_ms']} score_dir_failed={scored['scorecard']['failed']}"
                 )
                 return ok, detail
@@ -5360,6 +5554,22 @@ def run_self_test() -> dict[str, Any]:
             "details": loop_detail,
         }
     )
+
+    generic = build_mock_tool_response("sounds", {"action": "play", "subject": "duck", "lang": "he"})
+    breed = build_mock_tool_response("sounds", {"action": "play", "subject": "mallard duck"})
+    missing = build_mock_tool_response("sounds", {"action": "play", "subject": "wooden whistle"})
+    create = build_mock_tool_response("sounds", {"action": "create", "subject": "wooden whistle"})
+    sounds_ok = (
+        generic["status"] == "playing" and generic["reply_lang"] == "he"
+        and generic.get("audio_started_after_frame") is True and generic.get("playing_after_speech") is True
+        and "variant_label" not in generic.get("presentation", {})
+        and breed.get("presentation", {}).get("variant_label") == "Mallard Duck"
+        and "subtitle" not in json.dumps([generic, breed])
+        and missing["status"] == "cache_miss" and missing["create_job"]["job"]["status"] == "queued"
+        and create["status"] == "ok" and create["job"]["job_id"] == missing["create_job"]["job"]["job_id"]
+    )
+    proto_sub.append({"id": "sounds-play-variant-miss-create", "status": "pass" if sounds_ok else "fail",
+                      "details": "Verified normalized playback, explicit subtype and queued job shapes."})
 
     ws_decl = next((t for t in QUACK_COMPACT_TOOLS if t.get("name") == "web_search"), None)
     ws_mock = build_mock_tool_response("web_search", {"query": "Mount Everest height", "lang": "en"})
@@ -5537,7 +5747,7 @@ def main(argv: list[str] | None = None) -> int:
         "--sound-packs-dir",
         type=Path,
         default=DEFAULT_SOUND_PACKS_DIR,
-        help="Installed Sound Pack v2 directory for adv_jet_8s source (falls back to synthetic roar)",
+        help="Stock v3.0 directory or release tar for adv_jet_8s (uses synthetic roar when absent)",
     )
     parser.add_argument(
         "--tts-model",

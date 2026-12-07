@@ -1,7 +1,15 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Andrea Mattera
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["pillow"]
+# ///
 """Offline QuackOS simulation & verification suite (`os/boards/`, `os/migrations/`).
+
+The staged Linux shell scripts need Bash 4.4+, GNU coreutils and flock. On macOS,
+install the Homebrew formulae bash, coreutils and flock, and prepend
+`$(brew --prefix coreutils)/libexec/gnubin` to PATH.
 
 Runs entirely offline without Unit 01 hardware:
   1. Generates boot splash assets via tools/build-boot-splash.py --previews,
@@ -449,7 +457,7 @@ def find_fw_loader() -> list[str] | None:
 def check_fw_loader_bench(tmp: Path, required: bool) -> CheckResult:
     check_id = "fw-loader-bench"
     check_name = "4. quack-fw-loader 160-blob bench"
-    repro_cmd = f"python3 tools/test-quackos-offline.py --case {check_id}"
+    repro_cmd = f"uv run --script tools/test-quackos-offline.py --case {check_id}"
     t0 = time.perf_counter()
     cmd_prefix = find_fw_loader()
     if cmd_prefix is None:
@@ -728,7 +736,7 @@ def _has_migration_marker(state_dir: Path, prefix: str) -> bool:
 def check_quackos_migrate_and_boards(tmp: Path) -> CheckResult:
     check_id = "migrate-and-boards"
     check_name = "6. QuackOS migrate + board dry-run"
-    repro_cmd = f"python3 tools/test-quackos-offline.py --case {check_id}"
+    repro_cmd = f"uv run --script tools/test-quackos-offline.py --case {check_id}"
     t0 = time.perf_counter()
     migrate_bin = REPO_ROOT / "os" / "common" / "bin" / "quack-os-migrate"
     build_script = REPO_ROOT / "os" / "build-quackos.sh"
@@ -2467,7 +2475,7 @@ def main() -> int:
     def make_simple_runner(check_id: str, name: str, fn, needs_boot_fixtures: bool = False):
         def _runner() -> CheckResult:
             t0 = time.perf_counter()
-            repro = f"python3 tools/test-quackos-offline.py --case {check_id}"
+            repro = f"uv run --script tools/test-quackos-offline.py --case {check_id}"
             try:
                 if needs_boot_fixtures:
                     ensure_boot_fixtures()
@@ -2480,7 +2488,7 @@ def main() -> int:
 
     def make_result_runner(check_id: str, name: str, fn):
         def _runner() -> CheckResult:
-            repro = f"python3 tools/test-quackos-offline.py --case {check_id}"
+            repro = f"uv run --script tools/test-quackos-offline.py --case {check_id}"
             try:
                 res = fn()
                 res.id = check_id
@@ -2616,6 +2624,12 @@ def main() -> int:
     if args.case is not None:
         needle = args.case.lower()
         checks = [c for c in checks if needle in c[0].lower() or needle in c[1].lower()]
+        if not checks:
+            results.append(CheckResult(
+                "case-filter", "Case selection", "fail", 0.0,
+                f"No checks matched --case {args.case!r}",
+                f"uv run --script tools/test-quackos-offline.py --case {shlex.quote(args.case)}",
+            ))
 
     try:
         for _check_id, _name, runner in checks:

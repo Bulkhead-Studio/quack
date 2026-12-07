@@ -85,6 +85,12 @@ def _tail_line(text: str, fallback: str = "") -> str:
     return lines[-1] if lines else fallback
 
 
+def _python_script_cmd(script_rel: str) -> list[str]:
+    if shutil.which("uv") and "# /// script" in (REPO_ROOT / script_rel).read_text().splitlines():
+        return ["uv", "run", "--script", script_rel]
+    return [sys.executable, script_rel]
+
+
 def run_simple_gate(gate_id: str, cmd: list[str], repro_cmd: str) -> GateResult:
     t0 = time.perf_counter()
     res = subprocess.run(
@@ -102,7 +108,7 @@ def run_simple_gate(gate_id: str, cmd: list[str], repro_cmd: str) -> GateResult:
             id=gate_id,
             status="pass",
             duration_ms=elapsed_ms,
-            details=details,
+            details=_tail_line(res.stdout, details),
             repro_cmd=repro_cmd,
         )
     return GateResult(
@@ -143,20 +149,20 @@ def run_hygiene_gates() -> list[GateResult]:
         ),
         run_simple_gate(
             "brand-assets-check",
-            [sys.executable, "./tools/sync-brand-assets.py", "--check"],
-            "./tools/sync-brand-assets.py --check",
+            [*_python_script_cmd("tools/sync-brand-assets.py"), "--check"],
+            "uv run --script tools/sync-brand-assets.py --check",
         ),
         run_simple_gate(
             "knowledge-stack",
-            [sys.executable, "./tools/test-knowledge-stack.py"],
-            "./tools/test-knowledge-stack.py",
+            _python_script_cmd("tools/test-knowledge-stack.py"),
+            "uv run --script tools/test-knowledge-stack.py",
         ),
     ]
 
 
 def run_quackos_offline_gate(case_substr: str | None) -> GateResult:
-    cmd = [sys.executable, "tools/test-quackos-offline.py", "--json"]
-    repro_cmd = "python3 tools/test-quackos-offline.py"
+    cmd = [*_python_script_cmd("tools/test-quackos-offline.py"), "--json"]
+    repro_cmd = shlex.join(cmd)
     if case_substr:
         cmd.extend(["--case", case_substr])
         repro_cmd += f" --case {shlex.quote(case_substr)}"
@@ -172,23 +178,31 @@ def run_quackos_offline_gate(case_substr: str | None) -> GateResult:
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
     try:
-        scorecard = json.loads(res.stdout)
-    except json.JSONDecodeError as exc:
-        err_detail = _tail_line(res.stderr or res.stdout, str(exc))
+        scorecard = _materialize_json_tree(_loads_strict_json(res.stdout))
+        if not isinstance(scorecard, dict) or not isinstance(scorecard.get("checks"), list):
+            raise ValueError("expected an object with a checks list")
+        subchecks = scorecard["checks"]
+        passed, skipped, failed = (
+            _strict_nonneg_int(scorecard.get(k), k) for k in ("passed", "skipped", "failed")
+        )
+        if any(not isinstance(check, dict) for check in subchecks):
+            raise ValueError("each check must be an object")
+        statuses = [check.get("status") for check in subchecks]
+        if (passed + skipped + failed != len(subchecks)
+                or [passed, skipped, failed] != [statuses.count(s) for s in ("pass", "skip", "fail")]):
+            raise ValueError("summary counts disagree with individual checks")
+    except ValueError as exc:
+        err_detail = _tail_line(res.stderr, str(exc))
         return GateResult(
             id="quackos-offline",
             status="fail",
             duration_ms=elapsed_ms,
-            details=f"invalid JSON from test-quackos-offline.py (rc={res.returncode}): {err_detail}",
+            details=f"invalid OS scorecard (rc={res.returncode}): {err_detail}",
             repro_cmd=repro_cmd,
             subchecks=[],
         )
 
-    passed = int(scorecard.get("passed", 0))
-    skipped = int(scorecard.get("skipped", 0))
-    failed = int(scorecard.get("failed", 0))
-    subchecks = scorecard.get("checks", [])
-    status = "pass" if res.returncode == 0 and failed == 0 else "fail"
+    status = "pass" if res.returncode == 0 and passed > 0 and failed == 0 else "fail"
     details = f"{passed} passed, {skipped} skipped, {failed} failed"
     return GateResult(
         id="quackos-offline",
@@ -275,23 +289,23 @@ def run_quack_init_qemu_gate() -> GateResult:
     repro_cmd = "./tools/test-quack-init-qemu.sh"
     t0 = time.perf_counter()
 
-    init_bin = _locate_quack_init()
-    if init_bin is None:
-        return GateResult(
-            id="quack-init-qemu",
-            status="skip",
-            duration_ms=(time.perf_counter() - t0) * 1000.0,
-            details="quack-init binary not found in release target cache",
-            repro_cmd=repro_cmd,
-        )
-
     kernel_path = _locate_arm64_kernel()
     if kernel_path is None:
         return GateResult(
             id="quack-init-qemu",
-            status="skip",
+            status="fail" if os.environ.get("QUACK_QEMU_KERNEL") else "skip",
             duration_ms=(time.perf_counter() - t0) * 1000.0,
             details="readable ARM64 kernel not found ($QUACK_QEMU_KERNEL or /boot)",
+            repro_cmd=repro_cmd,
+        )
+
+    init_bin = _locate_quack_init()
+    if init_bin is None:
+        return GateResult(
+            id="quack-init-qemu",
+            status="fail",
+            duration_ms=(time.perf_counter() - t0) * 1000.0,
+            details="quack-init binary not found in release target cache",
             repro_cmd=repro_cmd,
         )
 
@@ -299,7 +313,7 @@ def run_quack_init_qemu_gate() -> GateResult:
     if not shutil.which("qemu-system-aarch64") and not _container_image_present(qemu_image):
         return GateResult(
             id="quack-init-qemu",
-            status="skip",
+            status="fail",
             duration_ms=(time.perf_counter() - t0) * 1000.0,
             details=f"neither qemu-system-aarch64 nor docker image {qemu_image} is available",
             repro_cmd=repro_cmd,
@@ -632,34 +646,32 @@ def run_voice_gate(require_runnable: bool = False) -> GateResult:
             repro_cmd=repro_cmd,
         )
 
-    combined = (res.stdout or "") + ("\n" + res.stderr if res.stderr else "")
-    details = _tail_line(combined, f"exit {res.returncode}")
+    status = "fail"
     try:
-        voice_data = json.loads(res.stdout)
-        if isinstance(voice_data, dict) and "total" in voice_data:
-            v_passed = voice_data.get("passed", 0)
-            v_total = voice_data.get("total", 0)
-            v_failed = voice_data.get("failed", 0)
-            v_p95 = voice_data.get("p95_latency_ms")
-            p95_part = f", p95={v_p95}ms" if v_p95 is not None else ""
-            details = f"{v_passed}/{v_total} passed, {v_failed} failed{p95_part}"
-    except json.JSONDecodeError:
-        pass
-    if res.returncode == 0:
-        return GateResult(
-            id="voice-eval",
-            status="pass",
-            duration_ms=elapsed_ms,
-            details=details,
-            repro_cmd=repro_cmd,
+        report = _materialize_json_tree(_loads_strict_json(res.stdout))
+        if not isinstance(report, dict):
+            raise ValueError("expected a scorecard object")
+        total, passed, failed = (
+            _strict_nonneg_int(report.get(k), k) for k in ("total", "passed", "failed")
         )
-    return GateResult(
-        id="voice-eval",
-        status="fail",
-        duration_ms=elapsed_ms,
-        details=f"rc={res.returncode}: {details}",
-        repro_cmd=repro_cmd,
-    )
+        if total != passed + failed:
+            raise ValueError("total disagrees with passed + failed")
+        if "cases" in report:
+            cases = report["cases"]
+            if (not isinstance(cases, list) or len(cases) != total
+                    or any(not isinstance(c, dict) or type(c.get("passed")) is not bool for c in cases)
+                    or sum(c["passed"] for c in cases) != passed):
+                raise ValueError("summary counts disagree with individual cases")
+        details = f"{passed}/{total} passed, {failed} failed"
+        if report.get("p95_latency_ms") is not None:
+            details += f", p95={report['p95_latency_ms']}ms"
+        if res.returncode == 0 and passed > 0 and failed == 0:
+            status = "pass"
+    except ValueError as exc:
+        details = f"invalid voice scorecard: {exc}"
+    if res.returncode:
+        details += f" (rc={res.returncode})"
+    return GateResult("voice-eval", status, elapsed_ms, details, repro_cmd)
 
 
 def run_voice_facade_ab_gate(require_runnable: bool = False) -> GateResult:
@@ -2489,8 +2501,63 @@ def run_ui_gate() -> GateResult:
     )
 
 
+def require_executed_gates(gates: list[GateResult]) -> None:
+    for gate in gates:
+        # The QEMU gate itself fails for every prerequisite except an absent kernel.
+        if gate.status == "skip" and gate.id != "quack-init-qemu":
+            gate.status = "fail"
+            gate.details = f"Required gate skipped: {gate.details}"
+
+
+def run_verdict_selftest() -> int:
+    from unittest.mock import patch
+
+    os_pass = {"passed": 1, "skipped": 0, "failed": 0, "checks": [{"status": "pass"}]}
+    voice_pass = {"total": 1, "passed": 1, "failed": 0}
+    for suite, raw, expected in [
+        ("os", "{}", "fail"),
+        ("os", json.dumps(dict(os_pass, passed=0, skipped=1, checks=[{"status": "skip"}])), "fail"),
+        ("os", json.dumps(dict(os_pass, passed=2)), "fail"),
+        ("os", json.dumps(dict(os_pass, checks=[{"status": "fail"}])), "fail"),
+        ("os", json.dumps(os_pass), "pass"),
+        ("voice", "invalid text", "fail"),
+        ("voice", '{"total":1,"passed":1,"failed":0,"p95_latency_ms":NaN}', "fail"),
+        ("voice", "{}", "fail"),
+        ("voice", json.dumps(dict(voice_pass, total=0, passed=0)), "fail"),
+        ("voice", json.dumps(dict(voice_pass, total=2)), "fail"),
+        ("voice", json.dumps(dict(voice_pass, passed=True)), "fail"),
+        ("voice", json.dumps(dict(voice_pass, cases=[{"passed": False}])), "fail"),
+        ("voice", json.dumps(voice_pass), "pass"),
+    ]:
+        res = subprocess.CompletedProcess([], 0, raw, "")
+        if suite == "os":
+            with patch.object(subprocess, "run", return_value=res):
+                gate = run_quackos_offline_gate(None)
+        else:
+            with patch(__name__ + "._run_quackctl", return_value=(res, "quackctl eval", None)):
+                gate = run_voice_gate()
+        if gate.status != expected:
+            print(f"{suite} verdict self-test failed for {raw}: {gate}", file=sys.stderr)
+            return 1
+
+    gate = run_quackos_offline_gate("no-such-quackos-check")
+    if gate.status != "fail" or not any(
+        c.get("id") == "case-filter" and c.get("status") == "fail" for c in gate.subchecks or []
+    ):
+        print(f"unmatched case did not produce a failing check: {gate}", file=sys.stderr)
+        return 1
+    required = GateResult("media", "skip", 0, "unavailable", "")
+    optional = GateResult("quack-init-qemu", "skip", 0, "no kernel", "")
+    require_executed_gates([required, optional])
+    if (required.status, optional.status) != ("fail", "skip"):
+        return 1
+    print("quack-eval self-test: OS, voice, unmatched case and required-skip verdicts passed")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--self-test", action="store_true", help="Test OS and voice scorecard verdicts")
     parser.add_argument(
         "--scope",
         choices=["hygiene", "docs", "os", "gpu", "spatial", "voice", "voice-live", "voice-v2", "media", "ui", "qa-v2", "all"],
@@ -2515,6 +2582,8 @@ def main() -> int:
         help="Output directory override for --scope voice-live artifacts",
     )
     args = parser.parse_args()
+    if args.self_test:
+        return run_verdict_selftest()
 
     t_start = time.perf_counter()
     gates: list[GateResult] = []
@@ -2574,6 +2643,9 @@ def main() -> int:
             gates.append(run_quack_qa_selftest_gate())
         gates.append(run_ui_gate())
 
+    if args.scope in ("all", "voice", "media", "os"):
+        require_executed_gates(gates)
+
     total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
     passed = sum(1 for g in gates if g.status == "pass")
     skipped = sum(1 for g in gates if g.status == "skip")
@@ -2615,8 +2687,8 @@ def main() -> int:
 
     return (
         0
-        if failed == 0
-        and not (skipped > 0 and (passed == 0 or args.scope == "voice-live"))
+        if passed > 0 and failed == 0
+        and not (skipped > 0 and args.scope == "voice-live")
         and not (args.scope == "voice-live" and nested_skipped > 0)
         else 1
     )

@@ -2,6 +2,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Andrea Mattera
 # SPDX-FileCopyrightText: 2026 Guy Dahan
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
 """Self-contained verification suite for Project Quack's knowledge stack."""
 
 from __future__ import annotations
