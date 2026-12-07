@@ -386,7 +386,7 @@ impl QuackUiDriver {
         let page_changed = page != self.last_library_page;
         if page_changed {
             if is_sound_library_page(&self.last_library_page) && !on_sounds_library {
-                self.pause_sound_library_assets();
+                self.pause_sound_library_assets(screen);
             }
             self.last_library_page = page.clone();
         }
@@ -553,7 +553,7 @@ impl QuackUiDriver {
             if !is_sound_library_page(&post_page)
                 && is_sound_library_page(&self.last_library_page)
             {
-                self.pause_sound_library_assets();
+                self.pause_sound_library_assets(screen);
                 self.last_library_page = post_page;
             }
         } else if volume_only {

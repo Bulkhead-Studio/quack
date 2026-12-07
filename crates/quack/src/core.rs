@@ -230,6 +230,8 @@ pub enum CoreEvent {
     QuackMediaPlaying(bool),
     /// Updates whether the Wake Word Enrollment flow actively owns `MicMode::Enroll`.
     QuackEnrollActive(bool),
+    /// Presence radar / approach wake resetting idle countdowns and leaving standby clock.
+    PresenceWake,
     /// SIGTERM/SIGINT, `--exit-after`, the window closed.
     Quit,
 }
@@ -351,6 +353,8 @@ pub enum UiCommand {
     },
     /// The microphone's switch was moved (or Talk pressed with it on mute): its card, on or off.
     MicSwitch(bool),
+    /// Sync full-screen clock standby mode when entering/waking from secondary home inactivity.
+    ClockStandby(bool),
     /// A phone or a tablet mirrors its screen here (AirPlay): who and the frame's size; the
     /// page opens when a session starts, a new size (the sender rotated) only re-lays it out.
     /// None: the session is over, the page closes back to where it was. The frames themselves
@@ -2040,6 +2044,9 @@ impl Core {
                     }
                 }
             }
+            CoreEvent::PresenceWake => {
+                self.on_presence_wake();
+            }
             CoreEvent::Quit => self.quit = true,
         }
     }
@@ -2315,6 +2322,7 @@ impl Core {
             IdleTransition::None => return,
             IdleTransition::ReturnToHome => {
                 let _ = self.quack.runtime().ctx.settings.set_active_app("clock");
+                self.ui(UiCommand::ClockStandby(false));
                 self.quack.mark_ui_dirty();
                 log::info!(
                     event = "core_idle_return_home";
@@ -2337,6 +2345,7 @@ impl Core {
                 );
             }
             IdleTransition::EnterFullScreenClock => {
+                self.ui(UiCommand::ClockStandby(true));
                 self.quack.mark_ui_dirty();
                 log::info!(
                     event = "core_enter_full_screen_clock";
@@ -2344,6 +2353,7 @@ impl Core {
                 );
             }
             IdleTransition::WakeFromFullScreenClock => {
+                self.ui(UiCommand::ClockStandby(false));
                 self.quack.mark_ui_dirty();
                 log::info!(
                     event = "core_wake_full_screen_clock";
@@ -9134,7 +9144,7 @@ mod tests {
         )
         .unwrap();
         let (core_tx, _core_rx) = std::sync::mpsc::channel();
-        let (ui, _commands) = std::sync::mpsc::channel();
+        let (ui, commands_rx) = std::sync::mpsc::channel();
         let mut core = Core::new(
             CoreConfig::default(),
             Deps {
@@ -9170,7 +9180,13 @@ mod tests {
             .unwrap();
         rt.block_on(quack.runtime().ctx.youtube.play(None, Some("lofi")))
             .unwrap();
-        let _ = quack.runtime().ctx.youtube.pause();
+        quack.runtime().ctx.youtube.update_playback_progress(
+            None,
+            None,
+            None,
+            Some(quack_agent::youtube::YouTubeStatus::Paused),
+            None,
+        );
         let _ = quack.runtime().ctx.settings.set_active_app("youtube");
         assert!(core.active_media_view().is_none());
 
@@ -9186,8 +9202,16 @@ mod tests {
             IdleTransition::EnterFullScreenClock
         );
         assert!(core.state_snapshot().full_screen_clock);
-        assert_eq!(core.on_presence_wake(), IdleTransition::WakeFromFullScreenClock);
+        core.handle(CoreEvent::PresenceWake);
         assert!(!core.state_snapshot().full_screen_clock);
+        let standby_cmds: Vec<bool> = commands_rx
+            .try_iter()
+            .filter_map(|cmd| match cmd {
+                UiCommand::ClockStandby(active) => Some(active),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(standby_cmds, vec![false, true, false]);
         assert_eq!(seen.lock().unwrap().len(), 3);
     }
 

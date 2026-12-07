@@ -1658,6 +1658,7 @@ impl<S: Screen> Ui<S> {
                 self.refresh_control();
             }
             UiCommand::MicSwitch(on) => self.show_mic_switch(on),
+            UiCommand::ClockStandby(active) => self.screen.set_clock_standby(active),
             UiCommand::Screenshot(path) => {
                 if let Err(e) = save_png(&self.screen, &path) {
                     log::warn!("screenshot: {e}");

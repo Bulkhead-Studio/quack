@@ -2577,7 +2577,7 @@ fn transcode_compressed_audio_to_wav(
         .map_err(|e| format!("{fmt} transcode wait error: {e}"))?;
     if !status.success() {
         let mut stderr_buf = String::new();
-        if let Some(mut stderr) = child.stderr.take() {
+        if let Some(stderr) = child.stderr.take() {
             let _ = stderr.take(512).read_to_string(&mut stderr_buf);
         }
         return Err(format!(

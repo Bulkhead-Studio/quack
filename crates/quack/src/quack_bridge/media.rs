@@ -513,9 +513,12 @@ impl QuackUiDriver {
         });
     }
 
-    pub(super) fn pause_sound_library_assets(&mut self) {
+    pub(super) fn pause_sound_library_assets(&mut self, screen: &impl Screen) {
         self.asset_rx = None;
         self.sound_asset_request = None;
+        if self.sound_library_projection.take().is_some() {
+            screen.set_sounds_library_packs(&[]);
+        }
     }
 
     pub(super) fn project_sound_library_if_changed(&mut self, screen: &impl Screen) {
@@ -1499,7 +1502,7 @@ fn project_yt_rows(
                 id: v.video_id,
                 title: v.title,
                 channel: v.channel,
-                duration: fmt_mmss(v.duration_secs),
+                duration: fmt_optional_duration(v.duration_secs),
                 thumb,
             }
         })
@@ -1829,7 +1832,7 @@ impl QuackUiDriver {
                 pb.title.as_deref().unwrap_or(""),
                 pb.channel.as_deref().unwrap_or(""),
                 &fmt_mmss(pb.position_secs),
-                &fmt_mmss(pb.duration_secs),
+                &fmt_optional_duration(pb.duration_secs),
                 yt_progress,
                 yt_paused,
             );
@@ -1840,7 +1843,7 @@ impl QuackUiDriver {
                 pb.title.as_deref().unwrap_or(""),
                 pb.channel.as_deref().unwrap_or(""),
                 &fmt_mmss(pb.position_secs),
-                &fmt_mmss(pb.duration_secs),
+                &fmt_optional_duration(pb.duration_secs),
                 yt_progress,
                 yt_paused,
             );
@@ -2311,6 +2314,11 @@ impl SoundThumbCache {
             .map(|(_, image)| image.clone())
             .unwrap_or_default()
     }
+
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
 }
 
 fn sound_thumbnail_priority(count: usize, first_visible: usize) -> impl Iterator<Item = usize> {
@@ -2456,6 +2464,14 @@ pub(super) fn fmt_mmss(secs: u64) -> String {
     let mins = secs / 60;
     let rem = secs % 60;
     format!("{mins:02}:{rem:02}")
+}
+
+pub(super) fn fmt_optional_duration(secs: u64) -> String {
+    if secs > 0 {
+        fmt_mmss(secs)
+    } else {
+        String::new()
+    }
 }
 
 
@@ -2909,5 +2925,35 @@ duration_ms = 1200
         controller.set_airplay_music(Some(ap));
         driver.project_music(&prepared.screen);
         assert_eq!(prepared.screen.get_page(), "setup");
+    }
+
+    #[test]
+    fn yt_rows_omit_unknown_zero_duration_pill() {
+        assert_eq!(fmt_optional_duration(0), "");
+        assert_eq!(fmt_optional_duration(134), "02:14");
+        let cache = YouTubeThumbCache::default();
+        let rows = project_yt_rows(
+            vec![
+                quack_agent::youtube::YouTubeVideo {
+                    category: "Video".into(),
+                    video_id: "dQw4w9WgXcQ".into(),
+                    title: "Unknown length".into(),
+                    channel: "Channel".into(),
+                    duration_secs: 0,
+                    thumb_url: String::new(),
+                },
+                quack_agent::youtube::YouTubeVideo {
+                    category: "Video".into(),
+                    video_id: "9bZkp7q19f0".into(),
+                    title: "Known length".into(),
+                    channel: "Channel".into(),
+                    duration_secs: 134,
+                    thumb_url: String::new(),
+                },
+            ],
+            &cache,
+        );
+        assert_eq!(rows[0].duration, "");
+        assert_eq!(rows[1].duration, "02:14");
     }
 }

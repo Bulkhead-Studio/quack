@@ -158,15 +158,33 @@ mod tests {
         }
         assert!(!driver.sound_thumbs.is_empty());
 
-        // Leaving Sounds Library must immediately evict decoded thumbnails and clear the Slint
-        // model so large Sound Pack libraries hold 0 MiB of uncompressed RGBA while idle.
+        // Leaving Sounds Library must stop background decoding and clear Slint's hidden model
+        // while keeping the bounded LRU `SoundThumbCache` warm for instant re-entry.
         open("clock");
         driver.poll(screen, phase);
-        assert!(driver.sound_thumbs.is_empty(), "thumbnails must evict on leaving Sounds");
+        assert!(
+            !driver.sound_thumbs.is_empty(),
+            "bounded LRU thumbnails stay warm on leaving Sounds"
+        );
+        assert!(
+            driver.asset_rx.is_none(),
+            "background thumbnail worker stops on leaving Sounds"
+        );
         assert_eq!(
             screen.get_sounds_library_packs().row_count(),
             0,
             "Slint Sounds model must clear on leaving Sounds"
+        );
+
+        open("sounds");
+        driver.poll(screen, phase);
+        assert!(
+            row().unwrap().thumb.size().width > 0,
+            "re-entering Sounds must publish retained thumbnail on the same tick"
+        );
+        assert!(
+            driver.asset_rx.is_none(),
+            "warm re-entry should not respawn thumbnail decoding"
         );
     }
 

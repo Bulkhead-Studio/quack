@@ -494,10 +494,8 @@ component SoundLibraryCard inherits Rectangle {
     clip: true;
 
     if root.pack.thumb.width > 0: Image {
-        x: (root.width - self.width) / 2;
-        y: (root.height - self.height) / 2;
-        width: min(root.width, root.pack.thumb.width * 1px);
-        height: min(root.height, root.pack.thumb.height * 1px);
+        width: root.width;
+        height: root.height;
         source: root.pack.thumb;
         image-fit: cover;
         opacity: Theme.is-night ? 0.42 : 1.0;

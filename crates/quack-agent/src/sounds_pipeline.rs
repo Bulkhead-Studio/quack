@@ -4310,30 +4310,37 @@ mod tests {
         }
 
         let dir = tempdir().unwrap();
-        let catalog = Arc::new(SoundsCatalog::default());
+        let catalog = Arc::new(SoundsCatalog::empty());
         let pack_index = Arc::new(PackIndex::open(&dir.path().join("packs.db")).unwrap());
-        let pipeline = SoundsPipeline::new(
-            dir.path().join("packs"),
-            None,
-            PackBudget::default(),
-            Arc::new(FixtureVisualProvider::default()),
-            Arc::new(FailingAudioWithReadiness),
-            catalog,
-            pack_index,
-            Arc::new(SessionManager::default()),
-            Arc::new(JobRegistry::new()),
-        )
-        .unwrap();
+        let pipeline = Arc::new(
+            SoundsPipeline::new(
+                dir.path().join("packs"),
+                None,
+                PackBudget::default(),
+                Arc::new(FixtureVisualProvider::default()),
+                Arc::new(FailingAudioWithReadiness),
+                catalog,
+                pack_index,
+                Arc::new(SessionManager::default()),
+                Arc::new(JobRegistry::new()),
+            )
+            .unwrap(),
+        );
 
         let diag = pipeline
             .audio_provider_readiness()
             .expect("readiness summary present");
         assert!(diag.contains("FREESOUND_API_KEY"));
 
-        let err = pipeline
+        let record = pipeline
             .create_and_wait("Portuguese Water Dog", None, false)
             .await
-            .unwrap_err();
+            .expect("failed create job returns record");
+        assert!(
+            matches!(record.state, CreateJobState::Failed),
+            "expected Failed job state, got {record:?}"
+        );
+        let err = record.error.expect("failed job error");
         assert!(
             err.contains("no free recording matched 'Portuguese Water Dog'"),
             "missing root audio error: {err}"

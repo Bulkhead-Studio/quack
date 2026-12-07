@@ -248,7 +248,7 @@ impl QuackApplianceController {
             yt.title.as_deref().unwrap_or(""),
             yt.channel.as_deref().unwrap_or(""),
             &fmt_mmss(yt.position_secs),
-            &fmt_mmss(yt.duration_secs),
+            &fmt_optional_duration(yt.duration_secs),
             yt_progress,
             yt_paused,
         );

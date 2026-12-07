@@ -109,6 +109,7 @@ impl QuackUiDriver {
                         crate::ui::backlight::set_screen_off(false);
                     }
                     self.presence_wake_requested.store(true, Ordering::Release);
+                    let _ = self.core_tx.send(CoreEvent::PresenceWake);
                 }
                 PresenceAction::SoftSleepScreen { reason } => {
                     names.push("soft_sleep_screen");
@@ -119,8 +120,11 @@ impl QuackUiDriver {
                     }
                     self.presence_sleep_requested.store(true, Ordering::Release);
                 }
-                PresenceAction::SetApproachUi { .. } => {
+                PresenceAction::SetApproachUi { near, .. } => {
                     names.push("set_approach_ui");
+                    if near {
+                        let _ = self.core_tx.send(CoreEvent::PresenceWake);
+                    }
                 }
                 PresenceAction::PauseScreensaver(paused) => {
                     names.push("pause_screensaver");

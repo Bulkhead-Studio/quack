@@ -8081,7 +8081,7 @@ mod capture_tests {
         );
 
         // 2. Chime-ack turn with valid spoken request + barge-in finalized turn both record cleanly.
-        let (core_tx2, _core_rx2) = std::sync::mpsc::channel();
+        let (core_tx2, core_rx2) = std::sync::mpsc::channel();
         let (ui_tx2, ui_rx2) = std::sync::mpsc::channel();
         let session2 = Arc::new(ScriptedResultVoiceSession::new());
         session2.push_ok(VoiceEvent::SessionReady);
@@ -8090,26 +8090,36 @@ mod capture_tests {
         )));
         session2.push_ok(VoiceEvent::ToolCall {
             call_id: "bright-hist-1".into(),
-            name: "settings_patch".into(),
-            arguments: json!({ "brightness": 60 }),
+            name: "device_control".into(),
+            arguments: json!({ "action": "brightness", "level": 60 }),
         });
-        session2.push_ok(VoiceEvent::TurnComplete);
-        session2.push_ok(VoiceEvent::InputTranscriptComplete(Some(
-            "Tell me about whales".into(),
-        )));
-        session2.push_ok(VoiceEvent::OutputTranscript(
-            "Blue whales are the largest animals on Earth.".into(),
-        ));
-        session2.push_ok(VoiceEvent::Interrupted);
         controller.set_qa_close_on_terminal_turn(false);
-        controller.inject_qa_voice(session2);
+        controller.inject_qa_voice(session2.clone());
         let handle2 = controller
             .start_live_voice_turn(audio::Player::headless(48_000), core_tx2, ui_tx2, None)
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_chime_ack = false;
+        while Instant::now() < deadline {
+            while let Ok(ev) = core_rx2.try_recv() {
+                if matches!(ev, CoreEvent::QuackVoiceChimeAck) {
+                    saw_chime_ack = true;
+                }
+            }
+            if saw_chime_ack && session2.tool_response_count.load(Ordering::Acquire) >= 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            saw_chime_ack && session2.tool_response_count.load(Ordering::Acquire) >= 1,
+            "device_control brightness must complete as a ChimeOnly ack before TurnComplete"
+        );
+
+        session2.push_ok(VoiceEvent::TurnComplete);
+        let deadline = Instant::now() + Duration::from_secs(3);
         let mut saw_chime_hist = false;
-        let mut saw_barge_hist = false;
-        while Instant::now() < deadline && !(saw_chime_hist && saw_barge_hist) {
+        while Instant::now() < deadline && !saw_chime_hist {
             for cmd in ui_rx2.try_iter() {
                 if let UiCommand::Dialogue {
                     update:
@@ -8121,13 +8131,44 @@ mod capture_tests {
                         },
                     ..
                 } = cmd
+                    && heard.contains("Set brightness to 60")
+                    && answer.contains("60%")
                 {
-                    if heard.contains("Set brightness to 60") {
-                        saw_chime_hist = true;
-                    }
-                    if heard.contains("Tell me about whales") && answer.contains("Blue whales") {
-                        saw_barge_hist = true;
-                    }
+                    saw_chime_hist = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            saw_chime_hist,
+            "chime-ack turn with valid user speech must record into History"
+        );
+
+        session2.push_ok(VoiceEvent::InputTranscriptComplete(Some(
+            "Tell me about whales".into(),
+        )));
+        session2.push_ok(VoiceEvent::OutputTranscript(
+            "Blue whales are the largest animals on Earth.".into(),
+        ));
+        session2.push_ok(VoiceEvent::Interrupted);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_barge_hist = false;
+        while Instant::now() < deadline && !saw_barge_hist {
+            for cmd in ui_rx2.try_iter() {
+                if let UiCommand::Dialogue {
+                    update:
+                        DialogueUpdate::Complete {
+                            heard,
+                            answer,
+                            save_shared_history: true,
+                            ..
+                        },
+                    ..
+                } = cmd
+                    && heard.contains("Tell me about whales")
+                    && answer.contains("Blue whales")
+                {
+                    saw_barge_hist = true;
                 }
             }
             std::thread::sleep(Duration::from_millis(10));
