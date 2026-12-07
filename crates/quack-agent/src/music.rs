@@ -3746,6 +3746,13 @@ impl MusicService {
         } else if clean_exp_account.is_none()
             && let Some(ref lease) = active_lease
             && let Ok(lp) = self.find_provider(&lease.provider_id)
+            && lp.has_usable_backend(
+                (!lease.account_id.is_empty())
+                    .then(|| self.accounts.get_by_id(&lease.provider_id, &lease.account_id))
+                    .flatten()
+                    .or_else(|| self.household_account(lp.id()))
+                    .as_ref(),
+            )
         {
             lp
         } else {
@@ -3794,7 +3801,10 @@ impl MusicService {
                     last_active_epoch: now_epoch_secs,
                 });
             }
-        } else if !is_default_provider && (clean_exp_provider.is_some() || speaker_pref.is_some()) {
+        } else if !is_default_provider
+            && (clean_exp_provider.is_some() || speaker_pref.is_some())
+            && provider.has_usable_backend(account.as_ref())
+        {
             *self.personal_lease.lock().unwrap() = Some(PersonalAccountLease {
                 provider_id: provider.id().to_string(),
                 account_id: account
@@ -5914,6 +5924,18 @@ mod tests {
             svc.resolve_target(Some("spotify"), None),
             Err(MusicError::ProviderNotFound(_))
         ));
+
+        // Unlinked explicit provider must never poison personal_lease against subsequent implicit playback.
+        config.sources[0].enabled = true;
+        let svc_unlinked_sp = MusicService::from_config(&config, dir.path()).unwrap();
+        assert_eq!(
+            svc_unlinked_sp.resolve_target(Some("spotify"), None).unwrap().0.kind(),
+            MusicProviderKind::Spotify
+        );
+        assert_eq!(
+            svc_unlinked_sp.resolve_target(None, None).unwrap().0.kind(),
+            MusicProviderKind::YouTubeMusic
+        );
 
         config.sources.push(MusicSourceConfig {
             id: "youtube_music".into(),
