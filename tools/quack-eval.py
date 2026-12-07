@@ -40,6 +40,10 @@ DUPLEX_SCORECARD_REPRO = (
     "--test quack_voice_multiturn_e2e --no-default-features "
     "--features fbdev,gpu,qa,webrtc-system -- --test-threads=1 --nocapture"
 )
+SPATIAL_SCORECARD_REPRO = (
+    "./tools/quack-cargo.sh cargo test --locked -p audio --features webrtc-system "
+    "--test spatial_eval_scorecard -- --nocapture"
+)
 DOCKER_VOICE_REPRO = (
     'CONTAINER_RT=$(command -v container || command -v docker); '
     '"$CONTAINER_RT" run --rm --platform linux/arm64 -v "$PWD:/work:ro" '
@@ -995,14 +999,30 @@ def _run_quack_cargo_test(
                 f"{inner_env}{' '.join(shlex.quote(a) for a in cargo_test_args)}{cleanup_cmd}",
             ]
         )
-        res = subprocess.run(
-            cmd,
-            cwd=REPO_ROOT,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        return res, None
+        lock_fd = None
+        try:
+            if rt == "container":
+                try:
+                    import fcntl
+
+                    lock_path = os.environ.get("QUACK_CARGO_LOCK") or "/tmp/quack-apple-container-cargo.lock"
+                    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                except OSError:
+                    if lock_fd is not None:
+                        os.close(lock_fd)
+                        lock_fd = None
+            res = subprocess.run(
+                cmd,
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            return res, None
+        finally:
+            if lock_fd is not None:
+                os.close(lock_fd)
     finally:
         if tmp_env_path is not None:
             try:
@@ -1252,6 +1272,206 @@ def run_voice_duplex_scorecard_gate(require_runnable: bool = False) -> GateResul
         duration_ms=elapsed_ms,
         run_tail=_tail_line(combined, f"exit {res.returncode}"),
         repro_cmd=DUPLEX_SCORECARD_REPRO,
+    )
+
+
+def _parse_spatial_scorecard_gate(
+    gate_id: str,
+    scorecard_path: Path,
+    *,
+    run_rc: int,
+    duration_ms: float,
+    run_tail: str,
+    repro_cmd: str,
+) -> GateResult:
+    if not scorecard_path.is_file():
+        return GateResult(
+            id=gate_id,
+            status="fail",
+            duration_ms=duration_ms,
+            details=f"rc={run_rc}: missing spatial-scorecard.json at {scorecard_path} ({run_tail})",
+            repro_cmd=repro_cmd,
+        )
+    try:
+        sc = json.loads(scorecard_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return GateResult(
+            id=gate_id,
+            status="fail",
+            duration_ms=duration_ms,
+            details=f"invalid spatial-scorecard.json at {scorecard_path}: {exc}",
+            repro_cmd=repro_cmd,
+            artifacts=[str(scorecard_path)],
+        )
+
+    hw_nonzero = int(sc.get("hw_nonzero_samples", -1))
+    webrtc_enabled = bool(sc.get("webrtc_enabled"))
+    gates_passed = bool(sc.get("gates_passed"))
+    failed_gates = list(sc.get("failed_gates") or [])
+    latency_samples = int(sc.get("latency_samples", -1))
+    latency_ms = float(sc.get("latency_ms", -1.0))
+    cpu_ms_per_sec = float(sc.get("cpu_ms_per_sec", -1.0))
+    idle_aec_ok = bool(sc.get("idle_aec_cpu_bypass_ok"))
+    entries = list(sc.get("gates") or [])
+
+    expected_gate_ids = {
+        "gate1_clean_and_off_axis",
+        "gate2_directional_hood_mvdr_and_rollback",
+        "gate3_reverberant_tiled_kitchen_cdr",
+        "gate4_barge_in_aec3_first_vs_das",
+        "gate4b_full_duplex_walking_triple_threat",
+        "gate5_fault_failover_and_polarity",
+        "gate6_latency_chunk_invariance_and_cpu",
+    }
+    observed_ids = {str(e.get("id") or "") for e in entries if isinstance(e, dict)}
+    missing_ids = sorted(expected_gate_ids - observed_ids)
+
+    latency_ok = latency_samples == 256 and 0.0 < latency_ms <= 16.0
+    cpu_ok = 0.0 <= cpu_ms_per_sec < 500.0
+    all_entries_ok = (
+        bool(entries)
+        and not missing_ids
+        and all(isinstance(e, dict) and bool(e.get("passed")) for e in entries)
+    )
+
+    subchecks: list[dict] = [
+        {
+            "id": "invariant:zero-db-silence",
+            "status": "pass" if hw_nonzero == 0 else "fail",
+            "details": f"hw_nonzero_samples={hw_nonzero}",
+        },
+        {
+            "id": "invariant:webrtc-aec3-enabled",
+            "status": "pass" if webrtc_enabled and idle_aec_ok else "fail",
+            "details": f"webrtc_enabled={webrtc_enabled}, idle_aec_cpu_bypass_ok={idle_aec_ok}",
+        },
+        {
+            "id": "invariant:latency-16ms-exact",
+            "status": "pass" if latency_ok else "fail",
+            "details": f"latency_samples={latency_samples}, latency_ms={latency_ms:.1f} ms (<=16.0 ms)",
+        },
+        {
+            "id": "invariant:steady-state-cpu-budget",
+            "status": "pass" if cpu_ok else "fail",
+            "details": f"cpu_ms_per_sec={cpu_ms_per_sec:.2f} ms (<500.0 ms debug budget)",
+        },
+    ]
+    for e in entries:
+        if not isinstance(e, dict):
+            continue
+        e_id = str(e.get("id") or "unnamed")
+        e_ok = bool(e.get("passed"))
+        subchecks.append(
+            {
+                "id": f"spatial:{e_id}",
+                "status": "pass" if e_ok else "fail",
+                "details": str(e.get("details") or ("pass" if e_ok else "fail")),
+                "metrics": e.get("metrics"),
+            }
+        )
+    if missing_ids:
+        subchecks.append(
+            {
+                "id": "invariant:all-7-gates-present",
+                "status": "fail",
+                "details": f"missing gates: {', '.join(missing_ids)}",
+            }
+        )
+
+    passed = (
+        run_rc == 0
+        and gates_passed
+        and not failed_gates
+        and hw_nonzero == 0
+        and webrtc_enabled
+        and idle_aec_ok
+        and latency_ok
+        and cpu_ok
+        and all_entries_ok
+    )
+    gate_pass_count = sum(1 for e in entries if isinstance(e, dict) and e.get("passed"))
+    summary_parts = [
+        f"hw_nonzero={hw_nonzero}",
+        f"latency={latency_samples}samp/{latency_ms:.1f}ms",
+        f"cpu={cpu_ms_per_sec:.2f}ms/s",
+        f"aec_idle_0pct={idle_aec_ok}",
+        f"gates={gate_pass_count}/{len(expected_gate_ids)}",
+    ]
+    if failed_gates:
+        summary_parts.append(f"failed_gates={failed_gates}")
+    if missing_ids:
+        summary_parts.append(f"missing={missing_ids}")
+    details = ", ".join(summary_parts)
+    if not passed and run_rc != 0:
+        details = f"rc={run_rc}: {details} ({run_tail})"
+    return GateResult(
+        id=gate_id,
+        status="pass" if passed else "fail",
+        duration_ms=duration_ms,
+        details=details,
+        repro_cmd=repro_cmd,
+        artifacts=[str(scorecard_path)],
+        subchecks=subchecks,
+    )
+
+
+def run_spatial_scorecard_gate(
+    require_runnable: bool = False,
+    out_dir_override: str | None = None,
+) -> GateResult:
+    """Run deterministic 0 dB Wave 2 dual-mic spatial scorecard harness and ingest spatial-scorecard.json."""
+    t0 = time.perf_counter()
+    unavailable_status = "fail" if require_runnable else "skip"
+    raw_out = (out_dir_override or os.environ.get("QUACK_SPATIAL_SCORECARD_OUT") or "").strip()
+    if raw_out:
+        candidate = Path(raw_out).resolve()
+        scorecard_path = candidate if candidate.suffix == ".json" else candidate / "spatial-scorecard.json"
+    else:
+        scorecard_path = (DEFAULT_VOICE_OFFLINE_OUT / "spatial-scorecard.json").resolve()
+    scorecard_path.parent.mkdir(parents=True, exist_ok=True)
+    if scorecard_path.exists():
+        scorecard_path.unlink()
+
+    cargo_args = [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "audio",
+        "--features",
+        "webrtc-system",
+        "--test",
+        "spatial_eval_scorecard",
+        "--",
+        "--nocapture",
+    ]
+    container_out = f"/spatial-out/{scorecard_path.name}"
+    host_out = str(scorecard_path)
+    res, unavailable_reason = _run_quack_cargo_test(
+        cargo_args,
+        extra_env={
+            "QUACK_SPATIAL_SCORECARD_OUT": host_out if _use_host_cargo() else container_out,
+        },
+        out_mount=(scorecard_path.parent, "/spatial-out"),
+    )
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    if res is None:
+        return GateResult(
+            id="spatial-acoustic-scorecard",
+            status=unavailable_status,
+            duration_ms=elapsed_ms,
+            details=unavailable_reason or "builder runtime unavailable",
+            repro_cmd=SPATIAL_SCORECARD_REPRO,
+        )
+
+    combined = (res.stdout or "") + ("\n" + res.stderr if res.stderr else "")
+    return _parse_spatial_scorecard_gate(
+        "spatial-acoustic-scorecard",
+        scorecard_path,
+        run_rc=res.returncode,
+        duration_ms=elapsed_ms,
+        run_tail=_tail_line(combined, f"exit {res.returncode}"),
+        repro_cmd=SPATIAL_SCORECARD_REPRO,
     )
 
 
@@ -2125,9 +2345,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--scope",
-        choices=["hygiene", "docs", "os", "gpu", "voice", "voice-live", "voice-v2", "media", "ui", "qa-v2", "all"],
+        choices=["hygiene", "docs", "os", "gpu", "spatial", "voice", "voice-live", "voice-v2", "media", "ui", "qa-v2", "all"],
         default="os",
-        help="Evaluation scope to execute (default: os; qa-v2 runs unified QA v2 self-tests)",
+        help="Evaluation scope to execute (default: os; spatial runs 0 dB dual-mic MVDR+CDR+AEC3 scorecard; qa-v2 runs unified QA v2 self-tests)",
     )
     parser.add_argument(
         "--json",
@@ -2168,11 +2388,20 @@ def main() -> int:
     if args.scope in ("gpu", "all"):
         gates.append(run_gpu_gles3_gate())
 
+    if args.scope == "spatial":
+        gates.append(
+            run_spatial_scorecard_gate(
+                require_runnable=True,
+                out_dir_override=args.out,
+            )
+        )
+
     if args.scope in ("voice", "all"):
         gates.append(run_voice_bakeoff_selftest_gate())
         gates.append(run_quack_qa_selftest_gate())
         gates.append(run_voice_gate(require_runnable=args.scope == "voice"))
         gates.append(run_voice_facade_ab_gate(require_runnable=args.scope == "voice"))
+        gates.append(run_spatial_scorecard_gate(require_runnable=args.scope == "voice"))
         gates.append(run_voice_duplex_scorecard_gate(require_runnable=args.scope == "voice"))
 
     if args.scope in ("media", "all"):
