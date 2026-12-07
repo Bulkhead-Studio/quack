@@ -19,6 +19,7 @@ import { Grid, Theme } from "tokens.slint";
 import { AppHeader } from "quack-libraries.slint";
 import { Icons } from "icons.slint";
 import { QuackBentoCard, QuackSegmentedTrack, QuackSegmentOption } from "quack-primitives.slint";
+import { QuackLoadingStage } from "quack-components.slint";
 import { QuackIcons } from "quack-icons.slint";
 import { Icon, Feedback } from "components.slint";
 
@@ -188,6 +189,49 @@ export struct MintDevice {
     available: bool,
     pending: bool,     // waiting for Home Assistant to confirm
     has-controls: bool,
+}
+
+// Home receives at most three permitted, recently operated toggle devices in recency order.
+export component QuackRecentSwitches inherits Rectangle {
+    in property <bool> interactive;
+    in property <[MintDevice]> devices;
+    in property <string> title;
+    callback opened();
+    callback toggled(string);
+    clip: true;
+    Rectangle { border-radius: Grid.card-radius; background: Theme.butter; }
+    TouchArea {
+        enabled: root.interactive;
+        accessible-role: button; accessible-label: root.title;
+        clicked => { Feedback.tap(); root.opened(); }
+        accessible-action-default => { root.opened(); }
+    }
+    Text {
+        x: 20px; height: 54px; text: root.title;
+        color: Theme.butter-ink; font-size: 26px; font-weight: 700; vertical-alignment: center;
+    }
+    Icon { x: parent.width - 44px; y: 15px; width: 25px; height: 25px; source: QuackIcons.home-house; color: Theme.butter-ink; }
+    for i in min(3, root.devices.length): switch-row := Rectangle {
+        property <MintDevice> device: root.devices[i];
+        x: 12px; width: parent.width - 24px;
+        y: 54px + i * (self.height + 4px); height: min(56px, max(48px, (parent.height - 70px) / 3));
+        border-radius: Grid.control-radius;
+        background: switch-row.device.on ? Theme.butter-ink : Theme.butter-ink.with-alpha(0.10);
+        property <color> ink: switch-row.device.on ? Theme.butter : Theme.butter-ink;
+        Text { x: 12px; width: parent.width - 62px; height: parent.height;
+            text: switch-row.device.name; color: parent.ink; font-size: 22px; font-weight: 500; overflow: elide; vertical-alignment: center; }
+        Rectangle { x: parent.width - 39px; y: (parent.height - self.height) / 2;
+            width: 25px; height: 14px; border-radius: Grid.thumb-radius; border-width: 1px; border-color: parent.ink;
+            Rectangle { x: switch-row.device.on ? 13px : 3px; y: 3px; width: 9px; height: 8px; background: switch-row.ink; }
+        }
+        TouchArea {
+            enabled: root.interactive && switch-row.device.available && !switch-row.device.pending
+                && (switch-row.device.kind == "switch" || switch-row.device.kind == "light" || switch-row.device.kind == "fan");
+            accessible-role: button; accessible-label: switch-row.device.name; accessible-checkable: true; accessible-checked: switch-row.device.on;
+            clicked => { Feedback.tap(); root.toggled(switch-row.device.id); }
+            accessible-action-default => { root.toggled(switch-row.device.id); }
+        }
+    }
 }
 
 export struct MintControlSheet {
@@ -622,21 +666,8 @@ component MintStateCard inherits QuackBentoCard {
     role: "panel";
     outline-color: root.warn ? Theme.danger.with-alpha(0.5) : Theme.tile-outline;
 
-    // Connecting: three breathing dots (static when still).
-    if root.busy: HorizontalLayout {
-        x: (parent.width - 72px) / 2;
-        y: 36px;
-        width: 72px;
-        height: 14px;
-        spacing: 15px;
-        for k in 3: Rectangle {
-            width: 14px;
-            height: 14px;
-            border-radius: 7px;
-            background: Theme.accent;
-            opacity: (root.still || Theme.is-night) ? 0.8
-                : 0.3 + 0.7 * abs(sin(360deg * (animation-tick() / 1200ms) - k * 40deg));
-        }
+    if root.busy: QuackLoadingStage {
+        label: root.title; subtitle: root.hint; still: root.still;
     }
     if !root.busy: Rectangle {
         x: (parent.width - 14px) / 2;
@@ -648,6 +679,7 @@ component MintStateCard inherits QuackBentoCard {
     }
 
     title-label := Text {
+        visible: !root.busy;
         x: 40px;
         y: 72px;
         width: parent.width - 80px;
@@ -660,6 +692,7 @@ component MintStateCard inherits QuackBentoCard {
         wrap: word-wrap;
     }
     hint-label := Text {
+        visible: !root.busy;
         x: 48px;
         y: title-label.y + title-label.height + 12px;
         width: parent.width - 96px;

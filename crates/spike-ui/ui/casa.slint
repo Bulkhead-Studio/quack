@@ -14,6 +14,7 @@
 // has nothing on top at rest.
 
 import { Theme, Grid } from "design/tokens.slint";
+import { QuackLoadingStage } from "design/quack-components.slint";
 import { Icons } from "design/icons.slint";
 import { Icon, BareButton, PrimaryButton, PillButton, Dialog } from "design/components.slint";
 
@@ -131,7 +132,13 @@ export component CasaScreen inherits Rectangle {
             image-fit: contain;
         }
 
-        // Loading over a picture (stale page): a thin gold line at the top.
+        // Keep the previous dashboard visible during a refresh.
+        if CasaBridge.has-frame && CasaBridge.status == "loading": QuackLoadingStage {
+            x: root.off-x + (parent.width - self.width) / 2; y: root.off-y + 12px;
+            width: min(400px, parent.width - 32px); height: 86px; compact: true;
+            background: Theme.panel; border-radius: Grid.card-radius;
+            label: CasaBridge.label-loading; still: root.motion-off;
+        }
         if CasaBridge.has-frame && CasaBridge.status == "loading": Rectangle {
             y: root.off-y;
             height: 4px;
@@ -148,30 +155,8 @@ export component CasaScreen inherits Rectangle {
             height: parent.height;
             background: Theme.bg;
             TouchArea { }
-            if root.first-load: Text {
-                x: 0px;
-                y: 300px;
-                width: parent.width;
-                text: CasaBridge.label-loading;
-                font-size: 34px;
-                color: Theme.text;
-                horizontal-alignment: center;
-            }
-            if root.first-load: Rectangle {
-                x: parent.width / 2 - 120px;
-                y: 380px;
-                width: 240px;
-                height: 4px;
-                border-radius: 2px;
-                background: Theme.line;
-                clip: true;
-                Rectangle {
-                    x: root.motion-off ? (parent.width - self.width) / 2 : (mod(animation-tick() / 1ms, 1400) / 1400) * (parent.width + self.width) - self.width;
-                    width: 80px;
-                    height: 4px;
-                    border-radius: 2px;
-                    background: Theme.accent;
-                }
+            if root.first-load: QuackLoadingStage {
+                label: CasaBridge.label-loading; still: root.motion-off;
             }
             if root.notice: Icon {
                 x: parent.width / 2 - 32px;

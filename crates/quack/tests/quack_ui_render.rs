@@ -126,14 +126,21 @@ fn assert_bento_dock(image: &SharedPixelBuffer<Rgba8Pixel>) {
     }
 }
 
+fn gold_mark_pixels(image: &SharedPixelBuffer<Rgba8Pixel>) -> usize {
+    image.as_slice().iter().filter(|p| [p.r, p.g, p.b] == [223, 180, 108]).count()
+}
+
+fn accessible_center(w: &impl Screen, label: &str, role: &str) -> (f32, f32) {
+    let (tree, _) = w.qa_ui_tree();
+    let el = tree["elements"].as_array().unwrap().iter()
+        .find(|el| el["label"] == label && el["role"] == role && el["enabled"] != false)
+        .unwrap_or_else(|| panic!("missing {role}: {label}"));
+    (el["center"][0].as_f64().unwrap() as f32, el["center"][1].as_f64().unwrap() as f32)
+}
+
 fn expand_home_clock(w: &impl Screen) {
-    let size = w.window().size();
-    let x = if size.width > size.height {
-        26.0 + ((size.width as f32 - 84.0) / 3.05) * 1.05 - 32.0
-    } else {
-        size.width as f32 - 58.0
-    };
-    lane_b_dispatch_tap(w.window(), x, 118.0);
+    let (x, y) = accessible_center(w, "Expand clock", "Button");
+    lane_b_dispatch_tap(w.window(), x, y);
 }
 
 fn set_legacy_cast(w: &impl Screen) {
@@ -288,47 +295,22 @@ fn render_all<S: Screen>(w: &S) {
     w.set_clock_face("flip");
 
     expand_home_clock(w);
-    // 5. 05-voice-listening.png (docked top voice bar Theme.surface #(16,17,22), cyan wave + status)
     w.set_character_visible(false);
     w.set_wave(&tapered_wave(55, 0.78));
-    w.set_heard("");
-    w.set_answer("");
     w.set_voice_tool_pill("", true, false);
     w.set_state("listening");
-    let s5 = render_and_save(w, &out_dir, "05-voice-listening.png");
-    let bg5 = pixel_at(&s5, 16, 16);
-    assert_eq!((bg5.r, bg5.g, bg5.b), (255, 129, 0));
-    assert!(
-        count_bright_pixels(&s5, 16, 8, 1260, 72, 140) > 250,
-        "Docked voice bar waveform and listening status must render visibly"
-    );
+    let listening = render_and_save(w, &out_dir, "05-voice-listening.png");
+    assert_rgb(&listening, 16, 16, [99, 215, 239]);
 
-    // 6. 06-voice-hebrew-tool.png (docked top voice bar, Hebrew RTL preview + green-dot Undo pill)
-    w.set_character_visible(false);
-    w.set_wave(&tapered_wave(55, 0.85));
+    w.set_state("speaking");
     w.set_heard(&wrap_rtl_isolate("כבה את האור במטבח"));
     w.set_answer(&wrap_rtl_isolate("כיביתי את האור במטבח."));
-    w.set_voice_tool_pill("Kitchen light · Off", true, true);
-    w.set_state("speaking");
-    let s6 = render_and_save(w, &out_dir, "06-voice-hebrew-tool.png");
-    assert!(
-        count_bright_pixels(&s6, 16, 4, 1260, 116, 140) > 800,
-        "Hebrew voice preview and tool pill must render inside docked top bar"
-    );
-
-    // 7. 07-voice-russian-creating.png (docked top voice bar, Cyrillic transcript and creating pill)
-    w.set_wave(&tapered_wave(55, 0.82));
+    let speaking = render_and_save(w, &out_dir, "06-voice-hebrew.png");
+    assert_rgb(&speaking, 16, 16, [255, 129, 0]);
     w.set_heard("Покажи утку в пещере");
     w.set_answer("Хорошо, создаю утку в пещере…");
-    w.set_voice_tool_pill("Creating \"Duck in a cave\"", false, false);
-    w.set_state("speaking");
-    let s7 = render_and_save(w, &out_dir, "07-voice-russian-creating.png");
-    let bg7 = pixel_at(&s7, 4, 4);
-    assert_eq!((bg7.r, bg7.g, bg7.b), (255, 129, 0));
-    assert!(
-        count_bright_pixels(&s7, 16, 4, 1260, 116, 140) > 800,
-        "Cyrillic voice preview and creating pill must render inside docked top bar"
-    );
+    let translated = render_and_save(w, &out_dir, "07-voice-russian.png");
+    assert!(speaking.as_bytes() == translated.as_bytes(), "live speech changed visible pixels");
 
     // Return to home state before Sounds overlay tests.
     w.set_state("home");
@@ -575,7 +557,7 @@ fn render_sounds_portrait_hybrid_framing(w: &impl Screen, out_dir: &Path) {
     let upper = pixel_at(&matte, 400, 730);
     let lower = pixel_at(&matte, 400, 1000);
     assert!(lower.r < upper.r && upper.r < 220, "continuous photo scrim");
-    assert!(count_bright_pixels(&matte, 44, 1200, 320, 1248, 150) > 120, "creation toast");
+    assert!(gold_mark_pixels(&matte) > 300, "creation mark");
     w.clear_sounds_fullbleed();
 }
 
@@ -2616,9 +2598,9 @@ fn lane_b_weather_overview_and_daily_view_both_orientations() {
             .count()
     };
 
-    for (width, height, orient, day_tap_x, day_tap_y) in [
-        (1280u32, 800u32, "landscape", 150.0f32, 708.0f32),
-        (800, 1280, "portrait", 100.0, 1140.0),
+    for (width, height, orient) in [
+        (1280u32, 800u32, "landscape"),
+        (800, 1280, "portrait"),
     ] {
         if let Some(fb_win) = prepared.fb_window() {
             fb_win.set_size(slint::PhysicalSize::new(width, height));
@@ -2631,7 +2613,13 @@ fn lane_b_weather_overview_and_daily_view_both_orientations() {
         )
         .expect("save weather overview png");
 
-        // Tap first daily forecast row to open DailyForecastPage (index 0 / Today) and capture PNG.
+        let (x, y) = accessible_center(w, "Hourly forecast, Now", "Text");
+        lane_b_dispatch_tap(w.window(), x, y);
+        let after_hour = w.window().take_snapshot().expect("read-only hour");
+        assert!(overview_snap.as_bytes() == after_hour.as_bytes(), "{orient}: an hour opened a popup");
+
+        // Use the daily row itself so both orientations exercise the same action.
+        let (day_tap_x, day_tap_y) = accessible_center(w, "Daily forecast, Today", "Button");
         lane_b_dispatch_tap(w.window(), day_tap_x, day_tap_y);
         let daily_snap = w.window().take_snapshot().expect("weather daily snap");
         assert!(
@@ -4199,8 +4187,11 @@ fn wave1_unified_top_push_inset_and_volume_drag_rescue() {
     let _ = w.window().take_snapshot().expect("integrated Home snap");
     assert_eq!(Screen::get_qa_top_push_inset(w), 70.0);
 
-    // Standby moves Voice above its plates. The two bars take 64px + 76px.
+    // Standby uses the full voice stage. Apps reserve space for both bars.
     w.set_standby(true);
+    let _ = w.window().take_snapshot().expect("standby voice snap");
+    assert_eq!(Screen::get_qa_top_push_inset(w), 70.0);
+    Screen::set_page(w, "quack-settings");
     let _ = w.window().take_snapshot().expect("stacked snap");
     assert!(
         (Screen::get_qa_volume_hud_inset(w) - 64.0).abs() < 0.5,
@@ -4208,10 +4199,12 @@ fn wave1_unified_top_push_inset_and_volume_drag_rescue() {
         Screen::get_qa_volume_hud_inset(w)
     );
     assert!(
-        (Screen::get_qa_top_push_inset(w) - 140.0).abs() < 0.5,
-        "stacked top-push-inset must equal 64 + 76 = 140px, got {}",
+        (Screen::get_qa_top_push_inset(w) - 176.0).abs() < 0.5,
+        "stacked top-push-inset must equal 64 + 112 = 176px, got {}",
         Screen::get_qa_top_push_inset(w)
     );
+
+    Screen::set_page(w, "home");
 
     // 4. Pointer-drag rescue on VolumeHud: holding slider overrides `volume-shown = false`
     //    and suspends auto-hide until release.
@@ -4442,19 +4435,11 @@ fn render_bento_shell_reference_states() {
         Screen::set_state(w, "listening");
         capture("standby-volume-voice");
         Screen::set_clock_face(w, "night");
-        assert_rgb(&capture("standby-night-volume-voice"), 2, 180, [0,0,0]);
+        assert_rgb(&capture("standby-night-volume-voice"), 2, 180, [30,45,53]);
         Screen::set_clock_face(w, "flip");
         w.set_standby(false);
         let listening = capture("home-volume-voice");
-        let height = size.1 as usize;
-        let title_ink = (height - 227..height - 180)
-            .flat_map(|y| (118..242).map(move |x| (x, y)))
-            .filter(|&(x, y)| {
-                let pixel = pixel_at(&listening, x, y);
-                [pixel.r, pixel.g, pixel.b] == [73, 48, 28]
-            })
-            .count();
-        assert!(title_ink > 200, "Listening appears beside the duck, clear of the centered waveform");
+        assert_rgb(&listening, 8, size.1 as usize - 24, [99, 215, 239]);
         Screen::set_volume_shown(w, false);
         Screen::set_state(w, "home");
         w.set_standby(false);
@@ -4500,7 +4485,7 @@ fn render_bento_shell_reference_states() {
         Screen::set_volume_shown(w, true);
         Screen::set_state(w, "listening");
         capture("saver-volume-voice");
-        assert_eq!(Screen::get_qa_top_push_inset(w), 140.0);
+        assert_eq!(Screen::get_qa_top_push_inset(w), 176.0);
         Screen::set_volume_shown(w, false);
         Screen::set_state(w, "home");
         Screen::set_night(w, true, "", false);
@@ -4644,4 +4629,217 @@ fn render_companion_app_first_and_split_flap_both_orientations() {
 fn assert_rgb(image: &SharedPixelBuffer<Rgba8Pixel>, x: usize, y: usize, expected: [u8; 3]) {
     let pixel = pixel_at(image, x, y);
     assert_eq!([pixel.r, pixel.g, pixel.b], expected, "pixel at ({x},{y})");
+}
+
+#[test]
+fn wave_1d_home_tiles_clock_faces_and_live_voice_in_both_orientations() {
+    use quack::ui::TimerLineView;
+
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).expect("headless framebuffer");
+    let w = &prepared.screen;
+    Screen::set_still(w, true);
+    Screen::set_clock(w, "07:24");
+    let out = qa_output_dir(&repo_root());
+    std::fs::create_dir_all(&out).unwrap();
+    let switches = ["Counter", "Fan", "Table"].map(|name| HomeTileView {
+        id: format!("switch.{}", name.to_lowercase()),
+        name: name.into(),
+        kind: "switch".into(),
+        available: true,
+        ..Default::default()
+    });
+    let toggles = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let calls = toggles.clone();
+    Screen::on_home_tile_toggled(w, move |id| calls.borrow_mut().push(id));
+    let timer = TimerLineView {
+        id: "tea".into(), name: "Tea".into(), detail: String::new(),
+        left: "02:45".into(), remaining: 0.5, paused: false,
+    };
+
+    for (width, height) in [(1280, 800), (800, 1280)] {
+        prepared.fb_window().unwrap().set_size(slint::PhysicalSize::new(width, height));
+        let capture = |name: &str| render_and_save_at_size(
+            w, &out, &format!("wave-1d-{width}x{height}-{name}.png"), (width, height),
+        );
+        Screen::set_page(w, "home");
+        Screen::set_state(w, "home");
+        Screen::set_clock_standby(w, false);
+        Screen::set_home_tiles(w, &switches);
+        for ha in [false, true] {
+            Screen::set_ha_configured(w, ha);
+            for ticking in [false, true] {
+                Screen::set_quack_timer_rows(w, if ticking { std::slice::from_ref(&timer) } else { &[] });
+                capture(&format!("ha-{ha}-timer-{ticking}"));
+                let (tree, _) = w.qa_ui_tree();
+                let has = |name: &str| tree["elements"].as_array().unwrap().iter()
+                    .any(|el| el["label"] == name && el["role"] == "Button");
+                assert_eq!(has("Open Timers"), ticking);
+                for device in &switches {
+                    assert_eq!(has(&device.name), ha);
+                }
+            }
+        }
+        let (x, y) = accessible_center(w, "Fan", "Button");
+        lane_b_dispatch_tap(w.window(), x, y);
+        assert_eq!(toggles.take(), ["switch.fan"]);
+
+        for (face, label) in [("flip", "Flip clock · 07:24"), ("minimal", "Minimal clock · 07:24")] {
+            Screen::set_clock_face(w, face);
+            Screen::set_clock_standby(w, false);
+            let tile = capture(&format!("{face}-tile"));
+            accessible_center(w, label, "Image");
+            expand_home_clock(w);
+            let full = capture(&format!("{face}-fullscreen"));
+            assert!(w.get_full_screen_clock_active());
+            accessible_center(w, label, "Image");
+            assert!(tile.as_bytes() != full.as_bytes());
+        }
+
+        Screen::set_page(w, "quack-settings");
+        Screen::set_page(w, "home");
+        Screen::set_clock_standby(w, true);
+        slint::platform::update_timers_and_animations();
+        assert!(w.get_full_screen_clock_active(), "idle return lost the selected clock mode");
+
+        for expanded in [false, true] {
+            Screen::set_clock_standby(w, expanded);
+            for (phase, color) in [
+                ("listening", [99, 215, 239]), ("thinking", [255, 218, 135]), ("speaking", [255, 129, 0]),
+            ] {
+                Screen::set_state(w, phase);
+                let stage = capture(&format!("{phase}-fullscreen-{expanded}"));
+                assert_rgb(&stage, 6, height as usize - 6, color);
+                assert_eq!(Screen::get_qa_voice_bar_height(w), 0.0);
+            }
+        }
+        Screen::set_state(w, "listening");
+        Screen::set_still(w, false);
+        let wave_ink = |level: f32| {
+            Screen::set_wave(w, &[level; 72]);
+            let image = w.window().take_snapshot().unwrap();
+            image.as_slice().iter().filter(|p| [p.r, p.g, p.b] == [38, 51, 55]).count()
+        };
+        let quiet = wave_ink(0.0);
+        assert!(wave_ink(1.0) > quiet + 10_000, "waveform did not respond to input energy");
+        Screen::set_still(w, true);
+        assert_eq!(wave_ink(0.0), wave_ink(1.0), "reduced motion must freeze the waveform");
+
+        for app in ["youtube", "sounds-library", "weather", "quack-settings"] {
+            Screen::set_page(w, app);
+            Screen::set_state(w, "speaking");
+            Screen::set_answer(w, "");
+            let first = capture(&format!("{app}-voice"));
+            Screen::set_heard(w, "unprocessed speech");
+            Screen::set_answer(w, "changing answer fragment");
+            let second = w.window().take_snapshot().unwrap();
+            assert!(first.as_bytes() == second.as_bytes(), "{app} painted live text");
+            assert_eq!(Screen::get_qa_voice_bar_height(w), 112.0);
+            assert_rgb(&second, 3, 106, [255, 129, 0]);
+        }
+    }
+}
+
+#[test]
+fn wave_1d_loading_duck_and_youtube_controls_in_both_orientations() {
+    use quack::cameras::{CameraWallTile, CameraWallView};
+    use quack::ui::webview::CasaScreen;
+    use quack_agent::cameras::CameraStatus;
+
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).expect("headless framebuffer");
+    let w = &prepared.screen;
+    let out = qa_output_dir(&repo_root());
+    std::fs::create_dir_all(&out).unwrap();
+    Screen::set_still(w, true);
+    Screen::set_state(w, "home");
+    let row = YouTubeVideoView {
+        id: "abcdefghijk".into(), title: "Pond birds".into(), channel: "Field notes".into(),
+        category: "Video".into(), duration: "02:14".into(), thumb: Image::default(),
+    };
+    let next = YouTubeVideoView { id: "lmnopqrstuv".into(), title: "Morning chorus".into(), ..row.clone() };
+    let selected = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+    let calls = selected.clone();
+    Screen::on_youtube_category_changed(w, move |category| *calls.borrow_mut() = category);
+    for (width, height) in [(1280, 800), (800, 1280)] {
+        prepared.fb_window().unwrap().set_size(slint::PhysicalSize::new(width, height));
+        let capture = |name: &str| render_and_save_at_size(
+            w, &out, &format!("wave-1d-{width}x{height}-{name}.png"), (width, height),
+        );
+        let loading = |surface: &str| {
+            assert!(gold_mark_pixels(&capture(surface)) > 250, "{surface} lacks the branded mark");
+        };
+        Screen::set_page(w, "youtube");
+        Screen::set_youtube_playback(w, false, Image::default(), "", "", "", "", 0.0, false);
+        Screen::set_youtube_receiver_available(w, true, true);
+        Screen::set_youtube_browse(w, std::slice::from_ref(&row), "All");
+        let browse = capture("youtube-browse");
+        let card_right = width as usize / 2 - 8;
+        let card_bottom = 144 + (height as usize - 144 - 24 - 16) / 2;
+        assert_rgb(&browse, card_right - 65, card_bottom - 48, [45, 41, 37]);
+        accessible_center(w, "Cast", "Button");
+        accessible_center(w, "Pond birds", "Button");
+        let (tree, _) = w.qa_ui_tree();
+        assert!(!tree["elements"].as_array().unwrap().iter().any(|el|
+            el["label"] == "VIDEO" || el["label"] == "Play" || el["label"] == "Cast from YouTube app"
+        ));
+        let (x, y) = accessible_center(w, "Latest played", "Button");
+        lane_b_dispatch_tap(w.window(), x, y);
+        assert_eq!(selected.take(), "Latest played");
+
+        Screen::set_youtube_receiver_active(w, true);
+        loading("cast-connecting");
+        Screen::set_youtube_receiver_active(w, false);
+        Screen::set_youtube_playback(w, true, Image::default(), "Pond birds", "", "", "", 0.0, false);
+        loading("youtube-buffering");
+        let frame = Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::new(32, 18));
+        Screen::set_youtube_up_next(w, std::slice::from_ref(&next));
+        Screen::set_youtube_playback(w, true, frame, "Pond birds", "", "", "", 0.0, true);
+        let playlist = capture("youtube-playlist-icon");
+        let (x, y) = accessible_center(w, "Up next", "Button");
+        // The top stroke crosses the icon center, where the old four-square glyph had a gap.
+        let center_stroke = (7..=9).any(|dy| pixel_at(&playlist, x as usize, y as usize - dy).r > 190);
+        assert!(center_stroke);
+        lane_b_dispatch_tap(w.window(), x, y);
+        capture("youtube-playlist-open");
+        accessible_center(w, "Morning chorus", "Button");
+        Screen::set_youtube_playback(w, false, Image::default(), "", "", "", "", 0.0, false);
+
+        Screen::set_page(w, "airplay");
+        w.set_quack_airplay_status("Connecting".into());
+        loading("airplay-connecting");
+        w.set_quack_airplay_status("HLS ready".into());
+        Screen::set_music(w, Some(&MusicView::default()));
+        Screen::set_music_cover(w, None, false);
+        loading("music-connecting");
+        Screen::set_music(w, None);
+        Screen::set_mirror(w, true, "Tablet", 1280, 800);
+        Screen::set_page(w, "mirror");
+        loading("screenshare-connecting");
+        Screen::set_mirror(w, false, "", 0, 0);
+
+        Screen::set_page(w, "home-app");
+        Screen::set_home_presence(w, None, "connecting");
+        Screen::set_ha_configured(w, true);
+        loading("home-assistant-connecting");
+        w.casa_set_visible(true);
+        w.casa_set_status("loading", 0.0, "");
+        loading("casa-loading");
+        w.casa_set_visible(false);
+        Screen::set_page(w, "cameras");
+        Screen::set_camera_wall(w, &CameraWallView {
+            tiles: vec![CameraWallTile {
+                id: "entry".into(), name: "Entry".into(), status: CameraStatus::Connecting,
+                frame: None, has_audio: false, unmuted: false, retry_seconds: 0,
+            }],
+            choices: vec![], presets: vec![], layout: 1, constant_monitor: false,
+        });
+        loading("camera-connecting");
+        Screen::set_page(w, "sounds-library");
+        Screen::set_jobs(w, &[JobCardView {
+            id: "sound".into(), kind: "sounds.create".into(), label: "Creating birdsong".into(),
+            status: "running".into(), stage: "Generating audio".into(), progress: 0.5,
+            action_label: String::new(), error: String::new(),
+        }]);
+        loading("sounds-generating");
+        Screen::set_jobs(w, &[]);
+    }
 }

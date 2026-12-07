@@ -473,6 +473,8 @@ export struct FlipClockCover {
 // Home: stacked in landscape, full-width side-by-side in portrait (`fill-slot: true`).
 // Standby: side-by-side in landscape, stacked in portrait.
 export component QuackFlipClock inherits Rectangle {
+    accessible-role: image;
+    accessible-label: @tr("Flip clock") + " · " + root.hours + ":" + root.minutes;
     in property <string> hours: "07";
     in property <string> minutes: "24";
     in property <bool> big: false;
@@ -596,6 +598,8 @@ export component QuackFlipClock inherits Rectangle {
 // Direction B Analog Clock dial (plate-upper face, rule-top rim, clock-min ticks,
 // clock-cyan hour hand, clock-min minute hand, orange pivot; 0ms in Night/Sleep/still).
 export component QuackAnalogClock inherits Rectangle {
+    accessible-role: image;
+    accessible-label: @tr("Analog clock") + " · " + root.hours + ":" + root.minutes;
     in property <string> hours: "07";
     in property <string> minutes: "24";
     in property <bool> compact-stage: false;
@@ -698,6 +702,8 @@ export component QuackAnalogClock inherits Rectangle {
 // and Theme.clock-min minute (strict LTR order). On Alabaster daylight, adds a crisp obsidian
 // backdrop plate so clock-cyan/clock-min remain high contrast.
 export component QuackMinimalClock inherits Rectangle {
+    accessible-role: image;
+    accessible-label: @tr("Minimal clock") + " · " + root.hours + ":" + root.minutes;
     in property <string> hours: "07";
     in property <string> minutes: "24";
     in property <bool> stacked: false;

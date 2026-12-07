@@ -1500,7 +1500,11 @@ impl<S: Screen> Ui<S> {
                 self.desk.borrow_mut().ringing = rows;
                 self.refresh_ringing();
             }
-            UiCommand::Wave(bars) => self.screen.set_wave(&bars),
+            UiCommand::Wave(bars) => {
+                if !self.screen.get_still() && !self.screen.screensaver_night() {
+                    self.screen.set_wave(&bars);
+                }
+            }
             UiCommand::Volume {
                 percent,
                 muted,

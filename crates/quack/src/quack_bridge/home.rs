@@ -8,6 +8,7 @@ use super::*;
 
 /// Keep the default Home grid to two 16-device pages. Room and activity filters see all devices.
 pub(super) const HOME_FAVORITES_LIMIT: usize = 32;
+const BENTO_SWITCHES: &str = "__bento_switches__";
 
 pub(super) enum SceneCommand {
     Activate(String),
@@ -64,6 +65,8 @@ impl QuackApplianceController {
                 }
             }
             Some(stable.clone())
+        } else if selected_room == BENTO_SWITCHES {
+            Some(ctx.recently_controlled_home_entities())
         } else {
             self.home_recent_order.lock().unwrap().clear();
             None
@@ -112,6 +115,8 @@ impl QuackApplianceController {
                 let show = match selected_room {
                     "" => true,
                     "__active__" => is_on,
+                    BENTO_SWITCHES => matches!(ent.domain.as_str(), "light" | "switch" | "fan")
+                        && recent.as_ref().is_some_and(|ids| ids.contains(&ent.entity_id)),
                     "__recent__" => recent.as_ref().is_some_and(|ids| ids.contains(&ent.entity_id)),
                     room_filter => room_filter == room,
                 };
@@ -209,6 +214,9 @@ impl QuackApplianceController {
         });
         if let Some(ids) = recent {
             tiles.sort_by_key(|tile| ids.iter().position(|id| id == &tile.id));
+            if selected_room == BENTO_SWITCHES {
+                tiles.truncate(3);
+            }
         } else {
             // Keep a deterministic stable order across Favorites, Active, and every Room tab
             // so tapping switches never reshuffles tiles under the user's finger.
@@ -233,7 +241,11 @@ impl QuackApplianceController {
         let ctx = &self.runtime.ctx;
         let ha_configured = self.runtime.home_configured();
         if ha_configured {
-            let selected_room = if screen.get_page() == "home" { String::new() } else { screen.home_room() };
+            let selected_room = if screen.get_page() == "home" {
+                BENTO_SWITCHES.to_owned()
+            } else {
+                screen.home_room()
+            };
             let projected = self.build_home_projection(&selected_room);
             screen.set_home_guest_available(projected.guest_available);
             screen.set_home_rooms(&projected.rooms);
@@ -305,7 +317,7 @@ impl QuackUiDriver {
             if in_app {
                 self.controller.project_home(screen);
             } else if projection.configured {
-                screen.set_home_tiles(&self.controller.build_home_projection("").tiles);
+                screen.set_home_tiles(&self.controller.build_home_projection(BENTO_SWITCHES).tiles);
             } else {
                 screen.set_home_tiles(&[]);
             }
@@ -773,7 +785,7 @@ mod tests {
     }
 
     #[test]
-    fn home_projects_favorite_light_before_and_after_room_filter() {
+    fn home_projects_last_operated_light_independently_of_room_filter() {
         use crate::ui::renderer::{Kind, prepare_fb};
         use quack_agent::state::{HomeEntity, MockHomeAdapter};
         use slint::Model as _;
@@ -800,7 +812,7 @@ mod tests {
         };
         Screen::set_page(screen, "home");
         driver.project_home_if_changed(screen);
-        check_light(false);
+        assert_eq!(screen.get_home_tiles().row_count(), 0);
         controller.invoke_touch("home.set", json!({"entity_id":"light.kitchen","action":"on"}));
         controller.flush_touch_queue();
         driver.project_home_if_changed(screen);

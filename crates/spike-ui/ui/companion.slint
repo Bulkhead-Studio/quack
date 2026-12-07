@@ -24,7 +24,7 @@ import "../fixtures/fonts/Heebo-Regular.ttf";
 import "../fixtures/fonts/Heebo-Bold.ttf";
 import "../fixtures/fonts/NotoSansCyrillic-Regular-subset.ttf";
 import "../fixtures/fonts/NotoSansCyrillic-Bold-subset.ttf";
-import { FamilySprite, MintScene, MintDevice, MintControlSheet, MintRoom, MintPresence, QuackMintHomeApp } from "design/quack-home-presence.slint";
+import { FamilySprite, MintScene, MintDevice, MintControlSheet, MintRoom, MintPresence, QuackRecentSwitches, QuackMintHomeApp } from "design/quack-home-presence.slint";
 import { QuackCamerasApp, CameraTile, CameraChoice, CameraPresetItem } from "design/quack-cameras.slint";
 export { CameraTile, CameraChoice, CameraPresetItem } from "design/quack-cameras.slint";
 import { CanvasLibraryCard, CanvasOptionItem, QuackPlayLibrary, QuackCanvasStage } from "design/quack-canvas.slint";
@@ -37,7 +37,7 @@ import {
 } from "design/quack-primitives.slint";
 export { QuackSegmentOption } from "design/quack-primitives.slint";
 import {
-    QuackPageHeader, ShellKey, ShellVoiceBar, TrayLevel, TrayNotice, QuackStartupOverlay,
+    QuackPageHeader, QuackLoadingStage, ShellKey, ShellVoiceBar, TrayLevel, TrayNotice, QuackStartupOverlay,
     QuackVoiceToolPill, QuackCalendarGlanceCard, GlassActionButton,
     QuackTimerGlancePill, QuackNowPlayingMiniPill
 } from "design/quack-components.slint";
@@ -59,7 +59,7 @@ import {
 export { VideoCategory, YouTubeVideoRow } from "design/quack-media.slint";
 import { QuackSettingsPage } from "design/quack-settings.slint";
 import {
-    WakeWordRow, WakePresetRow, QuackWakeWordsPage, QuackWakeEnrollOverlay,
+    WakeWordRow, WakePresetRow, QuackLiveWave, QuackWakeWordsPage, QuackWakeEnrollOverlay,
     QuackPresenceSetupOverlay
 } from "design/quack-wake-presence.slint";
 export { WakeWordRow, WakePresetRow } from "design/quack-wake-presence.slint";
@@ -87,37 +87,6 @@ import {
     HaCheck, SetupRow, MirrorHomeButton, PhotoFrame
 } from "design/companion-types.slint";
 export { ControlRow, CardRow, TimerRow, AlarmRow, ChatRow, HaRow, Words } from "design/companion-types.slint";
-
-component VoiceAction inherits Rectangle {
-    in property <string> text;
-    in property <bool> selected;
-    in property <length> font-size: 22px;
-    callback clicked();
-    preferred-width: max(88px, label.preferred-width + 28px);
-    height: 56px;
-    border-radius: 12px;
-    background: action.pressed ? Theme.surface-3
-        : root.selected ? Theme.accent : Theme.surface-2;
-    accessible-role: button;
-    accessible-label: root.text;
-    accessible-action-default => { root.clicked(); }
-    label := Text {
-        width: parent.width - 12px;
-        x: 6px;
-        text: root.text;
-        font-size: root.font-size;
-        color: root.selected ? Theme.on-accent : Theme.text;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-        overflow: elide;
-    }
-    action := TouchArea {
-        clicked => {
-            Feedback.tap();
-            root.clicked();
-        }
-    }
-}
 
 // HLS is rendered here, so its controls use the receiver's timeline.
 component MirrorTransport inherits Rectangle {
@@ -356,12 +325,11 @@ export component CompanionWindow inherits Window {
         }
     }
 
-    // Flat obsidian page-transition settle veil (avoids Slint's per-child parent opacity
-    // ghosting/flashing when switching between full-screen apps).
+    // Translate the incoming shell directly; no composited fade or screenshot.
     property <bool> page-snapping: false;
     property <float> page-settle: 1.0;
     animate page-settle {
-        duration: (root.quiet-motion || root.page-snapping) ? 0ms : 140ms;
+        duration: (root.quiet-motion || root.page-snapping) ? 0ms : Motion.page-push-ms;
         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
     }
     page-settle-timer := Timer {
@@ -390,8 +358,9 @@ export component CompanionWindow inherits Window {
             root.reset-gestures();
         }
         if (!root.quiet-motion && !was-back-drag) {
-            root.page-snapping = false;
-            root.page-settle = 1.0;
+            root.page-snapping = true;
+            root.page-settle = 0.0;
+            page-settle-timer.restart();
         }
     }
 
@@ -845,7 +814,6 @@ export component CompanionWindow inherits Window {
     in property <string> phrase-listening: "I'm listening…";
     in property <string> phrase-thinking: "Let me think…";
     // Render a streamed caption as soon as it arrives, including before audio starts.
-    property <bool> answer-early: root.state == "thinking" && root.answer != "";
     in property <string> phrase-error: "I didn't understand";
     // Shown in the home when there is nothing alive.
     in property <string> phrase-idle: "Say \"Okay Quack\"";
@@ -1194,30 +1162,21 @@ export component CompanionWindow inherits Window {
     // What the desk shows when nothing takes it over.
     property <bool> noticing: root.notice-shown && !root.conversation && !root.ringing && !root.starting;
     property <bool> desk: !root.ringing && !root.starting && !root.noticing;
-    property <bool> live-thread-visible: root.voice-thread-open && !root.ringing && !root.starting
-        && !root.noticing && !root.is-night
-        && (root.conversation || (root.voice-keep-reading && root.dialogue-thread.length > 0));
+    property <bool> live-thread-visible: root.voice-thread-open && root.conversation && root.desk && root.state != "error";
     property <bool> voice-error-suppressed: root.state == "error" && root.voice-error-dismissed;
     property <bool> voice-turn-suppressed: root.state != "error" && root.voice-dismissed;
     property <bool> voice-surface-active: (root.conversation && !root.voice-error-suppressed && !root.voice-turn-suppressed) || root.live-thread-visible;
-    property <bool> voice-bar-visible: (!root.integrated-voice || root.state == "error") && root.conversation && !root.live-thread-visible && !root.voice-error-suppressed && !root.voice-turn-suppressed;
-    property <length> voice-bar-target-height: root.voice-preview != "" && !root.integrated-voice ? 94px : 76px;
+    property <bool> voice-bar-visible: (!root.integrated-voice || root.state == "error") && root.conversation && root.desk && !root.voice-error-suppressed && !root.voice-turn-suppressed;
+    property <length> voice-bar-target-height: 112px;
     property <length> volume-hud-inset: volume-hud.inset-height;
     property <length> voice-bar-height: voice-bar.inset-height;
     property <length> top-push-inset: root.volume-hud-inset + root.voice-bar-height;
     property <bool> show-false-wake: root.false-wake-shown && root.voice-tool-text == ""
         && (root.state == "listening" || root.state == "thinking");
-    property <string> listening-label: root.localized("Listening", "Слушаю", "בהאזנה");
-    property <string> voice-status: root.state == "listening" ? root.phrase-listening
-        : root.state == "thinking" && !root.answer-early ? root.phrase-thinking
-        : root.state == "error" ? root.phrase-error : "Quack";
-    property <string> voice-preview: root.state == "error" ? root.t.error-hint
-        : (root.state == "speaking" || root.answer-early) && root.answer != "" ? root.answer
-        : "";
     changed conversation => {
         root.voice-dismissed = false;
         root.voice-error-dismissed = false;
-        if (!root.conversation && !root.voice-keep-reading) {
+        if (!root.conversation) {
             root.voice-thread-open = false;
         }
     }
@@ -1235,11 +1194,19 @@ export component CompanionWindow inherits Window {
     in property <string> ui-lang: "en";
     private property <bool> ui-rtl: root.ui-lang == "he";
     in property <int> kitchen-light-index: -1;
-    in-out property <bool> standby: false;
+    in-out property <bool> full-screen-clock-active: false;
+    in-out property <bool> standby <=> root.full-screen-clock-active;
     property <bool> quiet-motion: root.night-palette || root.still;
     property <bool> sleep-clock: root.quack-focus-mode == "sleep";
-    property <bool> integrated-voice: root.norm-page == "home" && !root.standby && !root.quack-screensaver-active && !root.quack-canvas-active;
-    property <bool> show-home-receipt: !root.receipt-hidden && !root.voice-turn-suppressed && (root.voice-tool-text != "" || (root.state == "speaking" && root.voice-preview != ""));
+    property <bool> integrated-voice: root.norm-page == "home" && !CasaBridge.visible && !root.mirroring
+        && root.sounds-title == "" && !root.quack-screensaver-active && !root.quack-canvas-active
+        && !root.has-back-overlay && !root.control-open && !root.sleep-clock;
+    property <bool> full-voice: root.conversation && root.desk && root.state != "error"
+        && !root.voice-turn-suppressed && (root.integrated-voice || root.live-thread-visible)
+        && !root.ask-shown && !root.ask-done && !(root.done-shown && root.done-popup) && !root.wake-enroll-open;
+    property <float> voice-reveal: root.full-voice ? 1 : 0;
+    animate voice-reveal { duration: root.quiet-motion ? 0ms : Motion.page-push-ms; easing: ease-out; }
+    property <bool> show-home-receipt: !root.receipt-hidden && !root.voice-turn-suppressed && root.voice-tool-text != "" && !root.conversation;
     property <bool> receipt-hidden;
     changed voice-tool-text => { root.receipt-hidden = false; }
     Timer {
@@ -1247,11 +1214,9 @@ export component CompanionWindow inherits Window {
         interval: 6s;
         triggered => { root.receipt-hidden = true; }
     }
-    property <string> home-voice-title: root.show-home-receipt ? (root.voice-tool-text != "" ? root.voice-tool-text : root.voice-preview)
+    property <string> home-voice-title: root.show-home-receipt ? root.voice-tool-text
         : !root.quack-voice-configured ? root.localized("Set up voice", "Настроить голос", "הגדרת קול")
-        : root.state == "listening" && !root.voice-turn-suppressed ? root.listening-label
-        : root.conversation && !root.voice-turn-suppressed && !root.voice-bar-visible ? root.voice-status : root.localized("Voice","Голос","קול");
-    property <string> home-voice-detail: root.show-home-receipt && root.voice-tool-text != "" ? root.voice-preview : "";
+        : root.localized("Voice","Голос","קול");
     property <int> timer-count: root.quack-timer-rows.length + root.timer-rows.length;
     property <string> selected-timer-id;
     pure function timer-at(index: int) -> TimerRow {
@@ -1261,8 +1226,7 @@ export component CompanionWindow inherits Window {
     property <int> secondary-index: 1 - root.primary-index;
     property <TimerRow> front-timer: root.timer-at(root.primary-index);
     property <TimerRow> second-timer: root.timer-at(root.secondary-index);
-    property <bool> has-light: root.kitchen-light-index >= 0 && root.kitchen-light-index < root.home-tiles.length;
-    property <MintDevice> kitchen-light: root.home-tiles[root.kitchen-light-index];
+
     pure function tray-card(index: int) -> bool {
         return index < root.cards.length && root.cards[index].kind != "timer" && root.cards[index].kind != "more"
             && root.cards[index].kind != "music" && root.cards[index].kind != "youtube" && root.cards[index].kind != "mirror";
@@ -1333,7 +1297,7 @@ export component CompanionWindow inherits Window {
         root.state-changed(root.state);
     }
     changed page => {
-        if (root.page == "home") { root.standby = false; }
+        if (root.page != "home") { root.full-screen-clock-active = false; }
         root.dialog = "";
         root.control-open = false;
         root.clock-editor-open = false;
@@ -1348,7 +1312,7 @@ export component CompanionWindow inherits Window {
         if (root.page != "mirror") {
             root.page-under = root.page;
         }
-        if (root.page == "home" && (root.youtube-receiver-active || root.music-playing || root.mirror-active)) {
+        if (root.page == "home" && !root.full-screen-clock-active && (root.youtube-receiver-active || root.music-playing || root.mirror-active)) {
             root.reveal-clock-controls();
         }
         root.page-changed(root.page);
@@ -1884,7 +1848,7 @@ export component CompanionWindow inherits Window {
 
     // ---- Active stage container pushed cleanly below unified VolumeHud + VoiceBar top-push-inset.
     active-stage := Rectangle {
-        x: 0px;
+        x: (root.norm-page == "home" ? -20px : 20px) * (1 - root.page-settle);
         y: root.top-push-inset;
         width: parent.width;
         height: parent.height - root.top-push-inset;
@@ -2062,7 +2026,14 @@ export component CompanionWindow inherits Window {
         property <length> pad: 26px;
         property <length> gap: 16px;
         property <length> usable: self.width - 2 * self.pad;
-        property <length> unit-col: (self.usable - 2 * self.gap) / 3.05;
+        property <float> timer-share: root.timer-count > 0 ? 1 : 0;
+        property <float> home-share: root.ha-configured ? 1 : 0;
+        property <float> expanded: self.standby ? 1 : 0;
+        property <length> tiles-dx: root.portrait ? 0px : self.width * self.expanded;
+        property <length> tiles-dy: root.portrait ? self.height * self.expanded : 0px;
+        property <duration> transition-ms: root.quiet-motion || root.orient-snapping ? 0ms : Motion.page-push-ms;
+        animate timer-share, home-share, expanded { duration: home-view.transition-ms; easing: ease-out; }
+        property <length> unit-col: (self.usable - (1 + self.timer-share) * self.gap) / (2.05 + self.timer-share);
         property <length> clock-w: root.portrait ? self.usable : self.unit-col * 1.05;
         property <length> grid-y: 88px;
         property <length> dock-h: 104px;
@@ -2071,7 +2042,7 @@ export component CompanionWindow inherits Window {
         property <length> clock-h: root.portrait ? self.grid-h * 0.37 : self.grid-h;
         property <length> card-y: self.grid-y + (root.portrait ? self.clock-h + self.gap : 0px);
         property <length> card-h: self.grid-y + self.grid-h - self.card-y;
-        property <length> card-w: root.portrait ? (self.usable - self.gap) / 2 : self.unit-col;
+        property <length> card-w: root.portrait ? (self.usable - self.timer-share * self.gap) / (1 + self.timer-share) : self.unit-col;
         property <bool> tray-cover-active: control.visible && root.orient-settle == 1.0 && root.covered == 0.0 && root.top-push-inset == 0px;
         property <length> tray-opaque-bottom: self.tray-cover-active ? control.y + control.height - control.bottom-radius : 0px;
         width: parent.width; height: parent.height;
@@ -2087,17 +2058,19 @@ export component CompanionWindow inherits Window {
         }
         HorizontalLayout {
             x: home-view.pad; y: 10px; width: home-view.usable; height: 52px; spacing: 10px;
-            if !home-view.standby: VerticalLayout {
-                alignment: center;
-                Icon { width: 27px; height: 27px; source: QuackIcons.home-house; color: Theme.ink-white; }
+            if root.clock-show-date: Text {
+                text: root.date; font-size: home-view.standby ? 36px : 30px;
+                font-weight: 700; color: Theme.ink-white; vertical-alignment: center; overflow: elide;
             }
-            if !home-view.standby: Text { text: root.localized("Home","Дом","בית"); font-size: 24px; font-weight: 700; color: Theme.ink-white; vertical-alignment: center; }
-            VerticalLayout {
-                horizontal-stretch: 1; alignment: center; spacing: 8px;
-                if root.mic-off && root.mic-off-line != "": Text { text: root.mic-off-line; color: Theme.idle-ink; font-size: 16px; }
-                Text { text: root.date; color: Theme.ink-white; font-size: 21px; }
+            if home-view.standby && root.weather-shown: Text {
+                text: root.temperature + "  " + root.weather-condition;
+                font-size: 28px; color: Theme.ink-white; vertical-alignment: center; overflow: elide;
             }
-            if home-view.standby && root.weather-shown: Text { text: "☀  " + root.temperature; color: Theme.ink-white; font-size: 23px; vertical-alignment: center; }
+            Rectangle { horizontal-stretch: 1; }
+            if root.mic-off && root.mic-off-line != "": Text {
+                text: root.mic-off-line; font-size: 23px; font-weight: 500;
+                color: Theme.ink-white; vertical-alignment: center; overflow: elide;
+            }
             Rectangle {
                 width: notice-row.preferred-width; height: 48px;
                 background: Theme.raised-bg; border-radius: Grid.control-radius; border-width: 1px; border-color: Theme.rule-top;
@@ -2115,15 +2088,15 @@ export component CompanionWindow inherits Window {
         if !home-view.standby: Rectangle { visible: !(home-view.tray-cover-active && self.y + self.height + 2px <= home-view.tray-opaque-bottom); x: home-view.pad; y: 71px; height: 2px; width: home-view.usable; background: Theme.rule-top; }
         face := Rectangle {
             x: home-view.pad; y: home-view.grid-y;
-            width: home-view.standby ? home-view.usable : home-view.clock-w;
-            height: home-view.standby ? parent.height - self.y - 100px : home-view.clock-h;
-            if !home-view.standby || root.clock-face == "flip" || root.clock-face == "night": QuackFlipClock {
+            width: home-view.clock-w + home-view.expanded * (home-view.usable - home-view.clock-w);
+            height: home-view.clock-h + home-view.expanded * (parent.height - self.y - 100px - home-view.clock-h);
+            if root.clock-face == "flip" || root.clock-face == "night": QuackFlipClock {
                 width: parent.width; height: parent.height; fill-slot: true; big: true;
                 hours: root.display-hours; minutes: root.clock-minutes;
                 stacked: home-view.standby ? root.portrait : !root.portrait;
                 slot-gap: self.stacked ? 10px : 26px;
                 still: root.quiet-motion || root.orient-snapping;
-                plate-radius: home-view.standby ? 36px : 23px;
+                plate-radius: Grid.plate-radius;
                 digit-size: home-view.standby ? min((self.stacked ? self.width : (self.width - self.slot-gap) / 2) * 0.66, (self.stacked ? (self.height - self.slot-gap) / 2 : self.height) * 0.89) : 0px; gpu-transforms: root.gpu-renderer;
                 debug-flip-t: root.flip-debug-t; debug-prev-minutes: root.flip-debug-prev-minutes;
                 opaque-cover: home-view.tray-cover-active && home-view.tray-opaque-bottom > face.y
@@ -2131,11 +2104,15 @@ export component CompanionWindow inherits Window {
                        bottom: home-view.tray-opaque-bottom - face.y}
                     : {left: 0px, top: 0px, right: 0px, bottom: 0px};
             }
-            if home-view.standby && root.clock-face == "minimal": QuackMinimalClock {
+            if root.clock-face == "minimal": QuackMinimalClock {
                 x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
-                hours: root.display-hours; minutes: root.clock-minutes; stacked: root.portrait; still: root.quiet-motion;
+                hours: root.display-hours; minutes: root.clock-minutes;
+                stacked: home-view.standby ? root.portrait : !root.portrait;
+                digit-size: min(parent.width * 0.34, parent.height * 0.72);
+                stacked-size: min(parent.width * 0.58, parent.height * 0.39);
+                still: root.quiet-motion;
             }
-            if home-view.standby && root.clock-face == "analog": QuackAnalogClock {
+            if root.clock-face == "analog": QuackAnalogClock {
                 dial-size: min(parent.width,parent.height) * 0.94;
                 x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
                 hours: root.clock-hours; minutes: root.clock-minutes; still: root.quiet-motion;
@@ -2148,12 +2125,13 @@ export component CompanionWindow inherits Window {
                 activated => { root.hide-clock-controls(); }
             }
         }
-        if !home-view.standby: timer-card := Rectangle {
+        if home-view.expanded < 0.999 && home-view.timer-share > 0.001: timer-card := Rectangle {
             visible: !(home-view.tray-cover-active && self.y + self.height + 2px <= home-view.tray-opaque-bottom);
             property <bool> compact: self.height < 360px;
-            x: root.portrait ? home-view.pad : face.x + face.width + home-view.gap;
-            y: home-view.card-y; width: home-view.card-w; height: home-view.card-h;
-            background: Theme.cream; border-radius: Grid.card-radius;
+            x: (root.portrait ? home-view.pad : home-view.pad + home-view.clock-w + home-view.gap) + home-view.tiles-dx;
+            y: home-view.card-y + home-view.tiles-dy; width: home-view.card-w * home-view.timer-share; height: home-view.card-h;
+            clip: true;
+            Rectangle { background: Theme.cream; border-radius: Grid.card-radius; }
             TouchArea {
                 x: 0px; y: 0px; width: parent.width; height: 114px;
                 accessible-role: button;
@@ -2200,23 +2178,21 @@ export component CompanionWindow inherits Window {
                 ShellKey { width: 48px; label: "×"; name: "Dismiss second timer"; fill: Theme.cream-ink.with-alpha(0.10); ink: Theme.cream-ink; activated => { root.timer-action(root.secondary-index, "cancel"); } }
             }
         }
-        if !home-view.standby: Rectangle {
+        if home-view.expanded < 0.999: Rectangle {
             visible: !(home-view.tray-cover-active && self.y + self.height + 2px <= home-view.tray-opaque-bottom);
-            x: parent.width - home-view.pad - home-view.card-w; y: home-view.card-y;
+            x: parent.width - home-view.pad - home-view.card-w + home-view.tiles-dx; y: home-view.card-y + home-view.tiles-dy;
             width: home-view.card-w; height: home-view.card-h;
-            light := Rectangle {
-                visible: !(home-view.tray-cover-active && parent.y + self.y + self.height + 2px <= home-view.tray-opaque-bottom);
-                y: 0px;
-                width: parent.width; height: (parent.height - home-view.gap) * 0.61;
-                background: Theme.butter; border-radius: Grid.card-radius;
-                Text { x: 20px; y: 20px; width: parent.width - 76px; text: root.has-light ? root.kitchen-light.name : root.localized("Lights","Свет","תאורה"); font-size: 24px; font-weight: 700; color: Theme.butter-ink; overflow: elide; }
-                Icon { x: parent.width - 48px; y: 20px; width: 26px; height: 26px; source: QuackIcons.bulb; color: Theme.butter-ink; }
-                Text { width: parent.width; height: parent.height; text: root.has-light && root.kitchen-light.available ? (root.kitchen-light.on ? max(0, root.kitchen-light.level) : 0) + "%" : "—"; font-size: min(100px, parent.height * 0.42); color: Theme.butter-ink; horizontal-alignment: center; vertical-alignment: center; letter-spacing: -4px; }
-                Text { x: 20px; width: parent.width - 40px; y: parent.height - 44px; text: !root.has-light || !root.kitchen-light.available ? root.localized("Unavailable","Недоступно","לא זמין") : !root.kitchen-light.on ? root.localized("Off","Выкл.","כבוי") : root.kitchen-light.level == 100 ? root.localized("Full","Ярко","מלא") : root.localized("Warm","Тёплый","חם"); font-size: 20px; color: Theme.butter-ink; horizontal-alignment: right; }
-                TouchArea { enabled: root.has-light && root.kitchen-light.available; clicked => { root.home-tile-toggled(root.kitchen-light.id); } }
+            property <length> switches-height: (self.height - home-view.gap) * 0.61 * home-view.home-share;
+            if home-view.home-share > 0.001: QuackRecentSwitches {
+                width: parent.width; height: parent.switches-height;
+                devices: root.home-tiles; interactive: root.ha-configured;
+                title: root.localized("Home","Дом","בית");
+                opened => { root.page = "home-app"; root.app-opened("home"); }
+                toggled(id) => { root.home-tile-toggled(id); }
             }
             Rectangle {
-                y: light.height + home-view.gap; width: parent.width; height: parent.height - self.y;
+                y: parent.switches-height + home-view.gap * home-view.home-share;
+                width: parent.width; height: parent.height - self.y;
                 background: Theme.sky; border-radius: Grid.card-radius;
                 HorizontalLayout { padding: 20px; spacing: 10px;
                     Text { text: root.weather-shown ? root.temperature : "—"; font-size: 72px; letter-spacing: -3px; color: Theme.sky-ink; vertical-alignment: center; horizontal-stretch: 1; }
@@ -2233,19 +2209,19 @@ export component CompanionWindow inherits Window {
                 TouchArea { clicked => { root.page = "weather"; } }
             }
         }
-        if !home-view.standby: ShellVoiceBar {
+        if home-view.expanded < 0.999: ShellVoiceBar {
             visible: !(home-view.tray-cover-active && self.y + self.height + 2px <= home-view.tray-opaque-bottom);
-            x: home-view.pad; y: home-view.grid-y + home-view.grid-h + home-view.gap;
+            x: home-view.pad; y: home-view.grid-y + home-view.grid-h + home-view.gap + parent.height * home-view.expanded;
             width: home-view.usable; height: home-view.voice-h;
-            title: root.home-voice-title; detail: root.home-voice-detail;
+            title: root.home-voice-title;
             listening: root.state == "listening"; wave: root.wave; still: root.quiet-motion;
             undo-label: root.t.undo; undoable: root.show-home-receipt && root.voice-tool-undo-shown;
             active-turn: root.voice-surface-active && !root.voice-bar-visible; dismissible: root.show-home-receipt; speak => { root.open-voice(); }
             read => { if (root.conversation) { root.voice-thread-open = true; } else { root.open-voice(); } }
             undo => { root.voice-tool-undo(); } close => { root.close-receipt(); }
         }
-        if !home-view.standby: Rectangle {
-            x: home-view.pad; y: parent.height - home-view.dock-h - 24px; width: home-view.usable; height: home-view.dock-h;
+        if home-view.expanded < 0.999: Rectangle {
+            x: home-view.pad; y: parent.height - home-view.dock-h - 24px + parent.height * home-view.expanded; width: home-view.usable; height: home-view.dock-h;
             Rectangle { y: -9px; width: parent.width; height: 2px; background: Theme.rule-bottom; }
             for item[i] in [root.localized("Sounds","Звуки","צלילים"), "YouTube", root.localized("Music","Музыка","מוזיקה"), root.localized("Apps","Приложения","יישומים")]: dock-card := Rectangle {
                 width: (parent.width - 3 * home-view.gap) / 4; x: (root.ui-rtl ? 3 - i : i) * (self.width + home-view.gap); height: parent.height;
@@ -2394,7 +2370,7 @@ export component CompanionWindow inherits Window {
             language: root.ui-lang;
             pack-framing: root.sounds-pack-framing;
             width: parent.width;
-            height: parent.height;
+            height: parent.height - sound-jobs.height;
             scroll-y <=> sounds-library-page.scroll-y;
             packs: root.sounds-library-packs;
             active-category: root.sounds-active-category;
@@ -2423,6 +2399,23 @@ export component CompanionWindow inherits Window {
             }
             apps-clicked => {
                 root.page = "apps";
+            }
+        }
+        sound-jobs := Rectangle {
+            y: parent.height - self.height;
+            height: min(sound-job-list.preferred-height, parent.height / 3);
+            clip: true;
+            sound-job-list := VerticalLayout {
+                height: self.preferred-height;
+                for job in root.jobs: sound-job := Rectangle {
+                    property <bool> busy: sounds-library-page.active && job.kind == "sounds.create"
+                        && (job.status == "queued" || job.status == "running");
+                    height: self.busy ? 110px : 0px;
+                    if sound-job.busy: QuackLoadingStage {
+                        background: Theme.panel; compact: true; still: root.quiet-motion;
+                        label: job.label; subtitle: job.stage;
+                    }
+                }
             }
         }
     }
@@ -2458,7 +2451,7 @@ export component CompanionWindow inherits Window {
             sheet-hvac-modes: root.home-sheet-hvac-modes;
             sheet-fan-modes: root.home-sheet-fan-modes;
             sheet-swing-modes: root.home-sheet-swing-modes;
-            still: root.quiet-motion;
+            still: root.quiet-motion || !mint-home-page.active;
             device-toggled(id) => { root.home-tile-toggled(id); }
             device-level-changed(id, level) => { root.home-level-changed(id, level); }
             device-sheet-opened(id) => { root.home-sheet-opened(id); }
@@ -2497,7 +2490,7 @@ export component CompanionWindow inherits Window {
             discoverable: root.youtube-discoverable;
             receiver-active: root.youtube-receiver-active;
             playing: root.youtube-playing && root.youtube-frame.width > 0;
-            loading: root.youtube-playing && root.youtube-frame.width == 0;
+            loading: root.norm-page == "youtube" && (root.youtube-playing || root.youtube-receiver-active) && root.youtube-frame.width == 0;
             frame: root.youtube-frame;
             current-title: root.youtube-current-title;
             current-channel: root.youtube-current-channel;
@@ -2581,6 +2574,7 @@ export component CompanionWindow inherits Window {
             toggle-volume-hud => { root.volume-hud-toggled(); }
             width: parent.width;
             height: parent.height;
+            connecting: root.quack-airplay-status == "Connecting";
             playing: root.music-playing;
             title: root.music-title;
             artist: root.music-artist;
@@ -3039,17 +3033,21 @@ export component CompanionWindow inherits Window {
             clock: root.clock;
             back => { root.move-shell(-1); }
         }
-        PhotoFrame {
+        camera-preview := PhotoFrame {
             x: Grid.col-x + (Grid.col-width - self.width) / 2;
             y: Grid.page-y;
             picture: root.camera-frame;
             shown: root.camera-state == "live" || root.camera-state == "taking" || root.camera-state == "photo";
             notice: root.camera-state == "covered" ? root.t.camera-covered
                 : root.camera-state == "failed" ? root.camera-caption
-                : root.camera-state == "starting" ? root.t.camera-starting : "";
+                : "";
             count: root.camera-count;
             flash: root.camera-state == "taking";
             caption: root.camera-state == "photo" ? root.camera-caption : "";
+        }
+        if root.camera-state == "starting": QuackLoadingStage {
+            x: camera-preview.x; y: camera-preview.y; width: camera-preview.width; height: camera-preview.height;
+            label: root.t.camera-starting; still: root.quiet-motion;
         }
         BareButton {
             x: root.slot-left;
@@ -4526,44 +4524,8 @@ export component CompanionWindow inherits Window {
                 source: root.mirror-frame;
                 image-fit: fill;
             }
-            // Before the first picture: the sender's name and a sliding line.
-            if root.mirror-frame.width == 0: Rectangle {
-                Text {
-                    x: 24px;
-                    y: parent.height / 2 - 72px;
-                    width: parent.width - 48px;
-                    text: root.mirror-source;
-                    font-size: 28px;
-                    color: Theme.text;
-                    horizontal-alignment: center;
-                    overflow: elide;
-                }
-                Text {
-                    x: 24px;
-                    y: parent.height / 2 - 28px;
-                    width: parent.width - 48px;
-                    text: root.t.mirror-waiting;
-                    font-size: 24px;
-                    color: Theme.text-2;
-                    horizontal-alignment: center;
-                    wrap: word-wrap;
-                }
-                Rectangle {
-                    x: (parent.width - self.width) / 2;
-                    y: parent.height / 2 + 48px;
-                    width: min(240px, parent.width - 48px);
-                    height: 4px;
-                    border-radius: 2px;
-                    background: Theme.line;
-                    clip: true;
-                    Rectangle {
-                        x: root.quiet-motion ? 80px : (mod(animation-tick() / 1ms, 1400) / 1400) * (parent.width + self.width) - self.width;
-                        width: 80px;
-                        height: 4px;
-                        border-radius: 2px;
-                        background: Theme.accent;
-                    }
-                }
+            if root.mirror-frame.width == 0: QuackLoadingStage {
+                label: root.t.mirror-waiting; subtitle: root.mirror-source; still: root.quiet-motion;
             }
         }
 
@@ -4983,7 +4945,7 @@ export component CompanionWindow inherits Window {
         subtitle: root.sounds-subtitle;
         generated: root.sounds-generated;
         pinned: root.sounds-pinned;
-        toast: root.sounds-toast;
+        toast: "";
         focal-x: root.sounds-focal-x;
         focal-y: root.sounds-focal-y;
         portrait-mode: root.sounds-portrait-mode;
@@ -5005,6 +4967,12 @@ export component CompanionWindow inherits Window {
         back => {
             root.sounds-back();
         }
+    }
+
+    if root.sounds-fullbleed && root.sounds-title != "" && root.sounds-toast != "" && root.desk && !root.is-night: QuackLoadingStage {
+        x: (parent.width - self.width) / 2; y: root.top-push-inset + 12px;
+        width: min(440px, parent.width - 160px); height: 86px; compact: true;
+        border-radius: Grid.card-radius; background: Theme.panel; label: root.sounds-toast; still: root.quiet-motion;
     }
 
     if root.sounds-title != "" && !root.sounds-fullbleed && !root.ringing && root.desk && !root.is-night: Rectangle {
@@ -5921,6 +5889,25 @@ export component CompanionWindow inherits Window {
         }
     }
 
+    if root.voice-reveal > 0.001 && root.desk && !root.ask-shown && !root.ask-done && !(root.done-shown && root.done-popup): Rectangle {
+        x: 0px; width: root.width;
+        height: root.height - root.top-push-inset;
+        y: root.top-push-inset + (1 - root.voice-reveal) * self.height;
+        QuackLiveWave { phase: root.state; samples: root.wave; active: root.full-voice; still: root.quiet-motion; }
+        TouchArea { clicked => { root.voice-thread-open = false; } }
+        ShellKey {
+            x: parent.width - 84px; y: 24px; width: 60px; height: 60px;
+            name: root.t.stop; glyph: QuackIcons.stop-square;
+            activated => { root.dismiss-voice(); }
+        }
+        if root.show-false-wake: ShellKey {
+            x: 24px; y: 24px; label: root.t.false-wake; activated => { root.false-wake-clicked(); }
+        }
+        if root.voice-tool-undo-shown && root.voice-tool-text != "": ShellKey {
+            x: 24px; y: parent.height - 76px; label: root.t.undo; activated => { root.voice-tool-undo(); }
+        }
+    }
+
     // Mounted Nest Hub–style full-width docked top voice bar (stacks cleanly under VolumeHud
     // with 165ms enter / 130ms mounted exit and pushes active surfaces via `top-push-inset`).
     voice-bar := QuackTopPushBar {
@@ -5973,221 +5960,27 @@ export component CompanionWindow inherits Window {
             }
         }
 
-        ShellVoiceBar {
+        if root.state != "error": QuackLiveWave {
             width: parent.width; height: root.voice-bar-target-height; y: parent.height - self.height;
-            compact: true; active-turn: true; title: root.voice-tool-text != "" ? root.voice-tool-text : root.state == "listening" ? root.listening-label : root.voice-status;
-            detail: root.voice-preview; undoable: root.voice-tool-text != "" && root.voice-tool-undo-shown;
-            dismissible: true; undo-label: root.t.undo; wave: root.wave; listening: root.state == "listening"; still: root.quiet-motion;
-            speak => { root.open-voice(); } read => { root.voice-thread-open = true; } undo => { root.voice-tool-undo(); } close => { root.dismiss-voice(); }
+            phase: root.state; samples: root.wave; compact: true; still: root.quiet-motion;
+            active: root.voice-bar-visible;
+        }
+        if root.state == "error": Text {
+            x: 24px; width: parent.width - 114px; height: parent.height;
+            text: root.t.error-hint; color: Theme.orange-ink; font-size: 28px; vertical-alignment: center; wrap: word-wrap;
+        }
+        ShellKey {
+            x: parent.width - 70px; y: (parent.height - self.height) / 2;
+            glyph: QuackIcons.stop-square; name: root.state == "error" ? root.t.close : root.t.stop;
+            activated => { root.dismiss-voice(); }
+        }
+        if root.voice-tool-undo-shown && root.voice-tool-text != "": ShellKey {
+            x: 16px; y: (parent.height - self.height) / 2; label: root.t.undo;
+            activated => { root.voice-tool-undo(); }
         }
         if root.show-false-wake: ShellKey {
             x: parent.width - 310px; y: 12px; label: root.t.false-wake;
             activated => { root.false-wake-clicked(); }
-        }
-    }
-
-    if root.live-thread-visible: Rectangle {
-        width: root.width;
-        height: root.height;
-        background: #000000a8;
-        TouchArea {
-            clicked => {
-                Feedback.back();
-                root.voice-thread-open = false;
-                root.voice-keep-reading = false;
-            }
-        }
-        Rectangle {
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
-            width: min(880px, parent.width - 64px);
-            height: min(1056px, parent.height - 64px);
-            background: Theme.surface;
-            border-radius: 24px;
-            clip: true;
-
-            TouchArea { }
-
-            Rectangle {
-                x: (parent.width - 36px) / 2;
-                y: 10px;
-                width: 36px;
-                height: 3px;
-                border-radius: 1.5px;
-                background: Theme.text-3.with-alpha(0.45);
-            }
-
-            Text {
-                x: 28px;
-                y: 26px;
-                width: parent.width - 56px;
-                height: 38px;
-                text: root.t.current-thread;
-                font-size: 30px;
-                font-weight: 600;
-                color: Theme.text;
-                accessible-role: text;
-                accessible-label: self.text;
-            }
-            Text {
-                x: 30px;
-                y: 68px;
-                width: parent.width - 60px;
-                height: 32px;
-                text: root.conversation ? root.voice-status : "";
-                font-size: 22px;
-                color: Theme.text-2;
-            }
-            TouchArea {
-                x: 0px;
-                y: 0px;
-                width: parent.width;
-                height: 108px;
-                property <bool> swiped-up: false;
-                pointer-event(ev) => {
-                    if (ev.kind == PointerEventKind.down) {
-                        self.swiped-up = false;
-                    } else if (ev.kind == PointerEventKind.up) {
-                        let dy-up = self.pressed-y - self.mouse-y;
-                        let dx = abs(self.mouse-x - self.pressed-x);
-                        if ((dy-up >= 36px || self.swiped-up) && dy-up >= 36px && dy-up > dx * 1.15) {
-                            Feedback.back();
-                            root.voice-thread-open = false;
-                            root.voice-keep-reading = false;
-                        }
-                        self.swiped-up = false;
-                    } else if (ev.kind == PointerEventKind.cancel) {
-                        self.swiped-up = false;
-                    }
-                }
-                moved => {
-                    if (self.pressed) {
-                        let dy-up = self.pressed-y - self.mouse-y;
-                        let dx = abs(self.mouse-x - self.pressed-x);
-                        if (dy-up >= 36px && dy-up > dx * 1.15) {
-                            self.swiped-up = true;
-                        }
-                    }
-                }
-            }
-            Rectangle {
-                x: 28px;
-                y: 112px;
-                width: parent.width - 56px;
-                height: parent.height - 224px;
-                clip: true;
-
-                live-list := Flickable {
-                    width: parent.width - 10px;
-                    height: parent.height;
-                    content-width: self.width;
-                    property <length> tracked-content-h: max(self.height, live-lines.preferred-height);
-                    property <bool> auto-follow: true;
-                    property <length> last-auto-y: 0px;
-                    content-height: self.tracked-content-h;
-                    function sync-viewport() {
-                        if (self.auto-follow) {
-                            let target-y = min(0px, self.height - self.tracked-content-h);
-                            self.last-auto-y = target-y;
-                            self.content-y = target-y;
-                        }
-                    }
-                    init => { self.sync-viewport(); }
-                    changed tracked-content-h => { self.sync-viewport(); }
-                    changed content-y => {
-                        if (abs(self.content-y - self.last-auto-y) > 2px) {
-                            self.auto-follow = self.tracked-content-h <= self.height
-                                || self.content-y <= (self.height - self.tracked-content-h) + 24px;
-                        }
-                    }
-                    flicked => {
-                        self.auto-follow = self.tracked-content-h <= self.height
-                            || self.content-y <= (self.height - self.tracked-content-h) + 24px;
-                    }
-                    live-lines := VerticalLayout {
-                        width: live-list.width;
-                        spacing: 18px;
-                        for line in root.dialogue-thread: VerticalLayout {
-                            property <bool> shown: line.kind == "user" || line.kind == "character";
-                            visible: self.shown;
-                            if line.kind == "user": ChatUser {
-                                width: parent.width;
-                                text: line.text;
-                                accessible-role: text;
-                                accessible-label: line.text;
-                            }
-                            if line.kind == "character": ChatCharacter {
-                                width: parent.width;
-                                text: line.text;
-                                accessible-role: text;
-                                accessible-label: line.text;
-                            }
-                        }
-                    }
-                }
-                if live-list.content-y < -4px: Rectangle {
-                    x: 0px;
-                    y: 0px;
-                    width: parent.width;
-                    height: 18px;
-                    background: @linear-gradient(180deg, Theme.surface 0%, Theme.surface.with-alpha(0) 100%);
-                }
-                if live-list.tracked-content-h > live-list.height + 2px
-                    && live-list.content-y > live-list.height - live-list.tracked-content-h + 4px: Rectangle {
-                    x: 0px;
-                    y: parent.height - 18px;
-                    width: parent.width;
-                    height: 18px;
-                    background: @linear-gradient(0deg, Theme.surface 0%, Theme.surface.with-alpha(0) 100%);
-                }
-                if live-list.tracked-content-h > live-list.height + 2px: Rectangle {
-                    x: parent.width - 3px;
-                    y: 4px;
-                    width: 3px;
-                    height: parent.height - 8px;
-                    border-radius: 1.5px;
-                    background: Theme.line.with-alpha(0.5);
-                    Rectangle {
-                        property <length> track-h: parent.height;
-                        property <length> thumb-h: max(28px, self.track-h * live-list.height / max(1px, live-list.tracked-content-h));
-                        property <length> max-scroll: max(1px, live-list.tracked-content-h - live-list.height);
-                        x: 0px;
-                        y: clamp(-live-list.content-y / self.max-scroll, 0, 1) * (self.track-h - self.thumb-h);
-                        width: parent.width;
-                        height: self.thumb-h;
-                        border-radius: 1.5px;
-                        background: Theme.text-3.with-alpha(0.55);
-                    }
-                }
-            }
-            HorizontalLayout {
-                x: 28px;
-                y: parent.height - 84px;
-                width: parent.width - 56px;
-                height: 56px;
-                spacing: 10px;
-                if root.conversation && root.state != "error": VoiceAction {
-                    text: root.t.keep-reading;
-                    selected: root.voice-keep-reading;
-                    accessible-checkable: true;
-                    accessible-checked: root.voice-keep-reading;
-                    clicked => { root.voice-keep-reading = !root.voice-keep-reading; }
-                }
-                Rectangle {
-                    horizontal-stretch: 1;
-                }
-                if root.conversation && root.state != "error": VoiceAction {
-                    text: root.t.stop;
-                    clicked => { root.dismiss-voice(); }
-                }
-                VoiceAction {
-                    text: root.t.close;
-                    clicked => {
-                        root.voice-thread-open = false;
-                        root.voice-keep-reading = false;
-                    }
-                }
-            }
         }
     }
 

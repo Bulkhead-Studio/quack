@@ -91,6 +91,7 @@ impl QuackApplianceController {
             screen.on_app_opened(move |app| {
                 c.invoke_touch("app.open", json!({ "app": app }));
                 if app == "youtube"
+                    && c.runtime.ctx.youtube.browse_category() != "Latest played"
                     && c.runtime.ctx.youtube.needs_default_browse()
                     && matches!(c.runtime.ctx.youtube.playback_state().status, YouTubeStatus::Idle | YouTubeStatus::Browsing)
                 {
@@ -500,7 +501,8 @@ impl QuackApplianceController {
             let c = Arc::clone(&controller);
             screen.on_youtube_viewer_clicked(move || {
                 c.invoke_touch("app.open", json!({ "app": "youtube" }));
-                if c.runtime.ctx.youtube.needs_default_browse()
+                if c.runtime.ctx.youtube.browse_category() != "Latest played"
+                    && c.runtime.ctx.youtube.needs_default_browse()
                     && matches!(
                         c.runtime.ctx.youtube.playback_state().status,
                         YouTubeStatus::Idle | YouTubeStatus::Browsing
@@ -582,7 +584,9 @@ impl QuackApplianceController {
             let c = Arc::clone(&controller);
             screen.on_youtube_back_to_browse(move || {
                 c.invoke_touch("youtube.control", json!({ "action": "browse" }));
-                if c.runtime.ctx.youtube.needs_default_browse() {
+                if c.runtime.ctx.youtube.browse_category() != "Latest played"
+                    && c.runtime.ctx.youtube.needs_default_browse()
+                {
                     c.invoke_touch(
                         "youtube.search",
                         json!({
@@ -597,7 +601,13 @@ impl QuackApplianceController {
         {
             let c = Arc::clone(&controller);
             screen.on_youtube_category_changed(move |category| {
-                let query = if category == "All" { "popular family music kids" } else { &category };
+                // Latest played is local. The search operation commits its rows and category
+                // together under the same stop-revision guard as the other browse tabs.
+                let query = match category.as_str() {
+                    "All" => "popular family music kids",
+                    "Latest played" => "",
+                    query => query,
+                };
                 c.invoke_touch("youtube.search", json!({
                     "query": query,
                     "category": category,

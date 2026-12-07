@@ -111,8 +111,10 @@ component ForecastSlots inherits Flickable {
     content-width: max(self.width, root.count * (root.slot-width + root.gap) - root.gap);
     content-height: self.height;
     for i in root.count: slot := QuackBentoCard {
-        x: i * (root.slot-width + root.gap); width: root.slot-width; height: root.height;
-        radius: root.strip ? 0px : 24px; interactive: true; still: root.still;
+        property <length> nudge: !root.daily && !root.still && !Theme.is-night && (hour-touch.pressed || bounce.running) ? 4px : 0px;
+        animate nudge { duration: (root.still || Theme.is-night) ? 0ms : Motion.press-ms; easing: ease-out; }
+        x: i * (root.slot-width + root.gap) + self.nudge; width: root.slot-width; height: root.height;
+        radius: root.strip ? 0px : Grid.card-radius; interactive: root.daily; still: root.still;
         clicked => { root.selected(i); }
         role: root.daily ? (i == 0 ? "sky" : "lime") : !root.strip && i == 0 ? "butter" : "cream";
         background: root.strip ? transparent : self.surface-bg;
@@ -126,6 +128,11 @@ component ForecastSlots inherits Flickable {
                 Text { text: root.hours[i].temp; font-family: "DM Sans Tnum"; font-size: 26px; font-weight: 700; color: slot.surface-ink; vertical-alignment: center; }
             }
             Text { text: root.hours[i].precip; font-size: 18px; color: slot.surface-ink; horizontal-alignment: center; }
+        }
+        bounce := Timer { running: false; interval: 90ms; triggered => { self.running = false; } }
+        hour-touch := TouchArea {
+            enabled: !root.daily; accessible-role: text; accessible-label: slot.accessible-name;
+            clicked => { if !root.still && !Theme.is-night { bounce.restart(); } }
         }
         if root.strip && i > 0: Rectangle { x: 0px; y: 14px; width: 1px; height: parent.height - 28px; background: slot.surface-ink.with-alpha(0.22); }
         if !root.strip: VerticalLayout {
@@ -192,7 +199,6 @@ export component QuackWeatherApp inherits Rectangle {
     callback ask-location();
     callback edit-location();
     in-out property <string> detail-kind;
-    private property <int> detail-index;
     private property <string> selected-date;
     private property <int> date-index: root.selected-date == "" ? -1
         : root.matches-date(0) ? 0 : root.matches-date(1) ? 1 : root.matches-date(2) ? 2
@@ -213,7 +219,7 @@ export component QuackWeatherApp inherits Rectangle {
     }
     public function open-detail(kind: string, index: int) {
         if root.ambient-moment { root.engaged(); }
-        root.detail-index = index;
+        if kind != "location" && kind != "daily" { return; }
         if (kind == "daily" && index >= 0 && index < root.daily.length) {
             root.selected-date = root.daily[index].date;
         }
@@ -306,12 +312,12 @@ export component QuackWeatherApp inherits Rectangle {
                 Text { height: root.detail ? 50px : self.preferred-height; text: root.detail ? root.day.day : root.condition-label; font-size: root.detail ? 34px : 38px; font-weight: 700; color: Theme.sky-ink; vertical-alignment: center; wrap: word-wrap; }
                 if root.detail: Text { text: root.day.date + " · " + root.day.condition; font-size: 21px; color: Theme.sky-ink; overflow: elide; }
                 HorizontalLayout {
-                    height: root.detail && root.portrait ? 122px : 112px; alignment: start; spacing: 10px;
+                    height: root.detail ? 60px : 112px; alignment: start; spacing: 10px;
                     Text { text: root.detail ? root.day.high : root.temperature; font-family: "DM Sans Tnum";
-                        font-size: root.detail && root.portrait ? 116px : 104px; font-weight: 500; color: Theme.sky-ink; vertical-alignment: center; }
-                    if root.detail: Text { text: root.tr3("High","גבוה","Макс."); font-size: 19px; color: Theme.sky-ink; vertical-alignment: bottom; }
-                    if root.detail: Text { text: root.day.low; font-size: 48px; font-weight: 600; color: Theme.sky-ink; vertical-alignment: bottom; }
-                    if root.detail: Text { text: root.tr3("Low","נמוך","Мин."); font-size: 19px; color: Theme.sky-ink; vertical-alignment: bottom; }
+                        font-size: root.detail ? 46px : 104px; font-weight: 500; color: Theme.sky-ink; vertical-alignment: center; }
+                    if root.detail: Text { text: root.tr3("High","גבוה","Макс."); font-size: 22px; color: Theme.sky-ink; vertical-alignment: center; }
+                    if root.detail: Text { text: root.day.low; font-family: "DM Sans Tnum"; font-size: 46px; font-weight: 500; color: Theme.sky-ink; vertical-alignment: center; }
+                    if root.detail: Text { text: root.tr3("Low","נמוך","Мин."); font-size: 22px; color: Theme.sky-ink; vertical-alignment: center; }
                 }
             }
             WeatherGlyph {
@@ -348,8 +354,7 @@ export component QuackWeatherApp inherits Rectangle {
         if root.shown-hours.length > 0: QuackBentoCard {
             vertical-stretch: 1; min-height: 108px; role: "cream"; radius: root.detail ? 22px : 0px;
             background: root.detail ? Theme.cream : transparent; still: root.motion-off;
-            ForecastSlots { hours: root.shown-hours; strip: root.detail; still: root.motion-off;
-                selected(i) => { if !root.detail { root.open-detail("hourly",i); } } }
+            ForecastSlots { hours: root.shown-hours; strip: root.detail; still: root.motion-off; }
         }
         if !root.detail && root.daily.length > 0: ForecastSectionLabel {
             height: 34px; text: root.tr3("5-day forecast","תחזית ל־5 ימים","Прогноз на 5 дней");
@@ -373,14 +378,10 @@ export component QuackWeatherApp inherits Rectangle {
         }
         if root.ambient-moment && root.ambient-hint != "": ForecastButton { height: 44px; label: root.ambient-hint; clicked => { root.engaged(); } }
     }
-    if root.detail-kind == "hourly" || root.detail-kind == "location": Rectangle {
+    if root.detail-kind == "location": Rectangle {
         background: #00000088;
         TouchArea { clicked => { root.detail-kind = ""; } }
         panel := Rectangle {
-            property <bool> location-detail: root.detail-kind == "location";
-            property <int> count: root.hourly.length;
-            property <int> idx: clamp(root.detail-index, 0, max(0, self.count - 1));
-            property <QuackWeatherHour> hour: root.hourly[self.idx];
             width: min(520px, parent.width - 48px);
             height: 254px;
             x: (parent.width - self.width) / 2;
@@ -392,19 +393,19 @@ export component QuackWeatherApp inherits Rectangle {
                 padding: 24px;
                 spacing: 10px;
                 Text {
-                    text: panel.location-detail ? "Forecast location" : root.location;
+                    text: "Forecast location";
                     font-size: 17px;
                     color: Theme.idle-ink;
                 }
                 Text {
-                    text: panel.location-detail ? root.location : panel.hour.time + "   " + panel.hour.temp;
+                    text: root.location;
                     font-size: 32px;
                     font-weight: 600;
                     color: Theme.ink-white;
                     overflow: elide;
                 }
                 Text {
-                    text: panel.location-detail ? "Ask about another city, or set your home city on your phone." : panel.hour.detail;
+                    text: "Ask about another city, or set your home city on your phone.";
                     font-size: 18px;
                     color: Theme.ink-white;
                     wrap: word-wrap;
@@ -412,21 +413,13 @@ export component QuackWeatherApp inherits Rectangle {
                 HorizontalLayout {
                     height: 48px;
                     spacing: 10px;
-                    if panel.location-detail: ForecastButton {
+                    ForecastButton {
                         label: "Ask about a city";
                         clicked => { root.detail-kind = ""; root.ask-location(); }
                     }
-                    if panel.location-detail: ForecastButton {
+                    ForecastButton {
                         label: "Set home city";
                         clicked => { root.detail-kind = ""; root.edit-location(); }
-                    }
-                    if !panel.location-detail && panel.idx > 0: ForecastButton {
-                        label: "Previous";
-                        clicked => { root.detail-index = panel.idx - 1; }
-                    }
-                    if !panel.location-detail && panel.idx + 1 < panel.count: ForecastButton {
-                        label: "Next";
-                        clicked => { root.detail-index = panel.idx + 1; }
                     }
                     ForecastButton {
                         label: "Done";

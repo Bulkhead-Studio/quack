@@ -10,6 +10,39 @@ import { Icons } from "icons.slint";
 import { QuackIcons } from "quack-icons.slint";
 import { Icon, BareButton, PrimaryButton, LevelBar, Feedback } from "components.slint";
 
+// Only the mark moves. Avoid animating opacity on a group of text and images.
+export component QuackLoadingStage inherits Rectangle {
+    in property <string> label;
+    in property <string> subtitle;
+    in property <bool> still: Feedback.reduced-motion;
+    in property <bool> compact;
+    in property <color> ink: Theme.ink-white;
+    accessible-role: groupbox;
+    accessible-label: root.label + (root.subtitle == "" ? "" : " · " + root.subtitle);
+    VerticalLayout {
+        padding-left: 12px; padding-right: 12px;
+        alignment: center; spacing: root.compact ? 3px : 8px;
+        Rectangle {
+            height: root.compact ? 42px : 96px;
+            Image {
+                x: (parent.width - self.width) / 2;
+                y: root.still || Theme.is-night ? 0px : 3px * sin(animation-tick() / 2200ms * 360deg);
+                width: parent.height; height: parent.height;
+                source: @image-url("../../../../brand/quack-mark-gold.svg");
+                image-fit: contain;
+            }
+        }
+        Text {
+            text: root.label; color: root.ink; font-size: root.compact ? 20px : 30px;
+            font-weight: 700; horizontal-alignment: center; overflow: elide;
+        }
+        if root.subtitle != "": Text {
+            text: root.subtitle; color: root.ink; font-size: root.compact ? 18px : 22px;
+            horizontal-alignment: center; overflow: elide;
+        }
+    }
+}
+
 // Consistent quiet circular corner button: 52x52 circle inside a 64x64 touch target.
 export component QuackCornerButton inherits Rectangle {
     in property <image> icon;

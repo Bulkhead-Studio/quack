@@ -10,6 +10,38 @@ import { QuackIcons } from "quack-icons.slint";
 import { Icon, Feedback } from "components.slint";
 import { QuackPageHeader, QuackSegmentedBar, QuackToggleSwitch } from "quack-components.slint";
 
+// A single strip of solid bars. The host supplies normalized audio samples.
+export component QuackLiveWave inherits Rectangle {
+    in property <string> phase;
+    in property <[float]> samples;
+    in property <bool> still;
+    in property <bool> active: true;
+    in property <bool> compact;
+    private property <bool> frozen: root.still || Theme.is-night || !root.active;
+    private property <int> bars: root.compact ? 21 : 35;
+    private property <angle> beat: root.frozen ? 0deg : animation-tick() / (root.phase == "thinking" ? 1400ms : 900ms) * 360deg;
+    private property <color> ink: root.phase == "thinking" ? Theme.butter-ink
+        : root.phase == "speaking" ? Theme.orange-ink : Theme.sky-ink;
+    background: root.phase == "thinking" ? Theme.butter : root.phase == "speaking" ? Theme.orange : Theme.sky;
+    accessible-role: image;
+    accessible-label: root.phase == "thinking" ? @tr("Thinking") : root.phase == "speaking" ? @tr("Speaking") : @tr("Listening");
+    bars-area := Rectangle {
+        width: root.width * (root.compact ? 0.48 : 0.78);
+        height: root.height * (root.compact ? 0.78 : 0.50);
+        x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
+        for i in root.bars: Rectangle {
+            property <float> envelope: 0.18 + 0.82 * sin((i + 0.5) / root.bars * 180deg);
+            property <float> sample: !root.frozen && root.samples.length > 0
+                ? clamp(root.samples[floor(i * root.samples.length / root.bars)], 0, 1) : 0;
+            property <float> pulse: abs(sin(root.beat + i * (root.phase == "thinking" ? 15deg : 39deg)));
+            width: parent.width / root.bars * 0.62;
+            height: max(5px, parent.height * self.envelope * (0.12 + 0.35 * self.pulse + 0.53 * self.sample));
+            x: (i + 0.19) * parent.width / root.bars; y: (parent.height - self.height) / 2;
+            border-radius: Grid.thumb-radius; background: root.ink;
+        }
+    }
+}
+
 // ---- 5. Pluggable Multilingual Wake Words Manager & 3-Tap On-Device Recorder ----
 
 export struct WakeWordRow {

@@ -63,7 +63,12 @@ impl QuackApplianceController {
         } else {
             "Connecting"
         };
-        let airplay_status = if self.airplay_hls_enabled {
+        // A sender may announce itself before the first audio or video frame.
+        let connecting = self.airplay_music.lock().unwrap().as_ref()
+            .is_some_and(|session| !session.source.is_empty() && !session.is_audio_session());
+        let airplay_status = if connecting && !screen.get_mirror_active() {
+            "Connecting"
+        } else if self.airplay_hls_enabled {
             "HLS ready"
         } else {
             "Off"
@@ -370,12 +375,8 @@ impl QuackApplianceController {
                     &locale.spoken_languages,
                     &active_sound.subtitle,
                 );
-                let active_create_toast = ctx
-                    .jobs
-                    .list(None, Some("sounds.create"))
-                    .jobs
-                    .into_iter()
-                    .find(|job| matches!(job.status, JobStatus::Queued | JobStatus::Running))
+                let active_create_toast = job_views.iter()
+                    .find(|job| job.kind == "sounds.create" && matches!(job.status.as_str(), "queued" | "running"))
                     .map(|job| localize_create_toast(&job.label, &locale.ui_language))
                     .unwrap_or_default();
                 screen.set_sounds_pinned(ctx.sounds.is_pack_pinned(&active_sound.pack_id));

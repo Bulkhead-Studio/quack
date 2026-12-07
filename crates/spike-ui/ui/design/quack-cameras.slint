@@ -5,6 +5,7 @@ import { ScrollView } from "std-widgets.slint";
 import { Theme, Type, Grid } from "tokens.slint";
 import { QuackPhotoCard, QuackSegmentedTrack } from "quack-primitives.slint";
 import { AppHeader, AppPhotoCorners } from "quack-libraries.slint";
+import { QuackLoadingStage } from "quack-components.slint";
 import { Icons } from "icons.slint";
 import { QuackIcons } from "quack-icons.slint";
 import { Icon, Feedback } from "components.slint";
@@ -189,7 +190,10 @@ component CameraWallTile inherits Rectangle {
 
     if !root.expanded: AppPhotoCorners { radius: 27px; }
 
-    if root.hint != "": VerticalLayout {
+    if root.tile.status == "connecting" && !root.covered && !root.empty: QuackLoadingStage {
+        label: root.hint; compact: !root.expanded; still: root.still;
+    }
+    if root.hint != "" && (root.tile.status != "connecting" || root.covered || root.empty): VerticalLayout {
         x: 16px;
         width: parent.width - 32px;
         alignment: center;
@@ -203,25 +207,6 @@ component CameraWallTile inherits Rectangle {
                 height: 44px;
                 source: Icons.camera-44;
                 colorize: Theme.text-2;
-            }
-        }
-
-        if root.tile.status == "connecting": Rectangle {
-            height: 26px;
-            Rectangle {
-                x: (parent.width - self.width) / 2;
-                width: 26px;
-                height: 26px;
-                border-radius: 13px;
-                border-width: 2px;
-                border-color: Theme.line;
-                transform-rotation: (root.still || Theme.is-night) ? 0deg : mod(animation-tick() / 850ms, 1.0) * 360deg;
-
-                Rectangle {
-                    x: 10px; y: 0px; width: 6px; height: 3px;
-                    border-radius: 2px;
-                    background: Theme.accent;
-                }
             }
         }
 
