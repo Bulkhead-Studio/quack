@@ -1503,6 +1503,8 @@ export component CompanionWindow inherits Window {
     out property <int> qa-youtube-seek-flash: youtube-app.qa-seek-flash;
     out property <bool> qa-transitions-settled: root.qa-voice-bar-settled
         && root.qa-volume-hud-settled
+        && (root.full-voice ? root.voice-reveal >= 0.999 : root.voice-reveal <= 0.001)
+        && ((root.timer-count > 0 || home-view.home-media-active) ? home-view.middle-share >= 0.999 : home-view.middle-share <= 0.001)
         && root.page-settle >= 0.999 && !page-settle-timer.running
         && root.orient-settle >= 0.999 && !orient-settle-timer.running
         && !back-dismiss-timer.running
