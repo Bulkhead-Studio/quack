@@ -419,10 +419,21 @@ fn render_portrait_800x1280_matrix() {
         ],
     );
 
-    // Vertical Music + Synced Lyrics screen.
-    app.call(
-        "music.play",
-        json!({"query": "Golden Hour", "provider": "spotify"}),
+    // Vertical Music + Synced Lyrics screen (ingested via Spotify Connect receiver state).
+    app.controller.runtime().ctx.music.ingest_receiver_state(
+        "spotify",
+        quack_agent::music::MusicProviderKind::Spotify,
+        "Spotify",
+        "Golden Hour",
+        "Fixture Artist",
+        Some("Golden Hour".to_string()),
+        None,
+        true,
+        12_000,
+        Some(210_000),
+        12_000,
+        quack_agent::music::ClockConfidence::Exact,
+        None,
     );
     app.call("music.lyrics", json!({"action": "show"}));
     app.app("airplay");
