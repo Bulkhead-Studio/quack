@@ -35,7 +35,7 @@ target_cache=${QUACK_TARGET_CACHE:-"$HOME/.cache/quack-target"}
 sccache_cache=${QUACK_SCCACHE_CACHE:-"$HOME/.cache/quack-sccache"}
 webrtc_cache=${QUACK_WEBRTC_CACHE:-"$HOME/.cache/quack-webrtc-aarch64"}
 if [[ "$CONTAINER_RT" == "container" ]]; then
-    build_jobs=${CARGO_BUILD_JOBS:-2}
+    build_jobs=${CARGO_BUILD_JOBS:-1}
     no_sccache=${QUACK_NO_SCCACHE:-1}
     export QUACK_NO_SCCACHE="$no_sccache"
     quack_ensure_apple_cache_volumes
