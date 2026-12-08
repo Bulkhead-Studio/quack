@@ -3496,8 +3496,7 @@ rect = [0, 0, 10, 10]
         let root = ROOT.get_or_init(|| {
             let root = std::env::temp_dir()
                 .join(format!("quack-presence-fixtures-{}", std::process::id()));
-            let reference = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../characters");
-            character_fixtures::install(&root, &reference);
+            character_fixtures::install(&root);
             root
         });
         let mut kits = crate::ui::character_switch::discover_character_packs(root);
@@ -3516,8 +3515,7 @@ rect = [0, 0, 10, 10]
     #[test]
     fn prepared_idle_matches_png_and_rejects_corrupt_or_stale_data() {
         let root = tempfile::tempdir().unwrap();
-        let reference = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../characters");
-        character_fixtures::install(root.path(), &reference);
+        character_fixtures::install(root.path());
         let pack = root.path().join("alex");
         let char = character::load(&pack).unwrap();
         let (source, crop) = char.pose(State::Idle);

@@ -967,30 +967,153 @@ pub fn repo_characters() -> PathBuf {
 mod tests {
     use super::*;
 
-    /// Every character in the repository follows the format, poses aligned
-    /// included (the check for pull requests).
-    #[test]
-    fn repo_characters_are_valid() {
-        let mut found = 0;
-        for entry in std::fs::read_dir(repo_characters()).unwrap() {
-            let path = entry.unwrap().path();
-            if !path.is_dir() {
-                continue;
-            }
-            found += 1;
-            let errors = match load(&path) {
-                Ok(c) => check_alignment(&c)
-                    .into_iter()
-                    .chain(check_animations(&c))
-                    .chain(check_rig(&path))
-                    .collect(),
-                Err(errors) => errors,
-            };
-            if !errors.is_empty() {
-                panic!("{}:\n  {}", path.display(), errors.join("\n  "));
+    /// Writes a minimal valid synthetic character kit (`alfred`) with aligned poses and rig.
+    fn write_synthetic_alfred(dir: &Path) {
+        let poses = dir.join("poses");
+        let rig_dir = dir.join("rig");
+        std::fs::create_dir_all(&poses).unwrap();
+        std::fs::create_dir_all(&rig_dir).unwrap();
+
+        let (w, h) = (256u32, 256u32);
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) * 4) as usize;
+                let dx = (x as f32 - 128.0) / 56.0;
+                let dy = (y as f32 - 120.0) / 72.0;
+                let px = if dx * dx + dy * dy < 1.0 {
+                    [88, 130, 184, 255]
+                } else {
+                    [3, 5, 13, 255]
+                };
+                rgba[idx..idx + 4].copy_from_slice(&px);
             }
         }
-        assert!(found > 0, "no characters found");
+        let write_pose = |path: &Path| {
+            let mut enc = png::Encoder::new(
+                std::io::BufWriter::new(std::fs::File::create(path).unwrap()),
+                w,
+                h,
+            );
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header().unwrap().write_image_data(&rgba).unwrap();
+        };
+        let idle = poses.join("idle.png");
+        write_pose(&idle);
+        for name in [
+            "sleeping",
+            "listening",
+            "speaking",
+            "thinking",
+            "muted",
+            "offline",
+            "error",
+        ] {
+            std::fs::copy(&idle, poses.join(format!("{name}.png"))).unwrap();
+        }
+
+        let part_rgba = vec![200u8; 32 * 32 * 4];
+        let enc = image_webp::WebPEncoder::new(std::io::BufWriter::new(
+            std::fs::File::create(rig_dir.join("idle.webp")).unwrap(),
+        ));
+        enc.encode(&part_rgba, 32, 32, image_webp::ColorType::Rgba8)
+            .unwrap();
+        std::fs::write(
+            dir.join("rig.json"),
+            r#"{
+  "version": 1,
+  "id": "alfred",
+  "archetype": "adult",
+  "canvas": [256, 256],
+  "content_box": [16.0, 16.0, 240.0, 240.0],
+  "parts": {
+    "body": { "file": "rig/idle.webp", "rect": [0.0, 0.0, 256.0, 256.0] }
+  },
+  "bones": [
+    { "id": "root", "parent": null, "pivot": [128.0, 128.0], "z": 0, "part": "body" }
+  ],
+  "clips": {
+    "idle": { "fps_cap": 30, "duration": 2.0, "loop": true, "tracks": {}, "fx": [] }
+  }
+}"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            dir.join("character.toml"),
+            r##"format = 1
+id = "alfred"
+name = "Alfred"
+license = "CC0-1.0"
+languages = ["en", "it", "nl", "de"]
+wake_word = "Okay Alfred"
+crop = [0, 0, 256, 256]
+mouth = [110, 90, 146, 110]
+
+[crop_override]
+offline = [32, 0, 224, 256]
+
+[voice]
+prefer = ["cedar", "onyx"]
+
+[colors]
+background = "#03050d"
+idle = "#5882b8"
+listening = "#28c8e6"
+thinking = "#966ef0"
+speaking = "#f5aa3c"
+error = "#eb4646"
+
+[phrases.en]
+idle = "Okay Alfred"
+listening = "I'm listening…"
+thinking = "Thinking…"
+error = "Please try again"
+offline = "Offline"
+
+[phrases.it]
+idle = "Okay Alfred"
+listening = "La ascolto…"
+thinking = "Ci penso…"
+error = "Riprovi"
+offline = "Non in linea"
+
+[phrases.nl]
+idle = "Okay Alfred"
+listening = "Ik luister…"
+thinking = "Even denken…"
+error = "Probeer opnieuw"
+offline = "Offline"
+
+[phrases.de]
+idle = "Okay Alfred"
+listening = "Ich höre zu…"
+thinking = "Einen Moment…"
+error = "Bitte erneut versuchen"
+offline = "Offline"
+"##,
+        )
+        .unwrap();
+    }
+
+    /// A valid character pack passes manifest, alignment, animation, and rig validation.
+    #[test]
+    fn synthetic_character_pack_is_valid() {
+        let root = std::env::temp_dir().join(format!("character-valid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let path = root.join("alfred");
+        write_synthetic_alfred(&path);
+        let errors: Vec<String> = match load(&path) {
+            Ok(c) => check_alignment(&c)
+                .into_iter()
+                .chain(check_animations(&c))
+                .chain(check_rig(&path))
+                .collect(),
+            Err(errors) => errors,
+        };
+        assert!(errors.is_empty(), "{}:\n  {}", path.display(), errors.join("\n  "));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// Writes a tiny valid 8-bit non-interlaced RGBA vertical delta sheet (`w` x `h * frames`).
@@ -1018,8 +1141,12 @@ mod tests {
 
     #[test]
     fn alfred() {
-        let c = load(&repo_characters().join("alfred")).unwrap();
-        assert_eq!(c.pose_size, (1024, 1024));
+        let root = std::env::temp_dir().join(format!("character-alfred-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("alfred");
+        write_synthetic_alfred(&dir);
+        let c = load(&dir).unwrap();
+        assert_eq!(c.pose_size, (256, 256));
         assert_eq!(c.languages().collect::<Vec<_>>(), ["en", "it", "nl", "de"]);
         assert_eq!(c.phrases("it").listening, "La ascolto…");
         assert_eq!(c.phrases("nl").listening, "Ik luister…");
@@ -1031,10 +1158,10 @@ mod tests {
         assert_eq!(
             c.pose(State::Offline).1,
             Crop {
-                x0: 128,
+                x0: 32,
                 y0: 0,
-                x1: 888,
-                y1: 1024
+                x1: 224,
+                y1: 256
             }
         );
         assert!(
@@ -1049,25 +1176,20 @@ mod tests {
         assert!(check_rig(&c.dir).is_empty());
         assert!(c.state_animation(State::Idle).is_none());
         assert!(c.state_animation(State::Offline).is_none());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
     fn state_and_night_animations_parse_from_manifest() {
-        let source = repo_characters().join("alfred");
-        let dir = std::env::temp_dir()
-            .join(format!("character-anim-manifest-{}", std::process::id()))
-            .join("alfred");
-        std::fs::create_dir_all(dir.join("poses")).unwrap();
-        for entry in std::fs::read_dir(source.join("poses")).unwrap() {
-            let entry = entry.unwrap();
-            std::os::unix::fs::symlink(entry.path(), dir.join("poses").join(entry.file_name()))
-                .unwrap();
-        }
+        let root = std::env::temp_dir().join(format!("character-anim-manifest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("alfred");
+        write_synthetic_alfred(&dir);
         write_test_sheet(&dir.join("animations/loading.png"), 4, 4, 208);
         write_test_sheet(&dir.join("animations/speaking.png"), 4, 4, 64);
         write_test_sheet(&dir.join("animations/night.png"), 4, 4, 224);
 
-        let mut contents = std::fs::read_to_string(source.join("character.toml")).unwrap();
+        let mut contents = std::fs::read_to_string(dir.join("character.toml")).unwrap();
         contents.push_str(
             r#"
 [animations.loading]
@@ -1192,20 +1314,12 @@ rect = [100.0, 100.0, 200.0, 200.0]
 
     #[test]
     fn music_pose_falls_back_to_idle_and_loads_optional_music_pose_and_vignettes() {
-        let source = repo_characters().join("alfred");
-        let dir = std::env::temp_dir()
-            .join(format!("character-music-{}", std::process::id()))
-            .join("alfred");
-        std::fs::create_dir_all(dir.join("poses")).unwrap();
-        for entry in std::fs::read_dir(source.join("poses")).unwrap() {
-            let entry = entry.unwrap();
-            if entry.file_name() != "music_pose.png" {
-                std::os::unix::fs::symlink(entry.path(), dir.join("poses").join(entry.file_name()))
-                    .unwrap();
-            }
-        }
+        let root = std::env::temp_dir().join(format!("character-music-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("alfred");
+        write_synthetic_alfred(&dir);
         write_test_sheet(&dir.join("animations/idle.png"), 4, 4, 8);
-        let contents = std::fs::read_to_string(source.join("character.toml")).unwrap();
+        let contents = std::fs::read_to_string(dir.join("character.toml")).unwrap();
         let mut manifest: toml::Table = toml::from_str(&contents).unwrap();
         let sample_anim: toml::Value = toml::from_str(
             r#"
@@ -1265,19 +1379,13 @@ rect = [100.0, 100.0, 200.0, 200.0]
     /// A pose moved down by 40 px is reported (the check that caught Alfred's listening pose).
     #[test]
     fn misaligned_pose_is_reported() {
-        let alfred = repo_characters().join("alfred");
-        let dir = std::env::temp_dir()
-            .join(format!("character-align-{}", std::process::id()))
-            .join("alfred");
-        std::fs::create_dir_all(dir.join("poses")).unwrap();
-        std::fs::copy(alfred.join("character.toml"), dir.join("character.toml")).unwrap();
-        for e in std::fs::read_dir(alfred.join("poses")).unwrap() {
-            let e = e.unwrap();
-            std::fs::copy(e.path(), dir.join("poses").join(e.file_name())).unwrap();
-        }
+        let root = std::env::temp_dir().join(format!("character-align-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("alfred");
+        write_synthetic_alfred(&dir);
         // listening.png = idle.png shifted down by 40 rows.
         let mut decoder = png::Decoder::new(std::io::BufReader::new(
-            std::fs::File::open(alfred.join("poses/idle.png")).unwrap(),
+            std::fs::File::open(dir.join("poses/idle.png")).unwrap(),
         ));
         decoder.set_transformations(png::Transformations::EXPAND);
         let mut reader = decoder.read_info().unwrap();

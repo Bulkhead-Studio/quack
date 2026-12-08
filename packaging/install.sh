@@ -499,13 +499,15 @@ if [ "$WEB_AVAILABLE" = yes ]; then
     run install -d -m 0755 "$PREFIX/web-gstreamer"
     put "$HERE/opt/web-gstreamer/libgstquackaudio.so" "$PREFIX/web-gstreamer/libgstquackaudio.so" 0644
 fi
-tree "$HERE/opt/characters" "$PREFIX/characters"
-for kit in "$HERE"/opt/characters/*; do
-    [ -f "$kit/character.toml" ] || continue
-    if ! run "$PREFIX/quack" prepare-stage "$PREFIX/characters/${kit##*/}"; then
-        note "stage image preparation failed for ${kit##*/}; using its source image"
-    fi
-done
+if [ -d "$HERE/opt/characters" ]; then
+    tree "$HERE/opt/characters" "$PREFIX/characters"
+    for kit in "$HERE"/opt/characters/*; do
+        [ -f "$kit/character.toml" ] || continue
+        if ! run "$PREFIX/quack" prepare-stage "$PREFIX/characters/${kit##*/}"; then
+            note "stage image preparation failed for ${kit##*/}; using its source image"
+        fi
+    done
+fi
 tree "$HERE/opt/locales" "$PREFIX/locales"
 tree "$HERE/opt/speaker" "$PREFIX/speaker"
 run install -d -m 0755 "$PREFIX/wakewords"
@@ -552,8 +554,16 @@ if [ -d "$HERE/opt/wakewords/whisper-wake" ]; then
 fi
 if [ -d "$HERE/opt/stopwords" ]; then
     run install -d -m 0755 "$PREFIX/stopwords"
-    for file in stop.json stop.tflite LICENSE-stop; do
-        put "$HERE/opt/stopwords/$file" "$PREFIX/stopwords/$file" 0644
+    for f in "$HERE"/opt/stopwords/*; do
+        [ -f "$f" ] || continue
+        put "$f" "$PREFIX/stopwords/${f##*/}" 0644
+    done
+fi
+if [ -d "$HERE/opt/quickphrases" ]; then
+    run install -d -m 0755 "$PREFIX/quickphrases"
+    for f in "$HERE"/opt/quickphrases/*; do
+        [ -f "$f" ] || continue
+        put "$f" "$PREFIX/quickphrases/${f##*/}" 0644
     done
 fi
 if [ ! -e /opt/home-companion ] && [ ! -L /opt/home-companion ]; then

@@ -1245,7 +1245,7 @@ mod tests {
 
     #[test]
     fn shared_frontend_matches_standalone_detector_bit_for_bit() {
-        let manifest = fixture_root().join("../../characters/alfred/wakeword/okay_alfred.json");
+        let manifest = fixture_root().join("fixtures/okay_alfred/okay_alfred.json");
         let wav_path = fixture_root().join("fixtures/alfred/amy_okay_alfred.wav");
         if !manifest.is_file() || !wav_path.is_file() {
             return;
@@ -1284,9 +1284,9 @@ mod tests {
 
     #[test]
     fn four_concurrent_slots_and_corrupt_slot_isolation() {
-        let alfred = fixture_root().join("../../characters/alfred/wakeword/okay_alfred.json");
+        let alfred = fixture_root().join("fixtures/okay_alfred/okay_alfred.json");
         let stop = fixture_root().join("../../wakewords/en/stop.json");
-        let basta = fixture_root().join("../../characters/alfred/stopword/basta.json");
+        let basta = fixture_root().join("../../wakewords/stopwords/basta.json");
         let wav_path = fixture_root().join("fixtures/alfred/amy_okay_alfred.wav");
         if !alfred.is_file() || !stop.is_file() || !basta.is_file() || !wav_path.is_file() {
             return;
@@ -1488,7 +1488,7 @@ mod tests {
     #[ignore = "manual release-mode timing benchmark"]
     fn four_concurrent_hybrid_slots_measure_realtime_budget() {
         use crate::enroll::{build_calibrated_cluster, save_enrolled_wakeword};
-        let alfred = fixture_root().join("../../characters/alfred/wakeword/okay_alfred.json");
+        let alfred = fixture_root().join("fixtures/okay_alfred/okay_alfred.json");
         let nabu = fixture_root().join("fixtures/okay_nabu/okay_nabu.json");
         let dir = std::env::temp_dir().join(format!("quack-wake-bench-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1605,7 +1605,7 @@ mod tests {
 
         let root = fixture_root();
         let hey_quack_manifest = root.join("../../wakewords/hey_quack.json");
-        let snooze_manifest = root.join("../../characters/alfred/quickword/snooze.json");
+        let snooze_manifest = root.join("../../wakewords/quickphrases/snooze.json");
         assert!(
             hey_quack_manifest.is_file(),
             "missing built-in hey_quack manifest: {}",
@@ -2016,7 +2016,7 @@ mod tests {
         let hq_meta =
             inspect_mww_manifest(&root.join("../../wakewords/hey_quack.json"), true).unwrap();
         let sn_meta = inspect_mww_manifest(
-            &root.join("../../characters/alfred/quickword/snooze.json"),
+            &root.join("../../wakewords/quickphrases/snooze.json"),
             true,
         )
         .unwrap();
@@ -2092,7 +2092,7 @@ mod tests {
     #[test]
     fn wake_manager_emits_window_mean_and_soft_reset_and_cancel_refractory_work() {
         let root = fixture_root();
-        let manifest = root.join("../../characters/alfred/wakeword/okay_alfred.json");
+        let manifest = root.join("fixtures/okay_alfred/okay_alfred.json");
         let wav_path = root.join("fixtures/alfred/amy_okay_alfred.wav");
         if !manifest.is_file() || !wav_path.is_file() {
             return;

@@ -139,7 +139,6 @@ install -m 0644 packaging/speaker/sherpa-notices.lock "$STAGE/packaging/speaker/
 cp tools/speaker/quack-speaker.c "$STAGE/source/"
 
 echo "== data, packaging, docs"
-cp -R characters "$STAGE/opt/characters"
 cp -R locales "$STAGE/opt/locales"
 mkdir -p "$STAGE/opt/wakewords"
 for file in hey_quack.json hey_quack.tflite LICENSE-hey-quack; do
@@ -169,9 +168,13 @@ fi
 mkdir -p "$STAGE/opt/stopwords"
 for file in stop.json stop.tflite LICENSE-stop; do
     install -m 0644 "wakewords/en/$file" "$STAGE/opt/stopwords/$file"
-    if [ -d "$STAGE/opt/characters/alfred/stopword" ]; then
-        ln -s "../../../stopwords/$file" "$STAGE/opt/characters/alfred/stopword/$file"
-    fi
+done
+for file in basta.json basta.tflite stop_alfred.json stop_alfred.tflite README.md; do
+    install -m 0644 "wakewords/stopwords/$file" "$STAGE/opt/stopwords/$file"
+done
+mkdir -p "$STAGE/opt/quickphrases"
+for file in snooze.json snooze.tflite LICENSE-snooze; do
+    install -m 0644 "wakewords/quickphrases/$file" "$STAGE/opt/quickphrases/$file"
 done
 if [ -n "${SOUND_PACKS_DIR:-}" ]; then
     echo "== sound packs ($SOUND_PACKS_DIR)"
@@ -218,9 +221,9 @@ cp tools/airplay/uxplay-1.73.7-home-companion.patch tools/airplay/uxplay-1.73.7-
 {
     echo "# Third-party software in quack $VERSION"
     echo
-    echo "quack itself is GPL-3.0-or-later (LICENSE); the built-in characters (alfred, bramble, truffle, tumble) are CC0-1.0 (opt/characters/*),"
-    echo "except the wake and stop word models, whose licences are next to them (opt/characters/alfred/wakeword/LICENSE,"
-    echo "opt/characters/alfred/stopword/README.md: \"basta\" and \"stop_alfred\" were trained with"
+    echo "quack itself is GPL-3.0-or-later (LICENSE)."
+    echo "Bundled stop-word and quick-phrase model licences live alongside their models"
+    echo "(opt/stopwords/README.md: \"basta\" and \"stop_alfred\" were trained with"
     echo "synthetic voices that include Piper voices under non-commercial licences)."
     echo
     echo "- opt/wakewords/hey_quack.tflite: Project Quack built-in multi-accent Hey Quack microWakeWord v2 model, CC0-1.0 (opt/wakewords/LICENSE-hey-quack)."
@@ -228,7 +231,7 @@ cp tools/airplay/uxplay-1.73.7-home-companion.patch tools/airplay/uxplay-1.73.7-
         echo "- opt/wakewords/whisper-wake: MIT-licensed OpenAI Whisper tiny encoder, exported by sherpa-onnx."
         echo "  See opt/wakewords/whisper-wake/SOURCES and opt/wakewords/whisper-wake/licenses/ATTRIBUTION.txt."
     fi
-    echo "- opt/characters/alfred/quickword/snooze.tflite: Project Quack built-in Snooze microWakeWord v2 quick-phrase model, CC0-1.0 (opt/characters/alfred/quickword/LICENSE-snooze)."
+    echo "- opt/quickphrases/snooze.tflite: Project Quack built-in Snooze microWakeWord v2 quick-phrase model, CC0-1.0 (opt/quickphrases/LICENSE-snooze)."
     echo "- opt/stopwords/stop.tflite: Kevin Ahrendt's Stop beta (https://github.com/OHF-Voice/micro-wake-word/releases/tag/stop), Apache-2.0 (opt/stopwords/LICENSE-stop)."
     echo "- opt/airplay/uxplay: UxPlay 1.73.7 (https://github.com/FDH2/UxPlay, tag v1.73.7), GPL-3.0 (LICENSE), with"
     echo "  source/uxplay-1.73.7-home-companion.patch and source/uxplay-1.73.7-transport.patch, built by source/build-uxplay.sh."

@@ -3049,7 +3049,6 @@ fn lane_3_home_presence_swipe_down_race_stays_hidden() {
 
     let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).expect("headless fb prepares");
     let fb_win = prepared.fb_window();
-    let alfred = Rc::new(character::load(&repo_root().join("characters/alfred")).expect("alfred"));
     let (core_tx, _core_rx) = std::sync::mpsc::channel();
     let opts = UiOptions {
         locales: locale::repo_locales(),
@@ -3071,7 +3070,7 @@ fn lane_3_home_presence_swipe_down_race_stays_hidden() {
         link: None,
         quack_managed_character: true,
     };
-    let ui = Ui::new(prepared.screen, alfred, opts, core_tx).expect("Ui::new");
+    let ui = Ui::new(prepared.screen, None, opts, core_tx).expect("Ui::new");
     let w = &ui.screen;
     Screen::set_still(w, true);
     Screen::set_night(w, false, "", false);
@@ -3285,7 +3284,6 @@ fn lane_3_home_back_and_forward_swipes_never_leave_home() {
 
     let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).expect("headless fb prepares");
     let fb_win = prepared.fb_window();
-    let alfred = Rc::new(character::load(&repo_root().join("characters/alfred")).expect("alfred"));
     let (core_tx, _core_rx) = std::sync::mpsc::channel();
     let opts = UiOptions {
         locales: locale::repo_locales(),
@@ -3307,7 +3305,7 @@ fn lane_3_home_back_and_forward_swipes_never_leave_home() {
         link: None,
         quack_managed_character: true,
     };
-    let ui = Ui::new(prepared.screen, alfred, opts, core_tx).expect("Ui::new");
+    let ui = Ui::new(prepared.screen, None, opts, core_tx).expect("Ui::new");
     let w = &ui.screen;
     Screen::set_still(w, true);
     Screen::set_night(w, false, "", false);

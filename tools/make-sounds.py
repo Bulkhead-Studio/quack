@@ -8,7 +8,7 @@ Soft, short sounds made of a few partials with a gentle attack and an exponentia
 The body plays <character>/sounds/<name>.wav when the file is there and its own plain tones
 otherwise, so any file can be replaced by hand (same name, any rate, mono or stereo).
 
-    tools/make-sounds.py characters/alfred/sounds
+    tools/make-sounds.py crates/quack/assets/system-cues
 
 Only the standard library is used.
 """

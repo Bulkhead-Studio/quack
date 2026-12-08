@@ -363,20 +363,14 @@ async fn dynamic_character_list_set_undo_and_mcp_exposure() {
     let dir = tempdir().unwrap();
     let chars_dir = dir.path().join("characters");
 
-    // Copy real Alfred character.toml + idle pose if present, else write identical Alfred spec,
-    // plus create a second family member Pack (`maya` on `#000000`).
+    // Synthesize Alfred + a second family member Pack (`maya` on `#000000`).
     let alfred_dst = chars_dir.join("alfred");
     std::fs::create_dir_all(alfred_dst.join("poses")).unwrap();
-    let real_alfred = std::path::Path::new("/work/characters/alfred/character.toml");
-    if real_alfred.is_file() {
-        std::fs::copy(real_alfred, alfred_dst.join("character.toml")).unwrap();
-    } else {
-        std::fs::write(
-            alfred_dst.join("character.toml"),
-            "format = 1\nid = \"alfred\"\nname = \"Alfred\"\nwake_word = \"Okay Alfred\"\n[colors]\nbackground = \"#03050d\"\n",
-        )
-        .unwrap();
-    }
+    std::fs::write(
+        alfred_dst.join("character.toml"),
+        "format = 1\nid = \"alfred\"\nname = \"Alfred\"\nwake_word = \"Okay Alfred\"\n[colors]\nbackground = \"#03050d\"\n",
+    )
+    .unwrap();
     let dummy_pose = encode_solid_png(64, 64, [3, 5, 13]).unwrap();
     std::fs::write(alfred_dst.join("poses/idle.png"), &dummy_pose).unwrap();
 
@@ -778,8 +772,7 @@ async fn pack_install_generates_320x200_thumb_orders_pinned_first_and_pin_protec
 async fn discovers_five_character_kits_with_props() {
     let dir = tempdir().unwrap();
     let chars = dir.path().join("characters");
-    let reference = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../characters");
-    character_fixtures::install(&chars, &reference);
+    character_fixtures::install(&chars);
     let mut config = QuackRuntimeConfig::new(dir.path());
     config.characters_dir = Some(chars);
     let rt = QuackRuntime::new(config).unwrap();
@@ -811,8 +804,7 @@ async fn discovers_five_character_kits_with_props() {
 async fn character_set_enabled_rotation_undo_cli_and_mcp() {
     let dir = tempdir().unwrap();
     let chars = dir.path().join("characters");
-    let reference = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../characters");
-    character_fixtures::install(&chars, &reference);
+    character_fixtures::install(&chars);
     let mut config = QuackRuntimeConfig::new(dir.path());
     config.characters_dir = Some(chars);
     let rt = QuackRuntime::new(config).unwrap();

@@ -251,22 +251,88 @@ set -euo pipefail
 mkdir -p /tmp/sim-state/packs /tmp/sim-state/screenshots /tmp/sim-chars /tmp/sim-backlight
 echo 650 > /tmp/sim-backlight/brightness
 echo 4095 > /tmp/sim-backlight/max_brightness
-cp -r /work/characters/alfred /tmp/sim-chars/alfred
-for extra in atlas nova pip bark ember wren; do
-    mkdir "/tmp/sim-chars/$extra"
-    for asset in /work/characters/alfred/*; do
-        base="${asset##*/}"
-        if [[ "$base" == character.toml || "$base" == rig.json || "$base" == rig ]]; then
-            continue
-        fi
-        ln -s "$asset" "/tmp/sim-chars/$extra/"
-    done
-    sed "s/Alfred/${extra^}/g; s/alfred/$extra/g" /work/characters/alfred/character.toml > "/tmp/sim-chars/$extra/character.toml"
-    if [[ -f /work/characters/alfred/rig.json && -d /work/characters/alfred/rig ]]; then
-        sed "s/\"id\": \"alfred\"/\"id\": \"$extra\"/" /work/characters/alfred/rig.json > "/tmp/sim-chars/$extra/rig.json"
-        cp -r /work/characters/alfred/rig "/tmp/sim-chars/$extra/rig"
-    fi
-done
+python3 - <<'PY'
+import pathlib, struct, zlib
+
+def make_png(w: int, h: int, bg: tuple[int, int, int], fg: tuple[int, int, int]) -> bytes:
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+    bg_px = bytes([bg[0], bg[1], bg[2], 255])
+    fg_px = bytes([fg[0], fg[1], fg[2], 255])
+    rows = bytearray()
+    cx, cy = w / 2.0, h * 0.575
+    rx, ry = w * 0.225, h * 0.38125
+    for y in range(h):
+        rows.append(0)
+        dy = (y - cy) / ry
+        dy2 = dy * dy
+        if dy2 >= 1.0:
+            rows.extend(bg_px * w)
+        else:
+            half_x = int(rx * ((1.0 - dy2) ** 0.5))
+            x0 = max(0, int(cx) - half_x)
+            x1 = min(w, int(cx) + half_x)
+            rows.extend(bg_px * x0)
+            rows.extend(fg_px * max(0, x1 - x0))
+            rows.extend(bg_px * max(0, w - x1))
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", zlib.compress(bytes(rows), 1))
+        + chunk(b"IEND", b"")
+    )
+
+root = pathlib.Path("/tmp/sim-chars")
+specs = [
+    ("alfred", "Alfred", "adult", (0x58, 0x82, 0xb8)),
+    ("atlas", "Atlas", "adult", (0x6b, 0x8e, 0x7b)),
+    ("nova", "Nova", "adult", (0x8b, 0x7a, 0xa8)),
+    ("pip", "Pip", "child", (0xe0, 0xc1, 0x58)),
+    ("bark", "Bark", "pet", (0xe7, 0x90, 0x6c)),
+    ("ember", "Ember", "adult", (0xd9, 0x77, 0x57)),
+    ("wren", "Wren", "adult", (0x5c, 0xa4, 0xa9)),
+]
+poses = ("idle", "sleeping", "listening", "speaking", "thinking", "muted", "offline", "error")
+for cid, name, role, fg in specs:
+    pack = root / cid
+    pdir = pack / "poses"
+    pdir.mkdir(parents=True, exist_ok=True)
+    png = make_png(480, 640, (3, 5, 13), fg)
+    for pose in poses:
+        (pdir / f"{pose}.png").write_bytes(png)
+    (pack / "character.toml").write_text(
+        f'''format = 1
+id = "{cid}"
+name = "{name}"
+role = "{role}"
+license = "CC0-1.0"
+languages = ["en"]
+wake_word = "Hey Quack"
+crop = [0, 0, 480, 640]
+mouth = [220, 182, 260, 210]
+
+[crop_override]
+offline = [20, 0, 460, 640]
+
+[colors]
+background = "#03050d"
+idle = "#{fg[0]:02x}{fg[1]:02x}{fg[2]:02x}"
+listening = "#28c8e6"
+thinking = "#966ef0"
+speaking = "#f5aa3c"
+error = "#eb4646"
+
+[phrases.en]
+idle = "Hey Quack"
+listening = "Listening"
+thinking = "Thinking"
+error = "Please try again"
+offline = "Offline"
+''',
+        encoding="utf-8",
+    )
+PY
 if compgen -G "/sim-character-fixtures/*" >/dev/null; then
     for pack in /sim-character-fixtures/*; do
         if [[ -f "$pack/character.toml" ]]; then
@@ -700,27 +766,17 @@ def compute_assets_sha256(root: Path) -> str:
         if p.is_file():
             entries.append((f"wakewords/{name}", p))
     stop_src = root / "wakewords" / "en"
-    if not stop_src.exists():
-        stop_src = root / "characters" / "alfred" / "stopword"
     for name in ("stop.json", "stop.tflite", "LICENSE-stop"):
         p = stop_src / name
         if p.is_file():
             entries.append((f"stopwords/{name}", p))
-    skip_dirs = {"art", "__pycache__"}
-    skip_names = {"dnd.png", "music.png", ".DS_Store"}
-    for kit in ("alfred", "bramble", "truffle", "tumble"):
-        kdir = root / "characters" / kit
-        if not kdir.is_dir():
+    for sub in ("stopwords", "quickphrases"):
+        sdir = root / "wakewords" / sub
+        if not sdir.is_dir():
             continue
-        for p in sorted(kdir.rglob("*")):
-            if not p.is_file() or p.is_symlink():
-                continue
-            rel = p.relative_to(kdir)
-            if any(part in skip_dirs for part in rel.parts):
-                continue
-            if p.name in skip_names or p.name.endswith(".bak") or fnmatch.fnmatch(p.name, "persona.*.md"):
-                continue
-            entries.append((f"characters/{kit}/{rel.as_posix()}", p))
+        for p in sorted(sdir.iterdir()):
+            if p.is_file() and not p.is_symlink():
+                entries.append((f"{sub}/{p.name}", p))
     entries.sort(key=lambda item: item[0])
     h = hashlib.sha256()
     for rel_posix, fpath in entries:

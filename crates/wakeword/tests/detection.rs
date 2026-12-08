@@ -17,7 +17,7 @@ fn fixture(rel: &str) -> PathBuf {
 }
 
 fn alfred() -> Model {
-    Model::load(&crate_dir().join("../../characters/alfred/wakeword/okay_alfred.json")).unwrap()
+    Model::load(&crate_dir().join("fixtures/okay_alfred/okay_alfred.json")).unwrap()
 }
 
 fn nabu() -> Model {

@@ -3370,11 +3370,8 @@ mod tests {
                 format!("format = 1\nid = \"{id}\"\nname = \"Story Guest\"\n"),
             )
             .unwrap();
-            fs::copy(
-                CharacterCatalog::default_dir().join("alfred/poses/idle.png"),
-                pack.join("poses/idle.png"),
-            )
-            .unwrap();
+            let dummy_png = crate::sounds_pipeline::encode_solid_png(64, 64, [3, 5, 13]).unwrap();
+            fs::write(pack.join("poses/idle.png"), dummy_png).unwrap();
         };
         install_guest("guest");
         let settings = Arc::new(SettingsStore::open(dir.path()).unwrap());

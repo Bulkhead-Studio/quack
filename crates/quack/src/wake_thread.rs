@@ -1566,7 +1566,7 @@ mod tests {
     #[test]
     fn snooze_quick_phrase_fires_strictly_when_snooze_listening_and_wake_mode() {
         let alfred_manifest =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../characters/alfred/wakeword/okay_alfred.json");
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/wakeword/fixtures/okay_alfred/okay_alfred.json");
         let mut cfg = wakeword::DetectorConfig::default();
         cfg.cooloff = crate::STOP_WORD_COOLOFF;
         let spec = wakeword::WakeSlotSpec {
@@ -1715,7 +1715,7 @@ mod tests {
     #[test]
     fn room_noise_wake_is_suppressed_by_wake_vad_gate_while_real_speech_wakes() {
         let alfred_manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../characters/alfred/wakeword/okay_alfred.json");
+            .join("../../crates/wakeword/fixtures/okay_alfred/okay_alfred.json");
         // Ultra-low cutoff (0.01) forces microWakeWord to emit detections on -34 dBFS pink noise,
         // proving WakeVadGate actively suppresses non-speech false wakes in both spawn() and
         // spawn_manager_with_snooze().
@@ -1850,7 +1850,7 @@ mod tests {
     #[test]
     fn stream_mode_rewake_fires_after_grace_without_interrupting_mic_frames() {
         let alfred_manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../characters/alfred/wakeword/okay_alfred.json");
+            .join("../../crates/wakeword/fixtures/okay_alfred/okay_alfred.json");
         let spec = wakeword::WakeSlotSpec {
             meta: wakeword::inspect_mww_manifest(&alfred_manifest, true).unwrap(),
             detector_cfg: wakeword::DetectorConfig::default(),
@@ -2027,7 +2027,7 @@ mod tests {
     #[test]
     fn stop_manager_suppresses_unvoiced_room_noise_while_allowing_voiced_stop_word() {
         let alfred_manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../characters/alfred/wakeword/okay_alfred.json");
+            .join("../../crates/wakeword/fixtures/okay_alfred/okay_alfred.json");
         let mut forced_cfg = wakeword::DetectorConfig::default();
         forced_cfg.cutoff = Some(0.01);
         let noise_spec = wakeword::WakeSlotSpec {
@@ -2138,7 +2138,7 @@ mod tests {
         // After pink-noise wake suppression (cutoff=0.01, no reset wiping detector/preroll),
         // switching immediately into real speech wakes cleanly without a 1.0 s cooldown blackout.
         let alfred_manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../characters/alfred/wakeword/okay_alfred.json");
+            .join("../../crates/wakeword/fixtures/okay_alfred/okay_alfred.json");
         let mut cfg = wakeword::DetectorConfig::default();
         cfg.cutoff = Some(0.01);
         let spec = wakeword::WakeSlotSpec {
@@ -2390,7 +2390,7 @@ mod tests {
     #[test]
     fn spatial_frontend_preserves_wake_detection_across_clean_hood_and_reverb_kitchen() {
         let alfred_manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../characters/alfred/wakeword/okay_alfred.json");
+            .join("../../crates/wakeword/fixtures/okay_alfred/okay_alfred.json");
         let model = wakeword::Model::load(&alfred_manifest).unwrap();
         let speech = load_speech_fixture();
         let kitchen = audio::VirtualSpatialKitchen::thinksmart_kitchen();

@@ -1546,7 +1546,7 @@ impl ClosedLoopAppliance {
     {
         let scratch = TempDir::new().expect("create scratch tempdir");
         let chars = scratch.path().join("characters");
-        character_fixtures::install(&chars, &repo_root().join("characters"));
+        character_fixtures::install(&chars);
 
         let mut cfg = Config::default();
         cfg.paths.state_dir = scratch.path().join("state").display().to_string();
@@ -1584,7 +1584,6 @@ impl ClosedLoopAppliance {
                 sensor_available: true,
             },
         );
-        let alfred = Rc::new(character::load(&repo_root().join("characters/alfred")).unwrap());
         let (core_tx, core_rx) = mpsc::channel();
         let (ui_tx, ui_rx) = mpsc::channel();
         std::fs::write(scratch.path().join("brightness"), "600").unwrap();
@@ -1593,7 +1592,7 @@ impl ClosedLoopAppliance {
 
         let ui = Ui::new(
             prepared.screen,
-            alfred,
+            None,
             UiOptions {
                 locales: locale::repo_locales(),
                 language: "en".into(),
@@ -3165,7 +3164,7 @@ fn closed_loop_stream_mode_rewake_after_2s_grace() {
     //   re-wakes `Core` cleanly into fresh `Listening` (`MicMode::Stream`, 0 hw speaker samples).
     // - Continuous -34 dBFS kitchen noise > 2.0 s into `MicMode::Stream` emits 0 re-wakes.
     let mut app = ClosedLoopAppliance::new(false);
-    let alfred_manifest = repo_root().join("characters/alfred/wakeword/okay_alfred.json");
+    let alfred_manifest = repo_root().join("crates/wakeword/fixtures/okay_alfred/okay_alfred.json");
     let alfred_meta = wakeword::inspect_mww_manifest(&alfred_manifest, true)
         .expect("inspect okay_alfred.json");
     let wake_mgr = wakeword::WakeManager::from_slots(

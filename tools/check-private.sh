@@ -28,17 +28,8 @@ if [ -n "$rtsp_out" ]; then
     found=1
 fi
 if [ -d characters ]; then
-    for d in characters/*; do
-        [ -d "$d" ] || continue
-        id=$(basename "$d")
-        case "$id" in
-            alfred|bramble|truffle|tumble) ;;
-            *)
-                echo "unexpected non-builtin character pack in OSS repo: $d"
-                found=1
-                ;;
-        esac
-    done
+    echo "unexpected legacy characters directory in OSS repo: characters/ (removed; keep character assets out of main)"
+    found=1
 fi
 if [ -f .private-patterns ]; then
     while IFS= read -r p; do

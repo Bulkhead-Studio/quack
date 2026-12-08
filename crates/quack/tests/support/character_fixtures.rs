@@ -6,13 +6,10 @@ use std::path::Path;
 
 use image::{Rgba, RgbaImage};
 
-pub fn install(root: &Path, reference: &Path) {
-    let alfred = root.join("alfred");
+pub fn install(root: &Path) {
     fs::create_dir_all(root).unwrap();
-    if !alfred.exists() {
-        std::os::unix::fs::symlink(reference.join("alfred"), &alfred).unwrap();
-    }
     for (id, name, role, color) in [
+        ("alfred", "Alfred", "adult", [0x58, 0x82, 0xb8]),
         ("alex", "Alex", "adult", [0x6b, 0x8e, 0x7b]),
         ("sam", "Sam", "adult", [0x8b, 0x7a, 0xa8]),
         ("kid", "Kid", "child", [0xe0, 0xc1, 0x58]),

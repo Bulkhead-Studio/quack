@@ -19,8 +19,8 @@ The microfrontend parameters and the streaming inference scheme follow ESPHome's
 (github.com/esphome/esphome, `esphome/components/micro_wake_word/`); no ESPHome code is copied, the constants are
 re-typed in `src/mww_shim.cc`.
 
-Models are not code and carry their own licence next to them: `characters/alfred/wakeword/LICENSE` (MIT,
-okay_alfred) and `fixtures/okay_nabu/LICENSE` (Apache-2.0, test fixture only).
+Models are not code and carry their own licence next to them: `fixtures/okay_alfred/LICENSE` (MIT,
+okay_alfred, test fixture only) and `fixtures/okay_nabu/LICENSE` (Apache-2.0, test fixture only).
 
 ## Apache License 2.0 notice (TensorFlow Lite Micro, microfrontend, FlatBuffers)
 

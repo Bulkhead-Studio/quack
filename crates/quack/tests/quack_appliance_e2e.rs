@@ -58,16 +58,15 @@ fn fresh_temp_dir(tag: &str) -> PathBuf {
 }
 
 fn no_ha_quack_config(state_dir: &Path) -> Config {
-    let root = repo_root();
     let mut cfg = Config::default();
     cfg.paths.state_dir = state_dir.to_string_lossy().into_owned();
-    cfg.character.dir = root.join("characters/alfred").to_string_lossy().into_owned();
+    let chars = state_dir.join("characters");
+    character_fixtures::install(&chars);
+    cfg.character.dir = chars.join("alfred").to_string_lossy().into_owned();
     cfg.character.language = "en".into();
     cfg.home_assistant.url.clear();
     cfg.audio.backend = "null".into();
     cfg.ui.renderer = "headless".into();
-    let chars = state_dir.join("characters");
-    character_fixtures::install(&chars, &root.join("characters"));
     cfg.quack.characters_dir = chars.to_string_lossy().into_owned();
     cfg.quack.packs_dir = state_dir.join("packs").to_string_lossy().into_owned();
     cfg.quack.mcp_bind = "127.0.0.1:0".into();
@@ -588,8 +587,7 @@ fn scenario_4_legacy_character_settings_leave_clock_plain(screen: CompanionWindo
     assert_eq!(saved.volume, 43, "test must load the persisted upgrade fixture");
     assert_eq!(saved.active_app, "clock");
 
-    // Initialize full `Ui` with Alfred as the base character and animations enabled (same as device).
-    let alfred = Rc::new(character::load(&repo_root().join("characters/alfred")).expect("alfred"));
+    // Initialize full `Ui` in Quack-managed mode with animations enabled (same as device).
     let (core_tx, _core_rx) = std::sync::mpsc::channel();
     let opts = UiOptions {
         locales: locale::repo_locales(),
@@ -612,7 +610,7 @@ fn scenario_4_legacy_character_settings_leave_clock_plain(screen: CompanionWindo
         link: None,
         quack_managed_character: true,
     };
-    let ui = Ui::new(screen, alfred, opts, core_tx).expect("Ui::new in Quack mode");
+    let ui = Ui::new(screen, None, opts, core_tx).expect("Ui::new in Quack mode");
     Screen::set_still(&ui.screen, true);
     Screen::set_clock(&ui.screen, "06:40");
     Screen::set_date(&ui.screen, "Wednesday 25 November");

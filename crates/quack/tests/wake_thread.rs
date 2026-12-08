@@ -14,7 +14,7 @@ use quack::core::{CoreEvent, MicControl, MicMode};
 #[test]
 fn every_frame_is_fed_once() {
     let model = wakeword::Model::load(
-        &character::repo_characters().join("alfred/wakeword/okay_alfred.json"),
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/wakeword/fixtures/okay_alfred/okay_alfred.json"),
     )
     .unwrap();
     let cfg = wakeword::DetectorConfig::default();
@@ -87,7 +87,7 @@ fn every_frame_is_fed_once() {
 #[test]
 fn the_stop_word_is_heard_only_when_asked() {
     let model = wakeword::Model::load(
-        &character::repo_characters().join("alfred/wakeword/okay_alfred.json"),
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/wakeword/fixtures/okay_alfred/okay_alfred.json"),
     )
     .unwrap();
     let cfg = wakeword::DetectorConfig::default();
@@ -143,8 +143,8 @@ fn the_stop_word_is_heard_only_when_asked() {
 /// non-blockingly without triggering wake detection.
 #[test]
 fn manager_thread_runs_concurrent_slots_and_enroll_mode() {
-    let alfred_manifest = character::repo_characters().join("alfred/wakeword/okay_alfred.json");
-    let stop_manifest = character::repo_characters().join("../wakewords/en/stop.json");
+    let alfred_manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/wakeword/fixtures/okay_alfred/okay_alfred.json");
+    let stop_manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wakewords/en/stop.json");
     let wav = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("fixtures/e2e-okay-alfred-what-time.wav");
     let mut r = hound::WavReader::open(&wav).unwrap();
@@ -241,7 +241,7 @@ fn manager_thread_runs_concurrent_slots_and_enroll_mode() {
 /// Stop detection while ringing wins over a wake detector recognizing the same audio.
 #[test]
 fn manager_thread_prioritizes_ringing_stop_over_a_simultaneous_wake_detection() {
-    let alfred_manifest = character::repo_characters().join("alfred/wakeword/okay_alfred.json");
+    let alfred_manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/wakeword/fixtures/okay_alfred/okay_alfred.json");
     let wav = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("fixtures/e2e-okay-alfred-what-time.wav");
     let mut r = hound::WavReader::open(&wav).unwrap();
@@ -332,7 +332,7 @@ fn standalone_english_stop_detects_only_in_ringing_capture() {
     let dir = tempfile::tempdir().unwrap();
     let system_stop = dir.path().join("opt/stopwords");
     std::fs::create_dir_all(&system_stop).unwrap();
-    let source = character::repo_characters().join("../wakewords/en");
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wakewords/en");
     for name in ["stop.json", "stop.tflite"] {
         std::fs::copy(source.join(name), system_stop.join(name)).unwrap();
     }

@@ -875,13 +875,9 @@ pub fn discover_stop_models(
     }
 
     // Standalone source-tree fallback.
-    let repo_characters = character::repo_characters();
-    scan_dir(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wakewords/en"),
-        true,
-        &mut seen,
-        &mut out,
-    );
+    let repo_wakewords = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wakewords");
+    scan_dir(&repo_wakewords.join("en"), true, &mut seen, &mut out);
+    scan_dir(&repo_wakewords.join("stopwords"), true, &mut seen, &mut out);
     // Compatibility with older installations of optional language stop models.
     scan_dir(&character_dir.join("stopword"), true, &mut seen, &mut out);
 
@@ -893,8 +889,6 @@ pub fn discover_stop_models(
             &mut out,
         );
     }
-
-    scan_dir(&repo_characters.join("alfred/stopword"), true, &mut seen, &mut out);
 
     let mut active_langs: HashSet<String> = spoken_languages
         .iter()
@@ -983,8 +977,9 @@ pub fn discover_snooze_models(
             &mut out,
         );
     }
-    let repo_characters = character::repo_characters();
-    scan_dir(&repo_characters.join("alfred/quickword"), true, &mut seen, &mut out);
+    let repo_quickphrases =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wakewords/quickphrases");
+    scan_dir(&repo_quickphrases, true, &mut seen, &mut out);
 
     let mut active_langs: HashSet<String> = spoken_languages
         .iter()

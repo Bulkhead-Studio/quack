@@ -1662,14 +1662,17 @@ offline = "Offline"
 
     #[test]
     fn discovers_alfred_and_family_pack_and_ignores_broken_dirs() {
-        let workspace_chars = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../characters");
+        let base_chars =
+            std::env::temp_dir().join(format!("quack-char-discover-base-{}", std::process::id()));
         let tmp = std::env::temp_dir().join(format!("quack-char-discover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base_chars);
         let _ = std::fs::remove_dir_all(&tmp);
+        create_temp_family_pack(&base_chars, "alfred", "#03050d", [3, 5, 13]);
         std::fs::create_dir_all(tmp.join("broken-pack")).unwrap();
         std::fs::write(tmp.join("broken-pack/character.toml"), "invalid = true").unwrap();
         create_temp_family_pack(&tmp, "family-member", "#000000", [0, 0, 0]);
 
-        let packs = discover_packs(&[workspace_chars.clone(), tmp.clone()]);
+        let packs = discover_packs(&[base_chars.clone(), tmp.clone()]);
         assert!(
             packs
                 .iter()
@@ -1687,6 +1690,7 @@ offline = "Offline"
         assert_eq!(single[0].id, "family-member");
         assert_eq!(single[0].background, Rgb(0, 0, 0));
 
+        let _ = std::fs::remove_dir_all(&base_chars);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

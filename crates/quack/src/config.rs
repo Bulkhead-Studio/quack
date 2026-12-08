@@ -331,8 +331,7 @@ pub struct Satellite {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct CharacterCfg {
-    /// "" = the repository's characters/alfred when run from the build tree, else
-    /// /usr/share/home-companion/characters/alfred.
+    /// "" = optional installed character pack path (unused in Bento/Quack-managed mode).
     pub dir: String,
     /// Used unless the user picked one on screen (<state_dir>/settings.toml); "" = chosen on
     /// the screen at the first start (English until then).

@@ -6,6 +6,15 @@
 
 use super::*;
 
+#[path = "../../../tests/support/character_fixtures.rs"]
+mod character_fixtures;
+
+fn synthetic_alfred(dir: &Path) -> Rc<character::Character> {
+    let chars = dir.join("characters");
+    character_fixtures::install(&chars);
+    Rc::new(character::load(&chars.join("alfred")).unwrap())
+}
+
 #[test]
 fn mirror_edge_swipe_only_handles_input_while_mirroring_is_visible() {
     use super::super::renderer::{Kind, prepare_fb};
@@ -61,9 +70,6 @@ fn quack_control_tray_reports_the_live_bluetooth_proxy_as_read_only() {
         0,
     )
     .unwrap();
-    let character = std::rc::Rc::new(
-        character::load(&character::repo_characters().join("alfred")).unwrap(),
-    );
     let (tx, _rx) = std::sync::mpsc::channel();
     let opts = UiOptions {
         locales: locale::repo_locales(),
@@ -85,7 +91,7 @@ fn quack_control_tray_reports_the_live_bluetooth_proxy_as_read_only() {
         link: None,
         quack_managed_character: true,
     };
-    let ui = Ui::new(prepared.screen, character, opts, tx).unwrap();
+    let ui = Ui::new(prepared.screen, None, opts, tx).unwrap();
     ui.bt_cache
         .finish_refresh(BtStatus::BtProxy { active: true }, Some(false));
     ui.refresh_control();
@@ -108,9 +114,6 @@ fn music_volume_key_toggles_the_shared_hud_and_preserves_a_drag() {
         0,
     )
     .unwrap();
-    let character = std::rc::Rc::new(
-        character::load(&character::repo_characters().join("alfred")).unwrap(),
-    );
     let (tx, _rx) = std::sync::mpsc::channel();
     let opts = UiOptions {
         locales: locale::repo_locales(),
@@ -132,7 +135,7 @@ fn music_volume_key_toggles_the_shared_hud_and_preserves_a_drag() {
         link: None,
         quack_managed_character: true,
     };
-    let ui = Ui::new(prepared.screen, character, opts, tx).unwrap();
+    let ui = Ui::new(prepared.screen, None, opts, tx).unwrap();
     let screen = &ui.screen;
     Screen::set_page(screen, "airplay");
     screen.invoke_volume_hud_toggled();
@@ -157,8 +160,7 @@ fn first_start_and_wake_controls_do_something() {
         0,
     )
     .unwrap();
-    let character =
-        Rc::new(character::load(&character::repo_characters().join("alfred")).unwrap());
+    let character = synthetic_alfred(&dir);
     let (tx, rx) = std::sync::mpsc::channel();
     let opts = UiOptions {
         locales: locale::repo_locales(),
@@ -231,8 +233,7 @@ fn card_ok_tells_home_assistant() {
         0,
     )
     .unwrap();
-    let character =
-        Rc::new(character::load(&character::repo_characters().join("alfred")).unwrap());
+    let character = synthetic_alfred(&dir);
     let (tx, _rx) = std::sync::mpsc::channel();
     let opts = UiOptions {
         locales: locale::repo_locales(),
@@ -392,8 +393,6 @@ fn immediate_brightness_writes_hardware_and_bypasses_night_clamp_and_night_toggl
         0,
     )
     .unwrap();
-    let character =
-        Rc::new(character::load(&character::repo_characters().join("alfred")).unwrap());
     let (tx, _rx) = std::sync::mpsc::channel();
     let opts = UiOptions {
         locales: locale::repo_locales(),
@@ -416,7 +415,7 @@ fn immediate_brightness_writes_hardware_and_bypasses_night_clamp_and_night_toggl
         link: None,
         quack_managed_character: true,
     };
-    let ui = Ui::new(prepared.screen, character, opts, tx).unwrap();
+    let ui = Ui::new(prepared.screen, None, opts, tx).unwrap();
     ui.show(Phase::Home);
     let seen_night = Rc::new(Cell::new(None));
     let seen_clone = Rc::clone(&seen_night);
@@ -607,9 +606,6 @@ fn home_music_card_requires_audio_session_and_tracks_pause() {
         0,
     )
     .unwrap();
-    let character = std::rc::Rc::new(
-        character::load(&character::repo_characters().join("alfred")).unwrap(),
-    );
     let (tx, _rx) = std::sync::mpsc::channel();
     let opts = UiOptions {
         locales: locale::repo_locales(),
@@ -631,7 +627,7 @@ fn home_music_card_requires_audio_session_and_tracks_pause() {
         link: None,
         quack_managed_character: true,
     };
-    let ui = Ui::new(prepared.screen, character, opts, tx).unwrap();
+    let ui = Ui::new(prepared.screen, None, opts, tx).unwrap();
     ui.show(Phase::Home);
 
     let mut session = crate::airplay::NowPlaying::default();
@@ -817,8 +813,6 @@ fn ui_dialogue_reads_spoken_languages_from_settings_and_filters_thread_and_histo
         0,
     )
     .unwrap();
-    let character =
-        std::rc::Rc::new(character::load(&character::repo_characters().join("alfred")).unwrap());
     let (tx, _rx) = std::sync::mpsc::channel();
     let opts = UiOptions {
         locales: locale::repo_locales(),
@@ -840,7 +834,7 @@ fn ui_dialogue_reads_spoken_languages_from_settings_and_filters_thread_and_histo
         link: None,
         quack_managed_character: true,
     };
-    let ui = Ui::new(prepared.screen, character, opts, tx).unwrap();
+    let ui = Ui::new(prepared.screen, None, opts, tx).unwrap();
     assert_eq!(ui.configured_spoken_languages(), vec!["en", "he"]);
 
     ui.apply(UiCommand::Dialogue {

@@ -51,7 +51,7 @@ fn test_step_at_sample_zero_has_click_free_attack() {
 
 #[test]
 fn test_real_fixture_wavs_have_click_free_attack() {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../characters/alfred/sounds");
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../crates/quack/assets/system-cues");
     let mut fixtures = vec![
         dir.join("wake.wav"),
         dir.join("home.wav"),

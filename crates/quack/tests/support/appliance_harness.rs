@@ -199,7 +199,7 @@ impl Appliance {
         let with_home = home.is_some();
         let scratch = Scratch::new();
         let chars = scratch.0.join("characters");
-        character_fixtures::install(&chars, &repo().join("characters"));
+        character_fixtures::install(&chars);
         let mut cfg = Config::default();
         cfg.paths.state_dir = scratch.0.join("state").display().to_string();
         cfg.quack.packs_dir = scratch.0.join("packs").display().to_string();
@@ -222,7 +222,6 @@ impl Appliance {
                 sensor_available: true,
             },
         );
-        let alfred = Rc::new(character::load(&repo().join("characters/alfred")).unwrap());
         let (core_tx, core_rx) = mpsc::channel();
         let (ui_tx, ui_rx) = mpsc::channel();
         let backlight = scratch.0.join("brightness");
@@ -231,7 +230,7 @@ impl Appliance {
         quack::settings::Settings::in_dir(&scratch.0).save_night(false, 23, 7);
         let ui = Ui::new(
             prepared.screen,
-            alfred,
+            None,
             UiOptions {
                 locales: locale::repo_locales(),
                 language: "en".into(),

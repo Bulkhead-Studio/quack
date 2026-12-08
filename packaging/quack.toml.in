@@ -16,7 +16,6 @@ bind = "0.0.0.0:10700"
 allowed = [@ALLOWED@]
 
 [character]
-dir = "/opt/quack/characters/alfred"
 # The language ("it", "en"); commented out = chosen on the screen at first start (the choice made on the
 # screen is kept in the state directory and wins)
 @LANG_SET@language = "@LANGUAGE@"
