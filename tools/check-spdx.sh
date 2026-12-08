@@ -12,24 +12,19 @@ import re
 import subprocess
 import sys
 
-roots = (
-    "crates/quack", "crates/quack-ui", "crates/quack-agent", "crates/quack-init",
-    "crates/quack-boot-splash", "crates/quack-fw-loader", "crates/audio",
-    "crates/wakeword", "crates/character", "crates/locale", "crates/spike-ui",
-    "crates/webview-proto", "web/protocol-test.c", "web/quack-web",
-    ".github", "tools", "os",
-)
-# Native sources, build scripts, CI and OS configuration.
+# Auto-discover all tracked/new source, build, CI, and OS configuration files via git ls-files.
 extensions = {
     ".rs", ".toml", ".slint", ".c", ".cc", ".cpp", ".h", ".hpp", ".sh", ".py",
-    ".yml", ".yaml", ".conf", ".env", ".config", ".network", ".rules",
+    ".yml", ".yaml", ".conf", ".env", ".config", ".network", ".rules", ".swift", ".js",
 }
-license_line = re.compile(rb"(?:#|//|/\*|\*) SPDX-License-Identifier: GPL-3\.0-or-later(?: \*/)?")
-holder_line = re.compile(rb"(?:#|//|/\*|\*) SPDX-FileCopyrightText: \d{4}(?:-\d{4})?\s+[^\s*].*")
-listed = subprocess.check_output(["git", "ls-files", "-coz", "--exclude-standard", "--", *roots])
+license_line = re.compile(rb"(?:#|//|/\*|\*|<!--) SPDX-License-Identifier: GPL-3\.0-or-later(?: \*/| -->)?")
+holder_line = re.compile(rb"(?:#|//|/\*|\*|<!--) SPDX-FileCopyrightText: \d{4}(?:-\d{4})?\s+[^\s*].*")
+listed = subprocess.check_output(["git", "ls-files", "-coz", "--exclude-standard"])
 checked = 0
 missing = 0
 for name in listed.split(b"\0"):
+    if not name:
+        continue
     path = Path(os.fsdecode(name))
     if {"third_party", "out"}.intersection(path.parts):
         continue

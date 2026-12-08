@@ -406,7 +406,7 @@ def run_gpu_gles3_gate() -> GateResult:
         "QUACK_GLES3_TARGET_CACHE",
         str(Path.home() / ".cache" / "quack-target-gles3"),
     )
-    env.setdefault("QUACK_GLES3_KEEP_TARGET", "1")
+    env.setdefault("QUACK_GLES3_KEEP_TARGET", "0")
 
     res = subprocess.run(
         ["./tools/test-gpu-gles3.sh"],
@@ -895,7 +895,7 @@ def _run_quack_cargo_test(
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(f"GEMINI_API_KEY={api_key}\n")
 
-        build_jobs = os.environ.get("CARGO_BUILD_JOBS") or ("2" if rt == "container" else "8")
+        build_jobs = os.environ.get("CARGO_BUILD_JOBS") or ("1" if rt == "container" else "8")
         no_sccache = os.environ.get("QUACK_NO_SCCACHE") or ("1" if rt == "container" else "0")
         if rt == "container":
             _ensure_apple_volumes()

@@ -42,7 +42,7 @@ cleanup() {
 trap cleanup EXIT
 
 if [[ "$CONTAINER_RT" == "container" ]]; then
-    CARGO_JOBS=${QUACK_CARGO_JOBS:-2}
+    CARGO_JOBS=${QUACK_CARGO_JOBS:-1}
     quack_ensure_apple_volume "${QUACK_CARGO_VOL:-quack-cargo}" "${QUACK_CARGO_VOL_SIZE:-4G}"
     mkdir -p "$TARGET_DIR"
     REAL_TARGET_DIR=$(quack_realpath "$TARGET_DIR")

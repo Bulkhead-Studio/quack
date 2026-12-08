@@ -166,6 +166,7 @@ if [[ "$CONTAINER_RT" == "container" ]]; then
         -v "$webrtc_vol:/webrtc-cache"
         -v "$prof_dir:/pgo-prof"
         -e "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}"
+        -e "CARGO_BUILD_JOBS=$(quack_default_build_jobs "$CONTAINER_RT")"
     )
 else
     mkdir -p "$cargo_cache" "$target_cache" "$webrtc_cache"

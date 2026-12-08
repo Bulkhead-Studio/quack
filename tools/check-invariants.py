@@ -319,9 +319,23 @@ def _strip_rust_tests(src: str) -> str:
     return "".join(out)
 
 
+_RUST_PROD_CACHE: dict[tuple[pathlib.Path, int, int], str] = {}
+
+
 def _rust_prod_code(src: str) -> str:
     """Return Rust source with `#[cfg(test)]` items and comments removed, preserving line numbers."""
     return _strip_rust_comments(_strip_rust_tests(src))
+
+
+def _read_rust_prod_code(path: pathlib.Path) -> str:
+    st = path.stat()
+    key = (path, st.st_mtime_ns, st.st_size)
+    cached = _RUST_PROD_CACHE.get(key)
+    if cached is not None:
+        return cached
+    stripped = _rust_prod_code(path.read_text(encoding="utf-8", errors="replace"))
+    _RUST_PROD_CACHE[key] = stripped
+    return stripped
 
 
 def _line_of(text: str, pos: int) -> int:
@@ -335,7 +349,7 @@ def _iter_rust_prod_files(root: pathlib.Path) -> list[pathlib.Path]:
     out: list[pathlib.Path] = []
     for p in sorted(crates.rglob("*.rs")):
         rel = p.relative_to(root)
-        if "third_party" in rel.parts or "tests" in rel.parts or "benches" in rel.parts:
+        if "third_party" in rel.parts or "tests" in rel.parts or "benches" in rel.parts or p.name == "tests.rs":
             continue
         out.append(p)
     return out
@@ -345,7 +359,7 @@ def check_no_swallowed_invoke_sync(root: pathlib.Path) -> list[str]:
     errs: list[str] = []
     pat = re.compile(r"let\s+_\s*=\s*[^\n;]*invoke_sync")
     for p in _iter_rust_prod_files(root):
-        src = _rust_prod_code(p.read_text(encoding="utf-8", errors="replace"))
+        src = _read_rust_prod_code(p)
         for m in pat.finditer(src):
             errs.append(f"{p.relative_to(root)}:{_line_of(src, m.start())}: swallowed invoke_sync error with `let _ =`")
     return errs
@@ -355,7 +369,7 @@ def check_no_danger_accept_invalid_certs(root: pathlib.Path) -> list[str]:
     errs: list[str] = []
     pat = re.compile(r"\bdanger_accept_invalid_certs\s*\(")
     for p in _iter_rust_prod_files(root):
-        src = _rust_prod_code(p.read_text(encoding="utf-8", errors="replace"))
+        src = _read_rust_prod_code(p)
         for m in pat.finditer(src):
             errs.append(f"{p.relative_to(root)}:{_line_of(src, m.start())}: forbidden danger_accept_invalid_certs()")
     return errs
@@ -368,7 +382,7 @@ def check_guarded_image_decode(root: pathlib.Path) -> list[str]:
     fn_pat = re.compile(r"\bfn\s+[A-Za-z_][A-Za-z0-9_]*")
     guard_pat = re.compile(r"(?:\bcheck_image_header_bounds\s*\(|\.into_dimensions\s*\()")
     for p in _iter_rust_prod_files(root):
-        src = _rust_prod_code(p.read_text(encoding="utf-8", errors="replace"))
+        src = _read_rust_prod_code(p)
         fn_starts = [m.start() for m in fn_pat.finditer(src)]
         for m in decode_pat.finditer(src):
             pos = m.start()
@@ -393,7 +407,7 @@ def check_subprocess_env_clear(root: pathlib.Path) -> list[str]:
         rel = p.relative_to(root).as_posix()
         if rel.startswith("crates/quack-init/"):
             continue
-        src = _rust_prod_code(p.read_text(encoding="utf-8", errors="replace"))
+        src = _read_rust_prod_code(p)
         matches = list(pat.finditer(src))
         for idx, m in enumerate(matches):
             arg = m.group(1).strip()
@@ -454,7 +468,7 @@ def check_no_banned_webrtc_aec3_config(root: pathlib.Path) -> list[str]:
     audio_src = root / "crates" / "audio" / "src"
     if audio_src.is_dir():
         for p in sorted(audio_src.rglob("*.rs")):
-            src = _rust_prod_code(p.read_text(encoding="utf-8", errors="replace"))
+            src = _read_rust_prod_code(p)
             for idx, line in enumerate(src.splitlines(), start=1):
                 if "HighPassFilter::default()" in line:
                     errs.append(f"{p.relative_to(root)}:{idx}: forbidden HighPassFilter::default() in Aec3")
@@ -469,7 +483,7 @@ def check_ipv6_ssrf_centralized(root: pathlib.Path) -> list[str]:
         rel = p.relative_to(root).as_posix()
         if rel == "crates/quack-agent/src/security.rs":
             continue
-        src = _rust_prod_code(p.read_text(encoding="utf-8", errors="replace"))
+        src = _read_rust_prod_code(p)
         for m in pat.finditer(src):
             errs.append(
                 f"{rel}:{_line_of(src, m.start())}: direct `{m.group(0)}` outside security.rs "
@@ -545,7 +559,7 @@ def check_no_refcell_borrow_in_scrutinee(root: pathlib.Path) -> list[str]:
         re.DOTALL,
     )
     for p in sorted(ui_src.rglob("*.rs")):
-        src = _rust_prod_code(p.read_text(encoding="utf-8", errors="replace"))
+        src = _read_rust_prod_code(p)
         for m in pat.finditer(src):
             errs.append(
                 f"{p.relative_to(root)}:{_line_of(src, m.start())}: RefCell::borrow_mut() held in match/if-let scrutinee "
@@ -777,7 +791,7 @@ def check_brand_token_parity_and_pure_mark(root: pathlib.Path) -> list[str]:
     agent_src = root / "crates" / "quack-agent" / "src"
     if agent_src.is_dir():
         for p in sorted(agent_src.rglob("*.rs")):
-            src = _rust_prod_code(p.read_text(encoding="utf-8", errors="replace"))
+            src = _read_rust_prod_code(p)
             for hw_path in ("/dev/gpiochip", "/sys/class/gpio", "/dev/fb0"):
                 if hw_path in src:
                     errs.append(f"{p.relative_to(root)}: board-specific path `{hw_path}` forbidden in quack-agent")
@@ -978,6 +992,83 @@ def check_slint_words_nonempty_defaults(root: pathlib.Path) -> list[str]:
     return errors
 
 
+def check_apple_container_build_jobs(root: pathlib.Path) -> list[str]:
+    """Apple `container` runs inside an 8 GiB / 0-swap VM; default build jobs must be 1 to prevent OOM thrash."""
+    errs: list[str] = []
+    tools_dir = root / "tools"
+    if not tools_dir.is_dir():
+        return errs
+    # Match shell `if ... container ... then` blocks assigning >=2 default build jobs, and Python ternaries.
+    sh_bad = re.compile(
+        r'if\b[^\n]*==\s*["\']?container["\']?[^\n]*\n(?:(?!\belse\b|\bfi\b).*\n)*?[^\n]*\b(?:CARGO_BUILD_JOBS|QUACK_CARGO_JOBS):-([2-9]|[1-9]\d+)\b'
+    )
+    py_bad = re.compile(
+        r'["\']([2-9]|[1-9]\d+)["\']\s+if\s+\w+\s*==\s*["\']container["\']'
+    )
+    for p in sorted(tools_dir.glob("*")):
+        if not p.is_file() or p.name == "check-invariants.py" or p.suffix not in {".sh", ".py"}:
+            continue
+        txt = p.read_text(encoding="utf-8", errors="replace")
+        for pat in (sh_bad, py_bad):
+            for m in pat.finditer(txt):
+                errs.append(
+                    f"{p.relative_to(root)}:{_line_of(txt, m.start())}: "
+                    "Apple container default build jobs must be 1 (8 GiB / 0-swap VM OOM risk; use quack_default_build_jobs)"
+                )
+    return errs
+
+
+def check_no_sudo_in_device_scripts(root: pathlib.Path) -> list[str]:
+    """Minimal Debian appliance images do not ship `sudo`; device scripts must run as root or `runuser -u quack --`."""
+    errs: list[str] = []
+    sudo_re = re.compile(r"(?:^|[^A-Za-z0-9_./-])sudo\s+")
+    candidates: list[pathlib.Path] = []
+    for base in (root / "packaging", root / "os"):
+        if base.is_dir():
+            candidates.extend(sorted(base.rglob("*.sh")))
+    for p in candidates:
+        txt = p.read_text(encoding="utf-8", errors="replace")
+        for idx, line in enumerate(txt.splitlines(), 1):
+            stripped = line.lstrip()
+            if stripped.startswith("#"):
+                continue
+            if sudo_re.search(line):
+                errs.append(
+                    f"{p.relative_to(root)}:{idx}: `sudo` forbidden in device-executed script (use root or `runuser -u quack --`)"
+                )
+    return errs
+
+
+def check_no_retired_inter_font(root: pathlib.Path) -> list[str]:
+    """Brand tokens specify DM Sans; prevent retired Inter font references from returning in UI/brand generators."""
+    errs: list[str] = []
+    inter_re = re.compile(r"""(?:Inter-(?:Regular|SemiBold|Bold|LICENSE)|['"]Inter['"]|font-family\s*[:=]\s*['"]?Inter\b)""")
+    targets: list[pathlib.Path] = []
+    for rel in (
+        "tools/sync-brand-assets.py",
+        "tools/build-knowledge.py",
+    ):
+        p = root / rel
+        if p.is_file():
+            targets.append(p)
+    for base in (
+        root / "brand",
+        root / "crates/spike-ui/ui",
+        root / "crates/quack-agent/src/companion_web",
+    ):
+        if base.is_dir():
+            for p in sorted(base.rglob("*")):
+                if p.is_file() and p.suffix in {".slint", ".svg", ".html", ".css", ".json", ".md"}:
+                    targets.append(p)
+    for p in targets:
+        txt = p.read_text(encoding="utf-8", errors="replace")
+        for m in inter_re.finditer(txt):
+            errs.append(
+                f"{p.relative_to(root)}:{_line_of(txt, m.start())}: retired Inter font reference (use DM Sans from brand/tokens.json)"
+            )
+    return errs
+
+
 CHECKS: list[tuple[str, Callable[[pathlib.Path], list[str]]]] = [
     ("slint_words_nonempty_defaults", check_slint_words_nonempty_defaults),
     ("no_swallowed_invoke_sync", check_no_swallowed_invoke_sync),
@@ -997,6 +1088,9 @@ CHECKS: list[tuple[str, Callable[[pathlib.Path], list[str]]]] = [
     ("systemd_kill_who_main", check_systemd_kill_who_main),
     ("os_migrations_contract", check_os_migrations_contract),
     ("brand_token_parity_and_pure_mark", check_brand_token_parity_and_pure_mark),
+    ("apple_container_build_jobs", check_apple_container_build_jobs),
+    ("no_sudo_in_device_scripts", check_no_sudo_in_device_scripts),
+    ("no_retired_inter_font", check_no_retired_inter_font),
 ]
 
 
@@ -1313,6 +1407,42 @@ def run_self_test() -> int:
                 'const P: &str = "/dev/gpiochip0";\n',
             ),
             "board-specific path `/dev/gpiochip` forbidden",
+        ),
+        (
+            "apple_container_build_jobs_sh",
+            check_apple_container_build_jobs,
+            lambda r: _write_file(
+                r / "tools/bad-runner.sh",
+                'if [[ "$CONTAINER_RT" == "container" ]]; then\n  BUILD_JOBS=${CARGO_BUILD_JOBS:-2}\nfi\n',
+            ),
+            "Apple container default build jobs must be 1",
+        ),
+        (
+            "apple_container_build_jobs_py",
+            check_apple_container_build_jobs,
+            lambda r: _write_file(
+                r / "tools/bad_runner.py",
+                'jobs = "2" if rt == "container" else "8"\n',
+            ),
+            "Apple container default build jobs must be 1",
+        ),
+        (
+            "no_sudo_in_device_scripts",
+            check_no_sudo_in_device_scripts,
+            lambda r: _write_file(
+                r / "packaging/bad-device.sh",
+                "#!/bin/sh\nsudo systemctl restart quack\n",
+            ),
+            "`sudo` forbidden in device-executed script",
+        ),
+        (
+            "no_retired_inter_font",
+            check_no_retired_inter_font,
+            lambda r: _write_file(
+                r / "brand/quack-banner.svg",
+                '<svg><text font-family="Inter, sans-serif">Quack</text></svg>\n',
+            ),
+            "retired Inter font reference",
         ),
     ]
 

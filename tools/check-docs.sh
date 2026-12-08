@@ -9,8 +9,10 @@ cd "$(dirname "$0")/.."
 python3 - <<'PY'
 from __future__ import annotations
 
+import os
 import pathlib
 import re
+import subprocess
 import sys
 
 ROOT = pathlib.Path(".").resolve()
@@ -21,6 +23,10 @@ REQUIRED_ROOT_DOCS = (
     "README.md",
     "SECURITY.md",
 )
+FORBIDDEN_ROOT_TASK_DOCS = (
+    "FOLLOWUPS.md",
+    "TODO.md",
+)
 
 errors: list[str] = []
 
@@ -28,9 +34,17 @@ docs_dir = ROOT / "docs"
 if docs_dir.exists():
     errors.append("forbidden directory exists: docs/ (keep rules in code/tests or minimal root docs)")
 
+for name in FORBIDDEN_ROOT_TASK_DOCS:
+    if (ROOT / name).exists():
+        errors.append(f"forbidden root task list exists: {name} (track roadmap/followups in GitHub Issues)")
+
 for name in REQUIRED_ROOT_DOCS:
     if not (ROOT / name).is_file():
         errors.append(f"missing required root doc: {name}")
+
+claude_path = ROOT / "CLAUDE.md"
+if claude_path.is_file() and claude_path.read_text(encoding="utf-8").strip() != "@AGENTS.md":
+    errors.append("CLAUDE.md must be a single '@AGENTS.md' pointer")
 
 agents_path = ROOT / "AGENTS.md"
 agents_lines = 0
@@ -63,8 +77,18 @@ for skill_path in skill_files:
     if not re.search(r"^description:\s*\S+", fm, re.MULTILINE):
         errors.append(f"{rel}: YAML frontmatter missing 'description:'")
 
-install_md = ROOT / "packaging" / "INSTALL.md"
-md_files = sorted(ROOT.glob("*.md")) + ([install_md] if install_md.is_file() else []) + skill_files
+listed_md = subprocess.check_output(
+    ["git", "ls-files", "-coz", "--exclude-standard", "--", "*.md"],
+    cwd=ROOT,
+)
+md_files = sorted(
+    (ROOT / os.fsdecode(raw))
+    for raw in listed_md.split(b"\0")
+    if raw
+    and "third_party" not in pathlib.Path(os.fsdecode(raw)).parts
+    and "out" not in pathlib.Path(os.fsdecode(raw)).parts
+    and (ROOT / os.fsdecode(raw)).is_file()
+)
 broken_links = 0
 fenced_re = re.compile(r"```.*?```|~~~.*?~~~", re.DOTALL)
 inline_code_re = re.compile(r"`[^`\n]+`")
@@ -99,6 +123,6 @@ if errors:
     sys.exit(1)
 
 print(
-    f"check-docs: ok (AGENTS.md {agents_lines}L <= 40L, {len(skill_files)} skills, 0 docs/, {broken_links} broken links)"
+    f"check-docs: ok (AGENTS.md {agents_lines}L <= 40L, {len(md_files)} md files, {len(skill_files)} skills, 0 docs/, {broken_links} broken links)"
 )
 PY

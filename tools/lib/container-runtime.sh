@@ -16,6 +16,15 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
     unset _quack_bin_dir
 fi
 
+quack_default_build_jobs() {
+    local rt=${1:-}
+    if [[ "$rt" == "container" ]]; then
+        printf '%s\n' "${CARGO_BUILD_JOBS:-1}"
+    else
+        printf '%s\n' "${CARGO_BUILD_JOBS:-8}"
+    fi
+}
+
 quack_detect_container_runtime() {
     local requested=${QUACK_CONTAINER_RUNTIME:-}
     if [[ -n "$requested" ]]; then
