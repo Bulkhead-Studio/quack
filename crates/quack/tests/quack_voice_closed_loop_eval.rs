@@ -1705,6 +1705,7 @@ struct ClosedLoopAppliance {
     music: AirplayMusic,
     music_transport_key: String,
     bg_music: Option<BackgroundMusicLoop>,
+    bg_local_stream: Option<audio::Stream>,
     session_recorder: Option<Arc<Mutex<ContinuousSessionRecorder>>>,
     _scratch: TempDir,
 }
@@ -1893,6 +1894,7 @@ impl ClosedLoopAppliance {
             music,
             music_transport_key,
             bg_music: None,
+            bg_local_stream: None,
             session_recorder: None,
             _scratch: scratch,
         };
@@ -1994,14 +1996,36 @@ impl ClosedLoopAppliance {
         self.drain_core_events(None);
     }
 
+    /// Starts continuous multi-harmonic background music at `target_dbfs` directly on
+    /// `AudioRail::Media` (matching `NativeAudioPlayer` for local seekable music tracks) without
+    /// registering an external AirPlay receiver that would supersede local `MusicService` ownership.
+    fn start_local_background_music(&mut self, target_dbfs: f32) {
+        let mut loop_src = BackgroundMusicLoop::new(target_dbfs);
+        let stream = self.player.open_stream_on_rail(
+            AIRPLAY_PCM,
+            AudioRail::Media,
+            Some(Duration::from_secs(2)),
+        );
+        // Prime 60 ms (3 x 20 ms chunks) so MixBus stream prebuffering starts immediately.
+        for _ in 0..3 {
+            let _ = stream.push(&loop_src.next_chunk());
+        }
+        self.bg_local_stream = Some(stream);
+        self.bg_music = Some(loop_src);
+        self.drain_core_events(None);
+    }
+
     fn stop_background_music(&mut self) {
         self.bg_music = None;
+        if let Some(stream) = self.bg_local_stream.take() {
+            stream.abort();
+        }
         self.music.qa_close_stream();
         self.drain_core_events(None);
     }
 
     fn background_music_playing(&self) -> bool {
-        self.music.playing()
+        self.music.playing() || self.bg_local_stream.is_some()
     }
 
     fn media_rail_gain(&self) -> f32 {
@@ -2009,7 +2033,7 @@ impl ClosedLoopAppliance {
     }
 
     fn is_media_ducked(&self) -> bool {
-        self.music.playing()
+        self.background_music_playing()
             && matches!(
                 self.snap()["state"].as_str(),
                 Some("listening" | "thinking" | "speaking" | "ringing")
@@ -2093,7 +2117,16 @@ impl ClosedLoopAppliance {
         if state_str == "listening" {
             self.listening_ticks = self.listening_ticks.saturating_add(1);
         }
-        if self.bg_music.is_some() && !self.music.playing() {
+        if let Some(stream) = self.bg_local_stream.as_ref() {
+            if !self.controller.runtime().ctx.music.now_playing().playing {
+                self.bg_music = None;
+                if let Some(s) = self.bg_local_stream.take() {
+                    s.abort();
+                }
+            } else if let Some(bg) = self.bg_music.as_mut() {
+                let _ = stream.push(&bg.next_chunk());
+            }
+        } else if self.bg_music.is_some() && !self.music.playing() {
             // Production `media.stop` / `airplay.drop_session()` stopped the AirPlay stream;
             // stop pushing simulated sender PCM so the harness does not reopen a dropped session.
             self.bg_music = None;
@@ -8601,7 +8634,11 @@ fn run_v2_session_job(
         .map(|db| KitchenNoise::new(db, session_spec.kitchen_clinks));
 
     if session_spec.background_media {
-        app.start_background_music(session_spec.background_media_dbfs);
+        if session_spec.enable_music {
+            app.start_local_background_music(session_spec.background_media_dbfs);
+        } else {
+            app.start_background_music(session_spec.background_media_dbfs);
+        }
         // Warm MixBus + VirtualAcousticRoom + Aec3 on active playing music for 2.5 s
         // (past `COLD_CONVERGENCE_TOTAL_FRAMES_10MS = 135` 10 ms frames on chordal music).
         for tick in 0..125usize {
