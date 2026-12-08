@@ -76,7 +76,6 @@ impl QuackApplianceController {
 /// Synchronizes runtime changes onto the Slint screen, drives Sounds playback,
 /// and forwards volume updates to the device amplifier.
 pub struct QuackUiDriver {
-    pub(super) controller: Arc<QuackApplianceController>,
     pub(super) player: Player,
     pub(super) core_tx: std::sync::mpsc::Sender<CoreEvent>,
     pub(super) sound_thumbs: SoundThumbCache,
@@ -148,6 +147,7 @@ pub struct QuackUiDriver {
     pub(super) presence_sleep_requested: AtomicBool,
     pub(super) presence_wake_requested: AtomicBool,
     pub(super) presence_ringing_override: Option<bool>,
+    #[cfg(feature = "qa")]
     pub(super) qa_distance_override: Option<f32>,
     pub(super) presence_last_view: Option<QuackAutoPresenceView>,
     pub(super) last_presence_zone: PresenceZone,
@@ -168,6 +168,10 @@ pub struct QuackUiDriver {
     pub(super) before_youtube_launch_teardown_hook: Option<Box<dyn FnOnce()>>,
     #[cfg(feature = "qa")]
     pub(super) qa: QaDriverState,
+    /// Dropped LAST so Rust's declaration-order drop rules close all background channels
+    /// (`asset_rx`, `camera_wall`, `music_*_rx`, `ready_events`) before `controller`'s Tokio
+    /// runtime waits on `spawn_blocking` workers during teardown.
+    pub(super) controller: Arc<QuackApplianceController>,
 }
 
 impl QuackUiDriver {
@@ -284,6 +288,7 @@ impl QuackUiDriver {
             presence_sleep_requested: AtomicBool::new(false),
             presence_wake_requested: AtomicBool::new(false),
             presence_ringing_override: None,
+            #[cfg(feature = "qa")]
             qa_distance_override: None,
             presence_last_view: None,
             last_presence_zone: PresenceZone::Away,

@@ -513,11 +513,6 @@ impl CharacterSwitcher {
         &self.packs
     }
 
-    pub(crate) fn replace_packs(&mut self, packs: Vec<CharacterPackMeta>) {
-        self.packs = packs;
-        self.last_failed = None;
-    }
-
     pub fn has_stage(&self) -> bool {
         self.active.is_some() || self.in_flight_id.is_some()
     }

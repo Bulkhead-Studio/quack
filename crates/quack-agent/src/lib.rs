@@ -5,8 +5,7 @@
 //! SQLite FTS5 Pack index, and Sounds Pack pipeline.
 //!
 //! Built on cherry-picked modular `adk-rust 2.3.0` crates (`adk-core`, `adk-tool`,
-//! `adk-plugin`, and optional `adk-realtime` via `adk-realtime-legacy`)
-//! with zero WebRTC/LiveKit/Opus bloat.
+//! `adk-plugin`) with zero WebRTC/LiveKit/Opus bloat.
 
 pub mod ambient;
 pub mod asr_filter;
@@ -144,8 +143,6 @@ pub use system2::{
 };
 pub use tools::{QuackRuntime, QuackRuntimeConfig, ToolInvocationResult};
 pub use trace::{DiagnosticsSnapshot, TraceStore, TurnTrace};
-#[cfg(feature = "adk-realtime-legacy")]
-pub use voice::AdkRealtimeVoiceSession;
 pub use voice::{
     DEFAULT_GEMINI_LIVE_MODEL, LiveSpikeReport, TungsteniteGeminiLiveSession, VoiceConnectOptions,
     VoiceEvent, VoiceSession, VoiceSessionConfig, VoiceVadConfig, granular_voice_tool_definitions,

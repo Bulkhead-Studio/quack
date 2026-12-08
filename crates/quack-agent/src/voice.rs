@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 
 //! Voice transport abstraction (`VoiceSession`), pure-Rust `tokio-tungstenite` Gemini Live
-//! primary session, optional `adk-realtime-legacy` backend, and silent file-backed live spike runner.
+//! session, and silent file-backed live spike runner.
 //!
 //! **100% SILENT BY DESIGN:** This module NEVER opens ALSA/PulseAudio or plays audio on any
 //! physical speaker. All PCM16 audio is read from / written to WAV files on disk and inspected
@@ -14,16 +14,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-#[cfg(feature = "adk-realtime-legacy")]
-use adk_realtime::audio::{AudioChunk, AudioFormat};
-#[cfg(feature = "adk-realtime-legacy")]
-use adk_realtime::config::RealtimeConfig;
-#[cfg(feature = "adk-realtime-legacy")]
-use adk_realtime::events::{ServerEvent, ToolResponse};
-#[cfg(feature = "adk-realtime-legacy")]
-use adk_realtime::gemini::{GeminiLiveBackend, GeminiRealtimeModel};
-#[cfg(feature = "adk-realtime-legacy")]
-use adk_realtime::{BoxedSession, RealtimeModel};
 use async_trait::async_trait;
 use base64::Engine;
 use futures_util::{Sink, SinkExt, StreamExt};
@@ -662,216 +652,12 @@ pub(crate) fn ensure_rustls_crypto_provider() {
 }
 
 // ---------------------------------------------------------------------------
-// Optional Legacy Backend: `adk-realtime 2.3.0` (`GeminiRealtimeModel` / `RealtimeSession`)
 // ---------------------------------------------------------------------------
-
-#[cfg(feature = "adk-realtime-legacy")]
-pub struct AdkRealtimeVoiceSession {
-    session: BoxedSession,
-    uplink: std::sync::Mutex<PcmUplinkBatcher>,
-}
-
-#[cfg(feature = "adk-realtime-legacy")]
-impl AdkRealtimeVoiceSession {
-    pub async fn connect(api_key: &str, cfg: VoiceSessionConfig) -> Result<Self, String> {
-        Self::connect_with_options(api_key, cfg, VoiceConnectOptions::default()).await
-    }
-
-    /// Connect with uplink batching and optional session resumption (`setup.sessionResumption
-    /// .handle`, passed to `adk-realtime` as `extra.resumeToken`).
-    pub async fn connect_with_options(
-        api_key: &str,
-        cfg: VoiceSessionConfig,
-        opts: VoiceConnectOptions,
-    ) -> Result<Self, String> {
-        ensure_rustls_crypto_provider();
-        let backend = GeminiLiveBackend::studio(api_key);
-        let model = GeminiRealtimeModel::new(backend, &cfg.model);
-        let legacy_tools: Vec<adk_realtime::config::ToolDefinition> =
-            cfg.tools.iter().map(Into::into).collect();
-        let mut rt_cfg = RealtimeConfig::default()
-            .with_instruction(cfg.system_instruction)
-            .with_voice(cfg.voice)
-            .with_modalities(vec!["AUDIO".to_string()])
-            .with_tools(legacy_tools)
-            .with_transcription();
-        if cfg.manual_vad {
-            rt_cfg = rt_cfg.without_vad();
-        }
-        if let Some(handle) = opts.resume_handle.as_deref() {
-            let mut extra = match rt_cfg.extra.take() {
-                Some(Value::Object(m)) => m,
-                _ => serde_json::Map::new(),
-            };
-            extra.insert("resumeToken".to_string(), json!(handle));
-            rt_cfg.extra = Some(Value::Object(extra));
-        }
-        let session = model
-            .connect(rt_cfg)
-            .await
-            .map_err(|e| {
-                format!(
-                    "adk-realtime connect error: {}",
-                    redact_secret_from_error(&e.to_string(), api_key)
-                )
-            })?;
-        Ok(Self {
-            session,
-            uplink: std::sync::Mutex::new(PcmUplinkBatcher::new(opts.uplink_batch_ms)),
-        })
-    }
-
-    async fn send_audio_now(&self, pcm_bytes: Vec<u8>) -> Result<(), String> {
-        let chunk = AudioChunk::new(pcm_bytes, AudioFormat::pcm16_16khz());
-        self.session
-            .send_audio(&chunk)
-            .await
-            .map_err(|e| format!("adk-realtime send_audio: {e}"))
-    }
-}
-
-#[cfg(feature = "adk-realtime-legacy")]
-#[async_trait]
-impl VoiceSession for AdkRealtimeVoiceSession {
-    fn backend_name(&self) -> &'static str {
-        "adk-realtime-2.3.0"
-    }
-
-    async fn send_pcm16_16k(&self, pcm_bytes: &[u8]) -> Result<(), String> {
-        let batch = self.uplink.lock().unwrap().push(pcm_bytes);
-        match batch {
-            Some(b) => self.send_audio_now(b).await,
-            None => Ok(()),
-        }
-    }
-
-    async fn commit_audio(&self) -> Result<(), String> {
-        let rest = self.uplink.lock().unwrap().flush();
-        if let Some(b) = rest {
-            self.send_audio_now(b).await?;
-        }
-        self.session
-            .commit_audio()
-            .await
-            .map_err(|e| format!("adk-realtime commit_audio: {e}"))
-    }
-
-    async fn send_text(&self, text: &str) -> Result<(), String> {
-        self.session
-            .send_text(text)
-            .await
-            .map_err(|e| format!("adk-realtime send_text: {e}"))
-    }
-
-    async fn send_tool_response(
-        &self,
-        call_id: &str,
-        _name: &str,
-        response: Value,
-    ) -> Result<(), String> {
-        let resp = ToolResponse {
-            call_id: call_id.to_string(),
-            output: response,
-        };
-        self.session
-            .send_tool_response(resp)
-            .await
-            .map_err(|e| format!("adk-realtime send_tool_response: {e}"))
-    }
-
-    async fn interrupt(&self) -> Result<(), String> {
-        self.session
-            .interrupt()
-            .await
-            .map_err(|e| format!("adk-realtime interrupt: {e}"))
-    }
-
-    async fn next_event(&self, timeout: Duration) -> Result<Option<VoiceEvent>, String> {
-        loop {
-            let next = tokio::time::timeout(timeout, self.session.next_event())
-                .await
-                .map_err(|_| "adk-realtime next_event timed out".to_string())?;
-            let Some(evt_res) = next else {
-                let reason = self
-                    .session
-                    .disconnect_reason()
-                    .map(|r| r.to_string())
-                    .unwrap_or_else(|| "eof".into());
-                return Err(format!("adk-realtime stream closed ({reason})"));
-            };
-            let evt = evt_res.map_err(|e| format!("adk-realtime event error: {e}"))?;
-            match evt {
-                ServerEvent::SessionCreated { .. } => return Ok(Some(VoiceEvent::SessionReady)),
-                ServerEvent::AudioDelta { delta, .. } => {
-                    return Ok(Some(VoiceEvent::AudioPcm24k(delta)));
-                }
-                ServerEvent::TextDelta { delta, .. } => {
-                    return Ok(Some(VoiceEvent::TextDelta(delta)));
-                }
-                ServerEvent::TranscriptDelta { delta, .. } => {
-                    let clean = sanitize_output_transcript_delta(&delta);
-                    if !clean.is_empty() {
-                        return Ok(Some(VoiceEvent::OutputTranscript(clean)));
-                    }
-                }
-                ServerEvent::InputTranscriptDelta { delta, .. } => {
-                    return Ok(Some(VoiceEvent::InputTranscript(delta)));
-                }
-                ServerEvent::InputTranscriptCompleted { transcript, .. } => {
-                    return Ok(Some(VoiceEvent::InputTranscriptComplete(Some(transcript))));
-                }
-                ServerEvent::FunctionCallDone {
-                    call_id,
-                    name,
-                    arguments,
-                    ..
-                } => {
-                    let parsed = serde_json::from_str(&arguments).unwrap_or_else(|_| json!({}));
-                    return Ok(Some(VoiceEvent::ToolCall {
-                        call_id,
-                        name,
-                        arguments: parsed,
-                    }));
-                }
-                ServerEvent::ResponseDone { response, .. } => {
-                    if response
-                        .get("serverContent")
-                        .and_then(|sc| sc.get("interrupted"))
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false)
-                    {
-                        return Ok(Some(VoiceEvent::Interrupted));
-                    }
-                    return Ok(Some(VoiceEvent::TurnComplete));
-                }
-                ServerEvent::SessionUpdated { session, .. } => {
-                    if let Some(event) = resume_event(session.get("resumeToken")) {
-                        return Ok(Some(event));
-                    }
-                }
-                ServerEvent::Error { error, .. } => {
-                    return Ok(Some(VoiceEvent::Error(error.message)));
-                }
-                _ => continue,
-            }
-        }
-    }
-
-    async fn close(&self) -> Result<(), String> {
-        self.session
-            .close()
-            .await
-            .map_err(|e| format!("adk-realtime close: {e}"))
-    }
-}
-
+// Primary Backend: Pure-Rust `tokio-tungstenite` Gemini Live WebSocket
 // ---------------------------------------------------------------------------
-// Backend 2: Raw `tokio-tungstenite` Gemini Live fallback
-// ---------------------------------------------------------------------------
-// Fixes two known `adk-realtime 2.3.0` Gemini wire gaps if encountered:
-// 1. Includes `name` inside `toolResponse.functionResponses[]` alongside `id` & `response`.
-// 2. Explicitly parses `serverContent.interrupted == true` into `VoiceEvent::Interrupted`.
-// 3. Uses `v1beta` BidiGenerateContent endpoint with clean JSON wire serialization.
+// Uses `v1beta` BidiGenerateContent with clean JSON wire serialization, includes `name`
+// inside `toolResponse.functionResponses[]` alongside `id` & `response`, and explicitly
+// parses `serverContent.interrupted == true` into `VoiceEvent::Interrupted`.
 
 type RawWs =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -1880,42 +1666,6 @@ async fn connect_voice_session_to_url(
             resume_fallback_reason,
             primary_error: None,
         }),
-        #[cfg(feature = "adk-realtime-legacy")]
-        Err(ws_err) => {
-            tracing::warn!(error = %ws_err, "direct Gemini Live WebSocket failed; falling back to adk-realtime");
-            resumed = resume_requested;
-            let mut adk_resume_fallback_reason: Option<String> = None;
-            let fallback = match AdkRealtimeVoiceSession::connect_with_options(
-                api_key,
-                cfg.clone(),
-                opts.clone(),
-            )
-            .await
-            {
-                Err(e) if resume_requested => {
-                    tracing::warn!(error = %e, "adk-realtime connect with resume handle failed; retrying fresh");
-                    resumed = false;
-                    adk_resume_fallback_reason = Some(redact_secret_from_error(&e, api_key));
-                    AdkRealtimeVoiceSession::connect_with_options(
-                        api_key,
-                        cfg,
-                        opts.with_resume_handle(None),
-                    )
-                    .await
-                    .map_err(|fresh| format!("{e} / fresh: {fresh}"))
-                }
-                result => result,
-            };
-            let s = fallback.map_err(|adk_err| format!("voice connect failed: {ws_err} / {adk_err}"))?;
-            Ok(ConnectedVoiceSession {
-                backend: s.backend_name(),
-                session: Arc::new(s),
-                resumed,
-                resume_fallback_reason: adk_resume_fallback_reason,
-                primary_error: Some(ws_err),
-            })
-        }
-        #[cfg(not(feature = "adk-realtime-legacy"))]
         Err(ws_err) => Err(format!("voice connect failed: {ws_err}")),
     }
 }
@@ -2123,142 +1873,22 @@ pub async fn run_live_spike(
     let mut total_in_bytes = 0usize;
     let mut total_out_bytes = 0usize;
 
-    #[cfg(feature = "adk-realtime-legacy")]
-    let (
-        primary_backend,
-        adk_direct_ok,
-        adk_blocker,
-        active_backend,
-        turns,
-        barge_in_dropped,
-        barge_in_passed,
-    ) = {
-        // 1. Try `adk-realtime 2.3.0` FIRST as the primary gate when legacy feature is enabled.
-        let mut adk_blocker: Option<String> = None;
-        let primary_run = execute_four_checks_with_backend(
-            "adk-realtime-2.3.0",
-            api_key,
-            session_cfg.clone(),
-            &runtime,
-            out_dir,
-            &mut sessions_opened,
-            &mut turns_sent,
-            &mut total_in_bytes,
-            &mut total_out_bytes,
-        )
-        .await;
-
-        let (adk_direct_ok, active_backend, turns, barge_in_dropped, barge_in_passed) =
-            match primary_run {
-                Ok((turns, dropped, barge_ok))
-                    if turns.iter().all(|t| t.passed) && barge_ok =>
-                {
-                    (true, "adk-realtime-2.3.0".to_string(), turns, dropped, barge_ok)
-                }
-                Ok((turns, dropped, barge_ok)) => {
-                    let reason = format!(
-                        "adk-realtime 2.3.0 partial failure: turns_passed={}/{}, barge_in_ok={} ({})",
-                        turns.iter().filter(|t| t.passed).count(),
-                        turns.len(),
-                        barge_ok,
-                        turns
-                            .iter()
-                            .filter(|t| !t.passed)
-                            .map(|t| format!("{}: {}", t.name, t.notes))
-                            .collect::<Vec<_>>()
-                            .join("; ")
-                    );
-                    adk_blocker = Some(reason);
-                    // Fall back to TungsteniteGeminiLiveSession behind the SAME VoiceSession trait!
-                    match execute_four_checks_with_backend(
-                        "tungstenite-gemini-live",
-                        api_key,
-                        session_cfg,
-                        &runtime,
-                        out_dir,
-                        &mut sessions_opened,
-                        &mut turns_sent,
-                        &mut total_in_bytes,
-                        &mut total_out_bytes,
-                    )
-                    .await
-                    {
-                        Ok((fb_turns, fb_dropped, fb_barge)) => (
-                            false,
-                            "tungstenite-gemini-live".to_string(),
-                            fb_turns,
-                            fb_dropped,
-                            fb_barge,
-                        ),
-                        Err(_) => (false, "adk-realtime-2.3.0".to_string(), turns, dropped, barge_ok),
-                    }
-                }
-                Err(err) => {
-                    adk_blocker = Some(err);
-                    let (fb_turns, fb_dropped, fb_barge) = execute_four_checks_with_backend(
-                        "tungstenite-gemini-live",
-                        api_key,
-                        session_cfg,
-                        &runtime,
-                        out_dir,
-                        &mut sessions_opened,
-                        &mut turns_sent,
-                        &mut total_in_bytes,
-                        &mut total_out_bytes,
-                    )
-                    .await?;
-                    (
-                        false,
-                        "tungstenite-gemini-live".to_string(),
-                        fb_turns,
-                        fb_dropped,
-                        fb_barge,
-                    )
-                }
-            };
-        (
-            "adk-realtime-2.3.0".to_string(),
-            adk_direct_ok,
-            adk_blocker,
-            active_backend,
-            turns,
-            barge_in_dropped,
-            barge_in_passed,
-        )
-    };
-
-    #[cfg(not(feature = "adk-realtime-legacy"))]
-    let (
-        primary_backend,
-        adk_direct_ok,
-        adk_blocker,
-        active_backend,
-        turns,
-        barge_in_dropped,
-        barge_in_passed,
-    ) = {
-        let (turns, dropped, barge_ok) = execute_four_checks_with_backend(
-            "tungstenite-gemini-live",
-            api_key,
-            session_cfg,
-            &runtime,
-            out_dir,
-            &mut sessions_opened,
-            &mut turns_sent,
-            &mut total_in_bytes,
-            &mut total_out_bytes,
-        )
-        .await?;
-        (
-            "tungstenite-gemini-live".to_string(),
-            false,
-            Some("adk-realtime-legacy feature disabled".to_string()),
-            "tungstenite-gemini-live".to_string(),
-            turns,
-            dropped,
-            barge_ok,
-        )
-    };
+    let (turns, barge_in_dropped, barge_in_passed) = execute_four_checks_with_backend(
+        "tungstenite-gemini-live",
+        api_key,
+        session_cfg,
+        &runtime,
+        out_dir,
+        &mut sessions_opened,
+        &mut turns_sent,
+        &mut total_in_bytes,
+        &mut total_out_bytes,
+    )
+    .await?;
+    let primary_backend = "tungstenite-gemini-live".to_string();
+    let adk_direct_ok = false;
+    let adk_blocker = None;
+    let active_backend = "tungstenite-gemini-live".to_string();
 
     // Rough conservative cost estimate for Gemini 2.5 Flash Native Audio Live:
     // ~25 tokens/sec audio input ($3/1M) + ~25 tokens/sec audio output ($12/1M) + small text overhead.
@@ -2300,21 +1930,9 @@ async fn execute_four_checks_with_backend(
     total_out_bytes: &mut usize,
 ) -> Result<(Vec<SpikeTurnReport>, u64, bool), String> {
     let connect_start = Instant::now();
-    let session: Box<dyn VoiceSession> = {
-        #[cfg(feature = "adk-realtime-legacy")]
-        {
-            if backend_kind == "adk-realtime-2.3.0" {
-                Box::new(AdkRealtimeVoiceSession::connect(api_key, cfg).await?)
-            } else {
-                Box::new(TungsteniteGeminiLiveSession::connect(api_key, cfg).await?)
-            }
-        }
-        #[cfg(not(feature = "adk-realtime-legacy"))]
-        {
-            let _ = backend_kind;
-            Box::new(TungsteniteGeminiLiveSession::connect(api_key, cfg).await?)
-        }
-    };
+    let _ = backend_kind;
+    let session: Box<dyn VoiceSession> =
+        Box::new(TungsteniteGeminiLiveSession::connect(api_key, cfg).await?);
     *sessions_opened += 1;
 
     // Wait for SessionReady (`setupComplete`).

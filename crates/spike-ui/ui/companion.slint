@@ -3325,7 +3325,7 @@ export component CompanionWindow inherits Window {
             y: Grid.page-y;
             width: Grid.col-width;
             height: Grid.band-y - Grid.page-y - 16px;
-            viewport-height: ceil(root.photo-thumbs.length / 3) * (192px + 16px);
+            content-height: ceil(root.photo-thumbs.length / 3) * (192px + 16px);
             for th[i] in root.photo-thumbs: Rectangle {
                 x: mod(i, 3) * (256px + 20px);
                 y: floor(i / 3) * (192px + 16px);

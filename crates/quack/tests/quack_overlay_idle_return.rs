@@ -63,6 +63,7 @@ impl Fixture {
         let controller =
             QuackApplianceController::from_config_with_override(&cfg, Some(runtime)).unwrap();
         let (tx, events) = mpsc::channel();
+        quack::settings::Settings::in_dir(dir.path()).save_night(false, 23, 7);
         let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
         let ui = Ui::new(
             prepared.screen,

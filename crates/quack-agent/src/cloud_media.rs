@@ -3453,14 +3453,6 @@ fn pick_wikimedia_audio_urls(
     Ok(primary)
 }
 
-#[cfg(test)]
-fn pick_wikimedia_audio_url(v: &Value, max_bytes: u64, subject_query: &str) -> Option<String> {
-    pick_wikimedia_audio_urls(v, max_bytes, subject_query, 1, &|| false)
-        .unwrap()
-        .into_iter()
-        .next()
-}
-
 /// Verdict returned by a pre-display multimodal visual safety and subject-match critic.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VisualCriticVerdict {

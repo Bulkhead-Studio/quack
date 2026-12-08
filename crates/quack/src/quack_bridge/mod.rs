@@ -885,6 +885,7 @@ impl QuackApplianceController {
             .unwrap_or_else(|e| e.into_inner())
     }
 
+    #[cfg(any(test, feature = "qa"))]
     pub(crate) fn bump_qa_silence_seq(&self) -> u64 {
         let mut guard = self.qa_silence_lock();
         *guard += 1;

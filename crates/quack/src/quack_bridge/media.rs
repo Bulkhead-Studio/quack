@@ -61,6 +61,7 @@ impl SoundPresentationState {
         self.active_source().is_some_and(|id| player.is_active(id))
     }
 
+    #[cfg(test)]
     pub(super) fn has_pending_clip(&self) -> bool {
         matches!(
             self.phase,

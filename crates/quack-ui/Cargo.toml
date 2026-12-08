@@ -5,7 +5,7 @@
 [package]
 name = "quack-ui"
 description = "Compiled Slint UI component tree for Project Quack (isolated crate so Rust-only edits never recompile generated Slint code)"
-version = "0.3.1"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true

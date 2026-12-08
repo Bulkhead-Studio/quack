@@ -1147,6 +1147,7 @@ pub fn layout_members_with_heights_in(
 /// Decodes the requested pose, trims it to the figure, scales it to `target_height` (never
 /// up) and keys the background plate to transparent RGBA. Pure and `Send`: runs on the
 /// `gathering-sprites` thread, never on the UI thread.
+#[cfg(test)]
 pub(crate) fn decode_pose_sprite(
     pack_dir: &Path,
     state: State,

@@ -49,20 +49,6 @@ impl ToolDefinition {
     }
 }
 
-#[cfg(feature = "adk-realtime-legacy")]
-impl From<&ToolDefinition> for adk_realtime::config::ToolDefinition {
-    fn from(def: &ToolDefinition) -> Self {
-        let mut out = Self::new(&def.name);
-        if let Some(ref desc) = def.description {
-            out = out.with_description(desc);
-        }
-        if let Some(ref params) = def.parameters {
-            out = out.with_parameters(params.clone());
-        }
-        out
-    }
-}
-
 /// Hard upper bound on compact `functionDeclarations` JSON wire bytes for the Voice Facade.
 pub const MAX_FACADE_SCHEMA_BYTES: usize = 6_800;
 

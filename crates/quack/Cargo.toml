@@ -4,7 +4,7 @@
 [package]
 name = "quack"
 description = "Project Quack touchscreen appliance, wake word, and live voice"
-version = "0.3.1"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true

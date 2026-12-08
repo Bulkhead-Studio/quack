@@ -10,13 +10,8 @@ rust-version.workspace = true
 publish = false
 description = "Project Quack pure-Rust voice agent, unified tool registry, MCP server, and Sounds Pack pipeline"
 
-[features]
-default = []
-adk-realtime-legacy = ["dep:adk-realtime"]
-
 [dependencies]
 adk-core = "2.3.0"
-adk-realtime = { version = "2.3.0", optional = true, default-features = false, features = ["gemini", "openai", "integration"] }
 adk-tool = { version = "2.3.0", default-features = false }
 adk-plugin = "2.3.0"
 
@@ -44,7 +39,7 @@ toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
-webpki-roots = "0.26"
+webpki-roots = "1"
 
 [dev-dependencies]
 tempfile = "3"

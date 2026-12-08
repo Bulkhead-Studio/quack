@@ -908,15 +908,15 @@ impl QuackApplianceController {
     /// Short, calm household setup notice for the configured voice provider when no key is set.
     pub fn voice_api_key_setup_notice(&self) -> String {
         let (article, provider) = match voice_provider_id_for_env(&self.api_key_env) {
-            Some("gemini") | None => ("a", "Gemini"),
-            Some(_) => ("a", "Gemini"),
+            Some("openai") => ("an", "OpenAI"),
+            _ => ("a", "Gemini"),
         };
         format!("Voice needs {article} {provider} API key — add it in Phone Companion.")
     }
 
     /// Starts a live direct-voice turn on the shared Tokio runtime, streaming 16 kHz mic PCM16
-    /// straight into `adk-realtime` (`GeminiRealtimeModel` -> `TungsteniteGeminiLiveSession`
-    /// fallback) and playing returned 24 kHz audio through `audio::Player::open_voice_stream`.
+    /// straight into `TungsteniteGeminiLiveSession` and playing returned 24 kHz audio through
+    /// `audio::Player::open_voice_stream`.
     pub fn start_live_voice_turn(
         &self,
         player: Player,
