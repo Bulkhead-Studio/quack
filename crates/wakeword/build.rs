@@ -39,8 +39,8 @@ fn main() {
     for p in [
         "src/mww_shim.cc",
         "src/mww_shim.h",
-        "src/zipa_shim.c",
-        "src/zipa_shim.h",
+        "src/ort_shim.c",
+        "src/ort_shim.h",
         "third_party/tflite-micro",
         "third_party/tensorflow",
     ] {
@@ -129,16 +129,16 @@ fn main() {
         .file(kissfft.join("kiss_fftr.c"))
         .compile("kissfft16");
 
-    // 4. Zero-link-dependency ONNX Runtime dlopen shim for ZIPA open-vocabulary wake words (C11).
-    let mut zipa = cc::Build::new();
-    zipa.std("c11")
+    // 4. Zero-link-dependency ONNX Runtime dlopen shim for WhisperWake (C11).
+    let mut ort = cc::Build::new();
+    ort.std("c11")
         .opt_level(3)
         .warnings(true)
         .flag("-ffunction-sections")
         .flag("-fdata-sections")
         .include(root.join("src"))
-        .file(root.join("src/zipa_shim.c"));
-    zipa.compile("zipa_shim");
+        .file(root.join("src/ort_shim.c"));
+    ort.compile("ort_shim");
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os == "linux" {
         println!("cargo:rustc-link-lib=dl");

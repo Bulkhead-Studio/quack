@@ -7214,7 +7214,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         })));
     }
 
-    // 40. wake.list (discover all installed microWakeWord v2 & Rustpotter wake words)
+    // 40. wake.list (discover all installed WhisperWake primary wake words)
     {
         let c = ctx.clone();
         add(FunctionTool::new(
@@ -11454,7 +11454,7 @@ mod tests {
                 WakeModelSummary {
                     id: "quack_he".into(),
                     phrase: "היי קוואק".into(),
-                    engine: "rustpotter".into(),
+                    engine: "whisper_wake".into(),
                     language_hint: Some("he".into()),
                     active: false,
                     user_recorded: true,

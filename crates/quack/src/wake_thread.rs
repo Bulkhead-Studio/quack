@@ -8,6 +8,7 @@
 //! worker; in `Off` mode it drops them.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -29,6 +30,15 @@ const MEDIA_BARGE_IN_PREROLL_FRAMES: usize = 16;
 /// `microWakeWord` sliding window completing ~240 ms after a voiceless final plosive (`/k/`)
 /// still clears the gate without depending on trailing silence frames.
 const WAKE_VAD_HANGOVER_MS: u32 = 650;
+/// Tighter hangover window (ms) for neural `WhisperWake` dispatch after voiced speech drops:
+/// bridges brief inter-word pauses while letting `WhisperWakeGroup`'s single post-speech tail
+/// evaluation finish cleanly without burning CPU over 650 ms of trailing silence.
+const WAKE_NEURAL_HANGOVER_MS: u32 = 220;
+/// Minimum onset SNR margin (dB) above `WakeVadGate`'s adaptive noise floor required before
+/// opening neural `WhisperWake` dispatch, keeping ambient chatter/clatter duty well under 15%.
+const WAKE_NEURAL_ONSET_MARGIN_DB: f32 = 4.0;
+/// Sentinel quiet-NaN bit pattern representing `None` for atomic `adapt_max_neg_margin` storage.
+const NO_MARGIN_BITS: u32 = 0x7fc0_0000;
 /// Rolling 1.0 s (50 x 20 ms) utterance peak RMS buffer used by high-confidence bypass so
 /// post-word silence (+180..+300 ms after `"Quack"`) never masks the actual wake phrase energy.
 const UTTERANCE_RMS_WINDOW_FRAMES: usize = 50;
@@ -49,24 +59,27 @@ const STREAM_REWAKE_GRACE_MS: u64 = 2_000;
 const STREAM_SPATIAL_UNFREEZE_SILENCE_MS: u64 = 1_000;
 
 /// ESPHome-style dual-stage neural VAD gate: requires `NeuralVad` to observe genuine
-/// RMS + SNR-qualified human speech (`update.voice_active`) within the last `450 ms` before a
-/// `microWakeWord` detection fires, blocking quiet silent-room and AGC2 transients.
+/// RMS + SNR-qualified human speech (`update.voice_active`) within the last `650 ms` before a
+/// `microWakeWord` detection fires, and enforces a tighter onset + `220 ms` hangover gate
+/// (`neural_speech_active`) for `WhisperWake` ONNX dispatch.
 pub struct WakeVadGate {
     vad: audio::NeuralVad,
     warmup_frames_left: u32,
     speech_streak_frames: u32,
     hangover_remaining_ms: u32,
+    neural_hangover_remaining_ms: u32,
 }
 
 impl WakeVadGate {
     pub fn new() -> Self {
         Self {
-            // Inner VAD keeps hangover_ms = 0 so WakeVadGate owns the exact 450 ms hangover,
+            // Inner VAD keeps hangover_ms = 0 so WakeVadGate owns the exact hangover windows,
             // with relaxed SNR margin (`VadConfig::for_wake_gate()`) for noisy kitchen recall.
             vad: audio::NeuralVad::new(audio::VadConfig::for_wake_gate()),
             warmup_frames_left: WAKE_VAD_WARMUP_FRAMES,
             speech_streak_frames: 0,
             hangover_remaining_ms: 0,
+            neural_hangover_remaining_ms: 0,
         }
     }
 
@@ -75,33 +88,55 @@ impl WakeVadGate {
         self.warmup_frames_left = WAKE_VAD_WARMUP_FRAMES;
         self.speech_streak_frames = 0;
         self.hangover_remaining_ms = 0;
+        self.neural_hangover_remaining_ms = 0;
     }
 
     pub fn feed(&mut self, samples: &[i16]) -> bool {
         let frame_ms = ((samples.len() as u64 * 1000) / audio::CAPTURE_RATE as u64) as u32;
+        let frame_rms_dbfs = audio::Level::of(samples).rms_dbfs;
         let update = self.vad.feed(samples);
         if self.warmup_frames_left > 0 {
             self.warmup_frames_left -= 1;
             self.speech_streak_frames = 0;
             self.hangover_remaining_ms = 0;
+            self.neural_hangover_remaining_ms = 0;
             return false;
         }
         if update.voice_active {
             self.speech_streak_frames = self.speech_streak_frames.saturating_add(1);
             if self.speech_streak_frames >= WAKE_VAD_MIN_STREAK_FRAMES {
                 self.hangover_remaining_ms = WAKE_VAD_HANGOVER_MS;
+                let onset_energy_ok = frame_rms_dbfs.is_finite()
+                    && frame_rms_dbfs >= self.vad.noise_floor_dbfs() + WAKE_NEURAL_ONSET_MARGIN_DB;
+                if self.neural_hangover_remaining_ms > 0 || onset_energy_ok {
+                    self.neural_hangover_remaining_ms = WAKE_NEURAL_HANGOVER_MS;
+                } else {
+                    self.neural_hangover_remaining_ms =
+                        self.neural_hangover_remaining_ms.saturating_sub(frame_ms);
+                }
             } else {
                 self.hangover_remaining_ms = self.hangover_remaining_ms.saturating_sub(frame_ms);
+                self.neural_hangover_remaining_ms =
+                    self.neural_hangover_remaining_ms.saturating_sub(frame_ms);
             }
         } else {
             self.speech_streak_frames = 0;
             self.hangover_remaining_ms = self.hangover_remaining_ms.saturating_sub(frame_ms);
+            self.neural_hangover_remaining_ms =
+                self.neural_hangover_remaining_ms.saturating_sub(frame_ms);
         }
         self.is_open()
     }
 
     pub fn is_open(&self) -> bool {
         self.hangover_remaining_ms > 0
+    }
+
+    /// True strictly when `NeuralVad` confirmed speech-like onset energy above the adaptive
+    /// noise floor (`+WAKE_NEURAL_ONSET_MARGIN_DB`), held only for `WAKE_NEURAL_HANGOVER_MS`
+    /// (`220 ms`) to keep `WhisperWake` ONNX dispatch bounded well under 15% in ambient rooms.
+    pub fn neural_speech_active(&self) -> bool {
+        self.neural_hangover_remaining_ms > 0
     }
 
     pub fn hangover_remaining_ms(&self) -> u64 {
@@ -111,6 +146,127 @@ impl WakeVadGate {
     pub fn noise_floor_dbfs(&self) -> f32 {
         self.vad.noise_floor_dbfs()
     }
+}
+
+/// Zero-PII wake engine runtime & online-adaptation health snapshot for `core.rs` / `quackctl health`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct WakeTelemetrySnapshot {
+    /// Total wake detector evaluations completed across active sessions.
+    pub evals_total: u64,
+    /// Total `MicMode::Wake` frames during which neural wake dispatch (`WhisperWake`) was active.
+    pub eval_frames_total: u64,
+    /// Total `MicMode::Wake` frames observed by the wake thread.
+    pub wake_frames_total: u64,
+    /// Percentage of `MicMode::Wake` frames with active neural wake dispatch (`0.0..=100.0`).
+    pub eval_duty_pct: f32,
+    /// Confirmed positive-turn embeddings retained across active `WhisperWake` slots.
+    pub adapt_pos: u32,
+    /// Rejected false-wake embeddings retained across active `WhisperWake` slots.
+    pub adapt_fp: u32,
+    /// Minimum negative-bank safety margin (`threshold - max_neg_score`) across adapted slots.
+    pub adapt_max_neg_margin: Option<f32>,
+}
+
+/// Lock-free atomic wake engine telemetry accumulator updated on the wake thread.
+pub struct WakeTelemetry {
+    evals_total: AtomicU64,
+    eval_frames_total: AtomicU64,
+    wake_frames_total: AtomicU64,
+    adapt_pos: AtomicU32,
+    adapt_fp: AtomicU32,
+    adapt_max_neg_margin_bits: AtomicU32,
+}
+
+impl Default for WakeTelemetry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WakeTelemetry {
+    pub const fn new() -> Self {
+        Self {
+            evals_total: AtomicU64::new(0),
+            eval_frames_total: AtomicU64::new(0),
+            wake_frames_total: AtomicU64::new(0),
+            adapt_pos: AtomicU32::new(0),
+            adapt_fp: AtomicU32::new(0),
+            adapt_max_neg_margin_bits: AtomicU32::new(NO_MARGIN_BITS),
+        }
+    }
+
+    pub fn snapshot(&self) -> WakeTelemetrySnapshot {
+        let evals_total = self.evals_total.load(Ordering::Acquire);
+        let eval_frames_total = self.eval_frames_total.load(Ordering::Acquire);
+        let wake_frames_total = self.wake_frames_total.load(Ordering::Acquire);
+        let eval_duty_pct = if wake_frames_total == 0 {
+            0.0
+        } else {
+            ((eval_frames_total as f64 / wake_frames_total as f64) * 100.0) as f32
+        };
+        let margin = f32::from_bits(self.adapt_max_neg_margin_bits.load(Ordering::Acquire));
+        WakeTelemetrySnapshot {
+            evals_total,
+            eval_frames_total,
+            wake_frames_total,
+            eval_duty_pct,
+            adapt_pos: self.adapt_pos.load(Ordering::Acquire),
+            adapt_fp: self.adapt_fp.load(Ordering::Acquire),
+            adapt_max_neg_margin: margin.is_finite().then_some(margin),
+        }
+    }
+
+    pub fn reset(&self) {
+        self.evals_total.store(0, Ordering::Release);
+        self.eval_frames_total.store(0, Ordering::Release);
+        self.wake_frames_total.store(0, Ordering::Release);
+        self.adapt_pos.store(0, Ordering::Release);
+        self.adapt_fp.store(0, Ordering::Release);
+        self.adapt_max_neg_margin_bits
+            .store(NO_MARGIN_BITS, Ordering::Release);
+    }
+
+    pub(crate) fn record_wake_frame(&self, neural_eval_active: bool) {
+        self.wake_frames_total.fetch_add(1, Ordering::Relaxed);
+        if neural_eval_active {
+            self.eval_frames_total.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn add_evals(&self, delta: u64) {
+        if delta > 0 {
+            self.evals_total.fetch_add(delta, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn sync_adaptation(&self, stats: wakeword::WakeAdaptationStats) {
+        self.adapt_pos.store(stats.adapt_pos, Ordering::Release);
+        self.adapt_fp.store(stats.adapt_fp, Ordering::Release);
+        let bits = stats
+            .adapt_max_neg_margin
+            .filter(|v| v.is_finite())
+            .map_or(NO_MARGIN_BITS, f32::to_bits);
+        self.adapt_max_neg_margin_bits
+            .store(bits, Ordering::Release);
+    }
+}
+
+static GLOBAL_WAKE_TELEMETRY: WakeTelemetry = WakeTelemetry::new();
+
+/// Returns the process-wide lock-free wake telemetry accumulator updated by `spawn_manager*`.
+pub fn global_wake_telemetry() -> &'static WakeTelemetry {
+    &GLOBAL_WAKE_TELEMETRY
+}
+
+/// Returns a point-in-time zero-PII wake telemetry snapshot for `core.rs` / `quackctl health`.
+pub fn wake_telemetry_snapshot() -> WakeTelemetrySnapshot {
+    GLOBAL_WAKE_TELEMETRY.snapshot()
+}
+
+/// Resets the process-wide wake telemetry accumulator (intended for tests and session restarts).
+pub fn reset_global_wake_telemetry() {
+    GLOBAL_WAKE_TELEMETRY.reset();
 }
 
 struct UtterancePeakRms {
@@ -745,11 +901,11 @@ pub fn spawn(
         })
 }
 
-/// Pluggable multi-slot wake thread: runs up to 4 concurrent `microWakeWord v2`
-/// and/or `Rustpotter` wake words via [`wakeword::WakeManager`], runs a multi-engine
-/// stop-word [`wakeword::WakeManager`] (`microWakeWord v2` + `Rustpotter`) only while
-/// timer or alarm ringing, supports zero-restart atomic slot swaps, and routes
-/// `MicMode::Enroll` frames non-blockingly to the on-device enrollment worker.
+/// Pluggable multi-slot wake thread: runs up to 4 concurrent `WhisperWake` wake words
+/// via [`wakeword::WakeManager`], runs an offline `microWakeWord v2` stop-word
+/// [`wakeword::WakeManager`] (`stop` / `basta`) only while timer/alarm ringing or media plays,
+/// supports zero-restart atomic slot swaps, and routes `MicMode::Enroll` frames non-blockingly
+/// to the on-device enrollment worker.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_manager(
     frames: Receiver<CaptureFrame>,
@@ -775,8 +931,8 @@ pub fn spawn_manager(
 }
 
 /// Pluggable multi-slot wake thread consuming [`WakeCaptureFrame`] so wake detectors receive
-/// clean post-AEC3 **pre-AGC2** beamformed audio while `Core` and `WakeVadGate` receive
-/// standard AGC2-leveled [`CaptureFrame`]s.
+/// clean post-AEC3 **pre-AGC2** beamformed audio while `Core` receives standard AGC2-leveled
+/// [`CaptureFrame`]s. Updates the process-wide [`global_wake_telemetry`] accumulator.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_manager_wake(
     frames: Receiver<WakeCaptureFrame>,
@@ -799,6 +955,36 @@ pub fn spawn_manager_wake(
         core,
         enroll_tx,
         stats,
+        None,
+    )
+}
+
+/// Pluggable multi-slot wake thread consuming [`WakeCaptureFrame`] with an explicit lock-free
+/// [`WakeTelemetry`] accumulator for runtime health and dispatch-duty reporting.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_manager_wake_with_telemetry(
+    frames: Receiver<WakeCaptureFrame>,
+    manager: Option<wakeword::WakeManager>,
+    stop_manager: Option<wakeword::WakeManager>,
+    snooze_manager: Option<wakeword::WakeManager>,
+    refractory: Duration,
+    mic: Arc<MicControl>,
+    core: Sender<CoreEvent>,
+    enroll_tx: Option<SyncSender<CaptureFrame>>,
+    stats: Arc<Mutex<Option<wakeword::Stats>>>,
+    telemetry: Arc<WakeTelemetry>,
+) -> std::io::Result<JoinHandle<()>> {
+    spawn_manager_generic(
+        frames,
+        manager,
+        stop_manager,
+        snooze_manager,
+        refractory,
+        mic,
+        core,
+        enroll_tx,
+        stats,
+        Some(telemetry),
     )
 }
 
@@ -826,6 +1012,7 @@ pub fn spawn_manager_with_snooze(
         core,
         enroll_tx,
         stats,
+        None,
     )
 }
 
@@ -840,10 +1027,19 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
     core: Sender<CoreEvent>,
     enroll_tx: Option<SyncSender<CaptureFrame>>,
     stats: Arc<Mutex<Option<wakeword::Stats>>>,
+    telemetry: Option<Arc<WakeTelemetry>>,
 ) -> std::io::Result<JoinHandle<()>> {
     std::thread::Builder::new()
         .name("wakeword".into())
         .spawn(move || {
+            let active_telemetry: &WakeTelemetry =
+                telemetry.as_deref().unwrap_or(&GLOBAL_WAKE_TELEMETRY);
+            let mut last_mgr_invocations: u64 = manager
+                .as_ref()
+                .map_or(0, |m| m.stats().invocations);
+            if let Some(m) = &manager {
+                active_telemetry.sync_adaptation(m.adaptation_stats());
+            }
             let mut last_stats = Instant::now();
             let mut stop_was_on = false;
             let mut snooze_was_on = false;
@@ -878,15 +1074,15 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                     snooze_manager = Some(new_snooze);
                     snooze_was_on = false;
                 }
-                // Zero-restart atomic multi-slot hot-swap (1..=4 microWakeWord + Rustpotter + OpenVocab slots).
+                // Zero-restart atomic multi-slot hot-swap (1..=4 WhisperWake slots).
                 if let Some((slots, sens)) = mic.take_wake_slots() {
                     let mut adjusted = slots;
                     for s in &mut adjusted {
                         s.sensitivity = sens;
                     }
-                    // Fast path (<1 ms): in-place open-vocab phrase edit without reloading ONNX or stalling capture.
+                    // Fast path (<1 ms): in-place WhisperWake probe swap without reloading ONNX or stalling capture.
                     if let Some(cur) = manager.as_mut()
-                        && cur.try_hot_update_open_vocab(&adjusted)
+                        && cur.try_hot_update_whisper_wake(&adjusted)
                     {
                         let ids: Vec<&'static str> = cur
                             .active_metas()
@@ -894,11 +1090,12 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                             .map(|m| redacted_wake_id(&m.id))
                             .collect();
                         pre_roll_limit = cur.recommended_pre_roll_frames();
+                        active_telemetry.sync_adaptation(cur.adaptation_stats());
                         log::info!(
                             event = "wake_slots_switched",
                             count = ids.len() as u64,
                             sensitivity = sens.as_str();
-                            "open-vocab wake phrases hot-reloaded in place to [{}] (sensitivity={})",
+                            "WhisperWake probes hot-reloaded in place to [{}] (sensitivity={})",
                             ids.join(", "),
                             sens.as_str()
                         );
@@ -915,6 +1112,8 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                                     .map(|m| redacted_wake_id(&m.id))
                                     .collect();
                                 pre_roll_limit = new_mgr.recommended_pre_roll_frames();
+                                last_mgr_invocations = new_mgr.stats().invocations;
+                                active_telemetry.sync_adaptation(new_mgr.adaptation_stats());
                                 log::info!(
                                     event = "wake_slots_switched",
                                     count = ids.len() as u64,
@@ -948,9 +1147,7 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                 }
                 // Legacy single-slot swap path (kept compatible if triggered).
                 if let Some((manifest_path, dc)) = mic.take_wake_model() {
-                    if let Some(meta) = wakeword::inspect_mww_manifest(&manifest_path, true)
-                        .or_else(|| wakeword::inspect_rustpotter_entry(&manifest_path, true, false))
-                    {
+                    if let Some(meta) = wakeword::inspect_mww_manifest(&manifest_path, true) {
                         let spec = wakeword::WakeSlotSpec {
                             meta,
                             detector_cfg: dc,
@@ -959,6 +1156,8 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                         match wakeword::WakeManager::from_slots(&[spec], refractory) {
                             Ok(new_mgr) => {
                                 pre_roll_limit = new_mgr.recommended_pre_roll_frames();
+                                last_mgr_invocations = new_mgr.stats().invocations;
+                                active_telemetry.sync_adaptation(new_mgr.adaptation_stats());
                                 manager = Some(new_mgr);
                                 wake_vad.reset();
                                 stream_hangover_carry_ms = 0;
@@ -981,8 +1180,13 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                     utterance_rms.clear();
                 }
                 if let Some(m) = &mut manager {
-                    for fb in mic.take_wake_feedback() {
+                    let feedbacks = mic.take_wake_feedback();
+                    let had_feedback = !feedbacks.is_empty();
+                    for fb in feedbacks {
                         m.record_feedback(fb);
+                    }
+                    if had_feedback {
+                        active_telemetry.sync_adaptation(m.adaptation_stats());
                     }
                 }
                 if let Some(level) = mic.take_wake_sensitivity_level() {
@@ -1039,7 +1243,10 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                     }
                 }
                 let run_wake_vad = matches!(mode, MicMode::Wake | MicMode::Stream)
-                    && (manager.is_some() || stop_on || speech_gate.is_some());
+                    && (manager.is_some()
+                        || stop_on
+                        || speech_gate.is_some()
+                        || telemetry.is_some());
                 let wake_vad_open = if run_wake_vad {
                     // Feed clean post-AEC3 pre-AGC2 audio to WakeVadGate so AGC2's +24 dB quiet-room
                     // gain never lifts fridge/fan ambience above the VAD noise floor ceiling.
@@ -1052,16 +1259,13 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                 } else {
                     false
                 };
-                // Allow quiet-room far-field whispers (-48..-38 dBFS with >= +6 dB SNR above pre-AGC
-                // ambient floor) to wake WhisperWake/OpenVocab strictly for wake evaluation; keep
-                // MVDR spatial speech-freeze decoupled from the -30 dBFS-capped RMS override so
-                // steady loud appliances never pin covariance frozen, relying on true neural
-                // `wake_vad_open` (plus `STREAM_SPATIAL_UNFREEZE_SILENCE_MS` across Wake->Stream).
-                let quiet_whisper_active = !external_media_playing
-                    && wake_level.rms_dbfs.is_finite()
-                    && (-48.0..=-38.0).contains(&wake_level.rms_dbfs)
-                    && wake_level.rms_dbfs >= wake_vad.noise_floor_dbfs() + 6.0;
-                let neural_speech_active = wake_vad_open || quiet_whisper_active;
+                // Gate WhisperWake strictly on WakeVadGate's confirmed neural speech onset above
+                // the adaptive noise floor (with tighter 220 ms hangover) so ambient room hum,
+                // kitchen clatter, and distant chatter never trigger continuous high-CPU dispatch.
+                let neural_speech_active = wake_vad_open && wake_vad.neural_speech_active();
+                if mode == MicMode::Wake && run_wake_vad {
+                    active_telemetry.record_wake_frame(neural_speech_active);
+                }
                 let frame_ms = (frame.samples.len() as u64 * 1000) / audio::CAPTURE_RATE as u64;
                 if mode == MicMode::Stream {
                     if wake_vad_open {
@@ -1100,8 +1304,8 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                     log_spatial_speech_gate_transition(spatial_speech_active, mode, spatial_log_ctx);
                 }
 
-                // Local stop words (microWakeWord v2 + Rustpotter) while ringing or media plays,
-                // gated on WakeVadGate so unvoiced music/room transients never drop AirPlay.
+                // Local offline stop words (`microWakeWord v2`: `stop` / `basta`) while ringing or
+                // media plays, gated on WakeVadGate so unvoiced music/room transients never drop AirPlay.
                 let mut gone = false;
                 let mut stop_fired = false;
                 if stop_on {
@@ -1292,6 +1496,11 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                             m.set_media_playing(external_media_playing);
                             m.set_speech_active(neural_speech_active);
                             let result = m.feed_with_taps(&frame.samples, &wake_samples);
+                            let cur_inv = m.stats().invocations;
+                            if cur_inv >= last_mgr_invocations {
+                                active_telemetry.add_evals(cur_inv - last_mgr_invocations);
+                            }
+                            last_mgr_invocations = cur_inv;
                             recent.push_back(frame);
                             while recent.len() > pre_roll_limit {
                                 recent.pop_front();
@@ -1364,8 +1573,25 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                             let mut rewake = None;
                             if let Some(m) = &mut manager {
                                 m.set_media_playing(external_media_playing);
-                                m.set_speech_active(neural_speech_active);
+                                // Suppress neural WhisperWake ONNX dispatch during active Stream
+                                // turns to prevent mid-turn chatter re-wakes and unnecessary CPU.
+                                m.set_speech_active(false);
                                 match m.feed_with_taps(&frame.samples, &wake_samples) {
+                                    Ok(Some(det))
+                                        if det.engine == wakeword::WakeEngineKind::WhisperWake =>
+                                    {
+                                        m.soft_reset();
+                                        let safe_id = redacted_wake_id(&det.id);
+                                        log::debug!(
+                                            event = "wake_stream_suppressed",
+                                            id = safe_id,
+                                            engine = det.engine.as_str(),
+                                            score = det.score as f64,
+                                            threshold = det.threshold as f64;
+                                            "suppressed mid-turn WhisperWake re-wake for {} during MicMode::Stream",
+                                            safe_id
+                                        );
+                                    }
                                     Ok(Some(_det)) if elapsed_ms < STREAM_REWAKE_GRACE_MS => {
                                         m.soft_reset();
                                     }
@@ -1394,6 +1620,7 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                                     Ok(None) => {}
                                     Err(e) => log::warn!("wake manager (stream): {e}"),
                                 }
+                                last_mgr_invocations = m.stats().invocations;
                             }
                             if core.send(CoreEvent::MicFrame { frame, wake_preroll: false }).is_err() {
                                 break;
@@ -1446,16 +1673,31 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
 
                 if last_stats.elapsed() >= Duration::from_secs(1) {
                     last_stats = Instant::now();
-                    if let (Some(m), Ok(mut s)) = (&manager, stats.lock()) {
-                        *s = Some(m.stats());
+                    if let Some(m) = &manager {
+                        if let Ok(mut s) = stats.lock() {
+                            *s = Some(m.stats());
+                        }
+                        let cur_inv = m.stats().invocations;
+                        if cur_inv >= last_mgr_invocations {
+                            active_telemetry.add_evals(cur_inv - last_mgr_invocations);
+                        }
+                        last_mgr_invocations = cur_inv;
+                        active_telemetry.sync_adaptation(m.adaptation_stats());
                     }
                 }
             }
             if let Some(gate) = &speech_gate {
                 gate.store(false, std::sync::atomic::Ordering::Release);
             }
-            if let (Some(m), Ok(mut s)) = (&manager, stats.lock()) {
-                *s = Some(m.stats());
+            if let Some(m) = &manager {
+                if let Ok(mut s) = stats.lock() {
+                    *s = Some(m.stats());
+                }
+                let cur_inv = m.stats().invocations;
+                if cur_inv >= last_mgr_invocations {
+                    active_telemetry.add_evals(cur_inv - last_mgr_invocations);
+                }
+                active_telemetry.sync_adaptation(m.adaptation_stats());
             }
             log::debug!("wake word manager thread stopped");
         })
@@ -2553,6 +2795,341 @@ mod tests {
         assert!(
             det_co,
             "MVDR+CDR must preserve wake detection when talker stands co-located beside the -55° hood (max_prob={prob_co:.3})"
+        );
+    }
+
+    struct MockWhisperWakeGroup {
+        speech_active_frames: Arc<AtomicU64>,
+        speech_active: bool,
+        emit_after_samples: Option<u64>,
+        emitted: bool,
+        adapt: wakeword::WakeAdaptationStats,
+        stats: wakeword::Stats,
+    }
+
+    impl MockWhisperWakeGroup {
+        fn new(
+            speech_active_frames: Arc<AtomicU64>,
+            emit_after_samples: Option<u64>,
+            adapt: wakeword::WakeAdaptationStats,
+        ) -> Self {
+            Self {
+                speech_active_frames,
+                speech_active: false,
+                emit_after_samples,
+                emitted: false,
+                adapt,
+                stats: wakeword::Stats::default(),
+            }
+        }
+    }
+
+    impl wakeword::WakeDetectorGroup for MockWhisperWakeGroup {
+        fn kind(&self) -> wakeword::WakeEngineKind {
+            wakeword::WakeEngineKind::WhisperWake
+        }
+
+        fn feed(
+            &mut self,
+            samples: &[i16],
+            at_samples: u64,
+        ) -> Result<Option<wakeword::WakeDetection>, wakeword::Error> {
+            self.stats.samples += samples.len() as u64;
+            if self.speech_active {
+                self.speech_active_frames.fetch_add(1, Ordering::Relaxed);
+                self.stats.invocations += 1;
+            }
+            if let Some(after) = self.emit_after_samples
+                && !self.emitted
+                && at_samples >= after
+            {
+                self.emitted = true;
+                self.stats.detections += 1;
+                return Ok(Some(wakeword::WakeDetection {
+                    id: "hey_quack".into(),
+                    phrase: "Hey Quack".into(),
+                    engine: wakeword::WakeEngineKind::WhisperWake,
+                    language_hint: None,
+                    score: 2.1,
+                    threshold: 1.2,
+                    at_samples,
+                    at: Duration::from_secs_f64(at_samples as f64 / audio::CAPTURE_RATE as f64),
+                }));
+            }
+            Ok(None)
+        }
+
+        fn set_sensitivity(&mut self, _sensitivity: wakeword::WakeSensitivityLevel) {}
+
+        fn reset(&mut self) {
+            self.emitted = false;
+        }
+
+        fn set_speech_active(&mut self, active: bool) {
+            self.speech_active = active;
+        }
+
+        fn prefers_pre_agc(&self) -> bool {
+            true
+        }
+
+        fn adaptation_stats(&self) -> wakeword::WakeAdaptationStats {
+            self.adapt
+        }
+
+        fn stats(&self) -> wakeword::Stats {
+            self.stats
+        }
+
+        fn slot_count(&self) -> usize {
+            1
+        }
+    }
+
+    fn mock_whisper_manager(
+        speech_active_frames: Arc<AtomicU64>,
+        emit_after_samples: Option<u64>,
+        adapt: wakeword::WakeAdaptationStats,
+    ) -> wakeword::WakeManager {
+        let meta = wakeword::WakeModelMeta {
+            id: "hey_quack".into(),
+            phrase: "Hey Quack".into(),
+            engine: wakeword::WakeEngineKind::WhisperWake,
+            path: std::path::PathBuf::from("tiny-encoder.int8.onnx"),
+            cluster_paths: vec![std::path::PathBuf::from("hey_quack.qwake")],
+            language_hint: None,
+            user_recorded: false,
+            voice_clusters: 0,
+            read_only: true,
+        };
+        wakeword::WakeManager::from_groups(
+            vec![Box::new(MockWhisperWakeGroup::new(
+                speech_active_frames,
+                emit_after_samples,
+                adapt,
+            ))],
+            vec![meta],
+            Duration::from_secs(2),
+        )
+    }
+
+    fn send_wake_pcm_frames(tx: &mpsc::SyncSender<WakeCaptureFrame>, pcm: &[i16]) {
+        for (i, chunk) in pcm.chunks_exact(audio::FRAME_SAMPLES).enumerate() {
+            let arc: Arc<[i16]> = chunk.to_vec().into();
+            let level = audio::Level::of(chunk);
+            tx.send(WakeCaptureFrame {
+                frame: CaptureFrame {
+                    samples: Arc::clone(&arc),
+                    index: i as u64,
+                    level,
+                },
+                pre_agc_samples: arc,
+                pre_agc_level: level,
+                coherence: 0.85,
+                tdoa_samples: 0.0,
+                mvdr_suppression_db: 0.0,
+                speech_gate: None,
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn ambient_noise_and_clatter_keep_neural_wake_dispatch_duty_well_below_15pct() {
+        // 1. Quiet -46 dBFS hum (previously kept `quiet_whisper_active` pinned!) +
+        //    -34 dBFS pink kitchen noise + periodic 20 ms -18 dBFS dish clinks every 300 ms.
+        let mut ambient = synth_pink_noise_pcm(3_000, 0xB010_0001, -46.0);
+        ambient.extend_from_slice(&synth_pink_noise_pcm(3_000, 0xB010_0002, -34.0));
+        let mut clatter = synth_pink_noise_pcm(3_000, 0xB010_0003, -34.0);
+        let spike = synth_pink_noise_pcm(20, 0xB010_0004, -18.0);
+        for offset in (0..clatter.len().saturating_sub(spike.len())).step_by(4_800) {
+            clatter[offset..offset + spike.len()].copy_from_slice(&spike);
+        }
+        ambient.extend_from_slice(&clatter);
+
+        let total_frames = (ambient.len() / audio::FRAME_SAMPLES) as u64;
+        let speech_active_frames = Arc::new(AtomicU64::new(0));
+        let mgr = mock_whisper_manager(
+            Arc::clone(&speech_active_frames),
+            None,
+            wakeword::WakeAdaptationStats::default(),
+        );
+        let telemetry = Arc::new(WakeTelemetry::new());
+        let (tx, rx) = mpsc::sync_channel(ambient.len() / audio::FRAME_SAMPLES + 2);
+        send_wake_pcm_frames(&tx, &ambient);
+        drop(tx);
+        let mic = Arc::new(MicControl::default());
+        mic.set(MicMode::Wake);
+        let (core_tx, _core_rx) = mpsc::channel();
+        spawn_manager_wake_with_telemetry(
+            rx,
+            Some(mgr),
+            None,
+            None,
+            Duration::from_secs(2),
+            mic,
+            core_tx,
+            None,
+            Arc::new(Mutex::new(None)),
+            Arc::clone(&telemetry),
+        )
+        .unwrap()
+        .join()
+        .unwrap();
+
+        let snap = telemetry.snapshot();
+        assert_eq!(snap.wake_frames_total, total_frames);
+        assert!(
+            snap.eval_duty_pct < 15.0,
+            "ambient room hum + kitchen noise + dish clatter must keep neural wake duty < 15%, got {:.2}% ({}/{})",
+            snap.eval_duty_pct,
+            snap.eval_frames_total,
+            snap.wake_frames_total
+        );
+        assert_eq!(
+            speech_active_frames.load(Ordering::Acquire),
+            snap.eval_frames_total
+        );
+
+        // 2. Real human speech opens `neural_speech_active` cleanly and closes tightly after
+        //    ~220 ms hangover instead of lingering across 650 ms of trailing silence.
+        let mut gate = WakeVadGate::new();
+        let speech = load_speech_fixture();
+        let active_start = speech
+            .windows(audio::FRAME_SAMPLES)
+            .position(|w| audio::Level::of(w).rms_dbfs > -24.0)
+            .unwrap();
+        let mut opened = false;
+        for chunk in speech[active_start..(active_start + 8_000).min(speech.len())]
+            .chunks_exact(audio::FRAME_SAMPLES)
+        {
+            gate.feed(chunk);
+            opened |= gate.neural_speech_active();
+        }
+        assert!(opened && gate.neural_speech_active());
+        let silence = [0i16; audio::FRAME_SAMPLES];
+        let mut closed_at_ms = None;
+        for step in 1..=25 {
+            gate.feed(&silence);
+            if !gate.neural_speech_active() && closed_at_ms.is_none() {
+                closed_at_ms = Some(step * 20);
+            }
+        }
+        assert!(
+            closed_at_ms.is_some_and(|ms| (200..=320).contains(&ms)),
+            "expected neural wake dispatch hangover near 220 ms, closed at {closed_at_ms:?} ms"
+        );
+    }
+
+    #[test]
+    fn stream_mode_suppresses_whisper_wake_dispatch_and_midturn_rewake() {
+        let mut pcm = vec![0i16; audio::CAPTURE_RATE as usize * 22 / 10]; // 2.2 s past grace
+        pcm.extend_from_slice(&load_speech_fixture());
+        let expected_frames = pcm.len() / audio::FRAME_SAMPLES;
+
+        let speech_active_frames = Arc::new(AtomicU64::new(0));
+        // Even if WhisperWake tried to emit a synthetic detection at 2.3 s, MicMode::Stream must
+        // keep `speech_active == false` and suppress mid-turn WhisperWake re-wakes while streaming
+        // every MicFrame uninterrupted.
+        let mgr = mock_whisper_manager(
+            Arc::clone(&speech_active_frames),
+            Some(audio::CAPTURE_RATE as u64 * 23 / 10),
+            wakeword::WakeAdaptationStats::default(),
+        );
+        let (tx, rx) = mpsc::sync_channel(expected_frames + 2);
+        send_wake_pcm_frames(&tx, &pcm);
+        drop(tx);
+
+        let mic = Arc::new(MicControl::default());
+        mic.set(MicMode::Stream);
+        let (core_tx, core_rx) = mpsc::channel();
+        let telemetry = Arc::new(WakeTelemetry::new());
+        spawn_manager_wake_with_telemetry(
+            rx,
+            Some(mgr),
+            None,
+            None,
+            Duration::from_secs(2),
+            mic,
+            core_tx,
+            None,
+            Arc::new(Mutex::new(None)),
+            telemetry,
+        )
+        .unwrap()
+        .join()
+        .unwrap();
+
+        let events: Vec<CoreEvent> = core_rx.try_iter().collect();
+        assert_eq!(
+            speech_active_frames.load(Ordering::Acquire),
+            0,
+            "MicMode::Stream must never dispatch WhisperWake with speech_active=true"
+        );
+        assert!(
+            events
+                .iter()
+                .all(|e| !matches!(e, CoreEvent::QuackWakeDetected(_))),
+            "MicMode::Stream must suppress mid-turn WhisperWake chatter re-wakes"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, CoreEvent::MicFrame { wake_preroll: false, .. }))
+                .count(),
+            expected_frames,
+            "every MicFrame must stream uninterrupted during MicMode::Stream"
+        );
+    }
+
+    #[test]
+    fn wake_telemetry_snapshot_tracks_evals_duty_and_adaptation_stats() {
+        let speech = load_speech_fixture();
+        let total_frames = (speech.len() / audio::FRAME_SAMPLES) as u64;
+        let speech_active_frames = Arc::new(AtomicU64::new(0));
+        let adapt = wakeword::WakeAdaptationStats {
+            adapt_pos: 3,
+            adapt_fp: 1,
+            adapt_max_neg_margin: Some(0.72),
+        };
+        let mgr = mock_whisper_manager(Arc::clone(&speech_active_frames), None, adapt);
+        let telemetry = Arc::new(WakeTelemetry::new());
+
+        let (tx, rx) = mpsc::sync_channel(speech.len() / audio::FRAME_SAMPLES + 2);
+        send_wake_pcm_frames(&tx, &speech);
+        drop(tx);
+
+        let mic = Arc::new(MicControl::default());
+        mic.set(MicMode::Wake);
+        let (core_tx, _core_rx) = mpsc::channel();
+        spawn_manager_wake_with_telemetry(
+            rx,
+            Some(mgr),
+            None,
+            None,
+            Duration::from_secs(2),
+            mic,
+            core_tx,
+            None,
+            Arc::new(Mutex::new(None)),
+            Arc::clone(&telemetry),
+        )
+        .unwrap()
+        .join()
+        .unwrap();
+
+        let snap = telemetry.snapshot();
+        assert_eq!(snap.wake_frames_total, total_frames);
+        assert!(snap.eval_frames_total > 0);
+        assert_eq!(snap.evals_total, snap.eval_frames_total);
+        assert!(snap.eval_duty_pct > 0.0 && snap.eval_duty_pct <= 100.0);
+        assert_eq!(snap.adapt_pos, 3);
+        assert_eq!(snap.adapt_fp, 1);
+        assert!(
+            snap.adapt_max_neg_margin
+                .is_some_and(|m| (m - 0.72).abs() < 1e-6),
+            "expected adapt_max_neg_margin Some(0.72), got {:?}",
+            snap.adapt_max_neg_margin
         );
     }
 }

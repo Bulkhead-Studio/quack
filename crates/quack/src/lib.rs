@@ -115,43 +115,19 @@ pub mod exit {
     pub const RESTART: u8 = 5;
 }
 
-/// Loads the microWakeWord model for the wake-test diagnostic.
+/// Loads an explicit microWakeWord manifest for the `wake-test` CLI diagnostic.
 pub fn wake_model(cfg: &config::Config) -> Result<wakeword::Model, String> {
-    let persisted = quack_agent::state::SettingsStore::open(&cfg.state_dir())
-        .ok()
-        .map(|store| store.get());
-    let models = wake_models::discover_wake_models_with_config(
-        &cfg.state_dir(),
-        std::path::Path::new(&cfg.character.dir),
-        &cfg.wake_word.model,
-        &cfg.quack.wake,
-    );
-    let mww_only: Vec<_> = models
-        .into_iter()
-        .filter(|m| m.engine == wakeword::WakeEngineKind::MicroWakeWord)
-        .collect();
-    let active = wake_models::resolve_active_wake_models(
-        &mww_only,
-        persisted
-            .as_ref()
-            .map(|s| s.active_wake_words.as_slice())
-            .unwrap_or(&[]),
-        persisted.as_ref().and_then(|s| s.wake_word.as_deref()),
-        &cfg.quack.wake.active,
-        &cfg.wake_word.model,
-        1,
-    );
-    if let Some(chosen) = active.first() {
-        return wakeword::Model::load(&chosen.manifest_path).map_err(|e| e.to_string());
+    if cfg.wake_word.model.trim().is_empty() {
+        return Err("no configured microWakeWord manifest path in [wake_word] model".to_owned());
     }
-    if cfg.wake_word.model.is_empty() {
-        return Err("no installed wake word model or configured manifest".to_owned());
-    }
-    wakeword::Model::load(std::path::Path::new(&cfg.wake_word.model)).map_err(|e| e.to_string())
+    wakeword::Model::load(std::path::Path::new(cfg.wake_word.model.trim()))
+        .map_err(|e| e.to_string())
 }
 
 /// Builds the Project Quack multi-slot [`wakeword::WakeManager`] (up to 4 concurrent
-/// `microWakeWord v2` and/or `Rustpotter` wake words) from persisted settings + config.
+/// `WhisperWake` `.qwake` wake phrases) from persisted settings + config.
+///
+/// Primary wake detection runs strictly on `WhisperWake` and never falls back to `microWakeWord`.
 pub fn build_quack_wake_manager(
     cfg: &config::Config,
 ) -> Result<
@@ -185,14 +161,9 @@ pub fn build_quack_wake_manager(
         Some(&cfg.state_dir()),
         Some(std::path::Path::new(&cfg.character.dir)),
     );
-    let zipa_model = wakeword::find_zipa_model(
-        Some(&cfg.state_dir()),
-        Some(std::path::Path::new(&cfg.character.dir)),
-    );
-    let all = wake_models::apply_neural_wake_overlays(
+    let all = wake_models::apply_whisper_wake_overlay(
         &base_models,
         whisper_pack.as_ref(),
-        zipa_model.as_deref(),
         custom_phrases,
     );
     let active = wake_models::resolve_active_wake_models_with_custom(
@@ -213,58 +184,22 @@ pub fn build_quack_wake_manager(
     let base_cfg = cfg.detector_config();
     let specs: Vec<wakeword::WakeSlotSpec> = active
         .iter()
+        .filter(|m| m.engine == wakeword::WakeEngineKind::WhisperWake)
         .map(|m| m.to_slot_spec(&base_cfg, sensitivity))
         .collect();
     let refractory = std::time::Duration::from_secs_f32(cfg.wake_word.refractory_seconds.max(0.0));
-    let has_neural_overlay = active.iter().any(|m| {
-        matches!(
-            m.engine,
-            wakeword::WakeEngineKind::WhisperWake | wakeword::WakeEngineKind::OpenVocab
-        )
-    });
 
-    match wakeword::WakeManager::from_slots(&specs, refractory) {
-        Ok(manager) if manager.active_count() > 0 => {
-            let loaded_ids: std::collections::HashSet<&str> = manager
-                .active_metas()
-                .iter()
-                .map(|m| m.id.as_str())
-                .collect();
-            let loaded_active: Vec<_> = active
-                .into_iter()
-                .filter(|m| loaded_ids.contains(m.id.as_str()))
-                .collect();
-            Ok((manager, loaded_active, sensitivity))
-        }
-        first_res if has_neural_overlay => {
-            if let Err(ref e) = first_res {
-                log::warn!(
-                    "neural wake pack unavailable ({e}); falling back to built-in wake models"
-                );
-            } else {
-                log::warn!(
-                    "neural wake pack loaded 0 slots; falling back to built-in wake models"
-                );
-            }
-            let fallback_active = wake_models::resolve_active_wake_models(
-                &base_models,
-                persisted_active,
-                legacy_wake,
-                &cfg.quack.wake.active,
-                &cfg.wake_word.model,
-                cfg.quack.wake.max_active,
-            );
-            let fallback_specs: Vec<wakeword::WakeSlotSpec> = fallback_active
-                .iter()
-                .map(|m| m.to_slot_spec(&base_cfg, sensitivity))
-                .collect();
-            let manager = wakeword::WakeManager::from_slots(&fallback_specs, refractory)
-                .map_err(|e| e.to_string())?;
-            Ok((manager, fallback_active, sensitivity))
-        }
-        Ok(manager) => Ok((manager, active, sensitivity)),
-        Err(e) => Err(e.to_string()),
-    }
+    let manager = wakeword::WakeManager::from_slots(&specs, refractory).map_err(|e| e.to_string())?;
+    let loaded_ids: std::collections::HashSet<&str> = manager
+        .active_metas()
+        .iter()
+        .map(|m| m.id.as_str())
+        .collect();
+    let loaded_active: Vec<_> = active
+        .into_iter()
+        .filter(|m| loaded_ids.contains(m.id.as_str()))
+        .collect();
+    Ok((manager, loaded_active, sensitivity))
 }
 
 /// Short startup cool-off for stop words so saying "Stop!" right as a timer bell begins works
@@ -273,11 +208,11 @@ pub fn build_quack_wake_manager(
 pub const STOP_WORD_COOLOFF: std::time::Duration = std::time::Duration::from_millis(250);
 /// Refractory window for stop words so a single "Stop" utterance fires once.
 pub const STOP_WORD_REFRACTORY: std::time::Duration = std::time::Duration::from_secs(1);
-/// Maximum concurrent stop-word slots (bundled `microWakeWord v2` + user multilingual `.rpw`).
+/// Maximum concurrent offline `microWakeWord v2` stop-word slots.
 pub const MAX_ACTIVE_STOP_WORDS: usize = 8;
 
-/// Builds the local multi-engine stop-word [`wakeword::WakeManager`] (`microWakeWord v2` +
-/// optional `Rustpotter` `.rpw` drop-ins) used for ringing timers and alarms.
+/// Builds the offline `microWakeWord v2` stop-word [`wakeword::WakeManager`] (`stop`, `basta`)
+/// used for ringing timers, alarms, and local playback stops.
 pub fn build_quack_stop_manager(cfg: &config::Config) -> Option<wakeword::WakeManager> {
     let models = wake_models::discover_stop_models(
         &cfg.state_dir(),

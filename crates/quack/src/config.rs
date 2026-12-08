@@ -200,9 +200,9 @@ impl Default for QuackWakeCfg {
 #[serde(deny_unknown_fields, default)]
 pub struct QuackWakeModelCfg {
     pub id: String,
-    /// `"micro_wake_word"` | `"rustpotter"` | `""` (inferred from file extension).
+    /// `"whisper_wake"` | `"micro_wake_word"` | `""` (inferred from file extension).
     pub engine: String,
-    /// Optional path to a `.json` manifest or `.rpw` file (relative to config file if relative).
+    /// Optional path to a `.qwake` probe or `.json` manifest (relative to config file if relative).
     pub path: String,
     /// Optional display phrase override.
     pub phrase: String,
@@ -343,11 +343,9 @@ pub struct CharacterCfg {
 pub struct WakeWordCfg {
     /// Empty selects an installed or enrolled wake word. A path selects a specific model.
     pub model: String,
-    /// Local stop words ("stop", plus language-matched built-ins like "basta" and any
-    /// `<state_dir>/stopwords/` mWW `.json` or Rustpotter `.rpw` drop-ins), heard only while
-    /// a timer or alarm rings: "" = auto-discover (including the standalone Stop model);
-    /// "off" = none; else manifest
-    /// or `.rpw` paths separated by commas.
+    /// Local offline `microWakeWord` stop words (`stop`, `basta`, and any `<state_dir>/stopwords/`
+    /// `.json` manifests), heard only while a timer/alarm rings or media plays: `""` = auto-discover;
+    /// `"off"` = none; else manifest paths separated by commas.
     pub stop_model: String,
     /// 0.0 = the manifest's.
     pub cutoff: f32,

@@ -3,7 +3,7 @@
 
 [package]
 name = "wakeword"
-description = "microWakeWord v2 models on TensorFlow Lite Micro: a streaming detector with ESPHome's rules"
+description = "WhisperWake multilingual wake detection and microWakeWord v2 offline stop/quick-phrase models"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -15,7 +15,6 @@ name = "wakeword-run"
 path = "src/bin/wakeword_run.rs"
 
 [dependencies]
-ciborium = "0.2"
 hound = "3.5.1"
 libc = "0.2"
 log = "0.4"

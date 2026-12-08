@@ -4,9 +4,10 @@
 
 //! Pluggable, multi-engine, multi-language wake-word architecture (`ARCHITECTURE.md`).
 //!
-//! Supports up to [`MAX_ACTIVE_WAKE_WORDS`] (4) simultaneous wake words/languages across
-//! neural `microWakeWord v2` (`.tflite` with a single shared `MwwFrontend`) and on-device
-//! `Rustpotter` (`.rpw` with shared MFCC/VAD and multi-speaker clusters).
+//! Supports up to [`MAX_ACTIVE_WAKE_WORDS`] (4) simultaneous primary `WhisperWake` wake phrases
+//! (`tiny-encoder.int8.onnx` + `.qwake` probes) and offline `microWakeWord v2` (`.tflite` with a
+//! single shared `MwwFrontend`) strictly for offline stopwords and quick-phrases (`stop`, `basta`,
+//! `snooze`).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -17,10 +18,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::cpu::thread_cpu_seconds;
 use crate::ffi;
-use crate::rustpotter_ref::{
-    RPW_DEFAULT_MFCC_SIZE, RPW_SPEECH_SAFE_AVG_THRESHOLD_FLOOR, RPW_SPEECH_SAFE_THRESHOLD_FLOOR,
-    RustpotterSpotter, RustpotterSpotterConfig, WakewordRef,
-};
 use crate::window::{Rules, SlidingWindow};
 use crate::{DetectorConfig, Error, FEATURES, Model, SAMPLE_RATE, Stats};
 
@@ -34,8 +31,6 @@ const MIN_AUTO_ARENA: usize = 32 * 1024;
 #[serde(rename_all = "snake_case")]
 pub enum WakeEngineKind {
     MicroWakeWord,
-    Rustpotter,
-    OpenVocab,
     WhisperWake,
     External,
 }
@@ -44,12 +39,21 @@ impl WakeEngineKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::MicroWakeWord => "micro_wake_word",
-            Self::Rustpotter => "rustpotter",
-            Self::OpenVocab => "open_vocab",
             Self::WhisperWake => "whisper_wake",
             Self::External => "external",
         }
     }
+}
+
+/// Zero-PII online adaptation telemetry snapshot reported by adaptive wake engines (`WhisperWake`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct WakeAdaptationStats {
+    /// Confirmed positive-turn embeddings retained across active slots.
+    pub adapt_pos: u32,
+    /// Rejected false-wake embeddings retained across active slots.
+    pub adapt_fp: u32,
+    /// Minimum negative-bank safety margin (`threshold - max_neg_score`) across adapted slots.
+    pub adapt_max_neg_margin: Option<f32>,
 }
 
 /// Post-turn household feedback routed back to adaptive wake engines (`WhisperWake`).
@@ -96,14 +100,6 @@ impl WakeSensitivityLevel {
             Self::More => (base - 0.04).max(0.0),
         }
     }
-
-    pub fn rustpotter_delta(self) -> f32 {
-        match self {
-            Self::Less => 0.04,
-            Self::Normal => 0.0,
-            Self::More => -0.04,
-        }
-    }
 }
 
 /// Engine-agnostic wake-word metadata surfaced to Discovery, Settings, Tools, and MCP.
@@ -112,21 +108,21 @@ pub struct WakeModelMeta {
     pub id: String,
     pub phrase: String,
     pub engine: WakeEngineKind,
-    /// Primary artifact path (`.json` manifest for microWakeWord; `.rpw` or `.quack-wake.json` for Rustpotter).
+    /// Primary artifact path (`tiny-encoder.int8.onnx` for WhisperWake; `.json` manifest for microWakeWord stopwords/quick-phrases).
     pub path: PathBuf,
-    /// Additional speaker-cluster `.rpw` paths for multi-speaker Rustpotter wake words.
+    /// Probe / persistence paths (`.qwake` base probe + optional adapted `.qwake` path for WhisperWake).
     #[serde(default)]
     pub cluster_paths: Vec<PathBuf>,
     /// Optional ISO-639-1 spoken language hint (e.g. `"en"`, `"he"`, `"ru"`).
     #[serde(default)]
     pub language_hint: Option<String>,
-    /// True when created on-device in `<state_dir>/wakewords/` (deletable, supports `+ Voice`).
+    /// True when enrolled on-device in `<state_dir>/wakewords/` (deletable, supports `+ Voice`).
     #[serde(default)]
     pub user_recorded: bool,
-    /// Number of speaker voice clusters (1..=3 for Rustpotter; 0 for speaker-independent neural).
+    /// Number of enrolled speaker voices (`1..=3` for on-device enrolled `.qwake`; `0` for speaker-independent presets).
     #[serde(default)]
     pub voice_clusters: u8,
-    /// True when stored under read-only `/opt` or character directories.
+    /// True when stored under read-only `/opt` or `/usr/share` directories.
     #[serde(default)]
     pub read_only: bool,
 }
@@ -173,7 +169,7 @@ pub trait WakeDetectorGroup: Send {
     /// Rolls back cool-off and refractory on the slot(s) that emitted the last detection when an
     /// outer gate (`WakeVadGate`) suppressed it, avoiding a 1-2 s retry blackout.
     fn cancel_last_refractory(&mut self) {}
-    /// Optional notification of whether external media playback is active so open-vocabulary
+    /// Optional notification of whether external media playback is active so neural wake
     /// engines can tighten thresholds against speaker bleed.
     fn set_media_playing(&mut self, _playing: bool) {}
     /// Optional voice-activity hint (`true` while room speech is active) so async VAD-gated
@@ -184,13 +180,17 @@ pub trait WakeDetectorGroup: Send {
     fn prefers_pre_agc(&self) -> bool {
         false
     }
-    /// Attempts an in-place zero-stall hot-update of open-vocabulary phrases without reloading
-    /// weights or joining background worker threads.
+    /// Attempts an in-place zero-stall hot-update of WhisperWake `.qwake` probes without reloading
+    /// encoder weights or joining background worker threads.
     fn try_update_phrases(&mut self, _slots: &[WakeSlotSpec]) -> bool {
         false
     }
     /// Optional post-turn household feedback hook for safety-gated online adaptation.
     fn record_feedback(&mut self, _feedback: WakeFeedback) {}
+    /// Optional zero-PII online adaptation telemetry snapshot.
+    fn adaptation_stats(&self) -> WakeAdaptationStats {
+        WakeAdaptationStats::default()
+    }
     fn stats(&self) -> Stats;
     fn slot_count(&self) -> usize;
     /// Recommended pre-roll frames (20 ms each) so the first word after the wake phrase isn't clipped.
@@ -581,304 +581,6 @@ impl WakeEngine for MicroWakeWordEngine {
 }
 
 // ---------------------------------------------------------------------------
-// Engine 2: Lean zero-alloc Rustpotter (.rpw) group with multi-speaker clusters
-// ---------------------------------------------------------------------------
-
-struct RustpotterDimBucket {
-    spotter: RustpotterSpotter,
-    metas: Vec<WakeModelMeta>,
-}
-
-/// Runs 1..=N `Rustpotter` `.rpw` wake words sharing one MFCC/VAD frontend per `mfcc_size`.
-pub struct RustpotterGroup {
-    buckets: Vec<RustpotterDimBucket>,
-    stats: Stats,
-}
-
-impl RustpotterGroup {
-    pub fn new(slots: &[WakeSlotSpec]) -> Result<Self, Error> {
-        let mut by_dim: BTreeMap<u16, Vec<(WakeModelMeta, Vec<WakewordRef>, WakeSensitivityLevel)>> =
-            BTreeMap::new();
-        for spec in slots {
-            let sidecar = spec
-                .meta
-                .path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.ends_with(".quack-wake.json"))
-                .then(|| {
-                    std::fs::read_to_string(&spec.meta.path)
-                        .ok()
-                        .and_then(|raw| {
-                            serde_json::from_str::<crate::enroll::QuackWakeSidecar>(&raw).ok()
-                        })
-                })
-                .flatten();
-            let legacy_sidecar_version = sidecar
-                .as_ref()
-                .map(|sc| sc.version)
-                .filter(|&v| v < crate::enroll::QUACK_WAKE_SIDECAR_VERSION);
-            let sidecar_th = sidecar
-                .as_ref()
-                .map(|sc| sc.calibrated_threshold)
-                .filter(|v| v.is_finite() && *v > 0.0);
-            let sidecar_avg_th = sidecar
-                .as_ref()
-                .map(|sc| sc.calibrated_avg_threshold)
-                .filter(|v| v.is_finite() && *v > 0.0);
-            let paths = if spec.meta.cluster_paths.is_empty() {
-                vec![spec.meta.path.clone()]
-            } else {
-                spec.meta.cluster_paths.clone()
-            };
-            let mut clusters = Vec::new();
-            let mut neg_pcm: Option<Vec<i16>> = None;
-            for p in &paths {
-                match WakewordRef::load_from_file(p) {
-                    Ok(mut rpw) => {
-                        if let Some(cut) = spec.detector_cfg.cutoff {
-                            rpw.threshold = Some(cut);
-                        } else if let Some(legacy_ver) = legacy_sidecar_version {
-                            let neg = neg_pcm
-                                .get_or_insert_with(crate::enroll::synthetic_kitchen_negative_pcm);
-                            let (cal_th, cal_avg, pos_med, peak_neg) =
-                                crate::rustpotter_ref::calibrate_cluster_thresholds(&rpw, neg);
-                            // Never auto-downgrade a sidecar's existing threshold below the
-                            // speech-safe floor (`0.52`), and preserve sane existing sidecar
-                            // thresholds (`0.52..=0.62`) instead of pulling them down with
-                            // synthetic negatives.
-                            let existing_th = sidecar_th.or(rpw.threshold);
-                            let th = match existing_th {
-                                Some(ex) if (RPW_SPEECH_SAFE_THRESHOLD_FLOOR..=0.62).contains(&ex) => {
-                                    ex.max(cal_th)
-                                }
-                                _ => cal_th.max(RPW_SPEECH_SAFE_THRESHOLD_FLOOR),
-                            };
-                            let existing_avg = sidecar_avg_th.or(rpw.avg_threshold);
-                            let avg_th = match existing_avg {
-                                Some(ex)
-                                    if (RPW_SPEECH_SAFE_AVG_THRESHOLD_FLOOR..=0.48)
-                                        .contains(&ex) =>
-                                {
-                                    ex.max(cal_avg)
-                                }
-                                _ => cal_avg.max(RPW_SPEECH_SAFE_AVG_THRESHOLD_FLOOR),
-                            };
-                            log::info!(
-                                "wake_slot_recalibrated: {} legacy v{legacy_ver} -> th={th:.3} avg_th={avg_th:.3} (existing={existing_th:?}, pos_med={pos_med:.3}, peak_neg={peak_neg:.3})",
-                                crate::redacted_wake_id(&spec.meta.id)
-                            );
-                            rpw.threshold = Some(th);
-                            rpw.avg_threshold = Some(avg_th);
-                        } else {
-                            // Harden any previously saved v3 or bare `.rpw` cluster whose
-                            // calibrated threshold fell below the speech-safe floor (`0.52`).
-                            let th = rpw
-                                .threshold
-                                .or(sidecar_th)
-                                .unwrap_or(RPW_SPEECH_SAFE_THRESHOLD_FLOOR)
-                                .max(RPW_SPEECH_SAFE_THRESHOLD_FLOOR);
-                            let avg_th = rpw
-                                .avg_threshold
-                                .or(sidecar_avg_th)
-                                .unwrap_or(0.42)
-                                .max(RPW_SPEECH_SAFE_AVG_THRESHOLD_FLOOR);
-                            rpw.threshold = Some(th);
-                            rpw.avg_threshold = Some(avg_th);
-                        }
-                        clusters.push(rpw);
-                    }
-                    Err(_) => {
-                        log::warn!(
-                            "wake_slot_load_error: skipping rustpotter cluster for {} (cluster_load_error)",
-                            crate::redacted_wake_id(&spec.meta.id)
-                        );
-                    }
-                }
-            }
-            if clusters.is_empty() {
-                continue;
-            }
-            let dim = clusters[0].mfcc_size;
-            clusters.retain(|c| c.mfcc_size == dim);
-            by_dim
-                .entry(dim)
-                .or_default()
-                .push((spec.meta.clone(), clusters, spec.sensitivity));
-        }
-
-        let mut buckets = Vec::with_capacity(by_dim.len());
-        for (dim, entries) in by_dim {
-            let mut spotter = RustpotterSpotter::new(RustpotterSpotterConfig {
-                mfcc_size: dim,
-                ..Default::default()
-            });
-            let mut metas = Vec::with_capacity(entries.len());
-            let mut sens = WakeSensitivityLevel::Normal;
-            for (meta, clusters, s) in entries {
-                sens = s;
-                let n_clusters = clusters.len();
-                let first_th = clusters
-                    .first()
-                    .and_then(|c| c.threshold)
-                    .unwrap_or(RPW_SPEECH_SAFE_THRESHOLD_FLOOR);
-                let first_avg = clusters.first().and_then(|c| c.avg_threshold).unwrap_or(0.42);
-                if spotter.add_slot(clusters).is_err() {
-                    log::warn!(
-                        "wake_slot_load_error: skipping rustpotter slot {} (slot_init_error)",
-                        crate::redacted_wake_id(&meta.id)
-                    );
-                    continue;
-                }
-                log::info!(
-                    "wake slot {} (rustpotter, shared MFCC dim={dim}): {n_clusters} voice cluster(s), th={first_th:.3}, avg_th={first_avg:.3}, lang={:?}",
-                    crate::redacted_wake_id(&meta.id),
-                    meta.language_hint
-                );
-                metas.push(meta);
-            }
-            spotter.set_sensitivity_delta(sens.rustpotter_delta());
-            if !metas.is_empty() {
-                buckets.push(RustpotterDimBucket { spotter, metas });
-            }
-        }
-        Ok(Self {
-            buckets,
-            stats: Stats::default(),
-        })
-    }
-
-    /// Construct a lightweight live-test group directly from in-memory `WakewordRef` clusters.
-    pub fn from_in_memory(
-        id: String,
-        phrase: String,
-        language_hint: Option<String>,
-        clusters: Vec<WakewordRef>,
-        sensitivity: WakeSensitivityLevel,
-    ) -> Result<Self, Error> {
-        let dim = clusters
-            .first()
-            .map(|c| c.mfcc_size)
-            .unwrap_or(RPW_DEFAULT_MFCC_SIZE);
-        let mut spotter = RustpotterSpotter::new(RustpotterSpotterConfig {
-            mfcc_size: dim,
-            ..Default::default()
-        });
-        spotter
-            .add_slot(clusters)
-            .map_err(|e| Error::Model(PathBuf::from(&id), e))?;
-        spotter.set_sensitivity_delta(sensitivity.rustpotter_delta());
-        let meta = WakeModelMeta {
-            id,
-            phrase,
-            engine: WakeEngineKind::Rustpotter,
-            path: PathBuf::new(),
-            cluster_paths: Vec::new(),
-            language_hint,
-            user_recorded: true,
-            voice_clusters: 1,
-            read_only: false,
-        };
-        Ok(Self {
-            buckets: vec![RustpotterDimBucket {
-                spotter,
-                metas: vec![meta],
-            }],
-            stats: Stats::default(),
-        })
-    }
-}
-
-impl WakeDetectorGroup for RustpotterGroup {
-    fn kind(&self) -> WakeEngineKind {
-        WakeEngineKind::Rustpotter
-    }
-
-    fn feed(&mut self, samples: &[i16], at_samples_start: u64) -> Result<Option<WakeDetection>, Error> {
-        let cpu0 = thread_cpu_seconds();
-        let mut best: Option<WakeDetection> = None;
-        let at_samples = at_samples_start + samples.len() as u64;
-        for bucket in &mut self.buckets {
-            if let Some(hit) = bucket.spotter.feed_i16(samples)
-                && let Some(meta) = bucket.metas.get(hit.slot_index)
-            {
-                self.stats.detections += 1;
-                let candidate = WakeDetection {
-                    id: meta.id.clone(),
-                    phrase: meta.phrase.clone(),
-                    engine: WakeEngineKind::Rustpotter,
-                    language_hint: meta.language_hint.clone(),
-                    score: hit.score,
-                    threshold: hit.threshold,
-                    at_samples,
-                    at: Duration::from_secs_f64(at_samples as f64 / SAMPLE_RATE as f64),
-                };
-                if best
-                    .as_ref()
-                    .is_none_or(|cur| candidate.margin() > cur.margin())
-                {
-                    best = Some(candidate);
-                }
-            }
-            if let Some(near) = bucket.spotter.take_near()
-                && let Some(meta) = bucket.metas.get(near.slot_index)
-            {
-                log::info!(
-                    "wake word {} (rustpotter): near miss, score={:.3}/{:.3} avg={:.3}/{:.3} frames={}",
-                    crate::redacted_wake_id(&meta.id),
-                    near.score,
-                    near.threshold,
-                    near.avg_score,
-                    near.avg_threshold,
-                    near.frames
-                );
-            }
-        }
-        self.stats.invocations = self.buckets.iter().map(|b| b.spotter.invocations).sum();
-        self.stats.samples += samples.len() as u64;
-        self.stats.cpu_s += thread_cpu_seconds() - cpu0;
-        Ok(best)
-    }
-
-    fn set_sensitivity(&mut self, sensitivity: WakeSensitivityLevel) {
-        let delta = sensitivity.rustpotter_delta();
-        for bucket in &mut self.buckets {
-            bucket.spotter.set_sensitivity_delta(delta);
-        }
-    }
-
-    fn reset(&mut self) {
-        for bucket in &mut self.buckets {
-            bucket.spotter.reset();
-        }
-    }
-
-    fn stats(&self) -> Stats {
-        self.stats
-    }
-
-    fn slot_count(&self) -> usize {
-        self.buckets.iter().map(|b| b.metas.len()).sum()
-    }
-
-    fn recommended_pre_roll_frames(&self) -> usize {
-        20 // 400 ms pre-roll covers non-eager countdown cleanly
-    }
-}
-
-pub struct RustpotterEngine;
-
-impl WakeEngine for RustpotterEngine {
-    fn kind(&self) -> WakeEngineKind {
-        WakeEngineKind::Rustpotter
-    }
-
-    fn build_group(&self, slots: &[WakeSlotSpec]) -> Result<Box<dyn WakeDetectorGroup>, Error> {
-        Ok(Box::new(RustpotterGroup::new(slots)?))
-    }
-}
-
-// ---------------------------------------------------------------------------
 // WakeManager: coordinates up to 4 concurrent active wake slots across engines
 // ---------------------------------------------------------------------------
 
@@ -900,8 +602,8 @@ impl WakeManager {
         Self::from_slots_with_limit(slots, refractory, MAX_ACTIVE_WAKE_WORDS)
     }
 
-    /// Builds a multi-engine [`WakeManager`] from up to `max_slots` slot specs (used by stop-word
-    /// groups that combine bundled neural models with multilingual user `.rpw` drop-ins).
+    /// Builds a multi-engine [`WakeManager`] from up to `max_slots` slot specs (used by offline
+    /// `microWakeWord v2` stop-word and quick-phrase groups).
     pub fn from_slots_with_limit(
         slots: &[WakeSlotSpec],
         refractory: Duration,
@@ -921,16 +623,6 @@ impl WakeManager {
             .filter(|s| s.meta.engine == WakeEngineKind::MicroWakeWord)
             .cloned()
             .collect();
-        let rpw_specs: Vec<WakeSlotSpec> = capped
-            .iter()
-            .filter(|s| s.meta.engine == WakeEngineKind::Rustpotter)
-            .cloned()
-            .collect();
-        let ov_specs: Vec<WakeSlotSpec> = capped
-            .iter()
-            .filter(|s| s.meta.engine == WakeEngineKind::OpenVocab)
-            .cloned()
-            .collect();
         let ww_specs: Vec<WakeSlotSpec> = capped
             .iter()
             .filter(|s| s.meta.engine == WakeEngineKind::WhisperWake)
@@ -940,21 +632,10 @@ impl WakeManager {
         let mut groups: Vec<Box<dyn WakeDetectorGroup>> = Vec::new();
         let mut loaded_metas: Vec<WakeModelMeta> = Vec::new();
         if !ww_specs.is_empty() {
-            match crate::whisper_wake::WhisperWakeEngine.build_group(&ww_specs) {
-                Ok(g) if g.slot_count() > 0 => {
-                    loaded_metas.extend(ww_specs.iter().map(|s| s.meta.clone()));
-                    groups.push(g);
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    if mww_specs.is_empty() && rpw_specs.is_empty() && ov_specs.is_empty() {
-                        return Err(e);
-                    }
-                    log::warn!(
-                        "wake manager: whisper_wake group unavailable, continuing with fallback engines ({})",
-                        crate::redacted_error_kind(&e)
-                    );
-                }
+            let g = crate::whisper_wake::WhisperWakeEngine.build_group(&ww_specs)?;
+            if g.slot_count() > 0 {
+                loaded_metas.extend(ww_specs.iter().map(|s| s.meta.clone()));
+                groups.push(g);
             }
         }
         if !mww_specs.is_empty() {
@@ -962,32 +643,6 @@ impl WakeManager {
             if g.slot_count() > 0 {
                 loaded_metas.extend(mww_specs.iter().map(|s| s.meta.clone()));
                 groups.push(g);
-            }
-        }
-        if !rpw_specs.is_empty() {
-            let g = RustpotterEngine.build_group(&rpw_specs)?;
-            if g.slot_count() > 0 {
-                loaded_metas.extend(rpw_specs.iter().map(|s| s.meta.clone()));
-                groups.push(g);
-            }
-        }
-        if !ov_specs.is_empty() {
-            match crate::open_vocab::OpenVocabEngine.build_group(&ov_specs) {
-                Ok(g) if g.slot_count() > 0 => {
-                    loaded_metas.extend(ov_specs.iter().map(|s| s.meta.clone()));
-                    groups.push(g);
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    // If other engines succeeded, log and degrade gracefully instead of aborting boot.
-                    if groups.is_empty() {
-                        return Err(e);
-                    }
-                    log::warn!(
-                        "wake manager: open_vocab group unavailable, continuing with fallback engines ({})",
-                        crate::redacted_error_kind(&e)
-                    );
-                }
             }
         }
         let active_metas = loaded_metas;
@@ -1025,8 +680,7 @@ impl WakeManager {
     }
 
     /// Feeds each active engine group its preferred audio tap (`pre_agc` for engines with built-in
-    /// PCAN / window RMS normalization, `post_agc` for engines like `Rustpotter` whose absolute
-    /// RMS gates are calibrated on AGC2-leveled audio).
+    /// PCAN / window RMS normalization, `post_agc` otherwise).
     pub fn feed_with_taps(
         &mut self,
         post_agc: &[i16],
@@ -1078,14 +732,9 @@ impl WakeManager {
     }
 
     /// Attempts an in-place zero-stall hot-update when both the current manager and the incoming
-    /// slots share a single hot-updatable engine group (`WhisperWake` or `OpenVocab`).
-    pub fn try_hot_update_open_vocab(&mut self, slots: &[WakeSlotSpec]) -> bool {
-        if self.groups.len() != 1
-            || !matches!(
-                self.groups[0].kind(),
-                WakeEngineKind::OpenVocab | WakeEngineKind::WhisperWake
-            )
-        {
+    /// slots share a single hot-updatable `WhisperWake` group.
+    pub fn try_hot_update_whisper_wake(&mut self, slots: &[WakeSlotSpec]) -> bool {
+        if self.groups.len() != 1 || self.groups[0].kind() != WakeEngineKind::WhisperWake {
             return false;
         }
         let capped = &slots[..slots.len().min(MAX_ACTIVE_WAKE_WORDS)];
@@ -1104,6 +753,32 @@ impl WakeManager {
         for g in &mut self.groups {
             g.record_feedback(feedback.clone());
         }
+    }
+
+    /// Aggregates zero-PII online adaptation telemetry across active adaptive groups.
+    pub fn adaptation_stats(&self) -> WakeAdaptationStats {
+        let mut out = WakeAdaptationStats::default();
+        let mut min_margin = f32::INFINITY;
+        for g in &self.groups {
+            let s = g.adaptation_stats();
+            out.adapt_pos = out.adapt_pos.saturating_add(s.adapt_pos);
+            out.adapt_fp = out.adapt_fp.saturating_add(s.adapt_fp);
+            if let Some(m) = s.adapt_max_neg_margin
+                && m.is_finite()
+                && m < min_margin
+            {
+                min_margin = m;
+            }
+        }
+        if min_margin.is_finite() {
+            out.adapt_max_neg_margin = Some(min_margin);
+        }
+        out
+    }
+
+    /// Returns `true` when this manager has an active `WhisperWake` group.
+    pub fn has_whisper_wake(&self) -> bool {
+        self.groups.iter().any(|g| g.kind() == WakeEngineKind::WhisperWake)
     }
 
     pub fn set_sensitivity(&mut self, sensitivity: WakeSensitivityLevel) {
@@ -1328,288 +1003,16 @@ mod tests {
     }
 
     #[test]
-    fn legacy_v2_sidecar_auto_recalibrates_on_load_and_sensitivity_delta_is_004() {
-        use crate::enroll::{QuackWakeSidecar, inspect_rustpotter_entry, synthetic_kitchen_negative_pcm};
-
-        assert!((WakeSensitivityLevel::More.rustpotter_delta() - (-0.04)).abs() < 1e-6);
-        assert!((WakeSensitivityLevel::Normal.rustpotter_delta() - 0.0).abs() < 1e-6);
-        assert!((WakeSensitivityLevel::Less.rustpotter_delta() - 0.04).abs() < 1e-6);
-
-        let dir = std::env::temp_dir().join(format!(
-            "quack-legacy-v2-recal-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let make_take = |f0: f32, f1: f32, ms: usize| -> Vec<i16> {
-            let n = (SAMPLE_RATE as usize * ms) / 1000;
-            let mut out = Vec::with_capacity(n);
-            let mut phase = 0.0f32;
-            for i in 0..n {
-                let t = i as f32 / n as f32;
-                let env = (t * std::f32::consts::PI).sin().powf(0.4);
-                let syl = 0.4 + 0.6 * (3.0 * std::f32::consts::PI * t).sin().abs();
-                let f = f0 + (f1 - f0) * t;
-                phase += std::f32::consts::TAU * f / SAMPLE_RATE as f32;
-                let s = (phase.sin() + 0.4 * (2.3 * phase).sin()) * 0.7 * env * syl * 0.34;
-                out.push((s * 32767.0).clamp(-32767.0, 32767.0) as i16);
-            }
-            out
-        };
-        let t1 = make_take(240.0, 920.0, 820);
-        let t2 = make_take(244.0, 928.0, 835);
-        let t3 = make_take(238.0, 915.0, 810);
-        let t4 = make_take(242.0, 924.0, 828);
-
-        // Persist an over-tight legacy v2 `.rpw` + `.quack-wake.json` (`th=0.538`).
-        let legacy_rpw = WakewordRef::build_from_pcm_takes(
-            "hey_quack".into(),
-            &[&t1, &t2, &t3, &t4],
-            Some(0.538),
-            Some(0.398),
-            RPW_DEFAULT_MFCC_SIZE,
-        )
-        .unwrap();
-        let rpw_path = dir.join("hey_quack.rpw");
-        legacy_rpw.save_to_file(&rpw_path).unwrap();
-        let sidecar = QuackWakeSidecar {
-            version: 2,
-            id: "hey_quack".into(),
-            phrase: "Hey Quack".into(),
-            engine: WakeEngineKind::Rustpotter,
-            language_hint: Some("en".into()),
-            clusters: vec!["hey_quack.rpw".into()],
-            calibrated_threshold: 0.538,
-            calibrated_avg_threshold: 0.398,
-            created_unix: 1_700_000_000,
-        };
-        let sidecar_path = dir.join("hey_quack.quack-wake.json");
-        std::fs::write(
-            &sidecar_path,
-            serde_json::to_string_pretty(&sidecar).unwrap(),
-        )
-        .unwrap();
-
-        let meta = inspect_rustpotter_entry(&sidecar_path, true, false).unwrap();
-        let spec = WakeSlotSpec {
-            meta,
-            detector_cfg: DetectorConfig::default(),
-            sensitivity: WakeSensitivityLevel::Normal,
-        };
-        let mut group = RustpotterGroup::new(&[spec]).unwrap();
-        assert_eq!(group.slot_count(), 1);
-
-        // Replay the phrase and verify the emitted detection NEVER downgrades the legacy
-        // v2 `0.538` sidecar below `0.52` (in fact preserves `>= 0.538`).
-        let mut stream = vec![0i16; 16_000];
-        stream.extend_from_slice(&make_take(241.0, 922.0, 825));
-        stream.extend(std::iter::repeat_n(0i16, 24_000));
-        let mut at = 0u64;
-        let mut hit = None;
-        for chunk in stream.chunks(320) {
-            if let Some(d) = group.feed(chunk, at).unwrap() {
-                hit = Some(d);
-                break;
-            }
-            at += chunk.len() as u64;
-        }
-        let det = hit.expect("legacy v2 sidecar must detect without downgrading below 0.52");
-        assert!(
-            det.threshold >= 0.538 - 1e-4,
-            "legacy v2 sidecar (0.538) must NEVER auto-downgrade below 0.538/0.52 (got {:.3})",
-            det.threshold
-        );
-
-        // Also verify an under-calibrated v3 sidecar (`0.458`, which caused kitchen chatter FPs)
-        // is automatically hardened to `>= 0.52` on load.
-        let low_sidecar = QuackWakeSidecar {
-            version: crate::enroll::QUACK_WAKE_SIDECAR_VERSION,
-            id: "hey_quack".into(),
-            phrase: "Hey Quack".into(),
-            engine: WakeEngineKind::Rustpotter,
-            language_hint: Some("en".into()),
-            clusters: vec!["hey_quack.rpw".into()],
-            calibrated_threshold: 0.458,
-            calibrated_avg_threshold: 0.35,
-            created_unix: 1_700_000_000,
-        };
-        let low_rpw = WakewordRef::build_from_pcm_takes(
-            "hey_quack".into(),
-            &[&t1, &t2, &t3, &t4],
-            Some(0.458),
-            Some(0.35),
-            RPW_DEFAULT_MFCC_SIZE,
-        )
-        .unwrap();
-        low_rpw.save_to_file(&rpw_path).unwrap();
-        std::fs::write(
-            &sidecar_path,
-            serde_json::to_string_pretty(&low_sidecar).unwrap(),
-        )
-        .unwrap();
-        let low_meta = inspect_rustpotter_entry(&sidecar_path, true, false).unwrap();
-        assert_eq!(low_meta.language_hint, None, "hey_quack must be multilingual (language_hint=None)");
-        let mut low_group = RustpotterGroup::new(&[WakeSlotSpec {
-            meta: low_meta,
-            detector_cfg: DetectorConfig::default(),
-            sensitivity: WakeSensitivityLevel::Normal,
-        }])
-        .unwrap();
-        let mut low_at = 0u64;
-        let low_det = stream
-            .chunks(320)
-            .find_map(|c| {
-                let d = low_group.feed(c, low_at).unwrap();
-                low_at += c.len() as u64;
-                d
-            })
-            .expect("hardened v3 sidecar must still detect clean wake");
-        assert!(
-            low_det.threshold >= RPW_SPEECH_SAFE_THRESHOLD_FLOOR - 1e-4,
-            "under-calibrated 0.458 sidecar must be hardened to >= 0.52 (got {:.3})",
-            low_det.threshold
-        );
-
-        // Zero false positives on synthetic kitchen negative clip.
-        group.reset();
-        let neg = synthetic_kitchen_negative_pcm();
-        let mut neg_at = 0u64;
-        for chunk in neg.chunks(320) {
-            let fp = group.feed(chunk, neg_at).unwrap();
-            assert!(fp.is_none(), "false positive on negative clip: {fp:?}");
-            neg_at += chunk.len() as u64;
-        }
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    #[ignore = "manual release-mode timing benchmark"]
-    fn four_concurrent_hybrid_slots_measure_realtime_budget() {
-        use crate::enroll::{build_calibrated_cluster, save_enrolled_wakeword};
-        let alfred = fixture_root().join("fixtures/okay_alfred/okay_alfred.json");
-        let nabu = fixture_root().join("fixtures/okay_nabu/okay_nabu.json");
-        let dir = std::env::temp_dir().join(format!("quack-wake-bench-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-
-        // Build two four-take templates from synthetic sweeps.
-        let make_take = |f0: f32, f1: f32| -> Vec<i16> {
-            (0..12_800)
-                .map(|i| {
-                    let t = i as f32 / 16_000.0;
-                    let f = f0 + (f1 - f0) * (i as f32 / 12_800.0);
-                    let env = (std::f32::consts::PI * (i as f32 / 12_800.0)).sin().powf(0.4);
-                    (0.28 * env * (std::f32::consts::TAU * f * t).sin() * 32767.0) as i16
-                })
-                .collect()
-        };
-        let he_takes: Vec<Vec<i16>> = (0..4)
-            .map(|k| make_take(280.0 + k as f32 * 4.0, 880.0 + k as f32 * 6.0))
-            .collect();
-        let ru_takes: Vec<Vec<i16>> = (0..4)
-            .map(|k| make_take(420.0 + k as f32 * 5.0, 220.0 + k as f32 * 3.0))
-            .collect();
-        let he_slices: Vec<&[i16]> = he_takes.iter().map(Vec::as_slice).collect();
-        let ru_slices: Vec<&[i16]> = ru_takes.iter().map(Vec::as_slice).collect();
-        let (rpw_he, _, _, _) = build_calibrated_cluster("quack_he", &he_slices).unwrap();
-        let (rpw_ru, _, _, _) = build_calibrated_cluster("quack_ru", &ru_slices).unwrap();
-        let meta_he = save_enrolled_wakeword(
-            &dir,
-            "quack_he",
-            "היי קוואק",
-            Some("he".into()),
-            &rpw_he,
-            false,
-            1_700_000_000,
-        )
-        .unwrap();
-        let meta_ru = save_enrolled_wakeword(
-            &dir,
-            "quack_ru",
-            "Привет Квак",
-            Some("ru".into()),
-            &rpw_ru,
-            false,
-            1_700_000_000,
-        )
-        .unwrap();
-
-        let mww_slot = |p: &Path| WakeSlotSpec {
-            meta: inspect_mww_manifest(p, true).unwrap(),
-            detector_cfg: DetectorConfig::default(),
-            sensitivity: WakeSensitivityLevel::Normal,
-        };
-        let rpw_slot = |meta: WakeModelMeta| WakeSlotSpec {
-            meta,
-            detector_cfg: DetectorConfig::default(),
-            sensitivity: WakeSensitivityLevel::Normal,
-        };
-
-        // Ten seconds per workload: near silence and a synthetic speech-band signal.
-        let quiet_frame = vec![8i16; 320];
-        let speech_frames: Vec<Vec<i16>> = (0..500)
-            .map(|fi| {
-                (0..320)
-                    .map(|i| {
-                        let t = (fi * 320 + i) as f32 / 16_000.0;
-                        let s = 0.18 * (std::f32::consts::TAU * 220.0 * t).sin()
-                            + 0.14 * (std::f32::consts::TAU * 710.0 * t).sin()
-                            + 0.08 * (std::f32::consts::TAU * 1650.0 * t).sin();
-                        (s * 32767.0) as i16
-                    })
-                    .collect()
-            })
-            .collect();
-
-        let bench = |slots: &[WakeSlotSpec], frames: &[Vec<i16>]| -> f64 {
-            let mut mgr = WakeManager::from_slots(slots, Duration::from_secs(2)).unwrap();
-            assert_eq!(mgr.active_count(), slots.len());
-            let t0 = std::time::Instant::now();
-            for f in frames {
-                let _ = mgr.feed(f).unwrap();
-            }
-            // Elapsed processing time as a percentage of the input audio duration.
-            t0.elapsed().as_secs_f64() / 10.0 * 100.0
-        };
-        let quiet_frames: Vec<Vec<i16>> = vec![quiet_frame; 500];
-
-        let pct_1mww_quiet = bench(&[mww_slot(&alfred)], &quiet_frames);
-        let pct_2mww_quiet = bench(&[mww_slot(&alfred), mww_slot(&nabu)], &quiet_frames);
-        let hybrid4 = [
-            mww_slot(&alfred),
-            mww_slot(&nabu),
-            rpw_slot(meta_he),
-            rpw_slot(meta_ru),
-        ];
-        let pct_4hybrid_quiet = bench(&hybrid4, &quiet_frames);
-        let pct_4hybrid_speech = bench(&hybrid4, &speech_frames);
-
-        eprintln!(
-            "10s wake benchmark (elapsed/audio time): 1xMWW={pct_1mww_quiet:.2}%, \
-             2xMWW(shared)={pct_2mww_quiet:.2}%, \
-             4xHybrid(2xMWW+2xRPW quiet)={pct_4hybrid_quiet:.2}%, \
-             4xHybrid(2xMWW+2xRPW speech-band tones)={pct_4hybrid_speech:.2}%"
-        );
-        assert!(
-            pct_4hybrid_quiet < 100.0 && pct_4hybrid_speech < 100.0,
-            "4-slot hybrid exceeded real-time: quiet={pct_4hybrid_quiet:.2}%, speech={pct_4hybrid_speech:.2}%"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn builtin_hey_quack_and_snooze_mww_models_load_within_arena_and_pass_eval() {
+    fn builtin_stop_and_snooze_mww_models_load_within_arena_and_pass_eval() {
         use crate::enroll::synthetic_kitchen_negative_pcm;
 
         let root = fixture_root();
-        let hey_quack_manifest = root.join("../../wakewords/hey_quack.json");
+        let stop_manifest = root.join("../../wakewords/en/stop.json");
         let snooze_manifest = root.join("../../wakewords/quickphrases/snooze.json");
         assert!(
-            hey_quack_manifest.is_file(),
-            "missing built-in hey_quack manifest: {}",
-            hey_quack_manifest.display()
+            stop_manifest.is_file(),
+            "missing built-in stop manifest: {}",
+            stop_manifest.display()
         );
         assert!(
             snooze_manifest.is_file(),
@@ -1617,12 +1020,12 @@ mod tests {
             snooze_manifest.display()
         );
 
-        let hq_model = Model::load(&hey_quack_manifest).expect("load hey_quack.tflite");
+        let stop_model = Model::load(&stop_manifest).expect("load stop.tflite");
         let sn_model = Model::load(&snooze_manifest).expect("load snooze.tflite");
         assert!(
-            hq_model.bytes.len() <= 61_440,
-            "hey_quack.tflite exceeds 60 KiB: {} B",
-            hq_model.bytes.len()
+            stop_model.bytes.len() <= 61_440,
+            "stop.tflite exceeds 60 KiB: {} B",
+            stop_model.bytes.len()
         );
         assert!(
             sn_model.bytes.len() <= 61_440,
@@ -1630,15 +1033,14 @@ mod tests {
             sn_model.bytes.len()
         );
 
-        let hq_meta = inspect_mww_manifest(&hey_quack_manifest, true).expect("inspect hey_quack");
+        let stop_meta = inspect_mww_manifest(&stop_manifest, true).expect("inspect stop");
         let sn_meta = inspect_mww_manifest(&snooze_manifest, true).expect("inspect snooze");
-        assert_eq!(hq_meta.id, "hey_quack");
-        assert_eq!(hq_meta.language_hint, None, "hey_quack must be multilingual (language_hint=None)");
+        assert_eq!(stop_meta.id, "stop");
         assert_eq!(sn_meta.id, "snooze");
 
         let specs = vec![
             WakeSlotSpec {
-                meta: hq_meta.clone(),
+                meta: stop_meta.clone(),
                 detector_cfg: DetectorConfig::default(),
                 sensitivity: WakeSensitivityLevel::Normal,
             },
@@ -1694,10 +1096,10 @@ mod tests {
         }
 
         // Optional full held-out multi-accent + multi-minute negative suite via QUACK_MWW_EVAL_DIR
-        // (contains `heldout_eval_hey_quack/{positives,negatives}` and `heldout_eval_snooze/...`).
+        // (contains `heldout_eval_snooze/{positives,negatives}`).
         if let Ok(eval_root) = std::env::var("QUACK_MWW_EVAL_DIR") {
             let eval_base = PathBuf::from(eval_root);
-            for (target, meta) in [("hey_quack", hq_meta), ("snooze", sn_meta)] {
+            for (target, meta) in [("snooze", sn_meta)] {
                 let target_dir = eval_base.join(format!("heldout_eval_{target}"));
                 let pos_dir = target_dir.join("positives");
                 let neg_dir = target_dir.join("negatives");
@@ -1798,7 +1200,7 @@ mod tests {
     }
 
     #[test]
-    fn builtin_hey_quack_and_snooze_zero_fa_on_agc2_room_torture() {
+    fn builtin_snooze_zero_fa_on_agc2_room_torture() {
         // Deterministic PRNG (xorshift64*) for reproducible AGC2-pumped room torture streams.
         struct Rng(u64);
         impl Rng {
@@ -2013,25 +1415,16 @@ mod tests {
             ("speech_fixtures_agc2", apply_calibrated_agc2(&s6)),
         ];
 
-        let hq_meta =
-            inspect_mww_manifest(&root.join("../../wakewords/hey_quack.json"), true).unwrap();
         let sn_meta = inspect_mww_manifest(
             &root.join("../../wakewords/quickphrases/snooze.json"),
             true,
         )
         .unwrap();
-        let mut group = MicroWakeWordGroup::new(&[
-            WakeSlotSpec {
-                meta: hq_meta,
-                detector_cfg: DetectorConfig::default(),
-                sensitivity: WakeSensitivityLevel::Normal,
-            },
-            WakeSlotSpec {
-                meta: sn_meta,
-                detector_cfg: DetectorConfig::default(),
-                sensitivity: WakeSensitivityLevel::Normal,
-            },
-        ])
+        let mut group = MicroWakeWordGroup::new(&[WakeSlotSpec {
+            meta: sn_meta,
+            detector_cfg: DetectorConfig::default(),
+            sensitivity: WakeSensitivityLevel::Normal,
+        }])
         .unwrap();
 
         let mut fa_by_id: BTreeMap<String, usize> = BTreeMap::new();
@@ -2069,7 +1462,7 @@ mod tests {
                  cutoff={cut:.2}, window={win}, margin={:+.3}",
                 cut - pk
             );
-            let min_cut = if id == "hey_quack" { 0.82 } else { 0.88 };
+            let min_cut = 0.88;
             assert!(
                 *win >= 6,
                 "[{id}] sliding_window_size={win} < 6 (too short against room transients)"

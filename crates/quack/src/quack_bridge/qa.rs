@@ -1985,7 +1985,6 @@ impl QuackUiDriver {
                         &character_dir,
                     )?;
                     let meta = wakeword::inspect_mww_manifest(&manifest_path, true)
-                        .or_else(|| wakeword::inspect_rustpotter_entry(&manifest_path, false, true))
                         .ok_or_else(|| {
                             format!(
                                 "invalid wake word manifest at {}",

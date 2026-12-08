@@ -1,58 +1,47 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
+// SPDX-FileCopyrightText: 2026 Guy Dahan
 
 //! Pluggable, multi-engine, multi-language wake-word detection for Project Quack.
 //!
-//! Combines streaming `microWakeWord v2` (TensorFlow Lite Micro with a shared `MwwFrontend`)
-//! and lean, zero-allocation `Rustpotter` (`.rpw` v3/v2 CBOR MFCC+DTW with multi-speaker clusters
-//! and on-device guided enrollment) behind pluggable traits (`WakeEngine`, `WakeDetectorGroup`,
-//! `WakeManager`), supporting up to [`MAX_ACTIVE_WAKE_WORDS`] (4) simultaneous wake words.
+//! Combines multilingual `WhisperWake` (`tiny-encoder.int8.onnx` + `.qwake` probes with online
+//! household MAP adaptation and on-device guided enrollment) for primary wake words and streaming
+//! `microWakeWord v2` (TensorFlow Lite Micro with a shared `MwwFrontend`) strictly for offline
+//! stopwords and quick-phrases (`stop`, `basta`, `snooze`), behind pluggable traits
+//! (`WakeEngine`, `WakeDetectorGroup`, `WakeManager`).
 
 mod cpu;
-pub mod ctc_kws;
 mod detector;
 pub mod engine;
 pub mod enroll;
 pub mod fbank;
 mod ffi;
-pub mod g2p;
 mod manifest;
-pub mod open_vocab;
-pub mod rustpotter_ref;
+pub mod ort_ffi;
 pub mod wav;
 pub mod whisper_wake;
 mod window;
-pub mod zipa_ffi;
 
-pub use ctc_kws::{CompiledPhrase, CtcScoreResult, PhoneSlot};
 pub use detector::{Detection, Detector, DetectorConfig, Stats};
 pub use engine::{
-    MAX_ACTIVE_WAKE_WORDS, MicroWakeWordEngine, MicroWakeWordGroup, RustpotterEngine,
-    RustpotterGroup, WakeDetection, WakeDetectorGroup, WakeEngine, WakeEngineKind, WakeFeedback,
-    WakeManager, WakeModelMeta, WakeSensitivityLevel, WakeSlotSpec, inspect_mww_manifest,
-};
-pub use g2p::{
-    MAX_CUSTOM_WAKE_PHRASES, calibrated_threshold, compile_phrase, custom_phrase_id,
-    normalize_custom_phrases,
-};
-pub use open_vocab::{OpenVocabEngine, OpenVocabGroup, ZipaSyncEvaluator, find_zipa_model};
-pub use whisper_wake::{
-    AdaptationOutcome, NegativeEmbeddingBank, WhisperMelExtractor, WhisperPhraseProbe,
-    WhisperWakeEngine, WhisperWakeGroup, WhisperWakePack, WhisperWakeSyncEvaluator,
-    adapt_probe_online, extract_pyramid_windows, find_whisper_wake_pack, solve_map_logreg,
+    MAX_ACTIVE_WAKE_WORDS, MicroWakeWordEngine, MicroWakeWordGroup, WakeAdaptationStats,
+    WakeDetection, WakeDetectorGroup, WakeEngine, WakeEngineKind, WakeFeedback, WakeManager,
+    WakeModelMeta, WakeSensitivityLevel, WakeSlotSpec, inspect_mww_manifest,
 };
 pub use enroll::{
-    ENROLL_TAKES_REQUIRED, EnrollRejectReason, MAX_VOICE_CLUSTERS, QUACK_WAKE_SIDECAR_VERSION,
-    QuackWakeSidecar, ValidatedTake, WakeEnrollPreset, build_calibrated_cluster,
-    delete_user_wakeword, estimate_ambient_floor_dbfs, inspect_rustpotter_entry,
-    localized_quack_presets, preset_for_language, rustpotter_sidecar_version, sanitize_wake_id,
-    save_enrolled_wakeword, synthetic_kitchen_negative_pcm, trim_and_validate_take,
+    ENROLL_TAKES_REQUIRED, EnrollRejectReason, MAX_VOICE_CLUSTERS, ValidatedTake,
+    WakeEnrollPreset, compile_enrolled_qwake, compile_probe_from_embeddings, delete_user_wakeword,
+    estimate_ambient_floor_dbfs, inspect_qwake_entry, localized_quack_presets, preset_for_language,
+    sanitize_wake_id, save_enrolled_qwake, synthetic_kitchen_negative_pcm, trim_and_validate_take,
+    write_qwake,
 };
 pub use manifest::{Manifest, Micro, Model};
-pub use rustpotter_ref::{
-    RPW_DEFAULT_MFCC_SIZE, RPW_SPEECH_SAFE_AVG_THRESHOLD_FLOOR, RPW_SPEECH_SAFE_THRESHOLD_FLOOR,
-    RustpotterSpotterConfig, ScoreMode, SpotterNearMiss, VadMode, WakewordRef,
-    calibrate_cluster_thresholds, leave_one_out_positive_scores,
+pub use ort_ffi::OrtSession;
+pub use whisper_wake::{
+    ADAPT_NEG_BANK_MAX_RISE, ADAPT_NEG_BANK_MIN_MARGIN, AdaptationOutcome, NegativeEmbeddingBank,
+    WhisperMelExtractor, WhisperPhraseProbe, WhisperWakeEngine, WhisperWakeGroup, WhisperWakePack,
+    WhisperWakeSyncEvaluator, adapt_probe_online, custom_phrase_id, extract_pyramid_windows,
+    find_whisper_wake_pack, solve_map_logreg,
 };
 
 /// The only sample rate the front end takes.
@@ -75,12 +64,11 @@ pub enum Error {
 }
 
 /// Allowlist helper mapping built-in wake/stop IDs to themselves while redacting custom
-/// user-enrolled or open-vocab phrase IDs to `"custom_phrase"` for zero-PII logs.
+/// user-enrolled phrase IDs to `"custom_phrase"` for zero-PII logs.
 pub fn redacted_wake_id(id: &str) -> &'static str {
     match id.trim().to_ascii_lowercase().as_str() {
         "hey_quack" => "hey_quack",
         "okay_alfred" => "okay_alfred",
-        "stop_alfred" => "stop_alfred",
         "snooze" => "snooze",
         "stop" => "stop",
         "basta" => "basta",
@@ -138,8 +126,6 @@ mod tests {
         send::<Detector>();
         send::<WakeManager>();
         send::<MicroWakeWordGroup>();
-        send::<RustpotterGroup>();
-        send::<OpenVocabGroup>();
         send::<WhisperWakeGroup>();
     }
 
@@ -148,7 +134,6 @@ mod tests {
         for builtin in [
             "hey_quack",
             "okay_alfred",
-            "stop_alfred",
             "snooze",
             "stop",
             "basta",

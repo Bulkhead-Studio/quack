@@ -2,15 +2,16 @@
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 
-//! Off-UI-thread guided 3-step on-device wake-word enrollment worker (`Rustpotter` `.rpw`).
+//! Off-UI-thread guided 3-step on-device wake-word enrollment worker (`WhisperWake` `.qwake`).
 //!
 //! Consumes 20 ms 16 kHz `CaptureFrame`s forwarded by `wake_thread` while `MicMode::Enroll` is
 //! active, drives automatic hands-free utterance capture (ambient noise calibration → onset/offset
-//! detection → quality gates → multi-speaker cluster compilation → live Step 3 verification), and
-//! persists atomic `.rpw` + `.quack-wake.json` files into `<state_dir>/wakewords/`.
+//! detection → quality gates → WhisperWake `.qwake` MAP probe compilation → live Step 3 testing
+//! via [`wakeword::WhisperWakeGroup`]), and persists atomic `<id>.qwake` files into
+//! `<state_dir>/wakewords/`.
 //!
 //! Privacy invariant: raw PCM take buffers stay in memory only during active capture and are
-//! zeroed immediately after MFCC cluster compilation or cancellation (never written to disk).
+//! zeroed immediately after Whisper embedding extraction or cancellation (never written to disk).
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -22,14 +23,15 @@ use std::time::{Duration, Instant};
 use audio::CaptureFrame;
 use quack_agent::state::WakeEnrollSnapshot;
 use wakeword::{
-    MAX_VOICE_CLUSTERS, RustpotterGroup, WakeDetectorGroup, WakeEnrollPreset, WakeModelMeta,
-    WakeSensitivityLevel, WakewordRef, build_calibrated_cluster, estimate_ambient_floor_dbfs,
-    localized_quack_presets, sanitize_wake_id, save_enrolled_wakeword, trim_and_validate_take,
+    MAX_VOICE_CLUSTERS, WakeDetectorGroup, WakeEnrollPreset, WakeModelMeta, WakeSensitivityLevel,
+    WhisperPhraseProbe, WhisperWakeGroup, WhisperWakePack, compile_enrolled_qwake,
+    estimate_ambient_floor_dbfs, find_whisper_wake_pack, localized_quack_presets, sanitize_wake_id,
+    save_enrolled_qwake, trim_and_validate_take,
 };
 
 use crate::core::{MicControl, MicMode};
 
-/// Number of clean takes captured per speaker voice cluster.
+/// Number of clean takes captured per speaker enrollment pass.
 pub const TAKES_PER_CLUSTER: usize = 4;
 /// Number of 20 ms frames used for initial ambient noise floor estimation (500 ms).
 const CALIBRATION_FRAMES: usize = 25;
@@ -41,6 +43,8 @@ const ONSET_CONSECUTIVE_FRAMES: usize = 2;
 const OFFSET_SILENCE_FRAMES: usize = 21;
 /// Maximum raw capture length for a single take (160 × 20 ms = 3.2 s).
 const MAX_CAPTURE_FRAMES: usize = 160;
+/// Trailing speech-active hangover frames during live Step 3 testing (12 × 20 ms = 240 ms).
+const TEST_SPEECH_HANGOVER_FRAMES: usize = 12;
 /// Number of visual level-meter bars exposed to the Slint enrollment overlay.
 const ENROLL_WAVE_BARS: usize = 16;
 
@@ -174,6 +178,75 @@ impl WorkerPhase {
 /// Callback invoked after a newly recorded wake word is atomically saved to disk.
 pub type OnSavedCallback = Arc<dyn Fn(String, String) + Send + Sync>;
 
+trait EnrollProbeBackend: Send {
+    fn compile(
+        &self,
+        id: &str,
+        phrase: &str,
+        language_hint: Option<String>,
+        takes: &[&[i16]],
+        existing_probe: Option<&WhisperPhraseProbe>,
+    ) -> Result<(WhisperPhraseProbe, PathBuf, f32, f32), String>;
+
+    fn build_tester(
+        &self,
+        probe: &WhisperPhraseProbe,
+        encoder_path: &PathBuf,
+    ) -> Result<Box<dyn WakeDetectorGroup>, String>;
+}
+
+struct WhisperEnrollBackend {
+    wakewords_dir: PathBuf,
+    whisper_pack: Arc<Mutex<Option<WhisperWakePack>>>,
+}
+
+impl WhisperEnrollBackend {
+    fn resolve_pack(&self) -> Result<WhisperWakePack, String> {
+        if let Some(pack) = self.whisper_pack.lock().unwrap().clone() {
+            return Ok(pack);
+        }
+        let state_dir = self.wakewords_dir.parent();
+        if let Some(pack) = find_whisper_wake_pack(state_dir, None) {
+            *self.whisper_pack.lock().unwrap() = Some(pack.clone());
+            return Ok(pack);
+        }
+        Err("WhisperWake pack is not installed on this device".into())
+    }
+}
+
+impl EnrollProbeBackend for WhisperEnrollBackend {
+    fn compile(
+        &self,
+        id: &str,
+        phrase: &str,
+        language_hint: Option<String>,
+        takes: &[&[i16]],
+        existing_probe: Option<&WhisperPhraseProbe>,
+    ) -> Result<(WhisperPhraseProbe, PathBuf, f32, f32), String> {
+        let pack = self.resolve_pack()?;
+        let (probe, pos_med, neg_ceil) =
+            compile_enrolled_qwake(id, phrase, language_hint, takes, &pack, existing_probe)?;
+        Ok((probe, pack.encoder_path, pos_med, neg_ceil))
+    }
+
+    fn build_tester(
+        &self,
+        probe: &WhisperPhraseProbe,
+        encoder_path: &PathBuf,
+    ) -> Result<Box<dyn WakeDetectorGroup>, String> {
+        let pack = self.resolve_pack().ok();
+        let neg_bank_path = pack.and_then(|p| p.neg_bank_path);
+        let group = WhisperWakeGroup::from_in_memory(
+            encoder_path.clone(),
+            vec![probe.clone()],
+            neg_bank_path,
+            WakeSensitivityLevel::Normal,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(Box::new(group))
+    }
+}
+
 /// Thread-safe handle owned by `QuackApplianceController` to drive on-device enrollment.
 pub struct WakeEnrollController {
     cmd_tx: Sender<EnrollCommand>,
@@ -190,6 +263,38 @@ impl WakeEnrollController {
         ui_dirty: Arc<std::sync::atomic::AtomicBool>,
         on_saved: OnSavedCallback,
     ) -> Self {
+        let pack = Arc::new(Mutex::new(find_whisper_wake_pack(
+            wakewords_dir.parent(),
+            None,
+        )));
+        Self::spawn_with_pack(wakewords_dir, pack, mic, frames_rx, ui_dirty, on_saved)
+    }
+
+    /// Spawns the background enrollment worker sharing the controller's discovered
+    /// [`WhisperWakePack`] handle.
+    pub fn spawn_with_pack(
+        wakewords_dir: PathBuf,
+        whisper_pack: Arc<Mutex<Option<WhisperWakePack>>>,
+        mic: Arc<MicControl>,
+        frames_rx: Receiver<CaptureFrame>,
+        ui_dirty: Arc<std::sync::atomic::AtomicBool>,
+        on_saved: OnSavedCallback,
+    ) -> Self {
+        let backend = Box::new(WhisperEnrollBackend {
+            wakewords_dir: wakewords_dir.clone(),
+            whisper_pack,
+        });
+        Self::spawn_with_backend(wakewords_dir, backend, mic, frames_rx, ui_dirty, on_saved)
+    }
+
+    fn spawn_with_backend(
+        wakewords_dir: PathBuf,
+        backend: Box<dyn EnrollProbeBackend>,
+        mic: Arc<MicControl>,
+        frames_rx: Receiver<CaptureFrame>,
+        ui_dirty: Arc<std::sync::atomic::AtomicBool>,
+        on_saved: OnSavedCallback,
+    ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let snapshot = Arc::new(Mutex::new(WakeEnrollUiSnapshot::default()));
         let snap_bg = Arc::clone(&snapshot);
@@ -198,6 +303,7 @@ impl WakeEnrollController {
             .spawn(move || {
                 let mut runner = EnrollWorker {
                     wakewords_dir,
+                    backend,
                     mic,
                     ui_dirty,
                     on_saved,
@@ -218,9 +324,11 @@ impl WakeEnrollController {
                     capture_frames: 0,
                     silence_streak: 0,
                     cluster_takes: Vec::new(),
-                    compiled_clusters: Vec::new(),
-                    existing_cluster_count: 0,
+                    compiled_probe: None,
+                    compiled_encoder_path: None,
+                    voice_count: 0,
                     live_tester: None,
+                    test_speech_hangover: 0,
                     test_hits: 0,
                     last_hit_at: None,
                     feedback: String::new(),
@@ -305,6 +413,7 @@ impl Drop for WakeEnrollController {
 
 struct EnrollWorker {
     wakewords_dir: PathBuf,
+    backend: Box<dyn EnrollProbeBackend>,
     mic: Arc<MicControl>,
     ui_dirty: Arc<std::sync::atomic::AtomicBool>,
     on_saved: OnSavedCallback,
@@ -325,9 +434,11 @@ struct EnrollWorker {
     capture_frames: usize,
     silence_streak: usize,
     cluster_takes: Vec<Vec<i16>>,
-    compiled_clusters: Vec<WakewordRef>,
-    existing_cluster_count: usize,
-    live_tester: Option<RustpotterGroup>,
+    compiled_probe: Option<WhisperPhraseProbe>,
+    compiled_encoder_path: Option<PathBuf>,
+    voice_count: usize,
+    live_tester: Option<Box<dyn WakeDetectorGroup>>,
+    test_speech_hangover: usize,
     test_hits: usize,
     last_hit_at: Option<Instant>,
     feedback: String,
@@ -338,7 +449,6 @@ struct EnrollWorker {
 impl EnrollWorker {
     fn run(&mut self, cmd_rx: Receiver<EnrollCommand>, frames_rx: Receiver<CaptureFrame>) {
         loop {
-            // Drain all pending control commands first so UI taps feel instant.
             while let Ok(cmd) = cmd_rx.try_recv() {
                 if matches!(cmd, EnrollCommand::Shutdown) {
                     self.reset_to_idle();
@@ -347,10 +457,10 @@ impl EnrollWorker {
                 self.handle_command(cmd);
             }
 
-            if self.phase == WorkerPhase::Idle || self.phase == WorkerPhase::ChoosePreset
+            if self.phase == WorkerPhase::Idle
+                || self.phase == WorkerPhase::ChoosePreset
                 || self.phase == WorkerPhase::Error
             {
-                // Drain any stale frames quietly without blocking commands.
                 while frames_rx.try_recv().is_ok() {}
                 match cmd_rx.recv_timeout(Duration::from_millis(25)) {
                     Ok(EnrollCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
@@ -363,14 +473,18 @@ impl EnrollWorker {
                 continue;
             }
 
-            // Active audio phase (Calibrating / Waiting / Capturing / Testing): wait up to 25 ms for a frame.
             match frames_rx.recv_timeout(Duration::from_millis(25)) {
                 Ok(frame) => {
                     self.process_frame(frame);
                 }
                 Err(RecvTimeoutError::Timeout) => {
-                    // Refresh heard_flash expiry cleanly even during silence.
-                    if self.last_hit_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(1500)) {
+                    if self.phase == WorkerPhase::Testing {
+                        self.poll_tester_async();
+                    }
+                    if self
+                        .last_hit_at
+                        .is_some_and(|t| t.elapsed() >= Duration::from_millis(1500))
+                    {
                         self.last_hit_at = None;
                         self.publish_snapshot();
                     }
@@ -383,6 +497,31 @@ impl EnrollWorker {
         }
     }
 
+    fn poll_tester_async(&mut self) {
+        if let Some(tester) = &mut self.live_tester
+            && let Ok(Some(hit)) = tester.feed(&[], 0)
+        {
+            self.record_test_hit(hit.score);
+            self.publish_snapshot();
+        }
+    }
+
+    fn record_test_hit(&mut self, score: f32) {
+        self.test_hits += 1;
+        self.last_hit_at = Some(Instant::now());
+        self.feedback = "Heard it!".into();
+        self.feedback_is_error = false;
+        log::info!(
+            event = "wake_enroll_test_hit",
+            id = wakeword::redacted_wake_id(&self.effective_id()),
+            score = score as f64,
+            hits = self.test_hits as u64;
+            "enrollment test hit #{} (score {:.3})",
+            self.test_hits,
+            score
+        );
+    }
+
     fn handle_command(&mut self, cmd: EnrollCommand) {
         match cmd {
             EnrollCommand::Open {
@@ -392,9 +531,11 @@ impl EnrollWorker {
                 add_voice_target,
             } => {
                 self.zero_and_clear_buffers();
-                self.compiled_clusters.clear();
-                self.existing_cluster_count = 0;
+                self.compiled_probe = None;
+                self.compiled_encoder_path = None;
+                self.voice_count = 0;
                 self.live_tester = None;
+                self.test_speech_hangover = 0;
                 self.test_hits = 0;
                 self.last_hit_at = None;
                 self.feedback.clear();
@@ -404,19 +545,17 @@ impl EnrollWorker {
                 self.custom_selected = false;
 
                 if let Some(target) = add_voice_target {
-                    // Adding a 2nd/3rd speaker voice to an existing recorded wake word.
-                    let paths = if target.cluster_paths.is_empty() {
-                        vec![target.path.clone()]
-                    } else {
-                        target.cluster_paths.clone()
-                    };
-                    for p in &paths {
-                        if let Ok(rpw) = WakewordRef::load_from_file(p) {
-                            self.compiled_clusters.push(rpw);
-                        }
+                    let probe_path = target
+                        .cluster_paths
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| self.wakewords_dir.join(format!("{}.qwake", target.id)));
+                    if let Ok(existing) = WhisperPhraseProbe::load(&probe_path) {
+                        self.compiled_probe = Some(existing);
+                        self.compiled_encoder_path = Some(target.path.clone());
+                        self.voice_count = usize::from(target.voice_clusters.max(1));
                     }
-                    self.existing_cluster_count = self.compiled_clusters.len();
-                    if self.compiled_clusters.len() >= MAX_VOICE_CLUSTERS {
+                    if self.voice_count >= MAX_VOICE_CLUSTERS {
                         self.feedback = format!(
                             "Already has {MAX_VOICE_CLUSTERS} voices — re-record to replace"
                         );
@@ -457,7 +596,6 @@ impl EnrollWorker {
                             });
                         self.language_label = language_display_name(&self.language_code).into();
                     }
-                    // If caller explicitly passed a phrase (e.g., via voice/MCP), jump right into recording!
                     self.begin_recording_cluster();
                 } else {
                     self.apply_preset(0);
@@ -498,25 +636,26 @@ impl EnrollWorker {
                 }
             }
             EnrollCommand::AddAnotherVoice => {
-                if self.phase == WorkerPhase::Testing
-                    && self.compiled_clusters.len() < MAX_VOICE_CLUSTERS
-                {
+                if self.phase == WorkerPhase::Testing && self.voice_count < MAX_VOICE_CLUSTERS {
                     self.live_tester = None;
+                    self.test_speech_hangover = 0;
                     self.begin_recording_cluster();
                 }
             }
             EnrollCommand::ReRecord => {
                 if self.phase != WorkerPhase::Idle {
-                    self.compiled_clusters.clear();
-                    self.existing_cluster_count = 0;
+                    self.compiled_probe = None;
+                    self.compiled_encoder_path = None;
+                    self.voice_count = 0;
                     self.live_tester = None;
+                    self.test_speech_hangover = 0;
                     self.test_hits = 0;
                     self.last_hit_at = None;
                     self.begin_recording_cluster();
                 }
             }
             EnrollCommand::Save => {
-                if self.phase == WorkerPhase::Testing && !self.compiled_clusters.is_empty() {
+                if self.phase == WorkerPhase::Testing && self.compiled_probe.is_some() {
                     self.save_and_finish();
                 }
             }
@@ -617,24 +756,19 @@ impl EnrollWorker {
                 }
             }
             WorkerPhase::Testing => {
+                let speech_gate_db = (self.ambient_floor_dbfs + 6.0).max(-42.0);
+                if frame.level.rms_dbfs.is_finite() && frame.level.rms_dbfs >= speech_gate_db {
+                    self.test_speech_hangover = TEST_SPEECH_HANGOVER_FRAMES;
+                } else {
+                    self.test_speech_hangover = self.test_speech_hangover.saturating_sub(1);
+                }
+                let speech_active = self.test_speech_hangover > 0;
                 if let Some(tester) = &mut self.live_tester {
+                    tester.set_speech_active(speech_active);
                     let at_samples = frame.index.saturating_mul(audio::FRAME_SAMPLES as u64);
                     match tester.feed(&frame.samples, at_samples) {
                         Ok(Some(hit)) => {
-                            self.test_hits += 1;
-                            self.last_hit_at = Some(Instant::now());
-                            self.feedback = "Heard it!".into();
-                            self.feedback_is_error = false;
-                            log::info!(
-                                event = "wake_enroll_test_hit",
-                                phrase = self.phrase.as_str(),
-                                score = hit.score as f64,
-                                hits = self.test_hits as u64;
-                                "enrollment test hit #{}: \"{}\" (score {:.3})",
-                                self.test_hits,
-                                self.phrase,
-                                hit.score
-                            );
+                            self.record_test_hit(hit.score);
                         }
                         Ok(None) => {}
                         Err(e) => {
@@ -661,7 +795,7 @@ impl EnrollWorker {
                 self.cluster_takes.push(validated.pcm);
                 let done = self.cluster_takes.len();
                 if done >= TAKES_PER_CLUSTER {
-                    self.compile_cluster_and_enter_testing();
+                    self.compile_probe_and_enter_testing();
                 } else {
                     self.phase = WorkerPhase::WaitingForSpeech;
                     self.feedback = match done {
@@ -682,10 +816,17 @@ impl EnrollWorker {
         }
     }
 
-    fn compile_cluster_and_enter_testing(&mut self) {
+    fn compile_probe_and_enter_testing(&mut self) {
         let id = self.effective_id();
+        let lang_opt = (!self.language_code.trim().is_empty()).then(|| self.language_code.clone());
         let slices: Vec<&[i16]> = self.cluster_takes.iter().map(|v| v.as_slice()).collect();
-        let built = build_calibrated_cluster(&id, &slices);
+        let built = self.backend.compile(
+            &id,
+            &self.phrase,
+            lang_opt,
+            &slices,
+            self.compiled_probe.as_ref(),
+        );
         // Zero raw PCM immediately (privacy invariant).
         for take in &mut self.cluster_takes {
             zero_i16(take);
@@ -693,31 +834,26 @@ impl EnrollWorker {
         self.cluster_takes.clear();
 
         match built {
-            Ok((rpw, threshold, pos_med, neg_max)) => {
+            Ok((probe, encoder_path, pos_med, neg_max)) => {
+                let next_voice = (self.voice_count + 1).min(MAX_VOICE_CLUSTERS);
                 log::info!(
-                    event = "wake_enroll_cluster_built",
-                    id = id.as_str(),
-                    cluster = (self.compiled_clusters.len() + 1) as u64,
-                    threshold = threshold as f64,
+                    event = "wake_enroll_qwake_built",
+                    id = wakeword::redacted_wake_id(&id),
+                    voices = next_voice as u64,
+                    threshold = probe.threshold as f64,
                     pos_med = pos_med as f64,
                     neg_max = neg_max as f64;
-                    "enrollment cluster {} compiled for {}: threshold={threshold:.3} (pos={pos_med:.3}, neg={neg_max:.3})",
-                    self.compiled_clusters.len() + 1,
-                    id
+                    "WhisperWake .qwake compiled for {} (voices={next_voice}, thr={:.3}, pos={pos_med:.3}, neg={neg_max:.3})",
+                    wakeword::redacted_wake_id(&id),
+                    probe.threshold
                 );
-                self.compiled_clusters.push(rpw);
-
-                let lang_opt = (!self.language_code.trim().is_empty())
-                    .then(|| self.language_code.clone());
-                match RustpotterGroup::from_in_memory(
-                    id.clone(),
-                    self.phrase.clone(),
-                    lang_opt,
-                    self.compiled_clusters.clone(),
-                    WakeSensitivityLevel::Normal,
-                ) {
+                match self.backend.build_tester(&probe, &encoder_path) {
                     Ok(tester) => {
+                        self.compiled_probe = Some(probe);
+                        self.compiled_encoder_path = Some(encoder_path);
+                        self.voice_count = next_voice;
                         self.live_tester = Some(tester);
+                        self.test_speech_hangover = 0;
                         self.test_hits = 0;
                         self.last_hit_at = None;
                         self.phase = WorkerPhase::Testing;
@@ -745,55 +881,34 @@ impl EnrollWorker {
     }
 
     fn save_and_finish(&mut self) {
-        let id = self.effective_id();
-        let phrase = self.phrase.clone();
-        let lang = (!self.language_code.trim().is_empty()).then(|| self.language_code.clone());
-        let now_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        let new_slice = if self.existing_cluster_count < self.compiled_clusters.len() {
-            &self.compiled_clusters[self.existing_cluster_count..]
-        } else {
-            &self.compiled_clusters[..]
+        let Some(ref probe) = self.compiled_probe else {
+            return;
         };
-        let mut last_meta: Option<WakeModelMeta> = None;
-        for (idx, cluster) in new_slice.iter().enumerate() {
-            let append = self.existing_cluster_count > 0 || idx > 0;
-            match save_enrolled_wakeword(
-                &self.wakewords_dir,
-                &id,
-                &phrase,
-                lang.clone(),
-                cluster,
-                append,
-                now_unix,
-            ) {
-                Ok(saved_meta) => last_meta = Some(saved_meta),
-                Err(e) => {
-                    self.feedback = format!("Couldn't save wake word: {e}");
-                    self.feedback_is_error = true;
-                    self.phase = WorkerPhase::Error;
-                    self.mic.set(MicMode::Wake);
-                    self.publish_snapshot();
-                    return;
-                }
+        let encoder_path = self
+            .compiled_encoder_path
+            .clone()
+            .unwrap_or_else(|| self.wakewords_dir.join("whisper-wake/tiny-encoder.int8.onnx"));
+        match save_enrolled_qwake(&self.wakewords_dir, probe, &encoder_path) {
+            Ok(saved_meta) => {
+                log::info!(
+                    event = "wake_enroll_saved",
+                    id = wakeword::redacted_wake_id(&saved_meta.id),
+                    voices = self.voice_count as u64;
+                    "saved enrolled WhisperWake probe {} ({} voice(s))",
+                    wakeword::redacted_wake_id(&saved_meta.id),
+                    self.voice_count
+                );
+                let cb = Arc::clone(&self.on_saved);
+                cb(saved_meta.id, saved_meta.phrase);
+                self.reset_to_idle();
             }
-        }
-        if let Some(saved_meta) = last_meta {
-            log::info!(
-                event = "wake_enroll_saved",
-                id = saved_meta.id.as_str(),
-                phrase = saved_meta.phrase.as_str(),
-                clusters = saved_meta.voice_clusters as u64;
-                "saved enrolled wake word {} \"{}\" ({} voice cluster(s))",
-                saved_meta.id,
-                saved_meta.phrase,
-                saved_meta.voice_clusters
-            );
-            let cb = Arc::clone(&self.on_saved);
-            cb(saved_meta.id, saved_meta.phrase);
-            self.reset_to_idle();
+            Err(e) => {
+                self.feedback = format!("Couldn't save wake word: {e}");
+                self.feedback_is_error = true;
+                self.phase = WorkerPhase::Error;
+                self.mic.set(MicMode::Wake);
+                self.publish_snapshot();
+            }
         }
     }
 
@@ -823,9 +938,11 @@ impl EnrollWorker {
 
     fn reset_to_idle(&mut self) {
         self.zero_and_clear_buffers();
-        self.compiled_clusters.clear();
-        self.existing_cluster_count = 0;
+        self.compiled_probe = None;
+        self.compiled_encoder_path = None;
+        self.voice_count = 0;
         self.live_tester = None;
+        self.test_speech_hangover = 0;
         self.target_id = None;
         self.test_hits = 0;
         self.last_hit_at = None;
@@ -849,7 +966,7 @@ impl EnrollWorker {
             WorkerPhase::Testing | WorkerPhase::Error => 3,
         };
         let takes_done = self.cluster_takes.len() as i32;
-        let voice_clusters = self.compiled_clusters.len() as i32;
+        let voice_clusters = self.voice_count as i32;
         let status_title = match self.phase {
             WorkerPhase::ChoosePreset => "Choose a wake phrase".into(),
             WorkerPhase::CalibratingNoise => "Checking room noise…".into(),
@@ -893,10 +1010,10 @@ impl EnrollWorker {
             takes_total: TAKES_PER_CLUSTER as i32,
             voice_clusters,
             can_add_voice: self.phase == WorkerPhase::Testing
-                && self.compiled_clusters.len() < MAX_VOICE_CLUSTERS,
+                && self.voice_count < MAX_VOICE_CLUSTERS,
             test_hits: self.test_hits as i32,
             heard_flash,
-            can_save: self.phase == WorkerPhase::Testing && !self.compiled_clusters.is_empty(),
+            can_save: self.phase == WorkerPhase::Testing && self.compiled_probe.is_some(),
             status_title,
             feedback: self.feedback.clone(),
             feedback_is_error: self.feedback_is_error,
@@ -939,10 +1056,172 @@ mod tests {
     use super::*;
     use audio::{FRAME_SAMPLES, Level};
     use std::sync::atomic::AtomicBool;
+    use wakeword::{
+        NegativeEmbeddingBank, Stats, WakeDetection, WakeEngineKind, WhisperMelExtractor,
+        compile_probe_from_embeddings,
+    };
+
+    /// Deterministic pure-Rust test backend using WhisperMelExtractor + `compile_probe_from_embeddings`
+    /// so `cargo test` verifies the full `.qwake` enrollment state machine without `libonnxruntime`.
+    struct TestWhisperEnrollBackend {
+        encoder_path: PathBuf,
+    }
+
+    fn mel_embedding(pcm: &[i16]) -> Vec<f32> {
+        let ext = WhisperMelExtractor::new();
+        let (t_even, mel) = ext.extract_pcm(pcm);
+        let dims = 64;
+        let mut out = vec![0.0f32; dims];
+        if t_even > 0 {
+            for b in 0..4 {
+                let i0 = (b * t_even) / 4;
+                let i1 = (((b + 1) * t_even) / 4).max(i0 + 1).min(t_even);
+                for m in 0..16 {
+                    let mel_bin = (m * 5).min(79);
+                    let mut sum = 0.0f32;
+                    for t in i0..i1 {
+                        sum += mel[mel_bin * t_even + t];
+                    }
+                    out[b * 16 + m] = sum / ((i1 - i0) as f32);
+                }
+            }
+        }
+        let mean = out.iter().copied().sum::<f32>() / dims as f32;
+        for x in &mut out {
+            *x -= mean;
+        }
+        let norm = out.iter().map(|&x| x * x).sum::<f32>().sqrt();
+        if norm > 1e-6 {
+            for x in &mut out {
+                *x /= norm;
+            }
+        }
+        out
+    }
+
+    struct TestLiveProbeTester {
+        probe: WhisperPhraseProbe,
+        buf: Vec<i16>,
+        speech_active: bool,
+        fired: bool,
+        stats: Stats,
+    }
+
+    impl WakeDetectorGroup for TestLiveProbeTester {
+        fn kind(&self) -> WakeEngineKind {
+            WakeEngineKind::WhisperWake
+        }
+
+        fn feed(
+            &mut self,
+            samples: &[i16],
+            at_samples: u64,
+        ) -> Result<Option<WakeDetection>, wakeword::Error> {
+            self.stats.samples += samples.len() as u64;
+            if self.speech_active && !samples.is_empty() {
+                self.buf.extend_from_slice(samples);
+                return Ok(None);
+            }
+            if !self.speech_active && !self.buf.is_empty() && !self.fired {
+                // Trim excess hangover tail and pad 100 ms lead so mel framing matches validated takes.
+                let trim_tail = (TEST_SPEECH_HANGOVER_FRAMES.saturating_sub(5)) * audio::FRAME_SAMPLES;
+                let end = self.buf.len().saturating_sub(trim_tail).max(self.buf.len() / 2);
+                let mut padded = vec![0i16; 1_600];
+                padded.extend_from_slice(&self.buf[..end]);
+                let emb = mel_embedding(&padded);
+                let score = self.probe.score_embedding(&emb);
+                self.stats.invocations += 1;
+                self.buf.clear();
+                if score >= self.probe.threshold {
+                    self.fired = true;
+                    self.stats.detections += 1;
+                    return Ok(Some(WakeDetection {
+                        id: self.probe.id.clone(),
+                        phrase: self.probe.phrase.clone(),
+                        engine: WakeEngineKind::WhisperWake,
+                        language_hint: self.probe.language_hint.clone(),
+                        score,
+                        threshold: self.probe.threshold,
+                        at_samples,
+                        at: Duration::from_secs_f64(
+                            at_samples as f64 / wakeword::SAMPLE_RATE as f64,
+                        ),
+                    }));
+                }
+            } else if !self.speech_active {
+                self.buf.clear();
+                self.fired = false;
+            }
+            Ok(None)
+        }
+
+        fn set_sensitivity(&mut self, _sensitivity: WakeSensitivityLevel) {}
+
+        fn set_speech_active(&mut self, active: bool) {
+            self.speech_active = active;
+        }
+
+        fn reset(&mut self) {
+            self.buf.clear();
+            self.fired = false;
+        }
+
+        fn stats(&self) -> Stats {
+            self.stats
+        }
+
+        fn slot_count(&self) -> usize {
+            1
+        }
+    }
+
+    impl EnrollProbeBackend for TestWhisperEnrollBackend {
+        fn compile(
+            &self,
+            id: &str,
+            phrase: &str,
+            language_hint: Option<String>,
+            takes: &[&[i16]],
+            existing_probe: Option<&WhisperPhraseProbe>,
+        ) -> Result<(WhisperPhraseProbe, PathBuf, f32, f32), String> {
+            let pos_embs: Vec<Vec<f32>> = takes.iter().map(|t| mel_embedding(t)).collect();
+            let neg_rows: Vec<Vec<f32>> = (0..16)
+                .map(|k| {
+                    let mut v = vec![0.0f32; 64];
+                    v[(k * 4 + 3) % 64] = -1.0;
+                    v
+                })
+                .collect();
+            let bank = NegativeEmbeddingBank::from_embeddings(&neg_rows)?;
+            let (probe, pos_med, neg_ceil) = compile_probe_from_embeddings(
+                id,
+                phrase,
+                language_hint,
+                &pos_embs,
+                &[],
+                Some(&bank),
+                existing_probe,
+            )?;
+            Ok((probe, self.encoder_path.clone(), pos_med, neg_ceil))
+        }
+
+        fn build_tester(
+            &self,
+            probe: &WhisperPhraseProbe,
+            _encoder_path: &PathBuf,
+        ) -> Result<Box<dyn WakeDetectorGroup>, String> {
+            Ok(Box::new(TestLiveProbeTester {
+                probe: probe.clone(),
+                buf: Vec::new(),
+                speech_active: false,
+                fired: false,
+                stats: Stats::default(),
+            }))
+        }
+    }
 
     fn make_vocal_take(freq1: f32, freq2: f32, ms: usize) -> Vec<i16> {
         let mut out = Vec::new();
-        // 600 ms of spoken signal (~ -14 dBFS)
         let n = ms * 16;
         for i in 0..n {
             let t = i as f32 / 16_000.0;
@@ -995,7 +1274,7 @@ mod tests {
     }
 
     #[test]
-    fn guided_enrollment_captures_four_takes_tests_live_and_saves_rpw() {
+    fn guided_enrollment_captures_four_takes_tests_live_and_saves_qwake() {
         let dir = std::env::temp_dir().join(format!("quack-enroll-worker-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mic = Arc::new(MicControl::default());
@@ -1005,8 +1284,12 @@ mod tests {
         let saved: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
         let saved_bg = Arc::clone(&saved);
 
-        let ctrl = WakeEnrollController::spawn(
+        let backend = Box::new(TestWhisperEnrollBackend {
+            encoder_path: dir.join("whisper-wake/tiny-encoder.int8.onnx"),
+        });
+        let ctrl = WakeEnrollController::spawn_with_backend(
             dir.clone(),
+            backend,
             Arc::clone(&mic),
             frame_rx,
             dirty,
@@ -1020,7 +1303,6 @@ mod tests {
         assert_eq!(ctrl.snapshot().presets.len(), 3);
         assert_eq!(ctrl.snapshot().presets[1].phrase, "היי קוואק");
 
-        // Select Hebrew preset & start recording.
         ctrl.select_preset(1);
         wait_until(&ctrl, "select_preset", |s| s.phrase == "היי קוואק");
         ctrl.start_recording();
@@ -1032,7 +1314,6 @@ mod tests {
         send_pcm(&frame_tx, &quiet, &mut idx);
         wait_until(&ctrl, "waiting", |s| s.phase == "waiting");
 
-        // Feed 4 consistent spoken takes separated by trailing silence.
         let silence_gap = vec![4i16; 9_600];
         let expected_prompts = [
             "Great! Say it again",
@@ -1044,7 +1325,9 @@ mod tests {
             send_pcm(&frame_tx, &take, &mut idx);
             send_pcm(&frame_tx, &silence_gap, &mut idx);
             if k < 3 {
-                wait_until(&ctrl, &format!("take {}", k + 1), |s| s.takes_done == (k + 1) as i32);
+                wait_until(&ctrl, &format!("take {}", k + 1), |s| {
+                    s.takes_done == (k + 1) as i32
+                });
                 assert_eq!(
                     ctrl.snapshot().feedback,
                     expected_prompts[k],
@@ -1058,21 +1341,22 @@ mod tests {
         assert!(ctrl.snapshot().can_add_voice);
         assert_eq!(ctrl.snapshot().voice_clusters, 1);
 
-        // Live Step 3 test: brief natural silence lead-in, speak the phrase, then trailing silence.
         let test_take = make_vocal_take(282.0, 904.0, 820);
         send_pcm(&frame_tx, &vec![4i16; 3_200], &mut idx);
         send_pcm(&frame_tx, &test_take, &mut idx);
         send_pcm(&frame_tx, &silence_gap, &mut idx);
         wait_until(&ctrl, "live_test_hit", |s| s.test_hits >= 1);
 
-        // Save & verify atomic files on disk + MicMode restored to Wake.
         ctrl.save();
         wait_until(&ctrl, "idle_after_save", |s| s.phase == "idle");
         assert_eq!(mic.mode(), MicMode::Wake);
         let (saved_id, saved_phrase) = saved.lock().unwrap().clone().expect("on_saved invoked");
         assert_eq!(saved_phrase, "היי קוואק");
-        assert!(dir.join(format!("{saved_id}.rpw")).is_file());
-        assert!(dir.join(format!("{saved_id}.quack-wake.json")).is_file());
+        let qwake_file = dir.join(format!("{saved_id}.qwake"));
+        assert!(qwake_file.is_file(), "expected .qwake probe at {}", qwake_file.display());
+        let reloaded = WhisperPhraseProbe::load(&qwake_file).expect("reload saved .qwake");
+        assert_eq!(reloaded.id, saved_id);
+        assert_eq!(reloaded.phrase, "היי קוואק");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -11,12 +11,8 @@ low false-accept rate. Trained and measured on the DGX Spark, 2026-11-05/06; the
 | Model | What | Window / cutoff | Recall clean / noisy | False accepts per hour: Italian speech / English party / Alfred's voice |
 |---|---|---|---|---|
 | [`stop.*`](https://github.com/OHF-Voice/micro-wake-word/releases/tag/stop) | Kevin Ahrendt's "Stop", with Quack calibration | 10 / 0.80 | 0.71 / 0.58 | 1.92 / 0.27 / 0.95 |
-| `stop_alfred.*` | trained here (stop3) | 10 / 0.89 | 0.68 / 0.57 | 1.92 / 0 / 0 |
 | `basta.*` | trained here (basta2) | 2 / 0.90 | 0.49 / 0.31 | 4.81 / 0.13 / 0.95 |
 
-- **The two "stop"s complement each other**: the official one hears a bare "stop" / "stop!" (1.00) but rarely
-  "Alfred, stop!" (0.27); `stop_alfred` hears "Alfred, stop!" (0.89) and "ok stop" (0.86) but a bare "stop" only half
-  of the time (0.48). Both are loaded.
 - **"basta" is the weak one**: /ast/ and /sta/ are everywhere in Italian (questa, tempesta, resta, basterà…). Its
   manifest is moved from the delivered 2-per-hour point (window 10, cutoff 0.78, recall 0.39 / 0.26) to the
   5-per-hour row (window 2, cutoff 0.90); on 253 real recordings with "basta" inside a read sentence it fires 27 %
@@ -28,7 +24,7 @@ low false-accept rate. Trained and measured on the DGX Spark, 2026-11-05/06; the
   answers read by `it_IT-paola-medium` (Alfred's voice, never a positive); 1 s refractory after a detection.
 - **tensor_arena_size**: 30000 in the manifests of the models trained here (estimated, not measured with TFLite
   Micro); the official one keeps its 21000. The body does not rely on it: the detector grows the arena until the
-  model fits (on the device: `stop_alfred` 24624 bytes used).
+  model fits.
 
 ## How they were made
 
@@ -42,7 +38,7 @@ models fired by mistake. No household data: only synthetic voices and public dat
 ## Licences
 
 - The standalone [English Stop](https://github.com/OHF-Voice/micro-wake-word/releases/tag/stop) carries its own Apache-2.0 license.
-- `basta.*`, `stop_alfred.*`, the curves: CC0 like the rest of Alfred, **but check before any redistribution**:
+- `basta.*`, the curves: CC0 like the rest of Alfred, **but check before any redistribution**:
   some Piper voices used for training come from datasets for non-commercial use only (e.g. `en_US-lessac`), the MIT
   impulse responses are for research use, AudioSet and FMA clips have mixed licences, LibriTTS-R and MLS are
   CC BY 4.0. Fine for a home device; to be reviewed before this repository or these files are published.

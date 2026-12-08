@@ -3,19 +3,25 @@
 # SPDX-FileCopyrightText: 2026 Guy Dahan
 """Compile `QWK1` WhisperWake phrase probes (~15.4 KB) and `QNB1` quantized negative banks (~2 MB).
 
-Bit-accurate counterpart to `crates/wakeword/src/whisper_wake.rs`:
+Bit-accurate counterpart to `crates/wakeword/src/whisper_wake.rs` and `crates/wakeword/src/fbank.rs`:
+  - Window RMS normalization with `-44 dBFS` speech floor (`0.0063`) and `<= 6.0x` (`+15.56 dB`) cap
+    so quiet ambient room hum is never boosted to speech amplitude
   - Exact 80-bin Whisper Slaney log-mel spectrogram (16 kHz, n_fft=400, hop=160, reflect pad 200)
   - 12 MB MIT `tiny-encoder.int8.onnx` top-2 layer cross-V concatenation (`[cv[3], cv[2]]`, 768 dims)
   - 5-bin temporal pyramid over 1.00 s sliding windows (200 ms hop) -> 3,840-dim L2-normalized vectors
   - L2-regularized logistic regression trained on multi-voice TTS + vocal-tract pitch/speed warp +
-    standalone & continuous-speech continuations + auto-generated disjoint phonetic hard negatives
-    against a noise-matched clean + reverberant/noisy + pure-pink background negative bank.
+    standalone & continuous-speech continuations + phonetic hard negatives against a noise-matched
+    clean + reverberant/kitchen + TV-babble + quiet-hum background corpus
+  - Held-out multi-hour negative calibration stratified with room RIRs, kitchen/TV noise, and
+    phonetic confusers, enforcing refractory-accurate `FAPH <= 0.5/h` (configurable) and reporting
+    explicit `FAPH` + out-of-sample `FRR` metrics in stdout and JSON.
 
 Zero user recordings required. Strictly 0 dB silent (file/memory synthesis only).
 """
 import argparse
 import glob
 import io
+import json
 import os
 import struct
 import subprocess
@@ -30,11 +36,23 @@ QWAKE_MAGIC = b"QWK1"
 QWAKE_VERSION = 1
 QNB_MAGIC = b"QNB1"
 QNB_VERSION = 1
+SAMPLE_RATE = 16000
 WIN_MEL_FRAMES = 100
 HOP_MEL_FRAMES = 20
 N_BINS = 5
 HIDDEN_DIMS = 768
 EMBED_DIMS = N_BINS * HIDDEN_DIMS
+
+# DSP & safety-gate constants matching Rust `crates/wakeword/src/fbank.rs` and `whisper_wake.rs`.
+WINDOW_RMS_TARGET = 0.10
+WINDOW_RMS_MIN_SPEECH_FLOOR = 0.0063  # ~ -44.0 dBFS
+WINDOW_RMS_DEFAULT_MAX_GAIN = 6.0  # +15.56 dB
+ADAPT_NEG_BANK_MIN_MARGIN = 0.55
+# 1.8 s refractory matching `WHISPER_REFRACTORY_SAMPLES = 28_800` at 200 ms window hop.
+REFRACTORY_HOPS = 9
+# Exact max samples encoded per `whisper_mel` call (600 mel frames * 160 hop = 6.0 s).
+MAX_CLIP_SAMPLES = 96000
+MIN_CLIP_SAMPLES = 12000
 
 
 def fnv1a_64(data: bytes) -> int:
@@ -106,7 +124,7 @@ def write_qnb1(path: Path, embeddings: np.ndarray) -> None:
     tmp.replace(path)
 
 
-def build_whisper_mel_fb(sr: int = 16000, n_fft: int = 400, n_mels: int = 80) -> np.ndarray:
+def build_whisper_mel_fb(sr: int = SAMPLE_RATE, n_fft: int = 400, n_mels: int = 80) -> np.ndarray:
     def hz_to_mel(f):
         f_sp = 200.0 / 3.0
         min_log_hz = 1000.0
@@ -141,12 +159,21 @@ MEL_FB = build_whisper_mel_fb()
 HANN_400 = np.hanning(401)[:-1].astype(np.float32)
 
 
-def window_rms_norm(x: np.ndarray, target_rms: float = 0.10, max_gain: float = 16.0) -> np.ndarray:
-    rms = float(np.sqrt(np.mean(x * x))) if len(x) else 0.0
-    if rms < 1e-4:
-        return x.astype(np.float32)
-    gain = min(max_gain, max(0.5, target_rms / rms))
-    return np.clip(x * gain, -1.0, 1.0).astype(np.float32)
+def window_rms_norm(
+    x: np.ndarray,
+    target_rms: float = WINDOW_RMS_TARGET,
+    max_gain: float = WINDOW_RMS_DEFAULT_MAX_GAIN,
+) -> np.ndarray:
+    """Bit-accurate match to `crates/wakeword/src/fbank.rs::window_rms_normalize`."""
+    xf = np.asarray(x, dtype=np.float32)
+    if len(xf) == 0:
+        return xf
+    rms = float(np.sqrt(np.mean(xf * xf)))
+    if rms < WINDOW_RMS_MIN_SPEECH_FLOOR:
+        return xf
+    capped_max = min(float(max_gain), WINDOW_RMS_DEFAULT_MAX_GAIN)
+    gain = min(capped_max, max(0.5, float(target_rms) / rms))
+    return np.clip(xf * gain, -1.0, 1.0).astype(np.float32)
 
 
 def whisper_mel(x: np.ndarray) -> np.ndarray:
@@ -265,31 +292,101 @@ def read_rir(path: str) -> np.ndarray:
             raw = np.frombuffer(buf, dtype=np.int32).astype(np.float32) / 2147483648.0
         if ch > 1:
             raw = raw[::ch]
-        if sr != 16000:
-            raw = raw[:: max(1, round(sr / 16000))]
+        if sr != SAMPLE_RATE:
+            raw = raw[:: max(1, round(sr / SAMPLE_RATE))]
         return raw / (np.sqrt(np.sum(raw * raw)) + 1e-12)
 
 
 def make_pink(n: int, rng: np.random.Generator) -> np.ndarray:
     w = rng.standard_normal(n).astype(np.float32)
     f = np.fft.rfft(w)
-    freqs = np.fft.rfftfreq(n, d=1.0 / 16000.0)
+    freqs = np.fft.rfftfreq(n, d=1.0 / SAMPLE_RATE)
     shaping = 1.0 / np.maximum(freqs, 80.0) ** 0.5
     shaping[0] = 0.0
     p = np.fft.irfft(f * shaping, n=n).astype(np.float32)
     return p / (np.sqrt(np.mean(p * p)) + 1e-12)
 
 
-def add_true_snr_noise(x: np.ndarray, snr_db: float, rng: np.random.Generator) -> np.ndarray:
+def make_kitchen_noise(n: int, rng: np.random.Generator) -> np.ndarray:
+    """Synthetic kitchen ambience: range-hood fan + running tap water + impulsive dish clinks."""
+    freqs = np.fft.rfftfreq(n, d=1.0 / SAMPLE_RATE)
+    w_fan = np.fft.rfft(rng.standard_normal(n).astype(np.float32))
+    fan_mask = ((freqs >= 110.0) & (freqs <= 1400.0)).astype(np.float32) / np.maximum(freqs, 110.0) ** 0.45
+    fan = np.fft.irfft(w_fan * fan_mask, n=n).astype(np.float32)
+    fan /= np.sqrt(np.mean(fan * fan)) + 1e-12
+
+    w_tap = np.fft.rfft(rng.standard_normal(n).astype(np.float32))
+    tap_mask = ((freqs >= 1400.0) & (freqs <= 6500.0)).astype(np.float32)
+    tap = np.fft.irfft(w_tap * tap_mask, n=n).astype(np.float32)
+    tap /= np.sqrt(np.mean(tap * tap)) + 1e-12
+
+    mix = 0.72 * fan + 0.42 * tap
+    # Overlay 2..5 impulsive ceramic/cutlery clinks.
+    n_clinks = int(rng.integers(2, 6))
+    for _ in range(n_clinks):
+        dur = min(n, int(rng.integers(320, 1280)))
+        if dur >= n:
+            continue
+        start = int(rng.integers(0, n - dur))
+        t = np.arange(dur, dtype=np.float32) / SAMPLE_RATE
+        f0 = float(rng.uniform(2200.0, 5600.0))
+        decay = float(rng.uniform(28.0, 75.0))
+        clink = np.sin(2.0 * np.pi * f0 * t) * np.exp(-t * decay)
+        mix[start : start + dur] += clink.astype(np.float32) * float(rng.uniform(0.9, 2.2))
+
+    return (mix / (np.sqrt(np.mean(mix * mix)) + 1e-12)).astype(np.float32)
+
+
+def make_quiet_room_hum(n: int, rng: np.random.Generator) -> np.ndarray:
+    """Quiet ~-46 dBFS room hum + mains tone verifying the -44 dBFS RMS speech floor."""
+    t = np.arange(n, dtype=np.float32) / SAMPLE_RATE
+    mains_hz = 50.0 if rng.random() < 0.5 else 60.0
+    hum = 0.65 * make_pink(n, rng) + 0.35 * np.sin(2.0 * np.pi * mains_hz * t)
+    hum /= np.sqrt(np.mean(hum * hum)) + 1e-12
+    target_rms = float(rng.uniform(0.0032, 0.0056))  # -50..-45 dBFS
+    return np.clip(hum * target_rms, -1.0, 1.0).astype(np.float32)
+
+
+def make_tv_babble(
+    source_clips: list[np.ndarray],
+    n: int,
+    rirs: list[np.ndarray],
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Multi-talker reverberant TV / living-room chatter sampled strictly from one split."""
+    mix = np.zeros(n, dtype=np.float32)
+    n_talkers = 3
+    for _ in range(n_talkers):
+        src = source_clips[int(rng.integers(0, len(source_clips)))]
+        if len(src) >= n:
+            off = int(rng.integers(0, len(src) - n + 1))
+            seg = src[off : off + n]
+        else:
+            reps = (n + len(src) - 1) // len(src)
+            seg = np.tile(src, reps)[:n]
+        seg = seg / (np.sqrt(np.mean(seg * seg)) + 1e-12)
+        mix += seg * float(rng.uniform(0.4, 1.0))
+    rir = rirs[int(rng.integers(0, len(rirs)))]
+    rev = np.convolve(mix, rir, mode="full")[:n].astype(np.float32)
+    rev /= np.sqrt(np.mean(rev * rev)) + 1e-12
+    level = float(rng.uniform(0.04, 0.14))
+    return np.clip(rev * level, -1.0, 1.0).astype(np.float32)
+
+
+def add_true_snr_noise(
+    x: np.ndarray,
+    snr_db: float,
+    rng: np.random.Generator,
+    noise_kind: str = "pink",
+) -> np.ndarray:
     frame_rms = np.array(
         [np.sqrt(np.mean(x[i : i + 320] ** 2)) for i in range(0, max(320, len(x) - 320), 160)]
     )
     peak_r = float(np.max(frame_rms)) if len(frame_rms) else 0.05
     active = frame_rms[frame_rms >= peak_r * 0.20]
     rms_s = float(np.sqrt(np.mean(active ** 2))) if len(active) else 0.05
-    return np.clip(x + make_pink(len(x), rng) * (rms_s / (10.0 ** (snr_db / 20.0))), -1.0, 1.0).astype(
-        np.float32
-    )
+    noise = make_kitchen_noise(len(x), rng) if noise_kind == "kitchen" else make_pink(len(x), rng)
+    return np.clip(x + noise * (rms_s / (10.0 ** (snr_db / 20.0))), -1.0, 1.0).astype(np.float32)
 
 
 def resample_speed_pitch(x: np.ndarray, factor: float) -> np.ndarray:
@@ -305,40 +402,240 @@ def trim_silence(x: np.ndarray, thr: float = 0.015) -> np.ndarray:
     return x[max(0, idx[0] - 800) : min(len(x), idx[-1] + 800)]
 
 
-def load_background_clips(data_dir: Path, target_hours: float = 0.60) -> list[np.ndarray]:
-    import pyarrow.parquet as pq
-    import soundfile as sf
+def _to_mono_16k(data: np.ndarray, sr: int) -> np.ndarray:
+    arr = np.asarray(data, dtype=np.float32)
+    if arr.ndim > 1:
+        arr = arr[:, 0]
+    if sr != SAMPLE_RATE and len(arr) > 1:
+        n_out = max(1, int(round(len(arr) * SAMPLE_RATE / sr)))
+        idx = np.linspace(0, len(arr) - 1, n_out)
+        arr = np.interp(idx, np.arange(len(arr)), arr).astype(np.float32)
+    return arr
 
-    clips: list[np.ndarray] = []
-    per_ds = target_hours * 3600.0 / 4.0
-    for fn in [
-        "librispeech_test_other.parquet",
-        "fleurs_en_val.parquet",
-        "fleurs_he_val.parquet",
-        "fleurs_ru_val.parquet",
-    ]:
-        p = data_dir / fn
-        if not p.is_file():
+
+def _chunk_audio(arr: np.ndarray) -> list[np.ndarray]:
+    """Slice long recordings into <=6.0 s windows so zero seconds are truncated by whisper_mel."""
+    chunks: list[np.ndarray] = []
+    n = len(arr)
+    if n < MIN_CLIP_SAMPLES:
+        return chunks
+    for start in range(0, n, MAX_CLIP_SAMPLES):
+        seg = arr[start : start + MAX_CLIP_SAMPLES]
+        if len(seg) >= MIN_CLIP_SAMPLES:
+            chunks.append(seg.astype(np.float32, copy=False))
+    return chunks
+
+
+def _read_audio_file(path: Path) -> tuple[np.ndarray, int] | None:
+    try:
+        import soundfile as sf
+
+        data, sr = sf.read(str(path), dtype="float32")
+        return np.asarray(data, dtype=np.float32), int(sr)
+    except Exception:
+        if path.suffix.lower() != ".wav":
+            return None
+        try:
+            with wave.open(str(path), "rb") as wf:
+                sr = wf.getframerate()
+                sw = wf.getsampwidth()
+                ch = wf.getnchannels()
+                raw = wf.readframes(wf.getnframes())
+            if sw != 2:
+                return None
+            x = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+            if ch > 1:
+                x = x[::ch]
+            return x, sr
+        except Exception:
+            return None
+
+
+def load_background_clips(
+    data_dirs: list[Path],
+    max_neg_hours: float = 0.0,
+) -> list[tuple[str, np.ndarray]]:
+    """Load ALL available negative speech/ambient clips across parquet + wav/flac/ogg corpora.
+
+    Returns `(source_group_id, chunk_f32)` tuples so train/val splitting keeps every chunk of a
+    given utterance or 60-second recording block on one side of the split (zero leakage).
+    When `max_neg_hours <= 0.0` (default), loads every available clip without an artificial cap.
+    """
+    sources: list[Path] = []
+    for root in data_dirs:
+        if not root.exists():
             continue
-        t = pq.read_table(p, columns=["audio"])
-        ds_s = 0.0
-        for row in t.column("audio").to_pylist():
-            b = row["bytes"] if isinstance(row, dict) else row
-            data, sr = sf.read(io.BytesIO(b), dtype="float32")
-            if data.ndim > 1:
-                data = data[:, 0]
-            if sr != 16000:
-                idx = np.linspace(0, len(data) - 1, int(round(len(data) * 16000 / sr)))
-                data = np.interp(idx, np.arange(len(data)), data).astype(np.float32)
-            if len(data) > 96000:
-                data = data[:96000]
-            if len(data) < 12000:
+        for ext in ("*.parquet", "*.wav", "*.flac", "*.ogg"):
+            sources.extend(sorted(root.rglob(ext)))
+    sources = sorted(dict.fromkeys(p.resolve() for p in sources if p.is_file()))
+    if not sources:
+        return []
+
+    per_file_cap_s = (max_neg_hours * 3600.0 / len(sources)) if max_neg_hours > 0.0 else float("inf")
+    clips: list[tuple[str, np.ndarray]] = []
+    pq_mod = None
+    sf_mod = None
+
+    for p in sources:
+        file_s = 0.0
+        suffix = p.suffix.lower()
+        if suffix == ".parquet":
+            if pq_mod is None:
+                import pyarrow.parquet as pq_mod
+            if sf_mod is None:
+                import soundfile as sf_mod
+            try:
+                schema = pq_mod.read_schema(p)
+                if "audio" not in schema.names:
+                    continue
+                t = pq_mod.read_table(p, columns=["audio"])
+            except Exception:
                 continue
-            clips.append(data)
-            ds_s += len(data) / 16000.0
-            if ds_s >= per_ds:
-                break
+            for row_idx, row in enumerate(t.column("audio").to_pylist()):
+                b = row["bytes"] if isinstance(row, dict) else row
+                if not b:
+                    continue
+                try:
+                    data, sr = sf_mod.read(io.BytesIO(b), dtype="float32")
+                except Exception:
+                    continue
+                mono = _to_mono_16k(data, int(sr))
+                group_id = f"{p.name}#row{row_idx}"
+                for seg in _chunk_audio(mono):
+                    clips.append((group_id, seg))
+                    file_s += len(seg) / SAMPLE_RATE
+                if file_s >= per_file_cap_s:
+                    break
+        else:
+            loaded = _read_audio_file(p)
+            if loaded is None:
+                continue
+            data, sr = loaded
+            mono = _to_mono_16k(data, sr)
+            # Group long single-file ambient recordings in 60 s blocks (10 x 6 s chunks) so both
+            # train and validation receive coverage without adjacent-chunk leakage.
+            for ci, seg in enumerate(_chunk_audio(mono)):
+                group_id = f"{p.name}#blk{ci // 10}"
+                clips.append((group_id, seg))
+                file_s += len(seg) / SAMPLE_RATE
+                if file_s >= per_file_cap_s:
+                    break
     return clips
+
+
+def count_false_alarms_with_refractory(
+    clip_scores: list[np.ndarray],
+    threshold: float,
+    refractory_hops: int = REFRACTORY_HOPS,
+) -> int:
+    """Count distinct false-alarm triggers using runtime refractory (1.8 s = 9 x 200 ms hops)."""
+    fa = 0
+    for sc in clip_scores:
+        if sc.size == 0:
+            continue
+        last_hit = -refractory_hops - 1
+        hits = np.flatnonzero(sc >= threshold)
+        for idx in hits:
+            ii = int(idx)
+            if ii - last_hit >= refractory_hops:
+                fa += 1
+                last_hit = ii
+    return fa
+
+
+def calibrate_threshold(
+    *,
+    va_neg_scores: list[np.ndarray],
+    va_neg_hours: float,
+    va_confuser_peaks: np.ndarray,
+    va_pos_peaks: np.ndarray,
+    bank_max: float,
+    target_faph: float = 0.5,
+) -> dict[str, float | int | bool]:
+    """Select probe threshold enforcing `FAPH <= target_faph` and `thr >= bank_max + 0.55`.
+
+    Minimizes held-out `FRR` while rejecting phonetic confusers and adding a small bounded cushion
+    across flat 0%-FRR plateaus so unseen live speakers get extra headroom against false wakes.
+    """
+    min_safe_thr = float(bank_max) + ADAPT_NEG_BANK_MIN_MARGIN
+    neg_peaks = np.array([float(np.max(s)) for s in va_neg_scores if s.size > 0], dtype=np.float64)
+    va_max = float(np.max(neg_peaks)) if neg_peaks.size else float("-inf")
+    pos_med = float(np.median(va_pos_peaks)) if va_pos_peaks.size else min_safe_thr + 1.0
+    pos_p10 = float(np.percentile(va_pos_peaks, 10)) if va_pos_peaks.size else min_safe_thr + 0.5
+    max_pos = float(np.max(va_pos_peaks)) if va_pos_peaks.size else min_safe_thr + 1.5
+
+    # Build exact breakpoints + dense grid so every FA/FRR step is inspected.
+    cands: list[float] = [min_safe_thr, va_max + 1e-4]
+    if neg_peaks.size:
+        # Include top-256 negative peaks + 1e-4 to pinpoint the exact FAPH <= target boundary.
+        top_neg = np.sort(neg_peaks)[-256:]
+        cands.extend(float(v + 1e-4) for v in top_neg if v + 1e-4 >= min_safe_thr)
+    if va_confuser_peaks.size:
+        cands.extend(float(v + 1e-4) for v in va_confuser_peaks if v + 1e-4 >= min_safe_thr)
+    hi_grid = max(min_safe_thr + 0.5, va_max + 0.35, max_pos + 0.25)
+    cands.extend(float(v) for v in np.linspace(min_safe_thr, hi_grid, 200))
+    cands = sorted(set(c for c in cands if c >= min_safe_thr))
+
+    n_pos = int(va_pos_peaks.size)
+    n_conf = int(va_confuser_peaks.size)
+    feasible: list[tuple[int, float, int, float, float]] = []
+    # Tuple: (confuser_fa, frr, va_fa, faph, thr)
+    for thr in cands:
+        va_fa = count_false_alarms_with_refractory(va_neg_scores, thr)
+        faph = (va_fa / va_neg_hours) if va_neg_hours > 0.0 else (0.0 if va_fa == 0 else float("inf"))
+        if faph > target_faph + 1e-9:
+            continue
+        conf_fa = int(np.sum(va_confuser_peaks >= thr)) if n_conf else 0
+        misses = int(np.sum(va_pos_peaks < thr)) if n_pos else 0
+        frr = (misses / n_pos) if n_pos else 0.0
+        feasible.append((conf_fa, frr, va_fa, faph, thr))
+
+    if not feasible:
+        # Guaranteed 0-FA fallback strictly above every observed validation & confuser peak.
+        conf_max = float(np.max(va_confuser_peaks)) if n_conf else float("-inf")
+        thr = max(min_safe_thr, va_max + 0.05, conf_max + 0.05)
+        va_fa = count_false_alarms_with_refractory(va_neg_scores, thr)
+        faph = (va_fa / va_neg_hours) if va_neg_hours > 0.0 else 0.0
+        conf_fa = int(np.sum(va_confuser_peaks >= thr)) if n_conf else 0
+        misses = int(np.sum(va_pos_peaks < thr)) if n_pos else 0
+        frr = (misses / n_pos) if n_pos else 0.0
+    else:
+        # Prefer zero-confuser-FA operating points when FRR stays practical (<= 0.30); otherwise
+        # minimize (confuser_fa, frr, faph, thr).
+        zero_conf = [row for row in feasible if row[0] == 0 and row[1] <= 0.30]
+        pool = zero_conf if zero_conf else feasible
+        best_conf, best_frr, _, _, tightest_thr = min(pool, key=lambda r: (r[0], r[1], r[3], r[4]))
+        # Add a modest safety cushion (<= +0.20) only if it does NOT worsen FRR or confuser_fa.
+        cushion_target = min(tightest_thr + 0.20, max(tightest_thr, pos_p10 - 0.35))
+        thr = tightest_thr
+        if cushion_target > tightest_thr:
+            c_misses = int(np.sum(va_pos_peaks < cushion_target)) if n_pos else 0
+            c_frr = (c_misses / n_pos) if n_pos else 0.0
+            c_conf = int(np.sum(va_confuser_peaks >= cushion_target)) if n_conf else 0
+            if c_frr <= best_frr + 1e-9 and c_conf <= best_conf:
+                thr = cushion_target
+        va_fa = count_false_alarms_with_refractory(va_neg_scores, thr)
+        faph = (va_fa / va_neg_hours) if va_neg_hours > 0.0 else 0.0
+        conf_fa = int(np.sum(va_confuser_peaks >= thr)) if n_conf else 0
+        misses = int(np.sum(va_pos_peaks < thr)) if n_pos else 0
+        frr = (misses / n_pos) if n_pos else 0.0
+
+    return {
+        "threshold": float(thr),
+        "bank_max": float(bank_max),
+        "va_max": float(va_max),
+        "va_fa": int(va_fa),
+        "va_hours": float(va_neg_hours),
+        "faph": float(faph),
+        "faph_pass": bool(faph <= target_faph + 1e-9),
+        "val_pos_total": int(n_pos),
+        "val_pos_misses": int(misses),
+        "frr": float(frr),
+        "confuser_total": int(n_conf),
+        "confuser_fa": int(conf_fa),
+        "pos_p10": float(pos_p10),
+        "pos_med": float(pos_med),
+    }
 
 
 PRESET_SPECS = [
@@ -405,17 +702,47 @@ def main() -> None:
         "--bench-cache",
         type=Path,
         default=Path.home() / ".cache" / "quack-wake-bench",
-        help="Cache directory containing data/*.parquet and rirs/*.wav",
+        help="Cache directory containing data/*.parquet|wav|flac and rirs/*.wav",
+    )
+    ap.add_argument(
+        "--extra-neg-dirs",
+        type=Path,
+        nargs="*",
+        default=[],
+        help="Optional additional directories of negative speech/ambient audio clips",
+    )
+    ap.add_argument(
+        "--max-neg-hours",
+        type=float,
+        default=0.0,
+        help="Optional cap on clean source negative hours (default 0.0 = use ALL available clips)",
+    )
+    ap.add_argument(
+        "--target-faph",
+        type=float,
+        default=0.5,
+        help="Maximum allowed false alarms per hour on held-out stratified negatives (default 0.5)",
     )
     ap.add_argument("--neg-bank-rows", type=int, default=512, help="Number of quantized rows in neg_bank.qnb1")
     ap.add_argument("--threads", type=int, default=6)
+    ap.add_argument(
+        "--summary-json",
+        type=Path,
+        default=None,
+        help="Optional path to write calibration metrics JSON (defaults to <out-dir>/calibration_summary.json)",
+    )
+    ap.add_argument("--json", action="store_true", help="Emit only structured JSON calibration summary to stdout")
     args = ap.parse_args()
 
+    def log(msg: str) -> None:
+        if not args.json:
+            print(msg, flush=True)
+
     rng = np.random.default_rng(20261207)
-    rirs = [read_rir(p) for p in sorted(glob.glob(str(args.bench_cache / "rirs" / "*.wav")))[:15]]
+    rirs = [read_rir(p) for p in sorted(glob.glob(str(args.bench_cache / "rirs" / "*.wav")))[:24]]
     if not rirs:
         # Clean synthetic exponential-decay fallback RIR if offline cache has no MIT RIRs.
-        t = np.arange(4800, dtype=np.float32) / 16000.0
+        t = np.arange(4800, dtype=np.float32) / SAMPLE_RATE
         r = rng.standard_normal(4800).astype(np.float32) * np.exp(-t * 14.0)
         r[0] = 1.0
         rirs = [r / np.sqrt(np.sum(r * r))]
@@ -425,37 +752,103 @@ def main() -> None:
     so.inter_op_num_threads = 1
     enc = ort.InferenceSession(str(args.encoder), sess_options=so, providers=["CPUExecutionProvider"])
 
-    # 1. Build noise-matched background negative corpus (clean + reverberant noisy + pure pink).
-    bg_clean = load_background_clips(args.bench_cache / "data", target_hours=0.60)
-    if not bg_clean:
-        raise SystemExit(f"No parquet background clips found under {args.bench_cache / 'data'}")
-    bg_noisy = [
+    # 1. Load ALL available negative speech/ambient clips without artificial truncation or leakage.
+    neg_dirs = [args.bench_cache / "data", *args.extra_neg_dirs]
+    bg_grouped = load_background_clips(neg_dirs, max_neg_hours=args.max_neg_hours)
+    if not bg_grouped:
+        raise SystemExit(f"No negative audio clips found under {[str(d) for d in neg_dirs]}")
+
+    group_order: dict[str, int] = {}
+    tr_clean: list[np.ndarray] = []
+    va_clean: list[np.ndarray] = []
+    for gid, clip in bg_grouped:
+        gidx = group_order.setdefault(gid, len(group_order))
+        # Deterministic 60% train / 40% held-out validation split grouped by source utterance/block.
+        if gidx % 10 < 6:
+            tr_clean.append(clip)
+        else:
+            va_clean.append(clip)
+    if not va_clean:
+        split = max(1, len(tr_clean) // 2)
+        va_clean = tr_clean[split:]
+        tr_clean = tr_clean[:split]
+
+    # Build leak-free stratified augmentations for TRAIN and VALIDATION separately:
+    # room RIRs + pink/kitchen appliance noise + multi-talker TV babble + quiet -46 dBFS room hum.
+    tr_rir_kitchen = [
         add_true_snr_noise(
             np.convolve(x, rirs[i % len(rirs)], mode="full")[: len(x)],
             [10.0, 5.0, 0.0][i % 3],
             rng,
+            noise_kind="kitchen" if i % 2 == 0 else "pink",
         )
-        for i, x in enumerate(bg_clean)
+        for i, x in enumerate(tr_clean)
     ]
-    bg_pure = [make_pink(25600, rng) * 0.1 for _ in range(24)]
+    tr_tv = [
+        make_tv_babble(tr_clean, MAX_CLIP_SAMPLES, rirs, rng)
+        for _ in range(max(16, min(240, len(tr_clean) // 6)))
+    ]
+    tr_ambient = [make_kitchen_noise(32000, rng) * float(rng.uniform(0.03, 0.14)) for _ in range(24)] + [
+        make_quiet_room_hum(32000, rng) for _ in range(24)
+    ]
+    tr_bg = tr_clean + tr_rir_kitchen + tr_tv + tr_ambient
 
-    # Split 70% train / 30% calibration-val so threshold calibration uses unseen real negatives!
-    tr_bg = [x for i, x in enumerate(bg_clean + bg_noisy + bg_pure) if i % 10 < 7]
-    va_bg = [x for i, x in enumerate(bg_clean + bg_noisy + bg_pure) if i % 10 >= 7]
+    va_rir_kitchen = [
+        add_true_snr_noise(
+            np.convolve(x, rirs[(i + 5) % len(rirs)], mode="full")[: len(x)],
+            [10.0, 5.0, 0.0][i % 3],
+            rng,
+            noise_kind="kitchen" if i % 2 == 0 else "pink",
+        )
+        for i, x in enumerate(va_clean)
+    ]
+    va_tv = [
+        make_tv_babble(va_clean, MAX_CLIP_SAMPLES, rirs, rng)
+        for _ in range(max(24, min(400, len(va_clean) // 4)))
+    ]
+    va_ambient = [make_kitchen_noise(32000, rng) * float(rng.uniform(0.03, 0.14)) for _ in range(32)] + [
+        make_quiet_room_hum(32000, rng) for _ in range(24)
+    ]
+
+    va_strata: dict[str, list[np.ndarray]] = {
+        "clean_speech": va_clean,
+        "rir_kitchen": va_rir_kitchen,
+        "tv_babble": va_tv,
+        "ambient_kitchen_hum": va_ambient,
+    }
+    va_strata_hours = {
+        name: sum(len(c) for c in clips) / (SAMPLE_RATE * 3600.0)
+        for name, clips in va_strata.items()
+    }
+    clean_hours = sum(len(c) for _, c in bg_grouped) / (SAMPLE_RATE * 3600.0)
+    tr_hours = sum(len(c) for c in tr_bg) / (SAMPLE_RATE * 3600.0)
+    va_neg_hours = sum(va_strata_hours.values())
+    va_bg = [c for clips in va_strata.values() for c in clips]
 
     tr_neg_feats = [e for x in tr_bg for e in extract_pyramid_windows(enc, x)]
-    va_neg_clips = [extract_pyramid_windows(enc, x) for x in va_bg]
-    print(f"Encoded background bank: train_wins={len(tr_neg_feats)}, val_clips={len(va_neg_clips)}", flush=True)
+    va_neg_mats: list[np.ndarray] = []
+    for x in va_bg:
+        fs = extract_pyramid_windows(enc, x)
+        if fs:
+            va_neg_mats.append(np.stack(fs, axis=0))
+    log(
+        f"Encoded background corpus: clean={clean_hours:.2f}h train={tr_hours:.2f}h ({len(tr_neg_feats)} wins) "
+        f"val={va_neg_hours:.2f}h ({len(va_neg_mats)} clips; "
+        + ", ".join(f"{k}={v:.2f}h" for k, v in va_strata_hours.items())
+        + ")"
+    )
 
     # 2. Save stratified 512-row quantized negative bank (`neg_bank.qnb1`) for safe on-device adaptation.
     idx_bank = np.linspace(0, len(tr_neg_feats) - 1, min(args.neg_bank_rows, len(tr_neg_feats))).astype(int)
     bank_arr = np.stack([tr_neg_feats[i] for i in idx_bank], axis=0)
     write_qnb1(args.out_dir / "neg_bank.qnb1", bank_arr)
-    print(f"Wrote {args.out_dir / 'neg_bank.qnb1'} ({len(bank_arr)} rows)", flush=True)
+    log(f"Wrote {args.out_dir / 'neg_bank.qnb1'} ({len(bank_arr)} rows)")
 
-    # 3. Compile every preset probe (`.qwake`).
+    # 3. Compile & calibrate every preset probe (`.qwake`).
     presets_dir = args.out_dir / "presets"
     presets_dir.mkdir(parents=True, exist_ok=True)
+    probe_reports: list[dict[str, object]] = []
+
     for spec in PRESET_SPECS:
         pid = spec["id"]
         phrase = spec["phrase"]
@@ -463,8 +856,8 @@ def main() -> None:
         voices = spec["voices"]
         rates = [150, None, 205] if len(voices) > 1 else [145, 165, 185, 205, 225]
 
-        pos_feats: list[np.ndarray] = []
-        pos_check: list[list[np.ndarray]] = []
+        pos_train_feats: list[np.ndarray] = []
+        pos_val_clips: list[np.ndarray] = []
         for vi, v in enumerate(voices):
             for ri, rate in enumerate(rates):
                 c = trim_silence(synth_macos_tts(phrase, v, rate, pad_samp=800))
@@ -474,18 +867,31 @@ def main() -> None:
                     pad_l = np.zeros(int(rng.integers(800, 3600)), dtype=np.float32)
                     pad_r = np.zeros(int(rng.integers(800, 4400)), dtype=np.float32)
                     standalone = np.concatenate([pad_l, w, pad_r])
-                    tail = bg_clean[(vi * 13 + ri * 7 + fi) % len(bg_clean)][:16000]
+                    tail_pool = va_clean if (vi + ri + fi) % 4 == 0 else tr_clean
+                    tail = tail_pool[(vi * 13 + ri * 7 + fi) % len(tail_pool)][:16000]
                     cont = np.concatenate([np.zeros(1600, dtype=np.float32), w, np.zeros(1200, dtype=np.float32), tail])
+                    is_val_combo = (vi + ri + fi) % 4 == 0
                     for sample in (standalone, cont):
-                        far = np.convolve(sample, rirs[(vi + ri + fi) % len(rirs)], mode="full")[: len(sample) + 1200].astype(np.float32)
-                        noisy = add_true_snr_noise(far, [10.0, 5.0, 0.0][(vi + ri + fi) % 3], rng)
-                        for aug in (sample, far, noisy):
-                            fs = extract_pyramid_windows(enc, aug)[:3]
-                            pos_feats.extend(fs)
-                            if aug is far:
-                                pos_check.append(fs)
+                        far = np.convolve(sample, rirs[(vi + ri + fi) % len(rirs)], mode="full")[
+                            : len(sample) + 1200
+                        ].astype(np.float32)
+                        noisy = add_true_snr_noise(
+                            far,
+                            [10.0, 5.0, 0.0][(vi + ri + fi) % 3],
+                            rng,
+                            noise_kind="kitchen" if (vi + ri) % 2 == 0 else "pink",
+                        )
+                        if is_val_combo:
+                            for aug in (sample, far, noisy):
+                                fs = extract_pyramid_windows(enc, aug)[:3]
+                                if fs:
+                                    pos_val_clips.append(np.stack(fs, axis=0))
+                        else:
+                            for aug in (sample, far, noisy):
+                                pos_train_feats.extend(extract_pyramid_windows(enc, aug)[:3])
 
-        hard_feats: list[np.ndarray] = []
+        hard_train_feats: list[np.ndarray] = []
+        va_confuser_mats: list[np.ndarray] = []
         # Include both this preset's phonetic confusers AND cross-preset phrases (prevents
         # cross-language bleed such as English "-ack" words firing Russian "Привет Квак").
         cross_phrases = [
@@ -494,27 +900,58 @@ def main() -> None:
             if other["id"] != pid
         ]
         for hi, hn in enumerate(spec["hard_neg"]):
-            for v in voices[: min(3, len(voices))]:
+            for vi, v in enumerate(voices[: min(3, len(voices))]):
                 hc = synth_macos_tts(hn, v, pad_samp=1600)
-                hard_feats.extend(extract_pyramid_windows(enc, hc))
+                hard_train_feats.extend(extract_pyramid_windows(enc, hc))
                 if hi % 2 == 0:
-                    hard_feats.extend(extract_pyramid_windows(enc, add_true_snr_noise(hc, 5.0, rng)))
-        for cp_txt, cp_voice in cross_phrases:
+                    hard_train_feats.extend(
+                        extract_pyramid_windows(enc, add_true_snr_noise(hc, 5.0, rng, noise_kind="kitchen"))
+                    )
+                # Held-out pitch-warped + reverberant confuser for validation gate.
+                if vi == 0:
+                    hc_val = add_true_snr_noise(
+                        np.convolve(
+                            resample_speed_pitch(hc, 0.93 if hi % 2 == 0 else 1.07),
+                            rirs[hi % len(rirs)],
+                            mode="full",
+                        )[: len(hc) + 800].astype(np.float32),
+                        5.0,
+                        rng,
+                        noise_kind="kitchen",
+                    )
+                    fs = extract_pyramid_windows(enc, hc_val)
+                    if fs:
+                        va_confuser_mats.append(np.stack(fs, axis=0))
+        for ci, (cp_txt, cp_voice) in enumerate(cross_phrases):
             hc = synth_macos_tts(cp_txt, cp_voice, pad_samp=1600)
-            hard_feats.extend(extract_pyramid_windows(enc, hc))
+            hard_train_feats.extend(extract_pyramid_windows(enc, hc))
+            hc_val = np.convolve(resample_speed_pitch(hc, 0.95), rirs[ci % len(rirs)], mode="full")[
+                : len(hc) + 800
+            ].astype(np.float32)
+            fs = extract_pyramid_windows(enc, hc_val)
+            if fs:
+                va_confuser_mats.append(np.stack(fs, axis=0))
 
-        w_vec, bias = fit_logreg(pos_feats, tr_neg_feats, hard_feats, hard_w=8.0, lam=20.0)
-        # Calibrate threshold strictly above held-out validation negatives (+0.25 safety margin,
-        # floor +1.10 when positives have generous separation so cross-language confusers stay
-        # rejected while unseen speakers still trigger cleanly).
-        va_max = max(float(max(e @ w_vec + bias for e in fs)) for fs in va_neg_clips if fs)
+        w_vec, bias = fit_logreg(pos_train_feats, tr_neg_feats, hard_train_feats, hard_w=8.0, lam=20.0)
         bank_max = float(np.max(bank_arr @ w_vec + bias))
-        neg_ceil = max(va_max, bank_max)
-        pos_scores = [float(max(e @ w_vec + bias for e in fs)) for fs in pos_check if fs]
-        pos_med = float(np.median(pos_scores))
-        pos_p10 = float(np.percentile(pos_scores, 10))
-        thr = max(neg_ceil + 0.25, min(1.10, pos_p10 - 0.50))
-        thr = min(thr, max(neg_ceil + 0.18, pos_p10 - 0.35))
+        va_neg_scores = [mat @ w_vec + bias for mat in va_neg_mats]
+        va_confuser_peaks = np.array(
+            [float(np.max(mat @ w_vec + bias)) for mat in va_confuser_mats],
+            dtype=np.float64,
+        )
+        va_pos_peaks = np.array(
+            [float(np.max(mat @ w_vec + bias)) for mat in pos_val_clips],
+            dtype=np.float64,
+        )
+        cal = calibrate_threshold(
+            va_neg_scores=va_neg_scores,
+            va_neg_hours=va_neg_hours,
+            va_confuser_peaks=va_confuser_peaks,
+            va_pos_peaks=va_pos_peaks,
+            bank_max=bank_max,
+            target_faph=args.target_faph,
+        )
+        thr = float(cal["threshold"])
 
         out_p = presets_dir / f"{pid}.qwake"
         write_qwake(
@@ -528,11 +965,45 @@ def main() -> None:
             bias=bias,
             weights=w_vec,
         )
-        print(
-            f"Compiled {out_p.name:20s} | va_max={va_max:+.3f} bank_max={bank_max:+.3f} "
-            f"thr={thr:+.3f} | pos_p10={pos_p10:+.3f} pos_med={pos_med:+.3f}",
-            flush=True,
+        report = {
+            "id": pid,
+            "phrase": phrase,
+            "language_hint": lang,
+            "artifact": out_p.name,
+            **cal,
+        }
+        probe_reports.append(report)
+        log(
+            f"Compiled {out_p.name:20s} | FAPH={cal['faph']:.3f}/h ({cal['va_fa']}/{cal['va_hours']:.2f}h) "
+            f"FRR={cal['frr'] * 100.0:.1f}% ({cal['val_pos_misses']}/{cal['val_pos_total']}) "
+            f"conf_fa={cal['confuser_fa']}/{cal['confuser_total']} | "
+            f"va_max={cal['va_max']:+.3f} bank_max={cal['bank_max']:+.3f} thr={thr:+.3f} | "
+            f"pos_p10={cal['pos_p10']:+.3f} pos_med={cal['pos_med']:+.3f}"
         )
+
+    summary = {
+        "target_faph": float(args.target_faph),
+        "window_rms_floor": WINDOW_RMS_MIN_SPEECH_FLOOR,
+        "window_rms_max_gain": WINDOW_RMS_DEFAULT_MAX_GAIN,
+        "neg_bank_min_margin": ADAPT_NEG_BANK_MIN_MARGIN,
+        "neg_corpus": {
+            "clean_hours": round(clean_hours, 4),
+            "train_hours": round(tr_hours, 4),
+            "val_hours": round(va_neg_hours, 4),
+            "val_clips": len(va_neg_mats),
+            "val_strata_hours": {k: round(v, 4) for k, v in va_strata_hours.items()},
+            "neg_bank_rows": int(len(bank_arr)),
+        },
+        "probes": probe_reports,
+    }
+    summary_path = args.summary_json or (args.out_dir / "calibration_summary.json")
+    summary_path.parent.mkdir(parents=True, exist_ok=True)
+    summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    if args.json:
+        print(json.dumps(summary, indent=2, ensure_ascii=False), flush=True)
+    else:
+        print("CALIBRATION_SUMMARY_JSON: " + json.dumps(summary, ensure_ascii=False), flush=True)
 
 
 if __name__ == "__main__":
