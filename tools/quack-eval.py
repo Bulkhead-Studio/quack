@@ -33,8 +33,16 @@ DEFAULT_VOICE_OFFLINE_OUT = Path("/tmp/quack-voice-eval")
 DEFAULT_VOICE_CORPUS_DIR = Path.home() / ".cache" / "quack-voice-eval" / "corpus"
 BUILDER_IMAGE_DEFAULT = "quack-gate2-builder:trixie"
 MEDIA_E2E_REPRO = (
-    "./tools/quack-cargo.sh cargo test --locked -p quack --test quack_media_playback_e2e "
-    "--no-default-features --features fbdev,gpu,qa,webrtc-system -- --nocapture"
+    "QUACK_0DB_QA=1 ./tools/quack-cargo.sh exec '"
+    "unset QUACK_ALLOW_SPEAKER_AUDIO && mkdir -p /target/debug && "
+    "cc -O2 -Wall -Wextra -Werror -DQUACK_VIDEO_PLAYER_TEST "
+    "-o /target/debug/quack-video-player /work/tools/video/quack-video-player.c "
+    "-lmpv -lgbm -lEGL -lGLESv2 -ldrm -lpthread -lm && "
+    "/target/debug/quack-video-player --test-audio-prebuffer && "
+    "QUACK_0DB_QA=1 QUACK_VIDEO_PLAYER_BIN=/target/debug/quack-video-player "
+    "cargo test --locked --no-fail-fast -j \"${CARGO_BUILD_JOBS:-1}\" -p quack "
+    "--test quack_media_playback_e2e --test media_quick_phrase_snr --test quack_media_ui_qa "
+    "--no-default-features --features fbdev,gpu,qa,webrtc-system -- --nocapture'"
 )
 DUPLEX_SCORECARD_REPRO = (
     "./tools/quack-cargo.sh cargo test --locked -p quack --test quack_voice_closed_loop_eval "
@@ -1676,81 +1684,179 @@ def run_spatial_scorecard_gate(
             pass
 
 
+MEDIA_TEST_TARGETS: tuple[str, ...] = (
+    "quack_media_playback_e2e",
+    "media_quick_phrase_snr",
+    "quack_media_ui_qa",
+)
+_MEDIA_PREBUFFER_MARKER = "__QUACK_MEDIA_PREBUFFER_OK__"
+_CARGO_RUNNING_TEST_RE = re.compile(r"^\s*Running\s+(?:.*?/)?([A-Za-z0-9_]+)\.rs\b")
+_CARGO_TEST_RESULT_RE = re.compile(
+    r"^test result:\s+(ok|FAILED)\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+"
+    r"(\d+)\s+ignored;\s+(\d+)\s+measured;\s+(\d+)\s+filtered out\b"
+)
+
+
+def _build_media_gate_script(*, bin_path: str, src_path: str) -> str:
+    q_bin = shlex.quote(bin_path)
+    q_src = shlex.quote(src_path)
+    q_dir = shlex.quote(str(Path(bin_path).parent))
+    return (
+        "set -euo pipefail\n"
+        "unset QUACK_ALLOW_SPEAKER_AUDIO\n"
+        "export QUACK_0DB_QA=1\n"
+        f"mkdir -p {q_dir}\n"
+        f"cc -O2 -Wall -Wextra -Werror -DQUACK_VIDEO_PLAYER_TEST -o {q_bin} {q_src} "
+        "-lmpv -lgbm -lEGL -lGLESv2 -ldrm -lpthread -lm\n"
+        f"prebuf_out=$({q_bin} --test-audio-prebuffer </dev/null 2>&1)\n"
+        'if [[ "$prebuf_out" == *\'"event":"ready"\'* ]]; then '
+        'echo "quack-video-player --test-audio-prebuffer did not run C test harness" >&2; exit 1; fi\n'
+        f"echo {_MEDIA_PREBUFFER_MARKER}\n"
+        f"QUACK_0DB_QA=1 QUACK_VIDEO_PLAYER_BIN={q_bin} "
+        'cargo test --locked --no-fail-fast -j "${CARGO_BUILD_JOBS:-1}" -p quack '
+        "--test quack_media_playback_e2e --test media_quick_phrase_snr --test quack_media_ui_qa "
+        "--no-default-features --features fbdev,gpu,qa,webrtc-system -- --nocapture\n"
+    )
+
+
+def _parse_media_gate_output(output: str, returncode: int) -> tuple[bool, str, list[dict]]:
+    lines = output.splitlines()
+    prebuffer_ok = any(line.strip() == _MEDIA_PREBUFFER_MARKER for line in lines)
+
+    current_target: str | None = None
+    parsed_targets: dict[str, dict] = {}
+    for raw_line in lines:
+        m_run = _CARGO_RUNNING_TEST_RE.match(raw_line)
+        if m_run and m_run.group(1) in MEDIA_TEST_TARGETS:
+            current_target = m_run.group(1)
+            continue
+        if current_target is not None:
+            stripped = raw_line.strip()
+            m_res = _CARGO_TEST_RESULT_RE.match(stripped)
+            if m_res:
+                parsed_targets[current_target] = {
+                    "outcome": m_res.group(1),
+                    "passed": int(m_res.group(2)),
+                    "failed": int(m_res.group(3)),
+                    "ignored": int(m_res.group(4)),
+                    "measured": int(m_res.group(5)),
+                    "filtered": int(m_res.group(6)),
+                    "line": stripped,
+                }
+                current_target = None
+
+    tail = _tail_line(output, f"exit {returncode}")
+    subchecks: list[dict] = [
+        {
+            "id": "quack-video-player-prebuffer",
+            "status": "pass" if prebuffer_ok else "fail",
+            "details": (
+                "compiled quack-video-player.c (-Wall -Wextra -Werror) and passed --test-audio-prebuffer"
+                if prebuffer_ok
+                else f"quack-video-player compile or --test-audio-prebuffer failed ({tail})"
+            ),
+        }
+    ]
+    summary_parts = [f"prebuffer={'ok' if prebuffer_ok else 'fail'}"]
+    for target in MEDIA_TEST_TARGETS:
+        res = parsed_targets.get(target)
+        if res is None:
+            subchecks.append(
+                {
+                    "id": f"cargo-test:{target}",
+                    "status": "fail",
+                    "details": "missing test result (did not execute or aborted before summary)",
+                }
+            )
+            summary_parts.append(f"{target}=missing")
+            continue
+        ok = (
+            res["outcome"] == "ok"
+            and res["passed"] > 0
+            and res["failed"] == 0
+            and res["ignored"] == 0
+            and res["filtered"] == 0
+        )
+        subchecks.append(
+            {
+                "id": f"cargo-test:{target}",
+                "status": "pass" if ok else "fail",
+                "details": res["line"],
+                "passed": res["passed"],
+                "failed": res["failed"],
+                "ignored": res["ignored"],
+            }
+        )
+        summary_parts.append(
+            f"{target}={res['passed']} passed/{res['failed']} failed/{res['ignored']} ignored"
+        )
+
+    passed = returncode == 0 and prebuffer_ok and all(sc["status"] == "pass" for sc in subchecks)
+    details = ", ".join(summary_parts)
+    if not passed and returncode != 0:
+        details = f"rc={returncode}: {details} ({tail})"
+    return passed, details, subchecks
+
+
 def run_media_gate(require_runnable: bool = False) -> GateResult:
-    """Run quack_media_playback_e2e strictly at 0 dB via host cargo or quack-cargo.sh/container."""
+    """Run the full 0 dB media eval pyramid (C prebuffer + 3 Rust media suites) strictly silently."""
     t0 = time.perf_counter()
     unavailable_status = "fail" if require_runnable else "skip"
-    cargo_args = [
-        "test",
-        "--locked",
-        "-p",
-        "quack",
-        "--test",
-        "quack_media_playback_e2e",
-        "--no-default-features",
-        "--features",
-        "fbdev,gpu,qa,webrtc-system",
-        "--",
-        "--nocapture",
-    ]
     builder_image = os.environ.get("QUACK_BUILDER_IMAGE") or BUILDER_IMAGE_DEFAULT
     quack_cargo_sh = REPO_ROOT / "tools" / "quack-cargo.sh"
 
+    env = os.environ.copy()
+    env.pop("QUACK_ALLOW_SPEAKER_AUDIO", None)
+    env["QUACK_0DB_QA"] = "1"
+
     if _use_host_cargo():
-        env = os.environ.copy()
-        env.pop("QUACK_ALLOW_SPEAKER_AUDIO", None)
-        env["QUACK_0DB_QA"] = "1"
+        script = _build_media_gate_script(
+            bin_path=str(REPO_ROOT / "target" / "debug" / "quack-video-player"),
+            src_path=str(REPO_ROOT / "tools" / "video" / "quack-video-player.c"),
+        )
         res = subprocess.run(
-            ["cargo", *cargo_args],
+            ["bash", "-c", script],
             cwd=REPO_ROOT,
             env=env,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
             text=True,
             check=False,
         )
     elif quack_cargo_sh.is_file() and _container_image_present(builder_image):
-        env = os.environ.copy()
-        env.pop("QUACK_ALLOW_SPEAKER_AUDIO", None)
-        env["QUACK_0DB_QA"] = "1"
+        script = _build_media_gate_script(
+            bin_path="/target/debug/quack-video-player",
+            src_path="/work/tools/video/quack-video-player.c",
+        )
         res = subprocess.run(
-            ["./tools/quack-cargo.sh", "cargo", *cargo_args],
+            ["./tools/quack-cargo.sh", "exec", script],
             cwd=REPO_ROOT,
             env=env,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
             text=True,
             check=False,
         )
     else:
-        res, unavailable_reason = _run_quack_cargo_test(["cargo", *cargo_args])
-        if res is None:
-            return GateResult(
-                id="media-playback-e2e",
-                status=unavailable_status,
-                duration_ms=(time.perf_counter() - t0) * 1000.0,
-                details=unavailable_reason or "builder runtime unavailable",
-                repro_cmd=MEDIA_E2E_REPRO,
-            )
+        return GateResult(
+            id="media-playback-e2e",
+            status=unavailable_status,
+            duration_ms=(time.perf_counter() - t0) * 1000.0,
+            details=f"neither Linux host cargo nor container image {builder_image} is available",
+            repro_cmd=MEDIA_E2E_REPRO,
+            subchecks=[],
+        )
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     combined = (res.stdout or "") + ("\n" + res.stderr if res.stderr else "")
-    summary_line = next(
-        (line.strip() for line in reversed(combined.splitlines()) if "test result:" in line),
-        _tail_line(combined, f"exit {res.returncode}"),
-    )
-    if res.returncode == 0:
-        return GateResult(
-            id="media-playback-e2e",
-            status="pass",
-            duration_ms=elapsed_ms,
-            details=summary_line,
-            repro_cmd=MEDIA_E2E_REPRO,
-        )
+    passed, details, subchecks = _parse_media_gate_output(combined, res.returncode)
     return GateResult(
         id="media-playback-e2e",
-        status="fail",
+        status="pass" if passed else "fail",
         duration_ms=elapsed_ms,
-        details=f"rc={res.returncode}: {summary_line}",
+        details=details,
         repro_cmd=MEDIA_E2E_REPRO,
+        subchecks=subchecks,
     )
 
 
@@ -2588,12 +2694,44 @@ def run_verdict_selftest() -> int:
     ):
         print(f"unmatched case did not produce a failing check: {gate}", file=sys.stderr)
         return 1
+    media_full_ok = "\n".join(
+        [
+            _MEDIA_PREBUFFER_MARKER,
+            "     Running tests/media_quick_phrase_snr.rs (/target/debug/deps/media_quick_phrase_snr-1)",
+            "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.42s",
+            "     Running tests/quack_media_playback_e2e.rs (/target/debug/deps/quack_media_playback_e2e-2)",
+            "test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.25s",
+            "     Running tests/quack_media_ui_qa.rs (/target/debug/deps/quack_media_ui_qa-3)",
+            "test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.80s",
+        ]
+    )
+    media_missing_ui = "\n".join(media_full_ok.splitlines()[:-2])
+    media_missing_prebuf = "\n".join(media_full_ok.splitlines()[1:])
+    media_ignored = media_full_ok.replace("0 ignored;", "1 ignored;", 1)
+    media_zero_passed = media_full_ok.replace("4 passed;", "0 passed;", 1)
+    for raw_out, rc, expected in [
+        (media_full_ok, 0, True),
+        (media_full_ok, 1, False),
+        (media_missing_ui, 0, False),
+        (media_missing_prebuf, 0, False),
+        (media_ignored, 0, False),
+        (media_zero_passed, 0, False),
+    ]:
+        ok, details, subchecks = _parse_media_gate_output(raw_out, rc)
+        if ok != expected or len(subchecks) != 4:
+            print(
+                f"media verdict self-test failed (rc={rc}, expected={expected}): "
+                f"ok={ok}, details={details}, subchecks={subchecks}",
+                file=sys.stderr,
+            )
+            return 1
+
     required = GateResult("media", "skip", 0, "unavailable", "")
     optional = GateResult("quack-init-qemu", "skip", 0, "no kernel", "")
     require_executed_gates([required, optional])
     if (required.status, optional.status) != ("fail", "skip"):
         return 1
-    print("quack-eval self-test: OS, voice, unmatched case and required-skip verdicts passed")
+    print("quack-eval self-test: OS, voice, media, unmatched case and required-skip verdicts passed")
     return 0
 
 

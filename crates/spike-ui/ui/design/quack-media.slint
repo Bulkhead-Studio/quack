@@ -335,110 +335,36 @@ component YouTubeTransportRow inherits Rectangle {
     }
 }
 
-component YouTubeAutoplayKey inherits Rectangle {
-    in property <bool> enabled-touch: true;
-    callback hold(bool);
-    in-out property <bool> autoplay-next: true;
-    in property <bool> still: false;
-    callback toggled();
-
-    width: ap-row.preferred-width;
-    height: 44px;
-    border-radius: Grid.control-radius;
-    transform-scale: ap-touch.pressed ? 0.96 : 1.0;
-    background: root.autoplay-next ? Theme.orange : #0e0d0cd1;
-    border-width: 1px;
-    border-color: root.autoplay-next ? Theme.orange-ink : Theme.line;
-
-    animate transform-scale {
-        duration: (root.still || Theme.is-night) ? 0ms : 120ms;
-        easing: ease-out;
-    }
-
-    ap-row := HorizontalLayout {
-        padding-left: 14px;
-        padding-right: 14px;
-        spacing: 8px;
-        alignment: center;
-
-        VerticalLayout {
-            alignment: center;
-            Rectangle {
-                width: 8px;
-                height: 8px;
-                border-radius: 4px;
-                background: root.autoplay-next ? Theme.orange-ink : Theme.text-3;
-            }
-        }
-
-        Text {
-            text: "Autoplay";
-            font-size: 14px;
-            font-weight: 500;
-            color: root.autoplay-next ? Theme.orange-ink : white;
-            vertical-alignment: center;
-        }
-    }
-
-    ap-touch := YouTubeHudPress {
-        enabled: root.enabled-touch;
-        hold(pressed) => { root.hold(pressed); }
-        accessible-role: button;
-        accessible-label: root.autoplay-next ? "Autoplay on" : "Autoplay off";
-        clicked => {
-            Feedback.tap();
-            root.autoplay-next = !root.autoplay-next;
-            root.toggled();
-        }
-    }
-}
-
-component YouTubeHudToggleKey inherits Rectangle {
+component YouTubeHudIconToggle inherits Rectangle {
     in property <bool> enabled-touch: true;
     in property <bool> active: false;
-    in property <string> label;
+    in property <image> icon;
     in property <string> active-a11y-label;
     in property <string> inactive-a11y-label;
     in property <bool> still: false;
     callback hold(bool);
     callback toggled();
 
-    width: max(60px, key-row.preferred-width);
-    height: 44px;
-    border-radius: Grid.control-radius;
-    transform-scale: key-touch.pressed ? 0.96 : 1.0;
+    width: 48px;
+    height: 48px;
+    border-radius: self.width / 2;
+    transform-scale: key-touch.pressed ? 0.94 : 1.0;
     background: root.active ? Theme.orange : #0e0d0cd1;
     border-width: 1px;
-    border-color: root.active ? Theme.orange-ink : Theme.line;
+    border-color: root.active ? Theme.orange : #efe9df2e;
 
     animate transform-scale {
         duration: (root.still || Theme.is-night) ? 0ms : 120ms;
         easing: ease-out;
     }
 
-    key-row := HorizontalLayout {
-        padding-left: 14px;
-        padding-right: 14px;
-        spacing: 8px;
-        alignment: center;
-
-        VerticalLayout {
-            alignment: center;
-            Rectangle {
-                width: 8px;
-                height: 8px;
-                border-radius: 4px;
-                background: root.active ? Theme.orange-ink : Theme.text-3;
-            }
-        }
-
-        Text {
-            text: root.label;
-            font-size: 14px;
-            font-weight: 500;
-            color: root.active ? Theme.orange-ink : white;
-            vertical-alignment: center;
-        }
+    Icon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 22px;
+        height: 22px;
+        source: root.icon;
+        color: root.active ? Theme.orange-ink : #ffffff;
     }
 
     key-touch := YouTubeHudPress {
@@ -1496,16 +1422,16 @@ export component QuackYouTubeApp inherits Rectangle {
             }
             HorizontalLayout {
                 x: root.portrait ? (parent.width - self.width) / 2 : parent.width - 26px - self.width;
-                y: root.portrait ? 201px : 116px;
+                y: root.portrait ? 196px : 114px;
                 width: self.preferred-width;
-                height: 44px;
-                spacing: 10px;
+                height: 48px;
+                spacing: 12px;
                 alignment: center;
 
-                YouTubeHudToggleKey {
+                YouTubeHudIconToggle {
                     enabled-touch: root.controls-reveal > 0.5;
                     active: root.captions-enabled;
-                    label: "CC";
+                    icon: QuackIcons.captions;
                     active-a11y-label: "Captions on";
                     inactive-a11y-label: "Captions off";
                     still: root.still || Theme.is-night;
@@ -1516,10 +1442,10 @@ export component QuackYouTubeApp inherits Rectangle {
                     }
                 }
 
-                YouTubeHudToggleKey {
+                YouTubeHudIconToggle {
                     enabled-touch: root.controls-reveal > 0.5;
                     active: root.audio-only;
-                    label: "Listen";
+                    icon: QuackIcons.headphones;
                     active-a11y-label: "Listen only on";
                     inactive-a11y-label: "Listen only off";
                     still: root.still || Theme.is-night;
@@ -1530,12 +1456,16 @@ export component QuackYouTubeApp inherits Rectangle {
                     }
                 }
 
-                YouTubeAutoplayKey {
+                YouTubeHudIconToggle {
                     enabled-touch: root.controls-reveal > 0.5;
-                    hold(pressed) => { root.hold-hud(pressed); }
-                    autoplay-next <=> root.autoplay-next;
+                    active: root.autoplay-next;
+                    icon: QuackIcons.autoplay;
+                    active-a11y-label: "Autoplay on";
+                    inactive-a11y-label: "Autoplay off";
                     still: root.still || Theme.is-night;
+                    hold(pressed) => { root.hold-hud(pressed); }
                     toggled => {
+                        root.autoplay-next = !root.autoplay-next;
                         root.bump-hud();
                         root.toggle-autoplay();
                     }
@@ -1752,10 +1682,10 @@ export component QuackAirPlayApp inherits Rectangle {
     private property <length> body-top: 144px;
     private property <length> scrub-band-h: root.duration-ms > 0 ? 52px : 0px;
     private property <length> rooms-band-h: root.transfer-rooms.length > 0 ? 58px : 0px;
-    private property <length> body-bottom: root.height - (root.portrait ? 195px : 130px)
+    private property <length> body-bottom: root.height - 132px
         - root.scrub-band-h - root.rooms-band-h;
-    private property <length> divider-y: root.body-bottom + (root.duration-ms > 0 ? 52px : 10px);
-    private property <length> mode-track-x: root.width - 222px - 86px - (root.volume-hud-open || root.volume-percent < 0 ? 68px : 118px);
+    private property <length> divider-y: root.body-bottom + (root.duration-ms > 0 ? 52px : 8px);
+    private property <length> mode-track-x: root.width - 222px - 36px - (root.volume-hud-open || root.volume-percent < 0 ? 58px : 108px);
     private property <length> music-card-w: !root.portrait && root.lyrics-open ? (root.width - 64px) * 0.47 : root.width - 48px;
     private property <length> music-card-h: (root.body-bottom - root.body-top) * (root.lyrics-open && root.portrait ? 0.47 : 1.0);
     private property <length> cover-size: min(270px, max(65px, root.music-card-h - 110px));
@@ -1860,7 +1790,7 @@ export component QuackAirPlayApp inherits Rectangle {
     changed lyrics-open => { mode-track.selected-id = root.lyrics-open ? "lyrics" : "cover"; }
 
     if root.playing: Rectangle {
-        x: parent.width - self.width - 76px;
+        x: parent.width - self.width - 24px;
         y: 76px;
         height: 52px;
         width: root.volume-hud-open || root.volume-percent < 0 ? 58px : 108px;
@@ -1889,13 +1819,6 @@ export component QuackAirPlayApp inherits Rectangle {
             accessible-action-default => { root.toggle-volume-hud(); }
             clicked => { Feedback.tap(); root.toggle-volume-hud(); }
         }
-    }
-
-    if root.playing: QuackBentoCard {
-        x: parent.width - 68px; y: 76px; width: 48px; height: 52px; radius: Grid.control-radius;
-        role: "raised"; interactive: true; still: root.still; accessible-name: @tr("Stop playback");
-        clicked => { root.stop(); }
-        Icon { x: 13px; y: 15px; width: 22px; height: 22px; source: QuackIcons.stop-square; color: Theme.ink-white; }
     }
 
     // ---- Active Playing Stage (hero centered cover <-> 60 fps split/vertical cover + synced lyrics) ----
@@ -2217,18 +2140,6 @@ export component QuackAirPlayApp inherits Rectangle {
         // 1px divider cleanly below the timeline (when shown) and strictly above transfer-rooms / transport controls.
         Rectangle { x: 24px; y: root.divider-y; width: parent.width - 48px; height: 1px; background: Theme.rule-bottom; }
 
-        HorizontalLayout {
-            x: root.portrait ? (parent.width - self.width) / 2 : 24px;
-            y: parent.height - (root.portrait ? 176px : 95px); height: 54px;
-            width: self.preferred-width; spacing: 14px;
-            Text { text: @tr("SLEEP"); font-size: 19px; font-weight: 700; color: Theme.ink-white; vertical-alignment: center; }
-            QuackSegmentedTrack {
-                width: 330px; tone: "butter"; still: root.still;
-                options: [{id:"0",label:@tr("Off")},{id:"15",label:"15m"},{id:"30",label:"30m"},{id:"60",label:"60m"}];
-                selected-id: "" + root.sleep-timer-mins;
-                selected(id) => { root.sleep-timer-selected(id.to-float()); }
-            }
-        }
         if root.transfer-rooms.length > 0: Flickable {
             x: 24px;
             y: root.divider-y + 9px;
@@ -2274,10 +2185,10 @@ export component QuackAirPlayApp inherits Rectangle {
             }
         }
 
-        // Apple Music-style centered 3-button transport row (Prev · Play/Pause · Next).
-        // Stop/Disconnect sits calmly in the top-right header so Play/Pause stays optically centered.
+        // Apple Music-style centered 3-button transport row (Prev · Play/Pause · Next)
+        // with Stop flanking cleanly on the right end of the transport dock.
         if root.remote-controls: Rectangle {
-            x: root.portrait ? (parent.width - self.width) / 2 : parent.width - self.width - 24px;
+            x: (parent.width - self.width) / 2;
             y: parent.height - 112px;
             width: 280px;
             height: 96px;
@@ -2325,6 +2236,21 @@ export component QuackAirPlayApp inherits Rectangle {
                 accessible-label: "Next track";
                 clicked => { root.next(); }
             }
+        }
+
+        GlassActionButton {
+            x: parent.width - 80px;
+            y: parent.height - 92px;
+            diameter: 56px;
+            icon-size: 20px;
+            icon: QuackIcons.stop-square;
+            fill-color: Theme.track-bg;
+            ring-color: Theme.line;
+            icon-color: Theme.ink-white;
+            still: root.still || Theme.is-night;
+            accessible-role: button;
+            accessible-label: @tr("Stop playback");
+            clicked => { root.stop(); }
         }
     }
 

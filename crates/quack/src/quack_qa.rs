@@ -1097,8 +1097,17 @@ pub fn audit_layout(
             if !(other.is_text || other.interactive || is_progress_or_slider) {
                 continue;
             }
-            // Skip full-viewport / backdrop TouchArea layers (scrims, root gesture capture).
-            if other.type_name == "TouchArea" && other.w >= vw * 0.75 && other.h >= vh * 0.5 {
+            // Skip full-viewport / backdrop TouchArea layers (scrims, root gesture capture)
+            // and invisible screen-edge back/forward swipe gesture strips.
+            let edge_strip_exempt = other.type_name == "TouchArea"
+                && other.id.is_empty()
+                && other.label.is_empty()
+                && other.w >= 24.0
+                && other.h >= vh * 0.5
+                && (other.x <= 1.0 || other.x + other.w >= vw - 1.0);
+            if edge_strip_exempt
+                || (other.type_name == "TouchArea" && other.w >= vw * 0.75 && other.h >= vh * 0.5)
+            {
                 continue;
             }
             // A divider nested inside a Flickable legitimately sits inside its enclosing Flickable viewport.

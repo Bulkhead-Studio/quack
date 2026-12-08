@@ -202,6 +202,8 @@ typedef struct {
     bool current_audio_only;
     bool split_audio_required;
     bool stop_requested;
+    bool user_paused;
+    bool seek_paused_mpv;
     uint64_t seek_req_id;
     uint64_t pending_seek_req;
     bool seek_in_flight;
@@ -1689,6 +1691,8 @@ static void handle_load_command(PlayerApp *app, const char *json) {
 
     set_audio_flags(app, 0, 0, 1);
     app->stop_requested = false;
+    app->user_paused = false;
+    app->seek_paused_mpv = false;
     app->pending_seek_req = 0;
     app->seek_in_flight = false;
     app->seek_target_secs = 0.0;
@@ -1762,18 +1766,35 @@ static bool handle_line(PlayerApp *app, const char *line) {
         handle_load_command(app, line + 5);
     } else if (strcmp(line, "pause") == 0) {
         int flag = 1;
+        app->user_paused = true;
+        app->seek_paused_mpv = false;
         set_audio_flags(app, -1, 1, -1);
-        (void)mpv_set_property(app->mpv, "pause", MPV_FORMAT_FLAG, &flag);
+        (void)mpv_set_property_async(app->mpv, 0, "pause", MPV_FORMAT_FLAG, &flag);
     } else if (strcmp(line, "resume") == 0 || strcmp(line, "play") == 0) {
         int flag = 0;
-        set_audio_flags(app, -1, 0, -1);
-        (void)mpv_set_property(app->mpv, "pause", MPV_FORMAT_FLAG, &flag);
+        app->user_paused = false;
+        if (!app->seek_paused_mpv) {
+            set_audio_flags(app, -1, 0, -1);
+            (void)mpv_set_property_async(app->mpv, 0, "pause", MPV_FORMAT_FLAG, &flag);
+        }
     } else if (strncmp(line, "seek ", 5) == 0) {
         char *end = NULL;
         double secs = strtod(line + 5, &end);
         if (end != line + 5 && isfinite(secs) && secs >= 0.0) {
             char sec_buf[32];
             snprintf(sec_buf, sizeof(sec_buf), "%.3f", secs);
+            /*
+             * Queue pause asynchronously BEFORE seek and BEFORE draining apipe:
+             * - async avoids blocking main() if ao=pcm is blocked writing a full apipe
+             * - FIFO ordering guarantees mpv pauses before executing seek, so untimed
+             *   ao=pcm never blasts post-seek PCM into the discard loop before
+             *   MPV_EVENT_PLAYBACK_RESTART re-enables paced audio delivery.
+             */
+            if (!app->user_paused && !app->seek_paused_mpv) {
+                int pause_flag = 1;
+                app->seek_paused_mpv = true;
+                (void)mpv_set_property_async(app->mpv, 0, "pause", MPV_FORMAT_FLAG, &pause_flag);
+            }
             pthread_mutex_lock(&app->audio_lock);
             uint8_t drain[AUDIO_SLICE_BYTES];
             ssize_t n;
@@ -1799,13 +1820,20 @@ static bool handle_line(PlayerApp *app, const char *line) {
             if (rc < 0) {
                 app->pending_seek_req = 0;
                 app->seek_in_flight = false;
-                set_audio_flags(app, -1, -1, 0);
+                if (app->seek_paused_mpv) {
+                    app->seek_paused_mpv = false;
+                    int pause_flag = app->user_paused ? 1 : 0;
+                    (void)mpv_set_property_async(app->mpv, 0, "pause", MPV_FORMAT_FLAG, &pause_flag);
+                }
+                set_audio_flags(app, -1, app->user_paused ? 1 : 0, 0);
                 fprintf(stderr, "seek rejected: %s\n", mpv_error_string(rc));
             }
         }
     } else if (strcmp(line, "stop") == 0) {
         app->pending_seek_req = 0;
         app->seek_in_flight = false;
+        app->seek_paused_mpv = false;
+        app->user_paused = false;
         app->stop_requested = true;
         set_audio_flags(app, 0, 0, 1);
         const char *cmd[] = { "stop", NULL };
@@ -1814,6 +1842,7 @@ static bool handle_line(PlayerApp *app, const char *line) {
     } else if (strcmp(line, "quit") == 0) {
         app->pending_seek_req = 0;
         app->seek_in_flight = false;
+        app->seek_paused_mpv = false;
         app->stop_requested = true;
         set_audio_flags(app, 0, 0, 1);
         return false;
@@ -1833,7 +1862,12 @@ static void process_mpv_events(PlayerApp *app) {
                 app->pending_seek_req = 0;
                 if (ev->error < 0) {
                     app->seek_in_flight = false;
-                    set_audio_flags(app, -1, -1, 0);
+                    if (app->seek_paused_mpv) {
+                        app->seek_paused_mpv = false;
+                        int pause_flag = app->user_paused ? 1 : 0;
+                        (void)mpv_set_property_async(app->mpv, 0, "pause", MPV_FORMAT_FLAG, &pause_flag);
+                    }
+                    set_audio_flags(app, -1, app->user_paused ? 1 : 0, 0);
                     fprintf(stderr, "seek rejected: %s\n", mpv_error_string(ev->error));
                 }
             } else if (ev->reply_userdata == 0 && ev->error < 0) {
@@ -1876,7 +1910,8 @@ static void process_mpv_events(PlayerApp *app) {
         }
         case MPV_EVENT_PLAYBACK_RESTART: {
             if (app->stop_requested || app->active_file_id != app->requested_file_id) break;
-            if (app->seek_in_flight) {
+            bool was_seeking = app->seek_in_flight;
+            if (was_seeking) {
                 app->seek_in_flight = false;
                 double pos = app->seek_target_secs;
                 double actual = 0.0;
@@ -1884,13 +1919,39 @@ static void process_mpv_events(PlayerApp *app) {
                     isfinite(actual) && actual >= 0.0) {
                     pos = actual;
                 }
+                /* Drain any residual pre-seek bytes before re-enabling PCM delivery and unpausing. */
+                pthread_mutex_lock(&app->audio_lock);
+                uint8_t drain[AUDIO_SLICE_BYTES];
+                ssize_t n;
+                do {
+                    n = read(app->apipe[0], drain, sizeof(drain));
+                    if (n > 0) {
+                        app->audio_read_phase =
+                            (app->audio_read_phase + (size_t)n) % AUDIO_FRAME_BYTES;
+                    }
+                } while (n > 0 || (n < 0 && errno == EINTR));
+                app->audio_epoch++;
+                app->playing = true;
+                app->paused = app->user_paused;
+                app->discard_audio = false;
+                wake_audio_pacer(app);
+                pthread_mutex_unlock(&app->audio_lock);
+                if (app->seek_paused_mpv) {
+                    app->seek_paused_mpv = false;
+                    if (!app->user_paused) {
+                        int pause_flag = 0;
+                        (void)mpv_set_property_async(app->mpv, 0, "pause", MPV_FORMAT_FLAG, &pause_flag);
+                    }
+                }
                 pthread_mutex_lock(&app->stdout_lock);
                 printf("@yt {\"event\":\"seek_done\",\"position\":%.3f}\n", pos);
                 fflush(stdout);
                 pthread_mutex_unlock(&app->stdout_lock);
+                emit_state(app, app->user_paused ? "paused" : "playing");
+                break;
             }
             pthread_mutex_lock(&app->audio_lock);
-            int is_paused = app->paused ? 1 : 0;
+            int is_paused = app->user_paused ? 1 : 0;
             pthread_mutex_unlock(&app->audio_lock);
             set_audio_flags(app, 1, is_paused, 0);
             emit_state(app, is_paused ? "paused" : "playing");
@@ -1904,6 +1965,9 @@ static void process_mpv_events(PlayerApp *app) {
             if (strcmp(prop->name, "pause") == 0
                 && prop->format == MPV_FORMAT_FLAG && prop->data) {
                 int p = *(int *)prop->data;
+                if (app->seek_paused_mpv || p != (app->user_paused ? 1 : 0)) {
+                    break;
+                }
                 set_audio_flags(app, -1, p, -1);
                 pthread_mutex_lock(&app->audio_lock);
                 bool active = app->playing;
@@ -1960,6 +2024,7 @@ static void process_mpv_events(PlayerApp *app) {
             mpv_event_end_file *ef = (mpv_event_end_file *)ev->data;
             if (!ef || ef->playlist_entry_id != app->requested_file_id) break;
             app->seek_in_flight = false;
+            app->seek_paused_mpv = false;
             if (ef->reason == MPV_END_FILE_REASON_EOF && !app->stop_requested) {
                 pthread_mutex_lock(&app->audio_lock);
                 app->playing = false;
@@ -2360,17 +2425,14 @@ int main(int argc, char **argv) {
 
     /*
      * CRITICAL Track 0 shutdown order (prevents deadlock!):
-     * 1. Set quitting=1 & render_stop=1 and wake render thread.
+     * 1. Switch audio_pacer_thread to discard_audio=true (KEEP IT RUNNING so ao=pcm
+     *    cannot block in write(apipe[1]) during mpv teardown) and signal render_stop.
      * 2. Join render thread (frees mpv_render_context while mpv is still valid).
      * 3. Terminate mpv (closes mpv's dup of apipe[1] while a_thr drains apipe[0]).
-     * 4. Close apipe[1] so audio_pacer_thread observes EOF, then join a_thr.
+     * 4. Close apipe[1], set quitting=true + wake a_thr, then join a_thr.
      * 5. Close apipe[0] and sockets.
      */
     set_audio_flags(&app, 0, 0, 1);
-    pthread_mutex_lock(&app.audio_lock);
-    app.quitting = true;
-    wake_audio_pacer(&app);
-    pthread_mutex_unlock(&app.audio_lock);
 
     if (app.mpv) {
         const char *stop_cmd[] = { "stop", NULL };
@@ -2394,6 +2456,10 @@ int main(int argc, char **argv) {
         close(app.apipe[1]);
         app.apipe[1] = -1;
     }
+    pthread_mutex_lock(&app.audio_lock);
+    app.quitting = true;
+    wake_audio_pacer(&app);
+    pthread_mutex_unlock(&app.audio_lock);
     if (app.a_thr_started) {
         pthread_join(app.a_thr, NULL);
     }
