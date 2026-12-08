@@ -1009,7 +1009,7 @@ impl PromptAssembler {
         out.push_str("\n- Use device_control(action=volume) for this speaker in any language or mixed-language request. Bare levels 1..10 are tenths; use mode=percent for explicit percentages. For up/down use count only for a specified number of steps. If the target or change is unclear, ask before acting. Report the returned state.");
         out.push_str("\n- Check Focus with `device_control(action=\"status\")`. Set it with `device_control(action=\"focus\", mode=\"off\"|\"do_not_disturb\"|\"sleep\")`. Use sleep for bedtime.");
         if snapshot.web_search_enabled {
-            out.push_str("\n- Answer timeless everyday knowledge directly. Call `web_search(query=..., lang=...)` for current facts (news, scores, prices, exchange rates, recent events, hours), explicit lookups, or any specific fact you are unsure of. Never guess. Summarize in 1–2 plain spoken sentences without URLs or markdown.");
+            out.push_str("\n- Answer timeless everyday knowledge directly. Call `web_search(query=..., lang=...)` for current facts (news, scores, prices, hours), explicit lookups, or uncertain facts. Never guess. Summarize in 1–2 plain spoken sentences without URLs or markdown.");
         }
         match snapshot.voice_memory_mode.as_deref() {
             Some("room") => {
