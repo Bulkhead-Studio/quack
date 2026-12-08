@@ -4400,6 +4400,9 @@ fn render_bento_shell_reference_states() {
     Screen::on_quack_screensaver_next(w, move || nav_next.borrow_mut().push("next"));
     let nav_prev = saver_nav.clone();
     Screen::on_quack_screensaver_prev(w, move || nav_prev.borrow_mut().push("prev"));
+    let saver_exits = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let nav_exit = saver_exits.clone();
+    Screen::on_quack_screensaver_exit(w, move || nav_exit.set(nav_exit.get() + 1));
     for (orientation, size) in [("landscape", (1280, 800)), ("portrait", (800, 1280))] {
         fb.set_size(slint::PhysicalSize::new(size.0, size.1));
         let capture = |name: &str| {
@@ -4629,7 +4632,7 @@ fn render_bento_shell_reference_states() {
                         .is_some_and(|id| id.starts_with("QuackScreensaverOverlay::"))
             })
             .collect();
-        for expected_label in ["Clock", "Diptych", "Hide", "Photos"] {
+        for expected_label in ["Clock", "Hide", "Photos"] {
             assert!(
                 saver_elements.iter().any(|item| {
                     item["label"] == expected_label
@@ -4641,23 +4644,24 @@ fn render_bento_shell_reference_states() {
                 "{orientation}: missing top HUD button {expected_label:?} in screensaver overlay"
             );
         }
-        for forbidden_label in ["Pause", "Play", "Previous", "Next", "Paused"] {
+        for forbidden_label in ["Diptych", "Single", "Pause", "Play", "Previous", "Next", "Paused"] {
             assert!(
                 !saver_elements
                     .iter()
                     .any(|item| item["label"] == forbidden_label),
-                "{orientation}: forbidden screensaver transport/badge {forbidden_label:?} found in accessibility tree"
+                "{orientation}: forbidden screensaver HUD chip/transport/badge {forbidden_label:?} found in accessibility tree"
             );
         }
         assert!(
             !saver_elements.iter().any(|item| {
                 let id = item["id"].as_str().unwrap_or("");
-                id.contains("pause-touch")
+                id.contains("diptych-touch")
+                    || id.contains("pause-touch")
                     || id.contains("prev-touch")
                     || id.contains("next-touch")
                     || id.contains("pause-badge")
             }),
-            "{orientation}: forbidden screensaver transport/badge element id found"
+            "{orientation}: forbidden screensaver HUD/transport element id found"
         );
         // Swipe browsing also works cleanly while the top HUD is visible.
         saver_nav.borrow_mut().clear();
@@ -4686,13 +4690,56 @@ fn render_bento_shell_reference_states() {
             !Screen::get_quack_screensaver_paused(w),
             "{orientation}: swiping with HUD visible must never pause screensaver"
         );
-        tap_button("Diptych");
-        assert_eq!(w.get_quack_screensaver_style().as_str(), "diptych");
-        assert!(
-            !Screen::get_quack_screensaver_paused(w),
-            "{orientation}: toggling Diptych must never pause screensaver"
-        );
+        // Edge taps navigate next/prev without opening/closing the HUD.
         lane_b_dispatch_tap(w.window(), size.0 as f32 / 2.0, mid_y);
+        saver_nav.borrow_mut().clear();
+        lane_b_dispatch_tap(w.window(), size.0 as f32 * 0.88, mid_y);
+        lane_b_dispatch_tap(w.window(), size.0 as f32 * 0.12, mid_y);
+        assert_eq!(
+            saver_nav.take(),
+            ["next", "prev"],
+            "{orientation}: right/left edge taps must fire next/prev"
+        );
+        // ThinkSmart release-jump resilience: dragging left then releasing near pressed-x still fires next.
+        {
+            use slint::LogicalPosition;
+            use slint::platform::{PointerEventButton, WindowEvent};
+            let button = PointerEventButton::Left;
+            let start = LogicalPosition::new(size.0 as f32 * 0.75, mid_y);
+            w.window().dispatch_event(WindowEvent::PointerMoved { position: start });
+            w.window().dispatch_event(WindowEvent::PointerPressed { position: start, button });
+            for i in 1..=6 {
+                let x = size.0 as f32 * (0.75 - 0.50 * (i as f32 / 6.0));
+                w.window().dispatch_event(WindowEvent::PointerMoved {
+                    position: LogicalPosition::new(x, mid_y),
+                });
+            }
+            w.window().dispatch_event(WindowEvent::PointerReleased {
+                position: LogicalPosition::new(size.0 as f32 * 0.74, mid_y),
+                button,
+            });
+            slint::platform::update_timers_and_animations();
+        }
+        assert_eq!(
+            saver_nav.take(),
+            ["next"],
+            "{orientation}: ThinkSmart release jump back toward pressed-x must still commit swipe"
+        );
+        // iOS-style bottom-up swipe dismisses screensaver cleanly.
+        saver_exits.set(0);
+        lane_b_dispatch_swipe(
+            w.window(),
+            size.0 as f32 * 0.50,
+            size.1 as f32 * 0.85,
+            size.0 as f32 * 0.50,
+            size.1 as f32 * 0.30,
+            8,
+        );
+        assert_eq!(
+            saver_exits.get(),
+            1,
+            "{orientation}: bottom-up swipe must dismiss screensaver"
+        );
         Screen::set_screensaver_slot(
             w,
             0,

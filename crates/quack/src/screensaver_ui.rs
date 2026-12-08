@@ -563,6 +563,10 @@ impl ScreensaverUiState {
             album_mix: settings.screensaver_album_mix.clone(),
             on_this_day: settings.screensaver_on_this_day,
         };
+        let style_changed = self
+            .last_projected_settings
+            .as_ref()
+            .is_some_and(|p| p.style != effective_style);
         if self.last_projected_settings.as_ref() != Some(&projected) {
             if self
                 .last_projected_settings
@@ -630,10 +634,10 @@ impl ScreensaverUiState {
             }
             if let Some(pres) = current_slide {
                 let key = SlideKey::from_presentation(&pres);
-                let manual_pending = self.manual_scrub_flag.load(Ordering::Acquire);
+                let manual_pending = self.manual_scrub_flag.load(Ordering::Acquire) || style_changed;
                 let frozen = self.active && screen.screensaver_night() && !manual_pending;
                 if !frozen && Some(&key) != self.last_requested_slide_key.as_ref() && !self.decode_in_flight {
-                    let manual = self.manual_scrub_flag.swap(false, Ordering::AcqRel);
+                    let manual = self.manual_scrub_flag.swap(false, Ordering::AcqRel) || style_changed;
                     self.decode_in_flight = true;
                     self.last_requested_slide_key = Some(key);
                     let svc = Arc::clone(&controller.runtime().ctx.screensaver);

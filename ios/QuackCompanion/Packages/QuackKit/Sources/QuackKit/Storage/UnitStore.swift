@@ -194,7 +194,8 @@ public final class UnitStore {
         firmwareVersion: String? = nil,
         homeGroup: HomeGroup? = nil
     ) throws -> SavedUnit {
-        let resolvedId = (unitId?.isEmpty == false ? unitId : nil)
+        let hasAuthoritativeUnitId = unitId?.isEmpty == false
+        let resolvedId = (hasAuthoritativeUnitId ? unitId : nil)
             ?? bonjourServiceName
             ?? matchingUnitId(forEndpointURL: endpointURL)
             ?? UUID().uuidString
@@ -207,37 +208,78 @@ public final class UnitStore {
             isLearned: false,
             lastSuccessAt: Date()
         )
-        let index = savedUnits.firstIndex {
-            $0.id == resolvedId ||
-            (bonjourServiceName != nil && $0.bonjourServiceName == bonjourServiceName) ||
-            $0.lastKnownEndpointURLString == endpointURL.absoluteString ||
-            $0.remoteURLString == endpointURL.absoluteString ||
-            $0.routes.contains { $0.urlString == normalizedEndpoint }
+        let matchingIndices = savedUnits.indices.filter { idx in
+            let existing = savedUnits[idx]
+            return existing.id == resolvedId ||
+                (bonjourServiceName != nil && existing.bonjourServiceName == bonjourServiceName) ||
+                existing.lastKnownEndpointURLString == endpointURL.absoluteString ||
+                existing.remoteURLString == endpointURL.absoluteString ||
+                existing.routes.contains { $0.urlString == normalizedEndpoint }
         }
 
         let unit: SavedUnit
-        if let index {
-            if !friendlyName.isEmpty {
-                savedUnits[index].friendlyName = friendlyName
+        if let primaryIndex = matchingIndices.first {
+            let existing = savedUnits[primaryIndex]
+            let targetId = hasAuthoritativeUnitId ? resolvedId : existing.id
+            var mergedRoutes = existing.routes
+            var mergedAlbums = existing.linkedAlbums
+            var mergedRemote = isHTTPSRemote ? endpointURL.absoluteString : existing.remoteURLString
+            var mergedLastKnown = isHTTPSRemote ? existing.lastKnownEndpointURLString : endpointURL.absoluteString
+            let mergedHTTPSOnly = isHTTPSRemote ? existing.pairedOverHTTPSOnly : false
+
+            for extraIdx in matchingIndices.dropFirst() {
+                let extra = savedUnits[extraIdx]
+                for route in extra.routes {
+                    Self.upsertRoute(route, into: &mergedRoutes, preserveExplicit: true)
+                }
+                for album in extra.linkedAlbums where !mergedAlbums.contains(where: { $0.id == album.id }) {
+                    mergedAlbums.append(album)
+                }
+                if mergedRemote == nil { mergedRemote = extra.remoteURLString }
+                if mergedLastKnown == nil { mergedLastKnown = extra.lastKnownEndpointURLString }
             }
-            if let bonjourServiceName {
-                savedUnits[index].bonjourServiceName = bonjourServiceName
+            Self.upsertRoute(newRoute, into: &mergedRoutes, preserveExplicit: false)
+
+            let updated = SavedUnit(
+                id: targetId,
+                friendlyName: friendlyName.isEmpty ? existing.friendlyName : friendlyName,
+                bonjourServiceName: bonjourServiceName ?? existing.bonjourServiceName,
+                remoteURLString: mergedRemote,
+                lastKnownEndpointURLString: mergedLastKnown,
+                routes: mergedRoutes,
+                pairedOverHTTPSOnly: mergedHTTPSOnly,
+                linkedAlbums: mergedAlbums,
+                lastConnectedAt: Date(),
+                homeGroup: homeGroup ?? existing.homeGroup,
+                calendarSyncEnabled: existing.calendarSyncEnabled,
+                syncedCalendarIds: existing.syncedCalendarIds,
+                shareCalendarWithLinked: existing.shareCalendarWithLinked,
+                calendarSourceLabel: existing.calendarSourceLabel,
+                lastKnownVersion: (firmwareVersion?.isEmpty == false ? firmwareVersion : nil) ?? existing.lastKnownVersion,
+                lastKnownPalette: existing.lastKnownPalette
+            )
+
+            // Clean up any migrated old ID or duplicate records so re-pairing never leaves stale entries.
+            var staleIds: [String] = []
+            if existing.id != targetId {
+                staleIds.append(existing.id)
             }
-            if isHTTPSRemote {
-                savedUnits[index].remoteURLString = endpointURL.absoluteString
-            } else {
-                savedUnits[index].lastKnownEndpointURLString = endpointURL.absoluteString
-                savedUnits[index].pairedOverHTTPSOnly = false
+            for extraIdx in matchingIndices.dropFirst().reversed() {
+                let extraId = savedUnits[extraIdx].id
+                if extraId != targetId {
+                    staleIds.append(extraId)
+                }
+                savedUnits.remove(at: extraIdx)
             }
-            Self.upsertRoute(newRoute, into: &savedUnits[index].routes)
-            if let homeGroup {
-                savedUnits[index].homeGroup = homeGroup
+            savedUnits[primaryIndex] = updated
+            for staleId in staleIds {
+                activeRouteByUnitId.removeValue(forKey: staleId)
+                clearToken(for: staleId)
+                if activeUnitId == staleId {
+                    activeUnitId = targetId
+                }
             }
-            if let firmwareVersion, !firmwareVersion.isEmpty {
-                savedUnits[index].lastKnownVersion = firmwareVersion
-            }
-            savedUnits[index].lastConnectedAt = Date()
-            unit = savedUnits[index]
+            unit = updated
         } else {
             unit = SavedUnit(
                 id: resolvedId,

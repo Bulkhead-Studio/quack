@@ -153,10 +153,37 @@ final class FlockCoordinator {
                 unitStore: unitStore
             )
             statusNotice = "Paired \(unit.friendlyName)."
-            unitStore.activeUnitId = unit.id
-            await refreshUnit(unit, includeSecondary: true)
+            await handleUnitPaired(unit)
         } catch {
             errorMessage = error.localizedDescription
+        }
+    }
+
+    /// Reconciles coordinator state immediately after pairing or re-pairing a display so stale
+    /// `401` expired flags and cached errors never block a freshly issued token.
+    func handleUnitPaired(_ unit: SavedUnit) async {
+        let validIds = Set(unitStore.savedUnits.map(\.id))
+        authExpiredUnitIds = authExpiredUnitIds.intersection(validIds)
+        authExpiredUnitIds.remove(unit.id)
+        errorMessage = nil
+        unitStore.activeUnitId = unit.id
+        if !isDemoMode {
+            await refreshUnit(unit, includeSecondary: true)
+        }
+    }
+
+    /// Removes a saved display and clears all in-memory & cached state cleanly.
+    func forgetUnit(id unitId: String) {
+        unitStore.removeUnit(id: unitId)
+        statesByUnitId.removeValue(forKey: unitId)
+        eventsByUnitId.removeValue(forKey: unitId)
+        backupByUnitId.removeValue(forKey: unitId)
+        authExpiredUnitIds.remove(unitId)
+        activeSyncByUnitId.removeValue(forKey: unitId)
+        haStatusesByUnitId.removeValue(forKey: unitId)
+        if !isDemoMode {
+            let snapshotToCache = statesByUnitId
+            Task { await stateCache.saveStates(snapshotToCache) }
         }
     }
 

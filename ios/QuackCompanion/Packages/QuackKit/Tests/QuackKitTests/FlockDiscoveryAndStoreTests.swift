@@ -249,4 +249,44 @@ struct FlockDiscoveryAndStoreTests {
         #expect(loaded[DemoFlockData.kitchenUnitId]?.unit.name == "Kitchen")
         #expect(await cache.loadThumbnail(for: DemoFlockData.kitchenUnitId) == Data([0xFF, 0xD8, 0xFF]))
     }
+
+    @Test("Re-pairing an already-saved display migrates verified unitId, overwrites token, and preserves linked albums without Forget")
+    @MainActor
+    func repairingMigratesUnitIdAndPreservesAlbums() throws {
+        let suiteName = "quack-repair-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let tokenStore = InMemoryTokenStore()
+        let store = UnitStore(defaults: defaults, tokenStore: tokenStore)
+
+        let oldUnit = try store.registerPairedUnit(
+            unitId: nil,
+            friendlyName: "QuackDev",
+            bonjourServiceName: "QuackDev",
+            endpointURL: URL(string: "http://192.0.2.10:8080/")!,
+            bearerToken: "stale-old-token"
+        )
+        store.linkAlbum(
+            LinkedAlbum(id: "alb-1", slug: "favorites", label: "Favorites", syncedCount: 42),
+            to: oldUnit.id
+        )
+        store.activeUnitId = oldUnit.id
+
+        let repaired = try store.registerPairedUnit(
+            unitId: "unit-dev-verified-uuid",
+            friendlyName: "QuackDev",
+            bonjourServiceName: "QuackDev",
+            endpointURL: URL(string: "http://192.0.2.10:8080/")!,
+            bearerToken: "fresh-new-token",
+            firmwareVersion: "0.3.2"
+        )
+
+        #expect(store.savedUnits.count == 1)
+        #expect(repaired.id == "unit-dev-verified-uuid")
+        #expect(repaired.linkedAlbums.count == 1)
+        #expect(repaired.linkedAlbums.first?.label == "Favorites")
+        #expect(store.token(for: repaired.id) == "fresh-new-token")
+        #expect(store.token(for: oldUnit.id) == nil)
+        #expect(store.activeUnitId == "unit-dev-verified-uuid")
+    }
 }

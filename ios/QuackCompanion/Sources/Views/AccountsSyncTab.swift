@@ -273,8 +273,11 @@ struct AccountsSyncTab: View {
                 HStack {
                     QuackSectionEyebrow(title: "Music")
                     Spacer()
-                    if let def = state?.music.defaultProvider {
-                        QuackStampBadge(text: def.replacingOccurrences(of: "_", with: " ").capitalized)
+                    if isOwner {
+                        Text("DEFAULT")
+                            .font(QuackFont.eyebrow())
+                            .tracking(0.8)
+                            .foregroundStyle(palette.idleInk.color)
                     }
                 }
 
@@ -514,17 +517,22 @@ struct AccountsSyncTab: View {
 
     private var pairedDevicesCard: some View {
         let devices = state?.pairedDevices ?? []
+        let currentId = state?.currentDevice.id
+        let ownerCount = devices.filter { $0.role == .owner }.count
+
         return QuackBentoCard(role: .panel, padding: 16) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     QuackSectionEyebrow(title: "Paired Devices")
                     Spacer()
-                    if let role = state?.currentDevice.role {
-                        QuackStampBadge(text: "You: \(role.rawValue.capitalized)")
-                    }
+                    QuackStampBadge(text: "\(devices.count) paired")
                 }
 
                 ForEach(Array(devices.enumerated()), id: \.element.id) { idx, dev in
+                    let isSelf = dev.id == currentId
+                    let canToggleRole = isOwner && !isSelf && !(dev.role == .owner && ownerCount <= 1)
+                    let canRevoke = (isOwner && !isSelf) || (!isOwner && isSelf)
+
                     if idx > 0 { Divider().overlay(palette.ruleTop.color) }
                     HStack(spacing: 12) {
                         QuackIconBadge(
@@ -533,32 +541,93 @@ struct AccountsSyncTab: View {
                             size: 32
                         )
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(dev.deviceName).font(QuackFont.body())
-                            Text(dev.clientKind.uppercased())
+                            Text(dev.deviceName)
+                                .font(QuackFont.body())
+                                .lineLimit(1)
+                            Text(isSelf ? "This device · \(dev.clientKind.uppercased())" : dev.clientKind.uppercased())
                                 .font(QuackFont.caption())
-                                .foregroundStyle(palette.idleInk.color)
+                                .foregroundStyle(isSelf ? palette.butter.color : palette.idleInk.color)
+                                .lineLimit(1)
                         }
-                        Spacer()
-                        QuackStampBadge(
-                            text: dev.role.rawValue.capitalized,
-                            color: dev.role == .owner ? palette.butter.color : nil
-                        )
+                        Spacer(minLength: 8)
+
+                        if canToggleRole || canRevoke {
+                            Menu {
+                                if canToggleRole {
+                                    Button {
+                                        let nextRole: DeviceRole = dev.role == .owner ? .member : .owner
+                                        Task { await coordinator.setDeviceRole(unit: unit, deviceId: dev.id, role: nextRole) }
+                                    } label: {
+                                        Label(
+                                            dev.role == .owner ? "Change to Member" : "Make Owner (Admin)",
+                                            systemImage: dev.role == .owner ? "person" : "person.badge.key"
+                                        )
+                                    }
+                                }
+                                if canRevoke {
+                                    Button(role: .destructive) {
+                                        Task {
+                                            await coordinator.revokeDevice(unit: unit, deviceId: dev.id)
+                                            if isSelf {
+                                                coordinator.forgetUnit(id: unit.id)
+                                            }
+                                        }
+                                    } label: {
+                                        Label(isSelf ? "Leave Display" : "Remove Device", systemImage: "trash")
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text(dev.role == .owner ? "Owner" : "Member")
+                                        .font(QuackFont.tabular(11, bold: true))
+                                    Image(systemName: "chevron.up.chevron.down")
+                                        .font(.system(size: 9, weight: .bold))
+                                }
+                                .foregroundStyle(dev.role == .owner ? palette.butter.color : palette.inkWhite.color)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(
+                                    RoundedRectangle(cornerRadius: QuackTokens.Radii.stamp, style: .continuous)
+                                        .fill(palette.raisedBg.color)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: QuackTokens.Radii.stamp, style: .continuous)
+                                                .strokeBorder(
+                                                    (dev.role == .owner ? palette.butter.color : palette.ruleTop.color).opacity(0.65),
+                                                    lineWidth: 1
+                                                )
+                                        )
+                                )
+                            }
+                            .accessibilityLabel("Manage access for \(dev.deviceName)")
+                        } else {
+                            QuackStampBadge(
+                                text: isSelf ? "Owner (You)" : (dev.role == .owner ? "Owner" : "Member"),
+                                color: dev.role == .owner ? palette.butter.color : nil
+                            )
+                        }
                     }
                     .contextMenu {
-                        if isOwner && dev.id != state?.currentDevice.id {
+                        if canToggleRole {
                             Button {
                                 let nextRole: DeviceRole = dev.role == .owner ? .member : .owner
                                 Task { await coordinator.setDeviceRole(unit: unit, deviceId: dev.id, role: nextRole) }
                             } label: {
                                 Label(
-                                    dev.role == .owner ? "Change to Member" : "Promote to Owner",
-                                    systemImage: "person.badge.key"
+                                    dev.role == .owner ? "Change to Member" : "Make Owner (Admin)",
+                                    systemImage: dev.role == .owner ? "person" : "person.badge.key"
                                 )
                             }
+                        }
+                        if canRevoke {
                             Button(role: .destructive) {
-                                Task { await coordinator.revokeDevice(unit: unit, deviceId: dev.id) }
+                                Task {
+                                    await coordinator.revokeDevice(unit: unit, deviceId: dev.id)
+                                    if isSelf {
+                                        coordinator.forgetUnit(id: unit.id)
+                                    }
+                                }
                             } label: {
-                                Label("Revoke Device", systemImage: "trash")
+                                Label(isSelf ? "Leave Display" : "Remove Device", systemImage: "trash")
                             }
                         }
                     }

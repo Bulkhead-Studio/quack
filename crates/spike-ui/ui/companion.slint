@@ -5098,11 +5098,6 @@ export component CompanionWindow inherits Window {
         timer-label: root.timer-count > 0 ? root.front-timer.name : "";
         timer-left: root.timer-count > 0 ? root.front-timer.left : "";
         timer-extra: max(0, root.timer-count - 1);
-        toggle-diptych(paired) => {
-            root.quack-screensaver-style = paired ? "diptych" : "classic";
-            root.quack-screensaver-style-changed(root.quack-screensaver-style);
-            root.quack-screensaver-preview();
-        }
         paused: root.quack-screensaver-paused;
         still: root.quiet-motion;
         orient-snapping: root.orient-snapping;

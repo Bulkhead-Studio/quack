@@ -5661,6 +5661,37 @@ impl ScreensaverService {
         slide
     }
 
+    /// Clears any session style override and, when the screensaver is currently running,
+    /// immediately transitions the visible presentation to match `new_style`
+    /// (`classic` = single photo, `diptych` = split, `memories` = auto).
+    pub fn apply_style_change(
+        &self,
+        portrait_screen: bool,
+        new_style: &str,
+    ) -> Option<SlidePresentation> {
+        let norm = new_style.trim().to_ascii_lowercase();
+        let slide = {
+            let mut pb = self.playback.lock().unwrap();
+            pb.style_override = None;
+            if !pb.active {
+                return None;
+            }
+            if let Some(cur_guid) = pb
+                .scheduler
+                .current_presentation()
+                .map(|p| p.primary.guid.clone())
+            {
+                pb.scheduler.present_guid(&cur_guid, portrait_screen, &norm)
+            } else {
+                pb.scheduler.next_presentation(portrait_screen, &norm)
+            }
+        };
+        if let Some(ref s) = slide {
+            self.mark_slide_shown(s);
+        }
+        slide
+    }
+
     pub fn hidden_count(&self) -> usize {
         let db = self.db.lock().unwrap();
         db.query_row("SELECT COUNT(*) FROM hidden_guids", [], |r| r.get::<_, i64>(0))

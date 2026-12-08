@@ -123,9 +123,9 @@ struct DisplayWorkspaceView: View {
             }
         }
         .sheet(item: $repairTarget) { target in
-            PairingSheetView(coordinator: coordinator, unit: target) { _ in
+            PairingSheetView(coordinator: coordinator, unit: target) { paired in
                 repairTarget = nil
-                Task { await coordinator.refreshUnit(currentUnit, includeSecondary: true) }
+                Task { await coordinator.handleUnitPaired(paired) }
             } onCancel: {
                 repairTarget = nil
             }
