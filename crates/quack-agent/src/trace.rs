@@ -1,30 +1,39 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 
-//! Monotonic per-turn tracing, `0600` bounded local JSONL ring persistence, and appliance diagnostics.
+//! Monotonic per-turn tracing, `0600` bounded local JSONL ring persistence with 7-day daily
+//! rotation, wake telemetry persistence, and appliance diagnostics.
 //!
 //! Records timing milestones (`wake_ms`, `ws_ready_ms`, `end_of_speech_ms`,
 //! `tool_call_ms`, `tool_done_ms`, `first_frame_ms`, `first_audio_ms`, `barge_in_ms`),
-//! registered tool names, sanitized structural outcomes, and audio/transport counters.
-//! Per `DECISIONS.md`, raw household speech transcripts and private tool payloads stay
-//! outside diagnostics by default.
+//! registered tool names, sanitized structural outcomes, provenance SHAs, and zero-PII
+//! acoustic/quality telemetry. Per `DECISIONS.md`, raw household speech transcripts and
+//! private tool payloads stay outside diagnostics by default.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 
 /// Default persisted local JSONL voice trace ring filename inside `<state_dir>`.
 pub const VOICE_TRACES_FILE: &str = "voice-traces.jsonl";
 
-/// Maximum bounded entries persisted in `voice-traces.jsonl`.
-pub const DEFAULT_PERSISTED_TRACE_CAPACITY: usize = 200;
+/// Standalone local JSONL wake telemetry ring filename inside `<state_dir>`.
+pub const WAKE_TELEMETRY_FILE: &str = "wake-telemetry.jsonl";
+
+/// Maximum bounded entries persisted in active `voice-traces.jsonl` / `wake-telemetry.jsonl`.
+pub const DEFAULT_PERSISTED_TRACE_CAPACITY: usize = 2_000;
+
+/// Retention window (in UTC days) for daily rotated `*-YYYY-MM-DD.jsonl` archive files.
+pub const DEFAULT_TRACE_RETENTION_DAYS: i64 = 7;
+
+/// Safety cap on a single daily rotated JSONL file so runaway loops cannot exhaust appliance eMMC.
+const MAX_DAILY_JSONL_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Opt-in debug environment variable for including scrubbed non-private turn summaries.
 pub const TRACE_TRANSCRIPTS_ENV: &str = "QUACK_TRACE_TRANSCRIPTS";
@@ -34,6 +43,48 @@ pub fn trace_transcripts_opt_in() -> bool {
     std::env::var(TRACE_TRANSCRIPTS_ENV)
         .ok()
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+/// Compile-time short Git SHA (`QUACK_GIT_SHA`) emitted by `crates/quack-agent/build.rs`.
+pub fn build_git_sha() -> &'static str {
+    match option_env!("QUACK_GIT_SHA") {
+        Some(sha) if !sha.is_empty() => sha,
+        _ => "unknown",
+    }
+}
+
+/// Zero-PII script/locale classification for input and output transcripts (never stores text).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranscriptClass {
+    Empty,
+    En,
+    He,
+    Ru,
+    Mixed,
+    OutOfHousehold,
+}
+
+/// Zero-PII source of a turn interruption / barge-in event.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BargeInSource {
+    #[default]
+    None,
+    LocalVad,
+    ServerVad,
+    StopPhrase,
+}
+
+/// Zero-PII post-wake outcome feedback shared across turn traces and wake telemetry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WakeFeedbackKind {
+    Confirmed,
+    RejectedFp,
+    DeadAir,
+    Stopped,
+    NotAddressedFollowup,
 }
 
 /// Summary of one tool call inside a turn trace (sanitized registered name + non-PII summary).
@@ -82,7 +133,7 @@ pub struct SpatialTurnSnapshot {
     pub rollbacks_delta: u64,
 }
 
-/// Structured monotonic per-turn trace record.
+/// Structured monotonic per-turn trace record shared identically by production units and evals.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TurnTrace {
     pub turn_id: u64,
@@ -138,42 +189,115 @@ pub struct TurnTrace {
     /// Populated ONLY when `QUACK_TRACE_TRANSCRIPTS=1` (explicit debug opt-in) on non-private turns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scrubbed_summary: Option<String>,
+
+    // --- Provenance & join keys ---
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_pack_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<u64>,
+
+    // --- Wake fields on turn ---
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_engine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_phrase_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_score: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_threshold: Option<f32>,
+    /// `"wake"` or `"stream"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_feedback: Option<WakeFeedbackKind>,
+
+    // --- Zero-PII quality & acoustic fields (NO raw speech text ever stored) ---
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_echo_ratio: Option<f32>,
+    #[serde(default)]
+    pub duplicate_tts_phrase: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_transcript_class: Option<TranscriptClass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_transcript_class: Option<TranscriptClass>,
+    #[serde(default)]
+    pub saw_input_transcript: bool,
+    #[serde(default)]
+    pub turn_complete_seen: bool,
+    #[serde(default)]
+    pub wedged_resume_triggered: bool,
+    #[serde(default)]
+    pub barge_in_source: BargeInSource,
+    #[serde(default)]
+    pub local_barge_in_retracted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aec_erle_db: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mic_snr_db: Option<f32>,
 }
 
-impl TurnTrace {
-    /// Export a structural `GoldenCase` regression stub for agentic / CLI evaluation harnesses.
-    pub fn to_golden_eval_stub(&self) -> Value {
-        let expected_tools: Vec<&str> = self
-            .tools
-            .iter()
-            .filter(|t| t.tool != "unknown")
-            .map(|t| t.tool.as_str())
-            .collect();
-        json!({
-            "id": format!("trace-turn-{}-{}", self.turn_id, self.started_at.timestamp()),
-            "source_turn_id": self.turn_id,
-            "started_at": self.started_at,
-            "language": self.language_hint.as_deref().unwrap_or("en"),
-            "status": self.status,
-            "resumed": self.resumed,
-            "duplicate_leadin_suppressed": self.duplicate_leadin_suppressed,
-            "audio_chunks_pre_tool": self.audio_chunks_pre_tool,
-            "audio_chunks_post_tool": self.audio_chunks_post_tool,
-            "voice_sound_overlap_ms": self.voice_sound_overlap_ms,
-            "mic_open_during_sound_ms": self.mic_open_during_sound_ms,
-            "premature_turn_complete_count": self.premature_turn_complete_count,
-            "barge_in_count": self.barge_in_count,
-            "expected_tools": expected_tools,
-            "observed_tools": self.tools,
-            "error_kind": self.error_kind,
-            "spatial": self.spatial,
-            "notes": "Generated by `quackctl traces --export-eval`; fill utterance prompt to convert into a deterministic GoldenCase."
-        })
+/// Standalone zero-PII wake-word event / periodic rollup persisted to `wake-telemetry.jsonl`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WakeTelemetryEvent {
+    pub recorded_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_sha: Option<String>,
+    /// `"wake_detected"` | `"wake_retracted"` | `"wake_feedback"` | `"wake_rollup"`.
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_engine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_phrase_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feedback: Option<WakeFeedbackKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evals_per_min: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval_duty_pct: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapt_pos: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapt_fp: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapt_max_neg_margin: Option<f32>,
+}
+
+impl WakeTelemetryEvent {
+    /// Construct a new wake telemetry event stamped with current UTC time and compile-time `git_sha`.
+    pub fn new(kind: impl Into<String>) -> Self {
+        Self {
+            recorded_at: Utc::now(),
+            git_sha: Some(build_git_sha().to_string()),
+            kind: kind.into(),
+            wake_engine: None,
+            wake_phrase_id: None,
+            wake_mode: None,
+            score: None,
+            threshold: None,
+            feedback: None,
+            evals_per_min: None,
+            eval_duty_pct: None,
+            adapt_pos: None,
+            adapt_fp: None,
+            adapt_max_neg_margin: None,
+        }
     }
 }
 
 /// Snapshot of runtime counters exposed via `device.diagnostics`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DiagnosticsCounters {
     pub reconnect_count: u64,
     pub aec_active: bool,
@@ -236,6 +360,28 @@ impl ActiveTurnTimer {
                 spatial: None,
                 spatial_epoch: None,
                 scrubbed_summary: None,
+                git_sha: Some(build_git_sha().to_string()),
+                wake_pack_sha256: None,
+                voice_model_id: None,
+                prompt_sha256: None,
+                session_id: None,
+                wake_engine: None,
+                wake_phrase_id: None,
+                wake_score: None,
+                wake_threshold: None,
+                wake_mode: None,
+                wake_feedback: None,
+                self_echo_ratio: None,
+                duplicate_tts_phrase: false,
+                input_transcript_class: None,
+                output_transcript_class: None,
+                saw_input_transcript: false,
+                turn_complete_seen: false,
+                wedged_resume_triggered: false,
+                barge_in_source: BargeInSource::None,
+                local_barge_in_retracted: false,
+                aec_erle_db: None,
+                mic_snr_db: None,
             },
         }
     }
@@ -292,8 +438,10 @@ impl ActiveTurnTimer {
 
 struct TracePersist {
     ring: Mutex<VecDeque<TurnTrace>>,
+    pending_daily: Mutex<Vec<TurnTrace>>,
     persist_lock: Mutex<()>,
     jsonl_path: Option<PathBuf>,
+    retention_days: i64,
 }
 
 impl TracePersist {
@@ -302,17 +450,46 @@ impl TracePersist {
             return;
         };
         let _io_guard = self.persist_lock.lock().unwrap();
+        let daily_batch: Vec<TurnTrace> = {
+            let mut pending = self.pending_daily.lock().unwrap();
+            std::mem::take(&mut *pending)
+        };
+        if !daily_batch.is_empty() {
+            let mut by_day: BTreeMap<NaiveDate, Vec<&TurnTrace>> = BTreeMap::new();
+            for entry in &daily_batch {
+                by_day
+                    .entry(entry.started_at.date_naive())
+                    .or_default()
+                    .push(entry);
+            }
+            for (day, items) in by_day {
+                let daily_path = rotated_jsonl_path(path, day);
+                if let Err(err) = append_jsonl_0600(&daily_path, &items) {
+                    tracing::warn!(
+                        path = %daily_path.display(),
+                        error = %err,
+                        "failed to append rotated daily voice traces JSONL"
+                    );
+                }
+            }
+        }
         let entries: Vec<TurnTrace> = {
             let ring = self.ring.lock().unwrap();
             ring.iter().cloned().collect()
         };
-        if let Err(err) = write_jsonl_atomic_0600(path, &entries) {
+        if let Err(err) = write_jsonl_atomic_0600(path, &entries, VOICE_TRACES_FILE) {
             tracing::warn!(
                 path = %path.display(),
                 error = %err,
                 "failed to persist bounded voice traces JSONL"
             );
         }
+        let ref_date = daily_batch
+            .iter()
+            .map(|e| e.started_at.date_naive())
+            .max()
+            .map_or_else(|| Utc::now().date_naive(), |d| d.max(Utc::now().date_naive()));
+        prune_old_rotated_jsonl(path, ref_date, self.retention_days);
     }
 }
 
@@ -326,7 +503,9 @@ struct SpatialTraceHooks {
     begin_turn: std::sync::Arc<dyn Fn() + Send + Sync>,
 }
 
-/// Bounded ring buffer storing recent per-turn traces (optionally persisted atomically to a `0600` JSONL file) and counters.
+/// Bounded ring buffer storing recent per-turn traces (optionally persisted atomically to a
+/// `0600` active JSONL ring plus 7-day daily rotated `voice-traces-YYYY-MM-DD.jsonl` files) and
+/// runtime counters.
 pub struct TraceStore {
     capacity: usize,
     persist: std::sync::Arc<TracePersist>,
@@ -348,8 +527,10 @@ impl TraceStore {
             capacity: capacity.max(1),
             persist: std::sync::Arc::new(TracePersist {
                 ring: Mutex::new(VecDeque::with_capacity(capacity.max(1))),
+                pending_daily: Mutex::new(Vec::new()),
                 persist_lock: Mutex::new(()),
                 jsonl_path: None,
+                retention_days: DEFAULT_TRACE_RETENTION_DAYS,
             }),
             spatial_hooks: Mutex::new(None),
             spatial_turn_lock: Mutex::new(()),
@@ -364,11 +545,13 @@ impl TraceStore {
         }
     }
 
-    /// Open a persistent bounded JSONL trace ring (default `200` entries, `0600` permissions).
+    /// Open a persistent bounded JSONL trace ring (default `2_000` entries, `0600` permissions,
+    /// with 7-day daily rotation `voice-traces-YYYY-MM-DD.jsonl`).
     /// Existing valid lines on disk are loaded into the in-memory ring; corrupt lines are skipped.
     pub fn open_jsonl(path: impl Into<PathBuf>, capacity: usize) -> Self {
         let path = path.into();
         let cap = capacity.max(1);
+        prune_old_rotated_jsonl(&path, Utc::now().date_naive(), DEFAULT_TRACE_RETENTION_DAYS);
         let mut ring = VecDeque::with_capacity(cap);
         if let Ok(loaded) = Self::load_jsonl(&path, cap) {
             for item in loaded {
@@ -383,8 +566,10 @@ impl TraceStore {
             capacity: cap,
             persist: std::sync::Arc::new(TracePersist {
                 ring: Mutex::new(ring),
+                pending_daily: Mutex::new(Vec::new()),
                 persist_lock: Mutex::new(()),
                 jsonl_path: Some(path),
+                retention_days: DEFAULT_TRACE_RETENTION_DAYS,
             }),
             spatial_hooks: Mutex::new(None),
             spatial_turn_lock: Mutex::new(()),
@@ -399,7 +584,8 @@ impl TraceStore {
         }
     }
 
-    /// Read the most recent `limit` traces from a `voice-traces.jsonl` file in chronological order (oldest -> newest).
+    /// Read the most recent `limit` traces from a single `voice-traces.jsonl` file in chronological
+    /// order (oldest -> newest). Pass `limit == 0` to return all traces in the file.
     pub fn load_jsonl(path: &Path, limit: usize) -> Result<Vec<TurnTrace>, String> {
         if !path.exists() {
             return Ok(Vec::new());
@@ -418,11 +604,69 @@ impl TraceStore {
         Ok(entries)
     }
 
+    /// Read traces across rotated `voice-traces-YYYY-MM-DD.jsonl` daily archives AND active
+    /// `voice-traces.jsonl` without duplicating entries present in both files, optionally filtered
+    /// by `since` and capped to the newest `limit` records (`limit == 0` returns all matching).
+    pub fn load_jsonl_with_rotated(
+        path: &Path,
+        since: Option<DateTime<Utc>>,
+        limit: usize,
+    ) -> Result<Vec<TurnTrace>, String> {
+        let mut entries = Vec::new();
+        let mut seen: HashMap<(u64, u64, DateTime<Utc>, String), usize> = HashMap::new();
+        let min_date = since.map(|c| c.date_naive() - Duration::days(1));
+
+        for (day, rotated_path) in list_rotated_jsonl_files(path) {
+            if min_date.is_some_and(|d| day < d) {
+                continue;
+            }
+            for item in Self::load_jsonl(&rotated_path, 0)? {
+                if since.is_some_and(|c| item.started_at < c) {
+                    continue;
+                }
+                let key = (
+                    item.turn_id,
+                    item.presentation_id,
+                    item.started_at,
+                    item.status.clone(),
+                );
+                *seen.entry(key).or_insert(0) += 1;
+                entries.push(item);
+            }
+        }
+
+        for item in Self::load_jsonl(path, 0)? {
+            if since.is_some_and(|c| item.started_at < c) {
+                continue;
+            }
+            let key = (
+                item.turn_id,
+                item.presentation_id,
+                item.started_at,
+                item.status.clone(),
+            );
+            if let Some(count) = seen.get_mut(&key)
+                && *count > 0
+            {
+                *count -= 1;
+                continue;
+            }
+            entries.push(item);
+        }
+
+        entries.sort_by_key(|e| e.started_at);
+        if limit > 0 && entries.len() > limit {
+            let drain_count = entries.len() - limit;
+            entries.drain(0..drain_count);
+        }
+        Ok(entries)
+    }
+
     pub fn jsonl_path(&self) -> Option<&Path> {
         self.persist.jsonl_path.as_deref()
     }
 
-    /// Synchronously flush the latest bounded trace ring to disk (if configured).
+    /// Synchronously flush the latest bounded trace ring and pending daily archive entries to disk.
     pub fn flush_sync(&self) {
         self.persist.flush_latest();
     }
@@ -530,14 +774,18 @@ impl TraceStore {
             }
         }
         self.total_turns.fetch_add(1, Ordering::Relaxed);
+        let persist_daily = self.persist.jsonl_path.is_some();
         {
             let mut ring = self.persist.ring.lock().unwrap();
             if ring.len() >= self.capacity {
                 ring.pop_front();
             }
+            if persist_daily {
+                self.persist.pending_daily.lock().unwrap().push(trace.clone());
+            }
             ring.push_back(trace);
         }
-        if self.persist.jsonl_path.is_some() {
+        if persist_daily {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 let persist = std::sync::Arc::clone(&self.persist);
                 handle.spawn_blocking(move || persist.flush_latest());
@@ -608,7 +856,360 @@ impl TraceStore {
     }
 }
 
-fn write_jsonl_atomic_0600(path: &Path, entries: &[TurnTrace]) -> std::io::Result<()> {
+impl Default for TraceStore {
+    fn default() -> Self {
+        Self::new(DEFAULT_PERSISTED_TRACE_CAPACITY)
+    }
+}
+
+struct WakeTelemetryPersist {
+    ring: Mutex<VecDeque<WakeTelemetryEvent>>,
+    pending_daily: Mutex<Vec<WakeTelemetryEvent>>,
+    persist_lock: Mutex<()>,
+    jsonl_path: Option<PathBuf>,
+    retention_days: i64,
+}
+
+impl WakeTelemetryPersist {
+    fn flush_latest(&self) {
+        let Some(path) = self.jsonl_path.as_deref() else {
+            return;
+        };
+        let _io_guard = self.persist_lock.lock().unwrap();
+        let daily_batch: Vec<WakeTelemetryEvent> = {
+            let mut pending = self.pending_daily.lock().unwrap();
+            std::mem::take(&mut *pending)
+        };
+        if !daily_batch.is_empty() {
+            let mut by_day: BTreeMap<NaiveDate, Vec<&WakeTelemetryEvent>> = BTreeMap::new();
+            for entry in &daily_batch {
+                by_day
+                    .entry(entry.recorded_at.date_naive())
+                    .or_default()
+                    .push(entry);
+            }
+            for (day, items) in by_day {
+                let daily_path = rotated_jsonl_path(path, day);
+                if let Err(err) = append_jsonl_0600(&daily_path, &items) {
+                    tracing::warn!(
+                        path = %daily_path.display(),
+                        error = %err,
+                        "failed to append rotated daily wake telemetry JSONL"
+                    );
+                }
+            }
+        }
+        let entries: Vec<WakeTelemetryEvent> = {
+            let ring = self.ring.lock().unwrap();
+            ring.iter().cloned().collect()
+        };
+        if let Err(err) = write_jsonl_atomic_0600(path, &entries, WAKE_TELEMETRY_FILE) {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to persist bounded wake telemetry JSONL"
+            );
+        }
+        let ref_date = daily_batch
+            .iter()
+            .map(|e| e.recorded_at.date_naive())
+            .max()
+            .map_or_else(|| Utc::now().date_naive(), |d| d.max(Utc::now().date_naive()));
+        prune_old_rotated_jsonl(path, ref_date, self.retention_days);
+    }
+}
+
+/// Bounded ring buffer storing standalone zero-PII wake telemetry events (`0600` active
+/// `wake-telemetry.jsonl` ring capped at `2_000` + 7-day daily rotated
+/// `wake-telemetry-YYYY-MM-DD.jsonl` files).
+pub struct WakeTelemetryStore {
+    capacity: usize,
+    persist: std::sync::Arc<WakeTelemetryPersist>,
+    total_events: AtomicU64,
+}
+
+impl WakeTelemetryStore {
+    pub fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            capacity: cap,
+            persist: std::sync::Arc::new(WakeTelemetryPersist {
+                ring: Mutex::new(VecDeque::with_capacity(cap)),
+                pending_daily: Mutex::new(Vec::new()),
+                persist_lock: Mutex::new(()),
+                jsonl_path: None,
+                retention_days: DEFAULT_TRACE_RETENTION_DAYS,
+            }),
+            total_events: AtomicU64::new(0),
+        }
+    }
+
+    /// Open a persistent `0600` wake telemetry ring (default `2_000` entries + 7-day daily
+    /// rotation). Existing valid lines on disk are loaded into the in-memory ring.
+    pub fn open_jsonl(path: impl Into<PathBuf>, capacity: usize) -> Self {
+        let path = path.into();
+        let cap = capacity.max(1);
+        prune_old_rotated_jsonl(&path, Utc::now().date_naive(), DEFAULT_TRACE_RETENTION_DAYS);
+        let mut ring = VecDeque::with_capacity(cap);
+        if let Ok(loaded) = Self::load_jsonl(&path, cap) {
+            for item in loaded {
+                if ring.len() >= cap {
+                    ring.pop_front();
+                }
+                ring.push_back(item);
+            }
+        }
+        let loaded_events = ring.len() as u64;
+        Self {
+            capacity: cap,
+            persist: std::sync::Arc::new(WakeTelemetryPersist {
+                ring: Mutex::new(ring),
+                pending_daily: Mutex::new(Vec::new()),
+                persist_lock: Mutex::new(()),
+                jsonl_path: Some(path),
+                retention_days: DEFAULT_TRACE_RETENTION_DAYS,
+            }),
+            total_events: AtomicU64::new(loaded_events),
+        }
+    }
+
+    /// Read the most recent `limit` wake events from a single `wake-telemetry.jsonl` file in
+    /// chronological order (`limit == 0` returns all events in the file).
+    pub fn load_jsonl(path: &Path, limit: usize) -> Result<Vec<WakeTelemetryEvent>, String> {
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("read {}: {e}", path.display()))?;
+        let mut entries: Vec<WakeTelemetryEvent> = raw
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .filter_map(|line| serde_json::from_str::<WakeTelemetryEvent>(line).ok())
+            .collect();
+        if limit > 0 && entries.len() > limit {
+            let drain_count = entries.len() - limit;
+            entries.drain(0..drain_count);
+        }
+        Ok(entries)
+    }
+
+    /// Read wake events across rotated `wake-telemetry-YYYY-MM-DD.jsonl` archives AND active
+    /// `wake-telemetry.jsonl` without duplicating entries present in both files.
+    pub fn load_jsonl_with_rotated(
+        path: &Path,
+        since: Option<DateTime<Utc>>,
+        limit: usize,
+    ) -> Result<Vec<WakeTelemetryEvent>, String> {
+        let mut entries = Vec::new();
+        let mut seen: HashMap<
+            (DateTime<Utc>, String, Option<String>, Option<String>, Option<u32>),
+            usize,
+        > = HashMap::new();
+        let min_date = since.map(|c| c.date_naive() - Duration::days(1));
+
+        for (day, rotated_path) in list_rotated_jsonl_files(path) {
+            if min_date.is_some_and(|d| day < d) {
+                continue;
+            }
+            for item in Self::load_jsonl(&rotated_path, 0)? {
+                if since.is_some_and(|c| item.recorded_at < c) {
+                    continue;
+                }
+                let key = (
+                    item.recorded_at,
+                    item.kind.clone(),
+                    item.wake_engine.clone(),
+                    item.wake_phrase_id.clone(),
+                    item.score.map(f32::to_bits),
+                );
+                *seen.entry(key).or_insert(0) += 1;
+                entries.push(item);
+            }
+        }
+
+        for item in Self::load_jsonl(path, 0)? {
+            if since.is_some_and(|c| item.recorded_at < c) {
+                continue;
+            }
+            let key = (
+                item.recorded_at,
+                item.kind.clone(),
+                item.wake_engine.clone(),
+                item.wake_phrase_id.clone(),
+                item.score.map(f32::to_bits),
+            );
+            if let Some(count) = seen.get_mut(&key)
+                && *count > 0
+            {
+                *count -= 1;
+                continue;
+            }
+            entries.push(item);
+        }
+
+        entries.sort_by_key(|e| e.recorded_at);
+        if limit > 0 && entries.len() > limit {
+            let drain_count = entries.len() - limit;
+            entries.drain(0..drain_count);
+        }
+        Ok(entries)
+    }
+
+    pub fn jsonl_path(&self) -> Option<&Path> {
+        self.persist.jsonl_path.as_deref()
+    }
+
+    /// Record a wake telemetry event, auto-stamping `git_sha` when absent, and persist to disk.
+    pub fn push(&self, mut event: WakeTelemetryEvent) {
+        if event.git_sha.is_none() {
+            event.git_sha = Some(build_git_sha().to_string());
+        }
+        self.total_events.fetch_add(1, Ordering::Relaxed);
+        let persist_daily = self.persist.jsonl_path.is_some();
+        {
+            let mut ring = self.persist.ring.lock().unwrap();
+            if ring.len() >= self.capacity {
+                ring.pop_front();
+            }
+            if persist_daily {
+                self.persist.pending_daily.lock().unwrap().push(event.clone());
+            }
+            ring.push_back(event);
+        }
+        if persist_daily {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let persist = std::sync::Arc::clone(&self.persist);
+                handle.spawn_blocking(move || persist.flush_latest());
+            } else {
+                self.persist.flush_latest();
+            }
+        }
+    }
+
+    /// Synchronously flush the active wake telemetry ring and pending daily archive entries.
+    pub fn flush_sync(&self) {
+        self.persist.flush_latest();
+    }
+
+    /// Return up to `limit` most recent wake events (newest first).
+    pub fn recent(&self, limit: usize) -> Vec<WakeTelemetryEvent> {
+        let ring = self.persist.ring.lock().unwrap();
+        let take = limit.min(ring.len());
+        ring.iter().rev().take(take).cloned().collect()
+    }
+
+    pub fn total_events(&self) -> u64 {
+        self.total_events.load(Ordering::Relaxed)
+    }
+}
+
+impl Default for WakeTelemetryStore {
+    fn default() -> Self {
+        Self::new(DEFAULT_PERSISTED_TRACE_CAPACITY)
+    }
+}
+
+fn rotated_jsonl_path(base_path: &Path, date: NaiveDate) -> PathBuf {
+    let stem = base_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("voice-traces");
+    let ext = base_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("jsonl");
+    base_path.with_file_name(format!("{stem}-{}.{ext}", date.format("%Y-%m-%d")))
+}
+
+fn list_rotated_jsonl_files(base_path: &Path) -> Vec<(NaiveDate, PathBuf)> {
+    let Some(parent) = base_path.parent() else {
+        return Vec::new();
+    };
+    let Some(stem) = base_path.file_stem().and_then(|s| s.to_str()) else {
+        return Vec::new();
+    };
+    let ext = base_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("jsonl");
+    let prefix = format!("{stem}-");
+    let suffix = format!(".{ext}");
+    let Ok(read_dir) = std::fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix(&prefix).and_then(|s| s.strip_suffix(&suffix)) else {
+            continue;
+        };
+        if rest.len() != 10 {
+            continue;
+        }
+        if let Ok(day) = NaiveDate::parse_from_str(rest, "%Y-%m-%d") {
+            found.push((day, path));
+        }
+    }
+    found.sort_by_key(|(day, _)| *day);
+    found
+}
+
+fn prune_old_rotated_jsonl(base_path: &Path, reference_date: NaiveDate, retention_days: i64) {
+    let cutoff = reference_date - Duration::days(retention_days.max(1));
+    for (day, path) in list_rotated_jsonl_files(base_path) {
+        if day < cutoff {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+fn append_jsonl_0600<T: Serialize>(path: &Path, entries: &[T]) -> std::io::Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if let Ok(meta) = std::fs::metadata(path)
+        && meta.len() >= MAX_DAILY_JSONL_BYTES
+    {
+        return Ok(());
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    for entry in entries {
+        if let Ok(line) = serde_json::to_string(entry) {
+            file.write_all(line.as_bytes())?;
+            file.write_all(b"\n")?;
+        }
+    }
+    file.sync_all()?;
+    drop(file);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn write_jsonl_atomic_0600<T: Serialize>(
+    path: &Path,
+    entries: &[T],
+    fallback_name: &str,
+) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -616,7 +1217,7 @@ fn write_jsonl_atomic_0600(path: &Path, entries: &[TurnTrace]) -> std::io::Resul
         ".{}.tmp-{}",
         path.file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or(VOICE_TRACES_FILE),
+            .unwrap_or(fallback_name),
         uuid::Uuid::new_v4()
     );
     let tmp_path = path.with_file_name(tmp_name);
@@ -645,16 +1246,26 @@ fn write_jsonl_atomic_0600(path: &Path, entries: &[TurnTrace]) -> std::io::Resul
     Ok(())
 }
 
-impl Default for TraceStore {
-    fn default() -> Self {
-        Self::new(DEFAULT_PERSISTED_TRACE_CAPACITY)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use tempfile::tempdir;
+
+    #[test]
+    fn default_capacity_is_2000_and_build_git_sha_is_stamped() {
+        assert_eq!(DEFAULT_PERSISTED_TRACE_CAPACITY, 2_000);
+        let sha = build_git_sha();
+        assert!(!sha.is_empty());
+        let timer = ActiveTurnTimer::start(1, 1);
+        assert_eq!(timer.trace.git_sha.as_deref(), Some(sha));
+        assert_eq!(timer.trace.barge_in_source, BargeInSource::None);
+        assert!(!timer.trace.duplicate_tts_phrase);
+        assert!(!timer.trace.saw_input_transcript);
+        assert!(!timer.trace.turn_complete_seen);
+        assert!(!timer.trace.wedged_resume_triggered);
+        assert!(!timer.trace.local_barge_in_retracted);
+    }
 
     #[test]
     fn ring_buffer_evicts_oldest_and_keeps_counters() {
@@ -680,12 +1291,33 @@ mod tests {
     }
 
     #[test]
-    fn jsonl_trace_store_persists_with_0600_and_rotates_bounded_ring() {
+    fn jsonl_trace_store_persists_with_0600_rotates_daily_and_prunes_older_than_7_days() {
         let dir = tempdir().unwrap();
         let path = dir.path().join(VOICE_TRACES_FILE);
+
+        // Seed an expired daily archive (> 7 days old) and a recent archive (3 days old).
+        let today = Utc::now().date_naive();
+        let now = today.and_hms_opt(12, 0, 0).unwrap().and_utc();
+        let expired_day = today - Duration::days(9);
+        let kept_day = today - Duration::days(3);
+        let expired_path = rotated_jsonl_path(&path, expired_day);
+        let kept_path = rotated_jsonl_path(&path, kept_day);
+
+        let mut old_trace = ActiveTurnTimer::start(100, 1).finish("ok");
+        old_trace.started_at = now - Duration::days(9);
+        append_jsonl_0600(&expired_path, &[&old_trace]).unwrap();
+
+        let mut kept_trace = ActiveTurnTimer::start(101, 1).finish("ok");
+        kept_trace.started_at = now - Duration::days(3);
+        append_jsonl_0600(&kept_path, &[&kept_trace]).unwrap();
+
         let store = TraceStore::open_jsonl(&path, 5);
+        assert!(!expired_path.exists(), "files > 7 days old must be pruned");
+        assert!(kept_path.exists(), "files within 7 days must be retained");
+
         for id in 1..=8 {
             let mut t = ActiveTurnTimer::start(id, id);
+            t.trace.started_at = now + Duration::milliseconds(id as i64);
             t.trace.trigger = Some("wake".into());
             t.trace.language_hint = Some("en".into());
             t.trace.resumed = id > 1;
@@ -704,15 +1336,20 @@ mod tests {
             store.push(t.finish("ok"));
         }
 
-        // Verify 0600 permissions on Unix.
+        let today_archive = rotated_jsonl_path(&path, today);
+        assert!(today_archive.exists(), "daily rotated archive must be written");
+
+        // Verify 0600 permissions on Unix for both active and rotated daily file.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "voice-traces.jsonl must be 0600");
+            let rot_mode = std::fs::metadata(&today_archive).unwrap().permissions().mode() & 0o777;
+            assert_eq!(rot_mode, 0o600, "voice-traces-YYYY-MM-DD.jsonl must be 0600");
         }
 
-        // Reload into a fresh TraceStore and verify bounded ring kept turns 4..=8.
+        // Reload into a fresh TraceStore and verify active ring kept turns 4..=8.
         let reloaded = TraceStore::open_jsonl(&path, 5);
         let recent = reloaded.recent(10);
         assert_eq!(recent.len(), 5);
@@ -727,17 +1364,18 @@ mod tests {
         assert_eq!(last_two[0].turn_id, 7);
         assert_eq!(last_two[1].turn_id, 8);
 
-        // Verify GoldenCase eval stub export.
-        let stub = last_two[1].to_golden_eval_stub();
-        assert_eq!(stub["source_turn_id"], 8);
-        assert_eq!(stub["expected_tools"], json!(["sounds.play"]));
-        assert_eq!(stub["duplicate_leadin_suppressed"], true);
+        // Verify load_jsonl_with_rotated merges kept_day + all 8 today turns with zero duplicates.
+        let all = TraceStore::load_jsonl_with_rotated(&path, None, 0).unwrap();
+        assert_eq!(all.len(), 9, "1 kept-day trace + 8 today traces, zero duplicates");
+        assert_eq!(all[0].turn_id, 101);
+        assert_eq!(all[1].turn_id, 1);
+        assert_eq!(all[8].turn_id, 8);
     }
 
     #[test]
-    fn structural_voice_counters_roundtrip_and_deserialize_legacy_jsonl() {
-        // 1. Legacy voice-traces.jsonl record lacking the 4 structural audio/turn counters
-        // must deserialize cleanly with all 4 counters defaulting to 0.
+    fn telemetry_schema_roundtrip_and_legacy_jsonl_deserialization() {
+        // 1. Legacy voice-traces.jsonl record lacking structural counters and all new telemetry
+        //    fields must deserialize cleanly with defaults.
         let legacy_json = json!({
             "turn_id": 11,
             "presentation_id": 3,
@@ -770,47 +1408,151 @@ mod tests {
 
         let loaded = TraceStore::load_jsonl(&path, 10).unwrap();
         assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].turn_id, 11);
-        assert_eq!(loaded[0].voice_sound_overlap_ms, 0);
-        assert_eq!(loaded[0].mic_open_during_sound_ms, 0);
-        assert_eq!(loaded[0].premature_turn_complete_count, 0);
-        assert_eq!(loaded[0].barge_in_count, 0);
-        assert!(loaded[0].spatial.is_none());
+        let t = &loaded[0];
+        assert_eq!(t.turn_id, 11);
+        assert_eq!(t.voice_sound_overlap_ms, 0);
+        assert_eq!(t.mic_open_during_sound_ms, 0);
+        assert_eq!(t.premature_turn_complete_count, 0);
+        assert_eq!(t.barge_in_count, 0);
+        assert!(t.spatial.is_none());
+        assert!(t.git_sha.is_none());
+        assert!(t.wake_pack_sha256.is_none());
+        assert!(t.voice_model_id.is_none());
+        assert!(t.prompt_sha256.is_none());
+        assert!(t.session_id.is_none());
+        assert!(t.wake_engine.is_none());
+        assert!(t.wake_phrase_id.is_none());
+        assert!(t.wake_score.is_none());
+        assert!(t.wake_threshold.is_none());
+        assert!(t.wake_mode.is_none());
+        assert!(t.wake_feedback.is_none());
+        assert!(t.self_echo_ratio.is_none());
+        assert!(!t.duplicate_tts_phrase);
+        assert!(t.input_transcript_class.is_none());
+        assert!(t.output_transcript_class.is_none());
+        assert!(!t.saw_input_transcript);
+        assert!(!t.turn_complete_seen);
+        assert!(!t.wedged_resume_triggered);
+        assert_eq!(t.barge_in_source, BargeInSource::None);
+        assert!(!t.local_barge_in_retracted);
+        assert!(t.aec_erle_db.is_none());
+        assert!(t.mic_snr_db.is_none());
 
-        // 2. Populated structural counters serialize explicitly and round-trip identically.
+        // 2. Populated provenance, wake, and zero-PII quality/acoustic fields round-trip cleanly.
         let mut timer = ActiveTurnTimer::start(12, 4);
-        assert_eq!(timer.trace.voice_sound_overlap_ms, 0);
-        assert_eq!(timer.trace.mic_open_during_sound_ms, 0);
-        assert_eq!(timer.trace.premature_turn_complete_count, 0);
-        assert_eq!(timer.trace.barge_in_count, 0);
-
         timer.trace.voice_sound_overlap_ms = 40;
         timer.trace.mic_open_during_sound_ms = 20;
         timer.trace.premature_turn_complete_count = 2;
         timer.trace.barge_in_count = 1;
-        let finished = timer.finish("interrupted");
+        timer.trace.git_sha = Some("abc123456789".into());
+        timer.trace.wake_pack_sha256 = Some("deadbeef".into());
+        timer.trace.voice_model_id = Some("gemini-2.5-flash-native-audio".into());
+        timer.trace.prompt_sha256 = Some("cafebabe".into());
+        timer.trace.session_id = Some(9);
+        timer.trace.wake_engine = Some("whisper_wake".into());
+        timer.trace.wake_phrase_id = Some("hey_quack".into());
+        timer.trace.wake_score = Some(2.35);
+        timer.trace.wake_threshold = Some(1.50);
+        timer.trace.wake_mode = Some("wake".into());
+        timer.trace.wake_feedback = Some(WakeFeedbackKind::Confirmed);
+        timer.trace.self_echo_ratio = Some(0.12);
+        timer.trace.duplicate_tts_phrase = true;
+        timer.trace.input_transcript_class = Some(TranscriptClass::He);
+        timer.trace.output_transcript_class = Some(TranscriptClass::Mixed);
+        timer.trace.saw_input_transcript = true;
+        timer.trace.turn_complete_seen = true;
+        timer.trace.wedged_resume_triggered = true;
+        timer.trace.barge_in_source = BargeInSource::LocalVad;
+        timer.trace.local_barge_in_retracted = true;
+        timer.trace.aec_erle_db = Some(18.5);
+        timer.trace.mic_snr_db = Some(14.2);
 
+        let finished = timer.finish("interrupted");
         let serialized = serde_json::to_value(&finished).unwrap();
-        assert_eq!(serialized["voice_sound_overlap_ms"], 40);
-        assert_eq!(serialized["mic_open_during_sound_ms"], 20);
-        assert_eq!(serialized["premature_turn_complete_count"], 2);
-        assert_eq!(serialized["barge_in_count"], 1);
+        assert_eq!(serialized["git_sha"], "abc123456789");
+        assert_eq!(serialized["wake_feedback"], "confirmed");
+        assert_eq!(serialized["input_transcript_class"], "he");
+        assert_eq!(serialized["output_transcript_class"], "mixed");
+        assert_eq!(serialized["barge_in_source"], "local_vad");
+        assert_eq!(serialized["duplicate_tts_phrase"], true);
+        assert_eq!(serialized["saw_input_transcript"], true);
+        assert_eq!(serialized["turn_complete_seen"], true);
+        assert_eq!(serialized["wedged_resume_triggered"], true);
+        assert_eq!(serialized["local_barge_in_retracted"], true);
 
         let roundtripped: TurnTrace = serde_json::from_value(serialized).unwrap();
-        assert_eq!(roundtripped.voice_sound_overlap_ms, 40);
-        assert_eq!(roundtripped.mic_open_during_sound_ms, 20);
-        assert_eq!(roundtripped.premature_turn_complete_count, 2);
-        assert_eq!(roundtripped.barge_in_count, 1);
-
-        let stub = roundtripped.to_golden_eval_stub();
-        assert_eq!(stub["voice_sound_overlap_ms"], 40);
-        assert_eq!(stub["mic_open_during_sound_ms"], 20);
-        assert_eq!(stub["premature_turn_complete_count"], 2);
-        assert_eq!(stub["barge_in_count"], 1);
+        assert_eq!(roundtripped.git_sha.as_deref(), Some("abc123456789"));
+        assert_eq!(roundtripped.wake_pack_sha256.as_deref(), Some("deadbeef"));
+        assert_eq!(roundtripped.session_id, Some(9));
+        assert_eq!(roundtripped.wake_feedback, Some(WakeFeedbackKind::Confirmed));
+        assert_eq!(roundtripped.input_transcript_class, Some(TranscriptClass::He));
+        assert_eq!(roundtripped.output_transcript_class, Some(TranscriptClass::Mixed));
+        assert_eq!(roundtripped.barge_in_source, BargeInSource::LocalVad);
+        assert!(roundtripped.duplicate_tts_phrase);
+        assert!(roundtripped.saw_input_transcript);
+        assert!(roundtripped.turn_complete_seen);
+        assert!(roundtripped.wedged_resume_triggered);
+        assert!(roundtripped.local_barge_in_retracted);
+        assert!((roundtripped.aec_erle_db.unwrap() - 18.5).abs() < 1e-5);
+        assert!((roundtripped.mic_snr_db.unwrap() - 14.2).abs() < 1e-5);
     }
 
     #[test]
-    fn spatial_hooks_track_turn_window_diagnostics_eval_stub_and_legacy_jsonl() {
+    fn wake_telemetry_store_persists_0600_rotates_daily_and_merges_without_duplicates() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join(WAKE_TELEMETRY_FILE);
+        let today = Utc::now().date_naive();
+        let now = today.and_hms_opt(12, 0, 0).unwrap().and_utc();
+        let old_path = rotated_jsonl_path(&path, today - Duration::days(10));
+        let mut stale_ev = WakeTelemetryEvent::new("wake_rollup");
+        stale_ev.recorded_at = now - Duration::days(10);
+        append_jsonl_0600(&old_path, &[&stale_ev]).unwrap();
+
+        let store = WakeTelemetryStore::open_jsonl(&path, 3);
+        assert!(!old_path.exists(), "wake telemetry files > 7 days old must be pruned");
+
+        for idx in 0..5u32 {
+            let mut ev = WakeTelemetryEvent::new("wake_detected");
+            ev.recorded_at = now + Duration::milliseconds(idx as i64);
+            ev.wake_engine = Some("whisper_wake".into());
+            ev.wake_phrase_id = Some("hey_quack".into());
+            ev.wake_mode = Some("wake".into());
+            ev.score = Some(1.6 + idx as f32 * 0.1);
+            ev.threshold = Some(1.5);
+            ev.feedback = Some(WakeFeedbackKind::Confirmed);
+            store.push(ev);
+        }
+
+        let mut rollup = WakeTelemetryEvent::new("wake_rollup");
+        rollup.recorded_at = now + Duration::milliseconds(10);
+        rollup.evals_per_min = Some(120.0);
+        rollup.eval_duty_pct = Some(14.5);
+        rollup.adapt_pos = Some(12);
+        rollup.adapt_fp = Some(1);
+        rollup.adapt_max_neg_margin = Some(0.32);
+        store.push(rollup);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "wake-telemetry.jsonl must be 0600");
+            let rot_path = rotated_jsonl_path(&path, today);
+            let rot_mode = std::fs::metadata(&rot_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(rot_mode, 0o600, "wake-telemetry-YYYY-MM-DD.jsonl must be 0600");
+        }
+
+        // Active ring keeps only latest 3 events, while rotated merge recovers all 6 cleanly.
+        assert_eq!(WakeTelemetryStore::load_jsonl(&path, 0).unwrap().len(), 3);
+        let merged = WakeTelemetryStore::load_jsonl_with_rotated(&path, None, 0).unwrap();
+        assert_eq!(merged.len(), 6);
+        assert_eq!(merged.last().unwrap().kind, "wake_rollup");
+        assert_eq!(merged.last().unwrap().eval_duty_pct, Some(14.5));
+        assert_eq!(merged.last().unwrap().adapt_max_neg_margin, Some(0.32));
+    }
+
+    #[test]
+    fn spatial_hooks_track_turn_window_diagnostics_and_legacy_jsonl() {
         let dir = tempdir().unwrap();
         let path = dir.path().join(VOICE_TRACES_FILE);
 
@@ -839,7 +1581,7 @@ mod tests {
         assert!(!legacy_sp.aec_active_any);
 
         // 2. Full `set_spatial_hooks` drives begin_turn, turn-window push, DiagnosticsSnapshot,
-        //    live counters.aec_active, and `to_golden_eval_stub()["spatial"]`.
+        //    and live counters.aec_active.
         let store = TraceStore::open_jsonl(&path, 4);
         let begins = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let begins_c = std::sync::Arc::clone(&begins);
@@ -908,10 +1650,6 @@ mod tests {
         assert!((sp.min_cdr_gain - 0.34).abs() < 1e-5);
         assert!(sp.aec_active_any);
         assert_eq!(sp.rollbacks_delta, 2);
-
-        let stub = loaded[1].to_golden_eval_stub();
-        assert_eq!(stub["spatial"]["aec_active_any"], true);
-        assert_eq!(stub["spatial"]["rollbacks_delta"], 2);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
+// SPDX-FileCopyrightText: 2026 Guy Dahan
 
 //! Opt-in local history of finalized voice exchanges. Live partials stay in the conversation UI.
 
@@ -517,6 +518,10 @@ pub struct Exchange {
     /// Process-unique monotonic exchange ID used to address async cleanup patches unambiguously.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<u64>,
+    /// Optional [`quack_agent::trace::TurnTrace::turn_id`] join key linking `conversations.json`
+    /// with zero-PII voice telemetry records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<u64>,
     /// Seconds since the epoch.
     pub at: i64,
     /// Who answered ("Home Assistant").
@@ -532,6 +537,19 @@ pub struct Exchange {
     /// Optional concise summary produced by System-2 post-turn cleanup or local fallback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+}
+
+impl Exchange {
+    /// Backward-compatible builder attaching a [`quack_agent::trace::TurnTrace::turn_id`] join key.
+    pub fn with_turn_id(mut self, turn_id: Option<u64>) -> Self {
+        self.turn_id = turn_id;
+        self
+    }
+
+    /// Update the [`quack_agent::trace::TurnTrace::turn_id`] join key in place.
+    pub fn set_turn_id(&mut self, turn_id: Option<u64>) {
+        self.turn_id = turn_id;
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -815,7 +833,7 @@ impl History {
     }
 
     pub fn push(&mut self, at: i64, brain: &str, said: &str, answer: &str) {
-        self.push_with_id(at, brain, said, answer, None);
+        self.append_with_turn_id(at, brain, said, answer, None, None);
     }
 
     pub fn push_with_id(
@@ -825,6 +843,20 @@ impl History {
         said: &str,
         answer: &str,
         exchange_id: Option<u64>,
+    ) {
+        self.append_with_turn_id(at, brain, said, answer, exchange_id, None);
+    }
+
+    /// Append a finalized exchange carrying an optional cleanup `exchange_id` and an optional
+    /// [`quack_agent::trace::TurnTrace::turn_id`] join key.
+    pub fn append_with_turn_id(
+        &mut self,
+        at: i64,
+        brain: &str,
+        said: &str,
+        answer: &str,
+        exchange_id: Option<u64>,
+        turn_id: Option<u64>,
     ) {
         if !self.keep || (said.trim().is_empty() && answer.trim().is_empty()) {
             return;
@@ -861,6 +893,7 @@ impl History {
         };
         self.list.push(Exchange {
             id: exchange_id,
+            turn_id,
             at,
             brain: brain.to_string(),
             said: said.trim().to_string(),
@@ -871,6 +904,24 @@ impl History {
         });
         self.prune(at);
         self.save();
+    }
+
+    /// Attach or update `turn_id` on the exchange matching `exchange_id` (or the latest exchange
+    /// when `exchange_id` is `None`) and persist the updated history snapshot.
+    pub fn set_exchange_turn_id(&mut self, exchange_id: Option<u64>, turn_id: u64) -> bool {
+        if !self.keep {
+            return false;
+        }
+        let target = match exchange_id {
+            Some(id) => self.list.iter_mut().rev().find(|e| e.id == Some(id)),
+            None => self.list.last_mut(),
+        };
+        let Some(entry) = target else {
+            return false;
+        };
+        entry.set_turn_id(Some(turn_id));
+        self.save();
+        true
     }
 
     /// "Da capo": what comes next is a new session.
@@ -1185,6 +1236,7 @@ mod tests {
         }
         let old = Exchange {
             id: None,
+            turn_id: None,
             at: 0,
             brain: "Quack".into(),
             said: "expired".into(),
@@ -1837,5 +1889,51 @@ mod tests {
         assert_eq!(reloaded.exchanges()[1].said, "What time is it?");
         assert_eq!(reloaded.exchanges()[1].answer, "It is noon.");
         assert_eq!(reloaded.exchanges()[1].summary, None);
+    }
+
+    #[test]
+    fn turn_id_correlation_persists_reloads_and_deserializes_legacy_entries() {
+        // 1. Legacy conversations.json entry lacking `turn_id` deserializes cleanly.
+        let legacy = serde_json::json!([{
+            "at": 500,
+            "brain": "Quack",
+            "said": "What time is it?",
+            "answer": "It is 5:00."
+        }]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conversations.json");
+        std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+        let mut h = History::load(&path, true, 510);
+        assert_eq!(h.exchanges().len(), 1);
+        assert_eq!(h.exchanges()[0].turn_id, None);
+        let serialized_none = serde_json::to_value(&h.exchanges()[0]).unwrap();
+        assert!(serialized_none.get("turn_id").is_none());
+
+        // 2. `append_with_turn_id` and `set_exchange_turn_id` persist `turn_id` cleanly.
+        let ex_id = next_exchange_id();
+        h.append_with_turn_id(
+            520,
+            "Quack",
+            "Play a duck sound",
+            "Here is a duck.",
+            Some(ex_id),
+            Some(42),
+        );
+        let ex_id2 = next_exchange_id();
+        h.push_with_id(530, "Quack", "Stop", "Stopped.", Some(ex_id2));
+        assert!(h.set_exchange_turn_id(Some(ex_id2), 43));
+
+        // 3. Builder/setter on Exchange work as expected.
+        let built = h.exchanges()[0].clone().with_turn_id(Some(41));
+        assert_eq!(built.turn_id, Some(41));
+
+        drop(h);
+
+        let reloaded = History::load(&path, true, 540);
+        assert_eq!(reloaded.exchanges().len(), 3);
+        assert_eq!(reloaded.exchanges()[0].turn_id, None);
+        assert_eq!(reloaded.exchanges()[1].turn_id, Some(42));
+        assert_eq!(reloaded.exchanges()[2].turn_id, Some(43));
     }
 }

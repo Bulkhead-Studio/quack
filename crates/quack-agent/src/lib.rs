@@ -23,6 +23,7 @@ pub mod decisions;
 pub mod eval;
 pub mod events;
 pub mod family_link;
+pub mod health;
 pub mod home_ha;
 pub mod jobs;
 pub mod lyrics;
@@ -97,6 +98,11 @@ pub use family_link::{
     LinkScope, LinkedPeerSummary, MusicTransferPayload, PeerCapabilities, PeerCapabilitiesPatch,
     PeerSyncReport, UpcomingFamilyEvent,
 };
+pub use health::{
+    HealthScorecard, HealthShaRollup, HealthViolation, ToolHealthRate, classify_transcript_script,
+    compute_self_echo_ratio, detect_duplicate_tts_phrase, evaluate_health_window,
+    export_failure_fixtures,
+};
 pub use home_ha::{DEFAULT_HA_TIMEOUT, HttpHomeAssistantAdapter};
 pub use jobs::{JobEvent, JobListResponse, JobRecord, JobRegistry, JobStatus};
 pub use lyrics::{
@@ -142,7 +148,11 @@ pub use system2::{
     System2Router, System2SourceConfig,
 };
 pub use tools::{QuackRuntime, QuackRuntimeConfig, ToolInvocationResult};
-pub use trace::{DiagnosticsSnapshot, TraceStore, TurnTrace};
+pub use trace::{
+    BargeInSource, DEFAULT_PERSISTED_TRACE_CAPACITY, DiagnosticsCounters, DiagnosticsSnapshot,
+    TraceStore, TranscriptClass, TurnTrace, VOICE_TRACES_FILE, WAKE_TELEMETRY_FILE,
+    WakeFeedbackKind, WakeTelemetryEvent, WakeTelemetryStore, build_git_sha,
+};
 pub use voice::{
     DEFAULT_GEMINI_LIVE_MODEL, LiveSpikeReport, TungsteniteGeminiLiveSession, VoiceConnectOptions,
     VoiceEvent, VoiceSession, VoiceSessionConfig, VoiceVadConfig, granular_voice_tool_definitions,

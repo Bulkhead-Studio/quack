@@ -5,10 +5,12 @@
 //! previewing prompts, reading turn traces, running golden evals, hosting inbound MCP
 //! (stdio + Streamable HTTP), and running the silent Gemini Live validation spike.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use chrono::{Duration, Utc};
 use quack_agent::eval::{run_facade_ab_eval, run_golden_eval};
+use quack_agent::health::{HealthScorecard, evaluate_health_window, export_failure_fixtures};
 use quack_agent::mcp_server::{bind_http, serve_http, serve_stdio};
 use quack_agent::memory_eval::{
     run_live_memory_eval, run_memory_eval_negative_control, run_memory_policy_eval,
@@ -64,7 +66,8 @@ USAGE:
   quackctl tool <name> [json_args] [--principal maintainer|family|touch|mcp] [--mock-home]
   quackctl prompt preview [--query <hint>] [--mock-home]
   quackctl trace [--limit <N>]
-  quackctl traces [--state-dir <dir>] [--last <N>] [--json] [--export-eval]
+  quackctl traces [--state-dir <dir>] [--last <N>] [--json]
+  quackctl health [--state-dir <dir>] [--since <hours>h] [--sha <sha>] [--json] [--strict] [--export-failures <dir>]
   quackctl eval [--compare-facade]
   quackctl memory-eval [--offline] [--negative-control] [--model <id>] [--out-dir <path>]
   quackctl mcp-stdio [--principal mcp|maintainer] [--mock-home]
@@ -188,6 +191,7 @@ async fn run_cli() -> Result<(), String> {
             Ok(())
         }
         "traces" => run_traces_cli(&args[1..]),
+        "health" => run_health_cli(&args[1..]),
         "packs" => run_packs_cli(&args[1..]).await,
         "eval" => {
             if has_flag(&args, "--compare-facade") {
@@ -686,29 +690,21 @@ fn default_traces_state_dir() -> PathBuf {
         return PathBuf::from(p);
     }
     let var_lib = PathBuf::from("/var/lib/quack");
-    if var_lib.join(quack_agent::trace::VOICE_TRACES_FILE).exists() {
+    if var_lib.join(quack_agent::trace::VOICE_TRACES_FILE).exists()
+        || var_lib.join(quack_agent::trace::WAKE_TELEMETRY_FILE).exists()
+    {
         return var_lib;
     }
     default_data_dir()
 }
 
 fn format_traces_output(
-    state_dir: &std::path::Path,
+    state_dir: &Path,
     last: usize,
     as_json: bool,
-    export_eval: bool,
 ) -> Result<String, String> {
     let path = state_dir.join(quack_agent::trace::VOICE_TRACES_FILE);
     let traces = quack_agent::trace::TraceStore::load_jsonl(&path, last)?;
-    if export_eval {
-        let cases: Vec<Value> = traces.iter().map(|t| t.to_golden_eval_stub()).collect();
-        return Ok(serde_json::to_string_pretty(&json!({
-            "path": path.display().to_string(),
-            "count": cases.len(),
-            "cases": cases,
-        }))
-        .unwrap());
-    }
     if as_json {
         return Ok(serde_json::to_string_pretty(&json!({
             "path": path.display().to_string(),
@@ -761,9 +757,10 @@ fn format_traces_output(
             )
         });
         out.push_str(&format!(
-            "turn={} at={} status={} resumed={} lang={} ws={:?}ms eos={:?}ms audio={:?}ms total={:?}ms chunks=pre:{}/post:{} dup_suppressed={} dropped_pcm={} ws_close={:?} go_away={} err={:?}{} tools=[{}]\n",
+            "turn={} at={} sha={} status={} resumed={} lang={} ws={:?}ms eos={:?}ms audio={:?}ms total={:?}ms chunks=pre:{}/post:{} dup_suppressed={} dropped_pcm={} ws_close={:?} go_away={} err={:?}{} tools=[{}]\n",
             t.turn_id,
             t.started_at.to_rfc3339(),
+            t.git_sha.as_deref().unwrap_or("-"),
             t.status,
             t.resumed,
             t.language_hint.as_deref().unwrap_or("-"),
@@ -786,6 +783,12 @@ fn format_traces_output(
 }
 
 fn run_traces_cli(args: &[String]) -> Result<(), String> {
+    if has_flag(args, "--export-eval") {
+        return Err(
+            "`--export-eval` was removed; use `quackctl health --export-failures <dir>` instead"
+                .to_string(),
+        );
+    }
     let state_dir = parse_flag(args, "--state-dir")
         .map(PathBuf::from)
         .unwrap_or_else(default_traces_state_dir);
@@ -794,11 +797,246 @@ fn run_traces_cli(args: &[String]) -> Result<(), String> {
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(20);
     let as_json = has_flag(args, "--json");
-    let export_eval = has_flag(args, "--export-eval");
-    let rendered = format_traces_output(&state_dir, last, as_json, export_eval)?;
+    let rendered = format_traces_output(&state_dir, last, as_json)?;
     print!("{rendered}");
     if !rendered.ends_with('\n') {
         println!();
+    }
+    Ok(())
+}
+
+fn parse_since_hours(raw: &str) -> Result<f64, String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return Err("missing --since duration (expected e.g. 24h, 6h, 30m, 7d)".into());
+    }
+    let hours = if let Some(h) = trimmed.strip_suffix('h') {
+        h.trim().parse::<f64>().ok()
+    } else if let Some(m) = trimmed.strip_suffix('m') {
+        m.trim().parse::<f64>().ok().map(|v| v / 60.0)
+    } else if let Some(d) = trimmed.strip_suffix('d') {
+        d.trim().parse::<f64>().ok().map(|v| v * 24.0)
+    } else {
+        trimmed.parse::<f64>().ok()
+    };
+    match hours {
+        Some(h) if h.is_finite() && h > 0.0 => Ok(h),
+        _ => Err(format!(
+            "invalid --since duration '{raw}' (expected e.g. 24h, 6h, 30m, 7d)"
+        )),
+    }
+}
+
+fn matches_sha_filter(record_sha: Option<&str>, filter: &str) -> bool {
+    let want = filter.trim().to_ascii_lowercase();
+    if want.is_empty() {
+        return true;
+    }
+    let actual = record_sha
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown")
+        .to_ascii_lowercase();
+    actual == want || actual.starts_with(&want)
+}
+
+fn format_health_human(scorecard: &HealthScorecard, exported: &[PathBuf]) -> String {
+    let fmt_opt_u64 = |v: Option<u64>| v.map_or_else(|| "-".to_string(), |n| format!("{n}ms"));
+    let fmt_opt_pct = |v: Option<f32>| v.map_or_else(|| "-".to_string(), |n| format!("{n:.1}%"));
+    let fmt_opt_f32 = |v: Option<f32>| v.map_or_else(|| "-".to_string(), |n| format!("{n:+.3}"));
+
+    let mut out = format!(
+        "health: status={} window={:.1}h turns={} wakes={} non_prod_wakes={} faph={:.2}/h\n",
+        scorecard.status,
+        scorecard.window_hours,
+        scorecard.total_turns,
+        scorecard.total_wakes,
+        scorecard.non_productive_wakes,
+        scorecard.faph_proxy,
+    );
+    out.push_str(&format!(
+        "  latency: ttfa_p50={} ttfa_p95={} wake_duty_p95={} adapt_min_neg_margin={}\n",
+        fmt_opt_u64(scorecard.ttfa_p50_ms),
+        fmt_opt_u64(scorecard.ttfa_p95_ms),
+        fmt_opt_pct(scorecard.wake_eval_duty_p95_pct),
+        fmt_opt_f32(scorecard.adapt_min_neg_margin),
+    ));
+    out.push_str(&format!(
+        "  defects: self_echo={} dup_tts={} ooh_asr={} empty_said={} wedged={}(no_tx={}) pcm_drop={} pcm24k_zero={} overlap={} mic_during_sound={}\n",
+        scorecard.self_echo_count,
+        scorecard.duplicate_tts_count,
+        scorecard.out_of_household_asr_count,
+        scorecard.empty_said_reply_count,
+        scorecard.wedged_resume_count,
+        scorecard.wedged_resume_without_transcript_count,
+        scorecard.pcm_dropped_total,
+        scorecard.pcm24k_zero_dropout_count,
+        scorecard.voice_sound_overlap_count,
+        scorecard.mic_open_during_sound_count,
+    ));
+    out.push_str(&format!(
+        "  barge_in: total={} local_retract={} premature_tc={}\n",
+        scorecard.barge_in_count,
+        scorecard.local_barge_in_retract_count,
+        scorecard.premature_turn_complete_count,
+    ));
+    if !scorecard.tool_error_rates.is_empty() {
+        let tools: Vec<String> = scorecard
+            .tool_error_rates
+            .iter()
+            .map(|(name, rate)| {
+                format!(
+                    "{name}={}/{}({:.0}%)",
+                    rate.errors,
+                    rate.calls,
+                    rate.error_rate * 100.0
+                )
+            })
+            .collect();
+        out.push_str(&format!("  tools: {}\n", tools.join(", ")));
+    }
+    if !scorecard.by_git_sha.is_empty() {
+        let shas: Vec<String> = scorecard
+            .by_git_sha
+            .values()
+            .map(|r| {
+                format!(
+                    "{}(status={} turns={} wakes={} hard={})",
+                    r.git_sha,
+                    r.status,
+                    r.total_turns,
+                    r.total_wakes,
+                    r.hard_violations.len()
+                )
+            })
+            .collect();
+        out.push_str(&format!("  by_sha: {}\n", shas.join(", ")));
+    }
+    if !scorecard.hard_violations.is_empty() {
+        out.push_str("  hard_violations:\n");
+        for v in &scorecard.hard_violations {
+            out.push_str(&format!(
+                "    - [{}] count={} turns={:?} {}\n",
+                v.code, v.count, v.sample_turn_ids, v.message
+            ));
+        }
+    }
+    if !scorecard.warnings.is_empty() {
+        out.push_str("  warnings:\n");
+        for w in &scorecard.warnings {
+            out.push_str(&format!(
+                "    - [{}] count={} turns={:?} {}\n",
+                w.code, w.count, w.sample_turn_ids, w.message
+            ));
+        }
+    }
+    if !exported.is_empty() {
+        out.push_str(&format!("  exported_fixtures: {}\n", exported.len()));
+        for path in exported {
+            out.push_str(&format!("    - {}\n", path.display()));
+        }
+    }
+    out
+}
+
+fn evaluate_health_cli_report(
+    state_dir: &Path,
+    since_hours: f64,
+    sha_filter: Option<&str>,
+    as_json: bool,
+    export_dir: Option<&Path>,
+) -> Result<(HealthScorecard, String, Vec<PathBuf>), String> {
+    let cutoff = Utc::now() - Duration::milliseconds((since_hours * 3_600_000.0).round() as i64);
+    let traces_path = state_dir.join(quack_agent::trace::VOICE_TRACES_FILE);
+    let wake_path = state_dir.join(quack_agent::trace::WAKE_TELEMETRY_FILE);
+
+    let mut traces =
+        quack_agent::trace::TraceStore::load_jsonl_with_rotated(&traces_path, Some(cutoff), 0)?;
+    let mut wake_events = quack_agent::trace::WakeTelemetryStore::load_jsonl_with_rotated(
+        &wake_path,
+        Some(cutoff),
+        0,
+    )?;
+
+    if let Some(sha) = sha_filter {
+        traces.retain(|t| matches_sha_filter(t.git_sha.as_deref(), sha));
+        wake_events.retain(|e| matches_sha_filter(e.git_sha.as_deref(), sha));
+    }
+
+    let scorecard = evaluate_health_window(&traces, &wake_events, None, since_hours);
+    let exported = match export_dir {
+        Some(dir) => export_failure_fixtures(&scorecard, &traces, dir)?,
+        None => Vec::new(),
+    };
+    let rendered = if as_json {
+        serde_json::to_string_pretty(&scorecard).unwrap()
+    } else {
+        format_health_human(&scorecard, &exported)
+    };
+    Ok((scorecard, rendered, exported))
+}
+
+fn run_health_cli(args: &[String]) -> Result<(), String> {
+    let state_dir = match parse_flag(args, "--state-dir") {
+        Some(p) if !p.starts_with("--") => PathBuf::from(p),
+        _ if has_flag(args, "--state-dir") => {
+            return Err("missing <dir> argument for --state-dir".into());
+        }
+        _ => default_traces_state_dir(),
+    };
+    let since_hours = match parse_flag(args, "--since") {
+        Some(raw) if !raw.starts_with("--") => parse_since_hours(&raw)?,
+        _ if has_flag(args, "--since") => {
+            return Err("missing <hours>h argument for --since".into());
+        }
+        _ => 24.0,
+    };
+    let sha_filter = match parse_flag(args, "--sha") {
+        Some(raw) if !raw.starts_with("--") => Some(raw),
+        _ if has_flag(args, "--sha") => {
+            return Err("missing <sha> argument for --sha".into());
+        }
+        _ => None,
+    };
+    let export_dir = match parse_flag(args, "--export-failures") {
+        Some(raw) if !raw.starts_with("--") => Some(PathBuf::from(raw)),
+        _ if has_flag(args, "--export-failures") => {
+            return Err("missing <dir> argument for --export-failures".into());
+        }
+        _ => None,
+    };
+    let as_json = has_flag(args, "--json");
+    let strict = has_flag(args, "--strict");
+
+    let (scorecard, rendered, exported) = evaluate_health_cli_report(
+        &state_dir,
+        since_hours,
+        sha_filter.as_deref(),
+        as_json,
+        export_dir.as_deref(),
+    )?;
+    print!("{rendered}");
+    if !rendered.ends_with('\n') {
+        println!();
+    }
+    if as_json && let Some(dir) = export_dir.as_deref() {
+        eprintln!(
+            "exported {} failure fixture(s) to {}",
+            exported.len(),
+            dir.display()
+        );
+    }
+    if strict && !scorecard.hard_violations.is_empty() {
+        let codes: Vec<&str> = scorecard
+            .hard_violations
+            .iter()
+            .map(|v| v.code.as_str())
+            .collect();
+        return Err(format!(
+            "health check failed (--strict) with {} hard violation(s): {}",
+            scorecard.hard_violations.len(),
+            codes.join(", ")
+        ));
     }
     Ok(())
 }
@@ -905,11 +1143,14 @@ async fn run_packs_cli(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use quack_agent::trace::{ActiveTurnTimer, ToolTraceEntry, TraceStore, VOICE_TRACES_FILE};
+    use quack_agent::trace::{
+        ActiveTurnTimer, ToolTraceEntry, TraceStore, TranscriptClass, VOICE_TRACES_FILE,
+        WAKE_TELEMETRY_FILE, WakeTelemetryEvent, WakeTelemetryStore,
+    };
     use tempfile::tempdir;
 
     #[test]
-    fn traces_cli_formats_json_and_eval_export() {
+    fn traces_cli_formats_json_and_text_without_legacy_export_eval() {
         let dir = tempdir().unwrap();
         let store = TraceStore::open_jsonl(dir.path().join(VOICE_TRACES_FILE), 200);
         let mut timer = ActiveTurnTimer::start(42, 7);
@@ -930,21 +1171,106 @@ mod tests {
         });
         store.push(timer.finish("ok"));
 
-        let json_out = format_traces_output(dir.path(), 5, true, false).unwrap();
+        let json_out = format_traces_output(dir.path(), 5, true).unwrap();
         let parsed: Value = serde_json::from_str(&json_out).unwrap();
         assert_eq!(parsed["count"], 1);
         assert_eq!(parsed["traces"][0]["turn_id"], 42);
         assert_eq!(parsed["traces"][0]["duplicate_leadin_suppressed"], true);
         assert_eq!(parsed["traces"][0]["tools"][0]["action_summary"], "play");
 
-        let eval_out = format_traces_output(dir.path(), 5, false, true).unwrap();
-        let eval_parsed: Value = serde_json::from_str(&eval_out).unwrap();
-        assert_eq!(eval_parsed["count"], 1);
-        assert_eq!(eval_parsed["cases"][0]["expected_tools"], json!(["sounds.play"]));
-
-        let text_out = format_traces_output(dir.path(), 5, false, false).unwrap();
+        let text_out = format_traces_output(dir.path(), 5, false).unwrap();
         assert!(text_out.contains("turn=42"));
         assert!(text_out.contains("dup_suppressed=true"));
         assert!(text_out.contains("sounds.play(play)=playing"));
+
+        let err = run_traces_cli(&["--export-eval".to_string()]).unwrap_err();
+        assert!(err.contains("quackctl health --export-failures"));
+    }
+
+    #[test]
+    fn health_cli_loads_rotated_files_filters_sha_exports_fixtures_and_strict_fails() {
+        let dir = tempdir().unwrap();
+        let traces_path = dir.path().join(VOICE_TRACES_FILE);
+        let wake_path = dir.path().join(WAKE_TELEMETRY_FILE);
+        let trace_store = TraceStore::open_jsonl(&traces_path, 200);
+        let wake_store = WakeTelemetryStore::open_jsonl(&wake_path, 200);
+
+        // Write one older rotated daily trace from 2 hours ago on good SHA.
+        let mut t_good = ActiveTurnTimer::start(10, 1);
+        t_good.trace.started_at = Utc::now() - Duration::hours(2);
+        t_good.trace.git_sha = Some("good11112222".into());
+        t_good.trace.trigger = Some("wake".into());
+        t_good.trace.saw_input_transcript = true;
+        t_good.trace.input_transcript_class = Some(TranscriptClass::En);
+        t_good.trace.output_transcript_class = Some(TranscriptClass::En);
+        t_good.trace.first_audio_ms = Some(550);
+        trace_store.push(t_good.finish("ok"));
+
+        // Write a failing trace + high wake eval duty on bad SHA.
+        let mut t_bad = ActiveTurnTimer::start(11, 2);
+        t_bad.trace.started_at = Utc::now() - Duration::minutes(10);
+        t_bad.trace.git_sha = Some("deadbeef9999".into());
+        t_bad.trace.self_echo_ratio = Some(0.95);
+        t_bad.trace.duplicate_tts_phrase = true;
+        t_bad.trace.saw_input_transcript = true;
+        trace_store.push(t_bad.finish("ok"));
+
+        let mut wake_ev = WakeTelemetryEvent::new("wake_rollup");
+        wake_ev.recorded_at = Utc::now() - Duration::minutes(5);
+        wake_ev.git_sha = Some("deadbeef9999".into());
+        wake_ev.eval_duty_pct = Some(72.0);
+        wake_ev.adapt_max_neg_margin = Some(0.01);
+        wake_store.push(wake_ev);
+
+        // 1. Overall 24h JSON report merges without duplicates and flags hard violations.
+        let export_dir = dir.path().join("fixtures");
+        let (scorecard, json_out, exported) =
+            evaluate_health_cli_report(dir.path(), 24.0, None, true, Some(&export_dir)).unwrap();
+        let parsed: HealthScorecard = serde_json::from_str(&json_out).unwrap();
+        assert_eq!(parsed.total_turns, 2);
+        assert_eq!(parsed.status, "fail");
+        assert_eq!(scorecard.self_echo_count, 1);
+        assert_eq!(scorecard.duplicate_tts_count, 1);
+        assert_eq!(scorecard.wake_eval_duty_p95_pct, Some(72.0));
+        assert_eq!(scorecard.adapt_min_neg_margin, Some(0.01));
+        assert_eq!(exported.len(), scorecard.hard_violations.len());
+        assert!(exported.iter().all(|p| p.is_file()));
+
+        // 2. `--sha good1111` prefix filter isolates the passing SHA.
+        let (good_only, human_out, _) =
+            evaluate_health_cli_report(dir.path(), 24.0, Some("good1111"), false, None).unwrap();
+        assert_eq!(good_only.total_turns, 1);
+        assert_eq!(good_only.status, "pass");
+        assert!(good_only.hard_violations.is_empty());
+        assert!(human_out.contains("status=pass"));
+
+        // 3. `--strict` returns Err when hard violations exist, Ok when scoped to good SHA.
+        let strict_fail = run_health_cli(&[
+            "--state-dir".to_string(),
+            dir.path().display().to_string(),
+            "--since".to_string(),
+            "24h".to_string(),
+            "--json".to_string(),
+            "--strict".to_string(),
+        ]);
+        assert!(strict_fail.is_err());
+
+        let strict_pass = run_health_cli(&[
+            "--state-dir".to_string(),
+            dir.path().display().to_string(),
+            "--since".to_string(),
+            "24h".to_string(),
+            "--sha".to_string(),
+            "good1111".to_string(),
+            "--strict".to_string(),
+        ]);
+        assert!(strict_pass.is_ok());
+
+        // 4. Duration parsing checks.
+        assert_eq!(parse_since_hours("24h").unwrap(), 24.0);
+        assert_eq!(parse_since_hours("30m").unwrap(), 0.5);
+        assert_eq!(parse_since_hours("7d").unwrap(), 168.0);
+        assert!(parse_since_hours("0h").is_err());
+        assert!(parse_since_hours("bogus").is_err());
     }
 }
