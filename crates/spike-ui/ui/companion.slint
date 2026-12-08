@@ -54,9 +54,9 @@ import {
 } from "design/quack-jobs-home.slint";
 export { JobCardRow, HomeTileRow, HomeSceneRow } from "design/quack-jobs-home.slint";
 import {
-    YouTubeVideoRow, VideoCategory, QuackYouTubeApp, QuackAirPlayApp
+    YouTubeVideoRow, VideoCategory, ScrubberBand, QuackYouTubeApp, QuackAirPlayApp
 } from "design/quack-media.slint";
-export { VideoCategory, YouTubeVideoRow } from "design/quack-media.slint";
+export { VideoCategory, YouTubeVideoRow, ScrubberBand } from "design/quack-media.slint";
 import { QuackSettingsPage } from "design/quack-settings.slint";
 import {
     WakeWordRow, WakePresetRow, QuackLiveWave, QuackWakeWordsPage, QuackWakeEnrollOverlay,
@@ -450,9 +450,16 @@ export component CompanionWindow inherits Window {
     in-out property <bool> youtube-autoplay-next: true;
     in property <int> youtube-eos-countdown: 0;
     in-out property <bool> youtube-paused: false;
+    in-out property <bool> youtube-audio-only: false;
+    in-out property <bool> youtube-captions-enabled: false;
+    in-out property <string> youtube-caption-text: "";
+    in-out property <[float]> youtube-chapter-ratios: [];
+    in-out property <[ScrubberBand]> youtube-sponsor-bands: [];
     callback youtube-video-clicked(string);
     callback youtube-category-changed(string);
     callback youtube-toggle-play();
+    callback youtube-toggle-audio-only();
+    callback youtube-toggle-captions();
     callback youtube-seek(int);
     callback youtube-seek-to(int);
     callback youtube-next-video();
@@ -2695,8 +2702,8 @@ export component CompanionWindow inherits Window {
             receiver-available: root.youtube-receiver-available;
             discoverable: root.youtube-discoverable;
             receiver-active: root.youtube-receiver-active;
-            playing: root.youtube-playing && root.youtube-frame-ready;
-            loading: youtube-page.active && (root.youtube-playing || root.youtube-receiver-active) && !root.youtube-frame-ready;
+            playing: root.youtube-playing && (root.youtube-frame-ready || root.youtube-audio-only);
+            loading: youtube-page.active && (root.youtube-playing || root.youtube-receiver-active) && !root.youtube-frame-ready && !root.youtube-audio-only;
             frame: root.youtube-frame;
             poster: root.youtube-poster;
             current-title: root.youtube-current-title;
@@ -2710,6 +2717,11 @@ export component CompanionWindow inherits Window {
             autoplay-next <=> root.youtube-autoplay-next;
             eos-countdown: root.youtube-eos-countdown;
             paused <=> root.youtube-paused;
+            audio-only: root.youtube-audio-only;
+            captions-enabled: root.youtube-captions-enabled;
+            caption-text: root.youtube-caption-text;
+            chapter-ratios: root.youtube-chapter-ratios;
+            sponsor-bands: root.youtube-sponsor-bands;
             still: root.quiet-motion || !youtube-page.active;
             talk-label: root.t.talk;
             video-clicked(id) => {
@@ -2721,6 +2733,12 @@ export component CompanionWindow inherits Window {
             viewer-clicked => { root.youtube-viewer-clicked(); }
             toggle-play => {
                 root.youtube-toggle-play();
+            }
+            toggle-audio-only => {
+                root.youtube-toggle-audio-only();
+            }
+            toggle-captions => {
+                root.youtube-toggle-captions();
             }
             seek(delta) => {
                 root.youtube-seek(delta);

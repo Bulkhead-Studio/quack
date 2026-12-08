@@ -139,7 +139,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
                 .with_parameters(json!({
                     "type": "object",
                     "properties": {
-                        "action": { "type": "string", "enum": ["play", "search", "pause", "resume", "next", "previous", "seek", "close"] },
+                        "action": { "type": "string", "enum": ["play", "search", "pause", "resume", "next", "previous", "seek", "close", "audio_only", "captions", "find_moment"] },
                         "query": { "type": "string" },
                         "position_secs": { "type": "integer" },
                         "delta_secs": { "type": "integer" }
@@ -649,6 +649,26 @@ pub fn resolve_voice_facade_call(name: &str, args: Value) -> Result<(String, Val
                     }
                 }
                 "close" => Ok(("youtube.control".into(), json!({ "action": "stop" }))),
+                "audio_only" => {
+                    let mut out = Map::new();
+                    out.insert("action".into(), json!("audio_only"));
+                    copy_opt_str(&mut out, &obj, "query");
+                    Ok(("youtube.control".into(), Value::Object(out)))
+                }
+                "captions" => {
+                    let mut out = Map::new();
+                    out.insert("action".into(), json!("captions"));
+                    copy_opt_str(&mut out, &obj, "query");
+                    Ok(("youtube.control".into(), Value::Object(out)))
+                }
+                "find_moment" => {
+                    let query = non_empty_str(&obj, "query")
+                        .ok_or_else(|| "youtube find_moment requires query".to_string())?;
+                    Ok((
+                        "youtube.control".into(),
+                        json!({ "action": "find_moment", "query": query }),
+                    ))
+                }
                 other => Err(format!("unsupported youtube action '{other}'")),
             }
         }
@@ -1967,9 +1987,123 @@ mod tests {
         assert_eq!(defs.len(), 21);
         let metrics = measure_tool_definitions(&defs);
         assert!(
-            metrics.schema_bytes <= 6_550,
-            "worst-case 21-tool facade schema_bytes {} > 6550 headroom target",
+            metrics.schema_bytes <= 6_600,
+            "worst-case 21-tool facade schema_bytes {} > 6600 headroom target",
             metrics.schema_bytes
         );
+    }
+
+    #[tokio::test]
+    async fn youtube_facade_resolves_audio_only_captions_find_moment_under_wire_cap() {
+        assert_eq!(
+            resolve_voice_facade_call("youtube", json!({ "action": "audio_only" })).unwrap(),
+            ("youtube.control".into(), json!({ "action": "audio_only" }))
+        );
+        assert_eq!(
+            resolve_voice_facade_call(
+                "youtube",
+                json!({ "action": "audio_only", "query": "off", "confirmed": true })
+            )
+            .unwrap(),
+            (
+                "youtube.control".into(),
+                json!({ "action": "audio_only", "query": "off" })
+            )
+        );
+        assert_eq!(
+            resolve_voice_facade_call("youtube", json!({ "action": "captions" })).unwrap(),
+            ("youtube.control".into(), json!({ "action": "captions" }))
+        );
+        assert_eq!(
+            resolve_voice_facade_call(
+                "youtube",
+                json!({ "action": "captions", "query": "he", "confirmed": true })
+            )
+            .unwrap(),
+            (
+                "youtube.control".into(),
+                json!({ "action": "captions", "query": "he" })
+            )
+        );
+        assert_eq!(
+            resolve_voice_facade_call(
+                "youtube",
+                json!({ "action": "find_moment", "query": "garlic sauce" })
+            )
+            .unwrap(),
+            (
+                "youtube.control".into(),
+                json!({ "action": "find_moment", "query": "garlic sauce" })
+            )
+        );
+        assert!(resolve_voice_facade_call("youtube", json!({ "action": "find_moment" })).is_err());
+
+        // Worst-case 21-tool wire budget stays strictly <= MAX_FACADE_SCHEMA_BYTES (6,800 B).
+        let dir = tempdir().unwrap();
+        crate::backup::write_file_atomic_durable(
+            &dir.path().join("runtime/voice-learning-consent"),
+            b"enabled",
+            0o600,
+        )
+        .unwrap();
+        let rt = build_full_test_runtime_with_web_search(dir.path(), true);
+        rt.ctx.set_locale(crate::state::LocaleConfig {
+            ui_language: "en".into(),
+            spoken_languages: vec!["en".into(), "he".into(), "ru".into(), "ar".into()],
+            follow_spoken_language: true,
+        });
+        let defs = voice_facade_tool_definitions(&rt);
+        assert_eq!(defs.len(), 21);
+        let yt_def = defs.iter().find(|d| d.name == "youtube").unwrap();
+        let actions = yt_def.parameters.as_ref().unwrap()["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap();
+        for expected in ["audio_only", "captions", "find_moment"] {
+            assert!(actions.contains(&json!(expected)), "missing {expected}");
+        }
+        let metrics = measure_tool_definitions(&defs);
+        assert!(
+            metrics.schema_bytes <= MAX_FACADE_SCHEMA_BYTES,
+            "21-tool worst-case schema_bytes {} > {}",
+            metrics.schema_bytes,
+            MAX_FACADE_SCHEMA_BYTES
+        );
+
+        // Execute end-to-end via QuackRuntime.
+        let play_res = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "youtube.play",
+                json!({ "query": "pasta" }),
+            )
+            .await;
+        assert!(play_res.ok, "{:?}", play_res.output);
+
+        let (c1, a1) =
+            resolve_voice_facade_call("youtube", json!({ "action": "audio_only" })).unwrap();
+        let r1 = rt.invoke(CallerPrincipal::FamilyVoice, &c1, a1).await;
+        assert!(r1.ok, "{:?}", r1.output);
+        assert_eq!(r1.output["status"], "ok");
+        assert_eq!(r1.output["audio_only"], true);
+
+        let (c2, a2) = resolve_voice_facade_call(
+            "youtube",
+            json!({ "action": "captions", "query": "he" }),
+        )
+        .unwrap();
+        let r2 = rt.invoke(CallerPrincipal::FamilyVoice, &c2, a2).await;
+        assert!(r2.ok, "{:?}", r2.output);
+        assert_eq!(r2.output["status"], "ok");
+        assert_eq!(r2.output["captions_enabled"], true);
+        assert_eq!(r2.output["caption_lang"], "he");
+
+        let (c3, a3) = resolve_voice_facade_call(
+            "youtube",
+            json!({ "action": "find_moment", "query": "nonexistent topic" }),
+        )
+        .unwrap();
+        let r3 = rt.invoke(CallerPrincipal::FamilyVoice, &c3, a3).await;
+        assert!(r3.ok, "{:?}", r3.output);
+        assert_eq!(r3.output["status"], "not_found");
     }
 }

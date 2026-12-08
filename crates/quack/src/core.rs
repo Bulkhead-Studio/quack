@@ -2275,7 +2275,8 @@ impl Core {
         self.vad.barge_in_speech_ms()
     }
 
-    /// Currently actively playing media view (`None` when media is paused, browsing, or stopped).
+    /// Currently actively playing media view (`None` when media is paused, browsing, stopped,
+    /// or YouTube is playing in audio-only background mode).
     pub fn active_media_view(&self) -> Option<ActiveMediaView> {
         let yt = self.quack.runtime().ctx.youtube.playback_state();
         use quack_agent::youtube::YouTubeStatus;
@@ -2285,7 +2286,7 @@ impl Core {
             && crate::ui::webview::qa_youtube_active();
         #[cfg(not(feature = "qa"))]
         let qa_playing = false;
-        if matches!(yt.status, YouTubeStatus::Playing) || qa_playing {
+        if !yt.audio_only && (matches!(yt.status, YouTubeStatus::Playing) || qa_playing) {
             return Some(ActiveMediaView::YouTube);
         }
         let music = self.quack.runtime().ctx.music.now_playing();
@@ -9300,6 +9301,83 @@ mod tests {
             .collect();
         assert_eq!(standby_cmds, vec![false, true, false]);
         assert_eq!(seen.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn youtube_audio_only_exempts_active_media_view_while_preserving_external_media_playing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.paths.state_dir = dir.path().display().to_string();
+        let mut runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        runtime.youtube_service = Some(Arc::new(quack_agent::youtube::YouTubeService::with_fixture()));
+        let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
+            &config,
+            Some(runtime),
+        )
+        .unwrap();
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui, _commands_rx) = std::sync::mpsc::channel();
+        let mut core = Core::new(
+            CoreConfig::default(),
+            Deps {
+                player: audio::Player::headless(48_000),
+                ui,
+                mic: Arc::new(MicControl::default()),
+                audio: None,
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: None,
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            Arc::clone(&quack),
+            core_tx,
+        );
+        core.set_idle_policy(IdlePolicy {
+            return_to_home: Duration::from_secs(10),
+            home_to_full_screen_clock: Duration::from_secs(20),
+        });
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let _native_lock = rt.block_on(crate::youtube_player::NATIVE_YT_TEST_LOCK.lock());
+        let youtube = &quack.runtime().ctx.youtube;
+        let _ = rt.block_on(youtube.play(None, Some("lofi"))).unwrap();
+        #[cfg(feature = "qa")]
+        crate::ui::webview::qa_set_youtube_active(true);
+
+        assert_eq!(core.active_media_view(), Some(ActiveMediaView::YouTube));
+        assert!(core.external_media_playing());
+
+        // Switching to audio-only exempts active_media_view so IdleReturnStateMachine never
+        // yanks the Calm Clock back to "youtube", while external_media_playing stays true for AEC/stop-word.
+        let _ = youtube.set_audio_only(true);
+        assert!(youtube.playback_state().audio_only);
+        assert!(core.active_media_view().is_none());
+        assert!(core.external_media_playing());
+
+        let _ = quack.runtime().ctx.settings.set_active_app("clock");
+        let t0 = Instant::now();
+        assert_eq!(core.step_idle_state_at(t0), IdleTransition::None);
+        assert_eq!(
+            core.step_idle_state_at(t0 + Duration::from_secs(15)),
+            IdleTransition::None
+        );
+        assert_eq!(quack.runtime().ctx.settings.get().active_app, "clock");
+
+        // Returning to video mode restores ActiveMediaView::YouTube.
+        let _ = youtube.set_audio_only(false);
+        assert!(!youtube.playback_state().audio_only);
+        assert_eq!(core.active_media_view(), Some(ActiveMediaView::YouTube));
+        assert!(core.external_media_playing());
+
+        #[cfg(feature = "qa")]
+        crate::ui::webview::qa_set_youtube_active(false);
+        let _ = youtube.control("stop", None);
     }
 
     #[cfg(feature = "qa")]

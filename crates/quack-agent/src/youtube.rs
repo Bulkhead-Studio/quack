@@ -31,6 +31,9 @@ use crate::security::{
     validate_parsed_ssrf_url, validate_ssrf_url,
 };
 use crate::voice::ensure_rustls_crypto_provider;
+pub use crate::youtube_enrichment::{
+    SponsorSkipSegment, YouTubeCaptionCue, YouTubeCaptionTrack, YouTubeChapter,
+};
 
 pub const DEFAULT_GOOGLE_DEVICE_CODE_URL: &str = "https://oauth2.googleapis.com/device/code";
 
@@ -150,7 +153,7 @@ fn sanitize_youtube_thumb_url(raw: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
-async fn read_bounded_bytes(
+pub(crate) async fn read_bounded_bytes(
     mut resp: reqwest::Response,
     max_bytes: usize,
     label: &str,
@@ -236,6 +239,10 @@ pub struct ResolvedYouTubeStreams {
     /// Fixed-point linear loudness attenuation in [100, 1000] (1000 == 1.0 unity gain).
     #[serde(default = "default_unity_loudness_gain_milli")]
     pub loudness_gain_milli: u16,
+    #[serde(default)]
+    pub short_description: Option<String>,
+    #[serde(default)]
+    pub caption_tracks: Vec<YouTubeCaptionTrack>,
 }
 
 /// One searchable/playable YouTube video with 16:9 thumbnail metadata.
@@ -641,7 +648,7 @@ fn has_forbidden_control_chars(s: &str) -> bool {
         || s.chars().any(char::is_control)
 }
 
-async fn validate_parsed_ssrf_url_with_dns(
+pub(crate) async fn validate_parsed_ssrf_url_with_dns(
     url: &reqwest::Url,
     policy: SsrfPolicy,
 ) -> Result<(), String> {
@@ -881,7 +888,7 @@ impl YouTubeCatalogProvider for HttpYouTubeInnertubeProvider {
     }
 }
 
-fn extract_innertube_text(val: Option<&Value>) -> String {
+pub(crate) fn extract_innertube_text(val: Option<&Value>) -> String {
     let Some(val) = val else {
         return String::new();
     };
@@ -1344,6 +1351,18 @@ pub struct YouTubePlaybackState {
     pub up_next: Vec<YouTubeVideo>,
     #[serde(default)]
     pub eos_countdown_secs: Option<u8>,
+    #[serde(default)]
+    pub audio_only: bool,
+    #[serde(default)]
+    pub captions_enabled: bool,
+    #[serde(default)]
+    pub caption_lang: Option<String>,
+    #[serde(default)]
+    pub chapters: Vec<YouTubeChapter>,
+    #[serde(default)]
+    pub highlight_secs: Option<u64>,
+    #[serde(default)]
+    pub sponsor_segments: Vec<SponsorSkipSegment>,
     #[serde(skip)]
     pending_seek: Option<(u64, Instant)>,
 }
@@ -1363,9 +1382,25 @@ impl Default for YouTubePlaybackState {
             autoplay_next: true,
             up_next: Vec::new(),
             eos_countdown_secs: None,
+            audio_only: false,
+            captions_enabled: false,
+            caption_lang: None,
+            chapters: Vec::new(),
+            highlight_secs: None,
+            sponsor_segments: Vec::new(),
             pending_seek: None,
         }
     }
+}
+
+#[derive(Debug, Default)]
+struct YouTubeEnrichmentCache {
+    video_id: Option<String>,
+    caption_tracks: Vec<YouTubeCaptionTrack>,
+    caption_translatable: HashMap<String, bool>,
+    cues: Vec<YouTubeCaptionCue>,
+    cues_lang: Option<String>,
+    chapters_are_auto: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -1473,6 +1508,10 @@ pub struct YouTubeService {
     device_link: Mutex<DeviceLink>,
     device_flow_cfg: Option<YouTubeDeviceFlowConfig>,
     innertube_base_url: String,
+    sponsorblock_base_url: String,
+    sponsorblock_enabled: AtomicBool,
+    dearrow_enabled: AtomicBool,
+    enrichment: Mutex<YouTubeEnrichmentCache>,
     http: reqwest::Client,
     #[cfg(test)]
     before_stop_lock_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -1542,6 +1581,11 @@ impl YouTubeService {
             }),
             device_flow_cfg,
             innertube_base_url: DEFAULT_YOUTUBE_INNERTUBE_BASE_URL.to_string(),
+            sponsorblock_base_url: crate::youtube_enrichment::DEFAULT_SPONSORBLOCK_BASE_URL
+                .to_string(),
+            sponsorblock_enabled: AtomicBool::new(true),
+            dearrow_enabled: AtomicBool::new(false),
+            enrichment: Mutex::new(YouTubeEnrichmentCache::default()),
             http,
             #[cfg(test)]
             before_stop_lock_hook: Mutex::new(None),
@@ -1846,6 +1890,418 @@ impl YouTubeService {
         Ok(self)
     }
 
+    /// Override the SponsorBlock / DeArrow base URL (primarily for deterministic loopback tests).
+    pub fn with_sponsorblock_base_url(
+        mut self,
+        base_url: impl Into<String>,
+    ) -> Result<Self, String> {
+        let trimmed = base_url.into().trim().trim_end_matches('/').to_string();
+        let allow_loopback = reqwest::Url::parse(&trimmed)
+            .ok()
+            .and_then(|u| u.host_str().map(is_loopback_host))
+            .unwrap_or(false);
+        let policy = crate::youtube_enrichment::enrichment_ssrf_policy(allow_loopback);
+        validate_ssrf_url(&trimmed, policy)
+            .map_err(|e| format!("invalid sponsorblock base_url: {e}"))?;
+        self.sponsorblock_base_url = trimmed;
+        Ok(self)
+    }
+
+    /// Enable or disable SponsorBlock segment / highlight enrichment (default `true`).
+    pub fn set_sponsorblock_enabled(&self, enabled: bool) {
+        self.sponsorblock_enabled.store(enabled, Ordering::Release);
+    }
+
+    /// Enable or disable opt-in DeArrow title cleaning (default `false`).
+    pub fn set_dearrow_enabled(&self, enabled: bool) {
+        self.dearrow_enabled.store(enabled, Ordering::Release);
+    }
+
+    /// Toggle audio-only mode for YouTube playback, bumping `control_revision`.
+    pub fn set_audio_only(&self, enabled: bool) -> bool {
+        let mut pb = self.playback.lock().unwrap();
+        pb.audio_only = enabled;
+        self.control_revision.fetch_add(1, Ordering::AcqRel);
+        pb.audio_only
+    }
+
+    /// Enable/disable captions and optionally set a validated `^[a-z]{2,3}$` language code,
+    /// bumping `control_revision`.
+    pub fn set_captions(
+        &self,
+        enabled: bool,
+        lang: Option<String>,
+    ) -> Result<(bool, Option<String>), String> {
+        if let Some(ref code) = lang
+            && !crate::youtube_enrichment::is_valid_caption_lang(code)
+        {
+            return Err(format!(
+                "invalid caption language '{code}' (expected 2-3 lowercase ASCII letters)"
+            ));
+        }
+        let mut pb = self.playback.lock().unwrap();
+        pb.captions_enabled = enabled;
+        if let Some(code) = lang {
+            pb.caption_lang = Some(code);
+        }
+        self.control_revision.fetch_add(1, Ordering::AcqRel);
+        Ok((pb.captions_enabled, pb.caption_lang.clone()))
+    }
+
+    /// Seek active YouTube playback to an absolute timestamp in seconds.
+    pub fn seek_to(&self, position_secs: u64) -> Result<YouTubePlaybackState, String> {
+        let clamped = i64::try_from(position_secs).unwrap_or(i64::MAX);
+        self.control("seek", Some(clamped))
+    }
+
+    /// Return the active cleaned WebVTT caption cue for `position_ms` when captions are enabled.
+    pub fn active_caption_line(&self, position_ms: u64) -> Option<String> {
+        let pb = self.playback.lock().unwrap();
+        if !pb.captions_enabled {
+            return None;
+        }
+        let vid = pb.video_id.as_deref()?;
+        let enr = self.enrichment.lock().unwrap();
+        if enr.video_id.as_deref() != Some(vid) {
+            return None;
+        }
+        crate::youtube_enrichment::active_caption_line_from_cues(&enr.cues, position_ms)
+    }
+
+    /// Search active video chapters, caption transcript cues, or highlight peak for `query`.
+    pub fn find_moment_secs(&self, query: &str) -> Option<(u64, String)> {
+        let pb = self.playback.lock().unwrap();
+        let vid = pb.video_id.as_deref()?;
+        let enr = self.enrichment.lock().unwrap();
+        let cues: &[YouTubeCaptionCue] = if enr.video_id.as_deref() == Some(vid) {
+            &enr.cues
+        } else {
+            &[]
+        };
+        crate::youtube_enrichment::find_moment_in_chapters_or_cues(
+            query,
+            &pb.chapters,
+            cues,
+            pb.highlight_secs,
+        )
+    }
+
+    /// Format compact redacted chapters (and optional highlight peak) for `# Live Device State`.
+    pub fn compact_chapters_for_prompt(&self) -> Option<String> {
+        let pb = self.playback.lock().unwrap();
+        if !matches!(pb.status, YouTubeStatus::Playing | YouTubeStatus::Paused) {
+            return None;
+        }
+        crate::youtube_enrichment::format_compact_chapters_for_prompt(
+            &pb.chapters,
+            pb.highlight_secs,
+        )
+    }
+
+    fn clear_enrichment_for_video_locked(&self, next_video_id: Option<&str>) {
+        let mut enr = self.enrichment.lock().unwrap();
+        enr.video_id = next_video_id.map(ToString::to_string);
+        enr.caption_tracks.clear();
+        enr.cues.clear();
+        enr.cues_lang = None;
+        enr.chapters_are_auto = false;
+    }
+
+    /// Fetch and cache cleaned WebVTT cues for the active video's current caption language
+    /// when captions are enabled. Strictly fail-open and bounded.
+    pub async fn fetch_captions_for_active(&self) -> usize {
+        let (vid, launch_rev, stop_rev, desired_lang, tracks, translatable) = {
+            let pb = self.playback.lock().unwrap();
+            if !pb.captions_enabled {
+                return 0;
+            }
+            let Some(vid) = pb.video_id.clone() else {
+                return 0;
+            };
+            let launch_rev = self.launch_revision.load(Ordering::Acquire);
+            let stop_rev = self.stop_revision.load(Ordering::Acquire);
+            let desired_lang = pb.caption_lang.clone();
+            let enr = self.enrichment.lock().unwrap();
+            let already = enr.video_id.as_deref() == Some(vid.as_str())
+                && !enr.cues.is_empty()
+                && (desired_lang.is_none() || enr.cues_lang == desired_lang);
+            let loaded_count = enr.cues.len();
+            let mut tracks = if enr.video_id.as_deref() == Some(vid.as_str()) {
+                enr.caption_tracks.clone()
+            } else {
+                Vec::new()
+            };
+            let translatable = enr.caption_translatable.clone();
+            drop(enr);
+            drop(pb);
+            if already {
+                return loaded_count;
+            }
+            if tracks.is_empty()
+                && let Some(cached) = self.cached_streams_if_fresh(&vid)
+            {
+                tracks = cached.caption_tracks;
+            }
+            (vid, launch_rev, stop_rev, desired_lang, tracks, translatable)
+        };
+
+        let Some((track, tlang)) = crate::youtube_enrichment::select_caption_track(
+            &tracks,
+            desired_lang.as_deref(),
+            &translatable,
+        ) else {
+            return 0;
+        };
+        let track_owned = track.clone();
+        let effective_lang = tlang.clone().unwrap_or_else(|| track_owned.lang_code.clone());
+        let allow_loopback = reqwest::Url::parse(self.innertube_base_url.trim_end_matches('/'))
+            .ok()
+            .and_then(|u| u.host_str().map(is_loopback_host))
+            .unwrap_or(false);
+        let cues = crate::youtube_enrichment::fetch_vtt_captions(
+            &self.http,
+            &track_owned,
+            tlang.as_deref(),
+            allow_loopback,
+        )
+        .await;
+        if cues.is_empty() {
+            return 0;
+        }
+        let count = cues.len();
+        let mut pb = self.playback.lock().unwrap();
+        if pb.video_id.as_deref() != Some(vid.as_str())
+            || self.launch_revision.load(Ordering::Acquire) != launch_rev
+            || self.stop_revision.load(Ordering::Acquire) != stop_rev
+            || pb.caption_lang != desired_lang
+        {
+            return 0;
+        }
+        let mut enr = self.enrichment.lock().unwrap();
+        enr.video_id = Some(vid);
+        if !tracks.is_empty() && enr.caption_tracks.is_empty() {
+            enr.caption_tracks = tracks;
+        }
+        enr.cues = cues;
+        enr.cues_lang = Some(effective_lang);
+        if pb.caption_lang.is_none() {
+            pb.caption_lang = enr.cues_lang.clone();
+        }
+        count
+    }
+
+    /// Spawn strictly non-blocking background enrichment after playback starts: parses uploader
+    /// description chapters, fetches SponsorBlock segments/highlight, optional DeArrow title,
+    /// WebVTT captions, and computes zero-LLM TF-IDF auto-chapters when no uploader chapters exist.
+    pub fn spawn_background_enrichment(
+        self: &Arc<Self>,
+        video_id: String,
+        duration_secs: u64,
+        description: Option<String>,
+        caption_tracks: Vec<YouTubeCaptionTrack>,
+    ) {
+        let vid = video_id.trim().to_string();
+        if !is_valid_youtube_video_id(&vid) {
+            return;
+        }
+
+        let (
+            expected_launch_rev,
+            expected_stop_rev,
+            effective_duration,
+            desired_lang,
+            effective_tracks,
+            translatable_snapshot,
+        ) = {
+            let mut pb = self.playback.lock().unwrap();
+            if pb.video_id.as_deref() != Some(vid.as_str()) {
+                return;
+            }
+            let launch_rev = self.launch_revision.load(Ordering::Acquire);
+            let stop_rev = self.stop_revision.load(Ordering::Acquire);
+            let eff_dur = duration_secs.max(pb.duration_secs);
+            let desired_lang = pb.caption_lang.clone();
+
+            let mut enr = self.enrichment.lock().unwrap();
+            if enr.video_id.as_deref() != Some(vid.as_str()) {
+                enr.video_id = Some(vid.clone());
+                enr.caption_tracks.clear();
+                enr.cues.clear();
+                enr.cues_lang = None;
+                enr.chapters_are_auto = false;
+            }
+            if !caption_tracks.is_empty() {
+                enr.caption_tracks = caption_tracks;
+            }
+            if let Some(ref desc) = description {
+                let desc_chapters =
+                    crate::youtube_enrichment::parse_description_chapters(desc, eff_dur);
+                if !desc_chapters.is_empty() && (pb.chapters.is_empty() || enr.chapters_are_auto) {
+                    pb.chapters = desc_chapters;
+                    enr.chapters_are_auto = false;
+                }
+            }
+            (
+                launch_rev,
+                stop_rev,
+                eff_dur,
+                desired_lang,
+                enr.caption_tracks.clone(),
+                enr.caption_translatable.clone(),
+            )
+        };
+
+        let svc = Arc::clone(self);
+        tokio::spawn(async move {
+            svc.run_background_enrichment(
+                vid,
+                expected_launch_rev,
+                expected_stop_rev,
+                effective_duration,
+                desired_lang,
+                effective_tracks,
+                translatable_snapshot,
+            )
+            .await;
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_background_enrichment(
+        &self,
+        vid: String,
+        expected_launch_rev: u64,
+        expected_stop_rev: u64,
+        effective_duration: u64,
+        desired_lang: Option<String>,
+        caption_tracks: Vec<YouTubeCaptionTrack>,
+        translatable_snapshot: HashMap<String, bool>,
+    ) {
+        let run_sb = self.sponsorblock_enabled.load(Ordering::Acquire);
+        let run_dearrow = self.dearrow_enabled.load(Ordering::Acquire);
+        let vtt_allow_loopback =
+            reqwest::Url::parse(self.innertube_base_url.trim_end_matches('/'))
+                .ok()
+                .and_then(|u| u.host_str().map(is_loopback_host))
+                .unwrap_or(false);
+        let selected_vtt = crate::youtube_enrichment::select_caption_track(
+            &caption_tracks,
+            desired_lang.as_deref(),
+            &translatable_snapshot,
+        )
+        .map(|(t, tl)| (t.clone(), tl));
+
+        let (sb_res, dearrow_title, vtt_cues) = tokio::join!(
+            async {
+                if run_sb {
+                    crate::youtube_enrichment::fetch_sponsorblock_segments(
+                        &self.http,
+                        &self.sponsorblock_base_url,
+                        &vid,
+                    )
+                    .await
+                } else {
+                    crate::youtube_enrichment::SponsorBlockResult::default()
+                }
+            },
+            async {
+                if run_dearrow {
+                    crate::youtube_enrichment::fetch_dearrow_title(
+                        &self.http,
+                        &self.sponsorblock_base_url,
+                        &vid,
+                    )
+                    .await
+                } else {
+                    None
+                }
+            },
+            async {
+                if let Some((ref track, ref tlang)) = selected_vtt {
+                    crate::youtube_enrichment::fetch_vtt_captions(
+                        &self.http,
+                        track,
+                        tlang.as_deref(),
+                        vtt_allow_loopback,
+                    )
+                    .await
+                } else {
+                    Vec::new()
+                }
+            }
+        );
+
+        let needs_auto_chapters = {
+            let pb = self.playback.lock().unwrap();
+            pb.video_id.as_deref() == Some(vid.as_str())
+                && self.launch_revision.load(Ordering::Acquire) == expected_launch_rev
+                && self.stop_revision.load(Ordering::Acquire) == expected_stop_rev
+                && pb.chapters.is_empty()
+        };
+        let auto_chapters = if needs_auto_chapters
+            && effective_duration >= crate::youtube_enrichment::AUTO_CHAPTER_MIN_DURATION_SECS
+            && !vtt_cues.is_empty()
+        {
+            crate::youtube_enrichment::generate_tfidf_auto_chapters(&vtt_cues, effective_duration)
+        } else {
+            Vec::new()
+        };
+
+        let fetched_lang = selected_vtt
+            .as_ref()
+            .map(|(track, tlang)| tlang.clone().unwrap_or_else(|| track.lang_code.clone()));
+
+        let mut pb = self.playback.lock().unwrap();
+        if pb.video_id.as_deref() != Some(vid.as_str())
+            || self.launch_revision.load(Ordering::Acquire) != expected_launch_rev
+            || self.stop_revision.load(Ordering::Acquire) != expected_stop_rev
+        {
+            return;
+        }
+        let mut enr = self.enrichment.lock().unwrap();
+        if !sb_res.skip_segments.is_empty() {
+            pb.sponsor_segments = sb_res.skip_segments;
+        }
+        if let Some(hl) = sb_res.highlight_secs {
+            pb.highlight_secs = Some(hl);
+        }
+        let dearrow_applied = if let Some(clean_title) = dearrow_title {
+            pb.title = Some(clean_title);
+            true
+        } else {
+            false
+        };
+        if !vtt_cues.is_empty() {
+            let lang_still_matches = pb.caption_lang == desired_lang || enr.cues.is_empty();
+            if lang_still_matches {
+                enr.video_id = Some(vid.clone());
+                enr.cues = vtt_cues;
+                enr.cues_lang = fetched_lang;
+            }
+        }
+        if pb.chapters.is_empty() && !auto_chapters.is_empty() {
+            pb.chapters = auto_chapters;
+            enr.chapters_are_auto = true;
+        }
+        let chapter_source = if pb.chapters.is_empty() {
+            "none"
+        } else if enr.chapters_are_auto {
+            "tfidf_auto"
+        } else {
+            "uploader"
+        };
+        tracing::info!(
+            event = "yt_enrichment_complete",
+            chapters_count = pb.chapters.len(),
+            chapter_source = chapter_source,
+            sponsor_segments_count = pb.sponsor_segments.len(),
+            has_highlight = pb.highlight_secs.is_some(),
+            has_dearrow_title = dearrow_applied,
+            captions_cues_count = enr.cues.len(),
+            "youtube background enrichment complete"
+        );
+    }
+
     pub fn unconfigured(
         viewer_backend: YouTubeViewerBackend,
         device_flow_cfg: Option<YouTubeDeviceFlowConfig>,
@@ -2040,6 +2496,7 @@ impl YouTubeService {
                 autoplay_next,
                 ..YouTubePlaybackState::default()
             };
+            self.clear_enrichment_for_video_locked(None);
         } else if st == YouTubeStatus::Browsing {
             pb.pending_seek = None;
             pb.status = YouTubeStatus::Browsing;
@@ -2051,6 +2508,13 @@ impl YouTubeService {
             pb.position_secs = 0;
             pb.thumb_url = None;
             pb.eos_countdown_secs = None;
+            pb.audio_only = false;
+            pb.captions_enabled = false;
+            pb.caption_lang = None;
+            pb.chapters.clear();
+            pb.highlight_secs = None;
+            pb.sponsor_segments.clear();
+            self.clear_enrichment_for_video_locked(None);
         } else {
             pb.status = st;
         }
@@ -2785,6 +3249,8 @@ impl YouTubeService {
         }
 
         let autoplay_next = pb.autoplay_next;
+        let captions_enabled = pb.captions_enabled;
+        let caption_lang = pb.caption_lang.clone();
         let up_next = self.filter_up_next_candidates(&pb.up_next, &video_id);
         let recent_video = YouTubeVideo {
             video_id: video_id.clone(),
@@ -2792,6 +3258,7 @@ impl YouTubeService {
             ..video.clone()
         };
 
+        self.clear_enrichment_for_video_locked(Some(&video_id));
         *pb = YouTubePlaybackState {
             status: YouTubeStatus::Playing,
             viewer_backend: self.viewer_backend,
@@ -2805,6 +3272,12 @@ impl YouTubeService {
             autoplay_next,
             up_next,
             eos_countdown_secs: None,
+            audio_only: false,
+            captions_enabled,
+            caption_lang,
+            chapters: Vec::new(),
+            highlight_secs: None,
+            sponsor_segments: Vec::new(),
             pending_seek: None,
         };
         {
@@ -3201,6 +3674,7 @@ impl YouTubeService {
                 up_next,
                 ..YouTubePlaybackState::default()
             };
+            self.clear_enrichment_for_video_locked(None);
             self.launch_revision.fetch_add(1, Ordering::AcqRel);
             self.bump_stop_revision_locked();
             self.control_revision.fetch_add(1, Ordering::AcqRel);
@@ -3359,6 +3833,36 @@ impl YouTubeService {
                     val.pointer("/responseContext/visitorData")
                         .and_then(Value::as_str),
                 );
+                let active_dur = {
+                    let pb = self.playback.lock().unwrap();
+                    if pb.video_id.as_deref() == Some(vid) {
+                        pb.duration_secs
+                    } else {
+                        0
+                    }
+                };
+                let (next_chapters, next_highlight) =
+                    crate::youtube_enrichment::extract_next_chapters_and_highlight(
+                        &val,
+                        active_dur,
+                    );
+                if !next_chapters.is_empty() || next_highlight.is_some() {
+                    let mut pb = self.playback.lock().unwrap();
+                    if pb.video_id.as_deref() == Some(vid) {
+                        let mut enr = self.enrichment.lock().unwrap();
+                        if !next_chapters.is_empty()
+                            && (pb.chapters.is_empty() || enr.chapters_are_auto)
+                        {
+                            pb.chapters = next_chapters;
+                            enr.chapters_are_auto = false;
+                        }
+                        if pb.highlight_secs.is_none()
+                            && let Some(hl) = next_highlight
+                        {
+                            pb.highlight_secs = Some(hl);
+                        }
+                    }
+                }
                 let mut seen = excluded.clone();
                 let mut out = Vec::with_capacity(10);
                 collect_innertube_videos_depth(&val, 10, 0, &mut seen, &mut out);
@@ -3717,7 +4221,20 @@ impl YouTubeService {
                 .pointer("/responseContext/visitorData")
                 .and_then(Value::as_str),
         );
-        parse_innertube_player_streams(&payload, profile.client_name, &profile.user_agent, policy)
+        let (streams, translatable) = parse_innertube_player_streams_with_caption_meta(
+            &payload,
+            profile.client_name,
+            &profile.user_agent,
+            policy,
+        )?;
+        if !translatable.is_empty() {
+            let mut enr = self.enrichment.lock().unwrap();
+            if enr.caption_translatable.len() > 128 {
+                enr.caption_translatable.clear();
+            }
+            enr.caption_translatable.extend(translatable);
+        }
+        Ok(streams)
     }
 
     /// Control active YouTube playback (`pause`, `resume`, `seek`, `seek_delta`, `browse`, `stop`,
@@ -3866,6 +4383,7 @@ impl YouTubeService {
                     autoplay_next,
                     ..YouTubePlaybackState::default()
                 };
+                self.clear_enrichment_for_video_locked(None);
                 self.bump_stop_revision_locked();
                 self.control_revision.fetch_add(1, Ordering::AcqRel);
             }
@@ -3876,6 +4394,7 @@ impl YouTubeService {
                     autoplay_next,
                     ..YouTubePlaybackState::default()
                 };
+                self.clear_enrichment_for_video_locked(None);
                 self.bump_stop_revision_locked();
                 self.control_revision.fetch_add(1, Ordering::AcqRel);
             }
@@ -3916,6 +4435,7 @@ impl YouTubeService {
                 autoplay_next,
                 ..YouTubePlaybackState::default()
             };
+            self.clear_enrichment_for_video_locked(None);
         }
         (was_active, new_stop_rev)
     }
@@ -3961,6 +4481,7 @@ impl YouTubeService {
                 autoplay_next,
                 ..YouTubePlaybackState::default()
             };
+            self.clear_enrichment_for_video_locked(None);
             self.bump_stop_revision_locked();
             self.control_revision.fetch_add(1, Ordering::AcqRel);
             stopped = Some(pb.clone());
@@ -3994,6 +4515,7 @@ impl YouTubeService {
                 autoplay_next,
                 ..YouTubePlaybackState::default()
             };
+            self.clear_enrichment_for_video_locked(None);
             let new_stop_rev = self.bump_stop_revision_locked();
             self.control_revision.fetch_add(1, Ordering::AcqRel);
             committed = Some(new_stop_rev);
@@ -4536,12 +5058,23 @@ pub(crate) fn compute_loudness_gain_milli(loudness_db: Option<f64>) -> u16 {
     }
 }
 
+#[allow(dead_code)]
 fn parse_innertube_player_streams(
     val: &Value,
     client_name: &str,
     user_agent: &str,
     policy: SsrfPolicy,
 ) -> Result<ResolvedYouTubeStreams, InnertubePlayerError> {
+    parse_innertube_player_streams_with_caption_meta(val, client_name, user_agent, policy)
+        .map(|(streams, _)| streams)
+}
+
+fn parse_innertube_player_streams_with_caption_meta(
+    val: &Value,
+    client_name: &str,
+    user_agent: &str,
+    policy: SsrfPolicy,
+) -> Result<(ResolvedYouTubeStreams, HashMap<String, bool>), InnertubePlayerError> {
     let status = val
         .pointer("/playabilityStatus/status")
         .and_then(Value::as_str)
@@ -4706,16 +5239,25 @@ fn parse_innertube_player_streams(
         None
     };
 
-    Ok(ResolvedYouTubeStreams {
-        video_url: best_video.map(|(_, _, u)| u),
-        audio_url: best_audio.map(|(_, _, u)| u),
-        muxed_url: best_muxed.map(|(_, _, u)| u).or(hls_fallback),
-        duration_secs,
-        title,
-        user_agent: Some(user_agent.to_string()),
-        client_name: Some(client_name.to_string()),
-        loudness_gain_milli,
-    })
+    let short_description = crate::youtube_enrichment::extract_player_short_description(val);
+    let (caption_tracks, translatable) =
+        crate::youtube_enrichment::extract_player_caption_tracks(val, policy);
+
+    Ok((
+        ResolvedYouTubeStreams {
+            video_url: best_video.map(|(_, _, u)| u),
+            audio_url: best_audio.map(|(_, _, u)| u),
+            muxed_url: best_muxed.map(|(_, _, u)| u).or(hls_fallback),
+            duration_secs,
+            title,
+            user_agent: Some(user_agent.to_string()),
+            client_name: Some(client_name.to_string()),
+            loudness_gain_milli,
+            short_description,
+            caption_tracks,
+        },
+        translatable,
+    ))
 }
 
 fn web_remix_base_url(innertube_base_url: &str) -> String {
@@ -5769,6 +6311,8 @@ async fn resolve_with_yt_dlp_cmd(
         user_agent: Some("Mozilla/5.0".to_string()),
         client_name: Some("YT_DLP".to_string()),
         loudness_gain_milli: DEFAULT_UNITY_LOUDNESS_GAIN_MILLI,
+        short_description: None,
+        caption_tracks: Vec::new(),
     })
 }
 
@@ -8206,5 +8750,258 @@ mod tests {
                 .is_err()
         );
         assert!(validate_ssrf_url_with_dns("https://192.0.2.1/stream", strict).await.is_ok());
+    }
+
+    #[test]
+    fn player_parser_extracts_short_description_and_allowlisted_caption_tracks() {
+        let policy = youtube_ssrf_policy(false);
+        let payload = serde_json::json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": {
+                "title": "Tomato Pasta",
+                "lengthSeconds": "612",
+                "shortDescription": "0:00 Intro\n1:20 Sauce\n4:00 Serve"
+            },
+            "captions": {
+                "playerCaptionsTracklistRenderer": {
+                    "captionTracks": [
+                        {
+                            "baseUrl": "https://www.youtube.com/api/timedtext?v=qkPasta0003&lang=en",
+                            "name": { "simpleText": "English" },
+                            "languageCode": "en",
+                            "isTranslatable": true
+                        },
+                        {
+                            "baseUrl": "https://evil.example/api/timedtext?v=qkPasta0003&lang=he",
+                            "name": { "simpleText": "Blocked Evil Host" },
+                            "languageCode": "he",
+                            "isTranslatable": true
+                        }
+                    ]
+                }
+            },
+            "streamingData": {
+                "formats": [
+                    {
+                        "url": "https://rr1.googlevideo.com/videoplayback?id=1",
+                        "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"",
+                        "height": 360,
+                        "bitrate": 500000
+                    }
+                ]
+            }
+        });
+        let parsed =
+            parse_innertube_player_streams(&payload, "VISIONOS", YOUTUBE_VISIONOS_UA, policy)
+                .unwrap();
+        assert_eq!(
+            parsed.short_description.as_deref(),
+            Some("0:00 Intro\n1:20 Sauce\n4:00 Serve")
+        );
+        assert_eq!(parsed.caption_tracks.len(), 1);
+        assert_eq!(parsed.caption_tracks[0].lang_code, "en");
+        assert!(!parsed.caption_tracks[0].is_auto);
+    }
+
+    #[tokio::test]
+    async fn enrichment_audio_only_captions_chapters_sponsorblock_and_clean_reset() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let vid = "qkPasta0003";
+        let prefix = crate::youtube_enrichment::sponsorblock_hash_prefix(vid);
+        let prefix_clone = prefix.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let prefix_req = prefix_clone.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let skip_path = format!("GET /api/skipSegments/{prefix_req}");
+                    let brand_path = format!("GET /api/branding/{prefix_req}");
+                    let reply = if first.starts_with(&skip_path) {
+                        let body = serde_json::json!([{
+                            "videoID": "qkPasta0003",
+                            "segments": [
+                                { "category": "sponsor", "actionType": "skip", "segment": [20.0, 45.0] },
+                                { "category": "poi_highlight", "actionType": "poi", "segment": [215.0, 215.0] }
+                            ]
+                        }])
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else if first.starts_with(&brand_path) {
+                        let body = serde_json::json!({
+                            "qkPasta0003": {
+                                "titles": [
+                                    { "title": "Clean Tomato Pasta Recipe", "votes": 10, "casualMode": false }
+                                ]
+                            }
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else if first.starts_with("GET /api/timedtext") && first.contains("tlang=he") {
+                        let body = "WEBVTT\n\n00:00:10.000 --> 00:00:15.000\nהוסיפו שום טרי למחבת\n";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/vtt\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else if first.starts_with("GET /api/timedtext") {
+                        let body = "WEBVTT\n\n00:00:10.000 --> 00:00:15.000\nAdd minced garlic now\n";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/vtt\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else if first.starts_with("POST /youtubei/v1/next") {
+                        let body = serde_json::json!({
+                            "playerOverlays": {
+                                "playerOverlayRenderer": {
+                                    "decoratedPlayerBarRenderer": {
+                                        "decoratedPlayerBarRenderer": {
+                                            "playerBar": {
+                                                "multiMarkersPlayerBarRenderer": {
+                                                    "markersMap": [
+                                                        {
+                                                            "key": "HEATSEEKER",
+                                                            "value": {
+                                                                "heatmap": {
+                                                                    "heatmapRenderer": {
+                                                                        "heatMarkers": [
+                                                                            { "heatMarkerRenderer": { "timeRangeStartMillis": 180000, "heatMarkerIntensityScoreNormalized": 0.95 } }
+                                                                        ]
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    ]
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    };
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+
+        let yt = Arc::new(
+            YouTubeService::with_fixture()
+                .with_innertube_base_url(&base_url)
+                .unwrap()
+                .with_sponsorblock_base_url(&base_url)
+                .unwrap(),
+        );
+        yt.set_dearrow_enabled(true);
+        let _ = yt.play(Some(vid), None).await.unwrap();
+
+        let rev_before = yt.control_revision();
+        assert!(yt.set_audio_only(true));
+        assert!(yt.control_revision() > rev_before);
+        assert!(yt.playback_state().audio_only);
+
+        // Strict ^[a-z]{2,3}$ validation on set_captions.
+        assert!(yt.set_captions(true, Some("en&evil=1".into())).is_err());
+        assert!(yt.set_captions(true, Some("EN".into())).is_err());
+        let (cap_on, cap_lang) = yt.set_captions(true, Some("en".into())).unwrap();
+        assert!(cap_on);
+        assert_eq!(cap_lang.as_deref(), Some("en"));
+
+        let track = YouTubeCaptionTrack {
+            lang_code: "en".into(),
+            name: "English".into(),
+            base_url: format!("{base_url}/api/timedtext?v={vid}&lang=en"),
+            is_auto: false,
+        };
+        yt.spawn_background_enrichment(
+            vid.into(),
+            612,
+            Some("0:00 Intro\n1:30 Garlic Prep\n4:00 Simmer Sauce".into()),
+            vec![track],
+        );
+
+        // Poll briefly for background task completion.
+        for _ in 0..40 {
+            let st = yt.playback_state();
+            if !st.sponsor_segments.is_empty() && yt.active_caption_line(12_000).is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let st = yt.playback_state();
+        assert_eq!(st.chapters.len(), 3);
+        assert_eq!(st.highlight_secs, Some(215));
+        assert_eq!(st.sponsor_segments.len(), 1);
+        assert_eq!(st.title.as_deref(), Some("Clean Tomato Pasta Recipe"));
+        assert_eq!(
+            yt.active_caption_line(12_000).as_deref(),
+            Some("Add minced garlic now")
+        );
+        assert!(
+            yt.compact_chapters_for_prompt()
+                .unwrap()
+                .contains("1:30 Garlic Prep")
+        );
+        assert_eq!(yt.find_moment_secs("garlic").map(|(s, _)| s), Some(90));
+        assert_eq!(yt.find_moment_secs("best part").map(|(s, _)| s), Some(215));
+
+        // Switch caption language to Hebrew -> fetches translated VTT via `&tlang=he`.
+        yt.set_captions(true, Some("he".into())).unwrap();
+        assert!(yt.fetch_captions_for_active().await >= 1);
+        assert_eq!(
+            yt.active_caption_line(12_000).as_deref(),
+            Some("הוסיפו שום טרי למחבת")
+        );
+
+        // Seek works via seek_to.
+        let sought = yt.seek_to(215).unwrap();
+        assert_eq!(sought.position_secs, 215);
+
+        // Switching to another video clears chapters, highlight, sponsors, cues, and resets audio_only.
+        let _ = yt.play(Some("qkDuckSng01"), None).await.unwrap();
+        let next_st = yt.playback_state();
+        assert!(!next_st.audio_only);
+        assert!(next_st.chapters.is_empty());
+        assert_eq!(next_st.highlight_secs, None);
+        assert!(next_st.sponsor_segments.is_empty());
+        assert_eq!(yt.active_caption_line(12_000), None);
+
+        // Fetch /next populates heatmap peak on active video without extra round-trips.
+        let _ = yt.play(Some(vid), None).await.unwrap();
+        let _ = yt.fetch_up_next(vid).await;
+        assert_eq!(yt.playback_state().highlight_secs, Some(180));
+
+        // Stop clears everything cleanly.
+        assert!(yt.stop());
+        let stopped = yt.playback_state();
+        assert!(!stopped.audio_only);
+        assert!(!stopped.captions_enabled);
+        assert_eq!(stopped.caption_lang, None);
+        assert!(stopped.chapters.is_empty());
+        assert_eq!(stopped.highlight_secs, None);
+        assert!(stopped.sponsor_segments.is_empty());
     }
 }

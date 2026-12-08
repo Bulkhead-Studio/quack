@@ -2785,6 +2785,7 @@ impl QuackRuntime {
                 None
             }
         };
+        let active_youtube_chapters = self.ctx.youtube.compact_chapters_for_prompt();
         let active_cameras = {
             let cams = self.ctx.cameras.lock().unwrap();
             if cams.is_open() {
@@ -2986,6 +2987,7 @@ impl QuackRuntime {
             device_telemetry,
             active_music,
             active_youtube,
+            active_youtube_chapters,
             active_cameras,
             weather_summary,
             active_ambient,
@@ -6365,12 +6367,12 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         })));
     }
 
-    // 29. youtube.control (pause, resume, seek, seek_delta, stop, next, previous, autoplay controls)
+    // 29. youtube.control (pause, resume, seek, seek_delta, stop, next, previous, autoplay, audio_only, captions, find_moment)
     {
         let c = ctx.clone();
         add(FunctionTool::new(
             "youtube.control",
-            "Control active YouTube playback (pause, resume, seek, seek_delta, browse, stop, next, previous, toggle_autoplay, autoplay_on, autoplay_off, cancel_autoplay).",
+            "Control active YouTube playback (pause, resume, seek, seek_delta, browse, stop, next, previous, toggle_autoplay, autoplay_on, autoplay_off, cancel_autoplay, audio_only, captions, find_moment).",
             move |_tctx, args| {
                 let c = c.clone();
                 async move {
@@ -6378,18 +6380,108 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         .get("action")
                         .and_then(Value::as_str)
                         .ok_or_else(|| tool_err("youtube.control requires action"))?;
-                    let position_secs = args
-                        .get("position_secs")
-                        .or_else(|| args.get("delta_secs"))
-                        .and_then(Value::as_i64);
-                    let playback = c
-                        .youtube
-                        .control(action, position_secs)
-                        .map_err(tool_err)?;
-                    Ok(json!({
-                        "action": action,
-                        "playback": playback,
-                    }))
+                    let normalized = action.trim().to_ascii_lowercase();
+                    let query = args
+                        .get("query")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    match normalized.as_str() {
+                        "audio_only" => {
+                            let next_enabled =
+                                if let Some(b) = args.get("enabled").and_then(Value::as_bool) {
+                                    b
+                                } else {
+                                    match query.map(|q| q.to_ascii_lowercase()).as_deref() {
+                                        Some(
+                                            "off" | "false" | "disable" | "video" | "show"
+                                            | "show_video" | "כבה" | "וידאו" | "выкл" | "видео",
+                                        ) => false,
+                                        Some(
+                                            "on" | "true" | "enable" | "audio" | "audio_only"
+                                            | "הפעל" | "אודיו" | "вкл" | "аудио",
+                                        ) => true,
+                                        Some("toggle") | None => {
+                                            !c.youtube.playback_state().audio_only
+                                        }
+                                        Some(_) => true,
+                                    }
+                                };
+                            let audio_only = c.youtube.set_audio_only(next_enabled);
+                            Ok(json!({
+                                "status": "ok",
+                                "action": "audio_only",
+                                "audio_only": audio_only,
+                            }))
+                        }
+                        "captions" => {
+                            let (enabled, lang) = match query {
+                                None => (!c.youtube.playback_state().captions_enabled, None),
+                                Some(q) => {
+                                    let low = q.to_ascii_lowercase();
+                                    match low.as_str() {
+                                        "off" | "false" | "disable" | "hide" | "none" | "stop"
+                                        | "כבה" | "הסתר" | "ללא" | "выкл" | "скрыть"
+                                        | "отключить" => (false, None),
+                                        "on" | "true" | "enable" | "show" | "הפעל" | "הצג"
+                                        | "вкл" | "показать" => (true, None),
+                                        "toggle" => {
+                                            (!c.youtube.playback_state().captions_enabled, None)
+                                        }
+                                        _ => {
+                                            let mapped = crate::youtube_enrichment::normalize_caption_lang_input(q)
+                                                .unwrap_or_else(|| q.to_string());
+                                            (true, Some(mapped))
+                                        }
+                                    }
+                                }
+                            };
+                            let (captions_enabled, caption_lang) =
+                                c.youtube.set_captions(enabled, lang).map_err(tool_err)?;
+                            if captions_enabled {
+                                let _ = c.youtube.fetch_captions_for_active().await;
+                            }
+                            Ok(json!({
+                                "status": "ok",
+                                "action": "captions",
+                                "captions_enabled": captions_enabled,
+                                "caption_lang": caption_lang,
+                            }))
+                        }
+                        "find_moment" => {
+                            let q = query.ok_or_else(|| {
+                                tool_err("youtube.control find_moment requires query")
+                            })?;
+                            if let Some((secs, matched)) = c.youtube.find_moment_secs(q) {
+                                c.youtube.seek_to(secs).map_err(tool_err)?;
+                                Ok(json!({
+                                    "status": "ok",
+                                    "action": "find_moment",
+                                    "position_secs": secs,
+                                    "matched": matched,
+                                }))
+                            } else {
+                                Ok(json!({
+                                    "status": "not_found",
+                                    "action": "find_moment",
+                                }))
+                            }
+                        }
+                        _ => {
+                            let position_secs = args
+                                .get("position_secs")
+                                .or_else(|| args.get("delta_secs"))
+                                .and_then(Value::as_i64);
+                            let playback = c
+                                .youtube
+                                .control(action, position_secs)
+                                .map_err(tool_err)?;
+                            Ok(json!({
+                                "action": action,
+                                "playback": playback,
+                            }))
+                        }
+                    }
                 }
             },
         )
@@ -6410,7 +6502,10 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         "toggle_autoplay",
                         "autoplay_on",
                         "autoplay_off",
-                        "cancel_autoplay"
+                        "cancel_autoplay",
+                        "audio_only",
+                        "captions",
+                        "find_moment"
                     ],
                     "description": "Playback control action."
                 },
@@ -6421,6 +6516,10 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 "delta_secs": {
                     "type": "integer",
                     "description": "Relative seek delta in seconds when action is seek_delta."
+                },
+                "query": {
+                    "type": "string",
+                    "description": "Optional query/mode for audio_only (off/video), captions (off or ISO-639 language), or find_moment search phrase."
                 }
             },
             "required": ["action"]
@@ -15990,5 +16089,117 @@ duration_ms = 3200
         with_trailing_app1.extend_from_slice(&[0xFF, 0xE1, 0x00, 0x08, b'E', b'x', b'i', b'f', 0, 0]);
         with_trailing_app1.extend_from_slice(&[0xFF, 0xD9]);
         assert!(crate::policy::validate_non_personal_screen_eye_jpeg(&with_trailing_app1).is_err());
+    }
+
+    #[tokio::test]
+    async fn youtube_control_audio_only_captions_find_moment_and_prompt_chapters() {
+        let dir = tempdir().unwrap();
+        let mut cfg = QuackRuntimeConfig::new(dir.path());
+        cfg.allow_media_fixtures = true;
+        let rt = QuackRuntime::new(cfg).unwrap();
+
+        let play_res = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "youtube.play",
+                json!({ "query": "pasta" }),
+            )
+            .await;
+        assert!(play_res.ok, "{:?}", play_res.output);
+
+        // Disable SponsorBlock network calls for offline test and inject description chapters.
+        rt.ctx.youtube.set_sponsorblock_enabled(false);
+        let vid = rt.ctx.youtube.playback_state().video_id.unwrap();
+        rt.ctx.youtube.spawn_background_enrichment(
+            vid,
+            612,
+            Some("0:00 Intro\n1:30 Garlic Prep\n4:00 Tomato Simmer".into()),
+            vec![],
+        );
+
+        // Prompt preview exposes compact redacted active_youtube_chapters.
+        let prompt = rt.prompt_preview_cached(None);
+        assert!(
+            prompt.contains("- active_youtube_chapters: 0:00 Intro | 1:30 Garlic Prep | 4:00 Tomato Simmer"),
+            "missing active_youtube_chapters in prompt:\n{prompt}"
+        );
+
+        // audio_only toggle & explicit off/video.
+        let a_on = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "youtube.control",
+                json!({ "action": "audio_only" }),
+            )
+            .await;
+        assert!(a_on.ok, "{:?}", a_on.output);
+        assert_eq!(a_on.output["status"], "ok");
+        assert_eq!(a_on.output["audio_only"], true);
+
+        let a_off = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "youtube.control",
+                json!({ "action": "audio_only", "query": "video" }),
+            )
+            .await;
+        assert!(a_off.ok, "{:?}", a_off.output);
+        assert_eq!(a_off.output["audio_only"], false);
+
+        // captions language name normalization, off, and invalid rejection.
+        let c_he = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "youtube.control",
+                json!({ "action": "captions", "query": "Hebrew" }),
+            )
+            .await;
+        assert!(c_he.ok, "{:?}", c_he.output);
+        assert_eq!(c_he.output["status"], "ok");
+        assert_eq!(c_he.output["captions_enabled"], true);
+        assert_eq!(c_he.output["caption_lang"], "he");
+
+        let c_off = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "youtube.control",
+                json!({ "action": "captions", "query": "off" }),
+            )
+            .await;
+        assert!(c_off.ok, "{:?}", c_off.output);
+        assert_eq!(c_off.output["captions_enabled"], false);
+
+        let c_bad = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "youtube.control",
+                json!({ "action": "captions", "query": "en&evil=1" }),
+            )
+            .await;
+        assert!(!c_bad.ok, "invalid caption lang must be rejected");
+
+        // find_moment hit seeks playback and returns matched chapter; miss returns not_found.
+        let hit = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "youtube.control",
+                json!({ "action": "find_moment", "query": "garlic" }),
+            )
+            .await;
+        assert!(hit.ok, "{:?}", hit.output);
+        assert_eq!(hit.output["status"], "ok");
+        assert_eq!(hit.output["position_secs"], 90);
+        assert_eq!(hit.output["matched"], "Garlic Prep");
+        assert_eq!(rt.ctx.youtube.playback_state().position_secs, 90);
+
+        let miss = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "youtube.control",
+                json!({ "action": "find_moment", "query": "quantum physics" }),
+            )
+            .await;
+        assert!(miss.ok, "{:?}", miss.output);
+        assert_eq!(miss.output["status"], "not_found");
     }
 }

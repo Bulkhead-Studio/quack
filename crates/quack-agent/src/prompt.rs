@@ -839,6 +839,9 @@ pub struct PromptContextSnapshot {
     /// Live YouTube playback summary (title, channel, status, position).
     #[serde(default)]
     pub active_youtube: Option<String>,
+    /// Compact redacted YouTube chapters & highlight summary for the active video.
+    #[serde(default)]
+    pub active_youtube_chapters: Option<String>,
     /// Open Camera Wall summary (slot names only; NEVER URLs or credentials).
     #[serde(default)]
     pub active_cameras: Option<String>,
@@ -1034,6 +1037,14 @@ impl PromptAssembler {
             && !yt.trim().is_empty()
         {
             out.push_str(&format!("- active_youtube: {}\n", sanitize_text(yt, 192)));
+        }
+        if let Some(ref ch) = snapshot.active_youtube_chapters
+            && !ch.trim().is_empty()
+        {
+            out.push_str(&format!(
+                "- active_youtube_chapters: {}\n",
+                sanitize_text(ch, 280)
+            ));
         }
         if let Some(ref ambient) = snapshot.active_ambient
             && !ambient.trim().is_empty()
@@ -1724,5 +1735,49 @@ mod tests {
         assert!(prompt.contains("Portuguese water dog"));
         assert!(prompt.contains("Never state, list, or explain which languages you support"));
         assert!(!prompt.contains("Speak exclusively"));
+    }
+
+    #[test]
+    fn active_youtube_chapters_renders_in_live_device_state_capped_at_280_chars() {
+        let dir = tempdir().unwrap();
+        let assembler = PromptAssembler::new(dir.path());
+        assembler.ensure_default_files().unwrap();
+        let mem = HouseholdMemory::open_in_memory().unwrap();
+
+        let mut snap = PromptContextSnapshot {
+            local_time: "2026-12-08T10:00:00Z".into(),
+            active_app: "youtube".into(),
+            clock_face: "minimal".into(),
+            active_youtube: Some("Pasta Guide — Everyday Kitchen (playing, 42s/612s)".into()),
+            active_youtube_chapters: None,
+            ..Default::default()
+        };
+        let without = assembler.assemble(&snap, &mem, None);
+        assert!(without.contains("- active_youtube: Pasta Guide"));
+        assert!(!without.contains("active_youtube_chapters:"));
+
+        snap.active_youtube_chapters = Some("0:00 Intro | 1:30 Garlic Prep | 4:00 Simmer".into());
+        let with_ch = assembler.assemble(&snap, &mem, None);
+        let state_section = with_ch
+            .split("# Live Device State\n")
+            .nth(1)
+            .expect("Live Device State section");
+        assert!(
+            state_section.contains(
+                "- active_youtube_chapters: 0:00 Intro | 1:30 Garlic Prep | 4:00 Simmer\n"
+            ),
+            "missing active_youtube_chapters: {state_section}"
+        );
+
+        let long_ch = "A".repeat(400);
+        snap.active_youtube_chapters = Some(long_ch);
+        let capped = assembler.assemble(&snap, &mem, None);
+        let line = capped
+            .lines()
+            .find(|l| l.starts_with("- active_youtube_chapters: "))
+            .expect("capped chapter line");
+        let val = line.strip_prefix("- active_youtube_chapters: ").unwrap();
+        assert_eq!(val.chars().count(), 281, "expected 280 chars + ellipsis: {val}");
+        assert!(val.ends_with('…'));
     }
 }

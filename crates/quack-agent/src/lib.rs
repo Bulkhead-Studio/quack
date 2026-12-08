@@ -52,6 +52,7 @@ pub mod voice_memory;
 pub mod weather;
 pub mod web_search;
 pub mod youtube;
+pub mod youtube_enrichment;
 
 pub use ambient::{
     AmbientController, AmbientPlaybackBackend, AmbientPreset, AmbientSessionState, SleepTarget,
@@ -167,7 +168,8 @@ pub use web_search::{
     WebSearchSource,
 };
 pub use youtube::{
-    FixtureYouTubeProvider, HttpInvidiousProvider, YOUTUBE_DEVICE_SCOPES, YOUTUBE_TV_URL,
-    YouTubeCatalogProvider, YouTubeDeviceFlowConfig, YouTubeLinkState, YouTubePlaybackState,
-    YouTubeService, YouTubeStatus, YouTubeVideo, YouTubeViewerBackend,
+    FixtureYouTubeProvider, HttpInvidiousProvider, ResolvedYouTubeStreams, SponsorSkipSegment,
+    YOUTUBE_DEVICE_SCOPES, YOUTUBE_TV_URL, YouTubeCaptionCue, YouTubeCaptionTrack,
+    YouTubeCatalogProvider, YouTubeChapter, YouTubeDeviceFlowConfig, YouTubeLinkState,
+    YouTubePlaybackState, YouTubeService, YouTubeStatus, YouTubeVideo, YouTubeViewerBackend,
 };

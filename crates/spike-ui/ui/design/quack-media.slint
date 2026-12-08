@@ -24,6 +24,11 @@ export struct YouTubeVideoRow {
 
 export struct VideoCategory { id: string, label: string }
 
+export struct ScrubberBand {
+    start: float,
+    end: float,
+}
+
 component YouTubeCard inherits Rectangle {
     in property <YouTubeVideoRow> video;
     in property <string> category;
@@ -84,6 +89,8 @@ component YouTubeCorner inherits GlassActionButton {
 component YouTubeScrubber inherits Rectangle {
     in property <float> progress: 0.0;
     in property <int> duration-secs: 0;
+    in property <[float]> chapter-ratios: [];
+    in property <[ScrubberBand]> sponsor-bands: [];
     in-out property <bool> scrubbing: false;
     in-out property <float> scrub-ratio: 0.0;
     callback seek-to(int);
@@ -108,6 +115,7 @@ component YouTubeScrubber inherits Rectangle {
         height: 8px;
         border-radius: 4px;
         background: #ffffff38;
+        clip: true;
 
         Rectangle {
             x: 0;
@@ -116,6 +124,22 @@ component YouTubeScrubber inherits Rectangle {
             height: 8px;
             border-radius: 4px;
             background: Theme.orange;
+        }
+
+        for band in root.sponsor-bands: Rectangle {
+            x: clamp(band.start, 0.0, 1.0) * parent.width;
+            y: 0;
+            width: max(3px, (clamp(band.end, 0.0, 1.0) - clamp(band.start, 0.0, 1.0)) * parent.width);
+            height: parent.height;
+            background: Theme.warn.with-alpha(0.45);
+        }
+
+        for ratio in root.chapter-ratios: Rectangle {
+            x: clamp(ratio, 0.0, 1.0) * parent.width - 1px;
+            y: 0;
+            width: 2px;
+            height: parent.height;
+            background: #ffffff.with-alpha(0.75);
         }
     }
 
@@ -369,6 +393,66 @@ component YouTubeAutoplayKey inherits Rectangle {
     }
 }
 
+component YouTubeHudToggleKey inherits Rectangle {
+    in property <bool> enabled-touch: true;
+    in property <bool> active: false;
+    in property <string> label;
+    in property <string> active-a11y-label;
+    in property <string> inactive-a11y-label;
+    in property <bool> still: false;
+    callback hold(bool);
+    callback toggled();
+
+    width: max(60px, key-row.preferred-width);
+    height: 44px;
+    border-radius: Grid.control-radius;
+    transform-scale: key-touch.pressed ? 0.96 : 1.0;
+    background: root.active ? Theme.orange : #0e0d0cd1;
+    border-width: 1px;
+    border-color: root.active ? Theme.orange-ink : Theme.line;
+
+    animate transform-scale {
+        duration: (root.still || Theme.is-night) ? 0ms : 120ms;
+        easing: ease-out;
+    }
+
+    key-row := HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        spacing: 8px;
+        alignment: center;
+
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 8px;
+                height: 8px;
+                border-radius: 4px;
+                background: root.active ? Theme.orange-ink : Theme.text-3;
+            }
+        }
+
+        Text {
+            text: root.label;
+            font-size: 14px;
+            font-weight: 500;
+            color: root.active ? Theme.orange-ink : white;
+            vertical-alignment: center;
+        }
+    }
+
+    key-touch := YouTubeHudPress {
+        enabled: root.enabled-touch;
+        hold(pressed) => { root.hold(pressed); }
+        accessible-role: button;
+        accessible-label: root.active ? root.active-a11y-label : root.inactive-a11y-label;
+        clicked => {
+            Feedback.tap();
+            root.toggled();
+        }
+    }
+}
+
 component YouTubeUpNextRow inherits Rectangle {
     in property <YouTubeVideoRow> video;
     in property <bool> still: false;
@@ -488,6 +572,11 @@ export component QuackYouTubeApp inherits Rectangle {
     in-out property <bool> autoplay-next: true;
     in property <int> eos-countdown: 0;
     in-out property <bool> paused: false;
+    in property <bool> audio-only: false;
+    in property <bool> captions-enabled: false;
+    in property <string> caption-text: "";
+    in property <[float]> chapter-ratios: [];
+    in property <[ScrubberBand]> sponsor-bands: [];
     in-out property <length> browse-scroll-y: 0px;
     in property <bool> still: false;
     in property <string> talk-label: "Talk";
@@ -498,6 +587,8 @@ export component QuackYouTubeApp inherits Rectangle {
     callback category-changed(string);
     callback viewer-clicked();
     callback toggle-play();
+    callback toggle-audio-only();
+    callback toggle-captions();
     callback seek(int);
     callback seek-to(int);
     callback next-video();
@@ -542,8 +633,11 @@ export component QuackYouTubeApp inherits Rectangle {
         : root.position;
     property <bool> eos-dismissed: false;
     property <bool> eos-card-shown: root.eos-countdown > 0 && root.up-next.length > 0 && root.autoplay-next && !root.eos-dismissed;
-    property <bool> hud-shown: root.hud-visible || root.paused || root.scrubbing || root.eos-card-shown;
+    property <bool> hud-shown: root.hud-visible || root.paused || root.scrubbing || root.eos-card-shown || root.audio-only;
     property <float> controls-reveal: root.hud-shown ? 1.0 : 0.0;
+    private property <bool> caption-rtl: root.caption-text.starts-with("\u{2067}");
+    private property <length> caption-y-hidden: root.height - 96px;
+    private property <length> caption-y-hud: root.height - (root.portrait ? 280px : 198px) - 78px;
     private property <bool> cast-help: false;
     property <bool> tap-pending: false;
     property <int> tap-zone: 0;
@@ -626,9 +720,13 @@ export component QuackYouTubeApp inherits Rectangle {
         }
     }
 
+    changed audio-only => {
+        root.bump-hud();
+    }
+
     hud-timer := Timer {
         interval: 4000ms;
-        running: root.playing && !root.paused && !root.scrubbing && !root.control-held && root.hud-visible && !root.eos-card-shown;
+        running: root.playing && !root.paused && !root.scrubbing && !root.control-held && root.hud-visible && !root.eos-card-shown && !root.audio-only;
         triggered => {
             if (!root.control-held && !root.scrubbing) { root.hud-visible = false; }
         }
@@ -841,7 +939,7 @@ export component QuackYouTubeApp inherits Rectangle {
         background: #000000;
         clip: true;
 
-        if root.frame.width > 0 && root.frame.height > 0: Image {
+        if !root.audio-only && root.frame.width > 0 && root.frame.height > 0: Image {
             x: 0px;
             y: 0px;
             width: parent.width;
@@ -851,7 +949,20 @@ export component QuackYouTubeApp inherits Rectangle {
             opacity: Theme.is-night ? 0.42 : 1.0;
         }
 
-        if root.hud-shown: Rectangle {
+        if root.audio-only: Rectangle {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            background: @linear-gradient(
+                180deg,
+                Theme.is-night ? #06070a : #1d1a17 0%,
+                Theme.is-night ? #030407 : #141210 55%,
+                Theme.is-night ? #000000 : #0b0a09 100%
+            );
+        }
+
+        if root.hud-shown && !root.audio-only: Rectangle {
             x: 0px;
             y: 0px;
             width: parent.width;
@@ -940,6 +1051,164 @@ export component QuackYouTubeApp inherits Rectangle {
             }
         }
 
+        // Audio-Only ("Listen Only") centered poster stage (keeps Top/Bottom HUD visible and interactive).
+        if root.audio-only && !root.eos-card-shown: Rectangle {
+            width: min(parent.width - 96px, 760px);
+            height: 304px;
+            x: (parent.width - self.width) / 2;
+            y: 112px + ((parent.height - (root.portrait ? 280px : 198px) - 128px) - self.height) / 2;
+            background: transparent;
+
+            Rectangle {
+                x: (parent.width - 68px) / 2;
+                y: 0px;
+                width: 68px;
+                height: 68px;
+                border-radius: Grid.tile-radius;
+                background: Theme.is-night ? #1a1d26 : #2d261f;
+                border-width: 1px;
+                border-color: Theme.orange.with-alpha(0.55);
+
+                Icon {
+                    x: 16px;
+                    y: 16px;
+                    width: 36px;
+                    height: 36px;
+                    source: QuackIcons.sounds-note;
+                    color: Theme.is-night ? Theme.butter-ink : Theme.butter;
+                }
+            }
+
+            Rectangle {
+                x: (parent.width - self.width) / 2;
+                y: 84px;
+                width: listen-only-lbl.preferred-width + 28px;
+                height: 32px;
+                border-radius: Grid.stamp-radius;
+                background: Theme.orange.with-alpha(Theme.is-night ? 0.25 : 0.20);
+                border-width: 1px;
+                border-color: Theme.orange.with-alpha(0.65);
+
+                listen-only-lbl := Text {
+                    width: parent.width;
+                    height: parent.height;
+                    text: "LISTEN ONLY";
+                    font-size: 14px;
+                    font-weight: 700;
+                    letter-spacing: 1.4px;
+                    color: Theme.is-night ? Theme.butter-ink : Theme.butter;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            Text {
+                x: 0px;
+                y: 132px;
+                width: parent.width;
+                height: 72px;
+                text: root.current-title;
+                font-size: root.portrait ? 26px : 28px;
+                font-weight: 700;
+                color: #ffffff;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                wrap: word-wrap;
+                overflow: elide;
+            }
+
+            Text {
+                x: 0px;
+                y: 210px;
+                width: parent.width;
+                height: 28px;
+                text: root.current-channel;
+                font-size: 19px;
+                font-weight: 500;
+                color: #efe9dfcc;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            Rectangle {
+                x: (parent.width - self.width) / 2;
+                y: 256px;
+                width: max(188px, resume-video-row.preferred-width);
+                height: 48px;
+                border-radius: Grid.control-radius;
+                background: resume-video-touch.pressed ? Theme.butter.darker(0.12) : Theme.butter;
+                transform-scale: resume-video-touch.pressed ? 0.96 : 1.0;
+
+                animate transform-scale {
+                    duration: (root.still || Theme.is-night) ? 0ms : 120ms;
+                    easing: ease-out;
+                }
+
+                resume-video-row := HorizontalLayout {
+                    padding-left: 20px;
+                    padding-right: 20px;
+                    spacing: 10px;
+                    alignment: center;
+
+                    VerticalLayout {
+                        alignment: center;
+                        Icon {
+                            width: 20px;
+                            height: 20px;
+                            source: QuackIcons.youtube-play;
+                            color: Theme.butter-ink;
+                        }
+                    }
+
+                    Text {
+                        text: "Resume Video";
+                        font-size: 17px;
+                        font-weight: 700;
+                        color: Theme.butter-ink;
+                        vertical-alignment: center;
+                    }
+                }
+
+                resume-video-touch := YouTubeHudPress {
+                    hold(pressed) => { root.hold-hud(pressed); }
+                    accessible-role: button;
+                    accessible-label: "Resume Video";
+                    clicked => {
+                        Feedback.tap();
+                        root.bump-hud();
+                        root.toggle-audio-only();
+                    }
+                }
+            }
+        }
+
+        // HUD-aware 2-line multilingual caption band (clears Bottom HUD in both orientations).
+        if !root.audio-only && root.captions-enabled && root.caption-text != "": Rectangle {
+            width: min(parent.width - 64px, 920px);
+            height: 68px;
+            x: (parent.width - self.width) / 2;
+            y: root.caption-y-hidden + (root.caption-y-hud - root.caption-y-hidden) * root.controls-reveal;
+            border-radius: Grid.control-radius;
+            background: #000000.with-alpha(0.76);
+            clip: true;
+
+            Text {
+                x: 18px;
+                y: 4px;
+                width: parent.width - 36px;
+                height: parent.height - 8px;
+                text: root.caption-text;
+                font-size: 20px;
+                font-weight: 600;
+                color: #ffffff;
+                horizontal-alignment: root.caption-rtl ? right : center;
+                vertical-alignment: center;
+                wrap: word-wrap;
+                overflow: elide;
+            }
+        }
+
         // Top HUD (slides cleanly via controls-reveal y offset + opacity).
         Rectangle {
             x: 0;
@@ -1009,7 +1278,7 @@ export component QuackYouTubeApp inherits Rectangle {
                 accessible-role: text; accessible-label: self.text;
                 color: white; font-weight: 700; font-size: 20px;
             }
-            Text {
+            if !root.audio-only: Text {
                 x: 102px;
                 y: 24px;
                 width: parent.width - 276px;
@@ -1019,7 +1288,7 @@ export component QuackYouTubeApp inherits Rectangle {
                 color: #ffffff;
                 overflow: elide;
             }
-            Text {
+            if !root.audio-only: Text {
                 x: 102px;
                 y: 66px;
                 width: parent.width - 276px;
@@ -1056,6 +1325,8 @@ export component QuackYouTubeApp inherits Rectangle {
                 width: parent.width - 52px;
                 progress: root.progress;
                 duration-secs: root.duration-secs;
+                chapter-ratios: root.chapter-ratios;
+                sponsor-bands: root.sponsor-bands;
                 pending-seek <=> root.pending-seek;
                 scrubbing <=> root.scrubbing;
                 scrub-ratio <=> root.scrub-ratio;
@@ -1106,16 +1377,51 @@ export component QuackYouTubeApp inherits Rectangle {
                 }
                 still: root.still || Theme.is-night; clicked => { root.queue-open = true; }
             }
-            YouTubeAutoplayKey {
-                enabled-touch: root.controls-reveal > 0.5;
-                hold(pressed) => { root.hold-hud(pressed); }
-                x: root.portrait ? (parent.width - self.width) / 2 : parent.width - 34px - self.width;
+            HorizontalLayout {
+                x: root.portrait ? (parent.width - self.width) / 2 : parent.width - 26px - self.width;
                 y: root.portrait ? 201px : 116px;
-                autoplay-next <=> root.autoplay-next;
-                still: root.still || Theme.is-night;
-                toggled => {
-                    root.bump-hud();
-                    root.toggle-autoplay();
+                width: self.preferred-width;
+                height: 44px;
+                spacing: 10px;
+                alignment: center;
+
+                YouTubeHudToggleKey {
+                    enabled-touch: root.controls-reveal > 0.5;
+                    active: root.captions-enabled;
+                    label: "CC";
+                    active-a11y-label: "Captions on";
+                    inactive-a11y-label: "Captions off";
+                    still: root.still || Theme.is-night;
+                    hold(pressed) => { root.hold-hud(pressed); }
+                    toggled => {
+                        root.bump-hud();
+                        root.toggle-captions();
+                    }
+                }
+
+                YouTubeHudToggleKey {
+                    enabled-touch: root.controls-reveal > 0.5;
+                    active: root.audio-only;
+                    label: "Listen";
+                    active-a11y-label: "Listen only on";
+                    inactive-a11y-label: "Listen only off";
+                    still: root.still || Theme.is-night;
+                    hold(pressed) => { root.hold-hud(pressed); }
+                    toggled => {
+                        root.bump-hud();
+                        root.toggle-audio-only();
+                    }
+                }
+
+                YouTubeAutoplayKey {
+                    enabled-touch: root.controls-reveal > 0.5;
+                    hold(pressed) => { root.hold-hud(pressed); }
+                    autoplay-next <=> root.autoplay-next;
+                    still: root.still || Theme.is-night;
+                    toggled => {
+                        root.bump-hud();
+                        root.toggle-autoplay();
+                    }
                 }
             }
         }
