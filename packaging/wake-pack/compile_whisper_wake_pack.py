@@ -218,31 +218,20 @@ def extract_pyramid_windows(enc: ort.InferenceSession, x: np.ndarray) -> list[np
     return feats
 
 
-def fit_logreg(
-    pos: list[np.ndarray],
-    neg: list[np.ndarray],
-    hard_neg: list[np.ndarray],
-    hard_w: float = 8.0,
-    lam: float = 20.0,
+def _solve_weighted_logreg(
+    x_mat: np.ndarray,
+    y: np.ndarray,
+    w_cls: np.ndarray,
+    lam_eff: float,
 ) -> tuple[np.ndarray, float]:
-    xp = np.stack(pos, axis=0).astype(np.float64)
-    xn = np.stack(neg, axis=0).astype(np.float64)
-    parts = [xp, xn]
-    ys = [np.ones(len(xp)), np.zeros(len(xn))]
-    ws = [np.full(len(xp), len(xn) / max(1, len(xp))), np.ones(len(xn))]
-    if hard_neg:
-        xh = np.stack(hard_neg, axis=0).astype(np.float64)
-        parts.append(xh)
-        ys.append(np.zeros(len(xh)))
-        ws.append(np.full(len(xh), hard_w))
-    x_mat = np.hstack([np.vstack(parts), np.ones((sum(len(p) for p in parts), 1), dtype=np.float64)])
-    y = np.concatenate(ys)
-    w_cls = np.concatenate(ws)
     d = x_mat.shape[1]
-    reg = lam * np.eye(d)
+    reg = lam_eff * np.eye(d)
     reg[-1, -1] = 1e-4
-    coef = np.linalg.solve((x_mat * w_cls[:, None]).T @ x_mat + reg, (x_mat * w_cls[:, None]).T @ (2.0 * y - 1.0))
-    for _ in range(8):
+    coef = np.linalg.solve(
+        (x_mat * w_cls[:, None]).T @ x_mat + reg,
+        (x_mat * w_cls[:, None]).T @ (2.0 * y - 1.0),
+    )
+    for _ in range(10):
         z = np.clip(x_mat @ coef, -20.0, 20.0)
         p = 1.0 / (1.0 + np.exp(-z))
         r = w_cls * p * (1.0 - p) + 1e-6
@@ -253,6 +242,52 @@ def fit_logreg(
         if np.linalg.norm(step) < 1e-4:
             break
     return coef[:-1].astype(np.float32), float(coef[-1])
+
+
+def fit_logreg(
+    pos: list[np.ndarray],
+    neg: list[np.ndarray],
+    hard_neg: list[np.ndarray],
+    hard_w: float = 8.0,
+    lam: float = 20.0,
+) -> tuple[np.ndarray, float]:
+    """Two-stage hard-negative-mined L2 logistic regression with corpus-size-invariant weighting."""
+    xp = np.stack(pos, axis=0).astype(np.float64)
+    xn = np.stack(neg, axis=0).astype(np.float64)
+    n_neg = float(max(1, len(xn)))
+    # Keep L2 regularization and class/hard-negative mass invariant as background corpus grows
+    # from 0.2 h (~2k windows) to multi-hour corpora (50k+ windows).
+    scale = max(1.0, n_neg / 5000.0)
+    lam_eff = lam * scale
+    pos_mass = n_neg
+    hard_mass = 0.35 * n_neg
+
+    def _fit_once(extra_hard: np.ndarray | None) -> tuple[np.ndarray, float]:
+        parts = [xp, xn]
+        ys = [np.ones(len(xp)), np.zeros(len(xn))]
+        ws = [np.full(len(xp), pos_mass / max(1, len(xp))), np.ones(len(xn))]
+        if hard_neg:
+            xh = np.stack(hard_neg, axis=0).astype(np.float64)
+            parts.append(xh)
+            ys.append(np.zeros(len(xh)))
+            w_h = max(hard_w, hard_mass / max(1, len(xh)))
+            ws.append(np.full(len(xh), w_h))
+        if extra_hard is not None and len(extra_hard) > 0:
+            parts.append(extra_hard)
+            ys.append(np.zeros(len(extra_hard)))
+            w_m = max(hard_w, (0.30 * n_neg) / max(1, len(extra_hard)))
+            ws.append(np.full(len(extra_hard), w_m))
+        x_mat = np.hstack([np.vstack(parts), np.ones((sum(len(p) for p in parts), 1), dtype=np.float64)])
+        return _solve_weighted_logreg(x_mat, np.concatenate(ys), np.concatenate(ws), lam_eff)
+
+    # Stage 1: fit against full background + phonetic confusers.
+    w1, b1 = _fit_once(None)
+    # Stage 2: mine top-512 hardest real background windows and refit for crisp margin separation.
+    neg_scores = xn @ w1.astype(np.float64) + b1
+    k_mine = min(512, max(64, len(xn) // 50))
+    top_idx = np.argpartition(neg_scores, -k_mine)[-k_mine:]
+    mined_hard = xn[top_idx]
+    return _fit_once(mined_hard)
 
 
 def synth_macos_tts(text: str, voice: str, rate: int | None = None, pad_samp: int = 800) -> np.ndarray:
@@ -600,11 +635,17 @@ def calibrate_threshold(
         misses = int(np.sum(va_pos_peaks < thr)) if n_pos else 0
         frr = (misses / n_pos) if n_pos else 0.0
     else:
-        # Prefer zero-confuser-FA operating points when FRR stays practical (<= 0.30); otherwise
-        # minimize (confuser_fa, frr, faph, thr).
-        zero_conf = [row for row in feasible if row[0] == 0 and row[1] <= 0.30]
-        pool = zero_conf if zero_conf else feasible
-        best_conf, best_frr, _, _, tightest_thr = min(pool, key=lambda r: (r[0], r[1], r[3], r[4]))
+        # Prefer operating points with FRR <= 0.05 (target recall >= 95%) while satisfying
+        # FAPH <= target_faph; among those minimize (confuser_fa, faph, frr, -thr headroom).
+        low_frr = [row for row in feasible if row[1] <= 0.05 + 1e-9]
+        if low_frr:
+            best_conf, best_frr, _, _, tightest_thr = min(
+                low_frr, key=lambda r: (r[0], r[3], r[1], r[4])
+            )
+        else:
+            best_conf, best_frr, _, _, tightest_thr = min(
+                feasible, key=lambda r: (r[1], r[0], r[3], r[4])
+            )
         # Add a modest safety cushion (<= +0.20) only if it does NOT worsen FRR or confuser_fa.
         cushion_target = min(tightest_thr + 0.20, max(tightest_thr, pos_p10 - 0.35))
         thr = tightest_thr
@@ -903,9 +944,13 @@ def main() -> None:
             for vi, v in enumerate(voices[: min(3, len(voices))]):
                 hc = synth_macos_tts(hn, v, pad_samp=1600)
                 hard_train_feats.extend(extract_pyramid_windows(enc, hc))
+                hc_rir = np.convolve(hc, rirs[(hi + vi + 1) % len(rirs)], mode="full")[
+                    : len(hc) + 800
+                ].astype(np.float32)
+                hard_train_feats.extend(extract_pyramid_windows(enc, hc_rir))
                 if hi % 2 == 0:
                     hard_train_feats.extend(
-                        extract_pyramid_windows(enc, add_true_snr_noise(hc, 5.0, rng, noise_kind="kitchen"))
+                        extract_pyramid_windows(enc, add_true_snr_noise(hc_rir, 5.0, rng, noise_kind="kitchen"))
                     )
                 # Held-out pitch-warped + reverberant confuser for validation gate.
                 if vi == 0:
