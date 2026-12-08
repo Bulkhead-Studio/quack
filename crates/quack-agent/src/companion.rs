@@ -58,9 +58,9 @@ use crate::policy::{CallerPrincipal, sanitize_text};
 use crate::screensaver::{
     DEFAULT_MAX_LONG_EDGE, FOCAL_SOURCE_MANUAL, FOCAL_SOURCE_SALIENCY,
     FOCAL_SOURCE_VISION_ATTENTION, FOCAL_SOURCE_VISION_DEFAULT, FOCAL_SOURCE_VISION_FACE,
-    LocalPhotoMeta, QR_LINK_MAX_BODY_BYTES, QR_LINK_PATH, handle_qr_link,
-    is_client_authoritative_focal_source, parse_focal_header, process_and_strip_photo,
-    sanitize_focal_coord, sanitize_focal_source,
+    LocalPhotoMeta, PhotoFocalUpdate, QR_LINK_MAX_BODY_BYTES, QR_LINK_PATH, handle_qr_link,
+    is_client_authoritative_focal_source, local_folder_photo_guid, parse_focal_header,
+    process_and_strip_photo, sanitize_focal_coord, sanitize_focal_source,
 };
 use crate::state::{
     FocusMode, LocaleConfig, MAX_SPOKEN_LANGUAGES, normalize_lang_list, normalize_lang_tag,
@@ -1856,6 +1856,7 @@ async fn dispatch_request(
                 "role": authenticated_device.as_ref().map(|d| d.role),
                 "capabilities": {
                     "photos": true,
+                    "photo_focal": true,
                     "oauth": true,
                     "tools": true,
                     "backup": true,
@@ -3291,6 +3292,7 @@ async fn handle_photos_focal(state: &Arc<CompanionState>, req: &ParsedRequest) -
     let mut vision_attention = 0usize;
     let mut vision_default = 0usize;
     let mut any_changed = false;
+    let mut scheduler_updates: Vec<PhotoFocalUpdate> = Vec::new();
 
     for item in payload.updates {
         let clean_asset_id = sanitize_text(&item.asset_id, 96).trim().to_string();
@@ -3325,10 +3327,14 @@ async fn handle_photos_focal(state: &Arc<CompanionState>, req: &ParsedRequest) -
             continue;
         }
         // Verify the image file actually exists inside album_dir without symlink escape.
-        if resolve_contained_album_file(&album_dir, &entry.filename).is_none() {
+        let Some(file_canon) = resolve_contained_album_file(&album_dir, &entry.filename) else {
             skipped += 1;
             continue;
-        }
+        };
+        let Ok(file_len) = std::fs::metadata(&file_canon).map(|m| m.len()) else {
+            skipped += 1;
+            continue;
+        };
 
         let same_as_manifest = entry.focal_x.is_some_and(|x| (x - fx).abs() < 1e-4)
             && entry.focal_y.is_some_and(|y| (y - fy).abs() < 1e-4)
@@ -3366,6 +3372,12 @@ async fn handle_photos_focal(state: &Arc<CompanionState>, req: &ParsedRequest) -
         entry.focal_x = Some(fx);
         entry.focal_y = Some(fy);
         entry.focal_source = Some(source.clone());
+        scheduler_updates.push(PhotoFocalUpdate {
+            guid: local_folder_photo_guid(&album_id, &entry.filename, file_len),
+            focal_x: fx,
+            focal_y: fy,
+            focal_source: source.clone(),
+        });
         any_changed = true;
         updated += 1;
         match source.as_str() {
@@ -3391,9 +3403,29 @@ async fn handle_photos_focal(state: &Arc<CompanionState>, req: &ParsedRequest) -
             .all_sources()
             .iter()
             .any(|s| s.id() == album_id)
-            && let Err(e) = state.runtime.ctx.screensaver.sync_album(&album_id).await
         {
-            return HttpResponse::json("500 Internal Server Error", json!({ "error": e.to_string() }));
+            let applied = match state
+                .runtime
+                .ctx
+                .screensaver
+                .update_photo_focal_points(&album_id, &scheduler_updates)
+            {
+                Ok(n) => n,
+                Err(e) => {
+                    return HttpResponse::json(
+                        "500 Internal Server Error",
+                        json!({ "error": e.to_string() }),
+                    );
+                }
+            };
+            if applied < scheduler_updates.len()
+                && let Err(e) = state.runtime.ctx.screensaver.sync_album(&album_id).await
+            {
+                return HttpResponse::json(
+                    "500 Internal Server Error",
+                    json!({ "error": e.to_string() }),
+                );
+            }
         }
         state.mark_ui_dirty();
     }
@@ -11910,6 +11942,17 @@ mod tests {
         let tok = pair_via_qr(&handle, &client).await;
         let auth_hdr = format!("Bearer {tok}");
 
+        // 0. /api/info advertises photo_focal capability for iOS backfill pre-flight.
+        let info: Value = client
+            .get(format!("{base}/api/info"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(info["capabilities"]["photo_focal"], true);
+
         // 1. Upload with explicit Vision focal headers (clamping out-of-range values cleanly).
         let up_vision = client
             .post(format!("{base}/api/photos/upload"))
@@ -11974,6 +12017,52 @@ mod tests {
             .unwrap();
         assert_eq!(unauth.status().as_u16(), 401);
 
+        // Start screensaver displaying `asset-legacy-2` at history[0] so we verify live focal
+        // refresh + zero full-folder disk rescan during POST /api/photos/focal.
+        let album_dir = dir
+            .path()
+            .join("companion_state/companion-photos/family-crop");
+        let legacy_file_len = std::fs::metadata(album_dir.join(&legacy_file))
+            .unwrap()
+            .len();
+        let legacy_guid =
+            local_folder_photo_guid("companion_family-crop", &legacy_file, legacy_file_len);
+        let mut active_slide = rt
+            .ctx
+            .screensaver
+            .start(None, Some("classic"), false, "classic", "alternate")
+            .unwrap()
+            .expect("screensaver started");
+        for _ in 0..3 {
+            if active_slide.primary.guid == legacy_guid {
+                break;
+            }
+            active_slide = rt
+                .ctx
+                .screensaver
+                .next_slide(false, "classic")
+                .expect("advance to legacy slide");
+        }
+        assert_eq!(active_slide.primary.guid, legacy_guid);
+        assert_eq!(active_slide.primary.focal_source, "saliency");
+        // Rebuild once so `asset-legacy-2` sits at history[0] (history_index = Some(0)).
+        rt.ctx.screensaver.rebuild_scheduler("alternate").unwrap();
+        let initial_live_motion = rt
+            .ctx
+            .screensaver
+            .current_presentation()
+            .unwrap()
+            .primary
+            .motion;
+
+        // Drop an untracked JPEG directly in the folder: a full scan_sync would raise photo_count
+        // to 4, whereas targeted metadata-only focal backfill leaves photo_count at 3.
+        std::fs::write(
+            album_dir.join("untracked_no_scan.jpg"),
+            make_fake_exif_jpeg_bytes(),
+        )
+        .unwrap();
+
         // 5. Backfill legacy asset via POST /api/photos/focal without re-uploading raw JPEG.
         let backfill = client
             .post(format!("{base}/api/photos/focal"))
@@ -12036,13 +12125,41 @@ mod tests {
         assert_eq!(legacy_entry["focal_source"], "vision_face");
         assert!((legacy_entry["focal_x"].as_f64().unwrap() - 0.84).abs() < 1e-4);
 
-        // Verify SQLite / screensaver status picked up both Vision face focal points.
+        // Verify SQLite / screensaver status picked up both Vision face focal points WITHOUT
+        // calling LocalFolderPhotoProvider::scan_sync (untracked_no_scan.jpg was not imported),
+        // and the live active screensaver slide + history[0] updated immediately without restart.
         let status = rt
             .ctx
             .screensaver
             .status_json(&crate::state::DeviceSettings::default());
+        assert_eq!(
+            status["photo_count"], 3,
+            "POST /api/photos/focal must update SQLite/scheduler without rescanning folder JPEGs"
+        );
         assert_eq!(status["focal_coverage"]["vision_face"], 2);
         assert_eq!(status["focal_coverage"]["saliency"], 1);
+        assert_eq!(status["current_slide"]["primary"]["focal_source"], "vision_face");
+
+        let live_after = rt
+            .ctx
+            .screensaver
+            .current_presentation()
+            .expect("live slide remains current after focal backfill");
+        assert_eq!(live_after.primary.guid, legacy_guid);
+        assert!((live_after.primary.focal_x - 0.84).abs() < 1e-4);
+        assert!((live_after.primary.focal_y - 0.18).abs() < 1e-4);
+        assert_eq!(live_after.primary.focal_source, "vision_face");
+        assert_ne!(live_after.primary.motion, initial_live_motion);
+
+        let prev_after = rt
+            .ctx
+            .screensaver
+            .prev_slide()
+            .expect("prev_slide returns updated history[0]");
+        assert_eq!(prev_after.primary.guid, legacy_guid);
+        assert!((prev_after.primary.focal_x - 0.84).abs() < 1e-4);
+        assert!((prev_after.primary.focal_y - 0.18).abs() < 1e-4);
+        assert_eq!(prev_after.primary.focal_source, "vision_face");
 
         // 6. Repeating identical backfill is strictly idempotent (updated == 0, unchanged == 1).
         let repeat = client

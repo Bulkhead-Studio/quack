@@ -269,7 +269,8 @@ public enum PhotoFocalDetector {
     }
 
     /// Extract a top-left normalized focal point from `VNSaliencyImageObservation.pixelBuffer`
-    /// (`OneComponent32Float` heatmap in Vision's bottom-left coordinate space).
+    /// (`OneComponent32Float` CoreVideo heatmap whose memory row 0 is the top edge of the oriented
+    /// image, i.e. top-left scanline origin).
     public static func focalFromAttentionHeatmap(_ pixelBuffer: CVPixelBuffer) -> PhotoFocalPoint? {
         guard CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_OneComponent32Float else {
             return nil

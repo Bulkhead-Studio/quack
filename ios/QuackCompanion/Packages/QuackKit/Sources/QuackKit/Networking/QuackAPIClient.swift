@@ -525,7 +525,8 @@ public actor QuackAPIClient: QuackAPIClientProtocol {
             method: "POST",
             url: url,
             bearerToken: bearerToken,
-            body: Payload(album: albumSlug, updates: updates)
+            body: Payload(album: albumSlug, updates: updates),
+            timeout: 30
         )
     }
 

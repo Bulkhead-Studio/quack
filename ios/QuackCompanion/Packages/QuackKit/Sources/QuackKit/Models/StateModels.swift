@@ -7,6 +7,7 @@ import Foundation
 
 public struct UnitCapabilities: Codable, Hashable, Sendable {
     public let photos: Bool
+    public let photoFocal: Bool
     public let oauth: Bool
     public let tools: Bool
     public let backup: Bool
@@ -16,12 +17,14 @@ public struct UnitCapabilities: Codable, Hashable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case photos, oauth, tools, backup, family
+        case photoFocal = "photo_focal"
         case linkedUnits = "linked_units"
         case homeAssistant = "home_assistant"
     }
 
     public init(
         photos: Bool = true,
+        photoFocal: Bool = true,
         oauth: Bool = true,
         tools: Bool = true,
         backup: Bool = true,
@@ -30,6 +33,7 @@ public struct UnitCapabilities: Codable, Hashable, Sendable {
         homeAssistant: Bool = true
     ) {
         self.photos = photos
+        self.photoFocal = photoFocal
         self.oauth = oauth
         self.tools = tools
         self.backup = backup
@@ -41,6 +45,7 @@ public struct UnitCapabilities: Codable, Hashable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         photos = try c.decodeIfPresent(Bool.self, forKey: .photos) ?? false
+        photoFocal = try c.decodeIfPresent(Bool.self, forKey: .photoFocal) ?? false
         oauth = try c.decodeIfPresent(Bool.self, forKey: .oauth) ?? false
         tools = try c.decodeIfPresent(Bool.self, forKey: .tools) ?? false
         backup = try c.decodeIfPresent(Bool.self, forKey: .backup) ?? false

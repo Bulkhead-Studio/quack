@@ -78,6 +78,84 @@ private struct UncheckedSendableBGTask: @unchecked Sendable {
     let task: BGProcessingTask
 }
 
+private final class PhotoRequestCancelBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var requestID: PHImageRequestID = PHInvalidImageRequestID
+    private var continuation: CheckedContinuation<UIImage?, Never>?
+    private var pendingResult: (hasResult: Bool, image: UIImage?) = (false, nil)
+    private var isCancelled = false
+    private var finished = false
+
+    func attachContinuation(_ cont: CheckedContinuation<UIImage?, Never>) {
+        let immediate: (Bool, UIImage?)
+        lock.lock()
+        if finished {
+            immediate = (true, nil)
+        } else if isCancelled {
+            finished = true
+            immediate = (true, nil)
+        } else if pendingResult.hasResult {
+            finished = true
+            immediate = (true, pendingResult.image)
+        } else {
+            continuation = cont
+            immediate = (false, nil)
+        }
+        lock.unlock()
+        if immediate.0 {
+            cont.resume(returning: immediate.1)
+        }
+    }
+
+    func setRequestID(_ id: PHImageRequestID) {
+        let shouldCancel: Bool
+        lock.lock()
+        requestID = id
+        shouldCancel = isCancelled && id != PHInvalidImageRequestID
+        lock.unlock()
+        if shouldCancel {
+            PHImageManager.default().cancelImageRequest(id)
+        }
+    }
+
+    func finish(with image: UIImage?) {
+        let cont: CheckedContinuation<UIImage?, Never>?
+        lock.lock()
+        if finished {
+            cont = nil
+        } else if let existing = continuation {
+            finished = true
+            continuation = nil
+            cont = existing
+        } else {
+            pendingResult = (true, image)
+            cont = nil
+        }
+        lock.unlock()
+        cont?.resume(returning: image)
+    }
+
+    func cancel() {
+        let idToCancel: PHImageRequestID
+        let cont: CheckedContinuation<UIImage?, Never>?
+        lock.lock()
+        isCancelled = true
+        idToCancel = requestID
+        if !finished, let existing = continuation {
+            finished = true
+            continuation = nil
+            cont = existing
+        } else {
+            cont = nil
+        }
+        lock.unlock()
+        if idToCancel != PHInvalidImageRequestID {
+            PHImageManager.default().cancelImageRequest(idToCancel)
+        }
+        cont?.resume(returning: nil)
+    }
+}
+
 public actor PhotoKitSyncBridge {
     public static let shared = PhotoKitSyncBridge()
 
@@ -89,11 +167,18 @@ public actor PhotoKitSyncBridge {
 
     private static let maxLongEdgePixels = 1600
     private static let jpegQuality: CGFloat = 0.85
+    private static let focalSupportCacheTTL: TimeInterval = 10 * 60
+
+    private struct FocalSupportCacheEntry {
+        let supported: Bool
+        let checkedAt: Date
+    }
 
     private let session: URLSession
     private var cachedAlbums: (fetchedAt: Date, albums: [PhotoAlbumInfo])?
     private var placeCache: [String: CachedCoarsePlace] = [:]
     private var lastGeocodeAt: Date = .distantPast
+    private var focalSupportByEndpoint: [String: FocalSupportCacheEntry] = [:]
 
     public init() {
         let config = URLSessionConfiguration.default
@@ -484,7 +569,15 @@ public actor PhotoKitSyncBridge {
             allowDeletions: allowDeletions
         )
 
-        let totalWork = plan.totalOperations
+        let backfillIds: [String]
+        if plan.assetIdsToBackfillFocal.isEmpty {
+            backfillIds = []
+        } else {
+            let supported = try await supportsFocalBackfill(baseURL: baseURL, bearerToken: bearerToken)
+            backfillIds = supported ? plan.assetIdsToBackfillFocal : []
+        }
+
+        let totalWork = plan.assetIdsToUpload.count + backfillIds.count + plan.assetIdsToDelete.count
         var processed = 0
         var uploadedCount = 0
         var deletedCount = 0
@@ -568,21 +661,21 @@ public actor PhotoKitSyncBridge {
         }
 
         // Metadata-only Apple Vision focal backfill for already-synced photos (zero raw JPEG re-upload).
-        if !plan.assetIdsToBackfillFocal.isEmpty {
-            let backfillIds = plan.assetIdsToBackfillFocal
+        if !backfillIds.isEmpty {
             let batchSize = 40
             var pendingUpdates: [PhotoFocalUpdateItem] = []
             pendingUpdates.reserveCapacity(batchSize)
             var nextBackfillIdx = 0
-            var endpointSupported = true
+            var continueBackfill = true
 
             try await withThrowingTaskGroup(of: PhotoFocalUpdateItem?.self) { group in
                 func enqueueNextBackfill() {
-                    guard endpointSupported else { return }
+                    guard continueBackfill, !Task.isCancelled else { return }
                     while nextBackfillIdx < backfillIds.count {
                         let assetId = backfillIds[nextBackfillIdx]
                         nextBackfillIdx += 1
                         group.addTask {
+                            guard !Task.isCancelled else { return nil }
                             guard let focal = await self.analyzeFocalForBackfill(assetId: assetId) else {
                                 return nil
                             }
@@ -607,13 +700,13 @@ public actor PhotoKitSyncBridge {
                         if pendingUpdates.count >= batchSize {
                             let batch = pendingUpdates
                             pendingUpdates.removeAll(keepingCapacity: true)
-                            endpointSupported = try await self.sendFocalBackfillBatch(
+                            continueBackfill = try await self.sendFocalBackfillBatch(
                                 batch,
                                 albumSlug: album.slug,
                                 baseURL: baseURL,
                                 bearerToken: bearerToken
                             )
-                            if !endpointSupported {
+                            if !continueBackfill {
                                 group.cancelAll()
                                 break
                             }
@@ -635,7 +728,10 @@ public actor PhotoKitSyncBridge {
                     enqueueNextBackfill()
                 }
             }
-            if endpointSupported && !pendingUpdates.isEmpty {
+            if Task.isCancelled {
+                throw CancellationError()
+            }
+            if continueBackfill && !pendingUpdates.isEmpty {
                 _ = try await sendFocalBackfillBatch(
                     pendingUpdates,
                     albumSlug: album.slug,
@@ -706,6 +802,55 @@ public actor PhotoKitSyncBridge {
 
     // MARK: - HTTP Sync API
 
+    private static func focalEndpointCacheKey(for baseURL: URL) -> String {
+        guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
+            return baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+        }
+        components.query = nil
+        components.fragment = nil
+        let raw = components.string ?? baseURL.absoluteString
+        return raw.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+    }
+
+    private func cacheFocalBackfillSupport(_ supported: Bool, for baseURL: URL) {
+        let key = Self.focalEndpointCacheKey(for: baseURL)
+        focalSupportByEndpoint[key] = FocalSupportCacheEntry(supported: supported, checkedAt: Date())
+    }
+
+    private func supportsFocalBackfill(baseURL: URL, bearerToken: String) async throws -> Bool {
+        if Task.isCancelled {
+            throw CancellationError()
+        }
+        let key = Self.focalEndpointCacheKey(for: baseURL)
+        if let cached = focalSupportByEndpoint[key],
+           Date().timeIntervalSince(cached.checkedAt) < Self.focalSupportCacheTTL {
+            return cached.supported
+        }
+        do {
+            let info = try await QuackAPIClient.shared.fetchInfo(
+                baseURL: baseURL,
+                bearerToken: bearerToken
+            )
+            let supported = info.capabilities.photoFocal
+            focalSupportByEndpoint[key] = FocalSupportCacheEntry(supported: supported, checkedAt: Date())
+            if !supported {
+                Self.logger.info("Skipping focal backfill for display without photo_focal capability")
+            }
+            return supported
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            throw CancellationError()
+        } catch QuackAPIError.unauthorized {
+            throw PhotoSyncError.unauthorized
+        } catch {
+            // Transient reachability / server error: skip backfill for this sync pass without
+            // caching the endpoint as permanently unsupported.
+            Self.logger.warning("Skipping focal backfill after /api/info capability check failed: \(error.localizedDescription, privacy: .public)")
+            return false
+        }
+    }
+
     private func sendFocalBackfillBatch(
         _ batch: [PhotoFocalUpdateItem],
         albumSlug: String,
@@ -713,6 +858,9 @@ public actor PhotoKitSyncBridge {
         bearerToken: String
     ) async throws -> Bool {
         guard !batch.isEmpty else { return true }
+        if Task.isCancelled {
+            throw CancellationError()
+        }
         do {
             _ = try await QuackAPIClient.shared.updatePhotoFocalPoints(
                 baseURL: baseURL,
@@ -721,15 +869,27 @@ public actor PhotoKitSyncBridge {
                 updates: batch
             )
             return true
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            throw CancellationError()
         } catch QuackAPIError.unauthorized {
             throw PhotoSyncError.unauthorized
         } catch QuackAPIError.httpError(let statusCode, _) where statusCode == 404 {
-            // Older display firmware without `/api/photos/focal`: degrade gracefully.
+            // Older display firmware without `/api/photos/focal`: cache unsupported and abort.
+            cacheFocalBackfillSupport(false, for: baseURL)
+            return false
+        } catch QuackAPIError.transport(let detail) {
+            // Display offline / timed out: abort remaining backfill batches for this sync pass.
+            Self.logger.warning("Focal backfill batch aborted (transport): \(detail, privacy: .public)")
+            return false
+        } catch QuackAPIError.httpError(let statusCode, let message) where statusCode >= 500 {
+            Self.logger.warning("Focal backfill batch aborted (HTTP \(statusCode)): \(message, privacy: .public)")
             return false
         } catch {
-            // Best-effort backfill; never fail an otherwise healthy album sync.
+            // Abort remaining backfill batches for this pass instead of retrying doomed photos.
             Self.logger.warning("Focal backfill batch failed: \(error.localizedDescription, privacy: .public)")
-            return true
+            return false
         }
     }
 
@@ -937,6 +1097,9 @@ public actor PhotoKitSyncBridge {
     }
 
     private func loadDownscaledPhoto(forAssetId assetId: String) async throws -> DownscaledPhoto {
+        guard !Task.isCancelled else {
+            throw CancellationError()
+        }
         guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [assetId], options: nil).firstObject else {
             throw PhotoSyncError.invalidResponse
         }
@@ -981,6 +1144,7 @@ public actor PhotoKitSyncBridge {
     /// Lightweight 640 px thumbnail fetch + on-device Vision analysis for metadata-only focal
     /// backfills of already-synced photos (avoids fetching/re-uploading full JPEGs).
     private func analyzeFocalForBackfill(assetId: String) async -> PhotoFocalPoint? {
+        guard !Task.isCancelled else { return nil }
         guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [assetId], options: nil).firstObject else {
             return nil
         }
@@ -990,30 +1154,48 @@ public actor PhotoKitSyncBridge {
         opts.resizeMode = .fast
         opts.isSynchronous = false
 
-        let thumb: UIImage? = await withCheckedContinuation { continuation in
-            let once = OnceFlag()
-            PHImageManager.default().requestImage(
-                for: asset,
-                targetSize: CGSize(width: 640, height: 640),
-                contentMode: .aspectFit,
-                options: opts
-            ) { img, info in
-                let isDegraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
-                if isDegraded { return }
-                if once.tryTrigger() {
-                    continuation.resume(returning: img)
+        let cancelBox = PhotoRequestCancelBox()
+        let thumb: UIImage? = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                cancelBox.attachContinuation(continuation)
+                guard !Task.isCancelled else {
+                    cancelBox.cancel()
+                    return
                 }
+                let requestID = PHImageManager.default().requestImage(
+                    for: asset,
+                    targetSize: CGSize(width: 640, height: 640),
+                    contentMode: .aspectFit,
+                    options: opts
+                ) { img, info in
+                    let isCancelled = (info?[PHImageCancelledKey] as? Bool) ?? false
+                    if isCancelled {
+                        cancelBox.finish(with: nil)
+                        return
+                    }
+                    let isDegraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
+                    if isDegraded { return }
+                    cancelBox.finish(with: img)
+                }
+                cancelBox.setRequestID(requestID)
             }
+        } onCancel: {
+            cancelBox.cancel()
         }
+
+        guard !Task.isCancelled else { return nil }
 
         if let thumb, let cgImage = thumb.cgImage {
             let orientation = PhotoFocalDetector.cgImageOrientation(from: thumb.imageOrientation)
-            return await Task.detached(priority: .utility) {
+            let focal = await Task.detached(priority: .utility) {
                 PhotoFocalDetector.detect(cgImage: cgImage, orientation: orientation)
             }.value
+            guard !Task.isCancelled else { return nil }
+            return focal
         }
 
         // Fallback if PhotoKit returned a CIImage-backed UIImage without cgImage.
+        guard !Task.isCancelled else { return nil }
         guard let fallback = try? await loadDownscaledPhoto(forAssetId: assetId) else {
             return nil
         }

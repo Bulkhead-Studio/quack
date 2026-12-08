@@ -1078,6 +1078,21 @@ fn resolve_asset_focal(asset: &PhotoAsset) -> Option<(f32, f32, String)> {
     Some((fx, fy, src))
 }
 
+/// Deterministic photo GUID used by [`LocalFolderPhotoProvider`] and metadata-only focal updates.
+pub fn local_folder_photo_guid(album_id: &str, filename: &str, byte_len: u64) -> String {
+    let guid_input = format!("{album_id}:{filename}:{byte_len}");
+    format!("local-{}", &sha256_hex(guid_input.as_bytes())[..24])
+}
+
+/// Metadata-only focal point patch applied to an already-indexed photo in SQLite and live playback.
+#[derive(Debug, Clone)]
+pub struct PhotoFocalUpdate {
+    pub guid: String,
+    pub focal_x: f32,
+    pub focal_y: f32,
+    pub focal_source: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct ProcessedPhoto {
     pub jpeg_bytes: Vec<u8>,
@@ -2843,8 +2858,7 @@ impl LocalFolderPhotoProvider {
                 Some((fx, fy, src)) => (Some(fx), Some(fy), Some(src)),
                 None => (None, None, None),
             };
-            let guid_input = format!("{}:{}:{}", self.id, name, meta.len());
-            let guid = format!("local-{}", &sha256_hex(guid_input.as_bytes())[..24]);
+            let guid = local_folder_photo_guid(&self.id, &name, meta.len());
             let csum_input = format!("{}:{}:{}", name, meta.len(), mtime);
             let checksum = sha256_hex(csum_input.as_bytes())[..32].to_string();
             assets.push(PhotoAsset {
@@ -3812,29 +3826,52 @@ impl PhotoScheduler {
         self.history.clear();
         self.history_index = None;
         if let Some(mut cur) = preserved_current
-            && let Some(primary_cand) = self.pool.iter().find(|p| p.guid == cur.primary.guid)
+            && let Some((primary_years_ago, primary_fx, primary_fy, primary_fsrc)) = self
+                .pool
+                .iter()
+                .find(|p| p.guid == cur.primary.guid)
+                .map(|p| (p.years_ago, p.focal_x, p.focal_y, p.focal_source.clone()))
         {
-            let secondary_ok = match cur.secondary.as_mut() {
-                Some(sec) => {
-                    if let Some(sec_cand) = self.pool.iter().find(|p| p.guid == sec.guid) {
-                        sec.memory_badge = if self.on_this_day_priority {
-                            format_memory_badge(sec_cand.years_ago)
-                        } else {
-                            String::new()
-                        };
-                        true
+            let secondary_info = match cur.secondary.as_ref() {
+                Some(sec) => self
+                    .pool
+                    .iter()
+                    .find(|p| p.guid == sec.guid)
+                    .map(|p| Some((p.years_ago, p.focal_x, p.focal_y, p.focal_source.clone()))),
+                None => Some(None),
+            };
+            if let Some(sec_opt) = secondary_info {
+                if let (Some(sec), Some((sec_years_ago, sec_fx, sec_fy, sec_fsrc))) =
+                    (cur.secondary.as_mut(), sec_opt)
+                {
+                    sec.memory_badge = if self.on_this_day_priority {
+                        format_memory_badge(sec_years_ago)
                     } else {
-                        false
+                        String::new()
+                    };
+                    let sec_shifted = (sec.focal_x - sec_fx).abs() > 1e-3
+                        || (sec.focal_y - sec_fy).abs() > 1e-3;
+                    sec.focal_x = sec_fx;
+                    sec.focal_y = sec_fy;
+                    sec.focal_source = sec_fsrc;
+                    if sec_shifted {
+                        sec.motion = self.next_ken_burns_motion(sec.focal_x, sec.focal_y);
                     }
                 }
-                None => true,
-            };
-            if secondary_ok {
                 cur.primary.memory_badge = if self.on_this_day_priority {
-                    format_memory_badge(primary_cand.years_ago)
+                    format_memory_badge(primary_years_ago)
                 } else {
                     String::new()
                 };
+                let primary_shifted = (cur.primary.focal_x - primary_fx).abs() > 1e-3
+                    || (cur.primary.focal_y - primary_fy).abs() > 1e-3;
+                cur.primary.focal_x = primary_fx;
+                cur.primary.focal_y = primary_fy;
+                cur.primary.focal_source = primary_fsrc;
+                if primary_shifted {
+                    cur.primary.motion =
+                        self.next_ken_burns_motion(cur.primary.focal_x, cur.primary.focal_y);
+                }
                 self.history.push(cur);
                 self.history_index = Some(0);
             }
@@ -4108,13 +4145,18 @@ impl PhotoScheduler {
         best.and_then(|(pos, _, _, _)| self.queue.remove(pos))
     }
 
-    fn next_ken_burns_motion(&mut self, focal_x: f32, focal_y: f32) -> KenBurnsMotion {
+    fn compute_ken_burns_motion(
+        rng: &mut SplitMix64,
+        last_motion_preset: &mut Option<usize>,
+        focal_x: f32,
+        focal_y: f32,
+    ) -> KenBurnsMotion {
         const NUM_PRESETS: usize = 6;
-        let mut idx = self.rng.gen_range(NUM_PRESETS);
-        if Some(idx) == self.last_motion_preset {
-            idx = (idx + 1 + self.rng.gen_range(NUM_PRESETS - 1)) % NUM_PRESETS;
+        let mut idx = rng.gen_range(NUM_PRESETS);
+        if Some(idx) == *last_motion_preset {
+            idx = (idx + 1 + rng.gen_range(NUM_PRESETS - 1)) % NUM_PRESETS;
         }
-        self.last_motion_preset = Some(idx);
+        *last_motion_preset = Some(idx);
 
         let fx = focal_x.clamp(0.15, 0.85);
         let fy = focal_y.clamp(0.15, 0.85);
@@ -4177,6 +4219,15 @@ impl PhotoScheduler {
                 preset_index: 5,
             },
         }
+    }
+
+    fn next_ken_burns_motion(&mut self, focal_x: f32, focal_y: f32) -> KenBurnsMotion {
+        Self::compute_ken_burns_motion(
+            &mut self.rng,
+            &mut self.last_motion_preset,
+            focal_x,
+            focal_y,
+        )
     }
 
     fn to_slide_photo(&mut self, cand: &ScheduledPhotoCandidate) -> SlidePhoto {
@@ -4318,25 +4369,105 @@ impl PhotoScheduler {
         }
         for pres in &mut self.history {
             if pres.primary.album_id == album_id && pres.primary.guid == guid {
+                let shifted = (pres.primary.focal_x - focal_x).abs() > 1e-3
+                    || (pres.primary.focal_y - focal_y).abs() > 1e-3;
                 pres.primary.asset_path = asset_path.to_path_buf();
                 pres.primary.width = width;
                 pres.primary.height = height;
                 pres.primary.focal_x = focal_x;
                 pres.primary.focal_y = focal_y;
                 pres.primary.focal_source = focal_source.to_string();
+                if shifted {
+                    pres.primary.motion = Self::compute_ken_burns_motion(
+                        &mut self.rng,
+                        &mut self.last_motion_preset,
+                        focal_x,
+                        focal_y,
+                    );
+                }
             }
             if let Some(sec) = &mut pres.secondary
                 && sec.album_id == album_id
                 && sec.guid == guid
             {
+                let shifted = (sec.focal_x - focal_x).abs() > 1e-3
+                    || (sec.focal_y - focal_y).abs() > 1e-3;
                 sec.asset_path = asset_path.to_path_buf();
                 sec.width = width;
                 sec.height = height;
                 sec.focal_x = focal_x;
                 sec.focal_y = focal_y;
                 sec.focal_source = focal_source.to_string();
+                if shifted {
+                    sec.motion = Self::compute_ken_burns_motion(
+                        &mut self.rng,
+                        &mut self.last_motion_preset,
+                        focal_x,
+                        focal_y,
+                    );
+                }
             }
         }
+    }
+
+    /// Update focal coordinates and provenance in-place across the scheduler pool and all live
+    /// history slides (including `history[0]` / current presentation), recomputing Ken Burns
+    /// motion whenever a slide's focal point shifts by `> 1e-3`.
+    pub fn update_photo_focal(
+        &mut self,
+        album_id: &str,
+        guid: &str,
+        focal_x: f32,
+        focal_y: f32,
+        focal_source: &str,
+    ) -> bool {
+        let mut updated = false;
+        for cand in &mut self.pool {
+            if cand.album_id == album_id && cand.guid == guid {
+                cand.focal_x = focal_x;
+                cand.focal_y = focal_y;
+                cand.focal_source = focal_source.to_string();
+                updated = true;
+            }
+        }
+        for pres in &mut self.history {
+            if pres.primary.album_id == album_id && pres.primary.guid == guid {
+                let shifted = (pres.primary.focal_x - focal_x).abs() > 1e-3
+                    || (pres.primary.focal_y - focal_y).abs() > 1e-3;
+                pres.primary.focal_x = focal_x;
+                pres.primary.focal_y = focal_y;
+                pres.primary.focal_source = focal_source.to_string();
+                if shifted {
+                    pres.primary.motion = Self::compute_ken_burns_motion(
+                        &mut self.rng,
+                        &mut self.last_motion_preset,
+                        focal_x,
+                        focal_y,
+                    );
+                }
+                updated = true;
+            }
+            if let Some(sec) = &mut pres.secondary
+                && sec.album_id == album_id
+                && sec.guid == guid
+            {
+                let shifted = (sec.focal_x - focal_x).abs() > 1e-3
+                    || (sec.focal_y - focal_y).abs() > 1e-3;
+                sec.focal_x = focal_x;
+                sec.focal_y = focal_y;
+                sec.focal_source = focal_source.to_string();
+                if shifted {
+                    sec.motion = Self::compute_ken_burns_motion(
+                        &mut self.rng,
+                        &mut self.last_motion_preset,
+                        focal_x,
+                        focal_y,
+                    );
+                }
+                updated = true;
+            }
+        }
+        updated
     }
 
     pub fn replace_current_presentation(&mut self, pres: SlidePresentation) {
@@ -5916,6 +6047,88 @@ impl ScreensaverService {
         let next = paused.unwrap_or(!pb.paused);
         pb.paused = next;
         next
+    }
+
+    pub fn current_presentation(&self) -> Option<SlidePresentation> {
+        let pb = self.playback.lock().unwrap();
+        pb.scheduler.current_presentation().cloned()
+    }
+
+    /// Targeted metadata-only focal point update for already-indexed photos: updates SQLite
+    /// `photos` focal columns in a single transaction and refreshes the live in-memory
+    /// `PhotoScheduler` pool and history (including `history[0]` / current slide) without
+    /// scanning JPEGs on disk.
+    ///
+    /// Returns the number of sanitized updates that matched an existing SQLite row in `album_id`.
+    pub fn update_photo_focal_points(
+        &self,
+        album_id: &str,
+        updates: &[PhotoFocalUpdate],
+    ) -> Result<usize, ScreensaverError> {
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        let mut sanitized: Vec<(&str, f32, f32, String)> = Vec::with_capacity(updates.len());
+        for u in updates {
+            let guid = u.guid.trim();
+            if guid.is_empty() {
+                continue;
+            }
+            let (Some(fx), Some(fy)) = (
+                sanitize_focal_coord(u.focal_x),
+                sanitize_focal_coord(u.focal_y),
+            ) else {
+                continue;
+            };
+            let Some(src) = sanitize_focal_source(Some(&u.focal_source)) else {
+                continue;
+            };
+            sanitized.push((guid, fx, fy, src));
+        }
+        if sanitized.is_empty() {
+            return Ok(0);
+        }
+
+        let mut matched_rows = 0usize;
+        {
+            let mut db = self.db.lock().unwrap();
+            let tx = db
+                .transaction()
+                .map_err(|e| ScreensaverError::Storage(format!("begin focal update tx: {e}")))?;
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "UPDATE photos
+                         SET focal_x = ?1, focal_y = ?2, focal_source = ?3
+                         WHERE album_id = ?4 AND guid = ?5",
+                    )
+                    .map_err(|e| {
+                        ScreensaverError::Storage(format!("prepare focal update stmt: {e}"))
+                    })?;
+                for (guid, fx, fy, src) in &sanitized {
+                    let changed = stmt
+                        .execute(params![*fx, *fy, src.as_str(), album_id, *guid])
+                        .map_err(|e| {
+                            ScreensaverError::Storage(format!("update photo focal row: {e}"))
+                        })?;
+                    if changed > 0 {
+                        matched_rows += 1;
+                    }
+                }
+            }
+            tx.commit()
+                .map_err(|e| ScreensaverError::Storage(format!("commit focal update tx: {e}")))?;
+        }
+
+        if matched_rows > 0 {
+            let mut pb = self.playback.lock().unwrap();
+            for (guid, fx, fy, src) in &sanitized {
+                pb.scheduler
+                    .update_photo_focal(album_id, *guid, *fx, *fy, src.as_str());
+            }
+        }
+
+        Ok(matched_rows)
     }
 
     pub fn next_slide(&self, portrait_screen: bool, default_style: &str) -> Option<SlidePresentation> {
@@ -10122,5 +10335,218 @@ mod tests {
         assert!((reloaded.primary.focal_x - 0.19).abs() < 1e-4);
         assert!((reloaded.primary.focal_y - 0.14).abs() < 1e-4);
         assert_eq!(reloaded.primary.focal_source, FOCAL_SOURCE_VISION_FACE);
+    }
+
+    #[tokio::test]
+    async fn rebuild_and_targeted_focal_update_refresh_live_current_slide_and_history_zero() {
+        // Part A: PhotoScheduler::rebuild_with_options refreshes primary + secondary focal coords
+        // on preserved history[0] and recomputes Ken Burns motion only when shifted by > 1e-3.
+        let base_cands = vec![
+            ScheduledPhotoCandidate {
+                album_id: "alb-1".into(),
+                album_label: "Family".into(),
+                guid: "p1".into(),
+                caption: String::new(),
+                taken_at_epoch: 1_700_000_000,
+                width: 600,
+                height: 900,
+                focal_x: 0.5,
+                focal_y: 0.5,
+                focal_source: FOCAL_SOURCE_DEFAULT.into(),
+                asset_path: PathBuf::from("/tmp/p1.jpg"),
+                years_ago: None,
+                location_label: String::new(),
+                people: Vec::new(),
+            },
+            ScheduledPhotoCandidate {
+                album_id: "alb-1".into(),
+                album_label: "Family".into(),
+                guid: "p2".into(),
+                caption: String::new(),
+                taken_at_epoch: 1_700_000_010,
+                width: 600,
+                height: 900,
+                focal_x: 0.5,
+                focal_y: 0.5,
+                focal_source: FOCAL_SOURCE_DEFAULT.into(),
+                asset_path: PathBuf::from("/tmp/p2.jpg"),
+                years_ago: None,
+                location_label: String::new(),
+                people: Vec::new(),
+            },
+        ];
+
+        let mut sched = PhotoScheduler::with_seed(7);
+        let hidden = HashSet::new();
+        sched.rebuild_with_options(base_cands.clone(), &[], &hidden, "alternate", false, None);
+        let initial = sched
+            .next_presentation(false, "diptych")
+            .expect("diptych presentation");
+        let initial_sec = initial
+            .secondary
+            .as_ref()
+            .expect("two portrait candidates pair into a diptych");
+        let prim_guid = initial.primary.guid.clone();
+        let sec_guid = initial_sec.guid.clone();
+        let initial_prim_motion = initial.primary.motion.clone();
+        let initial_sec_motion = initial_sec.motion.clone();
+        assert_eq!(initial.primary.focal_source, FOCAL_SOURCE_DEFAULT);
+        assert!((initial.primary.focal_x - 0.5).abs() < 1e-4);
+        assert!((initial.primary.focal_y - 0.5).abs() < 1e-4);
+
+        let mut updated_cands = base_cands;
+        for c in &mut updated_cands {
+            if c.guid == prim_guid {
+                c.focal_x = 0.22;
+                c.focal_y = 0.16;
+                c.focal_source = FOCAL_SOURCE_VISION_FACE.into();
+            } else if c.guid == sec_guid {
+                c.focal_x = 0.81;
+                c.focal_y = 0.24;
+                c.focal_source = FOCAL_SOURCE_VISION_ATTENTION.into();
+            }
+        }
+        sched.rebuild_with_options(updated_cands.clone(), &[], &hidden, "alternate", false, None);
+
+        let cur = sched
+            .current_presentation()
+            .cloned()
+            .expect("rebuild preserves current slide at history[0]");
+        assert_eq!(cur.primary.guid, prim_guid);
+        assert!((cur.primary.focal_x - 0.22).abs() < 1e-4);
+        assert!((cur.primary.focal_y - 0.16).abs() < 1e-4);
+        assert_eq!(cur.primary.focal_source, FOCAL_SOURCE_VISION_FACE);
+        assert_ne!(cur.primary.motion, initial_prim_motion);
+
+        let cur_sec = cur.secondary.as_ref().expect("secondary preserved");
+        assert_eq!(cur_sec.guid, sec_guid);
+        assert!((cur_sec.focal_x - 0.81).abs() < 1e-4);
+        assert!((cur_sec.focal_y - 0.24).abs() < 1e-4);
+        assert_eq!(cur_sec.focal_source, FOCAL_SOURCE_VISION_ATTENTION);
+        assert_ne!(cur_sec.motion, initial_sec_motion);
+
+        let prev = sched
+            .prev_presentation()
+            .expect("prev_presentation returns updated history[0]");
+        assert!((prev.primary.focal_x - 0.22).abs() < 1e-4);
+        assert!((prev.primary.focal_y - 0.16).abs() < 1e-4);
+        assert_eq!(prev.primary.focal_source, FOCAL_SOURCE_VISION_FACE);
+        assert!((prev.secondary.as_ref().unwrap().focal_x - 0.81).abs() < 1e-4);
+
+        // Non-shifting rebuild (delta <= 1e-3) must preserve existing motion without churn.
+        let stable_prim_motion = cur.primary.motion.clone();
+        let stable_sec_motion = cur_sec.motion.clone();
+        sched.rebuild_with_options(updated_cands, &[], &hidden, "alternate", false, None);
+        let cur_stable = sched.current_presentation().unwrap();
+        assert_eq!(cur_stable.primary.motion, stable_prim_motion);
+        assert_eq!(cur_stable.secondary.as_ref().unwrap().motion, stable_sec_motion);
+
+        // Part B: Active ScreensaverService displaying a photo at (0.5, 0.5, "default") updates
+        // current_presentation() and prev_slide() / history[0] immediately without restart or
+        // rescanning JPEGs on disk.
+        let dir = tempfile::tempdir().unwrap();
+        let album_dir = dir.path().join("companion-photos").join("live-focal");
+        std::fs::create_dir_all(&album_dir).unwrap();
+        let fname = "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff.jpg";
+        std::fs::write(album_dir.join(fname), make_test_jpeg(640, 480, [48, 56, 70])).unwrap();
+
+        let cfg = ScreensaverConfig {
+            cache_budget_mib: 1,
+            sources: vec![ScreensaverSourceConfig::LocalFolder {
+                id: "companion_live-focal".into(),
+                label: "Live Focal".into(),
+                path: album_dir.clone(),
+                enabled: true,
+                priority: 10,
+            }],
+            ..Default::default()
+        };
+        let svc = ScreensaverService::new(
+            cfg,
+            &dir.path().join("state"),
+            &dir.path().join("cache"),
+            false,
+        )
+        .unwrap();
+        svc.sync_all().await.unwrap();
+
+        // Pin initial SQLite row to exact (0.5, 0.5, "default") before starting screensaver.
+        {
+            let db = svc.db.lock().unwrap();
+            db.execute(
+                "UPDATE photos SET focal_x = 0.5, focal_y = 0.5, focal_source = 'default'
+                 WHERE album_id = 'companion_live-focal'",
+                [],
+            )
+            .unwrap();
+        }
+        svc.rebuild_scheduler("alternate").unwrap();
+
+        let started = svc
+            .start(None, Some("classic"), false, "classic", "alternate")
+            .unwrap()
+            .expect("screensaver starts");
+        assert!((started.primary.focal_x - 0.5).abs() < 1e-4);
+        assert!((started.primary.focal_y - 0.5).abs() < 1e-4);
+        assert_eq!(started.primary.focal_source, FOCAL_SOURCE_DEFAULT);
+        let live_guid = started.primary.guid.clone();
+        let live_initial_motion = started.primary.motion.clone();
+
+        // Drop an untracked JPEG into the folder to verify targeted update never rescans disk.
+        std::fs::write(
+            album_dir.join("untracked_disk_sentinel.jpg"),
+            make_test_jpeg(320, 240, [90, 90, 90]),
+        )
+        .unwrap();
+
+        let matched = svc
+            .update_photo_focal_points(
+                "companion_live-focal",
+                &[PhotoFocalUpdate {
+                    guid: live_guid.clone(),
+                    focal_x: 0.24,
+                    focal_y: 0.17,
+                    focal_source: FOCAL_SOURCE_VISION_FACE.into(),
+                }],
+            )
+            .unwrap();
+        assert_eq!(matched, 1);
+
+        // Immediately reflected on live current_presentation() and prev_slide() without restart.
+        let cur_live = svc
+            .current_presentation()
+            .expect("active slide remains live");
+        assert_eq!(cur_live.primary.guid, live_guid);
+        assert!((cur_live.primary.focal_x - 0.24).abs() < 1e-4);
+        assert!((cur_live.primary.focal_y - 0.17).abs() < 1e-4);
+        assert_eq!(cur_live.primary.focal_source, FOCAL_SOURCE_VISION_FACE);
+        assert_ne!(cur_live.primary.motion, live_initial_motion);
+
+        let prev_live = svc
+            .prev_slide()
+            .expect("prev_slide returns updated history[0]");
+        assert_eq!(prev_live.primary.guid, live_guid);
+        assert!((prev_live.primary.focal_x - 0.24).abs() < 1e-4);
+        assert!((prev_live.primary.focal_y - 0.17).abs() < 1e-4);
+        assert_eq!(prev_live.primary.focal_source, FOCAL_SOURCE_VISION_FACE);
+
+        let status = svc.status_json(&crate::state::DeviceSettings::default());
+        assert_eq!(
+            status["photo_count"], 1,
+            "metadata-only focal update must not scan untracked JPEGs on disk"
+        );
+        assert_eq!(status["focal_coverage"]["vision_face"], 1);
+        assert_eq!(status["focal_coverage"]["default"], 0);
+        assert_eq!(
+            status["current_slide"]["primary"]["focal_source"],
+            FOCAL_SOURCE_VISION_FACE
+        );
+
+        // A subsequent scheduler rebuild preserves the updated focal coordinates from SQLite.
+        svc.rebuild_scheduler("alternate").unwrap();
+        let after_rebuild = svc.current_presentation().unwrap();
+        assert!((after_rebuild.primary.focal_x - 0.24).abs() < 1e-4);
+        assert!((after_rebuild.primary.focal_y - 0.17).abs() < 1e-4);
+        assert_eq!(after_rebuild.primary.focal_source, FOCAL_SOURCE_VISION_FACE);
     }
 }

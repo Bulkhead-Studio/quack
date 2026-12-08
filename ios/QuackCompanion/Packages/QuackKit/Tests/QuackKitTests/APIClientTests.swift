@@ -143,7 +143,27 @@ struct APIClientTests {
         #expect(info.version == "0.3.2")
         #expect(info.paired == false)
         #expect(info.capabilities.photos == true)
+        #expect(info.capabilities.photoFocal == false)
         #expect(info.capabilities.linkedUnits == true)
+
+        MockURLProtocol.setHandler { req in
+            let body = Data(#"""
+            {
+              "name": "Kitchen",
+              "version": "0.3.3",
+              "paired": true,
+              "capabilities": {
+                "photos": true,
+                "photo_focal": true,
+                "linked_units": true
+              }
+            }
+            """#.utf8)
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+            return (resp, body)
+        }
+        let modernInfo = try await client.fetchInfo(baseURL: baseURL)
+        #expect(modernInfo.capabilities.photoFocal == true)
     }
 
     @Test("fetchState attaches Authorization Bearer token and decodes full state")
@@ -880,6 +900,7 @@ struct APIClientTests {
                 return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!, body)
             case "/api/photos/focal":
                 #expect(req.httpMethod == "POST")
+                #expect(req.timeoutInterval == 30)
                 let body = Data(#"""
                 {
                   "ok": true,

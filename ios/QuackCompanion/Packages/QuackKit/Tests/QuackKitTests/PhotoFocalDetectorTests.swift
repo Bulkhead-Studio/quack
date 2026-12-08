@@ -148,6 +148,94 @@ struct PhotoFocalDetectorTests {
         #expect(directLeft.y < 0.38, "EXIF .left top subject must have focal_y < 0.38, got \(directLeft.y)")
     }
 
+    @Test("Asymmetric off-center subject preserves both X and Y across all rotated and mirrored EXIF orientations")
+    func asymmetricOffCenterSubjectAcrossAllExifOrientations() throws {
+        // Test two off-center targets on an upright portrait (320x480):
+        // - (0.22, 0.18) separates horiz/vert/180/90CW/90CCW/anti-transpose by >= 0.56
+        // - (0.80, 0.24) separates main-diagonal transpose by >= 0.56
+        // Together, every non-identity transform in D4 fails by over half the frame.
+        let targets: [(x: Double, y: Double, minX: Double, maxX: Double, minY: Double, maxY: Double)] = [
+            (0.22, 0.18, 0.0, 0.38, 0.0, 0.34),
+            (0.80, 0.24, 0.62, 1.0, 0.0, 0.40)
+        ]
+        let orientations: [(CGImagePropertyOrientation, String)] = [
+            (.right, "right (6)"),
+            (.left, "left (8)"),
+            (.down, "down (3)"),
+            (.upMirrored, "upMirrored (2)"),
+            (.leftMirrored, "leftMirrored (5)"),
+            (.rightMirrored, "rightMirrored (7)")
+        ]
+
+        for target in targets {
+            let uprightCG = try makeSyntheticSubjectImage(
+                width: 320,
+                height: 480,
+                subjectCenterX: target.x,
+                subjectCenterY: target.y,
+                radius: 44
+            )
+            let baseline = PhotoFocalDetector.detect(cgImage: uprightCG, orientation: .up)
+            #expect(baseline.source == .visionAttention || baseline.source == .visionFace)
+            #expect(
+                baseline.x >= target.minX && baseline.x <= target.maxX,
+                "baseline (\(target.x),\(target.y)) focal_x out of bounds: \(baseline.x)"
+            )
+            #expect(
+                baseline.y >= target.minY && baseline.y <= target.maxY,
+                "baseline (\(target.x),\(target.y)) focal_y out of bounds: \(baseline.y)"
+            )
+
+            for (orientation, label) in orientations {
+                let rawCG = try encodeRawBuffer(fromUpright: uprightCG, exifOrientation: orientation)
+
+                // 1. Direct Vision call with CGImagePropertyOrientation (used by PhotoKit backfill).
+                let direct = PhotoFocalDetector.detect(cgImage: rawCG, orientation: orientation)
+                #expect(
+                    direct.source == .visionAttention || direct.source == .visionFace,
+                    "\(label) target (\(target.x),\(target.y)): expected attention/face source, got \(direct.source)"
+                )
+                #expect(
+                    direct.x >= target.minX && direct.x <= target.maxX,
+                    "\(label) target (\(target.x),\(target.y)): direct focal_x out of bounds: \(direct.x)"
+                )
+                #expect(
+                    direct.y >= target.minY && direct.y <= target.maxY,
+                    "\(label) target (\(target.x),\(target.y)): direct focal_y out of bounds: \(direct.y)"
+                )
+                #expect(
+                    abs(direct.x - baseline.x) < 0.10,
+                    "\(label) target (\(target.x),\(target.y)): direct focal_x (\(direct.x)) drifted from baseline (\(baseline.x))"
+                )
+                #expect(
+                    abs(direct.y - baseline.y) < 0.10,
+                    "\(label) target (\(target.x),\(target.y)): direct focal_y (\(direct.y)) drifted from baseline (\(baseline.y))"
+                )
+
+                // 2. Single-pass ImageIO transform-bake + Vision analysis (used by upload path).
+                let jpeg = try encodeJPEG(rawCG, exifOrientation: orientation)
+                let source = try #require(CGImageSourceCreateWithData(jpeg as CFData, nil))
+                let analyzed = try #require(PhotoFocalDetector.downscaleAndAnalyze(source, maxLongEdgePixels: 640))
+                #expect(
+                    analyzed.focal.x >= target.minX && analyzed.focal.x <= target.maxX,
+                    "\(label) target (\(target.x),\(target.y)): downscaleAndAnalyze focal_x out of bounds: \(analyzed.focal.x)"
+                )
+                #expect(
+                    analyzed.focal.y >= target.minY && analyzed.focal.y <= target.maxY,
+                    "\(label) target (\(target.x),\(target.y)): downscaleAndAnalyze focal_y out of bounds: \(analyzed.focal.y)"
+                )
+                #expect(
+                    abs(analyzed.focal.x - direct.x) < 0.10,
+                    "\(label) target (\(target.x),\(target.y)): upload focal_x (\(analyzed.focal.x)) disagreed with direct (\(direct.x))"
+                )
+                #expect(
+                    abs(analyzed.focal.y - direct.y) < 0.10,
+                    "\(label) target (\(target.x),\(target.y)): upload focal_y (\(analyzed.focal.y)) disagreed with direct (\(direct.y))"
+                )
+            }
+        }
+    }
+
     @Test("Attention saliency CVPixelBuffer heatmap orientation matches Vision top-left mapping")
     func saliencyHeatmapOrientationMatchesRealVisionBuffer() throws {
         // Place a vivid salient patch at the TOP-LEFT (0.18, 0.18) vs BOTTOM-RIGHT (0.82, 0.82)
@@ -329,6 +417,80 @@ struct PhotoFocalDetectorTests {
         ctx.rotate(by: .pi)
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
         return try #require(ctx.makeImage())
+    }
+
+    private func encodeRawBuffer(
+        fromUpright upright: CGImage,
+        exifOrientation: CGImagePropertyOrientation
+    ) throws -> CGImage {
+        let upW = upright.width
+        let upH = upright.height
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
+
+        var srcPixels = [UInt8](repeating: 0, count: upW * upH * 4)
+        let srcCtx = try #require(CGContext(
+            data: &srcPixels,
+            width: upW,
+            height: upH,
+            bitsPerComponent: 8,
+            bytesPerRow: upW * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ))
+        srcCtx.draw(upright, in: CGRect(x: 0, y: 0, width: upW, height: upH))
+
+        let (rawW, rawH): (Int, Int)
+        switch exifOrientation {
+        case .left, .right, .leftMirrored, .rightMirrored:
+            (rawW, rawH) = (upH, upW)
+        default:
+            (rawW, rawH) = (upW, upH)
+        }
+
+        var dstPixels = [UInt8](repeating: 0, count: rawW * rawH * 4)
+        for y in 0..<rawH {
+            for x in 0..<rawW {
+                let (u, v): (Int, Int)
+                switch exifOrientation {
+                case .up:
+                    (u, v) = (x, y)
+                case .upMirrored:
+                    (u, v) = (upW - 1 - x, y)
+                case .down:
+                    (u, v) = (upW - 1 - x, upH - 1 - y)
+                case .downMirrored:
+                    (u, v) = (x, upH - 1 - y)
+                case .leftMirrored:
+                    (u, v) = (y, x)
+                case .right:
+                    (u, v) = (upW - 1 - y, x)
+                case .rightMirrored:
+                    (u, v) = (upW - 1 - y, upH - 1 - x)
+                case .left:
+                    (u, v) = (y, upH - 1 - x)
+                @unknown default:
+                    (u, v) = (x, y)
+                }
+                let srcIdx = (v * upW + u) * 4
+                let dstIdx = (y * rawW + x) * 4
+                dstPixels[dstIdx] = srcPixels[srcIdx]
+                dstPixels[dstIdx + 1] = srcPixels[srcIdx + 1]
+                dstPixels[dstIdx + 2] = srcPixels[srcIdx + 2]
+                dstPixels[dstIdx + 3] = srcPixels[srcIdx + 3]
+            }
+        }
+
+        let dstCtx = try #require(CGContext(
+            data: &dstPixels,
+            width: rawW,
+            height: rawH,
+            bitsPerComponent: 8,
+            bytesPerRow: rawW * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ))
+        return try #require(dstCtx.makeImage())
     }
 
     private func encodeJPEG(_ image: CGImage, exifOrientation: CGImagePropertyOrientation) throws -> Data {
