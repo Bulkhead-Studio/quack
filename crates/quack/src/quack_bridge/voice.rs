@@ -3366,6 +3366,23 @@ impl QuackApplianceController {
                                 && canonical_args["reason"]
                                     .as_str()
                                     .is_some_and(|s| s.eq_ignore_ascii_case("not_addressed"));
+                            if canonical_tool == "conversation.end"
+                                && !is_not_addressed
+                                && succeeded_domain_tool_in_turn
+                            {
+                                // A succeeded domain tool in this turn owns its spoken reply and
+                                // sound playback; defer `conversation_end(done)` until it completes
+                                // so trailing greetings like "Thanks, play a duck" never clip TTS.
+                                timer.mark_tool_call();
+                                defer_end_until_reply = true;
+                                send_response!(
+                                    &call_id,
+                                    &name,
+                                    deferred_not_addressed_response(),
+                                );
+                                settle_pending_not_addressed_if_ready!();
+                                continue;
+                            }
                             if is_not_addressed {
                                 timer.mark_tool_call();
                                 if succeeded_domain_tool_in_turn {

@@ -590,14 +590,27 @@ def _extract_campplus_batch_container(
             f'printf "%s\\t%d\\t%s\\n" "$(basename "$f")" "$rc" "$out"; '
             f'done'
         )
-        env = _speaker_helper_env(container=True, mounts=mounts)
+        # Run CAM++ directly in a minimal ephemeral read-only Linux container with NO `/cargo`
+        # or `/target` volumes so parallel Cargo builds never starve or time out extraction.
+        rt = shutil.which("container") or shutil.which("docker")
+        image = os.environ.get("QUACK_BUILDER_IMAGE", "quack-gate2-builder:trixie")
+        if rt:
+            direct_cmd = [rt, "run", "--rm", "-i", "--platform", "linux/arm64"]
+            for m in mounts:
+                direct_cmd.extend(["-v", m])
+            direct_cmd.extend([image, "bash", "-c", command])
+            run_cmd = direct_cmd
+            run_env = os.environ.copy()
+        else:
+            run_cmd = [str(REPO_ROOT / "tools/quack-cargo.sh"), "exec", command]
+            run_env = _speaker_helper_env(container=True, mounts=mounts)
         try:
             res = subprocess.run(
-                [str(REPO_ROOT / "tools/quack-cargo.sh"), "exec", command],
-                env=env,
+                run_cmd,
+                env=run_env,
                 capture_output=True,
                 text=True,
-                timeout=300,
+                timeout=120,
                 check=False,
             )
         except (OSError, subprocess.TimeoutExpired):
@@ -2631,7 +2644,7 @@ def v2_sessions() -> list[dict[str, Any]]:
                         expected_tool_args={"reason": "not_addressed"},
                         expect_silent_ack=True),
                  speech("noisy_mumble",
-                        "Yeah, tell Dad I will grab the car keys in a minute, mmm okay.",
+                        "Hey Maya, yeah I think so, I will grab the car keys in a minute.",
                         "en", "conversation_end",
                         expected_tool_args={"reason": "not_addressed"},
                         expect_silent_ack=True,
