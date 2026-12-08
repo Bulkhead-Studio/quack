@@ -3409,6 +3409,129 @@ mod voice_canvas_tests {
 
     #[cfg(feature = "qa")]
     #[test]
+    fn deferred_conversation_end_after_spoken_reply_suppresses_duplicate_tts() {
+        let dir = TestDir::new("deferred-end-after-reply");
+        let cfg = test_config(&dir.0);
+        let controller = QuackApplianceController::from_config_with_override(&cfg, None).unwrap();
+        controller.set_qa_close_on_terminal_turn(true);
+        let audio = audio::Audio::start(&cfg.audio_config(), Box::new(|_| {})).unwrap();
+        let player = audio.player();
+        player.set_silent_tap(true, 48_000 * 4);
+        player.clear_tap();
+
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(RecordingMockVoiceSession::new());
+        controller.inject_qa_voice(session.clone());
+        let _handle = controller
+            .start_live_voice_turn(player.clone(), core_tx, ui_tx, None)
+            .unwrap();
+
+        session.push(VoiceEvent::SessionReady);
+        session.push(VoiceEvent::ResumeToken("tok-dup-guard".into()));
+        session.push(VoiceEvent::InputTranscriptComplete(Some(
+            "What time is it?".into(),
+        )));
+        session.push(VoiceEvent::ToolCall {
+            call_id: "c-clock".into(),
+            name: "clock_now".into(),
+            arguments: json!({}),
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && session.tool_responses().is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(session.tool_responses().len(), 1, "clock_now should settle first");
+
+        // Model speaks the complete post-tool reply before emitting `conversation_end(done)`.
+        session.push(VoiceEvent::OutputTranscript("It is four twelve.".into()));
+        session.push(VoiceEvent::AudioPcm24k(synth_24k_pcm_bytes(200, 8_000)));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && player.tap_snapshot().nonzero_frames <= 1_000 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            player.tap_snapshot().nonzero_frames > 1_000,
+            "initial post-tool spoken reply must flush before conversation_end arrives"
+        );
+
+        session.push(VoiceEvent::ToolCall {
+            call_id: "c-end".into(),
+            name: "conversation_end".into(),
+            arguments: json!({ "reason": "done" }),
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && session.tool_responses().len() < 2 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let responses = session.tool_responses();
+        assert!(
+            responses.iter().any(|(id, name, out)| {
+                id == "c-end"
+                    && name == "conversation_end"
+                    && out["status"] == "deferred_until_reply_spoken"
+                    && out["conversation_ended"] == false
+                    && out["speak_answer_now"] == false
+            }),
+            "deferred conversation_end after an already-spoken reply must set speak_answer_now=false: {responses:?}"
+        );
+
+        // Even if the model ignores speak_answer_now=false and replays the caption/audio,
+        // the post-tool guard must drop the duplicate cleanly before TurnComplete closes the turn.
+        session.push(VoiceEvent::OutputTranscript("It is four twelve.".into()));
+        session.push(VoiceEvent::AudioPcm24k(synth_24k_pcm_bytes(200, 8_000)));
+        session.push(VoiceEvent::TurnComplete);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut done_ok = None;
+        while Instant::now() < deadline {
+            while let Ok(evt) = core_rx.try_recv() {
+                if let CoreEvent::QuackVoiceDone { ok, .. } = evt {
+                    done_ok = Some(ok);
+                }
+            }
+            if session.is_closed() && done_ok.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(session.is_closed(), "mic must close cleanly after TurnComplete");
+        assert_eq!(done_ok, Some(true));
+
+        use crate::core::DialogueUpdate;
+        let mut answers = Vec::new();
+        while let Ok(cmd) = ui_rx.try_recv() {
+            match cmd {
+                UiCommand::Dialogue {
+                    update: DialogueUpdate::Answer(text),
+                    ..
+                }
+                | UiCommand::Dialogue {
+                    update: DialogueUpdate::Complete { answer: text, .. },
+                    ..
+                } => answers.push(text),
+                _ => {}
+            }
+        }
+        assert!(
+            !answers.is_empty() && answers.iter().all(|text| text.matches("four twelve").count() <= 1),
+            "duplicate post-conversation_end caption must be suppressed: {answers:?}"
+        );
+        let traces = controller.runtime().ctx.traces.recent(5);
+        assert!(
+            traces.iter().any(|t| t.duplicate_leadin_suppressed),
+            "TurnTrace must record duplicate_leadin_suppressed=true: {traces:?}"
+        );
+        assert_eq!(
+            controller.runtime().ctx.sessions.resume_token().as_deref(),
+            Some("tok-dup-guard"),
+            "ResumeToken must be preserved after deferred close"
+        );
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
     fn inactive_canvas_misfire_without_conversation_end_closes_silently_without_audio() {
         let dir = TestDir::new("inactive-canvas-misfire");
         let cfg = test_config(&dir.0);

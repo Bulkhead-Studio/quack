@@ -389,13 +389,34 @@ struct PendingNotAddressedCall {
     started_ms: u64,
 }
 
-fn deferred_not_addressed_response() -> Value {
-    json!({
-        "status": "deferred_until_reply_spoken",
-        "conversation_ended": false,
-        "speak_answer_now": true,
-        "instruction": "Use the domain tool result to finish answering in the user's language. The device closes the microphone after playback."
-    })
+fn deferred_not_addressed_response(already_replied: bool) -> Value {
+    if already_replied {
+        json!({
+            "status": "deferred_until_reply_spoken",
+            "conversation_ended": false,
+            "speak_answer_now": false,
+            "instruction": "The reply is already spoken; emit no additional speech. The device closes the microphone after playback."
+        })
+    } else {
+        json!({
+            "status": "deferred_until_reply_spoken",
+            "conversation_ended": false,
+            "speak_answer_now": true,
+            "instruction": "Use the domain tool result to finish answering in the user's language. The device closes the microphone after playback."
+        })
+    }
+}
+
+fn domain_reply_already_spoken(
+    in_flight_tools_empty: bool,
+    audio_chunks_post_tool: u32,
+    audio_chunks_pre_tool: u32,
+    speaking_notified: bool,
+    has_active_sound: bool,
+) -> bool {
+    in_flight_tools_empty
+        && (audio_chunks_post_tool > 0
+            || (has_active_sound && (speaking_notified || audio_chunks_pre_tool > 0)))
 }
 
 /// Strip acoustic take labels, internal file paths, and unrequested breed/variant labels from
@@ -1983,11 +2004,21 @@ impl QuackApplianceController {
                             let pending = std::mem::take(&mut pending_not_addressed_calls);
                             if succeeded_domain_tool_in_turn {
                                 defer_end_until_reply = true;
+                                let already_replied = domain_reply_already_spoken(
+                                    in_flight_tools.is_empty(),
+                                    timer.trace.audio_chunks_post_tool,
+                                    timer.trace.audio_chunks_pre_tool,
+                                    speaking_notified,
+                                    pending_sound.is_some() || draining_sound.is_some(),
+                                );
+                                if already_replied {
+                                    suppress_post_tool_sound_audio = true;
+                                }
                                 for call in pending {
                                     send_response!(
                                         &call.call_id,
                                         &call.wire_name,
-                                        deferred_not_addressed_response(),
+                                        deferred_not_addressed_response(already_replied),
                                     );
                                 }
                                 replay_deferred_reply!();
@@ -2697,6 +2728,16 @@ impl QuackApplianceController {
                             let pending = std::mem::take(&mut pending_not_addressed_calls);
                             if succeeded_domain_tool_in_turn {
                                 defer_end_until_reply = true;
+                                let already_replied = domain_reply_already_spoken(
+                                    in_flight_tools.is_empty(),
+                                    timer.trace.audio_chunks_post_tool,
+                                    timer.trace.audio_chunks_pre_tool,
+                                    speaking_notified,
+                                    pending_sound.is_some() || draining_sound.is_some(),
+                                );
+                                if already_replied {
+                                    suppress_post_tool_sound_audio = true;
+                                }
                                 if !cancel_bg.load(Ordering::Acquire)
                                     && runtime.ctx.sessions.is_turn_current(turn_id)
                                 {
@@ -2704,7 +2745,7 @@ impl QuackApplianceController {
                                         send_response!(
                                                 &call.call_id,
                                                 &call.wire_name,
-                                                deferred_not_addressed_response(),
+                                                deferred_not_addressed_response(already_replied),
                                             );
                                     }
                                 }
@@ -3397,36 +3438,33 @@ impl QuackApplianceController {
                                 && canonical_args["reason"]
                                     .as_str()
                                     .is_some_and(|s| s.eq_ignore_ascii_case("not_addressed"));
-                            if canonical_tool == "conversation.end"
-                                && !is_not_addressed
-                                && succeeded_domain_tool_in_turn
-                            {
+                            if canonical_tool == "conversation.end" && succeeded_domain_tool_in_turn {
                                 // A succeeded domain tool in this turn owns its spoken reply and
-                                // sound playback; defer `conversation_end(done)` until it completes
-                                // so trailing greetings like "Thanks, play a duck" never clip TTS.
+                                // sound playback; defer `conversation_end` until it completes so
+                                // trailing greetings never clip TTS. If the reply already spoke,
+                                // tell the model to stay silent and suppress any duplicate replay.
                                 timer.mark_tool_call();
                                 defer_end_until_reply = true;
+                                let already_replied = domain_reply_already_spoken(
+                                    in_flight_tools.is_empty(),
+                                    timer.trace.audio_chunks_post_tool,
+                                    timer.trace.audio_chunks_pre_tool,
+                                    speaking_notified,
+                                    pending_sound.is_some() || draining_sound.is_some(),
+                                );
+                                if already_replied {
+                                    suppress_post_tool_sound_audio = true;
+                                }
                                 send_response!(
                                     &call_id,
                                     &name,
-                                    deferred_not_addressed_response(),
+                                    deferred_not_addressed_response(already_replied),
                                 );
                                 settle_pending_not_addressed_if_ready!();
                                 continue;
                             }
                             if is_not_addressed {
                                 timer.mark_tool_call();
-                                if succeeded_domain_tool_in_turn {
-                                    // A succeeded domain tool in this turn owns its reply.
-                                    defer_end_until_reply = true;
-                                    send_response!(
-                                            &call_id,
-                                            &name,
-                                            deferred_not_addressed_response(),
-                                        );
-                                    settle_pending_not_addressed_if_ready!();
-                                    continue;
-                                }
                                 let mut check_ids: Vec<&str> = pending_not_addressed_calls
                                     .iter()
                                     .map(|c| c.call_id.as_str())
