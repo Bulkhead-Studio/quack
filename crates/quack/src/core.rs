@@ -132,7 +132,7 @@ pub enum AlarmToolResp {
 
 pub enum CoreEvent {
     WakeWord(wakeword::Detection),
-    /// Multi-engine wake detection (`microWakeWord v2` or `Rustpotter` + optional language hint).
+    /// Multi-engine wake detection (`WhisperWake` / `ZIPA` / `microWakeWord` + optional language hint).
     QuackWakeDetected(wakeword::WakeDetection),
     /// The stop word ("basta", "stop"), while the character thinks, speaks, rings, or media plays.
     StopWord(wakeword::Detection),
@@ -405,7 +405,7 @@ pub struct MicControl {
     sensitivity_level: AtomicU8,
     /// Pending live microWakeWord model hot-swap (manifest path + detector config).
     wake_model: std::sync::Mutex<Option<(PathBuf, wakeword::DetectorConfig)>>,
-    /// Pending live multi-slot wake-word swap (1..=4 microWakeWord + Rustpotter slots).
+    /// Pending live multi-slot wake-word swap (1..=4 active wake-word slots).
     wake_slots:
         std::sync::Mutex<Option<(Vec<wakeword::WakeSlotSpec>, wakeword::WakeSensitivityLevel)>>,
     /// Optional `"Snooze"` quick-phrase manager handed off to the wake thread.
@@ -972,9 +972,13 @@ pub const DEFAULT_IDLE_RETURN_TO_HOME_SECS: u64 = 45;
 /// Secondary inactivity period on `home` (with NO active media playing) before transitioning
 /// `home` -> `full_screen_clock` (waking back on presence, touch, or voice).
 pub const DEFAULT_HOME_TO_FULL_SCREEN_CLOCK_SECS: u64 = 90;
-/// Maximum confirmed listening PCM frames (`250 × 20 ms = 5.0 s`) retained for transparent
-/// wedged resumed-session recovery replay.
-const WEDGED_RETRY_AUDIO_MAX_FRAMES: usize = 250;
+/// Maximum confirmed listening PCM frames (`120 × 20 ms = 2.4 s`) retained for bounded,
+/// zero-drop wedged resumed-session recovery replay (strictly fits within half of
+/// `LIVE_VOICE_PCM_CHANNEL_CAPACITY`).
+const WEDGED_RETRY_AUDIO_MAX_FRAMES: usize = 120;
+/// Window after a wake trigger during which an immediate user `Stop` before any turn completes
+/// counts as a false-wake rejection for `WhisperWake` adaptation.
+const IMMEDIATE_STOP_REJECT_WINDOW: Duration = Duration::from_secs(4);
 
 /// Actively playing media view that should regain focus when a transient overlay or voice
 /// interaction subsides.
@@ -1275,6 +1279,8 @@ pub struct Core {
     last_wake_language_hint: Option<String>,
     /// Bounded single-retry guard preventing infinite reconnect loops on wedged resumed sessions.
     wedged_resume_retried: bool,
+    /// Bounded single-retry guard preventing infinite reconnect loops on repeated mid-turn PCM24k dropouts.
+    pcm24k_dropout_retried: bool,
     /// Confirmed listening PCM buffered during the current listening turn so a wedged resumed
     /// session can transparently reconnect fresh and replay the user's speech.
     wedged_retry_audio: VecDeque<CaptureFrame>,
@@ -1284,6 +1290,12 @@ pub struct Core {
     idle_state_hook: Option<Arc<dyn Fn(&CoreState, &IdleTransition) + Send + Sync>>,
     /// Phrase ID of the active `WhisperWake`-triggered voice turn awaiting confirmation feedback.
     active_wake_phrase_id: Option<String>,
+    /// Timestamp when the active wake-triggered session started (for `< 4 s` immediate Stop rejection).
+    active_wake_started_at: Option<Instant>,
+    /// Most recent wake-word detection metadata stamped onto session `TurnTrace`s.
+    last_wake_detection: Option<wakeword::WakeDetection>,
+    /// Most recent wake trigger mode (`"wake"`, `"stream"`, `"talk"`).
+    last_wake_mode: Option<&'static str>,
     /// Single-owner duplex turn & media state machine (replaces split follow-up / mic / sound flags).
     duplex: DuplexTurnController,
     /// Streaming pure-Rust neural VAD (`earshot`) for post-AEC3 Speaking barge-in, wake dead-air
@@ -1550,10 +1562,14 @@ impl Core {
             quack_voice: None,
             last_wake_language_hint: None,
             wedged_resume_retried: false,
+            pcm24k_dropout_retried: false,
             wedged_retry_audio: VecDeque::with_capacity(WEDGED_RETRY_AUDIO_MAX_FRAMES),
             idle_sm: IdleReturnStateMachine::default(),
             idle_state_hook: None,
             active_wake_phrase_id: None,
+            active_wake_started_at: None,
+            last_wake_detection: None,
+            last_wake_mode: None,
             duplex: DuplexTurnController::default(),
             vad: audio::NeuralVad::new(audio::VadConfig::for_speaking_barge_in()),
             speaking_barge_in_preroll: VecDeque::with_capacity(50),
@@ -1910,6 +1926,7 @@ impl Core {
             }
             CoreEvent::QuackVoiceResumeListening => {
                 if self.quack_voice.is_some() && !self.duplex.is_media_playing() {
+                    self.pcm24k_dropout_retried = false;
                     self.mic_pause_started_at = None;
                     self.resume_quack_listening(false);
                 }
@@ -1982,43 +1999,58 @@ impl Core {
                         .quack_voice
                         .as_ref()
                         .is_some_and(crate::quack_bridge::LiveVoiceTurnHandle::wedged_resume_detected);
+                    let pcm24k_dropout_detected = self.quack_voice.as_ref().is_some_and(
+                        crate::quack_bridge::LiveVoiceTurnHandle::pcm24k_zero_dropout_detected,
+                    );
+                    let can_recover_wedged = wedged_detected && !self.wedged_resume_retried;
+                    let can_recover_dropout =
+                        pcm24k_dropout_detected && !self.pcm24k_dropout_retried;
                     if !ok
-                        && wedged_detected
-                        && !self.wedged_resume_retried
+                        && (can_recover_wedged || can_recover_dropout)
                         && self.phase.in_conversation()
                         && self.quack.has_voice_api_key()
                     {
+                        if can_recover_dropout {
+                            self.pcm24k_dropout_retried = true;
+                            self.wedged_retry_audio.clear();
+                            self.quack_voice = None;
+                            self.quack.runtime().ctx.clear_resume_token();
+                            log::info!(
+                                event = "quack_voice_pcm24k_dropout_recovering",
+                                turn_id = turn_id;
+                                "Recovering cleanly from mid-turn PCM24k digital-zero dropout on fresh session"
+                            );
+                        }
                         self.recover_wedged_resumed_session();
                         return;
                     }
-                    let outcome = self
-                        .quack_voice
-                        .as_ref()
-                        .map_or(0, crate::quack_bridge::LiveVoiceTurnHandle::wake_outcome);
-                    if let Some(phrase_id) = self.active_wake_phrase_id.take() {
-                        match outcome {
-                            1 => self
-                                .d
-                                .mic
-                                .push_wake_feedback(wakeword::WakeFeedback::Confirmed { phrase_id }),
-                            2 => self.d.mic.push_wake_feedback(
-                                wakeword::WakeFeedback::RejectedFalseWake { phrase_id },
-                            ),
-                            _ => {}
-                        }
-                    }
-                    self.quack_voice = None;
+                    let done_handle = self.quack_voice.take();
+                    self.emit_wake_feedback_for_session(
+                        done_handle.as_ref(),
+                        false,
+                        false,
+                        false,
+                        Instant::now(),
+                    );
                     self.mic_pause_started_at = None;
                     self.duplex.on_voice_done();
                     self.vad.reset();
                     self.mic_idle();
                     self.d.mic.request_reset();
                     self.wave.clear();
-                    if !ok {
+                    if !ok && !pcm24k_dropout_detected {
                         log::warn!(event = "quack_voice_error"; "Direct voice session failed");
                         self.cue("error");
                         self.set_phase(Phase::Error);
                     } else {
+                        if pcm24k_dropout_detected {
+                            self.quack.runtime().ctx.clear_resume_token();
+                            log::warn!(
+                                event = "quack_voice_pcm24k_dropout_settled_idle",
+                                turn_id = turn_id;
+                                "Settling calmly to idle after PCM24k dropout (no Phase::Error crash)"
+                            );
+                        }
                         self.go_idle();
                     }
                 }
@@ -2147,12 +2179,85 @@ impl Core {
         }
     }
 
+    fn emit_wake_feedback_for_session(
+        &mut self,
+        handle: Option<&crate::quack_bridge::LiveVoiceTurnHandle>,
+        dead_air_retract: bool,
+        explicit_false_wake: bool,
+        stopped_by_user: bool,
+        now: Instant,
+    ) {
+        let Some(phrase_id) = self.active_wake_phrase_id.take() else {
+            self.active_wake_started_at = None;
+            return;
+        };
+        let wake_started = self.active_wake_started_at.take();
+        let completed_turns = handle.map_or(
+            0,
+            crate::quack_bridge::LiveVoiceTurnHandle::completed_confirmed_turns,
+        );
+        let outcome = handle.map_or(0, crate::quack_bridge::LiveVoiceTurnHandle::wake_outcome);
+        if explicit_false_wake {
+            if let Some(h) = handle {
+                h.mark_wake_rejected_fp();
+            }
+            self.d
+                .mic
+                .push_wake_feedback(wakeword::WakeFeedback::RejectedFalseWake { phrase_id });
+            return;
+        }
+        if completed_turns > 0 {
+            // Once a multi-turn session completes at least one confirmed addressed turn, never
+            // emit `RejectedFalseWake` when a later follow-up ends as `not_addressed` or idle.
+            self.d
+                .mic
+                .push_wake_feedback(wakeword::WakeFeedback::Confirmed { phrase_id });
+            return;
+        }
+        if dead_air_retract {
+            if let Some(h) = handle {
+                h.mark_wake_dead_air();
+            }
+            self.d
+                .mic
+                .push_wake_feedback(wakeword::WakeFeedback::RejectedFalseWake { phrase_id });
+            return;
+        }
+        if stopped_by_user
+            && wake_started
+                .is_some_and(|t| now.saturating_duration_since(t) < IMMEDIATE_STOP_REJECT_WINDOW)
+        {
+            if let Some(h) = handle {
+                h.mark_wake_stopped();
+            }
+            self.d
+                .mic
+                .push_wake_feedback(wakeword::WakeFeedback::RejectedFalseWake { phrase_id });
+            return;
+        }
+        match outcome {
+            1 => self
+                .d
+                .mic
+                .push_wake_feedback(wakeword::WakeFeedback::Confirmed { phrase_id }),
+            2 => self
+                .d
+                .mic
+                .push_wake_feedback(wakeword::WakeFeedback::RejectedFalseWake { phrase_id }),
+            _ => {}
+        }
+    }
+
     /// Back to waiting for the wake word.
     fn go_idle(&mut self) {
         self.mic_pause_started_at = None;
         self.thinking_started_at = None;
         self.wedged_resume_retried = false;
+        self.pcm24k_dropout_retried = false;
         self.wedged_retry_audio.clear();
+        self.active_wake_started_at = None;
+        self.last_wake_detection = None;
+        self.last_wake_mode = None;
         self.mic_idle();
         self.d.mic.request_reset();
         self.vad.reset();
@@ -2182,22 +2287,22 @@ impl Core {
         self.quack.runtime().ctx.clear_resume_token();
         let replay: Vec<CaptureFrame> = self.wedged_retry_audio.drain(..).collect();
         let wake_hint = self.last_wake_language_hint.clone();
-        match self.quack.start_live_voice_turn(
+        match self.quack.start_live_voice_turn_with_wake(
             self.d.player.clone(),
             self.core_tx.clone(),
             self.d.ui.clone(),
             wake_hint,
+            self.last_wake_detection.clone(),
+            self.last_wake_mode,
         ) {
             Ok(handle) => {
-                for frame in &replay {
-                    handle.push_capture_frame(frame, true);
-                }
+                let replayed = handle.push_recovery_replay(&replay);
                 self.quack_voice = Some(handle);
                 self.mic_pause_started_at = None;
                 self.duplex.start_listening_for(Instant::now(), false);
                 self.reset_vad_for_listening();
                 self.listening_gate.reset();
-                if !replay.is_empty() {
+                if replayed > 0 {
                     let _ = self.listening_gate.mark_speech_seen();
                 }
                 self.followup_preroll.clear();
@@ -2206,9 +2311,9 @@ impl Core {
                 self.set_phase(Phase::Listening);
                 log::info!(
                     event = "quack_voice_resumed_session_recovered",
-                    replayed_frames = replay.len() as u64;
+                    replayed_frames = replayed as u64;
                     "Transparently recovered wedged resumed Gemini Live session on fresh connection (replayed {} frames)",
-                    replay.len()
+                    replayed
                 );
             }
             Err(err) => {
@@ -2481,8 +2586,17 @@ impl Core {
         // Start a fresh conversation history session on every distinct wake-word or Talk
         // activation instead of coalescing separate wakes within 10 minutes.
         crate::history::notify_wake_activation();
+        if trigger != VoiceTrigger::Wake {
+            self.active_wake_phrase_id = None;
+            self.active_wake_started_at = None;
+            self.last_wake_detection = None;
+            self.last_wake_mode = Some(trigger.name());
+        } else if self.last_wake_mode.is_none() {
+            self.last_wake_mode = Some("wake");
+        }
         self.last_wake_language_hint = wake_language_hint.clone();
         self.wedged_resume_retried = false;
+        self.pcm24k_dropout_retried = false;
         self.wedged_retry_audio.clear();
         if let Some(sid) = self.duplex.active_sound() {
             self.d.player.stop(sid);
@@ -2495,11 +2609,13 @@ impl Core {
         if self.should_play_wake_chime(trigger) {
             self.cue("wake");
         }
-        match self.quack.start_live_voice_turn(
+        match self.quack.start_live_voice_turn_with_wake(
             self.d.player.clone(),
             self.core_tx.clone(),
             self.d.ui.clone(),
             wake_language_hint.clone(),
+            self.last_wake_detection.clone(),
+            self.last_wake_mode,
         ) {
             Ok(handle) => {
                 self.quack_voice = Some(handle);
@@ -2632,7 +2748,8 @@ impl Core {
             self.mic_pause_started_at = None;
             self.vad.reset();
             self.listening_gate.reset();
-            if self.quack_voice.is_some() {
+            if let Some(handle) = self.quack_voice.as_ref() {
+                handle.mark_stop_phrase_barge_in();
                 self.set_mic_stream();
                 self.wave.clear();
                 self.set_phase(Phase::Listening);
@@ -2796,12 +2913,18 @@ impl Core {
             Phase::Home | Phase::Offline | Phase::Error => {
                 self.active_wake_phrase_id = (d.engine == wakeword::WakeEngineKind::WhisperWake)
                     .then(|| d.id.clone());
+                self.active_wake_started_at = Some(Instant::now());
+                self.last_wake_detection = Some(d.clone());
+                self.last_wake_mode = Some("wake");
                 self.start_conversation(VoiceTrigger::Wake, wake_language_hint);
             }
             Phase::Ringing => {
                 self.stop_bell();
                 self.active_wake_phrase_id = (d.engine == wakeword::WakeEngineKind::WhisperWake)
                     .then(|| d.id.clone());
+                self.active_wake_started_at = Some(Instant::now());
+                self.last_wake_detection = Some(d.clone());
+                self.last_wake_mode = Some("wake");
                 self.start_conversation(VoiceTrigger::Wake, wake_language_hint);
             }
             Phase::Listening => {
@@ -2825,6 +2948,11 @@ impl Core {
                         self.cue("wake");
                     }
                 } else {
+                    self.active_wake_phrase_id = (d.engine == wakeword::WakeEngineKind::WhisperWake)
+                        .then(|| d.id.clone());
+                    self.active_wake_started_at = Some(Instant::now());
+                    self.last_wake_detection = Some(d.clone());
+                    self.last_wake_mode = Some("stream");
                     self.start_conversation(VoiceTrigger::Wake, wake_language_hint);
                 }
             }
@@ -3032,9 +3160,10 @@ impl Core {
             }
         } else if unconfirmed_followup {
             // Buffer post-tail-mute follow-up frames locally in a ~448 ms ring until neural VAD
-            // confirms >= 260 ms of sustained speech. Blocks <250 ms baby grunts/clinks from
-            // triggering Gemini turns while flushing real speech cleanly with pre-onset headroom.
-            if !wake_preroll {
+            // confirms >= 260 ms of sustained speech. Blocks <250 ms baby grunts/clinks and
+            // lingering TTS speaker tail (`voice_audible`) from triggering Gemini turns while
+            // flushing real speech cleanly with pre-onset headroom.
+            if !wake_preroll && !voice_audible {
                 if self.followup_preroll.len() >= FOLLOWUP_PREROLL_FRAMES {
                     self.followup_preroll.pop_front();
                 }
@@ -3075,6 +3204,13 @@ impl Core {
                     self.vad.feed(&f.samples)
                 };
                 let _ = self.duplex.on_vad_frame(now, update, self.cfg.aec_enabled);
+                if self.vad.last_chunk_voiced()
+                    && let Some(handle) = self.quack_voice.as_ref()
+                {
+                    handle.record_mic_snr_db(
+                        (f.level.rms_dbfs - self.vad.noise_floor_dbfs()).max(0.0),
+                    );
+                }
                 let gate_out = self.listening_gate.process(&f, update);
                 match gate_out {
                     ListeningGateOutput::Raw => {
@@ -3363,7 +3499,7 @@ impl Core {
             UiEvent::Stop => self.on_stop(),
             UiEvent::FalseWake => {
                 log::info!(event = "false_wake", via = "button"; "false alarm reported");
-                self.on_stop();
+                self.on_stop_at(Instant::now(), true);
             }
             UiEvent::MessageOk(_) => {
                 if !self.ringing.is_empty() {
@@ -3550,12 +3686,20 @@ impl Core {
     /// Quietly end an idle Quack follow-up session while preserving `ResumeToken` for context
     /// continuity on the next wake unless the live session wedged after confirmed speech.
     fn finish_quack_idle(&mut self) {
-        self.finish_quack_idle_with_speech_seen(false);
+        self.finish_quack_idle_with_options(false, false, Instant::now());
     }
 
-    fn finish_quack_idle_with_speech_seen(&mut self, speech_seen: bool) {
+    fn finish_quack_idle_with_options(
+        &mut self,
+        speech_seen: bool,
+        dead_air_retract: bool,
+        now: Instant,
+    ) {
         if let Some(handle) = self.quack_voice.take() {
+            self.emit_wake_feedback_for_session(Some(&handle), dead_air_retract, false, false, now);
             handle.finish_idle_with_speech_seen(&self.quack, speech_seen);
+        } else if dead_air_retract {
+            self.emit_wake_feedback_for_session(None, true, false, false, now);
         }
         if let Some(sid) = self.duplex.active_sound() {
             self.d.player.stop(sid);
@@ -3571,6 +3715,10 @@ impl Core {
     }
 
     fn on_stop(&mut self) {
+        self.on_stop_at(Instant::now(), false);
+    }
+
+    fn on_stop_at(&mut self, now: Instant, explicit_false_wake: bool) {
         log::info!(event = "stop", phase = self.phase.name(); "Stop pressed in {}", self.phase.name());
         self.quack.clear_voice_tool_pill();
         if let Some(sid) = self.duplex.active_sound() {
@@ -3585,10 +3733,18 @@ impl Core {
         self.followup_preroll.clear();
         self.sync_mic_guards();
         if let Some(handle) = self.quack_voice.take() {
+            self.emit_wake_feedback_for_session(
+                Some(&handle),
+                false,
+                explicit_false_wake,
+                true,
+                now,
+            );
             handle.cancel(&self.quack);
             self.go_idle();
             return;
         }
+        self.emit_wake_feedback_for_session(None, false, explicit_false_wake, true, now);
         match self.phase {
             Phase::Ringing => self.stop_bell(),
             Phase::Listening | Phase::Thinking | Phase::Speaking | Phase::Error => {
@@ -4161,6 +4317,18 @@ impl Core {
         self.tick();
     }
 
+    /// Virtual-clock timer tick for fast deterministic QA & regression tests.
+    #[cfg(feature = "qa")]
+    pub fn tick_timers_at(&mut self, now: Instant) {
+        self.tick_at(now);
+    }
+
+    /// Read-only access to the active live voice handle for deterministic QA verification.
+    #[cfg(feature = "qa")]
+    pub fn quack_voice_handle(&self) -> Option<&crate::quack_bridge::LiveVoiceTurnHandle> {
+        self.quack_voice.as_ref()
+    }
+
     /// Epoch of the currently active `DuplexState::Speaking`, or `None` when not speaking.
     pub fn duplex_speaking_epoch(&self) -> Option<u64> {
         self.duplex.speaking_epoch()
@@ -4172,7 +4340,10 @@ impl Core {
     }
 
     fn tick(&mut self) {
-        let now = Instant::now();
+        self.tick_at(Instant::now());
+    }
+
+    fn tick_at(&mut self, now: Instant) {
         self.ring_due();
         self.refresh_rows(false);
         self.refresh_external_media_grace();
@@ -4285,17 +4456,22 @@ impl Core {
             self.set_phase(synced_phase);
         }
         if self.phase == Phase::Listening && self.duplex.is_listen_expired(now) {
+            let mut dead_air_retract = false;
             let speech_seen_without_reply = if self.duplex.is_wake_no_speech_expired(now) {
                 log::info!(
                     event = "quack_wake_no_speech_retract";
                     "Quack wake retracted quietly after dead-air timeout (no speech detected)"
                 );
+                dead_air_retract = true;
                 false
             } else if self.duplex.is_barge_in_no_speech_expired(now) {
                 log::info!(
                     event = "quack_barge_in_no_speech_retract";
                     "Quack barge-in retracted quietly after false-interruption timeout (no speech detected)"
                 );
+                if let Some(handle) = self.quack_voice.as_ref() {
+                    handle.mark_local_barge_in_retracted();
+                }
                 false
             } else {
                 log::info!(
@@ -4307,15 +4483,18 @@ impl Core {
             };
             let should_auto_recover = speech_seen_without_reply
                 && !self.wedged_resume_retried
-                && self
-                    .quack_voice
-                    .as_ref()
-                    .is_some_and(crate::quack_bridge::LiveVoiceTurnHandle::was_resumed)
+                && self.quack_voice.as_ref().is_some_and(|handle| {
+                    handle.was_resumed() && handle.has_wedged_resume_evidence()
+                })
                 && self.quack.has_voice_api_key();
             if should_auto_recover {
                 self.recover_wedged_resumed_session();
             } else {
-                self.finish_quack_idle_with_speech_seen(speech_seen_without_reply);
+                self.finish_quack_idle_with_options(
+                    speech_seen_without_reply,
+                    dead_air_retract,
+                    now,
+                );
             }
         }
         let _ = self.step_idle_state_at(now);
@@ -9342,21 +9521,30 @@ mod tests {
             core_tx,
         );
 
-        // Start a resumed voice session, feed confirmed speech, and force listen expiry with 0 server events.
+        // Start a resumed voice session, feed confirmed speech + provider InputTranscript with
+        // zero model output, and force listen expiry to prove wedged recovery triggers cleanly.
         let wedged_voice = Arc::new(crate::quack_qa::ScriptedVoice::default());
+        wedged_voice.push(quack_agent::voice::VoiceEvent::SessionReady);
+        wedged_voice.push(quack_agent::voice::VoiceEvent::InputTranscript(
+            "what time is it".into(),
+        ));
         quack.inject_qa_voice(wedged_voice);
         core.handle(CoreEvent::Ui(UiEvent::Talk));
         assert_eq!(core.phase, Phase::Listening);
         let first_turn_id = core.quack_voice.as_ref().unwrap().turn_id();
 
-        // Wait briefly for the spawned voice task to mark `was_resumed`.
+        // Wait briefly for the spawned voice task to mark `was_resumed` + `has_wedged_resume_evidence`.
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline
-            && !core.quack_voice.as_ref().unwrap().was_resumed()
+            && !core
+                .quack_voice
+                .as_ref()
+                .is_some_and(|h| h.was_resumed() && h.has_wedged_resume_evidence())
         {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(core.quack_voice.as_ref().unwrap().was_resumed());
+        assert!(core.quack_voice.as_ref().unwrap().has_wedged_resume_evidence());
 
         // Inject fresh replacement transport for transparent recovery.
         let recovered_voice = Arc::new(crate::quack_qa::ScriptedVoice::default());
@@ -9385,6 +9573,11 @@ mod tests {
         );
         let recovered_turn_id = core.quack_voice.as_ref().unwrap().turn_id();
         assert_ne!(recovered_turn_id, first_turn_id);
+        assert_eq!(
+            core.quack_voice.as_ref().unwrap().dropped_pcm_frames(),
+            0,
+            "bounded recovery replay must drop zero PCM frames"
+        );
 
         // Live voice phase sync: if phase ever drifts out of conversation while `quack_voice.is_some()`,
         // tick() resyncs it so the voice bar is never invisible while a session is live.
@@ -9392,6 +9585,107 @@ mod tests {
         core.tick();
         assert_eq!(core.phase, Phase::Listening);
         assert!(core.state_snapshot().voice_session_live);
+
+        core.handle(CoreEvent::Ui(UiEvent::Stop));
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn pcm24k_zero_dropout_recovers_cleanly_in_core_without_phase_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.paths.state_dir = dir.path().display().to_string();
+        let runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
+            &config,
+            Some(runtime),
+        )
+        .unwrap();
+        quack
+            .runtime()
+            .ctx
+            .sessions
+            .set_resume_token("stale-pcm24k-dropout-token");
+
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui, _commands) = std::sync::mpsc::channel();
+        let mut core = Core::new(
+            CoreConfig {
+                aec_enabled: true,
+                ..Default::default()
+            },
+            Deps {
+                player: audio::Player::headless(48_000),
+                ui,
+                mic: Arc::new(MicControl::default()),
+                audio: None,
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: None,
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            Arc::clone(&quack),
+            core_tx,
+        );
+
+        let dropout_voice = Arc::new(crate::quack_qa::ScriptedVoice::default());
+        dropout_voice.push(quack_agent::voice::VoiceEvent::SessionReady);
+        dropout_voice.push(quack_agent::voice::VoiceEvent::OutputTranscript(
+            "Counting...".into(),
+        ));
+        dropout_voice.push(quack_agent::voice::VoiceEvent::AudioPcm24k(vec![42u8; 4_800]));
+        dropout_voice.push(quack_agent::voice::VoiceEvent::AudioPcm24k(vec![0u8; 72_400]));
+        quack.inject_qa_voice(dropout_voice);
+
+        core.handle(CoreEvent::Ui(UiEvent::Talk));
+        assert_eq!(core.phase, Phase::Listening);
+        let first_turn_id = core.quack_voice.as_ref().unwrap().turn_id();
+
+        // Queue a fresh replacement session for clean recovery before pumping QuackVoiceDone.
+        let fresh_voice = Arc::new(crate::quack_qa::ScriptedVoice::default());
+        fresh_voice.push(quack_agent::voice::VoiceEvent::SessionReady);
+        quack.inject_qa_voice(fresh_voice);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_done = false;
+        while Instant::now() < deadline && !saw_done {
+            while let Ok(ev) = core_rx.try_recv() {
+                if matches!(ev, CoreEvent::QuackVoiceDone { .. }) {
+                    saw_done = true;
+                }
+                core.handle(ev);
+            }
+            if !saw_done {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(saw_done, "dropout voice task must emit QuackVoiceDone");
+        assert_eq!(
+            core.phase,
+            Phase::Listening,
+            "Core must recover cleanly to Listening after mid-turn pcm24k_zero_dropout"
+        );
+        assert!(
+            !core.summary.phases.contains(&Phase::Error),
+            "pcm24k_zero_dropout recovery must never crash into Phase::Error"
+        );
+        assert!(
+            !core.summary.cues.iter().any(|c| c == "error"),
+            "pcm24k_zero_dropout recovery must not play error cue"
+        );
+        assert!(quack.runtime().ctx.sessions.resume_token().is_none());
+        assert_ne!(core.quack_voice.as_ref().unwrap().turn_id(), first_turn_id);
+
+        let traces = quack.runtime().ctx.traces.snapshot(10).recent_turns;
+        assert!(
+            traces
+                .iter()
+                .any(|t| t.error_kind.as_deref() == Some("pcm24k_zero_dropout")),
+            "expected pcm24k_zero_dropout telemetry in TurnTrace"
+        );
 
         core.handle(CoreEvent::Ui(UiEvent::Stop));
     }

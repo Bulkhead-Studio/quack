@@ -84,6 +84,160 @@ fn repo_root() -> &'static Path {
         .unwrap()
 }
 
+trait ReadTraceF32 {
+    fn read_trace_f32(&self) -> Option<f32>;
+}
+
+impl ReadTraceF32 for f32 {
+    fn read_trace_f32(&self) -> Option<f32> {
+        Some(*self)
+    }
+}
+
+impl ReadTraceF32 for Option<f32> {
+    fn read_trace_f32(&self) -> Option<f32> {
+        *self
+    }
+}
+
+trait ReadTraceTranscriptClass {
+    fn read_trace_transcript_class(&self) -> Option<quack_agent::trace::TranscriptClass>;
+}
+
+impl ReadTraceTranscriptClass for quack_agent::trace::TranscriptClass {
+    fn read_trace_transcript_class(&self) -> Option<quack_agent::trace::TranscriptClass> {
+        Some(*self)
+    }
+}
+
+impl ReadTraceTranscriptClass for Option<quack_agent::trace::TranscriptClass> {
+    fn read_trace_transcript_class(&self) -> Option<quack_agent::trace::TranscriptClass> {
+        *self
+    }
+}
+
+trait ReadTraceWakeFeedback {
+    fn read_trace_wake_feedback(&self) -> Option<quack_agent::trace::WakeFeedbackKind>;
+}
+
+impl ReadTraceWakeFeedback for quack_agent::trace::WakeFeedbackKind {
+    fn read_trace_wake_feedback(&self) -> Option<quack_agent::trace::WakeFeedbackKind> {
+        Some(*self)
+    }
+}
+
+impl ReadTraceWakeFeedback for Option<quack_agent::trace::WakeFeedbackKind> {
+    fn read_trace_wake_feedback(&self) -> Option<quack_agent::trace::WakeFeedbackKind> {
+        *self
+    }
+}
+
+trait ReadTraceStr {
+    fn read_trace_str(&self) -> Option<&str>;
+}
+
+impl ReadTraceStr for String {
+    fn read_trace_str(&self) -> Option<&str> {
+        (!self.is_empty()).then_some(self.as_str())
+    }
+}
+
+impl ReadTraceStr for Option<String> {
+    fn read_trace_str(&self) -> Option<&str> {
+        self.as_deref().filter(|s| !s.is_empty())
+    }
+}
+
+fn try_load_whisper_wake_pack_dir(dir: &Path) -> Option<wakeword::WhisperWakePack> {
+    let nonempty_file = |p: &Path| p.metadata().is_ok_and(|m| m.is_file() && m.len() > 0);
+    let encoder_path = dir.join("tiny-encoder.int8.onnx");
+    let presets_dir = dir.join("presets");
+    let neg_bank_path = dir.join("neg_bank.qnb1");
+    if !nonempty_file(&encoder_path) || !presets_dir.is_dir() || !nonempty_file(&neg_bank_path) {
+        return None;
+    }
+    let has_qwake = std::fs::read_dir(&presets_dir).ok()?.flatten().any(|entry| {
+        entry.path().extension().and_then(|s| s.to_str()) == Some("qwake")
+            && nonempty_file(&entry.path())
+    });
+    if !has_qwake {
+        return None;
+    }
+    Some(wakeword::WhisperWakePack {
+        dir: dir.to_path_buf(),
+        encoder_path,
+        neg_bank_path: Some(neg_bank_path),
+        presets_dir,
+        adapted_dir: None,
+    })
+}
+
+fn require_whisper_wake_pack() -> wakeword::WhisperWakePack {
+    for env_key in ["QUACK_WHISPER_WAKE_PACK", "QUACK_WHISPER_WAKE_DIR"] {
+        if let Ok(raw) = std::env::var(env_key) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty()
+                && let Some(pack) = try_load_whisper_wake_pack_dir(Path::new(trimmed))
+            {
+                return pack;
+            }
+        }
+    }
+    for candidate in [
+        PathBuf::from("/wake-pack"),
+        PathBuf::from("/usr/share/quack/wakewords/whisper-wake"),
+        PathBuf::from("/opt/quack/wakewords/whisper-wake"),
+        repo_root().join("wakewords/whisper-wake"),
+    ] {
+        if let Some(pack) = try_load_whisper_wake_pack_dir(&candidate) {
+            return pack;
+        }
+    }
+    if let Some(pack) = wakeword::find_whisper_wake_pack(None, None) {
+        return pack;
+    }
+    panic!(
+        "WhisperWake pack missing! Closed-loop wake tests require the compiled WhisperWake pack \
+         (tiny-encoder.int8.onnx + neg_bank.qnb1 + presets/*.qwake). Set QUACK_WHISPER_WAKE_PACK \
+         or QUACK_WHISPER_WAKE_DIR, or mount the pack at /wake-pack."
+    );
+}
+
+fn build_whisper_wake_manager(
+    preset_id: &str,
+    phrase: &str,
+    language_hint: Option<&str>,
+) -> wakeword::WakeManager {
+    let pack = require_whisper_wake_pack();
+    let probe_path = pack.presets_dir.join(format!("{preset_id}.qwake"));
+    assert!(
+        probe_path.is_file(),
+        "WhisperWake preset '{}' missing at {}",
+        preset_id,
+        probe_path.display()
+    );
+    let meta = wakeword::WakeModelMeta {
+        id: preset_id.to_string(),
+        phrase: phrase.to_string(),
+        engine: wakeword::WakeEngineKind::WhisperWake,
+        path: pack.encoder_path,
+        cluster_paths: vec![probe_path],
+        language_hint: language_hint.map(str::to_owned),
+        user_recorded: false,
+        voice_clusters: 0,
+        read_only: true,
+    };
+    wakeword::WakeManager::from_slots(
+        &[wakeword::WakeSlotSpec {
+            meta,
+            detector_cfg: wakeword::DetectorConfig::default(),
+            sensitivity: wakeword::WakeSensitivityLevel::Normal,
+        }],
+        Duration::from_secs(2),
+    )
+    .unwrap_or_else(|e| panic!("build WhisperWake WakeManager for '{preset_id}': {e}"))
+}
+
 // ---------------------------------------------------------------------------
 // DSP & Structural Metric Helpers (strictly 0 dB, zero external crates)
 // ---------------------------------------------------------------------------
@@ -2730,21 +2884,10 @@ fn closed_loop_barge_in_records_turn_trace_counter_and_aborts_audio() {
 fn closed_loop_60s_kitchen_noise_and_clinks_torture() {
     // Runs 60.0 s (3,000 x 20 ms frames) of continuous -34 dBFS kitchen fan/hum, impulsive
     // dish/cutlery clinks, and embedded negative/cross-phrase speech through:
-    // VirtualAcousticRoom -> Aec3 -> Agc -> wake_thread::spawn_manager (hey_quack.tflite) -> Core.
+    // VirtualAcousticRoom -> Aec3 -> Agc -> wake_thread::spawn_manager (WhisperWake hey_quack) -> Core.
     // Asserts 0 false wakes, 0.0 s unprompted Phase::Listening, and 0 voice sessions opened.
     let mut app = ClosedLoopAppliance::new(false);
-    let hq_manifest = repo_root().join("wakewords/hey_quack.json");
-    let hq_meta = wakeword::inspect_mww_manifest(&hq_manifest, true)
-        .expect("inspect built-in hey_quack.json");
-    let wake_mgr = wakeword::WakeManager::from_slots(
-        &[wakeword::WakeSlotSpec {
-            meta: hq_meta,
-            detector_cfg: wakeword::DetectorConfig::default(),
-            sensitivity: wakeword::WakeSensitivityLevel::Normal,
-        }],
-        Duration::from_secs(2),
-    )
-    .expect("build WakeManager for hey_quack");
+    let wake_mgr = build_whisper_wake_manager("hey_quack", "Hey Quack", None);
 
     // Inject a sentinel QA session so `has_voice_api_key()` is true: any false wake would
     // immediately consume it, open a voice turn, and enter Phase::Listening.
@@ -2815,6 +2958,12 @@ fn closed_loop_60s_kitchen_noise_and_clinks_torture() {
             "unprompted transition out of Phase::Home at tick {tick} ({:.2} s)",
             tick as f32 * 0.02
         );
+    }
+
+    // Allow any in-flight async WhisperWake ONNX evaluation to settle and be polled before shutdown.
+    std::thread::sleep(Duration::from_millis(120));
+    for _ in 0..10 {
+        app.tick_20ms_with_wake(&[], None, wake_tx_opt.as_ref());
     }
 
     drop(wake_tx_opt.take());
@@ -2959,7 +3108,7 @@ fn closed_loop_noisy_kitchen_en_he_gating_and_eos_under_2s() {
             .send(CoreEvent::QuackWakeDetected(wakeword::WakeDetection {
                 id: "hey_quack".into(),
                 phrase: "Hey Quack".into(),
-                engine: wakeword::WakeEngineKind::MicroWakeWord,
+                engine: wakeword::WakeEngineKind::WhisperWake,
                 score: 0.94,
                 threshold: 0.86,
                 language_hint: None,
@@ -3157,25 +3306,15 @@ fn closed_loop_noisy_kitchen_en_he_gating_and_eos_under_2s() {
 
 #[test]
 fn closed_loop_stream_mode_rewake_after_2s_grace() {
-    // Verifies `WakeVadGate` + `MicMode::Stream` re-wake (`STREAM_REWAKE_GRACE_MS = 2_000`):
+    // Verifies `WakeVadGate` + `MicMode::Stream` re-wake (`STREAM_REWAKE_GRACE_MS = 2_000`) with
+    // WhisperWake (`okay_alfred`):
     // - Inside < 2.0 s Stream entry grace: wake utterance does NOT double-fire `QuackWakeDetected`,
     //   while `MicFrame`s stream uninterrupted to `VoiceSession`.
     // - Past > 2.0 s into `Listening` (`MicMode::Stream`): wake utterance passes `WakeVadGate` and
     //   re-wakes `Core` cleanly into fresh `Listening` (`MicMode::Stream`, 0 hw speaker samples).
     // - Continuous -34 dBFS kitchen noise > 2.0 s into `MicMode::Stream` emits 0 re-wakes.
     let mut app = ClosedLoopAppliance::new(false);
-    let alfred_manifest = repo_root().join("crates/wakeword/fixtures/okay_alfred/okay_alfred.json");
-    let alfred_meta = wakeword::inspect_mww_manifest(&alfred_manifest, true)
-        .expect("inspect okay_alfred.json");
-    let wake_mgr = wakeword::WakeManager::from_slots(
-        &[wakeword::WakeSlotSpec {
-            meta: alfred_meta,
-            detector_cfg: wakeword::DetectorConfig::default(),
-            sensitivity: wakeword::WakeSensitivityLevel::Normal,
-        }],
-        Duration::from_secs(2),
-    )
-    .expect("build WakeManager for okay_alfred");
+    let wake_mgr = build_whisper_wake_manager("okay_alfred", "Okay Alfred", Some("en"));
 
     let (voice, monitor) = app.start_scripted_voice();
     assert!(app.wait_offline(WAIT, Some(&monitor), |a| a.snap()["state"] == "listening"));
@@ -3206,23 +3345,23 @@ fn closed_loop_stream_mode_rewake_after_2s_grace() {
     let mut wake_phrase = vec![0i16; 10 * FRAME_SAMPLES]; // 200 ms lead-in
     wake_phrase.extend_from_slice(wake_active);
     wake_phrase.extend(std::iter::repeat_n(0i16, 15 * FRAME_SAMPLES)); // 300 ms tail
-    // Keep total < 1.8 s so the entire first pass falls strictly inside < 2.0 s Stream grace.
+    // Keep total < 1.8 s so the entire first pass + async WhisperWake eval fall strictly inside
+    // < 2.0 s Stream grace.
     wake_phrase.truncate(88 * FRAME_SAMPLES);
 
     let mut wake_tx_opt = Some(wake_tx);
 
     // 1. Inside < 2.0 s Stream entry grace: 0 re-wakes, continuous MicFrame uplink.
     for chunk in wake_phrase.chunks_exact(FRAME_SAMPLES) {
-        app.tick_20ms_with_wake(chunk, Some(&monitor), wake_tx_opt.as_ref());
+        tick_20ms_realtime(&mut app, chunk, Some(&monitor), wake_tx_opt.as_ref(), None);
     }
     // Pad to 2.4 s (120 frames total = 2,400 ms > 2,000 ms grace) with -34 dBFS kitchen noise.
     let mut noise = KitchenNoise::new(-34.0, true);
     let pad_frames = 120usize.saturating_sub(wake_phrase.len() / FRAME_SAMPLES);
     for _ in 0..pad_frames {
         let bg = noise.next_frame(FRAME_SAMPLES);
-        app.tick_20ms_with_wake(&bg, Some(&monitor), wake_tx_opt.as_ref());
+        tick_20ms_realtime(&mut app, &bg, Some(&monitor), wake_tx_opt.as_ref(), None);
     }
-    std::thread::sleep(Duration::from_millis(30));
     app.drain_core_events(Some(&monitor));
     assert_eq!(
         app.wake_detections, 0,
@@ -3235,12 +3374,13 @@ fn closed_loop_stream_mode_rewake_after_2s_grace() {
 
     // 2. Past > 2.0 s into MicMode::Stream: wake utterance passes WakeVadGate and re-wakes Core.
     for chunk in wake_phrase.chunks_exact(FRAME_SAMPLES) {
-        app.tick_20ms_with_wake(chunk, Some(&monitor), wake_tx_opt.as_ref());
+        tick_20ms_realtime(&mut app, chunk, Some(&monitor), wake_tx_opt.as_ref(), None);
     }
-    // 3. Follow with 2.0 s of -34 dBFS kitchen noise + clinks: 0 spurious extra wakes.
+    // 3. Follow with 2.0 s of -34 dBFS kitchen noise + clinks: async WhisperWake completes cleanly
+    //    and emits 0 spurious extra wakes.
     for _ in 0..100 {
         let bg = noise.next_frame(FRAME_SAMPLES);
-        app.tick_20ms_with_wake(&bg, Some(&monitor), wake_tx_opt.as_ref());
+        tick_20ms_realtime(&mut app, &bg, Some(&monitor), wake_tx_opt.as_ref(), None);
     }
 
     drop(wake_tx_opt.take());
@@ -3250,7 +3390,7 @@ fn closed_loop_stream_mode_rewake_after_2s_grace() {
 
     assert_eq!(
         app.wake_detections, 1,
-        "expected exactly 1 clean re-wake > 2.0 s into MicMode::Stream (got {})",
+        "expected exactly 1 clean WhisperWake re-wake > 2.0 s into MicMode::Stream (got {})",
         app.wake_detections
     );
     assert_eq!(app.snap()["state"], "listening");
@@ -4713,26 +4853,15 @@ fn continuous_session_recorder_preserves_untrimmed_timeline_and_turn_slices() {
 
 #[test]
 fn closed_loop_positive_wake_over_active_music_and_ducking() {
-    // End-to-end 0 dB closed-loop verification with real `microWakeWord v2` (`okay_nabu.json` +
-    // `okay_nabu_lessac_plain.wav`) over active `-14 dBFS` multi-harmonic playing music on
+    // End-to-end 0 dB closed-loop verification with real `WhisperWake` (`okay_alfred.qwake` +
+    // `amy_okay_alfred.wav`) over active `-14 dBFS` multi-harmonic playing music on
     // `AudioRail::Media` -> `VirtualAcousticRoom::thinksmart_75pct()` -> `Aec3` -> `Agc` ->
     // `WakeManager` -> `Core::on_quack_wake` -> music ducking -> duplex turn -> restore to `Home`.
     let mut app = ClosedLoopAppliance::new(false);
     let recorder = Arc::new(Mutex::new(ContinuousSessionRecorder::new()));
     app.attach_session_recorder(Arc::clone(&recorder));
 
-    let nabu_manifest = repo_root().join("crates/wakeword/fixtures/okay_nabu/okay_nabu.json");
-    let nabu_meta = wakeword::inspect_mww_manifest(&nabu_manifest, true)
-        .expect("inspect okay_nabu.json");
-    let wake_mgr = wakeword::WakeManager::from_slots(
-        &[wakeword::WakeSlotSpec {
-            meta: nabu_meta,
-            detector_cfg: wakeword::DetectorConfig::default(),
-            sensitivity: wakeword::WakeSensitivityLevel::Normal,
-        }],
-        Duration::from_secs(2),
-    )
-    .expect("build WakeManager for okay_nabu");
+    let wake_mgr = build_whisper_wake_manager("okay_alfred", "Okay Alfred", Some("en"));
 
     let monitor = Arc::new(SessionMonitor::default());
     monitor.attach_recorder(Arc::clone(&recorder));
@@ -4791,18 +4920,18 @@ fn closed_loop_positive_wake_over_active_music_and_ducking() {
         );
     }
 
-    // 2. Speak positive wake phrase ("Okay Nabu") over active -14 dBFS playing music.
+    // 2. Speak positive wake phrase ("Okay Alfred") over active -14 dBFS playing music.
     let raw_wake = read_wav_16k_mono(
-        &repo_root().join("crates/wakeword/fixtures/nabu/okay_nabu_lessac_plain.wav"),
+        &repo_root().join("crates/wakeword/fixtures/alfred/amy_okay_alfred.wav"),
     )
-    .expect("read okay_nabu_lessac_plain.wav");
+    .expect("read amy_okay_alfred.wav");
     let mut wake_phrase = vec![0i16; 10 * FRAME_SAMPLES]; // 200 ms lead-in
     wake_phrase.extend_from_slice(&raw_wake);
     wake_phrase.extend(std::iter::repeat_n(0i16, 20 * FRAME_SAMPLES)); // 400 ms tail
     for chunk in wake_phrase.chunks(FRAME_SAMPLES) {
         tick_20ms_realtime(&mut app, chunk, Some(&monitor), wake_tx_opt.as_ref(), None);
     }
-    for _ in 0..35 {
+    for _ in 0..60 {
         tick_20ms_realtime(&mut app, &[], Some(&monitor), wake_tx_opt.as_ref(), None);
         if app.snap()["state"] == "listening" {
             break;
@@ -4810,7 +4939,7 @@ fn closed_loop_positive_wake_over_active_music_and_ducking() {
     }
     assert_eq!(
         app.wake_detections, 1,
-        "real microWakeWord v2 failed to detect okay_nabu over active -14 dBFS playing music"
+        "real WhisperWake failed to detect okay_alfred over active -14 dBFS playing music"
     );
     assert_eq!(
         app.snap()["state"],
@@ -4890,22 +5019,11 @@ fn closed_loop_positive_wake_over_active_music_and_ducking() {
 
 #[test]
 fn closed_loop_music_only_zero_false_wake_negative_control() {
-    // Runs real `wakewords/hey_quack.json` through VirtualAcousticRoom -> Aec3 -> Agc against
+    // Runs real WhisperWake (`hey_quack.qwake`) through VirtualAcousticRoom -> Aec3 -> Agc against
     // 10.0 s (500 x 20 ms ticks) of active -14 dBFS multi-harmonic music + -34 dBFS kitchen
     // clinks (no human speech) and asserts 0 false wakes.
     let mut app = ClosedLoopAppliance::new(false);
-    let hq_manifest = repo_root().join("wakewords/hey_quack.json");
-    let hq_meta = wakeword::inspect_mww_manifest(&hq_manifest, true)
-        .expect("inspect built-in hey_quack.json");
-    let wake_mgr = wakeword::WakeManager::from_slots(
-        &[wakeword::WakeSlotSpec {
-            meta: hq_meta,
-            detector_cfg: wakeword::DetectorConfig::default(),
-            sensitivity: wakeword::WakeSensitivityLevel::Normal,
-        }],
-        Duration::from_secs(2),
-    )
-    .expect("build WakeManager for hey_quack");
+    let wake_mgr = build_whisper_wake_manager("hey_quack", "Hey Quack", None);
 
     let sentinel_monitor = Arc::new(SessionMonitor::default());
     let sentinel_voice = Arc::new(ScriptedClosedLoopVoice::new(Arc::clone(&sentinel_monitor)));
@@ -4941,6 +5059,11 @@ fn closed_loop_music_only_zero_false_wake_negative_control() {
             "home",
             "false wake transition out of Phase::Home at tick {tick}"
         );
+    }
+
+    std::thread::sleep(Duration::from_millis(120));
+    for _ in 0..10 {
+        app.tick_20ms_with_wake(&[], None, wake_tx_opt.as_ref());
     }
 
     drop(wake_tx_opt.take());
@@ -7370,6 +7493,14 @@ struct V2TurnReport {
     premature_turn_complete_count: u16,
     out_of_household_output_lang: bool,
     out_of_household_input_asr: bool,
+    #[serde(default)]
+    self_echo: bool,
+    #[serde(default)]
+    self_echo_ratio: f32,
+    #[serde(default)]
+    duplicate_tts: bool,
+    #[serde(default)]
+    dropped_pcm_frames: u64,
     pcm_clipped: bool,
     incomplete_turn: bool,
     turn_complete_seen: bool,
@@ -7415,6 +7546,12 @@ struct V2SummaryReport {
     premature_turn_complete_count: usize,
     out_of_household_lang_count: usize,
     out_of_household_input_asr_count: usize,
+    #[serde(default)]
+    self_echo_count: usize,
+    #[serde(default)]
+    duplicate_tts_count: usize,
+    #[serde(default)]
+    pcm_dropped_total: u64,
     tool_accuracy_rate: Option<f64>,
     ttfa_p50_ms: Option<f64>,
     ttfa_p95_ms: Option<f64>,
@@ -7901,6 +8038,11 @@ fn compute_v2_summary(
         .sum();
     let out_of_household_lang_count = turns.iter().filter(|t| t.out_of_household_output_lang).count();
     let out_of_household_input_asr_count = turns.iter().filter(|t| t.out_of_household_input_asr).count();
+    let self_echo_count = turns.iter().filter(|t| t.self_echo).count();
+    let duplicate_tts_count = turns.iter().filter(|t| t.duplicate_tts).count();
+    let pcm_dropped_total = turns
+        .iter()
+        .fold(0u64, |acc, t| acc.saturating_add(t.dropped_pcm_frames));
 
     let tool_checks: Vec<bool> = turns.iter().filter(|t| !t.diagnostic_only).filter_map(|t| t.tool_matched).collect();
     let tool_accuracy_rate = if tool_checks.is_empty() {
@@ -7970,6 +8112,15 @@ fn compute_v2_summary(
             "out_of_household_lang_count={out_of_household_lang_count} > 0"
         ));
     }
+    if self_echo_count > 0 {
+        failures.push(format!("self_echo_count={self_echo_count} > 0"));
+    }
+    if duplicate_tts_count > 0 {
+        failures.push(format!("duplicate_tts_count={duplicate_tts_count} > 0"));
+    }
+    if pcm_dropped_total > 0 {
+        failures.push(format!("pcm_dropped_total={pcm_dropped_total} > 0"));
+    }
     if false_wake_count > 0 {
         failures.push(format!("false_wake_count={false_wake_count} > 0"));
     }
@@ -8015,6 +8166,9 @@ fn compute_v2_summary(
         premature_turn_complete_count,
         out_of_household_lang_count,
         out_of_household_input_asr_count,
+        self_echo_count,
+        duplicate_tts_count,
+        pcm_dropped_total,
         tool_accuracy_rate,
         ttfa_p50_ms: ttfa_summary.p50_ms,
         ttfa_p95_ms: ttfa_summary.p95_ms,
@@ -8091,6 +8245,7 @@ fn v2_summary_metrics_and_liveness_gates_work_deterministically() {
         clipped_turn: false,
         premature_turn_complete_count: 0,
         out_of_household_output_lang: false, out_of_household_input_asr: false,
+        self_echo: false, self_echo_ratio: 0.0, duplicate_tts: false, dropped_pcm_frames: 0,
         pcm_clipped: false, incomplete_turn: false, turn_complete_seen: true,
         forbidden_hit: false, recall_ok: true, diagnostic_only: false, stop_settled: true,
         assistant_wav: Some("turns/turn_01_assistant.wav".into()),
@@ -8122,6 +8277,9 @@ fn v2_summary_metrics_and_liveness_gates_work_deterministically() {
     assert_eq!(ok.tool_accuracy_rate, Some(1.0));
     assert_eq!(ok.wake_recall, Some(1.0));
     assert_eq!(ok.ttfa_p50_ms, Some(380.0));
+    assert_eq!(ok.self_echo_count, 0);
+    assert_eq!(ok.duplicate_tts_count, 0);
+    assert_eq!(ok.pcm_dropped_total, 0);
     assert!(ok.failures.is_empty());
 
     let mut neg_session = clean_session.clone();
@@ -8142,6 +8300,27 @@ fn v2_summary_metrics_and_liveness_gates_work_deterministically() {
     let mut audible = clean_session.clone();
     audible.hw_nonzero_samples = 1;
     assert_eq!(compute_v2_summary("test", "test", vec![audible], vec![clean_turn.clone()], vec![]).status, "fail");
+
+    // Negative controls for hard-zero self-echo, duplicate TTS, and dropped PCM gates.
+    let mut echo_turn = clean_turn.clone();
+    echo_turn.self_echo = true;
+    echo_turn.self_echo_ratio = 0.92;
+    let echo_rep = compute_v2_summary("test", "test", vec![clean_session.clone()], vec![echo_turn], vec![]);
+    assert_eq!(echo_rep.status, "fail");
+    assert_eq!(echo_rep.self_echo_count, 1);
+
+    let mut dup_tts_turn = clean_turn.clone();
+    dup_tts_turn.duplicate_tts = true;
+    let dup_rep = compute_v2_summary("test", "test", vec![clean_session.clone()], vec![dup_tts_turn], vec![]);
+    assert_eq!(dup_rep.status, "fail");
+    assert_eq!(dup_rep.duplicate_tts_count, 1);
+
+    let mut drop_turn = clean_turn.clone();
+    drop_turn.dropped_pcm_frames = 3;
+    let drop_rep = compute_v2_summary("test", "test", vec![clean_session.clone()], vec![drop_turn], vec![]);
+    assert_eq!(drop_rep.status, "fail");
+    assert_eq!(drop_rep.pcm_dropped_total, 3);
+
     let mut broken = clean_turn;
     broken.thinking_stall = true;
     broken.wedged_resume = true;
@@ -8396,23 +8575,25 @@ fn run_v2_session_job(
     let mut wake_detected = false;
     let mut false_wake_count = 0usize;
     if let Some(wake_wav_rel) = session_spec.wake_wav_path.as_ref() {
-        let wake_manifest = session_spec
+        let preset_id = session_spec
             .wake_manifest_path
             .as_ref()
-            .map(|p| resolve_v2_path(manifest_dir, p))
-            .unwrap_or_else(|| repo_root().join("wakewords/hey_quack.json"));
-        let wake_meta = wakeword::inspect_mww_manifest(&wake_manifest, true).ok_or_else(|| {
-            LiveJobError::Fatal(format!("inspect wake manifest {} returned none", wake_manifest.display()))
-        })?;
-        let wake_mgr = wakeword::WakeManager::from_slots(
-            &[wakeword::WakeSlotSpec {
-                meta: wake_meta,
-                detector_cfg: wakeword::DetectorConfig::default(),
-                sensitivity: wakeword::WakeSensitivityLevel::Normal,
-            }],
-            Duration::from_secs(2),
-        )
-        .map_err(|e| LiveJobError::Fatal(format!("WakeManager::from_slots: {e}")))?;
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("hey_quack");
+        let preset_phrase = match preset_id {
+            "okay_alfred" => "Okay Alfred",
+            "computer" => "Computer",
+            "shalom_quack" => "שלום קוואק",
+            "privet_kvak" => "Привет Квак",
+            _ => "Hey Quack",
+        };
+        let wake_mgr = build_whisper_wake_manager(
+            preset_id,
+            preset_phrase,
+            session_spec.wake_language_hint.as_deref(),
+        );
 
         let (wake_tx, wake_rx) = mpsc::sync_channel::<audio::WakeCaptureFrame>(16);
         let wake_handle = quack::wake_thread::spawn_manager_wake(
@@ -8458,7 +8639,7 @@ fn run_v2_session_job(
             );
             app.core.tick_timers();
         }
-        for _ in 0..35 {
+        for _ in 0..60 {
             tick_20ms_realtime(
                 &mut app,
                 &[],
@@ -8523,6 +8704,7 @@ fn run_v2_session_job(
 
     let mut turn_reports = Vec::with_capacity(session_spec.turns.len());
     let mut last_resumed_requested = false;
+    let mut prev_assistant_output = String::new();
 
     for (turn_idx, turn) in session_spec.turns.iter().enumerate() {
         let mut resumed_requested = false;
@@ -8906,6 +9088,25 @@ fn run_v2_session_job(
         let out_of_household_output_lang = !lang_script_ok || has_out_of_household_language("", &output_transcript)
             || (!output_transcript.is_empty() && quack_agent::asr_filter::sanitize_output_caption_for_locale(&output_transcript, &langs).is_none());
         let out_of_household_input_asr = has_out_of_household_language(&input_transcript, "");
+        let computed_echo_ratio = if prev_assistant_output.is_empty() {
+            0.0
+        } else {
+            quack_agent::health::compute_self_echo_ratio(&prev_assistant_output, &input_transcript)
+        };
+        let trace_echo_ratio = new_traces
+            .iter()
+            .map(|tr| tr.self_echo_ratio.read_trace_f32().unwrap_or(0.0))
+            .fold(0.0f32, f32::max);
+        let self_echo_ratio = computed_echo_ratio.max(trace_echo_ratio);
+        let self_echo =
+            self_echo_ratio >= 0.65 || new_traces.iter().any(|tr| tr.status == "self_echo");
+        let duplicate_tts = quack_agent::health::detect_duplicate_tts_phrase(&output_transcript)
+            || new_traces.iter().any(|tr| tr.duplicate_tts_phrase);
+        let dropped_pcm_frames = new_traces
+            .iter()
+            .map(|tr| tr.dropped_pcm_frames)
+            .max()
+            .unwrap_or(0);
         let phantom_output = is_non_speech && (!tool_calls.is_empty() || !output_transcript.is_empty() || provider_pcm_ms > 0);
         let replay_fault = fault == Some("sounds_replay_empty")
             || (fault == Some("sounds_create_mp3_decode_error")
@@ -8953,6 +9154,7 @@ fn run_v2_session_job(
         let critical_ok = ws_error.is_none() && !wedged_resume && !dead_silence && !thinking_stall
             && !self_barge_in && !clipped_turn && !phantom_output && !forbidden_hit
             && premature_turn_complete_count == 0 && !out_of_household_output_lang
+            && !self_echo && !duplicate_tts && dropped_pcm_frames == 0
             && !(turn.reject_out_of_lang_asr && out_of_household_input_asr)
             && replay_rejected;
         let stop_settled = turn.expected_tool.as_deref() != Some("media_stop")
@@ -8965,6 +9167,9 @@ fn run_v2_session_job(
             && (!turn.expect_barge_in || barge_tracker.passed());
         let passed = critical_ok && (expectations_met || turn.diagnostic_only);
 
+        if !output_transcript.trim().is_empty() {
+            prev_assistant_output = output_transcript.clone();
+        }
         turn_reports.push(V2TurnReport {
             session_id: session_spec.id.clone(),
             turn_id: turn.id.clone(),
@@ -8989,6 +9194,10 @@ fn run_v2_session_job(
             self_barge_in,
             clipped_turn,
             premature_turn_complete_count,
+            self_echo,
+            self_echo_ratio,
+            duplicate_tts,
+            dropped_pcm_frames,
             pcm_clipped, incomplete_turn, turn_complete_seen,
             out_of_household_output_lang, out_of_household_input_asr, forbidden_hit, recall_ok,
             diagnostic_only: turn.diagnostic_only,
@@ -9199,6 +9408,504 @@ fn live_native_duplex_v2_suite() {
         "live_native_duplex_v2_suite failed:\n{}",
         summary.failures.join("\n")
     );
+}
+
+// ---------------------------------------------------------------------------
+// Fast Virtual-Clock Regression Proofs (< 0.5 s each, strictly 0 dB silent)
+// ---------------------------------------------------------------------------
+
+fn synth_whisper_wake_detection(id: &str, phrase: &str) -> wakeword::WakeDetection {
+    wakeword::WakeDetection {
+        id: id.to_string(),
+        phrase: phrase.to_string(),
+        engine: wakeword::WakeEngineKind::WhisperWake,
+        score: 0.92,
+        threshold: 0.72,
+        language_hint: None,
+        at: Duration::from_secs(1),
+        at_samples: 16_000,
+    }
+}
+
+#[test]
+fn fast_pcm24k_zero_dropout_recovers_without_phase_error() {
+    let mut app = ClosedLoopAppliance::new(false);
+    app.controller
+        .runtime()
+        .ctx
+        .sessions
+        .set_resume_token("tok-stale-pcm24k-dropout");
+
+    let monitor1 = Arc::new(SessionMonitor::default());
+    let dropout_voice = Arc::new(ScriptedClosedLoopVoice::new(Arc::clone(&monitor1)));
+    app.controller.inject_qa_voice(dropout_voice.clone());
+    app.core_tx
+        .send(CoreEvent::QuackWakeDetected(synth_whisper_wake_detection(
+            "hey_quack",
+            "Hey Quack",
+        )))
+        .unwrap();
+    assert!(app.wait_offline(WAIT, Some(&monitor1), |a| a.snap()["state"] == "listening"));
+    let first_turn_id = app
+        .core
+        .quack_voice_handle()
+        .expect("live voice handle")
+        .turn_id();
+
+    // Queue fresh replacement transport BEFORE triggering > 1.5 s (72,000 B) digital-zero dropout.
+    let monitor2 = Arc::new(SessionMonitor::default());
+    let fresh_voice = Arc::new(ScriptedClosedLoopVoice::new(Arc::clone(&monitor2)));
+    fresh_voice.push(VoiceEvent::SessionReady);
+    app.controller.inject_qa_voice(fresh_voice.clone());
+
+    dropout_voice.push(VoiceEvent::SessionReady);
+    dropout_voice.push(VoiceEvent::OutputTranscript("Counting...".into()));
+    dropout_voice.push(VoiceEvent::AudioPcm24k(vec![42u8; 4_800]));
+    dropout_voice.push(VoiceEvent::AudioPcm24k(vec![0u8; 72_400]));
+
+    let mut saw_error_phase = false;
+    let recovered = app.wait_offline(WAIT, Some(&monitor2), |a| {
+        if a.snap()["state"] == "error" || a.core.state_snapshot().phase == quack::core::Phase::Error {
+            saw_error_phase = true;
+        }
+        a.core
+            .quack_voice_handle()
+            .is_some_and(|h| h.turn_id() != first_turn_id)
+    });
+    assert!(recovered, "Core did not recover onto fresh voice session after pcm24k_zero_dropout");
+    assert!(!saw_error_phase, "pcm24k_zero_dropout must NEVER land in Phase::Error");
+    assert_eq!(app.snap()["state"], "listening");
+    assert!(
+        app.controller.runtime().ctx.sessions.resume_token().is_none(),
+        "stale ResumeToken must be cleared on pcm24k_zero_dropout recovery"
+    );
+
+    let traces = app.controller.runtime().ctx.traces.snapshot(10).recent_turns;
+    let dropout_trace = traces
+        .iter()
+        .find(|t| t.error_kind.as_deref() == Some("pcm24k_zero_dropout"))
+        .expect("expected TurnTrace with error_kind=pcm24k_zero_dropout");
+    assert!(!dropout_trace.wedged_resume_triggered);
+    assert!(dropout_trace.session_id.read_trace_str().is_some());
+    assert!(dropout_trace.voice_model_id.read_trace_str().is_some());
+    assert!(dropout_trace.prompt_sha256.read_trace_str().is_some());
+
+    // A second dropout (after single retry is spent) must settle calmly to Home, STILL never Error.
+    fresh_voice.push(VoiceEvent::OutputTranscript("Again...".into()));
+    fresh_voice.push(VoiceEvent::AudioPcm24k(vec![42u8; 4_800]));
+    fresh_voice.push(VoiceEvent::AudioPcm24k(vec![0u8; 72_400]));
+    let settled_home = app.wait_offline(WAIT, Some(&monitor2), |a| {
+        if a.snap()["state"] == "error" || a.core.state_snapshot().phase == quack::core::Phase::Error {
+            saw_error_phase = true;
+        }
+        a.snap()["state"] == "home"
+    });
+    assert!(settled_home, "second pcm24k_zero_dropout must settle calmly to Phase::Home");
+    assert!(!saw_error_phase, "second pcm24k_zero_dropout must NEVER land in Phase::Error");
+    assert_eq!(app.hw_nonzero_samples, 0);
+}
+
+#[test]
+fn fast_ambient_chatter_after_resume_does_not_wedge_or_drop_pcm() {
+    let mut app = ClosedLoopAppliance::new(false);
+    app.controller
+        .runtime()
+        .ctx
+        .sessions
+        .set_resume_token("tok-preserve-memory-on-ambient");
+
+    // 1. Negative control: ambient room chatter on a resumed session with ZERO provider
+    //    InputTranscript must NOT declare wedged, must preserve ResumeToken, and drop 0 PCM.
+    let (ambient_voice, ambient_monitor) = app.start_scripted_voice();
+    assert!(app.wait_offline(WAIT, Some(&ambient_monitor), |a| a.snap()["state"] == "listening"));
+    ambient_voice.push(VoiceEvent::SessionReady);
+    assert!(app.wait_offline(WAIT, Some(&ambient_monitor), |a| {
+        a.core
+            .quack_voice_handle()
+            .is_some_and(quack::quack_bridge::LiveVoiceTurnHandle::was_resumed)
+    }));
+
+    let chatter = synth_speech_band_16k(140 * FRAME_SAMPLES, 0xA1B2_0001, 0.08);
+    for chunk in chatter.chunks_exact(FRAME_SAMPLES) {
+        app.tick_20ms(chunk, Some(&ambient_monitor));
+    }
+    // Instant virtual-clock expiry past 12 s INITIAL_LISTEN_TIMEOUT (no real sleep!).
+    app.core
+        .tick_timers_at(Instant::now() + Duration::from_secs(20));
+    assert!(
+        app.wait_offline(WAIT, Some(&ambient_monitor), |a| {
+            a.snap()["state"] == "home"
+                && !a.controller.runtime().ctx.traces.snapshot(10).recent_turns.is_empty()
+        }),
+        "ambient chatter resumed session did not close cleanly to Home"
+    );
+    assert_eq!(
+        app.controller.runtime().ctx.sessions.resume_token().as_deref(),
+        Some("tok-preserve-memory-on-ambient"),
+        "ambient chatter without provider InputTranscript must preserve ResumeToken"
+    );
+    let traces = app.controller.runtime().ctx.traces.snapshot(10).recent_turns;
+    assert!(!traces[0].wedged_resume_triggered);
+    assert!(!traces[0].saw_input_transcript);
+    assert_eq!(traces[0].dropped_pcm_frames, 0);
+
+    // 2. Positive wedged control: provider saw real InputTranscript, gave 0 output -> recovers
+    //    cleanly onto fresh session with bounded replay and 0 dropped PCM frames.
+    app.controller
+        .runtime()
+        .ctx
+        .sessions
+        .set_resume_token("tok-genuinely-wedged");
+    let (wedged_voice, wedged_monitor) = app.start_scripted_voice();
+    assert!(app.wait_offline(WAIT, Some(&wedged_monitor), |a| a.snap()["state"] == "listening"));
+    let first_turn_id = app
+        .core
+        .quack_voice_handle()
+        .expect("wedged handle")
+        .turn_id();
+    wedged_voice.push(VoiceEvent::SessionReady);
+    wedged_voice.push(VoiceEvent::InputTranscript("What time is it?".into()));
+    assert!(app.wait_offline(WAIT, Some(&wedged_monitor), |a| {
+        a.core
+            .quack_voice_handle()
+            .is_some_and(|h| h.was_resumed() && h.has_wedged_resume_evidence())
+    }));
+
+    // Feed 140 frames (> WEDGED_RETRY_AUDIO_MAX_FRAMES = 120) to stress recovery replay cap.
+    let speech = synth_speech_band_16k(140 * FRAME_SAMPLES, 0xB2C3_0002, 0.12);
+    for chunk in speech.chunks_exact(FRAME_SAMPLES) {
+        app.tick_20ms(chunk, Some(&wedged_monitor));
+    }
+
+    let rec_monitor = Arc::new(SessionMonitor::default());
+    let rec_voice = Arc::new(ScriptedClosedLoopVoice::new(Arc::clone(&rec_monitor)));
+    rec_voice.push(VoiceEvent::SessionReady);
+    app.controller.inject_qa_voice(rec_voice);
+
+    app.core
+        .tick_timers_at(Instant::now() + Duration::from_secs(35));
+    app.tick_20ms(&[], Some(&rec_monitor));
+
+    assert_eq!(app.snap()["state"], "listening");
+    let rec_handle = app
+        .core
+        .quack_voice_handle()
+        .expect("recovered live voice handle");
+    assert_ne!(rec_handle.turn_id(), first_turn_id);
+    assert_eq!(
+        rec_handle.dropped_pcm_frames(),
+        0,
+        "bounded recovery replay must drop strictly 0 PCM frames"
+    );
+    assert!(app.controller.runtime().ctx.sessions.resume_token().is_none());
+    app.stop_voice(Some(&rec_monitor));
+    assert_eq!(app.hw_nonzero_samples, 0);
+}
+
+#[test]
+fn fast_wake_feedback_rejects_dead_air_and_preserves_multiturn_not_addressed() {
+    use quack_agent::trace::WakeFeedbackKind;
+
+    let mut app = ClosedLoopAppliance::new(false);
+
+    // A. Dead-air wake retract -> RejectedFalseWake + WakeFeedbackKind::DeadAir.
+    let m1 = Arc::new(SessionMonitor::default());
+    let v1 = Arc::new(ScriptedClosedLoopVoice::new(Arc::clone(&m1)));
+    v1.push(VoiceEvent::SessionReady);
+    app.controller.inject_qa_voice(v1);
+    app.core_tx
+        .send(CoreEvent::QuackWakeDetected(synth_whisper_wake_detection(
+            "hey_quack",
+            "Hey Quack",
+        )))
+        .unwrap();
+    assert!(app.wait_offline(WAIT, Some(&m1), |a| a.snap()["state"] == "listening"));
+    // Instant virtual jump past 4.5 s WAKE_NO_SPEECH_TIMEOUT!
+    app.core
+        .tick_timers_at(Instant::now() + Duration::from_secs(6));
+    assert!(app.wait_offline(WAIT, Some(&m1), |a| {
+        a.snap()["state"] == "home"
+            && !a.controller.runtime().ctx.traces.snapshot(10).recent_turns.is_empty()
+    }));
+    assert_eq!(
+        app.mic.take_wake_feedback(),
+        vec![wakeword::WakeFeedback::RejectedFalseWake {
+            phrase_id: "hey_quack".into()
+        }],
+        "dead-air wake retract must emit RejectedFalseWake"
+    );
+    let traces = app.controller.runtime().ctx.traces.snapshot(10).recent_turns;
+    assert_eq!(
+        traces[0].wake_feedback.read_trace_wake_feedback(),
+        Some(WakeFeedbackKind::DeadAir)
+    );
+
+    // B. Immediate user Stop within < 4 s before any turn succeeds -> RejectedFalseWake + Stopped.
+    let traces_before = traces.len();
+    let m2 = Arc::new(SessionMonitor::default());
+    let v2 = Arc::new(ScriptedClosedLoopVoice::new(Arc::clone(&m2)));
+    v2.push(VoiceEvent::SessionReady);
+    app.controller.inject_qa_voice(v2);
+    app.core_tx
+        .send(CoreEvent::QuackWakeDetected(synth_whisper_wake_detection(
+            "hey_quack",
+            "Hey Quack",
+        )))
+        .unwrap();
+    assert!(app.wait_offline(WAIT, Some(&m2), |a| a.snap()["state"] == "listening"));
+    app.core_tx.send(CoreEvent::Ui(UiEvent::Stop)).unwrap();
+    assert!(app.wait_offline(WAIT, Some(&m2), |a| {
+        a.snap()["state"] == "home"
+            && a.controller.runtime().ctx.traces.snapshot(10).recent_turns.len() > traces_before
+    }));
+    assert_eq!(
+        app.mic.take_wake_feedback(),
+        vec![wakeword::WakeFeedback::RejectedFalseWake {
+            phrase_id: "hey_quack".into()
+        }],
+        "immediate Stop < 4 s before any completed turn must emit RejectedFalseWake"
+    );
+    let traces = app.controller.runtime().ctx.traces.snapshot(10).recent_turns;
+    assert_eq!(
+        traces[0].wake_feedback.read_trace_wake_feedback(),
+        Some(WakeFeedbackKind::Stopped)
+    );
+
+    // C. Multi-turn session: Turn 1 succeeds, Turn 2 ends as `not_addressed` ->
+    //    must emit Confirmed (NEVER RejectedFalseWake!) and stamp NotAddressedFollowup on Turn 2.
+    let traces_before = traces.len();
+    let m3 = Arc::new(SessionMonitor::default());
+    let v3 = Arc::new(ScriptedClosedLoopVoice::new(Arc::clone(&m3)));
+    app.controller.inject_qa_voice(v3.clone());
+    app.core_tx
+        .send(CoreEvent::QuackWakeDetected(synth_whisper_wake_detection(
+            "hey_quack",
+            "Hey Quack",
+        )))
+        .unwrap();
+    assert!(app.wait_offline(WAIT, Some(&m3), |a| a.snap()["state"] == "listening"));
+    v3.push(VoiceEvent::SessionReady);
+    v3.push(VoiceEvent::InputTranscriptComplete(Some(
+        "What time is it?".into(),
+    )));
+    v3.push(VoiceEvent::OutputTranscript("It is 3:05 PM.".into()));
+    v3.push(VoiceEvent::TurnComplete);
+    assert!(app.wait_offline(WAIT, Some(&m3), |a| {
+        a.core
+            .quack_voice_handle()
+            .is_some_and(|h| h.completed_confirmed_turns() == 1)
+    }));
+    v3.push(VoiceEvent::ToolCall {
+        call_id: "followup-na-1".into(),
+        name: "conversation_end".into(),
+        arguments: json!({ "reason": "not_addressed" }),
+    });
+    assert!(app.wait_offline(WAIT, Some(&m3), |a| {
+        a.snap()["state"] == "home"
+            && a.controller.runtime().ctx.traces.snapshot(10).recent_turns.len() >= traces_before + 2
+    }));
+    assert_eq!(
+        app.mic.take_wake_feedback(),
+        vec![wakeword::WakeFeedback::Confirmed {
+            phrase_id: "hey_quack".into()
+        }],
+        "multi-turn session ending on follow-up not_addressed must NEVER emit RejectedFalseWake"
+    );
+    let traces = app.controller.runtime().ctx.traces.snapshot(10).recent_turns;
+    assert_eq!(
+        traces[0].wake_feedback.read_trace_wake_feedback(),
+        Some(WakeFeedbackKind::NotAddressedFollowup)
+    );
+    assert_eq!(
+        traces[1].wake_feedback.read_trace_wake_feedback(),
+        Some(WakeFeedbackKind::Confirmed)
+    );
+
+    // D. Spoken refusal / out-of-household ASR turn must NEVER emit Confirmed.
+    let traces_before = traces.len();
+    let m4 = Arc::new(SessionMonitor::default());
+    let v4 = Arc::new(ScriptedClosedLoopVoice::new(Arc::clone(&m4)));
+    app.controller.inject_qa_voice(v4.clone());
+    app.core_tx
+        .send(CoreEvent::QuackWakeDetected(synth_whisper_wake_detection(
+            "hey_quack",
+            "Hey Quack",
+        )))
+        .unwrap();
+    assert!(app.wait_offline(WAIT, Some(&m4), |a| a.snap()["state"] == "listening"));
+    v4.push(VoiceEvent::SessionReady);
+    v4.push(VoiceEvent::InputTranscriptComplete(Some(
+        "مرحبا كيف حالك".into(),
+    )));
+    v4.push(VoiceEvent::OutputTranscript(
+        "Sorry, I didn't catch that.".into(),
+    ));
+    v4.push(VoiceEvent::TurnComplete);
+    assert!(app.wait_offline(WAIT, Some(&m4), |a| {
+        a.controller.runtime().ctx.traces.snapshot(10).recent_turns.len() > traces_before
+            && a.snap()["state"] == "listening"
+    }));
+    app.core
+        .tick_timers_at(Instant::now() + Duration::from_secs(20));
+    assert!(app.wait_offline(WAIT, Some(&m4), |a| a.snap()["state"] == "home"));
+    let fb4 = app.mic.take_wake_feedback();
+    assert!(
+        !fb4.iter()
+            .any(|f| matches!(f, wakeword::WakeFeedback::Confirmed { .. })),
+        "refusal/out-of-household turn must NEVER emit Confirmed (got {fb4:?})"
+    );
+    assert_eq!(app.hw_nonzero_samples, 0);
+}
+
+#[test]
+fn fast_verbatim_self_echo_detected_and_suppressed() {
+    let mut app = ClosedLoopAppliance::new(false);
+    let (voice, monitor) = app.start_scripted_voice();
+    assert!(app.wait_offline(WAIT, Some(&monitor), |a| a.snap()["state"] == "listening"));
+
+    // Turn 1: real user turn with spoken answer.
+    voice.push(VoiceEvent::SessionReady);
+    voice.push(VoiceEvent::InputTranscriptComplete(Some(
+        "Turn off the kitchen light".into(),
+    )));
+    voice.push(VoiceEvent::OutputTranscript(
+        "The kitchen light is now off.".into(),
+    ));
+    voice.push(VoiceEvent::TurnComplete);
+    assert!(app.wait_offline(WAIT, Some(&monitor), |a| {
+        a.controller.runtime().ctx.traces.snapshot(10).recent_turns.len() == 1
+            && a.snap()["state"] == "listening"
+    }));
+
+    // Turn 2 (immediately within <= 2.5 s tail window): verbatim self-echo `[76].SAID == [75].ANS`.
+    voice.push(VoiceEvent::InputTranscript(
+        "The kitchen light is now off.".into(),
+    ));
+    voice.push(VoiceEvent::InputTranscriptComplete(Some(
+        "The kitchen light is now off.".into(),
+    )));
+    voice.push(VoiceEvent::ToolCall {
+        call_id: "echo-fenced-tool-1".into(),
+        name: "clock_now".into(),
+        arguments: json!({}),
+    });
+    voice.push(VoiceEvent::OutputTranscript(
+        "The kitchen light is already off.".into(),
+    ));
+    voice.push(VoiceEvent::AudioPcm24k(synth_speech_with_marker_24k_bytes(
+        400, 0xEC40,
+    )));
+    voice.push(VoiceEvent::TurnComplete);
+
+    assert!(app.wait_offline(WAIT, Some(&monitor), |a| {
+        a.controller.runtime().ctx.traces.snapshot(10).recent_turns.len() >= 2
+    }));
+
+    // `recent_turns` is newest-first: [0] is Turn 2 (suppressed self-echo), [1] is Turn 1.
+    let traces = app.controller.runtime().ctx.traces.snapshot(10).recent_turns;
+    let echo_trace = &traces[0];
+    assert_eq!(echo_trace.status, "self_echo");
+    let ratio = echo_trace.self_echo_ratio.read_trace_f32().unwrap_or(0.0);
+    assert!(
+        ratio >= 0.65,
+        "expected self_echo_ratio >= 0.65 stamped on TurnTrace, got {ratio:.3}"
+    );
+    assert!(
+        echo_trace.tools.is_empty(),
+        "self-echo turn must never execute domain tools"
+    );
+    assert!(
+        echo_trace.first_audio_ms.is_none(),
+        "self-echo turn must suppress reply audio completely"
+    );
+    assert!(
+        voice
+            .responses()
+            .iter()
+            .any(|(id, _, out)| id == "echo-fenced-tool-1" && out["reason"] == "self_echo"),
+        "expected fenced self_echo tool response, got {:?}",
+        voice.responses()
+    );
+    app.stop_voice(Some(&monitor));
+    assert_eq!(app.hw_nonzero_samples, 0);
+}
+
+#[test]
+fn fast_duplicate_tts_and_out_of_household_stamped_on_trace() {
+    use quack_agent::trace::{TranscriptClass, WakeFeedbackKind};
+
+    let mut app = ClosedLoopAppliance::new(false);
+    let monitor = Arc::new(SessionMonitor::default());
+    let voice = Arc::new(ScriptedClosedLoopVoice::new(Arc::clone(&monitor)));
+    app.controller.inject_qa_voice(voice.clone());
+    app.core_tx
+        .send(CoreEvent::QuackWakeDetected(synth_whisper_wake_detection(
+            "hey_quack",
+            "Hey Quack",
+        )))
+        .unwrap();
+    assert!(app.wait_offline(WAIT, Some(&monitor), |a| a.snap()["state"] == "listening"));
+
+    // Turn 1: duplicated TTS sentence in English.
+    voice.push(VoiceEvent::SessionReady);
+    voice.push(VoiceEvent::InputTranscriptComplete(Some(
+        "What time is it?".into(),
+    )));
+    voice.push(VoiceEvent::OutputTranscript(
+        "It is three o'clock. It is three o'clock.".into(),
+    ));
+    voice.push(VoiceEvent::TurnComplete);
+    assert!(app.wait_offline(WAIT, Some(&monitor), |a| {
+        a.controller.runtime().ctx.traces.snapshot(10).recent_turns.len() == 1
+    }));
+
+    // Turn 2: out-of-household Arabic input ASR with empty output.
+    voice.push(VoiceEvent::InputTranscriptComplete(Some(
+        "مرحبا بكم في المطبخ".into(),
+    )));
+    voice.push(VoiceEvent::TurnComplete);
+    assert!(app.wait_offline(WAIT, Some(&monitor), |a| {
+        a.controller.runtime().ctx.traces.snapshot(10).recent_turns.len() >= 2
+    }));
+
+    // Newest-first: [0] = Turn 2 (OutOfHousehold), [1] = Turn 1 (duplicate TTS).
+    let traces = app.controller.runtime().ctx.traces.snapshot(10).recent_turns;
+    let turn2 = &traces[0];
+    let turn1 = &traces[1];
+
+    assert!(turn1.duplicate_tts_phrase, "Turn 1 must stamp duplicate_tts_phrase=true");
+    assert!(turn1.turn_complete_seen);
+    assert!(turn1.saw_input_transcript);
+    assert_eq!(
+        turn1.input_transcript_class.read_trace_transcript_class(),
+        Some(TranscriptClass::En)
+    );
+    assert_eq!(
+        turn1.output_transcript_class.read_trace_transcript_class(),
+        Some(TranscriptClass::En)
+    );
+    assert_eq!(turn1.wake_engine.read_trace_str(), Some("whisper_wake"));
+    assert_eq!(turn1.wake_phrase_id.read_trace_str(), Some("hey_quack"));
+    assert!(turn1.voice_model_id.read_trace_str().is_some());
+    assert!(turn1.prompt_sha256.read_trace_str().is_some());
+    let sid1 = turn1.session_id.read_trace_str().expect("Turn 1 session_id");
+
+    assert_eq!(
+        turn2.input_transcript_class.read_trace_transcript_class(),
+        Some(TranscriptClass::OutOfHousehold)
+    );
+    assert_eq!(
+        turn2.output_transcript_class.read_trace_transcript_class(),
+        Some(TranscriptClass::Empty)
+    );
+    assert_ne!(
+        turn2.wake_feedback.read_trace_wake_feedback(),
+        Some(WakeFeedbackKind::Confirmed)
+    );
+    assert_eq!(turn2.session_id.read_trace_str(), Some(sid1));
+
+    app.stop_voice(Some(&monitor));
+    assert_eq!(app.hw_nonzero_samples, 0);
 }
 
 mod quiet_duplex_and_pragmatics_eval {
@@ -9814,7 +10521,7 @@ mod quiet_duplex_and_pragmatics_eval {
             .send(CoreEvent::QuackWakeDetected(wakeword::WakeDetection {
                 id: "hey_quack".into(),
                 phrase: "Hey Quack".into(),
-                engine: wakeword::WakeEngineKind::MicroWakeWord,
+                engine: wakeword::WakeEngineKind::WhisperWake,
                 score: 0.96,
                 threshold: 0.5,
                 language_hint: Some("en".into()),
@@ -9892,7 +10599,7 @@ mod quiet_duplex_and_pragmatics_eval {
             .send(CoreEvent::QuackWakeDetected(wakeword::WakeDetection {
                 id: "hey_quack".into(),
                 phrase: "Hey Quack".into(),
-                engine: wakeword::WakeEngineKind::MicroWakeWord,
+                engine: wakeword::WakeEngineKind::WhisperWake,
                 score: 0.95,
                 threshold: 0.5,
                 language_hint: None,
