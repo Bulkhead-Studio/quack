@@ -24,5 +24,3 @@ Licences of the assets:
     (`Heebo-LICENSE.txt`).
   - **Noto Sans Cyrillic** (weights 400, 700, Cyrillic script subset), SIL Open Font License 1.1
     (`NotoSans-LICENSE.txt`).
-  - **Inter** (`Inter-Regular-subset.ttf`, `Inter-SemiBold-subset.ttf`), SIL Open Font License 1.1
-    (`Inter-LICENSE.txt`), retained for `tools/sync-brand-assets.py` banner generation.

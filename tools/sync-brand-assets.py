@@ -156,7 +156,7 @@ def build_favicon_ico(verts: list[tuple[float, float]], fill_hex: str, bg_hex: s
 
 
 def build_banner_png(tokens: dict, verts: list[tuple[float, float]]) -> bytes:
-    """Render 1280x640 GitHub social preview / README hero banner using bundled Inter fonts."""
+    """Render 1280x640 GitHub social preview / README hero banner using bundled DM Sans fonts."""
     w, h = 1280, 640
     # Subtle radial obsidian depth matching quack-banner.svg
     y, x = np.mgrid[0:h, 0:w].astype(np.float32)
@@ -174,10 +174,10 @@ def build_banner_png(tokens: dict, verts: list[tuple[float, float]]) -> bytes:
     canvas.alpha_composite(mark, ((w - mark_size) // 2, 96))
 
     draw = ImageDraw.Draw(canvas)
-    semi_path = FONTS_DIR / "Inter-SemiBold-subset.ttf"
-    reg_path = FONTS_DIR / "Inter-Regular-subset.ttf"
-    if semi_path.is_file():
-        font_title = ImageFont.truetype(str(semi_path), 92)
+    bold_path = FONTS_DIR / "DMSans-Bold-subset.ttf"
+    reg_path = FONTS_DIR / "DMSans-Regular-subset.ttf"
+    if bold_path.is_file():
+        font_title = ImageFont.truetype(str(bold_path), 92)
     else:
         font_title = ImageFont.load_default()
     if reg_path.is_file():
@@ -294,10 +294,10 @@ def svg_banner(tokens: dict) -> str:
         f'    <path d="{path_d}" fill="{ivory}"/>\n'
         "  </g>\n"
         f'  <text x="640" y="458" text-anchor="middle" fill="{ivory}" '
-        'font-family="Inter, -apple-system, SF Pro Display, sans-serif" '
-        f'font-size="92" font-weight="600" letter-spacing="-3.5">{wordmark}</text>\n'
+        'font-family="DM Sans, -apple-system, SF Pro Display, sans-serif" '
+        f'font-size="92" font-weight="700" letter-spacing="-3.5">{wordmark}</text>\n'
         '  <text x="640" y="508" text-anchor="middle" fill="#8b857b" '
-        'font-family="Inter, -apple-system, sans-serif" '
+        'font-family="DM Sans, -apple-system, sans-serif" '
         f'font-size="24" font-weight="400">{tagline}</text>\n'
         "</svg>\n"
     )
@@ -417,7 +417,7 @@ def build_startup_welcome_html(tokens: dict) -> str:
       overflow: hidden;
       background: var(--bg);
       color: var(--ivory);
-      font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      font-family: 'DM Sans', -apple-system, BlinkMacSystemFont, sans-serif;
       -webkit-font-smoothing: antialiased;
     }}
     .stage {{
