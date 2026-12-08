@@ -433,6 +433,13 @@ impl QuackUiDriver {
             self.controller.mark_ui_dirty();
         }
         let settings = self.controller.runtime.ctx.settings.get();
+        let duck_media = self.controller.is_voice_in_conversation()
+            || self.controller.is_voice_speaking();
+        self.player.set_voice_media_duck_gain(if duck_media {
+            crate::core::VOICE_MEDIA_DUCK_GAIN
+        } else {
+            1.0
+        });
         let night = settings.focus_mode.is_sleep();
         self.poll_startup_welcome(screen, night, phase);
         let mut ready = false;

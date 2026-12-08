@@ -21,6 +21,8 @@ final class FlockCoordinator {
     private(set) var statesByUnitId: [String: CompanionStateResponse] = [:]
     private(set) var eventsByUnitId: [String: EventBusSnapshot] = [:]
     private(set) var backupByUnitId: [String: BackupStatusSnapshot] = [:]
+    private(set) var youtubePolicyByUnitId: [String: YouTubePolicySnapshot] = [:]
+    private(set) var pinnedMusicByUnitId: [String: PinnedMusicList] = [:]
     private(set) var thumbDataByUnitId: [String: Data] = [:]
     private(set) var loadingUnitIds: Set<String> = []
     private(set) var authExpiredUnitIds: Set<String> = []
@@ -72,6 +74,10 @@ final class FlockCoordinator {
         coordinator.eventsByUnitId[DemoFlockData.kitchenUnitId] = DemoFlockData.makeEvents()
         coordinator.eventsByUnitId[DemoFlockData.livingRoomUnitId] = DemoFlockData.makeEvents()
         coordinator.backupByUnitId[DemoFlockData.kitchenUnitId] = DemoFlockData.backupStatus
+        coordinator.youtubePolicyByUnitId[DemoFlockData.kitchenUnitId] = DemoFlockData.makeYouTubePolicy(for: DemoFlockData.kitchenUnitId)
+        coordinator.youtubePolicyByUnitId[DemoFlockData.livingRoomUnitId] = DemoFlockData.makeYouTubePolicy(for: DemoFlockData.livingRoomUnitId)
+        coordinator.pinnedMusicByUnitId[DemoFlockData.kitchenUnitId] = DemoFlockData.pinnedMusic
+        coordinator.pinnedMusicByUnitId[DemoFlockData.livingRoomUnitId] = DemoFlockData.pinnedMusic
         return coordinator
     }
 
@@ -95,6 +101,14 @@ final class FlockCoordinator {
 
     func backup(for unitId: String) -> BackupStatusSnapshot? {
         backupByUnitId[unitId]
+    }
+
+    func youtubePolicy(for unitId: String) -> YouTubePolicySnapshot? {
+        youtubePolicyByUnitId[unitId]
+    }
+
+    func pinnedMusic(for unitId: String) -> PinnedMusicList? {
+        pinnedMusicByUnitId[unitId]
     }
 
     func effectivePalette(for unit: SavedUnit) -> QuackPaletteID {
@@ -161,6 +175,7 @@ final class FlockCoordinator {
             statesByUnitId[unit.id] = state
             if !state.isOwner {
                 haStatusesByUnitId.removeValue(forKey: unit.id)
+                youtubePolicyByUnitId.removeValue(forKey: unit.id)
                 haRefreshGenerations[unit.id, default: 0] &+= 1
             }
             authExpiredUnitIds.remove(unit.id)
@@ -179,15 +194,27 @@ final class FlockCoordinator {
                 async let backupTask: BackupStatusSnapshot? = state.isOwner
                     ? (try? apiClient.fetchBackupStatus(baseURL: ctx.baseURL, bearerToken: ctx.token))
                     : nil
+                async let ytPolicyTask: YouTubePolicySnapshot? = state.isOwner
+                    ? (try? apiClient.fetchYouTubePolicy(baseURL: ctx.baseURL, bearerToken: ctx.token))
+                    : nil
+                async let pinnedTask: PinnedMusicList? = try? apiClient.fetchPinnedMusic(baseURL: ctx.baseURL, bearerToken: ctx.token)
 
                 let ev = await eventsTask
                 let bk = await backupTask
+                let yt = await ytPolicyTask
+                let pinned = await pinnedTask
                 guard !Task.isCancelled, refreshGenerations[unit.id] == nextGen else { return }
                 if let ev {
                     eventsByUnitId[unit.id] = ev
                 }
                 if let bk {
                     backupByUnitId[unit.id] = bk
+                }
+                if let yt {
+                    youtubePolicyByUnitId[unit.id] = yt
+                }
+                if let pinned {
+                    pinnedMusicByUnitId[unit.id] = pinned
                 }
                 await loadPreviewThumbnailIfAvailable(unit: unit, state: state, ctx: ctx, generation: nextGen)
             }
@@ -1037,6 +1064,81 @@ final class FlockCoordinator {
             await refreshUnit(unit, includeSecondary: false)
         } catch {
             handleError(error, for: unit.id)
+        }
+    }
+
+    // MARK: - YouTube Kids Mode Policy & Pinned Music
+
+    func refreshYouTubeAndPinnedMusic(unit: SavedUnit) async {
+        guard let ctx = connectionContext(for: unit) else { return }
+        let isOwner = statesByUnitId[unit.id]?.isOwner ?? false
+        async let policyTask: YouTubePolicySnapshot? = isOwner
+            ? (try? apiClient.fetchYouTubePolicy(baseURL: ctx.baseURL, bearerToken: ctx.token))
+            : nil
+        async let pinnedTask: PinnedMusicList? = try? apiClient.fetchPinnedMusic(baseURL: ctx.baseURL, bearerToken: ctx.token)
+
+        let policy = await policyTask
+        let pinned = await pinnedTask
+        guard !Task.isCancelled else { return }
+        if let policy {
+            youtubePolicyByUnitId[unit.id] = policy
+        }
+        if let pinned {
+            pinnedMusicByUnitId[unit.id] = pinned
+        }
+    }
+
+    @discardableResult
+    func updateYouTubePolicy(
+        unit: SavedUnit,
+        _ update: YouTubePolicyUpdate,
+        notice: String? = nil
+    ) async -> Bool {
+        guard let ctx = connectionContext(for: unit) else { return false }
+        do {
+            let updated = try await apiClient.updateYouTubePolicy(
+                baseURL: ctx.baseURL,
+                bearerToken: ctx.token,
+                update
+            )
+            youtubePolicyByUnitId[unit.id] = updated
+            if let notice {
+                statusNotice = notice
+            }
+            return true
+        } catch {
+            handleError(error, for: unit.id)
+            return false
+        }
+    }
+
+    @discardableResult
+    func deletePinnedMusic(unit: SavedUnit, item: PinnedMusicItem) async -> Bool {
+        guard let ctx = connectionContext(for: unit) else { return false }
+        do {
+            let removed = try await apiClient.deletePinnedMusic(
+                baseURL: ctx.baseURL,
+                bearerToken: ctx.token,
+                id: item.id
+            )
+            if let refreshed = try? await apiClient.fetchPinnedMusic(baseURL: ctx.baseURL, bearerToken: ctx.token) {
+                pinnedMusicByUnitId[unit.id] = refreshed
+            } else if removed, let existing = pinnedMusicByUnitId[unit.id] {
+                let remaining = existing.items.filter { $0.id != item.id }
+                let total = remaining.reduce(UInt64(0)) { $0 + $1.sizeBytes }
+                pinnedMusicByUnitId[unit.id] = PinnedMusicList(
+                    totalBytes: total,
+                    maxBytes: existing.maxBytes,
+                    items: remaining
+                )
+            }
+            if removed {
+                statusNotice = "Unpinned \"\(item.title)\"."
+            }
+            return removed
+        } catch {
+            handleError(error, for: unit.id)
+            return false
         }
     }
 }

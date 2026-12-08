@@ -503,4 +503,346 @@ struct APIClientTests {
         #expect(HomeAssistantDiscovery.displayName(from: ["location_name": "Main House"], fallback: "ha") == "Main House")
         #expect(HomeAssistantDiscovery.preferredURL(from: ["internal_url": "https://ha.example", "external_url": "https://other.example"]) == "https://ha.example")
     }
+
+    private static func readRequestBody(_ request: URLRequest) -> Data {
+        if let body = request.httpBody {
+            return body
+        }
+        guard let stream = request.httpBodyStream else {
+            return Data()
+        }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 1024)
+        while stream.hasBytesAvailable {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            if count > 0 {
+                data.append(buffer, count: count)
+            } else {
+                break
+            }
+        }
+        return data
+    }
+
+    @Test("YouTubePolicySnapshot, YouTubePolicyUpdate, and PinnedMusicList round-trip snake_case JSON cleanly")
+    func youtubePolicyAndPinnedMusicJSONRoundTrip() throws {
+        let policyJSON = Data(#"""
+        {
+          "revision": { "timestamp_ms": 1733600000000, "unit_id": "quack-abc" },
+          "household_allowlist": [
+            { "channel_id": "UCdemoChannelRaffi000001", "name": "Raffi" }
+          ],
+          "room": {
+            "calm_browse": true,
+            "kids_mode_enabled": false,
+            "daily_limit_mins": 30,
+            "bedtime_start_hour": 20,
+            "bedtime_end_hour": 7,
+            "count_audio_only_towards_limit": false,
+            "allow_music_during_bedtime": false,
+            "block_external_receivers_in_kids_mode": true
+          },
+          "status": {
+            "used_secs_today": 420,
+            "remaining_secs_today": 1380,
+            "blocked_reason": null,
+            "unlocked_for_today": false
+          }
+        }
+        """#.utf8)
+
+        let decoder = JSONDecoder()
+        let encoder = JSONEncoder()
+
+        let decodedPolicy = try decoder.decode(YouTubePolicySnapshot.self, from: policyJSON)
+        #expect(decodedPolicy.revision == YouTubePolicyRevision(timestampMs: 1_733_600_000_000, unitId: "quack-abc"))
+        #expect(decodedPolicy.householdAllowlist == [AllowedYouTubeChannel(channelId: "UCdemoChannelRaffi000001", name: "Raffi")])
+        #expect(decodedPolicy.room.calmBrowse == true)
+        #expect(decodedPolicy.room.kidsModeEnabled == false)
+        #expect(decodedPolicy.room.dailyLimitMins == 30)
+        #expect(decodedPolicy.room.bedtimeStartHour == 20)
+        #expect(decodedPolicy.room.bedtimeEndHour == 7)
+        #expect(decodedPolicy.room.countAudioOnlyTowardsLimit == false)
+        #expect(decodedPolicy.room.allowMusicDuringBedtime == false)
+        #expect(decodedPolicy.room.blockExternalReceiversInKidsMode == true)
+        #expect(decodedPolicy.status.usedSecsToday == 420)
+        #expect(decodedPolicy.status.remainingSecsToday == 1380)
+        #expect(decodedPolicy.status.blockedReason == nil)
+        #expect(decodedPolicy.status.unlockedForToday == false)
+        #expect(decodedPolicy.status.usedMinutesToday == 7)
+        #expect(decodedPolicy.status.remainingMinutesToday == 23)
+
+        let reencodedPolicy = try encoder.encode(decodedPolicy)
+        let roundTrippedPolicy = try decoder.decode(YouTubePolicySnapshot.self, from: reencodedPolicy)
+        #expect(roundTrippedPolicy == decodedPolicy)
+
+        let encodedPolicyDict = try #require(try JSONSerialization.jsonObject(with: reencodedPolicy) as? [String: Any])
+        let encodedRoomDict = try #require(encodedPolicyDict["room"] as? [String: Any])
+        #expect(encodedRoomDict["calm_browse"] as? Bool == true)
+        #expect(encodedRoomDict["kids_mode_enabled"] as? Bool == false)
+        #expect(encodedRoomDict["daily_limit_mins"] as? Int == 30)
+        #expect(encodedRoomDict["bedtime_start_hour"] as? Int == 20)
+        #expect(encodedRoomDict["bedtime_end_hour"] as? Int == 7)
+        #expect(encodedRoomDict["count_audio_only_towards_limit"] as? Bool == false)
+        #expect(encodedRoomDict["allow_music_during_bedtime"] as? Bool == false)
+        #expect(encodedRoomDict["block_external_receivers_in_kids_mode"] as? Bool == true)
+
+        // Status with null remaining_secs_today (unlimited) and blocked_reason
+        let bedtimeStatus = try decoder.decode(
+            YouTubePolicyStatus.self,
+            from: Data(#"{"used_secs_today":45,"remaining_secs_today":null,"blocked_reason":"bedtime","unlocked_for_today":false}"#.utf8)
+        )
+        #expect(bedtimeStatus.remainingSecsToday == nil)
+        #expect(bedtimeStatus.remainingMinutesToday == nil)
+        #expect(bedtimeStatus.blockedReason == "bedtime")
+
+        // Full and partial YouTubePolicyUpdate round-trip
+        let fullUpdate = YouTubePolicyUpdate(
+            householdAllowlist: [AllowedYouTubeChannel(channelId: "UCdemoChannelSci000002", name: "SciShow Kids")],
+            room: RoomYouTubePolicy(
+                calmBrowse: false,
+                kidsModeEnabled: true,
+                dailyLimitMins: 45,
+                bedtimeStartHour: 19,
+                bedtimeEndHour: 8,
+                countAudioOnlyTowardsLimit: true,
+                allowMusicDuringBedtime: true,
+                blockExternalReceiversInKidsMode: false
+            ),
+            unlockToday: true,
+            resetUsedToday: true
+        )
+        let encodedFullUpdate = try encoder.encode(fullUpdate)
+        #expect(try decoder.decode(YouTubePolicyUpdate.self, from: encodedFullUpdate) == fullUpdate)
+
+        let unlockOnly = YouTubePolicyUpdate(unlockToday: true)
+        let unlockDict = try #require(try JSONSerialization.jsonObject(with: try encoder.encode(unlockOnly)) as? [String: Any])
+        #expect(unlockDict.keys.sorted() == ["unlock_today"])
+        #expect(unlockDict["unlock_today"] as? Bool == true)
+
+        let clearAllowlist = YouTubePolicyUpdate(householdAllowlist: [])
+        let clearDict = try #require(try JSONSerialization.jsonObject(with: try encoder.encode(clearAllowlist)) as? [String: Any])
+        #expect(clearDict.keys.sorted() == ["household_allowlist"])
+        #expect((clearDict["household_allowlist"] as? [Any])?.isEmpty == true)
+
+        // PinnedMusicList contract decode + round-trip
+        let pinnedJSON = Data(#"""
+        {
+          "total_bytes": 12345,
+          "max_bytes": 83886080,
+          "items": [
+            {
+              "id": "track-morning-1",
+              "title": "Here Comes the Sun",
+              "artist": "Acoustic Morning",
+              "size_bytes": 12345,
+              "pinned_at_epoch": 1733600000
+            }
+          ]
+        }
+        """#.utf8)
+
+        let decodedPinned = try decoder.decode(PinnedMusicList.self, from: pinnedJSON)
+        #expect(decodedPinned.totalBytes == 12_345)
+        #expect(decodedPinned.maxBytes == 83_886_080)
+        #expect(decodedPinned.items.count == 1)
+        #expect(decodedPinned.items[0].id == "track-morning-1")
+        #expect(decodedPinned.items[0].title == "Here Comes the Sun")
+        #expect(decodedPinned.items[0].artist == "Acoustic Morning")
+        #expect(decodedPinned.items[0].sizeBytes == 12_345)
+        #expect(decodedPinned.items[0].pinnedAtEpoch == 1_733_600_000)
+        #expect(decodedPinned.items[0].formattedSize == "12 KB")
+        #expect(decodedPinned.formattedUsageSummary == "0.0 / 80 MB")
+
+        let reencodedPinned = try encoder.encode(decodedPinned)
+        #expect(try decoder.decode(PinnedMusicList.self, from: reencodedPinned) == decodedPinned)
+    }
+
+    @Test("YouTube policy and pinned music REST endpoints match pinned contract and enforce Owner auth")
+    func youtubePolicyAndPinnedMusicRESTContract() async throws {
+        let ownerTok = "tok-yt-owner"
+        let memberTok = "tok-yt-mem"
+
+        MockURLProtocol.setHandler { req in
+            #expect(req.value(forHTTPHeaderField: "X-Quack-Client") == "ios-native")
+            let auth = req.value(forHTTPHeaderField: "Authorization")
+            if auth == "Bearer \(memberTok)" {
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 403, httpVersion: "HTTP/1.1", headerFields: nil)!
+                return (resp, Data(#"{"error":"owner role required"}"#.utf8))
+            }
+            #expect(auth == "Bearer \(ownerTok)")
+
+            switch (req.httpMethod, req.url?.path) {
+            case ("GET", "/api/youtube/policy"):
+                let body = Data(#"""
+                {
+                  "revision": { "timestamp_ms": 1733600000000, "unit_id": "quack-abc" },
+                  "household_allowlist": [
+                    { "channel_id": "UCdemoChannelRaffi000001", "name": "Raffi" }
+                  ],
+                  "room": {
+                    "calm_browse": true,
+                    "kids_mode_enabled": true,
+                    "daily_limit_mins": 30,
+                    "bedtime_start_hour": 20,
+                    "bedtime_end_hour": 7,
+                    "count_audio_only_towards_limit": false,
+                    "allow_music_during_bedtime": false,
+                    "block_external_receivers_in_kids_mode": true
+                  },
+                  "status": {
+                    "used_secs_today": 420,
+                    "remaining_secs_today": 1380,
+                    "blocked_reason": null,
+                    "unlocked_for_today": false
+                  }
+                }
+                """#.utf8)
+                return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!, body)
+
+            case ("POST", "/api/youtube/policy"):
+                let reqBody = Self.readRequestBody(req)
+                let decodedUpdate = try JSONDecoder().decode(YouTubePolicyUpdate.self, from: reqBody)
+                #expect(decodedUpdate.unlockToday == true)
+                #expect(decodedUpdate.room?.dailyLimitMins == 45)
+                #expect(decodedUpdate.householdAllowlist?.count == 2)
+
+                let body = Data(#"""
+                {
+                  "revision": { "timestamp_ms": 1733600005000, "unit_id": "quack-abc" },
+                  "household_allowlist": [
+                    { "channel_id": "UCdemoChannelRaffi000001", "name": "Raffi" },
+                    { "channel_id": "UCdemoChannelSci000002", "name": "SciShow Kids" }
+                  ],
+                  "room": {
+                    "calm_browse": true,
+                    "kids_mode_enabled": true,
+                    "daily_limit_mins": 45,
+                    "bedtime_start_hour": 20,
+                    "bedtime_end_hour": 7,
+                    "count_audio_only_towards_limit": false,
+                    "allow_music_during_bedtime": true,
+                    "block_external_receivers_in_kids_mode": true
+                  },
+                  "status": {
+                    "used_secs_today": 420,
+                    "remaining_secs_today": 2280,
+                    "blocked_reason": null,
+                    "unlocked_for_today": true
+                  }
+                }
+                """#.utf8)
+                return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!, body)
+
+            case ("GET", "/api/music/pinned"):
+                let body = Data(#"""
+                {
+                  "total_bytes": 5242880,
+                  "max_bytes": 83886080,
+                  "items": [
+                    {
+                      "id": "pin/morning 1",
+                      "title": "Here Comes the Sun",
+                      "artist": "Acoustic Morning",
+                      "size_bytes": 5242880,
+                      "pinned_at_epoch": 1733600000
+                    }
+                  ]
+                }
+                """#.utf8)
+                return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!, body)
+
+            case ("DELETE", "/api/music/pinned"):
+                let components = URLComponents(url: req.url!, resolvingAgainstBaseURL: false)
+                let idParam = components?.queryItems?.first(where: { $0.name == "id" })?.value
+                let removed = (idParam == "pin/morning 1")
+                let body = Data(#"{"removed":\#(removed)}"#.utf8)
+                return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!, body)
+
+            default:
+                return (HTTPURLResponse(url: req.url!, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: nil)!, Data())
+            }
+        }
+        defer { MockURLProtocol.setHandler(nil) }
+
+        let client = makeClient()
+
+        let fetched = try await client.fetchYouTubePolicy(baseURL: baseURL, bearerToken: ownerTok)
+        #expect(fetched.revision.unitId == "quack-abc")
+        #expect(fetched.room.kidsModeEnabled == true)
+        #expect(fetched.status.remainingSecsToday == 1380)
+
+        var nextRoom = fetched.room
+        nextRoom.dailyLimitMins = 45
+        nextRoom.allowMusicDuringBedtime = true
+        let updated = try await client.updateYouTubePolicy(
+            baseURL: baseURL,
+            bearerToken: ownerTok,
+            YouTubePolicyUpdate(
+                householdAllowlist: fetched.householdAllowlist + [
+                    AllowedYouTubeChannel(channelId: "UCdemoChannelSci000002", name: "SciShow Kids")
+                ],
+                room: nextRoom,
+                unlockToday: true
+            )
+        )
+        #expect(updated.revision.timestampMs == 1_733_600_005_000)
+        #expect(updated.householdAllowlist.count == 2)
+        #expect(updated.room.dailyLimitMins == 45)
+        #expect(updated.room.allowMusicDuringBedtime == true)
+        #expect(updated.status.unlockedForToday == true)
+
+        let pinned = try await client.fetchPinnedMusic(baseURL: baseURL, bearerToken: ownerTok)
+        #expect(pinned.totalBytes == 5_242_880)
+        #expect(pinned.formattedUsageSummary == "5.0 / 80 MB")
+        #expect(pinned.items.first?.id == "pin/morning 1")
+        #expect(pinned.items.first?.formattedSize == "5.0 MB")
+
+        let removedHit = try await client.deletePinnedMusic(baseURL: baseURL, bearerToken: ownerTok, id: "pin/morning 1")
+        #expect(removedHit == true)
+
+        let removedMiss = try await client.deletePinnedMusic(baseURL: baseURL, bearerToken: ownerTok, id: "missing-id")
+        #expect(removedMiss == false)
+
+        // Member role receives structured ownerRequired error on Owner-only routes
+        await #expect(throws: QuackAPIError.ownerRequired) {
+            _ = try await client.fetchYouTubePolicy(baseURL: baseURL, bearerToken: memberTok)
+        }
+        await #expect(throws: QuackAPIError.ownerRequired) {
+            _ = try await client.updateYouTubePolicy(baseURL: baseURL, bearerToken: memberTok, YouTubePolicyUpdate(unlockToday: true))
+        }
+        await #expect(throws: QuackAPIError.ownerRequired) {
+            _ = try await client.deletePinnedMusic(baseURL: baseURL, bearerToken: memberTok, id: "pin/morning 1")
+        }
+    }
+
+    @Test("DemoQuackAPIClient shares allowlist across Flock and updates pinned music totals")
+    func demoClientYouTubePolicyAndPinnedMusicMutations() async throws {
+        let demo = DemoQuackAPIClient()
+        let kitchenURL = URL(string: "http://192.0.2.10:8080/")!
+        let livingURL = URL(string: "http://192.0.2.11:8080/")!
+
+        let newList = [AllowedYouTubeChannel(channelId: "UCdemoOnlyOne000000001", name: "Super Simple Songs")]
+        let updatedKitchen = try await demo.updateYouTubePolicy(
+            baseURL: kitchenURL,
+            bearerToken: "tok-demo",
+            YouTubePolicyUpdate(householdAllowlist: newList, unlockToday: true, resetUsedToday: true)
+        )
+        #expect(updatedKitchen.householdAllowlist == newList)
+        #expect(updatedKitchen.status.unlockedForToday == true)
+        #expect(updatedKitchen.status.usedSecsToday == 0)
+
+        let livingPolicy = try await demo.fetchYouTubePolicy(baseURL: livingURL, bearerToken: "tok-demo")
+        #expect(livingPolicy.householdAllowlist == newList)
+
+        let beforePinned = try await demo.fetchPinnedMusic(baseURL: kitchenURL, bearerToken: "tok-demo")
+        #expect(beforePinned.items.count == 2)
+        let firstId = try #require(beforePinned.items.first?.id)
+        #expect(try await demo.deletePinnedMusic(baseURL: kitchenURL, bearerToken: "tok-demo", id: firstId) == true)
+        let afterPinned = try await demo.fetchPinnedMusic(baseURL: kitchenURL, bearerToken: "tok-demo")
+        #expect(afterPinned.items.count == 1)
+        #expect(afterPinned.totalBytes < beforePinned.totalBytes)
+    }
 }

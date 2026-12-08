@@ -1283,6 +1283,227 @@ def check_no_legacy_characters_dir(root: pathlib.Path) -> list[str]:
     return []
 
 
+def _strip_c_comments(src: str) -> str:
+    """Remove C `//` and non-nested `/* ... */` comments outside string/char literals, preserving newlines."""
+    out: list[str] = []
+    n = len(src)
+    i = 0
+    while i < n:
+        ch = src[i]
+        if ch == "/" and i + 1 < n and src[i + 1] == "/":
+            nl = src.find("\n", i + 2)
+            end = n if nl < 0 else nl
+            out.append(" " * (end - i))
+            i = end
+            continue
+        if ch == "/" and i + 1 < n and src[i + 1] == "*":
+            close = src.find("*/", i + 2)
+            end = n if close < 0 else close + 2
+            out.append(_blank_preserving_newlines(src[i:end]))
+            i = end
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            j = i + 1
+            while j < n:
+                cj = src[j]
+                if cj == "\\":
+                    j += 2
+                    continue
+                if cj == quote:
+                    j += 1
+                    break
+                j += 1
+            out.append(src[i:j])
+            i = j
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _extract_rust_bracket_block(src: str, open_pos: int) -> tuple[str, int] | None:
+    """Given src[open_pos] == '[', return (inner_text, close_pos) respecting Rust strings and char literals."""
+    n = len(src)
+    if open_pos >= n or src[open_pos] != "[":
+        return None
+    depth = 1
+    i = open_pos + 1
+    while i < n and depth > 0:
+        ch = src[i]
+        if ch in ("r", "b", "c"):
+            raw_end = _scan_rust_raw_string(src, i)
+            if raw_end is not None:
+                i = raw_end
+                continue
+        if ch == '"':
+            i = _scan_rust_string(src, i)
+            continue
+        if ch == "'" and i + 2 < n:
+            if src[i + 1] == "\\" and i + 3 < n and src[i + 3] == "'":
+                i += 4
+                continue
+            if src[i + 1] != "'" and src[i + 2] == "'":
+                i += 3
+                continue
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            if depth == 0:
+                return src[open_pos + 1 : i], i
+        i += 1
+    return None
+
+
+def check_voice_facade_schema_cap(root: pathlib.Path) -> list[str]:
+    """Enforce VoiceFacade `MAX_FACADE_SCHEMA_BYTES <= 6800` in production Rust code."""
+    errs: list[str] = []
+    p = root / "crates" / "quack-agent" / "src" / "voice_facade.rs"
+    if not p.is_file():
+        return errs
+    src = _read_rust_prod_code(p)
+    pat = re.compile(r"\bconst\s+MAX_FACADE_SCHEMA_BYTES\s*:\s*[^=]+=\s*([^;]+);")
+    matches = list(pat.finditer(src))
+    if not matches:
+        errs.append(
+            "crates/quack-agent/src/voice_facade.rs: missing `const MAX_FACADE_SCHEMA_BYTES` ceiling (must be <= 6800)"
+        )
+        return errs
+    int_pat = re.compile(r"^([0-9][0-9_]*)(?:_?(?:usize|u8|u16|u32|u64|u128|isize|i8|i16|i32|i64|i128))?$")
+    for m in matches:
+        line_no = _line_of(src, m.start())
+        raw_val = m.group(1).strip()
+        im = int_pat.match(raw_val)
+        if not im:
+            errs.append(
+                f"crates/quack-agent/src/voice_facade.rs:{line_no}: MAX_FACADE_SCHEMA_BYTES must be an integer literal <= 6800 "
+                f"(found `{raw_val}`)"
+            )
+            continue
+        val = int(im.group(1).replace("_", ""))
+        if val > 6800:
+            errs.append(
+                f"crates/quack-agent/src/voice_facade.rs:{line_no}: MAX_FACADE_SCHEMA_BYTES={val} exceeds 6800 byte VoiceFacade ceiling "
+                "(trim tool schemas/descriptions instead of raising the cap)"
+            )
+    return errs
+
+
+def check_no_media_decoder_stderr_null(root: pathlib.Path) -> list[str]:
+    """Media decoder helpers must pipe and URL-scrub stderr rather than discarding via Stdio::null()."""
+    errs: list[str] = []
+    null_pat = re.compile(r"\.stderr\s*\(\s*(?:(?:::)?(?:std::)?process::)?Stdio::null\s*\(\s*\)\s*\)")
+
+    yt_player = root / "crates" / "quack" / "src" / "youtube_player.rs"
+    if yt_player.is_file():
+        src = _read_rust_prod_code(yt_player)
+        for m in null_pat.finditer(src):
+            errs.append(
+                f"crates/quack/src/youtube_player.rs:{_line_of(src, m.start())}: forbidden `{m.group(0)}` in media decoder "
+                "(use `Stdio::piped()` with bounded URL-scrubbed stderr logging)"
+            )
+
+    music_rs = root / "crates" / "quack" / "src" / "music.rs"
+    if music_rs.is_file():
+        src = _read_rust_prod_code(music_rs)
+        marker = re.search(r"\b(?:enum\s+NativeAudioDecoder|struct\s+NativeAudioPlayer)\b", src)
+        if marker is not None:
+            start_pos = marker.start()
+            tail = src[start_pos:]
+            for m in null_pat.finditer(tail):
+                errs.append(
+                    f"crates/quack/src/music.rs:{_line_of(src, start_pos + m.start())}: forbidden `{m.group(0)}` in native audio decoder "
+                    "(use `Stdio::piped()` with bounded URL-scrubbed stderr logging)"
+                )
+    return errs
+
+
+def check_idle_gate_respects_music_paused(root: pathlib.Path) -> list[str]:
+    """Ensure the idle-return gate in screen/mod.rs guards `music_playing` on `get_music_paused()`."""
+    errs: list[str] = []
+    screen_mod = root / "crates" / "quack" / "src" / "ui" / "screen" / "mod.rs"
+    if not screen_mod.is_file():
+        return errs
+    src = _read_rust_prod_code(screen_mod)
+    assign_pat = re.compile(r"\blet\s+(?:mut\s+)?music_playing\b(?:\s*:[^=;]+)?\s*=\s*([^;]+);", re.DOTALL)
+    paused_pat = re.compile(r"\bget_music_paused\s*\(\s*\)")
+    matches = list(assign_pat.finditer(src))
+    if matches:
+        for m in matches:
+            rhs = m.group(1)
+            if not paused_pat.search(rhs):
+                errs.append(
+                    f"crates/quack/src/ui/screen/mod.rs:{_line_of(src, m.start())}: `music_playing` idle gate must guard on "
+                    "`!self.screen.get_music_paused()` (paused music otherwise blocks idle return to home)"
+                )
+    elif re.search(r"\bPAGE_IDLE\b", src):
+        idle_if_pat = re.compile(r"\bif\b[^{]*\bPAGE_IDLE\b[^{]*\{", re.DOTALL)
+        for m in idle_if_pat.finditer(src):
+            cond = m.group(0)
+            if re.search(r"\bget_music_active\s*\(\s*\)", cond) and not paused_pat.search(cond):
+                errs.append(
+                    f"crates/quack/src/ui/screen/mod.rs:{_line_of(src, m.start())}: idle gate uses `get_music_active()` without "
+                    "`get_music_paused()` (paused music otherwise blocks idle return to home)"
+                )
+    return errs
+
+
+def check_video_player_url_and_protocol_whitelist(root: pathlib.Path) -> list[str]:
+    """Enforce URL scheme guard, FFmpeg protocol_whitelist, and retirement of --decode-audio in quack-video-player.c."""
+    errs: list[str] = []
+    c_path = root / "tools" / "video" / "quack-video-player.c"
+    if not c_path.is_file():
+        return errs
+    code = _strip_c_comments(c_path.read_text(encoding="utf-8", errors="replace"))
+    if not re.search(r"\bis_safe_http_url\s*\(", code):
+        errs.append(
+            "tools/video/quack-video-player.c: missing `is_safe_http_url` URL scheme/control-char guard in non-comment C code"
+        )
+    if "protocol_whitelist" not in code:
+        errs.append(
+            "tools/video/quack-video-player.c: missing FFmpeg `protocol_whitelist` restriction in non-comment C code"
+        )
+    for m in re.finditer(r"--decode-audio", code):
+        errs.append(
+            f"tools/video/quack-video-player.c:{_line_of(code, m.start())}: retired `--decode-audio` flag forbidden in non-comment C code "
+            "(use interactive `--audio-only --audio-fd <fd>`)"
+        )
+    return errs
+
+
+def check_innertube_no_retired_primary_video_clients(root: pathlib.Path) -> list[str]:
+    """Ensure retired InnerTube primary video clients (ANDROID, IOS, ANDROID_VR) never return to INNERTUBE_PLAYER_PROFILES."""
+    errs: list[str] = []
+    yt_rs = root / "crates" / "quack-agent" / "src" / "youtube.rs"
+    if not yt_rs.is_file():
+        return errs
+    src = _read_rust_prod_code(yt_rs)
+    header = re.search(r"\bconst\s+INNERTUBE_PLAYER_PROFILES\b[^=]*=\s*&?\s*\[", src, re.DOTALL)
+    if not header:
+        errs.append("crates/quack-agent/src/youtube.rs: missing `const INNERTUBE_PLAYER_PROFILES` array block")
+        return errs
+    open_pos = header.end() - 1
+    extracted = _extract_rust_bracket_block(src, open_pos)
+    if extracted is None:
+        errs.append(
+            f"crates/quack-agent/src/youtube.rs:{_line_of(src, header.start())}: unterminated `INNERTUBE_PLAYER_PROFILES` array"
+        )
+        return errs
+    body, _ = extracted
+    retired = {"ANDROID", "IOS", "ANDROID_VR"}
+    entry_pat = re.compile(r'\bclient_name\s*:\s*"([^"]+)"')
+    for m in entry_pat.finditer(body):
+        client_name = m.group(1)
+        if client_name in retired:
+            line_no = _line_of(src, open_pos + 1 + m.start())
+            errs.append(
+                f'crates/quack-agent/src/youtube.rs:{line_no}: retired InnerTube primary video client `"{client_name}"` '
+                "forbidden in INNERTUBE_PLAYER_PROFILES (use VISIONOS / IOS_PRODUCER / ANDROID_KIDS; keep ANDROID_VR only in ANDROID_VR_CAPTION_PROFILE)"
+            )
+    return errs
+
+
 CHECKS: list[tuple[str, Callable[[pathlib.Path], list[str]]]] = [
     ("slint_words_nonempty_defaults", check_slint_words_nonempty_defaults),
     ("no_swallowed_invoke_sync", check_no_swallowed_invoke_sync),
@@ -1309,6 +1530,11 @@ CHECKS: list[tuple[str, Callable[[pathlib.Path], list[str]]]] = [
     ("no_legacy_characters_dir", check_no_legacy_characters_dir),
     ("eval_baseline_contract", check_eval_baseline_contract),
     ("eval_harnesses_selftest", check_eval_harnesses_selftest),
+    ("voice_facade_schema_cap", check_voice_facade_schema_cap),
+    ("no_media_decoder_stderr_null", check_no_media_decoder_stderr_null),
+    ("idle_gate_respects_music_paused", check_idle_gate_respects_music_paused),
+    ("video_player_url_and_protocol_whitelist", check_video_player_url_and_protocol_whitelist),
+    ("innertube_no_retired_primary_video_clients", check_innertube_no_retired_primary_video_clients),
 ]
 
 
@@ -1786,6 +2012,186 @@ def run_self_test() -> int:
             ),
             "tools/quack-eval.py --self-test failed",
         ),
+        (
+            "voice_facade_schema_cap_exceeded",
+            check_voice_facade_schema_cap,
+            lambda r: _write_file(
+                r / "crates/quack-agent/src/voice_facade.rs",
+                "pub const MAX_FACADE_SCHEMA_BYTES: usize = 7_200;\n",
+            ),
+            "exceeds 6800",
+        ),
+        (
+            "voice_facade_schema_cap_missing",
+            check_voice_facade_schema_cap,
+            lambda r: _write_file(
+                r / "crates/quack-agent/src/voice_facade.rs",
+                "// pub const MAX_FACADE_SCHEMA_BYTES: usize = 6_800;\npub fn defs() {}\n",
+            ),
+            "missing `const MAX_FACADE_SCHEMA_BYTES`",
+        ),
+        (
+            "voice_facade_schema_cap_non_literal",
+            check_voice_facade_schema_cap,
+            lambda r: _write_file(
+                r / "crates/quack-agent/src/voice_facade.rs",
+                "pub const MAX_FACADE_SCHEMA_BYTES: usize = 6_800 + 200;\n",
+            ),
+            "must be an integer literal <= 6800",
+        ),
+        (
+            "no_media_decoder_stderr_null_youtube",
+            check_no_media_decoder_stderr_null,
+            lambda r: _write_file(
+                r / "crates/quack/src/youtube_player.rs",
+                "fn spawn_helper() { let _ = Command::new(\"quack-video-player\").stderr(Stdio::null()).spawn(); }\n",
+            ),
+            "Stdio::piped()",
+        ),
+        (
+            "no_media_decoder_stderr_null_music",
+            check_no_media_decoder_stderr_null,
+            lambda r: _write_file(
+                r / "crates/quack/src/music.rs",
+                "pub struct NativeAudioPlayer;\nimpl NativeAudioPlayer {\n    fn spawn() { let _ = Command::new(\"ffmpeg\").stderr(std::process::Stdio::null()).spawn(); }\n}\n",
+            ),
+            "Stdio::piped()",
+        ),
+        (
+            "idle_gate_respects_music_paused",
+            check_idle_gate_respects_music_paused,
+            lambda r: _write_file(
+                r / "crates/quack/src/ui/screen/mod.rs",
+                "fn poll_idle(&self) {\n    let music_playing = self.screen.get_music_active();\n    if !music_playing { self.screen.set_page(\"home\"); }\n}\n",
+            ),
+            "get_music_paused()",
+        ),
+        (
+            "idle_gate_respects_music_paused_inlined",
+            check_idle_gate_respects_music_paused,
+            lambda r: _write_file(
+                r / "crates/quack/src/ui/screen/mod.rs",
+                "fn poll_idle(&self) {\n    if page != \"home\" && !(matches!(page.as_str(), \"music\") && self.screen.get_music_active()) && elapsed >= PAGE_IDLE {\n        self.screen.set_page(\"home\");\n    }\n}\n",
+            ),
+            "get_music_paused()",
+        ),
+        (
+            "video_player_missing_safe_url",
+            check_video_player_url_and_protocol_whitelist,
+            lambda r: _write_file(
+                r / "tools/video/quack-video-player.c",
+                '/* is_safe_http_url */\nstatic const char *k = "protocol_whitelist";\n',
+            ),
+            "missing `is_safe_http_url`",
+        ),
+        (
+            "video_player_missing_protocol_whitelist",
+            check_video_player_url_and_protocol_whitelist,
+            lambda r: _write_file(
+                r / "tools/video/quack-video-player.c",
+                "static bool is_safe_http_url(const char *u) { return u != NULL; }\n// protocol_whitelist\n",
+            ),
+            "missing FFmpeg `protocol_whitelist`",
+        ),
+        (
+            "video_player_retired_decode_audio",
+            check_video_player_url_and_protocol_whitelist,
+            lambda r: _write_file(
+                r / "tools/video/quack-video-player.c",
+                'static bool is_safe_http_url(const char *u) { return u != NULL; }\nstatic const char *k = "protocol_whitelist";\nint main(int argc, char **argv) { return strcmp(argv[1], "--decode-audio"); }\n',
+            ),
+            "retired `--decode-audio`",
+        ),
+        (
+            "innertube_retired_android",
+            check_innertube_no_retired_primary_video_clients,
+            lambda r: _write_file(
+                r / "crates/quack-agent/src/youtube.rs",
+                'const INNERTUBE_PLAYER_PROFILES: &[InnertubePlayerProfile] = &[\n    InnertubePlayerProfile { client_name: "VISIONOS" },\n    InnertubePlayerProfile { client_name: "ANDROID" },\n];\n',
+            ),
+            'retired InnerTube primary video client `"ANDROID"`',
+        ),
+        (
+            "innertube_retired_ios",
+            check_innertube_no_retired_primary_video_clients,
+            lambda r: _write_file(
+                r / "crates/quack-agent/src/youtube.rs",
+                'const INNERTUBE_PLAYER_PROFILES: &[InnertubePlayerProfile] = &[\n    InnertubePlayerProfile { client_name: "IOS" },\n];\n',
+            ),
+            'retired InnerTube primary video client `"IOS"`',
+        ),
+        (
+            "innertube_retired_android_vr",
+            check_innertube_no_retired_primary_video_clients,
+            lambda r: _write_file(
+                r / "crates/quack-agent/src/youtube.rs",
+                'const INNERTUBE_PLAYER_PROFILES: &[InnertubePlayerProfile] = &[\n    InnertubePlayerProfile { client_name: "ANDROID_VR" },\n];\n',
+            ),
+            'retired InnerTube primary video client `"ANDROID_VR"`',
+        ),
+    ]
+
+    positive_cases: list[tuple[str, Callable[[pathlib.Path], list[str]], Callable[[pathlib.Path], None]]] = [
+        (
+            "voice_facade_schema_cap_ok",
+            check_voice_facade_schema_cap,
+            lambda r: _write_file(
+                r / "crates/quack-agent/src/voice_facade.rs",
+                "pub const MAX_FACADE_SCHEMA_BYTES: usize = 6_800;\n",
+            ),
+        ),
+        (
+            "no_media_decoder_stderr_null_librespot_and_tests_ok",
+            check_no_media_decoder_stderr_null,
+            lambda r: (
+                _write_file(
+                    r / "crates/quack/src/music.rs",
+                    "fn librespot() { let _ = Command::new(\"librespot\").stderr(Stdio::null()).spawn(); }\n"
+                    "enum NativeAudioDecoder { Libmpv }\n"
+                    "pub struct NativeAudioPlayer;\n"
+                    "impl NativeAudioPlayer { fn spawn() { let _ = Command::new(\"quack-video-player\").stderr(Stdio::piped()).spawn(); } }\n"
+                    "#[cfg(test)]\nmod tests { fn mock() { let _ = Command::new(\"sh\").stderr(Stdio::null()).spawn(); } }\n",
+                ),
+                _write_file(
+                    r / "crates/quack/src/youtube_player.rs",
+                    "fn spawn() { let _ = Command::new(\"quack-video-player\").stderr(Stdio::piped()).spawn(); }\n"
+                    "#[cfg(test)]\nfn mock() { let _ = Command::new(\"sleep\").stderr(std::process::Stdio::null()).spawn(); }\n",
+                ),
+            ),
+        ),
+        (
+            "idle_gate_respects_music_paused_ok",
+            check_idle_gate_respects_music_paused,
+            lambda r: _write_file(
+                r / "crates/quack/src/ui/screen/mod.rs",
+                "fn poll_idle(&self) {\n    let music_playing = self.screen.get_music_active() && !self.screen.get_music_paused();\n    if !music_playing { self.screen.set_page(\"home\"); }\n}\n",
+            ),
+        ),
+        (
+            "video_player_valid_with_commented_decode_audio_ok",
+            check_video_player_url_and_protocol_whitelist,
+            lambda r: _write_file(
+                r / "tools/video/quack-video-player.c",
+                '/* retired --decode-audio flag */\n// never re-add --decode-audio\n'
+                'static bool is_safe_http_url(const char *u) { return u != NULL; }\n'
+                'static const char *k = "protocol_whitelist";\n',
+            ),
+        ),
+        (
+            "innertube_valid_profiles_plus_caption_vr_ok",
+            check_innertube_no_retired_primary_video_clients,
+            lambda r: _write_file(
+                r / "crates/quack-agent/src/youtube.rs",
+                'const INNERTUBE_PLAYER_PROFILES: &[InnertubePlayerProfile] = &[\n'
+                '    InnertubePlayerProfile { client_name: "VISIONOS" },\n'
+                '    InnertubePlayerProfile { client_name: "IOS_PRODUCER" },\n'
+                '    InnertubePlayerProfile { client_name: "ANDROID_KIDS" },\n'
+                '];\n'
+                'pub(crate) const ANDROID_VR_CAPTION_PROFILE: InnertubePlayerProfile = InnertubePlayerProfile {\n'
+                '    client_name: "ANDROID_VR",\n'
+                '};\n',
+            ),
+        ),
     ]
 
     for name, declaration in [
@@ -1844,9 +2250,23 @@ def run_self_test() -> int:
                     file=sys.stderr,
                 )
                 failed += 1
+    for name, fn, setup in positive_cases:
+        with tempfile.TemporaryDirectory(prefix=f"inv-pos-{name}-") as td:
+            root = pathlib.Path(td)
+            setup(root)
+            errs = fn(root)
+            if errs:
+                print(
+                    f"self-test FAIL: positive control {name} unexpectedly failed: {errs!r}",
+                    file=sys.stderr,
+                )
+                failed += 1
     if failed:
         return 1
-    print(f"check-invariants self-test: ok ({len(cases)+3}/{len(cases)+3} negative controls caught, quoted radius and Words default accepted)")
+    print(
+        f"check-invariants self-test: ok ({len(cases)+3}/{len(cases)+3} negative controls caught, "
+        f"{len(positive_cases)+2}/{len(positive_cases)+2} positive controls accepted)"
+    )
     return 0
 
 

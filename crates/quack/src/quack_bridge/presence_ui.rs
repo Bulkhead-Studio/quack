@@ -142,36 +142,6 @@ impl QuackUiDriver {
                     );
                     let _ = self.core_tx.send(CoreEvent::Ui(UiEvent::Stop));
                 }
-                PresenceAction::ToggleMediaPause => {
-                    names.push("toggle_media_pause");
-                    if self.quack_music_active {
-                        log::info!(
-                            event = "presence_wave_action",
-                            action = "toggle_media_pause",
-                            target = "music",
-                            media_action = "toggle";
-                            "presence wave toggled media playback"
-                        );
-                        self.controller
-                            .invoke_touch("music.control", json!({ "action": "toggle" }));
-                    } else {
-                        let action = match self.controller.runtime.ctx.youtube.playback_state().status {
-                            YouTubeStatus::Playing => Some("pause"),
-                            YouTubeStatus::Paused => Some("resume"),
-                            _ => None,
-                        };
-                        if let Some(action) = action {
-                            log::info!(
-                                event = "presence_wave_action",
-                                action = "toggle_media_pause",
-                                target = "youtube",
-                                media_action = action;
-                                "presence wave toggled media playback"
-                            );
-                            self.controller.invoke_touch("youtube.control", json!({ "action": action }));
-                        }
-                    }
-                }
                 PresenceAction::SetUltrasonicActive(en) => {
                     names.push("set_ultrasonic_active");
                     if let Some(ref set_fn) = self.presence_ultrasonic_set {

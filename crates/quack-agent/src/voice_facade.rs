@@ -95,7 +95,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("sounds")
-            .with_description("Sounds, ambient & remix.")
+            .with_description("Sounds, ambient, remix.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
@@ -105,7 +105,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
                     "category": { "type": "string" },
                     "ambient_bed": { "type": "string" },
                     "sleep_mins": { "type": "integer" },
-                    "lang": { "type": "string", "enum": spoken_langs, "description": "ISO lang." }
+                    "lang": { "type": "string", "enum": spoken_langs }
                 },
                 "required": ["action"]
             })),
@@ -114,7 +114,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
     if runtime.music_configured() {
         defs.push(
             ToolDefinition::new("music")
-                .with_description("Music; restart song=seek(0), not prev.")
+                .with_description("Music/YT; restart song=seek(0), not prev.")
                 .with_parameters(json!({
                     "type": "object",
                     "properties": {
@@ -122,9 +122,10 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
                         "query": { "type": "string" },
                         "provider": { "type": "string" },
                         "account": { "type": "string" },
-                        "position_secs": { "type": "integer" },
                         "sleep_mins": { "type": "integer" },
-                        "target_room": { "type": "string" }
+                        "target_room": { "type": "string" },
+                        "position_secs": { "type": "integer" },
+                        "delta_secs": { "type": "integer" }
                     },
                     "required": ["action"]
                 })),
@@ -138,7 +139,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
                 .with_parameters(json!({
                     "type": "object",
                     "properties": {
-                        "action": { "type": "string", "enum": ["play", "search", "pause", "resume", "next", "previous", "seek", "close"] },
+                        "action": { "type": "string", "enum": ["play", "search", "pause", "resume", "next", "previous", "seek", "close", "audio_only", "captions", "find_moment", "continue", "transfer"] },
                         "query": { "type": "string" },
                         "position_secs": { "type": "integer" },
                         "delta_secs": { "type": "integer" }
@@ -156,7 +157,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
                 "properties": {
                     "action": { "type": "string", "enum": ["show", "open", "mute", "unmute", "close"] },
                     "camera": { "type": "string" },
-                    "layout": { "type": "integer", "description": "1-4 tiles." }
+                    "layout": { "type": "integer", "description": "1-4" }
                 },
                 "required": ["action"]
             })),
@@ -179,13 +180,13 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
     if runtime.home_configured() {
         defs.push(
             ToolDefinition::new("home_control")
-                .with_description("Home devices/scenes.")
+                .with_description("Home devices.")
                 .with_parameters(json!({
                     "type": "object",
                     "properties": {
                         "action": { "type": "string", "enum": ["set", "scene", "list", "get"] },
                         "entity_id": { "type": "string" },
-                        "command": { "type": "string", "description": "on/off/toggle/set_temperature/set_percentage/set_position/set_hvac_mode." },
+                        "command": { "type": "string", "description": "on/off/toggle/set_temperature/set_percentage/set_position/set_hvac_mode" },
                         "value": { "type": "string" },
                         "scene": { "type": "string" }
                     },
@@ -216,14 +217,14 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("device_control")
-            .with_description("Settings; request_restart needs touch.")
+            .with_description("Settings; restart needs touch.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["volume", "brightness", "focus", "status", "undo", "add_language", "remove_language", "request_restart"] },
-                    "level": { "type": "integer", "description": "Vol 1-10/%; bright 0-100." },
-                    "mode": { "type": "string", "description": "Focus: off/do_not_disturb/sleep. Vol: percent/min/max/up/down/mute/unmute/status." },
-                    "value": { "type": "string", "description": "ISO-639-1." },
+                    "level": { "type": "integer", "description": "Vol 1-10/%; bright 0-100" },
+                    "mode": { "type": "string", "description": "off/do_not_disturb/sleep; percent/min/max/up/down/mute/unmute/status" },
+                    "value": { "type": "string", "description": "ISO-639-1" },
                     "count": { "type": "integer" }
                 },
                 "required": ["action"]
@@ -260,7 +261,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
     if runtime.web_search_configured() {
         defs.push(
             ToolDefinition::new("web_search")
-                .with_description("Live web search.")
+                .with_description("Web search.")
                 .with_parameters(json!({
                     "type": "object",
                     "properties": {
@@ -280,19 +281,19 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("clock_now")
-            .with_description("Current time/date.")
+            .with_description("Time/date.")
             .with_parameters(json!({ "type": "object", "properties": {} })),
     );
 
     defs.push(
         ToolDefinition::new("calendar_next")
-            .with_description("Next calendar event.")
+            .with_description("Next event.")
             .with_parameters(json!({ "type": "object", "properties": {} })),
     );
 
     defs.push(
         ToolDefinition::new("jobs")
-            .with_description("Background jobs.")
+            .with_description("Jobs.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
@@ -314,7 +315,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
                     "template": { "type": "string", "enum": ["choice_quiz", "memory_grid", "spotlight_story", "cooking_guide"] },
                     "pack_id": { "type": "string" },
                     "cameo_character_id": { "type": "string" },
-                    "lang": { "type": "string", "enum": spoken_langs, "description": "ISO lang." },
+                    "lang": { "type": "string", "enum": spoken_langs },
                     "update_current": { "type": "boolean" },
                     "save_title": { "type": "string" }
                 },
@@ -324,7 +325,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("canvas_interact")
-            .with_description("Steer active canvas.")
+            .with_description("Steer canvas.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
@@ -347,13 +348,13 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("canvas_close")
-            .with_description("Close active canvas.")
+            .with_description("Close canvas.")
             .with_parameters(json!({ "type": "object", "properties": {} })),
     );
 
     defs.push(
         ToolDefinition::new("family")
-            .with_description("Family events & notes.")
+            .with_description("Family events/notes.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
@@ -568,16 +569,24 @@ pub fn resolve_voice_facade_call(name: &str, args: Value) -> Result<(String, Val
                     Ok(("music.control".into(), Value::Object(out)))
                 }
                 "seek" => {
-                    let mut out = Map::new();
-                    out.insert("action".into(), json!("seek"));
-                    let pos = obj
-                        .get("position_secs")
-                        .and_then(parse_i64_value)
-                        .unwrap_or(0);
-                    if pos < 0 {
+                    let pos = obj.get("position_secs").and_then(parse_i64_value);
+                    let delta = obj.get("delta_secs").and_then(parse_i64_value);
+                    if let Some(p) = pos
+                        && p < 0
+                    {
                         return Err("music seek position_secs must be >= 0".into());
                     }
-                    out.insert("position_secs".into(), json!(pos as u64));
+                    let mut out = Map::new();
+                    out.insert("action".into(), json!("seek"));
+                    if let Some(p) = pos {
+                        out.insert("position_secs".into(), json!(p as u64));
+                    }
+                    if let Some(d) = delta {
+                        out.insert("delta_secs".into(), json!(d));
+                    }
+                    if pos.is_none() && delta.is_none() {
+                        out.insert("position_secs".into(), json!(0));
+                    }
                     copy_opt_str(&mut out, &obj, "provider");
                     Ok(("music.control".into(), Value::Object(out)))
                 }
@@ -645,6 +654,36 @@ pub fn resolve_voice_facade_call(name: &str, args: Value) -> Result<(String, Val
                     }
                 }
                 "close" => Ok(("youtube.control".into(), json!({ "action": "stop" }))),
+                "audio_only" => {
+                    let mut out = Map::new();
+                    out.insert("action".into(), json!("audio_only"));
+                    copy_opt_str(&mut out, &obj, "query");
+                    Ok(("youtube.control".into(), Value::Object(out)))
+                }
+                "captions" => {
+                    let mut out = Map::new();
+                    out.insert("action".into(), json!("captions"));
+                    copy_opt_str(&mut out, &obj, "query");
+                    Ok(("youtube.control".into(), Value::Object(out)))
+                }
+                "find_moment" => {
+                    let query = non_empty_str(&obj, "query")
+                        .ok_or_else(|| "youtube find_moment requires query".to_string())?;
+                    Ok((
+                        "youtube.control".into(),
+                        json!({ "action": "find_moment", "query": query }),
+                    ))
+                }
+                "continue" => Ok(("youtube.control".into(), json!({ "action": "continue" }))),
+                "transfer" => {
+                    let target = non_empty_str(&obj, "target_room")
+                        .or_else(|| non_empty_str(&obj, "query"))
+                        .ok_or_else(|| "youtube transfer requires target_room".to_string())?;
+                    Ok((
+                        "youtube.control".into(),
+                        json!({ "action": "transfer", "target_room": target }),
+                    ))
+                }
                 other => Err(format!("unsupported youtube action '{other}'")),
             }
         }
@@ -1916,7 +1955,7 @@ mod tests {
     }
 
     #[test]
-    fn music_facade_resolves_seek_restart_and_photos_schema_blocks_generic_images() {
+    fn music_facade_resolves_seek_position_delta_restart_and_photos_wire_headroom() {
         assert_eq!(
             resolve_voice_facade_call("music", json!({ "action": "seek", "position_secs": 0 }))
                 .unwrap(),
@@ -1943,14 +1982,45 @@ mod tests {
                 json!({ "action": "seek", "position_secs": 42, "provider": "spotify" })
             )
         );
+        assert_eq!(
+            resolve_voice_facade_call("music", json!({ "action": "seek", "delta_secs": -15 }))
+                .unwrap(),
+            (
+                "music.control".into(),
+                json!({ "action": "seek", "delta_secs": -15 })
+            )
+        );
+        assert_eq!(
+            resolve_voice_facade_call(
+                "music",
+                json!({ "action": "seek", "delta_secs": 30, "provider": "youtube_music" })
+            )
+            .unwrap(),
+            (
+                "music.control".into(),
+                json!({ "action": "seek", "delta_secs": 30, "provider": "youtube_music" })
+            )
+        );
         assert!(
             resolve_voice_facade_call("music", json!({ "action": "seek", "position_secs": -1 }))
                 .is_err()
         );
 
         let dir = tempdir().unwrap();
+        crate::backup::write_file_atomic_durable(
+            &dir.path().join("runtime/voice-learning-consent"),
+            b"enabled",
+            0o600,
+        )
+        .unwrap();
         let rt = build_full_test_runtime_with_web_search(dir.path(), true);
+        rt.ctx.set_locale(crate::state::LocaleConfig {
+            ui_language: "en".into(),
+            spoken_languages: vec!["en".into(), "he".into(), "ru".into(), "ar".into()],
+            follow_spoken_language: true,
+        });
         let defs = voice_facade_tool_definitions(&rt);
+        assert_eq!(defs.len(), 21);
         let music = defs.iter().find(|d| d.name == "music").unwrap();
         let actions = music.parameters.as_ref().unwrap()["properties"]["action"]["enum"]
             .as_array()
@@ -1959,6 +2029,11 @@ mod tests {
         assert!(
             music.parameters.as_ref().unwrap()["properties"]
                 .get("position_secs")
+                .is_some()
+        );
+        assert!(
+            music.parameters.as_ref().unwrap()["properties"]
+                .get("delta_secs")
                 .is_some()
         );
         assert!(
@@ -1973,5 +2048,197 @@ mod tests {
         let photos_desc = photos.description.as_deref().unwrap_or("");
         assert!(photos_desc.contains("Personal photo library"));
         assert!(photos_desc.contains("no generic"));
+
+        let metrics = measure_tool_definitions(&defs);
+        assert!(
+            metrics.schema_bytes <= 6_600,
+            "worst-case 21-tool facade schema_bytes {} > 6600 headroom target",
+            metrics.schema_bytes
+        );
+    }
+
+    #[tokio::test]
+    async fn youtube_facade_resolves_audio_only_captions_find_moment_under_wire_cap() {
+        assert_eq!(
+            resolve_voice_facade_call("youtube", json!({ "action": "audio_only" })).unwrap(),
+            ("youtube.control".into(), json!({ "action": "audio_only" }))
+        );
+        assert_eq!(
+            resolve_voice_facade_call(
+                "youtube",
+                json!({ "action": "audio_only", "query": "off", "confirmed": true })
+            )
+            .unwrap(),
+            (
+                "youtube.control".into(),
+                json!({ "action": "audio_only", "query": "off" })
+            )
+        );
+        assert_eq!(
+            resolve_voice_facade_call("youtube", json!({ "action": "captions" })).unwrap(),
+            ("youtube.control".into(), json!({ "action": "captions" }))
+        );
+        assert_eq!(
+            resolve_voice_facade_call(
+                "youtube",
+                json!({ "action": "captions", "query": "he", "confirmed": true })
+            )
+            .unwrap(),
+            (
+                "youtube.control".into(),
+                json!({ "action": "captions", "query": "he" })
+            )
+        );
+        assert_eq!(
+            resolve_voice_facade_call(
+                "youtube",
+                json!({ "action": "find_moment", "query": "garlic sauce" })
+            )
+            .unwrap(),
+            (
+                "youtube.control".into(),
+                json!({ "action": "find_moment", "query": "garlic sauce" })
+            )
+        );
+        assert!(resolve_voice_facade_call("youtube", json!({ "action": "find_moment" })).is_err());
+
+        // Worst-case 21-tool wire budget stays strictly <= MAX_FACADE_SCHEMA_BYTES (6,800 B).
+        let dir = tempdir().unwrap();
+        crate::backup::write_file_atomic_durable(
+            &dir.path().join("runtime/voice-learning-consent"),
+            b"enabled",
+            0o600,
+        )
+        .unwrap();
+        let rt = build_full_test_runtime_with_web_search(dir.path(), true);
+        rt.ctx.set_locale(crate::state::LocaleConfig {
+            ui_language: "en".into(),
+            spoken_languages: vec!["en".into(), "he".into(), "ru".into(), "ar".into()],
+            follow_spoken_language: true,
+        });
+        let defs = voice_facade_tool_definitions(&rt);
+        assert_eq!(defs.len(), 21);
+        let yt_def = defs.iter().find(|d| d.name == "youtube").unwrap();
+        let actions = yt_def.parameters.as_ref().unwrap()["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap();
+        for expected in ["audio_only", "captions", "find_moment"] {
+            assert!(actions.contains(&json!(expected)), "missing {expected}");
+        }
+        let metrics = measure_tool_definitions(&defs);
+        assert!(
+            metrics.schema_bytes <= MAX_FACADE_SCHEMA_BYTES,
+            "21-tool worst-case schema_bytes {} > {}",
+            metrics.schema_bytes,
+            MAX_FACADE_SCHEMA_BYTES
+        );
+
+        // Execute end-to-end via QuackRuntime.
+        let play_res = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "youtube.play",
+                json!({ "query": "pasta" }),
+            )
+            .await;
+        assert!(play_res.ok, "{:?}", play_res.output);
+
+        let (c1, a1) =
+            resolve_voice_facade_call("youtube", json!({ "action": "audio_only" })).unwrap();
+        let r1 = rt.invoke(CallerPrincipal::FamilyVoice, &c1, a1).await;
+        assert!(r1.ok, "{:?}", r1.output);
+        assert_eq!(r1.output["status"], "ok");
+        assert_eq!(r1.output["audio_only"], true);
+
+        let (c2, a2) = resolve_voice_facade_call(
+            "youtube",
+            json!({ "action": "captions", "query": "he" }),
+        )
+        .unwrap();
+        let r2 = rt.invoke(CallerPrincipal::FamilyVoice, &c2, a2).await;
+        assert!(r2.ok, "{:?}", r2.output);
+        assert_eq!(r2.output["status"], "ok");
+        assert_eq!(r2.output["captions_enabled"], true);
+        assert_eq!(r2.output["caption_lang"], "he");
+
+        let (c3, a3) = resolve_voice_facade_call(
+            "youtube",
+            json!({ "action": "find_moment", "query": "nonexistent topic" }),
+        )
+        .unwrap();
+        let r3 = rt.invoke(CallerPrincipal::FamilyVoice, &c3, a3).await;
+        assert!(r3.ok, "{:?}", r3.output);
+        assert_eq!(r3.output["status"], "not_found");
+    }
+
+    #[tokio::test]
+    async fn youtube_facade_resolves_continue_and_transfer_within_6800_byte_cap() {
+        assert_eq!(
+            resolve_voice_facade_call("youtube", json!({ "action": "continue", "confirmed": true }))
+                .unwrap(),
+            ("youtube.control".into(), json!({ "action": "continue" }))
+        );
+        assert_eq!(
+            resolve_voice_facade_call(
+                "youtube",
+                json!({ "action": "transfer", "query": "Living Room", "confirmed": true })
+            )
+            .unwrap(),
+            (
+                "youtube.control".into(),
+                json!({ "action": "transfer", "target_room": "Living Room" })
+            )
+        );
+        assert!(resolve_voice_facade_call("youtube", json!({ "action": "transfer" })).is_err());
+
+        let dir = tempdir().unwrap();
+        crate::backup::write_file_atomic_durable(
+            &dir.path().join("runtime/voice-learning-consent"),
+            b"enabled",
+            0o600,
+        )
+        .unwrap();
+        let rt = build_full_test_runtime_with_web_search(dir.path(), true);
+        rt.ctx.set_locale(crate::state::LocaleConfig {
+            ui_language: "en".into(),
+            spoken_languages: vec!["en".into(), "he".into(), "ru".into(), "ar".into()],
+            follow_spoken_language: true,
+        });
+        let defs = voice_facade_tool_definitions(&rt);
+        assert_eq!(defs.len(), 21);
+        let yt_def = defs.iter().find(|d| d.name == "youtube").unwrap();
+        let actions = yt_def.parameters.as_ref().unwrap()["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap();
+        assert!(actions.contains(&json!("continue")));
+        assert!(actions.contains(&json!("transfer")));
+        let metrics = measure_tool_definitions(&defs);
+        assert!(
+            metrics.schema_bytes <= MAX_FACADE_SCHEMA_BYTES,
+            "worst-case 21-tool facade schema_bytes {} > {}",
+            metrics.schema_bytes,
+            MAX_FACADE_SCHEMA_BYTES
+        );
+
+        // End-to-end continue resumes saved watch history at its recorded position.
+        rt.ctx
+            .youtube_history
+            .record_position(crate::youtube_policy::YouTubeHistoryEntry {
+                video_id: "qkPasta0003".into(),
+                title: "10-Minute Weeknight Tomato Pasta".into(),
+                channel: "Everyday Kitchen".into(),
+                channel_id: Some("UCQuackFixture0000000004".into()),
+                position_secs: 145,
+                duration_secs: 612,
+                audio_only: false,
+                updated_at_epoch: 1_760_000_000,
+            });
+        let (c_cont, a_cont) =
+            resolve_voice_facade_call("youtube", json!({ "action": "continue" })).unwrap();
+        let res = rt.invoke(CallerPrincipal::FamilyVoice, &c_cont, a_cont).await;
+        assert!(res.ok, "{:?}", res.output);
+        assert_eq!(res.output["status"], "playing");
+        assert_eq!(res.output["playback"]["video_id"], "qkPasta0003");
+        assert_eq!(res.output["playback"]["position_secs"], 145);
     }
 }

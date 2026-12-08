@@ -527,6 +527,29 @@ fn high_confidence_mww_bypass(score: f32, threshold: f32, rms_dbfs: f32) -> bool
     high_confidence_mww_bypass_with_media(score, threshold, rms_dbfs, false)
 }
 
+/// Minimum pre-AGC SNR (dB above `WakeVadGate`'s ambient noise floor) required for a local
+/// stop-word trigger while external media playback (AirPlay/YouTube/Music) is active.
+pub const STOP_WORD_MEDIA_MIN_SNR_DB: f32 = 6.0;
+
+/// Returns `true` when a local stop-word hit clears the media-playback pre-AGC SNR floor.
+///
+/// When `media_playing` is `false`, returns `true` unconditionally so quiet-room alarm/timer
+/// stop words keep full recall. While external media plays, requires finite pre-AGC RMS and
+/// ambient noise-floor readings with `pre_agc_rms_dbfs - noise_floor_dbfs >= 6.0 dB`.
+pub fn stop_word_passes_media_snr_gate(
+    media_playing: bool,
+    pre_agc_rms_dbfs: f32,
+    noise_floor_dbfs: f32,
+) -> bool {
+    if !media_playing {
+        return true;
+    }
+    if !pre_agc_rms_dbfs.is_finite() || !noise_floor_dbfs.is_finite() {
+        return false;
+    }
+    (pre_agc_rms_dbfs - noise_floor_dbfs) >= STOP_WORD_MEDIA_MIN_SNR_DB
+}
+
 struct MediaBargeInGuard {
     vad: audio::NeuralVad,
     armed: bool,
@@ -1316,7 +1339,7 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                         }
                         sm.set_media_playing(external_media_playing);
                         sm.set_speech_active(wake_vad_open);
-                        match sm.feed(&frame.samples) {
+                        match sm.feed_with_taps(&frame.samples, &wake_samples) {
                             Ok(Some(det)) if !wake_vad_open => {
                                 sm.cancel_last_refractory();
                                 let safe_id = redacted_wake_id(&det.id);
@@ -1343,6 +1366,29 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                                     spatial_log_ctx.noise_floor_dbfs,
                                     spatial_log_ctx.speech_gate,
                                     spatial_log_ctx.media_playing
+                                );
+                            }
+                            Ok(Some(det))
+                                if !stop_word_passes_media_snr_gate(
+                                    external_media_playing,
+                                    wake_level.rms_dbfs,
+                                    noise_floor_dbfs,
+                                ) =>
+                            {
+                                sm.cancel_last_refractory();
+                                let safe_id = redacted_wake_id(&det.id);
+                                let snr_db = wake_level.rms_dbfs - noise_floor_dbfs;
+                                log::info!(
+                                    target: "quack::wake",
+                                    event = "stop_word_snr_reject",
+                                    id = safe_id,
+                                    engine = det.engine.as_str(),
+                                    score = det.score as f64,
+                                    threshold = det.threshold as f64,
+                                    snr_db = snr_db as f64,
+                                    pre_agc_dbfs = wake_level.rms_dbfs as f64,
+                                    floor_dbfs = noise_floor_dbfs as f64;
+                                    "stop word rejected under media bleed"
                                 );
                             }
                             Ok(Some(det)) => {
@@ -1376,7 +1422,7 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                         }
                         snz.set_media_playing(external_media_playing);
                         snz.set_speech_active(wake_vad_open);
-                        match snz.feed(&frame.samples) {
+                        match snz.feed_with_taps(&frame.samples, &wake_samples) {
                             Ok(Some(det)) => {
                                 snooze_fired = true;
                                 log_keyword_action_spatial("snooze_spatial", &det, spatial_log_ctx);
@@ -3131,6 +3177,292 @@ mod tests {
                 .is_some_and(|m| (m - 0.72).abs() < 1e-6),
             "expected adapt_max_neg_margin Some(0.72), got {:?}",
             snap.adapt_max_neg_margin
+        );
+    }
+
+    #[test]
+    fn stop_word_media_snr_gate_rejects_low_snr_bleed_and_passes_double_talk() {
+        // 2026-12-08 Kitchen incident: -50.4 dBFS pre-AGC vs -50.1 dBFS ambient floor (-0.3 dB SNR).
+        assert!(!stop_word_passes_media_snr_gate(true, -50.4, -50.1));
+        // Just below the 6.0 dB SNR floor (+5.9 dB SNR).
+        assert!(!stop_word_passes_media_snr_gate(true, -44.2, -50.1));
+        // Exact 6.0 dB boundary passes cleanly.
+        assert!(stop_word_passes_media_snr_gate(
+            true,
+            -50.0 + STOP_WORD_MEDIA_MIN_SNR_DB,
+            -50.0
+        ));
+        // Nearby double-talk "stop" (+26.1 dB SNR) passes cleanly.
+        assert!(stop_word_passes_media_snr_gate(true, -24.0, -50.1));
+        // Quiet-room alarm/timer stop words (media_playing = false) are not gated.
+        assert!(stop_word_passes_media_snr_gate(false, -50.4, -50.1));
+        // Non-finite telemetry fails closed while external media plays.
+        assert!(!stop_word_passes_media_snr_gate(true, f32::NAN, -50.1));
+        assert!(!stop_word_passes_media_snr_gate(true, f32::NEG_INFINITY, -50.1));
+        assert!(!stop_word_passes_media_snr_gate(true, -24.0, f32::NAN));
+    }
+
+    #[test]
+    fn stop_and_snooze_managers_route_taps_and_enforce_media_snr_gate() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct TapSpyGroup {
+            kind: wakeword::WakeEngineKind,
+            pre_agc: bool,
+            seen_first_samples: Arc<Mutex<Vec<i16>>>,
+            saw_media_true: Arc<AtomicBool>,
+            canceled_refractories: Arc<AtomicUsize>,
+            trigger_markers: Vec<i16>,
+        }
+
+        impl wakeword::WakeDetectorGroup for TapSpyGroup {
+            fn kind(&self) -> wakeword::WakeEngineKind {
+                self.kind
+            }
+
+            fn prefers_pre_agc(&self) -> bool {
+                self.pre_agc
+            }
+
+            fn feed(
+                &mut self,
+                samples: &[i16],
+                at_samples: u64,
+            ) -> Result<Option<wakeword::WakeDetection>, wakeword::Error> {
+                if let Some(&first) = samples.first() {
+                    self.seen_first_samples.lock().unwrap().push(first);
+                }
+                if self
+                    .trigger_markers
+                    .iter()
+                    .any(|&m| !samples.is_empty() && samples.iter().all(|&s| s == m))
+                {
+                    let end = at_samples + samples.len() as u64;
+                    return Ok(Some(wakeword::WakeDetection {
+                        id: "stop".into(),
+                        phrase: "Stop".into(),
+                        engine: self.kind,
+                        language_hint: Some("en".into()),
+                        score: 0.94,
+                        threshold: 0.92,
+                        at_samples: end,
+                        at: Duration::from_secs_f64(end as f64 / audio::CAPTURE_RATE as f64),
+                    }));
+                }
+                Ok(None)
+            }
+
+            fn set_sensitivity(&mut self, _sensitivity: wakeword::WakeSensitivityLevel) {}
+
+            fn set_media_playing(&mut self, playing: bool) {
+                if playing {
+                    self.saw_media_true.store(true, Ordering::Release);
+                }
+            }
+
+            fn cancel_last_refractory(&mut self) {
+                self.canceled_refractories.fetch_add(1, Ordering::AcqRel);
+            }
+
+            fn reset(&mut self) {}
+
+            fn stats(&self) -> wakeword::Stats {
+                wakeword::Stats::default()
+            }
+
+            fn slot_count(&self) -> usize {
+                1
+            }
+        }
+
+        let stop_mww_seen = Arc::new(Mutex::new(Vec::new()));
+        let stop_post_agc_seen = Arc::new(Mutex::new(Vec::new()));
+        let stop_media_flag = Arc::new(AtomicBool::new(false));
+        let stop_cancels = Arc::new(AtomicUsize::new(0));
+        let stop_mgr = wakeword::WakeManager::from_groups(
+            vec![
+                Box::new(TapSpyGroup {
+                    kind: wakeword::WakeEngineKind::MicroWakeWord,
+                    pre_agc: true,
+                    seen_first_samples: Arc::clone(&stop_mww_seen),
+                    saw_media_true: Arc::clone(&stop_media_flag),
+                    canceled_refractories: Arc::clone(&stop_cancels),
+                    trigger_markers: vec![99, 2067],
+                }),
+                Box::new(TapSpyGroup {
+                    kind: wakeword::WakeEngineKind::External,
+                    pre_agc: false,
+                    seen_first_samples: Arc::clone(&stop_post_agc_seen),
+                    saw_media_true: Arc::new(AtomicBool::new(false)),
+                    canceled_refractories: Arc::new(AtomicUsize::new(0)),
+                    trigger_markers: Vec::new(),
+                }),
+            ],
+            Vec::new(),
+            Duration::from_secs(2),
+        );
+
+        let snooze_mww_seen = Arc::new(Mutex::new(Vec::new()));
+        let snooze_post_agc_seen = Arc::new(Mutex::new(Vec::new()));
+        let snooze_mgr = wakeword::WakeManager::from_groups(
+            vec![
+                Box::new(TapSpyGroup {
+                    kind: wakeword::WakeEngineKind::MicroWakeWord,
+                    pre_agc: true,
+                    seen_first_samples: Arc::clone(&snooze_mww_seen),
+                    saw_media_true: Arc::new(AtomicBool::new(false)),
+                    canceled_refractories: Arc::new(AtomicUsize::new(0)),
+                    trigger_markers: Vec::new(),
+                }),
+                Box::new(TapSpyGroup {
+                    kind: wakeword::WakeEngineKind::External,
+                    pre_agc: false,
+                    seen_first_samples: Arc::clone(&snooze_post_agc_seen),
+                    saw_media_true: Arc::new(AtomicBool::new(false)),
+                    canceled_refractories: Arc::new(AtomicUsize::new(0)),
+                    trigger_markers: Vec::new(),
+                }),
+            ],
+            Vec::new(),
+            Duration::from_secs(2),
+        );
+
+        let post_sentinel = vec![1111i16; audio::FRAME_SAMPLES];
+        let post_arc: Arc<[i16]> = post_sentinel.into();
+        let post_level = audio::Level::of(&post_arc);
+
+        let noise = synth_pink_noise_pcm(200, 0xBEEF_1208, -50.1);
+        let speech = load_speech_fixture();
+        let active_start = speech
+            .windows(audio::FRAME_SAMPLES)
+            .position(|w| audio::Level::of(w).rms_dbfs > -24.0)
+            .unwrap();
+        let speech_clip = &speech[active_start..(active_start + 4_800).min(speech.len())];
+
+        let mut frames_to_send: Vec<WakeCaptureFrame> = Vec::new();
+        let mut expected_pre_firsts: Vec<i16> = Vec::new();
+        let mut idx = 0u64;
+        let mut push_frame = |pre: &[i16], level_override: Option<audio::Level>| {
+            expected_pre_firsts.push(pre[0]);
+            let pre_arc: Arc<[i16]> = pre.to_vec().into();
+            let pre_level = level_override.unwrap_or_else(|| audio::Level::of(&pre_arc));
+            frames_to_send.push(WakeCaptureFrame {
+                frame: CaptureFrame {
+                    samples: Arc::clone(&post_arc),
+                    index: idx,
+                    level: post_level,
+                },
+                pre_agc_samples: pre_arc,
+                pre_agc_level: pre_level,
+                coherence: 0.8,
+                tdoa_samples: 0.0,
+                mvdr_suppression_db: 0.0,
+                speech_gate: None,
+            });
+            idx += 1;
+        };
+
+        // Phase 1: Ambient -50.1 dBFS floor + voiced speech opening WakeVadGate (650 ms hangover).
+        for chunk in noise.chunks_exact(audio::FRAME_SAMPLES) {
+            push_frame(chunk, None);
+        }
+        for chunk in speech_clip.chunks_exact(audio::FRAME_SAMPLES) {
+            push_frame(chunk, None);
+        }
+
+        // Phase 2: Low-SNR media-bleed trigger (-50.4 dBFS pre-AGC while WakeVadGate is in hangover)
+        //          must be rejected by stop_word_passes_media_snr_gate and cancel refractory.
+        let low_snr_bleed = vec![99i16; audio::FRAME_SAMPLES];
+        push_frame(
+            &low_snr_bleed,
+            Some(audio::Level {
+                rms_dbfs: -50.4,
+                peak: 99.0 / 32768.0,
+            }),
+        );
+
+        // Phase 3: High-SNR nearby double-talk trigger (-24.0 dBFS pre-AGC) immediately after
+        //          the rejected bleed must pass SNR gate and emit CoreEvent::StopWord.
+        let high_snr_double_talk = vec![2067i16; audio::FRAME_SAMPLES];
+        push_frame(
+            &high_snr_double_talk,
+            Some(audio::Level {
+                rms_dbfs: -24.0,
+                peak: 2067.0 / 32768.0,
+            }),
+        );
+        let phase3_end_samples = frames_to_send.len() as u64 * audio::FRAME_SAMPLES as u64;
+
+        let (tx, rx) = mpsc::sync_channel(frames_to_send.len() + 2);
+        for wf in frames_to_send {
+            tx.send(wf).unwrap();
+        }
+        drop(tx);
+
+        let mic = Arc::new(MicControl::default());
+        mic.set(MicMode::Wake);
+        mic.set_stop_listening(true);
+        mic.set_snooze_listening(true);
+        mic.set_external_media_playing(true);
+
+        let (core_tx, core_rx) = mpsc::channel();
+        spawn_manager_wake(
+            rx,
+            None,
+            Some(stop_mgr),
+            Some(snooze_mgr),
+            Duration::from_secs(2),
+            mic,
+            core_tx,
+            None,
+            Arc::new(Mutex::new(None)),
+        )
+        .unwrap()
+        .join()
+        .unwrap();
+
+        let events: Vec<CoreEvent> = core_rx.try_iter().collect();
+        let stop_hits: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                CoreEvent::StopWord(d) => Some(d),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            stop_hits.len(),
+            1,
+            "only the high-SNR double-talk stop hit may fire (low-SNR media bleed must be rejected): {stop_hits:?}"
+        );
+        assert_eq!(
+            stop_hits[0].at_samples, phase3_end_samples,
+            "emitted StopWord must come from high-SNR Phase 3, not low-SNR Phase 2"
+        );
+        assert!(
+            stop_media_flag.load(Ordering::Acquire),
+            "stop_manager must receive set_media_playing(true)"
+        );
+        assert_eq!(
+            stop_cancels.load(Ordering::Acquire),
+            1,
+            "SNR-rejected Phase 2 stop hit must roll back refractory so Phase 3 is not deafened"
+        );
+
+        // Verify tap routing: pre_agc group receives pre_agc_samples; post_agc group receives frame.samples.
+        assert_eq!(*stop_mww_seen.lock().unwrap(), expected_pre_firsts);
+        assert_eq!(
+            *stop_post_agc_seen.lock().unwrap(),
+            vec![1111i16; expected_pre_firsts.len()]
+        );
+        // snooze_manager ran on every frame prior to Phase 3 (when stop_fired suppressed snooze).
+        let snooze_frames = expected_pre_firsts.len() - 1;
+        assert_eq!(
+            *snooze_mww_seen.lock().unwrap(),
+            expected_pre_firsts[..snooze_frames]
+        );
+        assert_eq!(
+            *snooze_post_agc_seen.lock().unwrap(),
+            vec![1111i16; snooze_frames]
         );
     }
 }

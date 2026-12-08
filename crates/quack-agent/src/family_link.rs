@@ -188,6 +188,8 @@ pub fn classify_state_file(rel_path: &str) -> SyncScope {
 
     if lower == "airplay"
         || lower.starts_with("airplay/")
+        || lower == "music-pinned"
+        || lower.starts_with("music-pinned/")
         || matches!(
             lower.as_str(),
             "companion-sessions.json"
@@ -206,6 +208,10 @@ pub fn classify_state_file(rel_path: &str) -> SyncScope {
                 | "settings.toml"
                 | "voice-traces.jsonl"
                 | "camera-disabled"
+                | "youtube-policy.json"
+                | "youtube-history.json"
+                | "youtube-visitor.json"
+                | "youtube-clients.json"
         )
     {
         return SyncScope::DeviceLocal;
@@ -740,8 +746,9 @@ pub struct SoundPackSyncReport {
 
 /// Metadata-only playback handoff payload sent to a `SameHome` peer with `sync_media == true`
 /// (`POST /api/link/media-transfer`). Never carries expiring CDN URLs or OAuth tokens.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MusicTransferPayload {
+    #[serde(default)]
     pub query: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
@@ -753,6 +760,20 @@ pub struct MusicTransferPayload {
     pub position_ms: u64,
     #[serde(default)]
     pub source_unit_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_id: Option<String>,
+    #[serde(default)]
+    pub audio_only: bool,
+}
+
+/// Versioned household YouTube allowlist sync payload pushed to `SameHome` peers
+/// (`POST /api/link/youtube-policy`). Device-local room schedules are NEVER synced.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct YouTubePolicySyncPayload {
+    pub revision: crate::youtube_policy::YouTubePolicyRevision,
+    pub household_allowlist: Vec<crate::youtube_policy::AllowedYouTubeChannel>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1374,6 +1395,57 @@ impl FamilyLinkService {
                 let url = base_url.join("api/link/ha").expect("validated peer origin");
                 let delivered = client.post(url).bearer_auth(token).json(update)
                     .send().await.is_ok_and(|response| response.status() == reqwest::StatusCode::OK);
+                (id, delivered)
+            });
+        }
+        let mut reports = Vec::new();
+        while let Some(report) = pending.next().await {
+            reports.push(report);
+        }
+        reports
+    }
+
+    /// Push a versioned household YouTube allowlist update to all `SameHome` peers
+    /// (`POST /api/link/youtube-policy`), returning `(unit_id, delivered)` per peer.
+    pub async fn push_youtube_policy_to_peer(
+        &self,
+        payload: &YouTubePolicySyncPayload,
+    ) -> Vec<(String, bool)> {
+        use futures_util::stream::{FuturesUnordered, StreamExt};
+
+        let peers: Vec<(String, Url, String)> = {
+            let st = self.link_state.lock().unwrap();
+            st.peers
+                .iter()
+                .filter(|peer| peer.scope == LinkScope::SameHome)
+                .filter_map(|peer| {
+                    let raw_url = peer.peer_url.as_deref()?;
+                    let validated = validate_peer_url(
+                        raw_url,
+                        LinkScope::SameHome,
+                        self.allow_loopback_http_for_tests,
+                    )
+                    .ok()?;
+                    let token = peer.outbound_token.clone()?;
+                    Some((peer.unit_id.clone(), validated, token))
+                })
+                .collect()
+        };
+        let mut pending = FuturesUnordered::new();
+        for (id, base_url, token) in peers {
+            let client = &self.http;
+            pending.push(async move {
+                let endpoint = format!(
+                    "{}/api/link/youtube-policy",
+                    base_url.as_str().trim_end_matches('/')
+                );
+                let delivered = client
+                    .post(&endpoint)
+                    .bearer_auth(token)
+                    .json(payload)
+                    .send()
+                    .await
+                    .is_ok_and(|response| response.status() == reqwest::StatusCode::OK);
                 (id, delivered)
             });
         }
@@ -4152,6 +4224,14 @@ mod tests {
             "alarms.json",
             "linked-units.json",
             "settings.json",
+            "youtube-policy.json",
+            "state/youtube-policy.json",
+            "youtube-history.json",
+            "youtube-visitor.json",
+            "youtube-clients.json",
+            "music-pinned",
+            "music-pinned/a.ogg",
+            "state/music-pinned/a.ogg",
             "../ai-auth.json",
         ] {
             assert_eq!(
@@ -4160,6 +4240,24 @@ mod tests {
                 "state file '{path}' must be DeviceLocal"
             );
         }
+
+        // Rolling-upgrade backward compatibility for MusicTransferPayload.
+        let legacy: MusicTransferPayload =
+            serde_json::from_str(r#"{"query":"Morning Jazz","position_ms":12000}"#).unwrap();
+        assert_eq!(legacy.query, "Morning Jazz");
+        assert_eq!(legacy.position_ms, 12_000);
+        assert_eq!(legacy.media_kind, None);
+        assert_eq!(legacy.video_id, None);
+        assert!(!legacy.audio_only);
+
+        let yt: MusicTransferPayload = serde_json::from_str(
+            r#"{"media_kind":"youtube","video_id":"dQw4w9WgXcQ","position_ms":42000,"audio_only":true}"#,
+        )
+        .unwrap();
+        assert_eq!(yt.media_kind.as_deref(), Some("youtube"));
+        assert_eq!(yt.video_id.as_deref(), Some("dQw4w9WgXcQ"));
+        assert_eq!(yt.position_ms, 42_000);
+        assert!(yt.audio_only);
 
         for path in [
             "dynamic-albums.json",

@@ -1796,13 +1796,13 @@ impl<S: Screen> Ui<S> {
             self.refresh_night_line();
         }
         // A page left alone goes home (not the setup page, not with a question open, not the
-        // music page while there is music: it is what the screen is for then).
+        // music page while music is actively playing: it is what the screen is for then).
         let page = self.screen.get_page();
         let touched = self.desk.borrow().touched;
-        let music_on = self.screen.get_music_active();
+        let music_playing = self.screen.get_music_active() && !self.screen.get_music_paused();
         if page != "home"
             && !self.video_keeps_awake()
-            && !(matches!(page.as_str(), "music" | "airplay") && music_on)
+            && !(matches!(page.as_str(), "music" | "airplay") && music_playing)
             && page != "setup"
             && page != super::mirror::PAGE
             && !self.screen.get_quack_screensaver_setup_open()

@@ -538,7 +538,7 @@ export component GlassActionButton inherits Rectangle {
         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
     }
 
-    Icon {
+    if root.icon.width > 0: Icon {
         x: round((parent.width - root.icon-size) / 2 / 1px) * 1px;
         y: round((parent.height - root.icon-size) / 2 / 1px) * 1px;
         width: root.icon-size;

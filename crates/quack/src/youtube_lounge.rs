@@ -131,6 +131,9 @@ fn launch_player_for_revisions(
     launched
 }
 
+/// Predicate returning `true` when Kids Mode blocks external phone/LAN casting receivers.
+pub type ExternalReceiverBlocker = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// Apply one Lounge command cleanly to `YouTubeService`, `YouTubePlayer`, and `DialServer`.
 pub async fn apply_lounge_command(
     cmd: YouTubeLoungeCommand,
@@ -140,12 +143,43 @@ pub async fn apply_lounge_command(
     stop_competing: &(dyn Fn() + Send + Sync),
     ui_wake: &(dyn Fn() + Send + Sync),
 ) -> Option<bool> {
+    apply_lounge_command_with_blocker(
+        cmd,
+        youtube,
+        player,
+        dial,
+        stop_competing,
+        ui_wake,
+        &|| false,
+    )
+    .await
+}
+
+/// Apply one Lounge command while honoring Kids Mode external-receiver blocking.
+#[allow(clippy::too_many_arguments)]
+pub async fn apply_lounge_command_with_blocker(
+    cmd: YouTubeLoungeCommand,
+    youtube: &YouTubeService,
+    player: Option<&YouTubePlayer>,
+    dial: Option<&Arc<Mutex<Option<DialServer>>>>,
+    stop_competing: &(dyn Fn() + Send + Sync),
+    ui_wake: &(dyn Fn() + Send + Sync),
+    kids_blocked: &(dyn Fn() -> bool + Send + Sync),
+) -> Option<bool> {
     match cmd {
         YouTubeLoungeCommand::SetPlaylist {
             video_id,
             current_time_secs,
             ..
         } => {
+            if kids_blocked() {
+                log::info!(
+                    event = "kids_external_receiver_blocked",
+                    receiver = "youtube_lounge";
+                    "blocked YouTube Lounge SetPlaylist due to Kids Mode"
+                );
+                return Some(false);
+            }
             let start_revs = (youtube.launch_revision(), youtube.stop_revision());
             if let Ok(Some((pb, launch_rev, stop_rev))) = youtube
                 .play_cast_video_if_unmodified_with_revisions(
@@ -175,6 +209,14 @@ pub async fn apply_lounge_command(
             Some(false)
         }
         YouTubeLoungeCommand::Play => {
+            if kids_blocked() {
+                log::info!(
+                    event = "kids_external_receiver_blocked",
+                    receiver = "youtube_lounge";
+                    "blocked YouTube Lounge Play due to Kids Mode"
+                );
+                return Some(false);
+            }
             if let Ok((_pb, launch_rev, stop_rev, control_rev, _seek_rev)) =
                 youtube.control_with_all_revisions("resume", None)
             {
@@ -199,6 +241,14 @@ pub async fn apply_lounge_command(
             None
         }
         YouTubeLoungeCommand::SeekTo { position_secs } => {
+            if kids_blocked() {
+                log::info!(
+                    event = "kids_external_receiver_blocked",
+                    receiver = "youtube_lounge";
+                    "blocked YouTube Lounge SeekTo due to Kids Mode"
+                );
+                return Some(false);
+            }
             if let Ok((pb, launch_rev, stop_rev, _control_rev, seek_rev)) =
                 youtube.control_with_all_revisions("seek", Some(position_secs as i64))
             {
@@ -232,6 +282,14 @@ pub async fn apply_lounge_command(
             Some(true)
         }
         YouTubeLoungeCommand::Next | YouTubeLoungeCommand::Previous => {
+            if kids_blocked() {
+                log::info!(
+                    event = "kids_external_receiver_blocked",
+                    receiver = "youtube_lounge";
+                    "blocked YouTube Lounge track skip due to Kids Mode"
+                );
+                return Some(false);
+            }
             let action = if matches!(cmd, YouTubeLoungeCommand::Next) {
                 "next"
             } else {
@@ -282,6 +340,7 @@ impl YouTubeLounge {
         dial: Arc<Mutex<Option<DialServer>>>,
         stop_competing: Arc<dyn Fn() + Send + Sync>,
         ui_wake: Arc<dyn Fn() + Send + Sync>,
+        kids_mode_blocker: Option<ExternalReceiverBlocker>,
     ) -> Arc<Self> {
         let screen_id = Arc::new(Mutex::new(
             fs::read_to_string(state_dir.join(LOUNGE_CREDS_FILE))
@@ -316,6 +375,7 @@ impl YouTubeLounge {
             screen_id,
             stop_competing,
             ui_wake,
+            kids_mode_blocker,
             stop,
         ));
         *handle.task.lock().unwrap() = Some(task);
@@ -339,6 +399,34 @@ impl YouTubeLounge {
         stop_competing: Arc<dyn Fn() + Send + Sync>,
         ui_wake: Arc<dyn Fn() + Send + Sync>,
     ) -> tokio::task::JoinHandle<()> {
+        Self::dispatch_dial_launch_with_blocker(
+            dial_event,
+            params,
+            expected_revs,
+            tokio_rt,
+            youtube,
+            player,
+            dial,
+            stop_competing,
+            ui_wake,
+            None,
+        )
+    }
+
+    /// Dispatch a mobile DIAL `POST /apps/YouTube` request while enforcing Kids Mode external-receiver blocking.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_dial_launch_with_blocker(
+        dial_event: crate::dial::DialEvent,
+        params: DialLaunchParams,
+        expected_revs: (u64, u64),
+        tokio_rt: &tokio::runtime::Handle,
+        youtube: &Arc<YouTubeService>,
+        player: &YouTubePlayer,
+        dial: &Arc<Mutex<Option<DialServer>>>,
+        stop_competing: Arc<dyn Fn() + Send + Sync>,
+        ui_wake: Arc<dyn Fn() + Send + Sync>,
+        kids_mode_blocker: Option<ExternalReceiverBlocker>,
+    ) -> tokio::task::JoinHandle<()> {
         let youtube = Arc::clone(youtube);
         let player = player.clone();
         let dial = Arc::clone(dial);
@@ -354,6 +442,15 @@ impl YouTubeLounge {
                     let _ = srv.cancel_launch_if_event_current(&dial_event);
                 }
             };
+            if kids_mode_blocker.as_ref().is_some_and(|f| f()) {
+                log::info!(
+                    event = "kids_external_receiver_blocked",
+                    receiver = "dial";
+                    "blocked DIAL YouTube launch due to Kids Mode"
+                );
+                cancel_stale_or_failed_launch();
+                return;
+            }
             let complete_non_video_launch = || {
                 youtube.with_playback_locked(|_pb, cur_l, cur_s| {
                     let guard = dial.lock().unwrap();
@@ -465,6 +562,7 @@ async fn run_lounge_loop(
     screen_id_slot: Arc<Mutex<Option<String>>>,
     stop_competing: Arc<dyn Fn() + Send + Sync>,
     ui_wake: Arc<dyn Fn() + Send + Sync>,
+    kids_mode_blocker: Option<ExternalReceiverBlocker>,
     stop: Arc<Notify>,
 ) {
     let mut backoff = Duration::from_secs(5);
@@ -522,6 +620,7 @@ async fn run_lounge_loop(
             &screen_name,
             stop_competing.as_ref(),
             ui_wake.as_ref(),
+            kids_mode_blocker.as_ref(),
         )
         .await;
 
@@ -550,6 +649,7 @@ async fn run_lounge_loop(
                         &screen_name,
                         stop_competing.as_ref(),
                         ui_wake.as_ref(),
+                        kids_mode_blocker.as_ref(),
                     )
                     .await;
                 }
@@ -574,12 +674,21 @@ async fn process_lounge_cmds(
     screen_name: &str,
     stop_competing: &(dyn Fn() + Send + Sync),
     ui_wake: &(dyn Fn() + Send + Sync),
+    kids_mode_blocker: Option<&ExternalReceiverBlocker>,
 ) {
+    let is_blocked = || kids_mode_blocker.is_some_and(|f| f());
     let mut should_post_state = false;
     for cmd in cmds {
-        if let Some(true) =
-            apply_lounge_command(cmd, youtube, Some(player), Some(dial), stop_competing, ui_wake)
-                .await
+        if let Some(true) = apply_lounge_command_with_blocker(
+            cmd,
+            youtube,
+            Some(player),
+            Some(dial),
+            stop_competing,
+            ui_wake,
+            &is_blocked,
+        )
+        .await
         {
             should_post_state = true;
         }
@@ -706,6 +815,7 @@ mod tests {
             video_id: "qkLullaby02".into(),
             title: "Lullaby".into(),
             channel: "Quiet".into(),
+            channel_id: None,
             duration_secs: 1800,
             thumb_url: "https://i.ytimg.com/vi/qkLullaby02/hqdefault.jpg".into(),
         }]);
@@ -744,6 +854,7 @@ mod tests {
             video_id: "qkLullaby02".into(),
             title: "Lullaby".into(),
             channel: "Quiet".into(),
+            channel_id: None,
             duration_secs: 1800,
             thumb_url: "https://i.ytimg.com/vi/qkLullaby02/hqdefault.jpg".into(),
         }]);
@@ -829,6 +940,7 @@ mod tests {
                     video_id: video_id.to_string(),
                     title: "Gated Video".into(),
                     channel: "Cast".into(),
+                    channel_id: None,
                     duration_secs: 60,
                     thumb_url: format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"),
                 }))
@@ -1419,5 +1531,125 @@ mod tests {
         player_gate.notify_waiters();
         player.shutdown();
         let _ = fs::remove_dir_all(&p_dir);
+    }
+
+    #[tokio::test]
+    async fn kids_mode_blocker_rejects_lounge_set_playlist_and_dial_launch() {
+        use std::net::Ipv4Addr;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let _yt_lock = crate::youtube_player::NATIVE_YT_TEST_LOCK.lock().await;
+        let yt = Arc::new(
+            YouTubeService::with_backend(
+                Arc::new(FixtureYouTubeProvider::default()),
+                YouTubeViewerBackend::NativeGStreamer,
+                None,
+            )
+            .unwrap(),
+        );
+        let p_dir = TempDir::new().unwrap();
+        let player = YouTubePlayer::new(
+            p_dir.path().to_path_buf(),
+            Arc::clone(&yt),
+            None,
+            tokio::runtime::Handle::current(),
+            0.35,
+            Arc::new(|| {}),
+        );
+
+        // 1. Lounge SetPlaylist blocked when Kids Mode disables external receivers.
+        let blocked = Arc::new(AtomicBool::new(true));
+        let res = apply_lounge_command_with_blocker(
+            YouTubeLoungeCommand::SetPlaylist {
+                video_id: "dQw4w9WgXcQ".into(),
+                current_time_secs: 10,
+                list_id: None,
+            },
+            &yt,
+            Some(&player),
+            None,
+            &|| {},
+            &|| {},
+            &|| blocked.load(Ordering::Acquire),
+        )
+        .await;
+        assert_eq!(res, Some(false));
+        assert_eq!(yt.playback_state().status, YouTubeStatus::Idle);
+        assert!(yt.playback_state().video_id.is_none());
+
+        // 2. DIAL launch blocked and pending launch cancelled cleanly when blocker is true.
+        let (dial_srv, mut events) = DialServer::start(
+            crate::dial::DialConfig {
+                friendly_name: "Quack".into(),
+                uuid: "22222222-2222-4222-8222-222222222222".into(),
+                lan_ip: Ipv4Addr::LOCALHOST,
+                port: 0,
+            },
+            tokio::sync::watch::channel(true).1,
+        )
+        .await
+        .unwrap();
+        let dial_addr = dial_srv.local_addr();
+        let dial = Arc::new(Mutex::new(Some(dial_srv)));
+        let mut client = TcpStream::connect(dial_addr).await.unwrap();
+        client
+            .write_all(
+                format!(
+                    "POST /apps/YouTube HTTP/1.1\r\nHost: {dial_addr}\r\nContent-Type: text/plain\r\nContent-Length: 13\r\nConnection: close\r\n\r\nv=dQw4w9WgXcQ"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        let _ = client.read_to_end(&mut resp).await;
+
+        let ev = events.recv().await.expect("DIAL launch event");
+        let params = match &ev {
+            crate::dial::DialEvent::LaunchYouTube { url, .. } => {
+                crate::dial::parse_launch_params(url)
+            }
+            _ => panic!("unexpected DIAL event"),
+        };
+        let expected_revs = (yt.launch_revision(), yt.stop_revision());
+        let blocker_arc = Arc::clone(&blocked);
+        let handle = YouTubeLounge::dispatch_dial_launch_with_blocker(
+            ev,
+            params,
+            expected_revs,
+            &tokio::runtime::Handle::current(),
+            &yt,
+            &player,
+            &dial,
+            Arc::new(|| {}),
+            Arc::new(|| {}),
+            Some(Arc::new(move || blocker_arc.load(Ordering::Acquire))),
+        );
+        handle.await.unwrap();
+        assert_eq!(yt.playback_state().status, YouTubeStatus::Idle);
+        assert!(yt.playback_state().video_id.is_none());
+
+        // 3. Negative control: unblocking allows Lounge SetPlaylist cleanly.
+        blocked.store(false, Ordering::Release);
+        let allowed = apply_lounge_command_with_blocker(
+            YouTubeLoungeCommand::SetPlaylist {
+                video_id: "dQw4w9WgXcQ".into(),
+                current_time_secs: 10,
+                list_id: None,
+            },
+            &yt,
+            Some(&player),
+            None,
+            &|| {},
+            &|| {},
+            &|| blocked.load(Ordering::Acquire),
+        )
+        .await;
+        assert_eq!(allowed, Some(true));
+        assert_eq!(yt.playback_state().video_id.as_deref(), Some("dQw4w9WgXcQ"));
+
+        player.shutdown();
     }
 }

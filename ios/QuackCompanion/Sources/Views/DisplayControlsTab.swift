@@ -152,6 +152,9 @@ struct DisplayControlsTab: View {
                         }
                     }
                 }
+
+                // 5. YouTube, Kids Mode & Pinned Morning Favorites (Owner-gated)
+                YouTubeKidsModeSection(coordinator: coordinator, unit: unit)
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 16)

@@ -24,7 +24,7 @@
 
 use audio::{Player, Stream, StreamFormat};
 use serde::{Deserialize, Serialize};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
@@ -449,6 +449,16 @@ struct State {
     spectrum: crate::spectrum::Spectrum,
 }
 
+type KidsModeBlocker = Arc<dyn Fn() -> bool + Send + Sync>;
+
+static DEFAULT_KIDS_MODE_BLOCKER: Mutex<Option<KidsModeBlocker>> = Mutex::new(None);
+
+/// Register a default Kids Mode external-receiver blocker inherited by future `Music::start`
+/// instances (used in production where `QuackApplianceController` initializes before `Music::start`).
+pub fn set_default_kids_mode_blocker(blocker: Option<KidsModeBlocker>) {
+    *lock(&DEFAULT_KIDS_MODE_BLOCKER) = blocker;
+}
+
 struct Inner {
     player: Player,
     cfg: AirplayCfg,
@@ -466,6 +476,8 @@ struct Inner {
     quick: AtomicBool,
     /// The control center's switch: off, no daemon runs (the device leaves the AirPlay menu).
     enabled: AtomicBool,
+    kids_mode_blocker: Arc<Mutex<Option<KidsModeBlocker>>>,
+    kids_block_logged: AtomicBool,
     events: Arc<dyn Fn(MusicEvent) + Send + Sync>,
     #[cfg(test)]
     before_dacp_send_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -545,6 +557,8 @@ impl Music {
             stop: AtomicBool::new(false),
             quick: AtomicBool::new(false),
             enabled: AtomicBool::new(true),
+            kids_mode_blocker: Arc::new(Mutex::new(lock(&DEFAULT_KIDS_MODE_BLOCKER).clone())),
+            kids_block_logged: AtomicBool::new(false),
             events: Arc::new(events),
             #[cfg(test)]
             before_dacp_send_hook: Mutex::new(None),
@@ -635,6 +649,8 @@ impl Music {
             stop: AtomicBool::new(false),
             quick: AtomicBool::new(false),
             enabled: AtomicBool::new(true),
+            kids_mode_blocker: Arc::new(Mutex::new(None)),
+            kids_block_logged: AtomicBool::new(false),
             events: Arc::new(events),
             #[cfg(test)]
             before_dacp_send_hook: Mutex::new(None),
@@ -712,6 +728,43 @@ impl Music {
             if !on {
                 self.kill_child();
             }
+        }
+    }
+
+    /// Install or clear an optional Kids Mode external-receiver blocker on this AirPlay instance.
+    /// When the blocker returns `true`, AirPlay audio and HLS mirror playback are dropped cleanly.
+    pub fn set_kids_mode_blocker(&self, blocker: Option<KidsModeBlocker>) {
+        *lock(&self.0.kids_mode_blocker) = blocker;
+        self.0.kids_block_logged.store(false, Ordering::Release);
+        if self.is_kids_blocked() {
+            self.enforce_kids_mode_block("active_session");
+        }
+    }
+
+    fn is_kids_blocked(&self) -> bool {
+        let blocked = lock(&self.0.kids_mode_blocker)
+            .as_ref()
+            .is_some_and(|f| f());
+        if !blocked {
+            self.0.kids_block_logged.store(false, Ordering::Release);
+        }
+        blocked
+    }
+
+    fn enforce_kids_mode_block(&self, detail: &str) {
+        if !self.0.kids_block_logged.swap(true, Ordering::AcqRel) {
+            log::info!(
+                event = "kids_external_receiver_blocked",
+                receiver = "airplay";
+                "blocked AirPlay {detail} due to Kids Mode"
+            );
+        }
+        let needs_drop = {
+            let st = lock(&self.0.state);
+            st.stream.is_some() || st.session || st.mirroring
+        };
+        if needs_drop {
+            self.drop_session();
         }
     }
 
@@ -1806,6 +1859,10 @@ impl Music {
         if data.is_empty() {
             return;
         }
+        if self.is_kids_blocked() {
+            self.enforce_kids_mode_block("audio");
+            return;
+        }
         let now = Instant::now();
         let mut st = lock(&self.0.state);
         if expected_drop_seq.is_some_and(|seq| seq != st.pcm_drop_seq) {
@@ -1918,6 +1975,10 @@ impl Music {
 
     fn set_mirroring(&self, on: bool) {
         if on {
+            if self.is_kids_blocked() {
+                self.enforce_kids_mode_block("hls_mirror");
+                return;
+            }
             let (_io, mut st) = self.lock_state_for_fence_check();
             if st.drop_fence_active {
                 if st.drop_fence_epoch != 0 && st.latest_uxplay_epoch <= st.drop_fence_epoch {
@@ -2074,6 +2135,11 @@ impl Music {
         let mut last_hls_pos: Option<(u64, u64, i64, Instant)> = None;
         while !self.0.stop.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(250));
+            if self.is_kids_blocked() {
+                self.enforce_kids_mode_block("active_session");
+                last_hls_pos = None;
+                continue;
+            }
             let idle = {
                 let st = lock(&self.0.state);
                 st.stream.is_some() && st.last_data.is_none_or(|t| t.elapsed() >= IDLE_CLOSE)
@@ -2130,6 +2196,16 @@ impl Music {
         match ev {
             Event::Cover(Some(ref path)) if path != &self.0.dir.join("cover.jpg")
                 && path != &self.0.dir.join("cover.png") => {}
+            Event::End => {
+                log::info!(event = "airplay_session", state = "end"; "AirPlay: session over");
+                self.end_session_all(true, false);
+            }
+            Event::Mirror(false) => self.set_mirroring(false),
+            Event::Flush => self.flush_stream(),
+            Event::Stop => self.stop_stream(),
+            _ if self.is_kids_blocked() => {
+                self.enforce_kids_mode_block("receiver");
+            }
             Event::Dacp { id, active_remote } => {
                 log::info!(event = "airplay_dacp"; "AirPlay: the sender has a remote");
                 let resolve_id = id.clone();
@@ -2178,11 +2254,7 @@ impl Music {
                         }
                     });
             }
-            Event::End => {
-                log::info!(event = "airplay_session", state = "end"; "AirPlay: session over");
-                self.end_session_all(true, false);
-            }
-            Event::Mirror(on) => self.set_mirroring(on),
+            Event::Mirror(true) => self.set_mirroring(true),
             Event::MirrorTransport(v) => {
                 let mut st = lock(&self.0.state);
                 let now = Instant::now();
@@ -2210,8 +2282,6 @@ impl Music {
                     self.clear_pcm_stop_locked(_io.as_ref(), &mut st);
                 }
             }
-            Event::Flush => self.flush_stream(),
-            Event::Stop => self.stop_stream(),
             ev => {
                 let (_io, mut st) = self.lock_state_for_fence_check();
                 if st.drop_fence_active {
@@ -4685,5 +4755,63 @@ mod tests {
                 "@hc mirror start".to_string(),
             ]
         );
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn kids_mode_blocker_drops_airplay_audio_and_hls_mirror_cleanly() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let player = Player::headless(48_000);
+        player.set_silent_tap(true, 48_000 * 4);
+        let events: Arc<Mutex<Vec<MusicEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_c = Arc::clone(&events);
+        let (music, transport_key) = Music::new_headless_qa(
+            "Quack",
+            dir.path(),
+            player.clone(),
+            move |ev| events_c.lock().unwrap().push(ev),
+        )
+        .unwrap();
+
+        let blocked = Arc::new(AtomicBool::new(true));
+        let blocked_c = Arc::clone(&blocked);
+        music.set_kids_mode_blocker(Some(Arc::new(move || blocked_c.load(Ordering::Acquire))));
+
+        // Incoming AirPlay audio + HLS mirror are dropped cleanly while Kids Mode blocks external receivers.
+        let pcm = 12_000i16.to_le_bytes().repeat(2_048);
+        music.qa_push_line(&format!("@hc session {transport_key} 1"), &transport_key);
+        music.qa_push_line("@hc client Phone", &transport_key);
+        music.qa_push_line("@hc title Blocked Song", &transport_key);
+        music.qa_push_pcm(&pcm);
+        music.qa_push_line("@hc mirror start", &transport_key);
+        let _ = player.render_frames(960, 1);
+
+        assert!(!music.session(), "AirPlay session must not open while blocked");
+        assert!(!music.playing(), "AirPlay audio must not play while blocked");
+        assert!(!music.is_mirroring(), "AirPlay HLS mirror must not start while blocked");
+        assert_eq!(
+            player.tap_snapshot().nonzero_frames,
+            0,
+            "AirPlay must leak zero audio frames while Kids Mode blocks external receivers"
+        );
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "blocked AirPlay events must not emit Now/Mirror events: {:?}",
+            events.lock().unwrap()
+        );
+
+        // Unblocking allows AirPlay playback cleanly, and re-enabling drops the active session.
+        blocked.store(false, Ordering::Release);
+        music.qa_push_line(&format!("@hc session {transport_key} 2"), &transport_key);
+        music.qa_push_line("@hc client Phone", &transport_key);
+        music.qa_push_line("@hc title Allowed Song", &transport_key);
+        music.qa_push_pcm(&pcm);
+        assert!(music.session());
+        assert!(music.playing());
+
+        blocked.store(true, Ordering::Release);
+        music.qa_push_pcm(&pcm);
+        assert!(!music.playing(), "re-enabling Kids Mode must abort active AirPlay audio");
+        assert!(!music.session(), "re-enabling Kids Mode must drop active AirPlay session");
     }
 }

@@ -61,6 +61,7 @@ const TRACKED_ROOT_FILES: &[&str] = &[
     "ai-auth.json",
     "family-events.json",
     "linked-units.json",
+    "youtube-policy.json",
     PULL_TOKEN_FILE,
 ];
 
@@ -1141,6 +1142,11 @@ fn validate_archive_rel_path(path: &Path, is_dir: bool) -> Result<String, String
         || state_rel == crate::music::SPEAKER_MUSIC_PREFS_FILE
         || state_rel == crate::voice_memory::NOTEBOOK_FILE
         || state_rel == crate::voice_memory::CONSENT_FILE
+        || state_rel == "youtube-history.json"
+        || state_rel == "youtube-visitor.json"
+        || state_rel == "youtube-clients.json"
+        || state_rel == "music-pinned"
+        || state_rel.starts_with("music-pinned/")
     {
         return Err(format!("forbidden file in backup archive: {normalized}"));
     }
@@ -1385,6 +1391,16 @@ pub fn restore_encrypted_backup_with_options(
                     preserved_device_local_files += 1;
                     continue;
                 }
+                if state_rel == crate::youtube_policy::YOUTUBE_POLICY_FILE {
+                    let existing = read_existing_regular_file(&dst)?;
+                    let merged =
+                        merge_youtube_policy_preserving_device_local(existing.as_deref(), &bytes)?;
+                    write_file_atomic_durable(&dst, &merged, mode)
+                        .map_err(|e| format!("restore {state_rel}: {e}"))?;
+                    restored_files += 1;
+                    preserved_device_local_files += 1;
+                    continue;
+                }
                 if crate::family_link::classify_state_file(state_rel)
                     == crate::family_link::SyncScope::DeviceLocal
                 {
@@ -1485,6 +1501,36 @@ fn merge_settings_json_preserving_device_local(
     }
 
     Err("archived settings.json is not a JSON object".into())
+}
+
+fn merge_youtube_policy_preserving_device_local(
+    existing_bytes: Option<&[u8]>,
+    archived_bytes: &[u8],
+) -> Result<Vec<u8>, String> {
+    let archived: serde_json::Value = serde_json::from_slice(archived_bytes)
+        .map_err(|e| format!("parse archived youtube-policy.json: {e}"))?;
+    let Some(archived_obj) = archived.as_object() else {
+        return Err("archived youtube-policy.json is not a JSON object".into());
+    };
+    let mut merged = existing_bytes
+        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(raw).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_else(|| {
+            let mut obj = serde_json::Map::new();
+            if let Ok(default_room) =
+                serde_json::to_value(crate::youtube_policy::RoomYouTubePolicy::default())
+            {
+                obj.insert("room".into(), default_room);
+            }
+            obj
+        });
+    for shared_key in ["household_allowlist", "revision"] {
+        if let Some(val) = archived_obj.get(shared_key) {
+            merged.insert(shared_key.into(), val.clone());
+        }
+    }
+    serde_json::to_vec_pretty(&serde_json::Value::Object(merged))
+        .map_err(|e| format!("serialize merged youtube-policy.json: {e}"))
 }
 
 fn merge_settings_toml_preserving_device_local(
@@ -2364,5 +2410,158 @@ mod tests {
         .unwrap();
         assert!(!verify_pull_token(state, &tok));
         assert!(!pull_token_configured(state));
+    }
+
+    #[test]
+    fn youtube_policy_survives_backup_while_history_visitor_clients_and_pinned_music_are_rejected() {
+        assert_eq!(crate::youtube_policy::YOUTUBE_POLICY_FILE, "youtube-policy.json");
+        assert_eq!(crate::youtube_policy::YOUTUBE_HISTORY_FILE, "youtube-history.json");
+        assert_eq!(crate::music_pinned::PINNED_MUSIC_DIR, "music-pinned");
+
+        let src = tempdir().unwrap();
+        let key = ensure_recovery_key(src.path()).unwrap();
+        let key_bytes = decode_recovery_key(&key).unwrap();
+        let policy_bytes = br#"{"revision":{"timestamp_ms":1000,"unit_id":"unit-a"},"household_allowlist":[{"channel_id":"UC1234567890123456789012","name":"Science Kids"}],"room":{"calm_browse":true,"kids_mode_enabled":true,"daily_limit_mins":30,"bedtime_start_hour":20,"bedtime_end_hour":7,"count_audio_only_towards_limit":false,"allow_music_during_bedtime":false,"block_external_receivers_in_kids_mode":true}}"#;
+        fs::write(src.path().join("youtube-policy.json"), policy_bytes).unwrap();
+        fs::write(src.path().join("youtube-history.json"), br#"[{"video_id":"abc12345678"}]"#).unwrap();
+        fs::write(src.path().join("youtube-visitor.json"), br#"{"visitor_data":"secret-visitor"}"#).unwrap();
+        fs::write(src.path().join("youtube-clients.json"), br#"{"order":["VISIONOS"]}"#).unwrap();
+        fs::create_dir_all(src.path().join("music-pinned")).unwrap();
+        fs::write(src.path().join("music-pinned").join("a.ogg"), b"OggS-fake-audio").unwrap();
+
+        let exported = export_encrypted_backup(src.path(), &BackupOptions::default()).unwrap();
+        assert_eq!(
+            exported.file_count, 1,
+            "export must include only youtube-policy.json and exclude history, visitor, clients, and music-pinned"
+        );
+
+        let dst = tempdir().unwrap();
+        restore_encrypted_backup(dst.path(), &exported.bytes, &key, None).unwrap();
+        assert_eq!(
+            fs::read(dst.path().join("youtube-policy.json")).unwrap(),
+            policy_bytes
+        );
+        assert!(!dst.path().join("youtube-history.json").exists());
+        assert!(!dst.path().join("youtube-visitor.json").exists());
+        assert!(!dst.path().join("youtube-clients.json").exists());
+        assert!(!dst.path().join("music-pinned").exists());
+
+        assert_eq!(
+            validate_archive_rel_path(Path::new("state/youtube-policy.json"), false).as_deref(),
+            Ok("state/youtube-policy.json")
+        );
+
+        for forbidden in [
+            "youtube-history.json",
+            "youtube-visitor.json",
+            "youtube-clients.json",
+            "music-pinned",
+            "music-pinned/a.ogg",
+        ] {
+            let rel = format!("state/{forbidden}");
+            assert!(
+                validate_archive_rel_path(Path::new(&rel), false).is_err(),
+                "validate_archive_rel_path must reject {rel}"
+            );
+            let payload = b"forged-youtube-or-pinned-blob";
+            let manifest = serde_json::to_vec(&BackupManifest {
+                format_version: 1,
+                created_at_unix: 100,
+                include_packs: false,
+                content_etag: "abc".into(),
+                files: vec![ManifestFileEntry {
+                    path: rel.clone(),
+                    size: payload.len() as u64,
+                    sha256: sha256_hex(payload),
+                }],
+            })
+            .unwrap();
+            let forged = build_custom_encrypted_archive(
+                &key_bytes,
+                &[
+                    ("manifest.json", tar::EntryType::Regular, &manifest, None),
+                    (&rel, tar::EntryType::Regular, payload, None),
+                ],
+            );
+            assert!(
+                restore_encrypted_backup(dst.path(), &forged, &key, None).is_err(),
+                "restore must reject forged archive containing {rel}"
+            );
+            assert!(!dst.path().join(forbidden).exists());
+        }
+    }
+
+    #[test]
+    fn new_room_unit_restore_merges_youtube_allowlist_preserving_device_local_room() {
+        let src = tempdir().unwrap();
+        let key = ensure_recovery_key(src.path()).unwrap();
+
+        let archived_policy = serde_json::json!({
+            "revision": {"timestamp_ms": 5000, "unit_id": "unit-kitchen"},
+            "household_allowlist": [
+                {"channel_id": "UCSharedKidsCh0000000001", "name": "Shared Kids"}
+            ],
+            "room": {
+                "calm_browse": true,
+                "kids_mode_enabled": true,
+                "daily_limit_mins": 30,
+                "bedtime_start_hour": 19,
+                "bedtime_end_hour": 7
+            },
+            "used_secs_today": 1200,
+            "usage_date_ymd": 20261208
+        });
+        fs::write(
+            src.path().join("youtube-policy.json"),
+            serde_json::to_vec(&archived_policy).unwrap(),
+        )
+        .unwrap();
+        let exported = export_encrypted_backup(src.path(), &BackupOptions::default()).unwrap();
+
+        let dst = tempdir().unwrap();
+        let local_policy = serde_json::json!({
+            "revision": {"timestamp_ms": 1000, "unit_id": "unit-bedroom"},
+            "household_allowlist": [],
+            "room": {
+                "calm_browse": false,
+                "kids_mode_enabled": false,
+                "daily_limit_mins": 45,
+                "bedtime_start_hour": 21,
+                "bedtime_end_hour": 8
+            },
+            "used_secs_today": 250,
+            "usage_date_ymd": 20261208
+        });
+        fs::write(
+            dst.path().join("youtube-policy.json"),
+            serde_json::to_vec(&local_policy).unwrap(),
+        )
+        .unwrap();
+
+        restore_encrypted_backup_with_options(
+            dst.path(),
+            &exported.bytes,
+            &key,
+            None,
+            &RestoreOptions {
+                mode: RestoreMode::NewRoomUnit,
+                preserve_device_local: true,
+            },
+        )
+        .unwrap();
+
+        let merged: serde_json::Value =
+            serde_json::from_slice(&fs::read(dst.path().join("youtube-policy.json")).unwrap())
+                .unwrap();
+        assert_eq!(merged["household_allowlist"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            merged["household_allowlist"][0]["channel_id"],
+            "UCSharedKidsCh0000000001"
+        );
+        assert_eq!(merged["revision"]["timestamp_ms"], 5000);
+        // Device-Local room settings and daily usage remain untouched.
+        assert_eq!(merged["room"]["kids_mode_enabled"], false);
+        assert_eq!(merged["room"]["daily_limit_mins"], 45);
+        assert_eq!(merged["used_secs_today"], 250);
     }
 }

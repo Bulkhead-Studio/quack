@@ -19,7 +19,7 @@
 //! Includes multi-account persistence (`music-accounts.json`, `0600`), 3-tier voice default-player
 //! & account routing, and `PlaybackClock` timeline anchoring for LRCLIB synced lyrics.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -38,8 +38,10 @@ use crate::music_cache::{SpeculativePrefetchCache, TrackMemoryCache};
 use crate::policy::sanitize_text;
 use crate::voice::ensure_rustls_crypto_provider;
 use crate::youtube::{
-    DEFAULT_GOOGLE_DEVICE_CODE_URL, DEFAULT_GOOGLE_TOKEN_URL, DEFAULT_YOUTUBE_INNERTUBE_BASE_URL,
-    MAX_YOUTUBE_JSON_BYTES, is_valid_youtube_video_id, query_innertube_search, read_bounded_json,
+    DEFAULT_GOOGLE_DEVICE_CODE_URL, DEFAULT_GOOGLE_TOKEN_URL, DEFAULT_UNITY_LOUDNESS_GAIN_MILLI,
+    DEFAULT_YOUTUBE_INNERTUBE_BASE_URL, MAX_YOUTUBE_JSON_BYTES, default_unity_loudness_gain_milli,
+    is_valid_youtube_video_id, query_innertube_search, query_web_remix_studio_tracks,
+    read_bounded_json,
 };
 
 pub const DEFAULT_SPOTIFY_ZEROCONF_PORT: u16 = 57621;
@@ -138,12 +140,62 @@ pub struct ResolvedAudioStream {
     pub mime: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_secs: Option<u64>,
+    #[serde(default)]
+    pub user_agent: Option<String>,
+    #[serde(default = "default_unity_loudness_gain_milli")]
+    pub loudness_gain_milli: u16,
+}
+
+/// Native audio transport metadata resolved alongside [`PlaybackDispatch`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeAudioDispatchMeta {
+    pub user_agent: Option<String>,
+    /// Fixed-point linear attenuation in [100, 1000] (1000 == 1.0 unity gain).
+    pub loudness_gain_milli: u16,
+}
+
+impl Default for NativeAudioDispatchMeta {
+    fn default() -> Self {
+        Self {
+            user_agent: None,
+            loudness_gain_milli: DEFAULT_UNITY_LOUDNESS_GAIN_MILLI,
+        }
+    }
+}
+
+/// Play request forwarded from `MusicService` to `NativeAudioPlayer`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalPlayRequest {
+    pub url: String,
+    #[serde(default)]
+    pub local_ogg_path: Option<PathBuf>,
+    pub user_agent: Option<String>,
+    pub start_pos_secs: u64,
+    /// Fixed-point linear attenuation in [100, 1000] (1000 == 1.0 unity gain).
+    pub loudness_gain_milli: u16,
+    /// Monotonic `MusicService::local_playback_epoch` that owns this play request.
+    pub local_playback_epoch: u64,
+}
+
+/// Lifecycle events pushed asynchronously from `NativeAudioPlayer` back to `MusicService`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalPlaybackEvent {
+    Eof { local_playback_epoch: u64 },
+    Error { local_playback_epoch: u64, reason: String },
 }
 
 /// Async audio-stream extractor bridge implemented by `crates/quack` (`YouTubeService::resolve_media_streams`).
 #[async_trait]
 pub trait YouTubeAudioStreamResolver: Send + Sync {
     async fn resolve_audio_stream(&self, video_id: &str) -> Result<ResolvedAudioStream, String>;
+
+    async fn resolve_radio_mix(
+        &self,
+        _video_id: &str,
+        _limit: usize,
+    ) -> Result<Vec<MusicTrack>, String> {
+        Ok(Vec::new())
+    }
 }
 
 #[derive(Clone)]
@@ -453,6 +505,8 @@ pub struct MusicTrack {
     pub provider_kind: MusicProviderKind,
     pub title: String,
     pub artist: String,
+    #[serde(default)]
+    pub channel_id: Option<String>,
     pub album: Option<String>,
     pub duration_ms: Option<u64>,
     pub cover_url: Option<String>,
@@ -933,6 +987,7 @@ pub struct PlaybackClock {
     pub rate: f32,
     pub output_latency_ms: i64,
     pub confidence: ClockConfidence,
+    pub duration_ms: Option<u64>,
 }
 
 impl Default for PlaybackClock {
@@ -943,6 +998,7 @@ impl Default for PlaybackClock {
             rate: 0.0,
             output_latency_ms: 0,
             confidence: ClockConfidence::Unsynced,
+            duration_ms: None,
         }
     }
 }
@@ -960,10 +1016,24 @@ impl PlaybackClock {
             rate: if playing { 1.0 } else { 0.0 },
             output_latency_ms,
             confidence,
+            duration_ms: None,
         }
     }
 
+    pub fn with_duration(mut self, duration_ms: Option<u64>) -> Self {
+        self.duration_ms = duration_ms.filter(|&d| d > 0);
+        self
+    }
+
     pub fn current_pos_ms(&self, now: Instant) -> u64 {
+        let raw = self.unclamped_pos_ms(now);
+        match self.duration_ms {
+            Some(dur) if dur > 0 => raw.min(dur),
+            _ => raw,
+        }
+    }
+
+    pub(crate) fn unclamped_pos_ms(&self, now: Instant) -> u64 {
         let elapsed = now.saturating_duration_since(self.anchor_mono).as_millis() as f64;
         let advanced = (elapsed * f64::from(self.rate)) as i64;
         (self.anchor_pos_ms as i64 + advanced - self.output_latency_ms).max(0) as u64
@@ -1013,6 +1083,10 @@ pub trait MusicProvider: Send + Sync {
 
     fn set_audio_resolver(&self, _resolver: Arc<dyn YouTubeAudioStreamResolver>) {}
 
+    fn audio_resolver(&self) -> Option<Arc<dyn YouTubeAudioStreamResolver>> {
+        None
+    }
+
     async fn search(
         &self,
         query: &str,
@@ -1025,6 +1099,15 @@ pub trait MusicProvider: Send + Sync {
         track: &MusicTrack,
         account: Option<&MusicAccount>,
     ) -> Result<PlaybackDispatch, MusicError>;
+
+    async fn play_with_meta(
+        &self,
+        track: &MusicTrack,
+        account: Option<&MusicAccount>,
+    ) -> Result<(PlaybackDispatch, NativeAudioDispatchMeta), MusicError> {
+        let dispatch = self.play(track, account).await?;
+        Ok((dispatch, NativeAudioDispatchMeta::default()))
+    }
 
     async fn control(
         &self,
@@ -1287,6 +1370,7 @@ impl SpotifyProvider {
                 provider_kind: MusicProviderKind::Spotify,
                 title: "Midnight Kitchen Jazz".into(),
                 artist: "Quack Quartet".into(),
+                channel_id: None,
                 album: Some("Late Counter Sessions".into()),
                 duration_ms: Some(214_000),
                 cover_url: None,
@@ -1298,6 +1382,7 @@ impl SpotifyProvider {
                 provider_kind: MusicProviderKind::Spotify,
                 title: "Bohemian Rhapsody".into(),
                 artist: "Queen".into(),
+                channel_id: None,
                 album: Some("A Night at the Opera".into()),
                 duration_ms: Some(354_000),
                 cover_url: None,
@@ -1773,6 +1858,7 @@ impl YouTubeMusicProvider {
                 provider_kind: kind,
                 title: "Cozy Kitchen Jazz & Rain".into(),
                 artist: "Quack Lounge".into(),
+                channel_id: Some("UCQuackFixture0000000001".into()),
                 album: Some("Countertop Chill".into()),
                 duration_ms: Some(240_000),
                 cover_url: Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg".into()),
@@ -1788,6 +1874,7 @@ impl YouTubeMusicProvider {
                 provider_kind: kind,
                 title: "Warm Acoustic Chill Beats".into(),
                 artist: "Evening Studio".into(),
+                channel_id: Some("UCQuackFixture0000000099".into()),
                 album: Some("Focus Flow".into()),
                 duration_ms: Some(195_000),
                 cover_url: Some("https://i.ytimg.com/vi/qkChillBeats01/hqdefault.jpg".into()),
@@ -1954,6 +2041,10 @@ impl MusicProvider for YouTubeMusicProvider {
         *self.audio_resolver.write().unwrap() = Some(resolver);
     }
 
+    fn audio_resolver(&self) -> Option<Arc<dyn YouTubeAudioStreamResolver>> {
+        self.audio_resolver.read().unwrap().clone()
+    }
+
     async fn search(
         &self,
         query: &str,
@@ -1975,11 +2066,28 @@ impl MusicProvider for YouTubeMusicProvider {
             return Ok(filter_fixture_tracks(&self.fixture_tracks, query, limit));
         }
         validate_http_endpoint(&self.innertube_base_url, "youtube innertube_base_url")?;
+        let kind = self.kind();
+        let provider_id = self.id().to_string();
+        if kind == MusicProviderKind::YouTubeMusic
+            && let Ok((mut studio_tracks, _)) = query_web_remix_studio_tracks(
+                &self.client,
+                &self.innertube_base_url,
+                None,
+                query,
+                limit,
+            )
+            .await
+            && !studio_tracks.is_empty()
+        {
+            for track in &mut studio_tracks {
+                track.provider_id = provider_id.clone();
+                track.provider_kind = kind;
+            }
+            return Ok(studio_tracks);
+        }
         let videos = query_innertube_search(&self.client, &self.innertube_base_url, query, limit)
             .await
             .map_err(MusicError::Backend)?;
-        let kind = self.kind();
-        let provider_id = self.id().to_string();
         Ok(videos
             .into_iter()
             .map(|v| {
@@ -1994,6 +2102,7 @@ impl MusicProvider for YouTubeMusicProvider {
                     provider_kind: kind,
                     title: v.title,
                     artist: v.channel,
+                    channel_id: v.channel_id,
                     album: None,
                     duration_ms: (v.duration_secs > 0)
                         .then(|| v.duration_secs.saturating_mul(1000)),
@@ -2009,6 +2118,16 @@ impl MusicProvider for YouTubeMusicProvider {
         track: &MusicTrack,
         account: Option<&MusicAccount>,
     ) -> Result<PlaybackDispatch, MusicError> {
+        self.play_with_meta(track, account)
+            .await
+            .map(|(dispatch, _)| dispatch)
+    }
+
+    async fn play_with_meta(
+        &self,
+        track: &MusicTrack,
+        account: Option<&MusicAccount>,
+    ) -> Result<(PlaybackDispatch, NativeAudioDispatchMeta), MusicError> {
         if !self.has_usable_backend(account) {
             return Err(MusicError::Unavailable(
                 "No music service is connected on this device".into(),
@@ -2021,7 +2140,7 @@ impl MusicProvider for YouTubeMusicProvider {
             .map(str::trim)
             .filter(|u| !u.is_empty())
         {
-            return post_plugin_play(
+            let dispatch = post_plugin_play(
                 &self.client,
                 plugin_url,
                 self.cfg.bearer_env.as_deref(),
@@ -2031,7 +2150,8 @@ impl MusicProvider for YouTubeMusicProvider {
                 track,
                 account,
             )
-            .await;
+            .await?;
+            return Ok((dispatch, NativeAudioDispatchMeta::default()));
         }
         let vid = track.track_id.trim();
         if !self.allow_fixture_fallback && !is_valid_youtube_video_id(vid) {
@@ -2045,31 +2165,46 @@ impl MusicProvider for YouTubeMusicProvider {
                 let resolved = resolver.resolve_audio_stream(vid).await.map_err(|e| {
                     MusicError::Unavailable(format!("YouTube Music audio stream unavailable: {e}"))
                 })?;
-                return Ok(PlaybackDispatch {
-                    started: true,
-                    mode: "native_audio".into(),
-                    message: format!("Playing {} on {}", track.title, self.display_name()),
-                    handoff_url: Some(resolved.audio_url),
-                });
+                let meta = NativeAudioDispatchMeta {
+                    user_agent: resolved.user_agent,
+                    loudness_gain_milli: resolved
+                        .loudness_gain_milli
+                        .clamp(100, DEFAULT_UNITY_LOUDNESS_GAIN_MILLI),
+                };
+                return Ok((
+                    PlaybackDispatch {
+                        started: true,
+                        mode: "native_audio".into(),
+                        message: format!("Playing {} on {}", track.title, self.display_name()),
+                        handoff_url: Some(resolved.audio_url),
+                    },
+                    meta,
+                ));
             }
             if self.allow_fixture_fallback {
-                return Ok(PlaybackDispatch {
-                    started: true,
-                    mode: "native_audio_fixture".into(),
-                    message: format!("Playing {} on {}", track.title, self.display_name()),
-                    handoff_url: Some(format!("https://music.youtube.com/watch?v={vid}")),
-                });
+                return Ok((
+                    PlaybackDispatch {
+                        started: true,
+                        mode: "native_audio_fixture".into(),
+                        message: format!("Playing {} on {}", track.title, self.display_name()),
+                        handoff_url: Some(format!("https://music.youtube.com/watch?v={vid}")),
+                    },
+                    NativeAudioDispatchMeta::default(),
+                ));
             }
             return Err(MusicError::Unavailable(
                 "YouTube Music audio stream extractor is not attached on this device.".into(),
             ));
         }
-        Ok(PlaybackDispatch {
-            started: true,
-            mode: "youtube_wpe".into(),
-            message: format!("Playing {} on {}", track.title, self.display_name()),
-            handoff_url: Some(format!("https://www.youtube.com/tv?v={vid}")),
-        })
+        Ok((
+            PlaybackDispatch {
+                started: true,
+                mode: "youtube_wpe".into(),
+                message: format!("Playing {} on {}", track.title, self.display_name()),
+                handoff_url: Some(format!("https://www.youtube.com/tv?v={vid}")),
+            },
+            NativeAudioDispatchMeta::default(),
+        ))
     }
 
     async fn control(
@@ -2291,6 +2426,7 @@ impl AppleMusicProvider {
             provider_kind: MusicProviderKind::AppleMusic,
             title: "Get Lucky".into(),
             artist: "Daft Punk".into(),
+            channel_id: None,
             album: Some("Random Access Memories".into()),
             duration_ms: Some(369_000),
             cover_url: None,
@@ -2642,6 +2778,12 @@ impl MusicProvider for HttpPluginMusicProvider {
                     item.get("artist").and_then(Value::as_str).unwrap_or(""),
                     120,
                 ),
+                channel_id: item
+                    .get("channel_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| crate::youtube_policy::is_valid_channel_id(id))
+                    .map(ToString::to_string),
                 album: item
                     .get("album")
                     .and_then(Value::as_str)
@@ -2841,6 +2983,27 @@ struct InstalledNativeBackup {
 const LOCAL_DESIRED_STOPPED: u8 = 0;
 const LOCAL_DESIRED_PLAYING: u8 = 1;
 const LOCAL_DESIRED_PAUSED: u8 = 2;
+const MAX_MUSIC_HISTORY: usize = 50;
+const STALE_LOCAL_PLAYBACK_GRACE_MS: u64 = 2_000;
+const STALE_LOCAL_CLOCK_OVERRUN_MS: u64 = 8_000;
+
+type LocalPlayRequestHook = Arc<dyn Fn(&LocalPlayRequest) -> Result<(), String> + Send + Sync>;
+type LocalSeekHook = Arc<dyn Fn(u64) -> Result<(), String> + Send + Sync>;
+
+struct DirectLaunchOptions {
+    start_pos_secs: u64,
+    autoplay_fence: Option<(u64, u64)>,
+    preserve_session_epoch: bool,
+    push_previous_to_history: bool,
+    allow_backup_restore: bool,
+}
+
+enum DirectLaunchResult {
+    Started(NowPlayingState),
+    Superseded,
+    FailedBeforeCommit(MusicError),
+    FailedAfterCommit(MusicError),
+}
 
 /// Unified multi-provider music service shared by voice, touch, CLI, MCP, and LAN receivers.
 pub struct MusicService {
@@ -2849,8 +3012,11 @@ pub struct MusicService {
     speaker_prefs: Arc<SpeakerMusicPrefStore>,
     track_cache: Option<Arc<TrackMemoryCache>>,
     prefetch_cache: Arc<SpeculativePrefetchCache>,
+    youtube_policy: std::sync::RwLock<Option<Arc<crate::youtube_policy::YouTubePolicyStore>>>,
+    pinned_audio: std::sync::RwLock<Option<Arc<crate::music_pinned::PinnedAudioCache>>>,
     local_control_hook: std::sync::RwLock<Option<Arc<dyn Fn(MusicTransportAction) + Send + Sync>>>,
-    local_play_hook: std::sync::RwLock<Option<Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>>>,
+    local_play_request_hook: std::sync::RwLock<Option<LocalPlayRequestHook>>,
+    local_seek_hook: std::sync::RwLock<Option<LocalSeekHook>>,
     /// Strictly disjoint leaf mutex serializing local decoder start/stop hook transitions.
     /// Never acquire `now_playing`, `external_session`, or `clock` while holding `local_hook_mu`,
     /// and never acquire `local_hook_mu` while holding any of those locks.
@@ -2931,6 +3097,19 @@ pub struct MusicService {
     /// preventing UI projection from preempting active YouTube/Sounds/Ambient/AirPlay before
     /// the decoder installs.
     pending_handoff_session_epoch: AtomicU64,
+    queue: Arc<Mutex<VecDeque<MusicTrack>>>,
+    history: Arc<Mutex<Vec<MusicTrack>>>,
+    youtube_audio_resolver: std::sync::RwLock<Option<Arc<dyn YouTubeAudioStreamResolver>>>,
+    /// Monotonic generation invalidated on stop or new track start so stale background `RDAMVM`
+    /// radio prefills never pollute a newer playback session's queue.
+    radio_seed_epoch: Arc<AtomicU64>,
+    /// Most recently started track and whether it played via `native_audio` (preserved across EOF
+    /// so post-EOF Seek/Previous/Play can re-launch it).
+    last_played_track: Mutex<Option<(MusicTrack, bool)>>,
+    last_policy_tick: Mutex<Option<(u64, Instant, u64)>>,
+    autoplay_radio: AtomicBool,
+    created_at: Instant,
+    local_play_started_ms: AtomicU64,
 }
 
 fn is_youtube_provider(kind: MusicProviderKind) -> bool {
@@ -2985,8 +3164,11 @@ impl MusicService {
             speaker_prefs,
             track_cache,
             prefetch_cache: Arc::new(SpeculativePrefetchCache::default()),
+            youtube_policy: std::sync::RwLock::new(None),
+            pinned_audio: std::sync::RwLock::new(None),
             local_control_hook: std::sync::RwLock::new(None),
-            local_play_hook: std::sync::RwLock::new(None),
+            local_play_request_hook: std::sync::RwLock::new(None),
+            local_seek_hook: std::sync::RwLock::new(None),
             local_hook_mu: Mutex::new(()),
             #[cfg(test)]
             stop_if_epoch_before_hook: Mutex::new(None),
@@ -3032,6 +3214,15 @@ impl MusicService {
             stop_fence_epoch: AtomicU64::new(0),
             touch_fifo_session_epoch: AtomicU64::new(0),
             pending_handoff_session_epoch: AtomicU64::new(0),
+            queue: Arc::new(Mutex::new(VecDeque::new())),
+            history: Arc::new(Mutex::new(Vec::new())),
+            youtube_audio_resolver: std::sync::RwLock::new(None),
+            radio_seed_epoch: Arc::new(AtomicU64::new(0)),
+            last_played_track: Mutex::new(None),
+            last_policy_tick: Mutex::new(None),
+            autoplay_radio: AtomicBool::new(true),
+            created_at: Instant::now(),
+            local_play_started_ms: AtomicU64::new(0),
         })
     }
 
@@ -3049,8 +3240,11 @@ impl MusicService {
             speaker_prefs: Arc::new(SpeakerMusicPrefStore::in_memory()),
             track_cache: TrackMemoryCache::open_in_memory().ok().map(Arc::new),
             prefetch_cache: Arc::new(SpeculativePrefetchCache::default()),
+            youtube_policy: std::sync::RwLock::new(None),
+            pinned_audio: std::sync::RwLock::new(None),
             local_control_hook: std::sync::RwLock::new(None),
-            local_play_hook: std::sync::RwLock::new(None),
+            local_play_request_hook: std::sync::RwLock::new(None),
+            local_seek_hook: std::sync::RwLock::new(None),
             local_hook_mu: Mutex::new(()),
             #[cfg(test)]
             stop_if_epoch_before_hook: Mutex::new(None),
@@ -3096,24 +3290,1075 @@ impl MusicService {
             stop_fence_epoch: AtomicU64::new(0),
             touch_fifo_session_epoch: AtomicU64::new(0),
             pending_handoff_session_epoch: AtomicU64::new(0),
+            queue: Arc::new(Mutex::new(VecDeque::new())),
+            history: Arc::new(Mutex::new(Vec::new())),
+            youtube_audio_resolver: std::sync::RwLock::new(None),
+            radio_seed_epoch: Arc::new(AtomicU64::new(0)),
+            last_played_track: Mutex::new(None),
+            last_policy_tick: Mutex::new(None),
+            autoplay_radio: AtomicBool::new(true),
+            created_at: Instant::now(),
+            local_play_started_ms: AtomicU64::new(0),
         }
     }
 
     pub fn attach_youtube_audio_resolver(&self, resolver: Arc<dyn YouTubeAudioStreamResolver>) {
+        *self.youtube_audio_resolver.write().unwrap() = Some(Arc::clone(&resolver));
         for p in &self.providers {
             p.set_audio_resolver(Arc::clone(&resolver));
         }
+    }
+
+    pub fn set_policy_store(&self, store: Arc<crate::youtube_policy::YouTubePolicyStore>) {
+        *self.youtube_policy.write().unwrap() = Some(store);
+    }
+
+    pub fn policy_store(&self) -> Option<Arc<crate::youtube_policy::YouTubePolicyStore>> {
+        self.youtube_policy.read().unwrap().clone()
+    }
+
+    pub fn set_pinned_audio_cache(&self, cache: Arc<crate::music_pinned::PinnedAudioCache>) {
+        *self.pinned_audio.write().unwrap() = Some(cache);
+    }
+
+    pub fn pinned_audio_cache(&self) -> Option<Arc<crate::music_pinned::PinnedAudioCache>> {
+        self.pinned_audio.read().unwrap().clone()
+    }
+
+    fn check_music_policy_blocked(&self, provider_kind: MusicProviderKind) -> Result<(), MusicError> {
+        let Some(policy) = self.policy_store() else {
+            return Ok(());
+        };
+        let (is_audio_only, is_music) = if provider_kind == MusicProviderKind::YouTube {
+            (false, false)
+        } else {
+            (true, true)
+        };
+        if let Some(reason) = policy.blocked_reason(is_audio_only, is_music) {
+            tracing::info!(
+                event = "music_policy_blocked",
+                reason = reason.as_str(),
+                provider_kind = provider_kind.as_str(),
+                "music playback blocked by kids policy"
+            );
+            return Err(MusicError::Unavailable(format!(
+                "Playback blocked by Kids Mode ({reason})"
+            )));
+        }
+        Ok(())
+    }
+
+    fn is_track_allowed_by_policy(&self, track: &MusicTrack) -> bool {
+        if !is_youtube_provider(track.provider_kind) {
+            return true;
+        }
+        self.policy_store()
+            .is_none_or(|p| p.is_channel_allowed(track.channel_id.as_deref()))
+    }
+
+    fn check_active_local_track_policy(
+        &self,
+        provider_kind: Option<MusicProviderKind>,
+        active_track: Option<&MusicTrack>,
+    ) -> Result<(), MusicError> {
+        let kind = provider_kind
+            .or_else(|| active_track.map(|t| t.provider_kind))
+            .unwrap_or(MusicProviderKind::YouTubeMusic);
+        self.check_music_policy_blocked(kind)?;
+        if is_youtube_provider(kind)
+            && let Some(policy) = self.policy_store()
+            && policy.is_kids_mode_active()
+            && !active_track.is_some_and(|t| self.is_track_allowed_by_policy(t))
+        {
+            return Err(MusicError::Unavailable(
+                "Playback blocked by Kids Mode: channel is not allowlisted".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Re-evaluate active local music playback against current Kids Mode / bedtime / allowlist
+    /// policy (e.g. immediately when Owner enables Kids Mode or revokes a channel).
+    /// Stops active local playback and returns `true` when stopped.
+    pub fn enforce_active_policy(&self) -> bool {
+        let active_track = self
+            .last_played_track
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(t, _)| t.clone());
+        let (local_active, provider_kind) = {
+            let state = self.now_playing.lock().unwrap();
+            (state.playing || state.paused, state.provider_kind)
+        };
+        if !local_active {
+            return false;
+        }
+        if self
+            .check_active_local_track_policy(provider_kind, active_track.as_ref())
+            .is_err()
+        {
+            let stopped = self.stop_local();
+            if stopped {
+                tracing::info!(
+                    event = "music_policy_enforced_stop",
+                    "stopped local music playback after policy update"
+                );
+            }
+            return stopped;
+        }
+        false
+    }
+
+    /// Account monotonic watch time and enforce bedtime/daily-cap/allowlist for active local music.
+    /// Stops playback and returns `Some(reason)` if now blocked.
+    pub fn tick_active_policy_budget(&self, elapsed_secs: u64) -> Option<String> {
+        let policy = self.policy_store()?;
+        if !policy.is_kids_mode_active() {
+            return None;
+        }
+        let active_track = self
+            .last_played_track
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(t, _)| t.clone());
+        let (local_playing, local_paused, provider_kind) = {
+            let state = self.now_playing.lock().unwrap();
+            (state.playing, state.paused, state.provider_kind)
+        };
+        if !local_playing && !local_paused {
+            return None;
+        }
+        let kind = provider_kind
+            .or_else(|| active_track.as_ref().map(|t| t.provider_kind))
+            .unwrap_or(MusicProviderKind::YouTubeMusic);
+        let (is_audio_only, is_music) = if kind == MusicProviderKind::YouTube {
+            (false, false)
+        } else {
+            (true, true)
+        };
+        let reason = if local_playing && elapsed_secs > 0 {
+            policy
+                .record_monotonic_watch_secs(elapsed_secs, is_audio_only)
+                .or_else(|| policy.blocked_reason(is_audio_only, is_music))
+        } else {
+            policy.blocked_reason(is_audio_only, is_music)
+        }
+        .or_else(|| {
+            (is_youtube_provider(kind)
+                && !active_track
+                    .as_ref()
+                    .is_some_and(|t| self.is_track_allowed_by_policy(t)))
+            .then(|| "channel_not_allowlisted".to_string())
+        });
+        if let Some(ref r) = reason {
+            let _ = self.stop_local();
+            tracing::info!(
+                event = "music_policy_enforced_stop",
+                reason = r.as_str(),
+                "stopped local music playback due to kids policy"
+            );
+        }
+        reason
+    }
+
+    /// Periodic bridge tick that accumulates monotonic watch seconds for active local music
+    /// (preserving sub-second remainder, capped at 10 s/tick) and enforces Kids Mode mid-stream.
+    pub fn tick_active_policy_budget_now(&self) -> Option<String> {
+        let (local_playing, local_paused, local_epoch) = {
+            let state = self.now_playing.lock().unwrap();
+            (
+                state.playing,
+                state.paused,
+                self.local_playback_epoch.load(Ordering::Acquire),
+            )
+        };
+        if !local_playing && !local_paused {
+            *self.last_policy_tick.lock().unwrap() = None;
+            return None;
+        }
+        let elapsed_secs = if local_playing {
+            let now = Instant::now();
+            let mut slot = self.last_policy_tick.lock().unwrap();
+            match *slot {
+                Some((ep, prev, rem_ms)) if ep == local_epoch => {
+                    let delta_ms = (now.saturating_duration_since(prev).as_millis() as u64)
+                        .min(10_000)
+                        .saturating_add(rem_ms);
+                    let secs = delta_ms / 1_000;
+                    *slot = Some((ep, now, delta_ms % 1_000));
+                    secs
+                }
+                _ => {
+                    *slot = Some((local_epoch, now, 0));
+                    0
+                }
+            }
+        } else {
+            *self.last_policy_tick.lock().unwrap() = None;
+            0
+        };
+        self.tick_active_policy_budget(elapsed_secs)
+    }
+
+    fn resolve_pinned_ogg_for_track(&self, track: &MusicTrack) -> Option<PathBuf> {
+        if track.provider_kind == MusicProviderKind::YouTube {
+            return None;
+        }
+        self.pinned_audio_cache()
+            .and_then(|cache| cache.resolve_local_ogg(&track.track_id))
+    }
+
+    fn find_pinned_track_for_query(
+        &self,
+        query: &str,
+        provider: &dyn MusicProvider,
+    ) -> Option<(MusicTrack, PathBuf)> {
+        if provider.kind() != MusicProviderKind::YouTubeMusic {
+            return None;
+        }
+        let cache = self.pinned_audio_cache()?;
+        let norm_q = TrackMemoryCache::normalize_query(query);
+        if norm_q.is_empty() {
+            return None;
+        }
+        let policy = self.policy_store();
+        for entry in cache.list() {
+            if let Some(ref p) = policy
+                && !p.is_channel_allowed(entry.channel_id.as_deref())
+            {
+                continue;
+            }
+            let id_match = entry.id.eq_ignore_ascii_case(query.trim());
+            let title_norm = TrackMemoryCache::normalize_query(&entry.title);
+            let combined_norm =
+                TrackMemoryCache::normalize_query(&format!("{} {}", entry.title, entry.artist));
+            let text_match = norm_q.len() >= 2
+                && (title_norm == norm_q
+                    || combined_norm == norm_q
+                    || title_norm.contains(&norm_q)
+                    || combined_norm.contains(&norm_q));
+            if !id_match && !text_match {
+                continue;
+            }
+            let Some(local_path) = cache.resolve_local_ogg(&entry.id) else {
+                continue;
+            };
+            let track = MusicTrack {
+                track_id: entry.id.clone(),
+                provider_id: provider.id().to_string(),
+                provider_kind: provider.kind(),
+                title: entry.title,
+                artist: entry.artist,
+                channel_id: entry.channel_id,
+                album: None,
+                duration_ms: None,
+                cover_url: Some(format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", entry.id)),
+                play_uri: format!("https://music.youtube.com/watch?v={}", entry.id),
+            };
+            return Some((track, local_path));
+        }
+        None
+    }
+
+    fn resolve_youtube_audio_resolver(
+        &self,
+        provider_id: Option<&str>,
+    ) -> Option<Arc<dyn YouTubeAudioStreamResolver>> {
+        if let Some(pid) = provider_id
+            && let Ok(provider) = self.find_provider(pid)
+            && let Some(r) = provider.audio_resolver()
+        {
+            return Some(r);
+        }
+        self.youtube_audio_resolver.read().unwrap().clone()
+    }
+
+    fn enqueue_radio_tracks_deduped_into(
+        queue: &Mutex<VecDeque<MusicTrack>>,
+        history: &Mutex<Vec<MusicTrack>>,
+        provider_id: &str,
+        current_track_id: Option<&str>,
+        tracks: Vec<MusicTrack>,
+        policy: Option<&crate::youtube_policy::YouTubePolicyStore>,
+    ) -> usize {
+        const MAX_MUSIC_QUEUE: usize = 50;
+        let mut excluded: HashSet<String> = HashSet::new();
+        if let Some(cur) = current_track_id.map(str::trim).filter(|s| !s.is_empty()) {
+            excluded.insert(cur.to_string());
+        }
+        {
+            let hist = history.lock().unwrap();
+            for t in hist.iter() {
+                excluded.insert(t.track_id.clone());
+            }
+        }
+        let mut q = queue.lock().unwrap();
+        for t in q.iter() {
+            excluded.insert(t.track_id.clone());
+        }
+        let mut added = 0usize;
+        for mut track in tracks {
+            if q.len() >= MAX_MUSIC_QUEUE {
+                break;
+            }
+            if let Some(p) = policy
+                && p.is_kids_mode_active()
+                && !p.is_channel_allowed(track.channel_id.as_deref())
+            {
+                continue;
+            }
+            let tid = track.track_id.trim().to_string();
+            if tid.is_empty() || !excluded.insert(tid) {
+                continue;
+            }
+            track.provider_id = provider_id.to_string();
+            q.push_back(track);
+            added += 1;
+        }
+        added
+    }
+
+    fn spawn_background_youtube_radio_prefill(
+        &self,
+        track: &MusicTrack,
+        expected_radio_epoch: u64,
+    ) {
+        if !self.autoplay_radio.load(Ordering::Acquire)
+            || track.provider_kind != MusicProviderKind::YouTubeMusic
+        {
+            return;
+        }
+        let seed_vid = track.track_id.trim();
+        if !is_valid_youtube_video_id(seed_vid) {
+            return;
+        }
+        if self.queue.lock().unwrap().len() > 2 {
+            return;
+        }
+        let Some(resolver) = self.resolve_youtube_audio_resolver(Some(&track.provider_id)) else {
+            return;
+        };
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let queue = Arc::clone(&self.queue);
+        let history = Arc::clone(&self.history);
+        let radio_seed_epoch = Arc::clone(&self.radio_seed_epoch);
+        let policy = self.policy_store();
+        let provider_id = track.provider_id.clone();
+        let seed_vid = seed_vid.to_string();
+        tokio::spawn(async move {
+            let Ok(Ok(tracks)) = tokio::time::timeout(
+                Duration::from_secs(4),
+                resolver.resolve_radio_mix(&seed_vid, 10),
+            )
+            .await
+            else {
+                return;
+            };
+            if tracks.is_empty()
+                || radio_seed_epoch.load(Ordering::Acquire) != expected_radio_epoch
+            {
+                return;
+            }
+            let _ = Self::enqueue_radio_tracks_deduped_into(
+                &queue,
+                &history,
+                &provider_id,
+                Some(&seed_vid),
+                tracks,
+                policy.as_deref(),
+            );
+        });
+    }
+
+    async fn refill_youtube_radio_queue_fenced(
+        &self,
+        provider_id: &str,
+        seed_video_id: &str,
+        event_epoch: u64,
+        stop_fence: u64,
+    ) -> usize {
+        let queue_len = self.queue.lock().unwrap().len();
+        if !self.autoplay_radio.load(Ordering::Acquire)
+            || !is_valid_youtube_video_id(seed_video_id)
+            || queue_len > 2
+        {
+            return 0;
+        }
+        let Some(resolver) = self.resolve_youtube_audio_resolver(Some(provider_id)) else {
+            return 0;
+        };
+        let Ok(Ok(tracks)) = tokio::time::timeout(
+            Duration::from_secs(4),
+            resolver.resolve_radio_mix(seed_video_id, 10),
+        )
+        .await
+        else {
+            return 0;
+        };
+        if tracks.is_empty() {
+            return 0;
+        }
+        if self.stop_fence_epoch.load(Ordering::Acquire) != stop_fence
+            || self.local_playback_epoch.load(Ordering::Acquire) != event_epoch
+            || self.local_desired_state.load(Ordering::Acquire) != LOCAL_DESIRED_PLAYING
+        {
+            return 0;
+        }
+        let policy = self.policy_store();
+        Self::enqueue_radio_tracks_deduped_into(
+            &self.queue,
+            &self.history,
+            provider_id,
+            Some(seed_video_id),
+            tracks,
+            policy.as_deref(),
+        )
     }
 
     pub fn attach_local_control_hook(&self, hook: Arc<dyn Fn(MusicTransportAction) + Send + Sync>) {
         *self.local_control_hook.write().unwrap() = Some(hook);
     }
 
+    pub fn attach_local_play_request_hook(
+        &self,
+        hook: Arc<dyn Fn(&LocalPlayRequest) -> Result<(), String> + Send + Sync>,
+    ) {
+        *self.local_play_request_hook.write().unwrap() = Some(hook);
+    }
+
     pub fn attach_local_play_hook(
         &self,
         hook: Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>,
     ) {
-        *self.local_play_hook.write().unwrap() = Some(hook);
+        let adapter: LocalPlayRequestHook = Arc::new(move |req: &LocalPlayRequest| hook(&req.url));
+        *self.local_play_request_hook.write().unwrap() = Some(adapter);
+    }
+
+    pub fn attach_local_seek_hook(
+        &self,
+        hook: Arc<dyn Fn(u64) -> Result<(), String> + Send + Sync>,
+    ) {
+        *self.local_seek_hook.write().unwrap() = Some(hook);
+    }
+
+    pub fn set_autoplay_radio(&self, enabled: bool) {
+        self.autoplay_radio.store(enabled, Ordering::Release);
+    }
+
+    pub fn autoplay_radio(&self) -> bool {
+        self.autoplay_radio.load(Ordering::Acquire)
+    }
+
+    pub fn enqueue_up_next(&self, tracks: Vec<MusicTrack>) {
+        let mut q = self.queue.lock().unwrap();
+        for track in tracks {
+            q.push_back(track);
+        }
+    }
+
+    pub fn up_next_snapshot(&self) -> Vec<MusicTrack> {
+        self.queue.lock().unwrap().iter().cloned().collect()
+    }
+
+    pub fn history_snapshot(&self) -> Vec<MusicTrack> {
+        self.history.lock().unwrap().clone()
+    }
+
+    fn monotonic_ms_now(&self) -> u64 {
+        self.created_at
+            .elapsed()
+            .as_millis()
+            .min(u128::from(u64::MAX))
+            .max(1) as u64
+    }
+
+    fn elapsed_since_local_play_start_ms(&self) -> u64 {
+        let started = self.local_play_started_ms.load(Ordering::Acquire);
+        if started == 0 {
+            return 0;
+        }
+        self.monotonic_ms_now().saturating_sub(started)
+    }
+
+    fn push_history_track(&self, track: MusicTrack) {
+        let mut hist = self.history.lock().unwrap();
+        if hist
+            .last()
+            .is_some_and(|t| t.provider_id == track.provider_id && t.track_id == track.track_id)
+        {
+            return;
+        }
+        hist.push(track);
+        if hist.len() > MAX_MUSIC_HISTORY {
+            let excess = hist.len() - MAX_MUSIC_HISTORY;
+            hist.drain(0..excess);
+        }
+    }
+
+    fn record_played_track(&self, track: &MusicTrack, push_previous: bool, is_native: bool) {
+        let prev = {
+            let mut slot = self.last_played_track.lock().unwrap();
+            let prev = slot.as_ref().map(|(t, _)| t.clone());
+            *slot = Some((track.clone(), is_native));
+            prev
+        };
+        if push_previous
+            && let Some(prev_track) = prev
+            && (prev_track.provider_id != track.provider_id
+                || prev_track.track_id != track.track_id)
+        {
+            self.push_history_track(prev_track);
+        }
+    }
+
+    async fn launch_track_direct(
+        &self,
+        track: MusicTrack,
+        opts: DirectLaunchOptions,
+    ) -> DirectLaunchResult {
+        let provider = match self.find_provider(&track.provider_id) {
+            Ok(p) => p,
+            Err(e) => return DirectLaunchResult::FailedBeforeCommit(e),
+        };
+        if let Err(e) = self.check_music_policy_blocked(provider.kind()) {
+            return DirectLaunchResult::FailedBeforeCommit(e);
+        }
+        if !self.is_track_allowed_by_policy(&track) {
+            return DirectLaunchResult::FailedBeforeCommit(MusicError::Unavailable(
+                "Track is not on the household Kids Mode allowlist".into(),
+            ));
+        }
+        let account = self.accounts.active_for(provider.id());
+        let fresh_account = match self.ensure_fresh_account(provider.as_ref(), account).await {
+            Ok(a) => a,
+            Err(e) => return DirectLaunchResult::FailedBeforeCommit(e),
+        };
+        let (start_stop_epoch, start_session_epoch) =
+            if let Some((exp_local, exp_stop)) = opts.autoplay_fence {
+                if self.stop_fence_epoch.load(Ordering::Acquire) != exp_stop
+                    || self.local_playback_epoch.load(Ordering::Acquire) != exp_local
+                    || self.local_desired_state.load(Ordering::Acquire) != LOCAL_DESIRED_PLAYING
+                {
+                    return DirectLaunchResult::Superseded;
+                }
+                (exp_stop, self.playback_session_epoch.load(Ordering::Acquire))
+            } else {
+                (
+                    self.stop_fence_epoch.load(Ordering::Acquire),
+                    self.playback_session_epoch.load(Ordering::Acquire),
+                )
+            };
+        let pinned_ogg_path = self.resolve_pinned_ogg_for_track(&track);
+        let (dispatch, stream_meta) = if let Some(ref local_path) = pinned_ogg_path {
+            (
+                PlaybackDispatch {
+                    started: true,
+                    mode: "native_audio".into(),
+                    message: format!("Playing {} (offline pinned)", track.title),
+                    handoff_url: Some(format!("file://{}", local_path.display())),
+                },
+                NativeAudioDispatchMeta::default(),
+            )
+        } else {
+            match provider.play_with_meta(&track, fresh_account.as_ref()).await {
+                Ok(pair) => pair,
+                Err(e) => return DirectLaunchResult::FailedBeforeCommit(e),
+            }
+        };
+        if !dispatch.started {
+            return DirectLaunchResult::FailedBeforeCommit(MusicError::Unavailable(
+                dispatch.message,
+            ));
+        }
+        let (my_epoch, my_local_epoch) = {
+            let mut state = self.now_playing.lock().unwrap();
+            let fence_ok = if let Some((exp_local, exp_stop)) = opts.autoplay_fence {
+                self.stop_fence_epoch.load(Ordering::Acquire) == exp_stop
+                    && self.local_playback_epoch.load(Ordering::Acquire) == exp_local
+                    && self.local_desired_state.load(Ordering::Acquire) == LOCAL_DESIRED_PLAYING
+                    && self.external_session.lock().unwrap().summary.is_none()
+            } else {
+                self.stop_fence_epoch.load(Ordering::Acquire) == start_stop_epoch
+                    && self.playback_session_epoch.load(Ordering::Acquire) == start_session_epoch
+            };
+            if !fence_ok {
+                return DirectLaunchResult::Superseded;
+            }
+            let prev_session = self.playback_session_epoch.load(Ordering::Acquire);
+            let prev_local_epoch = self.local_playback_epoch.load(Ordering::Acquire);
+            let prev_local_desired = self.local_desired_state.load(Ordering::Acquire);
+            if dispatch.mode == "native_audio" && opts.allow_backup_restore {
+                if prev_session != 0
+                    && prev_local_epoch != 0
+                    && self.pending_handoff_session_epoch.load(Ordering::Acquire) != prev_session
+                    && self.native_session_epoch.load(Ordering::Acquire) == prev_session
+                    && self.local_decoder_active.load(Ordering::Acquire)
+                    && self.local_decoder_installed_epoch.load(Ordering::Acquire)
+                        == prev_local_epoch
+                    && (state.playing || state.paused)
+                    && prev_local_desired != LOCAL_DESIRED_STOPPED
+                {
+                    self.save_installed_native_backup_locked(InstalledNativeBackup {
+                        state: state.clone(),
+                        clock: self.clock.lock().unwrap().clone(),
+                        was_touch_fifo: self.touch_fifo_session_epoch.load(Ordering::Acquire)
+                            == prev_session,
+                        local_desired_state: prev_local_desired,
+                        installed_local_epoch: prev_local_epoch,
+                    });
+                } else if self
+                    .installed_native_backup_local_epoch
+                    .load(Ordering::Acquire)
+                    != self.local_decoder_installed_epoch.load(Ordering::Acquire)
+                {
+                    self.clear_installed_native_backup_locked();
+                }
+            } else {
+                self.clear_installed_native_backup_locked();
+            }
+            let advance_session = !opts.preserve_session_epoch || prev_session == 0;
+            let my_epoch = if advance_session {
+                prev_session + 1
+            } else {
+                prev_session
+            };
+            let my_local_epoch = if dispatch.mode == "native_audio" {
+                let next_local = self.local_playback_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+                self.native_session_epoch.store(my_epoch, Ordering::Release);
+                self.local_desired_state
+                    .store(LOCAL_DESIRED_PLAYING, Ordering::Release);
+                next_local
+            } else {
+                self.native_session_epoch.store(0, Ordering::Release);
+                self.local_desired_state
+                    .store(LOCAL_DESIRED_STOPPED, Ordering::Release);
+                self.local_playback_epoch.load(Ordering::Acquire)
+            };
+            if advance_session {
+                self.playback_session_epoch.fetch_add(1, Ordering::AcqRel);
+            }
+            self.local_transport_seq.fetch_add(1, Ordering::AcqRel);
+            let raw_start_ms = opts.start_pos_secs.saturating_mul(1000);
+            let start_ms = match track.duration_ms.filter(|&d| d > 0) {
+                Some(dur) => raw_start_ms.min(dur),
+                None => raw_start_ms,
+            };
+            state.active_provider_id = Some(provider.id().to_string());
+            state.provider_kind = Some(provider.kind());
+            state.source_label = provider.display_name().to_string();
+            state.active_account_name = fresh_account.as_ref().map(|a| a.display_name.clone());
+            state.title = track.title.clone();
+            state.artist = track.artist.clone();
+            state.album = track.album.clone();
+            state.cover_url = track.cover_url.clone();
+            state.track_id = Some(track.track_id.clone());
+            state.playing = true;
+            state.paused = false;
+            state.position_ms = start_ms;
+            state.duration_ms = track.duration_ms;
+            state.clock_confidence = if provider.capabilities().exact_lyrics_clock {
+                ClockConfidence::Exact
+            } else {
+                ClockConfidence::Estimated
+            };
+            *self.clock.lock().unwrap() =
+                PlaybackClock::anchored(start_ms, true, 100, state.clock_confidence)
+                    .with_duration(state.duration_ms);
+            self.state_revision.fetch_add(1, Ordering::AcqRel);
+            #[cfg(test)]
+            self.notify_epoch_mutation();
+            (my_epoch, my_local_epoch)
+        };
+
+        if dispatch.mode == "native_audio" {
+            let hook_guard = self.local_hook_mu.lock().unwrap();
+            let session_ok = self.stop_fence_epoch.load(Ordering::Acquire) == start_stop_epoch
+                && self.local_desired_state.load(Ordering::Acquire) != LOCAL_DESIRED_STOPPED
+                && self.playback_session_epoch.load(Ordering::Acquire) == my_epoch;
+            let still_my_local_epoch =
+                self.local_playback_epoch.load(Ordering::Acquire) == my_local_epoch;
+            if !(session_ok && still_my_local_epoch) {
+                if still_my_local_epoch {
+                    self.local_decoder_installed_epoch
+                        .store(my_local_epoch, Ordering::Release);
+                    self.fire_local_stop_hook_once_locked(&hook_guard, my_local_epoch, false);
+                }
+                drop(hook_guard);
+                return DirectLaunchResult::Superseded;
+            }
+            if let Some(url) = dispatch.handoff_url.as_deref()
+                && let Some(hook) = self.local_play_request_hook.read().unwrap().clone()
+            {
+                let req = LocalPlayRequest {
+                    url: url.to_string(),
+                    local_ogg_path: pinned_ogg_path.clone(),
+                    user_agent: stream_meta.user_agent.clone(),
+                    start_pos_secs: opts.start_pos_secs,
+                    loudness_gain_milli: stream_meta
+                        .loudness_gain_milli
+                        .clamp(100, DEFAULT_UNITY_LOUDNESS_GAIN_MILLI),
+                    local_playback_epoch: my_local_epoch,
+                };
+                if let Err(err) = hook(&req) {
+                    let superseded_in_hook =
+                        self.stop_fence_epoch.load(Ordering::Acquire) != start_stop_epoch
+                            || self.local_desired_state.load(Ordering::Acquire)
+                                == LOCAL_DESIRED_STOPPED
+                            || self.playback_session_epoch.load(Ordering::Acquire) != my_epoch;
+                    let installed_ep =
+                        self.local_decoder_installed_epoch.load(Ordering::Acquire);
+                    let backup_valid = opts.allow_backup_restore
+                        && self.local_decoder_active.load(Ordering::Acquire)
+                        && installed_ep != 0
+                        && self
+                            .installed_native_backup_local_epoch
+                            .load(Ordering::Acquire)
+                            == installed_ep;
+                    let still_my_local_epoch =
+                        self.local_playback_epoch.load(Ordering::Acquire) == my_local_epoch;
+                    if (superseded_in_hook || !backup_valid) && still_my_local_epoch {
+                        self.local_decoder_installed_epoch
+                            .store(my_local_epoch, Ordering::Release);
+                        self.fire_local_stop_hook_once_locked(
+                            &hook_guard,
+                            my_local_epoch,
+                            false,
+                        );
+                    }
+                    drop(hook_guard);
+                    let mut state = self.now_playing.lock().unwrap();
+                    if self.stop_fence_epoch.load(Ordering::Acquire) == start_stop_epoch
+                        && self.playback_session_epoch.load(Ordering::Acquire) == my_epoch
+                        && self.local_playback_epoch.load(Ordering::Acquire) == my_local_epoch
+                        && self.local_desired_state.load(Ordering::Acquire)
+                            != LOCAL_DESIRED_STOPPED
+                    {
+                        let installed_ep =
+                            self.local_decoder_installed_epoch.load(Ordering::Acquire);
+                        let restored = if opts.allow_backup_restore
+                            && self.local_decoder_active.load(Ordering::Acquire)
+                        {
+                            self.take_installed_native_backup_if_local_epoch_locked(installed_ep)
+                        } else {
+                            self.clear_installed_native_backup_locked();
+                            None
+                        };
+                        if let Some(prior) = restored {
+                            *state = prior.state;
+                            *self.clock.lock().unwrap() = prior.clock;
+                            self.native_session_epoch.store(my_epoch, Ordering::Release);
+                            self.local_decoder_installed_epoch
+                                .store(my_local_epoch, Ordering::Release);
+                            self.touch_fifo_session_epoch.store(
+                                if prior.was_touch_fifo { my_epoch } else { 0 },
+                                Ordering::Release,
+                            );
+                            self.local_desired_state
+                                .store(prior.local_desired_state, Ordering::Release);
+                            self.local_transport_seq.fetch_add(1, Ordering::AcqRel);
+                            self.state_revision.fetch_add(1, Ordering::AcqRel);
+                        } else {
+                            state.playing = false;
+                            state.paused = false;
+                            state.position_ms = 0;
+                            *self.clock.lock().unwrap() = PlaybackClock::default();
+                            self.native_session_epoch.store(0, Ordering::Release);
+                            self.touch_fifo_session_epoch.store(0, Ordering::Release);
+                            self.local_desired_state
+                                .store(LOCAL_DESIRED_STOPPED, Ordering::Release);
+                            self.state_revision.fetch_add(1, Ordering::AcqRel);
+                        }
+                    }
+                    return DirectLaunchResult::FailedAfterCommit(MusicError::Backend(err));
+                }
+            }
+            self.local_decoder_installed_epoch
+                .store(my_local_epoch, Ordering::Release);
+            self.local_decoder_active.store(true, Ordering::Release);
+            self.local_play_started_ms
+                .store(self.monotonic_ms_now(), Ordering::Release);
+            let superseded_non_local =
+                self.stop_fence_epoch.load(Ordering::Acquire) != start_stop_epoch
+                    || self.playback_session_epoch.load(Ordering::Acquire) != my_epoch;
+            let still_my_local_epoch =
+                self.local_playback_epoch.load(Ordering::Acquire) == my_local_epoch;
+            if !still_my_local_epoch {
+                drop(hook_guard);
+                return DirectLaunchResult::Superseded;
+            } else if superseded_non_local {
+                self.fire_local_stop_hook_once_locked(&hook_guard, my_local_epoch, false);
+                drop(hook_guard);
+                return DirectLaunchResult::Superseded;
+            } else {
+                match self.local_desired_state.load(Ordering::Acquire) {
+                    LOCAL_DESIRED_PAUSED => {
+                        self.fire_local_control_hook_locked(
+                            &hook_guard,
+                            MusicTransportAction::Pause,
+                        );
+                    }
+                    LOCAL_DESIRED_STOPPED => {
+                        self.fire_local_stop_hook_once_locked(
+                            &hook_guard,
+                            my_local_epoch,
+                            false,
+                        );
+                        drop(hook_guard);
+                        return DirectLaunchResult::Superseded;
+                    }
+                    _ => {}
+                }
+                drop(hook_guard);
+            }
+        } else {
+            let hook_guard = self.local_hook_mu.lock().unwrap();
+            if self.local_playback_epoch.load(Ordering::Acquire) == my_local_epoch {
+                self.fire_local_stop_hook_once_locked(&hook_guard, my_local_epoch, false);
+            }
+            drop(hook_guard);
+            if self.stop_fence_epoch.load(Ordering::Acquire) != start_stop_epoch
+                || self.playback_session_epoch.load(Ordering::Acquire) != my_epoch
+            {
+                return DirectLaunchResult::Superseded;
+            }
+        }
+        self.record_played_track(
+            &track,
+            opts.push_previous_to_history,
+            dispatch.mode == "native_audio",
+        );
+        if dispatch.mode == "native_audio" {
+            let radio_ep = self.radio_seed_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+            self.spawn_background_youtube_radio_prefill(&track, radio_ep);
+        }
+        self.record_playback_activity(now_epoch());
+        DirectLaunchResult::Started(self.now_playing())
+    }
+
+    /// Process an asynchronous EOF or decoder error pushed from `NativeAudioPlayer`.
+    /// Returns `true` when playback state mutated (autoplay advanced or transitioned to idle).
+    pub async fn handle_local_playback_event(&self, event: LocalPlaybackEvent) -> bool {
+        let (event_epoch, is_eof) = match &event {
+            LocalPlaybackEvent::Eof {
+                local_playback_epoch,
+            } => (*local_playback_epoch, true),
+            LocalPlaybackEvent::Error {
+                local_playback_epoch,
+                ..
+            } => (*local_playback_epoch, false),
+        };
+        let (stop_fence, active_provider_id, active_provider_kind, active_track_id) = {
+            let state = self.now_playing.lock().unwrap();
+            let cur_local_epoch = self.local_playback_epoch.load(Ordering::Acquire);
+            let desired = self.local_desired_state.load(Ordering::Acquire);
+            let cur_session = self.playback_session_epoch.load(Ordering::Acquire);
+            let is_native = cur_session != 0
+                && self.native_session_epoch.load(Ordering::Acquire) == cur_session;
+            if event_epoch == 0
+                || event_epoch != cur_local_epoch
+                || desired != LOCAL_DESIRED_PLAYING
+                || !is_native
+                || !state.playing
+                || state.paused
+            {
+                return false;
+            }
+            (
+                self.stop_fence_epoch.load(Ordering::Acquire),
+                state.active_provider_id.clone(),
+                state.provider_kind,
+                state.track_id.clone(),
+            )
+        };
+
+        {
+            let _hook_guard = self.local_hook_mu.lock().unwrap();
+            if self.local_playback_epoch.load(Ordering::Acquire) == event_epoch {
+                self.local_decoder_active.store(false, Ordering::Release);
+            }
+        }
+
+        if is_eof && self.autoplay_radio.load(Ordering::Acquire) {
+            let queue_len = self.queue.lock().unwrap().len();
+            if queue_len <= 2
+                && active_provider_kind == Some(MusicProviderKind::YouTubeMusic)
+                && let (Some(pid), Some(vid)) =
+                    (active_provider_id.as_deref(), active_track_id.as_deref())
+            {
+                let _ = self
+                    .refill_youtube_radio_queue_fenced(pid, vid, event_epoch, stop_fence)
+                    .await;
+                if self.stop_fence_epoch.load(Ordering::Acquire) != stop_fence
+                    || self.local_playback_epoch.load(Ordering::Acquire) != event_epoch
+                    || self.local_desired_state.load(Ordering::Acquire) != LOCAL_DESIRED_PLAYING
+                {
+                    return false;
+                }
+            }
+            let next_track = self.queue.lock().unwrap().pop_front();
+            if let Some(next) = next_track {
+                match self
+                    .launch_track_direct(
+                        next,
+                        DirectLaunchOptions {
+                            start_pos_secs: 0,
+                            autoplay_fence: Some((event_epoch, stop_fence)),
+                            preserve_session_epoch: true,
+                            push_previous_to_history: true,
+                            allow_backup_restore: false,
+                        },
+                    )
+                    .await
+                {
+                    DirectLaunchResult::Started(_) => {
+                        let queue_remaining = self.queue.lock().unwrap().len();
+                        tracing::info!(
+                            event = "music_autoplay",
+                            queue_remaining = queue_remaining as u64,
+                            "music autoplay advanced"
+                        );
+                        return true;
+                    }
+                    DirectLaunchResult::Superseded => {
+                        return false;
+                    }
+                    DirectLaunchResult::FailedAfterCommit(_) => {
+                        tracing::info!(
+                            event = "music_eof_idle",
+                            reason = "autoplay_failed",
+                            local_playback_epoch = event_epoch,
+                            "music playback ended idle"
+                        );
+                        return true;
+                    }
+                    DirectLaunchResult::FailedBeforeCommit(_) => {
+                        // Fall through to idle transition if we still own `event_epoch`.
+                    }
+                }
+            }
+        }
+
+        let mut state = self.now_playing.lock().unwrap();
+        let cur_local_epoch = self.local_playback_epoch.load(Ordering::Acquire);
+        let cur_session = self.playback_session_epoch.load(Ordering::Acquire);
+        if event_epoch != cur_local_epoch
+            || self.stop_fence_epoch.load(Ordering::Acquire) != stop_fence
+            || self.local_desired_state.load(Ordering::Acquire) != LOCAL_DESIRED_PLAYING
+            || cur_session == 0
+            || self.native_session_epoch.load(Ordering::Acquire) != cur_session
+        {
+            return false;
+        }
+        let now = Instant::now();
+        let final_pos = if is_eof {
+            match state.duration_ms.filter(|&d| d > 0) {
+                Some(dur) => dur,
+                None => self.clock.lock().unwrap().current_pos_ms(now),
+            }
+        } else {
+            self.clock.lock().unwrap().current_pos_ms(now)
+        };
+        state.playing = false;
+        state.paused = false;
+        state.position_ms = final_pos;
+        {
+            let mut clock = self.clock.lock().unwrap();
+            *clock = PlaybackClock::anchored(
+                final_pos,
+                false,
+                clock.output_latency_ms,
+                clock.confidence,
+            )
+            .with_duration(state.duration_ms);
+        }
+        self.native_session_epoch.store(0, Ordering::Release);
+        self.touch_fifo_session_epoch.store(0, Ordering::Release);
+        self.clear_installed_native_backup_locked();
+        self.local_desired_state
+            .store(LOCAL_DESIRED_STOPPED, Ordering::Release);
+        self.local_transport_seq.fetch_add(1, Ordering::AcqRel);
+        self.state_revision.fetch_add(1, Ordering::AcqRel);
+        drop(state);
+
+        let reason = if is_eof { "eof" } else { "error" };
+        tracing::info!(
+            event = "music_eof_idle",
+            reason = reason,
+            local_playback_epoch = event_epoch,
+            "music playback ended idle"
+        );
+        true
+    }
+
+    /// Periodic watchdog clearing latched `playing = true` if the local native decoder exited
+    /// abnormally without delivering an EOF callback.
+    pub fn reconcile_stale_local_playback(&self, native_is_active: bool) -> bool {
+        if native_is_active {
+            return false;
+        }
+        let mut state = self.now_playing.lock().unwrap();
+        let cur_session = self.playback_session_epoch.load(Ordering::Acquire);
+        let cur_local_epoch = self.local_playback_epoch.load(Ordering::Acquire);
+        if !state.playing
+            || state.paused
+            || cur_session == 0
+            || cur_local_epoch == 0
+            || self.native_session_epoch.load(Ordering::Acquire) != cur_session
+            || self.pending_handoff_session_epoch.load(Ordering::Acquire) == cur_session
+            || self.local_decoder_installed_epoch.load(Ordering::Acquire) != cur_local_epoch
+            || self.local_desired_state.load(Ordering::Acquire) != LOCAL_DESIRED_PLAYING
+        {
+            return false;
+        }
+        let now = Instant::now();
+        let past_grace = self.elapsed_since_local_play_start_ms() >= STALE_LOCAL_PLAYBACK_GRACE_MS;
+        let clock_overrun = state.duration_ms.filter(|&d| d > 0).is_some_and(|dur| {
+            self.clock.lock().unwrap().unclamped_pos_ms(now)
+                > dur.saturating_add(STALE_LOCAL_CLOCK_OVERRUN_MS)
+        });
+        if !past_grace && !clock_overrun {
+            return false;
+        }
+        let pos = {
+            let mut clock = self.clock.lock().unwrap();
+            let pos = clock.current_pos_ms(now);
+            *clock = PlaybackClock::anchored(
+                pos,
+                false,
+                clock.output_latency_ms,
+                clock.confidence,
+            )
+            .with_duration(state.duration_ms);
+            pos
+        };
+        state.playing = false;
+        state.paused = false;
+        state.position_ms = pos;
+        self.native_session_epoch.store(0, Ordering::Release);
+        self.touch_fifo_session_epoch.store(0, Ordering::Release);
+        self.clear_installed_native_backup_locked();
+        self.local_desired_state
+            .store(LOCAL_DESIRED_STOPPED, Ordering::Release);
+        self.local_transport_seq.fetch_add(1, Ordering::AcqRel);
+        self.state_revision.fetch_add(1, Ordering::AcqRel);
+        drop(state);
+
+        {
+            let _hook_guard = self.local_hook_mu.lock().unwrap();
+            if self.local_playback_epoch.load(Ordering::Acquire) == cur_local_epoch {
+                self.local_decoder_active.store(false, Ordering::Release);
+            }
+        }
+        tracing::warn!(
+            event = "music_watchdog_eof",
+            local_playback_epoch = cur_local_epoch,
+            "cleared stale local music playing state"
+        );
+        true
     }
 
     fn fire_local_control_hook_locked(
@@ -3429,6 +4674,7 @@ impl MusicService {
         if new_session {
             self.playback_session_epoch.fetch_add(1, Ordering::AcqRel);
             self.stop_fence_epoch.fetch_add(1, Ordering::AcqRel);
+            self.radio_seed_epoch.fetch_add(1, Ordering::AcqRel);
             self.touch_fifo_session_epoch.store(0, Ordering::Release);
             self.pending_handoff_session_epoch.store(0, Ordering::Release);
             self.clear_installed_native_backup_locked();
@@ -3446,6 +4692,7 @@ impl MusicService {
             state.paused = false;
             state.position_ms = 0;
             *self.clock.lock().unwrap() = PlaybackClock::default();
+            *self.last_played_track.lock().unwrap() = None;
             #[cfg(test)]
             self.notify_epoch_mutation();
         }
@@ -3857,9 +5104,13 @@ impl MusicService {
         let Ok(fresh_acc) = self.ensure_fresh_account(provider.as_ref(), account).await else {
             return;
         };
-        let Ok(tracks) = provider.search(trimmed, 3, fresh_acc.as_ref()).await else {
+        let Ok(mut tracks) = provider.search(trimmed, 3, fresh_acc.as_ref()).await else {
             return;
         };
+        tracks.retain(|t| self.is_track_allowed_by_policy(t));
+        if tracks.is_empty() {
+            return;
+        }
         let cover_bytes = match tracks.first().and_then(|t| t.cover_url.as_deref()) {
             Some(url) => fetch_cover_art_bytes(url).await,
             None => None,
@@ -3886,7 +5137,9 @@ impl MusicService {
         if let Some(pref) = provider_filter.map(str::trim).filter(|s| !s.is_empty()) {
             let (provider, account) = self.resolve_target(Some(pref), None)?;
             let fresh_acc = self.ensure_fresh_account(provider.as_ref(), account).await?;
-            return provider.search(query, limit, fresh_acc.as_ref()).await;
+            let mut tracks = provider.search(query, limit, fresh_acc.as_ref()).await?;
+            tracks.retain(|t| self.is_track_allowed_by_policy(t));
+            return Ok(tracks);
         }
         let futs = self.providers.iter().map(|p| {
             let p = Arc::clone(p);
@@ -3912,6 +5165,9 @@ impl MusicService {
             match outcome {
                 Ok(tracks) => {
                     for t in tracks {
+                        if !self.is_track_allowed_by_policy(&t) {
+                            continue;
+                        }
                         let key = format!(
                             "{}::{}",
                             t.title.to_ascii_lowercase(),
@@ -4169,6 +5425,7 @@ impl MusicService {
             speaker_id,
             now_epoch(),
         )?;
+        self.check_music_policy_blocked(provider.kind())?;
         let fresh_account = self
             .ensure_fresh_account(provider.as_ref(), account)
             .await?;
@@ -4179,23 +5436,35 @@ impl MusicService {
         };
         let account_id = fresh_account.as_ref().map(|a| a.account_id.as_str());
 
+        let mut pinned_ogg_path: Option<PathBuf> = None;
         let track = if recent.is_none()
             && let Some(hit) =
                 self.prefetch_cache
                     .get(query, provider.id(), account_id, Instant::now())
-            && let Some(t) = hit.tracks.into_iter().next()
+            && let Some(t) = hit
+                .tracks
+                .into_iter()
+                .find(|t| self.is_track_allowed_by_policy(t))
         {
             t
         } else if recent.is_none()
             && let Some(ref cache) = self.track_cache
             && let Some(t) = cache.lookup(query, provider.id(), now_epoch() as i64)
+            && self.is_track_allowed_by_policy(&t)
         {
             t
+        } else if recent.is_none()
+            && let Some((pinned_track, local_path)) =
+                self.find_pinned_track_for_query(query, provider.as_ref())
+        {
+            pinned_ogg_path = Some(local_path);
+            pinned_track
         } else {
             let mut tracks = provider
                 .search(query, 5, fresh_account.as_ref())
                 .await?
-                .into_iter();
+                .into_iter()
+                .filter(|t| self.is_track_allowed_by_policy(t));
             match recent {
                 None => tracks.next(),
                 Some(recent) => tracks
@@ -4212,12 +5481,27 @@ impl MusicService {
                     .map(|(_, track)| track),
             }
             .ok_or_else(|| {
-                MusicError::Backend(format!(
-                    "no results for '{query}' on {}",
-                    provider.display_name()
-                ))
+                if is_youtube_provider(provider.kind())
+                    && self
+                        .policy_store()
+                        .is_some_and(|p| p.is_kids_mode_active())
+                {
+                    MusicError::Unavailable(
+                        "No allowlisted tracks found in Kids Mode".into(),
+                    )
+                } else {
+                    MusicError::Backend(format!(
+                        "no results for '{query}' on {}",
+                        provider.display_name()
+                    ))
+                }
             })?
         };
+        if !self.is_track_allowed_by_policy(&track) {
+            return Err(MusicError::Unavailable(
+                "Track is not on the household Kids Mode allowlist".into(),
+            ));
+        }
         if self.stop_fence_epoch.load(Ordering::Acquire) != start_stop_epoch
             || self.playback_session_epoch.load(Ordering::Acquire) != start_session_epoch
         {
@@ -4229,7 +5513,22 @@ impl MusicService {
             };
             return Ok((track, dispatch, self.now_playing(), MusicPlayOwnership::Superseded));
         }
-        let mut dispatch = provider.play(&track, fresh_account.as_ref()).await?;
+        if pinned_ogg_path.is_none() {
+            pinned_ogg_path = self.resolve_pinned_ogg_for_track(&track);
+        }
+        let (mut dispatch, stream_meta) = if let Some(ref local_path) = pinned_ogg_path {
+            (
+                PlaybackDispatch {
+                    started: true,
+                    mode: "native_audio".into(),
+                    message: format!("Playing {} (offline pinned)", track.title),
+                    handoff_url: Some(format!("file://{}", local_path.display())),
+                },
+                NativeAudioDispatchMeta::default(),
+            )
+        } else {
+            provider.play_with_meta(&track, fresh_account.as_ref()).await?
+        };
         if self.stop_fence_epoch.load(Ordering::Acquire) != start_stop_epoch
             || self.playback_session_epoch.load(Ordering::Acquire) != start_session_epoch
         {
@@ -4341,7 +5640,8 @@ impl MusicService {
                     ClockConfidence::Estimated
                 };
                 *self.clock.lock().unwrap() =
-                    PlaybackClock::anchored(0, true, 100, state.clock_confidence);
+                    PlaybackClock::anchored(0, true, 100, state.clock_confidence)
+                        .with_duration(state.duration_ms);
                 self.state_revision.fetch_add(1, Ordering::AcqRel);
                 #[cfg(test)]
                 self.notify_epoch_mutation();
@@ -4404,9 +5704,19 @@ impl MusicService {
                     final_np = self.now_playing();
                 } else {
                     if let Some(url) = dispatch.handoff_url.as_deref()
-                        && let Some(hook) = self.local_play_hook.read().unwrap().clone()
+                        && let Some(hook) = self.local_play_request_hook.read().unwrap().clone()
                     {
-                        let hook_res = hook(url);
+                        let req = LocalPlayRequest {
+                            url: url.to_string(),
+                            local_ogg_path: pinned_ogg_path.clone(),
+                            user_agent: stream_meta.user_agent.clone(),
+                            start_pos_secs: 0,
+                            loudness_gain_milli: stream_meta
+                                .loudness_gain_milli
+                                .clamp(100, DEFAULT_UNITY_LOUDNESS_GAIN_MILLI),
+                            local_playback_epoch: my_local_epoch,
+                        };
+                        let hook_res = hook(&req);
                         if let Err(err) = hook_res {
                             let superseded_in_hook =
                                 self.stop_fence_epoch.load(Ordering::Acquire) != start_stop_epoch
@@ -4499,6 +5809,8 @@ impl MusicService {
                     self.local_decoder_installed_epoch
                         .store(my_local_epoch, Ordering::Release);
                     self.local_decoder_active.store(true, Ordering::Release);
+                    self.local_play_started_ms
+                        .store(self.monotonic_ms_now(), Ordering::Release);
                     let superseded_non_local =
                         self.stop_fence_epoch.load(Ordering::Acquire) != start_stop_epoch
                             || self.playback_session_epoch.load(Ordering::Acquire) != my_epoch;
@@ -4569,6 +5881,11 @@ impl MusicService {
                 final_np = self.now_playing();
             }
             if dispatch.started {
+                self.record_played_track(&track, true, dispatch.mode == "native_audio");
+                if dispatch.mode == "native_audio" {
+                    let radio_ep = self.radio_seed_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+                    self.spawn_background_youtube_radio_prefill(&track, radio_ep);
+                }
                 self.record_playback_activity(now_epoch());
                 if recent.is_none()
                     && let Some(ref cache) = self.track_cache
@@ -4603,20 +5920,25 @@ impl MusicService {
             local_active,
             observed_active_id,
             observed_provider_kind,
+            observed_duration_ms,
             lyrics_visible,
             observed_session_epoch,
             observed_local_epoch,
             observed_transport_seq,
+            observed_is_native_owner,
         ) = {
             let state = self.now_playing.lock().unwrap();
+            let sess_ep = self.playback_session_epoch.load(Ordering::Acquire);
             (
                 state.playing || state.paused,
                 state.active_provider_id.clone(),
                 state.provider_kind,
+                state.duration_ms,
                 state.lyrics_visible,
-                self.playback_session_epoch.load(Ordering::Acquire),
+                sess_ep,
                 self.local_playback_epoch.load(Ordering::Acquire),
                 self.local_transport_seq.load(Ordering::Acquire),
+                sess_ep != 0 && self.native_session_epoch.load(Ordering::Acquire) == sess_ep,
             )
         };
         if !local_active {
@@ -4631,6 +5953,14 @@ impl MusicService {
                             || MusicProviderKind::from_alias(p) == Some(ext.provider_kind)
                     });
                 if matches_explicit {
+                    if matches!(action, MusicTransportAction::Seek { .. }) {
+                        let provider = ext.provider_id.clone();
+                        drop(ext_guard);
+                        return Err(MusicError::Unsupported {
+                            provider,
+                            detail: "AirPlay does not support seeking".into(),
+                        });
+                    }
                     self.pending_external_controls.lock().unwrap().push(
                         PendingExternalControl {
                             action,
@@ -4662,9 +5992,7 @@ impl MusicService {
                             idle.lyrics_visible = lyrics_visible;
                             return Ok(idle);
                         }
-                        MusicTransportAction::Seek { position_ms } => {
-                            ext.position_ms = position_ms;
-                        }
+                        MusicTransportAction::Seek { .. } => unreachable!(),
                         MusicTransportAction::Next | MusicTransportAction::Previous => {
                             ext.position_ms = 0;
                         }
@@ -4692,6 +6020,147 @@ impl MusicService {
                             .is_some_and(|k| MusicProviderKind::from_alias(target) == Some(k))
                 }
             });
+
+        if !local_active {
+            let has_external = self.external_session.lock().unwrap().summary.is_some();
+            let last_native = if !has_external {
+                self.last_played_track
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .filter(|(_, is_native)| *is_native)
+                    .map(|(t, _)| t.clone())
+            } else {
+                None
+            };
+            let matches_track = |track: &MusicTrack| {
+                explicit_target.is_none_or(|target| match resolved_explicit.as_ref() {
+                    Some(provider) => track.provider_id.eq_ignore_ascii_case(provider.id()),
+                    None => {
+                        target.eq_ignore_ascii_case(&track.provider_id)
+                            || MusicProviderKind::from_alias(target) == Some(track.provider_kind)
+                    }
+                })
+            };
+            match action {
+                MusicTransportAction::Seek { position_ms }
+                    if last_native.as_ref().is_some_and(&matches_track) =>
+                {
+                    let track = last_native.unwrap();
+                    let target_ms = track
+                        .duration_ms
+                        .filter(|&d| d > 0)
+                        .map_or(position_ms, |dur| position_ms.min(dur));
+                    return match self
+                        .launch_track_direct(
+                            track,
+                            DirectLaunchOptions {
+                                start_pos_secs: target_ms / 1000,
+                                autoplay_fence: None,
+                                preserve_session_epoch: false,
+                                push_previous_to_history: false,
+                                allow_backup_restore: false,
+                            },
+                        )
+                        .await
+                    {
+                        DirectLaunchResult::Started(np) => {
+                            tracing::info!(
+                                event = "music_seek",
+                                position_ms = target_ms,
+                                fallback_relaunch = true,
+                                "music seek relaunched idle track"
+                            );
+                            Ok(np)
+                        }
+                        DirectLaunchResult::Superseded => Ok(self.now_playing()),
+                        DirectLaunchResult::FailedBeforeCommit(e)
+                        | DirectLaunchResult::FailedAfterCommit(e) => Err(e),
+                    };
+                }
+                MusicTransportAction::Previous
+                    if last_native.as_ref().is_some_and(&matches_track) =>
+                {
+                    let track = last_native.unwrap();
+                    return match self
+                        .launch_track_direct(
+                            track,
+                            DirectLaunchOptions {
+                                start_pos_secs: 0,
+                                autoplay_fence: None,
+                                preserve_session_epoch: false,
+                                push_previous_to_history: false,
+                                allow_backup_restore: false,
+                            },
+                        )
+                        .await
+                    {
+                        DirectLaunchResult::Started(np) => Ok(np),
+                        DirectLaunchResult::Superseded => Ok(self.now_playing()),
+                        DirectLaunchResult::FailedBeforeCommit(e)
+                        | DirectLaunchResult::FailedAfterCommit(e) => Err(e),
+                    };
+                }
+                MusicTransportAction::Play | MusicTransportAction::Toggle
+                    if last_native.as_ref().is_some_and(&matches_track) =>
+                {
+                    let track = last_native.unwrap();
+                    return match self
+                        .launch_track_direct(
+                            track,
+                            DirectLaunchOptions {
+                                start_pos_secs: 0,
+                                autoplay_fence: None,
+                                preserve_session_epoch: false,
+                                push_previous_to_history: false,
+                                allow_backup_restore: false,
+                            },
+                        )
+                        .await
+                    {
+                        DirectLaunchResult::Started(np) => Ok(np),
+                        DirectLaunchResult::Superseded => Ok(self.now_playing()),
+                        DirectLaunchResult::FailedBeforeCommit(e)
+                        | DirectLaunchResult::FailedAfterCommit(e) => Err(e),
+                    };
+                }
+                MusicTransportAction::Next if !has_external => {
+                    let next_opt = {
+                        let mut q = self.queue.lock().unwrap();
+                        if q.front().is_some_and(&matches_track) {
+                            q.pop_front()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(next_track) = next_opt {
+                        return match self
+                            .launch_track_direct(
+                                next_track,
+                                DirectLaunchOptions {
+                                    start_pos_secs: 0,
+                                    autoplay_fence: None,
+                                    preserve_session_epoch: false,
+                                    push_previous_to_history: true,
+                                    allow_backup_restore: false,
+                                },
+                            )
+                            .await
+                        {
+                            DirectLaunchResult::Started(np) => Ok(np),
+                            DirectLaunchResult::Superseded => Ok(self.now_playing()),
+                            DirectLaunchResult::FailedBeforeCommit(e)
+                            | DirectLaunchResult::FailedAfterCommit(e) => Err(e),
+                        };
+                    }
+                    if last_native.as_ref().is_some_and(&matches_track) {
+                        return Err(MusicError::Unavailable("No next track in queue".into()));
+                    }
+                }
+                _ => {}
+            }
+        }
+
         let upstream_provider = match explicit_target {
             Some(_) => resolved_explicit,
             None => observed_active_id.as_deref().and_then(|pid| {
@@ -4722,6 +6191,256 @@ impl MusicService {
             ));
         }
 
+        if targets_local_session && observed_is_native_owner {
+            match action {
+                MusicTransportAction::Seek { position_ms } => {
+                    let target_ms = observed_duration_ms
+                        .filter(|&d| d > 0)
+                        .map_or(position_ms, |dur| position_ms.min(dur));
+                    let seek_hook = self.local_seek_hook.read().unwrap().clone();
+                    if let Some(hook) = seek_hook {
+                        let hook_guard = self.local_hook_mu.lock().unwrap();
+                        let decoder_ready = self.local_playback_epoch.load(Ordering::Acquire)
+                            == observed_local_epoch
+                            && self.playback_session_epoch.load(Ordering::Acquire)
+                                == observed_session_epoch
+                            && self.local_decoder_installed_epoch.load(Ordering::Acquire)
+                                == observed_local_epoch
+                            && self.local_decoder_active.load(Ordering::Acquire);
+                        let hook_res = if decoder_ready {
+                            Some(hook(target_ms))
+                        } else {
+                            None
+                        };
+                        drop(hook_guard);
+                        if let Some(Ok(())) = hook_res {
+                            let mut state = self.now_playing.lock().unwrap();
+                            if (state.playing || state.paused)
+                                && self.playback_session_epoch.load(Ordering::Acquire)
+                                    == observed_session_epoch
+                                && self.local_playback_epoch.load(Ordering::Acquire)
+                                    == observed_local_epoch
+                            {
+                                self.apply_transport(
+                                    &mut state,
+                                    MusicTransportAction::Seek {
+                                        position_ms: target_ms,
+                                    },
+                                );
+                                self.local_transport_seq.fetch_add(1, Ordering::AcqRel);
+                                self.state_revision.fetch_add(1, Ordering::AcqRel);
+                                let snap = state.clone();
+                                drop(state);
+                                tracing::info!(
+                                    event = "music_seek",
+                                    position_ms = target_ms,
+                                    fallback_relaunch = false,
+                                    "music seek completed"
+                                );
+                                return Ok(snap);
+                            }
+                            drop(state);
+                            return Ok(self.now_playing());
+                        }
+                        let relaunch_track = self
+                            .last_played_track
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .map(|(t, _)| t.clone());
+                        if let Some(track) = relaunch_track {
+                            return match self
+                                .launch_track_direct(
+                                    track,
+                                    DirectLaunchOptions {
+                                        start_pos_secs: target_ms / 1000,
+                                        autoplay_fence: None,
+                                        preserve_session_epoch: true,
+                                        push_previous_to_history: false,
+                                        allow_backup_restore: false,
+                                    },
+                                )
+                                .await
+                            {
+                                DirectLaunchResult::Started(np) => {
+                                    tracing::info!(
+                                        event = "music_seek",
+                                        position_ms = target_ms,
+                                        fallback_relaunch = true,
+                                        "music seek relaunched track"
+                                    );
+                                    Ok(np)
+                                }
+                                DirectLaunchResult::Superseded => Ok(self.now_playing()),
+                                DirectLaunchResult::FailedBeforeCommit(e)
+                                | DirectLaunchResult::FailedAfterCommit(e) => Err(e),
+                            };
+                        }
+                        return Err(MusicError::Unavailable(
+                            "Cannot seek active local track without track metadata".into(),
+                        ));
+                    } else if !self.local_decoder_active.load(Ordering::Acquire) {
+                        let relaunch_track = self
+                            .last_played_track
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .map(|(t, _)| t.clone());
+                        if let Some(track) = relaunch_track {
+                            return match self
+                                .launch_track_direct(
+                                    track,
+                                    DirectLaunchOptions {
+                                        start_pos_secs: target_ms / 1000,
+                                        autoplay_fence: None,
+                                        preserve_session_epoch: true,
+                                        push_previous_to_history: false,
+                                        allow_backup_restore: false,
+                                    },
+                                )
+                                .await
+                            {
+                                DirectLaunchResult::Started(np) => Ok(np),
+                                DirectLaunchResult::Superseded => Ok(self.now_playing()),
+                                DirectLaunchResult::FailedBeforeCommit(e)
+                                | DirectLaunchResult::FailedAfterCommit(e) => Err(e),
+                            };
+                        }
+                    }
+                }
+                MusicTransportAction::Previous => {
+                    let current_pos_ms = {
+                        let state = self.now_playing.lock().unwrap();
+                        if state.playing {
+                            self.clock.lock().unwrap().current_pos_ms(Instant::now())
+                        } else {
+                            state.position_ms
+                        }
+                    };
+                    let prev_from_history = if current_pos_ms <= 3_000 {
+                        self.history.lock().unwrap().pop()
+                    } else {
+                        None
+                    };
+                    if let Some(prev_track) = prev_from_history {
+                        return match self
+                            .launch_track_direct(
+                                prev_track.clone(),
+                                DirectLaunchOptions {
+                                    start_pos_secs: 0,
+                                    autoplay_fence: None,
+                                    preserve_session_epoch: false,
+                                    push_previous_to_history: false,
+                                    allow_backup_restore: true,
+                                },
+                            )
+                            .await
+                        {
+                            DirectLaunchResult::Started(np) => Ok(np),
+                            DirectLaunchResult::Superseded => Ok(self.now_playing()),
+                            DirectLaunchResult::FailedBeforeCommit(e)
+                            | DirectLaunchResult::FailedAfterCommit(e) => {
+                                self.push_history_track(prev_track);
+                                Err(e)
+                            }
+                        };
+                    }
+                    let seek_hook = self.local_seek_hook.read().unwrap().clone();
+                    if let Some(hook) = seek_hook {
+                        let hook_guard = self.local_hook_mu.lock().unwrap();
+                        let decoder_ready = self.local_playback_epoch.load(Ordering::Acquire)
+                            == observed_local_epoch
+                            && self.playback_session_epoch.load(Ordering::Acquire)
+                                == observed_session_epoch
+                            && self.local_decoder_installed_epoch.load(Ordering::Acquire)
+                                == observed_local_epoch
+                            && self.local_decoder_active.load(Ordering::Acquire);
+                        let hook_res = if decoder_ready { Some(hook(0)) } else { None };
+                        drop(hook_guard);
+                        if let Some(Ok(())) = hook_res {
+                            let mut state = self.now_playing.lock().unwrap();
+                            if (state.playing || state.paused)
+                                && self.playback_session_epoch.load(Ordering::Acquire)
+                                    == observed_session_epoch
+                                && self.local_playback_epoch.load(Ordering::Acquire)
+                                    == observed_local_epoch
+                            {
+                                self.apply_transport(
+                                    &mut state,
+                                    MusicTransportAction::Seek { position_ms: 0 },
+                                );
+                                self.local_transport_seq.fetch_add(1, Ordering::AcqRel);
+                                self.state_revision.fetch_add(1, Ordering::AcqRel);
+                                let snap = state.clone();
+                                drop(state);
+                                tracing::info!(
+                                    event = "music_seek",
+                                    position_ms = 0u64,
+                                    fallback_relaunch = false,
+                                    "music previous restarted track via seek"
+                                );
+                                return Ok(snap);
+                            }
+                            drop(state);
+                            return Ok(self.now_playing());
+                        }
+                    }
+                    let relaunch_track = self
+                        .last_played_track
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .map(|(t, _)| t.clone());
+                    if let Some(track) = relaunch_track {
+                        return match self
+                            .launch_track_direct(
+                                track,
+                                DirectLaunchOptions {
+                                    start_pos_secs: 0,
+                                    autoplay_fence: None,
+                                    preserve_session_epoch: true,
+                                    push_previous_to_history: false,
+                                    allow_backup_restore: false,
+                                },
+                            )
+                            .await
+                        {
+                            DirectLaunchResult::Started(np) => Ok(np),
+                            DirectLaunchResult::Superseded => Ok(self.now_playing()),
+                            DirectLaunchResult::FailedBeforeCommit(e)
+                            | DirectLaunchResult::FailedAfterCommit(e) => Err(e),
+                        };
+                    }
+                    return Err(MusicError::Unavailable("No track to restart".into()));
+                }
+                MusicTransportAction::Next => {
+                    let next_opt = self.queue.lock().unwrap().pop_front();
+                    let Some(next_track) = next_opt else {
+                        return Err(MusicError::Unavailable("No next track in queue".into()));
+                    };
+                    return match self
+                        .launch_track_direct(
+                            next_track,
+                            DirectLaunchOptions {
+                                start_pos_secs: 0,
+                                autoplay_fence: None,
+                                preserve_session_epoch: false,
+                                push_previous_to_history: true,
+                                allow_backup_restore: true,
+                            },
+                        )
+                        .await
+                    {
+                        DirectLaunchResult::Started(np) => Ok(np),
+                        DirectLaunchResult::Superseded => Ok(self.now_playing()),
+                        DirectLaunchResult::FailedBeforeCommit(e)
+                        | DirectLaunchResult::FailedAfterCommit(e) => Err(e),
+                    };
+                }
+                _ => {}
+            }
+        }
+
         // Immediate (< 10 ms) local silence/resume on MixBus BEFORE awaiting remote API RTT.
         #[cfg(test)]
         {
@@ -4734,6 +6453,15 @@ impl MusicService {
             action,
             MusicTransportAction::Pause | MusicTransportAction::Stop | MusicTransportAction::Play
         ) || (action == MusicTransportAction::Toggle);
+        let active_track_for_policy = if instant_local && targets_local_session {
+            self.last_played_track
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(t, _)| t.clone())
+        } else {
+            None
+        };
         let updated_local = if instant_local && targets_local_session {
             let mut state = self.now_playing.lock().unwrap();
             let same_session = (state.playing || state.paused)
@@ -4758,6 +6486,18 @@ impl MusicService {
                 }
                 return Ok(self.now_playing());
             }
+            let resumes_local = action == MusicTransportAction::Play
+                || (action == MusicTransportAction::Toggle && state.paused);
+            if resumes_local
+                && let Err(err) = self.check_active_local_track_policy(
+                    state.provider_kind,
+                    active_track_for_policy.as_ref(),
+                )
+            {
+                drop(state);
+                let _ = self.stop_local();
+                return Err(err);
+            }
             let is_native_owner = observed_session_epoch != 0
                 && self.native_session_epoch.load(Ordering::Acquire) == observed_session_epoch;
             if action == MusicTransportAction::Stop {
@@ -4765,6 +6505,7 @@ impl MusicService {
                 self.pending_handoff_session_epoch.store(0, Ordering::Release);
                 self.clear_installed_native_backup_locked();
                 self.stop_fence_epoch.fetch_add(1, Ordering::AcqRel);
+            self.radio_seed_epoch.fetch_add(1, Ordering::AcqRel);
                 #[cfg(test)]
                 self.notify_epoch_mutation();
             }
@@ -4831,6 +6572,10 @@ impl MusicService {
                     _ => same_local_epoch && seq_ok && session_ok && decoder_ready,
                 };
                 if allow_hook {
+                    if hook_action == MusicTransportAction::Play {
+                        self.local_play_started_ms
+                            .store(self.monotonic_ms_now(), Ordering::Release);
+                    }
                     self.fire_local_control_hook_locked(&hook_guard, hook_action);
                 }
             }
@@ -4927,7 +6672,8 @@ impl MusicService {
                     true,
                     clock.output_latency_ms,
                     clock.confidence,
-                );
+                )
+                .with_duration(state.duration_ms);
             }
             MusicTransportAction::Pause => {
                 state.position_ms = clock.current_pos_ms(now);
@@ -4938,7 +6684,8 @@ impl MusicService {
                     false,
                     clock.output_latency_ms,
                     clock.confidence,
-                );
+                )
+                .with_duration(state.duration_ms);
             }
             MusicTransportAction::Toggle => {
                 if state.playing {
@@ -4954,7 +6701,8 @@ impl MusicService {
                     state.playing,
                     clock.output_latency_ms,
                     clock.confidence,
-                );
+                )
+                .with_duration(state.duration_ms);
             }
             MusicTransportAction::Stop => {
                 state.playing = false;
@@ -4963,13 +6711,18 @@ impl MusicService {
                 *clock = PlaybackClock::default();
             }
             MusicTransportAction::Seek { position_ms } => {
-                state.position_ms = position_ms;
+                let clamped = state
+                    .duration_ms
+                    .filter(|&d| d > 0)
+                    .map_or(position_ms, |dur| position_ms.min(dur));
+                state.position_ms = clamped;
                 *clock = PlaybackClock::anchored(
-                    position_ms,
+                    clamped,
                     state.playing,
                     clock.output_latency_ms,
                     clock.confidence,
-                );
+                )
+                .with_duration(state.duration_ms);
             }
             MusicTransportAction::Next | MusicTransportAction::Previous => {
                 state.position_ms = 0;
@@ -4978,7 +6731,8 @@ impl MusicService {
                     state.playing,
                     clock.output_latency_ms,
                     clock.confidence,
-                );
+                )
+                .with_duration(state.duration_ms);
             }
         }
     }
@@ -4995,6 +6749,7 @@ impl MusicService {
             return false;
         }
         self.stop_fence_epoch.fetch_add(1, Ordering::AcqRel);
+        self.radio_seed_epoch.fetch_add(1, Ordering::AcqRel);
         self.pending_handoff_session_epoch.store(0, Ordering::Release);
         #[cfg(test)]
         self.notify_epoch_mutation();
@@ -5066,6 +6821,7 @@ impl MusicService {
         }
         if provider.is_none() {
             self.stop_fence_epoch.fetch_add(1, Ordering::AcqRel);
+            self.radio_seed_epoch.fetch_add(1, Ordering::AcqRel);
             self.pending_handoff_session_epoch.store(0, Ordering::Release);
             #[cfg(test)]
             self.notify_epoch_mutation();
@@ -5162,13 +6918,23 @@ impl MusicService {
             }
             return snapshot;
         }
-        let lyrics_visible = state.lyrics_visible;
+        let (lyrics_visible, position_ms, duration_ms) = (
+            state.lyrics_visible,
+            state.position_ms,
+            if state.position_ms > 0 {
+                state.duration_ms
+            } else {
+                None
+            },
+        );
         drop(state);
         if let Some(ext) = self.external_session.lock().unwrap().summary.as_ref() {
             return external_summary_to_state(ext, lyrics_visible);
         }
         NowPlayingState {
             lyrics_visible,
+            position_ms,
+            duration_ms,
             ..NowPlayingState::default()
         }
     }
@@ -5239,7 +7005,11 @@ impl MusicService {
         state.duration_ms = duration_ms;
         state.clock_confidence = confidence;
         *self.clock.lock().unwrap() =
-            PlaybackClock::anchored(position_ms, playing, output_latency_ms, confidence);
+            PlaybackClock::anchored(position_ms, playing, output_latency_ms, confidence)
+                .with_duration(duration_ms);
+        if now_active {
+            *self.last_played_track.lock().unwrap() = None;
+        }
         self.state_revision.fetch_add(1, Ordering::AcqRel);
         drop(state);
         #[cfg(test)]
@@ -5459,6 +7229,7 @@ pub fn parse_spotify_tracks(body: &Value, provider_id: &str, limit: usize) -> Ve
                 provider_kind: MusicProviderKind::Spotify,
                 title: sanitize_text(title, 160),
                 artist: sanitize_text(&artist, 120),
+                channel_id: None,
                 album: album.map(|s| sanitize_text(&s, 120)),
                 duration_ms: item.get("duration_ms").and_then(Value::as_u64),
                 cover_url,
@@ -5498,6 +7269,7 @@ pub fn parse_itunes_tracks(body: &Value, provider_id: &str, limit: usize) -> Vec
                 provider_kind: MusicProviderKind::AppleMusic,
                 title: sanitize_text(title, 160),
                 artist: sanitize_text(artist, 120),
+                channel_id: None,
                 album,
                 duration_ms: item.get("trackTimeMillis").and_then(Value::as_u64),
                 cover_url,
@@ -5649,6 +7421,7 @@ mod tests {
             rate: 1.0,
             output_latency_ms: 250,
             confidence: ClockConfidence::Exact,
+            duration_ms: None,
         };
         let later = base + Duration::from_millis(1_500);
         assert_eq!(clock.current_pos_ms(later), 11_250);
@@ -6140,6 +7913,8 @@ mod tests {
                     audio_url: format!("https://audio.example/stream/{video_id}.ogg"),
                     mime: Some("audio/ogg".into()),
                     duration_secs: Some(245),
+                    user_agent: None,
+                    loudness_gain_milli: 1000,
                 })
             }
         }
@@ -6694,6 +8469,7 @@ mod tests {
                 provider_kind: self.kind(),
                 title: format!("Title {query}"),
                 artist: "Mock Artist".into(),
+                channel_id: None,
                 album: None,
                 duration_ms: Some(120_000),
                 cover_url: None,
@@ -9282,5 +11058,843 @@ mod tests {
         let np3 = svc.now_playing();
         assert!(np3.playing && !np3.paused);
         assert_eq!(np3.title, "Title A");
+    }
+
+    #[test]
+    fn playback_clock_clamps_to_duration_ms() {
+        let base = Instant::now();
+        let clock = PlaybackClock {
+            anchor_pos_ms: 200_000,
+            anchor_mono: base,
+            rate: 1.0,
+            output_latency_ms: 0,
+            confidence: ClockConfidence::Exact,
+            duration_ms: Some(210_000),
+        };
+        assert_eq!(clock.current_pos_ms(base + Duration::from_secs(60)), 210_000);
+        assert_eq!(clock.unclamped_pos_ms(base + Duration::from_secs(60)), 260_000);
+
+        let zero_dur = PlaybackClock {
+            duration_ms: Some(0),
+            ..clock.clone()
+        };
+        assert_eq!(zero_dur.current_pos_ms(base + Duration::from_secs(60)), 260_000);
+    }
+
+    #[tokio::test]
+    async fn handle_local_playback_event_eof_advances_queue_and_idles_when_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = Arc::new(MusicAccountStore::open(dir.path()).unwrap());
+        let svc = Arc::new(MusicService::with_providers(
+            vec![Arc::new(GateableMockMusicProvider {
+                id: "mock_music",
+                gate: None,
+                control_gate: None,
+            })],
+            accounts,
+            Some("mock_music".into()),
+            None,
+        ));
+        let seen_reqs: Arc<Mutex<Vec<LocalPlayRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_c = Arc::clone(&seen_reqs);
+        svc.attach_local_play_request_hook(Arc::new(move |req| {
+            seen_c.lock().unwrap().push(req.clone());
+            Ok(())
+        }));
+
+        let (_, d_a, np_a) = svc.play("A", Some("mock_music"), None).await.unwrap();
+        assert!(d_a.started && np_a.playing);
+        let sess_ep = svc.playback_session_epoch();
+        let ep1 = seen_reqs.lock().unwrap().last().unwrap().local_playback_epoch;
+        assert!(ep1 > 0);
+
+        svc.enqueue_up_next(vec![MusicTrack {
+            track_id: "track-B".into(),
+            provider_id: "mock_music".into(),
+            provider_kind: MusicProviderKind::YouTubeMusic,
+            title: "Title B".into(),
+            artist: "Mock Artist".into(),
+            channel_id: None,
+            album: None,
+            duration_ms: Some(120_000),
+            cover_url: None,
+            play_uri: "mock://track-B".into(),
+        }]);
+        assert_eq!(svc.up_next_snapshot().len(), 1);
+
+        // EOF on Track A advances seamlessly to queued Track B without changing playback_session_epoch.
+        assert!(
+            svc.handle_local_playback_event(LocalPlaybackEvent::Eof {
+                local_playback_epoch: ep1,
+            })
+            .await
+        );
+        let np_b = svc.now_playing();
+        assert!(np_b.playing && !np_b.paused);
+        assert_eq!(np_b.title, "Title B");
+        assert_eq!(
+            svc.playback_session_epoch(),
+            sess_ep,
+            "autoplay advancement must preserve playback_session_epoch"
+        );
+        assert!(svc.up_next_snapshot().is_empty());
+        assert_eq!(svc.history_snapshot().len(), 1);
+        assert_eq!(svc.history_snapshot()[0].track_id, "track-A");
+        let ep2 = seen_reqs.lock().unwrap().last().unwrap().local_playback_epoch;
+        assert_eq!(ep2, ep1 + 1);
+
+        // EOF on Track B with empty queue transitions cleanly to idle at duration_ms.
+        assert!(
+            svc.handle_local_playback_event(LocalPlaybackEvent::Eof {
+                local_playback_epoch: ep2,
+            })
+            .await
+        );
+        let idle = svc.now_playing();
+        assert!(!idle.playing && !idle.paused);
+        assert_eq!(idle.position_ms, 120_000);
+    }
+
+    #[tokio::test]
+    async fn stale_local_playback_eof_ignored_after_preemption() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = Arc::new(MusicAccountStore::open(dir.path()).unwrap());
+        let svc = Arc::new(MusicService::with_providers(
+            vec![Arc::new(GateableMockMusicProvider {
+                id: "mock_music",
+                gate: None,
+                control_gate: None,
+            })],
+            accounts,
+            Some("mock_music".into()),
+            None,
+        ));
+        let seen_reqs: Arc<Mutex<Vec<LocalPlayRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_c = Arc::clone(&seen_reqs);
+        svc.attach_local_play_request_hook(Arc::new(move |req| {
+            seen_c.lock().unwrap().push(req.clone());
+            Ok(())
+        }));
+
+        svc.play("A", Some("mock_music"), None).await.unwrap();
+        let ep_a = seen_reqs.lock().unwrap().last().unwrap().local_playback_epoch;
+        svc.play("B", Some("mock_music"), None).await.unwrap();
+        let ep_b = seen_reqs.lock().unwrap().last().unwrap().local_playback_epoch;
+        assert!(ep_b > ep_a);
+
+        svc.enqueue_up_next(vec![MusicTrack {
+            track_id: "track-C".into(),
+            provider_id: "mock_music".into(),
+            provider_kind: MusicProviderKind::YouTubeMusic,
+            title: "Title C".into(),
+            artist: "Mock Artist".into(),
+            channel_id: None,
+            album: None,
+            duration_ms: Some(120_000),
+            cover_url: None,
+            play_uri: "mock://track-C".into(),
+        }]);
+
+        // Stale EOF from Track A must be ignored while Track B owns playback.
+        assert!(
+            !svc.handle_local_playback_event(LocalPlaybackEvent::Eof {
+                local_playback_epoch: ep_a,
+            })
+            .await
+        );
+        assert!(svc.now_playing().playing);
+        assert_eq!(svc.now_playing().title, "Title B");
+        assert_eq!(svc.up_next_snapshot().len(), 1);
+
+        // After explicit Stop, EOF from Track B must also be ignored and must not autoplay C.
+        svc.stop_local();
+        assert!(
+            !svc.handle_local_playback_event(LocalPlaybackEvent::Eof {
+                local_playback_epoch: ep_b,
+            })
+            .await
+        );
+        assert!(!svc.now_playing().playing && !svc.now_playing().paused);
+        assert_eq!(svc.up_next_snapshot().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn post_eof_seek_previous_and_next_behave_honestly() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = Arc::new(MusicAccountStore::open(dir.path()).unwrap());
+        let svc = Arc::new(MusicService::with_providers(
+            vec![Arc::new(GateableMockMusicProvider {
+                id: "mock_music",
+                gate: None,
+                control_gate: None,
+            })],
+            accounts,
+            Some("mock_music".into()),
+            None,
+        ));
+        let fail_play = Arc::new(AtomicBool::new(false));
+        let seen_reqs: Arc<Mutex<Vec<LocalPlayRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        {
+            let fail_c = Arc::clone(&fail_play);
+            let seen_c = Arc::clone(&seen_reqs);
+            svc.attach_local_play_request_hook(Arc::new(move |req| {
+                seen_c.lock().unwrap().push(req.clone());
+                if fail_c.load(Ordering::Acquire) {
+                    Err("decoder failed".into())
+                } else {
+                    Ok(())
+                }
+            }));
+        }
+        let fail_seek = Arc::new(AtomicBool::new(false));
+        let seen_seeks: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+        {
+            let fail_c = Arc::clone(&fail_seek);
+            let seen_c = Arc::clone(&seen_seeks);
+            svc.attach_local_seek_hook(Arc::new(move |ms| {
+                seen_c.lock().unwrap().push(ms);
+                if fail_c.load(Ordering::Acquire) {
+                    Err("non-seekable".into())
+                } else {
+                    Ok(())
+                }
+            }));
+        }
+
+        svc.play("A", Some("mock_music"), None).await.unwrap();
+        let ep1 = seen_reqs.lock().unwrap().last().unwrap().local_playback_epoch;
+
+        // Active Seek succeeds via seek hook without relaunching.
+        let s1 = svc
+            .control(MusicTransportAction::Seek { position_ms: 30_000 }, None)
+            .await
+            .unwrap();
+        assert_eq!(s1.position_ms, 30_000);
+        assert_eq!(*seen_seeks.lock().unwrap(), vec![30_000]);
+        assert_eq!(seen_reqs.lock().unwrap().len(), 1);
+
+        // Active Next with empty queue returns Unavailable honestly without mutating position.
+        let next_err = svc.control(MusicTransportAction::Next, None).await;
+        assert!(matches!(next_err, Err(MusicError::Unavailable(_))));
+        assert!(svc.now_playing().playing);
+
+        // Active Seek hook failure falls back to relaunch with start_pos_secs = 45.
+        fail_seek.store(true, Ordering::Release);
+        let s2 = svc
+            .control(MusicTransportAction::Seek { position_ms: 45_000 }, None)
+            .await
+            .unwrap();
+        assert!(s2.playing);
+        assert_eq!(seen_reqs.lock().unwrap().last().unwrap().start_pos_secs, 45);
+        let ep2 = seen_reqs.lock().unwrap().last().unwrap().local_playback_epoch;
+        assert!(ep2 > ep1);
+
+        // Deliver EOF -> idle.
+        assert!(
+            svc.handle_local_playback_event(LocalPlaybackEvent::Eof {
+                local_playback_epoch: ep2,
+            })
+            .await
+        );
+        assert!(!svc.now_playing().playing && !svc.now_playing().paused);
+
+        // Post-EOF Seek(0) relaunches audio via local_play_request_hook.
+        let restarted = svc
+            .control(MusicTransportAction::Seek { position_ms: 0 }, None)
+            .await
+            .unwrap();
+        assert!(restarted.playing);
+        assert_eq!(restarted.position_ms, 0);
+        let last_req = seen_reqs.lock().unwrap().last().unwrap().clone();
+        assert_eq!(last_req.start_pos_secs, 0);
+
+        // Deliver EOF again -> fail play hook -> Seek(0) and Previous must fail honestly (no fake playing=true).
+        assert!(
+            svc.handle_local_playback_event(LocalPlaybackEvent::Eof {
+                local_playback_epoch: last_req.local_playback_epoch,
+            })
+            .await
+        );
+        fail_play.store(true, Ordering::Release);
+        assert!(
+            svc.control(MusicTransportAction::Seek { position_ms: 0 }, None)
+                .await
+                .is_err()
+        );
+        assert!(
+            !svc.now_playing().playing && !svc.now_playing().paused,
+            "failed post-EOF Seek must never fake playing=true"
+        );
+        assert!(
+            svc.control(MusicTransportAction::Previous, None)
+                .await
+                .is_err()
+        );
+        assert!(
+            !svc.now_playing().playing && !svc.now_playing().paused,
+            "failed post-EOF Previous must never fake playing=true"
+        );
+
+        // Re-enable play hook -> post-EOF Previous relaunches cleanly from 0.
+        fail_play.store(false, Ordering::Release);
+        let prev_restarted = svc
+            .control(MusicTransportAction::Previous, None)
+            .await
+            .unwrap();
+        assert!(prev_restarted.playing);
+        assert_eq!(seen_reqs.lock().unwrap().last().unwrap().start_pos_secs, 0);
+    }
+
+    #[tokio::test]
+    async fn reconcile_stale_local_playback_clears_latched_playing() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = Arc::new(MusicAccountStore::open(dir.path()).unwrap());
+        let svc = Arc::new(MusicService::with_providers(
+            vec![Arc::new(GateableMockMusicProvider {
+                id: "mock_music",
+                gate: None,
+                control_gate: None,
+            })],
+            accounts,
+            Some("mock_music".into()),
+            None,
+        ));
+        svc.attach_local_play_request_hook(Arc::new(|_| Ok(())));
+        svc.play("A", Some("mock_music"), None).await.unwrap();
+        assert!(svc.now_playing().playing);
+
+        // Active decoder -> no-op.
+        assert!(!svc.reconcile_stale_local_playback(true));
+        // Within startup grace -> does not prematurely clear.
+        assert!(!svc.reconcile_stale_local_playback(false));
+        assert!(svc.now_playing().playing);
+
+        // Simulate playback clock running past duration_ms + 8s with inactive decoder -> cleared!
+        {
+            let mut clock = svc.clock.lock().unwrap();
+            clock.anchor_pos_ms = 130_000;
+        }
+        assert!(svc.reconcile_stale_local_playback(false));
+        assert!(!svc.now_playing().playing && !svc.now_playing().paused);
+    }
+
+    #[tokio::test]
+    async fn airplay_seek_is_rejected_without_mutating_position() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = Arc::new(MusicAccountStore::open(dir.path()).unwrap());
+        let svc = Arc::new(MusicService::with_providers(
+            vec![],
+            accounts,
+            None,
+            None,
+        ));
+        svc.set_external_session(Some(ExternalPlaybackSummary {
+            provider_id: "apple_music".into(),
+            provider_kind: MusicProviderKind::AppleMusic,
+            source_label: "AirPlay · iPhone".into(),
+            title: "AirPlay Song".into(),
+            artist: "Artist".into(),
+            album: None,
+            playing: true,
+            paused: false,
+            position_ms: 33_000,
+            duration_ms: Some(180_000),
+        }));
+
+        let res = svc
+            .control(MusicTransportAction::Seek { position_ms: 90_000 }, None)
+            .await;
+        assert!(matches!(res, Err(MusicError::Unsupported { .. })));
+        assert_eq!(svc.now_playing().position_ms, 33_000);
+        assert!(svc.take_pending_external_controls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ytm_plumbs_user_agent_loudness_web_remix_search_and_rdamvm_eof_autoplay() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(4096);
+                    let mut chunk = [0u8; 2048];
+                    let header_end = loop {
+                        match sock.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    break pos;
+                                }
+                            }
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..header_end]);
+                    let content_len = head
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0)
+                        .min(64 * 1024);
+                    let body_start = header_end + 4;
+                    while buf.len().saturating_sub(body_start) < content_len {
+                        match sock.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&buf);
+                    let body = if req.contains("\"fallback only\"") {
+                        if req.contains("\"WEB_REMIX\"") {
+                            json!({ "contents": {} })
+                        } else {
+                            json!({
+                                "contents": {
+                                    "twoColumnSearchResultsRenderer": {
+                                        "primaryContents": {
+                                            "sectionListRenderer": {
+                                                "contents": [{
+                                                    "itemSectionRenderer": {
+                                                        "contents": [{
+                                                            "videoRenderer": {
+                                                                "videoId": "fAlLbAcK123",
+                                                                "title": { "runs": [{ "text": "Fallback Track" }] },
+                                                                "ownerText": { "runs": [{ "text": "Fallback Artist" }] },
+                                                                "lengthText": { "simpleText": "3:10" }
+                                                            }
+                                                        }]
+                                                    }
+                                                }]
+                                            }
+                                        }
+                                    }
+                                }
+                            })
+                        }
+                    } else if req.contains("\"WEB_REMIX\"") {
+                        json!({
+                            "contents": {
+                                "tabbedSearchResultsRenderer": {
+                                    "tabs": [{
+                                        "tabRenderer": {
+                                            "content": {
+                                                "sectionListRenderer": {
+                                                    "contents": [{
+                                                        "musicShelfRenderer": {
+                                                            "contents": [{
+                                                                "musicResponsiveListItemRenderer": {
+                                                                    "playlistItemData": { "videoId": "stUdIoTrK01" },
+                                                                    "flexColumns": [
+                                                                        {
+                                                                            "musicResponsiveListItemFlexColumnRenderer": {
+                                                                                "text": { "runs": [{ "text": "Clair de Lune" }] }
+                                                                            }
+                                                                        },
+                                                                        {
+                                                                            "musicResponsiveListItemFlexColumnRenderer": {
+                                                                                "text": {
+                                                                                    "runs": [
+                                                                                        { "text": "Song" },
+                                                                                        { "text": " • " },
+                                                                                        { "text": "Claude Debussy" },
+                                                                                        { "text": " • " },
+                                                                                        { "text": "Suite bergamasque" },
+                                                                                        { "text": " • " },
+                                                                                        { "text": "5:02" }
+                                                                                    ]
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    ]
+                                                                }
+                                                            }]
+                                                        }
+                                                    }]
+                                                }
+                                            }
+                                        }
+                                    }]
+                                }
+                            }
+                        })
+                    } else {
+                        json!({ "contents": {} })
+                    }
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut sources = MusicConfig::default_sources();
+        sources
+            .iter_mut()
+            .find(|s| s.kind == MusicProviderKind::YouTubeMusic)
+            .unwrap()
+            .innertube_base_url = Some(format!("http://{addr}"));
+        let cfg = MusicConfig {
+            sources,
+            default_provider: Some("youtube_music".into()),
+            allow_fixture_fallback: false,
+            ..Default::default()
+        };
+        let svc = MusicService::from_config(&cfg, dir.path()).unwrap();
+
+        struct RadioMetaMockResolver;
+        #[async_trait]
+        impl YouTubeAudioStreamResolver for RadioMetaMockResolver {
+            async fn resolve_audio_stream(
+                &self,
+                video_id: &str,
+            ) -> Result<ResolvedAudioStream, String> {
+                let gain = if video_id == "stUdIoTrK01" { 501 } else { 794 };
+                Ok(ResolvedAudioStream {
+                    audio_url: format!("https://rr1.googlevideo.com/{video_id}.m4a"),
+                    mime: Some("audio/mp4".into()),
+                    duration_secs: Some(302),
+                    user_agent: Some(crate::youtube::YOUTUBE_VISIONOS_UA.to_string()),
+                    loudness_gain_milli: gain,
+                })
+            }
+
+            async fn resolve_radio_mix(
+                &self,
+                video_id: &str,
+                _limit: usize,
+            ) -> Result<Vec<MusicTrack>, String> {
+                if video_id != "stUdIoTrK01" {
+                    return Ok(Vec::new());
+                }
+                let mk = |id: &str, title: &str| MusicTrack {
+                    track_id: id.into(),
+                    provider_id: "youtube_music".into(),
+                    provider_kind: MusicProviderKind::YouTubeMusic,
+                    title: title.into(),
+                    artist: "Claude Debussy".into(),
+                    channel_id: None,
+                    album: Some("Suite bergamasque".into()),
+                    duration_ms: Some(215_000),
+                    cover_url: None,
+                    play_uri: format!("https://music.youtube.com/watch?v={id}"),
+                };
+                Ok(vec![
+                    mk("stUdIoTrK01", "Clair de Lune"),
+                    mk("hIsTtRk0001", "Already Played"),
+                    mk("rAdIoTrK002", "Arabesque No. 1"),
+                    mk("rAdIoTrK003", "Reverie"),
+                ])
+            }
+        }
+        svc.attach_youtube_audio_resolver(Arc::new(RadioMetaMockResolver));
+
+        let seen_reqs: Arc<Mutex<Vec<LocalPlayRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_c = Arc::clone(&seen_reqs);
+        svc.attach_local_play_request_hook(Arc::new(move |req| {
+            seen_c.lock().unwrap().push(req.clone());
+            Ok(())
+        }));
+
+        // 1. WEB_REMIX studio search returns clean studio track with album + duration; fallback works when WEB_REMIX is empty.
+        let studio = svc
+            .search("Clair de Lune", Some("youtube_music"), 5)
+            .await
+            .unwrap();
+        assert_eq!(studio.len(), 1);
+        assert_eq!(studio[0].track_id, "stUdIoTrK01");
+        assert_eq!(studio[0].album.as_deref(), Some("Suite bergamasque"));
+        assert_eq!(studio[0].duration_ms, Some(302_000));
+
+        let fallback = svc
+            .search("fallback only", Some("youtube_music"), 5)
+            .await
+            .unwrap();
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].track_id, "fAlLbAcK123");
+        assert_eq!(fallback[0].title, "Fallback Track");
+
+        // 2. Seed history with hIsTtRk0001 so RDAMVM dedup excludes it.
+        svc.push_history_track(MusicTrack {
+            track_id: "hIsTtRk0001".into(),
+            provider_id: "youtube_music".into(),
+            provider_kind: MusicProviderKind::YouTubeMusic,
+            title: "Already Played".into(),
+            artist: "Claude Debussy".into(),
+            channel_id: None,
+            album: None,
+            duration_ms: Some(180_000),
+            cover_url: None,
+            play_uri: "https://music.youtube.com/watch?v=hIsTtRk0001".into(),
+        });
+
+        // 3. Play studio track -> LocalPlayRequest receives exact user_agent + loudness_gain_milli = 501.
+        let (track, dispatch, np) = svc
+            .play("Clair de Lune", Some("youtube_music"), None)
+            .await
+            .unwrap();
+        assert!(dispatch.started && np.playing);
+        assert_eq!(track.track_id, "stUdIoTrK01");
+        let first_req = seen_reqs.lock().unwrap().last().unwrap().clone();
+        assert_eq!(
+            first_req.user_agent.as_deref(),
+            Some(crate::youtube::YOUTUBE_VISIONOS_UA)
+        );
+        assert_eq!(first_req.loudness_gain_milli, 501);
+
+        // 4. EOF triggers RDAMVM radio mix (filtering current + history) and advances to rAdIoTrK002 with gain = 794.
+        assert!(
+            svc.handle_local_playback_event(LocalPlaybackEvent::Eof {
+                local_playback_epoch: first_req.local_playback_epoch,
+            })
+            .await
+        );
+        let np2 = svc.now_playing();
+        assert!(np2.playing);
+        assert_eq!(np2.track_id.as_deref(), Some("rAdIoTrK002"));
+        assert_eq!(np2.title, "Arabesque No. 1");
+        let second_req = seen_reqs.lock().unwrap().last().unwrap().clone();
+        assert_eq!(second_req.loudness_gain_milli, 794);
+        assert_eq!(
+            second_req.user_agent.as_deref(),
+            Some(crate::youtube::YOUTUBE_VISIONOS_UA)
+        );
+        let remaining: Vec<String> = svc
+            .up_next_snapshot()
+            .into_iter()
+            .map(|t| t.track_id)
+            .collect();
+        assert_eq!(remaining, vec!["rAdIoTrK003".to_string()]);
+
+        // 5. Disabling autoplay_radio transitions EOF cleanly to idle without advancing.
+        svc.set_autoplay_radio(false);
+        assert!(
+            svc.handle_local_playback_event(LocalPlaybackEvent::Eof {
+                local_playback_epoch: second_req.local_playback_epoch,
+            })
+            .await
+        );
+        assert!(!svc.now_playing().playing);
+        assert_eq!(svc.up_next_snapshot().len(), 1);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn kids_mode_blocks_unverified_track_cache_filters_rdamvm_and_plays_pinned_offline() {
+        use crate::music_pinned::PinnedAudioCache;
+        use crate::sounds_pipeline::encode_minimal_ogg_opus_fixture;
+        use crate::youtube_policy::{
+            AllowedYouTubeChannel, RoomYouTubePolicy, YouTubePolicyStore, YouTubePolicyUpdate,
+        };
+
+        struct FailingNetworkResolver;
+        #[async_trait]
+        impl YouTubeAudioStreamResolver for FailingNetworkResolver {
+            async fn resolve_audio_stream(
+                &self,
+                _video_id: &str,
+            ) -> Result<ResolvedAudioStream, String> {
+                Err("offline network unavailable".into())
+            }
+
+            async fn resolve_radio_mix(
+                &self,
+                _video_id: &str,
+                _limit: usize,
+            ) -> Result<Vec<MusicTrack>, String> {
+                Ok(vec![
+                    MusicTrack {
+                        track_id: "qkBlocked01".into(),
+                        provider_id: "youtube_music".into(),
+                        provider_kind: MusicProviderKind::YouTubeMusic,
+                        title: "Blocked Radio Track".into(),
+                        artist: "Blocked Artist".into(),
+                        channel_id: Some("UCBlockedRadio0000000001".into()),
+                        album: None,
+                        duration_ms: Some(180_000),
+                        cover_url: None,
+                        play_uri: "https://music.youtube.com/watch?v=qkBlocked01".into(),
+                    },
+                    MusicTrack {
+                        track_id: "qkAllowed02".into(),
+                        provider_id: "youtube_music".into(),
+                        provider_kind: MusicProviderKind::YouTubeMusic,
+                        title: "Allowed Radio Track".into(),
+                        artist: "Kids Band".into(),
+                        channel_id: Some("UCQuackFixture0000000001".into()),
+                        album: None,
+                        duration_ms: Some(180_000),
+                        cover_url: None,
+                        play_uri: "https://music.youtube.com/watch?v=qkAllowed02".into(),
+                    },
+                ])
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MusicConfig {
+            allow_fixture_fallback: true,
+            innertube_enabled: false,
+            default_provider: Some("youtube_music".into()),
+            ..MusicConfig::default()
+        };
+        let svc = MusicService::from_config(&cfg, dir.path()).unwrap();
+        svc.attach_youtube_audio_resolver(Arc::new(FailingNetworkResolver));
+
+        let seen_reqs = Arc::new(Mutex::new(Vec::<LocalPlayRequest>::new()));
+        let seen_clone = Arc::clone(&seen_reqs);
+        svc.attach_local_play_request_hook(Arc::new(move |req: &LocalPlayRequest| {
+            seen_clone.lock().unwrap().push(req.clone());
+            Ok(())
+        }));
+
+        let policy = Arc::new(
+            YouTubePolicyStore::in_memory("unit-music".into())
+                .with_clock(Arc::new(|| (2026, 20261208, 14))),
+        );
+        policy
+            .apply_owner_update(YouTubePolicyUpdate {
+                household_allowlist: Some(vec![AllowedYouTubeChannel {
+                    channel_id: "UCQuackFixture0000000001".into(),
+                    name: "Quack Lounge".into(),
+                }]),
+                room: Some(RoomYouTubePolicy {
+                    kids_mode_enabled: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        let pinned = Arc::new(PinnedAudioCache::open(dir.path()));
+        svc.set_policy_store(Arc::clone(&policy));
+        svc.set_pinned_audio_cache(Arc::clone(&pinned));
+
+        // 1. Seed TrackMemoryCache with a stale track missing channel_id; Kids Mode MUST ignore it!
+        svc.track_cache()
+            .unwrap()
+            .record_play(
+                "warm acoustic",
+                &MusicTrack {
+                    track_id: "qkChillBeats01".into(),
+                    provider_id: "youtube_music".into(),
+                    provider_kind: MusicProviderKind::YouTubeMusic,
+                    title: "Warm Acoustic Chill Beats".into(),
+                    artist: "Evening Studio".into(),
+                    channel_id: None,
+                    album: None,
+                    duration_ms: Some(195_000),
+                    cover_url: None,
+                    play_uri: "https://music.youtube.com/watch?v=qkChillBeats01".into(),
+                },
+                now_epoch() as i64,
+            )
+            .unwrap();
+        assert!(
+            svc.play("warm acoustic", Some("youtube_music"), None)
+                .await
+                .is_err(),
+            "Kids Mode must ignore unverified TrackMemoryCache hit and reject unallowlisted track"
+        );
+
+        // 2. Pin an allowlisted track locally and play while resolver fails (offline!) -> < 100 ms with local_ogg_path.
+        let ogg_bytes = encode_minimal_ogg_opus_fixture(48_000, 2, 128);
+        pinned
+            .pin_from_bytes(
+                "dQw4w9WgXcQ",
+                "Cozy Kitchen Jazz & Rain",
+                "Quack Lounge",
+                Some("UCQuackFixture0000000001".into()),
+                &ogg_bytes,
+            )
+            .unwrap();
+
+        let t0 = Instant::now();
+        let (track, dispatch, np) = svc
+            .play("Cozy Kitchen Jazz", Some("youtube_music"), None)
+            .await
+            .expect("pinned offline track must play without network");
+        assert!(t0.elapsed() < Duration::from_millis(500));
+        assert_eq!(track.track_id, "dQw4w9WgXcQ");
+        assert_eq!(dispatch.mode, "native_audio");
+        assert!(np.playing);
+
+        let req = seen_reqs.lock().unwrap().last().unwrap().clone();
+        assert!(
+            req.local_ogg_path.as_ref().is_some_and(|p| p.is_file()),
+            "LocalPlayRequest must carry verified local_ogg_path"
+        );
+
+        // 3. Wait briefly for background RDAMVM radio prefill and verify only allowlisted track entered queue.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while svc.up_next_snapshot().is_empty() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let queued: Vec<String> = svc
+            .up_next_snapshot()
+            .into_iter()
+            .map(|t| t.track_id)
+            .collect();
+        assert_eq!(queued, vec!["qkAllowed02".to_string()]);
+
+        // 4. Pause active track, then revoke its channel in Kids Mode -> Play/Toggle must refuse
+        //    resuming and stop playback instead of leaking disallowed audio.
+        let paused = svc
+            .control(MusicTransportAction::Pause, None)
+            .await
+            .expect("pause must succeed");
+        assert!(paused.paused);
+        policy
+            .apply_owner_update(YouTubePolicyUpdate {
+                household_allowlist: Some(vec![]),
+                ..Default::default()
+            })
+            .unwrap();
+        let resume_err = svc.control(MusicTransportAction::Play, None).await;
+        assert!(
+            resume_err.is_err(),
+            "Play must refuse resuming paused track once its channel is revoked in Kids Mode"
+        );
+        assert!(!svc.now_playing().playing && !svc.now_playing().paused);
+
+        // 5. Re-allow channel, enable count_audio_only_towards_limit with 1 min cap, start playback,
+        //    and verify tick_active_policy_budget accounts watch time and stops at daily_limit.
+        policy
+            .apply_owner_update(YouTubePolicyUpdate {
+                household_allowlist: Some(vec![AllowedYouTubeChannel {
+                    channel_id: "UCQuackFixture0000000001".into(),
+                    name: "Quack Lounge".into(),
+                }]),
+                room: Some(RoomYouTubePolicy {
+                    kids_mode_enabled: true,
+                    daily_limit_mins: 1,
+                    count_audio_only_towards_limit: true,
+                    ..Default::default()
+                }),
+                reset_used_today: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        svc.play("Cozy Kitchen Jazz", Some("youtube_music"), None)
+            .await
+            .unwrap();
+        assert_eq!(svc.tick_active_policy_budget(30), None);
+        assert_eq!(policy.snapshot().status.used_secs_today, 30);
+        assert_eq!(
+            svc.tick_active_policy_budget(30).as_deref(),
+            Some("daily_limit")
+        );
+        assert!(!svc.now_playing().playing && !svc.now_playing().paused);
     }
 }

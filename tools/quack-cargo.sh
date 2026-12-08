@@ -184,7 +184,7 @@ run_in_builder() {
     if [[ "${QUACK_CARGO_MOUNT_SECRETS:-0}" == "1" && -f "$HOME/.config/quack/secrets.env" ]]; then
         rt_args+=(-v "$HOME/.config/quack/secrets.env:/root/.config/quack/secrets.env:ro")
     fi
-    for _var in QUACK_0DB_QA QUACK_VOICE_LIVE_EVAL QUACK_VOICE_V2_MANIFEST QUACK_VOICE_V2_OUT QUACK_VOICE_V2_CONCURRENCY QUACK_VOICE_MODEL QUACK_VOICE_NAME QUACK_UI_QA_DIR QUACK_UI_QA_OUT QUACK_PORTRAIT_QA_DIR; do
+    for _var in QUACK_0DB_QA QUACK_VOICE_LIVE_EVAL QUACK_VOICE_V2_MANIFEST QUACK_VOICE_V2_OUT QUACK_VOICE_V2_CONCURRENCY QUACK_VOICE_MODEL QUACK_VOICE_NAME QUACK_UI_QA_DIR QUACK_UI_QA_OUT QUACK_PORTRAIT_QA_DIR QUACK_VIDEO_PLAYER_BIN QUACK_MEDIA_UI_QA_DIR; do
         if [[ -n "${!_var:-}" ]]; then
             extra_env+=(-e "${_var}=${!_var}")
         fi
@@ -203,6 +203,7 @@ run_in_builder() {
         -e "QUACK_NO_SCCACHE=$NO_SCCACHE"
         -e "QUACK_CONTAINER_RT=$CONTAINER_RT"
         -e "QUACK_BOARD_RUSTFLAGS=$BOARD_RUSTFLAGS"
+        -e "QUACK_WORK_ROOT=$REPO_ROOT"
         -e "OWNER=$(id -u):$(id -g)"
         ${extra_env[@]+"${extra_env[@]}"}
         "$BUILDER_IMAGE" bash -se -- "$@"
@@ -212,6 +213,38 @@ run_in_builder() {
 set -euo pipefail
 export QUACK_UI_QA_DIR="\${QUACK_UI_QA_DIR:-/target/quack-ui-qa}"
 export QUACK_PORTRAIT_QA_DIR="\${QUACK_PORTRAIT_QA_DIR:-/target/quack-ui-qa}"
+if [[ -w /target ]]; then
+    _stamp=/target/.quack-last-work-stamp-v3
+    _root_file=/target/.quack-last-work-root
+    _prev_root=\$(cat "\$_root_file" 2>/dev/null || true)
+    _stale=0
+    if [[ "\$_prev_root" != "\${QUACK_WORK_ROOT:-}" || ! -f "\$_stamp" ]]; then
+        _stale=1
+    elif { find /target -maxdepth 4 \\( -path '/target/*/build/wakeword/*' \
+        -o -path '/target/*/build/quack-ui/*' \
+        -o -path '/target/*/build/quack-agent/*' \
+        -o -path '/target/*/build/quack/*' \
+        -o -path '/target/*/build/audio/*' \
+        -o -path '/target/*/.fingerprint/wakeword-*' \
+        -o -path '/target/*/.fingerprint/quack-ui-*' \
+        -o -path '/target/*/.fingerprint/quack-agent-*' \
+        -o -path '/target/*/.fingerprint/quack-*' \
+        -o -path '/target/*/.fingerprint/audio-*' \\) -newer "\$_stamp" 2>/dev/null || true; } | grep -q .; then
+        _stale=1
+    fi
+    if [[ "\$_stale" == 1 ]]; then
+        for _prof in debug release release-canary; do
+            for _pkg in audio character locale quack quack-agent quack-boot-splash quack-fw-loader quack-init quack-ui wakeword webview-proto; do
+                _pkg_u="\${_pkg//-/_}"
+                rm -rf "/target/\${_prof}/build/\${_pkg}" \
+                       "/target/\${_prof}/build/\${_pkg}-"* \
+                       "/target/\${_prof}/.fingerprint/\${_pkg}-"* \
+                       "/target/\${_prof}/deps/lib\${_pkg_u}-"*
+            done
+        done
+    fi
+    _quack_record_work_stamp=1
+fi
 if [[ "\${QUACK_NO_SCCACHE:-0}" != 1 ]] && command -v sccache >/dev/null; then
     export RUSTC_WRAPPER=sccache
 fi
@@ -238,12 +271,19 @@ if [[ -f "/work/crates/wakeword/build.rs" ]]; then
        [[ "\$(cat /target/.wakeword-build-script.sha256 2>/dev/null || true)" != "\$_ww_bs_sha" ]]; then
         rm -rf /target/debug/build/wakeword* /target/debug/.fingerprint/wakeword* /target/release/build/wakeword* /target/release/.fingerprint/wakeword* /target/release-canary/build/wakeword* /target/release-canary/.fingerprint/wakeword*
     fi
-    _record_ww_stamp() {
+    _quack_record_ww_stamp=1
+fi
+_quack_container_exit_trap() {
+    if [[ "\${_quack_record_work_stamp:-0}" == "1" ]]; then
+        printf "%s\n" "\${QUACK_WORK_ROOT:-}" > /target/.quack-last-work-root 2>/dev/null || true
+        touch /target/.quack-last-work-stamp-v3 2>/dev/null || true
+    fi
+    if [[ "\${_quack_record_ww_stamp:-0}" == "1" ]]; then
         printf '%s\n' "\$_ww_sha" > /target/.wakeword-build-rs.sha256 2>/dev/null || true
         find /target -maxdepth 7 -path '*/build/wakeword*' -name 'build*script*build' -type f 2>/dev/null | LC_ALL=C sort | xargs -r sha256sum 2>/dev/null | sha256sum | awk '{print \$1}' > /target/.wakeword-build-script.sha256 2>/dev/null || true
-    }
-    trap _record_ww_stamp EXIT
-fi
+    fi
+}
+trap _quack_container_exit_trap EXIT
 $script
 EOF
 )

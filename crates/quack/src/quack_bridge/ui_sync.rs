@@ -233,6 +233,10 @@ impl QuackApplianceController {
                 paused: false,
             });
         }
+        // Enforce Kids Mode / bedtime / daily-cap mid-stream across active Music & YouTube.
+        let _ = ctx.music.tick_active_policy_budget_now();
+        let _ = ctx.youtube.enforce_active_policy();
+
         // The Clock card below reads the current playback title.
         let yt = ctx.youtube.playback_state();
         let yt_playing = matches!(yt.status, YouTubeStatus::Playing | YouTubeStatus::Paused);
@@ -252,6 +256,28 @@ impl QuackApplianceController {
             yt_progress,
             yt_paused,
         );
+        if yt_playing {
+            let yt_player = self.youtube_player.lock().unwrap().clone();
+            if let Some(yt_player) = yt_player {
+                yt_player.sync_audio_only(yt.audio_only);
+            }
+        }
+        screen.set_youtube_audio_only(yt.audio_only);
+        let yt_kids_block = ctx.youtube_policy.blocked_reason(yt.audio_only, false);
+        screen.set_youtube_kids_blocked(
+            yt_kids_block.is_some(),
+            yt_kids_block.as_deref().unwrap_or(""),
+        );
+        let caption_text = if yt.captions_enabled && yt_playing {
+            ctx.youtube
+                .active_caption_line(yt.position_secs.saturating_mul(1_000))
+                .map(|line| format_youtube_caption_text(&line))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        screen.set_youtube_captions(yt.captions_enabled, &caption_text);
+        self.project_youtube_scrubber_markers(screen, &yt, yt_playing, live_driver);
 
         if screen.get_youtube_receiver_active() {
             let detail = screen.youtube_card_detail();
@@ -397,19 +423,193 @@ impl QuackApplianceController {
             None => screen.clear_sounds_fullbleed(),
         }
 
-        // 9. Synced Lyrics 4-line window (Apple Music–style).
+        // 9. Lyrics projection: synced 4-line window (Apple Music–style) or static plain-text pane.
         if let Some(ref lyr) = *self.active_lyrics.lock().unwrap() {
-            let win = active_lyric_window(&lyr.lyrics.lines, lyr.position_ms);
-            screen.set_music_lyrics(
-                win.prev_line.as_deref().unwrap_or(""),
-                win.current_line.as_deref().unwrap_or(""),
-                win.next_line.as_deref().unwrap_or(""),
-                win.next_line_2.as_deref().unwrap_or(""),
-            );
+            if lyr.lyrics.synced {
+                screen.set_music_lyrics_available(true);
+                screen.set_music_lyrics_plain(false, "");
+                let win = active_lyric_window(&lyr.lyrics.lines, lyr.position_ms);
+                screen.set_music_lyrics(
+                    win.prev_line.as_deref().unwrap_or(""),
+                    win.current_line.as_deref().unwrap_or(""),
+                    win.next_line.as_deref().unwrap_or(""),
+                    win.next_line_2.as_deref().unwrap_or(""),
+                );
+            } else {
+                let plain = lyr.lyrics.plain_text.as_deref().unwrap_or("");
+                let has_plain = !plain.trim().is_empty();
+                screen.set_music_lyrics_available(has_plain);
+                screen.set_music_lyrics("", "", "", "");
+                screen.set_music_lyrics_plain(has_plain, if has_plain { plain } else { "" });
+            }
         } else {
+            screen.set_music_lyrics_available(false);
+            screen.set_music_lyrics_plain(false, "");
             screen.set_music_lyrics("", "", "", "");
         }
     }
+
+    fn project_youtube_scrubber_markers(
+        &self,
+        screen: &impl Screen,
+        yt: &quack_agent::youtube::YouTubePlaybackState,
+        yt_playing: bool,
+        live_driver: bool,
+    ) {
+        if !live_driver {
+            let (chapter_ratios, sponsor_bands) = compute_youtube_scrubber_markers(yt, yt_playing);
+            screen.set_youtube_scrubber_markers(&chapter_ratios, &sponsor_bands);
+            return;
+        }
+        let controller_ptr = std::ptr::from_ref(self) as usize;
+        let screen_ptr = std::ptr::from_ref(screen) as usize;
+        let next_markers = YT_SCRUBBER_MARKER_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if cache.matches(controller_ptr, screen_ptr, yt_playing, yt) {
+                return None;
+            }
+            cache.update(controller_ptr, screen_ptr, yt_playing, yt);
+            Some(compute_youtube_scrubber_markers(yt, yt_playing))
+        });
+        if let Some((chapter_ratios, sponsor_bands)) = next_markers {
+            screen.set_youtube_scrubber_markers(&chapter_ratios, &sponsor_bands);
+        }
+    }
+}
+
+#[derive(Default)]
+struct YouTubeScrubberMarkerCache {
+    initialized: bool,
+    controller_ptr: usize,
+    screen_ptr: usize,
+    playing: bool,
+    video_id: Option<String>,
+    duration_secs: u64,
+    chapter_starts: Vec<u64>,
+    sponsor_spans: Vec<(u64, u64)>,
+}
+
+impl YouTubeScrubberMarkerCache {
+    fn matches(
+        &self,
+        controller_ptr: usize,
+        screen_ptr: usize,
+        playing: bool,
+        yt: &quack_agent::youtube::YouTubePlaybackState,
+    ) -> bool {
+        if !self.initialized
+            || self.controller_ptr != controller_ptr
+            || self.screen_ptr != screen_ptr
+            || self.playing != playing
+            || self.video_id != yt.video_id
+            || self.duration_secs != yt.duration_secs
+        {
+            return false;
+        }
+        if !playing || yt.duration_secs == 0 {
+            return self.chapter_starts.is_empty() && self.sponsor_spans.is_empty();
+        }
+        let chapters_match = self.chapter_starts.iter().copied().eq(
+            yt.chapters
+                .iter()
+                .map(|c| c.start_secs)
+                .filter(|&s| s > 0 && s < yt.duration_secs),
+        );
+        if !chapters_match {
+            return false;
+        }
+        self.sponsor_spans.iter().copied().eq(
+            yt.sponsor_segments
+                .iter()
+                .filter(|s| s.category == "sponsor" && s.end_secs > s.start_secs)
+                .map(|s| (s.start_secs, s.end_secs)),
+        )
+    }
+
+    fn update(
+        &mut self,
+        controller_ptr: usize,
+        screen_ptr: usize,
+        playing: bool,
+        yt: &quack_agent::youtube::YouTubePlaybackState,
+    ) {
+        self.initialized = true;
+        self.controller_ptr = controller_ptr;
+        self.screen_ptr = screen_ptr;
+        self.playing = playing;
+        self.video_id = yt.video_id.clone();
+        self.duration_secs = yt.duration_secs;
+        self.chapter_starts.clear();
+        self.sponsor_spans.clear();
+        if playing && yt.duration_secs > 0 {
+            self.chapter_starts.extend(
+                yt.chapters
+                    .iter()
+                    .map(|c| c.start_secs)
+                    .filter(|&s| s > 0 && s < yt.duration_secs),
+            );
+            self.sponsor_spans.extend(
+                yt.sponsor_segments
+                    .iter()
+                    .filter(|s| s.category == "sponsor" && s.end_secs > s.start_secs)
+                    .map(|s| (s.start_secs, s.end_secs)),
+            );
+        }
+    }
+}
+
+thread_local! {
+    static YT_SCRUBBER_MARKER_CACHE: std::cell::RefCell<YouTubeScrubberMarkerCache> =
+        std::cell::RefCell::new(YouTubeScrubberMarkerCache::default());
+}
+
+fn compute_youtube_scrubber_markers(
+    yt: &quack_agent::youtube::YouTubePlaybackState,
+    yt_playing: bool,
+) -> (Vec<f32>, Vec<(f32, f32)>) {
+    if !yt_playing || yt.duration_secs == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let dur = yt.duration_secs as f32;
+    let chapter_ratios: Vec<f32> = yt
+        .chapters
+        .iter()
+        .filter_map(|ch| {
+            if ch.start_secs == 0 || ch.start_secs >= yt.duration_secs {
+                return None;
+            }
+            let ratio = (ch.start_secs as f32 / dur).clamp(0.0, 1.0);
+            (ratio > 0.0 && ratio < 1.0).then_some(ratio)
+        })
+        .collect();
+    let sponsor_bands: Vec<(f32, f32)> = yt
+        .sponsor_segments
+        .iter()
+        .filter_map(|seg| {
+            if seg.category != "sponsor" || seg.end_secs <= seg.start_secs {
+                return None;
+            }
+            let start = (seg.start_secs as f32 / dur).clamp(0.0, 1.0);
+            let end = (seg.end_secs as f32 / dur).clamp(0.0, 1.0);
+            (end > start).then_some((start, end))
+        })
+        .collect();
+    (chapter_ratios, sponsor_bands)
+}
+
+fn format_youtube_caption_text(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if !trimmed.contains('\n') {
+        return wrap_rtl_isolate(trimmed);
+    }
+    trimmed
+        .lines()
+        .map(|line| wrap_rtl_isolate(line.trim()))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 pub(super) fn quack_app_to_slint_page(app: &str) -> Option<&'static str> {
@@ -504,5 +704,24 @@ pub(super) fn job_status_str(status: JobStatus) -> &'static str {
         JobStatus::Ready => "ready",
         JobStatus::Failed => "failed",
         JobStatus::Cancelled => "cancelled",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_youtube_captions_with_rtl_isolation_per_line() {
+        assert_eq!(format_youtube_caption_text("Hello world"), "Hello world");
+        assert_eq!(
+            format_youtube_caption_text("שלום עולם"),
+            "\u{2067}שלום עולם\u{2069}"
+        );
+        assert_eq!(
+            format_youtube_caption_text("שלום עולם\nלילה טוב"),
+            "\u{2067}שלום עולם\u{2069}\n\u{2067}לילה טוב\u{2069}"
+        );
+        assert_eq!(format_youtube_caption_text("   "), "");
     }
 }

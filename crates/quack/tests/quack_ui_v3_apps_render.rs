@@ -417,12 +417,38 @@ fn render_apps(w: &impl Screen, size: (u32, u32)) {
     // Just above the shaft, only the right half contains the arrowhead.
     assert!((w_px-35..w_px-26).any(|x| lit(x, 29usize)));
     assert!((w_px-45..w_px-37).all(|x| !lit(x, 29usize)));
-    let y = if size.0 == 800 { 888 } else { 764 };
+    // Sample card index 3 ("Creating whale sound", progress = 0.5) inside the centered
+    // QuackSoundsLibrary grid (3×2 Landscape / 2×3 Portrait, card <= 360×225, gap 16).
+    let portrait = size.0 < size.1;
+    let (grid_cols, rows, rail_y) = if portrait { (2, 3, 140) } else { (3, 2, 80) };
+    let rail_w = size.0 as f32 - 48.0;
+    let content_y = (rail_y + 64) as f32;
+    let content_h = (size.1 as f32 - content_y - 24.0).max(0.0);
+    let card_w = ((rail_w - (grid_cols - 1) as f32 * 16.0) / grid_cols as f32)
+        .min((content_h - (rows - 1) as f32 * 16.0) / rows as f32 * 1.6)
+        .min(360.0);
+    let card_h = card_w / 1.6;
+    let grid_w = grid_cols as f32 * card_w + (grid_cols - 1) as f32 * 16.0;
+    let grid_h = rows as f32 * card_h + (rows - 1) as f32 * 16.0;
+    let grid_x = (size.0 as f32 - grid_w) / 2.0;
+    let grid_y = content_y + ((content_h - grid_h) / 2.0).max(0.0);
+    let card_col_rtl = grid_cols - 1 - (3 % grid_cols);
+    let card_row = 3 / grid_cols;
+    let card_x = grid_x + card_col_rtl as f32 * (card_w + 16.0);
+    let card_y = grid_y + card_row as f32 * (card_h + 16.0);
+    let bar_x = card_x + 20.0;
+    let bar_w = card_w - 40.0;
+    let y = (card_y + card_h - 14.0 + 2.0).round() as usize;
+    let right_x = (bar_x + bar_w * 0.75).round() as usize;
+    let left_x = (bar_x + bar_w * 0.25).round() as usize;
     let butter = |x: usize| {
-        let p = library.as_slice()[y*w_px+x];
-        [p.r, p.g, p.b] == [255,218,135]
+        let p = library.as_slice()[y * w_px + x];
+        [p.r, p.g, p.b] == [255, 218, 135]
     };
-    assert!(butter(w_px/2-60) && !butter(64), "RTL progress starts at the right edge");
+    assert!(
+        butter(right_x) && !butter(left_x),
+        "RTL progress starts at the right edge (size={size:?}, y={y}, right_x={right_x}, left_x={left_x})"
+    );
     tap(w.window(), size.0 as f32 * 0.72, size.1 as f32 * 0.38);
     assert_eq!(*opened.borrow(), packs[0].id, "Hebrew puts the first photo on the right");
     w.set_ui_language("en");
@@ -492,8 +518,14 @@ fn render_apps(w: &impl Screen, size: (u32, u32)) {
     w.set_youtube_browse(&videos, "All");
     w.set_page("youtube");
     let browse = capture(w, "youtube", size);
-    let grid_top = if size.0 > size.1 { 144 } else { 212 };
-    let row_end = grid_top + (size.1 - grid_top - 24 - 16) / 2;
+    let grid_top = 144u32;
+    let card_h = if size.0 > size.1 {
+        (size.1 - grid_top - 24 - 16) / 2
+    } else {
+        let card_w = (size.0 - 48 - 16) / 2;
+        ((card_w * 9 + 8) / 16) + 92
+    };
+    let row_end = grid_top + card_h;
     let footer = browse.as_slice()[((row_end - 82) * size.0 + 90) as usize];
     assert_eq!(
         [footer.r, footer.g, footer.b],

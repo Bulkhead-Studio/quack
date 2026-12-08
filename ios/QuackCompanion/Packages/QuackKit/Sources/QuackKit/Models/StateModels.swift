@@ -1614,3 +1614,293 @@ public struct SyncedAssetsManifest: Codable, Hashable, Sendable {
         self.assets = assets
     }
 }
+
+// MARK: - YouTube Kids Mode Policy & Pinned Music
+
+public struct AllowedYouTubeChannel: Codable, Identifiable, Hashable, Sendable {
+    public let channelId: String
+    public let name: String
+
+    public var id: String { channelId }
+
+    enum CodingKeys: String, CodingKey {
+        case channelId = "channel_id"
+        case name
+    }
+
+    public init(channelId: String, name: String) {
+        self.channelId = channelId
+        self.name = name
+    }
+}
+
+public struct YouTubePolicyRevision: Codable, Hashable, Sendable {
+    public let timestampMs: UInt64
+    public let unitId: String
+
+    enum CodingKeys: String, CodingKey {
+        case timestampMs = "timestamp_ms"
+        case unitId = "unit_id"
+    }
+
+    public init(timestampMs: UInt64 = 0, unitId: String = "") {
+        self.timestampMs = timestampMs
+        self.unitId = unitId
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        timestampMs = try c.decodeIfPresent(UInt64.self, forKey: .timestampMs) ?? 0
+        unitId = try c.decodeIfPresent(String.self, forKey: .unitId) ?? ""
+    }
+}
+
+public struct RoomYouTubePolicy: Codable, Hashable, Sendable {
+    public var calmBrowse: Bool
+    public var kidsModeEnabled: Bool
+    public var dailyLimitMins: Int
+    public var bedtimeStartHour: Int
+    public var bedtimeEndHour: Int
+    public var countAudioOnlyTowardsLimit: Bool
+    public var allowMusicDuringBedtime: Bool
+    public var blockExternalReceiversInKidsMode: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case calmBrowse = "calm_browse"
+        case kidsModeEnabled = "kids_mode_enabled"
+        case dailyLimitMins = "daily_limit_mins"
+        case bedtimeStartHour = "bedtime_start_hour"
+        case bedtimeEndHour = "bedtime_end_hour"
+        case countAudioOnlyTowardsLimit = "count_audio_only_towards_limit"
+        case allowMusicDuringBedtime = "allow_music_during_bedtime"
+        case blockExternalReceiversInKidsMode = "block_external_receivers_in_kids_mode"
+    }
+
+    public init(
+        calmBrowse: Bool = true,
+        kidsModeEnabled: Bool = false,
+        dailyLimitMins: Int = 30,
+        bedtimeStartHour: Int = 20,
+        bedtimeEndHour: Int = 7,
+        countAudioOnlyTowardsLimit: Bool = false,
+        allowMusicDuringBedtime: Bool = false,
+        blockExternalReceiversInKidsMode: Bool = true
+    ) {
+        self.calmBrowse = calmBrowse
+        self.kidsModeEnabled = kidsModeEnabled
+        self.dailyLimitMins = dailyLimitMins
+        self.bedtimeStartHour = bedtimeStartHour
+        self.bedtimeEndHour = bedtimeEndHour
+        self.countAudioOnlyTowardsLimit = countAudioOnlyTowardsLimit
+        self.allowMusicDuringBedtime = allowMusicDuringBedtime
+        self.blockExternalReceiversInKidsMode = blockExternalReceiversInKidsMode
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        calmBrowse = try c.decodeIfPresent(Bool.self, forKey: .calmBrowse) ?? false
+        kidsModeEnabled = try c.decodeIfPresent(Bool.self, forKey: .kidsModeEnabled) ?? false
+        dailyLimitMins = try c.decodeIfPresent(Int.self, forKey: .dailyLimitMins) ?? 30
+        bedtimeStartHour = try c.decodeIfPresent(Int.self, forKey: .bedtimeStartHour) ?? 20
+        bedtimeEndHour = try c.decodeIfPresent(Int.self, forKey: .bedtimeEndHour) ?? 7
+        countAudioOnlyTowardsLimit = try c.decodeIfPresent(Bool.self, forKey: .countAudioOnlyTowardsLimit) ?? false
+        allowMusicDuringBedtime = try c.decodeIfPresent(Bool.self, forKey: .allowMusicDuringBedtime) ?? false
+        blockExternalReceiversInKidsMode = try c.decodeIfPresent(Bool.self, forKey: .blockExternalReceiversInKidsMode) ?? true
+    }
+}
+
+public struct YouTubePolicyStatus: Codable, Hashable, Sendable {
+    public let usedSecsToday: Int
+    public let remainingSecsToday: Int?
+    public let blockedReason: String?
+    public let unlockedForToday: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case usedSecsToday = "used_secs_today"
+        case remainingSecsToday = "remaining_secs_today"
+        case blockedReason = "blocked_reason"
+        case unlockedForToday = "unlocked_for_today"
+    }
+
+    public init(
+        usedSecsToday: Int = 0,
+        remainingSecsToday: Int? = nil,
+        blockedReason: String? = nil,
+        unlockedForToday: Bool = false
+    ) {
+        self.usedSecsToday = usedSecsToday
+        self.remainingSecsToday = remainingSecsToday
+        self.blockedReason = blockedReason
+        self.unlockedForToday = unlockedForToday
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        usedSecsToday = try c.decodeIfPresent(Int.self, forKey: .usedSecsToday) ?? 0
+        remainingSecsToday = try c.decodeIfPresent(Int.self, forKey: .remainingSecsToday)
+        blockedReason = try c.decodeIfPresent(String.self, forKey: .blockedReason)
+        unlockedForToday = try c.decodeIfPresent(Bool.self, forKey: .unlockedForToday) ?? false
+    }
+
+    public var usedMinutesToday: Int {
+        max(0, usedSecsToday) / 60
+    }
+
+    public var remainingMinutesToday: Int? {
+        guard let remainingSecsToday else { return nil }
+        return remainingSecsToday <= 0 ? 0 : (remainingSecsToday + 59) / 60
+    }
+}
+
+public struct YouTubePolicySnapshot: Codable, Hashable, Sendable {
+    public var revision: YouTubePolicyRevision
+    public var householdAllowlist: [AllowedYouTubeChannel]
+    public var room: RoomYouTubePolicy
+    public var status: YouTubePolicyStatus
+
+    enum CodingKeys: String, CodingKey {
+        case revision
+        case householdAllowlist = "household_allowlist"
+        case room
+        case status
+    }
+
+    public init(
+        revision: YouTubePolicyRevision = YouTubePolicyRevision(),
+        householdAllowlist: [AllowedYouTubeChannel] = [],
+        room: RoomYouTubePolicy = RoomYouTubePolicy(),
+        status: YouTubePolicyStatus = YouTubePolicyStatus()
+    ) {
+        self.revision = revision
+        self.householdAllowlist = householdAllowlist
+        self.room = room
+        self.status = status
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        revision = try c.decodeIfPresent(YouTubePolicyRevision.self, forKey: .revision) ?? YouTubePolicyRevision()
+        householdAllowlist = try c.decodeIfPresent([AllowedYouTubeChannel].self, forKey: .householdAllowlist) ?? []
+        room = try c.decodeIfPresent(RoomYouTubePolicy.self, forKey: .room) ?? RoomYouTubePolicy()
+        status = try c.decodeIfPresent(YouTubePolicyStatus.self, forKey: .status) ?? YouTubePolicyStatus()
+    }
+}
+
+public struct YouTubePolicyUpdate: Codable, Hashable, Sendable {
+    public var householdAllowlist: [AllowedYouTubeChannel]?
+    public var room: RoomYouTubePolicy?
+    public var unlockToday: Bool?
+    public var resetUsedToday: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case householdAllowlist = "household_allowlist"
+        case room
+        case unlockToday = "unlock_today"
+        case resetUsedToday = "reset_used_today"
+    }
+
+    public init(
+        householdAllowlist: [AllowedYouTubeChannel]? = nil,
+        room: RoomYouTubePolicy? = nil,
+        unlockToday: Bool? = nil,
+        resetUsedToday: Bool? = nil
+    ) {
+        self.householdAllowlist = householdAllowlist
+        self.room = room
+        self.unlockToday = unlockToday
+        self.resetUsedToday = resetUsedToday
+    }
+}
+
+public struct PinnedMusicItem: Codable, Identifiable, Hashable, Sendable {
+    public let id: String
+    public let title: String
+    public let artist: String
+    public let sizeBytes: UInt64
+    public let pinnedAtEpoch: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, artist
+        case sizeBytes = "size_bytes"
+        case pinnedAtEpoch = "pinned_at_epoch"
+    }
+
+    public init(
+        id: String,
+        title: String,
+        artist: String,
+        sizeBytes: UInt64,
+        pinnedAtEpoch: UInt64
+    ) {
+        self.id = id
+        self.title = title
+        self.artist = artist
+        self.sizeBytes = sizeBytes
+        self.pinnedAtEpoch = pinnedAtEpoch
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? id
+        artist = try c.decodeIfPresent(String.self, forKey: .artist) ?? ""
+        sizeBytes = try c.decodeIfPresent(UInt64.self, forKey: .sizeBytes) ?? 0
+        pinnedAtEpoch = try c.decodeIfPresent(UInt64.self, forKey: .pinnedAtEpoch) ?? 0
+    }
+
+    public var formattedSize: String {
+        if sizeBytes >= 1_048_576 {
+            return String(format: "%.1f MB", Double(sizeBytes) / 1_048_576.0)
+        }
+        let kb = max(1, (sizeBytes + 512) / 1024)
+        return "\(kb) KB"
+    }
+}
+
+public struct PinnedMusicList: Codable, Hashable, Sendable {
+    public static let defaultMaxBytes: UInt64 = 83_886_080
+
+    public let totalBytes: UInt64
+    public let maxBytes: UInt64
+    public let items: [PinnedMusicItem]
+
+    enum CodingKeys: String, CodingKey {
+        case totalBytes = "total_bytes"
+        case maxBytes = "max_bytes"
+        case items
+    }
+
+    public init(
+        totalBytes: UInt64 = 0,
+        maxBytes: UInt64 = PinnedMusicList.defaultMaxBytes,
+        items: [PinnedMusicItem] = []
+    ) {
+        self.totalBytes = totalBytes
+        self.maxBytes = maxBytes
+        self.items = items
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        totalBytes = try c.decodeIfPresent(UInt64.self, forKey: .totalBytes) ?? 0
+        maxBytes = try c.decodeIfPresent(UInt64.self, forKey: .maxBytes) ?? Self.defaultMaxBytes
+        items = try c.decodeIfPresent([PinnedMusicItem].self, forKey: .items) ?? []
+    }
+
+    public var usageFraction: Double {
+        guard maxBytes > 0 else { return 0 }
+        return min(1.0, Double(totalBytes) / Double(maxBytes))
+    }
+
+    public var usedMegabytes: Double {
+        Double(totalBytes) / 1_048_576.0
+    }
+
+    public var maxMegabytes: Double {
+        Double(maxBytes) / 1_048_576.0
+    }
+
+    public var formattedUsageSummary: String {
+        String(format: "%.1f / %.0f MB", usedMegabytes, maxMegabytes)
+    }
+}

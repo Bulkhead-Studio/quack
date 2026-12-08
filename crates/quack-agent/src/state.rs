@@ -684,7 +684,7 @@ pub struct DeviceSettings {
     /// Opt-in auto soft-sleep (`backlight = 0`) when the room is dark or empty.
     #[serde(default)]
     pub presence_dark_sleep: bool,
-    /// Close hand-wave gestures to snooze ringing timers or pause active media.
+    /// Close hand-wave gestures to snooze ringing timers and alarms.
     #[serde(default = "default_true")]
     pub presence_wave_gestures: bool,
     /// Opt-in pulsed FMCW ultrasonic approach sensing (off by default for pet safety).

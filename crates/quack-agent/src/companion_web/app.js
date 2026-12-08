@@ -13,6 +13,8 @@
     paired: false,
     snapshot: null,
     backupStatus: null,
+    youtubePolicy: null,
+    pinnedMusic: null,
     voiceMemoryBusy: false,
     voiceEraseAction: null,
     voiceMemoryTimer: null,
@@ -469,7 +471,7 @@
   function renderState(data) {
     state.snapshot = data;
     const owner = isOwnerDevice();
-    for (const id of ["auth-providers-card", "backup-card", "link-invite-section", "form-link-join", "link-shared-albums-section", "btn-voice-memory-erase"]) {
+    for (const id of ["auth-providers-card", "youtube-policy-card", "backup-card", "link-invite-section", "form-link-join", "link-shared-albums-section", "btn-voice-memory-erase"]) {
       const el = $(id);
       if (el) el.classList.toggle("hidden", !owner);
     }
@@ -2367,10 +2369,18 @@
       const summary = res.summary || {};
       const count = summary.restored_files ?? 0;
       const restartNote = summary.restart_recommended ? " Restart unit service to apply restored config." : "";
+      const downgradeNote = res.policy_downgrade_warning
+        ? " Warning: restored backup relaxed Kids Mode or widened the channel allowlist — review YouTube & Kids Mode settings."
+        : "";
       resultEl.classList.remove("muted");
       resultEl.classList.add("success-text");
-      resultEl.textContent = "Restored " + count + " files." + restartNote;
-      showToast("Backup restored (" + count + " files)", "ok");
+      resultEl.textContent = "Restored " + count + " files." + restartNote + downgradeNote;
+      showToast(
+        res.policy_downgrade_warning
+          ? "Backup restored — review Kids Mode settings"
+          : "Backup restored (" + count + " files)",
+        "ok"
+      );
       await loadAppState();
     } catch (err) {
       resultEl.classList.remove("muted");
@@ -2380,6 +2390,276 @@
     } finally {
       setButtonLoading(btn, false);
     }
+  }
+
+  function formatMb(bytes) {
+    return (Math.max(0, Number(bytes) || 0) / (1024 * 1024)).toFixed(1);
+  }
+
+  function readYouTubeRoomFromForm() {
+    const clamp = (val, min, max, fallback) => {
+      const n = Number.parseInt(String(val), 10);
+      if (!Number.isFinite(n)) return fallback;
+      return Math.min(max, Math.max(min, n));
+    };
+    return {
+      calm_browse: Boolean($("yt-calm-browse").checked),
+      kids_mode_enabled: Boolean($("yt-kids-mode").checked),
+      daily_limit_mins: clamp($("yt-daily-limit").value, 0, 600, 30),
+      bedtime_start_hour: clamp($("yt-bedtime-start").value, 0, 23, 20),
+      bedtime_end_hour: clamp($("yt-bedtime-end").value, 0, 23, 7),
+      count_audio_only_towards_limit: Boolean($("yt-count-audio-only").checked),
+      allow_music_during_bedtime: Boolean($("yt-allow-music-bedtime").checked),
+      block_external_receivers_in_kids_mode: Boolean($("yt-block-external").checked),
+    };
+  }
+
+  function renderYouTubePolicy(snap) {
+    state.youtubePolicy = snap || null;
+    const badge = $("yt-policy-badge");
+    const statusLine = $("yt-policy-status-line");
+    const unlockBtn = $("btn-yt-unlock-today");
+    if (!badge || !statusLine) return;
+    if (!snap) {
+      badge.textContent = "Unavailable";
+      badge.className = "pill";
+      statusLine.textContent = "YouTube policy unavailable.";
+      return;
+    }
+
+    const room = snap.room || {};
+    const status = snap.status || {};
+    const allowlist = Array.isArray(snap.household_allowlist) ? snap.household_allowlist : [];
+
+    $("yt-calm-browse").checked = Boolean(room.calm_browse);
+    $("yt-kids-mode").checked = Boolean(room.kids_mode_enabled);
+    $("yt-block-external").checked = room.block_external_receivers_in_kids_mode !== false;
+    $("yt-count-audio-only").checked = Boolean(room.count_audio_only_towards_limit);
+    $("yt-allow-music-bedtime").checked = Boolean(room.allow_music_during_bedtime);
+    $("yt-daily-limit").value = String(room.daily_limit_mins ?? 30);
+    $("yt-bedtime-start").value = String(room.bedtime_start_hour ?? 20);
+    $("yt-bedtime-end").value = String(room.bedtime_end_hour ?? 7);
+
+    const usedMins = Math.floor((status.used_secs_today ?? 0) / 60);
+    const remSecs = status.remaining_secs_today;
+    const remMins = typeof remSecs === "number" ? Math.ceil(Math.max(0, remSecs) / 60) : null;
+
+    if (!room.kids_mode_enabled) {
+      badge.textContent = room.calm_browse === false ? "Standard" : "Calm Browse";
+      badge.className = "pill";
+      statusLine.textContent = "Kids Mode is off · " + usedMins + " min watched today";
+    } else if (status.unlocked_for_today) {
+      badge.textContent = "Unlocked Today";
+      badge.className = "pill pill-sage";
+      statusLine.textContent = "Unlocked for today by Owner · " + usedMins + " min watched";
+    } else if (status.blocked_reason) {
+      badge.textContent = "Paused";
+      badge.className = "pill pill-warn";
+      statusLine.textContent = "Blocked (" + String(status.blocked_reason).replace(/_/g, " ") + ") · " + usedMins + " min used today";
+    } else {
+      badge.textContent = "Kids Mode";
+      badge.className = "pill pill-accent";
+      statusLine.textContent = remMins !== null
+        ? (remMins + " min remaining today · " + usedMins + " min used")
+        : ("Kids Mode active · " + usedMins + " min used today");
+    }
+
+    if (unlockBtn) {
+      unlockBtn.textContent = status.unlocked_for_today ? "Re-Lock Kids Mode" : "Unlock Today";
+    }
+
+    const countEl = $("yt-allowlist-count");
+    if (countEl) {
+      countEl.textContent = allowlist.length === 1 ? "1 channel" : (allowlist.length + " channels");
+    }
+    const listRoot = $("yt-allowlist-list");
+    if (!listRoot) return;
+    listRoot.replaceChildren();
+    if (!allowlist.length) {
+      const empty = document.createElement("p");
+      empty.className = "muted small m-0";
+      empty.textContent = "No allowlisted channels yet. Add curated UC… channels for Kids Mode.";
+      listRoot.appendChild(empty);
+      return;
+    }
+    for (const ch of allowlist) {
+      const item = document.createElement("div");
+      item.className = "list-item";
+
+      const left = document.createElement("div");
+      const title = document.createElement("div");
+      title.textContent = ch.name || ch.channel_id;
+      const sub = document.createElement("div");
+      sub.className = "muted small";
+      sub.textContent = ch.channel_id || "";
+      left.appendChild(title);
+      left.appendChild(sub);
+
+      const rmBtn = document.createElement("button");
+      rmBtn.type = "button";
+      rmBtn.className = "btn btn-danger btn-sm";
+      rmBtn.textContent = "Remove";
+      rmBtn.addEventListener("click", () => removeYouTubeAllowlistChannel(ch.channel_id, rmBtn));
+
+      item.appendChild(left);
+      item.appendChild(rmBtn);
+      listRoot.appendChild(item);
+    }
+  }
+
+  async function loadYouTubePolicy() {
+    if (!isOwnerDevice()) return;
+    try {
+      const snap = await apiFetch("/api/youtube/policy");
+      renderYouTubePolicy(snap);
+    } catch (_) {
+      renderYouTubePolicy(null);
+    }
+  }
+
+  async function updateYouTubePolicy(payload, triggerBtn, okMsg) {
+    return runAction(triggerBtn, async () => {
+      const snap = await apiFetch("/api/youtube/policy", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      renderYouTubePolicy(snap);
+      if (okMsg) showToast(okMsg, "ok");
+      return snap;
+    }, { errorPrefix: "YouTube policy update failed" });
+  }
+
+  async function saveYouTubeRoomPolicy(triggerBtn, okMsg) {
+    const res = await updateYouTubePolicy(
+      { room: readYouTubeRoomFromForm() },
+      triggerBtn,
+      okMsg || "YouTube room policy saved"
+    );
+    if (!res && state.youtubePolicy) {
+      renderYouTubePolicy(state.youtubePolicy);
+    }
+  }
+
+  async function addYouTubeAllowlistChannel(e) {
+    e.preventDefault();
+    const idInput = $("yt-channel-id");
+    const nameInput = $("yt-channel-name");
+    const channelId = (idInput.value || "").trim();
+    const name = (nameInput.value || "").trim();
+    if (!/^[A-Za-z0-9_-]{8,40}$/.test(channelId)) {
+      showToast("Channel ID must be 8–40 letters, digits, _ or - (e.g. UC…)", "error");
+      return;
+    }
+    if (!name) {
+      showToast("Enter a friendly channel name", "error");
+      return;
+    }
+    const existing = (state.youtubePolicy && Array.isArray(state.youtubePolicy.household_allowlist))
+      ? state.youtubePolicy.household_allowlist.slice()
+      : [];
+    const next = existing.filter((c) => c.channel_id !== channelId);
+    next.push({ channel_id: channelId, name });
+    const updated = await updateYouTubePolicy(
+      { household_allowlist: next },
+      $("btn-yt-allowlist-add"),
+      "Added channel to household allowlist"
+    );
+    if (updated) {
+      idInput.value = "";
+      nameInput.value = "";
+    }
+  }
+
+  async function removeYouTubeAllowlistChannel(channelId, btn) {
+    const existing = (state.youtubePolicy && Array.isArray(state.youtubePolicy.household_allowlist))
+      ? state.youtubePolicy.household_allowlist
+      : [];
+    const next = existing.filter((c) => c.channel_id !== channelId);
+    await updateYouTubePolicy(
+      { household_allowlist: next },
+      btn,
+      "Removed channel from allowlist"
+    );
+  }
+
+  function renderPinnedMusic(data) {
+    state.pinnedMusic = data || null;
+    const usageEl = $("pinned-music-usage");
+    const barEl = $("pinned-music-bar");
+    const progEl = $("pinned-music-progress");
+    const listRoot = $("pinned-music-list");
+    if (!listRoot) return;
+
+    const total = (data && Number(data.total_bytes)) || 0;
+    const maxBytes = (data && Number(data.max_bytes)) || (80 * 1024 * 1024);
+    const items = (data && Array.isArray(data.items)) ? data.items : [];
+    const pct = maxBytes > 0 ? Math.min(100, Math.round((total / maxBytes) * 100)) : 0;
+
+    if (usageEl) {
+      usageEl.textContent = formatMb(total) + " / " + Math.round(maxBytes / (1024 * 1024)) + " MB";
+    }
+    if (barEl) {
+      barEl.style.width = pct + "%";
+    }
+    if (progEl) {
+      progEl.setAttribute("aria-valuenow", String(pct));
+    }
+
+    listRoot.replaceChildren();
+    if (!items.length) {
+      const empty = document.createElement("p");
+      empty.className = "muted small m-0";
+      empty.textContent = "No pinned morning favorites yet.";
+      listRoot.appendChild(empty);
+      return;
+    }
+    for (const entry of items) {
+      const row = document.createElement("div");
+      row.className = "list-item";
+
+      const left = document.createElement("div");
+      const title = document.createElement("div");
+      title.textContent = entry.title || entry.id;
+      const metaParts = [];
+      if (entry.artist) metaParts.push(entry.artist);
+      if (typeof entry.size_bytes === "number") metaParts.push(formatBytes(entry.size_bytes));
+      const sub = document.createElement("div");
+      sub.className = "muted small";
+      sub.textContent = metaParts.join(" · ");
+      left.appendChild(title);
+      left.appendChild(sub);
+
+      const unpinBtn = document.createElement("button");
+      unpinBtn.type = "button";
+      unpinBtn.className = "btn btn-danger btn-sm";
+      unpinBtn.textContent = "Unpin";
+      unpinBtn.addEventListener("click", () => unpinMorningFavorite(entry.id, unpinBtn));
+
+      row.appendChild(left);
+      row.appendChild(unpinBtn);
+      listRoot.appendChild(row);
+    }
+  }
+
+  async function loadPinnedMusic() {
+    if (!isOwnerDevice()) return;
+    try {
+      const data = await apiFetch("/api/music/pinned");
+      renderPinnedMusic(data);
+    } catch (_) {
+      renderPinnedMusic(null);
+    }
+  }
+
+  async function unpinMorningFavorite(id, btn) {
+    await runAction(btn, async () => {
+      await apiFetch("/api/music/pinned?id=" + encodeURIComponent(id), {
+        method: "DELETE",
+      });
+      await loadPinnedMusic();
+      showToast("Unpinned favorite", "ok");
+    }, { errorPrefix: "Unpin failed" });
   }
 
   async function loadAppState(triggerBtn) {
@@ -2407,6 +2687,8 @@
         prefetchPhoneThumbnails((data.screensaver && data.screensaver.albums) || []);
       }
       loadBackupStatus();
+      loadYouTubePolicy();
+      loadPinnedMusic();
     } catch (err) {
       if (err.status !== 401) {
         showToast("Sync error: " + err.message, "error");
@@ -2443,6 +2725,8 @@
       searchSounds();
     } else if (name === "settings") {
       loadBackupStatus();
+      loadYouTubePolicy();
+      loadPinnedMusic();
       if (scrollToFamily) {
         const fam = $("family-section");
         if (fam && typeof fam.scrollIntoView === "function") {
@@ -2898,6 +3182,47 @@
     $("btn-voice-memory-confirm").addEventListener("click", () => {
       if (state.voiceEraseAction) changeVoiceMemory(state.voiceEraseAction);
     });
+
+    // YouTube & Kids Mode (Owner-only)
+    for (const id of [
+      "yt-calm-browse",
+      "yt-kids-mode",
+      "yt-block-external",
+      "yt-count-audio-only",
+      "yt-allow-music-bedtime",
+    ]) {
+      const toggle = $(id);
+      if (toggle) {
+        toggle.addEventListener("change", () => saveYouTubeRoomPolicy(null, "YouTube policy updated"));
+      }
+    }
+    const ytSaveBtn = $("btn-yt-policy-save");
+    if (ytSaveBtn) {
+      ytSaveBtn.addEventListener("click", () => saveYouTubeRoomPolicy(ytSaveBtn, "YouTube room schedule saved"));
+    }
+    const ytUnlockBtn = $("btn-yt-unlock-today");
+    if (ytUnlockBtn) {
+      ytUnlockBtn.addEventListener("click", () => {
+        const alreadyUnlocked = Boolean(
+          state.youtubePolicy && state.youtubePolicy.status && state.youtubePolicy.status.unlocked_for_today
+        );
+        updateYouTubePolicy(
+          { unlock_today: !alreadyUnlocked },
+          ytUnlockBtn,
+          alreadyUnlocked ? "Kids Mode re-locked" : "Kids Mode unlocked for today"
+        );
+      });
+    }
+    const ytResetBtn = $("btn-yt-reset-today");
+    if (ytResetBtn) {
+      ytResetBtn.addEventListener("click", () => {
+        updateYouTubePolicy({ reset_used_today: true }, ytResetBtn, "Reset today's watch timer");
+      });
+    }
+    const ytAllowForm = $("form-yt-allowlist-add");
+    if (ytAllowForm) {
+      ytAllowForm.addEventListener("submit", addYouTubeAllowlistChannel);
+    }
 
     // Backup & Restore
     $("btn-backup-download").addEventListener("click", downloadBackupNow);

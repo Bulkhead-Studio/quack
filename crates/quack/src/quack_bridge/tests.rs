@@ -4322,6 +4322,29 @@ mod wave2_bridge_tests {
             "provider:apple_plugin"
         );
 
+        // Linked Spotify Web API account exposes controllable provider target (enabling seek);
+        // unlinked Spotify Connect receiver stays read-only (control_target == "").
+        controller.runtime.ctx.music.ingest_receiver_state(
+            "spotify",
+            MusicProviderKind::Spotify,
+            "Spotify",
+            "Linked Spotify Song",
+            "Daft Punk",
+            None,
+            None,
+            true,
+            0,
+            Some(210_000),
+            0,
+            ClockConfidence::Exact,
+            Some("Alex"),
+        );
+        driver.poll(&prepared.screen, crate::core::Phase::Home);
+        assert_eq!(
+            prepared.screen.get_music_control_target().as_str(),
+            "provider:spotify"
+        );
+
         // 4. Local Spotify Connect starting stops Sounds, YouTube, and sends AirPlay Stop.
         let mut ap2 = crate::airplay::NowPlaying::default();
         ap2.source = "Tablet".into();
@@ -4447,6 +4470,7 @@ mod wave2_bridge_tests {
                     video_id: video_id.to_string(),
                     title: "Gated Duck".into(),
                     channel: "Quack".into(),
+                    channel_id: None,
                     duration_secs: 60,
                     thumb_url: format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"),
                 }))
@@ -7372,6 +7396,7 @@ mod wave2_bridge_tests {
                     provider_kind: self.kind(),
                     title: format!("Title {query}"),
                     artist: "Quack".into(),
+                    channel_id: None,
                     album: None,
                     duration_ms: Some(120_000),
                     cover_url: None,
@@ -7754,6 +7779,7 @@ mod wave2_bridge_tests {
                     provider_kind: self.kind(),
                     title: format!("Title {query}"),
                     artist: "Quack".into(),
+                    channel_id: None,
                     album: None,
                     duration_ms: Some(120_000),
                     cover_url: None,
@@ -8080,6 +8106,7 @@ mod wave2_bridge_tests {
                     provider_kind: self.kind(),
                     title: format!("Song {query}"),
                     artist: "Quack".into(),
+                    channel_id: None,
                     album: None,
                     duration_ms: Some(180_000),
                     cover_url: None,
@@ -8387,6 +8414,7 @@ mod wave2_bridge_tests {
                     provider_kind: self.kind(),
                     title: format!("Title {query}"),
                     artist: "Quack".into(),
+                    channel_id: None,
                     album: None,
                     duration_ms: Some(120_000),
                     cover_url: None,
@@ -8770,6 +8798,7 @@ mod wave2_bridge_tests {
                     provider_kind: self.kind(),
                     title: format!("Title {query}"),
                     artist: "Quack".into(),
+                    channel_id: None,
                     album: None,
                     duration_ms: Some(120_000),
                     cover_url: None,
@@ -9499,6 +9528,7 @@ mod wave2_bridge_tests {
                     provider_kind: self.kind(),
                     title: format!("Title {query}"),
                     artist: "Quack".into(),
+                    channel_id: None,
                     album: None,
                     duration_ms: Some(120_000),
                     cover_url: None,
@@ -10287,6 +10317,7 @@ mod wave2_bridge_tests {
                     provider_kind: self.kind(),
                     title: "YT Music Track".into(),
                     artist: "Artist".into(),
+                    channel_id: None,
                     album: None,
                     duration_ms: Some(180_000),
                     cover_url: None,

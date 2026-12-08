@@ -919,6 +919,12 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn on_youtube_play_up_next(&self, f: impl Fn() + 'static);
     fn on_youtube_cancel_autoplay(&self, f: impl Fn() + 'static);
     fn on_youtube_back_to_browse(&self, f: impl Fn() + 'static);
+    fn set_youtube_audio_only(&self, _audio_only: bool) {}
+    fn set_youtube_captions(&self, _enabled: bool, _text: &str) {}
+    fn set_youtube_scrubber_markers(&self, _chapter_ratios: &[f32], _sponsor_bands: &[(f32, f32)]) {}
+    fn set_youtube_kids_blocked(&self, _blocked: bool, _reason: &str) {}
+    fn on_youtube_toggle_audio_only(&self, _f: impl Fn() + 'static) {}
+    fn on_youtube_toggle_captions(&self, _f: impl Fn() + 'static) {}
     fn set_airplay_meta(&self, device_name: &str, hls_enabled: bool);
     fn set_airplay_extended(
         &self,
@@ -935,6 +941,8 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn set_music_lyrics_open(&self, open: bool);
     fn get_music_lyrics_open(&self) -> bool;
     fn set_music_lyrics(&self, prev: &str, current: &str, next: &str, next2: &str);
+    fn set_music_lyrics_plain(&self, _is_plain: bool, _plain_text: &str) {}
+    fn set_music_lyrics_available(&self, _available: bool) {}
     fn set_quack_settings(&self, v: &QuackSettingsView);
     fn on_quack_clock_face_changed(&self, f: impl Fn(String) + 'static);
     fn on_quack_speech_pace_changed(&self, f: impl Fn(String) + 'static);
@@ -1384,6 +1392,13 @@ macro_rules! impl_screen {
                     obj.insert("youtube_category".into(), serde_json::json!(self.get_youtube_category().as_str()));
                     obj.insert("youtube_hud_shown".into(), serde_json::json!(self.get_qa_youtube_hud_shown()));
                     obj.insert("youtube_seek_flash".into(), serde_json::json!(self.get_qa_youtube_seek_flash()));
+                    obj.insert("youtube_audio_only".into(), serde_json::json!(self.get_youtube_audio_only()));
+                    obj.insert("youtube_captions_enabled".into(), serde_json::json!(self.get_youtube_captions_enabled()));
+                    obj.insert("youtube_caption_text".into(), serde_json::json!(self.get_youtube_caption_text().as_str()));
+                    obj.insert("youtube_chapter_count".into(), serde_json::json!(self.get_youtube_chapter_ratios().row_count()));
+                    obj.insert("youtube_sponsor_band_count".into(), serde_json::json!(self.get_youtube_sponsor_bands().row_count()));
+                    obj.insert("youtube_kids_blocked".into(), serde_json::json!(self.get_youtube_kids_blocked()));
+                    obj.insert("youtube_kids_block_reason".into(), serde_json::json!(self.get_youtube_kids_block_reason().as_str()));
                     obj.insert("speaker_volume_percent".into(), serde_json::json!(self.get_volume_hud_percent()));
                     obj.insert("speaker_muted".into(), serde_json::json!(self.get_volume_hud_muted()));
                     obj.insert("orientation_mode".into(), serde_json::json!(self.get_orientation_mode().as_str()));
@@ -1402,6 +1417,8 @@ macro_rules! impl_screen {
                     obj.insert("music_paused".into(), serde_json::json!(self.get_music_paused()));
                     obj.insert("music_lyrics_open".into(), serde_json::json!(self.get_music_lyrics_open()));
                     obj.insert("music_lyric_current".into(), serde_json::json!(self.get_music_lyric_current().as_str()));
+                    obj.insert("music_lyrics_is_plain".into(), serde_json::json!(self.get_music_lyrics_is_plain()));
+                    obj.insert("music_lyrics_available".into(), serde_json::json!(self.get_music_lyrics_available()));
                     obj.insert("now_playing_mini_pill_visible".into(), serde_json::json!(self.get_qa_now_playing_mini_pill_visible()));
                     obj.insert("now_playing_mini_pill_text".into(), serde_json::json!(self.get_qa_now_playing_mini_pill_text().as_str()));
                     obj.insert("timer_count".into(), serde_json::json!(
@@ -3148,6 +3165,76 @@ macro_rules! impl_screen {
             fn on_youtube_stop(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_youtube_stop(self, f)
             }
+            fn set_youtube_audio_only(&self, audio_only: bool) {
+                $m::CompanionWindow::set_youtube_audio_only(self, audio_only);
+            }
+            fn set_youtube_kids_blocked(&self, blocked: bool, reason: &str) {
+                if $m::CompanionWindow::get_youtube_kids_blocked(self) != blocked {
+                    $m::CompanionWindow::set_youtube_kids_blocked(self, blocked);
+                }
+                if $m::CompanionWindow::get_youtube_kids_block_reason(self).as_str() != reason {
+                    $m::CompanionWindow::set_youtube_kids_block_reason(self, reason.into());
+                }
+            }
+            fn set_youtube_captions(&self, enabled: bool, text: &str) {
+                if $m::CompanionWindow::get_youtube_captions_enabled(self) != enabled {
+                    $m::CompanionWindow::set_youtube_captions_enabled(self, enabled);
+                }
+                let formatted = format_thread_text(text);
+                if $m::CompanionWindow::get_youtube_caption_text(self).as_str() != formatted.as_str() {
+                    $m::CompanionWindow::set_youtube_caption_text(self, formatted.into());
+                }
+            }
+            fn set_youtube_scrubber_markers(
+                &self,
+                chapter_ratios: &[f32],
+                sponsor_bands: &[(f32, f32)],
+            ) {
+                let ratios: Vec<f32> = chapter_ratios
+                    .iter()
+                    .copied()
+                    .filter(|r| r.is_finite())
+                    .map(|r| r.clamp(0.0, 1.0))
+                    .collect();
+                let cur_ratios = $m::CompanionWindow::get_youtube_chapter_ratios(self);
+                let ratios_same = cur_ratios.row_count() == ratios.len()
+                    && cur_ratios
+                        .iter()
+                        .zip(&ratios)
+                        .all(|(a, b)| (a - b).abs() < 1e-5);
+                if !ratios_same {
+                    $m::CompanionWindow::set_youtube_chapter_ratios(self, model!(ratios));
+                }
+
+                let bands: Vec<$m::ScrubberBand> = sponsor_bands
+                    .iter()
+                    .copied()
+                    .filter(|(s, e)| s.is_finite() && e.is_finite())
+                    .map(|(s, e)| {
+                        let start = s.clamp(0.0, 1.0);
+                        let end = e.clamp(start, 1.0);
+                        $m::ScrubberBand { start, end }
+                    })
+                    .filter(|b| b.end > b.start)
+                    .collect();
+                let cur_bands = $m::CompanionWindow::get_youtube_sponsor_bands(self);
+                let bands_same = cur_bands.row_count() == bands.len()
+                    && cur_bands
+                        .iter()
+                        .zip(&bands)
+                        .all(|(a, b)| {
+                            (a.start - b.start).abs() < 1e-5 && (a.end - b.end).abs() < 1e-5
+                        });
+                if !bands_same {
+                    $m::CompanionWindow::set_youtube_sponsor_bands(self, model!(bands));
+                }
+            }
+            fn on_youtube_toggle_audio_only(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_youtube_toggle_audio_only(self, f)
+            }
+            fn on_youtube_toggle_captions(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_youtube_toggle_captions(self, f)
+            }
             fn set_airplay_meta(&self, device_name: &str, hls_enabled: bool) {
                 $m::CompanionWindow::set_airplay_device_name(self, device_name.into());
                 $m::CompanionWindow::set_airplay_hls_enabled(self, hls_enabled);
@@ -3193,6 +3280,13 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_music_lyric_current(self, current.into());
                 $m::CompanionWindow::set_music_lyric_next(self, next.into());
                 $m::CompanionWindow::set_music_lyric_next2(self, next2.into());
+            }
+            fn set_music_lyrics_plain(&self, is_plain: bool, plain_text: &str) {
+                $m::CompanionWindow::set_music_lyrics_is_plain(self, is_plain);
+                $m::CompanionWindow::set_music_plain_lyrics(self, plain_text.into());
+            }
+            fn set_music_lyrics_available(&self, available: bool) {
+                $m::CompanionWindow::set_music_lyrics_available(self, available);
             }
             fn set_quack_settings(&self, v: &QuackSettingsView) {
                 $m::CompanionWindow::set_clock_face(self, v.clock_face.as_str().into());
@@ -4202,5 +4296,76 @@ mod tests {
         assert_eq!(screen.get_chat_open_session_id().as_str(), "");
         assert_eq!(screen.get_chat_open_session_title().as_str(), "");
         assert_eq!(screen.get_chat_open_session_meta().as_str(), "");
+    }
+
+    #[test]
+    fn youtube_audio_only_captions_and_scrubber_markers_sync_cleanly() {
+        let prepared = renderer::prepare_fb(
+            renderer::Kind::Headless,
+            std::path::Path::new(""),
+            0,
+        )
+        .unwrap();
+        let screen = &prepared.screen;
+
+        Screen::set_youtube_audio_only(screen, true);
+        assert!(screen.get_youtube_audio_only());
+
+        Screen::set_youtube_kids_blocked(screen, true, "daily_limit");
+        assert!(screen.get_youtube_kids_blocked());
+        assert_eq!(screen.get_youtube_kids_block_reason().as_str(), "daily_limit");
+
+        Screen::set_youtube_captions(screen, true, "שלום YouTube");
+        assert!(screen.get_youtube_captions_enabled());
+        assert_eq!(
+            screen.get_youtube_caption_text().as_str(),
+            "\u{2067}שלום YouTube\u{2069}"
+        );
+
+        Screen::set_youtube_scrubber_markers(
+            screen,
+            &[0.25, 1.5, f32::NAN],
+            &[(0.1, 0.2), (0.8, 0.7), (f32::NAN, 0.5)],
+        );
+        let ratios = screen.get_youtube_chapter_ratios();
+        assert_eq!(ratios.row_count(), 2);
+        assert!((ratios.row_data(0).unwrap() - 0.25).abs() < 1e-5);
+        assert!((ratios.row_data(1).unwrap() - 1.0).abs() < 1e-5);
+
+        let bands = screen.get_youtube_sponsor_bands();
+        assert_eq!(bands.row_count(), 1);
+        assert!((bands.row_data(0).unwrap().start - 0.1).abs() < 1e-5);
+        assert!((bands.row_data(0).unwrap().end - 0.2).abs() < 1e-5);
+
+        // Identical markers keep existing VecModels mounted without redundant redraw churn.
+        Screen::set_youtube_scrubber_markers(screen, &[0.25, 1.0], &[(0.1, 0.2)]);
+        assert!(ratios == screen.get_youtube_chapter_ratios());
+        assert!(bands == screen.get_youtube_sponsor_bands());
+
+        let audio_toggles = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let audio_toggles_cb = audio_toggles.clone();
+        Screen::on_youtube_toggle_audio_only(screen, move || {
+            audio_toggles_cb.set(audio_toggles_cb.get() + 1);
+        });
+        let caption_toggles = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let caption_toggles_cb = caption_toggles.clone();
+        Screen::on_youtube_toggle_captions(screen, move || {
+            caption_toggles_cb.set(caption_toggles_cb.get() + 1);
+        });
+        screen.invoke_youtube_toggle_audio_only();
+        screen.invoke_youtube_toggle_captions();
+        assert_eq!(audio_toggles.get(), 1);
+        assert_eq!(caption_toggles.get(), 1);
+
+        #[cfg(feature = "qa")]
+        {
+            let snap = Screen::qa_snapshot(screen);
+            assert_eq!(snap["youtube_audio_only"], serde_json::json!(true));
+            assert_eq!(snap["youtube_kids_blocked"], serde_json::json!(true));
+            assert_eq!(snap["youtube_kids_block_reason"], serde_json::json!("daily_limit"));
+            assert_eq!(snap["youtube_captions_enabled"], serde_json::json!(true));
+            assert_eq!(snap["youtube_chapter_count"], serde_json::json!(2));
+            assert_eq!(snap["youtube_sponsor_band_count"], serde_json::json!(1));
+        }
     }
 }
