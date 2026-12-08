@@ -637,47 +637,18 @@ def _run_quackctl(
         if use_container:
             assert rt is not None
             run_cmd = [
-                rt,
+                str(REPO_ROOT / "tools" / "quack-cargo.sh"),
+                "cargo",
                 "run",
-                "--rm",
-                "--platform",
-                "linux/arm64",
-                "-v",
-                f"{REPO_ROOT}:/work:ro",
-                "-w",
-                "/work",
+                "--locked",
+                "--quiet",
+                "-p",
+                "quack-agent",
+                "--bin",
+                "quackctl",
+                "--",
+                *quackctl_args,
             ]
-            if rt == "container":
-                _ensure_apple_volumes()
-                run_cmd.extend(
-                    [
-                        "-c",
-                        "4",
-                        "-m",
-                        "2G",
-                        "-v",
-                        f"{os.environ.get('QUACK_TARGET_VOL') or 'quack-target'}:/target:ro",
-                        "-v",
-                        f"{os.environ.get('QUACK_WEBRTC_VOL') or 'quack-webrtc'}:/webrtc-cache:ro",
-                    ]
-                )
-            else:
-                target_cache = Path(
-                    os.environ.get("QUACK_TARGET_CACHE") or (Path.home() / ".cache" / "quack-target")
-                )
-                webrtc_cache = Path(
-                    os.environ.get("QUACK_WEBRTC_CACHE")
-                    or (Path.home() / ".cache" / "quack-webrtc-aarch64")
-                )
-                run_cmd.extend(["-v", f"{target_cache}:/target:ro"])
-                if webrtc_cache.is_dir():
-                    run_cmd.extend(["-v", f"{webrtc_cache}:/webrtc-cache:ro"])
-            inner = (
-                "QBIN=/target/release-canary/quackctl; "
-                '[ -x "$QBIN" ] || QBIN=/target/release/quackctl; '
-                f'LD_LIBRARY_PATH=/webrtc-cache/prefix/lib "$QBIN" {args_shell}'
-            )
-            run_cmd.extend([builder_image, "bash", "-c", inner])
             res = subprocess.run(
                 run_cmd,
                 cwd=REPO_ROOT,
@@ -685,7 +656,10 @@ def _run_quackctl(
                 text=True,
                 check=False,
             )
-            repro_cmd = f"./tools/quack-cargo.sh exec '/target/release-canary/quackctl {args_shell}'"
+            repro_cmd = (
+                f"./tools/quack-cargo.sh cargo run --locked --quiet "
+                f"-p quack-agent --bin quackctl -- {args_shell}"
+            )
         else:
             assert quackctl is not None
             res = subprocess.run(
