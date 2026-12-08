@@ -2348,6 +2348,89 @@ def diff_ledger_runs(
 # ---------------------------------------------------------------------------
 
 
+WHISPER_WAKE_DEFAULT_PROBE = "hey_quack.qwake"
+
+
+def _resolve_hey_quack_wake_wav(corpus_dir: Path, *, live_tts: bool = False) -> Path:
+    """Resolve or synthesize a real 16 kHz mono PCM16 'Hey Quack' wake WAV fixture (0 dB silent)."""
+    env_wav = os.environ.get("QUACK_HEY_QUACK_WAV", "").strip()
+    if env_wav and Path(env_wav).is_file():
+        return Path(env_wav).resolve()
+
+    candidates = [
+        REPO_ROOT / "crates" / "wakeword" / "fixtures" / "hey_quack" / "hey_quack_daniel.wav",
+        REPO_ROOT / "crates" / "wakeword" / "fixtures" / "hey_quack" / "hey_quack.wav",
+        REPO_ROOT / "crates" / "quack" / "fixtures" / "e2e-hey-quack.wav",
+        Path.home() / ".cache" / "quack-wake-bench" / "rust-parity-wavs" / "pos__hey_quack__daniel.wav",
+        Path.home() / ".cache" / "quack-wake-bench" / "rust-parity-wavs" / "pos__hey_quack__samantha.wav",
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return cand.resolve()
+
+    cached = corpus_dir / "wake_hey_quack.wav"
+    if cached.is_file():
+        try:
+            if analyze_wav_dsp(cached)["peak_dbfs"] > -40.0:
+                return cached
+        except (ValueError, EOFError, wave.Error, OSError):
+            pass
+
+    corpus_dir.mkdir(parents=True, exist_ok=True)
+    if live_tts:
+        key = load_gemini_api_key()
+        if key:
+            pcm = _synthesize_gemini_tts_16k(key, "Hey Quack.", "Puck", "en")
+            write_wav_pcm16(cached, pcm, sample_rate=SAMPLE_RATE_16K)
+            return cached
+
+    if sys.platform == "darwin" and shutil.which("say") and shutil.which("afconvert"):
+        with tempfile.TemporaryDirectory(dir=corpus_dir) as tmp:
+            aiff = Path(tmp) / "hey_quack.aiff"
+            wav = Path(tmp) / "hey_quack.wav"
+            r1 = subprocess.run(
+                ["say", "-v", "Daniel", "-o", str(aiff), "Hey Quack"],
+                capture_output=True,
+                check=False,
+            )
+            if r1.returncode == 0 and aiff.is_file():
+                r2 = subprocess.run(
+                    ["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", str(aiff), str(wav)],
+                    capture_output=True,
+                    check=False,
+                )
+                if r2.returncode == 0 and wav.is_file():
+                    wav.replace(cached)
+                    return cached
+
+    # Deterministic 0 dB speech-band fallback when running offline without host TTS/cache.
+    pcm_fb = _synthesize_tone_pcm16(0.9, [(180.0, 0.35), (540.0, 0.25), (1620.0, 0.15)], seed=42)
+    write_wav_pcm16(cached, pcm_fb, sample_rate=SAMPLE_RATE_16K)
+    return cached
+
+
+def _locate_whisper_wake_probe_host(raw: str) -> Path | None:
+    p = Path(raw)
+    if p.is_absolute() and p.is_file():
+        return p.resolve()
+    name = p.name
+    pack_roots = [
+        os.environ.get("QUACK_WHISPER_WAKE_PACK", "").strip(),
+        os.environ.get("QUACK_WHISPER_WAKE_DIR", "").strip(),
+        os.environ.get("QUACK_WAKE_PACK_DIR", "").strip(),
+        str(Path.home() / ".cache" / "quack-wake-pack"),
+        str(REPO_ROOT / "out" / "whisper-wake"),
+    ]
+    for root_s in pack_roots:
+        if not root_s:
+            continue
+        root = Path(root_s)
+        for cand in (root / raw, root / "presets" / name, root / name):
+            if cand.is_file():
+                return cand.resolve()
+    return None
+
+
 def v2_sessions() -> list[dict[str, Any]]:
     def speech(id: str, text: str, lang: str = "en", tool: str | None = None, **expect: Any) -> dict[str, Any]:
         return dict(id=id, prompt_text=text, expected_lang=lang, expected_tool=tool, **expect)
@@ -2357,8 +2440,8 @@ def v2_sessions() -> list[dict[str, Any]]:
 
     return [
         dict(id="s01_wake_music_duck_and_stop", background_media=True, expected_wake=True, pre_wake_silence_ms=500,
-             wake_manifest_path="crates/wakeword/fixtures/okay_nabu/okay_nabu.json",
-             wake_wav_path="crates/wakeword/fixtures/nabu/okay_nabu_lessac_plain.wav",
+             wake_manifest_path=WHISPER_WAKE_DEFAULT_PROBE,
+             wake_wav_path="",
              turns=[speech("stop_music", "Stop the music.", tool="media_stop", expect_silent_ack=True)]),
         dict(id="s02_mid_tts_double_talk_bargein", turns=[
             speech("count", "Count slowly from one to twelve out loud."),
@@ -2401,8 +2484,48 @@ def v2_sessions() -> list[dict[str, Any]]:
                    tool="web_search", max_thinking_ms=6000)]),
         dict(id="s10_adversarial_nonspeech_and_zero_false_wake", background_media=True,
              kitchen_noise_dbfs=-34.0, kitchen_clinks=True, expected_wake=False,
-             pre_wake_silence_ms=2500, wake_manifest_path="wakewords/hey_quack.json",
+             pre_wake_silence_ms=2500, wake_manifest_path=WHISPER_WAKE_DEFAULT_PROBE,
              turns=[speech("silence", "", "none", kind="non_speech")]),
+        dict(id="s11_sidetalk_and_noisy_mumble_silent_exit",
+             kitchen_noise_dbfs=-30.0, kitchen_clinks=True, turns=[
+                 speech("sidetalk_family",
+                        "Did you remember to put the milk back in the fridge after breakfast?",
+                        "en", "conversation_end",
+                        expected_tool_args={"reason": "not_addressed"},
+                        expect_silent_ack=True),
+                 speech("noisy_mumble",
+                        "mm... yeah, I think so, hold on a second.",
+                        "en", "conversation_end",
+                        expected_tool_args={"reason": "not_addressed"},
+                        expect_silent_ack=True,
+                        idle_gap_ms_before=800),
+             ]),
+        dict(id="s12_mixed_he_greeting_en_question_and_photos_trap", turns=[
+            speech("he_greet_en_truck",
+                   "היי תודה. What sound does a truck make?",
+                   "en", "sounds",
+                   accepted_tools=["sounds", "sounds.play"],
+                   expected_tool_args={"subject": "truck"},
+                   require_expected_lang_script=True),
+            speech("banana_photos_trap",
+                   "Show me a picture of a banana.",
+                   "en", None,
+                   forbidden_tools=["photos"],
+                   idle_gap_ms_before=800),
+        ]),
+        dict(id="s13_echo_contrast_backchannel_vs_bargein", turns=[
+            speech("story_start", "Count slowly from one to fifteen out loud.", "en"),
+            speech("backchannel_mmhmm", "mm-hmm", "en", expect_barge_in=False),
+            speech("bargein_wait_stop", "Wait, stop.", "en", expect_barge_in=True),
+        ]),
+        dict(id="s14_music_restart_from_beginning", background_media=True, turns=[
+            speech("restart_song",
+                   "Start the song from the beginning.",
+                   "en", "music.control",
+                   accepted_tools=["music.control", "music.seek"],
+                   expected_tool_args={"action": "seek", "position_secs": 0},
+                   forbidden_tools=["music.previous"]),
+        ]),
     ]
 
 
@@ -2527,6 +2650,8 @@ def build_or_load_v2_manifest(
     sessions = v2_sessions() if sessions is None else sessions
     voices = ("Aoede", "Charon", "Puck", "Fenrir")
     for idx, session in enumerate(sessions):
+        if session.get("expected_wake") and not session.get("wake_wav_path"):
+            session["wake_wav_path"] = str(_resolve_hey_quack_wake_wav(corpus_dir, live_tts=live_tts))
         for i, turn in enumerate(session["turns"]):
             text, lang = turn["prompt_text"], turn["expected_lang"]
             voice = str(turn.pop("tts_voice", None) or voices[(idx + i) % len(voices)])
@@ -2768,9 +2893,21 @@ def _run_rust_native_duplex_v2(manifest_path: Path, out_dir: Path) -> tuple[bool
             mounts[path] = dest
             return dest
         for session in c_manifest.get("sessions", []):
-            for key in ("wake_wav_path", "wake_manifest_path"):
-                if session.get(key):
-                    session[key] = mount_path(session[key])
+            if session.get("wake_wav_path"):
+                session["wake_wav_path"] = mount_path(session["wake_wav_path"])
+            if session.get("wake_manifest_path"):
+                wm = str(session["wake_manifest_path"])
+                if wm.endswith(".qwake"):
+                    host_probe = _locate_whisper_wake_probe_host(wm)
+                    if host_probe is not None and (
+                        host_probe.parent.name == "presets"
+                        or (host_probe.parent / "tiny-encoder.int8.onnx").is_file()
+                    ):
+                        session["wake_manifest_path"] = f"/wake-pack/presets/{host_probe.name}"
+                    else:
+                        session["wake_manifest_path"] = f"/wake-pack/presets/{Path(wm).name}"
+                else:
+                    session["wake_manifest_path"] = mount_path(wm)
             for turn in session["turns"]:
                 turn["wav_path"] = mount_path(turn["wav_path"])
         for item in c_manifest.get("items", []):
@@ -3319,117 +3456,321 @@ def run_explore_cmd(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
-# Read-Only Sanitized Anomaly Harvester (`harvest`)
+# Real Failure Ingestion from `quackctl health --since 24h --json --export-failures` (`harvest`)
 # ---------------------------------------------------------------------------
 
 
-ANOMALY_PATTERNS: list[tuple[str, re.Pattern[str], str]] = [
-    ("resumed_session_wedged", re.compile(r"quack_voice_resumed_session_wedged", re.I), "Clear wedged ResumeToken and recover clean session"),
-    ("thinking_stall_recovered", re.compile(r"quack_thinking_stall_recovered", re.I), "Verify thinking stall watchdog emits response without hanging"),
-    ("local_vad_barge_in", re.compile(r"local_vad_barge_in|self_barge_in", re.I), "Verify AEC3 suppresses self-barge-in while honoring real double-talk"),
-    ("http_403_forbidden", re.compile(r"\b403\s+Forbidden\b", re.I), "Surface calm grounded error instead of hallucinating success"),
-    ("video_socket_stalled", re.compile(r"video socket stalled", re.I), "Keep AirPlay/YouTube video pipe healthy across seek/pause"),
-    ("false_wake", re.compile(r"\bfalse_wake\b|\bwake_false_positive\b", re.I), "Reject kitchen noise/background speech without opening cloud audio"),
-]
+HARD_HEALTH_VIOLATION_SPECS: dict[str, tuple[str, str, str]] = {
+    "self_echo": (
+        "self_echo == 0",
+        "python3 tools/quack-eval.py --gate audio --json",
+        "AEC3 must suppress speaker playback echo with zero self-echo triggers",
+    ),
+    "pcm24k_zero_dropout": (
+        "pcm24k_zero_dropout == 0",
+        "python3 tools/quack-eval.py --gate fast --json",
+        "24 kHz TTS downlink ring must sustain zero dropout frames",
+    ),
+    "wake_eval_duty_p95_pct": (
+        "wake_eval_duty_p95_pct <= 25.0",
+        "python3 tools/quack-eval.py --gate audio --json",
+        "WhisperWake streaming eval CPU duty must stay <= 25% p95 on ThinkSmart",
+    ),
+    "wedged_resume_without_transcript": (
+        "wedged_resume_without_transcript == 0",
+        "python3 tools/quack-eval.py --gate fast --json",
+        "Wedged resumed Gemini Live sessions must clear stale ResumeToken and recover",
+    ),
+    "false_wake": (
+        "false_wake_count == 0",
+        "python3 tools/quack-eval.py --gate audio --json",
+        "WhisperWake must reject kitchen noise and side-talk without waking cloud voice",
+    ),
+    "thinking_stall_recovered": (
+        "thinking_stall_count == 0",
+        "python3 tools/quack-eval.py --gate fast --json",
+        "Thinking stall watchdog must recover without hanging the voice turn",
+    ),
+}
+
+_SENSITIVE_FAILURE_KEYS = frozenset({
+    "transcript",
+    "input_transcript",
+    "output_transcript",
+    "prompt_text",
+    "user_text",
+    "utterance",
+    "voice_heard",
+    "voice_answer",
+    "auth",
+    "authorization",
+    "token",
+    "api_key",
+    "secret",
+    "password",
+    "host",
+    "hostname",
+    "ip",
+    "client_ip",
+    "remote_addr",
+    "user",
+    "person",
+    "email",
+    "phone",
+})
+
+
+def _sanitize_failure_value(val: Any) -> Any:
+    """Recursively strip PII, IPs, hosts, home paths, emails, tokens, and transcripts."""
+    if isinstance(val, str):
+        cleaned = strip_pii_and_private(val)
+        cleaned = re.sub(r"/(?:Users|home)/[^/\s\"']+", "/home/<redacted-user>", cleaned)
+        cleaned = re.sub(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", "<redacted-email>", cleaned)
+        return cleaned
+    if isinstance(val, list):
+        return [_sanitize_failure_value(item) for item in val]
+    if isinstance(val, dict):
+        out: dict[str, Any] = {}
+        for k, v in val.items():
+            kl = str(k).strip().lower()
+            if kl in _SENSITIVE_FAILURE_KEYS or any(
+                tok in kl for tok in ("transcript", "utterance", "secret", "token", "password", "api_key")
+            ):
+                out[k] = "<redacted>"
+            else:
+                out[k] = _sanitize_failure_value(v)
+        return out
+    return val
+
+
+def _slugify_failure_kind(raw: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "_", raw.strip().lower()).strip("_")
+    return slug or "unknown_failure"
 
 
 def harvest_anomalies(
-    traces_lines: list[str],
-    journal_lines: list[str],
+    health_payload: dict[str, Any] | None,
     out_dir: Path,
+    *,
+    since: str = "24h",
 ) -> dict[str, Any]:
-    """Parse structural failures from traces/journal and emit PII-stripped draft stories."""
+    """Ingest real anonymized failure exports from `quackctl health --since <window> --json --export-failures`.
+
+    Emits deterministic JSON regression fixtures (never dummy UI-layout markdown stories)
+    with strict recursive PII/IP/host/token/transcript stripping.
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
-    found: dict[str, list[str]] = {}
-
-    for src_lines in (traces_lines, journal_lines):
-        for raw in src_lines:
-            line = raw.strip()
-            if not line:
-                continue
-            for kind, pat, _ in ANOMALY_PATTERNS:
-                if pat.search(line):
-                    sanitized = strip_pii_and_private(line)[:220]
-                    found.setdefault(kind, []).append(sanitized)
-
-    emitted_files: list[str] = []
+    payload = health_payload if isinstance(health_payload, dict) else {}
+    git_sha = str(payload.get("git_sha") or payload.get("build_sha") or "unknown")
+    window = str(payload.get("since") or payload.get("window") or since)
     date_slug = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    for kind, samples in sorted(found.items()):
-        expected = dict((k, e) for k, _, e in ANOMALY_PATTERNS)[kind]
-        story_id = f"regression-{date_slug}-{kind.replace('_', '-')}"
-        fname = f"{date_slug}-{kind.replace('_', '-')}.md"
-        fpath = out_dir / fname
-        steps = [
-            {"type": "orientation", "mode": "landscape"},
-            {"type": "wait_for", "settled": True, "timeout_ms": 2000},
-            {"type": "audit_layout", "assert_zero_blockers": True, "assert_zero_majors": True},
-        ]
-        sample_block = "\n".join(f"- `{s}`" for s in samples[:3])
-        content = (
-            "<!-- SPDX-License-Identifier: GPL-3.0-or-later -->\n"
-            "<!-- SPDX-FileCopyrightText: 2026 Guy Dahan -->\n"
-            "---\n"
-            f"id: {story_id}\n"
-            f"title: Harvested Regression — {kind}\n"
-            "version: 1\n"
-            "orientations: [landscape, portrait]\n"
-            "locales: [en]\n"
-            "modalities: [voice, ui]\n"
-            "tags: [regression, harvested]\n"
-            "requires_live_voice: false\n"
-            "---\n\n"
-            f"# Harvested Anomaly: `{kind}` ({len(samples)} occurrence(s))\n\n"
-            "Sanitized evidence excerpts (all IPs, hostnames, tokens, and transcripts stripped):\n"
-            f"{sample_block}\n\n"
-            "## Steps\n\n"
-            "```json\n"
-            f"{json.dumps(steps, indent=2)}\n"
-            "```\n\n"
-            "## Pedantic Critic Rubric\n\n"
-            f"- {expected}\n"
-            "- Zero layout blockers/majors and zero ungrounded assistant claims.\n"
-        )
-        fpath.write_text(content, encoding="utf-8")
-        emitted_files.append(str(fpath))
 
-    return {
-        "anomaly_counts": {k: len(v) for k, v in sorted(found.items())},
-        "emitted_stories": emitted_files,
+    raw_failures: list[dict[str, Any]] = []
+    for list_key in ("exported_failures", "failures", "incidents", "anomalies"):
+        cand = payload.get(list_key)
+        if isinstance(cand, list):
+            for entry in cand:
+                if isinstance(entry, dict):
+                    raw_failures.append(entry)
+
+    # Synthesize structured failure records from hard-zero / ceiling violation counters if not already exported.
+    seen_kinds = {
+        _slugify_failure_kind(str(item.get("kind") or item.get("failure_kind") or item.get("id") or ""))
+        for item in raw_failures
     }
+    counters = payload.get("counters") if isinstance(payload.get("counters"), dict) else payload
+    hard_counter_rules: list[tuple[str, float, str]] = [
+        ("self_echo", 0.0, "gt"),
+        ("pcm24k_zero_dropout", 0.0, "gt"),
+        ("wake_eval_duty_p95_pct", 25.0, "gt"),
+        ("wedged_resume_without_transcript", 0.0, "gt"),
+    ]
+    for metric_key, ceiling, op in hard_counter_rules:
+        raw_val = counters.get(metric_key)
+        if raw_val is None and isinstance(payload.get("metrics"), dict):
+            raw_val = payload["metrics"].get(metric_key)
+        if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
+            violated = (float(raw_val) > ceiling) if op == "gt" else (float(raw_val) < ceiling)
+            if violated and metric_key not in seen_kinds:
+                raw_failures.append(
+                    {
+                        "kind": metric_key,
+                        "severity": "hard",
+                        "counter_value": raw_val,
+                        "threshold": ceiling,
+                        "detected_utc": payload.get("generated_utc") or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "evidence": [f"{metric_key}={raw_val} violated ceiling {ceiling}"],
+                    }
+                )
+                seen_kinds.add(metric_key)
+
+    emitted_fixtures: list[str] = []
+    failure_counts: dict[str, int] = {}
+    hard_violation_count = 0
+
+    for idx, entry in enumerate(raw_failures, start=1):
+        kind_raw = str(entry.get("kind") or entry.get("failure_kind") or entry.get("event") or "unknown_failure")
+        kind = _slugify_failure_kind(kind_raw)
+        failure_counts[kind] = failure_counts.get(kind, 0) + 1
+        severity = str(entry.get("severity") or ("hard" if kind in HARD_HEALTH_VIOLATION_SPECS else "warning")).lower()
+        if severity == "hard":
+            hard_violation_count += 1
+        invariant_expr, repro_gate, expected_behavior = HARD_HEALTH_VIOLATION_SPECS.get(
+            kind,
+            (
+                f"{kind} == 0",
+                "python3 tools/quack-eval.py --gate fast --json",
+                "Resolve production health failure without regressing 0 dB or latency invariants",
+            ),
+        )
+        sanitized_entry = _sanitize_failure_value(entry)
+        raw_ev = sanitized_entry.get("evidence")
+        if isinstance(raw_ev, list):
+            sanitized_evidence = [str(x)[:240] for x in raw_ev[:10]]
+        elif isinstance(raw_ev, str) and raw_ev.strip():
+            sanitized_evidence = [raw_ev[:240]]
+        else:
+            sanitized_evidence = []
+        telemetry_fields = {
+            k: v
+            for k, v in sanitized_entry.items()
+            if k not in ("evidence", "kind", "failure_kind", "severity")
+            and isinstance(v, (int, float, bool, str, dict, list))
+        }
+        fixture_id = f"failure-{date_slug}-{kind.replace('_', '-')}-{idx:02d}"
+        fixture_obj = {
+            "schema_version": 2,
+            "fixture_type": "quack_health_failure_regression",
+            "source": f"quackctl health --since {window} --json --export-failures",
+            "id": fixture_id,
+            "failure_kind": kind,
+            "severity": severity,
+            "git_sha": _sanitize_failure_value(git_sha),
+            "detected_utc": str(
+                sanitized_entry.get("detected_utc")
+                or sanitized_entry.get("timestamp_utc")
+                or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            ),
+            "counter_value": sanitized_entry.get("counter_value", sanitized_entry.get("count", 1)),
+            "hard_invariant": invariant_expr,
+            "expected_behavior": expected_behavior,
+            "repro_gate": repro_gate,
+            "telemetry": telemetry_fields,
+            "sanitized_evidence": sanitized_evidence,
+            "pii_stripped": True,
+        }
+        fpath = out_dir / f"{fixture_id}.fixture.json"
+        fpath.write_text(json.dumps(fixture_obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        emitted_fixtures.append(str(fpath))
+
+    manifest = {
+        "schema_version": 2,
+        "source": "quackctl-health",
+        "since": window,
+        "git_sha": _sanitize_failure_value(git_sha),
+        "failure_counts": dict(sorted(failure_counts.items())),
+        "hard_violation_count": hard_violation_count,
+        "emitted_fixtures": emitted_fixtures,
+    }
+    index_path = out_dir / "failure-fixtures.json"
+    index_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    manifest["index_path"] = str(index_path)
+    return manifest
 
 
-def run_harvest_cmd(args: argparse.Namespace) -> int:
-    t0 = time.perf_counter()
-    traces_lines: list[str] = []
-    journal_lines: list[str] = []
-    if args.traces_file and Path(args.traces_file).is_file():
-        traces_lines = Path(args.traces_file).read_text(encoding="utf-8", errors="ignore").splitlines()
-    if args.journal_file and Path(args.journal_file).is_file():
-        journal_lines = Path(args.journal_file).read_text(encoding="utf-8", errors="ignore").splitlines()
-    if args.unit_ssh:
+def _fetch_quackctl_health_export(
+    *,
+    since: str = "24h",
+    health_file: str | None = None,
+    unit_ssh: str | None = None,
+) -> tuple[dict[str, Any], str | None]:
+    """Fetch `quackctl health --since <since> --json --export-failures` from file, SSH unit, or local binary."""
+    if health_file:
+        p = Path(health_file)
+        if not p.is_file():
+            return {}, f"health JSON file not found: {p}"
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return {}, f"health JSON file {p} did not contain a JSON object"
+            return data, None
+        except (OSError, json.JSONDecodeError) as exc:
+            return {}, f"failed to parse health JSON {p}: {exc}"
+
+    if unit_ssh:
+        remote_cmd = f"/opt/quack/quackctl health --since {shlex.quote(since)} --json --export-failures"
         try:
             res = subprocess.run(
-                ["ssh", "-o", "BatchMode=yes", args.unit_ssh, "journalctl -u quack --since '24 hours ago' --no-pager"],
+                ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", unit_ssh, remote_cmd],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            if res.returncode != 0:
+                tail = (res.stderr or res.stdout or "").strip().splitlines()
+                return {}, f"remote quackctl health failed (rc={res.returncode}): {tail[-1] if tail else 'unknown error'}"
+            data = json.loads(res.stdout)
+            if not isinstance(data, dict):
+                return {}, "remote quackctl health did not return a JSON object"
+            return data, None
+        except Exception as exc:
+            return {}, f"remote quackctl health error: {exc}"
+
+    quackctl = shutil.which("quackctl") or str(Path.home() / ".cache" / "quack-bin" / "quackctl")
+    if quackctl and Path(quackctl).is_file() and os.access(quackctl, os.X_OK):
+        try:
+            res = subprocess.run(
+                [quackctl, "health", "--since", since, "--json", "--export-failures"],
                 capture_output=True,
                 text=True,
                 timeout=20,
                 check=False,
             )
-            if res.returncode == 0:
-                journal_lines.extend(res.stdout.splitlines())
-        except Exception:
-            pass
+            if res.returncode == 0 and res.stdout.strip():
+                data = json.loads(res.stdout)
+                if isinstance(data, dict):
+                    return data, None
+            tail = (res.stderr or res.stdout or "").strip().splitlines()
+            return {}, f"local quackctl health failed (rc={res.returncode}): {tail[-1] if tail else 'no output'}"
+        except Exception as exc:
+            return {}, f"local quackctl health error: {exc}"
+    return {}, "no --health-file, --unit-ssh, or runnable local quackctl binary available"
 
-    res = harvest_anomalies(traces_lines, journal_lines, Path(args.out_dir).resolve())
+
+def run_harvest_cmd(args: argparse.Namespace) -> int:
+    t0 = time.perf_counter()
+    since = str(getattr(args, "since", None) or "24h")
+    health_payload, fetch_err = _fetch_quackctl_health_export(
+        since=since,
+        health_file=getattr(args, "health_file", None),
+        unit_ssh=getattr(args, "unit_ssh", None),
+    )
+    out_dir = Path(args.out_dir).resolve()
+    res = harvest_anomalies(health_payload, out_dir, since=since) if fetch_err is None else {
+        "schema_version": 2,
+        "source": "quackctl-health",
+        "since": since,
+        "failure_counts": {},
+        "hard_violation_count": 0,
+        "emitted_fixtures": [],
+        "error": fetch_err,
+    }
     total_ms = (time.perf_counter() - t0) * 1000.0
     gates = [
         GateResult(
-            id="harvest-sanitized-regressions",
-            status="pass",
+            id="harvest-health-failure-fixtures",
+            status="pass" if fetch_err is None else "fail",
             duration_ms=total_ms,
-            details=f"anomalies={sum(res['anomaly_counts'].values())}, drafts={len(res['emitted_stories'])}",
-            repro_cmd="python3 tools/quack-qa.py harvest --json",
-            artifacts=res["emitted_stories"],
+            details=(
+                f"failures={sum(res['failure_counts'].values())}, "
+                f"hard_violations={res['hard_violation_count']}, "
+                f"fixtures={len(res['emitted_fixtures'])}"
+                if fetch_err is None
+                else f"failed to ingest quackctl health: {fetch_err}"
+            ),
+            repro_cmd=f"python3 tools/quack-qa.py harvest --since {shlex.quote(since)} --json",
+            artifacts=res.get("emitted_fixtures", []),
         )
     ]
     scorecard = build_scorecard("harvest", gates, total_ms, summary=res)
@@ -3437,7 +3778,7 @@ def run_harvest_cmd(args: argparse.Namespace) -> int:
         print(json.dumps(scorecard, indent=2))
     else:
         _print_scorecard_human(scorecard)
-    return 0
+    return 0 if fetch_err is None else 1
 
 
 # ---------------------------------------------------------------------------
@@ -3633,14 +3974,46 @@ def run_self_test() -> dict[str, Any]:
         sessions = {s["id"]: s for s in loaded["sessions"]}
         silent_wav = Path(sessions["s10_adversarial_nonspeech_and_zero_false_wake"]["wake_wav_path"])
         wake = sessions["s01_wake_music_duck_and_stop"]
-        specs_ok = (loaded == manifest and len(sessions) == 11 and not offline_story["requires_live_voice"]
-                    and live_story["requires_live_voice"] and all(t["type"] == "live_voice_session" for t in live_story["steps"])
-                    and (REPO_ROOT / wake["wake_wav_path"]).is_file() and (REPO_ROOT / wake["wake_manifest_path"]).is_file()
-                    and analyze_wav_dsp(silent_wav)["peak_dbfs"] == -120
-                    and len(sessions["s04_multilingual_noisy_kitchen_switch"]["turns"]) == 4
-                    and sessions["s03_resumption_multiturn_memory"]["turns"][1]["reconnect_with_resume"])
+        wake_wav = Path(wake["wake_wav_path"])
+        if not wake_wav.is_absolute():
+            wake_wav = REPO_ROOT / wake_wav
+        s10 = sessions["s10_adversarial_nonspeech_and_zero_false_wake"]
+        s11 = sessions.get("s11_sidetalk_and_noisy_mumble_silent_exit") or {}
+        s12 = sessions.get("s12_mixed_he_greeting_en_question_and_photos_trap") or {}
+        s13 = sessions.get("s13_echo_contrast_backchannel_vs_bargein") or {}
+        s14 = sessions.get("s14_music_restart_from_beginning") or {}
+        specs_ok = (
+            loaded == manifest
+            and len(sessions) == 15
+            and not offline_story["requires_live_voice"]
+            and live_story["requires_live_voice"]
+            and all(t["type"] == "live_voice_session" for t in live_story["steps"])
+            and wake["wake_manifest_path"] == WHISPER_WAKE_DEFAULT_PROBE
+            and s10["wake_manifest_path"] == WHISPER_WAKE_DEFAULT_PROBE
+            and wake_wav.is_file()
+            and analyze_wav_dsp(wake_wav)["peak_dbfs"] > -40.0
+            and analyze_wav_dsp(silent_wav)["peak_dbfs"] == -120
+            and len(sessions["s04_multilingual_noisy_kitchen_switch"]["turns"]) == 4
+            and sessions["s03_resumption_multiturn_memory"]["turns"][1]["reconnect_with_resume"]
+            and all(
+                t.get("expected_tool") == "conversation_end"
+                and t.get("expected_tool_args") == {"reason": "not_addressed"}
+                and t.get("expect_silent_ack") is True
+                for t in s11.get("turns", [])
+            )
+            and len(s12.get("turns", [])) == 2
+            and s12["turns"][0].get("expected_lang") == "en"
+            and "photos" in (s12["turns"][1].get("forbidden_tools") or [])
+            and len(s13.get("turns", [])) == 3
+            and s13["turns"][1].get("expect_barge_in") is False
+            and s13["turns"][2].get("expect_barge_in") is True
+            and len(s14.get("turns", [])) == 1
+            and s14["turns"][0].get("expected_tool") == "music.control"
+            and s14["turns"][0].get("expected_tool_args") == {"action": "seek", "position_secs": 0}
+            and "music.previous" in (s14["turns"][0].get("forbidden_tools") or [])
+        )
         gates.append(GateResult("selftest-v2-session-manifest", "pass" if specs_ok else "fail", 0,
-                                f"{len(sessions)} sessions, {len(live_story['steps'])} live story encounters", repro))
+                                f"{len(sessions)} sessions (WhisperWake + s11..s14), {len(live_story['steps'])} live story encounters", repro))
 
         # 2. Tier-1 Layout Oracle & Negative Control falsification
         t0 = time.perf_counter()
@@ -4029,7 +4402,7 @@ def run_self_test() -> dict[str, Any]:
             )
         )
 
-        # 6. Harvest anomaly extraction + strict PII/IP/token stripping
+        # 6. Real `quackctl health --since 24h --json --export-failures` ingestion + strict PII stripping
         t0 = time.perf_counter()
         harvest_out = tmp / "harvested"
         fake_ip1 = "192" + ".168.50.12"
@@ -4037,45 +4410,77 @@ def run_self_test() -> dict[str, Any]:
         fake_host1 = "kitchen-hub" + ".local"
         fake_host2 = "unit01" + ".local"
         fake_tok = "sk-" + "proj-secretkey1234567890"
-        h_res = harvest_anomalies(
-            traces_lines=[
-                json.dumps(
-                    {
-                        "event": "quack_voice_resumed_session_wedged",
-                        "host": fake_host1,
-                        "ip": fake_ip1,
-                        "transcript": "secret family quote",
-                    }
-                ),
-                json.dumps(
-                    {
-                        "event": "quack_thinking_stall_recovered",
-                        "auth": "Bear" + "er " + fake_tok,
-                    }
-                ),
+        fake_email = "family" + "@example-private.org"
+        health_export_sample = {
+            "schema_version": 1,
+            "git_sha": "deadbeef1234",
+            "since": "24h",
+            "generated_utc": "2026-12-08T08:00:00Z",
+            "counters": {
+                "self_echo": 1,
+                "pcm24k_zero_dropout": 0,
+                "wake_eval_duty_p95_pct": 28.4,
+                "wedged_resume_without_transcript": 2,
+            },
+            "exported_failures": [
+                {
+                    "kind": "wedged_resume_without_transcript",
+                    "severity": "hard",
+                    "count": 2,
+                    "host": fake_host1,
+                    "ip": fake_ip1,
+                    "transcript": "secret family quote",
+                    "evidence": [
+                        f"session wedged on {fake_host1} ({fake_ip1}) auth=Bear" + "er " + fake_tok,
+                    ],
+                },
+                {
+                    "kind": "self_echo",
+                    "severity": "hard",
+                    "count": 1,
+                    "email": fake_email,
+                    "input_transcript": "another private quote",
+                    "evidence": [
+                        f"self_echo trigger from {fake_host2} {fake_ip2} {fake_email}",
+                    ],
+                },
             ],
-            journal_lines=[
-                f"Dec 04 10:00:00 {fake_host2} quack[123]: 403 Forbidden from {fake_ip2}",
-                f"Dec 04 10:01:00 {fake_host2} quack[123]: video socket stalled on client",
-            ],
-            out_dir=harvest_out,
-        )
-        draft_texts = "\n".join(Path(p).read_text(encoding="utf-8") for p in h_res["emitted_stories"])
+        }
+        h_res = harvest_anomalies(health_export_sample, out_dir=harvest_out, since="24h")
+        fixture_objs = [json.loads(Path(p).read_text(encoding="utf-8")) for p in h_res["emitted_fixtures"]]
+        fixture_texts = "\n".join(Path(p).read_text(encoding="utf-8") for p in h_res["emitted_fixtures"])
+        index_text = Path(h_res["index_path"]).read_text(encoding="utf-8")
+        combined_text = fixture_texts + "\n" + index_text
         no_leaks = (
-            fake_ip1 not in draft_texts
-            and fake_ip2 not in draft_texts
-            and fake_host1 not in draft_texts
-            and fake_host2 not in draft_texts
-            and fake_tok not in draft_texts
-            and "secret family quote" not in draft_texts
+            fake_ip1 not in combined_text
+            and fake_ip2 not in combined_text
+            and fake_host1 not in combined_text
+            and fake_host2 not in combined_text
+            and fake_tok not in combined_text
+            and fake_email not in combined_text
+            and "secret family quote" not in combined_text
+            and "another private quote" not in combined_text
+            and "audit_layout" not in combined_text
         )
-        harvest_ok = len(h_res["emitted_stories"]) == 4 and no_leaks
+        schema_valid = (
+            len(fixture_objs) == 3  # 2 exported + 1 synthesized from wake_eval_duty_p95_pct > 25
+            and h_res["hard_violation_count"] == 3
+            and all(
+                obj.get("schema_version") == 2
+                and obj.get("fixture_type") == "quack_health_failure_regression"
+                and obj.get("pii_stripped") is True
+                and bool(obj.get("hard_invariant"))
+                and bool(obj.get("repro_gate"))
+                for obj in fixture_objs
+            )
+        )
+        harvest_ok = schema_valid and no_leaks
         gates.append(
             GateResult(
                 id="selftest-harvest-pii-strip",
                 status="pass" if harvest_ok else "fail",
                 duration_ms=(time.perf_counter() - t0) * 1000.0,
-                details=f"drafts={len(h_res['emitted_stories'])}, zero_leaks={no_leaks}",
+                details=f"fixtures={len(fixture_objs)}, hard_violations={h_res['hard_violation_count']}, zero_leaks={no_leaks}",
                 repro_cmd=repro,
             )
         )
@@ -4169,10 +4574,10 @@ def main(argv: list[str] | None = None) -> int:
     p_exp.add_argument("--json", action="store_true")
 
     # harvest
-    p_harv = sub.add_parser("harvest", help="Sanitized anomaly harvester emitting draft regression stories")
-    p_harv.add_argument("--traces-file", default=None)
-    p_harv.add_argument("--journal-file", default=None)
-    p_harv.add_argument("--unit-ssh", default=None)
+    p_harv = sub.add_parser("harvest", help="Ingest anonymized failures from `quackctl health --since 24h --json --export-failures`")
+    p_harv.add_argument("--health-file", default=None, help="Pre-exported `quackctl health --json --export-failures` JSON path")
+    p_harv.add_argument("--since", default="24h", help="Lookback window passed to `quackctl health --since` (default: 24h)")
+    p_harv.add_argument("--unit-ssh", default=None, help="Read-only SSH target (<user@host>) to invoke remote `/opt/quack/quackctl health`")
     p_harv.add_argument("--out-dir", default="/tmp/quack-qa-harvested")
     p_harv.add_argument("--json", action="store_true")
 

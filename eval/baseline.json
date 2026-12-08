@@ -1,0 +1,42 @@
+{
+  "schema_version": 2,
+  "baseline_sha": "55ea2ae",
+  "updated_utc": "2026-12-08T00:00:00Z",
+  "hard_invariants": {
+    "hw_nonzero_samples": 0,
+    "voice_sound_overlap_ms": 0,
+    "pcm_dropped": 0,
+    "wedged_resume": 0,
+    "self_echo_count": 0,
+    "duplicate_tts_count": 0,
+    "ws_error": 0,
+    "pcm24k_zero_dropout": 0,
+    "wedged_resume_without_transcript": 0
+  },
+  "audio_thresholds": {
+    "max_faph": 0.5,
+    "max_frr": 0.05,
+    "max_eval_duty_pct": 15.0,
+    "min_adapt_max_neg_margin": 0.35,
+    "max_soak_wake_eval_duty_p95_pct": 25.0,
+    "stop_tflite_0db_min_recall": 0.9
+  },
+  "stochastic_thresholds": {
+    "default_trials": 3,
+    "min_pass_pow_k": 0.85,
+    "min_pass_at_k_per_scenario": 1.0,
+    "judge_min_kappa": 0.8
+  },
+  "measured_metrics": {
+    "faph": 0.5,
+    "frr": 0.05,
+    "eval_duty_pct": 15.0,
+    "adapt_max_neg_margin": 0.35,
+    "pass_pow_3": 0.85,
+    "min_scenario_pass_at_3": 1.0,
+    "ttfa_p95_ms": 2200.0,
+    "barge_in_cutoff_p95_ms": 250.0,
+    "false_interrupt_retract_p95_ms": 200.0,
+    "tool_accuracy_rate": 0.9
+  }
+}

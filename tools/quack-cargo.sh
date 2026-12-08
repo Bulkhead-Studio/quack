@@ -27,6 +27,9 @@ TARGET_CACHE=${QUACK_TARGET_CACHE:-"$HOME/.cache/quack-target"}
 SCCACHE_CACHE=${QUACK_SCCACHE_CACHE:-"$HOME/.cache/quack-sccache"}
 WEBRTC_CACHE=${QUACK_WEBRTC_CACHE:-"$HOME/.cache/quack-webrtc-aarch64"}
 BIN_CACHE=${QUACK_BIN_CACHE:-"$HOME/.cache/quack-bin"}
+WAKE_BENCH_CACHE=${QUACK_WAKE_BENCH_DIR:-"$HOME/.cache/quack-wake-bench"}
+WAKE_PACK_DIR=${QUACK_WAKE_PACK_DIR:-"$HOME/.cache/quack-wake-pack"}
+ORT_LIB_DIR=${QUACK_ORT_LIB_DIR:-"$WAKE_BENCH_CACHE/ort-1.28.2/onnxruntime-linux-aarch64-glibc2_17-Release-1.28.2/lib"}
 if [[ "$CONTAINER_RT" == "container" ]]; then
     BUILD_JOBS=${CARGO_BUILD_JOBS:-1}
     NO_SCCACHE=${QUACK_NO_SCCACHE:-1}
@@ -54,6 +57,8 @@ Environment:
   QUACK_TARGET_CACHE      Docker Cargo target dir (default: ~/.cache/quack-target)
   QUACK_SCCACHE_CACHE     Docker sccache dir (default: ~/.cache/quack-sccache)
   QUACK_WEBRTC_CACHE      Docker WebRTC AEC3 cache (default: ~/.cache/quack-webrtc-aarch64)
+  QUACK_WAKE_PACK_DIR     Host WhisperWake pack dir mounted at /wake-pack:ro (default: ~/.cache/quack-wake-pack)
+  QUACK_ORT_LIB_DIR       ARM64 Linux ONNX Runtime lib dir mounted at /ort-lib:ro
   QUACK_BIN_CACHE         Host binary export dir for Apple container (default: ~/.cache/quack-bin)
   CARGO_BUILD_JOBS        Parallel rustc jobs (default: 8 on Docker, 1 on Apple container)
   QUACK_NO_SCCACHE=1      Disable sccache wrapper (default 1 on Apple container, 0 on Docker)
@@ -83,6 +88,41 @@ if [[ ! -f "$REPO_ROOT/crates/wakeword/third_party/tflite-micro/tensorflow/lite/
             TFLM_MOUNT=(-v "$primary_tp:/work/crates/wakeword/third_party:ro")
         fi
     fi
+fi
+
+WAKE_PACK_MOUNT=()
+WAKE_PACK_RESOLVED=""
+if [[ -f "$WAKE_PACK_DIR/tiny-encoder.int8.onnx" ]]; then
+    WAKE_PACK_RESOLVED="$WAKE_PACK_DIR"
+elif [[ -z "${QUACK_WAKE_PACK_DIR:-}" && -f "$REPO_ROOT/out/whisper-wake/tiny-encoder.int8.onnx" ]]; then
+    WAKE_PACK_RESOLVED="$REPO_ROOT/out/whisper-wake"
+elif [[ -f "$WAKE_BENCH_CACHE/models/whisper-tiny/tiny-encoder.int8.onnx" ]]; then
+    mkdir -p "$WAKE_PACK_DIR/presets"
+    install -m 0644 "$WAKE_BENCH_CACHE/models/whisper-tiny/tiny-encoder.int8.onnx" \
+        "$WAKE_PACK_DIR/tiny-encoder.int8.onnx"
+    if [[ "${QUACK_WAKE_PACK_AUTO_COMPILE:-1}" == "1" ]] \
+        && [[ ! -s "$WAKE_PACK_DIR/presets/hey_quack.qwake" ]] \
+        && [[ -f "$REPO_ROOT/packaging/wake-pack/compile_whisper_wake_pack.py" ]] \
+        && [[ -f "$WAKE_BENCH_CACHE/data/librispeech_test_other.parquet" ]] \
+        && command -v uv >/dev/null 2>&1 && command -v say >/dev/null 2>&1; then
+        uv run --with numpy --with onnxruntime --with pyarrow --with soundfile \
+            python3 "$REPO_ROOT/packaging/wake-pack/compile_whisper_wake_pack.py" \
+            --encoder "$WAKE_PACK_DIR/tiny-encoder.int8.onnx" \
+            --out-dir "$WAKE_PACK_DIR" \
+            --bench-cache "$WAKE_BENCH_CACHE" >&2 || \
+            printf 'Warning: WhisperWake probe auto-compile failed; mounted staged tiny-encoder.int8.onnx only\n' >&2
+    fi
+    WAKE_PACK_RESOLVED="$WAKE_PACK_DIR"
+fi
+if [[ -n "$WAKE_PACK_RESOLVED" ]]; then
+    WAKE_PACK_RESOLVED=$(quack_realpath "$WAKE_PACK_RESOLVED")
+    WAKE_PACK_MOUNT=(-v "$WAKE_PACK_RESOLVED:/wake-pack:ro")
+fi
+
+ORT_LIB_MOUNT=()
+if [[ -f "$ORT_LIB_DIR/libonnxruntime.so" ]]; then
+    ORT_LIB_RESOLVED=$(quack_realpath "$ORT_LIB_DIR")
+    ORT_LIB_MOUNT=(-v "$ORT_LIB_RESOLVED:/ort-lib:ro")
 fi
 
 BOARD_RUSTFLAGS=${QUACK_BOARD_RUSTFLAGS:-}
@@ -152,6 +192,8 @@ run_in_builder() {
     local run_cmd=(
         "$CONTAINER_RT" "${rt_args[@]}"
         ${TFLM_MOUNT[@]+"${TFLM_MOUNT[@]}"}
+        ${WAKE_PACK_MOUNT[@]+"${WAKE_PACK_MOUNT[@]}"}
+        ${ORT_LIB_MOUNT[@]+"${ORT_LIB_MOUNT[@]}"}
         -w /work
         -e CARGO_HOME=/cargo
         -e CARGO_TARGET_DIR=/target
@@ -177,6 +219,16 @@ if [[ -f "/webrtc-cache/prefix/lib/libwebrtc-audio-processing-2.so.1" ]]; then
     export LD_LIBRARY_PATH="/webrtc-cache/prefix/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
     export CXXFLAGS="-I/webrtc-cache/prefix/include\${CXXFLAGS:+ \$CXXFLAGS}"
     export BINDGEN_EXTRA_CLANG_ARGS="-I/webrtc-cache/prefix/include\${BINDGEN_EXTRA_CLANG_ARGS:+ \$BINDGEN_EXTRA_CLANG_ARGS}"
+fi
+if [[ -d "/ort-lib" ]]; then
+    export LD_LIBRARY_PATH="/ort-lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
+    if [[ -f "/ort-lib/libonnxruntime.so" ]]; then
+        export QUACK_ORT_LIB="/ort-lib/libonnxruntime.so"
+    fi
+fi
+if [[ -f "/wake-pack/tiny-encoder.int8.onnx" ]]; then
+    export QUACK_WHISPER_WAKE_PACK="/wake-pack"
+    export QUACK_WHISPER_WAKE_DIR="/wake-pack"
 fi
 $script
 EOF

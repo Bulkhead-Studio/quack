@@ -8,7 +8,13 @@ cd "$(dirname "$0")/.."
 
 TARGET=""
 EXPECT_WEB=0
+RUN_SOAK=0
+SINCE="24h"
 SSH_KEY="${HOME}/.ssh/id_ed25519"
+
+usage() {
+  echo "Usage: $0 <user@host> [--expect-web] [--soak] [--since 24h] [--ssh-key path]"
+}
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -16,13 +22,22 @@ while [ "$#" -gt 0 ]; do
       EXPECT_WEB=1
       shift
       ;;
+    --soak)
+      RUN_SOAK=1
+      shift
+      ;;
+    --since)
+      [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+      SINCE="$2"
+      shift 2
+      ;;
     --ssh-key)
-      [ "$#" -ge 2 ] || { echo "usage: $0 <user@host> [--expect-web] [--ssh-key path]" >&2; exit 2; }
+      [ "$#" -ge 2 ] || { usage >&2; exit 2; }
       SSH_KEY="$2"
       shift 2
       ;;
     -h|--help)
-      echo "Usage: $0 <user@host> [--expect-web] [--ssh-key path]"
+      usage
       exit 0
       ;;
     -*)
@@ -37,7 +52,13 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-[ -n "$TARGET" ] || { echo "Usage: $0 <user@host> [--expect-web] [--ssh-key path]" >&2; exit 2; }
+[ -n "$TARGET" ] || { usage >&2; exit 2; }
+case "$SINCE" in
+  ''|*[!0-9a-zA-Z]*)
+    echo "Invalid --since window: $SINCE (expected e.g. 24h, 6h, 7d)" >&2
+    exit 2
+    ;;
+esac
 
 EXPECTED_SHA=$(python3 - <<'PY'
 import ast, hashlib, re
@@ -54,7 +75,7 @@ PY
 )
 
 ssh -o BatchMode=yes -o ConnectTimeout=10 -i "$SSH_KEY" "$TARGET" \
-  "EXPECTED_SHA='$EXPECTED_SHA' EXPECT_WEB='$EXPECT_WEB' bash -s" <<'REMOTE'
+  "EXPECTED_SHA='$EXPECTED_SHA' EXPECT_WEB='$EXPECT_WEB' RUN_SOAK='$RUN_SOAK' SINCE='$SINCE' bash -s" <<'REMOTE'
 set -euo pipefail
 
 check_unit() {
@@ -126,8 +147,10 @@ if ! (cd "$pack_dir" && sha256sum -c SHA256SUMS >/dev/null 2>&1); then
   echo "FAIL: WhisperWake pack SHA256SUMS verification failed under $pack_dir" >&2
   exit 1
 fi
-if grep -Fq "wake slot hey_quack (open_vocab ZIPA" <<<"$logs"; then
-  echo "FAIL: hey_quack fell back to legacy open_vocab ZIPA for invocation $inv_id" >&2
+if grep -Eq 'wake slot hey_quack \((open_vocab|OpenVocab|micro_wake_word|mww)' <<<"$logs" ||
+   grep -Fq "hey_quack.tflite" <<<"$logs" ||
+   grep -Fq "falling back to microWakeWord" <<<"$logs"; then
+  echo "FAIL: hey_quack fell back to legacy MWW primary-wake or OpenVocab engine for invocation $inv_id" >&2
   exit 1
 fi
 if grep -Fq "neural wake pack unavailable" <<<"$logs"; then
@@ -139,7 +162,7 @@ if ! grep -Eq ' level=info .*wake slot hey_quack \(whisper_wake ' <<<"$logs" ||
   echo "FAIL: missing loaded hey_quack WhisperWake slot or wake manager start in invocation $inv_id" >&2
   exit 1
 fi
-echo "  wake engine: WhisperWake active (pack SHA256SUMS ok, zero ZIPA fallback)"
+echo "  wake engine: WhisperWake active (pack SHA256SUMS ok, zero MWW primary-wake or OpenVocab fallback)"
 
 packs=/var/lib/quack/packs
 if ! python3 -c 'import json, sys; sys.exit(json.load(open(sys.argv[1]))["version"] != "v3.0")' \
@@ -153,4 +176,58 @@ if ! /opt/quack/quackctl packs status --packs-dir "$packs" --json |
   exit 1
 fi
 echo "  stock Sound Packs: synced v3.0"
+
+if [ "$RUN_SOAK" = "1" ]; then
+  echo "=== Soak Health Check (since=$SINCE) ==="
+  soak_rc=0
+  soak_json="$(/opt/quack/quackctl health --since "$SINCE" --strict --json)" || soak_rc=$?
+  if [ "$soak_rc" -ne 0 ]; then
+    echo "FAIL: quackctl health --since $SINCE --strict --json exited $soak_rc" >&2
+    printf '%s\n' "$soak_json" >&2
+    exit 1
+  fi
+  if ! printf '%s\n' "$soak_json" | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+if not isinstance(data, dict):
+    print("FAIL: soak health JSON is not an object", file=sys.stderr)
+    sys.exit(1)
+counters = data.get("counters") if isinstance(data.get("counters"), dict) else data
+metrics = data.get("metrics") if isinstance(data.get("metrics"), dict) else {}
+def num(k):
+    for src in (counters, metrics, data):
+        v = src.get(k)
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            return float(v)
+    return 0.0
+violations = []
+st = data.get("status")
+ok_flag = data.get("ok")
+if ok_flag is False or str(st or "").lower() == "fail":
+    violations.append(f"status={st!r} ok={ok_flag!r}")
+se = num("self_echo")
+pd = num("pcm24k_zero_dropout")
+wd = num("wake_eval_duty_p95_pct")
+wr = num("wedged_resume_without_transcript")
+if se > 0:
+    violations.append(f"self_echo={se}")
+if pd > 0:
+    violations.append(f"pcm24k_zero_dropout={pd}")
+if wd > 25.0:
+    violations.append(f"wake_eval_duty_p95_pct={wd}>25.0")
+if wr > 0:
+    violations.append(f"wedged_resume_without_transcript={wr}")
+if violations:
+    print("FAIL: soak hard violation(s): " + ", ".join(violations), file=sys.stderr)
+    sys.exit(1)
+print(
+    f"  soak health: clean (self_echo={se:.0f}, "
+    f"pcm24k_zero_dropout={pd:.0f}, "
+    f"wake_eval_duty_p95_pct={wd:.1f}%, "
+    f"wedged_resume_without_transcript={wr:.0f})"
+)
+'; then
+    exit 1
+  fi
+fi
 REMOTE

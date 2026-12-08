@@ -100,6 +100,7 @@ UPLINK_CHUNK_BYTES = (CORPUS_SAMPLE_RATE * 2 * UPLINK_CHUNK_MS) // 1000  # 640 b
 VAD_TAIL_SILENCE_MS = 1200
 
 # Hard release gate thresholds (Layer C1)
+JUDGE_MIN_KAPPA = 0.80
 GATE_MIN_LANG_MATCH = 0.98
 GATE_MAX_OUT_OF_HOUSEHOLD_LANG = 0
 GATE_MIN_MOS = 4.0
@@ -4041,6 +4042,149 @@ def judge_pairwise_swap(
 
 
 # ---------------------------------------------------------------------------
+# Judge Calibration against Human Gold Labels (--calibrate-judge)
+# ---------------------------------------------------------------------------
+
+
+def _parse_binary_verdict(raw: Any, field_name: str) -> bool:
+    """Strictly parse a binary pass/fail verdict from human or LLM judge labels."""
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, int) and raw in (0, 1):
+        return bool(raw)
+    if isinstance(raw, str):
+        norm = raw.strip().lower()
+        if norm in ("pass", "passed", "true", "yes", "1", "ok", "good"):
+            return True
+        if norm in ("fail", "failed", "false", "no", "0", "bad"):
+            return False
+    raise ValueError(f"invalid binary verdict for {field_name!r}: {raw!r}")
+
+
+def _extract_calibration_records(payload: Any) -> list[dict[str, Any]]:
+    if isinstance(payload, list):
+        items = payload
+    elif isinstance(payload, dict):
+        for key in ("items", "labels", "records", "turns", "cases"):
+            if isinstance(payload.get(key), list):
+                items = payload[key]
+                break
+        else:
+            raise ValueError("gold labels JSON object must contain one of: items, labels, records, turns, cases")
+    else:
+        raise ValueError("gold labels JSON must be a list or object")
+    if not items:
+        raise ValueError("gold labels dataset must contain at least one labeled item")
+    return items
+
+
+def compute_judge_calibration(
+    gold_records: list[dict[str, Any]],
+    *,
+    min_kappa: float = JUDGE_MIN_KAPPA,
+) -> dict[str, Any]:
+    """Compute exact Cohen's kappa, TPR, and TNR against human gold labels.
+
+    Uncalibrated judges (`cohen_kappa < JUDGE_MIN_KAPPA` or degenerate single-class
+    datasets) are strictly advisory (`advisory_only=True`, `blocking_allowed=False`)
+    so they never falsely block releases.
+    """
+    if not gold_records:
+        raise ValueError("gold_records must be non-empty")
+    tp = tn = fp = fn = 0
+    for idx, rec in enumerate(gold_records):
+        if not isinstance(rec, dict):
+            raise ValueError(f"gold record[{idx}] must be a JSON object")
+        human_raw = None
+        for hk in ("human", "human_pass", "human_label", "gold", "gold_pass", "expected", "expected_pass"):
+            if hk in rec:
+                human_raw = rec[hk]
+                break
+        judge_raw = None
+        for jk in ("judge", "judge_pass", "judge_label", "predicted", "pred", "model_pass"):
+            if jk in rec:
+                judge_raw = rec[jk]
+                break
+        if human_raw is None:
+            raise ValueError(f"gold record[{idx}] missing human label field")
+        if judge_raw is None:
+            raise ValueError(f"gold record[{idx}] missing judge verdict field")
+        human = _parse_binary_verdict(human_raw, f"record[{idx}].human")
+        judge = _parse_binary_verdict(judge_raw, f"record[{idx}].judge")
+        if human and judge:
+            tp += 1
+        elif (not human) and (not judge):
+            tn += 1
+        elif (not human) and judge:
+            fp += 1
+        else:
+            fn += 1
+
+    n = tp + tn + fp + fn
+    p_o = (tp + tn) / n
+    p_yes = ((tp + fn) / n) * ((tp + fp) / n)
+    p_no = ((tn + fp) / n) * ((tn + fn) / n)
+    p_e = p_yes + p_no
+    denom = 1.0 - p_e
+    degenerate = abs(denom) < 1e-12
+    kappa = 0.0 if degenerate else (p_o - p_e) / denom
+    tpr = (tp / (tp + fn)) if (tp + fn) > 0 else None
+    tnr = (tn / (tn + fp)) if (tn + fp) > 0 else None
+    calibrated = (not degenerate) and (kappa >= float(min_kappa))
+    return {
+        "n": n,
+        "tp": tp,
+        "tn": tn,
+        "fp": fp,
+        "fn": fn,
+        "observed_agreement": round(p_o, 6),
+        "expected_agreement": round(p_e, 6),
+        "accuracy": round(p_o, 6),
+        "cohen_kappa": round(kappa, 6),
+        "tpr": round(tpr, 6) if tpr is not None else None,
+        "tnr": round(tnr, 6) if tnr is not None else None,
+        "min_kappa": float(min_kappa),
+        "degenerate": degenerate,
+        "calibrated": calibrated,
+        "blocking_allowed": calibrated,
+        "advisory_only": not calibrated,
+    }
+
+
+def calibrate_judge_file(
+    gold_path: Path,
+    *,
+    min_kappa: float = JUDGE_MIN_KAPPA,
+) -> dict[str, Any]:
+    """Load human gold labels JSON, compute Cohen's kappa/TPR/TNR, and build unified scorecard."""
+    t0 = time.perf_counter()
+    raw = json.loads(gold_path.read_text(encoding="utf-8"))
+    records = _extract_calibration_records(raw)
+    cal = compute_judge_calibration(records, min_kappa=min_kappa)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    repro = f"python3 tools/quack-voice-bakeoff.py --calibrate-judge {shlex.quote(str(gold_path))} --json"
+    tpr_s = f"{cal['tpr']:.3f}" if cal["tpr"] is not None else "n/a"
+    tnr_s = f"{cal['tnr']:.3f}" if cal["tnr"] is not None else "n/a"
+    gates = [
+        GateResult(
+            id="c1-judge-calibration-kappa",
+            status="pass" if cal["calibrated"] else "fail",
+            duration_ms=elapsed_ms,
+            details=(
+                f"kappa={cal['cohen_kappa']:.4f} (min>={cal['min_kappa']:.2f}), "
+                f"tpr={tpr_s}, tnr={tnr_s}, n={cal['n']}, "
+                f"advisory_only={cal['advisory_only']}"
+                + (" [degenerate single-class labels]" if cal["degenerate"] else "")
+            ),
+            repro_cmd=repro,
+            artifacts=[str(gold_path)],
+        )
+    ]
+    scorecard = build_scorecard("calibrate-judge", gates, elapsed_ms, summary=cal)
+    return {"calibration": cal, "scorecard": scorecard}
+
+
+# ---------------------------------------------------------------------------
 # Release Gates & Directory Scorer (--score-dir)
 # ---------------------------------------------------------------------------
 
@@ -4049,6 +4193,8 @@ def evaluate_release_gates(
     scored_turns: list[dict[str, Any]],
     repro_cmd: str = "python3 tools/quack-voice-bakeoff.py --score-dir <dir> --json",
     artifacts: list[str] | None = None,
+    *,
+    judge_kappa: float | None = None,
 ) -> tuple[list[GateResult], dict[str, Any]]:
     """Evaluate Layer C1 hard release gates & aggregate metrics over scored turns."""
     t0 = time.perf_counter()
@@ -4324,12 +4470,19 @@ def evaluate_release_gates(
         - (non_speech_halluc_count * 10.0)
     )
 
+    judge_calibrated = bool(
+        judge_kappa is not None and math.isfinite(float(judge_kappa)) and float(judge_kappa) >= JUDGE_MIN_KAPPA
+    )
     metrics = {
         "turn_count": len(scored_turns),
         "spoken_turn_count": len(spoken),
         "non_speech_turn_count": len(non_speech),
         "all_gates_passed": all(g.status in ("pass", "skip") for g in gates)
         and any(g.status == "pass" for g in gates),
+        "judge_min_kappa": JUDGE_MIN_KAPPA,
+        "judge_kappa": round(float(judge_kappa), 6) if judge_kappa is not None else None,
+        "judge_calibrated": judge_calibrated,
+        "llm_judge_advisory_only": not judge_calibrated,
         "language_match_rate": lang_match_rate,
         "out_of_household_lang_count": out_of_household_lang_count,
         "naturalness_mos_avg": naturalness_mos_avg,
@@ -5643,7 +5796,57 @@ def run_self_test() -> dict[str, Any]:
         )
     )
 
-    # 5. Unified eval-driven-qa JSON schema check
+    # 5. Judge calibration (Cohen's kappa, TPR, TNR, JUDGE_MIN_KAPPA = 0.80)
+    t0 = time.perf_counter()
+    cal_pass_records = (
+        [{"id": f"tp{i}", "human": True, "judge": True} for i in range(18)]
+        + [{"id": f"tn{i}", "human": False, "judge": False} for i in range(18)]
+        + [{"id": f"fp{i}", "human": False, "judge": True} for i in range(2)]
+        + [{"id": f"fn{i}", "human": True, "judge": False} for i in range(2)]
+    )
+    cal_pass = compute_judge_calibration(cal_pass_records)
+    cal_weak_records = (
+        [{"id": f"tp{i}", "human": True, "judge": True} for i in range(14)]
+        + [{"id": f"tn{i}", "human": False, "judge": False} for i in range(14)]
+        + [{"id": f"fp{i}", "human": False, "judge": True} for i in range(6)]
+        + [{"id": f"fn{i}", "human": True, "judge": False} for i in range(6)]
+    )
+    cal_weak = compute_judge_calibration(cal_weak_records)
+    cal_degen = compute_judge_calibration([{"id": f"p{i}", "human": True, "judge": True} for i in range(10)])
+    with tempfile.TemporaryDirectory(prefix="quack-cal-selftest-") as cal_td:
+        cal_file = Path(cal_td) / "gold.json"
+        cal_file.write_text(json.dumps({"items": cal_pass_records}), encoding="utf-8")
+        cal_file_res = calibrate_judge_file(cal_file)
+    cal_ok = (
+        JUDGE_MIN_KAPPA == 0.80
+        and abs(cal_pass["cohen_kappa"] - 0.80) < 1e-6
+        and abs((cal_pass["tpr"] or 0.0) - 0.90) < 1e-6
+        and abs((cal_pass["tnr"] or 0.0) - 0.90) < 1e-6
+        and cal_pass["calibrated"] is True
+        and cal_pass["advisory_only"] is False
+        and abs(cal_weak["cohen_kappa"] - 0.40) < 1e-6
+        and cal_weak["calibrated"] is False
+        and cal_weak["advisory_only"] is True
+        and cal_degen["degenerate"] is True
+        and cal_degen["calibrated"] is False
+        and cal_degen["advisory_only"] is True
+        and cal_file_res["scorecard"]["failed"] == 0
+    )
+    gates.append(
+        GateResult(
+            id="selftest-judge-calibration-kappa",
+            status="pass" if cal_ok else "fail",
+            duration_ms=(time.perf_counter() - t0) * 1000.0,
+            details=(
+                f"min_kappa={JUDGE_MIN_KAPPA}, pass_kappa={cal_pass['cohen_kappa']}, "
+                f"weak_kappa={cal_weak['cohen_kappa']} (advisory={cal_weak['advisory_only']}), "
+                f"degen_rejected={not cal_degen['calibrated']}"
+            ),
+            repro_cmd=repro,
+        )
+    )
+
+    # 6. Unified eval-driven-qa JSON schema check
     t0 = time.perf_counter()
     probe = build_scorecard("self-test", gates, (time.perf_counter() - t_all) * 1000.0)
     required_top = {"schema_version", "suite", "passed", "skipped", "failed", "total_ms", "gates"}
@@ -5716,9 +5919,15 @@ def main(argv: list[str] | None = None) -> int:
         help="Run deterministic DSP + gemini-3.8-flash multimodal judge + hard release gates on DIR",
     )
     mode_group.add_argument(
+        "--calibrate-judge",
+        type=Path,
+        metavar="GOLD_LABELS_JSON",
+        help=f"Compute exact Cohen's kappa, TPR, and TNR against human gold labels (min kappa={JUDGE_MIN_KAPPA:.2f})",
+    )
+    mode_group.add_argument(
         "--bakeoff",
         action="store_true",
-        help="Run live 0 dB audio-to-audio Model x Voice WebSocket A/B bake-off",
+        help="[DEPRECATED] Legacy v1 single-turn WS bakeoff (use `tools/quack-eval.py --gate release`; requires --allow-legacy-bakeoff)",
     )
     mode_group.add_argument(
         "--multiturn",
@@ -5729,6 +5938,12 @@ def main(argv: list[str] | None = None) -> int:
         "--self-test",
         action="store_true",
         help="Run offline $0 deterministic verification + negative controls",
+    )
+
+    parser.add_argument(
+        "--allow-legacy-bakeoff",
+        action="store_true",
+        help="Explicit opt-in required to invoke deprecated legacy v1 --bakeoff",
     )
 
     parser.add_argument(
@@ -5891,11 +6106,45 @@ def main(argv: list[str] | None = None) -> int:
             print(f"\nDetailed report: {res['report_path']}")
         return 0 if scorecard["failed"] == 0 else 1
 
+    if args.calibrate_judge is not None:
+        try:
+            res = calibrate_judge_file(args.calibrate_judge)
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            repro = f"python3 tools/quack-voice-bakeoff.py --calibrate-judge {shlex.quote(str(args.calibrate_judge))} --json"
+            gate = GateResult(
+                id="c1-judge-calibration-kappa",
+                status="fail",
+                duration_ms=0.0,
+                details=f"calibration error: {exc}",
+                repro_cmd=repro,
+                artifacts=[str(args.calibrate_judge)],
+            )
+            scorecard = build_scorecard("calibrate-judge", [gate], 0.0)
+            if args.json:
+                print(json.dumps(scorecard, indent=2))
+            else:
+                _print_scorecard_human(scorecard)
+            return 1
+        scorecard = res["scorecard"]
+        if args.json:
+            print(json.dumps(scorecard, indent=2))
+        else:
+            _print_scorecard_human(scorecard)
+        return 0 if scorecard["failed"] == 0 else 1
+
     if args.bakeoff:
+        if not args.allow_legacy_bakeoff:
+            print(
+                "[DEPRECATED] Legacy v1 single-turn `--bakeoff` has been replaced by the unified "
+                "3-gate CLI: `python3 tools/quack-eval.py --gate release --json`.\n"
+                "Pass `--allow-legacy-bakeoff` only if you intentionally need the legacy standalone "
+                "Python WebSocket probe.",
+                file=sys.stderr,
+            )
+            return 2
         print(
-            "[DEPRECATED] --bakeoff uses a standalone Python WebSocket harness; "
-            "prefer `python3 tools/quack-qa.py voice-bench` (real Rust audio/duplex pipeline) "
-            "for production validation.",
+            "[DEPRECATED] Running legacy v1 `--bakeoff` via --allow-legacy-bakeoff; "
+            "prefer `python3 tools/quack-eval.py --gate release --json` for release validation.",
             file=sys.stderr,
         )
         models = _parse_csv(args.models)
