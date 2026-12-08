@@ -3952,7 +3952,13 @@ mod voice_canvas_tests {
             .run_direct_voice_turn(&single_step, "Say hi", None)
             .expect("single-step streaming turn should succeed");
         assert!(!outcome_a.interrupted);
-        let trace_a = runtime.ctx.traces.recent(4).pop().expect("trace_a");
+        let trace_a = runtime
+            .ctx
+            .traces
+            .recent(1)
+            .into_iter()
+            .next()
+            .expect("trace_a");
         assert_eq!(trace_a.input_tokens, Some(1_000));
         assert_eq!(trace_a.output_tokens, Some(200));
         assert_eq!(trace_a.cached_tokens, Some(100));
@@ -4018,7 +4024,13 @@ mod voice_canvas_tests {
         assert!(outcome_b.tool_calls[0].ok);
         assert_eq!(two_step.tool_responses().len(), 1);
 
-        let trace_b = runtime.ctx.traces.recent(4).pop().expect("trace_b");
+        let trace_b = runtime
+            .ctx
+            .traces
+            .recent(1)
+            .into_iter()
+            .next()
+            .expect("trace_b");
         assert_eq!(trace_b.input_tokens, Some(2_300));
         assert_eq!(trace_b.output_tokens, Some(230));
 
@@ -4110,9 +4122,13 @@ mod voice_canvas_tests {
         }
         let traces_after_t2 = runtime.ctx.traces.recent(4);
         assert_eq!(traces_after_t2.len(), 2);
-        assert_eq!(traces_after_t2[1].status, "interrupted");
-        assert_eq!(traces_after_t2[1].input_tokens, Some(500));
-        assert_eq!(traces_after_t2[1].output_tokens, Some(90));
+        // `TraceStore::recent()` returns newest-first: `[Turn 2, Turn 1]`.
+        assert_eq!(traces_after_t2[0].status, "interrupted");
+        assert_eq!(traces_after_t2[0].input_tokens, Some(500));
+        assert_eq!(traces_after_t2[0].output_tokens, Some(90));
+        assert_eq!(traces_after_t2[1].status, "ok");
+        assert_eq!(traces_after_t2[1].input_tokens, Some(2_300));
+        assert_eq!(traces_after_t2[1].output_tokens, Some(200));
 
         let summary = runtime.ctx.api_usage.summary();
         assert_eq!(summary.month.turns, 2);
