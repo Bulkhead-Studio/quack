@@ -10756,9 +10756,27 @@ mod tests {
             .unwrap();
         let token = claim["token"].as_str().unwrap().to_string();
 
+        // Negative control: loopback request without X-Forwarded-Proto: https must NOT inject Tailscale origin.
+        let unproxied_info: Value = client
+            .get(format!("{base}/api/info"))
+            .bearer_auth(&token)
+            .header("X-Forwarded-Host", "evil.tail12345.ts.net")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let unproxied_endpoints = unproxied_info["endpoints"].as_array().unwrap();
+        assert!(
+            !unproxied_endpoints.iter().any(|e| e["url"] == "https://evil.tail12345.ts.net/"),
+            "loopback request without X-Forwarded-Proto: https must not record tailnet origin: {unproxied_endpoints:?}"
+        );
+
         let auth_info: Value = client
             .get(format!("{base}/api/info"))
             .bearer_auth(&token)
+            .header("X-Forwarded-Proto", "https")
             .header("X-Forwarded-Host", "kitchen.tail12345.ts.net")
             .send()
             .await
@@ -10769,7 +10787,7 @@ mod tests {
         let auth_endpoints = auth_info["endpoints"].as_array().unwrap();
         assert!(
             auth_endpoints.iter().any(|e| {
-                e["kind"] == "tailscale" && e["url"] == "https://kitchen.tail12345.ts.net/"
+                e["kind"] == "tailnet" && e["url"] == "https://kitchen.tail12345.ts.net/"
             }),
             "authenticated /api/info should report learned Tailscale Serve HTTPS endpoint: {auth_endpoints:?}"
         );
@@ -10787,7 +10805,7 @@ mod tests {
         let state_endpoints = state_json["unit"]["endpoints"].as_array().unwrap();
         assert!(
             state_endpoints.iter().any(|e| {
-                e["kind"] == "tailscale" && e["url"] == "https://kitchen.tail12345.ts.net/"
+                e["kind"] == "tailnet" && e["url"] == "https://kitchen.tail12345.ts.net/"
             }),
             "authenticated /api/state should carry learned endpoints under unit.endpoints"
         );
