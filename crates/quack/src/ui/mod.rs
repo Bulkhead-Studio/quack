@@ -1004,7 +1004,6 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn on_quack_screensaver_exit(&self, f: impl Fn() + 'static);
     fn on_quack_screensaver_next(&self, f: impl Fn() + 'static);
     fn on_quack_screensaver_prev(&self, f: impl Fn() + 'static);
-    fn on_quack_screensaver_toggle_pause(&self, f: impl Fn() + 'static);
     fn on_quack_screensaver_hide_current(&self, f: impl Fn() + 'static);
     fn on_quack_screensaver_undo_hide(&self, f: impl Fn() + 'static);
     fn on_quack_screensaver_restore_hidden(&self, f: impl Fn() + 'static);
@@ -3499,9 +3498,6 @@ macro_rules! impl_screen {
             }
             fn on_quack_screensaver_prev(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_quack_screensaver_prev(self, f)
-            }
-            fn on_quack_screensaver_toggle_pause(&self, f: impl Fn() + 'static) {
-                $m::CompanionWindow::on_quack_screensaver_toggle_pause(self, f)
             }
             fn on_quack_screensaver_hide_current(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_quack_screensaver_hide_current(self, f)

@@ -592,7 +592,7 @@ export component CompanionWindow inherits Window {
     callback clock-24h-changed(bool);
     // v0 Photo Screen Saver (Apple TV-caliber Ken Burns + iCloud Shared Albums).
     in property <bool> quack-screensaver-active: false;
-    in-out property <bool> quack-screensaver-paused: false;
+    in property <bool> quack-screensaver-paused: false;
     in-out property <bool> quack-screensaver-enabled: false;
     in property <string> quack-screensaver-summary: "Off";
     in-out property <bool> quack-screensaver-setup-open: false;
@@ -620,7 +620,6 @@ export component CompanionWindow inherits Window {
     callback quack-screensaver-exit();
     callback quack-screensaver-next();
     callback quack-screensaver-prev();
-    callback quack-screensaver-toggle-pause();
     callback quack-screensaver-hide-current();
     callback quack-screensaver-undo-hide();
     callback quack-screensaver-restore-hidden();
@@ -5100,11 +5099,9 @@ export component CompanionWindow inherits Window {
         timer-left: root.timer-count > 0 ? root.front-timer.left : "";
         timer-extra: max(0, root.timer-count - 1);
         toggle-diptych(paired) => {
-            let paused = root.quack-screensaver-paused;
             root.quack-screensaver-style = paired ? "diptych" : "classic";
             root.quack-screensaver-style-changed(root.quack-screensaver-style);
             root.quack-screensaver-preview();
-            if (paused) { root.quack-screensaver-toggle-pause(); }
         }
         paused: root.quack-screensaver-paused;
         still: root.quiet-motion;
@@ -5130,10 +5127,6 @@ export component CompanionWindow inherits Window {
         }
         prev-clicked => {
             root.quack-screensaver-prev();
-        }
-        toggle-pause => {
-            root.quack-screensaver-paused = !root.quack-screensaver-paused;
-            root.quack-screensaver-toggle-pause();
         }
         hide-current => {
             root.quack-screensaver-hide-current();
@@ -6055,7 +6048,7 @@ export component CompanionWindow inherits Window {
     if root.timer-glance-visible: QuackTimerGlancePill {
         property <bool> on-weather: root.norm-page == "weather" && !root.quack-screensaver-active;
         x: self.on-weather ? 84px : (root.width - self.width) / 2;
-        y: root.top-push-inset + ((root.quack-screensaver-active && root.quack-screensaver-paused) ? 70px : 16px);
+        y: root.top-push-inset + 16px;
         max-w: self.on-weather ? max(160px, root.width / 2 - 180px) : min(320px, root.width - 420px);
         text: root.active-timer-glance-text;
         urgent: root.active-timer-glance-urgent;

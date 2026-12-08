@@ -4395,6 +4395,11 @@ fn render_bento_shell_reference_states() {
     let cancellations = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let cancelled = cancellations.clone();
     Screen::on_quack_timer_cancel(w, move |id| cancelled.borrow_mut().push(id));
+    let saver_nav = std::rc::Rc::new(std::cell::RefCell::new(Vec::<&'static str>::new()));
+    let nav_next = saver_nav.clone();
+    Screen::on_quack_screensaver_next(w, move || nav_next.borrow_mut().push("next"));
+    let nav_prev = saver_nav.clone();
+    Screen::on_quack_screensaver_prev(w, move || nav_prev.borrow_mut().push("prev"));
     for (orientation, size) in [("landscape", (1280, 800)), ("portrait", (800, 1280))] {
         fb.set_size(slint::PhysicalSize::new(size.0, size.1));
         let capture = |name: &str| {
@@ -4545,24 +4550,149 @@ fn render_bento_shell_reference_states() {
             );
         }
         Screen::set_night(w, false, "", false);
-        lane_b_dispatch_tap(w.window(), size.0 as f32 / 2.0, size.1 as f32 / 2.0);
+        let mid_y = size.1 as f32 / 2.0;
+        // Swipe browsing works while HUD is hidden and never pauses the screensaver.
+        saver_nav.borrow_mut().clear();
+        lane_b_dispatch_swipe(
+            w.window(),
+            size.0 as f32 * 0.75,
+            mid_y,
+            size.0 as f32 * 0.25,
+            mid_y,
+            8,
+        );
+        lane_b_dispatch_swipe(
+            w.window(),
+            size.0 as f32 * 0.25,
+            mid_y,
+            size.0 as f32 * 0.75,
+            mid_y,
+            8,
+        );
+        assert_eq!(
+            saver_nav.take(),
+            ["next", "prev"],
+            "{orientation}: swipe-left/right must fire next/prev when screensaver HUD is hidden"
+        );
+        assert!(
+            !Screen::get_quack_screensaver_paused(w),
+            "{orientation}: swiping with HUD hidden must never pause screensaver"
+        );
+        // Even if paused state is set externally, no Paused badge renders on the overlay.
+        Screen::set_screensaver_paused(w, true);
+        slint::platform::update_timers_and_animations();
+        let (paused_tree, _) = w.qa_ui_tree();
+        assert!(
+            !paused_tree["elements"].as_array().unwrap().iter().any(|item| {
+                let id = item["id"].as_str().unwrap_or("");
+                id.starts_with("QuackScreensaverOverlay::")
+                    && (item["label"].as_str() == Some("Paused") || id.contains("pause-badge"))
+            }),
+            "{orientation}: QuackScreensaverOverlay must not render a Paused badge"
+        );
+        Screen::set_screensaver_paused(w, false);
+
+        lane_b_dispatch_tap(w.window(), size.0 as f32 / 2.0, mid_y);
         let hud = capture("saver-hud");
+        assert!(
+            day.as_bytes() != hud.as_bytes(),
+            "{orientation}: revealing the HUD changes the frame"
+        );
+        // Opening the top HUD must not lift or shift bottom clock/caption whispers or scrim.
+        let half_pixels = (size.1 as usize / 2) * size.0 as usize;
+        assert_eq!(
+            &day.as_slice()[half_pixels..],
+            &hud.as_slice()[half_pixels..],
+            "{orientation}: bottom half (clock/caption whispers) must stay rock-steady when HUD opens"
+        );
         let (tree, _) = w.qa_ui_tree();
-        let pause = tree["elements"]
-            .as_array()
-            .unwrap()
+        let elements = tree["elements"].as_array().unwrap();
+        let saver_scrim_z = elements
             .iter()
+            .rev()
             .find(|item| {
-                item["label"] == "Pause"
-                    && item["interactive"] == true
-                    && item["center"][1].as_f64().unwrap() > size.1 as f64 - 100.0
+                item["type"] == "TouchArea"
+                    && item["label"].is_null()
+                    && item["bounds"][0].as_f64() == Some(0.0)
+                    && item["bounds"][1].as_f64() == Some(0.0)
+                    && item["bounds"][2].as_f64() == Some(size.0 as f64)
+                    && item["bounds"][3].as_f64() == Some(size.1 as f64)
             })
-            .expect("visible photo transport");
-        assert!((pause["center"][0].as_f64().unwrap() - size.0 as f64 / 2.0).abs() < 1.0);
-        assert!(day.as_bytes() != hud.as_bytes(), "revealing the HUD changes the frame");
+            .and_then(|item| item["z_index"].as_u64())
+            .expect("screensaver modal scrim in qa_ui_tree");
+        let saver_elements: Vec<_> = elements
+            .iter()
+            .filter(|item| {
+                item["z_index"].as_u64().is_some_and(|z| z >= saver_scrim_z)
+                    || item["id"]
+                        .as_str()
+                        .is_some_and(|id| id.starts_with("QuackScreensaverOverlay::"))
+            })
+            .collect();
+        for expected_label in ["Clock", "Diptych", "Hide", "Photos"] {
+            assert!(
+                saver_elements.iter().any(|item| {
+                    item["label"] == expected_label
+                        && item["role"] == "Button"
+                        && item["interactive"] == true
+                        && item["enabled"] != false
+                        && item["center"][1].as_f64().is_some_and(|y| y < 100.0)
+                }),
+                "{orientation}: missing top HUD button {expected_label:?} in screensaver overlay"
+            );
+        }
+        for forbidden_label in ["Pause", "Play", "Previous", "Next", "Paused"] {
+            assert!(
+                !saver_elements
+                    .iter()
+                    .any(|item| item["label"] == forbidden_label),
+                "{orientation}: forbidden screensaver transport/badge {forbidden_label:?} found in accessibility tree"
+            );
+        }
+        assert!(
+            !saver_elements.iter().any(|item| {
+                let id = item["id"].as_str().unwrap_or("");
+                id.contains("pause-touch")
+                    || id.contains("prev-touch")
+                    || id.contains("next-touch")
+                    || id.contains("pause-badge")
+            }),
+            "{orientation}: forbidden screensaver transport/badge element id found"
+        );
+        // Swipe browsing also works cleanly while the top HUD is visible.
+        saver_nav.borrow_mut().clear();
+        lane_b_dispatch_swipe(
+            w.window(),
+            size.0 as f32 * 0.75,
+            mid_y,
+            size.0 as f32 * 0.25,
+            mid_y,
+            8,
+        );
+        lane_b_dispatch_swipe(
+            w.window(),
+            size.0 as f32 * 0.25,
+            mid_y,
+            size.0 as f32 * 0.75,
+            mid_y,
+            8,
+        );
+        assert_eq!(
+            saver_nav.take(),
+            ["next", "prev"],
+            "{orientation}: swipe-left/right must fire next/prev when screensaver HUD is visible"
+        );
+        assert!(
+            !Screen::get_quack_screensaver_paused(w),
+            "{orientation}: swiping with HUD visible must never pause screensaver"
+        );
         tap_button("Diptych");
         assert_eq!(w.get_quack_screensaver_style().as_str(), "diptych");
-        lane_b_dispatch_tap(w.window(), size.0 as f32 / 2.0, size.1 as f32 / 2.0);
+        assert!(
+            !Screen::get_quack_screensaver_paused(w),
+            "{orientation}: toggling Diptych must never pause screensaver"
+        );
+        lane_b_dispatch_tap(w.window(), size.0 as f32 / 2.0, mid_y);
         Screen::set_screensaver_slot(
             w,
             0,

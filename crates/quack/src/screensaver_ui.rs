@@ -812,12 +812,6 @@ pub fn wire_screensaver_callbacks(
     }
     {
         let c = Arc::clone(&controller);
-        screen.on_quack_screensaver_toggle_pause(move || {
-            c.invoke_touch("screensaver.pause", json!({}));
-        });
-    }
-    {
-        let c = Arc::clone(&controller);
         let scrub = Arc::clone(&manual_scrub_flag);
         screen.on_quack_screensaver_hide_current(move || {
             scrub.store(true, Ordering::Release);
