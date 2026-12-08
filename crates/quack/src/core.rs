@@ -2646,7 +2646,9 @@ impl Core {
                 word = safe_word;
                 "media playback stopped offline by voice stop word {}", safe_word
             );
-            if let Some(m) = self.d.music.as_ref() {
+            if let Some(m) = self.d.music.as_ref()
+                && (m.session() || m.is_mirroring())
+            {
                 m.drop_session();
             }
             self.cancel_music_sleep_fade();

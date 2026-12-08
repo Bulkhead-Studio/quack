@@ -1380,11 +1380,11 @@ tokio::task_local! {
 
 pub(crate) fn definition() -> ToolDefinition {
     ToolDefinition::new("memory")
-        .with_description("Only call when asked. plays/variety=room; personal needs phone approval. Subject keywords in terms; Hebrew summary_he+evidence on writes; remove_play uses plays source.")
+        .with_description("Call if asked: plays/variety=room; personal=approval; writes: summary_he+evidence")
         .with_parameters(json!({"type":"object","required":["action"],"properties":{
             "action":{"type":"string","enum":["plays","remove_play","variety","recent","search","favorites","save","correct","forget"]},
             "shared":{"type":"boolean"},"terms":{"type":"array","items":{"type":"string"}},
-            "day":{"type":"string","description":"YYYY-MM-DD for plays"},"summary_he":{"type":"string"},"evidence":{"type":"string"},"favorite":{"type":"boolean"}
+            "day":{"type":"string","description":"YYYY-MM-DD"},"summary_he":{"type":"string"},"evidence":{"type":"string"},"favorite":{"type":"boolean"}
         }}))
 }
 

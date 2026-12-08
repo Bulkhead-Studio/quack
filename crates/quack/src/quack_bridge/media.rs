@@ -387,7 +387,30 @@ impl QuackApplianceController {
             *self.active_lyrics.lock().unwrap() = None;
         }
         self.tokio_rt.spawn(async move {
-            if let Err(err) = music.control_now_playing(&provider_id, action).await {
+            use quack_agent::music::MusicProviderKind;
+            let np = music.now_playing();
+            let is_http_plugin = np.provider_kind == Some(MusicProviderKind::HttpPlugin)
+                && np.active_provider_id.as_deref() == Some(provider_id.as_str());
+            let is_local_native = !is_http_plugin
+                && ((matches!(
+                    np.provider_kind,
+                    Some(
+                        MusicProviderKind::YouTubeMusic
+                            | MusicProviderKind::YouTube
+                            | MusicProviderKind::AppleMusic
+                    )
+                ) && np.active_provider_id.as_deref() == Some(provider_id.as_str()))
+                    || music.find_provider(&provider_id).is_ok_and(|p| {
+                        matches!(
+                            p.kind(),
+                            MusicProviderKind::YouTubeMusic | MusicProviderKind::YouTube
+                        )
+                    }));
+            if is_local_native {
+                if let Err(err) = music.control(action, Some(&provider_id)).await {
+                    log::debug!("music transport: {err}");
+                }
+            } else if let Err(err) = music.control_now_playing(&provider_id, action).await {
                 log::debug!("music transport: {err}");
             }
             if action == quack_agent::music::MusicTransportAction::Stop {
@@ -864,6 +887,17 @@ impl QuackUiDriver {
                     ));
                 }
             }
+        }
+
+        if let Some(native) = self.controller.music_native_player.lock().unwrap().clone()
+            && self
+                .controller
+                .runtime
+                .ctx
+                .music
+                .reconcile_stale_local_playback(native.is_active())
+        {
+            self.controller.mark_ui_dirty();
         }
 
         // Sample MusicService BEFORE AirPlay so an intervening AirPlay handoff clears

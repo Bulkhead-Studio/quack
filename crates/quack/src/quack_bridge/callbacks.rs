@@ -785,6 +785,23 @@ impl QuackUiDriver {
         {
             let c = Arc::clone(&self.controller);
             screen.on_airplay_seek(move |ms| {
+                let np = c.runtime.ctx.music.now_playing();
+                let is_airplay_shadow = np.provider_kind
+                    == Some(quack_agent::music::MusicProviderKind::AppleMusic)
+                    && np.active_provider_id.as_deref() == Some("apple_music")
+                    && (np.source_label == "AirPlay" || np.source_label.starts_with("AirPlay · "));
+                if is_airplay_shadow {
+                    return;
+                }
+                let airplay_audio_only = !(np.playing || np.paused)
+                    && c.airplay_music
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(crate::airplay::NowPlaying::is_audio_session);
+                if airplay_audio_only {
+                    return;
+                }
                 c.invoke_touch(
                     "music.control",
                     json!({ "action": "seek", "position_ms": ms.max(0) }),

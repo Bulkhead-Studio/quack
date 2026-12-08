@@ -1205,7 +1205,27 @@ impl QuackApplianceController {
         self.runtime
             .ctx
             .music
-            .attach_local_play_hook(Arc::new(move |url: &str| play_native.play_url(url)));
+            .attach_local_play_request_hook(Arc::new(
+                move |req: &quack_agent::music::LocalPlayRequest| play_native.play_request(req),
+            ));
+        self.runtime
+            .ctx
+            .music
+            .attach_local_seek_hook(native.seek_hook());
+        let ev_rt = self.tokio_rt.handle().clone();
+        let ev_music = Arc::clone(&self.runtime.ctx.music);
+        let ev_dirty = self.ui_dirty.clone();
+        native.set_event_callback(Arc::new(
+            move |ev: quack_agent::music::LocalPlaybackEvent| {
+                let music = Arc::clone(&ev_music);
+                let dirty = ev_dirty.clone();
+                ev_rt.spawn(async move {
+                    if music.handle_local_playback_event(ev).await {
+                        dirty.mark();
+                    }
+                });
+            },
+        ));
         *slot = Some(native);
     }
 

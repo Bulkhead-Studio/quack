@@ -6732,15 +6732,30 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         "previous" | "prev" => MusicTransportAction::Previous,
                         "stop" => MusicTransportAction::Stop,
                         "seek" => {
-                            let position_ms = args
-                                .get("position_ms")
-                                .and_then(Value::as_u64)
-                                .or_else(|| {
-                                    args.get("position_secs")
-                                        .and_then(Value::as_u64)
-                                        .map(|s| s.saturating_mul(1000))
-                                })
-                                .unwrap_or(0);
+                            let position_ms = if let Some(ms) = args.get("position_ms").and_then(|v| {
+                                v.as_u64()
+                                    .or_else(|| v.as_i64().map(|n| n.max(0) as u64))
+                            }) {
+                                ms
+                            } else if let Some(delta_secs) =
+                                args.get("delta_secs").and_then(Value::as_i64)
+                            {
+                                let cur = c.music.now_playing();
+                                let target = i128::from(cur.position_ms)
+                                    .saturating_add(i128::from(delta_secs).saturating_mul(1000))
+                                    .max(0) as u64;
+                                match cur.duration_ms.filter(|&d| d > 0) {
+                                    Some(dur) => target.min(dur),
+                                    None => target,
+                                }
+                            } else if let Some(secs) = args.get("position_secs").and_then(|v| {
+                                v.as_u64()
+                                    .or_else(|| v.as_i64().map(|n| n.max(0) as u64))
+                            }) {
+                                secs.saturating_mul(1000)
+                            } else {
+                                0
+                            };
                             MusicTransportAction::Seek { position_ms }
                         }
                         other => return Err(tool_err(format!("unsupported music action '{other}'"))),
@@ -6768,6 +6783,14 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 "position_ms": {
                     "type": "integer",
                     "description": "Target position in milliseconds for seek."
+                },
+                "position_secs": {
+                    "type": "integer",
+                    "description": "Target position in seconds for seek."
+                },
+                "delta_secs": {
+                    "type": "integer",
+                    "description": "Signed relative seek offset in seconds."
                 },
                 "provider": {
                     "type": "string",

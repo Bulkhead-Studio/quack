@@ -27,6 +27,13 @@ use crate::{DetectorConfig, Error, FEATURES, Model, SAMPLE_RATE, Stats};
 /// Hard cap on simultaneously active wake words / languages.
 pub const MAX_ACTIVE_WAKE_WORDS: usize = 4;
 
+/// Deterministic cutoff boost applied to `microWakeWord` slots while external media is playing
+/// so speaker bleed cannot falsely trigger stop/wake models without a clear nearby utterance.
+pub const MWW_MEDIA_CUTOFF_BOOST: f32 = 0.12;
+/// Ceiling for the `microWakeWord` media-bleed cutoff boost (existing cutoffs already above
+/// this ceiling are preserved without relaxation).
+pub const MWW_MEDIA_CUTOFF_CAP: f32 = 0.96;
+
 const MIN_AUTO_ARENA: usize = 32 * 1024;
 
 /// Built-in and extensible wake engine backends.
@@ -173,7 +180,7 @@ pub trait WakeDetectorGroup: Send {
     /// Rolls back cool-off and refractory on the slot(s) that emitted the last detection when an
     /// outer gate (`WakeVadGate`) suppressed it, avoiding a 1-2 s retry blackout.
     fn cancel_last_refractory(&mut self) {}
-    /// Optional notification of whether external media playback is active so open-vocabulary
+    /// Optional notification of whether external media playback is active so wake/stop
     /// engines can tighten thresholds against speaker bleed.
     fn set_media_playing(&mut self, _playing: bool) {}
     /// Optional voice-activity hint (`true` while room speech is active) so async VAD-gated
@@ -220,11 +227,30 @@ impl Drop for MwwFrontendHandle {
     }
 }
 
+/// Computes the effective `microWakeWord` sliding-window cutoff from the manifest/config
+/// `base_cutoff`, active household `sensitivity`, and `media_playing` state.
+pub fn mww_effective_cutoff(
+    base_cutoff: f32,
+    sensitivity: WakeSensitivityLevel,
+    media_playing: bool,
+) -> f32 {
+    let sens_cutoff = sensitivity.mww_cutoff(base_cutoff);
+    if media_playing {
+        (sens_cutoff + MWW_MEDIA_CUTOFF_BOOST)
+            .min(MWW_MEDIA_CUTOFF_CAP)
+            .max(sens_cutoff)
+    } else {
+        sens_cutoff
+    }
+}
+
 struct MwwModelSlot {
     h: NonNull<ffi::MwwModel>,
     meta: WakeModelMeta,
     rules: Rules,
     base_cutoff: f32,
+    sensitivity: WakeSensitivityLevel,
+    media_playing: bool,
     cutoff: f32,
     arena_size: usize,
     arena_used: usize,
@@ -292,7 +318,9 @@ impl MwwModelSlot {
             .cutoff
             .unwrap_or(micro.probability_cutoff)
             .clamp(0.0, 1.0);
-        let cutoff = spec.sensitivity.mww_cutoff(base_cutoff);
+        let sensitivity = spec.sensitivity;
+        let media_playing = false;
+        let cutoff = mww_effective_cutoff(base_cutoff, sensitivity, media_playing);
         let window = cfg.window.unwrap_or(micro.sliding_window_size).max(1);
         let cooloff = SlidingWindow::cooloff_invocations(
             cfg.cooloff.as_secs_f64(),
@@ -310,6 +338,8 @@ impl MwwModelSlot {
             meta: spec.meta.clone(),
             rules: Rules::new(SlidingWindow::new(cutoff, window, cooloff), refractory_samples),
             base_cutoff,
+            sensitivity,
+            media_playing,
             cutoff,
             arena_size: size,
             arena_used,
@@ -317,10 +347,26 @@ impl MwwModelSlot {
         })
     }
 
+    fn recompute_cutoff(&mut self) {
+        let next = mww_effective_cutoff(self.base_cutoff, self.sensitivity, self.media_playing);
+        if (next - self.cutoff).abs() > f32::EPSILON {
+            self.rules.window.set_cutoff(next);
+            self.cutoff = next;
+        }
+    }
+
     fn set_sensitivity(&mut self, sensitivity: WakeSensitivityLevel) {
-        let next = sensitivity.mww_cutoff(self.base_cutoff);
-        self.rules.window.set_cutoff(next);
-        self.cutoff = next;
+        if self.sensitivity != sensitivity {
+            self.sensitivity = sensitivity;
+            self.recompute_cutoff();
+        }
+    }
+
+    fn set_media_playing(&mut self, playing: bool) {
+        if self.media_playing != playing {
+            self.media_playing = playing;
+            self.recompute_cutoff();
+        }
     }
 
     fn reset(&mut self) {
@@ -421,6 +467,15 @@ impl MicroWakeWordGroup {
                     s.rules.window.size(),
                 )
             })
+            .collect()
+    }
+
+    /// Returns `(id, active_cutoff)` for every loaded slot.
+    pub fn slot_cutoffs(&self) -> Vec<(String, f32)> {
+        self.buckets
+            .iter()
+            .flat_map(|b| b.slots.iter())
+            .map(|s| (s.meta.id.clone(), s.cutoff))
             .collect()
     }
 }
@@ -524,6 +579,14 @@ impl WakeDetectorGroup for MicroWakeWordGroup {
         for bucket in &mut self.buckets {
             for slot in &mut bucket.slots {
                 slot.set_sensitivity(sensitivity);
+            }
+        }
+    }
+
+    fn set_media_playing(&mut self, playing: bool) {
+        for bucket in &mut self.buckets {
+            for slot in &mut bucket.slots {
+                slot.set_media_playing(playing);
             }
         }
     }
@@ -2147,5 +2210,154 @@ mod tests {
             }
         }
         assert!(third.is_some(), "soft_reset must preserve reliable wake detection");
+    }
+
+    #[test]
+    fn mww_media_playing_boosts_cutoff_preserves_sensitivity_and_restores_cleanly() {
+        let root = fixture_root();
+        let stop_path = root.join("../../wakewords/en/stop.json");
+        let basta_path = root.join("../../wakewords/stopwords/basta.json");
+        let nabu_path = root.join("fixtures/okay_nabu/okay_nabu.json");
+        assert!(stop_path.is_file(), "missing {}", stop_path.display());
+        assert!(basta_path.is_file(), "missing {}", basta_path.display());
+        assert!(nabu_path.is_file(), "missing {}", nabu_path.display());
+
+        let make_spec = |p: &Path| WakeSlotSpec {
+            meta: inspect_mww_manifest(p, true).unwrap(),
+            detector_cfg: DetectorConfig {
+                cooloff: Duration::ZERO,
+                refractory: Duration::ZERO,
+                ..DetectorConfig::default()
+            },
+            sensitivity: WakeSensitivityLevel::Normal,
+        };
+        let mut group = MicroWakeWordGroup::new(&[
+            make_spec(&stop_path),
+            make_spec(&basta_path),
+            make_spec(&nabu_path),
+        ])
+        .unwrap();
+        assert_eq!(group.slot_count(), 3);
+
+        let cutoff_of = |g: &MicroWakeWordGroup, id: &str| -> f32 {
+            g.slot_cutoffs()
+                .into_iter()
+                .find_map(|(slot_id, c)| (slot_id == id).then_some(c))
+                .expect("slot present")
+        };
+
+        // Baseline quiet cutoffs (Normal, media_playing = false).
+        assert!((cutoff_of(&group, "stop") - 0.80).abs() < 1e-5);
+        assert!((cutoff_of(&group, "basta") - 0.90).abs() < 1e-5);
+        assert!((cutoff_of(&group, "okay_nabu") - 0.97).abs() < 1e-5);
+
+        // 1. set_media_playing(true) raises cutoff above base_cutoff, clamped to <= 0.96
+        //    without ever relaxing manifests whose base cutoff already exceeds 0.96.
+        group.set_media_playing(true);
+        assert!(
+            (cutoff_of(&group, "stop") - (0.80 + MWW_MEDIA_CUTOFF_BOOST)).abs() < 1e-5,
+            "stop cutoff should rise to 0.92 under media playback"
+        );
+        assert!(
+            (cutoff_of(&group, "basta") - MWW_MEDIA_CUTOFF_CAP).abs() < 1e-5,
+            "basta cutoff should clamp at 0.96 under media playback"
+        );
+        assert!(
+            (cutoff_of(&group, "okay_nabu") - 0.97).abs() < 1e-5,
+            "okay_nabu (0.97) must not relax down to 0.96 under media playback"
+        );
+
+        // 2. Changing sensitivity while media_playing == true preserves the media boost.
+        group.set_sensitivity(WakeSensitivityLevel::More);
+        assert!((cutoff_of(&group, "stop") - (0.76 + MWW_MEDIA_CUTOFF_BOOST)).abs() < 1e-5);
+        assert!((cutoff_of(&group, "basta") - MWW_MEDIA_CUTOFF_CAP).abs() < 1e-5);
+        assert!((cutoff_of(&group, "okay_nabu") - MWW_MEDIA_CUTOFF_CAP).abs() < 1e-5);
+
+        group.set_sensitivity(WakeSensitivityLevel::Less);
+        assert!((cutoff_of(&group, "stop") - (0.82 + MWW_MEDIA_CUTOFF_BOOST)).abs() < 1e-5);
+        assert!((cutoff_of(&group, "basta") - MWW_MEDIA_CUTOFF_CAP).abs() < 1e-5);
+        assert!((cutoff_of(&group, "okay_nabu") - 0.99).abs() < 1e-5);
+
+        // 3. set_media_playing(false) restores the exact active sensitivity cutoff.
+        group.set_media_playing(false);
+        assert!((cutoff_of(&group, "stop") - 0.82).abs() < 1e-5);
+        assert!((cutoff_of(&group, "basta") - 0.92).abs() < 1e-5);
+        assert!((cutoff_of(&group, "okay_nabu") - 0.99).abs() < 1e-5);
+
+        group.set_sensitivity(WakeSensitivityLevel::Normal);
+        assert!((cutoff_of(&group, "stop") - 0.80).abs() < 1e-5);
+        assert!((cutoff_of(&group, "basta") - 0.90).abs() < 1e-5);
+        assert!((cutoff_of(&group, "okay_nabu") - 0.97).abs() < 1e-5);
+
+        // 4. SlidingWindow threshold tracks recompute_cutoff(): a 0.844 window (2026-12-08
+        //    Kitchen media-bleed score) fires at quiet 0.80 but is rejected at media 0.92.
+        let incident_probs: [u8; 10] = [215, 215, 215, 215, 215, 215, 215, 215, 216, 216];
+        let mut quiet_hit = None;
+        {
+            let stop_slot = group
+                .buckets
+                .iter_mut()
+                .flat_map(|b| b.slots.iter_mut())
+                .find(|s| s.meta.id == "stop")
+                .unwrap();
+            for (idx, &p) in incident_probs.iter().enumerate() {
+                quiet_hit = stop_slot.rules.push(p, idx as u64 * 480);
+            }
+        }
+        let quiet_mean = quiet_hit.expect("0.844 score must trigger stop in quiet mode (0.80)");
+        assert!(
+            (quiet_mean - 0.844).abs() < 0.001,
+            "expected ~0.844 mean, got {quiet_mean:.4}"
+        );
+
+        group.set_media_playing(true);
+        {
+            let stop_slot = group
+                .buckets
+                .iter_mut()
+                .flat_map(|b| b.slots.iter_mut())
+                .find(|s| s.meta.id == "stop")
+                .unwrap();
+            stop_slot.rules.reset();
+            for (idx, &p) in incident_probs.iter().enumerate() {
+                assert!(
+                    stop_slot.rules.push(p, (idx as u64 + 100) * 480).is_none(),
+                    "0.844 media-bleed window must be rejected under 0.92 media cutoff"
+                );
+            }
+            // Genuine nearby utterance scoring ~0.961 still fires under media playback.
+            let mut strong_hit = None;
+            for idx in 0..10u64 {
+                if let Some(m) = stop_slot.rules.push(245, (idx + 200) * 480) {
+                    strong_hit = Some(m);
+                }
+            }
+            assert!(
+                strong_hit.is_some_and(|m| m > 0.92),
+                "strong 0.961 utterance must still fire under 0.92 media cutoff"
+            );
+
+            // Idempotent per-frame set_media_playing(true) must not wipe near-miss tracking.
+            stop_slot.rules.reset();
+            for idx in 0..10u64 {
+                assert!(stop_slot.rules.push(200, (idx + 300) * 480).is_none());
+            }
+        }
+        group.set_media_playing(true);
+        {
+            let stop_slot = group
+                .buckets
+                .iter_mut()
+                .flat_map(|b| b.slots.iter_mut())
+                .find(|s| s.meta.id == "stop")
+                .unwrap();
+            for idx in 0..10u64 {
+                assert!(stop_slot.rules.push(0, (idx + 400) * 480).is_none());
+            }
+            assert!(
+                stop_slot.rules.window.take_near().is_some(),
+                "idempotent set_media_playing(true) must not clear near-miss tracking"
+            );
+        }
     }
 }

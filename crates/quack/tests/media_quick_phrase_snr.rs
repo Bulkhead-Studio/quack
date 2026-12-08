@@ -10,12 +10,26 @@
 
 #![cfg(any(feature = "webrtc", feature = "webrtc-system"))]
 
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
 use audio::virtual_room::{
     VirtualAcousticRoom, VirtualRoomProfile, double_talk_correlation_and_retention, erle_db,
     synth_broadband_jet_16k, synth_speech_band_16k,
 };
-use audio::{Aec3, CAPTURE_RATE, FRAME_SAMPLES};
-use quack::wake_thread::WakeVadGate;
+use audio::{Aec3, CAPTURE_RATE, CaptureFrame, FRAME_SAMPLES, Level, WakeCaptureFrame};
+use quack::core::{MicControl, MicMode};
+use quack::wake_thread::{
+    STOP_WORD_MEDIA_MIN_SNR_DB, WakeVadGate, spawn_manager_wake,
+    stop_word_passes_media_snr_gate,
+};
+use wakeword::engine::{MWW_MEDIA_CUTOFF_BOOST, MWW_MEDIA_CUTOFF_CAP};
+use wakeword::{
+    DetectorConfig, Error as WakeError, MicroWakeWordGroup, RPW_DEFAULT_MFCC_SIZE, RustpotterGroup,
+    Stats as WakeStats, WakeDetection, WakeDetectorGroup, WakeEngineKind, WakeManager,
+    WakeModelMeta, WakeSensitivityLevel, WakeSlotSpec, WakewordRef, inspect_mww_manifest,
+};
 
 /// Synthesize realistic music-like far-end 16 kHz audio at ~70% playback level:
 /// broadband percussion/texture mixed with harmonic bass/chord progression.
@@ -204,4 +218,344 @@ fn u03_media_playing_quick_phrase_snr_benchmark() {
         m250.double_talk_bursts_detected,
         m500.double_talk_bursts_detected
     );
+}
+
+#[test]
+fn mww_stop_word_media_bleed_negative_control_and_snr_gate() {
+    let stop_manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../wakewords/en/stop.json");
+    assert!(
+        stop_manifest.is_file(),
+        "missing built-in stop manifest: {}",
+        stop_manifest.display()
+    );
+    let stop_meta = inspect_mww_manifest(&stop_manifest, true).expect("inspect stop.json");
+    let spec = WakeSlotSpec {
+        meta: stop_meta,
+        detector_cfg: DetectorConfig::default(),
+        sensitivity: WakeSensitivityLevel::Normal,
+    };
+    let mut group = MicroWakeWordGroup::new(&[spec]).expect("build MicroWakeWordGroup(stop)");
+    assert!(
+        group.prefers_pre_agc(),
+        "MicroWakeWordGroup must prefer pre-AGC2 audio tap"
+    );
+
+    let active_cutoff = |g: &MicroWakeWordGroup| -> f32 {
+        g.slot_cutoffs()
+            .into_iter()
+            .find_map(|(id, c)| (id == "stop").then_some(c))
+            .expect("stop slot present")
+    };
+
+    // 2026-12-08 Kitchen incident baseline: quiet stop.json base cutoff is 0.800,
+    // which a 0.844 media-bleed score would clear in quiet mode.
+    let incident_score = 0.844_f32;
+    let quiet_cutoff = active_cutoff(&group);
+    assert!(
+        (quiet_cutoff - 0.80).abs() < 1e-5,
+        "expected stop quiet cutoff 0.800, got {quiet_cutoff:.4}"
+    );
+    assert!(
+        incident_score > quiet_cutoff,
+        "0.844 incident score triggers under quiet cutoff {quiet_cutoff:.3}"
+    );
+
+    // Enabling external media raises stop cutoff by +0.12 (0.800 -> 0.920 <= 0.960),
+    // rejecting the 0.844 media-bleed score outright.
+    group.set_media_playing(true);
+    let media_cutoff = active_cutoff(&group);
+    assert!(
+        (media_cutoff - (quiet_cutoff + MWW_MEDIA_CUTOFF_BOOST)).abs() < 1e-5
+            && media_cutoff <= MWW_MEDIA_CUTOFF_CAP + 1e-5,
+        "expected raised media cutoff 0.920 (<= 0.960), got {media_cutoff:.4}"
+    );
+    assert!(
+        incident_score < media_cutoff,
+        "0.844 media-bleed score must be rejected under raised media cutoff {media_cutoff:.3}"
+    );
+
+    // Changing sensitivity while media plays preserves the media boost; stopping playback
+    // restores the exact active sensitivity cutoff.
+    group.set_sensitivity(WakeSensitivityLevel::More);
+    let more_media_cutoff = active_cutoff(&group);
+    assert!(
+        (more_media_cutoff - (0.76 + MWW_MEDIA_CUTOFF_BOOST)).abs() < 1e-5
+            && incident_score < more_media_cutoff,
+        "More sensitivity under media playback must keep +0.12 boost (0.880 > 0.844), got {more_media_cutoff:.4}"
+    );
+    group.set_media_playing(false);
+    assert!(
+        (active_cutoff(&group) - 0.76).abs() < 1e-5,
+        "set_media_playing(false) must restore exact More sensitivity cutoff 0.760"
+    );
+    group.set_sensitivity(WakeSensitivityLevel::Normal);
+    assert!((active_cutoff(&group) - 0.80).abs() < 1e-5);
+
+    // Closed-loop 12 s 70% music playback -> VirtualAcousticRoom -> WebRTC AEC3 -> MicroWakeWordGroup(stop)
+    // with set_media_playing(true): must produce 0 false triggers.
+    group.set_media_playing(true);
+    group.reset();
+    let sr = CAPTURE_RATE as usize;
+    let music = synth_music_16k(sr * 12, 0x2026_1208);
+    let mut room = VirtualAcousticRoom::new(VirtualRoomProfile::thinksmart_75pct());
+    let mut aec = Aec3::new(CAPTURE_RATE).expect("init AEC3");
+    let mut at = 0u64;
+    let mut false_triggers = 0usize;
+    for far_frame in music.chunks_exact(FRAME_SAMPLES) {
+        let mut mic = room.process_frame(far_frame, &[]);
+        aec.process_frame(far_frame, &mut mic, Some(40))
+            .expect("process AEC3 frame");
+        if group.feed(&mic, at).expect("feed stop MWW").is_some() {
+            false_triggers += 1;
+        }
+        at += mic.len() as u64;
+    }
+    assert_eq!(
+        false_triggers, 0,
+        "stop.tflite under set_media_playing(true) must produce 0 false triggers across 12s music bleed"
+    );
+
+    // Pre-AGC media SNR gate: Kitchen incident (-50.4 dBFS vs -50.1 dBFS floor = -0.3 dB SNR)
+    // is rejected, while nearby double-talk "stop" (-24.0 dBFS vs -50.1 dBFS = +26.1 dB SNR) passes.
+    assert!(
+        !stop_word_passes_media_snr_gate(true, -50.4, -50.1),
+        "2026-12-08 Kitchen incident (-0.3 dB SNR) must be rejected under media playback"
+    );
+    assert!(
+        !stop_word_passes_media_snr_gate(true, -44.2, -50.1),
+        "+5.9 dB SNR below 6.0 dB floor must be rejected"
+    );
+    assert!(
+        stop_word_passes_media_snr_gate(true, -50.0 + STOP_WORD_MEDIA_MIN_SNR_DB, -50.0),
+        "exact +6.0 dB SNR floor must pass"
+    );
+    assert!(
+        stop_word_passes_media_snr_gate(true, -24.0, -50.1),
+        "nearby double-talk 'stop' (+26.1 dB SNR) must pass under media playback"
+    );
+    assert!(
+        stop_word_passes_media_snr_gate(false, -50.4, -50.1),
+        "quiet-room stop words (media_playing = false) must bypass media SNR gate"
+    );
+    assert!(!stop_word_passes_media_snr_gate(true, f32::NAN, -50.1));
+    assert!(!stop_word_passes_media_snr_gate(
+        true,
+        f32::NEG_INFINITY,
+        -50.1
+    ));
+}
+
+#[test]
+fn rustpotter_stays_on_post_agc_tap_via_feed_with_taps_quiet_room_guard() {
+    // 1. Real RustpotterGroup wrapped in WakeManager: must detect when spoken audio is on
+    //    post_agc (&frame.samples) even while pre_agc is silent, and must NOT read pre_agc.
+    let make_take = |f0: f32, f1: f32, ms: usize| -> Vec<i16> {
+        let n = (CAPTURE_RATE as usize * ms) / 1000;
+        let mut out = Vec::with_capacity(n);
+        let mut phase = 0.0f32;
+        for i in 0..n {
+            let t = i as f32 / n as f32;
+            let env = (t * std::f32::consts::PI).sin().powf(0.4);
+            let syl = 0.4 + 0.6 * (3.0 * std::f32::consts::PI * t).sin().abs();
+            let f = f0 + (f1 - f0) * t;
+            phase += std::f32::consts::TAU * f / CAPTURE_RATE as f32;
+            let s = (phase.sin() + 0.4 * (2.3 * phase).sin()) * 0.7 * env * syl * 0.34;
+            out.push((s * 32767.0).clamp(-32767.0, 32767.0) as i16);
+        }
+        out
+    };
+    let t1 = make_take(240.0, 920.0, 820);
+    let t2 = make_take(244.0, 928.0, 835);
+    let t3 = make_take(238.0, 915.0, 810);
+    let t4 = make_take(242.0, 924.0, 828);
+    let rpw_ref = WakewordRef::build_from_pcm_takes(
+        "stop_custom".into(),
+        &[&t1, &t2, &t3, &t4],
+        Some(0.55),
+        Some(0.42),
+        RPW_DEFAULT_MFCC_SIZE,
+    )
+    .expect("build synthetic Rustpotter cluster");
+    let rpw_group = RustpotterGroup::from_in_memory(
+        "stop_custom".into(),
+        "Stop".into(),
+        Some("en".into()),
+        vec![rpw_ref],
+        WakeSensitivityLevel::Normal,
+    )
+    .expect("build RustpotterGroup");
+    assert!(
+        !rpw_group.prefers_pre_agc(),
+        "RustpotterGroup must stay on post-AGC tap (prefers_pre_agc() == false)"
+    );
+
+    let meta = WakeModelMeta {
+        id: "stop_custom".into(),
+        phrase: "Stop".into(),
+        engine: WakeEngineKind::Rustpotter,
+        path: PathBuf::new(),
+        cluster_paths: Vec::new(),
+        language_hint: Some("en".into()),
+        user_recorded: true,
+        voice_clusters: 1,
+        read_only: false,
+    };
+    let mut mgr = WakeManager::from_groups(
+        vec![Box::new(rpw_group)],
+        vec![meta],
+        Duration::from_secs(2),
+    );
+
+    let mut phrase_stream = vec![0i16; CAPTURE_RATE as usize];
+    phrase_stream.extend_from_slice(&make_take(241.0, 922.0, 825));
+    phrase_stream.extend(std::iter::repeat_n(0i16, CAPTURE_RATE as usize * 3 / 2));
+    let silent_chunk = [0i16; FRAME_SAMPLES];
+
+    // Feed spoken phrase strictly on post_agc while pre_agc is silence -> MUST detect.
+    let mut detected_on_post_agc = None;
+    for chunk in phrase_stream.chunks_exact(FRAME_SAMPLES) {
+        if let Some(det) = mgr
+            .feed_with_taps(chunk, &silent_chunk)
+            .expect("feed_with_taps post_agc")
+        {
+            detected_on_post_agc = Some(det);
+            break;
+        }
+    }
+    assert!(
+        detected_on_post_agc.is_some(),
+        "RustpotterGroup must still detect from post_agc (&frame.samples) via feed_with_taps"
+    );
+
+    // Feed spoken phrase strictly on pre_agc while post_agc is silence -> MUST NOT detect.
+    mgr.reset();
+    for chunk in phrase_stream.chunks_exact(FRAME_SAMPLES) {
+        let det = mgr
+            .feed_with_taps(&silent_chunk, chunk)
+            .expect("feed_with_taps pre_agc only");
+        assert!(
+            det.is_none(),
+            "RustpotterGroup must ignore pre_agc tap when post_agc is silent: {det:?}"
+        );
+    }
+
+    // 2. End-to-end wake_thread check: stop_manager and snooze_manager route pre_agc_samples to
+    //    MicroWakeWord (prefers_pre_agc=true) and frame.samples to Rustpotter (prefers_pre_agc=false).
+    struct TapRecorder {
+        kind: WakeEngineKind,
+        pre_agc: bool,
+        first_samples: Arc<Mutex<Vec<i16>>>,
+    }
+    impl WakeDetectorGroup for TapRecorder {
+        fn kind(&self) -> WakeEngineKind {
+            self.kind
+        }
+        fn prefers_pre_agc(&self) -> bool {
+            self.pre_agc
+        }
+        fn feed(
+            &mut self,
+            samples: &[i16],
+            _at_samples: u64,
+        ) -> Result<Option<WakeDetection>, WakeError> {
+            if let Some(&first) = samples.first() {
+                self.first_samples.lock().unwrap().push(first);
+            }
+            Ok(None)
+        }
+        fn set_sensitivity(&mut self, _sensitivity: WakeSensitivityLevel) {}
+        fn reset(&mut self) {}
+        fn stats(&self) -> WakeStats {
+            WakeStats::default()
+        }
+        fn slot_count(&self) -> usize {
+            1
+        }
+    }
+
+    let stop_mww_tap = Arc::new(Mutex::new(Vec::new()));
+    let stop_rpw_tap = Arc::new(Mutex::new(Vec::new()));
+    let snooze_mww_tap = Arc::new(Mutex::new(Vec::new()));
+    let snooze_rpw_tap = Arc::new(Mutex::new(Vec::new()));
+
+    let stop_mgr = WakeManager::from_groups(
+        vec![
+            Box::new(TapRecorder {
+                kind: WakeEngineKind::MicroWakeWord,
+                pre_agc: true,
+                first_samples: Arc::clone(&stop_mww_tap),
+            }),
+            Box::new(TapRecorder {
+                kind: WakeEngineKind::Rustpotter,
+                pre_agc: false,
+                first_samples: Arc::clone(&stop_rpw_tap),
+            }),
+        ],
+        Vec::new(),
+        Duration::from_secs(2),
+    );
+    let snooze_mgr = WakeManager::from_groups(
+        vec![
+            Box::new(TapRecorder {
+                kind: WakeEngineKind::MicroWakeWord,
+                pre_agc: true,
+                first_samples: Arc::clone(&snooze_mww_tap),
+            }),
+            Box::new(TapRecorder {
+                kind: WakeEngineKind::Rustpotter,
+                pre_agc: false,
+                first_samples: Arc::clone(&snooze_rpw_tap),
+            }),
+        ],
+        Vec::new(),
+        Duration::from_secs(2),
+    );
+
+    let (tx, rx) = mpsc::sync_channel(8);
+    let post_samples: Arc<[i16]> = vec![333i16; FRAME_SAMPLES].into();
+    let pre_samples: Arc<[i16]> = vec![77i16; FRAME_SAMPLES].into();
+    let post_level = Level::of(&post_samples);
+    let pre_level = Level::of(&pre_samples);
+    for idx in 0..4u64 {
+        tx.send(WakeCaptureFrame {
+            frame: CaptureFrame {
+                samples: Arc::clone(&post_samples),
+                index: idx,
+                level: post_level,
+            },
+            pre_agc_samples: Arc::clone(&pre_samples),
+            pre_agc_level: pre_level,
+            coherence: 1.0,
+            tdoa_samples: 0.0,
+            mvdr_suppression_db: 0.0,
+            speech_gate: None,
+        })
+        .unwrap();
+    }
+    drop(tx);
+
+    let mic = Arc::new(MicControl::default());
+    mic.set(MicMode::Wake);
+    mic.set_stop_listening(true);
+    mic.set_snooze_listening(true);
+    let (core_tx, _core_rx) = mpsc::channel();
+    spawn_manager_wake(
+        rx,
+        None,
+        Some(stop_mgr),
+        Some(snooze_mgr),
+        Duration::from_secs(2),
+        mic,
+        core_tx,
+        None,
+        Arc::new(Mutex::new(None)),
+    )
+    .expect("spawn wake thread")
+    .join()
+    .expect("join wake thread");
+
+    assert_eq!(*stop_mww_tap.lock().unwrap(), vec![77i16; 4]);
+    assert_eq!(*stop_rpw_tap.lock().unwrap(), vec![333i16; 4]);
+    assert_eq!(*snooze_mww_tap.lock().unwrap(), vec![77i16; 4]);
+    assert_eq!(*snooze_rpw_tap.lock().unwrap(), vec![333i16; 4]);
 }
