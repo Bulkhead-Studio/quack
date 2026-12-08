@@ -21,6 +21,11 @@ use crate::settings::{Settings, WakeSensitivity};
 use crate::timers::{TimerView, Timers, now_unix};
 use crate::volume::{Volume, VolumeRequest};
 
+/// Unified MixBus voice/ringing attenuation applied to every `AudioRail::Media` stream
+/// (~`-22 dB`: 0.08 linear) so YouTube Music, Spotify, AirPlay, YouTube video, Ambient, and WPE
+/// audio all hush consistently beneath voice conversations, proactive TTS, and ringing timers.
+pub(crate) const VOICE_MEDIA_DUCK_GAIN: f32 = 0.08;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VoiceTrigger {
     Wake,
@@ -2069,13 +2074,14 @@ impl Core {
         } else {
             self.thinking_started_at = None;
         }
-        let duck_media = p.in_conversation() || p == Phase::Ringing;
-        if let Some(m) = &self.d.music {
-            // Music goes down under the character's voice, a ringing timer and the user's.
-            m.duck(duck_media);
-        }
-        self.quack.set_voice_in_conversation(duck_media);
-        self.quack.set_youtube_duck(duck_media);
+        let in_conv_or_ring = p.in_conversation() || p == Phase::Ringing;
+        self.quack.set_voice_in_conversation(in_conv_or_ring);
+        let duck_media = in_conv_or_ring || self.quack.is_voice_speaking();
+        self.d.player.set_voice_media_duck_gain(if duck_media {
+            VOICE_MEDIA_DUCK_GAIN
+        } else {
+            1.0
+        });
         if p != self.phase {
             log::info!(event = "phase", phase = p.name(), from = self.phase.name(); "phase {} -> {}", self.phase.name(), p.name());
             self.phase = p;
@@ -8408,15 +8414,24 @@ mod tests {
         );
 
         assert!(!quack.is_voice_in_conversation());
+        assert!((core.d.player.voice_media_duck_gain() - 1.0).abs() < 1e-6);
         for phase in [Phase::Listening, Phase::Thinking, Phase::Speaking, Phase::Ringing] {
             core.set_phase(phase);
             assert!(
                 quack.is_voice_in_conversation(),
                 "YouTube ducking / voice_in_conversation must engage immediately in {phase:?}"
             );
+            assert!(
+                (core.d.player.voice_media_duck_gain() - VOICE_MEDIA_DUCK_GAIN).abs() < 1e-6,
+                "AudioRail::Media voice ducking (-22 dB) must engage immediately in {phase:?}"
+            );
         }
         core.set_phase(Phase::Home);
         assert!(!quack.is_voice_in_conversation());
+        assert!(
+            (core.d.player.voice_media_duck_gain() - 1.0).abs() < 1e-6,
+            "AudioRail::Media voice ducking must release cleanly on Phase::Home"
+        );
         assert_eq!(
             audio::VadConfig::for_speaking_barge_in().barge_in_min_speech_ms,
             220,

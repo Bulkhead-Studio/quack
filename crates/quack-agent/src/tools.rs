@@ -3865,7 +3865,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
             if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
                 props.insert("presence_auto_wake".into(), json!({ "type": "boolean", "description": "Wake display on approach or bezel hand-wave." }));
                 props.insert("presence_dark_sleep".into(), json!({ "type": "boolean", "description": "Fade display off when room is dark or empty." }));
-                props.insert("presence_wave_gestures".into(), json!({ "type": "boolean", "description": "Allow touchless hand-wave gestures to snooze timers or pause media." }));
+                props.insert("presence_wave_gestures".into(), json!({ "type": "boolean", "description": "Allow touchless hand-wave gestures to snooze ringing timers and alarms." }));
                 props.insert("presence_ultrasonic".into(), json!({ "type": "boolean", "description": "Enable quiet 18.5-21.5 kHz ultrasonic approach sensing (off in Sleep Focus)." }));
                 props.insert("presence_ultrasonic_pet_pause".into(), json!({ "type": "boolean", "description": "Pause ultrasonic approach sensing when only pets are home." }));
                 props.insert("presence_empty_sleep_secs".into(), json!({ "type": "integer", "description": "Empty-room seconds before fading backlight off (30..3600)." }));

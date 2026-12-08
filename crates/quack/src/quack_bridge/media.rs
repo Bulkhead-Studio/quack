@@ -414,12 +414,15 @@ impl QuackApplianceController {
                         MusicProviderKind::YouTubeMusic
                             | MusicProviderKind::YouTube
                             | MusicProviderKind::AppleMusic
+                            | MusicProviderKind::Spotify
                     )
                 ) && np.active_provider_id.as_deref() == Some(provider_id.as_str()))
                     || music.find_provider(&provider_id).is_ok_and(|p| {
                         matches!(
                             p.kind(),
-                            MusicProviderKind::YouTubeMusic | MusicProviderKind::YouTube
+                            MusicProviderKind::YouTubeMusic
+                                | MusicProviderKind::YouTube
+                                | MusicProviderKind::Spotify
                         )
                     }));
             if is_local_native {
@@ -1188,15 +1191,19 @@ impl QuackUiDriver {
             };
             let album = provider.album.unwrap_or_default();
             let provider_id = provider.active_provider_id.unwrap_or_default();
-            let target = if matches!(
-                provider.provider_kind,
+            let supports_remote_control = match provider.provider_kind {
                 Some(
                     MusicProviderKind::HttpPlugin
                         | MusicProviderKind::YouTubeMusic
-                        | MusicProviderKind::AppleMusic
-                )
-            ) && !provider_id.is_empty()
-            {
+                        | MusicProviderKind::YouTube
+                        | MusicProviderKind::AppleMusic,
+                ) => true,
+                // Linked Spotify Web API accounts support transport + seek; unlinked
+                // Spotify Connect senders have no local command API.
+                Some(MusicProviderKind::Spotify) => !active_account.is_empty(),
+                None => false,
+            };
+            let target = if supports_remote_control && !provider_id.is_empty() {
                 format!("provider:{provider_id}")
             } else {
                 String::new()
@@ -1749,9 +1756,15 @@ impl QuackUiDriver {
         let yt_player = self
             .controller
             .ensure_youtube_player(Some(self.player.clone()));
-        yt_player.set_duck(
-            self.controller.is_voice_in_conversation() || self.controller.is_voice_speaking(),
-        );
+        // Rail-level voice ducking (`MixBus::voice_media_duck_gain`) uniformly ducks YouTube
+        // alongside YouTube Music, Spotify, AirPlay, Ambient, and WPE without double-attenuating.
+        let duck_media = self.controller.is_voice_in_conversation()
+            || self.controller.is_voice_speaking();
+        self.player.set_voice_media_duck_gain(if duck_media {
+            crate::core::VOICE_MEDIA_DUCK_GAIN
+        } else {
+            1.0
+        });
 
         let youtube = &self.controller.runtime.ctx.youtube;
         let mirror_entered = screen.get_mirror_active() && !self.last_mirror_active;

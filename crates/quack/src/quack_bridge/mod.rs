@@ -2013,12 +2013,6 @@ impl QuackApplianceController {
         self.voice_in_conversation.load(Ordering::Acquire)
     }
 
-    pub fn set_youtube_duck(&self, on: bool) {
-        if let Some(ref yt) = *self.youtube_player.lock().unwrap() {
-            yt.set_duck(on);
-        }
-    }
-
     /// Update the active synced lyrics state projected onto the Music Lyrics 4-line window.
     pub fn set_active_lyrics(&self, lyrics: Option<SyncedLyrics>, position_ms: u64) {
         let mut guard = self.active_lyrics.lock().unwrap();

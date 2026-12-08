@@ -368,7 +368,6 @@ pub enum PresenceAction {
     },
     PauseScreensaver(bool),
     SnoozeRinging,
-    ToggleMediaPause,
     SetUltrasonicActive(bool),
     SetVcnl4200Active(bool),
 }
@@ -690,7 +689,7 @@ impl AutoPresenceEngine {
     fn desired_vcnl4200(&self, policy: &PresencePolicy, ctx: PresenceContext) -> bool {
         self.source_enabled(AutoPresenceSourceKind::Vcnl4200)
             && ((policy.auto_wake && (ctx.screen_off || !ctx.sleep_focus))
-                || (policy.wave_gestures && (ctx.ringing || ctx.media_playing)))
+                || (policy.wave_gestures && ctx.ringing))
     }
 
     fn sync_sensor_gates(
@@ -816,10 +815,6 @@ impl AutoPresenceEngine {
 
         if ctx.ringing && policy.wave_gestures {
             actions.push(PresenceAction::SnoozeRinging);
-            return;
-        }
-        if ctx.media_playing && policy.wave_gestures {
-            actions.push(PresenceAction::ToggleMediaPause);
             return;
         }
         if ctx.sleep_focus {
@@ -1112,7 +1107,7 @@ mod tests {
     }
 
     #[test]
-    fn walking_up_and_staying_near_never_pauses_playing_media() {
+    fn walking_up_and_waving_never_pauses_or_stops_playing_media() {
         let t0 = Instant::now();
         let mut engine = AutoPresenceEngine::new(t0);
         let policy = PresencePolicy::default();
@@ -1125,7 +1120,10 @@ mod tests {
         ] {
             ctx.now = t0 + Duration::from_millis(ms);
             let actions = engine.feed(PresenceSignal::Vcnl4200Raw(raw), &policy, ctx);
-            assert!(!actions.contains(&PresenceAction::ToggleMediaPause), "sample at {ms} ms");
+            assert!(
+                !actions.contains(&PresenceAction::SnoozeRinging),
+                "non-ringing media playback must not emit SnoozeRinging at {ms} ms: {actions:?}"
+            );
             if raw >= 450 {
                 assert_eq!(engine.snapshot().zone, PresenceZone::Near);
             }
@@ -1133,7 +1131,7 @@ mod tests {
     }
 
     #[test]
-    fn wave_routes_to_snooze_when_ringing_and_pause_when_media_playing() {
+    fn wave_routes_to_snooze_when_ringing_and_never_stops_media() {
         let t0 = Instant::now();
         let mut engine = AutoPresenceEngine::new(t0);
         engine.classifier_mut().set_baseline(100.0);
@@ -1146,22 +1144,21 @@ mod tests {
         ctx.now += Duration::from_millis(150);
         let actions = engine.feed(PresenceSignal::Vcnl4200Raw(100), &policy, ctx);
         assert!(actions.contains(&PresenceAction::SnoozeRinging));
-        assert!(!actions.contains(&PresenceAction::ToggleMediaPause));
 
+        // During media playback (not ringing), waving updates Wave/approach telemetry without
+        // pausing or stopping media (nor emitting SnoozeRinging).
         ctx.ringing = false;
         ctx.media_playing = true;
         ctx.now = t0 + Duration::from_secs(2);
-        let rise = engine.feed(PresenceSignal::Vcnl4200Raw(180), &policy, ctx);
-        assert!(!rise.contains(&PresenceAction::ToggleMediaPause));
+        let _ = engine.feed(PresenceSignal::Vcnl4200Raw(180), &policy, ctx);
         ctx.now += Duration::from_millis(250);
-        let peak = engine.feed(PresenceSignal::Vcnl4200Raw(450), &policy, ctx);
-        assert!(!peak.contains(&PresenceAction::ToggleMediaPause));
+        let _ = engine.feed(PresenceSignal::Vcnl4200Raw(450), &policy, ctx);
         ctx.now += Duration::from_millis(250);
         let actions = engine.feed(PresenceSignal::Vcnl4200Raw(100), &policy, ctx);
-        assert!(actions.contains(&PresenceAction::ToggleMediaPause));
+        assert!(!actions.contains(&PresenceAction::SnoozeRinging));
         assert_eq!(engine.snapshot().zone, PresenceZone::Wave);
         let idle = engine.feed(PresenceSignal::Vcnl4200Raw(100), &policy, ctx);
-        assert!(!idle.contains(&PresenceAction::ToggleMediaPause));
+        assert!(!idle.contains(&PresenceAction::SnoozeRinging));
     }
 
     #[test]
@@ -1506,14 +1503,14 @@ mod tests {
         let mut engine = AutoPresenceEngine::new(t0);
         engine.classifier_mut().set_baseline(100.0);
         let mut ctx = base_ctx(t0);
-        ctx.media_playing = true;
+        ctx.ringing = true;
         let policy = PresencePolicy::default();
         set_touch_held(true);
         engine.feed(PresenceSignal::UserActivity, &policy, ctx);
         for (ms, raw) in [(1600, 460), (1850, 100)] {
             ctx.now = t0 + Duration::from_millis(ms);
             assert!(!engine.feed(PresenceSignal::Vcnl4200Raw(raw), &policy, ctx)
-                .contains(&PresenceAction::ToggleMediaPause));
+                .contains(&PresenceAction::SnoozeRinging));
         }
         set_touch_held(false);
         engine.feed(PresenceSignal::UserActivity, &policy, ctx);
@@ -1521,88 +1518,88 @@ mod tests {
                                 (3400, 460, false), (3650, 100, true)] {
             ctx.now = t0 + Duration::from_millis(ms);
             assert_eq!(engine.feed(PresenceSignal::Vcnl4200Raw(raw), &policy, ctx)
-                .contains(&PresenceAction::ToggleMediaPause), wave);
+                .contains(&PresenceAction::SnoozeRinging), wave);
         }
     }
 
     #[test]
-    fn device_motion_and_touch_suppress_false_wave_media_pause() {
+    fn device_motion_and_touch_suppress_false_wave_snooze() {
         let t0 = Instant::now();
         let mut engine = AutoPresenceEngine::new(t0);
         engine.classifier_mut().set_baseline(100.0);
         let policy = PresencePolicy::default();
         let mut ctx = base_ctx(t0);
-        ctx.media_playing = true;
+        ctx.ringing = true;
 
         // (a) A VCNL4200 hand/object peak followed by `DeviceMotion` (grabbing/rotating the unit)
-        // before withdrawal must clear the in-progress excursion and emit ZERO ToggleMediaPause.
+        // before withdrawal must clear the in-progress excursion and emit ZERO SnoozeRinging.
         let _ = engine.feed(PresenceSignal::Vcnl4200Raw(460), &policy, ctx);
         ctx.now += Duration::from_millis(120);
         let motion_actions = engine.feed(PresenceSignal::DeviceMotion, &policy, ctx);
-        assert!(!motion_actions.contains(&PresenceAction::ToggleMediaPause));
+        assert!(!motion_actions.contains(&PresenceAction::SnoozeRinging));
         ctx.now += Duration::from_millis(100);
         let withdraw = engine.feed(PresenceSignal::Vcnl4200Raw(100), &policy, ctx);
         assert!(
-            !withdraw.contains(&PresenceAction::ToggleMediaPause),
-            "withdrawal after DeviceMotion must never pause media: {withdraw:?}"
+            !withdraw.contains(&PresenceAction::SnoozeRinging),
+            "withdrawal after DeviceMotion must never snooze: {withdraw:?}"
         );
 
-        // (b) A full wave inside the 2.5s DeviceMotion suppression window emits ZERO ToggleMediaPause.
+        // (b) A full wave inside the 2.5s DeviceMotion suppression window emits ZERO SnoozeRinging.
         ctx.now += Duration::from_millis(150);
         let _ = engine.feed(PresenceSignal::Vcnl4200Raw(460), &policy, ctx);
         ctx.now += Duration::from_millis(180);
         let blocked_motion_wave = engine.feed(PresenceSignal::Vcnl4200Raw(100), &policy, ctx);
-        assert!(!blocked_motion_wave.contains(&PresenceAction::ToggleMediaPause));
+        assert!(!blocked_motion_wave.contains(&PresenceAction::SnoozeRinging));
 
         // After 2.5s passes, UserActivity starts a 1.5s suppression window blocking touchscreen taps
-        // from triggering false wave pauses.
+        // from triggering false wave snoozes.
         ctx.now = t0 + Duration::from_secs(4);
         let _ = engine.feed(PresenceSignal::UserActivity, &policy, ctx);
         ctx.now += Duration::from_millis(100);
         let _ = engine.feed(PresenceSignal::Vcnl4200Raw(460), &policy, ctx);
         ctx.now += Duration::from_millis(180);
         let blocked_touch_wave = engine.feed(PresenceSignal::Vcnl4200Raw(100), &policy, ctx);
-        assert!(!blocked_touch_wave.contains(&PresenceAction::ToggleMediaPause));
+        assert!(!blocked_touch_wave.contains(&PresenceAction::SnoozeRinging));
 
-        // (c) Once both suppression windows expire, a stationary wave still pauses media cleanly.
+        // (c) Once both suppression windows expire, a stationary wave still snoozes cleanly.
         ctx.now = t0 + Duration::from_secs(8);
         let _ = engine.feed(PresenceSignal::Vcnl4200Raw(460), &policy, ctx);
         ctx.now += Duration::from_millis(180);
         let clean_wave = engine.feed(PresenceSignal::Vcnl4200Raw(100), &policy, ctx);
-        assert!(clean_wave.contains(&PresenceAction::ToggleMediaPause));
+        assert!(clean_wave.contains(&PresenceAction::SnoozeRinging));
 
         // (d) Boundary excursion inside touch suppression must never trigger on expiry, nor
         // poison the classifier's 1.2 s wave cooldown against a real subsequent wave.
         let mut eng_boundary = AutoPresenceEngine::new(t0);
         eng_boundary.classifier_mut().set_baseline(100.0);
         let mut bctx = base_ctx(t0);
-        bctx.media_playing = true;
+        bctx.ringing = true;
         let _ = eng_boundary.feed(PresenceSignal::UserActivity, &policy, bctx);
         bctx.now = t0 + Duration::from_millis(1_250);
         let _ = eng_boundary.feed(PresenceSignal::Vcnl4200Raw(460), &policy, bctx);
         bctx.now = t0 + Duration::from_millis(1_500);
         let at_expiry = eng_boundary.feed(PresenceSignal::Vcnl4200Raw(100), &policy, bctx);
         assert!(
-            !at_expiry.contains(&PresenceAction::ToggleMediaPause),
-            "suppressed touch-window excursion must not emit ToggleMediaPause at expiry: {at_expiry:?}"
+            !at_expiry.contains(&PresenceAction::SnoozeRinging),
+            "suppressed touch-window excursion must not emit SnoozeRinging at expiry: {at_expiry:?}"
         );
 
         let mut eng_cooldown = AutoPresenceEngine::new(t0);
         eng_cooldown.classifier_mut().set_baseline(100.0);
         let mut cctx = base_ctx(t0);
-        cctx.media_playing = true;
+        cctx.ringing = true;
         let _ = eng_cooldown.feed(PresenceSignal::UserActivity, &policy, cctx);
         cctx.now = t0 + Duration::from_millis(750);
         let _ = eng_cooldown.feed(PresenceSignal::Vcnl4200Raw(460), &policy, cctx);
         cctx.now = t0 + Duration::from_millis(1_000);
         let suppressed_wave = eng_cooldown.feed(PresenceSignal::Vcnl4200Raw(100), &policy, cctx);
-        assert!(!suppressed_wave.contains(&PresenceAction::ToggleMediaPause));
+        assert!(!suppressed_wave.contains(&PresenceAction::SnoozeRinging));
         cctx.now = t0 + Duration::from_millis(1_500);
         let _ = eng_cooldown.feed(PresenceSignal::Vcnl4200Raw(460), &policy, cctx);
         cctx.now = t0 + Duration::from_millis(1_750);
         let real_post_touch = eng_cooldown.feed(PresenceSignal::Vcnl4200Raw(100), &policy, cctx);
         assert!(
-            real_post_touch.contains(&PresenceAction::ToggleMediaPause),
+            real_post_touch.contains(&PresenceAction::SnoozeRinging),
             "suppressed wave must not consume real post-touch wave cooldown: {real_post_touch:?}"
         );
     }

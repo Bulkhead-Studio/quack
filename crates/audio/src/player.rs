@@ -364,6 +364,15 @@ impl Player {
         self.0.media_duck_gain()
     }
 
+    /// Set the orthogonal voice/ringing ducking factor for all `AudioRail::Media` sources (`0.0..=1.0`).
+    pub fn set_voice_media_duck_gain(&self, gain: f32) {
+        self.0.set_voice_media_duck_gain(gain);
+    }
+
+    pub fn voice_media_duck_gain(&self) -> f32 {
+        self.0.voice_media_duck_gain()
+    }
+
     pub fn set_volume(&self, v: f32) {
         self.0.set_volume(v);
     }

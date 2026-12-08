@@ -203,6 +203,13 @@ component YouTubeScrubber inherits Rectangle {
                 root.scrubbing = false;
             }
         }
+        moved => {
+            if (self.pressed) {
+                root.scrubbing = true;
+                root.scrub-ratio = clamp(self.mouse-x / max(1px, self.width), 0.0, 1.0);
+                root.user-interacted();
+            }
+        }
     }
 }
 
@@ -1680,11 +1687,11 @@ export component QuackAirPlayApp inherits Rectangle {
     property <string> dur-label: floor(root.dur-s / 60) + ":" + (mod(root.dur-s, 60) < 10 ? "0" : "") + mod(root.dur-s, 60);
     in property <string> clock;
     private property <length> body-top: 144px;
-    private property <length> scrub-band-h: root.duration-ms > 0 ? 52px : 0px;
+    private property <length> scrub-band-h: root.duration-ms > 0 ? 58px : 0px;
     private property <length> rooms-band-h: root.transfer-rooms.length > 0 ? 58px : 0px;
     private property <length> body-bottom: root.height - 132px
         - root.scrub-band-h - root.rooms-band-h;
-    private property <length> divider-y: root.body-bottom + (root.duration-ms > 0 ? 52px : 8px);
+    private property <length> divider-y: root.body-bottom + (root.duration-ms > 0 ? 58px : 8px);
     private property <length> mode-track-x: root.width - 222px - 36px - (root.volume-hud-open || root.volume-percent < 0 ? 58px : 108px);
     private property <length> music-card-w: !root.portrait && root.lyrics-open ? (root.width - 64px) * 0.47 : root.width - 48px;
     private property <length> music-card-h: (root.body-bottom - root.body-top) * (root.lyrics-open && root.portrait ? 0.47 : 1.0);
@@ -2044,9 +2051,9 @@ export component QuackAirPlayApp inherits Rectangle {
         // Full-width Track Timeline + Elapsed / Duration timestamps (interactive drag scrubber for seekable providers, read-only for AirPlay).
         if root.duration-ms > 0: Rectangle {
             x: 24px;
-            y: root.body-bottom + 8px;
+            y: root.body-bottom + 4px;
             width: parent.width - 48px;
-            height: 36px;
+            height: 48px;
 
             Text {
                 x: 0px;
@@ -2064,7 +2071,7 @@ export component QuackAirPlayApp inherits Rectangle {
 
             timeline-track := Rectangle {
                 x: 62px;
-                y: 15px;
+                y: 21px;
                 width: max(1px, parent.width - 124px);
                 height: 6px;
                 border-radius: Grid.thumb-radius;
@@ -2083,7 +2090,7 @@ export component QuackAirPlayApp inherits Rectangle {
 
             if root.can-seek: Rectangle {
                 x: 62px + clamp(max(0px, parent.width - 124px) * root.shown-ratio - 8px, 0px, max(0px, parent.width - 124px - 16px));
-                y: 10px;
+                y: 16px;
                 width: 16px;
                 height: 16px;
                 border-radius: Grid.stamp-radius;
@@ -2118,6 +2125,12 @@ export component QuackAirPlayApp inherits Rectangle {
                         }
                     } else if (ev.kind == PointerEventKind.cancel) {
                         root.scrubbing = false;
+                    }
+                }
+                moved => {
+                    if (self.pressed) {
+                        root.scrubbing = true;
+                        root.scrub-ratio = clamp((self.mouse-x - 6px) / max(1px, self.width - 12px), 0.0, 1.0);
                     }
                 }
             }

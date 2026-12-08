@@ -172,7 +172,6 @@ struct Voice {
     done: Option<Done>,
 }
 
-#[derive(Default)]
 struct State {
     voices: Vec<Voice>,
     /// Output frames mixed so far.
@@ -183,6 +182,22 @@ struct State {
     acc_alarm: Vec<f32>,
     acc_other: Vec<f32>,
     tmp: Vec<f32>,
+    /// Last applied voice-ducking multiplier on `AudioRail::Media` for click-free per-block ramps.
+    voice_media_duck_now: f32,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            voices: Vec::new(),
+            pos: 0,
+            pending: Vec::new(),
+            acc_alarm: Vec::new(),
+            acc_other: Vec::new(),
+            tmp: Vec::new(),
+            voice_media_duck_now: 1.0,
+        }
+    }
 }
 
 impl State {
@@ -237,6 +252,10 @@ pub(crate) struct MixBus {
     /// beneath foreground Sound Pack SFX) without overwriting `rail_gains[Media]` owned by
     /// volume policy or sleep-timer fades.
     media_duck_gain: AtomicU32,
+    /// Orthogonal multiplier applied to ALL `AudioRail::Media` sources during voice turns,
+    /// proactive TTS, and ringing timers/alarms so no media source (YouTube Music, Spotify,
+    /// AirPlay, YouTube, Ambient, WPE) can blast over speech or collide with SFX ducking.
+    voice_media_duck_gain: AtomicU32,
     out_rms: AtomicU32,
     out_peak: AtomicU32,
     voice_rms: AtomicU32,
@@ -266,6 +285,7 @@ impl MixBus {
             volume: AtomicU32::new(volume.clamp(0.0, 1.0).to_bits()),
             rail_gains: std::array::from_fn(|_| AtomicU32::new(1f32.to_bits())),
             media_duck_gain: AtomicU32::new(1f32.to_bits()),
+            voice_media_duck_gain: AtomicU32::new(1f32.to_bits()),
             out_rms: AtomicU32::new((-120f32).to_bits()),
             out_peak: AtomicU32::new(0f32.to_bits()),
             voice_rms: AtomicU32::new((-120f32).to_bits()),
@@ -423,6 +443,22 @@ impl MixBus {
 
     pub fn media_duck_gain(&self) -> f32 {
         f32::from_bits(self.media_duck_gain.load(Ordering::Relaxed))
+    }
+
+    /// Set the multiplicative voice/ringing ducking factor for `AudioRail::Media` (`0.0..=1.0`),
+    /// composing orthogonally with `set_rail_gain(AudioRail::Media, ...)` and `set_media_duck_gain`.
+    pub fn set_voice_media_duck_gain(&self, gain: f32) {
+        let gain = if gain.is_finite() {
+            gain.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.voice_media_duck_gain
+            .store(gain.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn voice_media_duck_gain(&self) -> f32 {
+        f32::from_bits(self.voice_media_duck_gain.load(Ordering::Relaxed))
     }
 
     pub fn output_level(&self) -> Level {
@@ -697,12 +733,15 @@ impl MixBus {
         let (p0, p1) = (st.pos, st.pos + frames as u64);
         let mut rail_gains = AudioRail::ALL.map(|r| self.rail_gain(r));
         rail_gains[AudioRail::Media.index()] *= self.media_duck_gain();
+        let voice_duck_prev = st.voice_media_duck_now;
+        let voice_duck_target = self.voice_media_duck_gain();
         let State {
             voices,
             pending,
             acc_alarm,
             acc_other,
             tmp,
+            voice_media_duck_now,
             ..
         } = &mut *st;
         acc_alarm.clear();
@@ -762,16 +801,26 @@ impl MixBus {
                 }
             }
             let rg = rail_gains[v.rail.index()];
+            let is_media_rail = v.rail == AudioRail::Media;
             let is_voice_rail = v.rail == AudioRail::Voice;
             let is_alarm_rail = v.rail == AudioRail::Alarm;
-            let is_non_media_other = v.rail != AudioRail::Media && !is_alarm_rail;
+            let is_non_media_other = !is_media_rail && !is_alarm_rail;
             let dst = if is_alarm_rail {
                 &mut acc_alarm[first..first + n]
             } else {
                 &mut acc_other[first..first + n]
             };
-            for (a, &s) in dst.iter_mut().zip(&buf[..n]) {
-                let scaled = s * rg;
+            let denom = frames.max(1) as f32;
+            let ramp_voice_duck = is_media_rail && voice_duck_prev != voice_duck_target;
+            let const_voice_duck = if is_media_rail { voice_duck_target } else { 1.0 };
+            for (idx, (a, &s)) in dst.iter_mut().zip(&buf[..n]).enumerate() {
+                let voice_duck = if ramp_voice_duck {
+                    let t = (first + idx + 1) as f32 / denom;
+                    voice_duck_prev + (voice_duck_target - voice_duck_prev) * t
+                } else {
+                    const_voice_duck
+                };
+                let scaled = s * rg * voice_duck;
                 *a += scaled;
                 let sq = f64::from(scaled) * f64::from(scaled);
                 if is_voice_rail {
@@ -789,6 +838,7 @@ impl MixBus {
                 v.done = Some(Done::Ended(p0 + (first + n) as u64));
             }
         }
+        *voice_media_duck_now = voice_duck_target;
 
         voices.retain_mut(|v| match v.done.take() {
             None => true,
@@ -1778,5 +1828,55 @@ mod tests {
             max_step <= 120,
             "exact-boundary underrun and recovery max step must be smooth, got {max_step}"
         );
+    }
+
+    #[test]
+    fn voice_media_duck_gain_attenuates_all_media_smoothly_and_orthogonally() {
+        let m = MixBus::new(48_000, 1.0);
+        m.set_rail_gain(AudioRail::Media, 0.8);
+        m.set_media_duck_gain(0.5);
+
+        let tone = Arc::new(Clip {
+            samples: vec![16_000i16; 960 * 4],
+        });
+        let voice = Arc::new(Clip {
+            samples: vec![8_000i16; 960 * 4],
+        });
+        m.add_clip_on_rail(SourceId(1), Arc::clone(&tone), 1, Duration::ZERO, None, AudioRail::Media);
+        m.add_clip_on_rail(SourceId(2), Arc::clone(&voice), 1, Duration::ZERO, None, AudioRail::Voice);
+
+        let mut p1 = vec![0i16; 960];
+        m.render(&mut p1, 1);
+        // Media: 16000 * 0.8 * 0.5 = 6400; Voice: 8000 -> total 14400.
+        assert!((p1[480] - 14_400).abs() <= 5, "unducked sum expected ~14400, got {}", p1[480]);
+
+        // Engage -22 dB voice media duck (0.08): ramps smoothly across block 2 without clobbering
+        // rail_gain(Media) or media_duck_gain, and leaves Voice untouched!
+        m.set_voice_media_duck_gain(0.08);
+        assert!((m.rail_gain(AudioRail::Media) - 0.8).abs() < 1e-6);
+        assert!((m.media_duck_gain() - 0.5).abs() < 1e-6);
+        let mut p2 = vec![0i16; 960];
+        m.render(&mut p2, 1);
+        let max_ramp_step = p2
+            .windows(2)
+            .map(|w| (w[0] as i32 - w[1] as i32).abs())
+            .max()
+            .unwrap();
+        assert!(max_ramp_step <= 20, "voice duck ramp must be click-free, got step {max_ramp_step}");
+
+        // Steady ducked block 3: Media = 6400 * 0.08 = 512; Voice = 8000 -> total 8512.
+        let mut p3 = vec![0i16; 960];
+        m.render(&mut p3, 1);
+        assert!((p3[480] - 8_512).abs() <= 5, "ducked sum expected ~8512, got {}", p3[480]);
+
+        // Releasing media_duck_gain (SFX done) must NEVER clobber voice_media_duck_gain (0.08).
+        m.set_media_duck_gain(1.0);
+        assert!((m.voice_media_duck_gain() - 0.08).abs() < 1e-6);
+
+        // Releasing voice duck restores Media cleanly to 16000 * 0.8 = 12800 (+ 8000 Voice = 20800).
+        m.set_voice_media_duck_gain(1.0);
+        let mut p4 = vec![0i16; 960];
+        m.render(&mut p4, 1);
+        assert!((p4[959] - 20_800).abs() <= 20, "restored tail expected ~20800, got {}", p4[959]);
     }
 }
