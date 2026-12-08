@@ -26,9 +26,9 @@ use quack::wake_thread::{
 };
 use wakeword::engine::{MWW_MEDIA_CUTOFF_BOOST, MWW_MEDIA_CUTOFF_CAP};
 use wakeword::{
-    DetectorConfig, Error as WakeError, MicroWakeWordGroup, RPW_DEFAULT_MFCC_SIZE, RustpotterGroup,
-    Stats as WakeStats, WakeDetection, WakeDetectorGroup, WakeEngineKind, WakeManager,
-    WakeModelMeta, WakeSensitivityLevel, WakeSlotSpec, WakewordRef, inspect_mww_manifest,
+    DetectorConfig, Error as WakeError, MicroWakeWordGroup, Stats as WakeStats, WakeDetection,
+    WakeDetectorGroup, WakeEngineKind, WakeManager, WakeModelMeta, WakeSensitivityLevel,
+    WakeSlotSpec, inspect_mww_manifest,
 };
 
 /// Synthesize realistic music-like far-end 16 kHz audio at ~70% playback level:
@@ -346,9 +346,57 @@ fn mww_stop_word_media_bleed_negative_control_and_snr_gate() {
 }
 
 #[test]
-fn rustpotter_stays_on_post_agc_tap_via_feed_with_taps_quiet_room_guard() {
-    // 1. Real RustpotterGroup wrapped in WakeManager: must detect when spoken audio is on
-    //    post_agc (&frame.samples) even while pre_agc is silent, and must NOT read pre_agc.
+fn post_agc_detector_stays_on_post_agc_tap_via_feed_with_taps_quiet_room_guard() {
+    // 1. Post-AGC detector group (`prefers_pre_agc() == false`) wrapped in WakeManager: must detect
+    //    when spoken audio is on post_agc (&frame.samples) even while pre_agc is silent, and must
+    //    NOT trigger when audio is only on pre_agc.
+    struct PostAgcEnergyGroup {
+        triggered: bool,
+        stats: WakeStats,
+    }
+    impl WakeDetectorGroup for PostAgcEnergyGroup {
+        fn kind(&self) -> WakeEngineKind {
+            WakeEngineKind::External
+        }
+        fn prefers_pre_agc(&self) -> bool {
+            false
+        }
+        fn feed(
+            &mut self,
+            samples: &[i16],
+            at_samples: u64,
+        ) -> Result<Option<WakeDetection>, WakeError> {
+            self.stats.samples += samples.len() as u64;
+            self.stats.invocations += 1;
+            if !self.triggered && Level::of(samples).rms_dbfs > -30.0 {
+                self.triggered = true;
+                self.stats.detections += 1;
+                let end = at_samples + samples.len() as u64;
+                return Ok(Some(WakeDetection {
+                    id: "stop_custom".into(),
+                    phrase: "Stop".into(),
+                    engine: WakeEngineKind::External,
+                    language_hint: Some("en".into()),
+                    score: 0.95,
+                    threshold: 0.80,
+                    at_samples: end,
+                    at: Duration::from_secs_f64(end as f64 / CAPTURE_RATE as f64),
+                }));
+            }
+            Ok(None)
+        }
+        fn set_sensitivity(&mut self, _sensitivity: WakeSensitivityLevel) {}
+        fn reset(&mut self) {
+            self.triggered = false;
+        }
+        fn stats(&self) -> WakeStats {
+            self.stats
+        }
+        fn slot_count(&self) -> usize {
+            1
+        }
+    }
+
     let make_take = |f0: f32, f1: f32, ms: usize| -> Vec<i16> {
         let n = (CAPTURE_RATE as usize * ms) / 1000;
         let mut out = Vec::with_capacity(n);
@@ -364,35 +412,19 @@ fn rustpotter_stays_on_post_agc_tap_via_feed_with_taps_quiet_room_guard() {
         }
         out
     };
-    let t1 = make_take(240.0, 920.0, 820);
-    let t2 = make_take(244.0, 928.0, 835);
-    let t3 = make_take(238.0, 915.0, 810);
-    let t4 = make_take(242.0, 924.0, 828);
-    let rpw_ref = WakewordRef::build_from_pcm_takes(
-        "stop_custom".into(),
-        &[&t1, &t2, &t3, &t4],
-        Some(0.55),
-        Some(0.42),
-        RPW_DEFAULT_MFCC_SIZE,
-    )
-    .expect("build synthetic Rustpotter cluster");
-    let rpw_group = RustpotterGroup::from_in_memory(
-        "stop_custom".into(),
-        "Stop".into(),
-        Some("en".into()),
-        vec![rpw_ref],
-        WakeSensitivityLevel::Normal,
-    )
-    .expect("build RustpotterGroup");
+    let post_group = PostAgcEnergyGroup {
+        triggered: false,
+        stats: WakeStats::default(),
+    };
     assert!(
-        !rpw_group.prefers_pre_agc(),
-        "RustpotterGroup must stay on post-AGC tap (prefers_pre_agc() == false)"
+        !post_group.prefers_pre_agc(),
+        "post-AGC detector group must stay on post-AGC tap (prefers_pre_agc() == false)"
     );
 
     let meta = WakeModelMeta {
         id: "stop_custom".into(),
         phrase: "Stop".into(),
-        engine: WakeEngineKind::Rustpotter,
+        engine: WakeEngineKind::External,
         path: PathBuf::new(),
         cluster_paths: Vec::new(),
         language_hint: Some("en".into()),
@@ -401,7 +433,7 @@ fn rustpotter_stays_on_post_agc_tap_via_feed_with_taps_quiet_room_guard() {
         read_only: false,
     };
     let mut mgr = WakeManager::from_groups(
-        vec![Box::new(rpw_group)],
+        vec![Box::new(post_group)],
         vec![meta],
         Duration::from_secs(2),
     );
@@ -424,7 +456,7 @@ fn rustpotter_stays_on_post_agc_tap_via_feed_with_taps_quiet_room_guard() {
     }
     assert!(
         detected_on_post_agc.is_some(),
-        "RustpotterGroup must still detect from post_agc (&frame.samples) via feed_with_taps"
+        "post-AGC group must detect from post_agc (&frame.samples) via feed_with_taps"
     );
 
     // Feed spoken phrase strictly on pre_agc while post_agc is silence -> MUST NOT detect.
@@ -435,12 +467,12 @@ fn rustpotter_stays_on_post_agc_tap_via_feed_with_taps_quiet_room_guard() {
             .expect("feed_with_taps pre_agc only");
         assert!(
             det.is_none(),
-            "RustpotterGroup must ignore pre_agc tap when post_agc is silent: {det:?}"
+            "post-AGC group must ignore pre_agc tap when post_agc is silent: {det:?}"
         );
     }
 
     // 2. End-to-end wake_thread check: stop_manager and snooze_manager route pre_agc_samples to
-    //    MicroWakeWord (prefers_pre_agc=true) and frame.samples to Rustpotter (prefers_pre_agc=false).
+    //    MicroWakeWord (prefers_pre_agc=true) and frame.samples to post-AGC groups (prefers_pre_agc=false).
     struct TapRecorder {
         kind: WakeEngineKind,
         pre_agc: bool,
@@ -474,9 +506,9 @@ fn rustpotter_stays_on_post_agc_tap_via_feed_with_taps_quiet_room_guard() {
     }
 
     let stop_mww_tap = Arc::new(Mutex::new(Vec::new()));
-    let stop_rpw_tap = Arc::new(Mutex::new(Vec::new()));
+    let stop_post_tap = Arc::new(Mutex::new(Vec::new()));
     let snooze_mww_tap = Arc::new(Mutex::new(Vec::new()));
-    let snooze_rpw_tap = Arc::new(Mutex::new(Vec::new()));
+    let snooze_post_tap = Arc::new(Mutex::new(Vec::new()));
 
     let stop_mgr = WakeManager::from_groups(
         vec![
@@ -486,9 +518,9 @@ fn rustpotter_stays_on_post_agc_tap_via_feed_with_taps_quiet_room_guard() {
                 first_samples: Arc::clone(&stop_mww_tap),
             }),
             Box::new(TapRecorder {
-                kind: WakeEngineKind::Rustpotter,
+                kind: WakeEngineKind::External,
                 pre_agc: false,
-                first_samples: Arc::clone(&stop_rpw_tap),
+                first_samples: Arc::clone(&stop_post_tap),
             }),
         ],
         Vec::new(),
@@ -502,9 +534,9 @@ fn rustpotter_stays_on_post_agc_tap_via_feed_with_taps_quiet_room_guard() {
                 first_samples: Arc::clone(&snooze_mww_tap),
             }),
             Box::new(TapRecorder {
-                kind: WakeEngineKind::Rustpotter,
+                kind: WakeEngineKind::External,
                 pre_agc: false,
-                first_samples: Arc::clone(&snooze_rpw_tap),
+                first_samples: Arc::clone(&snooze_post_tap),
             }),
         ],
         Vec::new(),
@@ -555,7 +587,7 @@ fn rustpotter_stays_on_post_agc_tap_via_feed_with_taps_quiet_room_guard() {
     .expect("join wake thread");
 
     assert_eq!(*stop_mww_tap.lock().unwrap(), vec![77i16; 4]);
-    assert_eq!(*stop_rpw_tap.lock().unwrap(), vec![333i16; 4]);
+    assert_eq!(*stop_post_tap.lock().unwrap(), vec![333i16; 4]);
     assert_eq!(*snooze_mww_tap.lock().unwrap(), vec![77i16; 4]);
-    assert_eq!(*snooze_rpw_tap.lock().unwrap(), vec![333i16; 4]);
+    assert_eq!(*snooze_post_tap.lock().unwrap(), vec![333i16; 4]);
 }

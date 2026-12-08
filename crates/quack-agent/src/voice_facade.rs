@@ -95,7 +95,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("sounds")
-            .with_description("Sounds, ambient, remix.")
+            .with_description("Sounds.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
@@ -105,7 +105,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
                     "category": { "type": "string" },
                     "ambient_bed": { "type": "string" },
                     "sleep_mins": { "type": "integer" },
-                    "lang": { "type": "string", "enum": spoken_langs }
+                    "lang": { "type": "string", "enum": spoken_langs, "description": "ISO lang." }
                 },
                 "required": ["action"]
             })),
@@ -114,7 +114,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
     if runtime.music_configured() {
         defs.push(
             ToolDefinition::new("music")
-                .with_description("Music/YT; restart song=seek(0), not prev.")
+                .with_description("Music; restart=seek(0), not prev.")
                 .with_parameters(json!({
                     "type": "object",
                     "properties": {
@@ -135,7 +135,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
     if runtime.youtube_configured() {
         defs.push(
             ToolDefinition::new("youtube")
-                .with_description("YouTube video.")
+                .with_description("YT.")
                 .with_parameters(json!({
                     "type": "object",
                     "properties": {
@@ -151,7 +151,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("cameras")
-            .with_description("Cameras.")
+            .with_description("Cams.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
@@ -165,7 +165,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("photos")
-            .with_description("Personal photo library only; no generic/web pics.")
+            .with_description("Personal photo library; no generic.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
@@ -180,7 +180,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
     if runtime.home_configured() {
         defs.push(
             ToolDefinition::new("home_control")
-                .with_description("Home devices.")
+                .with_description("Home.")
                 .with_parameters(json!({
                     "type": "object",
                     "properties": {
@@ -197,7 +197,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("timer")
-            .with_description("Timers/alarms.")
+            .with_description("Timers.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
@@ -217,12 +217,12 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("device_control")
-            .with_description("Settings; restart needs touch.")
+            .with_description("Device; restart=touch.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["volume", "brightness", "focus", "status", "undo", "add_language", "remove_language", "request_restart"] },
-                    "level": { "type": "integer", "description": "Vol 1-10/%; bright 0-100" },
+                    "level": { "type": "integer", "description": "1-10 or 0-100" },
                     "mode": { "type": "string", "description": "off/do_not_disturb/sleep; percent/min/max/up/down/mute/unmute/status" },
                     "value": { "type": "string", "description": "ISO-639-1" },
                     "count": { "type": "integer" }
@@ -233,7 +233,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("app_open")
-            .with_description("Open app.")
+            .with_description("App.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
@@ -261,7 +261,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
     if runtime.web_search_configured() {
         defs.push(
             ToolDefinition::new("web_search")
-                .with_description("Web search.")
+                .with_description("Web.")
                 .with_parameters(json!({
                     "type": "object",
                     "properties": {
@@ -275,19 +275,19 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("media_stop")
-            .with_description("Stop playback.")
+            .with_description("Stop.")
             .with_parameters(json!({ "type": "object", "properties": {} })),
     );
 
     defs.push(
         ToolDefinition::new("clock_now")
-            .with_description("Time/date.")
+            .with_description("Time.")
             .with_parameters(json!({ "type": "object", "properties": {} })),
     );
 
     defs.push(
         ToolDefinition::new("calendar_next")
-            .with_description("Next event.")
+            .with_description("Calendar.")
             .with_parameters(json!({ "type": "object", "properties": {} })),
     );
 
@@ -306,7 +306,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("canvas_show")
-            .with_description("Play activity.")
+            .with_description("Canvas.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
@@ -315,7 +315,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
                     "template": { "type": "string", "enum": ["choice_quiz", "memory_grid", "spotlight_story", "cooking_guide"] },
                     "pack_id": { "type": "string" },
                     "cameo_character_id": { "type": "string" },
-                    "lang": { "type": "string", "enum": spoken_langs },
+                    "lang": { "type": "string", "enum": spoken_langs, "description": "ISO lang." },
                     "update_current": { "type": "boolean" },
                     "save_title": { "type": "string" }
                 },
@@ -325,7 +325,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("canvas_interact")
-            .with_description("Steer canvas.")
+            .with_description("Canvas cmd.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
@@ -348,13 +348,13 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("canvas_close")
-            .with_description("Close canvas.")
+            .with_description("Close.")
             .with_parameters(json!({ "type": "object", "properties": {} })),
     );
 
     defs.push(
         ToolDefinition::new("family")
-            .with_description("Family events/notes.")
+            .with_description("Family.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
@@ -376,7 +376,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("conversation_end")
-            .with_description("End: 'done' or 'not_addressed' (alone on noise).")
+            .with_description("End: done/not_addressed (alone on noise).")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
