@@ -155,6 +155,11 @@ fn normalize_text_words(input: &str) -> Vec<String> {
         }
         if ch.is_alphanumeric() {
             for lc in ch.to_lowercase() {
+                // Normalize Hebrew ktiv-male doubled matres lectionis (`וו`/`יי`) so pointed
+                // TTS captions (`בַּרְוָז`) match unpointed ASR transcripts (`ברווז`).
+                if matches!(lc, 'ו' | 'י') && current.ends_with(lc) {
+                    continue;
+                }
                 current.push(lc);
             }
         } else if !current.is_empty() {
