@@ -97,6 +97,7 @@ struct AccountsSyncTab: View {
                 unitName: unit.friendlyName,
                 usage: state?.apiUsage ?? ApiUsageSnapshot(),
                 onSave: { budget, resetDay in
+                    coordinator.errorMessage = nil
                     let ok = await coordinator.updateApiUsageBudget(
                         unit: unit,
                         monthlyBudgetUsd: budget,
@@ -105,6 +106,7 @@ struct AccountsSyncTab: View {
                     if ok { showUsageBudgetSheet = false }
                     return ok
                 },
+                failureDetail: { coordinator.errorMessage },
                 onDismiss: { showUsageBudgetSheet = false }
             )
             .environment(\.quackPalette, palette)
@@ -1569,12 +1571,14 @@ private struct ApiUsageBudgetSheet: View {
     let unitName: String
     let usage: ApiUsageSnapshot
     let onSave: (Double?, Int) async -> Bool
+    let failureDetail: () -> String?
     let onDismiss: () -> Void
 
     @State private var budgetText: String
     @State private var resetDay: Int
     @State private var isSaving = false
     @State private var validationError: String?
+    @State private var saveError: String?
 
     private let quickPresets: [Double] = [5, 10, 25, 50]
 
@@ -1582,11 +1586,13 @@ private struct ApiUsageBudgetSheet: View {
         unitName: String,
         usage: ApiUsageSnapshot,
         onSave: @escaping (Double?, Int) async -> Bool,
+        failureDetail: @escaping () -> String? = { nil },
         onDismiss: @escaping () -> Void
     ) {
         self.unitName = unitName
         self.usage = usage
         self.onSave = onSave
+        self.failureDetail = failureDetail
         self.onDismiss = onDismiss
         if let cap = usage.monthlyBudgetUsd, cap > 0 {
             let formatted = abs(cap - cap.rounded()) < 0.005
@@ -1600,14 +1606,7 @@ private struct ApiUsageBudgetSheet: View {
     }
 
     private var parsedBudget: Double? {
-        let cleaned = budgetText
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "$", with: "")
-            .replacingOccurrences(of: ",", with: ".")
-        guard !cleaned.isEmpty, let value = Double(cleaned), value.isFinite, value > 0, value <= 100_000 else {
-            return nil
-        }
-        return (value * 100).rounded() / 100
+        ApiUsageSnapshot.parseMonthlyBudgetInput(budgetText)
     }
 
     var body: some View {
@@ -1635,6 +1634,7 @@ private struct ApiUsageBudgetSheet: View {
                                         Button {
                                             budgetText = String(format: "%.0f", amount)
                                             validationError = nil
+                                            saveError = nil
                                         } label: {
                                             Text(ApiUsageSnapshot.formatCompactCap(amount))
                                                 .font(QuackFont.tabular(14, bold: true))
@@ -1665,6 +1665,7 @@ private struct ApiUsageBudgetSheet: View {
                                         .font(QuackFont.tabular(17, bold: true))
                                         .onChange(of: budgetText) { _, _ in
                                             validationError = nil
+                                            saveError = nil
                                         }
                                 }
                                 .padding(12)
@@ -1695,6 +1696,9 @@ private struct ApiUsageBudgetSheet: View {
                                     }
                                 }
                                 .tint(palette.butter.color)
+                                .onChange(of: resetDay) { _, _ in
+                                    saveError = nil
+                                }
                             }
                         }
 
@@ -1738,6 +1742,24 @@ private struct ApiUsageBudgetSheet: View {
                             .font(QuackFont.caption())
                             .foregroundStyle(palette.idleInk.color)
 
+                        if let saveError {
+                            HStack(alignment: .top, spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(QuackTokens.Semantic.danger.color)
+                                Text(saveError)
+                                    .font(QuackFont.caption())
+                                    .foregroundStyle(QuackTokens.Semantic.danger.color)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(
+                                QuackTokens.Semantic.danger.color.opacity(0.12),
+                                in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous)
+                            )
+                        }
+
                         QuackActionButton(
                             title: isSaving ? "Saving…" : "Save Credit Cap",
                             systemImage: "checkmark",
@@ -1747,13 +1769,22 @@ private struct ApiUsageBudgetSheet: View {
                             isDisabled: isSaving
                         ) {
                             guard let valid = parsedBudget else {
-                                validationError = "Enter a valid USD amount greater than $0."
+                                validationError = "Enter a valid USD amount ($0.01–$100,000)."
+                                saveError = nil
                                 return
                             }
+                            validationError = nil
+                            saveError = nil
                             isSaving = true
                             Task {
-                                _ = await onSave(valid, resetDay)
+                                let ok = await onSave(valid, resetDay)
                                 isSaving = false
+                                if !ok {
+                                    let detail = failureDetail()?.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    saveError = (detail?.isEmpty == false)
+                                        ? detail
+                                        : "Couldn't save credit cap to \(unitName). Check your connection and try again."
+                                }
                             }
                         }
 
@@ -1764,10 +1795,18 @@ private struct ApiUsageBudgetSheet: View {
                                 fullWidth: true,
                                 isDisabled: isSaving
                             ) {
+                                validationError = nil
+                                saveError = nil
                                 isSaving = true
                                 Task {
-                                    _ = await onSave(nil, resetDay)
+                                    let ok = await onSave(nil, resetDay)
                                     isSaving = false
+                                    if !ok {
+                                        let detail = failureDetail()?.trimmingCharacters(in: .whitespacesAndNewlines)
+                                        saveError = (detail?.isEmpty == false)
+                                            ? detail
+                                            : "Couldn't clear credit cap on \(unitName). Check your connection and try again."
+                                    }
                                 }
                             }
                         }

@@ -1024,6 +1024,11 @@ fn load_persisted_settings_file(path: &Path) -> Result<PersistedSettings, String
         if retired_character_app(&settings.active_app) {
             settings.active_app = "clock".into();
         }
+        settings.budget_reset_day = settings.budget_reset_day.clamp(1, 28);
+        if let Some(cap) = settings.monthly_budget_usd {
+            settings.monthly_budget_usd =
+                crate::api_usage::validate_monthly_budget_usd(Some(cap)).ok().flatten();
+        }
     }
     Ok(persisted)
 }
@@ -1570,7 +1575,10 @@ impl SettingsStore {
                     return Err("restoring installation or pack settings requires a maintainer".into());
                 }
             }
-            // Preserve monotonic revision counter while restoring all settings values.
+            // Owner-only API credit budget settings are never reverted by `settings.undo`.
+            previous.monthly_budget_usd = g.current.monthly_budget_usd;
+            previous.budget_reset_day = g.current.budget_reset_day;
+            // Preserve monotonic revision counter while restoring all other settings values.
             previous.revision = g.current.revision + 1;
             g.current = previous;
             Ok(())

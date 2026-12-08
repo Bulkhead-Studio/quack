@@ -1425,6 +1425,14 @@ mod voice_canvas_tests {
             }
         }
 
+        fn push_raw_frame(&self, frame_json: &str) {
+            for evt in quack_agent::TungsteniteGeminiLiveSession::parse_frame(frame_json)
+                .expect("valid Gemini Live test frame JSON")
+            {
+                self.push(evt);
+            }
+        }
+
         fn close_stream(&self) {
             self.input.lock().unwrap().take();
         }
@@ -3820,20 +3828,33 @@ mod voice_canvas_tests {
         let runtime = controller.runtime();
         runtime.ctx.api_usage.set_budget(Some(10.0), Some(1)).unwrap();
         let session = RecordingMockVoiceSession::new();
-        session.push(VoiceEvent::SessionReady);
-        session.push(VoiceEvent::InputTranscriptComplete(Some("What time is it?".into())));
-        session.push(VoiceEvent::OutputTranscript("It is 9:41 AM.".into()));
-        session.push(VoiceEvent::UsageMetadata(quack_agent::api_usage::TurnTokenUsage {
-            input_tokens: 1_200,
-            output_tokens: 450,
-            cached_tokens: 200,
-            audio_input_tokens: 500,
-            audio_output_tokens: 400,
-            text_input_tokens: 700,
-            text_output_tokens: 50,
-            image_output_tokens: 0,
-        }));
-        session.push(VoiceEvent::TurnComplete);
+        // Feed real Gemini Live wire JSON directly through `parse_frame()` so the test proves
+        // `UsageMetadata` is emitted BEFORE `TurnComplete` rather than hand-ordered.
+        session.push_raw_frame(r#"{"setupComplete":{}}"#);
+        session.push_raw_frame(
+            r#"{"serverContent":{"inputTranscription":{"text":"What time is it?","finished":true}}}"#,
+        );
+        session.push_raw_frame(
+            r#"{
+                "serverContent": {
+                    "outputTranscription": { "text": "It is 9:41 AM." },
+                    "turnComplete": true
+                },
+                "usageMetadata": {
+                    "promptTokenCount": 1200,
+                    "responseTokenCount": 450,
+                    "cachedContentTokenCount": 200,
+                    "promptTokensDetails": [
+                        { "modality": "TEXT", "tokenCount": 700 },
+                        { "modality": "AUDIO", "tokenCount": 500 }
+                    ],
+                    "responseTokensDetails": [
+                        { "modality": "AUDIO", "tokenCount": 400 },
+                        { "modality": "TEXT", "tokenCount": 50 }
+                    ]
+                }
+            }"#,
+        );
 
         let outcome = controller
             .run_direct_voice_turn(&session, "What time is it?", None)
@@ -3856,6 +3877,249 @@ mod voice_canvas_tests {
         assert_eq!(summary.month.output_tokens, 450);
         assert_eq!(summary.monthly_budget_usd, Some(10.0));
         assert!(summary.format_on_device_line("en").contains("/ $10"));
+    }
+
+    #[test]
+    fn live_voice_usage_absorbs_cumulative_streaming_updates_and_sums_tool_steps() {
+        let dir = TestDir::new("live-voice-usage-cumulative-and-tool-steps");
+        let cfg = test_config(&dir.0);
+        let rt_cfg = QuackRuntimeConfig::new(dir.0.clone());
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+        let runtime = controller.runtime();
+
+        // (a) 3 cumulative streaming `usageMetadata` updates in one generation must produce
+        // exact final totals (1000 input / 200 output), NOT 3x prompt (3000) or triangular (370).
+        let single_step = RecordingMockVoiceSession::new();
+        single_step.push_raw_frame(r#"{"setupComplete":{}}"#);
+        single_step.push_raw_frame(
+            r#"{
+                "serverContent": { "outputTranscription": { "text": "Hello " } },
+                "usageMetadata": {
+                    "promptTokenCount": 1000,
+                    "responseTokenCount": 50,
+                    "cachedContentTokenCount": 100,
+                    "promptTokensDetails": [
+                        { "modality": "TEXT", "tokenCount": 600 },
+                        { "modality": "AUDIO", "tokenCount": 400 }
+                    ],
+                    "responseTokensDetails": [
+                        { "modality": "AUDIO", "tokenCount": 50 }
+                    ]
+                }
+            }"#,
+        );
+        single_step.push_raw_frame(
+            r#"{
+                "serverContent": { "outputTranscription": { "text": "there, " } },
+                "usageMetadata": {
+                    "promptTokenCount": 1000,
+                    "responseTokenCount": 120,
+                    "cachedContentTokenCount": 100,
+                    "promptTokensDetails": [
+                        { "modality": "TEXT", "tokenCount": 600 },
+                        { "modality": "AUDIO", "tokenCount": 400 }
+                    ],
+                    "responseTokensDetails": [
+                        { "modality": "AUDIO", "tokenCount": 120 }
+                    ]
+                }
+            }"#,
+        );
+        single_step.push_raw_frame(
+            r#"{
+                "serverContent": {
+                    "outputTranscription": { "text": "friend!" },
+                    "turnComplete": true
+                },
+                "usageMetadata": {
+                    "promptTokenCount": 1000,
+                    "responseTokenCount": 200,
+                    "cachedContentTokenCount": 100,
+                    "promptTokensDetails": [
+                        { "modality": "TEXT", "tokenCount": 600 },
+                        { "modality": "AUDIO", "tokenCount": 400 }
+                    ],
+                    "responseTokensDetails": [
+                        { "modality": "AUDIO", "tokenCount": 180 },
+                        { "modality": "TEXT", "tokenCount": 20 }
+                    ]
+                }
+            }"#,
+        );
+
+        let outcome_a = controller
+            .run_direct_voice_turn(&single_step, "Say hi", None)
+            .expect("single-step streaming turn should succeed");
+        assert!(!outcome_a.interrupted);
+        let trace_a = runtime.ctx.traces.recent(4).pop().expect("trace_a");
+        assert_eq!(trace_a.input_tokens, Some(1_000));
+        assert_eq!(trace_a.output_tokens, Some(200));
+        assert_eq!(trace_a.cached_tokens, Some(100));
+        assert_eq!(trace_a.audio_input_tokens, Some(400));
+        assert_eq!(trace_a.audio_output_tokens, Some(180));
+
+        // (b) 2-step tool-call + post-tool-response turn must absorb cumulative updates within
+        // each step and sum both distinct forward passes cleanly (1000+1300=2300, 80+150=230).
+        let two_step = RecordingMockVoiceSession::new();
+        two_step.push_raw_frame(r#"{"setupComplete":{}}"#);
+        two_step.push_raw_frame(
+            r#"{
+                "usageMetadata": {
+                    "promptTokenCount": 1000,
+                    "responseTokenCount": 40
+                }
+            }"#,
+        );
+        two_step.push_raw_frame(
+            r#"{
+                "toolCall": {
+                    "functionCalls": [
+                        {
+                            "id": "tc-usage-1",
+                            "name": "canvas_show",
+                            "args": { "pack_id": "builtin-guess-sound" }
+                        }
+                    ]
+                },
+                "usageMetadata": {
+                    "promptTokenCount": 1000,
+                    "responseTokenCount": 80
+                }
+            }"#,
+        );
+        two_step.push_raw_frame(
+            r#"{
+                "serverContent": { "outputTranscription": { "text": "Opening " } },
+                "usageMetadata": {
+                    "promptTokenCount": 1300,
+                    "responseTokenCount": 60
+                }
+            }"#,
+        );
+        two_step.push_raw_frame(
+            r#"{
+                "serverContent": {
+                    "outputTranscription": { "text": "Guess the Sound!" },
+                    "turnComplete": true
+                },
+                "usageMetadata": {
+                    "promptTokenCount": 1300,
+                    "responseTokenCount": 150
+                }
+            }"#,
+        );
+
+        let outcome_b = controller
+            .run_direct_voice_turn(&two_step, "Play guess the sound", None)
+            .expect("two-step tool turn should succeed");
+        assert!(!outcome_b.interrupted);
+        assert_eq!(outcome_b.tool_calls.len(), 1);
+        assert!(outcome_b.tool_calls[0].ok);
+        assert_eq!(two_step.tool_responses().len(), 1);
+
+        let trace_b = runtime.ctx.traces.recent(4).pop().expect("trace_b");
+        assert_eq!(trace_b.input_tokens, Some(2_300));
+        assert_eq!(trace_b.output_tokens, Some(230));
+
+        let summary = runtime.ctx.api_usage.summary();
+        assert_eq!(summary.month.turns, 2);
+        assert_eq!(summary.month.input_tokens, 3_300);
+        assert_eq!(summary.month.output_tokens, 430);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn live_voice_session_usage_handles_cumulative_tool_step_and_barge_in_via_parse_frame() {
+        let dir = TestDir::new("live-voice-session-usage-parse-frame");
+        let cfg = test_config(&dir.0);
+        let controller = QuackApplianceController::from_config(&cfg).unwrap();
+        let runtime = controller.runtime();
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(RecordingMockVoiceSession::new());
+        controller.inject_qa_voice(session.clone());
+        let handle = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+
+        // Turn 1: cumulative step 1 + tool call (`clock_now`), then cumulative step 2 + turnComplete.
+        session.push_raw_frame(r#"{"setupComplete":{}}"#);
+        session.push_raw_frame(
+            r#"{"serverContent":{"inputTranscription":{"text":"What time is it?","finished":true}}}"#,
+        );
+        session.push_raw_frame(
+            r#"{"usageMetadata":{"promptTokenCount":1000,"responseTokenCount":30}}"#,
+        );
+        session.push_raw_frame(
+            r#"{
+                "toolCall": {
+                    "functionCalls": [
+                        { "id": "live-clock-1", "name": "clock_now", "args": {} }
+                    ]
+                },
+                "usageMetadata": {
+                    "promptTokenCount": 1000,
+                    "responseTokenCount": 60
+                }
+            }"#,
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while session.tool_responses().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(session.tool_responses().len(), 1);
+
+        session.push_raw_frame(
+            r#"{
+                "serverContent": { "outputTranscription": { "text": "It is " } },
+                "usageMetadata": { "promptTokenCount": 1300, "responseTokenCount": 50 }
+            }"#,
+        );
+        session.push_raw_frame(
+            r#"{
+                "serverContent": {
+                    "outputTranscription": { "text": "9:41 AM." },
+                    "turnComplete": true
+                },
+                "usageMetadata": { "promptTokenCount": 1300, "responseTokenCount": 140 }
+            }"#,
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while runtime.ctx.traces.recent(4).is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let traces_after_t1 = runtime.ctx.traces.recent(4);
+        assert_eq!(traces_after_t1.len(), 1);
+        assert_eq!(traces_after_t1[0].input_tokens, Some(2_300));
+        assert_eq!(traces_after_t1[0].output_tokens, Some(200));
+
+        // Turn 2: interrupted turn with same-frame `usageMetadata` + `interrupted: true`.
+        session.push_raw_frame(
+            r#"{"serverContent":{"outputTranscription":{"text":"Starting a long story"}}}"#,
+        );
+        session.push_raw_frame(
+            r#"{
+                "serverContent": { "interrupted": true },
+                "usageMetadata": { "promptTokenCount": 500, "responseTokenCount": 90 }
+            }"#,
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while runtime.ctx.traces.recent(4).len() < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let traces_after_t2 = runtime.ctx.traces.recent(4);
+        assert_eq!(traces_after_t2.len(), 2);
+        assert_eq!(traces_after_t2[1].status, "interrupted");
+        assert_eq!(traces_after_t2[1].input_tokens, Some(500));
+        assert_eq!(traces_after_t2[1].output_tokens, Some(90));
+
+        let summary = runtime.ctx.api_usage.summary();
+        assert_eq!(summary.month.turns, 2);
+        assert_eq!(summary.month.input_tokens, 2_800);
+        assert_eq!(summary.month.output_tokens, 290);
+
+        handle.cancel(&controller);
     }
 }
 

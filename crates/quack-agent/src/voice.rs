@@ -1139,8 +1139,8 @@ impl TungsteniteGeminiLiveSession {
         ready
     }
 
-    #[cfg(test)]
-    fn parse_frame(text: &str) -> Result<Vec<VoiceEvent>, String> {
+    /// Parse a single Gemini Live WebSocket JSON text frame into ordered [`VoiceEvent`]s.
+    pub fn parse_frame(text: &str) -> Result<Vec<VoiceEvent>, String> {
         Self::parse_frame_with_meta(text).map(|(events, _)| events)
     }
 
@@ -1161,6 +1161,13 @@ impl TungsteniteGeminiLiveSession {
                 events.push(event);
             }
         }
+        // INVARIANT: Emit `UsageMetadata` BEFORE `Interrupted`, `TurnComplete`, or `ToolCall`
+        // on the same frame so consumers absorb and flush the turn's token counts before
+        // breaking out of a turn loop or starting the next tool-response forward pass.
+        let mut usage_metadata = v
+            .get("usageMetadata")
+            .or_else(|| v.get("usage_metadata"))
+            .and_then(crate::api_usage::TurnTokenUsage::from_gemini_usage_metadata);
         if let Some(sc) = v.get("serverContent") {
             if let Some(parts) = sc
                 .get("modelTurn")
@@ -1195,9 +1202,13 @@ impl TungsteniteGeminiLiveSession {
                 }
             }
             // The bridge clears the previous transcript on interruption. Keep same-frame
-            // input from the speaker who just barged in on the new side of that boundary.
+            // usage on the interrupted turn's side and same-frame input from the speaker
+            // who just barged in on the new side of that boundary.
             let interrupted = sc.get("interrupted").and_then(Value::as_bool) == Some(true);
             if interrupted {
+                if let Some(usage) = usage_metadata.take() {
+                    events.push(VoiceEvent::UsageMetadata(usage));
+                }
                 events.push(VoiceEvent::Interrupted);
             }
             if let Some(t) = sc
@@ -1212,6 +1223,9 @@ impl TungsteniteGeminiLiveSession {
                 events.push(VoiceEvent::InputTranscriptComplete(None));
             }
             if !interrupted && sc.get("turnComplete").and_then(Value::as_bool) == Some(true) {
+                if let Some(usage) = usage_metadata.take() {
+                    events.push(VoiceEvent::UsageMetadata(usage));
+                }
                 events.push(VoiceEvent::TurnComplete);
             }
         }
@@ -1220,6 +1234,11 @@ impl TungsteniteGeminiLiveSession {
             .and_then(|tc| tc.get("functionCalls"))
             .and_then(Value::as_array)
         {
+            if !calls.is_empty()
+                && let Some(usage) = usage_metadata.take()
+            {
+                events.push(VoiceEvent::UsageMetadata(usage));
+            }
             for call in calls {
                 events.push(VoiceEvent::ToolCall {
                     call_id: call
@@ -1259,9 +1278,7 @@ impl TungsteniteGeminiLiveSession {
                 .and_then(parse_go_away_time_left_ms);
             events.push(VoiceEvent::GoAway { time_left_ms });
         }
-        if let Some(meta) = v.get("usageMetadata").or_else(|| v.get("usage_metadata"))
-            && let Some(usage) = crate::api_usage::TurnTokenUsage::from_gemini_usage_metadata(meta)
-        {
+        if let Some(usage) = usage_metadata.take() {
             events.push(VoiceEvent::UsageMetadata(usage));
         }
         Ok((events, stripped_meta_asr_only))
@@ -2516,19 +2533,84 @@ mod tests {
             }
         }"#;
         let events = TungsteniteGeminiLiveSession::parse_frame(frame).unwrap();
-        assert!(events.iter().any(|e| matches!(e, VoiceEvent::TurnComplete)));
-        let usage = events
-            .iter()
-            .find_map(|e| match e {
-                VoiceEvent::UsageMetadata(u) => Some(u),
-                _ => None,
-            })
-            .expect("expected VoiceEvent::UsageMetadata");
+        assert_eq!(events.len(), 2, "expected [UsageMetadata, TurnComplete]");
+        let usage = match &events[0] {
+            VoiceEvent::UsageMetadata(u) => u,
+            other => panic!("expected UsageMetadata before TurnComplete, got {other:?}"),
+        };
+        assert!(
+            matches!(events[1], VoiceEvent::TurnComplete),
+            "expected TurnComplete after UsageMetadata, got {:?}",
+            events[1]
+        );
         assert_eq!(usage.input_tokens, 900);
         assert_eq!(usage.output_tokens, 320);
         assert_eq!(usage.cached_tokens, 100);
         assert_eq!(usage.audio_input_tokens, 400);
         assert_eq!(usage.audio_output_tokens, 300);
+    }
+
+    #[test]
+    fn parse_frame_emits_usage_metadata_before_interrupted_and_tool_call() {
+        // Combined interrupted + barge-in inputTranscription + usageMetadata:
+        // UsageMetadata must stay on the interrupted turn's side (before Interrupted),
+        // while the new speaker's InputTranscript stays after Interrupted.
+        let interrupted_frame = r#"{
+            "serverContent": {
+                "interrupted": true,
+                "inputTranscription": { "text": "Wait, stop" }
+            },
+            "usageMetadata": {
+                "promptTokenCount": 600,
+                "responseTokenCount": 140
+            }
+        }"#;
+        let interrupted_events =
+            TungsteniteGeminiLiveSession::parse_frame(interrupted_frame).unwrap();
+        assert_eq!(
+            interrupted_events.len(),
+            3,
+            "expected [UsageMetadata, Interrupted, InputTranscript]"
+        );
+        match &interrupted_events[0] {
+            VoiceEvent::UsageMetadata(u) => {
+                assert_eq!(u.input_tokens, 600);
+                assert_eq!(u.output_tokens, 140);
+            }
+            other => panic!("expected UsageMetadata before Interrupted, got {other:?}"),
+        }
+        assert!(matches!(interrupted_events[1], VoiceEvent::Interrupted));
+        assert!(matches!(
+            &interrupted_events[2],
+            VoiceEvent::InputTranscript(t) if t == "Wait, stop"
+        ));
+
+        // Combined toolCall + usageMetadata: UsageMetadata must arrive before ToolCall
+        // so step 1 usage is absorbed before the tool response starts step 2.
+        let tool_frame = r#"{
+            "toolCall": {
+                "functionCalls": [
+                    { "id": "call-1", "name": "canvas_show", "args": { "pack_id": "builtin-guess-sound" } }
+                ]
+            },
+            "usageMetadata": {
+                "promptTokenCount": 800,
+                "responseTokenCount": 90
+            }
+        }"#;
+        let tool_events = TungsteniteGeminiLiveSession::parse_frame(tool_frame).unwrap();
+        assert_eq!(tool_events.len(), 2, "expected [UsageMetadata, ToolCall]");
+        match &tool_events[0] {
+            VoiceEvent::UsageMetadata(u) => {
+                assert_eq!(u.input_tokens, 800);
+                assert_eq!(u.output_tokens, 90);
+            }
+            other => panic!("expected UsageMetadata before ToolCall, got {other:?}"),
+        }
+        assert!(matches!(
+            &tool_events[1],
+            VoiceEvent::ToolCall { call_id, name, .. } if call_id == "call-1" && name == "canvas_show"
+        ));
     }
 
     #[test]

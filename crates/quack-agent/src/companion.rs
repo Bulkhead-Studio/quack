@@ -12439,10 +12439,25 @@ mod tests {
         }
         assert_eq!(rt.ctx.api_usage.budget_config(), (Some(10.0), 15));
 
-        // 4. Negative control: invalid budget values return 400.
+        // 3b. Negative control: Member calling POST /api/tool `settings.undo` right after Owner
+        // set the budget must NOT revert or clear the Owner-configured budget cap.
+        let member_undo = client
+            .post(format!("{base}/api/tool"))
+            .bearer_auth(&member_tok)
+            .json(&json!({ "tool": "settings.undo", "args": {} }))
+            .send()
+            .await
+            .unwrap();
+        let _ = member_undo.text().await;
+        assert_eq!(rt.ctx.api_usage.budget_config(), (Some(10.0), 15));
+        assert_eq!(rt.ctx.settings.get().monthly_budget_usd, Some(10.0));
+        assert_eq!(rt.ctx.settings.get().budget_reset_day, 15);
+
+        // 4. Negative control: invalid budget values (including sub-cent 0.004 -> 0.0) return 400.
         for bad_payload in [
             json!({ "monthly_budget_usd": -5.0 }),
             json!({ "monthly_budget_usd": 0.0 }),
+            json!({ "monthly_budget_usd": 0.004 }),
             json!({ "budget_reset_day": 0 }),
             json!({ "budget_reset_day": 29 }),
         ] {
@@ -12456,7 +12471,8 @@ mod tests {
             assert_eq!(bad.status().as_u16(), 400, "expected 400 for {bad_payload}");
         }
 
-        // 5. Negative control: FamilyVoice cannot modify monthly_budget_usd via settings.patch.
+        // 5. Negative control: FamilyVoice cannot modify monthly_budget_usd via settings.patch
+        // or clear it via settings.undo.
         let voice_denied = rt
             .invoke(
                 CallerPrincipal::FamilyVoice,
@@ -12465,6 +12481,19 @@ mod tests {
             )
             .await;
         assert!(!voice_denied.ok);
+        let _ = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "settings.patch",
+                json!({ "volume": 65 }),
+            )
+            .await;
+        let _ = rt
+            .invoke(CallerPrincipal::FamilyVoice, "settings.undo", json!({}))
+            .await;
+        assert_eq!(rt.ctx.api_usage.budget_config(), (Some(10.0), 15));
+        assert_eq!(rt.ctx.settings.get().monthly_budget_usd, Some(10.0));
+        assert_eq!(rt.ctx.settings.get().budget_reset_day, 15);
 
         // 6. device.diagnostics exposes api_usage summary.
         let diag = rt

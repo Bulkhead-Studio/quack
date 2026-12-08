@@ -762,7 +762,7 @@ impl HttpVisualProvider {
                     .map_err(|e| format!("OpenAI Images JSON decode: {e}"))?;
                 let openai_usage = v
                     .get("usage")
-                    .and_then(crate::api_usage::TurnTokenUsage::from_openai_usage)
+                    .and_then(crate::api_usage::TurnTokenUsage::from_openai_image_usage)
                     .unwrap_or_default();
                 let raw_bytes = extract_image_bytes_from_json(
                     &self.client,
@@ -5438,6 +5438,55 @@ mod tests {
         .unwrap();
         p_dalle.fetch_visual("owl", None).await.unwrap();
         assert_eq!(rec_dalle.lock().unwrap()[0]["response_format"], "b64_json");
+    }
+
+    #[tokio::test]
+    async fn openai_gpt_image_usage_avoids_double_charging_in_api_usage_ledger() {
+        use crate::sounds_pipeline::encode_solid_jpeg;
+
+        let jpg = encode_solid_jpeg(1280, 800, [80, 90, 120], 82).unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&jpg);
+        let body_with_usage = json!({
+            "data": [{ "b64_json": b64 }],
+            "usage": {
+                "input_tokens": 100,
+                "output_tokens": 1000,
+                "total_tokens": 1100
+            }
+        })
+        .to_string();
+
+        for model in ["gpt-image-1", "gpt-image-2.6-flare"] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(crate::api_usage::ApiUsageStore::open(dir.path()).unwrap());
+            let (ep, _rec) = spawn_mock_json_server(vec![(200, body_with_usage.clone())]).await;
+            let provider = HttpVisualProvider::new(
+                VisualBackend::OpenAiImages {
+                    endpoint: ep,
+                    api_key: "sk-test".into(),
+                    model: model.into(),
+                },
+                Some(Duration::from_secs(5)),
+                None,
+                None,
+            )
+            .unwrap()
+            .with_api_usage(Some(Arc::clone(&store)));
+
+            let asset = provider.fetch_visual("owl", None).await.unwrap();
+            assert!(asset.generated);
+
+            let summary = store.summary();
+            assert_eq!(summary.month.image_generations, 1);
+            assert_eq!(summary.month.input_tokens, 100);
+            assert_eq!(summary.month.output_tokens, 1000);
+            // 100 * $5/1M ($0.0005) + 1000 * $40/1M ($0.04) = $0.0405 (NOT double-charged $0.0805).
+            assert!(
+                (summary.month_cost_usd - 0.0405).abs() < 1e-6,
+                "{model}: expected 0.0405, got {}",
+                summary.month_cost_usd
+            );
+        }
     }
 
     #[test]

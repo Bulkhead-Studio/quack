@@ -1555,29 +1555,19 @@ impl QuackRuntime {
             Some(store) => store,
             None => Arc::new(crate::api_usage::ApiUsageStore::open(&cfg.data_dir)?),
         };
-        // Keep persisted settings and api_usage.json budget config in sync on boot.
+        // `settings.json` is the single authoritative source of truth for the monthly API credit
+        // budget on boot; always reconcile `api_usage.json` to match it so a stale ledger file
+        // can never resurrect a cleared or changed budget.
         {
             let cur_settings = settings.get();
             let (ledger_budget, ledger_reset_day) = api_usage.budget_config();
-            if cur_settings.monthly_budget_usd.is_some()
-                || cur_settings.budget_reset_day != crate::api_usage::DEFAULT_BUDGET_RESET_DAY
+            if cur_settings.monthly_budget_usd != ledger_budget
+                || cur_settings.budget_reset_day != ledger_reset_day
             {
-                if cur_settings.monthly_budget_usd != ledger_budget
-                    || cur_settings.budget_reset_day != ledger_reset_day
-                {
-                    let _ = api_usage.set_budget(
-                        cur_settings.monthly_budget_usd,
-                        Some(cur_settings.budget_reset_day),
-                    );
-                }
-            } else if ledger_budget.is_some()
-                || ledger_reset_day != crate::api_usage::DEFAULT_BUDGET_RESET_DAY
-            {
-                let _ = settings.patch(SettingsPatch {
-                    monthly_budget_usd: ledger_budget,
-                    budget_reset_day: Some(ledger_reset_day),
-                    ..Default::default()
-                });
+                let _ = api_usage.set_budget(
+                    cur_settings.monthly_budget_usd,
+                    Some(cur_settings.budget_reset_day),
+                );
             }
         }
         let memory = Arc::new(
@@ -4078,9 +4068,6 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 async move {
                     let maintainer = CallerPrincipal::from_user_id(tctx.user_id()).is_maintainer();
                     let restored = c.settings.undo_with_maintenance_access(maintainer).map_err(tool_err)?;
-                    let _ = c
-                        .api_usage
-                        .set_budget(restored.monthly_budget_usd, Some(restored.budget_reset_day));
                     // Sync active character RAM state with restored settings.
                     if maintainer && restored.character_visible {
                         let _ = c.characters.activate(&restored.active_character_id, true);
@@ -16674,5 +16661,92 @@ duration_ms = 3200
             !payload.query.trim().is_empty(),
             "backward-compatible query field must be populated"
         );
+    }
+
+    #[tokio::test]
+    async fn settings_undo_never_reverts_owner_monthly_budget_for_family_voice() {
+        let dir = tempdir().unwrap();
+        let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path())).unwrap();
+
+        let set_budget = rt
+            .invoke(
+                CallerPrincipal::MaintainerCli,
+                "settings.patch",
+                json!({ "monthly_budget_usd": 10.0, "budget_reset_day": 15 }),
+            )
+            .await;
+        assert!(set_budget.ok, "{}", set_budget.output);
+        assert_eq!(rt.ctx.api_usage.budget_config(), (Some(10.0), 15));
+        assert_eq!(rt.ctx.settings.get().monthly_budget_usd, Some(10.0));
+        assert_eq!(rt.ctx.settings.get().budget_reset_day, 15);
+
+        // Immediately undoing via FamilyVoice right after budget creation must NOT clear budget.
+        let undo_budget_step = rt
+            .invoke(CallerPrincipal::FamilyVoice, "settings.undo", json!({}))
+            .await;
+        assert!(undo_budget_step.ok, "{}", undo_budget_step.output);
+        assert_eq!(rt.ctx.api_usage.budget_config(), (Some(10.0), 15));
+        assert_eq!(rt.ctx.settings.get().monthly_budget_usd, Some(10.0));
+        assert_eq!(rt.ctx.settings.get().budget_reset_day, 15);
+
+        // Subsequent normal setting change + FamilyVoice undo reverts only the non-budget field.
+        let prev_vol = rt.ctx.settings.get().volume;
+        let next_vol = if prev_vol == 55 { 65 } else { 55 };
+        let patch_vol = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "settings.patch",
+                json!({ "volume": next_vol }),
+            )
+            .await;
+        assert!(patch_vol.ok, "{}", patch_vol.output);
+        assert_eq!(rt.ctx.settings.get().volume, next_vol);
+
+        let undo_vol = rt
+            .invoke(CallerPrincipal::FamilyVoice, "settings.undo", json!({}))
+            .await;
+        assert!(undo_vol.ok, "{}", undo_vol.output);
+        assert_eq!(rt.ctx.settings.get().volume, prev_vol);
+        assert_eq!(rt.ctx.api_usage.budget_config(), (Some(10.0), 15));
+        assert_eq!(rt.ctx.settings.get().monthly_budget_usd, Some(10.0));
+        assert_eq!(rt.ctx.settings.get().budget_reset_day, 15);
+    }
+
+    #[tokio::test]
+    async fn boot_reconciles_stale_api_usage_json_to_authoritative_cleared_settings() {
+        let dir = tempdir().unwrap();
+        {
+            let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path())).unwrap();
+            let set_res = rt
+                .invoke(
+                    CallerPrincipal::MaintainerCli,
+                    "settings.patch",
+                    json!({ "monthly_budget_usd": 25.0, "budget_reset_day": 15 }),
+                )
+                .await;
+            assert!(set_res.ok, "{}", set_res.output);
+            assert_eq!(rt.ctx.api_usage.budget_config(), (Some(25.0), 15));
+
+            let clear_res = rt
+                .invoke(
+                    CallerPrincipal::MaintainerCli,
+                    "settings.patch",
+                    json!({ "monthly_budget_usd": null, "budget_reset_day": 1 }),
+                )
+                .await;
+            assert!(clear_res.ok, "{}", clear_res.output);
+            assert_eq!(rt.ctx.settings.get().monthly_budget_usd, None);
+            assert_eq!(rt.ctx.settings.get().budget_reset_day, 1);
+
+            // Simulate a stale `api_usage.json` on disk still carrying the pre-clear cap.
+            rt.ctx.api_usage.set_budget(Some(25.0), Some(15)).unwrap();
+            assert_eq!(rt.ctx.api_usage.budget_config(), (Some(25.0), 15));
+        }
+
+        // Reboot: `settings.json` is authoritative; stale `api_usage.json` must NOT resurrect $25.
+        let rebooted = QuackRuntime::new(QuackRuntimeConfig::new(dir.path())).unwrap();
+        assert_eq!(rebooted.ctx.settings.get().monthly_budget_usd, None);
+        assert_eq!(rebooted.ctx.settings.get().budget_reset_day, 1);
+        assert_eq!(rebooted.ctx.api_usage.budget_config(), (None, 1));
     }
 }

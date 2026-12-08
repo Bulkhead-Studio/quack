@@ -1092,6 +1092,76 @@ public struct ApiUsageSnapshot: Codable, Hashable, Sendable {
         return "\(count)"
     }
 
+    /// Parse a user-entered monthly credit budget string in USD (`$0.01`–`$100,000`), rounding to
+    /// cents before bounds checking to stay in parity with Rust `validate_monthly_budget_usd`.
+    ///
+    /// A single `,` with no `.` and 1–2 trailing digits is treated as a decimal separator
+    /// (`"10,50"` → `10.50`); otherwise `,` is validated strictly as thousands grouping
+    /// (`"1,000"` → `1000.0`, `"1,000.50"` → `1000.50`).
+    public static func parseMonthlyBudgetInput(_ raw: String) -> Double? {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.hasPrefix("$") {
+            s.removeFirst()
+            s = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !s.isEmpty else { return nil }
+
+        let isAsciiDigits: (Substring) -> Bool = { part in
+            !part.isEmpty && part.allSatisfy { $0.isASCII && $0.isNumber }
+        }
+
+        let normalized: String
+        if s.contains(",") {
+            let commaParts = s.split(separator: ",", omittingEmptySubsequences: false)
+            if !s.contains("."),
+               commaParts.count == 2,
+               (1...2).contains(commaParts[1].count),
+               isAsciiDigits(commaParts[1]),
+               (commaParts[0].isEmpty || isAsciiDigits(commaParts[0])) {
+                normalized = "\(commaParts[0]).\(commaParts[1])"
+            } else {
+                let dotParts = s.split(separator: ".", omittingEmptySubsequences: false)
+                guard dotParts.count <= 2 else { return nil }
+                let intPart = dotParts[0]
+                let fracPart = dotParts.count == 2 ? dotParts[1] : nil
+                if let fracPart, (fracPart.contains(",") || !isAsciiDigits(fracPart)) {
+                    return nil
+                }
+                let groups = intPart.split(separator: ",", omittingEmptySubsequences: false)
+                guard groups.count >= 2,
+                      (1...3).contains(groups[0].count),
+                      isAsciiDigits(groups[0]),
+                      groups[0].first != "0",
+                      groups.dropFirst().allSatisfy({ $0.count == 3 && isAsciiDigits($0) }) else {
+                    return nil
+                }
+                let joinedInt = groups.joined()
+                normalized = fracPart.map { "\(joinedInt).\($0)" } ?? joinedInt
+            }
+        } else {
+            let dotParts = s.split(separator: ".", omittingEmptySubsequences: false)
+            guard dotParts.count <= 2 else { return nil }
+            if dotParts.count == 1 {
+                guard isAsciiDigits(dotParts[0]) else { return nil }
+            } else {
+                guard (dotParts[0].isEmpty || isAsciiDigits(dotParts[0])),
+                      isAsciiDigits(dotParts[1]) else {
+                    return nil
+                }
+            }
+            normalized = s
+        }
+
+        guard let value = Double(normalized), value.isFinite else {
+            return nil
+        }
+        let rounded = (value * 100).rounded(.toNearestOrAwayFromZero) / 100
+        guard rounded.isFinite, rounded >= 0.01, rounded <= 100_000 else {
+            return nil
+        }
+        return rounded
+    }
+
     public func conciseUsageLine(canSetCap: Bool) -> String {
         let spent = Self.formatUSD(monthCostUsd)
         if let cap = monthlyBudgetUsd, cap > 0 {

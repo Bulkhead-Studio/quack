@@ -185,4 +185,50 @@ struct ApiUsageTests {
             )
         }
     }
+
+    @Test("parseMonthlyBudgetInput handles thousands commas, decimal commas, and sub-cent bounds")
+    func parseMonthlyBudgetInputHandlesCommasAndSubCentBounds() {
+        // Thousands grouping commas must NOT be coerced into decimal points.
+        #expect(ApiUsageSnapshot.parseMonthlyBudgetInput("1,000") == 1000.0)
+        #expect(ApiUsageSnapshot.parseMonthlyBudgetInput("$1,000") == 1000.0)
+        #expect(ApiUsageSnapshot.parseMonthlyBudgetInput("$ 1,250.75") == 1250.75)
+        #expect(ApiUsageSnapshot.parseMonthlyBudgetInput("10,000") == 10_000.0)
+        #expect(ApiUsageSnapshot.parseMonthlyBudgetInput("100,000") == 100_000.0)
+        #expect(ApiUsageSnapshot.parseMonthlyBudgetInput("100,000.00") == 100_000.0)
+
+        // Single comma with 1–2 trailing digits acts as decimal separator.
+        #expect(ApiUsageSnapshot.parseMonthlyBudgetInput("10,5") == 10.5)
+        #expect(ApiUsageSnapshot.parseMonthlyBudgetInput("10,50") == 10.5)
+        #expect(ApiUsageSnapshot.parseMonthlyBudgetInput("0,01") == 0.01)
+        #expect(ApiUsageSnapshot.parseMonthlyBudgetInput(",50") == 0.5)
+
+        // Sub-cent rounding boundary matches Rust validate_monthly_budget_usd (>= 0.01 after rounding).
+        #expect(ApiUsageSnapshot.parseMonthlyBudgetInput("0.004") == nil)
+        #expect(ApiUsageSnapshot.parseMonthlyBudgetInput("0.0049") == nil)
+        #expect(ApiUsageSnapshot.parseMonthlyBudgetInput("0,004") == nil)
+        #expect(ApiUsageSnapshot.parseMonthlyBudgetInput("0.005") == 0.01)
+        #expect(ApiUsageSnapshot.parseMonthlyBudgetInput("0.01") == 0.01)
+
+        // Reject invalid, zero, negative, malformed comma groupings, and over-limit inputs.
+        for invalid in [
+            "",
+            "   ",
+            "$",
+            "0",
+            "0.00",
+            "-5",
+            "100,000.01",
+            "1,000,000",
+            "1,23,45",
+            "12.34,56",
+            "10.",
+            "abc",
+            "1e3",
+        ] {
+            #expect(
+                ApiUsageSnapshot.parseMonthlyBudgetInput(invalid) == nil,
+                "expected nil for \(invalid)"
+            )
+        }
+    }
 }
