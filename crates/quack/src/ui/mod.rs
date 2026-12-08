@@ -935,6 +935,8 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn set_music_lyrics_open(&self, open: bool);
     fn get_music_lyrics_open(&self) -> bool;
     fn set_music_lyrics(&self, prev: &str, current: &str, next: &str, next2: &str);
+    fn set_music_lyrics_plain(&self, _is_plain: bool, _plain_text: &str) {}
+    fn set_music_lyrics_available(&self, _available: bool) {}
     fn set_quack_settings(&self, v: &QuackSettingsView);
     fn on_quack_clock_face_changed(&self, f: impl Fn(String) + 'static);
     fn on_quack_speech_pace_changed(&self, f: impl Fn(String) + 'static);
@@ -1402,6 +1404,8 @@ macro_rules! impl_screen {
                     obj.insert("music_paused".into(), serde_json::json!(self.get_music_paused()));
                     obj.insert("music_lyrics_open".into(), serde_json::json!(self.get_music_lyrics_open()));
                     obj.insert("music_lyric_current".into(), serde_json::json!(self.get_music_lyric_current().as_str()));
+                    obj.insert("music_lyrics_is_plain".into(), serde_json::json!(self.get_music_lyrics_is_plain()));
+                    obj.insert("music_lyrics_available".into(), serde_json::json!(self.get_music_lyrics_available()));
                     obj.insert("now_playing_mini_pill_visible".into(), serde_json::json!(self.get_qa_now_playing_mini_pill_visible()));
                     obj.insert("now_playing_mini_pill_text".into(), serde_json::json!(self.get_qa_now_playing_mini_pill_text().as_str()));
                     obj.insert("timer_count".into(), serde_json::json!(
@@ -3193,6 +3197,13 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_music_lyric_current(self, current.into());
                 $m::CompanionWindow::set_music_lyric_next(self, next.into());
                 $m::CompanionWindow::set_music_lyric_next2(self, next2.into());
+            }
+            fn set_music_lyrics_plain(&self, is_plain: bool, plain_text: &str) {
+                $m::CompanionWindow::set_music_lyrics_is_plain(self, is_plain);
+                $m::CompanionWindow::set_music_plain_lyrics(self, plain_text.into());
+            }
+            fn set_music_lyrics_available(&self, available: bool) {
+                $m::CompanionWindow::set_music_lyrics_available(self, available);
             }
             fn set_quack_settings(&self, v: &QuackSettingsView) {
                 $m::CompanionWindow::set_clock_face(self, v.clock_face.as_str().into());

@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 
-//! Free, keyless synced lyrics lookup for Apple Music / Spotify / AirPlay via LRCLIB.
+//! Free, keyless synced & static plain lyrics lookup for Apple Music / Spotify / YouTube / AirPlay via LRCLIB.
 //!
-//! Queries `GET https://lrclib.net/api/get` (passing `artist_name`, `track_name`, optional
-//! `album_name` and `duration`) and falls back to `GET https://lrclib.net/api/search` with
-//! normalized punctuation/remaster matching when `/api/get` returns 404 or lacks synced lyrics.
-//! Falls back cleanly to plain lyrics or `None` when instrumental, missing, or offline so the
-//! Now Playing UI never surfaces an error.
+//! Normalizes noisy YouTube titles and channel names (`clean_youtube_track_metadata`), queries
+//! `GET https://lrclib.net/api/get` (passing `artist_name`, `track_name`, optional `album_name`
+//! and `duration`), and falls back to `GET https://lrclib.net/api/search` with normalized
+//! punctuation/edition matching and first-3-line lyric fingerprint clustering.
+//! Falls back cleanly to static `plainLyrics` (never fake-timed scrolling) or `None` when
+//! instrumental, missing, or offline so the Now Playing UI never surfaces an error.
 
-use std::time::Duration;
+use std::cmp::Reverse;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -19,7 +22,8 @@ use crate::voice::ensure_rustls_crypto_provider;
 
 pub const DEFAULT_LRCLIB_BASE_URL: &str = "https://lrclib.net";
 pub const DEFAULT_LYRICS_TIMEOUT: Duration = Duration::from_secs(4);
-const UNSYNCED_LINE_STEP_MS: u64 = 4_000;
+/// Maximum duration delta (seconds) accepted for verified high-overlap synced LRC matches.
+pub const MAX_SYNCED_DURATION_DELTA_SECS: i64 = 25;
 
 /// Metadata query for LRCLIB lyrics lookup.
 #[derive(Debug, Clone, Default)]
@@ -46,13 +50,15 @@ pub struct LyricWindow {
     pub next_line_2: Option<String>,
 }
 
-/// Resolved lyrics payload (`synced == true` for timestamped LRC, `false` for plain fallback).
+/// Resolved lyrics payload (`synced == true` for timestamped LRC, `false` for static plain fallback).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncedLyrics {
     pub synced: bool,
     #[serde(default)]
     pub duration_secs: Option<u64>,
     pub lines: Vec<LyricLine>,
+    #[serde(default)]
+    pub plain_text: Option<String>,
 }
 
 /// Parse standard LRC text supporting `[mm:ss.xx]`, `[mm:ss.xxx]`, `[mm:ss]`, and multi-tag lines.
@@ -107,20 +113,12 @@ fn parse_lrc_timestamp(tag: &str) -> Option<u64> {
 
 /// Compute `(prev_line, current_line, next_line, next_line_2)` for a playback position in ms.
 ///
-/// For unsynced `plainLyrics` where every line carries `at_ms == 0`, advances smoothly through
-/// the lyrics by playback time instead of pinning permanently on line 0 or the final line.
+/// Unsynced lyrics (`lines.is_empty()` or every line carrying `at_ms == 0`) always return an
+/// empty window: static plain lyrics are rendered only in the manual scroll pane and never
+/// auto-scrolled with synthetic timestamps.
 pub fn active_lyric_window(lines: &[LyricLine], position_ms: u64) -> LyricWindow {
-    if lines.is_empty() {
+    if lines.is_empty() || lines.iter().all(|l| l.at_ms == 0) {
         return LyricWindow::default();
-    }
-    if lines.len() > 1 && lines.iter().all(|l| l.at_ms == 0) {
-        let cur = ((position_ms / UNSYNCED_LINE_STEP_MS) as usize).min(lines.len() - 1);
-        return LyricWindow {
-            prev_line: cur.checked_sub(1).and_then(|i| lines.get(i)).map(|l| l.text.clone()),
-            current_line: lines.get(cur).map(|l| l.text.clone()),
-            next_line: lines.get(cur + 1).map(|l| l.text.clone()),
-            next_line_2: lines.get(cur + 2).map(|l| l.text.clone()),
-        };
     }
     let idx = lines.partition_point(|l| l.at_ms <= position_ms);
     if idx == 0 {
@@ -140,9 +138,508 @@ pub fn active_lyric_window(lines: &[LyricLine], position_ms: u64) -> LyricWindow
     }
 }
 
+fn collapse_whitespace(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn contains_word(lower: &str, word: &str) -> bool {
+    lower
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|tok| tok == word)
+}
+
+fn strip_suffix_ci<'a>(s: &'a str, suffix_lower: &str) -> Option<&'a str> {
+    if suffix_lower.is_ascii() {
+        let slen = suffix_lower.len();
+        if s.len() >= slen {
+            let cut = s.len() - slen;
+            if s.is_char_boundary(cut) && s[cut..].eq_ignore_ascii_case(suffix_lower) {
+                return Some(&s[..cut]);
+            }
+        }
+        return None;
+    }
+    let suf_chars: Vec<char> = suffix_lower.chars().collect();
+    let mut rev_indices = s.char_indices().rev();
+    let mut cut_byte = s.len();
+    for expected in suf_chars.into_iter().rev() {
+        let (idx, ch) = rev_indices.next()?;
+        let mut lc = ch.to_lowercase();
+        let first = lc.next()?;
+        if first != expected || lc.next().is_some() {
+            return None;
+        }
+        cut_byte = idx;
+    }
+    Some(&s[..cut_byte])
+}
+
+fn is_bracket_noise_tag(inner: &str) -> bool {
+    let lower = collapse_whitespace(&inner.to_lowercase());
+    if lower.is_empty() {
+        return true;
+    }
+    if matches!(
+        lower.as_str(),
+        "mv" | "m/v"
+            | "pv"
+            | "hd"
+            | "4k"
+            | "hq"
+            | "uhd"
+            | "audio"
+            | "video"
+            | "music video"
+            | "lyric video"
+            | "lyrics"
+            | "lyric"
+            | "visualizer"
+            | "visualiser"
+            | "live"
+            | "official"
+            | "full song"
+            | "with lyrics"
+            | "explicit"
+            | "clean"
+            | "mono"
+            | "stereo"
+            | "remaster"
+            | "remastered"
+            | "клип"
+            | "аудио"
+            | "лайв"
+            | "קליפ"
+            | "מילים"
+            | "רשמי"
+            | "לייב"
+    ) {
+        return true;
+    }
+    if [
+        "official ",
+        " official",
+        "official audio",
+        "official video",
+        "official music video",
+        "official lyric",
+        "official visualizer",
+        "official mv",
+        "music video",
+        "lyric video",
+        "lyrics video",
+        "with lyrics",
+        "full song",
+        "full audio",
+        "full video",
+        "visualizer",
+        "visualiser",
+        "remaster",
+        "deluxe",
+        "edition",
+        "radio edit",
+        "single version",
+        "album version",
+        "bonus track",
+        "explicit",
+        "feat.",
+        "feat ",
+        "ft.",
+        "ft ",
+        "featuring ",
+        "live version",
+        "live performance",
+        "live session",
+        "קליפ רשמי",
+        "אודיו רשמי",
+        "וידאו קליפ",
+        "עם מילים",
+        "בהופעה חיה",
+        "официальный клип",
+        "официальное видео",
+        "официальное аудио",
+        "лирик видео",
+        "текст песни",
+        "с текстом",
+        "премьера клипа",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+    {
+        return true;
+    }
+    if lower.starts_with("live ")
+        || lower.starts_with("audio ")
+        || lower.ends_with(" audio")
+        || lower.starts_with("video ")
+        || lower.ends_with(" video")
+        || lower.starts_with("mv ")
+        || lower.ends_with(" mv")
+    {
+        return true;
+    }
+    contains_word(&lower, "hd")
+        || contains_word(&lower, "4k")
+        || contains_word(&lower, "hq")
+        || contains_word(&lower, "1080p")
+        || contains_word(&lower, "720p")
+        || contains_word(&lower, "lyrics")
+        || contains_word(&lower, "clean")
+        || contains_word(&lower, "mono")
+        || contains_word(&lower, "stereo")
+}
+
+fn is_unambiguous_trailing_dash_noise(tail: &str) -> bool {
+    let lower = collapse_whitespace(&tail.to_lowercase());
+    if lower.is_empty() {
+        return true;
+    }
+    matches!(
+        lower.as_str(),
+        "official"
+            | "official audio"
+            | "official video"
+            | "official music video"
+            | "official lyric video"
+            | "official visualizer"
+            | "official visualiser"
+            | "music video"
+            | "lyric video"
+            | "lyrics video"
+            | "lyrics"
+            | "with lyrics"
+            | "audio"
+            | "visualizer"
+            | "visualiser"
+            | "mv"
+            | "m/v"
+            | "full song"
+            | "live"
+            | "remaster"
+            | "remastered"
+            | "deluxe edition"
+            | "radio edit"
+            | "קליפ רשמי"
+            | "אודיו רשמי"
+            | "וידאו קליפ"
+            | "עם מילים"
+            | "официальный клип"
+            | "официальное видео"
+            | "официальное аудио"
+            | "лирик видео"
+            | "текст песни"
+    ) || [
+        "official audio",
+        "official video",
+        "official music video",
+        "official lyric",
+        "official visualizer",
+        "remaster",
+        "deluxe edition",
+        "radio edit",
+        "קליפ רשמי",
+        "אודיו רשמי",
+        "официальный клип",
+        "официальное видео",
+        "официальное аудио",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn strip_handle_tokens(raw: &str) -> String {
+    let mut no_bracket_handles = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '(' || ch == '[' {
+            let close = if ch == '(' { ')' } else { ']' };
+            let mut inner = String::new();
+            let mut found_close = false;
+            for c in chars.by_ref() {
+                if c == close {
+                    found_close = true;
+                    break;
+                }
+                inner.push(c);
+            }
+            if found_close && inner.trim().starts_with('@') {
+                no_bracket_handles.push(' ');
+            } else {
+                no_bracket_handles.push(ch);
+                no_bracket_handles.push_str(&inner);
+                if found_close {
+                    no_bracket_handles.push(close);
+                }
+            }
+        } else {
+            no_bracket_handles.push(ch);
+        }
+    }
+    no_bracket_handles
+        .split_whitespace()
+        .filter(|tok| !tok.starts_with('@'))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn clean_youtube_artist(raw_artist: &str) -> String {
+    let mut work = strip_handle_tokens(raw_artist.trim());
+    for _ in 0..6 {
+        let before = work.clone();
+        let trimmed = work
+            .trim()
+            .trim_end_matches(|c: char| matches!(c, '-' | '–' | '—' | ',' | '|' | '•' | ':'))
+            .trim();
+        let mut next = trimmed.to_string();
+
+        let lower_whole = next.to_lowercase();
+        if matches!(
+            lower_whole.as_str(),
+            "1thek" | "1thek (원더케이)" | "bussongs.com" | "bussongs" | "vevo"
+        ) {
+            return String::new();
+        }
+
+        const SUFFIXES: &[&str] = &[
+            " - nursery rhymes & kids songs",
+            " nursery rhymes & kids songs",
+            " - nursery rhymes",
+            " nursery rhymes",
+            " & kids songs",
+            " - kids songs",
+            ", from bussongs.com",
+            " from bussongs.com",
+            " - bussongs.com",
+            " bussongs.com",
+            " - topic",
+            " - official music channel",
+            " - official channel",
+            " - official music",
+            " - official",
+            " official music channel",
+            " official channel",
+            " official music",
+            " official",
+            " (official)",
+            " [official]",
+            " - vevo",
+            " vevo",
+            " - 1thek",
+            " 1thek",
+            " (원더케이)",
+            " - הערוץ הרשמי",
+            " הערוץ הרשמי",
+            " - רשמי",
+            " - официальный канал",
+            " официальный канал",
+        ];
+
+        let mut stripped = false;
+        for suf in SUFFIXES {
+            if let Some(head) = strip_suffix_ci(&next, suf) {
+                next = head.trim().to_string();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped
+            && next.len() >= 6
+            && let Some(head) = strip_suffix_ci(&next, "vevo")
+            && head.chars().last().is_some_and(char::is_alphanumeric)
+        {
+            next = head.trim().to_string();
+        }
+
+        work = next
+            .trim()
+            .trim_end_matches(|c: char| matches!(c, '-' | '–' | '—' | ',' | '|' | '•' | ':'))
+            .trim()
+            .to_string();
+        if work == before {
+            break;
+        }
+    }
+    collapse_whitespace(&work)
+}
+
+fn strip_promo_tail(raw_title: &str) -> &str {
+    const SEPS: &[&str] = &[" | ", " • ", " ｜ "];
+    let mut earliest: Option<usize> = None;
+    for sep in SEPS {
+        if let Some(pos) = raw_title.find(sep) {
+            let head = raw_title[..pos].trim();
+            if !head.is_empty() && earliest.is_none_or(|best| pos < best) {
+                earliest = Some(pos);
+            }
+        }
+    }
+    match earliest {
+        Some(pos) => raw_title[..pos].trim(),
+        None => raw_title.trim(),
+    }
+}
+
+fn strip_bracket_noise_preserving_meaningful(base: &str) -> String {
+    let mut out = String::with_capacity(base.len());
+    let mut chars = base.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '(' || ch == '[' || ch == '【' {
+            let close = match ch {
+                '(' => ')',
+                '[' => ']',
+                _ => '】',
+            };
+            let mut inner = String::new();
+            let mut found_close = false;
+            for c in chars.by_ref() {
+                if c == close {
+                    found_close = true;
+                    break;
+                }
+                inner.push(c);
+            }
+            if found_close && is_bracket_noise_tag(&inner) {
+                out.push(' ');
+            } else {
+                out.push(ch);
+                out.push_str(&inner);
+                if found_close {
+                    out.push(close);
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    collapse_whitespace(&out)
+}
+
+fn split_first_dash(s: &str) -> Option<(&str, &str)> {
+    const SEPS: &[&str] = &[" - ", " – ", " — "];
+    let mut earliest: Option<(usize, usize)> = None;
+    for sep in SEPS {
+        if let Some(pos) = s.find(sep)
+            && earliest.is_none_or(|(best_pos, _)| pos < best_pos)
+        {
+            earliest = Some((pos, sep.len()));
+        }
+    }
+    let (pos, len) = earliest?;
+    let left = s[..pos].trim();
+    let right = s[pos + len..].trim();
+    if left.is_empty() || right.is_empty() {
+        None
+    } else {
+        Some((left, right))
+    }
+}
+
+fn is_generic_or_noisy_artist(artist: &str) -> bool {
+    let norm = normalize_lyrics_text(artist);
+    if norm.is_empty() {
+        return true;
+    }
+    matches!(
+        norm.as_str(),
+        "various artists"
+            | "various"
+            | "unknown"
+            | "unknown artist"
+            | "kids songs"
+            | "kid songs"
+            | "children s songs"
+            | "childrens songs"
+            | "nursery rhymes"
+            | "nursery rhymes kids songs"
+            | "nursery rhymes and kids songs"
+            | "cartoon kids songs"
+            | "topic"
+            | "youtube"
+            | "youtube music"
+            | "auto generated by youtube"
+            | "1thek"
+            | "1thek 원더케이"
+            | "bussongs"
+            | "bussongs com"
+            | "from bussongs com"
+            | "vevo"
+            | "official"
+            | "lyrics"
+            | "lyric video"
+    )
+}
+
+/// Normalize noisy YouTube / YouTube Music track titles and channel names into clean
+/// `(title, artist)` metadata suitable for LRCLIB `/api/get` and `/api/search` queries.
+pub fn clean_youtube_track_metadata(raw_title: &str, raw_artist: &str) -> (String, String) {
+    let mut artist = clean_youtube_artist(raw_artist);
+    let mut title = strip_bracket_noise_preserving_meaningful(strip_promo_tail(raw_title));
+
+    for _ in 0..3 {
+        let mut cut = None;
+        for sep in [" - ", " – ", " — "] {
+            if let Some(pos) = title.rfind(sep) {
+                let head = title[..pos].trim();
+                let tail = title[pos + sep.len()..].trim();
+                if !head.is_empty() && is_unambiguous_trailing_dash_noise(tail) {
+                    cut = Some(head.to_string());
+                    break;
+                }
+            }
+        }
+        if let Some(head) = cut {
+            title = head;
+        } else {
+            break;
+        }
+    }
+
+    // If cleaned title starts with "<artist> - " (case-insensitive Unicode or normalized match),
+    // strip the redundant leading artist prefix.
+    if !artist.is_empty()
+        && let Some((lead, rest)) = split_first_dash(&title)
+    {
+        let lead_matches_artist = lead.to_lowercase() == artist.to_lowercase() || {
+            let lead_norm = normalize_lyrics_text(lead);
+            let artist_norm = normalize_lyrics_text(&artist);
+            !lead_norm.is_empty()
+                && (lead_norm == artist_norm
+                    || split_normalized_artists(&artist)
+                        .first()
+                        .is_some_and(|primary| *primary == lead_norm))
+        };
+        if lead_matches_artist {
+            title = rest.to_string();
+        }
+    }
+
+    // If cleaned artist is empty or generic/noisy (e.g. "Various Artists", "Kids' Songs",
+    // "Nursery Rhymes", "Topic", "YouTube", "1theK", "BusSongs"), split "Artist - Title".
+    if is_generic_or_noisy_artist(&artist)
+        && let Some((lead, rest)) = split_first_dash(&title)
+    {
+        let extracted = clean_youtube_artist(lead);
+        if !extracted.is_empty() {
+            artist = extracted;
+            title = rest.to_string();
+        } else {
+            title = rest.to_string();
+            if let Some((a2, t2)) = split_first_dash(&title) {
+                let extracted2 = clean_youtube_artist(a2);
+                if !extracted2.is_empty() {
+                    artist = extracted2;
+                    title = t2.to_string();
+                }
+            }
+        }
+    }
+
+    (collapse_whitespace(&title), collapse_whitespace(&artist))
+}
+
 /// Normalize a track title or artist name for fuzzy LRCLIB search matching:
-/// strips remaster/deluxe/edition tags and collapses punctuation (e.g. `"Wings for Marie, Pt. 1"`
-/// and `"Wings for Marie (Pt 1)"` both normalize to `"wings for marie pt 1"`).
+/// strips remaster/deluxe/edition/YouTube tags and collapses punctuation (e.g.
+/// `"Wings for Marie, Pt. 1"` and `"Wings for Marie (Pt 1)"` both normalize to
+/// `"wings for marie pt 1"`).
 pub fn normalize_lyrics_text(raw: &str) -> String {
     let stripped = strip_edition_suffixes(raw);
     let mut out = String::with_capacity(stripped.len());
@@ -164,21 +661,22 @@ pub fn normalize_lyrics_text(raw: &str) -> String {
 fn strip_edition_suffixes(raw: &str) -> String {
     // Strip trailing " - Remastered ...", " - Deluxe ...", " - Radio Edit", etc.
     let base = if let Some((head, tail)) = raw.rsplit_once(" - ") {
-        let lower = tail.to_ascii_lowercase();
-        if [
-            "remaster",
-            "deluxe",
-            "edition",
-            "version",
-            "radio edit",
-            "single",
-            "bonus",
-            "explicit",
-            "mono",
-            "stereo",
-        ]
-        .iter()
-        .any(|kw| lower.contains(kw))
+        let lower = tail.to_lowercase();
+        if is_unambiguous_trailing_dash_noise(tail)
+            || [
+                "remaster",
+                "deluxe",
+                "edition",
+                "version",
+                "radio edit",
+                "single",
+                "bonus",
+                "explicit",
+                "mono",
+                "stereo",
+            ]
+            .iter()
+            .any(|kw| lower.contains(kw))
         {
             head
         } else {
@@ -188,13 +686,18 @@ fn strip_edition_suffixes(raw: &str) -> String {
         raw
     };
 
-    // Strip parenthetical / bracketed noise tags like "(Remastered 2019)" or "(feat. ...)".
-    // Keep meaningful part markers like "(Pt 1)" / "(Part 2)" so part numbers still match.
+    // Strip parenthetical / bracketed noise tags like "(Remastered 2019)", "(Official Audio)",
+    // or "(feat. ...)". Keep meaningful part markers like "(Pt 1)" / "(Part 2)" so part numbers
+    // still match.
     let mut out = String::with_capacity(base.len());
     let mut chars = base.chars().peekable();
     while let Some(ch) = chars.next() {
-        if ch == '(' || ch == '[' {
-            let close = if ch == '(' { ')' } else { ']' };
+        if ch == '(' || ch == '[' || ch == '【' {
+            let close = match ch {
+                '(' => ')',
+                '[' => ']',
+                _ => '】',
+            };
             let mut inner = String::new();
             let mut found_close = false;
             for c in chars.by_ref() {
@@ -204,27 +707,7 @@ fn strip_edition_suffixes(raw: &str) -> String {
                 }
                 inner.push(c);
             }
-            let lower = inner.to_ascii_lowercase();
-            let is_noise = [
-                "remaster",
-                "deluxe",
-                "edition",
-                "radio edit",
-                "single version",
-                "album version",
-                "bonus track",
-                "explicit",
-                "clean",
-                "feat.",
-                "feat ",
-                "ft.",
-                "ft ",
-                "mono",
-                "stereo",
-            ]
-            .iter()
-            .any(|kw| lower.contains(kw));
-            if !is_noise {
+            if !is_bracket_noise_tag(&inner) {
                 out.push(' ');
                 out.push_str(&inner);
                 if found_close {
@@ -247,23 +730,11 @@ fn build_plain_lyrics(plain_raw: &str, duration_secs: Option<u64>) -> Option<Syn
     if texts.is_empty() {
         return None;
     }
-    let total_ms = duration_secs.filter(|&d| d > 0).map(|d| d.saturating_mul(1_000));
-    let count = texts.len() as u64;
-    let lines = texts
-        .into_iter()
-        .enumerate()
-        .map(|(idx, text)| {
-            let at_ms = match total_ms {
-                Some(dur_ms) if count > 1 => (idx as u64).saturating_mul(dur_ms) / count,
-                _ => 0,
-            };
-            LyricLine { at_ms, text }
-        })
-        .collect();
     Some(SyncedLyrics {
         synced: false,
         duration_secs,
-        lines,
+        lines: Vec::new(),
+        plain_text: Some(texts.join("\n")),
     })
 }
 
@@ -281,7 +752,7 @@ fn synced_duration_matches(v: &Value, want_duration_secs: Option<u64>) -> bool {
     let Some(cand) = candidate_duration_secs(v) else {
         return true;
     };
-    (cand as i64 - want as i64).abs() <= 10
+    (cand as i64 - want as i64).abs() <= MAX_SYNCED_DURATION_DELTA_SECS
 }
 
 fn parse_lrclib_record(
@@ -295,11 +766,12 @@ fn parse_lrclib_record(
     let cand_dur = candidate_duration_secs(v).or(duration_secs);
     if let Some(synced_raw) = v.get("syncedLyrics").and_then(Value::as_str) {
         let lines = parse_lrc(synced_raw);
-        if !lines.is_empty() {
+        if !lines.is_empty() && !lines.iter().all(|l| l.at_ms == 0) {
             return Some(SyncedLyrics {
                 synced: true,
                 duration_secs: cand_dur,
                 lines,
+                plain_text: None,
             });
         }
     }
@@ -307,6 +779,29 @@ fn parse_lrclib_record(
         return build_plain_lyrics(plain_raw, cand_dur);
     }
     None
+}
+
+fn lyric_fingerprint(lyrics: &SyncedLyrics) -> String {
+    let first_three: Vec<String> = if lyrics.synced {
+        lyrics
+            .lines
+            .iter()
+            .map(|l| normalize_lyrics_text(&l.text))
+            .filter(|s| !s.is_empty())
+            .take(3)
+            .collect()
+    } else {
+        lyrics
+            .plain_text
+            .as_deref()
+            .unwrap_or("")
+            .lines()
+            .map(normalize_lyrics_text)
+            .filter(|s| !s.is_empty())
+            .take(3)
+            .collect()
+    };
+    first_three.join("|")
 }
 
 fn split_raw_artists(raw: &str) -> Vec<String> {
@@ -400,10 +895,51 @@ fn token_overlap_ratio(a: &str, b: &str) -> f32 {
     shared as f32 / denom
 }
 
+struct ScoredCandidate {
+    meta_score: i32,
+    duration_delta: Option<i64>,
+    lyrics: SyncedLyrics,
+}
+
+struct LyricCluster {
+    first_index: usize,
+    support: usize,
+    best: ScoredCandidate,
+}
+
+fn rep_rank_key(cand: &ScoredCandidate) -> (bool, Reverse<i64>, i32) {
+    (
+        cand.lyrics.synced,
+        Reverse(cand.duration_delta.unwrap_or(i64::MAX)),
+        cand.meta_score,
+    )
+}
+
+fn cluster_rank_key(cluster: &LyricCluster) -> (bool, i32, Reverse<i64>, usize, Reverse<usize>) {
+    let consensus_bonus = (cluster.support.saturating_sub(1).min(2) * 5) as i32;
+    (
+        cluster.best.lyrics.synced,
+        cluster.best.meta_score + consensus_bonus,
+        Reverse(cluster.best.duration_delta.unwrap_or(i64::MAX)),
+        cluster.support,
+        Reverse(cluster.first_index),
+    )
+}
+
+#[cfg(test)]
 fn select_best_search_match(
     candidates: &[Value],
     query: &LyricsQuery<'_>,
     allow_plain: bool,
+) -> Option<SyncedLyrics> {
+    select_best_search_match_inner(candidates, query, allow_plain, true)
+}
+
+fn select_best_search_match_inner(
+    candidates: &[Value],
+    query: &LyricsQuery<'_>,
+    allow_plain: bool,
+    require_artist: bool,
 ) -> Option<SyncedLyrics> {
     let want_artist = normalize_lyrics_text(query.artist);
     let want_title = normalize_lyrics_text(query.title);
@@ -411,12 +947,15 @@ fn select_best_search_match(
         .album
         .map(normalize_lyrics_text)
         .filter(|s| !s.is_empty());
-    if want_artist.is_empty() || want_title.is_empty() {
+    if want_title.is_empty() || (require_artist && want_artist.is_empty()) {
         return None;
     }
+    let want_title_tokens = want_title.split_whitespace().count();
 
-    let mut best: Option<(i32, SyncedLyrics)> = None;
-    for candidate in candidates {
+    let mut clusters: HashMap<String, LyricCluster> = HashMap::new();
+    let mut fallback_idx = 0usize;
+
+    for (idx, candidate) in candidates.iter().enumerate() {
         if candidate
             .get("instrumental")
             .and_then(Value::as_bool)
@@ -434,21 +973,33 @@ fn select_best_search_match(
             .and_then(Value::as_str)
             .map(normalize_lyrics_text)
             .unwrap_or_default();
-        if raw_cand_artist.trim().is_empty() || cand_title.is_empty() {
+        if cand_title.is_empty() || (require_artist && raw_cand_artist.trim().is_empty()) {
             continue;
         }
 
         // Artist must match via full normalized equality, split primary/multi-artist equality,
         // or strong token overlap (>= 0.80). Never match loose substrings like "Air" in "Chairlift".
-        let Some(artist_score) = match_artist_score(query.artist, raw_cand_artist) else {
-            continue;
+        // In title-only fallback (generic/noisy YouTube channel artist), artist is optional and
+        // grants a bonus when present.
+        let artist_score = if require_artist {
+            let Some(score) = match_artist_score(query.artist, raw_cand_artist) else {
+                continue;
+            };
+            score
+        } else if !want_artist.is_empty() && !raw_cand_artist.trim().is_empty() {
+            match_artist_score(query.artist, raw_cand_artist).unwrap_or(0)
+        } else {
+            0
         };
 
         // Title must match exactly or with >= 0.85 token overlap after punctuation/edition
         // normalization. Never match loose substrings like "One" in "Someone Like You".
+        // In title-only fallback, require exact equality for short (< 3 word) titles.
         let title_score = if cand_title == want_title {
             80
-        } else if token_overlap_ratio(&want_title, &cand_title) >= 0.85 {
+        } else if (require_artist || want_title_tokens >= 3)
+            && token_overlap_ratio(&want_title, &cand_title) >= 0.85
+        {
             55
         } else {
             continue;
@@ -461,10 +1012,7 @@ fn select_best_search_match(
             continue;
         }
 
-        let mut score = artist_score + title_score;
-        if lyrics.synced {
-            score += 100;
-        }
+        let mut meta_score = artist_score + title_score;
         if let Some(ref album) = want_album {
             let cand_album = candidate
                 .get("albumName")
@@ -474,30 +1022,66 @@ fn select_best_search_match(
             if !cand_album.is_empty()
                 && (cand_album == *album || token_overlap_ratio(&cand_album, album) >= 0.80)
             {
-                score += 15;
+                meta_score += 15;
             }
         }
-        if let (Some(want_dur), Some(cand_dur)) = (
+        let duration_delta = match (
             query.duration_secs.filter(|&d| d > 0),
             candidate_duration_secs(candidate),
         ) {
-            let diff = (cand_dur as i64 - want_dur as i64).abs();
-            if diff <= 3 {
-                score += 40;
-            } else if diff <= 10 {
-                score += 20;
-            } else if diff <= 20 {
-                score += 5;
-            } else {
-                score -= 25;
+            (Some(want_dur), Some(cand_dur)) => {
+                let diff = (cand_dur as i64 - want_dur as i64).abs();
+                if diff <= 5 {
+                    meta_score += 45;
+                } else if diff <= 10 {
+                    meta_score += 30;
+                } else if diff <= MAX_SYNCED_DURATION_DELTA_SECS {
+                    meta_score += 15;
+                } else {
+                    meta_score -= 25;
+                }
+                Some(diff)
+            }
+            _ => None,
+        };
+
+        let fp = lyric_fingerprint(&lyrics);
+        let key = if fp.is_empty() {
+            fallback_idx += 1;
+            format!("__anon_{fallback_idx}")
+        } else {
+            fp
+        };
+        let scored = ScoredCandidate {
+            meta_score,
+            duration_delta,
+            lyrics,
+        };
+
+        match clusters.get_mut(&key) {
+            Some(cluster) => {
+                cluster.support += 1;
+                if rep_rank_key(&scored) > rep_rank_key(&cluster.best) {
+                    cluster.best = scored;
+                }
+            }
+            None => {
+                clusters.insert(
+                    key,
+                    LyricCluster {
+                        first_index: idx,
+                        support: 1,
+                        best: scored,
+                    },
+                );
             }
         }
-
-        if best.as_ref().is_none_or(|(best_score, _)| score > *best_score) {
-            best = Some((score, lyrics));
-        }
     }
-    best.map(|(_, lyrics)| lyrics)
+
+    clusters
+        .into_values()
+        .max_by(|a, b| cluster_rank_key(a).cmp(&cluster_rank_key(b)))
+        .map(|c| c.best.lyrics)
 }
 
 const MAX_LYRICS_JSON_BYTES: usize = 512 * 1024;
@@ -524,6 +1108,7 @@ async fn query_lrclib_search(
     params: &[(&str, &str)],
     query: &LyricsQuery<'_>,
     allow_plain: bool,
+    require_artist: bool,
 ) -> Option<SyncedLyrics> {
     let url = format!("{base}/api/search");
     let resp = client.get(&url).query(params).send().await.ok()?;
@@ -532,7 +1117,7 @@ async fn query_lrclib_search(
     }
     let list = read_bounded_json(resp, MAX_LYRICS_JSON_BYTES).await?;
     let candidates = list.as_array()?;
-    select_best_search_match(candidates, query, allow_plain)
+    select_best_search_match_inner(candidates, query, allow_plain, require_artist)
 }
 
 async fn query_lrclib_get(
@@ -570,7 +1155,31 @@ async fn query_lrclib_get(
     Some((false, Some(parsed)))
 }
 
-/// Fetch synced (or plain fallback) lyrics from LRCLIB (`base_url` defaults to `https://lrclib.net`).
+fn emit_lyrics_fetch_log(
+    result: &'static str,
+    want_duration_secs: Option<u64>,
+    found: Option<&SyncedLyrics>,
+    started: Instant,
+    cleaned_changed: bool,
+) {
+    let duration_delta_s = match (
+        want_duration_secs.filter(|&d| d > 0),
+        found.and_then(|l| l.duration_secs).filter(|&d| d > 0),
+    ) {
+        (Some(want), Some(cand)) => (cand as i64 - want as i64).abs(),
+        _ => -1,
+    };
+    tracing::info!(
+        event = "lyrics_fetch",
+        result = result,
+        duration_delta_s = duration_delta_s,
+        latency_ms = started.elapsed().as_millis() as u64,
+        cleaned_changed = cleaned_changed,
+        "lyrics lookup finished"
+    );
+}
+
+/// Fetch synced (or static plain fallback) lyrics from LRCLIB (`base_url` defaults to `https://lrclib.net`).
 /// Never surfaces offline/404/instrumental failures as UI errors — returns `Ok(None)` cleanly.
 pub async fn fetch_synced_lyrics(
     base_url: Option<&str>,
@@ -589,8 +1198,7 @@ pub async fn fetch_synced_lyrics(
     .await
 }
 
-/// Fetch strictly timestamped LRC lyrics (`synced == true` only, never plain-text interpolation).
-/// Used by the live Now Playing UI so unsynced or unverified lyrics never scroll with fake timing.
+/// Fetch strictly timestamped LRC lyrics (`synced == true` only, never plain-text fallback).
 pub async fn fetch_strict_synced_lyrics_for(
     base_url: Option<&str>,
     query: &LyricsQuery<'_>,
@@ -598,8 +1206,18 @@ pub async fn fetch_strict_synced_lyrics_for(
     fetch_lyrics_inner(base_url, query, false).await
 }
 
-/// Fetch synced (or plain fallback) lyrics using full metadata (`artist`, `title`, optional `album`
-/// and `duration_secs`), falling back from `/api/get` to `/api/search` when needed.
+/// Fetch best available lyrics for the live Now Playing UI: prefers verified synced LRC
+/// (exact -> cleaned -> clustered search) and falls back cleanly to static `plain_text`
+/// (`synced == false`, zero fake timestamps) when no synced LRC exists.
+pub async fn fetch_best_lyrics_for(
+    base_url: Option<&str>,
+    query: &LyricsQuery<'_>,
+) -> Result<Option<SyncedLyrics>, String> {
+    fetch_lyrics_inner(base_url, query, true).await
+}
+
+/// Fetch synced (or static plain fallback) lyrics using full metadata (`artist`, `title`, optional
+/// `album` and `duration_secs`), falling back from `/api/get` to `/api/search` when needed.
 pub async fn fetch_synced_lyrics_for(
     base_url: Option<&str>,
     query: &LyricsQuery<'_>,
@@ -612,13 +1230,22 @@ async fn fetch_lyrics_inner(
     query: &LyricsQuery<'_>,
     allow_plain: bool,
 ) -> Result<Option<SyncedLyrics>, String> {
-    let artist = query.artist.trim();
-    let title = query.title.trim();
-    if artist.is_empty() || title.is_empty() {
+    let started = Instant::now();
+    let raw_artist = query.artist.trim();
+    let raw_title = query.title.trim();
+    let (clean_title, clean_artist) = clean_youtube_track_metadata(raw_title, raw_artist);
+    let cleaned_changed = clean_title != raw_title || clean_artist != raw_artist;
+    let duration_secs = query.duration_secs.filter(|&d| d > 0);
+
+    if clean_title.is_empty() || (raw_artist.is_empty() && clean_artist.is_empty()) {
+        emit_lyrics_fetch_log("invalid_query", duration_secs, None, started, cleaned_changed);
         return Ok(None);
     }
+
+    let artist = clean_artist.as_str();
+    let title = clean_title.as_str();
     let album = query.album.map(str::trim).filter(|s| !s.is_empty());
-    let duration_secs = query.duration_secs.filter(|&d| d > 0);
+    let generic_artist = is_generic_or_noisy_artist(artist);
     let normalized_query = LyricsQuery {
         artist,
         title,
@@ -639,7 +1266,10 @@ async fn fetch_lyrics_inner(
         .build()
     {
         Ok(c) => c,
-        Err(_) => return Ok(None),
+        Err(_) => {
+            emit_lyrics_fetch_log("client_error", duration_secs, None, started, cleaned_changed);
+            return Ok(None);
+        }
     };
 
     let base = base_url
@@ -648,100 +1278,184 @@ async fn fetch_lyrics_inner(
         .unwrap_or(DEFAULT_LRCLIB_BASE_URL)
         .trim_end_matches('/');
 
-    // 1. Exact lookup via /api/get (passing album_name & duration when available).
+    // 1. Exact lookup via /api/get using cleaned (artist, title) (plus album & duration).
     let mut plain_fallback: Option<SyncedLyrics> = None;
-    if let Some((instrumental, parsed)) =
-        query_lrclib_get(&client, base, artist, title, album, duration_secs, allow_plain).await
-    {
-        if instrumental {
-            return Ok(None);
-        }
-        if let Some(found) = parsed {
-            if found.synced {
-                return Ok(Some(found));
+    if !artist.is_empty() {
+        if let Some((instrumental, parsed)) =
+            query_lrclib_get(&client, base, artist, title, album, duration_secs, allow_plain).await
+        {
+            if instrumental {
+                emit_lyrics_fetch_log("instrumental", duration_secs, None, started, cleaned_changed);
+                return Ok(None);
             }
-            if allow_plain {
-                plain_fallback = Some(found);
-            }
-        }
-    }
-    if let Some(primary) = primary_artist
-        && let Some((instrumental, parsed)) =
-            query_lrclib_get(&client, base, primary, title, album, duration_secs, allow_plain).await
-    {
-        if instrumental {
-            return Ok(None);
-        }
-        if let Some(found) = parsed {
-            if found.synced {
-                return Ok(Some(found));
-            }
-            if allow_plain && plain_fallback.is_none() {
-                plain_fallback = Some(found);
+            if let Some(found) = parsed {
+                if found.synced {
+                    emit_lyrics_fetch_log(
+                        "synced",
+                        duration_secs,
+                        Some(&found),
+                        started,
+                        cleaned_changed,
+                    );
+                    return Ok(Some(found));
+                }
+                if allow_plain {
+                    plain_fallback = Some(found);
+                }
             }
         }
-    }
+        if let Some(primary) = primary_artist
+            && let Some((instrumental, parsed)) =
+                query_lrclib_get(&client, base, primary, title, album, duration_secs, allow_plain)
+                    .await
+        {
+            if instrumental {
+                emit_lyrics_fetch_log("instrumental", duration_secs, None, started, cleaned_changed);
+                return Ok(None);
+            }
+            if let Some(found) = parsed {
+                if found.synced {
+                    emit_lyrics_fetch_log(
+                        "synced",
+                        duration_secs,
+                        Some(&found),
+                        started,
+                        cleaned_changed,
+                    );
+                    return Ok(Some(found));
+                }
+                if allow_plain && plain_fallback.is_none() {
+                    plain_fallback = Some(found);
+                }
+            }
+        }
 
-    // 2. Fallback to /api/search with structured artist + track params.
-    if let Some(found) = query_lrclib_search(
-        &client,
-        base,
-        &[("artist_name", artist), ("track_name", title)],
-        &normalized_query,
-        allow_plain,
-    )
-    .await
-    {
-        if found.synced {
-            return Ok(Some(found));
-        }
-        if allow_plain && plain_fallback.is_none() {
-            plain_fallback = Some(found);
-        }
-    }
-    if let Some(primary) = primary_artist
-        && let Some(found) = query_lrclib_search(
-            &client,
-            base,
-            &[("artist_name", primary), ("track_name", title)],
-            &normalized_query,
-            allow_plain,
-        )
-        .await
-    {
-        if found.synced {
-            return Ok(Some(found));
-        }
-        if allow_plain && plain_fallback.is_none() {
-            plain_fallback = Some(found);
-        }
-    }
-
-    // 3. Fallback to /api/search?q=... with normalized punctuation/edition title
-    //    (e.g. "Wings for Marie, Pt. 1" -> "tool wings for marie pt 1").
-    let norm_artist = normalize_lyrics_text(primary_artist.unwrap_or(artist));
-    let norm_title = normalize_lyrics_text(title);
-    if !norm_artist.is_empty() && !norm_title.is_empty() {
-        let free_q = format!("{norm_artist} {norm_title}");
+        // 2. Fallback to /api/search with structured cleaned artist + track params.
         if let Some(found) = query_lrclib_search(
             &client,
             base,
-            &[("q", free_q.as_str())],
+            &[("artist_name", artist), ("track_name", title)],
             &normalized_query,
             allow_plain,
+            true,
         )
         .await
         {
             if found.synced {
+                emit_lyrics_fetch_log(
+                    "synced",
+                    duration_secs,
+                    Some(&found),
+                    started,
+                    cleaned_changed,
+                );
                 return Ok(Some(found));
             }
             if allow_plain && plain_fallback.is_none() {
                 plain_fallback = Some(found);
             }
         }
+        if let Some(primary) = primary_artist
+            && let Some(found) = query_lrclib_search(
+                &client,
+                base,
+                &[("artist_name", primary), ("track_name", title)],
+                &normalized_query,
+                allow_plain,
+                true,
+            )
+            .await
+        {
+            if found.synced {
+                emit_lyrics_fetch_log(
+                    "synced",
+                    duration_secs,
+                    Some(&found),
+                    started,
+                    cleaned_changed,
+                );
+                return Ok(Some(found));
+            }
+            if allow_plain && plain_fallback.is_none() {
+                plain_fallback = Some(found);
+            }
+        }
+
+        // 3. Fallback to /api/search?q=... with normalized punctuation/edition title
+        //    (e.g. "Wings for Marie, Pt. 1" -> "tool wings for marie pt 1").
+        let norm_artist = normalize_lyrics_text(primary_artist.unwrap_or(artist));
+        let norm_title = normalize_lyrics_text(title);
+        if !norm_artist.is_empty() && !norm_title.is_empty() {
+            let free_q = format!("{norm_artist} {norm_title}");
+            if let Some(found) = query_lrclib_search(
+                &client,
+                base,
+                &[("q", free_q.as_str())],
+                &normalized_query,
+                allow_plain,
+                true,
+            )
+            .await
+            {
+                if found.synced {
+                    emit_lyrics_fetch_log(
+                        "synced",
+                        duration_secs,
+                        Some(&found),
+                        started,
+                        cleaned_changed,
+                    );
+                    return Ok(Some(found));
+                }
+                if allow_plain && plain_fallback.is_none() {
+                    plain_fallback = Some(found);
+                }
+            }
+        }
     }
 
-    Ok(if allow_plain { plain_fallback } else { None })
+    // 4. When artist is generic/noisy after cleaning (e.g. "Kids' Songs", "Various Artists",
+    //    "Nursery Rhymes", "1theK", "BusSongs"), try a carefully scored title-only /api/search.
+    if generic_artist
+        && let Some(found) = query_lrclib_search(
+            &client,
+            base,
+            &[("track_name", title)],
+            &normalized_query,
+            allow_plain,
+            false,
+        )
+        .await
+    {
+        if found.synced {
+            emit_lyrics_fetch_log(
+                "synced",
+                duration_secs,
+                Some(&found),
+                started,
+                cleaned_changed,
+            );
+            return Ok(Some(found));
+        }
+        if allow_plain && plain_fallback.is_none() {
+            plain_fallback = Some(found);
+        }
+    }
+
+    let final_lyrics = if allow_plain { plain_fallback } else { None };
+    let outcome = match final_lyrics.as_ref() {
+        Some(l) if l.synced => "synced",
+        Some(_) => "plain",
+        None => "miss",
+    };
+    emit_lyrics_fetch_log(
+        outcome,
+        duration_secs,
+        final_lyrics.as_ref(),
+        started,
+        cleaned_changed,
+    );
+    Ok(final_lyrics)
 }
 
 #[cfg(test)]
@@ -885,16 +1599,35 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!plain.synced);
-        assert_eq!(plain.lines.len(), 3);
-        // Unsynced plainLyrics advance smoothly instead of pinning forever on line 0 or jumping to end.
-        let p0 = active_lyric_window(&plain.lines, 0);
-        assert_eq!(p0.current_line.as_deref(), Some("Line one"));
-        assert_eq!(p0.next_line.as_deref(), Some("Line two"));
-        assert_eq!(p0.next_line_2.as_deref(), Some("Line three"));
-        let p1 = active_lyric_window(&plain.lines, 4_500);
-        assert_eq!(p1.prev_line.as_deref(), Some("Line one"));
-        assert_eq!(p1.current_line.as_deref(), Some("Line two"));
-        assert_eq!(p1.next_line.as_deref(), Some("Line three"));
+        assert!(plain.lines.is_empty());
+        assert_eq!(
+            plain.plain_text.as_deref(),
+            Some("Line one\nLine two\nLine three")
+        );
+        // Unsynced plain lyrics NEVER synthesize fake scrolling windows.
+        assert_eq!(active_lyric_window(&plain.lines, 0), LyricWindow::default());
+        assert_eq!(
+            active_lyric_window(&plain.lines, 4_500),
+            LyricWindow::default()
+        );
+        let legacy_zero_lines = vec![
+            LyricLine {
+                at_ms: 0,
+                text: "Line one".into(),
+            },
+            LyricLine {
+                at_ms: 0,
+                text: "Line two".into(),
+            },
+        ];
+        assert_eq!(
+            active_lyric_window(&legacy_zero_lines, 0),
+            LyricWindow::default()
+        );
+        assert_eq!(
+            active_lyric_window(&legacy_zero_lines, 8_000),
+            LyricWindow::default()
+        );
 
         // /api/get returns 404 for punctuation variant "Wings for Marie, Pt. 1" -> falls back to
         // /api/search, matches "Wings for Marie (Pt 1)" by TOOL with duration tolerance.
@@ -918,7 +1651,7 @@ mod tests {
         );
         assert_eq!(tool.lines[1].at_ms, 24_500);
 
-        // Plain lyrics with duration spread timestamps proportionally while staying synced == false.
+        // Plain lyrics with duration keep static plain_text with ZERO fake timestamps.
         let plain_dur = fetch_synced_lyrics_for(
             Some(&base),
             &LyricsQuery {
@@ -932,9 +1665,12 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(!plain_dur.synced);
-        assert_eq!(plain_dur.lines[0].at_ms, 0);
-        assert_eq!(plain_dur.lines[1].at_ms, 30_000);
-        assert_eq!(plain_dur.lines[2].at_ms, 60_000);
+        assert_eq!(plain_dur.duration_secs, Some(90));
+        assert!(plain_dur.lines.is_empty());
+        assert_eq!(
+            plain_dur.plain_text.as_deref(),
+            Some("Line one\nLine two\nLine three")
+        );
 
         assert!(
             fetch_synced_lyrics(Some(&base), "Quack", "Instrumental")
@@ -1002,11 +1738,11 @@ mod tests {
             .is_none()
         );
 
-        // 2. Duration mismatch > 10s rejected in /api/search.
+        // 2. Duration mismatch > MAX_SYNCED_DURATION_DELTA_SECS (25s) rejected in /api/search.
         let wrong_dur = vec![json!({
             "artistName": "Artist A",
             "trackName": "Song X",
-            "duration": 200.0,
+            "duration": 220.0,
             "syncedLyrics": "[00:05.00]Wrong cut\n"
         })];
         assert!(
@@ -1051,8 +1787,9 @@ mod tests {
             assert_eq!(matched.lines[0].text, "Matched primary");
         }
 
-        // 4. Mock server verifying /api/get duration rejection (> 10s), strict lookup skipping plainLyrics,
-        //    and multi-artist primary fallback.
+        // 4. Mock server verifying /api/get duration rejection (> 25s), strict lookup skipping
+        //    plainLyrics while fetch_best_lyrics_for preserves static plain_text, and multi-artist
+        //    primary fallback.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -1163,6 +1900,26 @@ mod tests {
             .is_none()
         );
 
+        // Best lookup falls back cleanly to static plain_text with zero fake timestamps.
+        let best_plain = fetch_best_lyrics_for(
+            Some(&base),
+            &LyricsQuery {
+                artist: "Band",
+                title: "PlainOnly",
+                album: None,
+                duration_secs: Some(180),
+            },
+        )
+        .await
+        .unwrap()
+        .expect("best lookup should return static plain lyrics");
+        assert!(!best_plain.synced);
+        assert!(best_plain.lines.is_empty());
+        assert_eq!(
+            best_plain.plain_text.as_deref(),
+            Some("Should not appear in strict mode")
+        );
+
         // Multi-artist query matches primary artist in LRCLIB.
         let multi = fetch_strict_synced_lyrics_for(
             Some(&base),
@@ -1179,5 +1936,328 @@ mod tests {
         assert!(multi.synced);
         assert_eq!(multi.duration_secs, Some(215));
         assert_eq!(multi.lines[0].text, "Primary artist match");
+    }
+
+    #[test]
+    fn clean_youtube_track_metadata_normalizes_kitchen_tracks_and_multilingual_titles() {
+        // 1. Kitchen track #1: Raffi
+        assert_eq!(
+            clean_youtube_track_metadata("Raffi - Down By The Bay (Official Audio)", "Raffi"),
+            ("Down By The Bay".into(), "Raffi".into())
+        );
+
+        // 2. Kitchen track #2: CoComelon
+        assert_eq!(
+            clean_youtube_track_metadata(
+                "Wheels on the Bus | @CoComelon Nursery Rhymes & Kids Songs",
+                "Cocomelon - Nursery Rhymes"
+            ),
+            ("Wheels on the Bus".into(), "Cocomelon".into())
+        );
+
+        // 3. Kitchen track #3: BusSongs generic channel + bullet promo tails
+        let (title3, artist3) = clean_youtube_track_metadata(
+            "Five Little Monkeys Jumping on the Bed • Nursery Rhymes Song with Lyrics • Cartoon Kids Songs",
+            "Kids' Songs, from BusSongs.com",
+        );
+        assert_eq!(title3, "Five Little Monkeys Jumping on the Bed");
+        assert_eq!(artist3, "Kids' Songs");
+        assert!(is_generic_or_noisy_artist(&artist3));
+
+        // 4. Kitchen track #4: Imogen Heap
+        assert_eq!(
+            clean_youtube_track_metadata(
+                "Imogen Heap - The Happy Song (Official Music Video)",
+                "Imogen Heap"
+            ),
+            ("The Happy Song".into(), "Imogen Heap".into())
+        );
+
+        // 5. Hebrew YouTube title (matching artist, official channel suffix, and generic/empty artist)
+        assert_eq!(
+            clean_youtube_track_metadata("עומר אדם - תל אביב (קליפ רשמי)", "עומר אדם"),
+            ("תל אביב".into(), "עומר אדם".into())
+        );
+        assert_eq!(
+            clean_youtube_track_metadata(
+                "עומר אדם - תל אביב (קליפ רשמי)",
+                "עומר אדם - הערוץ הרשמי"
+            ),
+            ("תל אביב".into(), "עומר אדם".into())
+        );
+        assert_eq!(
+            clean_youtube_track_metadata("עומר אדם - תל אביב (קליפ רשמי)", ""),
+            ("תל אביב".into(), "עומר אדם".into())
+        );
+
+        // 6. Russian YouTube title (exact, Topic uppercase channel, and Various Artists split)
+        assert_eq!(
+            clean_youtube_track_metadata("Кино - Группа крови (Official Audio)", "Кино"),
+            ("Группа крови".into(), "Кино".into())
+        );
+        assert_eq!(
+            clean_youtube_track_metadata("Кино - Группа крови (Official Audio)", "КИНО - Topic"),
+            ("Группа крови".into(), "КИНО".into())
+        );
+        assert_eq!(
+            clean_youtube_track_metadata(
+                "Кино - Группа крови (Official Audio)",
+                "Various Artists"
+            ),
+            ("Группа крови".into(), "Кино".into())
+        );
+
+        // 7. Extra YouTube channel/bracket tags & meaningful parenthetical preservation
+        assert_eq!(
+            clean_youtube_track_metadata("[MV] IU - Blueming [Official Video] (4K)", "1theK"),
+            ("Blueming".into(), "IU".into())
+        );
+        assert_eq!(
+            clean_youtube_track_metadata("Hello (Live) [HD] (HQ)", "AdeleVEVO"),
+            ("Hello".into(), "Adele".into())
+        );
+        assert_eq!(
+            clean_youtube_track_metadata(
+                "Track Name (Visualizer) (Full Song) (With Lyrics)",
+                "Artist @handle Official"
+            ),
+            ("Track Name".into(), "Artist".into())
+        );
+        assert_eq!(
+            clean_youtube_track_metadata("Wings for Marie (Pt 1) (Official Audio)", "TOOL"),
+            ("Wings for Marie (Pt 1)".into(), "TOOL".into())
+        );
+        assert_eq!(
+            clean_youtube_track_metadata("Raffi - Live Your Life (Official Audio)", "Raffi"),
+            ("Live Your Life".into(), "Raffi".into())
+        );
+    }
+
+    #[test]
+    fn lrclib_duration_tolerance_clustering_and_zero_fake_timing_plain_fallback() {
+        // 1. 22s duration delta (CoComelon 229s YouTube vs 207s LRCLIB synced LRC) matches!
+        let cocomelon_207 = vec![json!({
+            "artistName": "Cocomelon",
+            "trackName": "Wheels on the Bus",
+            "duration": 207.0,
+            "syncedLyrics": "[00:05.00]The wheels on the bus go round and round\n[00:10.00]Round and round, round and round\n[00:15.00]All through the town\n"
+        })];
+        let matched = select_best_search_match(
+            &cocomelon_207,
+            &LyricsQuery {
+                artist: "Cocomelon",
+                title: "Wheels on the Bus",
+                album: None,
+                duration_secs: Some(229),
+            },
+            true,
+        )
+        .expect("22s delta within 25s tolerance must match synced LRC");
+        assert!(matched.synced);
+        assert_eq!(matched.duration_secs, Some(207));
+        assert_eq!(
+            matched.lines[0].text,
+            "The wheels on the bus go round and round"
+        );
+
+        // 2. Duration tier ranking: <= 5s beats <= 10s beats <= 25s, and fingerprint clustering
+        //    prefers synced LRC with tightest duration delta over plain duplicates.
+        let clustered = vec![
+            json!({
+                "artistName": "Cocomelon",
+                "trackName": "Wheels on the Bus",
+                "duration": 229.0,
+                "syncedLyrics": null,
+                "plainLyrics": "The wheels on the bus go round and round\nRound and round, round and round\nAll through the town\n"
+            }),
+            json!({
+                "artistName": "Cocomelon",
+                "trackName": "Wheels on the Bus",
+                "duration": 207.0,
+                "syncedLyrics": "[00:05.00]The wheels on the bus go round and round\n[00:10.00]Round and round, round and round\n[00:15.00]All through the town\n"
+            }),
+            json!({
+                "artistName": "Cocomelon",
+                "trackName": "Wheels on the Bus",
+                "duration": 220.0,
+                "syncedLyrics": "[00:04.50]The wheels on the bus go round and round\n[00:09.50]Round and round, round and round\n[00:14.50]All through the town\n"
+            }),
+            json!({
+                "artistName": "Cocomelon",
+                "trackName": "Wheels on the Bus",
+                "duration": 227.0,
+                "syncedLyrics": "[00:04.00]The wheels on the bus go round and round\n[00:09.00]Round and round, round and round\n[00:14.00]All through the town\n"
+            }),
+        ];
+        let tightest = select_best_search_match(
+            &clustered,
+            &LyricsQuery {
+                artist: "Cocomelon",
+                title: "Wheels on the Bus",
+                album: None,
+                duration_secs: Some(229),
+            },
+            true,
+        )
+        .expect("clustered search should pick tightest synced candidate");
+        assert!(tightest.synced);
+        assert_eq!(tightest.duration_secs, Some(227));
+        assert_eq!(tightest.lines[0].at_ms, 4_000);
+
+        // Without the 227s candidate, 220s (<= 10s) still beats 207s (<= 25s).
+        let mid_tier = select_best_search_match(
+            &clustered[..3],
+            &LyricsQuery {
+                artist: "Cocomelon",
+                title: "Wheels on the Bus",
+                album: None,
+                duration_secs: Some(229),
+            },
+            true,
+        )
+        .expect("<= 10s candidate should beat <= 25s candidate");
+        assert!(mid_tier.synced);
+        assert_eq!(mid_tier.duration_secs, Some(220));
+
+        // 3. build_plain_lyrics produces static plain_text with ZERO fake timestamps and
+        //    active_lyric_window NEVER steps across playback time.
+        let plain = build_plain_lyrics("Verse one\n\nVerse two\nVerse three\n", Some(180))
+            .expect("plain lyrics should build");
+        assert!(!plain.synced);
+        assert!(plain.lines.is_empty());
+        assert_eq!(
+            plain.plain_text.as_deref(),
+            Some("Verse one\nVerse two\nVerse three")
+        );
+        for pos in [0_u64, 4_000, 12_000, 60_000] {
+            assert_eq!(active_lyric_window(&plain.lines, pos), LyricWindow::default());
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_best_lyrics_cleans_youtube_queries_and_falls_back_to_title_only() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let (status, body) = if first.starts_with("GET /api/get?") {
+                        if first.contains("artist_name=Raffi")
+                            && first.contains("track_name=Down+By+The+Bay")
+                        {
+                            (
+                                "200 OK",
+                                json!({
+                                    "duration": 145.0,
+                                    "syncedLyrics": "[00:06.00]Down by the bay\n[00:09.00]Where the watermelons grow\n"
+                                })
+                                .to_string(),
+                            )
+                        } else {
+                            ("404 Not Found", "{}".to_string())
+                        }
+                    } else if first.starts_with("GET /api/search?") {
+                        if first.contains("artist_name=Cocomelon")
+                            && first.contains("track_name=Wheels+on+the+Bus")
+                        {
+                            (
+                                "200 OK",
+                                json!([
+                                    {
+                                        "artistName": "Cocomelon",
+                                        "trackName": "Wheels on the Bus",
+                                        "duration": 207.0,
+                                        "syncedLyrics": "[00:05.00]The wheels on the bus go round and round\n[00:10.00]Round and round\n"
+                                    }
+                                ])
+                                .to_string(),
+                            )
+                        } else if !first.contains("artist_name=")
+                            && first.contains("track_name=Five+Little+Monkeys+Jumping+on+the+Bed")
+                        {
+                            (
+                                "200 OK",
+                                json!([
+                                    {
+                                        "artistName": "Super Simple Songs",
+                                        "trackName": "Five Little Monkeys Jumping on the Bed",
+                                        "duration": 132.0,
+                                        "syncedLyrics": null,
+                                        "plainLyrics": "Five little monkeys jumping on the bed\nOne fell off and bumped his head\n"
+                                    }
+                                ])
+                                .to_string(),
+                            )
+                        } else {
+                            ("200 OK", "[]".to_string())
+                        }
+                    } else {
+                        ("404 Not Found", "{}".to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let base = format!("http://{addr}");
+
+        // 1. Noisy Raffi YouTube title hits cleaned /api/get directly.
+        let raffi = fetch_best_lyrics_for(
+            Some(&base),
+            &LyricsQuery {
+                artist: "Raffi",
+                title: "Raffi - Down By The Bay (Official Audio)",
+                album: None,
+                duration_secs: Some(146),
+            },
+        )
+        .await
+        .unwrap()
+        .expect("cleaned Raffi query should hit /api/get");
+        assert!(raffi.synced);
+        assert_eq!(raffi.lines[0].text, "Down by the bay");
+
+        // 2. CoComelon 229s YouTube video matches 207s LRCLIB synced LRC via cleaned /api/search.
+        let coco = fetch_best_lyrics_for(
+            Some(&base),
+            &LyricsQuery {
+                artist: "Cocomelon - Nursery Rhymes",
+                title: "Wheels on the Bus | @CoComelon Nursery Rhymes & Kids Songs",
+                album: None,
+                duration_secs: Some(229),
+            },
+        )
+        .await
+        .unwrap()
+        .expect("cleaned CoComelon query should match 207s LRC");
+        assert!(coco.synced);
+        assert_eq!(coco.duration_secs, Some(207));
+
+        // 3. Generic channel artist falls back to title-only /api/search -> static plain lyrics.
+        let monkeys = fetch_best_lyrics_for(
+            Some(&base),
+            &LyricsQuery {
+                artist: "Kids' Songs, from BusSongs.com",
+                title: "Five Little Monkeys Jumping on the Bed • Nursery Rhymes Song with Lyrics • Cartoon Kids Songs",
+                album: None,
+                duration_secs: Some(135),
+            },
+        )
+        .await
+        .unwrap()
+        .expect("generic artist should fall back to title-only plain lyrics");
+        assert!(!monkeys.synced);
+        assert!(monkeys.lines.is_empty());
+        assert_eq!(
+            monkeys.plain_text.as_deref(),
+            Some("Five little monkeys jumping on the bed\nOne fell off and bumped his head")
+        );
     }
 }

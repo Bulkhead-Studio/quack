@@ -1596,17 +1596,19 @@ impl QuackRuntime {
 
         let youtube = cfg.youtube_service.unwrap_or_else(|| {
             if cfg.allow_media_fixtures {
-                Arc::new(YouTubeService::with_fixture())
+                Arc::new(YouTubeService::with_fixture().with_state_dir(cfg.data_dir.clone()))
             } else {
                 Arc::new(
                     YouTubeService::unconfigured(
                         crate::youtube::YouTubeViewerBackend::WpeTv,
                         None,
                     )
-                    .expect("unconfigured YouTubeService init"),
+                    .expect("unconfigured YouTubeService init")
+                    .with_state_dir(cfg.data_dir.clone()),
                 )
             }
         });
+        youtube.set_state_dir_if_unset(cfg.data_dir.clone());
         let mut music_config = cfg.music_config;
         if cfg.allow_media_fixtures {
             music_config.allow_fixture_fallback = true;

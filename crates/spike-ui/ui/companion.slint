@@ -470,6 +470,9 @@ export component CompanionWindow inherits Window {
     in property <string> music-lyric-current: "";
     in property <string> music-lyric-next: "";
     in property <string> music-lyric-next2: "";
+    in-out property <bool> music-lyrics-is-plain: false;
+    in-out property <string> music-plain-lyrics: "";
+    in-out property <bool> music-lyrics-available: false;
     in property <string> music-control-target: "airplay";
     property <bool> music-remote-controls: root.music-control-target != "";
     in property <int> airplay-progress-ms: 0;
@@ -2788,11 +2791,15 @@ export component CompanionWindow inherits Window {
             device-name: root.airplay-device-name;
             hls-enabled: root.airplay-hls-enabled;
             remote-controls: root.music-remote-controls;
+            control-target: root.music-control-target;
             lyrics-open <=> root.music-lyrics-open;
             lyric-prev: root.music-lyric-prev;
             lyric-current: root.music-lyric-current;
             lyric-next: root.music-lyric-next;
             lyric-next2: root.music-lyric-next2;
+            lyrics-is-plain: root.music-lyrics-is-plain;
+            plain-lyrics-text: root.music-plain-lyrics;
+            lyrics-available: root.music-lyrics-available;
             still: root.quiet-motion;
             talk-label: root.t.talk;
             progress-ms: root.airplay-progress-ms;

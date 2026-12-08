@@ -14,7 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,8 +24,12 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::backup::{read_private_regular_file, write_file_atomic_durable};
 use crate::policy::sanitize_text;
-use crate::security::{is_loopback_host, validate_parsed_ssrf_url, validate_ssrf_url, HttpSchemePolicy, SsrfPolicy};
+use crate::security::{
+    HttpSchemePolicy, SsrfPolicy, is_blocked_ip, is_loopback_host, parse_url_host_ip,
+    validate_parsed_ssrf_url, validate_ssrf_url,
+};
 use crate::voice::ensure_rustls_crypto_provider;
 
 pub const DEFAULT_GOOGLE_DEVICE_CODE_URL: &str = "https://oauth2.googleapis.com/device/code";
@@ -81,30 +85,51 @@ pub const DEFAULT_GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token"
 pub const YOUTUBE_DEVICE_SCOPES: &str = "https://www.googleapis.com/auth/youtube.readonly";
 pub const YOUTUBE_TV_URL: &str = "https://www.youtube.com/tv";
 pub const DEFAULT_YOUTUBE_INNERTUBE_BASE_URL: &str = "https://www.youtube.com";
+pub const DEFAULT_YOUTUBE_MUSIC_INNERTUBE_BASE_URL: &str = "https://music.youtube.com";
 pub const DEFAULT_YOUTUBE_HTTP_TIMEOUT: Duration = Duration::from_secs(8);
 pub const MAX_YOUTUBE_JSON_BYTES: usize = 1024 * 1024;
 pub const MAX_INNERTUBE_JSON_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_YOUTUBE_REDIRECTS: usize = 3;
 pub const YOUTUBE_WEB_CLIENT_VERSION: &str = "2.20260601.00.00";
-pub const YOUTUBE_ANDROID_CLIENT_VERSION: &str = "20.10.38";
-pub const YOUTUBE_ANDROID_UA: &str =
-    "com.google.android.youtube/20.10.38 (Linux; U; Android 14; gzip)";
-pub const YOUTUBE_ANDROID_VR_CLIENT_VERSION: &str = "1.65.10";
-pub const YOUTUBE_ANDROID_VR_UA: &str = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+pub const YOUTUBE_WEB_CLIENT_ID: &str = "1";
+pub const YOUTUBE_WEB_REMIX_CLIENT_VERSION: &str = "1.20261201.01.00";
+pub const YOUTUBE_WEB_REMIX_CLIENT_ID: &str = "67";
+pub const YOUTUBE_VISIONOS_CLIENT_VERSION: &str = "1.02";
+pub const YOUTUBE_VISIONOS_UA: &str =
+    "com.google.ios.youtube/1.02 (RealityDevice17,1; U; CPU OS 26_5 like Mac OS X)";
 pub const YOUTUBE_IOS_PRODUCER_CLIENT_VERSION: &str = "0.147.945";
 pub const YOUTUBE_IOS_PRODUCER_UA: &str =
     "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
-pub const YOUTUBE_IOS_CLIENT_VERSION: &str = "20.10.4";
-pub const YOUTUBE_IOS_UA: &str =
-    "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+pub const YOUTUBE_ANDROID_KIDS_CLIENT_VERSION: &str = "7.36.1";
+pub const YOUTUBE_ANDROID_KIDS_UA: &str =
+    "com.google.android.apps.youtube.kids/7.36.1 (Linux; U; Android 14)";
+/// Kept solely for the explicit caption-only `ANDROID_VR_CAPTION_PROFILE` constant (never used in video streaming).
+pub const YOUTUBE_ANDROID_VR_CLIENT_VERSION: &str = "1.65.10";
+pub const YOUTUBE_ANDROID_VR_UA: &str = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+pub const DEFAULT_UNITY_LOUDNESS_GAIN_MILLI: u16 = 1000;
 const YOUTUBE_CONSENT_COOKIE: &str = "CONSENT=YES+cb.20210328-17-p0.en+FX+999; SOCS=CAI";
 const MAX_INNERTUBE_JSON_DEPTH: usize = 48;
 const YOUTUBE_STREAM_CACHE_TTL: Duration = Duration::from_secs(600);
 const YOUTUBE_STREAM_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const YOUTUBE_WEB_REMIX_TIMEOUT: Duration = Duration::from_secs(4);
+const YOUTUBE_CLIENTS_OVERRIDE_FILE: &str = "youtube-clients.json";
+const MAX_YOUTUBE_CLIENTS_FILE_BYTES: usize = 16 * 1024;
+const YOUTUBE_VISITOR_STATE_FILE: &str = "youtube-visitor.json";
+const MAX_YOUTUBE_VISITOR_FILE_BYTES: usize = 8 * 1024;
+const YOUTUBE_VISITOR_TTL_SECS: i64 = 7 * 24 * 3600;
+const YOUTUBE_VISITOR_REROLL_WINDOW_SECS: i64 = 6 * 3600;
+const YOUTUBE_VISITOR_MAX_REROLLS_PER_WINDOW: usize = 2;
+const YOUTUBE_BOT_WALL_BASE_BACKOFF_SECS: u64 = 60;
+const YOUTUBE_BOT_WALL_MAX_BACKOFF_SECS: u64 = 1800;
+const YOUTUBE_DEPRIORITIZED_CLIENT_TTL: Duration = Duration::from_secs(600);
 const YT_DLP_FORMAT: &str = "bestvideo[height<=720][fps<=30][vcodec^=avc1]+bestaudio[acodec^=mp4a]/bestvideo[height<=720][vcodec^=avc1]+bestaudio[acodec^=mp4a]/best[height<=720][ext=mp4]/best[height<=720]";
 const MAX_YOUTUBE_HISTORY: usize = 20;
 /// Default browse/search result count (multiple of 3-col landscape and 2-col portrait grids).
 pub const DEFAULT_YOUTUBE_BROWSE_LIMIT: usize = 12;
+
+pub(crate) fn default_unity_loudness_gain_milli() -> u16 {
+    DEFAULT_UNITY_LOUDNESS_GAIN_MILLI
+}
 
 pub(crate) fn is_valid_youtube_video_id(id: &str) -> bool {
     id.len() == 11
@@ -197,7 +222,7 @@ impl YouTubeViewerBackend {
     }
 }
 
-/// Resolved direct CDN playback stream URLs for native GStreamer playback.
+/// Resolved direct CDN playback stream URLs for native playback.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ResolvedYouTubeStreams {
     pub video_url: Option<String>,
@@ -206,6 +231,11 @@ pub struct ResolvedYouTubeStreams {
     pub duration_secs: Option<u64>,
     pub title: Option<String>,
     pub user_agent: Option<String>,
+    #[serde(default)]
+    pub client_name: Option<String>,
+    /// Fixed-point linear loudness attenuation in [100, 1000] (1000 == 1.0 unity gain).
+    #[serde(default = "default_unity_loudness_gain_milli")]
+    pub loudness_gain_milli: u16,
 }
 
 /// One searchable/playable YouTube video with 16:9 thumbnail metadata.
@@ -605,16 +635,68 @@ fn is_youtube_cookie_host(url: &reqwest::Url, allow_loopback: bool) -> bool {
         || (allow_loopback && is_loopback_host(&lower))
 }
 
+fn has_forbidden_control_chars(s: &str) -> bool {
+    s.bytes()
+        .any(|b| b == b'\r' || b == b'\n' || b == 0 || b < 0x20 || b == 0x7f)
+        || s.chars().any(char::is_control)
+}
+
+async fn validate_parsed_ssrf_url_with_dns(
+    url: &reqwest::Url,
+    policy: SsrfPolicy,
+) -> Result<(), String> {
+    validate_parsed_ssrf_url(url, policy).map_err(|e| e.to_string())?;
+    if policy.allow_loopback {
+        return Ok(());
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| "URL missing host".to_string())?;
+    if parse_url_host_ip(host).is_some() {
+        return Ok(());
+    }
+    let port = url.port_or_known_default().unwrap_or(443);
+    let addrs = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::net::lookup_host((host, port)),
+    )
+    .await
+    .map_err(|_| "DNS lookup timed out".to_string())?
+    .map_err(|e| format!("DNS lookup failed: {e}"))?;
+    let mut resolved_any = false;
+    for addr in addrs {
+        resolved_any = true;
+        if is_blocked_ip(addr.ip(), policy) {
+            return Err("DNS resolved to blocked non-public IP address".to_string());
+        }
+    }
+    if !resolved_any {
+        return Err("DNS returned no addresses".to_string());
+    }
+    Ok(())
+}
+
+async fn validate_ssrf_url_with_dns(
+    raw: &str,
+    policy: SsrfPolicy,
+) -> Result<reqwest::Url, String> {
+    let parsed = validate_ssrf_url(raw, policy).map_err(|e| e.to_string())?;
+    validate_parsed_ssrf_url_with_dns(&parsed, policy).await?;
+    Ok(parsed)
+}
+
 async fn post_json_with_safe_redirects(
     client: &reqwest::Client,
     initial_url: &str,
     body: &Value,
     user_agent: &str,
+    extra_headers: &[(&str, &str)],
     allow_loopback: bool,
     label: &str,
 ) -> Result<reqwest::Response, String> {
     let policy = youtube_ssrf_policy(allow_loopback);
-    let mut current_url = validate_ssrf_url(initial_url, policy)
+    let mut current_url = validate_ssrf_url_with_dns(initial_url, policy)
+        .await
         .map_err(|e| format!("{label} blocked URL: {e}"))?;
     let mut use_post = true;
 
@@ -627,6 +709,15 @@ async fn post_json_with_safe_redirects(
         req = req.header(reqwest::header::USER_AGENT, user_agent);
         if is_youtube_cookie_host(&current_url, allow_loopback) {
             req = req.header(reqwest::header::COOKIE, YOUTUBE_CONSENT_COOKIE);
+            for (name, val) in extra_headers {
+                if !name.is_empty()
+                    && !val.is_empty()
+                    && !has_forbidden_control_chars(name)
+                    && !has_forbidden_control_chars(val)
+                {
+                    req = req.header(*name, *val);
+                }
+            }
         }
         let resp = req
             .send()
@@ -645,7 +736,8 @@ async fn post_json_with_safe_redirects(
             let next_url = current_url
                 .join(loc)
                 .map_err(|_| format!("{label} invalid redirect Location"))?;
-            validate_parsed_ssrf_url(&next_url, policy)
+            validate_parsed_ssrf_url_with_dns(&next_url, policy)
+                .await
                 .map_err(|e| format!("{label} blocked redirect target: {e}"))?;
             let code = resp.status().as_u16();
             if code != 307 && code != 308 {
@@ -688,6 +780,10 @@ pub(crate) async fn query_innertube_search(
             "gl": "US"
         }
     });
+    let headers = [
+        ("X-YouTube-Client-Name", YOUTUBE_WEB_CLIENT_ID),
+        ("X-YouTube-Client-Version", YOUTUBE_WEB_CLIENT_VERSION),
+    ];
     let mut body = serde_json::json!({
         "context": context,
         "query": q,
@@ -697,8 +793,15 @@ pub(crate) async fn query_innertube_search(
     let mut seen = HashSet::new();
     for page in 0..2 {
         let resp = post_json_with_safe_redirects(
-            client, &url, &body, "Mozilla/5.0", allow_loopback, "youtube innertube search",
-        ).await?;
+            client,
+            &url,
+            &body,
+            "Mozilla/5.0",
+            &headers,
+            allow_loopback,
+            "youtube innertube search",
+        )
+        .await?;
         if !resp.status().is_success() {
             return Err(format!("youtube innertube search HTTP {}", resp.status()));
         }
@@ -1265,6 +1368,85 @@ impl Default for YouTubePlaybackState {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+struct YouTubeVisitorState {
+    #[serde(default)]
+    visitor_data: Option<String>,
+    #[serde(default)]
+    created_epoch: i64,
+    #[serde(default)]
+    reroll_epochs: Vec<i64>,
+}
+
+#[derive(Debug, Default)]
+struct BotWallState {
+    consecutive_hits: u32,
+    backoff_until: Option<Instant>,
+    last_backoff_secs: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct YouTubeClientOverrideEntry {
+    client_name: String,
+    client_version: String,
+    #[serde(default)]
+    os_version: Option<String>,
+    #[serde(default)]
+    user_agent: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct EffectiveInnertubeProfile {
+    client_name: &'static str,
+    client_id: &'static str,
+    client_version: String,
+    device_make: &'static str,
+    device_model: &'static str,
+    os_name: &'static str,
+    os_version: String,
+    android_sdk_version: Option<u32>,
+    user_agent: String,
+}
+
+impl From<&InnertubePlayerProfile> for EffectiveInnertubeProfile {
+    fn from(p: &InnertubePlayerProfile) -> Self {
+        Self {
+            client_name: p.client_name,
+            client_id: p.client_id,
+            client_version: p.client_version.to_string(),
+            device_make: p.device_make,
+            device_model: p.device_model,
+            os_name: p.os_name,
+            os_version: p.os_version.to_string(),
+            android_sdk_version: p.android_sdk_version,
+            user_agent: p.user_agent.to_string(),
+        }
+    }
+}
+
+fn now_unix_epoch_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs().min(i64::MAX as u64) as i64)
+        .unwrap_or(0)
+}
+
+fn is_valid_visitor_data(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 512
+        && !has_forbidden_control_chars(raw)
+        && raw.bytes().all(|b| (0x21..=0x7e).contains(&b))
+}
+
+fn is_valid_override_token(raw: &str, max_len: usize) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= max_len
+        && !has_forbidden_control_chars(raw)
+        && !raw.contains("://")
+}
+
 /// Unified YouTube service: native 30 fps player (plus CatTube / mpv_ytdlp),
 /// catalog search, TV-code OAuth, stream resolution, Lounge cast helpers, and single-mixer state.
 pub struct YouTubeService {
@@ -1282,6 +1464,11 @@ pub struct YouTubeService {
     recent_ids: Mutex<Vec<String>>,
     latest_played: Mutex<Vec<YouTubeVideo>>,
     stream_cache: Mutex<HashMap<String, (Instant, ResolvedYouTubeStreams)>>,
+    deprioritized_clients: Mutex<HashMap<String, Vec<(String, Instant)>>>,
+    in_flight_resolves: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    state_dir: Mutex<Option<PathBuf>>,
+    visitor_state: Mutex<YouTubeVisitorState>,
+    bot_wall: Mutex<BotWallState>,
     browse_category: Mutex<String>,
     device_link: Mutex<DeviceLink>,
     device_flow_cfg: Option<YouTubeDeviceFlowConfig>,
@@ -1342,6 +1529,11 @@ impl YouTubeService {
             recent_ids: Mutex::new(Vec::new()),
             latest_played: Mutex::new(Vec::new()),
             stream_cache: Mutex::new(HashMap::new()),
+            deprioritized_clients: Mutex::new(HashMap::new()),
+            in_flight_resolves: Mutex::new(HashMap::new()),
+            state_dir: Mutex::new(None),
+            visitor_state: Mutex::new(YouTubeVisitorState::default()),
+            bot_wall: Mutex::new(BotWallState::default()),
             browse_category: Mutex::new("All".to_string()),
             device_link: Mutex::new(DeviceLink {
                 state: YouTubeLinkState::Unlinked,
@@ -1358,6 +1550,290 @@ impl YouTubeService {
             #[cfg(test)]
             in_commit_hook: Mutex::new(None),
         })
+    }
+
+    /// Attach a persistent state directory for hot-reloaded `youtube-clients.json` overrides and
+    /// 7-day `0600` `youtube-visitor.json` session persistence.
+    pub fn with_state_dir(mut self, dir: PathBuf) -> Self {
+        *self.state_dir.get_mut().unwrap() = Some(dir.clone());
+        self.load_visitor_state_from_dir(&dir);
+        self
+    }
+
+    /// Attach a persistent state directory only if none has been configured yet.
+    pub(crate) fn set_state_dir_if_unset(&self, dir: PathBuf) {
+        let should_load = {
+            let mut slot = self.state_dir.lock().unwrap();
+            if slot.is_some() {
+                false
+            } else {
+                *slot = Some(dir.clone());
+                true
+            }
+        };
+        if should_load {
+            self.load_visitor_state_from_dir(&dir);
+        }
+    }
+
+    /// Evict cached streams for `video_id` and optionally deprioritize `deprioritize_client`
+    /// for 10 minutes so the next resolve tries healthy InnerTube clients first.
+    pub fn invalidate_stream_cache(&self, video_id: &str, deprioritize_client: Option<&str>) {
+        let vid = video_id.trim();
+        if vid.is_empty() {
+            return;
+        }
+        self.stream_cache.lock().unwrap().remove(vid);
+        if let Some(client) = deprioritize_client
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let mut map = self.deprioritized_clients.lock().unwrap();
+            let now = Instant::now();
+            map.retain(|_, entries| {
+                entries.retain(|(_, ts)| {
+                    now.saturating_duration_since(*ts) < YOUTUBE_DEPRIORITIZED_CLIENT_TTL
+                });
+                !entries.is_empty()
+            });
+            let entries = map.entry(vid.to_string()).or_default();
+            entries.retain(|(c, _)| !c.eq_ignore_ascii_case(client));
+            entries.push((client.to_string(), now));
+        }
+    }
+
+    /// Returns `true` while an exponential `BOT_WALL` backoff window is active.
+    pub fn is_bot_wall_active(&self) -> bool {
+        let mut state = self.bot_wall.lock().unwrap();
+        if let Some(until) = state.backoff_until {
+            if Instant::now() < until {
+                return true;
+            }
+            state.backoff_until = None;
+        }
+        false
+    }
+
+    /// Returns `true` when background up-next stream prewarming is permitted (suppressed during
+    /// active `BOT_WALL` backoff to avoid exacerbating anti-bot rate limits).
+    pub fn prewarm_up_next_allowed(&self) -> bool {
+        !self.is_bot_wall_active()
+    }
+
+    fn load_visitor_state_from_dir(&self, dir: &Path) {
+        let path = dir.join(YOUTUBE_VISITOR_STATE_FILE);
+        let Ok(Some(bytes)) = read_private_regular_file(&path, MAX_YOUTUBE_VISITOR_FILE_BYTES)
+        else {
+            return;
+        };
+        let Ok(mut loaded) = serde_json::from_slice::<YouTubeVisitorState>(&bytes) else {
+            return;
+        };
+        let now = now_unix_epoch_secs();
+        loaded
+            .reroll_epochs
+            .retain(|&ts| ts > 0 && now.saturating_sub(ts) < YOUTUBE_VISITOR_REROLL_WINDOW_SECS);
+        let valid_vd = loaded
+            .visitor_data
+            .as_deref()
+            .filter(|vd| is_valid_visitor_data(vd))
+            .is_some();
+        let expired = loaded.created_epoch <= 0
+            || now.saturating_sub(loaded.created_epoch) >= YOUTUBE_VISITOR_TTL_SECS;
+        if !valid_vd || expired {
+            loaded.visitor_data = None;
+            loaded.created_epoch = 0;
+        }
+        *self.visitor_state.lock().unwrap() = loaded;
+    }
+
+    fn persist_visitor_state_snapshot(&self, snapshot: &YouTubeVisitorState) {
+        let Some(dir) = self.state_dir.lock().unwrap().clone() else {
+            return;
+        };
+        if let Ok(bytes) = serde_json::to_vec(snapshot) {
+            let _ = write_file_atomic_durable(&dir.join(YOUTUBE_VISITOR_STATE_FILE), &bytes, 0o600);
+        }
+    }
+
+    fn current_visitor_data(&self) -> Option<String> {
+        let now = now_unix_epoch_secs();
+        let mut st = self.visitor_state.lock().unwrap();
+        if let Some(ref vd) = st.visitor_data {
+            let expired = st.created_epoch <= 0
+                || now.saturating_sub(st.created_epoch) >= YOUTUBE_VISITOR_TTL_SECS;
+            if !expired && is_valid_visitor_data(vd) {
+                return Some(vd.clone());
+            }
+            st.visitor_data = None;
+            st.created_epoch = 0;
+        }
+        None
+    }
+
+    fn record_visitor_data_if_needed(&self, candidate: Option<&str>) {
+        let Some(raw) = candidate.map(str::trim).filter(|s| is_valid_visitor_data(s)) else {
+            return;
+        };
+        let now = now_unix_epoch_secs();
+        let updated = {
+            let mut st = self.visitor_state.lock().unwrap();
+            let needs_refresh = st.visitor_data.is_none()
+                || st.created_epoch <= 0
+                || now.saturating_sub(st.created_epoch) >= YOUTUBE_VISITOR_TTL_SECS;
+            if needs_refresh {
+                st.visitor_data = Some(raw.to_string());
+                st.created_epoch = now;
+                Some(st.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(snapshot) = updated {
+            self.persist_visitor_state_snapshot(&snapshot);
+        }
+    }
+
+    fn reroll_visitor_data_on_bot_wall(&self) {
+        let now = now_unix_epoch_secs();
+        let updated = {
+            let mut st = self.visitor_state.lock().unwrap();
+            st.reroll_epochs
+                .retain(|&ts| ts > 0 && now.saturating_sub(ts) < YOUTUBE_VISITOR_REROLL_WINDOW_SECS);
+            if st.reroll_epochs.len() < YOUTUBE_VISITOR_MAX_REROLLS_PER_WINDOW {
+                st.visitor_data = None;
+                st.created_epoch = 0;
+                st.reroll_epochs.push(now);
+                Some(st.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(snapshot) = updated {
+            self.persist_visitor_state_snapshot(&snapshot);
+        }
+    }
+
+    fn record_bot_wall_hit(&self) -> u64 {
+        let backoff_secs = {
+            let mut bw = self.bot_wall.lock().unwrap();
+            bw.consecutive_hits = bw.consecutive_hits.saturating_add(1);
+            let shift = bw.consecutive_hits.saturating_sub(1).min(10);
+            let secs = YOUTUBE_BOT_WALL_BASE_BACKOFF_SECS
+                .saturating_mul(1u64 << shift)
+                .min(YOUTUBE_BOT_WALL_MAX_BACKOFF_SECS);
+            bw.backoff_until = Some(Instant::now() + Duration::from_secs(secs));
+            bw.last_backoff_secs = secs;
+            bw.last_backoff_secs
+        };
+        self.reroll_visitor_data_on_bot_wall();
+        tracing::warn!(
+            event = "yt_bot_wall",
+            backoff_secs = backoff_secs,
+            "youtube bot wall backoff active"
+        );
+        backoff_secs
+    }
+
+    fn reset_bot_wall(&self) {
+        let mut bw = self.bot_wall.lock().unwrap();
+        bw.consecutive_hits = 0;
+        bw.backoff_until = None;
+        bw.last_backoff_secs = 0;
+    }
+
+    fn effective_player_profiles(&self) -> Vec<EffectiveInnertubeProfile> {
+        let defaults: Vec<EffectiveInnertubeProfile> = INNERTUBE_PLAYER_PROFILES
+            .iter()
+            .map(EffectiveInnertubeProfile::from)
+            .collect();
+        let Some(dir) = self.state_dir.lock().unwrap().clone() else {
+            return defaults;
+        };
+        let path = dir.join(YOUTUBE_CLIENTS_OVERRIDE_FILE);
+        let Ok(Some(bytes)) = read_private_regular_file(&path, MAX_YOUTUBE_CLIENTS_FILE_BYTES)
+        else {
+            return defaults;
+        };
+        let Ok(entries) = serde_json::from_slice::<Vec<YouTubeClientOverrideEntry>>(&bytes) else {
+            return defaults;
+        };
+        if entries.is_empty() {
+            return defaults;
+        }
+        let mut out = defaults.clone();
+        let mut seen_clients = HashSet::new();
+        for entry in entries {
+            if !is_valid_override_token(&entry.client_name, 32)
+                || !is_valid_override_token(&entry.client_version, 64)
+            {
+                return defaults;
+            }
+            if let Some(ref os_ver) = entry.os_version
+                && !is_valid_override_token(os_ver, 64)
+            {
+                return defaults;
+            }
+            if let Some(ref ua) = entry.user_agent
+                && !is_valid_override_token(ua, 256)
+            {
+                return defaults;
+            }
+            let Some(target) = out
+                .iter_mut()
+                .find(|p| p.client_name == entry.client_name.trim())
+            else {
+                return defaults;
+            };
+            if !seen_clients.insert(target.client_name) {
+                return defaults;
+            }
+            target.client_version = entry.client_version.trim().to_string();
+            if let Some(os_ver) = entry.os_version {
+                target.os_version = os_ver.trim().to_string();
+            }
+            if let Some(ua) = entry.user_agent {
+                target.user_agent = ua.trim().to_string();
+            }
+        }
+        out
+    }
+
+    fn ordered_player_profiles_for_video(&self, vid: &str) -> Vec<EffectiveInnertubeProfile> {
+        let profiles = self.effective_player_profiles();
+        let deprioritized: Vec<String> = {
+            let mut map = self.deprioritized_clients.lock().unwrap();
+            let now = Instant::now();
+            if let Some(entries) = map.get_mut(vid) {
+                entries.retain(|(_, ts)| {
+                    now.saturating_duration_since(*ts) < YOUTUBE_DEPRIORITIZED_CLIENT_TTL
+                });
+                let names = entries.iter().map(|(c, _)| c.clone()).collect::<Vec<_>>();
+                if entries.is_empty() {
+                    map.remove(vid);
+                }
+                names
+            } else {
+                Vec::new()
+            }
+        };
+        if deprioritized.is_empty() {
+            return profiles;
+        }
+        let mut normal = Vec::with_capacity(profiles.len());
+        let mut demoted = Vec::new();
+        for profile in profiles {
+            if deprioritized
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(profile.client_name))
+            {
+                demoted.push(profile);
+            } else {
+                normal.push(profile);
+            }
+        }
+        normal.extend(demoted);
+        normal
     }
 
     /// Override the Innertube/Lounge base URL (primarily for deterministic loopback tests).
@@ -2842,22 +3318,35 @@ impl YouTubeService {
                 .and_then(|u| u.host_str().map(is_loopback_host))
                 .unwrap_or(false);
             let url = format!("{clean_base}/youtubei/v1/next?prettyPrint=false");
+            let visitor = self.current_visitor_data();
+            let mut client_obj = serde_json::json!({
+                "clientName": "WEB",
+                "clientVersion": YOUTUBE_WEB_CLIENT_VERSION,
+                "hl": "en",
+                "gl": "US"
+            });
+            if let Some(ref vd) = visitor
+                && let Some(map) = client_obj.as_object_mut()
+            {
+                map.insert("visitorData".to_string(), Value::from(vd.as_str()));
+            }
             let body = serde_json::json!({
-                "context": {
-                    "client": {
-                        "clientName": "WEB",
-                        "clientVersion": YOUTUBE_WEB_CLIENT_VERSION,
-                        "hl": "en",
-                        "gl": "US"
-                    }
-                },
+                "context": { "client": client_obj },
                 "videoId": vid
             });
+            let mut headers = vec![
+                ("X-YouTube-Client-Name", YOUTUBE_WEB_CLIENT_ID),
+                ("X-YouTube-Client-Version", YOUTUBE_WEB_CLIENT_VERSION),
+            ];
+            if let Some(ref vd) = visitor {
+                headers.push(("X-Goog-Visitor-Id", vd.as_str()));
+            }
             if let Ok(resp) = post_json_with_safe_redirects(
                 &self.http,
                 &url,
                 &body,
                 "Mozilla/5.0",
+                &headers,
                 allow_loopback,
                 "youtube innertube next",
             )
@@ -2866,6 +3355,10 @@ impl YouTubeService {
                 && let Ok(val) =
                     read_bounded_json(resp, MAX_INNERTUBE_JSON_BYTES, "youtube innertube next").await
             {
+                self.record_visitor_data_if_needed(
+                    val.pointer("/responseContext/visitorData")
+                        .and_then(Value::as_str),
+                );
                 let mut seen = excluded.clone();
                 let mut out = Vec::with_capacity(10);
                 collect_innertube_videos_depth(&val, 10, 0, &mut seen, &mut out);
@@ -2885,9 +3378,30 @@ impl YouTubeService {
             .collect()
     }
 
+    /// Clean-room unauthenticated `WEB_REMIX` studio track search (with bounded album browse
+    /// enrichment) for canonical studio music tracks with clean titles, artists, and durations.
+    pub async fn fetch_web_remix_studio_tracks(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<crate::music::MusicTrack>, String> {
+        let visitor = self.current_visitor_data();
+        let (tracks, fresh_visitor) = query_web_remix_studio_tracks(
+            &self.http,
+            &self.innertube_base_url,
+            visitor.as_deref(),
+            query,
+            limit,
+        )
+        .await?;
+        self.record_visitor_data_if_needed(fresh_visitor.as_deref());
+        Ok(tracks)
+    }
+
     /// Resolve direct CDN streams (`video_url`, `audio_url`, `muxed_url`) for `video_id`
-    /// via Innertube `/youtubei/v1/player` (`ANDROID` -> `ANDROID_VR` -> `IOS`), probing candidate
-    /// URLs for 200/206 before accepting, with sandboxed `yt-dlp` fallback and 600 s caching.
+    /// via Innertube `/youtubei/v1/player` (`VISIONOS` -> `IOS_PRODUCER` -> `ANDROID_KIDS`),
+    /// parallel-probing candidate URLs for 200/206 before accepting, with single-flight
+    /// coalescing, `BOT_WALL` exponential backoff, sandboxed `yt-dlp` fallback, and 600 s caching.
     pub async fn resolve_media_streams(
         &self,
         video_id: &str,
@@ -2895,6 +3409,29 @@ impl YouTubeService {
         let clean_base = self.innertube_base_url.trim_end_matches('/');
         let ytdlp_bin = (clean_base == DEFAULT_YOUTUBE_INNERTUBE_BASE_URL).then_some("yt-dlp");
         self.resolve_media_streams_inner(video_id, ytdlp_bin, None).await
+    }
+
+    fn cached_streams_if_fresh(&self, vid: &str) -> Option<ResolvedYouTubeStreams> {
+        let mut cache = self.stream_cache.lock().unwrap();
+        if cache.len() > 64 {
+            cache.retain(|_, (ts, _)| ts.elapsed() < YOUTUBE_STREAM_CACHE_TTL);
+        }
+        cache
+            .get(vid)
+            .filter(|(cached_at, _)| cached_at.elapsed() < YOUTUBE_STREAM_CACHE_TTL)
+            .map(|(_, streams)| streams.clone())
+    }
+
+    fn emit_stream_resolve_telemetry(streams: &ResolvedYouTubeStreams, cache_hit: bool) {
+        tracing::info!(
+            event = "yt_stream_resolve",
+            client = streams.client_name.as_deref().unwrap_or("unknown"),
+            has_audio = streams.audio_url.is_some(),
+            has_video = streams.video_url.is_some(),
+            loudness_gain_milli = streams.loudness_gain_milli,
+            cache_hit = cache_hit,
+            "resolved youtube streams"
+        );
     }
 
     async fn resolve_media_streams_inner(
@@ -2908,16 +3445,52 @@ impl YouTubeService {
             return Err(format!("invalid YouTube video_id '{vid}'"));
         }
 
-        {
-            let mut cache = self.stream_cache.lock().unwrap();
-            if cache.len() > 64 {
-                cache.retain(|_, (ts, _)| ts.elapsed() < YOUTUBE_STREAM_CACHE_TTL);
+        if let Some(streams) = self.cached_streams_if_fresh(vid) {
+            Self::emit_stream_resolve_telemetry(&streams, true);
+            return Ok(streams);
+        }
+
+        struct InFlightSlot<'a> {
+            map: &'a Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+            vid: String,
+            lock: Arc<tokio::sync::Mutex<()>>,
+        }
+        impl Drop for InFlightSlot<'_> {
+            fn drop(&mut self) {
+                let mut map = self.map.lock().unwrap();
+                if let Some(existing) = map.get(&self.vid)
+                    && Arc::ptr_eq(existing, &self.lock)
+                    && Arc::strong_count(existing) == 2
+                {
+                    map.remove(&self.vid);
+                }
             }
-            if let Some((cached_at, streams)) = cache.get(vid)
-                && cached_at.elapsed() < YOUTUBE_STREAM_CACHE_TTL
-            {
-                return Ok(streams.clone());
+        }
+
+        let flight_lock = {
+            let mut map = self.in_flight_resolves.lock().unwrap();
+            if map.len() > 64 {
+                map.retain(|_, lock| Arc::strong_count(lock) > 1);
             }
+            Arc::clone(
+                map.entry(vid.to_string())
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            )
+        };
+        let slot = InFlightSlot {
+            map: &self.in_flight_resolves,
+            vid: vid.to_string(),
+            lock: flight_lock,
+        };
+        let _flight_guard = slot.lock.lock().await;
+
+        if let Some(streams) = self.cached_streams_if_fresh(vid) {
+            Self::emit_stream_resolve_telemetry(&streams, true);
+            return Ok(streams);
+        }
+
+        if self.is_bot_wall_active() {
+            return Err("YouTube bot-wall backoff active; retry later".into());
         }
 
         let clean_base = self.innertube_base_url.trim_end_matches('/');
@@ -2937,9 +3510,11 @@ impl YouTubeService {
                         .unwrap_or(false))
         };
 
+        let profiles = self.ordered_player_profiles_for_video(vid);
         let mut errors = Vec::new();
         let mut fallback_muxed: Option<ResolvedYouTubeStreams> = None;
-        for profile in INNERTUBE_PLAYER_PROFILES {
+        let mut saw_bot_wall = false;
+        for profile in &profiles {
             match self
                 .fetch_innertube_player_streams(&url, vid, profile, allow_loopback, policy)
                 .await
@@ -2952,46 +3527,33 @@ impl YouTubeService {
                     if has_split {
                         let v_url = streams.video_url.as_deref().unwrap_or("");
                         let a_url = streams.audio_url.as_deref().unwrap_or("");
-                        let mut split_err: Option<String> = None;
-                        if should_probe_url(v_url)
-                            && let Err(pe) = probe_stream_url(
-                                &self.http,
-                                v_url,
-                                streams.user_agent.as_deref(),
-                                policy,
-                            )
-                            .await
-                        {
-                            split_err = Some(pe);
-                        }
-                        if split_err.is_none()
-                            && should_probe_url(a_url)
-                            && let Err(pe) = probe_stream_url(
-                                &self.http,
-                                a_url,
-                                streams.user_agent.as_deref(),
-                                policy,
-                            )
-                            .await
-                        {
-                            split_err = Some(pe);
-                        }
+                        let ua = streams.user_agent.as_deref();
+                        let (v_res, a_res) = tokio::join!(
+                            async {
+                                if should_probe_url(v_url) {
+                                    probe_stream_url(&self.http, v_url, ua, policy).await
+                                } else {
+                                    validate_ssrf_url_with_dns(v_url, policy).await.map(|_| ())
+                                }
+                            },
+                            async {
+                                if should_probe_url(a_url) {
+                                    probe_stream_url(&self.http, a_url, ua, policy).await
+                                } else {
+                                    validate_ssrf_url_with_dns(a_url, policy).await.map(|_| ())
+                                }
+                            }
+                        );
+                        let split_err = v_res.err().or_else(|| a_res.err());
                         if let Some(pe) = split_err {
                             errors.push(format!("{}: {pe}", profile.client_name));
                             if fallback_muxed.is_none()
                                 && let Some(mux) = streams.muxed_url.as_deref()
                             {
                                 let mux_ok = if should_probe_url(mux) {
-                                    probe_stream_url(
-                                        &self.http,
-                                        mux,
-                                        streams.user_agent.as_deref(),
-                                        policy,
-                                    )
-                                    .await
-                                    .is_ok()
+                                    probe_stream_url(&self.http, mux, ua, policy).await.is_ok()
                                 } else {
-                                    true
+                                    validate_ssrf_url_with_dns(mux, policy).await.is_ok()
                                 };
                                 if mux_ok {
                                     fallback_muxed = Some(ResolvedYouTubeStreams {
@@ -3003,21 +3565,26 @@ impl YouTubeService {
                             }
                             continue;
                         }
+                        self.reset_bot_wall();
                         self.stream_cache
                             .lock()
                             .unwrap()
                             .insert(vid.to_string(), (Instant::now(), streams.clone()));
+                        Self::emit_stream_resolve_telemetry(&streams, false);
                         return Ok(streams);
                     } else if let Some(mux) = streams.muxed_url.as_deref() {
-                        if should_probe_url(mux)
-                            && let Err(pe) = probe_stream_url(
+                        let mux_res = if should_probe_url(mux) {
+                            probe_stream_url(
                                 &self.http,
                                 mux,
                                 streams.user_agent.as_deref(),
                                 policy,
                             )
                             .await
-                        {
+                        } else {
+                            validate_ssrf_url_with_dns(mux, policy).await.map(|_| ())
+                        };
+                        if let Err(pe) = mux_res {
                             errors.push(format!("{}: {pe}", profile.client_name));
                             continue;
                         }
@@ -3034,15 +3601,22 @@ impl YouTubeService {
                     "{}: playability OK but no direct MP4/AAC stream URLs",
                     profile.client_name
                 )),
-                Err(e) => errors.push(format!("{}: {e}", profile.client_name)),
+                Err(e) => {
+                    if e.is_bot_wall() {
+                        saw_bot_wall = true;
+                    }
+                    errors.push(format!("{}: {}", profile.client_name, e.message()));
+                }
             }
         }
 
         if let Some(streams) = fallback_muxed {
+            self.reset_bot_wall();
             self.stream_cache
                 .lock()
                 .unwrap()
                 .insert(vid.to_string(), (Instant::now(), streams.clone()));
+            Self::emit_stream_resolve_telemetry(&streams, false);
             return Ok(streams);
         }
 
@@ -3052,15 +3626,21 @@ impl YouTubeService {
                     if (streams.video_url.is_some() && streams.audio_url.is_some())
                         || streams.muxed_url.is_some() =>
                 {
+                    self.reset_bot_wall();
                     self.stream_cache
                         .lock()
                         .unwrap()
                         .insert(vid.to_string(), (Instant::now(), streams.clone()));
+                    Self::emit_stream_resolve_telemetry(&streams, false);
                     return Ok(streams);
                 }
                 Ok(_) => errors.push("yt-dlp: no usable stream URLs returned".to_string()),
                 Err(e) => errors.push(format!("yt-dlp: {e}")),
             }
+        }
+
+        if saw_bot_wall {
+            self.record_bot_wall_hit();
         }
 
         Err(format!(
@@ -3073,10 +3653,11 @@ impl YouTubeService {
         &self,
         player_url: &str,
         video_id: &str,
-        profile: &InnertubePlayerProfile,
+        profile: &EffectiveInnertubeProfile,
         allow_loopback: bool,
         policy: SsrfPolicy,
-    ) -> Result<ResolvedYouTubeStreams, String> {
+    ) -> Result<ResolvedYouTubeStreams, InnertubePlayerError> {
+        let visitor = self.current_visitor_data();
         let mut client_obj = serde_json::json!({
             "clientName": profile.client_name,
             "clientVersion": profile.client_version,
@@ -3092,27 +3673,51 @@ impl YouTubeService {
         {
             map.insert("androidSdkVersion".to_string(), Value::from(sdk));
         }
+        if let Some(ref vd) = visitor
+            && let Some(map) = client_obj.as_object_mut()
+        {
+            map.insert("visitorData".to_string(), Value::from(vd.as_str()));
+        }
         let body = serde_json::json!({
             "context": { "client": client_obj },
             "videoId": video_id,
             "contentCheckOk": true,
             "racyCheckOk": true
         });
+        let mut headers = vec![
+            ("X-YouTube-Client-Name", profile.client_id),
+            ("X-YouTube-Client-Version", profile.client_version.as_str()),
+        ];
+        if let Some(ref vd) = visitor {
+            headers.push(("X-Goog-Visitor-Id", vd.as_str()));
+        }
         let resp = post_json_with_safe_redirects(
             &self.http,
             player_url,
             &body,
-            profile.user_agent,
+            &profile.user_agent,
+            &headers,
             allow_loopback,
             "youtube innertube player",
         )
-        .await?;
+        .await
+        .map_err(InnertubePlayerError::Other)?;
+        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err(InnertubePlayerError::BotWall("HTTP 429 Too Many Requests".into()));
+        }
         if !resp.status().is_success() {
-            return Err(format!("HTTP {}", resp.status()));
+            return Err(InnertubePlayerError::Other(format!("HTTP {}", resp.status())));
         }
         let payload =
-            read_bounded_json(resp, MAX_INNERTUBE_JSON_BYTES, "youtube innertube player").await?;
-        parse_innertube_player_streams(&payload, profile.user_agent, policy)
+            read_bounded_json(resp, MAX_INNERTUBE_JSON_BYTES, "youtube innertube player")
+                .await
+                .map_err(InnertubePlayerError::Other)?;
+        self.record_visitor_data_if_needed(
+            payload
+                .pointer("/responseContext/visitorData")
+                .and_then(Value::as_str),
+        );
+        parse_innertube_player_streams(&payload, profile.client_name, &profile.user_agent, policy)
     }
 
     /// Control active YouTube playback (`pause`, `resume`, `seek`, `seek_delta`, `browse`, `stop`,
@@ -3731,31 +4336,133 @@ impl crate::music::YouTubeAudioStreamResolver for YouTubeService {
     ) -> Result<crate::music::ResolvedAudioStream, String> {
         let streams = self.resolve_media_streams(video_id).await?;
         let audio_url = streams
-            .muxed_url
-            .or(streams.audio_url)
+            .audio_url
+            .or(streams.muxed_url)
             .ok_or_else(|| format!("no audio stream resolved for YouTube video '{video_id}'"))?;
         Ok(crate::music::ResolvedAudioStream {
             audio_url,
             mime: None,
             duration_secs: streams.duration_secs,
+            user_agent: streams.user_agent,
+            loudness_gain_milli: streams.loudness_gain_milli,
         })
+    }
+
+    async fn resolve_radio_mix(
+        &self,
+        video_id: &str,
+        limit: usize,
+    ) -> Result<Vec<crate::music::MusicTrack>, String> {
+        let vid = video_id.trim();
+        if !is_valid_youtube_video_id(vid) {
+            return Err(format!("invalid YouTube video_id '{vid}'"));
+        }
+        if limit == 0 || self.is_bot_wall_active() {
+            return Ok(Vec::new());
+        }
+        let limit = limit.clamp(1, 25);
+        let base = web_remix_base_url(&self.innertube_base_url);
+        let allow_loopback = reqwest::Url::parse(&base)
+            .ok()
+            .and_then(|u| u.host_str().map(is_loopback_host))
+            .unwrap_or(false);
+        let url = format!("{base}/youtubei/v1/next?prettyPrint=false");
+        let visitor = self.current_visitor_data();
+        let mut client_obj = serde_json::json!({
+            "clientName": "WEB_REMIX",
+            "clientVersion": YOUTUBE_WEB_REMIX_CLIENT_VERSION,
+            "hl": "en",
+            "gl": "US"
+        });
+        if let Some(ref vd) = visitor
+            && let Some(map) = client_obj.as_object_mut()
+        {
+            map.insert("visitorData".to_string(), Value::from(vd.as_str()));
+        }
+        let body = serde_json::json!({
+            "context": { "client": client_obj },
+            "videoId": vid,
+            "playlistId": format!("RDAMVM{vid}"),
+            "isAudioOnly": true,
+            "tunerSettingValue": "AUTOMIX_SETTING_NORMAL",
+            "enablePersistentPlaylistPanel": true
+        });
+        let mut headers = vec![
+            ("X-YouTube-Client-Name", YOUTUBE_WEB_REMIX_CLIENT_ID),
+            ("X-YouTube-Client-Version", YOUTUBE_WEB_REMIX_CLIENT_VERSION),
+            ("Origin", DEFAULT_YOUTUBE_MUSIC_INNERTUBE_BASE_URL),
+            ("Referer", "https://music.youtube.com/"),
+        ];
+        if let Some(ref vd) = visitor {
+            headers.push(("X-Goog-Visitor-Id", vd.as_str()));
+        }
+        let resp = tokio::time::timeout(
+            YOUTUBE_WEB_REMIX_TIMEOUT,
+            post_json_with_safe_redirects(
+                &self.http,
+                &url,
+                &body,
+                "Mozilla/5.0",
+                &headers,
+                allow_loopback,
+                "youtube rdamvm radio next",
+            ),
+        )
+        .await
+        .map_err(|_| "youtube radio mix timed out".to_string())??;
+        if !resp.status().is_success() {
+            return Err(format!("youtube radio mix HTTP {}", resp.status()));
+        }
+        let val = tokio::time::timeout(
+            YOUTUBE_WEB_REMIX_TIMEOUT,
+            read_bounded_json(resp, MAX_INNERTUBE_JSON_BYTES, "youtube rdamvm radio next"),
+        )
+        .await
+        .map_err(|_| "youtube radio mix decode timed out".to_string())??;
+        self.record_visitor_data_if_needed(
+            val.pointer("/responseContext/visitorData")
+                .and_then(Value::as_str),
+        );
+        let mut seen = HashSet::new();
+        seen.insert(vid.to_string());
+        let mut out = Vec::with_capacity(limit);
+        collect_rdamvm_radio_tracks_depth(&val, limit, 0, &mut seen, &mut out);
+        tracing::info!(
+            event = "yt_radio_mix",
+            track_count = out.len() as u64,
+            "resolved youtube radio mix"
+        );
+        Ok(out)
     }
 }
 
-struct InnertubePlayerProfile {
-    client_name: &'static str,
-    client_version: &'static str,
-    device_make: &'static str,
-    device_model: &'static str,
-    os_name: &'static str,
-    os_version: &'static str,
-    android_sdk_version: Option<u32>,
-    user_agent: &'static str,
+pub(crate) struct InnertubePlayerProfile {
+    pub(crate) client_name: &'static str,
+    pub(crate) client_id: &'static str,
+    pub(crate) client_version: &'static str,
+    pub(crate) device_make: &'static str,
+    pub(crate) device_model: &'static str,
+    pub(crate) os_name: &'static str,
+    pub(crate) os_version: &'static str,
+    pub(crate) android_sdk_version: Option<u32>,
+    pub(crate) user_agent: &'static str,
 }
 
 const INNERTUBE_PLAYER_PROFILES: &[InnertubePlayerProfile] = &[
     InnertubePlayerProfile {
+        client_name: "VISIONOS",
+        client_id: "101",
+        client_version: YOUTUBE_VISIONOS_CLIENT_VERSION,
+        device_make: "Apple",
+        device_model: "RealityDevice17,1",
+        os_name: "visionOS",
+        os_version: "26.5.23O471",
+        android_sdk_version: None,
+        user_agent: YOUTUBE_VISIONOS_UA,
+    },
+    InnertubePlayerProfile {
         client_name: "IOS_PRODUCER",
+        client_id: "92",
         client_version: YOUTUBE_IOS_PRODUCER_CLIENT_VERSION,
         device_make: "Apple",
         device_model: "iPhone16,2",
@@ -3765,42 +4472,76 @@ const INNERTUBE_PLAYER_PROFILES: &[InnertubePlayerProfile] = &[
         user_agent: YOUTUBE_IOS_PRODUCER_UA,
     },
     InnertubePlayerProfile {
-        client_name: "ANDROID",
-        client_version: YOUTUBE_ANDROID_CLIENT_VERSION,
+        client_name: "ANDROID_KIDS",
+        client_id: "18",
+        client_version: YOUTUBE_ANDROID_KIDS_CLIENT_VERSION,
         device_make: "Google",
         device_model: "Pixel 8",
         os_name: "Android",
         os_version: "14",
         android_sdk_version: Some(34),
-        user_agent: YOUTUBE_ANDROID_UA,
-    },
-    InnertubePlayerProfile {
-        client_name: "ANDROID_VR",
-        client_version: YOUTUBE_ANDROID_VR_CLIENT_VERSION,
-        device_make: "Oculus",
-        device_model: "Quest 3",
-        os_name: "Android",
-        os_version: "12L",
-        android_sdk_version: Some(32),
-        user_agent: YOUTUBE_ANDROID_VR_UA,
-    },
-    InnertubePlayerProfile {
-        client_name: "IOS",
-        client_version: YOUTUBE_IOS_CLIENT_VERSION,
-        device_make: "Apple",
-        device_model: "iPhone16,2",
-        os_name: "iPhone",
-        os_version: "18.3.2.22D82",
-        android_sdk_version: None,
-        user_agent: YOUTUBE_IOS_UA,
+        user_agent: YOUTUBE_ANDROID_KIDS_UA,
     },
 ];
 
+/// Caption-only InnerTube profile retained strictly for subtitle fallback when primary
+/// streaming profiles omit `captionTracks`. Never included in `INNERTUBE_PLAYER_PROFILES`.
+#[allow(dead_code)]
+pub(crate) const ANDROID_VR_CAPTION_PROFILE: InnertubePlayerProfile = InnertubePlayerProfile {
+    client_name: "ANDROID_VR",
+    client_id: "28",
+    client_version: YOUTUBE_ANDROID_VR_CLIENT_VERSION,
+    device_make: "Oculus",
+    device_model: "Quest 3",
+    os_name: "Android",
+    os_version: "12L",
+    android_sdk_version: Some(32),
+    user_agent: YOUTUBE_ANDROID_VR_UA,
+};
+
+#[derive(Debug)]
+enum InnertubePlayerError {
+    BotWall(String),
+    Other(String),
+}
+
+impl InnertubePlayerError {
+    fn message(&self) -> &str {
+        match self {
+            Self::BotWall(msg) | Self::Other(msg) => msg.as_str(),
+        }
+    }
+
+    fn is_bot_wall(&self) -> bool {
+        matches!(self, Self::BotWall(_))
+    }
+}
+
+fn is_bot_wall_playability(status: &str, reason: &str) -> bool {
+    let st = status.trim().to_ascii_uppercase();
+    let rs = reason.trim().to_ascii_lowercase();
+    rs.contains("not a bot")
+        || rs.contains("unusual traffic")
+        || rs.contains("automated")
+        || (st == "LOGIN_REQUIRED" && rs.contains("confirm"))
+}
+
+pub(crate) fn compute_loudness_gain_milli(loudness_db: Option<f64>) -> u16 {
+    match loudness_db {
+        Some(db) if db.is_finite() && db > 0.0 => {
+            let linear = 10_f64.powf(-(db.min(20.0)) / 20.0);
+            ((linear * 1000.0).round() as u16).clamp(100, DEFAULT_UNITY_LOUDNESS_GAIN_MILLI)
+        }
+        _ => DEFAULT_UNITY_LOUDNESS_GAIN_MILLI,
+    }
+}
+
 fn parse_innertube_player_streams(
     val: &Value,
+    client_name: &str,
     user_agent: &str,
     policy: SsrfPolicy,
-) -> Result<ResolvedYouTubeStreams, String> {
+) -> Result<ResolvedYouTubeStreams, InnertubePlayerError> {
     let status = val
         .pointer("/playabilityStatus/status")
         .and_then(Value::as_str)
@@ -3810,7 +4551,11 @@ fn parse_innertube_player_streams(
             .pointer("/playabilityStatus/reason")
             .and_then(Value::as_str)
             .unwrap_or(status);
-        return Err(format!("playabilityStatus={status} ({reason})"));
+        let msg = format!("playabilityStatus={status} ({reason})");
+        if is_bot_wall_playability(status, reason) {
+            return Err(InnertubePlayerError::BotWall(msg));
+        }
+        return Err(InnertubePlayerError::Other(msg));
     }
 
     let title = val
@@ -3824,9 +4569,21 @@ fn parse_innertube_player_streams(
             v.as_u64()
                 .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
         });
+    let parse_f64 = |v: &Value| {
+        v.as_f64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+    };
+    let loudness_db = val
+        .pointer("/playerConfig/audioConfig/perceptualLoudnessDb")
+        .and_then(parse_f64)
+        .or_else(|| {
+            val.pointer("/playerConfig/audioConfig/loudnessDb")
+                .and_then(parse_f64)
+        });
+    let loudness_gain_milli = compute_loudness_gain_milli(loudness_db);
 
     let mut best_video: Option<(i32, u64, String)> = None;
-    let mut best_audio: Option<(i32, u64, String)> = None;
+    let mut best_audio: Option<((u8, u8, i32), u64, String)> = None;
     if let Some(adaptive) = val
         .pointer("/streamingData/adaptiveFormats")
         .and_then(Value::as_array)
@@ -3863,13 +4620,45 @@ fn parse_innertube_player_streams(
                     best_video = Some((tier_score, bitrate, raw_url.to_string()));
                 }
             } else if mime.starts_with("audio/") {
+                let xtags = fmt
+                    .get("xtags")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let is_drc = fmt.get("isDrc").and_then(Value::as_bool).unwrap_or(false)
+                    || xtags.contains("drc=1");
+                let audio_track = fmt.get("audioTrack");
+                let is_default = audio_track
+                    .and_then(|t| t.get("audioIsDefault"))
+                    .and_then(Value::as_bool);
+                let display_name = audio_track
+                    .and_then(|t| t.get("displayName"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let is_dubbed = display_name.contains("dubbed")
+                    || xtags.contains("acont=dubbed")
+                    || xtags.contains("dubbed");
+                let is_original = !is_dubbed
+                    && (display_name.contains("original") || xtags.contains("acont=original"));
+                let track_rank: u8 = if is_dubbed {
+                    0
+                } else if is_original {
+                    3
+                } else if audio_track.is_none() || is_default == Some(true) {
+                    2
+                } else {
+                    1
+                };
+                let non_drc_rank: u8 = if is_drc { 0 } else { 1 };
                 let is_aac = mime.contains("audio/mp4") || mime.contains("mp4a");
-                let tier_score = if is_aac { 20_000 } else { 10_000 };
+                let codec_score = if is_aac { 20_000 } else { 10_000 };
+                let score = (track_rank, non_drc_rank, codec_score);
                 if best_audio
                     .as_ref()
-                    .is_none_or(|(s, br, _)| (tier_score, bitrate) > (*s, *br))
+                    .is_none_or(|(s, br, _)| (score, bitrate) > (*s, *br))
                 {
-                    best_audio = Some((tier_score, bitrate, raw_url.to_string()));
+                    best_audio = Some((score, bitrate, raw_url.to_string()));
                 }
             }
         }
@@ -3924,7 +4713,900 @@ fn parse_innertube_player_streams(
         duration_secs,
         title,
         user_agent: Some(user_agent.to_string()),
+        client_name: Some(client_name.to_string()),
+        loudness_gain_milli,
     })
+}
+
+fn web_remix_base_url(innertube_base_url: &str) -> String {
+    let clean = innertube_base_url.trim().trim_end_matches('/');
+    if clean.is_empty() || clean == DEFAULT_YOUTUBE_INNERTUBE_BASE_URL {
+        DEFAULT_YOUTUBE_MUSIC_INNERTUBE_BASE_URL.to_string()
+    } else {
+        clean.to_string()
+    }
+}
+
+fn is_valid_browse_id(raw: &str) -> bool {
+    let s = raw.trim();
+    !s.is_empty()
+        && s.len() <= 96
+        && !has_forbidden_control_chars(s)
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn extract_browse_page_type(run: &Value) -> Option<&str> {
+    run.pointer(
+        "/navigationEndpoint/browseEndpoint/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType",
+    )
+    .and_then(Value::as_str)
+}
+
+fn extract_browse_id(obj: &Value) -> Option<&str> {
+    obj.pointer("/navigationEndpoint/browseEndpoint/browseId")
+        .and_then(Value::as_str)
+        .filter(|id| is_valid_browse_id(id))
+}
+
+fn is_music_subtitle_noise(seg: &str) -> bool {
+    let lower = seg.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "" | "•" | "·" | "|" | "song" | "video" | "album" | "single" | "ep" | "artist"
+    ) || lower.ends_with(" plays")
+        || lower.ends_with(" views")
+        || lower.ends_with(" subscribers")
+        || lower.ends_with(" monthly audience")
+        || (lower.len() == 4 && lower.bytes().all(|b| b.is_ascii_digit()))
+}
+
+struct ParsedWebRemixSubtitle {
+    artist: Option<String>,
+    album: Option<String>,
+    duration_secs: Option<u64>,
+    album_browse_id: Option<String>,
+    is_song_label: bool,
+}
+
+fn parse_web_remix_subtitle(val: Option<&Value>) -> ParsedWebRemixSubtitle {
+    let mut out = ParsedWebRemixSubtitle {
+        artist: None,
+        album: None,
+        duration_secs: None,
+        album_browse_id: None,
+        is_song_label: false,
+    };
+    let Some(val) = val else {
+        return out;
+    };
+    let mut fallback_segments: Vec<String> = Vec::new();
+    if let Some(runs) = val.get("runs").and_then(Value::as_array) {
+        for run in runs {
+            let text = run.get("text").and_then(Value::as_str).unwrap_or("").trim();
+            if text.is_empty() || text == "•" || text == "·" || text == "|" {
+                continue;
+            }
+            if text.eq_ignore_ascii_case("song") {
+                out.is_song_label = true;
+                continue;
+            }
+            if let Some(secs) = parse_duration_hms_or_ms(text) {
+                out.duration_secs = Some(secs);
+                continue;
+            }
+            match extract_browse_page_type(run) {
+                Some("MUSIC_PAGE_TYPE_ARTIST") | Some("MUSIC_PAGE_TYPE_USER_CHANNEL") => {
+                    let clean = sanitize_text(text, 96);
+                    if !clean.is_empty() && out.artist.is_none() {
+                        out.artist = Some(clean);
+                    }
+                    continue;
+                }
+                Some("MUSIC_PAGE_TYPE_ALBUM") => {
+                    let clean = sanitize_text(text, 128);
+                    if !clean.is_empty() && out.album.is_none() {
+                        out.album = Some(clean);
+                    }
+                    if out.album_browse_id.is_none() {
+                        out.album_browse_id = extract_browse_id(run).map(ToString::to_string);
+                    }
+                    continue;
+                }
+                _ => {
+                    if out.album_browse_id.is_none()
+                        && let Some(bid) = extract_browse_id(run)
+                        && bid.starts_with("MPREb_")
+                    {
+                        out.album_browse_id = Some(bid.to_string());
+                    }
+                }
+            }
+            if !is_music_subtitle_noise(text) {
+                fallback_segments.push(text.to_string());
+            }
+        }
+    } else {
+        let joined = extract_innertube_text(Some(val));
+        for part in joined.split(['•', '·', '|']) {
+            let text = part.trim();
+            if text.is_empty() {
+                continue;
+            }
+            if text.eq_ignore_ascii_case("song") {
+                out.is_song_label = true;
+                continue;
+            }
+            if let Some(secs) = parse_duration_hms_or_ms(text) {
+                out.duration_secs = Some(secs);
+                continue;
+            }
+            if !is_music_subtitle_noise(text) {
+                fallback_segments.push(text.to_string());
+            }
+        }
+    }
+    for seg in fallback_segments {
+        if out.artist.is_none() {
+            let clean = sanitize_text(&seg, 96);
+            if !clean.is_empty() {
+                out.artist = Some(clean);
+            }
+        } else if out.album.is_none() {
+            let clean = sanitize_text(&seg, 128);
+            if !clean.is_empty() {
+                out.album = Some(clean);
+            }
+        }
+    }
+    out
+}
+
+fn pick_music_renderer_thumbnail(obj: &Value) -> Option<String> {
+    let thumbs = obj
+        .pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
+        .or_else(|| obj.pointer("/thumbnail/croppedSquareThumbnailRenderer/thumbnail/thumbnails"))
+        .or_else(|| obj.pointer("/thumbnail/thumbnails"))
+        .and_then(Value::as_array)?;
+    pick_innertube_thumbnail_from_array(thumbs)
+}
+
+fn extract_watch_endpoint_video_and_type(obj: &Value) -> Option<(String, Option<String>)> {
+    let watch = obj
+        .pointer("/overlay/musicItemThumbnailOverlayRenderer/content/musicPlayButtonRenderer/playNavigationEndpoint/watchEndpoint")
+        .or_else(|| obj.pointer("/onTap/watchEndpoint"))
+        .or_else(|| obj.pointer("/navigationEndpoint/watchEndpoint"));
+    if let Some(w) = watch
+        && let Some(vid) = w
+            .get("videoId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| is_valid_youtube_video_id(v))
+    {
+        let mv_type = w
+            .pointer("/watchEndpointMusicSupportedConfigs/watchEndpointMusicConfig/musicVideoType")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        return Some((vid.to_string(), mv_type));
+    }
+    if let Some(vid) = obj
+        .pointer("/playlistItemData/videoId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| is_valid_youtube_video_id(v))
+    {
+        return Some((vid.to_string(), None));
+    }
+    if let Some(runs) = obj
+        .pointer("/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/text/runs")
+        .or_else(|| obj.pointer("/title/runs"))
+        .and_then(Value::as_array)
+    {
+        for run in runs {
+            if let Some(w) = run.pointer("/navigationEndpoint/watchEndpoint")
+                && let Some(vid) = w
+                    .get("videoId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|v| is_valid_youtube_video_id(v))
+            {
+                let mv_type = w
+                    .pointer(
+                        "/watchEndpointMusicSupportedConfigs/watchEndpointMusicConfig/musicVideoType",
+                    )
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                return Some((vid.to_string(), mv_type));
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone)]
+struct WebRemixCandidate {
+    track: crate::music::MusicTrack,
+    is_atv: bool,
+    from_album_browse: bool,
+    order: usize,
+}
+
+#[derive(Debug, Clone)]
+struct WebRemixAlbumHint {
+    browse_id: String,
+    title: String,
+    artist: String,
+    from_song_link: bool,
+}
+
+fn parse_web_remix_list_item(
+    obj: &Value,
+    default_artist: Option<&str>,
+    default_album: Option<&str>,
+    default_cover: Option<&str>,
+    from_album_browse: bool,
+    order: usize,
+    album_hints: &mut Vec<WebRemixAlbumHint>,
+) -> Option<WebRemixCandidate> {
+    let title_val = obj.pointer("/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/text");
+    let title = sanitize_text(extract_innertube_text(title_val).trim(), 160);
+    if title.is_empty() {
+        return None;
+    }
+    let subtitle_val =
+        obj.pointer("/flexColumns/1/musicResponsiveListItemFlexColumnRenderer/text");
+    let parsed_sub = parse_web_remix_subtitle(subtitle_val);
+
+    // Album search row without a direct videoId: record as an album browse candidate.
+    let Some((video_id, mv_type)) = extract_watch_endpoint_video_and_type(obj) else {
+        if let Some(bid) = extract_browse_id(obj)
+            && (bid.starts_with("MPREb_")
+                || extract_browse_page_type(obj) == Some("MUSIC_PAGE_TYPE_ALBUM"))
+        {
+            album_hints.push(WebRemixAlbumHint {
+                browse_id: bid.to_string(),
+                title,
+                artist: parsed_sub.artist.unwrap_or_default(),
+                from_song_link: false,
+            });
+        }
+        return None;
+    };
+
+    let fixed_dur = obj
+        .pointer("/fixedColumns/0/musicResponsiveListItemFixedColumnRenderer/text")
+        .map(|v| extract_innertube_text(Some(v)))
+        .and_then(|s| parse_duration_hms_or_ms(&s));
+    let length_dur = obj
+        .get("lengthText")
+        .map(|v| extract_innertube_text(Some(v)))
+        .and_then(|s| parse_duration_hms_or_ms(&s));
+    let duration_secs = fixed_dur.or(parsed_sub.duration_secs).or(length_dur);
+
+    let artist = parsed_sub
+        .artist
+        .or_else(|| default_artist.map(|s| sanitize_text(s.trim(), 96)))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "YouTube Music".to_string());
+    let album = parsed_sub
+        .album
+        .or_else(|| default_album.map(|s| sanitize_text(s.trim(), 128)))
+        .filter(|s| !s.is_empty());
+    if let Some(ref bid) = parsed_sub.album_browse_id {
+        album_hints.push(WebRemixAlbumHint {
+            browse_id: bid.clone(),
+            title: album.clone().unwrap_or_else(|| title.clone()),
+            artist: artist.clone(),
+            from_song_link: true,
+        });
+    }
+    let cover_url = pick_music_renderer_thumbnail(obj)
+        .or_else(|| default_cover.map(ToString::to_string))
+        .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"));
+    let is_atv = from_album_browse
+        || mv_type.as_deref() == Some("MUSIC_VIDEO_TYPE_ATV")
+        || parsed_sub.is_song_label;
+
+    Some(WebRemixCandidate {
+        track: crate::music::MusicTrack {
+            track_id: video_id.clone(),
+            provider_id: "youtube_music".into(),
+            provider_kind: crate::music::MusicProviderKind::YouTubeMusic,
+            title,
+            artist,
+            album,
+            duration_ms: duration_secs
+                .filter(|&s| s > 0)
+                .map(|s| s.saturating_mul(1000)),
+            cover_url: Some(cover_url),
+            play_uri: format!("https://music.youtube.com/watch?v={video_id}"),
+        },
+        is_atv,
+        from_album_browse,
+        order,
+    })
+}
+
+fn parse_web_remix_card_shelf(
+    obj: &Value,
+    order: usize,
+    album_hints: &mut Vec<WebRemixAlbumHint>,
+) -> Option<WebRemixCandidate> {
+    let title = sanitize_text(extract_innertube_text(obj.get("title")).trim(), 160);
+    if title.is_empty() {
+        return None;
+    }
+    let parsed_sub = parse_web_remix_subtitle(obj.get("subtitle"));
+    let Some((video_id, mv_type)) = extract_watch_endpoint_video_and_type(obj) else {
+        if let Some(runs) = obj.pointer("/title/runs").and_then(Value::as_array) {
+            for run in runs {
+                if let Some(bid) = extract_browse_id(run)
+                    && (bid.starts_with("MPREb_")
+                        || extract_browse_page_type(run) == Some("MUSIC_PAGE_TYPE_ALBUM"))
+                {
+                    album_hints.push(WebRemixAlbumHint {
+                        browse_id: bid.to_string(),
+                        title: title.clone(),
+                        artist: parsed_sub.artist.clone().unwrap_or_default(),
+                        from_song_link: false,
+                    });
+                }
+            }
+        }
+        return None;
+    };
+    let artist = parsed_sub
+        .artist
+        .unwrap_or_else(|| "YouTube Music".to_string());
+    if let Some(ref bid) = parsed_sub.album_browse_id {
+        album_hints.push(WebRemixAlbumHint {
+            browse_id: bid.clone(),
+            title: parsed_sub.album.clone().unwrap_or_else(|| title.clone()),
+            artist: artist.clone(),
+            from_song_link: true,
+        });
+    }
+    let cover_url = pick_music_renderer_thumbnail(obj)
+        .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"));
+    let is_atv =
+        mv_type.as_deref() == Some("MUSIC_VIDEO_TYPE_ATV") || parsed_sub.is_song_label;
+    Some(WebRemixCandidate {
+        track: crate::music::MusicTrack {
+            track_id: video_id.clone(),
+            provider_id: "youtube_music".into(),
+            provider_kind: crate::music::MusicProviderKind::YouTubeMusic,
+            title,
+            artist,
+            album: parsed_sub.album,
+            duration_ms: parsed_sub
+                .duration_secs
+                .filter(|&s| s > 0)
+                .map(|s| s.saturating_mul(1000)),
+            cover_url: Some(cover_url),
+            play_uri: format!("https://music.youtube.com/watch?v={video_id}"),
+        },
+        is_atv,
+        from_album_browse: false,
+        order,
+    })
+}
+
+fn collect_web_remix_search_candidates_depth(
+    val: &Value,
+    depth: usize,
+    candidates: &mut Vec<WebRemixCandidate>,
+    album_hints: &mut Vec<WebRemixAlbumHint>,
+) {
+    if depth >= MAX_INNERTUBE_JSON_DEPTH || candidates.len() >= 48 {
+        return;
+    }
+    match val {
+        Value::Object(map) => {
+            if let Some(card) = map.get("musicCardShelfRenderer") {
+                let order = candidates.len();
+                if let Some(c) = parse_web_remix_card_shelf(card, order, album_hints) {
+                    candidates.push(c);
+                }
+            }
+            if let Some(item) = map.get("musicResponsiveListItemRenderer") {
+                let order = candidates.len();
+                if let Some(c) = parse_web_remix_list_item(
+                    item,
+                    None,
+                    None,
+                    None,
+                    false,
+                    order,
+                    album_hints,
+                ) {
+                    candidates.push(c);
+                }
+                return;
+            }
+            for v in map.values() {
+                if candidates.len() >= 48 {
+                    break;
+                }
+                collect_web_remix_search_candidates_depth(v, depth + 1, candidates, album_hints);
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                if candidates.len() >= 48 {
+                    break;
+                }
+                collect_web_remix_search_candidates_depth(v, depth + 1, candidates, album_hints);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_web_remix_album_header(
+    val: &Value,
+    depth: usize,
+) -> Option<(String, Option<String>, Option<String>)> {
+    if depth >= MAX_INNERTUBE_JSON_DEPTH {
+        return None;
+    }
+    match val {
+        Value::Object(map) => {
+            if let Some(hdr) = map
+                .get("musicResponsiveHeaderRenderer")
+                .or_else(|| map.get("musicDetailHeaderRenderer"))
+            {
+                let album_title =
+                    sanitize_text(extract_innertube_text(hdr.get("title")).trim(), 128);
+                if !album_title.is_empty() {
+                    let artist = hdr
+                        .get("straplineTextOne")
+                        .and_then(|v| {
+                            let s = sanitize_text(extract_innertube_text(Some(v)).trim(), 96);
+                            (!s.is_empty()).then_some(s)
+                        })
+                        .or_else(|| parse_web_remix_subtitle(hdr.get("subtitle")).artist);
+                    let cover = pick_music_renderer_thumbnail(hdr);
+                    return Some((album_title, artist, cover));
+                }
+            }
+            for v in map.values() {
+                if let Some(found) = extract_web_remix_album_header(v, depth + 1) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                if let Some(found) = extract_web_remix_album_header(v, depth + 1) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn collect_web_remix_album_tracks_depth(
+    val: &Value,
+    depth: usize,
+    album_title: Option<&str>,
+    album_artist: Option<&str>,
+    album_cover: Option<&str>,
+    out: &mut Vec<WebRemixCandidate>,
+) {
+    if depth >= MAX_INNERTUBE_JSON_DEPTH || out.len() >= 32 {
+        return;
+    }
+    match val {
+        Value::Object(map) => {
+            if let Some(item) = map.get("musicResponsiveListItemRenderer") {
+                let mut ignored_hints = Vec::new();
+                let order = out.len();
+                if let Some(c) = parse_web_remix_list_item(
+                    item,
+                    album_artist,
+                    album_title,
+                    album_cover,
+                    true,
+                    order,
+                    &mut ignored_hints,
+                ) {
+                    out.push(c);
+                }
+                return;
+            }
+            for v in map.values() {
+                if out.len() >= 32 {
+                    break;
+                }
+                collect_web_remix_album_tracks_depth(
+                    v,
+                    depth + 1,
+                    album_title,
+                    album_artist,
+                    album_cover,
+                    out,
+                );
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                if out.len() >= 32 {
+                    break;
+                }
+                collect_web_remix_album_tracks_depth(
+                    v,
+                    depth + 1,
+                    album_title,
+                    album_artist,
+                    album_cover,
+                    out,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+fn tokenize_music_query(raw: &str) -> Vec<String> {
+    raw.split(|c: char| !c.is_alphanumeric())
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| s.len() >= 2)
+        .collect()
+}
+
+fn is_non_studio_variant_title(title_lower: &str, query_lower: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "karaoke",
+        "nightcore",
+        "8d audio",
+        "sped up",
+        "slowed",
+        "reaction",
+        "lyric video",
+        "official music video",
+        "official video",
+        "(live)",
+        "[live]",
+        "live at ",
+        "live from ",
+        "cover",
+    ];
+    MARKERS
+        .iter()
+        .any(|m| title_lower.contains(m) && !query_lower.contains(m))
+}
+
+fn score_web_remix_candidate(
+    cand: &WebRemixCandidate,
+    query_lower: &str,
+    query_tokens: &[String],
+) -> i32 {
+    let title_lower = cand.track.title.to_ascii_lowercase();
+    let artist_lower = cand.track.artist.to_ascii_lowercase();
+    let album_lower = cand
+        .track
+        .album
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let hay = format!("{title_lower} {artist_lower} {album_lower}");
+
+    let mut score: i32 = 0;
+    if cand.from_album_browse {
+        score += 500;
+    }
+    if cand.is_atv {
+        score += 400;
+    }
+    if cand.track.album.is_some() {
+        score += 150;
+    }
+    if cand.track.duration_ms.is_some() {
+        score += 20;
+    }
+    if is_non_studio_variant_title(&title_lower, query_lower) {
+        score -= 350;
+    }
+    let overlap = query_tokens
+        .iter()
+        .filter(|tok| hay.contains(tok.as_str()))
+        .count() as i32;
+    score += overlap * 120;
+    let title_overlap = query_tokens
+        .iter()
+        .filter(|tok| title_lower.contains(tok.as_str()))
+        .count() as i32;
+    score += title_overlap * 80;
+    if !query_lower.is_empty()
+        && (title_lower.contains(query_lower) || query_lower.contains(&title_lower))
+    {
+        score += 120;
+    }
+    score
+}
+
+pub(crate) async fn query_web_remix_studio_tracks(
+    client: &reqwest::Client,
+    innertube_base_url: &str,
+    visitor_data: Option<&str>,
+    query: &str,
+    limit: usize,
+) -> Result<(Vec<crate::music::MusicTrack>, Option<String>), String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Ok((Vec::new(), None));
+    }
+    let limit = limit.clamp(1, 20);
+    let base = web_remix_base_url(innertube_base_url);
+    if !base.starts_with("http://") && !base.starts_with("https://") {
+        return Err("YouTube WEB_REMIX base_url must start with http:// or https://".into());
+    }
+    let allow_loopback = reqwest::Url::parse(&base)
+        .ok()
+        .and_then(|u| u.host_str().map(is_loopback_host))
+        .unwrap_or(false);
+    let deadline = Instant::now() + YOUTUBE_WEB_REMIX_TIMEOUT;
+
+    let mut client_obj = serde_json::json!({
+        "clientName": "WEB_REMIX",
+        "clientVersion": YOUTUBE_WEB_REMIX_CLIENT_VERSION,
+        "hl": "en",
+        "gl": "US"
+    });
+    if let Some(vd) = visitor_data.filter(|v| is_valid_visitor_data(v))
+        && let Some(map) = client_obj.as_object_mut()
+    {
+        map.insert("visitorData".to_string(), Value::from(vd));
+    }
+    let context = serde_json::json!({ "client": client_obj });
+    let mut headers = vec![
+        ("X-YouTube-Client-Name", YOUTUBE_WEB_REMIX_CLIENT_ID),
+        ("X-YouTube-Client-Version", YOUTUBE_WEB_REMIX_CLIENT_VERSION),
+        ("Origin", DEFAULT_YOUTUBE_MUSIC_INNERTUBE_BASE_URL),
+        ("Referer", "https://music.youtube.com/"),
+    ];
+    if let Some(vd) = visitor_data.filter(|v| is_valid_visitor_data(v)) {
+        headers.push(("X-Goog-Visitor-Id", vd));
+    }
+
+    let search_url = format!("{base}/youtubei/v1/search?prettyPrint=false");
+    let search_body = serde_json::json!({
+        "context": context,
+        "query": q
+    });
+    let resp = tokio::time::timeout_at(
+        tokio::time::Instant::from_std(deadline),
+        post_json_with_safe_redirects(
+            client,
+            &search_url,
+            &search_body,
+            "Mozilla/5.0",
+            &headers,
+            allow_loopback,
+            "youtube web_remix search",
+        ),
+    )
+    .await
+    .map_err(|_| "youtube web_remix search timed out".to_string())??;
+    if !resp.status().is_success() {
+        return Err(format!("youtube web_remix search HTTP {}", resp.status()));
+    }
+    let val = tokio::time::timeout_at(
+        tokio::time::Instant::from_std(deadline),
+        read_bounded_json(resp, MAX_INNERTUBE_JSON_BYTES, "youtube web_remix search"),
+    )
+    .await
+    .map_err(|_| "youtube web_remix search decode timed out".to_string())??;
+    let extracted_visitor = val
+        .pointer("/responseContext/visitorData")
+        .and_then(Value::as_str)
+        .filter(|v| is_valid_visitor_data(v))
+        .map(ToString::to_string);
+
+    let mut candidates = Vec::new();
+    let mut album_hints = Vec::new();
+    collect_web_remix_search_candidates_depth(&val, 0, &mut candidates, &mut album_hints);
+    if candidates.is_empty() && album_hints.is_empty() {
+        return Ok((Vec::new(), extracted_visitor));
+    }
+
+    let query_lower = q.to_ascii_lowercase();
+    let query_tokens = tokenize_music_query(q);
+
+    // Choose the best matching album browseId for bounded canonical studio track enrichment.
+    let best_album_id = album_hints
+        .iter()
+        .filter_map(|hint| {
+            let hay = format!(
+                "{} {}",
+                hint.title.to_ascii_lowercase(),
+                hint.artist.to_ascii_lowercase()
+            );
+            let overlap = query_tokens
+                .iter()
+                .filter(|tok| hay.contains(tok.as_str()))
+                .count() as i32;
+            let score = overlap * 100 + if hint.from_song_link { 60 } else { 30 };
+            (overlap > 0 || hint.from_song_link).then_some((score, hint.browse_id.as_str()))
+        })
+        .max_by_key(|(score, _)| *score)
+        .map(|(_, bid)| bid.to_string());
+
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if let Some(browse_id) = best_album_id
+        && remaining >= Duration::from_millis(500)
+    {
+        let browse_url = format!("{base}/youtubei/v1/browse?prettyPrint=false");
+        let browse_body = serde_json::json!({
+            "context": context,
+            "browseId": browse_id
+        });
+        if let Ok(Ok(b_resp)) = tokio::time::timeout_at(
+            tokio::time::Instant::from_std(deadline),
+            post_json_with_safe_redirects(
+                client,
+                &browse_url,
+                &browse_body,
+                "Mozilla/5.0",
+                &headers,
+                allow_loopback,
+                "youtube web_remix album browse",
+            ),
+        )
+        .await
+            && b_resp.status().is_success()
+            && let Ok(Ok(b_val)) = tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                read_bounded_json(
+                    b_resp,
+                    MAX_INNERTUBE_JSON_BYTES,
+                    "youtube web_remix album browse",
+                ),
+            )
+            .await
+        {
+            let (album_title, album_artist, album_cover) =
+                match extract_web_remix_album_header(&b_val, 0) {
+                    Some((t, a, c)) => (Some(t), a, c),
+                    None => (None, None, None),
+                };
+            let mut album_tracks = Vec::new();
+            collect_web_remix_album_tracks_depth(
+                &b_val,
+                0,
+                album_title.as_deref(),
+                album_artist.as_deref(),
+                album_cover.as_deref(),
+                &mut album_tracks,
+            );
+            let base_order = candidates.len();
+            for (idx, mut tr) in album_tracks.into_iter().enumerate() {
+                tr.order = base_order + idx;
+                candidates.push(tr);
+            }
+        }
+    }
+
+    // Deduplicate by video_id, keeping the highest-scored / album-enriched representation.
+    let mut best_by_id: HashMap<String, (i32, usize, WebRemixCandidate)> = HashMap::new();
+    for cand in candidates {
+        let score = score_web_remix_candidate(&cand, &query_lower, &query_tokens);
+        let vid = cand.track.track_id.clone();
+        match best_by_id.get(&vid) {
+            Some((prev_score, _, prev_cand))
+                if (*prev_score, prev_cand.from_album_browse, prev_cand.is_atv)
+                    >= (score, cand.from_album_browse, cand.is_atv) => {}
+            _ => {
+                best_by_id.insert(vid, (score, cand.order, cand));
+            }
+        }
+    }
+
+    let mut ranked: Vec<(i32, usize, crate::music::MusicTrack)> = best_by_id
+        .into_values()
+        .map(|(score, order, cand)| (score, order, cand.track))
+        .collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let tracks = ranked
+        .into_iter()
+        .take(limit)
+        .map(|(_, _, t)| t)
+        .collect();
+    Ok((tracks, extracted_visitor))
+}
+
+fn parse_playlist_panel_video_renderer(obj: &Value) -> Option<crate::music::MusicTrack> {
+    let video_id = obj.get("videoId")?.as_str()?.trim().to_string();
+    if !is_valid_youtube_video_id(&video_id) {
+        return None;
+    }
+    if is_live_video_renderer(obj) {
+        return None;
+    }
+    let title = sanitize_text(extract_innertube_text(obj.get("title")).trim(), 160);
+    if title.is_empty() {
+        return None;
+    }
+    let raw_dur = obj
+        .get("lengthText")
+        .map(|v| extract_innertube_text(Some(v)))
+        .or_else(|| extract_overlay_duration_text(obj))
+        .unwrap_or_default();
+    if raw_dur.trim().eq_ignore_ascii_case("LIVE") {
+        return None;
+    }
+    let duration_secs = parse_duration_hms_or_ms(&raw_dur);
+    let parsed_byline = parse_web_remix_subtitle(
+        obj.get("longBylineText")
+            .or_else(|| obj.get("shortBylineText")),
+    );
+    let artist = parsed_byline
+        .artist
+        .or_else(|| {
+            let fallback = sanitize_text(
+                extract_innertube_text(obj.get("shortBylineText")).trim(),
+                96,
+            );
+            (!fallback.is_empty()).then_some(fallback)
+        })
+        .unwrap_or_else(|| "YouTube Music".to_string());
+    let cover_url = pick_innertube_thumbnail(obj)
+        .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"));
+    Some(crate::music::MusicTrack {
+        track_id: video_id.clone(),
+        provider_id: "youtube_music".into(),
+        provider_kind: crate::music::MusicProviderKind::YouTubeMusic,
+        title,
+        artist,
+        album: parsed_byline.album,
+        duration_ms: duration_secs
+            .filter(|&s| s > 0)
+            .map(|s| s.saturating_mul(1000)),
+        cover_url: Some(cover_url),
+        play_uri: format!("https://music.youtube.com/watch?v={video_id}"),
+    })
+}
+
+fn collect_rdamvm_radio_tracks_depth(
+    val: &Value,
+    limit: usize,
+    depth: usize,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<crate::music::MusicTrack>,
+) {
+    if out.len() >= limit || depth >= MAX_INNERTUBE_JSON_DEPTH {
+        return;
+    }
+    match val {
+        Value::Object(map) => {
+            if let Some(renderer) = map.get("playlistPanelVideoRenderer") {
+                if let Some(track) = parse_playlist_panel_video_renderer(renderer)
+                    && seen.insert(track.track_id.clone())
+                {
+                    out.push(track);
+                }
+                return;
+            }
+            for v in map.values() {
+                if out.len() >= limit {
+                    break;
+                }
+                collect_rdamvm_radio_tracks_depth(v, limit, depth + 1, seen, out);
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                if out.len() >= limit {
+                    break;
+                }
+                collect_rdamvm_radio_tracks_depth(v, limit, depth + 1, seen, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn playback_state_to_video(pb: &YouTubePlaybackState) -> Option<YouTubeVideo> {
@@ -3966,7 +5648,8 @@ async fn probe_stream_url(
     user_agent: Option<&str>,
     policy: SsrfPolicy,
 ) -> Result<(), String> {
-    let mut current_url = validate_ssrf_url(initial_url, policy)
+    let mut current_url = validate_ssrf_url_with_dns(initial_url, policy)
+        .await
         .map_err(|e| format!("probe blocked URL: {e}"))?;
     let ua = user_agent.filter(|s| !s.is_empty()).unwrap_or("Mozilla/5.0");
 
@@ -3992,7 +5675,8 @@ async fn probe_stream_url(
             let next_url = current_url
                 .join(loc)
                 .map_err(|_| "probe invalid redirect Location".to_string())?;
-            validate_parsed_ssrf_url(&next_url, policy)
+            validate_parsed_ssrf_url_with_dns(&next_url, policy)
+                .await
                 .map_err(|e| format!("probe blocked redirect target: {e}"))?;
             current_url = next_url;
             continue;
@@ -4065,7 +5749,7 @@ async fn resolve_with_yt_dlp_cmd(
         if trimmed.is_empty() {
             continue;
         }
-        if validate_ssrf_url(trimmed, policy).is_ok() {
+        if validate_ssrf_url_with_dns(trimmed, policy).await.is_ok() {
             urls.push(trimmed.to_string());
         }
     }
@@ -4083,6 +5767,8 @@ async fn resolve_with_yt_dlp_cmd(
         duration_secs: None,
         title: None,
         user_agent: Some("Mozilla/5.0".to_string()),
+        client_name: Some("YT_DLP".to_string()),
+        loudness_gain_milli: DEFAULT_UNITY_LOUDNESS_GAIN_MILLI,
     })
 }
 
@@ -4879,41 +6565,86 @@ mod tests {
         assert_eq!(out[2].duration_secs, 450);
     }
 
+    async fn read_full_http_request(sock: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::with_capacity(4096);
+        let mut chunk = [0u8; 2048];
+        let header_end = loop {
+            match sock.read(&mut chunk).await {
+                Ok(0) | Err(_) => return String::from_utf8_lossy(&buf).into_owned(),
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos;
+                    }
+                    if buf.len() >= 64 * 1024 {
+                        return String::from_utf8_lossy(&buf).into_owned();
+                    }
+                }
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end]);
+        let content_len = head
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0)
+            .min(64 * 1024);
+        let body_start = header_end + 4;
+        while buf.len().saturating_sub(body_start) < content_len {
+            match sock.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
     #[tokio::test]
-    async fn resolve_media_streams_prefers_android_falls_back_to_ios_and_prefers_720p_h264() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    async fn resolve_media_streams_prefers_visionos_falls_back_through_ladder_and_prefers_audio_url()
+    {
+        use tokio::io::AsyncWriteExt;
         use tokio::net::TcpListener;
 
         let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = server.local_addr().unwrap();
         let base_url = format!("http://{addr}");
+        let seen_requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_c = Arc::clone(&seen_requests);
 
         tokio::spawn(async move {
             while let Ok((mut sock, _)) = server.accept().await {
+                let seen_c = Arc::clone(&seen_c);
                 tokio::spawn(async move {
-                    let mut buf = [0u8; 8192];
-                    let n = sock.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let is_android_direct = req.contains("\"aNdRoId1234\"");
+                    let req = read_full_http_request(&mut sock).await;
+                    seen_c.lock().unwrap().push(req.clone());
+                    let is_vision_direct = req.contains("\"vIsIoN12345\"");
                     let is_split_only = req.contains("\"sPlItOnly12\"");
-                    let body_json = if is_android_direct && req.contains("\"ANDROID\"") {
+                    let body_json = if is_vision_direct && req.contains("\"VISIONOS\"") {
                         serde_json::json!({
+                            "responseContext": { "visitorData": "CgtVisionVisitorData123%3D%3D" },
                             "playabilityStatus": { "status": "OK" },
-                            "videoDetails": { "title": "Android Mix", "lengthSeconds": "90" },
+                            "videoDetails": { "title": "Vision Mix", "lengthSeconds": "90" },
                             "streamingData": {
                                 "formats": [{
                                     "itag": 18,
                                     "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"",
                                     "height": 360,
                                     "bitrate": 400_000,
-                                    "url": "https://rr1.googlevideo.com/android-muxed-18"
+                                    "url": "https://rr1.googlevideo.com/vision-muxed-18"
                                 }]
                             }
                         })
-                    } else if is_split_only && req.contains("\"ANDROID\"") {
+                    } else if is_split_only && req.contains("\"VISIONOS\"") {
                         serde_json::json!({
                             "playabilityStatus": { "status": "OK" },
                             "videoDetails": { "title": "Split Audio", "lengthSeconds": "120" },
+                            "playerConfig": { "audioConfig": { "perceptualLoudnessDb": 6.0 } },
                             "streamingData": {
                                 "adaptiveFormats": [
                                     {
@@ -4933,17 +6664,18 @@ mod tests {
                                 ]
                             }
                         })
-                    } else if req.contains("\"ANDROID\"") || req.contains("\"ANDROID_VR\"") {
+                    } else if req.contains("\"VISIONOS\"") || req.contains("\"IOS_PRODUCER\"") {
                         serde_json::json!({
                             "playabilityStatus": { "status": "LOGIN_REQUIRED", "reason": "Sign in required" }
                         })
-                    } else if !is_android_direct && req.contains("\"IOS\"") {
+                    } else if !is_vision_direct && req.contains("\"ANDROID_KIDS\"") {
                         serde_json::json!({
                             "playabilityStatus": { "status": "OK" },
                             "videoDetails": {
                                 "title": "Duck Symphony",
                                 "lengthSeconds": "245"
                             },
+                            "playerConfig": { "audioConfig": { "loudnessDb": 6.0 } },
                             "streamingData": {
                                 "adaptiveFormats": [
                                     {
@@ -5002,16 +6734,21 @@ mod tests {
             }
         });
 
+        let dir = tempfile::tempdir().unwrap();
         let yt = YouTubeService::with_fixture()
+            .with_state_dir(dir.path().to_path_buf())
             .with_innertube_base_url(&base_url)
             .unwrap();
-        let resolved_android = yt.resolve_media_streams("aNdRoId1234").await.unwrap();
+        let resolved_vision = yt.resolve_media_streams("vIsIoN12345").await.unwrap();
         assert_eq!(
-            resolved_android.muxed_url.as_deref(),
-            Some("https://rr1.googlevideo.com/android-muxed-18")
+            resolved_vision.muxed_url.as_deref(),
+            Some("https://rr1.googlevideo.com/vision-muxed-18")
         );
-        assert_eq!(resolved_android.user_agent.as_deref(), Some(YOUTUBE_ANDROID_UA));
+        assert_eq!(resolved_vision.user_agent.as_deref(), Some(YOUTUBE_VISIONOS_UA));
+        assert_eq!(resolved_vision.client_name.as_deref(), Some("VISIONOS"));
+        assert_eq!(resolved_vision.loudness_gain_milli, 1000);
 
+        // Next call must carry persisted X-Goog-Visitor-Id and traverse VISIONOS -> IOS_PRODUCER -> ANDROID_KIDS.
         let resolved = yt.resolve_media_streams("dQw4w9WgXcQ").await.unwrap();
         assert_eq!(
             resolved.video_url.as_deref(),
@@ -5027,20 +6764,50 @@ mod tests {
         );
         assert_eq!(resolved.duration_secs, Some(245));
         assert_eq!(resolved.title.as_deref(), Some("Duck Symphony"));
-        assert_eq!(resolved.user_agent.as_deref(), Some(YOUTUBE_IOS_UA));
+        assert_eq!(resolved.user_agent.as_deref(), Some(YOUTUBE_ANDROID_KIDS_UA));
+        assert_eq!(resolved.client_name.as_deref(), Some("ANDROID_KIDS"));
+        assert_eq!(resolved.loudness_gain_milli, 501);
 
-        // YouTubeAudioStreamResolver prefers un-throttled muxed_url when available, else audio_url.
-        let audio_muxed = crate::music::YouTubeAudioStreamResolver::resolve_audio_stream(&yt, "dQw4w9WgXcQ")
-            .await
-            .unwrap();
-        assert_eq!(audio_muxed.audio_url, "https://rr1.googlevideo.com/muxed-360");
-        assert_eq!(audio_muxed.duration_secs, Some(245));
+        // Verify ladder order & InnerTube client headers on dQw4w9WgXcQ requests.
+        let dq_reqs: Vec<String> = seen_requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.contains("\"dQw4w9WgXcQ\""))
+            .cloned()
+            .collect();
+        assert_eq!(dq_reqs.len(), 3);
+        let lower0 = dq_reqs[0].to_ascii_lowercase();
+        let lower1 = dq_reqs[1].to_ascii_lowercase();
+        let lower2 = dq_reqs[2].to_ascii_lowercase();
+        assert!(dq_reqs[0].contains("\"VISIONOS\""));
+        assert!(lower0.contains("x-youtube-client-name: 101"));
+        assert!(lower0.contains("x-youtube-client-version: 1.02"));
+        assert!(lower0.contains("x-goog-visitor-id: cgtvisionvisitordata123%3d%3d"));
+        assert!(dq_reqs[1].contains("\"IOS_PRODUCER\""));
+        assert!(lower1.contains("x-youtube-client-name: 92"));
+        assert!(dq_reqs[2].contains("\"ANDROID_KIDS\""));
+        assert!(lower2.contains("x-youtube-client-name: 18"));
+        assert!(lower2.contains("x-youtube-client-version: 7.36.1"));
 
-        let audio_split = crate::music::YouTubeAudioStreamResolver::resolve_audio_stream(&yt, "sPlItOnly12")
-            .await
-            .unwrap();
+        // YouTubeAudioStreamResolver prefers audio-only adaptive audio_url over muxed_url.
+        let audio_only =
+            crate::music::YouTubeAudioStreamResolver::resolve_audio_stream(&yt, "dQw4w9WgXcQ")
+                .await
+                .unwrap();
+        assert_eq!(audio_only.audio_url, "https://rr1.googlevideo.com/aac-128");
+        assert_eq!(audio_only.duration_secs, Some(245));
+        assert_eq!(audio_only.user_agent.as_deref(), Some(YOUTUBE_ANDROID_KIDS_UA));
+        assert_eq!(audio_only.loudness_gain_milli, 501);
+
+        let audio_split =
+            crate::music::YouTubeAudioStreamResolver::resolve_audio_stream(&yt, "sPlItOnly12")
+                .await
+                .unwrap();
         assert_eq!(audio_split.audio_url, "https://rr1.googlevideo.com/split-aac");
         assert_eq!(audio_split.duration_secs, Some(120));
+        assert_eq!(audio_split.user_agent.as_deref(), Some(YOUTUBE_VISIONOS_UA));
+        assert_eq!(audio_split.loudness_gain_milli, 501);
     }
 
     #[test]
@@ -5522,10 +7289,10 @@ mod tests {
                     let first = req.lines().next().unwrap_or("");
                     let reply = if first.starts_with("POST /youtubei/v1/player") {
                         let is_upgrade = req.contains("\"uPgRaDe720a\"");
-                        let body = if req.contains("\"ANDROID\"") {
+                        let body = if req.contains("\"VISIONOS\"") {
                             serde_json::json!({
                                 "playabilityStatus": { "status": "OK" },
-                                "videoDetails": { "title": "Android Mixed", "lengthSeconds": "100" },
+                                "videoDetails": { "title": "VisionOS Mixed", "lengthSeconds": "100" },
                                 "streamingData": {
                                     "adaptiveFormats": [
                                         {
@@ -5552,7 +7319,7 @@ mod tests {
                                     }]
                                 }
                             })
-                        } else if is_upgrade && req.contains("\"IOS\"") {
+                        } else if is_upgrade && req.contains("\"IOS_PRODUCER\"") {
                             serde_json::json!({
                                 "playabilityStatus": { "status": "OK" },
                                 "videoDetails": { "title": "HD Split Upgrade", "lengthSeconds": "100" },
@@ -5603,16 +7370,18 @@ mod tests {
             .with_innertube_base_url(&base_url)
             .unwrap();
 
-        // 1. 403 split + working m18 on ANDROID upgrades to working 720p split on IOS.
+        // 1. 403 split + working m18 on VISIONOS upgrades to working 720p split on IOS_PRODUCER.
         let upgraded = yt.resolve_media_streams("uPgRaDe720a").await.unwrap();
         assert_eq!(upgraded.video_url.as_deref(), Some(format!("{base_url}/cdn-ok-v720").as_str()));
         assert_eq!(upgraded.audio_url.as_deref(), Some(format!("{base_url}/cdn-ok-a140").as_str()));
+        assert_eq!(upgraded.client_name.as_deref(), Some("IOS_PRODUCER"));
 
         // 2. When no working split profile exists, fallback muxed strips 403 split URLs.
         let muxed_only = yt.resolve_media_streams("mUxFallback").await.unwrap();
         assert!(muxed_only.video_url.is_none());
         assert!(muxed_only.audio_url.is_none());
         assert_eq!(muxed_only.muxed_url.as_deref(), Some(format!("{base_url}/cdn-ok-m18").as_str()));
+        assert_eq!(muxed_only.client_name.as_deref(), Some("VISIONOS"));
     }
 
     #[tokio::test]
@@ -5816,5 +7585,626 @@ mod tests {
         assert_eq!(pb_prev.video_id.as_deref(), Some("dQw4w9WgXcQ"));
         assert!(r4 > r3);
         assert_eq!(s4, s3);
+    }
+
+    #[test]
+    fn youtube_clients_override_validates_and_rejects_injections() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(YOUTUBE_CLIENTS_OVERRIDE_FILE);
+        let yt = YouTubeService::with_fixture().with_state_dir(dir.path().to_path_buf());
+
+        // 1. Default compiled ladder order: VISIONOS -> IOS_PRODUCER -> ANDROID_KIDS.
+        let defaults = yt.effective_player_profiles();
+        let names: Vec<&str> = defaults.iter().map(|p| p.client_name).collect();
+        assert_eq!(names, vec!["VISIONOS", "IOS_PRODUCER", "ANDROID_KIDS"]);
+        assert_eq!(defaults[0].client_id, "101");
+        assert_eq!(defaults[1].client_id, "92");
+        assert_eq!(defaults[2].client_id, "18");
+        assert_eq!(ANDROID_VR_CAPTION_PROFILE.client_name, "ANDROID_VR");
+
+        // 2. Valid 0600 override hot-reloads VISIONOS version + os_version + user_agent.
+        let valid_json = serde_json::json!([{
+            "client_name": "VISIONOS",
+            "client_version": "1.09",
+            "os_version": "26.6.0",
+            "user_agent": "com.google.ios.youtube/1.09 (RealityDevice17,1; U; CPU OS 26_6 like Mac OS X)"
+        }]);
+        write_file_atomic_durable(&path, &serde_json::to_vec(&valid_json).unwrap(), 0o600).unwrap();
+        let overridden = yt.effective_player_profiles();
+        assert_eq!(overridden[0].client_version, "1.09");
+        assert_eq!(overridden[0].os_version, "26.6.0");
+        assert!(overridden[0].user_agent.contains("1.09"));
+        assert_eq!(overridden[1].client_version, YOUTUBE_IOS_PRODUCER_CLIENT_VERSION);
+
+        // 3. Unknown base_url / url field injection is rejected -> compiled defaults.
+        let url_field_json = serde_json::json!([{
+            "client_name": "VISIONOS",
+            "client_version": "1.09",
+            "base_url": "https://evil.example"
+        }]);
+        write_file_atomic_durable(&path, &serde_json::to_vec(&url_field_json).unwrap(), 0o600)
+            .unwrap();
+        assert_eq!(
+            yt.effective_player_profiles()[0].client_version,
+            YOUTUBE_VISIONOS_CLIENT_VERSION
+        );
+
+        // 4. Control character injection (\r\n) in user_agent or version is rejected -> defaults.
+        let crlf_json = serde_json::json!([{
+            "client_name": "VISIONOS",
+            "client_version": "1.09\r\nX-Injected: 1"
+        }]);
+        write_file_atomic_durable(&path, &serde_json::to_vec(&crlf_json).unwrap(), 0o600).unwrap();
+        assert_eq!(
+            yt.effective_player_profiles()[0].client_version,
+            YOUTUBE_VISIONOS_CLIENT_VERSION
+        );
+
+        // 5. Unknown / retired client name (ANDROID) is rejected -> defaults.
+        let unknown_client_json = serde_json::json!([{
+            "client_name": "ANDROID",
+            "client_version": "20.10.38"
+        }]);
+        write_file_atomic_durable(
+            &path,
+            &serde_json::to_vec(&unknown_client_json).unwrap(),
+            0o600,
+        )
+        .unwrap();
+        assert_eq!(
+            yt.effective_player_profiles()[0].client_version,
+            YOUTUBE_VISIONOS_CLIENT_VERSION
+        );
+
+        // 6. URL scheme inside string value is rejected -> defaults.
+        let url_in_ua = serde_json::json!([{
+            "client_name": "VISIONOS",
+            "client_version": "1.09",
+            "user_agent": "https://evil.example/ua"
+        }]);
+        write_file_atomic_durable(&path, &serde_json::to_vec(&url_in_ua).unwrap(), 0o600).unwrap();
+        assert_eq!(
+            yt.effective_player_profiles()[0].client_version,
+            YOUTUBE_VISIONOS_CLIENT_VERSION
+        );
+    }
+
+    #[test]
+    fn parse_streams_prefers_non_drc_original_audio_and_computes_loudness_gain() {
+        let policy = youtube_ssrf_policy(true);
+        assert_eq!(compute_loudness_gain_milli(Some(6.0)), 501);
+        assert_eq!(compute_loudness_gain_milli(Some(0.0)), 1000);
+        assert_eq!(compute_loudness_gain_milli(Some(-5.0)), 1000);
+        assert_eq!(compute_loudness_gain_milli(Some(30.0)), 100);
+        assert_eq!(compute_loudness_gain_milli(None), 1000);
+        assert_eq!(compute_loudness_gain_milli(Some(f64::NAN)), 1000);
+
+        let payload = serde_json::json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": { "title": "Studio Track", "lengthSeconds": "210" },
+            "playerConfig": {
+                "audioConfig": {
+                    "perceptualLoudnessDb": 6.0,
+                    "loudnessDb": 12.0
+                }
+            },
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "itag": 140,
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "bitrate": 256_000,
+                        "isDrc": true,
+                        "audioTrack": { "displayName": "English (US) original", "audioIsDefault": true },
+                        "url": "https://rr1.googlevideo.com/audio-drc-256"
+                    },
+                    {
+                        "itag": 140,
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "bitrate": 256_000,
+                        "isDrc": false,
+                        "xtags": "acont=dubbed:lang=es",
+                        "audioTrack": { "displayName": "Spanish (auto-dubbed)", "audioIsDefault": true },
+                        "url": "https://rr1.googlevideo.com/audio-dubbed-256"
+                    },
+                    {
+                        "itag": 140,
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "bitrate": 128_000,
+                        "isDrc": false,
+                        "xtags": "acont=original:lang=en",
+                        "audioTrack": { "displayName": "English (US) original", "audioIsDefault": false },
+                        "url": "https://rr1.googlevideo.com/audio-original-nondrc-128"
+                    }
+                ]
+            }
+        });
+        let parsed =
+            parse_innertube_player_streams(&payload, "VISIONOS", YOUTUBE_VISIONOS_UA, policy)
+                .unwrap();
+        assert_eq!(
+            parsed.audio_url.as_deref(),
+            Some("https://rr1.googlevideo.com/audio-original-nondrc-128")
+        );
+        assert_eq!(parsed.client_name.as_deref(), Some("VISIONOS"));
+        assert_eq!(parsed.loudness_gain_milli, 501);
+
+        // Fallback to loudnessDb when perceptualLoudnessDb is null/absent.
+        let fallback_payload = serde_json::json!({
+            "playabilityStatus": { "status": "OK" },
+            "playerConfig": {
+                "audioConfig": {
+                    "perceptualLoudnessDb": null,
+                    "loudnessDb": 30.0
+                }
+            },
+            "streamingData": {
+                "adaptiveFormats": [{
+                    "itag": 140,
+                    "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                    "bitrate": 128_000,
+                    "url": "https://rr1.googlevideo.com/audio-only"
+                }]
+            }
+        });
+        let parsed_fb = parse_innertube_player_streams(
+            &fallback_payload,
+            "IOS_PRODUCER",
+            YOUTUBE_IOS_PRODUCER_UA,
+            policy,
+        )
+        .unwrap();
+        assert_eq!(parsed_fb.loudness_gain_milli, 100);
+    }
+
+    #[tokio::test]
+    async fn bot_wall_backoff_invalidate_deprioritize_and_single_flight_coalescing() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let player_hits = Arc::new(AtomicUsize::new(0));
+        let force_bot_wall = Arc::new(AtomicBool::new(true));
+        let seen_clients: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let hits_c = Arc::clone(&player_hits);
+        let bw_c = Arc::clone(&force_bot_wall);
+        let clients_c = Arc::clone(&seen_clients);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = server.accept().await {
+                let hits_c = Arc::clone(&hits_c);
+                let bw_c = Arc::clone(&bw_c);
+                let clients_c = Arc::clone(&clients_c);
+                tokio::spawn(async move {
+                    let req = read_full_http_request(&mut sock).await;
+                    hits_c.fetch_add(1, Ordering::AcqRel);
+                    let client = if req.contains("\"VISIONOS\"") {
+                        "VISIONOS"
+                    } else if req.contains("\"IOS_PRODUCER\"") {
+                        "IOS_PRODUCER"
+                    } else {
+                        "ANDROID_KIDS"
+                    };
+                    clients_c.lock().unwrap().push(client.to_string());
+                    let body = if bw_c.load(Ordering::Acquire) {
+                        serde_json::json!({
+                            "responseContext": { "visitorData": "CgtBotWallVisitor%3D%3D" },
+                            "playabilityStatus": {
+                                "status": "LOGIN_REQUIRED",
+                                "reason": "Sign in to confirm you're not a bot"
+                            }
+                        })
+                    } else {
+                        if req.contains("\"cOaLeScE123\"") {
+                            tokio::time::sleep(Duration::from_millis(60)).await;
+                        }
+                        serde_json::json!({
+                            "responseContext": { "visitorData": "CgtHealthyVisitor%3D%3D" },
+                            "playabilityStatus": { "status": "OK" },
+                            "videoDetails": { "title": "Healthy Video", "lengthSeconds": "180" },
+                            "streamingData": {
+                                "adaptiveFormats": [
+                                    {
+                                        "itag": 136,
+                                        "mimeType": "video/mp4; codecs=\"avc1.4d401f\"",
+                                        "height": 720,
+                                        "fps": 30,
+                                        "bitrate": 1_200_000,
+                                        "url": format!("https://rr1.googlevideo.com/{client}-v")
+                                    },
+                                    {
+                                        "itag": 140,
+                                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                                        "bitrate": 128_000,
+                                        "url": format!("https://rr1.googlevideo.com/{client}-a")
+                                    }
+                                ]
+                            }
+                        })
+                    };
+                    let bytes = serde_json::to_vec(&body).unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        bytes.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(&bytes).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let yt = Arc::new(
+            YouTubeService::with_fixture()
+                .with_state_dir(dir.path().to_path_buf())
+                .with_innertube_base_url(&base_url)
+                .unwrap(),
+        );
+        assert!(!yt.is_bot_wall_active());
+        assert!(yt.prewarm_up_next_allowed());
+
+        // 1. All-client bot-wall engages 60s backoff and blocks subsequent network calls.
+        assert!(yt.resolve_media_streams("bOtWaLl0001").await.is_err());
+        assert!(yt.is_bot_wall_active());
+        assert!(!yt.prewarm_up_next_allowed());
+        assert_eq!(yt.bot_wall.lock().unwrap().last_backoff_secs, 60);
+        let hits_after_first = player_hits.load(Ordering::Acquire);
+        assert!(yt.resolve_media_streams("bOtWaLl0002").await.is_err());
+        assert_eq!(
+            player_hits.load(Ordering::Acquire),
+            hits_after_first,
+            "active bot-wall backoff must suppress network calls"
+        );
+
+        // 2. Simulate backoff window expiry -> second bot-wall escalates to 120s.
+        yt.bot_wall.lock().unwrap().backoff_until = None;
+        assert!(yt.resolve_media_streams("bOtWaLl0003").await.is_err());
+        assert_eq!(yt.bot_wall.lock().unwrap().last_backoff_secs, 120);
+        // Visitor reroll history persisted at 0600, capped at 2 rerolls per 6h.
+        let v_bytes = read_private_regular_file(
+            &dir.path().join(YOUTUBE_VISITOR_STATE_FILE),
+            MAX_YOUTUBE_VISITOR_FILE_BYTES,
+        )
+        .unwrap()
+        .expect("youtube-visitor.json persisted");
+        let v_state: YouTubeVisitorState = serde_json::from_slice(&v_bytes).unwrap();
+        assert_eq!(v_state.reroll_epochs.len(), 2);
+
+        // 3. Clean OK resolve resets bot-wall state and picks VISIONOS first.
+        force_bot_wall.store(false, Ordering::Release);
+        yt.bot_wall.lock().unwrap().backoff_until = None;
+        seen_clients.lock().unwrap().clear();
+        let first_ok = yt.resolve_media_streams("dEpRiOr1234").await.unwrap();
+        assert!(!yt.is_bot_wall_active());
+        assert_eq!(yt.bot_wall.lock().unwrap().consecutive_hits, 0);
+        assert_eq!(first_ok.client_name.as_deref(), Some("VISIONOS"));
+
+        // 4. invalidate_stream_cache(vid, Some("VISIONOS")) evicts cache & tries IOS_PRODUCER first.
+        seen_clients.lock().unwrap().clear();
+        yt.invalidate_stream_cache("dEpRiOr1234", Some("VISIONOS"));
+        let second_ok = yt.resolve_media_streams("dEpRiOr1234").await.unwrap();
+        assert_eq!(second_ok.client_name.as_deref(), Some("IOS_PRODUCER"));
+        assert_eq!(
+            seen_clients.lock().unwrap().as_slice(),
+            &["IOS_PRODUCER".to_string()]
+        );
+
+        // 5. Single-flight coalescing: two concurrent resolves execute only ONE network request.
+        let before_coalesce = player_hits.load(Ordering::Acquire);
+        let yt1 = Arc::clone(&yt);
+        let yt2 = Arc::clone(&yt);
+        let (r1, r2) = tokio::join!(
+            yt1.resolve_media_streams("cOaLeScE123"),
+            yt2.resolve_media_streams("cOaLeScE123")
+        );
+        assert_eq!(r1.unwrap(), r2.unwrap());
+        assert_eq!(
+            player_hits.load(Ordering::Acquire) - before_coalesce,
+            1,
+            "concurrent resolves for the same video_id must coalesce to 1 network request"
+        );
+    }
+
+    #[tokio::test]
+    async fn web_remix_studio_search_enriches_album_and_rdamvm_resolves_radio_mix() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = server.accept().await {
+                tokio::spawn(async move {
+                    let req = read_full_http_request(&mut sock).await;
+                    let first = req.lines().next().unwrap_or("");
+                    let lower = req.to_ascii_lowercase();
+                    let body = if first.starts_with("POST /youtubei/v1/search") {
+                        assert!(req.contains("\"WEB_REMIX\""));
+                        assert!(lower.contains("x-youtube-client-name: 67"));
+                        serde_json::json!({
+                            "responseContext": { "visitorData": "CgtRemixVisitor%3D%3D" },
+                            "contents": {
+                                "tabbedSearchResultsRenderer": {
+                                    "tabs": [{
+                                        "tabRenderer": {
+                                            "content": {
+                                                "sectionListRenderer": {
+                                                    "contents": [{
+                                                        "musicShelfRenderer": {
+                                                            "contents": [
+                                                                {
+                                                                    "musicResponsiveListItemRenderer": {
+                                                                        "flexColumns": [
+                                                                            {
+                                                                                "musicResponsiveListItemFlexColumnRenderer": {
+                                                                                    "text": {
+                                                                                        "runs": [{
+                                                                                            "text": "Midnight City (Official Music Video)",
+                                                                                            "navigationEndpoint": {
+                                                                                                "watchEndpoint": {
+                                                                                                    "videoId": "omvVid00001",
+                                                                                                    "watchEndpointMusicSupportedConfigs": {
+                                                                                                        "watchEndpointMusicConfig": {
+                                                                                                            "musicVideoType": "MUSIC_VIDEO_TYPE_OMV"
+                                                                                                        }
+                                                                                                    }
+                                                                                                }
+                                                                                            }
+                                                                                        }]
+                                                                                    }
+                                                                                }
+                                                                            },
+                                                                            {
+                                                                                "musicResponsiveListItemFlexColumnRenderer": {
+                                                                                    "text": { "runs": [{ "text": "Video" }, { "text": " • " }, { "text": "M83" }, { "text": " • " }, { "text": "4:08" }] }
+                                                                                }
+                                                                            }
+                                                                        ]
+                                                                    }
+                                                                },
+                                                                {
+                                                                    "musicResponsiveListItemRenderer": {
+                                                                        "overlay": {
+                                                                            "musicItemThumbnailOverlayRenderer": {
+                                                                                "content": {
+                                                                                    "musicPlayButtonRenderer": {
+                                                                                        "playNavigationEndpoint": {
+                                                                                            "watchEndpoint": {
+                                                                                                "videoId": "atvSong0001",
+                                                                                                "watchEndpointMusicSupportedConfigs": {
+                                                                                                    "watchEndpointMusicConfig": {
+                                                                                                        "musicVideoType": "MUSIC_VIDEO_TYPE_ATV"
+                                                                                                    }
+                                                                                                }
+                                                                                            }
+                                                                                        }
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                        },
+                                                                        "flexColumns": [
+                                                                            {
+                                                                                "musicResponsiveListItemFlexColumnRenderer": {
+                                                                                    "text": { "runs": [{ "text": "Midnight City" }] }
+                                                                                }
+                                                                            },
+                                                                            {
+                                                                                "musicResponsiveListItemFlexColumnRenderer": {
+                                                                                    "text": {
+                                                                                        "runs": [
+                                                                                            { "text": "Song" },
+                                                                                            { "text": " • " },
+                                                                                            {
+                                                                                                "text": "M83",
+                                                                                                "navigationEndpoint": {
+                                                                                                    "browseEndpoint": {
+                                                                                                        "browseId": "UCartist123",
+                                                                                                        "browseEndpointContextSupportedConfigs": {
+                                                                                                            "browseEndpointContextMusicConfig": {
+                                                                                                                "pageType": "MUSIC_PAGE_TYPE_ARTIST"
+                                                                                                            }
+                                                                                                        }
+                                                                                                    }
+                                                                                                }
+                                                                                            },
+                                                                                            { "text": " • " },
+                                                                                            {
+                                                                                                "text": "Hurry Up, We're Dreaming",
+                                                                                                "navigationEndpoint": {
+                                                                                                    "browseEndpoint": {
+                                                                                                        "browseId": "MPREb_m83Album",
+                                                                                                        "browseEndpointContextSupportedConfigs": {
+                                                                                                            "browseEndpointContextMusicConfig": {
+                                                                                                                "pageType": "MUSIC_PAGE_TYPE_ALBUM"
+                                                                                                            }
+                                                                                                        }
+                                                                                                    }
+                                                                                                }
+                                                                                            }
+                                                                                        ]
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                        ]
+                                                                    }
+                                                                }
+                                                            ]
+                                                        }
+                                                    }]
+                                                }
+                                            }
+                                        }
+                                    }]
+                                }
+                            }
+                        })
+                    } else if first.starts_with("POST /youtubei/v1/browse") {
+                        assert!(req.contains("\"MPREb_m83Album\""));
+                        serde_json::json!({
+                            "header": {
+                                "musicResponsiveHeaderRenderer": {
+                                    "title": { "runs": [{ "text": "Hurry Up, We're Dreaming" }] },
+                                    "straplineTextOne": { "runs": [{ "text": "M83" }] },
+                                    "thumbnail": {
+                                        "musicThumbnailRenderer": {
+                                            "thumbnail": {
+                                                "thumbnails": [{ "url": "https://lh3.googleusercontent.com/album-art", "width": 544 }]
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            "contents": {
+                                "musicShelfRenderer": {
+                                    "contents": [
+                                        {
+                                            "musicResponsiveListItemRenderer": {
+                                                "playlistItemData": { "videoId": "atvSong0001" },
+                                                "flexColumns": [{
+                                                    "musicResponsiveListItemFlexColumnRenderer": {
+                                                        "text": { "runs": [{ "text": "Midnight City" }] }
+                                                    }
+                                                }],
+                                                "fixedColumns": [{
+                                                    "musicResponsiveListItemFixedColumnRenderer": {
+                                                        "text": { "runs": [{ "text": "4:03" }] }
+                                                    }
+                                                }]
+                                            }
+                                        },
+                                        {
+                                            "musicResponsiveListItemRenderer": {
+                                                "playlistItemData": { "videoId": "atvSong0002" },
+                                                "flexColumns": [{
+                                                    "musicResponsiveListItemFlexColumnRenderer": {
+                                                        "text": { "runs": [{ "text": "Reunion" }] }
+                                                    }
+                                                }],
+                                                "fixedColumns": [{
+                                                    "musicResponsiveListItemFixedColumnRenderer": {
+                                                        "text": { "runs": [{ "text": "3:55" }] }
+                                                    }
+                                                }]
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        })
+                    } else if first.starts_with("POST /youtubei/v1/next") {
+                        assert!(req.contains("\"RDAMVMatvSong0001\""));
+                        serde_json::json!({
+                            "contents": {
+                                "singleColumnMusicWatchNextResultsRenderer": {
+                                    "tabbedRenderer": {
+                                        "watchNextTabbedResultsRenderer": {
+                                            "tabs": [{
+                                                "tabRenderer": {
+                                                    "content": {
+                                                        "musicQueueRenderer": {
+                                                            "content": {
+                                                                "playlistPanelRenderer": {
+                                                                    "contents": [
+                                                                        {
+                                                                            "playlistPanelVideoRenderer": {
+                                                                                "videoId": "atvSong0001",
+                                                                                "title": { "runs": [{ "text": "Midnight City" }] },
+                                                                                "shortBylineText": { "runs": [{ "text": "M83" }] },
+                                                                                "lengthText": { "runs": [{ "text": "4:03" }] }
+                                                                            }
+                                                                        },
+                                                                        {
+                                                                            "playlistPanelVideoRenderer": {
+                                                                                "videoId": "radMix00001",
+                                                                                "title": { "runs": [{ "text": "Wait" }] },
+                                                                                "longBylineText": { "runs": [{ "text": "M83" }, { "text": " • " }, { "text": "Hurry Up, We're Dreaming" }] },
+                                                                                "lengthText": { "runs": [{ "text": "5:43" }] }
+                                                                            }
+                                                                        },
+                                                                        {
+                                                                            "playlistPanelVideoRenderer": {
+                                                                                "videoId": "radMix00002",
+                                                                                "title": { "runs": [{ "text": "Outro" }] },
+                                                                                "shortBylineText": { "runs": [{ "text": "M83" }] },
+                                                                                "lengthText": { "runs": [{ "text": "4:07" }] }
+                                                                            }
+                                                                        }
+                                                                    ]
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }]
+                                        }
+                                    }
+                                }
+                            }
+                        })
+                    } else {
+                        serde_json::json!({})
+                    };
+                    let bytes = serde_json::to_vec(&body).unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        bytes.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(&bytes).await;
+                });
+            }
+        });
+
+        let yt = YouTubeService::with_fixture()
+            .with_innertube_base_url(&base_url)
+            .unwrap();
+        let studio = yt
+            .fetch_web_remix_studio_tracks("Midnight City M83", 5)
+            .await
+            .unwrap();
+        assert!(!studio.is_empty());
+        assert_eq!(studio[0].track_id, "atvSong0001");
+        assert_eq!(studio[0].title, "Midnight City");
+        assert_eq!(studio[0].artist, "M83");
+        assert_eq!(studio[0].album.as_deref(), Some("Hurry Up, We're Dreaming"));
+        assert_eq!(studio[0].duration_ms, Some(243_000));
+        assert_eq!(
+            studio[0].cover_url.as_deref(),
+            Some("https://lh3.googleusercontent.com/album-art")
+        );
+
+        let radio =
+            crate::music::YouTubeAudioStreamResolver::resolve_radio_mix(&yt, "atvSong0001", 5)
+                .await
+                .unwrap();
+        assert_eq!(radio.len(), 2);
+        assert_eq!(radio[0].track_id, "radMix00001");
+        assert_eq!(radio[0].title, "Wait");
+        assert_eq!(radio[0].artist, "M83");
+        assert_eq!(radio[0].album.as_deref(), Some("Hurry Up, We're Dreaming"));
+        assert_eq!(radio[0].duration_ms, Some(343_000));
+        assert_eq!(radio[1].track_id, "radMix00002");
+        assert_eq!(radio[1].title, "Outro");
+    }
+
+    #[tokio::test]
+    async fn ssrf_dns_guard_fails_closed_for_non_public_targets() {
+        let strict = youtube_ssrf_policy(false);
+        let private_url = format!("https://{}/a", std::net::Ipv4Addr::new(10, 0, 0, 5));
+        assert!(validate_ssrf_url_with_dns("https://127.0.0.1/a", strict).await.is_err());
+        assert!(validate_ssrf_url_with_dns(&private_url, strict).await.is_err());
+        assert!(validate_ssrf_url_with_dns("https://[::1]/a", strict).await.is_err());
+        assert!(validate_ssrf_url_with_dns("https://localhost/a", strict).await.is_err());
+        assert!(
+            validate_ssrf_url_with_dns("https://nonexistent.invalid/a", strict)
+                .await
+                .is_err()
+        );
+        assert!(validate_ssrf_url_with_dns("https://192.0.2.1/stream", strict).await.is_ok());
     }
 }

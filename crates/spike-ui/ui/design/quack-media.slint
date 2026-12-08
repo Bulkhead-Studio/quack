@@ -1035,7 +1035,7 @@ export component QuackYouTubeApp inherits Rectangle {
             x: 0;
             y: parent.height - (root.portrait ? 280px : 198px) + 120px * (1.0 - root.controls-reveal);
             width: parent.width;
-            height: 248px;
+            height: root.portrait ? 248px : 198px;
             opacity: root.controls-reveal;
             visible: root.controls-reveal > 0.001;
 
@@ -1275,6 +1275,7 @@ export component QuackAirPlayApp inherits Rectangle {
     in property <image> cover;
     in property <bool> paused: false;
     in property <bool> remote-controls: true;
+    in property <string> control-target: "airplay";
     in property <string> device-name: "Quack Display";
     in property <bool> hls-enabled: true;
     in-out property <bool> lyrics-open: false;
@@ -1282,6 +1283,9 @@ export component QuackAirPlayApp inherits Rectangle {
     in property <string> lyric-current: "";
     in property <string> lyric-next: "";
     in property <string> lyric-next2: "";
+    in property <bool> lyrics-is-plain: false;
+    in property <string> plain-lyrics-text: "";
+    in property <bool> lyrics-available: false;
     in property <bool> still: false;
     in property <bool> volume-hud-open: false;
     in property <int> volume-percent: -1;
@@ -1305,15 +1309,30 @@ export component QuackAirPlayApp inherits Rectangle {
 
     property <bool> portrait: root.width < root.height;
     property <bool> compact-h: !root.portrait && root.height < 760px;
-    property <int> prog-s: floor(max(0, root.progress-ms) / 1000);
+    private property <bool> is-airplay-target: root.control-target == "airplay";
+    private property <bool> can-seek: root.duration-ms > 0 && root.control-target != "airplay" && root.control-target != "";
+    private property <bool> scrubbing: false;
+    private property <bool> pending-seek: false;
+    private property <float> scrub-ratio: 0.0;
+    private property <length> plain-scroll-y: 0px;
+    property <int> raw-prog-s: floor(max(0, root.progress-ms) / 1000);
     property <int> dur-s: floor(max(0, root.duration-ms) / 1000);
-    property <string> prog-label: floor(root.prog-s / 60) + ":" + (mod(root.prog-s, 60) < 10 ? "0" : "") + mod(root.prog-s, 60);
-    property <string> dur-label: floor(root.dur-s / 60) + ":" + (mod(root.dur-s, 60) < 10 ? "0" : "") + mod(root.dur-s, 60);
+    property <int> prog-s: root.dur-s > 0 ? min(root.raw-prog-s, root.dur-s) : root.raw-prog-s;
     property <float> prog-ratio: root.duration-ms > 0 ? clamp(root.progress-ms / root.duration-ms, 0.0, 1.0) : 0.0;
+    property <float> shown-ratio: clamp((root.can-seek && (root.scrubbing || root.pending-seek)) ? root.scrub-ratio : root.prog-ratio, 0.0, 1.0);
+    property <int> display-prog-s: (root.can-seek && (root.scrubbing || root.pending-seek))
+        ? clamp(round(root.shown-ratio * max(0, root.dur-s)), 0, max(0, root.dur-s))
+        : root.prog-s;
+    property <string> prog-label: floor(root.display-prog-s / 60) + ":" + (mod(root.display-prog-s, 60) < 10 ? "0" : "") + mod(root.display-prog-s, 60);
+    property <string> dur-label: floor(root.dur-s / 60) + ":" + (mod(root.dur-s, 60) < 10 ? "0" : "") + mod(root.dur-s, 60);
     in property <string> clock;
     private property <length> body-top: 144px;
+    private property <length> scrub-band-h: root.duration-ms > 0 ? 52px : 0px;
+    private property <length> rooms-band-h: root.transfer-rooms.length > 0 ? 58px : 0px;
     private property <length> body-bottom: root.height - (root.portrait ? 195px : 130px)
-        - (root.duration-ms > 0 ? 44px : 0px) - (root.transfer-rooms.length > 0 ? 48px : 0px);
+        - root.scrub-band-h - root.rooms-band-h;
+    private property <length> divider-y: root.body-bottom + (root.duration-ms > 0 ? 52px : 10px);
+    private property <length> mode-track-x: root.width - 222px - 86px - (root.volume-hud-open || root.volume-percent < 0 ? 68px : 118px);
     private property <length> music-card-w: !root.portrait && root.lyrics-open ? (root.width - 64px) * 0.47 : root.width - 48px;
     private property <length> music-card-h: (root.body-bottom - root.body-top) * (root.lyrics-open && root.portrait ? 0.47 : 1.0);
     private property <length> cover-size: min(270px, max(65px, root.music-card-h - 110px));
@@ -1325,40 +1344,95 @@ export component QuackAirPlayApp inherits Rectangle {
         ? 1.0 - clamp((animation-tick() - root.lyric-start) / 240ms, 0.0, 1.0) : 0.0;
     private property <length> lyric-lift: 14px * root.lyric-remaining * root.lyric-remaining * root.lyric-remaining;
     changed lyric-current => {
-        if (!root.motion-off && root.lyrics-open) {
+        if (!root.motion-off && root.lyrics-open && !root.lyrics-is-plain) {
             root.lyric-start = animation-tick();
             root.lyric-easing = true;
             lyric-timer.restart();
         }
     }
     changed motion-off => { if (root.motion-off) { root.lyric-easing = false; } }
+    changed progress-ms => {
+        if (root.pending-seek && abs(root.prog-ratio - root.scrub-ratio) <= 0.03) {
+            root.pending-seek = false;
+        }
+    }
+    changed duration-ms => { root.pending-seek = false; root.scrubbing = false; }
+    changed title => { root.pending-seek = false; root.scrubbing = false; root.plain-scroll-y = 0px; }
+    changed plain-lyrics-text => { root.plain-scroll-y = 0px; }
+    changed control-target => {
+        if (!root.can-seek) {
+            root.scrubbing = false;
+            root.pending-seek = false;
+        }
+    }
+    music-pending-seek-timer := Timer {
+        interval: 1500ms;
+        running: root.pending-seek;
+        triggered => { root.pending-seek = false; }
+    }
     lyric-timer := Timer {
         interval: 240ms;
         running: root.lyric-easing && !root.motion-off;
         triggered => { root.lyric-easing = false; }
     }
     private property <bool> awaiting-metadata: root.title == "" && root.artist == "" && root.cover.width == 0;
-    property <string> source-caption: root.source != "" ? root.source : "Music · AirPlay";
+    private property <string> source-display: root.source != "" ? root.source
+        : (root.control-target == "youtube_music" || root.control-target == "provider:youtube_music") ? "YouTube Music"
+        : (root.control-target == "spotify" || root.control-target == "provider:spotify") ? "Spotify"
+        : (root.control-target == "apple_music" || root.control-target == "provider:apple_music") ? "Apple Music"
+        : "AirPlay";
+    private property <image> source-icon: root.is-airplay-target ? QuackIcons.airplay : QuackIcons.sounds-note;
+    property <string> source-caption: root.source-display;
 
     width: 100%;
     height: 100%;
     background: Theme.screen-bg;
     AppHeader { title: @tr("Music"); clock: root.clock; back => { root.back(); } }
-    if root.playing: HorizontalLayout {
-        x: 24px; y: 77px; width: self.preferred-width; height: 48px; spacing: 10px;
-        Icon { width: 30px; height: 30px; y: 9px; source: QuackIcons.airplay; color: Theme.ink-white; }
-        Text { text: "AirPlay"; font-size: 26px; font-weight: 700; color: Theme.ink-white; vertical-alignment: center; }
+    if root.playing: Rectangle {
+        x: 24px;
+        y: 77px;
+        width: max(120px, root.mode-track-x - 36px);
+        height: 48px;
+        Icon {
+            x: 0px;
+            y: 9px;
+            width: 30px;
+            height: 30px;
+            source: root.source-icon;
+            color: Theme.ink-white;
+        }
+        Text {
+            x: 40px;
+            y: 0px;
+            width: max(0px, parent.width - 40px);
+            height: parent.height;
+            text: root.source-display;
+            font-size: 26px;
+            font-weight: 700;
+            color: Theme.ink-white;
+            vertical-alignment: center;
+            overflow: elide;
+        }
     }
     mode-track := QuackSegmentedTrack {
         visible: root.playing;
-        x: parent.width - self.width - 86px - (root.volume-hud-open || root.volume-percent < 0 ? 68px : 118px);
+        x: root.mode-track-x;
         y: 76px;
         width: 222px;
         tone: "orange";
+        border-color: (root.lyrics-available && !root.lyrics-open) ? Theme.orange : Theme.track-border;
         still: root.still || Theme.is-night;
         options: [{ id: "lyrics", label: "Lyrics" }, { id: "cover", label: "Cover" }];
         selected-id: root.lyrics-open ? "lyrics" : "cover";
         selected(id) => { root.lyrics-open = id == "lyrics"; }
+    }
+    if root.playing && root.lyrics-available && !root.lyrics-open: Rectangle {
+        x: root.mode-track-x + 96px;
+        y: 86px;
+        width: 8px;
+        height: 8px;
+        border-radius: 4px;
+        background: Theme.orange;
     }
     changed lyrics-open => { mode-track.selected-id = root.lyrics-open ? "lyrics" : "cover"; }
 
@@ -1436,7 +1510,7 @@ export component QuackAirPlayApp inherits Rectangle {
                     x: (parent.width - self.width) / 2;
                     y: (parent.height - self.height) / 2;
                     width: 84px; height: 84px;
-                    source: QuackIcons.airplay;
+                    source: root.source-icon;
                     color: Theme.idle-ink;
                 }
             }
@@ -1490,7 +1564,7 @@ export component QuackAirPlayApp inherits Rectangle {
             }
         }
 
-        // Apple Music-inspired synced lyrics stage (right half in landscape, centered vertical stack in portrait).
+        // Lyrics stage (right half in landscape, vertical stack in portrait): static plainLyrics or 4-line synced view.
         QuackBentoCard {
             x: root.portrait ? 24px : root.music-card-w + 40px;
             y: root.portrait ? root.body-top + root.music-card-h + 16px : root.body-top;
@@ -1505,7 +1579,52 @@ export component QuackAirPlayApp inherits Rectangle {
                 easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
             }
 
-            VerticalLayout {
+            if root.lyrics-open && root.lyrics-is-plain && root.plain-lyrics-text != "": Rectangle {
+                x: 24px;
+                y: 18px;
+                width: static-badge-lbl.preferred-width + 20px;
+                height: 28px;
+                border-radius: Grid.stamp-radius;
+                background: Theme.raised-bg;
+                border-width: 1px;
+                border-color: Theme.tile-outline;
+
+                static-badge-lbl := Text {
+                    width: parent.width;
+                    height: parent.height;
+                    text: "LYRICS (STATIC)";
+                    font-size: 13px;
+                    font-weight: 700;
+                    letter-spacing: 0.8px;
+                    color: Theme.idle-ink;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            if root.lyrics-open && root.lyrics-is-plain && root.plain-lyrics-text != "": Flickable {
+                x: 24px;
+                y: 58px;
+                width: parent.width - 48px;
+                height: max(0px, parent.height - 76px);
+                content-width: self.width;
+                content-height: max(self.height, plain-lyric-txt.preferred-height + 16px);
+                content-y <=> root.plain-scroll-y;
+
+                plain-lyric-txt := Text {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: self.preferred-height;
+                    text: root.plain-lyrics-text;
+                    font-size: root.portrait ? 24px : 23px;
+                    font-weight: 500;
+                    color: Theme.ink-white;
+                    wrap: word-wrap;
+                }
+            }
+
+            if !(root.lyrics-is-plain && root.plain-lyrics-text != ""): VerticalLayout {
                 x: 24px;
                 y: root.lyric-lift;
                 width: parent.width - 48px;
@@ -1576,75 +1695,104 @@ export component QuackAirPlayApp inherits Rectangle {
             }
         }
 
-        Rectangle { x: 24px; y: root.body-bottom + 10px; width: parent.width - 48px; height: 1px; background: Theme.rule-bottom; }
-        // Track Scrub Bar + Elapsed / Remaining durations (above transport; never overlaps lyrics).
+        // Full-width Track Timeline + Elapsed / Duration timestamps (interactive drag scrubber for seekable providers, read-only for AirPlay).
         if root.duration-ms > 0: Rectangle {
-            property <length> bar-w: min(580px, parent.width - 112px);
-            x: (parent.width - self.bar-w) / 2;
-            y: root.body-bottom + 3px;
-            width: self.bar-w;
-            height: 30px;
+            x: 24px;
+            y: root.body-bottom + 8px;
+            width: parent.width - 48px;
+            height: 36px;
 
             Text {
-                x: 0;
-                y: 0;
-                width: 52px;
+                x: 0px;
+                y: 0px;
+                width: 54px;
                 height: parent.height;
                 text: root.prog-label;
                 font-family: "DM Sans Tnum";
                 font-size: 14px;
-                color: Theme.text-2;
+                font-weight: 600;
+                color: Theme.ink-white;
                 vertical-alignment: center;
                 horizontal-alignment: left;
             }
 
-            scrub-track := Rectangle {
-                x: 56px;
-                y: 12px;
-                width: parent.width - 112px;
+            timeline-track := Rectangle {
+                x: 62px;
+                y: 15px;
+                width: max(1px, parent.width - 124px);
                 height: 6px;
-                border-radius: 3px;
-                background: Theme.surface-2;
+                border-radius: Grid.thumb-radius;
+                background: Theme.ink-white.with-alpha(0.24);
                 clip: true;
 
                 Rectangle {
-                    x: 0;
-                    y: 0;
-                    width: parent.width * root.prog-ratio;
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width * root.shown-ratio;
                     height: parent.height;
-                    border-radius: 3px;
-                    background: Theme.accent;
+                    border-radius: Grid.thumb-radius;
+                    background: Theme.orange;
                 }
             }
 
-            TouchArea {
-                x: 48px;
-                y: 0;
-                width: parent.width - 96px;
+            if root.can-seek: Rectangle {
+                x: 62px + clamp(max(0px, parent.width - 124px) * root.shown-ratio - 8px, 0px, max(0px, parent.width - 124px - 16px));
+                y: 10px;
+                width: 16px;
+                height: 16px;
+                border-radius: Grid.stamp-radius;
+                background: Theme.orange;
+                border-width: 1.5px;
+                border-color: Theme.screen-bg;
+            }
+
+            if root.can-seek: scrub-touch := TouchArea {
+                x: 56px;
+                y: 0px;
+                width: max(1px, parent.width - 112px);
                 height: parent.height;
                 accessible-role: slider;
                 accessible-label: "Seek track position";
-                clicked => {
-                    if (root.duration-ms > 0 && self.width > 0px) {
-                        Feedback.tap();
-                        root.seek(round(clamp((self.mouse-x - 8px) / max(1px, self.width - 16px), 0.0, 1.0) * root.duration-ms));
+                pointer-event(ev) => {
+                    if (ev.kind == PointerEventKind.down) {
+                        root.pending-seek = false;
+                        root.scrubbing = true;
+                        root.scrub-ratio = clamp((self.mouse-x - 6px) / max(1px, self.width - 12px), 0.0, 1.0);
+                    } else if (ev.kind == PointerEventKind.move && self.pressed) {
+                        root.scrubbing = true;
+                        root.scrub-ratio = clamp((self.mouse-x - 6px) / max(1px, self.width - 12px), 0.0, 1.0);
+                    } else if (ev.kind == PointerEventKind.up && root.scrubbing) {
+                        root.scrub-ratio = clamp((self.mouse-x - 6px) / max(1px, self.width - 12px), 0.0, 1.0);
+                        root.scrubbing = false;
+                        if (root.duration-ms > 0) {
+                            root.pending-seek = true;
+                            music-pending-seek-timer.restart();
+                            Feedback.tap();
+                            root.seek(round(root.scrub-ratio * root.duration-ms));
+                        }
+                    } else if (ev.kind == PointerEventKind.cancel) {
+                        root.scrubbing = false;
                     }
                 }
             }
 
             Text {
-                x: parent.width - 52px;
-                y: 0;
-                width: 52px;
+                x: parent.width - 54px;
+                y: 0px;
+                width: 54px;
                 height: parent.height;
                 text: root.dur-label;
                 font-family: "DM Sans Tnum";
                 font-size: 14px;
-                color: Theme.text-3;
+                font-weight: 500;
+                color: Theme.idle-ink;
                 vertical-alignment: center;
                 horizontal-alignment: right;
             }
         }
+
+        // 1px divider cleanly below the timeline (when shown) and strictly above transfer-rooms / transport controls.
+        Rectangle { x: 24px; y: root.divider-y; width: parent.width - 48px; height: 1px; background: Theme.rule-bottom; }
 
         HorizontalLayout {
             x: root.portrait ? (parent.width - self.width) / 2 : 24px;
@@ -1659,17 +1807,24 @@ export component QuackAirPlayApp inherits Rectangle {
             }
         }
         if root.transfer-rooms.length > 0: Flickable {
-            x: 24px; y: root.body-bottom + (root.duration-ms > 0 ? 44px : 4px);
-            width: parent.width - 48px; height: 44px;
+            x: 24px;
+            y: root.divider-y + 9px;
+            width: parent.width - 48px;
+            height: 42px;
             content-width: max(self.width, room-row.preferred-width);
-            room-row := HorizontalLayout { width: self.preferred-width; spacing: 8px;
+            content-height: 42px;
+            room-row := HorizontalLayout {
+                y: 1px;
+                width: self.preferred-width;
+                height: 40px;
+                spacing: 8px;
                 for room in root.transfer-rooms: Rectangle {
-                    width: min(168px, room-lbl.preferred-width + 24px);
+                    width: max(44px, min(168px, room-lbl.preferred-width + 24px));
                     height: 40px;
                     border-radius: Grid.control-radius;
-                    background: Theme.surface-2;
+                    background: Theme.raised-bg;
                     border-width: 1px;
-                    border-color: Theme.line;
+                    border-color: Theme.tile-outline;
 
                     room-lbl := Text {
                         x: 12px;
@@ -1679,7 +1834,7 @@ export component QuackAirPlayApp inherits Rectangle {
                         text: "→ " + room;
                         font-size: 14px;
                         font-weight: 500;
-                        color: Theme.text;
+                        color: Theme.ink-white;
                         vertical-alignment: center;
                         horizontal-alignment: center;
                         overflow: elide;

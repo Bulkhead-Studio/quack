@@ -11,6 +11,7 @@
 //! - Streams XBGR8888 DMA-BUF / RGBA SHM video frames over `youtube-video.sock` decoded on the Slint UI thread
 //!   through `crate::ui::mirror_video::Mirror`.
 
+use std::collections::VecDeque;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -39,6 +40,24 @@ const SEEK_HOLD: Duration = Duration::from_secs(3);
 const PCM_SEEK_FENCE: Duration = Duration::from_millis(800);
 const MAX_AUDIO_QUEUE: Duration = Duration::from_millis(800);
 const STALL_DISCONNECT_AFTER: Duration = Duration::from_secs(6);
+const MAX_RECOVERIES_PER_WINDOW: usize = 2;
+const RECOVERY_WINDOW: Duration = Duration::from_secs(60);
+const PREWARM_MIN_DURATION_SECS: u64 = 20;
+const PREWARM_LEAD_SECS: u64 = 15;
+const MAX_STDERR_LOG_LINES: usize = 20;
+const MAX_STDERR_LINE_BYTES: usize = 4096;
+
+fn track_gain_from_milli(loudness_gain_milli: u16) -> f32 {
+    (loudness_gain_milli.clamp(100, 1000) as f32) / 1000.0
+}
+
+fn effective_stream_gain(ducked: bool, duck: f32, track_gain: f32) -> f32 {
+    if ducked {
+        duck * track_gain
+    } else {
+        track_gain
+    }
+}
 
 static NATIVE_YT_ACTIVE: AtomicBool = AtomicBool::new(false);
 static NATIVE_YT_ACTIVE_GEN: AtomicU64 = AtomicU64::new(0);
@@ -247,12 +266,28 @@ struct ChildProcess {
     seq: u64,
 }
 
+struct GainTarget {
+    stream: std::sync::Weak<Stream>,
+    track_gain: f32,
+}
+
+struct RecoveryJob {
+    generation: u64,
+    video_id: String,
+    active_client: Option<String>,
+    resume_pos_secs: u64,
+    audio_only: bool,
+    expected_revs: (u64, u64),
+    attempt: usize,
+}
+
 struct InnerState {
     child: Option<ChildProcess>,
     spawning: bool,
     reaping: Option<std::thread::JoinHandle<()>>,
     audio_stream: Option<Arc<Stream>>,
     active_video_id: Option<String>,
+    active_client: Option<String>,
     active_launch_revision: Option<u64>,
     active_stop_revision: Option<u64>,
     eos_revisions: Option<(u64, u64)>,
@@ -260,6 +295,11 @@ struct InnerState {
     applied_seek_rev: Option<u64>,
     audio_only: bool,
     paused: bool,
+    track_gain: f32,
+    had_first_frame: bool,
+    recovering: bool,
+    recovery_attempts: VecDeque<Instant>,
+    prewarmed_video_id: Option<String>,
     stats: YouTubePlayerStats,
     last_audio_drop_log: Option<Instant>,
     seek_hold: Option<(u64, Instant)>,
@@ -283,7 +323,7 @@ struct Inner {
     tokio_rt: tokio::runtime::Handle,
     duck: f32,
     ducked: AtomicBool,
-    gain_stream: Mutex<std::sync::Weak<Stream>>,
+    gain_stream: Mutex<GainTarget>,
     ui_wake: Arc<dyn Fn() + Send + Sync>,
     generation: AtomicU64,
     next_child_seq: AtomicU64,
@@ -340,7 +380,10 @@ impl YouTubePlayer {
             tokio_rt,
             duck,
             ducked: AtomicBool::new(false),
-            gain_stream: Mutex::new(std::sync::Weak::new()),
+            gain_stream: Mutex::new(GainTarget {
+                stream: std::sync::Weak::new(),
+                track_gain: 1.0,
+            }),
             ui_wake,
             generation: AtomicU64::new(0),
             next_child_seq: AtomicU64::new(1),
@@ -351,6 +394,7 @@ impl YouTubePlayer {
                 reaping: None,
                 audio_stream: None,
                 active_video_id: None,
+                active_client: None,
                 active_launch_revision: None,
                 active_stop_revision: None,
                 eos_revisions: None,
@@ -358,6 +402,11 @@ impl YouTubePlayer {
                 applied_seek_rev: None,
                 audio_only: false,
                 paused: false,
+                track_gain: 1.0,
+                had_first_frame: false,
+                recovering: false,
+                recovery_attempts: VecDeque::new(),
+                prewarmed_video_id: None,
                 stats: YouTubePlayerStats::default(),
                 last_audio_drop_log: None,
                 seek_hold: None,
@@ -419,10 +468,25 @@ impl YouTubePlayer {
 
     /// Duck or restore YouTube audio output (e.g., while microphone wake/listening is active).
     pub fn set_duck(&self, on: bool) {
-        if self.0.ducked.swap(on, Ordering::AcqRel) != on
-            && let Some(stream) = lock(&self.0.gain_stream).upgrade()
-        {
-            stream.set_gain(if on { self.0.duck } else { 1.0 });
+        if self.0.ducked.swap(on, Ordering::AcqRel) != on {
+            let gt = lock(&self.0.gain_stream);
+            let ducked = self.0.ducked.load(Ordering::Acquire);
+            if let Some(stream) = gt.stream.upgrade() {
+                stream.set_gain(effective_stream_gain(ducked, self.0.duck, gt.track_gain));
+            }
+        }
+    }
+
+    fn apply_track_gain_locked(&self, st: &mut InnerState, track_gain: f32) {
+        st.track_gain = track_gain;
+        let mut gt = lock(&self.0.gain_stream);
+        gt.track_gain = track_gain;
+        let ducked = self.0.ducked.load(Ordering::Acquire);
+        let eff = effective_stream_gain(ducked, self.0.duck, track_gain);
+        if let Some(stream) = st.audio_stream.as_ref() {
+            stream.set_gain(eff);
+        } else if let Some(stream) = gt.stream.upgrade() {
+            stream.set_gain(eff);
         }
     }
 
@@ -458,6 +522,7 @@ impl YouTubePlayer {
             |pb| {
                 let generation = self.0.generation.fetch_add(1, Ordering::AcqRel) + 1;
                 st.active_video_id = Some(video_id.to_owned());
+                st.active_client = None;
                 st.active_launch_revision = Some(launch_rev);
                 st.active_stop_revision = Some(stop_rev);
                 st.eos_revisions = None;
@@ -465,6 +530,9 @@ impl YouTubePlayer {
                 st.applied_seek_rev = None;
                 st.audio_only = audio_only;
                 st.paused = pb.status == YouTubeStatus::Paused;
+                st.had_first_frame = false;
+                st.recovering = false;
+                st.prewarmed_video_id = None;
                 st.stats = YouTubePlayerStats::default();
                 st.seek_hold = None;
                 st.audio_seek_fence_until = None;
@@ -474,6 +542,7 @@ impl YouTubePlayer {
                 if let Some(stream) = st.audio_stream.take() {
                     stream.abort();
                 }
+                self.apply_track_gain_locked(st, 1.0);
                 self.schedule_reap_locked(st);
                 set_native_active(generation);
                 NATIVE_YT_VISIBLE.store(false, Ordering::Release);
@@ -737,6 +806,7 @@ impl YouTubePlayer {
     }
 
     fn reset_player_session_state_locked(
+        &self,
         st: &mut InnerState,
         error: Option<String>,
         abort_audio: bool,
@@ -753,17 +823,22 @@ impl YouTubePlayer {
             }
         }
         st.paused = false;
+        st.had_first_frame = false;
+        st.recovering = false;
+        st.prewarmed_video_id = None;
         st.seek_hold = None;
         st.audio_seek_fence_until = None;
         st.last_reported_pos_secs = None;
         st.seek_allow_pos_release = false;
         st.seek_min_fence_until = None;
         st.active_video_id = None;
+        st.active_client = None;
         st.active_launch_revision = None;
         st.active_stop_revision = None;
         st.eos_revisions = None;
         st.applied_control_rev = None;
         st.applied_seek_rev = None;
+        self.apply_track_gain_locked(st, 1.0);
         if clear_flags {
             clear_native_active();
             NATIVE_YT_VISIBLE.store(false, Ordering::Release);
@@ -800,7 +875,7 @@ impl YouTubePlayer {
                                 && pb.eos_countdown_secs.is_none()
                                 && matches!(pb.status, YouTubeStatus::Idle | YouTubeStatus::Browsing))
                         {
-                            Self::reset_player_session_state_locked(st, error, abort_audio, true);
+                            self.reset_player_session_state_locked(st, error, abort_audio, true);
                             true
                         } else {
                             false
@@ -815,7 +890,7 @@ impl YouTubePlayer {
                 Some(YouTubeStatus::Idle),
                 None,
             );
-            Self::reset_player_session_state_locked(st, error, abort_audio, true);
+            self.reset_player_session_state_locked(st, error, abort_audio, true);
             return true;
         }
         self.0.youtube.with_playback_locked(|pb, cur_launch, cur_stop| {
@@ -828,7 +903,7 @@ impl YouTubePlayer {
                 && matches!(pb.status, YouTubeStatus::Idle | YouTubeStatus::Browsing);
             let owned_idle = pb.eos_countdown_secs.is_none() && (revs_match || service_idle);
             if owned_idle {
-                Self::reset_player_session_state_locked(st, error, abort_audio, true);
+                self.reset_player_session_state_locked(st, error, abort_audio, true);
                 true
             } else {
                 false
@@ -916,6 +991,9 @@ impl YouTubePlayer {
                 if child.commands.try_send(cmd).is_err() {
                     return Err("quack-video-player command queue unavailable");
                 }
+                st.active_client = streams.client_name.clone();
+                let track_gain = track_gain_from_milli(streams.loudness_gain_milli);
+                self.apply_track_gain_locked(&mut st, track_gain);
                 NATIVE_YT_VISIBLE.store(!audio_only, Ordering::Release);
                 Ok(())
             },
@@ -1104,12 +1182,16 @@ impl YouTubePlayer {
     fn stop_player_locked(&self, st: &mut InnerState, clear_service_eos: bool) {
         self.0.generation.fetch_add(1, Ordering::AcqRel);
         st.active_video_id = None;
+        st.active_client = None;
         st.active_launch_revision = None;
         st.active_stop_revision = None;
         st.eos_revisions = None;
         st.applied_control_rev = None;
         st.applied_seek_rev = None;
         st.paused = false;
+        st.had_first_frame = false;
+        st.recovering = false;
+        st.prewarmed_video_id = None;
         st.seek_hold = None;
         st.audio_seek_fence_until = None;
         st.last_reported_pos_secs = None;
@@ -1118,6 +1200,7 @@ impl YouTubePlayer {
         if let Some(stream) = st.audio_stream.take() {
             stream.abort();
         }
+        self.apply_track_gain_locked(st, 1.0);
         clear_native_active();
         NATIVE_YT_VISIBLE.store(false, Ordering::Release);
         if clear_service_eos {
@@ -1303,14 +1386,19 @@ impl YouTubePlayer {
             clear_native_active();
             NATIVE_YT_VISIBLE.store(false, Ordering::Release);
             st.active_video_id = None;
+            st.active_client = None;
             st.active_launch_revision = None;
             st.active_stop_revision = None;
             st.eos_revisions = None;
             st.applied_control_rev = None;
             st.applied_seek_rev = None;
+            st.had_first_frame = false;
+            st.recovering = false;
+            st.prewarmed_video_id = None;
             if let Some(stream) = st.audio_stream.take() {
                 stream.abort();
             }
+            self.apply_track_gain_locked(&mut st, 1.0);
             (st.child.take(), st.reaping.take())
         };
         if let Some(mut c) = child {
@@ -1653,6 +1741,7 @@ impl YouTubePlayer {
                         {
                             return false;
                         }
+                        st.had_first_frame = true;
                         st.stats.width = width;
                         st.stats.height = height;
                         st.stats.first_frame_latency_ms = Some(latency_ms);
@@ -1678,6 +1767,9 @@ impl YouTubePlayer {
                     if !self.child_matches_locked(&st, generation, child_seq) {
                         return;
                     }
+                    if frames > 0 {
+                        st.had_first_frame = true;
+                    }
                     st.stats.frames = frames;
                     st.stats.fps = fps;
                 }
@@ -1692,45 +1784,80 @@ impl YouTubePlayer {
                 position_secs,
                 duration_secs,
             } => {
-                let mut st = lock(&self.0.state);
-                if !self.child_matches_locked(&st, generation, child_seq) {
-                    return;
-                }
-                st.last_reported_pos_secs = Some(position_secs);
-                let pos = match st.seek_hold {
-                    Some((target, armed_at)) => {
-                        if position_secs.abs_diff(target) <= 2 || armed_at.elapsed() >= SEEK_HOLD {
-                            let can_unfence = armed_at.elapsed() >= SEEK_HOLD
-                                || (st.seek_allow_pos_release
-                                    && st
-                                        .seek_min_fence_until
-                                        .is_none_or(|t| Instant::now() >= t));
-                            st.seek_hold = None;
-                            st.seek_allow_pos_release = false;
-                            st.seek_min_fence_until = None;
-                            if can_unfence {
-                                st.audio_seek_fence_until = None;
+                let mut prewarm_vid: Option<String> = None;
+                {
+                    let mut st = lock(&self.0.state);
+                    if !self.child_matches_locked(&st, generation, child_seq) {
+                        return;
+                    }
+                    st.last_reported_pos_secs = Some(position_secs);
+                    if position_secs > 0 {
+                        st.had_first_frame = true;
+                    }
+                    let pos = match st.seek_hold {
+                        Some((target, armed_at)) => {
+                            if position_secs.abs_diff(target) <= 2 || armed_at.elapsed() >= SEEK_HOLD {
+                                let can_unfence = armed_at.elapsed() >= SEEK_HOLD
+                                    || (st.seek_allow_pos_release
+                                        && st
+                                            .seek_min_fence_until
+                                            .is_none_or(|t| Instant::now() >= t));
+                                st.seek_hold = None;
+                                st.seek_allow_pos_release = false;
+                                st.seek_min_fence_until = None;
+                                if can_unfence {
+                                    st.audio_seek_fence_until = None;
+                                }
+                                Some(position_secs)
+                            } else {
+                                None
                             }
-                            Some(position_secs)
-                        } else {
-                            None
+                        }
+                        None => Some(position_secs),
+                    };
+                    if let Some(vid) = st.active_video_id.clone() {
+                        let revs = st
+                            .active_launch_revision
+                            .zip(st.active_stop_revision)
+                            .or(expected_revs);
+                        let updated = self.update_progress_for_session_locked(
+                            &vid,
+                            revs,
+                            pos,
+                            (duration_secs > 0).then_some(duration_secs),
+                            None,
+                            None,
+                        );
+                        if updated
+                            && !st.recovering
+                            && let Some(effective_pos) = pos
+                            && duration_secs >= PREWARM_MIN_DURATION_SECS
+                            && effective_pos >= duration_secs.saturating_sub(PREWARM_LEAD_SECS)
+                            && self.0.youtube.prewarm_up_next_allowed()
+                        {
+                            let next_vid = self.0.youtube.with_playback_locked(|pb, _, _| {
+                                if !pb.autoplay_next {
+                                    return None;
+                                }
+                                pb.up_next
+                                    .first()
+                                    .map(|v| v.video_id.clone())
+                                    .filter(|id| !id.is_empty() && id != &vid)
+                            });
+                            if let Some(next_id) = next_vid
+                                && st.prewarmed_video_id.as_deref() != Some(next_id.as_str())
+                            {
+                                st.prewarmed_video_id = Some(next_id.clone());
+                                prewarm_vid = Some(next_id);
+                            }
                         }
                     }
-                    None => Some(position_secs),
-                };
-                if let Some(vid) = st.active_video_id.clone() {
-                    let revs = st
-                        .active_launch_revision
-                        .zip(st.active_stop_revision)
-                        .or(expected_revs);
-                    let _ = self.update_progress_for_session_locked(
-                        &vid,
-                        revs,
-                        pos,
-                        (duration_secs > 0).then_some(duration_secs),
-                        None,
-                        None,
-                    );
+                }
+                if let Some(next_vid) = prewarm_vid {
+                    let yt = Arc::clone(&self.0.youtube);
+                    self.0.tokio_rt.spawn(async move {
+                        let _ = yt.resolve_media_streams(&next_vid).await;
+                    });
                 }
             }
             YouTubePlayerEvent::State { state } => {
@@ -1803,7 +1930,8 @@ impl YouTubePlayer {
                     "stopped" => {
                         {
                             let mut st = lock(&self.0.state);
-                            if !self.child_matches_locked(&st, generation, child_seq) {
+                            if !self.child_matches_locked(&st, generation, child_seq) || st.recovering
+                            {
                                 return;
                             }
                             #[cfg(test)]
@@ -1890,6 +2018,9 @@ impl YouTubePlayer {
                             stream.finish();
                         }
                         st.paused = false;
+                        st.had_first_frame = false;
+                        st.recovering = false;
+                        st.active_client = None;
                         st.seek_hold = None;
                         NATIVE_YT_VISIBLE.store(false, Ordering::Release);
                         let eos_l = st
@@ -1926,26 +2057,220 @@ impl YouTubePlayer {
                 );
             }
             YouTubePlayerEvent::Error { message } => {
-                log::warn!(event = "yt_player_error"; "quack-video-player error: {message}");
+                let safe_msg = scrub_helper_stderr(&message);
+                log::warn!(event = "yt_player_error"; "quack-video-player error: {safe_msg}");
+                let mut recovery_job: Option<RecoveryJob> = None;
                 let should_wake = {
                     let mut st = lock(&self.0.state);
                     if !self.child_matches_locked(&st, generation, child_seq) {
                         return;
                     }
-                    self.clear_active_session_locked(
-                        &mut st,
-                        Some(message),
-                        expected_vid,
-                        expected_revs,
-                        true,
-                        false,
-                    )
+                    if st.recovering {
+                        return;
+                    }
+                    let now = Instant::now();
+                    while st
+                        .recovery_attempts
+                        .front()
+                        .is_some_and(|t| now.saturating_duration_since(*t) >= RECOVERY_WINDOW)
+                    {
+                        st.recovery_attempts.pop_front();
+                    }
+                    let mid_playback =
+                        st.had_first_frame || st.last_reported_pos_secs.unwrap_or(0) > 0;
+                    let active_revs = st
+                        .active_launch_revision
+                        .zip(st.active_stop_revision)
+                        .or(expected_revs);
+                    let eligible = if mid_playback
+                        && st.recovery_attempts.len() < MAX_RECOVERIES_PER_WINDOW
+                        && let Some(vid) = st.active_video_id.as_deref()
+                    {
+                        self.0.youtube.with_playback_locked(|pb, cur_l, cur_s| {
+                            let revs_match =
+                                active_revs.is_none_or(|(l, s)| l == cur_l && s == cur_s);
+                            if revs_match
+                                && pb.video_id.as_deref() == Some(vid)
+                                && pb.eos_countdown_secs.is_none()
+                                && matches!(pb.status, YouTubeStatus::Playing | YouTubeStatus::Paused)
+                            {
+                                Some((vid.to_owned(), (cur_l, cur_s)))
+                            } else {
+                                None
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some((vid, revs)) = eligible {
+                        st.recovery_attempts.push_back(now);
+                        let attempt = st.recovery_attempts.len();
+                        st.recovering = true;
+                        if let Some(stream) = st.audio_stream.take() {
+                            stream.abort();
+                        }
+                        let resume_pos_secs = st.seek_hold.map_or(
+                            st.last_reported_pos_secs.unwrap_or(0),
+                            |(target, _)| target,
+                        );
+                        recovery_job = Some(RecoveryJob {
+                            generation,
+                            video_id: vid,
+                            active_client: st.active_client.clone(),
+                            resume_pos_secs,
+                            audio_only: st.audio_only,
+                            expected_revs: revs,
+                            attempt,
+                        });
+                        false
+                    } else {
+                        st.recovering = false;
+                        self.clear_active_session_locked(
+                            &mut st,
+                            Some(message),
+                            expected_vid,
+                            expected_revs,
+                            true,
+                            false,
+                        )
+                    }
                 };
-                if should_wake {
+                if let Some(job) = recovery_job {
+                    self.spawn_mid_stream_recovery(job);
+                } else if should_wake {
                     (self.0.ui_wake)();
                 }
             }
         }
+    }
+
+    fn spawn_mid_stream_recovery(&self, job: RecoveryJob) {
+        let this = self.clone();
+        self.0.tokio_rt.spawn(async move {
+            this.0
+                .youtube
+                .invalidate_stream_cache(&job.video_id, job.active_client.as_deref());
+            let resolved = this.0.youtube.resolve_media_streams(&job.video_id).await;
+            match resolved {
+                Ok(new_streams) => {
+                    let mut st = lock(&this.0.state);
+                    if this.0.generation.load(Ordering::Acquire) != job.generation
+                        || !st.recovering
+                        || st.active_video_id.as_deref() != Some(job.video_id.as_str())
+                        || !st
+                            .active_launch_revision
+                            .is_none_or(|l| l == job.expected_revs.0)
+                        || !st
+                            .active_stop_revision
+                            .is_none_or(|s| s == job.expected_revs.1)
+                    {
+                        return;
+                    }
+                    let position = st
+                        .seek_hold
+                        .map_or(job.resume_pos_secs, |(target, _)| target);
+                    let mut cmd = build_load_command_line(&new_streams, position, job.audio_only);
+                    if st.paused {
+                        cmd.push_str("pause\n");
+                    }
+                    let send_result = this.0.youtube.run_if_revisions(
+                        Some(&job.video_id),
+                        job.expected_revs.0,
+                        job.expected_revs.1,
+                        || {
+                            let Some(child) = st.child.as_ref() else {
+                                return Err("quack-video-player exited unexpectedly");
+                            };
+                            if child.commands.try_send(cmd).is_err() {
+                                return Err("quack-video-player command queue unavailable");
+                            }
+                            st.recovering = false;
+                            st.active_client = new_streams.client_name.clone();
+                            let track_gain =
+                                track_gain_from_milli(new_streams.loudness_gain_milli);
+                            this.apply_track_gain_locked(&mut st, track_gain);
+                            NATIVE_YT_VISIBLE.store(!job.audio_only, Ordering::Release);
+                            Ok(())
+                        },
+                    );
+                    match send_result {
+                        None => {
+                            st.recovering = false;
+                        }
+                        Some(Ok(())) => {
+                            let client_label =
+                                new_streams.client_name.as_deref().unwrap_or("unknown");
+                            drop(st);
+                            log::info!(
+                                event = "yt_stream_recover",
+                                attempt = job.attempt,
+                                position_secs = position,
+                                client = client_label;
+                                "recovered youtube playback after mid-stream error"
+                            );
+                            (this.0.ui_wake)();
+                        }
+                        Some(Err(err_msg)) => {
+                            if err_msg == "quack-video-player command queue unavailable" {
+                                this.schedule_reap_locked(&mut st);
+                            }
+                            st.recovering = false;
+                            let should_wake = this.clear_active_session_locked(
+                                &mut st,
+                                Some(err_msg.to_string()),
+                                Some(&job.video_id),
+                                Some(job.expected_revs),
+                                true,
+                                true,
+                            );
+                            drop(st);
+                            log::warn!(
+                                event = "yt_stream_recover_failed",
+                                attempt = job.attempt;
+                                "youtube mid-stream recovery failed"
+                            );
+                            if should_wake {
+                                (this.0.ui_wake)();
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    let should_wake = {
+                        let mut st = lock(&this.0.state);
+                        if this.0.generation.load(Ordering::Acquire) != job.generation
+                            || !st.recovering
+                            || st.active_video_id.as_deref() != Some(job.video_id.as_str())
+                            || !st
+                                .active_launch_revision
+                                .is_none_or(|l| l == job.expected_revs.0)
+                            || !st
+                                .active_stop_revision
+                                .is_none_or(|s| s == job.expected_revs.1)
+                        {
+                            return;
+                        }
+                        st.recovering = false;
+                        this.clear_active_session_locked(
+                            &mut st,
+                            Some(err),
+                            Some(&job.video_id),
+                            Some(job.expected_revs),
+                            true,
+                            true,
+                        )
+                    };
+                    log::warn!(
+                        event = "yt_stream_recover_failed",
+                        attempt = job.attempt;
+                        "youtube mid-stream recovery failed"
+                    );
+                    if should_wake {
+                        (this.0.ui_wake)();
+                    }
+                }
+            }
+        });
     }
 
     fn clear_native_eos_flags() {
@@ -2213,9 +2538,13 @@ impl YouTubePlayer {
                     return;
                 };
                 let stream = Arc::new(player.open_stream(YOUTUBE_PCM));
-                let mut gain_stream = lock(&self.0.gain_stream);
-                *gain_stream = Arc::downgrade(&stream);
-                stream.set_gain(if self.0.ducked.load(Ordering::Acquire) { self.0.duck } else { 1.0 });
+                {
+                    let mut gt = lock(&self.0.gain_stream);
+                    gt.stream = Arc::downgrade(&stream);
+                    gt.track_gain = st.track_gain;
+                    let ducked = self.0.ducked.load(Ordering::Acquire);
+                    stream.set_gain(effective_stream_gain(ducked, self.0.duck, st.track_gain));
+                }
                 st.audio_stream = Some(stream);
             }
             let Some(ref stream) = st.audio_stream else {
@@ -2459,13 +2788,112 @@ fn spawn_player_process(
     Ok((child, rd))
 }
 
-fn read_stderr(stderr: std::process::ChildStderr) {
-    let reader = BufReader::new(stderr);
-    for line in reader.lines().map_while(Result::ok) {
-        if !line.trim().is_empty() {
-            log::debug!(event = "yt_player_gst"; "gst: {line}");
+fn strip_http_urls(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    let mut out = String::with_capacity(raw.len());
+    let mut cursor = 0usize;
+    while cursor < raw.len() {
+        let slice_low = &lower[cursor..];
+        let next_https = slice_low.find("https://");
+        let next_http = slice_low.find("http://");
+        let rel = match (next_https, next_http) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let Some(rel_pos) = rel else {
+            out.push_str(&raw[cursor..]);
+            break;
+        };
+        let start = cursor + rel_pos;
+        out.push_str(&raw[cursor..start]);
+        out.push_str("[url]");
+        let after = &raw[start..];
+        let end_rel = after
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '\x22' | '\'' | ')' | ']' | '>' | ',' | ';')
+            })
+            .unwrap_or(after.len());
+        cursor = start + end_rel;
+    }
+    out
+}
+
+/// Strip raw HTTP(S) URLs (which may include signed tokens or `&ip=<PUBLIC_IP>`) and run
+/// `quack_agent::policy::redact_live_context_text` before logging helper stderr.
+fn scrub_helper_stderr(raw: &str) -> String {
+    let stripped = strip_http_urls(raw);
+    quack_agent::policy::redact_live_context_text(&stripped, 240)
+}
+
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<bool> {
+    buf.clear();
+    loop {
+        let avail = match reader.fill_buf() {
+            Ok([]) => return Ok(false),
+            Ok(b) => b,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+            let take = nl.min(max_bytes.saturating_sub(buf.len()));
+            buf.extend_from_slice(&avail[..take]);
+            reader.consume(nl + 1);
+            return Ok(true);
+        }
+        let len = avail.len();
+        let take = len.min(max_bytes.saturating_sub(buf.len()));
+        buf.extend_from_slice(&avail[..take]);
+        reader.consume(len);
+    }
+}
+
+fn drain_helper_stderr<R: Read>(stderr: R, mut emit: impl FnMut(&str)) -> usize {
+    let mut reader = BufReader::new(stderr);
+    let mut logged = 0usize;
+    let mut line_buf = Vec::with_capacity(MAX_STDERR_LINE_BYTES);
+    let mut discard = [0u8; 1024];
+    loop {
+        if logged >= MAX_STDERR_LOG_LINES {
+            match reader.read(&mut discard) {
+                Ok(0) => break,
+                Ok(_) => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        let saw_newline =
+            match read_bounded_line(&mut reader, &mut line_buf, MAX_STDERR_LINE_BYTES) {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+        if !line_buf.is_empty() {
+            let raw = String::from_utf8_lossy(&line_buf);
+            let cleaned = scrub_helper_stderr(raw.trim());
+            if !cleaned.is_empty() {
+                emit(&cleaned);
+                logged += 1;
+            }
+        }
+        if !saw_newline {
+            break;
         }
     }
+    logged
+}
+
+fn read_stderr(stderr: std::process::ChildStderr) {
+    let _ = drain_helper_stderr(stderr, |cleaned| {
+        log::warn!(
+            event = "yt_player_stderr";
+            "quack-video-player: {cleaned}"
+        );
+    });
 }
 
 /// Build single-line `load <json>\n` command string for `quack-video-player` stdin.
@@ -2596,6 +3024,8 @@ mod tests {
             duration_secs: Some(180),
             title: Some("Ducks".into()),
             user_agent: Some("QuestUA".into()),
+            client_name: None,
+            loudness_gain_milli: 1000,
         };
         let line = build_load_command_line(&streams, 42, false);
         assert!(line.starts_with("load "));
@@ -2615,6 +3045,8 @@ mod tests {
             duration_secs: Some(180),
             title: Some("Ducks".into()),
             user_agent: Some("AndroidUA".into()),
+            client_name: None,
+            loudness_gain_milli: 1000,
         };
         let split_line = build_load_command_line(&both, 0, false);
         let split_json: Value = serde_json::from_str(split_line.strip_prefix("load ").unwrap().trim()).unwrap();
@@ -2636,6 +3068,8 @@ mod tests {
             duration_secs: Some(180),
             title: Some("Ducks".into()),
             user_agent: Some("AndroidUA".into()),
+            client_name: None,
+            loudness_gain_milli: 1000,
         };
         let mux_line = build_load_command_line(&muxed_only, 0, false);
         let mux_json: Value = serde_json::from_str(mux_line.strip_prefix("load ").unwrap().trim()).unwrap();
@@ -3554,6 +3988,8 @@ mod tests {
             duration_secs: Some(180),
             title: Some("Lullaby".into()),
             user_agent: None,
+            client_name: None,
+            loudness_gain_milli: 1000,
         };
         let p_launch = player.clone();
         let streams_clone = dummy_streams.clone();
@@ -4807,5 +5243,615 @@ mod tests {
 
         player.shutdown();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn effective_stream_gain_and_loudness_milli_clamp() {
+        assert!((track_gain_from_milli(0) - 0.1).abs() < 1e-6);
+        assert!((track_gain_from_milli(500) - 0.5).abs() < 1e-6);
+        assert!((track_gain_from_milli(1000) - 1.0).abs() < 1e-6);
+        assert!((track_gain_from_milli(2500) - 1.0).abs() < 1e-6);
+
+        assert!((effective_stream_gain(false, 0.25, 0.5) - 0.5).abs() < 1e-6);
+        assert!((effective_stream_gain(true, 0.25, 0.5) - 0.125).abs() < 1e-6);
+    }
+
+    #[cfg(feature = "qa")]
+    #[tokio::test]
+    async fn track_gain_applied_and_preserved_across_duck_and_unduck() {
+        let _guard = NATIVE_YT_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let yt = Arc::new(YouTubeService::with_fixture());
+        let _ = yt.play(Some("qkDuckSng01"), None).await.unwrap();
+        let (l, s) = (yt.launch_revision(), yt.stop_revision());
+
+        let audio = Player::headless(48_000);
+        audio.set_silent_tap(true, 16_384);
+        let player = YouTubePlayer::new(
+            dir.path().to_path_buf(),
+            Arc::clone(&yt),
+            Some(audio.clone()),
+            tokio::runtime::Handle::current(),
+            0.25,
+            Arc::new(|| {}),
+        );
+        assert!(player.activate_for_test("qkDuckSng01", l, s));
+        let cmd_rx = player.install_mock_child_for_test();
+        let gen1 = player.active_generation_for_test();
+
+        let streams = ResolvedYouTubeStreams {
+            video_url: Some("https://rr1.googlevideo.com/v720".into()),
+            audio_url: Some("https://rr1.googlevideo.com/a140".into()),
+            muxed_url: None,
+            duration_secs: Some(185),
+            title: Some("Ducks".into()),
+            user_agent: Some("QuackTestUA".into()),
+            client_name: Some("ANDROID_VR".into()),
+            loudness_gain_milli: 500,
+        };
+        player
+            .launch_streams(gen1, "qkDuckSng01", &streams, 0, false, (l, s))
+            .unwrap();
+        assert!(cmd_rx.try_recv().is_ok());
+        assert!((lock(&player.0.state).track_gain - 0.5).abs() < 1e-6);
+        assert_eq!(
+            lock(&player.0.state).active_client.as_deref(),
+            Some("ANDROID_VR")
+        );
+
+        // Push 200 ms of constant 16_000 stereo PCM (exceeds 50 ms prebuffer, under 800 ms cap).
+        let frame_bytes = [16_000i16.to_le_bytes(), 16_000i16.to_le_bytes()].concat();
+        let pcm = frame_bytes.repeat(9_600);
+        player.on_pcm(gen1, &pcm);
+
+        // First period ramps 1.0 -> 0.5; second period renders steady at track_gain = 0.5 (~8_000).
+        let (hw1, _) = audio.render_frames_with_events(512, 1);
+        assert!(hw1.iter().all(|&sample| sample == 0));
+        audio.clear_tap();
+        let (hw2, _) = audio.render_frames_with_events(512, 1);
+        assert!(hw2.iter().all(|&sample| sample == 0));
+        let samples_before = audio.tap_samples(0);
+        let avg_before =
+            samples_before.iter().map(|&v| i64::from(v)).sum::<i64>() / samples_before.len() as i64;
+        assert!(
+            (7_600..=8_400).contains(&avg_before),
+            "expected ~8000 steady PCM at track_gain=0.5, got {avg_before}"
+        );
+
+        // Duck -> 0.25 * 0.5 = 0.125 (~2_000).
+        player.set_duck(true);
+        let (hw3, _) = audio.render_frames_with_events(512, 1);
+        assert!(hw3.iter().all(|&sample| sample == 0));
+        audio.clear_tap();
+        let (hw4, _) = audio.render_frames_with_events(512, 1);
+        assert!(hw4.iter().all(|&sample| sample == 0));
+        let samples_ducked = audio.tap_samples(0);
+        let avg_ducked =
+            samples_ducked.iter().map(|&v| i64::from(v)).sum::<i64>() / samples_ducked.len() as i64;
+        assert!(
+            (1_700..=2_300).contains(&avg_ducked),
+            "expected ~2000 steady PCM at duck*track_gain=0.125, got {avg_ducked}"
+        );
+
+        // Unduck -> MUST restore track_gain = 0.5 (~8_000), never clobber back to 1.0 (~16_000).
+        player.set_duck(false);
+        let (hw5, _) = audio.render_frames_with_events(512, 1);
+        assert!(hw5.iter().all(|&sample| sample == 0));
+        audio.clear_tap();
+        let (hw6, _) = audio.render_frames_with_events(512, 1);
+        assert!(hw6.iter().all(|&sample| sample == 0));
+        let samples_after = audio.tap_samples(0);
+        let avg_after =
+            samples_after.iter().map(|&v| i64::from(v)).sum::<i64>() / samples_after.len() as i64;
+        assert!(
+            (7_600..=8_400).contains(&avg_after),
+            "unduck must preserve track_gain=0.5 (~8000) instead of resetting to 1.0 (~16000); got {avg_after}"
+        );
+
+        player.shutdown();
+    }
+
+    #[test]
+    fn helper_stderr_scrubs_googlevideo_urls_and_caps_lines() {
+        let raw = "ffmpeg: HTTP 403 for https://rr1---sn.googlevideo.com/videoplayback?ip=192.0.2.55&sig=secret while streaming";
+        let scrubbed = scrub_helper_stderr(raw);
+        assert!(
+            scrubbed.contains("HTTP 403"),
+            "diagnostic reason must remain: {scrubbed}"
+        );
+        assert!(
+            scrubbed.contains("[url]"),
+            "URL must be replaced with [url] placeholder: {scrubbed}"
+        );
+        assert!(
+            !scrubbed.contains("googlevideo.com")
+                && !scrubbed.contains("192.0.2.55")
+                && !scrubbed.contains("sig=secret")
+                && !scrubbed.contains("secret"),
+            "stderr scrubber leaked URL host, IP, or signature: {scrubbed}"
+        );
+
+        let mut flood = String::new();
+        for idx in 0..35 {
+            flood.push_str(&format!(
+                "warn {idx}: https://rr1---sn.googlevideo.com/videoplayback?ip=192.0.2.55&sig=secret\n"
+            ));
+        }
+        let mut cursor = std::io::Cursor::new(flood.as_bytes());
+        let mut emitted = Vec::new();
+        let count = drain_helper_stderr(&mut cursor, |line| emitted.push(line.to_string()));
+        assert_eq!(count, MAX_STDERR_LOG_LINES);
+        assert_eq!(emitted.len(), MAX_STDERR_LOG_LINES);
+        assert_eq!(
+            cursor.position() as usize,
+            flood.len(),
+            "stderr drain must read to EOF after hitting the 20-line cap"
+        );
+        assert!(
+            emitted
+                .iter()
+                .all(|line| !line.contains("192.0.2.55") && !line.contains("secret")),
+            "all emitted stderr lines must remain free of IPs and secrets"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mid_stream_error_recovers_with_guard_and_exhausts_budget_on_third_error() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let _guard = NATIVE_YT_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_task = Arc::clone(&hits);
+        let gate_armed = Arc::new(AtomicBool::new(false));
+        let gate_armed_task = Arc::clone(&gate_armed);
+        let gate_release = Arc::new(tokio::sync::Notify::new());
+        let gate_release_task = Arc::clone(&gate_release);
+        let (hit_tx, mut hit_rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    res = listener.accept() => {
+                        let Ok((mut sock, _)) = res else { break; };
+                        let hits = Arc::clone(&hits_task);
+                        let gate_armed = Arc::clone(&gate_armed_task);
+                        let gate_release = Arc::clone(&gate_release_task);
+                        let hit_tx = hit_tx.clone();
+                        tokio::spawn(async move {
+                            let mut buf = [0u8; 8192];
+                            let n = sock.read(&mut buf).await.unwrap_or(0);
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let body_json = if req.contains("/youtubei/v1/player") {
+                                let hit = hits.fetch_add(1, Ordering::AcqRel) + 1;
+                                let _ = hit_tx.send(hit);
+                                if gate_armed.load(Ordering::Acquire) {
+                                    gate_release.notified().await;
+                                }
+                                serde_json::json!({
+                                    "playabilityStatus": { "status": "OK" },
+                                    "videoDetails": {
+                                        "title": "Duck Song",
+                                        "lengthSeconds": "185"
+                                    },
+                                    "streamingData": {
+                                        "adaptiveFormats": [
+                                            {
+                                                "itag": 136,
+                                                "mimeType": "video/mp4; codecs=\"avc1.4d401f\"",
+                                                "height": 720,
+                                                "fps": 30,
+                                                "bitrate": 1_200_000,
+                                                "url": format!("https://rr1.googlevideo.com/v-attempt-{hit}")
+                                            },
+                                            {
+                                                "itag": 140,
+                                                "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                                                "bitrate": 128_000,
+                                                "url": format!("https://rr1.googlevideo.com/a-attempt-{hit}")
+                                            }
+                                        ]
+                                    }
+                                })
+                            } else {
+                                serde_json::json!({})
+                            };
+                            let bytes = serde_json::to_vec(&body_json).unwrap();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                bytes.len()
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                            let _ = sock.write_all(&bytes).await;
+                        });
+                    }
+                    _ = &mut shutdown_rx => break,
+                }
+            }
+        });
+
+        let yt = Arc::new(
+            YouTubeService::with_backend(
+                Arc::new(quack_agent::youtube::FixtureYouTubeProvider::default()),
+                quack_agent::youtube::YouTubeViewerBackend::NativeGStreamer,
+                None,
+            )
+            .unwrap()
+            .with_innertube_base_url(format!("http://{addr}"))
+            .unwrap(),
+        );
+        let player = YouTubePlayer::new(
+            dir.path().to_path_buf(),
+            Arc::clone(&yt),
+            None,
+            tokio::runtime::Handle::current(),
+            0.35,
+            Arc::new(|| {}),
+        );
+
+        // Pre-playback error (before first frame / position > 0) must tear down immediately
+        // without consuming recovery budget.
+        let _ = yt.play(Some("qkDuckSng01"), None).await.unwrap();
+        let (l0, s0) = (yt.launch_revision(), yt.stop_revision());
+        assert!(player.activate_for_test("qkDuckSng01", l0, s0));
+        let _cmd_rx0 = player.install_mock_child_for_test();
+        let seq0 = lock(&player.0.state).child.as_ref().unwrap().seq;
+        let gen0 = player.active_generation_for_test();
+        player.on_event_for_child(
+            YouTubePlayerEvent::Error {
+                message: "initial open failed".into(),
+            },
+            gen0,
+            Some(seq0),
+            Some("qkDuckSng01"),
+            Some((l0, s0)),
+        );
+        assert!(!lock(&player.0.state).recovering);
+        assert!(lock(&player.0.state).recovery_attempts.is_empty());
+        assert!(!is_active());
+
+        // Start a real session, populate stream_cache via resolve_media_streams (hit #1),
+        // load into mock helper, and advance mid-playback to 47 s.
+        let _ = yt.play(Some("qkDuckSng01"), None).await.unwrap();
+        let (l, s) = (yt.launch_revision(), yt.stop_revision());
+        assert!(player.activate_for_test("qkDuckSng01", l, s));
+        let cmd_rx = player.install_mock_child_for_test();
+        let child_seq = lock(&player.0.state).child.as_ref().unwrap().seq;
+        let gen1 = player.active_generation_for_test();
+
+        let initial_streams = yt.resolve_media_streams("qkDuckSng01").await.unwrap();
+        assert_eq!(hit_rx.recv().await, Some(1));
+        player
+            .launch_streams(gen1, "qkDuckSng01", &initial_streams, 0, false, (l, s))
+            .unwrap();
+        let initial_cmd = cmd_rx.try_recv().expect("initial load command");
+        assert!(initial_cmd.contains("v-attempt-1"));
+
+        player.on_event_for_child(
+            YouTubePlayerEvent::FirstFrame {
+                width: 1280,
+                height: 720,
+                latency_ms: 120,
+            },
+            gen1,
+            Some(child_seq),
+            Some("qkDuckSng01"),
+            Some((l, s)),
+        );
+        player.on_event_for_child(
+            YouTubePlayerEvent::Position {
+                position_secs: 47,
+                duration_secs: 185,
+            },
+            gen1,
+            Some(child_seq),
+            Some("qkDuckSng01"),
+            Some((l, s)),
+        );
+        assert!(is_active() && is_visible());
+
+        // 1st mid-stream Error: hold server response behind gate to deterministically verify
+        // recovering guard and trailing State("stopped") suppression.
+        gate_armed.store(true, Ordering::Release);
+        player.on_event_for_child(
+            YouTubePlayerEvent::Error {
+                message: "HTTP 403 mid-stream".into(),
+            },
+            gen1,
+            Some(child_seq),
+            Some("qkDuckSng01"),
+            Some((l, s)),
+        );
+        assert!(
+            lock(&player.0.state).recovering,
+            "mid-stream error must enter recovering state"
+        );
+        assert!(
+            is_active() && is_visible(),
+            "mid-stream error must keep NATIVE_YT_ACTIVE and NATIVE_YT_VISIBLE intact"
+        );
+
+        // Trailing State("stopped") emitted right after error by quack-video-player.c MUST NOT
+        // tear down the active session while recovering == true.
+        player.on_event_for_child(
+            YouTubePlayerEvent::State {
+                state: "stopped".into(),
+            },
+            gen1,
+            Some(child_seq),
+            Some("qkDuckSng01"),
+            Some((l, s)),
+        );
+        assert!(lock(&player.0.state).recovering);
+        assert!(
+            is_active() && is_visible(),
+            "trailing stopped during recovery must not clear NATIVE_YT_ACTIVE or NATIVE_YT_VISIBLE"
+        );
+        assert_eq!(
+            lock(&player.0.state).active_video_id.as_deref(),
+            Some("qkDuckSng01")
+        );
+
+        // Wait until recovery hits the fake server (proving invalidate_stream_cache evicted hit #1).
+        let second_hit = tokio::time::timeout(Duration::from_secs(5), hit_rx.recv())
+            .await
+            .expect("recovery must re-resolve stream after cache invalidation");
+        assert_eq!(second_hit, Some(2));
+
+        gate_armed.store(false, Ordering::Release);
+        gate_release.notify_one();
+
+        let rec1_cmd = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(cmd) = cmd_rx.try_recv() {
+                    return cmd;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("1st recovery must send load command");
+        let rec1_json: Value =
+            serde_json::from_str(rec1_cmd.strip_prefix("load ").unwrap().trim()).unwrap();
+        assert_eq!(rec1_json["start_pos"], 47);
+        assert_eq!(
+            rec1_json["video_url"],
+            "https://rr1.googlevideo.com/v-attempt-2"
+        );
+        assert!(!lock(&player.0.state).recovering);
+        assert!(is_active() && is_visible());
+
+        // 2nd mid-stream Error within 60 s also recovers cleanly at 47 s.
+        player.on_event_for_child(
+            YouTubePlayerEvent::Error {
+                message: "HTTP 403 second drop".into(),
+            },
+            gen1,
+            Some(child_seq),
+            Some("qkDuckSng01"),
+            Some((l, s)),
+        );
+        let third_hit = tokio::time::timeout(Duration::from_secs(5), hit_rx.recv())
+            .await
+            .expect("2nd recovery must re-resolve stream");
+        assert_eq!(third_hit, Some(3));
+        let rec2_cmd = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(cmd) = cmd_rx.try_recv() {
+                    return cmd;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("2nd recovery must send load command");
+        let rec2_json: Value =
+            serde_json::from_str(rec2_cmd.strip_prefix("load ").unwrap().trim()).unwrap();
+        assert_eq!(rec2_json["start_pos"], 47);
+        assert_eq!(
+            rec2_json["video_url"],
+            "https://rr1.googlevideo.com/v-attempt-3"
+        );
+        assert!(!lock(&player.0.state).recovering);
+        assert_eq!(
+            lock(&player.0.state).recovery_attempts.len(),
+            MAX_RECOVERIES_PER_WINDOW
+        );
+
+        // 3rd mid-stream Error within 60 s exhausts recovery budget and tears down cleanly.
+        player.on_event_for_child(
+            YouTubePlayerEvent::Error {
+                message: "HTTP 403 third drop".into(),
+            },
+            gen1,
+            Some(child_seq),
+            Some("qkDuckSng01"),
+            Some((l, s)),
+        );
+        assert!(!lock(&player.0.state).recovering);
+        assert!(!is_active(), "3rd error within 60 s must clear NATIVE_YT_ACTIVE");
+        assert!(!is_visible(), "3rd error within 60 s must clear NATIVE_YT_VISIBLE");
+        assert!(lock(&player.0.state).active_video_id.is_none());
+        assert_eq!(yt.playback_state().status, YouTubeStatus::Idle);
+        assert!(cmd_rx.try_recv().is_err());
+        assert_eq!(hits.load(Ordering::Acquire), 3);
+
+        let _ = shutdown_tx.send(());
+        player.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn position_near_eos_prewarms_up_next_stream_once_and_stop_resets_guards() {
+        use quack_agent::youtube::{FixtureYouTubeProvider, YouTubeVideo, YouTubeViewerBackend};
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let _guard = NATIVE_YT_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let prewarm_hits = Arc::new(AtomicUsize::new(0));
+        let prewarm_hits_task = Arc::clone(&prewarm_hits);
+        let (prewarm_tx, mut prewarm_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    res = listener.accept() => {
+                        let Ok((mut sock, _)) = res else { break; };
+                        let hits = Arc::clone(&prewarm_hits_task);
+                        let tx = prewarm_tx.clone();
+                        tokio::spawn(async move {
+                            let mut buf = [0u8; 8192];
+                            let n = sock.read(&mut buf).await.unwrap_or(0);
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let body_json = if req.contains("/youtubei/v1/player") {
+                                if req.contains("\"qkLullaby02\"") {
+                                    hits.fetch_add(1, Ordering::AcqRel);
+                                    let _ = tx.send(());
+                                }
+                                serde_json::json!({
+                                    "playabilityStatus": { "status": "OK" },
+                                    "videoDetails": {
+                                        "title": "Lullaby",
+                                        "lengthSeconds": "180"
+                                    },
+                                    "streamingData": {
+                                        "adaptiveFormats": [
+                                            {
+                                                "itag": 136,
+                                                "mimeType": "video/mp4; codecs=\"avc1.4d401f\"",
+                                                "height": 720,
+                                                "fps": 30,
+                                                "bitrate": 1_200_000,
+                                                "url": "https://rr1.googlevideo.com/lullaby-v"
+                                            },
+                                            {
+                                                "itag": 140,
+                                                "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                                                "bitrate": 128_000,
+                                                "url": "https://rr1.googlevideo.com/lullaby-a"
+                                            }
+                                        ]
+                                    }
+                                })
+                            } else {
+                                serde_json::json!({})
+                            };
+                            let bytes = serde_json::to_vec(&body_json).unwrap();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                bytes.len()
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                            let _ = sock.write_all(&bytes).await;
+                        });
+                    }
+                    _ = &mut shutdown_rx => break,
+                }
+            }
+        });
+
+        let yt = Arc::new(
+            YouTubeService::with_backend(
+                Arc::new(FixtureYouTubeProvider::default()),
+                YouTubeViewerBackend::NativeGStreamer,
+                None,
+            )
+            .unwrap()
+            .with_innertube_base_url(format!("http://{addr}"))
+            .unwrap(),
+        );
+        let _ = yt.play(Some("qkDuckSng01"), None).await.unwrap();
+        yt.set_up_next(vec![YouTubeVideo {
+            category: String::new(),
+            video_id: "qkLullaby02".into(),
+            title: "Lullaby".into(),
+            channel: "Quiet Night".into(),
+            duration_secs: 180,
+            thumb_url: "https://i.ytimg.com/vi/qkLullaby02/hqdefault.jpg".into(),
+        }]);
+        let (l, s) = (yt.launch_revision(), yt.stop_revision());
+
+        let player = YouTubePlayer::new(
+            dir.path().to_path_buf(),
+            Arc::clone(&yt),
+            None,
+            tokio::runtime::Handle::current(),
+            0.35,
+            Arc::new(|| {}),
+        );
+        assert!(player.activate_for_test("qkDuckSng01", l, s));
+        let gen1 = player.active_generation_for_test();
+
+        // Position earlier than duration - 15s must NOT trigger pre-warming.
+        player.on_event_for_child(
+            YouTubePlayerEvent::Position {
+                position_secs: 100,
+                duration_secs: 185,
+            },
+            gen1,
+            None,
+            Some("qkDuckSng01"),
+            Some((l, s)),
+        );
+        assert!(lock(&player.0.state).prewarmed_video_id.is_none());
+        assert_eq!(prewarm_hits.load(Ordering::Acquire), 0);
+
+        // Position within 15s of EOS (duration >= 20s) pre-warms up_next.first() once.
+        player.on_event_for_child(
+            YouTubePlayerEvent::Position {
+                position_secs: 170,
+                duration_secs: 185,
+            },
+            gen1,
+            None,
+            Some("qkDuckSng01"),
+            Some((l, s)),
+        );
+        assert_eq!(
+            lock(&player.0.state).prewarmed_video_id.as_deref(),
+            Some("qkLullaby02")
+        );
+        tokio::time::timeout(Duration::from_secs(5), prewarm_rx.recv())
+            .await
+            .expect("up_next stream must be pre-warmed near EOS")
+            .unwrap();
+        assert_eq!(prewarm_hits.load(Ordering::Acquire), 1);
+
+        // Subsequent Position ticks for the same up_next head must not re-trigger pre-warming.
+        player.on_event_for_child(
+            YouTubePlayerEvent::Position {
+                position_secs: 175,
+                duration_secs: 185,
+            },
+            gen1,
+            None,
+            Some("qkDuckSng01"),
+            Some((l, s)),
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(prewarm_hits.load(Ordering::Acquire), 1);
+
+        // Explicit stop() must clear recovering, had_first_frame, and prewarmed_video_id.
+        player.stop();
+        {
+            let st = lock(&player.0.state);
+            assert!(!st.recovering);
+            assert!(!st.had_first_frame);
+            assert!(st.prewarmed_video_id.is_none());
+        }
+
+        let _ = shutdown_tx.send(());
+        player.shutdown();
     }
 }

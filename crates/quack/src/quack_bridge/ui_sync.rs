@@ -397,16 +397,28 @@ impl QuackApplianceController {
             None => screen.clear_sounds_fullbleed(),
         }
 
-        // 9. Synced Lyrics 4-line window (Apple Music–style).
+        // 9. Lyrics projection: synced 4-line window (Apple Music–style) or static plain-text pane.
         if let Some(ref lyr) = *self.active_lyrics.lock().unwrap() {
-            let win = active_lyric_window(&lyr.lyrics.lines, lyr.position_ms);
-            screen.set_music_lyrics(
-                win.prev_line.as_deref().unwrap_or(""),
-                win.current_line.as_deref().unwrap_or(""),
-                win.next_line.as_deref().unwrap_or(""),
-                win.next_line_2.as_deref().unwrap_or(""),
-            );
+            if lyr.lyrics.synced {
+                screen.set_music_lyrics_available(true);
+                screen.set_music_lyrics_plain(false, "");
+                let win = active_lyric_window(&lyr.lyrics.lines, lyr.position_ms);
+                screen.set_music_lyrics(
+                    win.prev_line.as_deref().unwrap_or(""),
+                    win.current_line.as_deref().unwrap_or(""),
+                    win.next_line.as_deref().unwrap_or(""),
+                    win.next_line_2.as_deref().unwrap_or(""),
+                );
+            } else {
+                let plain = lyr.lyrics.plain_text.as_deref().unwrap_or("");
+                let has_plain = !plain.trim().is_empty();
+                screen.set_music_lyrics_available(has_plain);
+                screen.set_music_lyrics("", "", "", "");
+                screen.set_music_lyrics_plain(has_plain, if has_plain { plain } else { "" });
+            }
         } else {
+            screen.set_music_lyrics_available(false);
+            screen.set_music_lyrics_plain(false, "");
             screen.set_music_lyrics("", "", "", "");
         }
     }

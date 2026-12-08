@@ -130,6 +130,7 @@ where
     let mut seen = HashSet::new();
     let mut warnings = Vec::new();
     let mut flick_subtrees: Vec<(usize, [f32; 4])> = Vec::new();
+    let mut flip_tile_subtrees: Vec<usize> = Vec::new();
     let mut truncated = false;
     let mut next_ref = 1usize;
 
@@ -142,18 +143,32 @@ where
         while flick_subtrees.last().is_some_and(|(end, _)| paint_idx >= *end) {
             flick_subtrees.pop();
         }
+        while flip_tile_subtrees.last().is_some_and(|end| paint_idx >= *end) {
+            flip_tile_subtrees.pop();
+        }
         let enclosing_flick = flick_subtrees.last().map(|(_, rect)| *rect);
+        let in_flip_tile = !flip_tile_subtrees.is_empty();
         let opacity = elem.computed_opacity();
         if opacity <= 0.05 {
             continue;
         }
         let sz = elem.size();
-        if sz.width < 4.0 || sz.height < 4.0 {
+        let is_thin_rule = (sz.height >= 0.5 && sz.height <= 3.0 && sz.width >= 40.0)
+            || (sz.width >= 0.5 && sz.width <= 3.0 && sz.height >= 40.0);
+        if (sz.width < 4.0 || sz.height < 4.0) && !is_thin_rule {
             continue;
         }
         let pos = elem.absolute_position();
         let id = elem.id().map(|s| s.to_string()).unwrap_or_default();
         let type_name = elem.type_name().map(|s| s.to_string()).unwrap_or_default();
+        if !in_flip_tile && (id.starts_with("QuackFlipTile::") || type_name == "QuackFlipTile") {
+            let mut descendants = 0;
+            elem.visit_descendants(|_| {
+                descendants += 1;
+                std::ops::ControlFlow::<()>::Continue(())
+            });
+            flip_tile_subtrees.push(paint_idx + 1 + descendants);
+        }
         let label = elem
             .accessible_label()
             .map(|s| s.to_string())
@@ -177,9 +192,16 @@ where
             || !value.is_empty()
             || (!role.is_empty() && role != "None")
             || interactive;
+        // Preserve thin separator Rectangle rules (0.5..=3px × >=40px) so audit_layout can catch
+        // hairlines slicing through sibling text/controls, while excluding split-flap clock hinges.
+        let is_divider = type_name == "Rectangle" && !has_semantics && is_thin_rule && !in_flip_tile;
+        if (sz.width < 4.0 || sz.height < 4.0) && !is_divider {
+            continue;
+        }
         // Skip purely decorative unnamed layout containers unless requested.
         if !include_decorative
             && !has_semantics
+            && !is_divider
             && (type_name == "Rectangle" || type_name == "Empty" || id.ends_with("::root"))
         {
             continue;
@@ -278,7 +300,10 @@ where
             if !type_name.is_empty() {
                 obj.insert("type".into(), json!(type_name));
             }
-            if !role.is_empty() && role != "None" {
+            if is_divider {
+                obj.insert("is_divider".into(), json!(true));
+                obj.insert("role".into(), json!("divider"));
+            } else if !role.is_empty() && role != "None" {
                 obj.insert("role".into(), json!(role));
             }
             if !label.is_empty() {
@@ -729,6 +754,7 @@ struct AuditElem<'a> {
     is_image: bool,
     is_qr: bool,
     is_artwork: bool,
+    is_divider: bool,
     modal_layer: u32,
 }
 
@@ -892,6 +918,14 @@ pub fn audit_layout(
                     || id_lower.contains("artwork")
                     || id_lower.contains("album-art")
                     || id_lower.contains("album_art")));
+        let is_divider = el["is_divider"].as_bool().unwrap_or(false)
+            || role.eq_ignore_ascii_case("divider")
+            || (type_name == "Rectangle"
+                && !interactive
+                && !is_text
+                && !is_image
+                && !is_qr
+                && ((h >= 0.5 && h <= 3.0 && w >= 40.0) || (w >= 0.5 && w <= 3.0 && h >= 40.0)));
         let flick_bounds = el.get("flick_bounds")
             .and_then(|bounds| serde_json::from_value::<[f32; 4]>(bounds.clone()).ok());
 
@@ -916,6 +950,7 @@ pub fn audit_layout(
             is_image,
             is_qr,
             is_artwork,
+            is_divider,
             modal_layer,
         });
     }
@@ -1029,6 +1064,109 @@ pub fn audit_layout(
                     "refs": [a.ref_id, b.ref_id],
                     "ids": [a.id, b.id],
                     "overlap_ratio": (ratio * 1000.0).round() / 1000.0,
+                }),
+            );
+        }
+    }
+
+    // 2b. divider_overlap — thin separator rules must not slice across sibling text or interactive controls.
+    for (i, div) in parsed.iter().enumerate() {
+        if !div.is_divider {
+            continue;
+        }
+        let horizontal = div.w >= div.h;
+        for (j, other) in parsed.iter().enumerate() {
+            if i == j || other.is_divider || div.modal_layer != other.modal_layer {
+                continue;
+            }
+            let other_id_lower = other.id.to_ascii_lowercase();
+            let other_label_lower = other.label.to_ascii_lowercase();
+            let other_role_lower = other.role.to_ascii_lowercase();
+            let is_progress_or_slider = [
+                other_id_lower.as_str(),
+                other_label_lower.as_str(),
+                other_role_lower.as_str(),
+            ]
+            .into_iter()
+            .any(|s| {
+                s.contains("scrub")
+                    || s.contains("seek")
+                    || s.contains("progress")
+                    || s.contains("slider")
+            });
+            if !(other.is_text || other.interactive || is_progress_or_slider) {
+                continue;
+            }
+            // Skip full-viewport / backdrop TouchArea layers (scrims, root gesture capture).
+            if other.type_name == "TouchArea" && other.w >= vw * 0.75 && other.h >= vh * 0.5 {
+                continue;
+            }
+            // A divider nested inside a Flickable legitimately sits inside its enclosing Flickable viewport.
+            if other.type_name == "Flickable"
+                && div.flick_bounds.is_some_and(|[fx, fy, fw, fh]| {
+                    (fx - other.x).abs() < 1.5
+                        && (fy - other.y).abs() < 1.5
+                        && (fw - other.w).abs() < 1.5
+                        && (fh - other.h).abs() < 1.5
+                })
+            {
+                continue;
+            }
+            let ix0 = div.x.max(other.x);
+            let iy0 = div.y.max(other.y);
+            let ix1 = (div.x + div.w).min(other.x + other.w);
+            let iy1 = (div.y + div.h).min(other.y + other.h);
+            let iw = ix1 - ix0;
+            let ih = iy1 - iy0;
+            let (thickness, span) = if horizontal { (ih, iw) } else { (iw, ih) };
+            if thickness < 0.5 || span < 12.0 {
+                continue;
+            }
+            // Skip legitimate border edges where the divider only touches the outer rim of a container.
+            let touches_outer_edge = if horizontal {
+                (div.y + div.h <= other.y + 2.0) || (div.y >= other.y + other.h - 2.0)
+            } else {
+                (div.x + div.w <= other.x + 2.0) || (div.x >= other.x + other.w - 2.0)
+            };
+            if touches_outer_edge {
+                continue;
+            }
+            // Skip internal section hairlines strictly inset inside a tall card-backdrop TouchArea
+            // when they do not intersect any text or slider control.
+            let inset_in_card_backdrop = !other.is_text
+                && !is_progress_or_slider
+                && other.type_name == "TouchArea"
+                && (if horizontal {
+                    other.h > 64.0
+                        && div.x >= other.x + 4.0
+                        && div.x + div.w <= other.x + other.w - 4.0
+                } else {
+                    other.w > 64.0
+                        && div.y >= other.y + 4.0
+                        && div.y + div.h <= other.y + other.h - 4.0
+                });
+            if inset_in_card_backdrop {
+                continue;
+            }
+            push_finding(
+                "major",
+                "divider_overlap",
+                format!(
+                    "divider '{}' ({}) slices across {} '{}' ({}) ({:.1}×{:.1}px)",
+                    div.id,
+                    div.ref_id,
+                    other.type_name,
+                    if other.id.is_empty() { other.label } else { other.id },
+                    other.ref_id,
+                    iw,
+                    ih
+                ),
+                json!({
+                    "refs": [div.ref_id, other.ref_id],
+                    "ids": [div.id, other.id],
+                    "divider_bounds": [div.x, div.y, div.w, div.h],
+                    "target_bounds": [other.x, other.y, other.w, other.h],
+                    "overlap": [round1(iw), round1(ih)],
                 }),
             );
         }
@@ -3532,6 +3670,143 @@ mod tests {
             report_modal_collision["findings"].as_array().unwrap().iter().any(|f| f["code"] == "sibling_overlap" && f["severity"] == "blocker"),
             "overlapping elements inside the same foreground modal must still fail blocker: {report_modal_collision}"
         );
+    }
+
+    #[test]
+    fn audit_layout_divider_overlap_catches_slicing_rule_and_allows_clean_spacing() {
+        let non_black_buf = |w: u32, h: u32| {
+            let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
+            for (idx, px) in buf.make_mut_slice().iter_mut().enumerate() {
+                let v = ((idx * 37) % 180 + 40) as u8;
+                *px = Rgba8Pixel::new(v, v.wrapping_add(20), v.wrapping_add(40), 255);
+            }
+            buf
+        };
+
+        // (a) A 1px horizontal divider slicing through both a text timestamp and an interactive
+        // slider sibling at y+7px must fail with major `divider_overlap` findings.
+        let slicing_tree = json!({
+            "viewport": [1280, 800],
+            "elements": [
+                {
+                    "ref": "@e1",
+                    "id": "",
+                    "type": "Text",
+                    "label": "1:24",
+                    "bounds": [24.0, 629.0, 54.0, 30.0],
+                    "opacity": 1.0,
+                    "interactive": false
+                },
+                {
+                    "ref": "@e2",
+                    "id": "QuackAirPlayApp::scrub-touch",
+                    "type": "TouchArea",
+                    "role": "Slider",
+                    "label": "Seek track position",
+                    "bounds": [80.0, 629.0, 1120.0, 30.0],
+                    "opacity": 1.0,
+                    "interactive": true
+                },
+                {
+                    "ref": "@e3",
+                    "id": "",
+                    "type": "Rectangle",
+                    "role": "divider",
+                    "is_divider": true,
+                    "bounds": [24.0, 636.0, 1232.0, 1.0],
+                    "opacity": 1.0,
+                    "interactive": false
+                }
+            ]
+        });
+        let report_slicing = audit_layout(
+            &slicing_tree,
+            &json!({ "page": "airplay", "portrait": false }),
+            Some(&non_black_buf(1280, 800)),
+        );
+        let slicing_findings: Vec<&Value> = report_slicing["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["code"] == "divider_overlap" && f["severity"] == "major")
+            .collect();
+        assert_eq!(
+            slicing_findings.len(),
+            2,
+            "1px divider slicing text and slider at y+7px must flag both as major divider_overlap: {report_slicing}"
+        );
+        assert_eq!(report_slicing["pass"], false);
+
+        // (b) A clean 1px divider placed strictly below both siblings (gap >= 4px) plus a header
+        // bottom border touching only the outer 1px edge of a container must pass with 0 findings.
+        let clean_tree = json!({
+            "viewport": [1280, 800],
+            "elements": [
+                {
+                    "ref": "@e1",
+                    "id": "AppHeader::back-touch",
+                    "type": "TouchArea",
+                    "role": "Button",
+                    "label": "Back",
+                    "bounds": [24.0, 0.0, 120.0, 64.0],
+                    "opacity": 1.0,
+                    "interactive": true
+                },
+                {
+                    "ref": "@e2",
+                    "id": "",
+                    "type": "Rectangle",
+                    "role": "divider",
+                    "is_divider": true,
+                    "bounds": [24.0, 63.0, 1232.0, 1.0],
+                    "opacity": 1.0,
+                    "interactive": false
+                },
+                {
+                    "ref": "@e3",
+                    "id": "",
+                    "type": "Text",
+                    "label": "1:24",
+                    "bounds": [24.0, 626.0, 54.0, 36.0],
+                    "opacity": 1.0,
+                    "interactive": false
+                },
+                {
+                    "ref": "@e4",
+                    "id": "QuackAirPlayApp::scrub-touch",
+                    "type": "TouchArea",
+                    "role": "Slider",
+                    "label": "Seek track position",
+                    "bounds": [80.0, 626.0, 1120.0, 36.0],
+                    "opacity": 1.0,
+                    "interactive": true
+                },
+                {
+                    "ref": "@e5",
+                    "id": "",
+                    "type": "Rectangle",
+                    "role": "divider",
+                    "is_divider": true,
+                    "bounds": [24.0, 670.0, 1232.0, 1.0],
+                    "opacity": 1.0,
+                    "interactive": false
+                }
+            ]
+        });
+        let report_clean = audit_layout(
+            &clean_tree,
+            &json!({ "page": "airplay", "portrait": false }),
+            Some(&non_black_buf(1280, 800)),
+        );
+        assert_eq!(
+            report_clean["summary"]["blockers"], 0,
+            "clean divider layout must have 0 blockers: {report_clean}"
+        );
+        assert_eq!(
+            report_clean["summary"]["majors"], 0,
+            "clean divider layout (gap >= 4px + outer border edge) must have 0 majors: {report_clean}"
+        );
+        assert_eq!(report_clean["pass"], true);
     }
 
     #[test]

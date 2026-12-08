@@ -1144,6 +1144,7 @@ impl QuackUiDriver {
                                             text: "Waiting for dawn to light the way".into(),
                                         },
                                     ],
+                                    plain_text: None,
                                 },
                                 position_ms,
                             });
@@ -1183,6 +1184,8 @@ impl QuackUiDriver {
                         self.music_cover_dirty = false;
                         self.quack_music_active = false;
                         screen.set_music_lyrics_open(false);
+                        screen.set_music_lyrics_available(false);
+                        screen.set_music_lyrics_plain(false, "");
                         screen.set_music(None);
                         screen.set_music_cover(None, false);
                         screen.set_music_lyrics("", "", "", "");
@@ -2348,6 +2351,8 @@ impl QuackUiDriver {
                 screen.set_music(None);
                 screen.set_music_cover(None, false);
                 screen.set_music_lyrics_open(false);
+                screen.set_music_lyrics_available(false);
+                screen.set_music_lyrics_plain(false, "");
                 screen.set_music_lyrics("", "", "", "");
                 let rev = self.controller.stop_youtube_receiver();
                 self.last_youtube_stop_revision = self.last_youtube_stop_revision.max(rev);

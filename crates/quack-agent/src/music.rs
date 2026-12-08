@@ -19,7 +19,7 @@
 //! Includes multi-account persistence (`music-accounts.json`, `0600`), 3-tier voice default-player
 //! & account routing, and `PlaybackClock` timeline anchoring for LRCLIB synced lyrics.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -38,8 +38,10 @@ use crate::music_cache::{SpeculativePrefetchCache, TrackMemoryCache};
 use crate::policy::sanitize_text;
 use crate::voice::ensure_rustls_crypto_provider;
 use crate::youtube::{
-    DEFAULT_GOOGLE_DEVICE_CODE_URL, DEFAULT_GOOGLE_TOKEN_URL, DEFAULT_YOUTUBE_INNERTUBE_BASE_URL,
-    MAX_YOUTUBE_JSON_BYTES, is_valid_youtube_video_id, query_innertube_search, read_bounded_json,
+    DEFAULT_GOOGLE_DEVICE_CODE_URL, DEFAULT_GOOGLE_TOKEN_URL, DEFAULT_UNITY_LOUDNESS_GAIN_MILLI,
+    DEFAULT_YOUTUBE_INNERTUBE_BASE_URL, MAX_YOUTUBE_JSON_BYTES, default_unity_loudness_gain_milli,
+    is_valid_youtube_video_id, query_innertube_search, query_web_remix_studio_tracks,
+    read_bounded_json,
 };
 
 pub const DEFAULT_SPOTIFY_ZEROCONF_PORT: u16 = 57621;
@@ -138,6 +140,27 @@ pub struct ResolvedAudioStream {
     pub mime: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_secs: Option<u64>,
+    #[serde(default)]
+    pub user_agent: Option<String>,
+    #[serde(default = "default_unity_loudness_gain_milli")]
+    pub loudness_gain_milli: u16,
+}
+
+/// Native audio transport metadata resolved alongside [`PlaybackDispatch`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeAudioDispatchMeta {
+    pub user_agent: Option<String>,
+    /// Fixed-point linear attenuation in [100, 1000] (1000 == 1.0 unity gain).
+    pub loudness_gain_milli: u16,
+}
+
+impl Default for NativeAudioDispatchMeta {
+    fn default() -> Self {
+        Self {
+            user_agent: None,
+            loudness_gain_milli: DEFAULT_UNITY_LOUDNESS_GAIN_MILLI,
+        }
+    }
 }
 
 /// Play request forwarded from `MusicService` to `NativeAudioPlayer`.
@@ -163,6 +186,14 @@ pub enum LocalPlaybackEvent {
 #[async_trait]
 pub trait YouTubeAudioStreamResolver: Send + Sync {
     async fn resolve_audio_stream(&self, video_id: &str) -> Result<ResolvedAudioStream, String>;
+
+    async fn resolve_radio_mix(
+        &self,
+        _video_id: &str,
+        _limit: usize,
+    ) -> Result<Vec<MusicTrack>, String> {
+        Ok(Vec::new())
+    }
 }
 
 #[derive(Clone)]
@@ -1048,6 +1079,10 @@ pub trait MusicProvider: Send + Sync {
 
     fn set_audio_resolver(&self, _resolver: Arc<dyn YouTubeAudioStreamResolver>) {}
 
+    fn audio_resolver(&self) -> Option<Arc<dyn YouTubeAudioStreamResolver>> {
+        None
+    }
+
     async fn search(
         &self,
         query: &str,
@@ -1060,6 +1095,15 @@ pub trait MusicProvider: Send + Sync {
         track: &MusicTrack,
         account: Option<&MusicAccount>,
     ) -> Result<PlaybackDispatch, MusicError>;
+
+    async fn play_with_meta(
+        &self,
+        track: &MusicTrack,
+        account: Option<&MusicAccount>,
+    ) -> Result<(PlaybackDispatch, NativeAudioDispatchMeta), MusicError> {
+        let dispatch = self.play(track, account).await?;
+        Ok((dispatch, NativeAudioDispatchMeta::default()))
+    }
 
     async fn control(
         &self,
@@ -1989,6 +2033,10 @@ impl MusicProvider for YouTubeMusicProvider {
         *self.audio_resolver.write().unwrap() = Some(resolver);
     }
 
+    fn audio_resolver(&self) -> Option<Arc<dyn YouTubeAudioStreamResolver>> {
+        self.audio_resolver.read().unwrap().clone()
+    }
+
     async fn search(
         &self,
         query: &str,
@@ -2010,11 +2058,28 @@ impl MusicProvider for YouTubeMusicProvider {
             return Ok(filter_fixture_tracks(&self.fixture_tracks, query, limit));
         }
         validate_http_endpoint(&self.innertube_base_url, "youtube innertube_base_url")?;
+        let kind = self.kind();
+        let provider_id = self.id().to_string();
+        if kind == MusicProviderKind::YouTubeMusic
+            && let Ok((mut studio_tracks, _)) = query_web_remix_studio_tracks(
+                &self.client,
+                &self.innertube_base_url,
+                None,
+                query,
+                limit,
+            )
+            .await
+            && !studio_tracks.is_empty()
+        {
+            for track in &mut studio_tracks {
+                track.provider_id = provider_id.clone();
+                track.provider_kind = kind;
+            }
+            return Ok(studio_tracks);
+        }
         let videos = query_innertube_search(&self.client, &self.innertube_base_url, query, limit)
             .await
             .map_err(MusicError::Backend)?;
-        let kind = self.kind();
-        let provider_id = self.id().to_string();
         Ok(videos
             .into_iter()
             .map(|v| {
@@ -2044,6 +2109,16 @@ impl MusicProvider for YouTubeMusicProvider {
         track: &MusicTrack,
         account: Option<&MusicAccount>,
     ) -> Result<PlaybackDispatch, MusicError> {
+        self.play_with_meta(track, account)
+            .await
+            .map(|(dispatch, _)| dispatch)
+    }
+
+    async fn play_with_meta(
+        &self,
+        track: &MusicTrack,
+        account: Option<&MusicAccount>,
+    ) -> Result<(PlaybackDispatch, NativeAudioDispatchMeta), MusicError> {
         if !self.has_usable_backend(account) {
             return Err(MusicError::Unavailable(
                 "No music service is connected on this device".into(),
@@ -2056,7 +2131,7 @@ impl MusicProvider for YouTubeMusicProvider {
             .map(str::trim)
             .filter(|u| !u.is_empty())
         {
-            return post_plugin_play(
+            let dispatch = post_plugin_play(
                 &self.client,
                 plugin_url,
                 self.cfg.bearer_env.as_deref(),
@@ -2066,7 +2141,8 @@ impl MusicProvider for YouTubeMusicProvider {
                 track,
                 account,
             )
-            .await;
+            .await?;
+            return Ok((dispatch, NativeAudioDispatchMeta::default()));
         }
         let vid = track.track_id.trim();
         if !self.allow_fixture_fallback && !is_valid_youtube_video_id(vid) {
@@ -2080,31 +2156,46 @@ impl MusicProvider for YouTubeMusicProvider {
                 let resolved = resolver.resolve_audio_stream(vid).await.map_err(|e| {
                     MusicError::Unavailable(format!("YouTube Music audio stream unavailable: {e}"))
                 })?;
-                return Ok(PlaybackDispatch {
-                    started: true,
-                    mode: "native_audio".into(),
-                    message: format!("Playing {} on {}", track.title, self.display_name()),
-                    handoff_url: Some(resolved.audio_url),
-                });
+                let meta = NativeAudioDispatchMeta {
+                    user_agent: resolved.user_agent,
+                    loudness_gain_milli: resolved
+                        .loudness_gain_milli
+                        .clamp(100, DEFAULT_UNITY_LOUDNESS_GAIN_MILLI),
+                };
+                return Ok((
+                    PlaybackDispatch {
+                        started: true,
+                        mode: "native_audio".into(),
+                        message: format!("Playing {} on {}", track.title, self.display_name()),
+                        handoff_url: Some(resolved.audio_url),
+                    },
+                    meta,
+                ));
             }
             if self.allow_fixture_fallback {
-                return Ok(PlaybackDispatch {
-                    started: true,
-                    mode: "native_audio_fixture".into(),
-                    message: format!("Playing {} on {}", track.title, self.display_name()),
-                    handoff_url: Some(format!("https://music.youtube.com/watch?v={vid}")),
-                });
+                return Ok((
+                    PlaybackDispatch {
+                        started: true,
+                        mode: "native_audio_fixture".into(),
+                        message: format!("Playing {} on {}", track.title, self.display_name()),
+                        handoff_url: Some(format!("https://music.youtube.com/watch?v={vid}")),
+                    },
+                    NativeAudioDispatchMeta::default(),
+                ));
             }
             return Err(MusicError::Unavailable(
                 "YouTube Music audio stream extractor is not attached on this device.".into(),
             ));
         }
-        Ok(PlaybackDispatch {
-            started: true,
-            mode: "youtube_wpe".into(),
-            message: format!("Playing {} on {}", track.title, self.display_name()),
-            handoff_url: Some(format!("https://www.youtube.com/tv?v={vid}")),
-        })
+        Ok((
+            PlaybackDispatch {
+                started: true,
+                mode: "youtube_wpe".into(),
+                message: format!("Playing {} on {}", track.title, self.display_name()),
+                handoff_url: Some(format!("https://www.youtube.com/tv?v={vid}")),
+            },
+            NativeAudioDispatchMeta::default(),
+        ))
     }
 
     async fn control(
@@ -2988,8 +3079,12 @@ pub struct MusicService {
     /// preventing UI projection from preempting active YouTube/Sounds/Ambient/AirPlay before
     /// the decoder installs.
     pending_handoff_session_epoch: AtomicU64,
-    queue: Mutex<VecDeque<MusicTrack>>,
-    history: Mutex<Vec<MusicTrack>>,
+    queue: Arc<Mutex<VecDeque<MusicTrack>>>,
+    history: Arc<Mutex<Vec<MusicTrack>>>,
+    youtube_audio_resolver: std::sync::RwLock<Option<Arc<dyn YouTubeAudioStreamResolver>>>,
+    /// Monotonic generation invalidated on stop or new track start so stale background `RDAMVM`
+    /// radio prefills never pollute a newer playback session's queue.
+    radio_seed_epoch: Arc<AtomicU64>,
     /// Most recently started track and whether it played via `native_audio` (preserved across EOF
     /// so post-EOF Seek/Previous/Play can re-launch it).
     last_played_track: Mutex<Option<(MusicTrack, bool)>>,
@@ -3098,8 +3193,10 @@ impl MusicService {
             stop_fence_epoch: AtomicU64::new(0),
             touch_fifo_session_epoch: AtomicU64::new(0),
             pending_handoff_session_epoch: AtomicU64::new(0),
-            queue: Mutex::new(VecDeque::new()),
-            history: Mutex::new(Vec::new()),
+            queue: Arc::new(Mutex::new(VecDeque::new())),
+            history: Arc::new(Mutex::new(Vec::new())),
+            youtube_audio_resolver: std::sync::RwLock::new(None),
+            radio_seed_epoch: Arc::new(AtomicU64::new(0)),
             last_played_track: Mutex::new(None),
             autoplay_radio: AtomicBool::new(true),
             created_at: Instant::now(),
@@ -3169,8 +3266,10 @@ impl MusicService {
             stop_fence_epoch: AtomicU64::new(0),
             touch_fifo_session_epoch: AtomicU64::new(0),
             pending_handoff_session_epoch: AtomicU64::new(0),
-            queue: Mutex::new(VecDeque::new()),
-            history: Mutex::new(Vec::new()),
+            queue: Arc::new(Mutex::new(VecDeque::new())),
+            history: Arc::new(Mutex::new(Vec::new())),
+            youtube_audio_resolver: std::sync::RwLock::new(None),
+            radio_seed_epoch: Arc::new(AtomicU64::new(0)),
             last_played_track: Mutex::new(None),
             autoplay_radio: AtomicBool::new(true),
             created_at: Instant::now(),
@@ -3179,9 +3278,156 @@ impl MusicService {
     }
 
     pub fn attach_youtube_audio_resolver(&self, resolver: Arc<dyn YouTubeAudioStreamResolver>) {
+        *self.youtube_audio_resolver.write().unwrap() = Some(Arc::clone(&resolver));
         for p in &self.providers {
             p.set_audio_resolver(Arc::clone(&resolver));
         }
+    }
+
+    fn resolve_youtube_audio_resolver(
+        &self,
+        provider_id: Option<&str>,
+    ) -> Option<Arc<dyn YouTubeAudioStreamResolver>> {
+        if let Some(pid) = provider_id
+            && let Ok(provider) = self.find_provider(pid)
+            && let Some(r) = provider.audio_resolver()
+        {
+            return Some(r);
+        }
+        self.youtube_audio_resolver.read().unwrap().clone()
+    }
+
+    fn enqueue_radio_tracks_deduped_into(
+        queue: &Mutex<VecDeque<MusicTrack>>,
+        history: &Mutex<Vec<MusicTrack>>,
+        provider_id: &str,
+        current_track_id: Option<&str>,
+        tracks: Vec<MusicTrack>,
+    ) -> usize {
+        const MAX_MUSIC_QUEUE: usize = 50;
+        let mut excluded: HashSet<String> = HashSet::new();
+        if let Some(cur) = current_track_id.map(str::trim).filter(|s| !s.is_empty()) {
+            excluded.insert(cur.to_string());
+        }
+        {
+            let hist = history.lock().unwrap();
+            for t in hist.iter() {
+                excluded.insert(t.track_id.clone());
+            }
+        }
+        let mut q = queue.lock().unwrap();
+        for t in q.iter() {
+            excluded.insert(t.track_id.clone());
+        }
+        let mut added = 0usize;
+        for mut track in tracks {
+            if q.len() >= MAX_MUSIC_QUEUE {
+                break;
+            }
+            let tid = track.track_id.trim().to_string();
+            if tid.is_empty() || !excluded.insert(tid) {
+                continue;
+            }
+            track.provider_id = provider_id.to_string();
+            q.push_back(track);
+            added += 1;
+        }
+        added
+    }
+
+    fn spawn_background_youtube_radio_prefill(
+        &self,
+        track: &MusicTrack,
+        expected_radio_epoch: u64,
+    ) {
+        if !self.autoplay_radio.load(Ordering::Acquire)
+            || track.provider_kind != MusicProviderKind::YouTubeMusic
+        {
+            return;
+        }
+        let seed_vid = track.track_id.trim();
+        if !is_valid_youtube_video_id(seed_vid) {
+            return;
+        }
+        if self.queue.lock().unwrap().len() > 2 {
+            return;
+        }
+        let Some(resolver) = self.resolve_youtube_audio_resolver(Some(&track.provider_id)) else {
+            return;
+        };
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let queue = Arc::clone(&self.queue);
+        let history = Arc::clone(&self.history);
+        let radio_seed_epoch = Arc::clone(&self.radio_seed_epoch);
+        let provider_id = track.provider_id.clone();
+        let seed_vid = seed_vid.to_string();
+        tokio::spawn(async move {
+            let Ok(Ok(tracks)) = tokio::time::timeout(
+                Duration::from_secs(4),
+                resolver.resolve_radio_mix(&seed_vid, 10),
+            )
+            .await
+            else {
+                return;
+            };
+            if tracks.is_empty()
+                || radio_seed_epoch.load(Ordering::Acquire) != expected_radio_epoch
+            {
+                return;
+            }
+            let _ = Self::enqueue_radio_tracks_deduped_into(
+                &queue,
+                &history,
+                &provider_id,
+                Some(&seed_vid),
+                tracks,
+            );
+        });
+    }
+
+    async fn refill_youtube_radio_queue_fenced(
+        &self,
+        provider_id: &str,
+        seed_video_id: &str,
+        event_epoch: u64,
+        stop_fence: u64,
+    ) -> usize {
+        let queue_len = self.queue.lock().unwrap().len();
+        if !self.autoplay_radio.load(Ordering::Acquire)
+            || !is_valid_youtube_video_id(seed_video_id)
+            || queue_len > 2
+        {
+            return 0;
+        }
+        let Some(resolver) = self.resolve_youtube_audio_resolver(Some(provider_id)) else {
+            return 0;
+        };
+        let Ok(Ok(tracks)) = tokio::time::timeout(
+            Duration::from_secs(4),
+            resolver.resolve_radio_mix(seed_video_id, 10),
+        )
+        .await
+        else {
+            return 0;
+        };
+        if tracks.is_empty() {
+            return 0;
+        }
+        if self.stop_fence_epoch.load(Ordering::Acquire) != stop_fence
+            || self.local_playback_epoch.load(Ordering::Acquire) != event_epoch
+            || self.local_desired_state.load(Ordering::Acquire) != LOCAL_DESIRED_PLAYING
+        {
+            return 0;
+        }
+        Self::enqueue_radio_tracks_deduped_into(
+            &self.queue,
+            &self.history,
+            provider_id,
+            Some(seed_video_id),
+            tracks,
+        )
     }
 
     pub fn attach_local_control_hook(&self, hook: Arc<dyn Fn(MusicTransportAction) + Send + Sync>) {
@@ -3309,10 +3555,11 @@ impl MusicService {
                     self.playback_session_epoch.load(Ordering::Acquire),
                 )
             };
-        let dispatch = match provider.play(&track, fresh_account.as_ref()).await {
-            Ok(d) => d,
-            Err(e) => return DirectLaunchResult::FailedBeforeCommit(e),
-        };
+        let (dispatch, stream_meta) =
+            match provider.play_with_meta(&track, fresh_account.as_ref()).await {
+                Ok(pair) => pair,
+                Err(e) => return DirectLaunchResult::FailedBeforeCommit(e),
+            };
         if !dispatch.started {
             return DirectLaunchResult::FailedBeforeCommit(MusicError::Unavailable(
                 dispatch.message,
@@ -3439,9 +3686,11 @@ impl MusicService {
             {
                 let req = LocalPlayRequest {
                     url: url.to_string(),
-                    user_agent: None,
+                    user_agent: stream_meta.user_agent.clone(),
                     start_pos_secs: opts.start_pos_secs,
-                    loudness_gain_milli: 1000,
+                    loudness_gain_milli: stream_meta
+                        .loudness_gain_milli
+                        .clamp(100, DEFAULT_UNITY_LOUDNESS_GAIN_MILLI),
                     local_playback_epoch: my_local_epoch,
                 };
                 if let Err(err) = hook(&req) {
@@ -3572,6 +3821,10 @@ impl MusicService {
             opts.push_previous_to_history,
             dispatch.mode == "native_audio",
         );
+        if dispatch.mode == "native_audio" {
+            let radio_ep = self.radio_seed_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+            self.spawn_background_youtube_radio_prefill(&track, radio_ep);
+        }
         self.record_playback_activity(now_epoch());
         DirectLaunchResult::Started(self.now_playing())
     }
@@ -3588,7 +3841,7 @@ impl MusicService {
                 ..
             } => (*local_playback_epoch, false),
         };
-        let stop_fence = {
+        let (stop_fence, active_provider_id, active_provider_kind, active_track_id) = {
             let state = self.now_playing.lock().unwrap();
             let cur_local_epoch = self.local_playback_epoch.load(Ordering::Acquire);
             let desired = self.local_desired_state.load(Ordering::Acquire);
@@ -3604,7 +3857,12 @@ impl MusicService {
             {
                 return false;
             }
-            self.stop_fence_epoch.load(Ordering::Acquire)
+            (
+                self.stop_fence_epoch.load(Ordering::Acquire),
+                state.active_provider_id.clone(),
+                state.provider_kind,
+                state.track_id.clone(),
+            )
         };
 
         {
@@ -3615,6 +3873,22 @@ impl MusicService {
         }
 
         if is_eof && self.autoplay_radio.load(Ordering::Acquire) {
+            let queue_len = self.queue.lock().unwrap().len();
+            if queue_len <= 2
+                && active_provider_kind == Some(MusicProviderKind::YouTubeMusic)
+                && let (Some(pid), Some(vid)) =
+                    (active_provider_id.as_deref(), active_track_id.as_deref())
+            {
+                let _ = self
+                    .refill_youtube_radio_queue_fenced(pid, vid, event_epoch, stop_fence)
+                    .await;
+                if self.stop_fence_epoch.load(Ordering::Acquire) != stop_fence
+                    || self.local_playback_epoch.load(Ordering::Acquire) != event_epoch
+                    || self.local_desired_state.load(Ordering::Acquire) != LOCAL_DESIRED_PLAYING
+                {
+                    return false;
+                }
+            }
             let next_track = self.queue.lock().unwrap().pop_front();
             if let Some(next) = next_track {
                 match self
@@ -4090,6 +4364,7 @@ impl MusicService {
         if new_session {
             self.playback_session_epoch.fetch_add(1, Ordering::AcqRel);
             self.stop_fence_epoch.fetch_add(1, Ordering::AcqRel);
+            self.radio_seed_epoch.fetch_add(1, Ordering::AcqRel);
             self.touch_fifo_session_epoch.store(0, Ordering::Release);
             self.pending_handoff_session_epoch.store(0, Ordering::Release);
             self.clear_installed_native_backup_locked();
@@ -4891,7 +5166,8 @@ impl MusicService {
             };
             return Ok((track, dispatch, self.now_playing(), MusicPlayOwnership::Superseded));
         }
-        let mut dispatch = provider.play(&track, fresh_account.as_ref()).await?;
+        let (mut dispatch, stream_meta) =
+            provider.play_with_meta(&track, fresh_account.as_ref()).await?;
         if self.stop_fence_epoch.load(Ordering::Acquire) != start_stop_epoch
             || self.playback_session_epoch.load(Ordering::Acquire) != start_session_epoch
         {
@@ -5071,9 +5347,11 @@ impl MusicService {
                     {
                         let req = LocalPlayRequest {
                             url: url.to_string(),
-                            user_agent: None,
+                            user_agent: stream_meta.user_agent.clone(),
                             start_pos_secs: 0,
-                            loudness_gain_milli: 1000,
+                            loudness_gain_milli: stream_meta
+                                .loudness_gain_milli
+                                .clamp(100, DEFAULT_UNITY_LOUDNESS_GAIN_MILLI),
                             local_playback_epoch: my_local_epoch,
                         };
                         let hook_res = hook(&req);
@@ -5242,6 +5520,10 @@ impl MusicService {
             }
             if dispatch.started {
                 self.record_played_track(&track, true, dispatch.mode == "native_audio");
+                if dispatch.mode == "native_audio" {
+                    let radio_ep = self.radio_seed_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+                    self.spawn_background_youtube_radio_prefill(&track, radio_ep);
+                }
                 self.record_playback_activity(now_epoch());
                 if recent.is_none()
                     && let Some(ref cache) = self.track_cache
@@ -5840,6 +6122,7 @@ impl MusicService {
                 self.pending_handoff_session_epoch.store(0, Ordering::Release);
                 self.clear_installed_native_backup_locked();
                 self.stop_fence_epoch.fetch_add(1, Ordering::AcqRel);
+            self.radio_seed_epoch.fetch_add(1, Ordering::AcqRel);
                 #[cfg(test)]
                 self.notify_epoch_mutation();
             }
@@ -6083,6 +6366,7 @@ impl MusicService {
             return false;
         }
         self.stop_fence_epoch.fetch_add(1, Ordering::AcqRel);
+        self.radio_seed_epoch.fetch_add(1, Ordering::AcqRel);
         self.pending_handoff_session_epoch.store(0, Ordering::Release);
         #[cfg(test)]
         self.notify_epoch_mutation();
@@ -6154,6 +6438,7 @@ impl MusicService {
         }
         if provider.is_none() {
             self.stop_fence_epoch.fetch_add(1, Ordering::AcqRel);
+            self.radio_seed_epoch.fetch_add(1, Ordering::AcqRel);
             self.pending_handoff_session_epoch.store(0, Ordering::Release);
             #[cfg(test)]
             self.notify_epoch_mutation();
@@ -7243,6 +7528,8 @@ mod tests {
                     audio_url: format!("https://audio.example/stream/{video_id}.ogg"),
                     mime: Some("audio/ogg".into()),
                     duration_secs: Some(245),
+                    user_agent: None,
+                    loudness_gain_milli: 1000,
                 })
             }
         }
@@ -10732,5 +11019,285 @@ mod tests {
         assert!(matches!(res, Err(MusicError::Unsupported { .. })));
         assert_eq!(svc.now_playing().position_ms, 33_000);
         assert!(svc.take_pending_external_controls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ytm_plumbs_user_agent_loudness_web_remix_search_and_rdamvm_eof_autoplay() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(4096);
+                    let mut chunk = [0u8; 2048];
+                    let header_end = loop {
+                        match sock.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    break pos;
+                                }
+                            }
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..header_end]);
+                    let content_len = head
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0)
+                        .min(64 * 1024);
+                    let body_start = header_end + 4;
+                    while buf.len().saturating_sub(body_start) < content_len {
+                        match sock.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&buf);
+                    let body = if req.contains("\"fallback only\"") {
+                        if req.contains("\"WEB_REMIX\"") {
+                            json!({ "contents": {} })
+                        } else {
+                            json!({
+                                "contents": {
+                                    "twoColumnSearchResultsRenderer": {
+                                        "primaryContents": {
+                                            "sectionListRenderer": {
+                                                "contents": [{
+                                                    "itemSectionRenderer": {
+                                                        "contents": [{
+                                                            "videoRenderer": {
+                                                                "videoId": "fAlLbAcK123",
+                                                                "title": { "runs": [{ "text": "Fallback Track" }] },
+                                                                "ownerText": { "runs": [{ "text": "Fallback Artist" }] },
+                                                                "lengthText": { "simpleText": "3:10" }
+                                                            }
+                                                        }]
+                                                    }
+                                                }]
+                                            }
+                                        }
+                                    }
+                                }
+                            })
+                        }
+                    } else if req.contains("\"WEB_REMIX\"") {
+                        json!({
+                            "contents": {
+                                "tabbedSearchResultsRenderer": {
+                                    "tabs": [{
+                                        "tabRenderer": {
+                                            "content": {
+                                                "sectionListRenderer": {
+                                                    "contents": [{
+                                                        "musicShelfRenderer": {
+                                                            "contents": [{
+                                                                "musicResponsiveListItemRenderer": {
+                                                                    "playlistItemData": { "videoId": "stUdIoTrK01" },
+                                                                    "flexColumns": [
+                                                                        {
+                                                                            "musicResponsiveListItemFlexColumnRenderer": {
+                                                                                "text": { "runs": [{ "text": "Clair de Lune" }] }
+                                                                            }
+                                                                        },
+                                                                        {
+                                                                            "musicResponsiveListItemFlexColumnRenderer": {
+                                                                                "text": {
+                                                                                    "runs": [
+                                                                                        { "text": "Song" },
+                                                                                        { "text": " • " },
+                                                                                        { "text": "Claude Debussy" },
+                                                                                        { "text": " • " },
+                                                                                        { "text": "Suite bergamasque" },
+                                                                                        { "text": " • " },
+                                                                                        { "text": "5:02" }
+                                                                                    ]
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    ]
+                                                                }
+                                                            }]
+                                                        }
+                                                    }]
+                                                }
+                                            }
+                                        }
+                                    }]
+                                }
+                            }
+                        })
+                    } else {
+                        json!({ "contents": {} })
+                    }
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut sources = MusicConfig::default_sources();
+        sources
+            .iter_mut()
+            .find(|s| s.kind == MusicProviderKind::YouTubeMusic)
+            .unwrap()
+            .innertube_base_url = Some(format!("http://{addr}"));
+        let cfg = MusicConfig {
+            sources,
+            default_provider: Some("youtube_music".into()),
+            allow_fixture_fallback: false,
+            ..Default::default()
+        };
+        let svc = MusicService::from_config(&cfg, dir.path()).unwrap();
+
+        struct RadioMetaMockResolver;
+        #[async_trait]
+        impl YouTubeAudioStreamResolver for RadioMetaMockResolver {
+            async fn resolve_audio_stream(
+                &self,
+                video_id: &str,
+            ) -> Result<ResolvedAudioStream, String> {
+                let gain = if video_id == "stUdIoTrK01" { 501 } else { 794 };
+                Ok(ResolvedAudioStream {
+                    audio_url: format!("https://rr1.googlevideo.com/{video_id}.m4a"),
+                    mime: Some("audio/mp4".into()),
+                    duration_secs: Some(302),
+                    user_agent: Some(crate::youtube::YOUTUBE_VISIONOS_UA.to_string()),
+                    loudness_gain_milli: gain,
+                })
+            }
+
+            async fn resolve_radio_mix(
+                &self,
+                video_id: &str,
+                _limit: usize,
+            ) -> Result<Vec<MusicTrack>, String> {
+                if video_id != "stUdIoTrK01" {
+                    return Ok(Vec::new());
+                }
+                let mk = |id: &str, title: &str| MusicTrack {
+                    track_id: id.into(),
+                    provider_id: "youtube_music".into(),
+                    provider_kind: MusicProviderKind::YouTubeMusic,
+                    title: title.into(),
+                    artist: "Claude Debussy".into(),
+                    album: Some("Suite bergamasque".into()),
+                    duration_ms: Some(215_000),
+                    cover_url: None,
+                    play_uri: format!("https://music.youtube.com/watch?v={id}"),
+                };
+                Ok(vec![
+                    mk("stUdIoTrK01", "Clair de Lune"),
+                    mk("hIsTtRk0001", "Already Played"),
+                    mk("rAdIoTrK002", "Arabesque No. 1"),
+                    mk("rAdIoTrK003", "Reverie"),
+                ])
+            }
+        }
+        svc.attach_youtube_audio_resolver(Arc::new(RadioMetaMockResolver));
+
+        let seen_reqs: Arc<Mutex<Vec<LocalPlayRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_c = Arc::clone(&seen_reqs);
+        svc.attach_local_play_request_hook(Arc::new(move |req| {
+            seen_c.lock().unwrap().push(req.clone());
+            Ok(())
+        }));
+
+        // 1. WEB_REMIX studio search returns clean studio track with album + duration; fallback works when WEB_REMIX is empty.
+        let studio = svc
+            .search("Clair de Lune", Some("youtube_music"), 5)
+            .await
+            .unwrap();
+        assert_eq!(studio.len(), 1);
+        assert_eq!(studio[0].track_id, "stUdIoTrK01");
+        assert_eq!(studio[0].album.as_deref(), Some("Suite bergamasque"));
+        assert_eq!(studio[0].duration_ms, Some(302_000));
+
+        let fallback = svc
+            .search("fallback only", Some("youtube_music"), 5)
+            .await
+            .unwrap();
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].track_id, "fAlLbAcK123");
+        assert_eq!(fallback[0].title, "Fallback Track");
+
+        // 2. Seed history with hIsTtRk0001 so RDAMVM dedup excludes it.
+        svc.push_history_track(MusicTrack {
+            track_id: "hIsTtRk0001".into(),
+            provider_id: "youtube_music".into(),
+            provider_kind: MusicProviderKind::YouTubeMusic,
+            title: "Already Played".into(),
+            artist: "Claude Debussy".into(),
+            album: None,
+            duration_ms: Some(180_000),
+            cover_url: None,
+            play_uri: "https://music.youtube.com/watch?v=hIsTtRk0001".into(),
+        });
+
+        // 3. Play studio track -> LocalPlayRequest receives exact user_agent + loudness_gain_milli = 501.
+        let (track, dispatch, np) = svc
+            .play("Clair de Lune", Some("youtube_music"), None)
+            .await
+            .unwrap();
+        assert!(dispatch.started && np.playing);
+        assert_eq!(track.track_id, "stUdIoTrK01");
+        let first_req = seen_reqs.lock().unwrap().last().unwrap().clone();
+        assert_eq!(
+            first_req.user_agent.as_deref(),
+            Some(crate::youtube::YOUTUBE_VISIONOS_UA)
+        );
+        assert_eq!(first_req.loudness_gain_milli, 501);
+
+        // 4. EOF triggers RDAMVM radio mix (filtering current + history) and advances to rAdIoTrK002 with gain = 794.
+        assert!(
+            svc.handle_local_playback_event(LocalPlaybackEvent::Eof {
+                local_playback_epoch: first_req.local_playback_epoch,
+            })
+            .await
+        );
+        let np2 = svc.now_playing();
+        assert!(np2.playing);
+        assert_eq!(np2.track_id.as_deref(), Some("rAdIoTrK002"));
+        assert_eq!(np2.title, "Arabesque No. 1");
+        let second_req = seen_reqs.lock().unwrap().last().unwrap().clone();
+        assert_eq!(second_req.loudness_gain_milli, 794);
+        assert_eq!(
+            second_req.user_agent.as_deref(),
+            Some(crate::youtube::YOUTUBE_VISIONOS_UA)
+        );
+        let remaining: Vec<String> = svc
+            .up_next_snapshot()
+            .into_iter()
+            .map(|t| t.track_id)
+            .collect();
+        assert_eq!(remaining, vec!["rAdIoTrK003".to_string()]);
+
+        // 5. Disabling autoplay_radio transitions EOF cleanly to idle without advancing.
+        svc.set_autoplay_radio(false);
+        assert!(
+            svc.handle_local_playback_event(LocalPlaybackEvent::Eof {
+                local_playback_epoch: second_req.local_playback_epoch,
+            })
+            .await
+        );
+        assert!(!svc.now_playing().playing);
+        assert_eq!(svc.up_next_snapshot().len(), 1);
+
+        server.abort();
     }
 }

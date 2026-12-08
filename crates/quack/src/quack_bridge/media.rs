@@ -214,6 +214,14 @@ pub(super) struct LyricsTrack {
     pub(super) album: String,
 }
 
+fn has_displayable_plain_lyrics(lyrics: &SyncedLyrics) -> bool {
+    !lyrics.synced
+        && lyrics
+            .plain_text
+            .as_deref()
+            .is_some_and(|text| !text.trim().is_empty())
+}
+
 struct MusicSnapshot {
     view: MusicView,
     paused: bool,
@@ -701,7 +709,7 @@ impl QuackUiDriver {
         }
     }
 
-    fn spawn_strict_lyrics_fetch(&mut self, track: &LyricsTrack, duration_secs: Option<u64>) {
+    fn spawn_lyrics_fetch(&mut self, track: &LyricsTrack, duration_secs: Option<u64>) {
         let title = track.title.clone();
         let artist = track.artist.clone();
         let album = track.album.clone();
@@ -715,7 +723,7 @@ impl QuackUiDriver {
                 album: (!album.is_empty()).then_some(album.as_str()),
                 duration_secs,
             };
-            let lyrics = quack_agent::lyrics::fetch_strict_synced_lyrics_for(None, &query)
+            let lyrics = quack_agent::lyrics::fetch_best_lyrics_for(None, &query)
                 .await
                 .ok()
                 .flatten();
@@ -1244,6 +1252,8 @@ impl QuackUiDriver {
                 screen.set_music_control_target("");
                 screen.set_airplay_extended(0, 0, "", 0, &[]);
                 screen.set_music_lyrics_open(false);
+                screen.set_music_lyrics_available(false);
+                screen.set_music_lyrics_plain(false, "");
                 screen.set_music_lyrics("", "", "", "");
             }
             return;
@@ -1258,7 +1268,7 @@ impl QuackUiDriver {
             self.last_lyrics_track = lyrics_track.clone();
             self.last_lyrics_duration_secs = duration_secs;
             if let Some(ref track) = lyrics_track {
-                self.spawn_strict_lyrics_fetch(track, duration_secs);
+                self.spawn_lyrics_fetch(track, duration_secs);
             }
         } else if self.last_lyrics_duration_secs.is_none()
             && let Some(d) = duration_secs
@@ -1270,7 +1280,10 @@ impl QuackUiDriver {
                 match current.as_ref() {
                     None => true,
                     Some(active) => match active.lyrics.duration_secs {
-                        Some(lyr_dur) if (lyr_dur as i64 - d as i64).abs() > 8 => {
+                        Some(lyr_dur)
+                            if (lyr_dur as i64 - d as i64).abs()
+                                > quack_agent::lyrics::MAX_SYNCED_DURATION_DELTA_SECS =>
+                        {
                             *current = None;
                             true
                         }
@@ -1280,20 +1293,30 @@ impl QuackUiDriver {
                 }
             };
             if needs_refetch {
-                self.spawn_strict_lyrics_fetch(track, Some(d));
+                self.spawn_lyrics_fetch(track, Some(d));
             }
         }
-        {
+        let has_lyrics = {
             let mut current = self.controller.active_lyrics.lock().unwrap();
             if let Some(rx) = &mut self.music_lyrics_rx
                 && let Ok(lyrics) = rx.try_recv()
             {
                 self.music_lyrics_rx = None;
                 *current = match (lyrics, position) {
-                    (Some(lyrics), Some(position_ms)) if lyrics.synced => Some(ActiveLyricsState {
-                        lyrics,
-                        position_ms,
-                    }),
+                    (Some(lyrics), Some(position_ms))
+                        if lyrics.synced && !lyrics.lines.is_empty() =>
+                    {
+                        Some(ActiveLyricsState {
+                            lyrics,
+                            position_ms,
+                        })
+                    }
+                    (Some(lyrics), _) if has_displayable_plain_lyrics(&lyrics) => {
+                        Some(ActiveLyricsState {
+                            lyrics,
+                            position_ms: 0,
+                        })
+                    }
                     _ => None,
                 };
             }
@@ -1301,14 +1324,16 @@ impl QuackUiDriver {
                 if let Some(active) = current.as_mut() {
                     if active.lyrics.synced {
                         active.position_ms = position_ms;
-                    } else {
+                    } else if !has_displayable_plain_lyrics(&active.lyrics) {
                         *current = None;
                     }
                 }
-            } else {
+            } else if current.as_ref().is_some_and(|active| active.lyrics.synced) {
                 *current = None;
             }
-        }
+            current.is_some()
+        };
+        screen.set_music_lyrics_available(has_lyrics);
 
         if self.last_music_artwork != artwork {
             self.last_music_artwork = artwork.clone();
@@ -2891,7 +2916,7 @@ duration_ms = 1200
     fn airplay_lyrics_strict_sync_and_duration_arrival_refetch() {
         use crate::airplay::{Event, NowPlaying, apply};
         use crate::ui::renderer::{Kind, prepare_fb};
-        use quack_agent::lyrics::{LyricLine, SyncedLyrics};
+        use quack_agent::lyrics::{LyricLine, LyricWindow, SyncedLyrics, active_lyric_window};
 
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = Config::default();
@@ -2916,24 +2941,61 @@ duration_ms = 1200
         driver.project_music(&prepared.screen);
         assert_eq!(driver.last_lyrics_duration_secs, None);
         assert!(controller.active_lyrics.lock().unwrap().is_none());
+        assert!(!prepared.screen.get_music_lyrics_open());
 
-        // Inject unsynced plainLyrics via music_lyrics_rx while position is None -> must be rejected!
+        // Inject static plain_text via music_lyrics_rx while position is None -> MUST be accepted
+        // with synced == false, ZERO fake scrolling, and lyrics drawer staying closed by default!
         let (tx_plain, rx_plain) = tokio::sync::oneshot::channel();
         tx_plain
             .send(Some(SyncedLyrics {
                 synced: false,
                 duration_secs: None,
-                lines: vec![LyricLine {
-                    at_ms: 0,
-                    text: "Unsynced line".into(),
-                }],
+                lines: Vec::new(),
+                plain_text: Some("Unsynced line\nSecond line".into()),
             }))
             .unwrap();
         driver.music_lyrics_rx = Some(rx_plain);
         driver.project_music(&prepared.screen);
+        {
+            let guard = controller.active_lyrics.lock().unwrap();
+            let active = guard
+                .as_ref()
+                .expect("static plain_text lyrics must be accepted even when position is None");
+            assert!(!active.lyrics.synced);
+            assert!(active.lyrics.lines.is_empty());
+            assert_eq!(
+                active.lyrics.plain_text.as_deref(),
+                Some("Unsynced line\nSecond line")
+            );
+            assert_eq!(
+                active_lyric_window(&active.lyrics.lines, 12_000),
+                LyricWindow::default(),
+                "static plain lyrics must never auto-scroll"
+            );
+        }
+        assert!(
+            !prepared.screen.get_music_lyrics_open(),
+            "music_lyrics_open must remain closed by default when lyrics arrive"
+        );
+
+        // Empty unsynced payload without plain_text is rejected cleanly.
+        let (tx_empty_plain, rx_empty_plain) = tokio::sync::oneshot::channel();
+        tx_empty_plain
+            .send(Some(SyncedLyrics {
+                synced: false,
+                duration_secs: None,
+                lines: vec![LyricLine {
+                    at_ms: 0,
+                    text: "Legacy zero-timed line".into(),
+                }],
+                plain_text: None,
+            }))
+            .unwrap();
+        driver.music_lyrics_rx = Some(rx_empty_plain);
+        driver.project_music(&prepared.screen);
         assert!(controller.active_lyrics.lock().unwrap().is_none());
 
-        // Even synced lyrics must NOT populate active_lyrics while position is None.
+        // Synced lyrics must NOT populate active_lyrics while position is None (prevents fake 0ms).
         let (tx_synced_nopos, rx_synced_nopos) = tokio::sync::oneshot::channel();
         tx_synced_nopos
             .send(Some(SyncedLyrics {
@@ -2943,6 +3005,7 @@ duration_ms = 1200
                     at_ms: 5_000,
                     text: "Synced line".into(),
                 }],
+                plain_text: None,
             }))
             .unwrap();
         driver.music_lyrics_rx = Some(rx_synced_nopos);
@@ -2950,7 +3013,8 @@ duration_ms = 1200
         assert!(controller.active_lyrics.lock().unwrap().is_none());
 
         // 2. Simulate synced lyrics with mismatched duration (150s) stored once position arrives,
-        //    then @hc progress arrives with 210s -> clears stale mismatched lyrics & re-fetches!
+        //    then @hc progress arrives with 210s (delta 60s > MAX_SYNCED_DURATION_DELTA_SECS = 25s)
+        //    -> clears stale mismatched lyrics & re-fetches!
         *controller.active_lyrics.lock().unwrap() = Some(ActiveLyricsState {
             lyrics: SyncedLyrics {
                 synced: true,
@@ -2959,6 +3023,7 @@ duration_ms = 1200
                     at_ms: 5_000,
                     text: "Wrong cut".into(),
                 }],
+                plain_text: None,
             },
             position_ms: 1_000,
         });
@@ -2975,11 +3040,15 @@ duration_ms = 1200
         assert_eq!(driver.last_lyrics_duration_secs, Some(210));
         assert!(
             controller.active_lyrics.lock().unwrap().is_none(),
-            "stale >8s mismatched lyrics must be cleared immediately on duration arrival"
+            "stale >25s mismatched lyrics must be cleared immediately on duration arrival"
         );
         assert!(
             driver.music_lyrics_rx.is_some(),
             "duration arrival must trigger a fresh LRCLIB lookup"
+        );
+        assert!(
+            !prepared.screen.get_music_lyrics_open(),
+            "music_lyrics_open must stay closed by default"
         );
     }
 

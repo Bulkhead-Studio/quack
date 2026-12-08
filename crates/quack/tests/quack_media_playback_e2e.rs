@@ -419,6 +419,8 @@ async fn media_playback_e2e_innertube_youtube_music_and_youtube() {
                 audio_url: format!("{}/stream/{video_id}.ogg", self.base_url),
                 mime: Some("audio/ogg".into()),
                 duration_secs: Some(210),
+                user_agent: None,
+                loudness_gain_milli: 1000,
             })
         }
     }
