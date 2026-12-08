@@ -2753,7 +2753,7 @@ fn resolve_qa_wake_meta(
         if p.extension().and_then(|e| e.to_str()) == Some("qwake") {
             let pack = wakeword::find_whisper_wake_pack(Some(state_dir), Some(character_dir))
                 .ok_or_else(|| "WhisperWake pack not found for explicit .qwake probe".to_string())?;
-            return wakeword::inspect_qwake_entry(&p, &pack.encoder_path, true)
+            return wakeword::inspect_qwake_entry(&p, &pack.encoder_path, None, false, true)
                 .ok_or_else(|| format!("invalid WhisperWake probe at {}", p.display()));
         }
         return wakeword::inspect_mww_manifest(&p, true)
@@ -2762,7 +2762,7 @@ fn resolve_qa_wake_meta(
     let pack = wakeword::find_whisper_wake_pack(Some(state_dir), Some(character_dir))
         .ok_or_else(|| "WhisperWake pack not found (set QUACK_WHISPER_WAKE_PACK)".to_string())?;
     let probe_path = pack.presets_dir.join("hey_quack.qwake");
-    wakeword::inspect_qwake_entry(&probe_path, &pack.encoder_path, true)
+    wakeword::inspect_qwake_entry(&probe_path, &pack.encoder_path, None, false, true)
         .ok_or_else(|| format!("missing or invalid WhisperWake probe at {}", probe_path.display()))
 }
 

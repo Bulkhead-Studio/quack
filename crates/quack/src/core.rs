@@ -1296,6 +1296,10 @@ pub struct Core {
     last_wake_detection: Option<wakeword::WakeDetection>,
     /// Most recent wake trigger mode (`"wake"`, `"stream"`, `"talk"`).
     last_wake_mode: Option<&'static str>,
+    /// Last time a periodic zero-PII `wake_rollup` telemetry snapshot was persisted.
+    last_wake_rollup_at: Option<Instant>,
+    /// Cumulative wake evaluations observed at `last_wake_rollup_at` (for `evals_per_min` delta).
+    last_wake_rollup_evals: u64,
     /// Single-owner duplex turn & media state machine (replaces split follow-up / mic / sound flags).
     duplex: DuplexTurnController,
     /// Streaming pure-Rust neural VAD (`earshot`) for post-AEC3 Speaking barge-in, wake dead-air
@@ -1570,6 +1574,8 @@ impl Core {
             active_wake_started_at: None,
             last_wake_detection: None,
             last_wake_mode: None,
+            last_wake_rollup_at: None,
+            last_wake_rollup_evals: 0,
             duplex: DuplexTurnController::default(),
             vad: audio::NeuralVad::new(audio::VadConfig::for_speaking_barge_in()),
             speaking_barge_in_preroll: VecDeque::with_capacity(50),
@@ -2197,10 +2203,25 @@ impl Core {
             crate::quack_bridge::LiveVoiceTurnHandle::completed_confirmed_turns,
         );
         let outcome = handle.map_or(0, crate::quack_bridge::LiveVoiceTurnHandle::wake_outcome);
+        let snap = crate::wake_thread::wake_telemetry_snapshot();
+        let record_feedback = |this: &Self,
+                               pid: &str,
+                               fb: quack_agent::trace::WakeFeedbackKind| {
+            let mut ev = quack_agent::trace::WakeTelemetryEvent::new("wake_feedback");
+            ev.wake_engine = Some("whisper_wake".to_string());
+            ev.wake_phrase_id = Some(crate::wake_thread::redacted_wake_id(pid).to_string());
+            ev.feedback = Some(fb);
+            ev.eval_duty_pct = Some(snap.eval_duty_pct);
+            ev.adapt_pos = Some(snap.adapt_pos);
+            ev.adapt_fp = Some(snap.adapt_fp);
+            ev.adapt_max_neg_margin = snap.adapt_max_neg_margin;
+            this.quack.runtime().ctx.wake_telemetry.push(ev);
+        };
         if explicit_false_wake {
             if let Some(h) = handle {
                 h.mark_wake_rejected_fp();
             }
+            record_feedback(self, &phrase_id, quack_agent::trace::WakeFeedbackKind::RejectedFp);
             self.d
                 .mic
                 .push_wake_feedback(wakeword::WakeFeedback::RejectedFalseWake { phrase_id });
@@ -2209,6 +2230,7 @@ impl Core {
         if completed_turns > 0 {
             // Once a multi-turn session completes at least one confirmed addressed turn, never
             // emit `RejectedFalseWake` when a later follow-up ends as `not_addressed` or idle.
+            record_feedback(self, &phrase_id, quack_agent::trace::WakeFeedbackKind::Confirmed);
             self.d
                 .mic
                 .push_wake_feedback(wakeword::WakeFeedback::Confirmed { phrase_id });
@@ -2218,6 +2240,7 @@ impl Core {
             if let Some(h) = handle {
                 h.mark_wake_dead_air();
             }
+            record_feedback(self, &phrase_id, quack_agent::trace::WakeFeedbackKind::DeadAir);
             self.d
                 .mic
                 .push_wake_feedback(wakeword::WakeFeedback::RejectedFalseWake { phrase_id });
@@ -2230,20 +2253,25 @@ impl Core {
             if let Some(h) = handle {
                 h.mark_wake_stopped();
             }
+            record_feedback(self, &phrase_id, quack_agent::trace::WakeFeedbackKind::Stopped);
             self.d
                 .mic
                 .push_wake_feedback(wakeword::WakeFeedback::RejectedFalseWake { phrase_id });
             return;
         }
         match outcome {
-            1 => self
-                .d
-                .mic
-                .push_wake_feedback(wakeword::WakeFeedback::Confirmed { phrase_id }),
-            2 => self
-                .d
-                .mic
-                .push_wake_feedback(wakeword::WakeFeedback::RejectedFalseWake { phrase_id }),
+            1 => {
+                record_feedback(self, &phrase_id, quack_agent::trace::WakeFeedbackKind::Confirmed);
+                self.d
+                    .mic
+                    .push_wake_feedback(wakeword::WakeFeedback::Confirmed { phrase_id });
+            }
+            2 => {
+                record_feedback(self, &phrase_id, quack_agent::trace::WakeFeedbackKind::RejectedFp);
+                self.d
+                    .mic
+                    .push_wake_feedback(wakeword::WakeFeedback::RejectedFalseWake { phrase_id });
+            }
             _ => {}
         }
     }
@@ -2909,6 +2937,24 @@ impl Core {
             .len();
         let wake_language_hint =
             effective_wake_language_hint(&d.id, d.language_hint.as_deref(), spoken_languages_count);
+        {
+            let snap = crate::wake_thread::wake_telemetry_snapshot();
+            let mut ev = quack_agent::trace::WakeTelemetryEvent::new("wake_detected");
+            ev.wake_engine = Some(d.engine.as_str().to_string());
+            ev.wake_phrase_id = Some(safe_id.to_string());
+            ev.wake_mode = Some(if matches!(self.phase, Phase::Home | Phase::Offline | Phase::Error) {
+                "wake".to_string()
+            } else {
+                "stream".to_string()
+            });
+            ev.score = Some(d.score);
+            ev.threshold = Some(d.threshold);
+            ev.eval_duty_pct = Some(snap.eval_duty_pct);
+            ev.adapt_pos = Some(snap.adapt_pos);
+            ev.adapt_fp = Some(snap.adapt_fp);
+            ev.adapt_max_neg_margin = snap.adapt_max_neg_margin;
+            self.quack.runtime().ctx.wake_telemetry.push(ev);
+        }
         match self.phase {
             Phase::Home | Phase::Offline | Phase::Error => {
                 self.active_wake_phrase_id = (d.engine == wakeword::WakeEngineKind::WhisperWake)
@@ -4353,6 +4399,30 @@ impl Core {
         }
         self.tick_ambient_and_music_sleep(now);
         self.tick_sunrise_ramp();
+        const WAKE_ROLLUP_INTERVAL: Duration = Duration::from_secs(15 * 60);
+        match self.last_wake_rollup_at {
+            None => {
+                self.last_wake_rollup_at = Some(now);
+                self.last_wake_rollup_evals =
+                    crate::wake_thread::wake_telemetry_snapshot().evals_total;
+            }
+            Some(prev) if now.saturating_duration_since(prev) >= WAKE_ROLLUP_INTERVAL => {
+                let elapsed_mins = now.saturating_duration_since(prev).as_secs_f32() / 60.0;
+                let snap = crate::wake_thread::wake_telemetry_snapshot();
+                let delta_evals = snap.evals_total.saturating_sub(self.last_wake_rollup_evals);
+                self.last_wake_rollup_at = Some(now);
+                self.last_wake_rollup_evals = snap.evals_total;
+                let mut ev = quack_agent::trace::WakeTelemetryEvent::new("wake_rollup");
+                ev.wake_engine = Some("whisper_wake".to_string());
+                ev.evals_per_min = (elapsed_mins > 0.0).then_some(delta_evals as f32 / elapsed_mins);
+                ev.eval_duty_pct = Some(snap.eval_duty_pct);
+                ev.adapt_pos = Some(snap.adapt_pos);
+                ev.adapt_fp = Some(snap.adapt_fp);
+                ev.adapt_max_neg_margin = snap.adapt_max_neg_margin;
+                self.quack.runtime().ctx.wake_telemetry.push(ev);
+            }
+            _ => {}
+        }
         if self.d.mic.stop_listening() != self.stop_wanted(self.phase) {
             self.sync_mic_guards();
         }
@@ -9673,7 +9743,7 @@ mod tests {
             "pcm24k_zero_dropout recovery must never crash into Phase::Error"
         );
         assert!(
-            !core.summary.cues.iter().any(|c| c == "error"),
+            !core.summary.cues.iter().any(|c| *c == "error"),
             "pcm24k_zero_dropout recovery must not play error cue"
         );
         assert!(quack.runtime().ctx.sessions.resume_token().is_none());

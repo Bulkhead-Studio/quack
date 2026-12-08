@@ -3305,14 +3305,12 @@ fn closed_loop_noisy_kitchen_en_he_gating_and_eos_under_2s() {
 }
 
 #[test]
-fn closed_loop_stream_mode_rewake_after_2s_grace() {
-    // Verifies `WakeVadGate` + `MicMode::Stream` re-wake (`STREAM_REWAKE_GRACE_MS = 2_000`) with
-    // WhisperWake (`okay_alfred`):
-    // - Inside < 2.0 s Stream entry grace: wake utterance does NOT double-fire `QuackWakeDetected`,
-    //   while `MicFrame`s stream uninterrupted to `VoiceSession`.
-    // - Past > 2.0 s into `Listening` (`MicMode::Stream`): wake utterance passes `WakeVadGate` and
-    //   re-wakes `Core` cleanly into fresh `Listening` (`MicMode::Stream`, 0 hw speaker samples).
-    // - Continuous -34 dBFS kitchen noise > 2.0 s into `MicMode::Stream` emits 0 re-wakes.
+fn closed_loop_stream_mode_suppresses_spurious_whisper_rewakes() {
+    // Verifies `WakeVadGate` + `MicMode::Stream` WhisperWake suppression:
+    // While an active full-duplex voice session is already streaming (`MicMode::Stream`),
+    // WhisperWake dispatch and mid-turn re-wake triggers stay suppressed (preventing false
+    // mid-conversation session resets and extra ONNX CPU burn), while `MicFrame`s stream
+    // uninterrupted to `VoiceSession` at 0 dB.
     let mut app = ClosedLoopAppliance::new(false);
     let wake_mgr = build_whisper_wake_manager("okay_alfred", "Okay Alfred", Some("en"));
 
@@ -3372,12 +3370,13 @@ fn closed_loop_stream_mode_rewake_after_2s_grace() {
         "MicFrames must stream uninterrupted during MicMode::Stream"
     );
 
-    // 2. Past > 2.0 s into MicMode::Stream: wake utterance passes WakeVadGate and re-wakes Core.
+    // 2. Past > 2.0 s into MicMode::Stream: WhisperWake stays suppressed so active voice turns
+    //    are never reset mid-conversation while MicFrames continue streaming to VoiceSession.
+    let pcm_before_second_pass = monitor.pcm_bytes_total();
     for chunk in wake_phrase.chunks_exact(FRAME_SAMPLES) {
         tick_20ms_realtime(&mut app, chunk, Some(&monitor), wake_tx_opt.as_ref(), None);
     }
-    // 3. Follow with 2.0 s of -34 dBFS kitchen noise + clinks: async WhisperWake completes cleanly
-    //    and emits 0 spurious extra wakes.
+    // 3. Follow with 2.0 s of -34 dBFS kitchen noise + clinks: 0 spurious mid-turn wakes.
     for _ in 0..100 {
         let bg = noise.next_frame(FRAME_SAMPLES);
         tick_20ms_realtime(&mut app, &bg, Some(&monitor), wake_tx_opt.as_ref(), None);
@@ -3389,9 +3388,13 @@ fn closed_loop_stream_mode_rewake_after_2s_grace() {
     app.tick_20ms(&[], Some(&monitor));
 
     assert_eq!(
-        app.wake_detections, 1,
-        "expected exactly 1 clean WhisperWake re-wake > 2.0 s into MicMode::Stream (got {})",
+        app.wake_detections, 0,
+        "expected 0 mid-turn WhisperWake re-wakes during active MicMode::Stream (got {})",
         app.wake_detections
+    );
+    assert!(
+        monitor.pcm_bytes_total() > pcm_before_second_pass,
+        "MicFrames must keep streaming uninterrupted during MicMode::Stream"
     );
     assert_eq!(app.snap()["state"], "listening");
     assert_eq!(app.mic.mode(), MicMode::Stream);
@@ -5528,7 +5531,7 @@ fn run_live_single_turn(
     monitor.reset_turn();
 
     let traces_before = app.controller.runtime().ctx.traces.counters().total_turns;
-    let turn_start = Instant::now();
+    let _turn_start = Instant::now();
 
     // Stream 16 kHz corpus audio frame-by-frame at real-time 20 ms cadence through
     // VirtualAcousticRoom -> Aec3 -> Agc2 -> Core::on_mic -> live Gemini WS.
@@ -7888,7 +7891,7 @@ impl BargeInWindowTracker {
 #[test]
 fn barge_in_receipt_handles_natural_completion_and_audible_tail_interrupt() {
     let t0 = Instant::now();
-    let mut natural = quack_agent::trace::ActiveTurnTimer::start(7, 1);
+    let natural = quack_agent::trace::ActiveTurnTimer::start(7, 1);
     let natural_trace = natural.finish("ok");
 
     // 1. Negative control: prior turn 7 finishes naturally (`ok`) and later turn 8 is interrupted.
@@ -9486,7 +9489,7 @@ fn fast_pcm24k_zero_dropout_recovers_without_phase_error() {
         .find(|t| t.error_kind.as_deref() == Some("pcm24k_zero_dropout"))
         .expect("expected TurnTrace with error_kind=pcm24k_zero_dropout");
     assert!(!dropout_trace.wedged_resume_triggered);
-    assert!(dropout_trace.session_id.read_trace_str().is_some());
+    assert!(dropout_trace.session_id.is_some());
     assert!(dropout_trace.voice_model_id.read_trace_str().is_some());
     assert!(dropout_trace.prompt_sha256.read_trace_str().is_some());
 
@@ -9888,7 +9891,7 @@ fn fast_duplicate_tts_and_out_of_household_stamped_on_trace() {
     assert_eq!(turn1.wake_phrase_id.read_trace_str(), Some("hey_quack"));
     assert!(turn1.voice_model_id.read_trace_str().is_some());
     assert!(turn1.prompt_sha256.read_trace_str().is_some());
-    let sid1 = turn1.session_id.read_trace_str().expect("Turn 1 session_id");
+    let sid1 = turn1.session_id.expect("Turn 1 session_id");
 
     assert_eq!(
         turn2.input_transcript_class.read_trace_transcript_class(),
@@ -9902,7 +9905,7 @@ fn fast_duplicate_tts_and_out_of_household_stamped_on_trace() {
         turn2.wake_feedback.read_trace_wake_feedback(),
         Some(WakeFeedbackKind::Confirmed)
     );
-    assert_eq!(turn2.session_id.read_trace_str(), Some(sid1));
+    assert_eq!(turn2.session_id, Some(sid1));
 
     app.stop_voice(Some(&monitor));
     assert_eq!(app.hw_nonzero_samples, 0);

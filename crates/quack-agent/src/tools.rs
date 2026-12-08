@@ -129,6 +129,7 @@ pub struct RuntimeContext {
     pub safety: Arc<Mutex<SafetyConfig>>,
     pub sessions: Arc<SessionManager>,
     pub traces: Arc<TraceStore>,
+    pub wake_telemetry: Arc<crate::trace::WakeTelemetryStore>,
     pub memory: Arc<HouseholdMemory>,
     pub voice_memory: Arc<crate::voice_memory::VoiceMemory>,
     pub prompts: Arc<PromptAssembler>,
@@ -1540,6 +1541,10 @@ impl QuackRuntime {
             cfg.data_dir.join(crate::trace::VOICE_TRACES_FILE),
             crate::trace::DEFAULT_PERSISTED_TRACE_CAPACITY,
         ));
+        let wake_telemetry = Arc::new(crate::trace::WakeTelemetryStore::open_jsonl(
+            cfg.data_dir.join(crate::trace::WAKE_TELEMETRY_FILE),
+            crate::trace::DEFAULT_PERSISTED_TRACE_CAPACITY,
+        ));
         let memory = Arc::new(
             HouseholdMemory::open(&cfg.data_dir.join("memory.db"))
                 .map_err(|e| format!("open memory.db: {e}"))?,
@@ -1748,6 +1753,7 @@ impl QuackRuntime {
             safety,
             sessions,
             traces,
+            wake_telemetry,
             memory,
             prompts,
             locale: std::sync::RwLock::new(effective_locale),

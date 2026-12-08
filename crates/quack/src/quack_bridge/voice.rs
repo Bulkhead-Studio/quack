@@ -191,7 +191,10 @@ fn stamp_session_trace_metadata(
     }
     trace.voice_model_id.set_trace_str(voice_model_id.to_string());
     trace.prompt_sha256.set_trace_str(prompt_sha256.to_string());
-    trace.session_id.set_trace_str(session_id.to_string());
+    trace.session_id = session_id
+        .rsplit('-')
+        .next()
+        .and_then(|raw| raw.parse::<u64>().ok());
     if let Some(det) = wake_detection {
         trace
             .wake_engine
@@ -4536,10 +4539,7 @@ impl QuackApplianceController {
                 .trace
                 .voice_model_id
                 .set_trace_str(self.model.clone());
-            timer
-                .trace
-                .session_id
-                .set_trace_str(format!("direct-{turn_id}"));
+            timer.trace.session_id = Some(turn_id);
             if let Some(sha) = resolve_runtime_git_sha() {
                 timer.trace.git_sha.set_trace_str(sha);
             }
