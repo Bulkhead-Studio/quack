@@ -397,6 +397,10 @@ pub struct Ui<S: Screen> {
     volume_timer: Timer,
     /// True while a pointer is holding/dragging the VolumeHud slider (suspends auto-hide).
     volume_hud_dragging: Cell<bool>,
+    /// Hides the brightness HUD after [`VOLUME_BAR`] of inactivity.
+    brightness_timer: Timer,
+    /// True while a pointer is holding/dragging the BrightnessHud slider (suspends auto-hide).
+    brightness_hud_dragging: Cell<bool>,
     /// Last published speaker volume percent (0..100) and mute state for VolumeHud mute toggle.
     volume_hud_level: Cell<u8>,
     volume_hud_muted: Cell<bool>,
@@ -663,6 +667,8 @@ impl<S: Screen> Ui<S> {
             frame_timer: Timer::default(),
             volume_timer: Timer::default(),
             volume_hud_dragging: Cell::new(false),
+            brightness_timer: Timer::default(),
+            brightness_hud_dragging: Cell::new(false),
             volume_hud_level: Cell::new(40),
             volume_hud_muted: Cell::new(false),
             last_nonzero_volume: Cell::new(40),
@@ -1185,6 +1191,7 @@ impl<S: Screen> Ui<S> {
             super::backlight::set_screen_off(false);
             self.motion.borrow_mut().backlight.set(levels.active);
         }
+        self.screen.set_brightness_hud(pct);
         self.refresh_control();
     }
 
@@ -1524,19 +1531,24 @@ impl<S: Screen> Ui<S> {
             } => {
                 self.volume_hud_level.set(percent);
                 self.volume_hud_muted.set(muted);
-                if percent > 0 && !muted {
+                if percent > 0 {
                     self.last_nonzero_volume.set(percent);
                 }
                 self.screen.set_volume_level(percent);
                 self.screen.set_volume_hud(percent, muted);
-                if reveal {
+                if reveal && !self.screen.get_control_open() && !self.screen.get_control_dragging() {
                     self.show_volume();
                 }
             }
             UiCommand::AlarmVolume(percent) => {
                 self.screen.set_alarm_volume(percent);
             }
-            UiCommand::Brightness(percent) => self.set_brightness_immediate(percent),
+            UiCommand::Brightness { percent, reveal } => {
+                self.set_brightness_immediate(percent);
+                if reveal && !self.screen.get_control_open() && !self.screen.get_control_dragging() {
+                    self.show_brightness();
+                }
+            }
             UiCommand::QuackFocus(mode) => {
                 let mut desk = self.desk.borrow_mut();
                 desk.focus_mode = mode;

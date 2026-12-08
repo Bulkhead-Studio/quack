@@ -327,7 +327,11 @@ pub enum UiCommand {
         reveal: bool,
     },
     AlarmVolume(u8),
-    Brightness(u8),
+    /// Display backlight percentage, with optional top BrightnessHud reveal for explicit edits.
+    Brightness {
+        percent: u8,
+        reveal: bool,
+    },
     QuackFocus(quack_agent::state::FocusMode),
     QuackRestartRequested,
     QuackWakePhrase(String),
@@ -1266,6 +1270,9 @@ pub struct Core {
     /// Initial `(brightness, settings_revision)` observed at boot so `QuackUiDriver`'s first
     /// unchanged startup sync does not clobber ambient auto-brightness with a manual override.
     initial_quack_brightness: Option<(u8, u64)>,
+    /// Last `(volume, muted)` observed in or persisted to `QuackRuntime` settings so `QuackVolume`
+    /// detects external companion/settings edits without echoing hardware-initiated writes.
+    last_quack_volume: (u8, bool),
     /// Direct-voice controller and the return channel for voice events.
     quack: Arc<crate::quack_bridge::QuackApplianceController>,
     core_tx: ChanSender<CoreEvent>,
@@ -1477,6 +1484,9 @@ impl Core {
             d.player.set_speaker_muted(true);
         }
         if let Some(ref mut vol) = d.volume {
+            if initial_settings.muted {
+                vol.set_muted(true);
+            }
             if let Some(saved_alarm) = d.settings.as_ref().and_then(|s| s.alarm_volume()) {
                 vol.set_initial_alarm_percent(saved_alarm);
             }
@@ -1490,6 +1500,7 @@ impl Core {
             initial_settings.brightness,
             initial_settings.revision,
         ));
+        let last_quack_volume = (initial_settings.volume, initial_settings.muted);
         if !cfg.snooze_word_enabled
             && let Some(snooze_mgr) = quack.build_snooze_manager()
         {
@@ -1545,6 +1556,7 @@ impl Core {
             focus_mode: Default::default(),
             qa_saved_speaker_mute: None,
             initial_quack_brightness,
+            last_quack_volume,
             quack,
             core_tx,
             quack_voice: None,
@@ -1646,12 +1658,7 @@ impl Core {
             CoreEvent::Audio(e) => self.on_audio(e),
             CoreEvent::Ui(e) => self.on_ui(e),
             CoreEvent::Volume(r) => self.on_volume(r),
-            CoreEvent::QuackVolume => {
-                let percent = self.quack.runtime().ctx.settings.get().volume;
-                if self.d.volume.as_ref().is_some_and(|v| v.percent() != percent) {
-                    self.on_volume(VolumeRequest::Set(percent));
-                }
-            }
+            CoreEvent::QuackVolume => self.on_quack_volume(),
             CoreEvent::SpeakerVolume(action, reply) => {
                 if !reply.is_closed() {
                     let _ = reply.send(self.on_speaker_volume(action));
@@ -1717,7 +1724,16 @@ impl Core {
                 if self.initial_quack_brightness.take() == Some((p, rev)) {
                     return;
                 }
-                self.ui(UiCommand::Brightness(p));
+                log::info!(
+                    event = "quack_brightness_sync",
+                    percent = p as u64;
+                    "quack brightness updated to {}%",
+                    p
+                );
+                self.ui(UiCommand::Brightness {
+                    percent: p,
+                    reveal: true,
+                });
             }
             CoreEvent::QuackFocus(mode) => {
                 self.focus_mode = mode;
@@ -4011,7 +4027,6 @@ impl Core {
             return;
         }
         let changed = v.apply(r, Instant::now());
-        v.apply_rail_gains(&self.d.player, night_active, cap);
         let percent = v.percent();
         // A beep at the new level; also at a fresh press at the end of the range (nothing
         // changed, but the press is heard), never for Home Assistant's own changes.
@@ -4020,14 +4035,18 @@ impl Core {
         if percent == 0 {
             // Stepping all the way down or dragging the slider to 0 engages Mute.
             self.d.player.set_speaker_muted(true);
+            v.set_muted(true);
         } else if allow_unmute
             && (matches!(r, VolumeRequest::Step { dir, .. } if dir > 0)
                 || matches!(r, VolumeRequest::Set(_) | VolumeRequest::Exact(_)))
         {
             // The physical Volume Up key or a non-zero local slider/exact level recovers sound cleanly.
             self.d.player.set_speaker_muted(false);
+            v.set_muted(false);
         }
-        let mute_changed = self.d.player.is_speaker_muted() != was_muted;
+        v.apply_rail_gains(&self.d.player, night_active, cap);
+        let is_muted = self.d.player.is_speaker_muted();
+        let mute_changed = is_muted != was_muted;
         self.publish_volume(is_key);
         // With AirPlay playing the keys also step the sender's slider, which sends its new
         // value back (`MusicEvent::Volume`): the phone and the device show the same volume.
@@ -4043,14 +4062,97 @@ impl Core {
                 );
             }
         }
-        // Never persist 0% as the boot volume so alarms and bells remain audible across reboots.
-        if (changed || mute_changed) && !matches!(r, VolumeRequest::Set(_)) {
-            let vol_patch = (percent > 0).then_some(percent);
-            let muted_patch = (mute_changed && !self.d.player.is_speaker_muted()).then_some(false);
+        // Keep `settings.volume` (never persisting 0% as boot volume) and `settings.muted` in
+        // 1:1 sync with hardware so Phone Companion sliders and Mute buttons always match.
+        if changed || mute_changed {
+            let cur_settings = self.quack.runtime().ctx.settings.get();
+            let vol_patch = (percent > 0 && cur_settings.volume != percent).then_some(percent);
+            let muted_patch = (cur_settings.muted != is_muted).then_some(is_muted);
             self.persist_volume_state(vol_patch, muted_patch);
         }
-        if is_key && (changed || fresh) && !self.speaker_busy() && !self.d.player.is_speaker_muted() {
+        if is_key && (changed || fresh) && !self.speaker_busy() && !is_muted {
             self.d.player.play_if_idle(&audio::cues::volume_tick());
+        }
+    }
+
+    fn on_quack_volume(&mut self) {
+        let settings = self.quack.runtime().ctx.settings.get();
+        let current_setting = (settings.volume, settings.muted);
+        let (prev_vol, prev_muted) = self.last_quack_volume;
+        self.last_quack_volume = current_setting;
+
+        let vol_setting_changed = settings.volume != prev_vol;
+        let mute_setting_changed = settings.muted != prev_muted;
+        let was_muted = self.d.player.is_speaker_muted();
+        let night_active = self.night();
+        let cap = self.cfg.night_voice_cap_pct;
+
+        if let Some(v) = &mut self.d.volume {
+            let mut target_percent = settings.volume.min(100);
+            let lifted_from_zero = !settings.muted && target_percent == 0 && mute_setting_changed;
+            if lifted_from_zero {
+                target_percent = v.curve().step.clamp(1, 100);
+            }
+            let target_muted = settings.muted || target_percent == 0;
+            let mut changed = false;
+            if target_muted {
+                if !was_muted || !v.is_muted() {
+                    v.set_muted(true);
+                    self.d.player.set_speaker_muted(true);
+                    changed = true;
+                }
+                if vol_setting_changed && v.percent() != target_percent {
+                    v.apply(VolumeRequest::Exact(target_percent), Instant::now());
+                    changed = true;
+                }
+            } else {
+                if v.is_muted() || was_muted {
+                    v.set_muted(false);
+                    self.d.player.set_speaker_muted(false);
+                    changed = true;
+                }
+                if v.percent() != target_percent {
+                    v.apply(VolumeRequest::Exact(target_percent), Instant::now());
+                    changed = true;
+                }
+            }
+            v.apply_rail_gains(&self.d.player, night_active, cap);
+            let final_percent = v.percent();
+            let final_muted = self.d.player.is_speaker_muted();
+            if changed || vol_setting_changed || mute_setting_changed {
+                log::info!(
+                    event = "quack_volume_sync",
+                    percent = final_percent as u64,
+                    muted = final_muted;
+                    "quack volume synced to {}% (muted={})",
+                    final_percent,
+                    final_muted
+                );
+                self.publish_volume(true);
+            }
+            if lifted_from_zero {
+                self.persist_volume_state(Some(final_percent), None);
+            }
+        } else {
+            let target_percent = settings.volume.min(100);
+            let target_muted = settings.muted || target_percent == 0;
+            let mute_changed = was_muted != target_muted;
+            self.d.player.set_speaker_muted(target_muted);
+            if mute_changed || vol_setting_changed || mute_setting_changed {
+                log::info!(
+                    event = "quack_volume_sync",
+                    percent = target_percent as u64,
+                    muted = target_muted;
+                    "quack volume synced to {}% (muted={}, no mixer)",
+                    target_percent,
+                    target_muted
+                );
+                self.ui(UiCommand::Volume {
+                    percent: target_percent,
+                    muted: target_muted,
+                    reveal: true,
+                });
+            }
         }
     }
 
@@ -4058,6 +4160,8 @@ impl Core {
         &mut self,
         action: SpeakerVolumeAction,
     ) -> Result<SpeakerVolumeState, String> {
+        let night_active = self.night();
+        let cap = self.cfg.night_voice_cap_pct;
         let volume = self
             .d
             .volume
@@ -4098,15 +4202,13 @@ impl Core {
             muted = true;
         }
         // Prepare the new gain before resuming audio.
+        volume.set_muted(muted);
+        volume.apply_rail_gains(&self.d.player, night_active, cap);
         self.d.player.set_speaker_muted(muted);
         self.publish_volume(true);
-        let vol_patch = (changed && percent > 0).then_some(percent);
-        let muted_patch = matches!(
-            action,
-            SpeakerVolumeAction::Mute | SpeakerVolumeAction::Unmute
-        )
-        .then_some(muted)
-        .or_else(|| (!muted && self.quack.runtime().ctx.settings.get().muted).then_some(false));
+        let cur_settings = self.quack.runtime().ctx.settings.get();
+        let vol_patch = (changed && percent > 0 && cur_settings.volume != percent).then_some(percent);
+        let muted_patch = (cur_settings.muted != muted).then_some(muted);
         self.persist_volume_state(vol_patch, muted_patch);
         Ok(SpeakerVolumeState { percent, muted })
     }
@@ -4121,7 +4223,7 @@ impl Core {
         }
     }
 
-    fn persist_volume_state(&self, percent: Option<u8>, muted: Option<bool>) {
+    fn persist_volume_state(&mut self, percent: Option<u8>, muted: Option<bool>) {
         if percent.is_none() && muted.is_none() {
             return;
         }
@@ -4130,8 +4232,13 @@ impl Core {
             muted,
             ..Default::default()
         };
-        if let Err(err) = self.quack.runtime().ctx.settings.patch(patch) {
-            log::warn!("could not persist Quack volume/mute: {err}");
+        match self.quack.runtime().ctx.settings.patch(patch) {
+            Ok(updated) => {
+                self.last_quack_volume = (updated.volume, updated.muted);
+            }
+            Err(err) => {
+                log::warn!("could not persist Quack volume/mute: {err}");
+            }
         }
         self.quack.mark_ui_dirty();
     }
@@ -4439,7 +4546,10 @@ impl Core {
         let pct = (10.0 + progress * 60.0).round().clamp(10.0, 70.0) as u8;
         if Some(pct) != self.sunrise_last_pct {
             self.sunrise_last_pct = Some(pct);
-            self.ui(UiCommand::Brightness(pct));
+            self.ui(UiCommand::Brightness {
+                percent: pct,
+                reveal: false,
+            });
         }
     }
 
@@ -6669,11 +6779,11 @@ mod tests {
         assert!(
             !commands
                 .try_iter()
-                .any(|c| matches!(c, UiCommand::Brightness(_))),
+                .any(|c| matches!(c, UiCommand::Brightness { .. })),
             "unchanged boot QuackBrightness must not clobber ambient auto-brightness"
         );
 
-        // Explicit brightness change DOES emit UiCommand::Brightness.
+        // Explicit brightness change DOES emit UiCommand::Brightness with reveal: true.
         let target = if initial_b == 60 { 70 } else { 60 };
         quack
             .runtime()
@@ -6688,9 +6798,170 @@ mod tests {
         assert!(
             commands
                 .try_iter()
-                .any(|c| matches!(c, UiCommand::Brightness(p) if p == target)),
-            "explicit settings brightness change must forward UiCommand::Brightness"
+                .any(|c| matches!(c, UiCommand::Brightness { percent: p, reveal: true } if p == target)),
+            "explicit settings brightness change must forward UiCommand::Brightness with reveal=true"
         );
+    }
+
+    #[test]
+    fn quack_volume_syncs_mute_unmute_level_hud_reveal_and_hardware_1_to_1() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.paths.state_dir = dir.path().display().to_string();
+        let mut runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        runtime.youtube_service = Some(Arc::new(quack_agent::youtube::YouTubeService::with_fixture()));
+        let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
+            &config,
+            Some(runtime),
+        )
+        .unwrap();
+        let initial_vol = quack.runtime().ctx.settings.get().volume;
+        let (core_tx, _) = std::sync::mpsc::channel();
+        let (ui, commands) = std::sync::mpsc::channel();
+        let player = audio::Player::headless(48_000);
+        let volume = Volume::with_output(
+            config.volume_config().curve,
+            crate::volume::Output::Memory(0),
+            Some(initial_vol),
+        );
+        let mut core = Core::new(
+            CoreConfig::default(),
+            Deps {
+                player: player.clone(),
+                ui,
+                mic: Arc::new(MicControl::default()),
+                audio: None,
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: Some(volume),
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            Arc::clone(&quack),
+            core_tx,
+        );
+
+        // 1. Unchanged startup QuackVolume must NOT pop VolumeHud.
+        core.handle(CoreEvent::QuackVolume);
+        assert!(
+            !commands.try_iter().any(|c| matches!(c, UiCommand::Volume { .. })),
+            "unchanged boot QuackVolume must not reveal VolumeHud"
+        );
+
+        // 2. Companion Mute (`settings.muted = true`) mutes hardware speakers AND reveals VolumeHud.
+        quack
+            .runtime()
+            .ctx
+            .settings
+            .patch(quack_agent::state::SettingsPatch {
+                muted: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        core.handle(CoreEvent::QuackVolume);
+        assert!(player.is_speaker_muted(), "companion Mute must mute speaker MixBus");
+        assert!(
+            core.d.volume.as_ref().unwrap().is_muted(),
+            "companion Mute must mute hardware amplifier output"
+        );
+        assert_eq!(
+            commands.try_iter().last(),
+            Some(UiCommand::Volume {
+                percent: initial_vol,
+                muted: true,
+                reveal: true,
+            })
+        );
+
+        // 3. Companion Unmute (`settings.muted = false`) unmutes hardware AND reveals VolumeHud.
+        quack
+            .runtime()
+            .ctx
+            .settings
+            .patch(quack_agent::state::SettingsPatch {
+                muted: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        core.handle(CoreEvent::QuackVolume);
+        assert!(!player.is_speaker_muted(), "companion Unmute must unmute speakers");
+        assert!(!core.d.volume.as_ref().unwrap().is_muted());
+        assert_eq!(
+            commands.try_iter().last(),
+            Some(UiCommand::Volume {
+                percent: initial_vol,
+                muted: false,
+                reveal: true,
+            })
+        );
+
+        // 4. Companion volume slider (e.g. 62%) updates hardware 1:1 AND reveals VolumeHud.
+        quack
+            .runtime()
+            .ctx
+            .settings
+            .patch(quack_agent::state::SettingsPatch {
+                volume: Some(62),
+                ..Default::default()
+            })
+            .unwrap();
+        core.handle(CoreEvent::QuackVolume);
+        assert_eq!(core.d.volume.as_ref().unwrap().percent(), 62);
+        assert_eq!(
+            commands.try_iter().last(),
+            Some(UiCommand::Volume {
+                percent: 62,
+                muted: false,
+                reveal: true,
+            })
+        );
+
+        // 5. On-device slider/mute to 0% mutes hardware AND persists settings.muted = true (preserving non-zero volume).
+        core.handle(CoreEvent::Volume(VolumeRequest::Set(0)));
+        assert!(player.is_speaker_muted());
+        assert!(core.d.volume.as_ref().unwrap().is_muted());
+        let after_hw_mute = quack.runtime().ctx.settings.get();
+        assert!(after_hw_mute.muted, "hardware mute must sync back to settings.muted=true");
+        assert_eq!(after_hw_mute.volume, 62, "hardware mute must preserve non-zero boot volume");
+        let _ = commands.try_iter().count();
+
+        // Echo QuackVolume after self-persisted hardware mute must be a no-op (no double HUD reveal).
+        core.handle(CoreEvent::QuackVolume);
+        assert!(
+            !commands.try_iter().any(|c| matches!(c, UiCommand::Volume { .. })),
+            "echo QuackVolume after hardware mute must not double-reveal VolumeHud"
+        );
+        assert_eq!(core.d.volume.as_ref().unwrap().percent(), 0);
+
+        // 6. Companion Unmute after hardware 0%-mute restores saved 62% and unmutes!
+        quack
+            .runtime()
+            .ctx
+            .settings
+            .patch(quack_agent::state::SettingsPatch {
+                muted: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        core.handle(CoreEvent::QuackVolume);
+        assert!(!player.is_speaker_muted());
+        assert_eq!(core.d.volume.as_ref().unwrap().percent(), 62);
+        assert_eq!(
+            commands.try_iter().last(),
+            Some(UiCommand::Volume {
+                percent: 62,
+                muted: false,
+                reveal: true,
+            })
+        );
+
+        // 7. On-device VolumeHud/Control slider drag to 55% persists back to settings.volume=55.
+        core.handle(CoreEvent::Volume(VolumeRequest::Set(55)));
+        let after_hw_set = quack.runtime().ctx.settings.get();
+        assert_eq!(after_hw_set.volume, 55);
+        assert!(!after_hw_set.muted);
     }
 
     #[test]

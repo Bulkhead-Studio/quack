@@ -306,6 +306,19 @@ impl<S: Screen> Ui<S> {
                 ui.set_volume_hud_dragging(dragging);
             }
         });
+        let ui = Rc::downgrade(self);
+        self.screen.on_brightness_hud_changed(move |v| {
+            if let Some(ui) = ui.upgrade() {
+                ui.set_brightness_immediate(v.clamp(5, 100) as u8);
+                ui.show_brightness();
+            }
+        });
+        let ui = Rc::downgrade(self);
+        self.screen.on_brightness_hud_drag_changed(move |dragging| {
+            if let Some(ui) = ui.upgrade() {
+                ui.set_brightness_hud_dragging(dragging);
+            }
+        });
         let tx = self.core.clone();
         self.screen.on_control_alarm_volume(move |v| {
             let _ = tx.send(CoreEvent::Ui(UiEvent::ControlAlarmVolume(v.clamp(30, 100) as u8)));

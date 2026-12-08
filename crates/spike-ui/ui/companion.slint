@@ -74,7 +74,7 @@ export { QuackWeatherHour, QuackWeatherDay, WeatherDayReadings } from "design/qu
 import { ScrollFade, MusicBar, CornerClock,
     Icon, BareButton, PrimaryButton, PillButton, InfoCard, TimerCard, NowPlayingCard, PageHeader, Toggle,
     Tile, SectionTitle, Row, Group, TimerLine, AlarmLine, ChatUser, ChatCharacter, ChatSeparator,
-    Step, Stepper, Chip, Dialog, Separator, VolumeHud, GlyphButton, ControlTile, LevelBar, Feedback,
+    Step, Stepper, Chip, Dialog, Separator, VolumeHud, BrightnessHud, GlyphButton, ControlTile, LevelBar, Feedback,
     DoneCard, RingButton, Status
 } from "design/components.slint";
 import { CasaScreen, CasaBridge } from "casa.slint";
@@ -1100,6 +1100,10 @@ export component CompanionWindow inherits Window {
     callback volume-hud-changed(int);
     callback volume-hud-mute-toggled();
     callback volume-hud-drag-changed(bool);
+    in property <int> brightness-hud-percent: 80;
+    in property <bool> brightness-shown: false;
+    callback brightness-hud-changed(int);
+    callback brightness-hud-drag-changed(bool);
 
     callback screenshot-requested();
     // The state changed (keys, buttons or Rust): Rust sets the matching pose.
@@ -1215,8 +1219,10 @@ export component CompanionWindow inherits Window {
         && !root.voice-error-suppressed && !root.voice-turn-suppressed;
     property <length> voice-bar-target-height: 112px;
     property <length> volume-hud-inset: volume-hud.inset-height;
+    property <length> brightness-hud-inset: brightness-hud.inset-height;
+    property <length> top-hud-inset: max(root.volume-hud-inset, root.brightness-hud-inset);
     property <length> voice-bar-height: voice-bar.inset-height;
-    property <length> top-push-inset: root.volume-hud-inset + root.voice-bar-height;
+    property <length> top-push-inset: root.top-hud-inset + root.voice-bar-height;
     property <bool> show-false-wake: root.false-wake-shown && root.voice-tool-text == ""
         && (root.state == "listening" || root.state == "thinking");
     changed conversation => {
@@ -1490,19 +1496,23 @@ export component CompanionWindow inherits Window {
         && root.state == "error";
     out property <length> qa-voice-bar-height: root.voice-bar-height;
     out property <length> qa-volume-hud-inset: root.volume-hud-inset;
+    out property <length> qa-brightness-hud-inset: root.brightness-hud-inset;
     out property <length> qa-top-push-inset: root.top-push-inset;
     out property <bool> qa-volume-hud-dragging: volume-hud.dragging;
+    out property <bool> qa-brightness-hud-dragging: brightness-hud.dragging;
     out property <bool> qa-voice-bar-settled: !root.voice-bar-visible
         ? root.voice-bar-height <= 0.5px
         : root.voice-bar-height >= root.voice-bar-target-height - 0.5px;
     out property <bool> qa-volume-hud-settled: (!root.volume-shown && !volume-hud.dragging)
         ? root.volume-hud-inset <= 0.5px
         : root.volume-hud-inset >= volume-hud.height - 0.5px;
+    out property <bool> qa-brightness-hud-settled: brightness-hud.settled;
     out property <bool> qa-youtube-hud-shown: youtube-app.qa-hud-shown;
     out property <string> qa-youtube-display-position: youtube-app.qa-display-position;
     out property <int> qa-youtube-seek-flash: youtube-app.qa-seek-flash;
     out property <bool> qa-transitions-settled: root.qa-voice-bar-settled
         && root.qa-volume-hud-settled
+        && root.qa-brightness-hud-settled
         && (root.full-voice ? root.voice-reveal >= 0.999 : root.voice-reveal <= 0.001)
         && ((root.timer-count > 0 || home-view.home-media-active) ? home-view.middle-share >= 0.999 : home-view.middle-share <= 0.001)
         && root.page-settle >= 0.999 && !page-settle-timer.running
@@ -6145,13 +6155,13 @@ export component CompanionWindow inherits Window {
         }
     }
 
-    // Mounted Nest Hub–style full-width docked top voice bar (stacks cleanly under VolumeHud
-    // with 165ms enter / 130ms mounted exit and pushes active surfaces via `top-push-inset`).
+    // Mounted Nest Hub–style full-width docked top voice bar (stacks cleanly under VolumeHud /
+    // BrightnessHud with 165ms enter / 130ms mounted exit and pushes active surfaces via `top-push-inset`).
     voice-bar := QuackTopPushBar {
         width: root.width;
         shown: root.voice-bar-visible;
         bar-height: root.voice-bar-target-height;
-        stack-offset: root.volume-hud-inset;
+        stack-offset: root.top-hud-inset;
         still: root.is-night || root.quack-focus-mode == "sleep" || root.still || root.orient-snapping;
         property <color> bar-tone: root.state == "error" ? Theme.orange
             : root.last-voice-phase == "thinking" ? Theme.butter
@@ -6203,6 +6213,7 @@ export component CompanionWindow inherits Window {
         width: root.width;
         level: root.volume-hud-percent;
         shown: root.volume-shown;
+        preempted: root.brightness-shown;
         muted: root.volume-hud-muted;
         stacked: root.voice-bar-visible;
         still: root.still || root.is-night || root.quack-focus-mode == "sleep";
@@ -6214,6 +6225,25 @@ export component CompanionWindow inherits Window {
         }
         drag-state-changed(dragging) => {
             root.volume-hud-drag-changed(dragging);
+        }
+    }
+
+    brightness-hud := BrightnessHud {
+        x: 0px;
+        width: root.width;
+        level: root.brightness-hud-percent;
+        shown: root.brightness-shown && !root.volume-shown;
+        preempted: root.volume-shown;
+        stacked: root.voice-bar-visible;
+        still: root.still || root.is-night || root.quack-focus-mode == "sleep";
+        brightness-changed(pct) => {
+            root.brightness-hud-changed(pct);
+            if (root.quack-character-managed) {
+                root.quack-brightness-changed(pct);
+            }
+        }
+        drag-state-changed(dragging) => {
+            root.brightness-hud-drag-changed(dragging);
         }
     }
 

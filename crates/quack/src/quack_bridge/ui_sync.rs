@@ -459,6 +459,7 @@ pub(super) fn settings_changed_only_volume(previous: &DeviceSettings, next: &Dev
     let mut with_next_volume = previous.clone();
     with_next_volume.revision = next.revision;
     with_next_volume.volume = next.volume;
+    with_next_volume.muted = next.muted;
     with_next_volume == *next
 }
 

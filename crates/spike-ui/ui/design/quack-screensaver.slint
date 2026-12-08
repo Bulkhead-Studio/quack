@@ -216,6 +216,10 @@ export component QuackScreensaverOverlay inherits Rectangle {
         ? ""
         : (root.active-slot == 0 ? root.slot-a.memory-badge : root.slot-b.memory-badge);
     property <bool> has-meta: root.show-caption && (root.display-caption != "" || root.cur-album != "" || root.active-memory-badge != "");
+    property <length> meta-stack-h: !root.has-meta ? 0px
+        : (root.active-memory-badge != "" ? 30px : 0px)
+        + (root.display-caption != "" ? 32px : 0px)
+        + (root.cur-album != "" ? 24px : 0px);
     property <length> whisper-lift-y: (root.portrait ? 132px : 126px) * root.hud-amt;
     property <color> whisper-accent: root.is-night ? Theme.butter-ink
         : Theme.palette == "alabaster" ? #ffd859 : Theme.butter;
@@ -442,7 +446,7 @@ export component QuackScreensaverOverlay inherits Rectangle {
             ? (parent.width - (root.portrait ? 32px : 36px) - self.width)
             : (root.portrait ? 32px : 36px);
         y: parent.height
-            - (root.portrait ? (root.has-meta ? 204px : 132px) : 132px)
+            - (root.portrait ? (root.has-meta ? (132px + root.meta-stack-h + 12px) : 132px) : 132px)
             - root.whisper-lift-y;
         width: root.portrait ? (parent.width - 64px) : min(560px, parent.width * 0.50);
         height: 112px;
@@ -582,7 +586,7 @@ export component QuackScreensaverOverlay inherits Rectangle {
         x: root.portrait
             ? 32px
             : (root.is-rtl ? 36px : (parent.width - 36px - self.width));
-        y: parent.height - (root.portrait ? 94px : 118px) - root.whisper-lift-y;
+        y: parent.height - (root.portrait ? 116px : 118px) - root.whisper-lift-y;
         width: root.portrait ? (parent.width - 64px) : min(520px, parent.width * 0.44);
         height: 92px;
         opacity: root.whisper-opacity;

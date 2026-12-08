@@ -1288,4 +1288,89 @@ mod tests {
             "2 albums · 30s · Shuffle"
         );
     }
+
+    #[test]
+    fn slide_slot_handles_empty_caption_with_and_without_location_cleanly() {
+        use quack_agent::screensaver::{KenBurnsMotion, SlidePhoto};
+        use std::path::PathBuf;
+
+        let mk_photo = |caption: &str, location: &str, taken_at: i64, album: &str| SlidePhoto {
+            album_id: "companion-iphone".into(),
+            album_label: album.into(),
+            guid: "g1".into(),
+            caption: caption.into(),
+            taken_at_epoch: taken_at,
+            width: 1280,
+            height: 800,
+            focal_x: 0.5,
+            focal_y: 0.5,
+            asset_path: PathBuf::new(),
+            motion: KenBurnsMotion {
+                start_scale: 1.01,
+                end_scale: 1.08,
+                start_x: 0.5,
+                end_x: 0.5,
+                start_y: 0.5,
+                end_y: 0.5,
+                preset_index: 0,
+            },
+            memory_badge: String::new(),
+            location_label: location.into(),
+            people: Vec::new(),
+        };
+
+        // Empty caption + location present (no date/album) -> clean location with zero stray `·`.
+        let with_loc = slide_slot_from_decoded(
+            SlidePresentation {
+                layout: "single".into(),
+                primary: mk_photo("", "Haifa, Israel", 0, ""),
+                secondary: None,
+            },
+            None,
+            None,
+        );
+        assert_eq!(with_loc.caption, "");
+        assert_eq!(with_loc.album_label, "Haifa, Israel");
+        assert!(!with_loc.album_label.contains('·'));
+
+        // Empty caption + no location/date/album -> both caption and subtitle empty.
+        let empty = slide_slot_from_decoded(
+            SlidePresentation {
+                layout: "single".into(),
+                primary: mk_photo("", "", 0, ""),
+                secondary: None,
+            },
+            None,
+            None,
+        );
+        assert_eq!(empty.caption, "");
+        assert_eq!(empty.album_label, "");
+
+        // Diptych where both captions are empty -> empty caption (no stray `·`).
+        let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(2, 2);
+        buf.make_mut_slice().fill(Rgba8Pixel { r: 10, g: 20, b: 30, a: 255 });
+        let diptych_empty = slide_slot_from_decoded(
+            SlidePresentation {
+                layout: "diptych".into(),
+                primary: mk_photo("", "Tel Aviv", 0, ""),
+                secondary: Some(mk_photo("", "", 0, "")),
+            },
+            Some(buf.clone()),
+            Some(buf.clone()),
+        );
+        assert_eq!(diptych_empty.caption, "");
+        assert_eq!(diptych_empty.album_label, "Tel Aviv");
+
+        // Diptych where only secondary has a caption -> no leading `·`.
+        let diptych_one = slide_slot_from_decoded(
+            SlidePresentation {
+                layout: "diptych".into(),
+                primary: mk_photo("", "Tel Aviv", 0, ""),
+                secondary: Some(mk_photo("Gordon Beach", "", 0, "")),
+            },
+            Some(buf.clone()),
+            Some(buf),
+        );
+        assert_eq!(diptych_one.caption, "Gordon Beach");
+    }
 }

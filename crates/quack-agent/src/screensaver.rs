@@ -2509,9 +2509,19 @@ fn resolve_meta_location(
     sanitize_coarse_location(&raw)
 }
 
-fn read_sibling_photo_meta(file_path: &Path) -> Option<LocalPhotoMeta> {
+fn sibling_photo_meta_candidates(file_path: &Path) -> [PathBuf; 2] {
     let appended = PathBuf::from(format!("{}.json", file_path.display()));
-    for candidate in [appended, file_path.with_extension("json")] {
+    [appended, file_path.with_extension("json")]
+}
+
+fn has_sibling_photo_meta_file(file_path: &Path) -> bool {
+    sibling_photo_meta_candidates(file_path)
+        .into_iter()
+        .any(|candidate| candidate.is_file())
+}
+
+fn read_sibling_photo_meta(file_path: &Path) -> Option<LocalPhotoMeta> {
+    for candidate in sibling_photo_meta_candidates(file_path) {
         if candidate.is_file()
             && let Ok(raw) = std::fs::read_to_string(&candidate)
             && let Ok(parsed) = serde_json::from_str::<LocalPhotoMeta>(&raw)
@@ -2520,6 +2530,85 @@ fn read_sibling_photo_meta(file_path: &Path) -> Option<LocalPhotoMeta> {
         }
     }
     None
+}
+
+fn is_uuid_prefix(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 36 {
+        return false;
+    }
+    for (idx, &b) in bytes[..36].iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            if !matches!(b, b'-' | b'_' | b' ') {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    bytes.len() == 36 || matches!(bytes[36], b'_' | b'-' | b' ' | b'.')
+}
+
+fn is_camera_autoname(s: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "MVIMG", "DCIM", "DSCF", "DSCN", "PANO", "IMG", "DSC", "PXL", "VID", "MVI",
+    ];
+    let Some(prefix) = PREFIXES.iter().find(|p| {
+        s.len() > p.len()
+            && s.is_char_boundary(p.len())
+            && s[..p.len()].eq_ignore_ascii_case(p)
+    }) else {
+        return false;
+    };
+    let rest = &s[prefix.len()..];
+    let Some(&first) = rest.as_bytes().first() else {
+        return false;
+    };
+    if first.is_ascii_digit() {
+        return true;
+    }
+    if matches!(first, b'_' | b'-' | b' ' | b'.') {
+        let after_sep = rest.trim_start_matches(['_', '-', ' ', '.']);
+        let b = after_sep.as_bytes();
+        if b.is_empty() || !b.iter().any(|c| c.is_ascii_digit()) {
+            return false;
+        }
+        return b[0].is_ascii_digit()
+            || (matches!(b[0], b'E' | b'e') && b.get(1).is_some_and(u8::is_ascii_digit));
+    }
+    false
+}
+
+/// Returns `true` when `stem` is an opaque machine-generated identifier (hex hash >= 16 chars,
+/// UUID, camera auto-name such as `IMG_8668` / `DSC_0042` / `PXL_...` / `VID_...` / `DCIM_...`,
+/// or pure digits) that should never be displayed as a photo caption on screen.
+pub fn is_opaque_filename_stem(stem: &str) -> bool {
+    let trimmed = stem.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.bytes().any(|b| b.is_ascii_digit())
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.' | b' '))
+    {
+        return true;
+    }
+    if trimmed.len() >= 16 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return true;
+    }
+    if is_uuid_prefix(trimmed) {
+        return true;
+    }
+    is_camera_autoname(trimmed)
+}
+
+fn sanitize_loaded_caption(raw: String) -> String {
+    if is_opaque_filename_stem(&raw) {
+        String::new()
+    } else {
+        raw
+    }
 }
 
 /// Local filesystem folder photo album provider.
@@ -2604,18 +2693,26 @@ impl LocalFolderPhotoProvider {
                 .and_then(|n| n.to_str())
                 .unwrap_or("photo")
                 .to_string();
-            let stem = file_path
+            let raw_stem = file_path
                 .file_stem()
                 .and_then(|n| n.to_str())
-                .unwrap_or("")
-                .replace(['_', '-'], " ");
+                .unwrap_or("");
+            let has_sibling_meta = has_sibling_photo_meta_file(&file_path);
             let sibling_meta = read_sibling_photo_meta(&file_path);
             let json_meta = sibling_meta.as_ref().or_else(|| folder_meta.get(&name));
             let caption = json_meta
                 .and_then(|m| m.caption.as_deref())
                 .map(|c| sanitize_text(c, 240).trim().to_string())
                 .filter(|c| !c.is_empty())
-                .unwrap_or(stem);
+                .unwrap_or_else(|| {
+                    if has_sibling_meta || is_opaque_filename_stem(raw_stem) {
+                        String::new()
+                    } else {
+                        sanitize_text(&raw_stem.replace(['_', '-'], " "), 240)
+                            .trim()
+                            .to_string()
+                    }
+                });
             let taken_at_epoch = json_meta
                 .and_then(|m| m.taken_at_epoch)
                 .filter(|&t| t > 0)
@@ -5137,7 +5234,7 @@ impl ScreensaverService {
                 album_id: row.0,
                 album_label: row.1,
                 guid: row.2,
-                caption: row.3,
+                caption: sanitize_loaded_caption(row.3),
                 taken_at_epoch: row.4,
                 width: row.5,
                 height: row.6,
@@ -6310,7 +6407,7 @@ impl ScreensaverService {
                         album_id: row.0,
                         album_label: row.1,
                         guid: row.2,
-                        caption: row.3,
+                        caption: sanitize_loaded_caption(row.3),
                         taken_at_epoch: row.4,
                         width: row.5,
                         height: row.6,
@@ -9275,5 +9372,161 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn is_opaque_filename_stem_suppresses_hashes_uuids_camera_names_and_digits() {
+        for opaque in [
+            "",
+            "   ",
+            "40020262309f1ca78e6d5884dfc1fc011b8dbff740020262309f1ca78e6d5884",
+            "0123456789abcdef",
+            "550e8400-e29b-41d4-a716-446655440000",
+            "550E8400-E29B-41D4-A716-446655440000_L0_001",
+            "550e8400 e29b 41d4 a716 446655440000",
+            "IMG_8668",
+            "img_8668",
+            "IMG 8668",
+            "IMG_E8668",
+            "IMG-20250615-WA0012",
+            "DSC_0042",
+            "DSC0042",
+            "DSCF1234",
+            "DSCN0099",
+            "PXL_20250615_142301234",
+            "PXL_20250615_142301234.MP",
+            "VID_20250615_142301",
+            "DCIM_0001",
+            "MVIMG_20250615_142301",
+            "PANO_20250615_142301",
+            "20250615_142301",
+            "00012345",
+        ] {
+            assert!(
+                is_opaque_filename_stem(opaque),
+                "expected opaque filename stem for {opaque:?}"
+            );
+        }
+
+        for human in [
+            "Alpine_Golden_Hour",
+            "Sunset at Gordon Beach",
+            "Tel Aviv 2026",
+            "Portrait 0",
+            "Beach_Sunset",
+            "IMG_Sunset_In_Rome",
+            "Cafe",
+        ] {
+            assert!(
+                !is_opaque_filename_stem(human),
+                "expected human-readable filename stem for {human:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_folder_scan_suppresses_sha256_sibling_meta_and_camera_names_but_keeps_human_captions() {
+        let dir = tempfile::tempdir().unwrap();
+        let jpeg = make_test_jpeg(64, 48, [120, 160, 200]);
+
+        // 1. Companion iPhone upload: <sha256>.jpg + sibling <sha256>.jpg.json (`caption: None`, `city: "Tel Aviv"`).
+        let sha_name = "40020262309f1ca78e6d5884dfc1fc011b8dbff740020262309f1ca78e6d5884.jpg";
+        std::fs::write(dir.path().join(sha_name), &jpeg).unwrap();
+        std::fs::write(
+            dir.path().join(format!("{sha_name}.json")),
+            serde_json::to_vec_pretty(&json!({
+                "city": "Tel Aviv",
+                "taken_at_epoch": 1731628800i64,
+                "caption": null,
+                "people": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 2. Sibling metadata with non-hash filename still omits caption when `caption: None`
+        //    (companion uploads intentionally omit caption, showing only coarse location).
+        let sibling_named = "Vacation_Cover.jpg";
+        std::fs::write(dir.path().join(sibling_named), &jpeg).unwrap();
+        std::fs::write(
+            dir.path().join(format!("{sibling_named}.json")),
+            serde_json::to_vec_pretty(&json!({
+                "city": "Haifa",
+                "country": "Israel",
+                "caption": null
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 3. Raw camera auto-name without sibling metadata (`IMG_8668.jpg`).
+        std::fs::write(dir.path().join("IMG_8668.jpg"), &jpeg).unwrap();
+
+        // 4. Explicit human caption in sibling metadata on a SHA-256 filename IS preserved.
+        let captioned_sha = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789.jpg";
+        std::fs::write(dir.path().join(captioned_sha), &jpeg).unwrap();
+        std::fs::write(
+            dir.path().join(format!("{captioned_sha}.json")),
+            serde_json::to_vec_pretty(&json!({
+                "city": "Tel Aviv",
+                "caption": "Sunset at Gordon Beach"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 5. Genuinely descriptive filename without sibling metadata stays human-readable.
+        std::fs::write(dir.path().join("Alpine_Golden_Hour.jpg"), &jpeg).unwrap();
+
+        let provider = LocalFolderPhotoProvider::new(
+            "companion-iphone",
+            "iPhone Photos",
+            dir.path().to_path_buf(),
+            10,
+        );
+        let manifest = provider.scan_sync().expect("scan local folder");
+        let by_name = |fname: &str| {
+            manifest
+                .assets
+                .iter()
+                .find(|a| {
+                    a.local_path
+                        .as_deref()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str())
+                        == Some(fname)
+                })
+                .unwrap_or_else(|| panic!("missing scanned asset {fname}"))
+        };
+
+        let sha_asset = by_name(sha_name);
+        assert_eq!(sha_asset.caption, "", "SHA-256 upload must never print hash as caption");
+        assert_eq!(sha_asset.location_label, "Tel Aviv");
+        assert_eq!(
+            format_slide_subtitle(&sha_asset.location_label, sha_asset.taken_at_epoch, "iPhone Photos"),
+            "Tel Aviv · Nov 2024"
+        );
+
+        let sibling_asset = by_name(sibling_named);
+        assert_eq!(
+            sibling_asset.caption, "",
+            "sibling .json with caption: None must never fall back to filename stem"
+        );
+        assert_eq!(sibling_asset.location_label, "Haifa, Israel");
+        assert_eq!(
+            format_slide_subtitle(&sibling_asset.location_label, 0, ""),
+            "Haifa, Israel"
+        );
+
+        let img_asset = by_name("IMG_8668.jpg");
+        assert_eq!(img_asset.caption, "", "IMG_8668.jpg must not leak as caption");
+        assert_eq!(img_asset.location_label, "");
+
+        let captioned_asset = by_name(captioned_sha);
+        assert_eq!(captioned_asset.caption, "Sunset at Gordon Beach");
+        assert_eq!(captioned_asset.location_label, "Tel Aviv");
+
+        let descriptive_asset = by_name("Alpine_Golden_Hour.jpg");
+        assert_eq!(descriptive_asset.caption, "Alpine Golden Hour");
     }
 }

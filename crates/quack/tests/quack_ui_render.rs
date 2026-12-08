@@ -5466,3 +5466,149 @@ fn home_receipt_close_leaves_music_and_youtube_playing() {
         }
     }
 }
+
+#[test]
+fn brightness_hud_and_screensaver_empty_caption_render_landscape_and_portrait() {
+    use quack::ui::ScreensaverSlideSlotView;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+    let fb = prepared.fb_window().unwrap();
+    let w = &prepared.screen;
+    let out = qa_output_dir(&repo_root());
+    std::fs::create_dir_all(&out).unwrap();
+    w.set_still(true);
+    Screen::set_page(w, "home");
+    Screen::set_state(w, "home");
+    Screen::set_clock(w, "07:24");
+    Screen::set_date(w, "Tue, Dec 8");
+    Screen::set_clock_face(w, "flip");
+
+    let drag_events: Rc<RefCell<Vec<bool>>> = Rc::new(RefCell::new(Vec::new()));
+    let bright_events: Rc<RefCell<Vec<i32>>> = Rc::new(RefCell::new(Vec::new()));
+    let drag_cb = drag_events.clone();
+    Screen::on_brightness_hud_drag_changed(w, move |dragging| drag_cb.borrow_mut().push(dragging));
+    let bright_cb = bright_events.clone();
+    Screen::on_brightness_hud_changed(w, move |pct| bright_cb.borrow_mut().push(pct));
+
+    // 1. BrightnessHud solo -> 70px inset, qa-transitions-settled == true, mutually exclusive with VolumeHud.
+    Screen::set_volume_shown(w, false);
+    Screen::set_brightness_hud(w, 75);
+    Screen::set_brightness_shown(w, true);
+    let _ = w.window().take_snapshot().expect("brightness solo snap");
+    assert!(
+        (Screen::get_qa_brightness_hud_inset(w) - 70.0).abs() < 0.5,
+        "solo BrightnessHud inset must be 70px, got {}",
+        Screen::get_qa_brightness_hud_inset(w)
+    );
+    assert!(
+        (Screen::get_qa_top_push_inset(w) - 70.0).abs() < 0.5,
+        "solo top-push-inset must equal BrightnessHud inset (70px), got {}",
+        Screen::get_qa_top_push_inset(w)
+    );
+    assert!(w.get_qa_transitions_settled());
+
+    // Save Landscape & Portrait captures for direct visual inspection.
+    for (label, width, height) in [("landscape", 1280u32, 800u32), ("portrait", 800u32, 1280u32)] {
+        fb.set_size(slint::PhysicalSize::new(width, height));
+        let _ = w.window().take_snapshot().expect("brightness hud render");
+        save_png(w, &out.join(format!("brightness-hud-{label}.png")))
+            .expect("save brightness hud png");
+    }
+    fb.set_size(slint::PhysicalSize::new(1280, 800));
+
+    // 2. Stacked with docked voice bar on non-home app -> 64 + 112 = 176px.
+    Screen::set_page(w, "quack-settings");
+    Screen::set_state(w, "listening");
+    let _ = w.window().take_snapshot().expect("brightness stacked snap");
+    assert!(
+        (Screen::get_qa_brightness_hud_inset(w) - 64.0).abs() < 0.5,
+        "stacked BrightnessHud inset must compact to 64px, got {}",
+        Screen::get_qa_brightness_hud_inset(w)
+    );
+    assert!(
+        (Screen::get_qa_top_push_inset(w) - 176.0).abs() < 0.5,
+        "stacked top-push-inset must equal 64 + 112 = 176px, got {}",
+        Screen::get_qa_top_push_inset(w)
+    );
+    Screen::set_page(w, "home");
+    Screen::set_state(w, "home");
+
+    // 3. Mutual exclusion in Slint: showing VolumeHud suppresses BrightnessHud cleanly.
+    Screen::set_volume_hud(w, 55, false);
+    Screen::set_volume_shown(w, true);
+    let _ = w.window().take_snapshot().expect("mutual exclusion snap");
+    assert!(Screen::get_qa_volume_hud_inset(w) >= 69.5);
+    assert!(Screen::get_qa_brightness_hud_inset(w) <= 0.5);
+    assert!((Screen::get_qa_top_push_inset(w) - 70.0).abs() < 0.5);
+    Screen::set_volume_shown(w, false);
+
+    // 4. Pointer-drag rescue on BrightnessHud: holding slider overrides `brightness-shown = false`.
+    Screen::set_brightness_shown(w, true);
+    let _ = w.window().take_snapshot().expect("brightness pre-drag snap");
+    w.window().dispatch_event(slint::platform::WindowEvent::PointerPressed {
+        position: slint::LogicalPosition::new(600.0, 35.0),
+        button: slint::platform::PointerEventButton::Left,
+    });
+    assert!(Screen::get_qa_brightness_hud_dragging(w));
+    assert_eq!(*drag_events.borrow(), vec![true]);
+    Screen::set_brightness_shown(w, false);
+    let _ = w.window().take_snapshot().expect("brightness held-drag snap");
+    assert!(Screen::get_qa_brightness_hud_inset(w) >= 69.5);
+    w.window().dispatch_event(slint::platform::WindowEvent::PointerMoved {
+        position: slint::LogicalPosition::new(960.0, 35.0),
+    });
+    assert!(
+        bright_events.borrow().last().copied().unwrap_or(0) > 70,
+        "dragging right along BrightnessHud track must increase brightness, got {:?}",
+        *bright_events.borrow()
+    );
+    w.window().dispatch_event(slint::platform::WindowEvent::PointerReleased {
+        position: slint::LogicalPosition::new(960.0, 35.0),
+        button: slint::platform::PointerEventButton::Left,
+    });
+    assert!(!Screen::get_qa_brightness_hud_dragging(w));
+    let _ = w.window().take_snapshot().expect("brightness post-release snap");
+    assert!(Screen::get_qa_brightness_hud_inset(w) <= 0.5);
+    assert!(w.get_qa_transitions_settled());
+
+    // 5. Screensaver with empty caption + coarse location renders cleanly in Landscape & Portrait.
+    let mut photo_buf = SharedPixelBuffer::<Rgba8Pixel>::new(64, 48);
+    for (i, px) in photo_buf.make_mut_slice().iter_mut().enumerate() {
+        let y = (i / 64) as u8;
+        *px = Rgba8Pixel {
+            r: 40u8.saturating_add(y * 2),
+            g: 90u8.saturating_add(y),
+            b: 145,
+            a: 255,
+        };
+    }
+    let slot = ScreensaverSlideSlotView {
+        image: Image::from_rgba8(photo_buf),
+        image_secondary: Image::default(),
+        diptych: false,
+        caption: String::new(),
+        album_label: "Tel Aviv · Nov 2024".into(),
+        memory_badge: String::new(),
+        start_scale: 1.01,
+        end_scale: 1.01,
+        start_x: 0.0,
+        end_x: 0.0,
+        start_y: 0.0,
+        end_y: 0.0,
+    };
+    Screen::set_screensaver_settings(
+        w, true, "iPhone Photos · 18s", true, true, "memories", 18, 60, "shuffle", false, 18_000,
+    );
+    Screen::set_screensaver_slot(w, 0, &slot);
+    Screen::set_screensaver_active_slot(w, 0);
+    Screen::set_screensaver_active(w, true);
+    for (label, width, height) in [("landscape", 1280u32, 800u32), ("portrait", 800u32, 1280u32)] {
+        fb.set_size(slint::PhysicalSize::new(width, height));
+        let _ = w.window().take_snapshot().expect("screensaver empty caption render");
+        save_png(w, &out.join(format!("screensaver-empty-caption-{label}.png")))
+            .expect("save screensaver empty caption png");
+    }
+    Screen::set_screensaver_active(w, false);
+}
