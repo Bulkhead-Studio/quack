@@ -338,6 +338,8 @@ public struct DeviceSettingsSnapshot: Codable, Hashable, Sendable {
     public var morningWeatherEnabled: Bool
     public var weatherLocationName: String?
     public var weatherFahrenheit: Bool?
+    public var monthlyBudgetUsd: Double?
+    public var budgetResetDay: Int
 
     enum CodingKeys: String, CodingKey {
         case revision, volume, brightness, accent, muted, locale
@@ -362,6 +364,8 @@ public struct DeviceSettingsSnapshot: Codable, Hashable, Sendable {
         case morningWeatherEnabled = "morning_weather_enabled"
         case weatherLocationName = "weather_location_name"
         case weatherFahrenheit = "weather_fahrenheit"
+        case monthlyBudgetUsd = "monthly_budget_usd"
+        case budgetResetDay = "budget_reset_day"
     }
 
     public init(
@@ -391,7 +395,9 @@ public struct DeviceSettingsSnapshot: Codable, Hashable, Sendable {
         presenceWaveGestures: Bool = true,
         morningWeatherEnabled: Bool = true,
         weatherLocationName: String? = nil,
-        weatherFahrenheit: Bool? = nil
+        weatherFahrenheit: Bool? = nil,
+        monthlyBudgetUsd: Double? = nil,
+        budgetResetDay: Int = 1
     ) {
         self.revision = revision
         self.volume = volume
@@ -420,6 +426,8 @@ public struct DeviceSettingsSnapshot: Codable, Hashable, Sendable {
         self.morningWeatherEnabled = morningWeatherEnabled
         self.weatherLocationName = weatherLocationName
         self.weatherFahrenheit = weatherFahrenheit
+        self.monthlyBudgetUsd = monthlyBudgetUsd
+        self.budgetResetDay = budgetResetDay
     }
 
     public init(from decoder: Decoder) throws {
@@ -451,6 +459,8 @@ public struct DeviceSettingsSnapshot: Codable, Hashable, Sendable {
         morningWeatherEnabled = try c.decodeIfPresent(Bool.self, forKey: .morningWeatherEnabled) ?? true
         weatherLocationName = try c.decodeIfPresent(String.self, forKey: .weatherLocationName)
         weatherFahrenheit = try c.decodeIfPresent(Bool.self, forKey: .weatherFahrenheit)
+        monthlyBudgetUsd = try c.decodeIfPresent(Double.self, forKey: .monthlyBudgetUsd)
+        budgetResetDay = try c.decodeIfPresent(Int.self, forKey: .budgetResetDay) ?? 1
     }
 
     public var resolvedPalette: QuackPaletteID {
@@ -824,6 +834,278 @@ public struct AIAuthStatusSnapshot: Codable, Hashable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         providers = try c.decodeIfPresent([AIProviderStatus].self, forKey: .providers) ?? []
+    }
+}
+
+// MARK: - API Usage & Monthly Credit Budget
+
+public struct ApiUsageTotals: Codable, Hashable, Sendable {
+    public var inputTokens: UInt64
+    public var outputTokens: UInt64
+    public var cachedTokens: UInt64
+    public var audioInputTokens: UInt64
+    public var audioOutputTokens: UInt64
+    public var turns: UInt64
+    public var imageGenerations: UInt64
+    public var estimatedCostUsd: Double
+
+    enum CodingKeys: String, CodingKey {
+        case turns
+        case inputTokens = "input_tokens"
+        case outputTokens = "output_tokens"
+        case cachedTokens = "cached_tokens"
+        case audioInputTokens = "audio_input_tokens"
+        case audioOutputTokens = "audio_output_tokens"
+        case imageGenerations = "image_generations"
+        case estimatedCostUsd = "estimated_cost_usd"
+    }
+
+    public init(
+        inputTokens: UInt64 = 0,
+        outputTokens: UInt64 = 0,
+        cachedTokens: UInt64 = 0,
+        audioInputTokens: UInt64 = 0,
+        audioOutputTokens: UInt64 = 0,
+        turns: UInt64 = 0,
+        imageGenerations: UInt64 = 0,
+        estimatedCostUsd: Double = 0
+    ) {
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.cachedTokens = cachedTokens
+        self.audioInputTokens = audioInputTokens
+        self.audioOutputTokens = audioOutputTokens
+        self.turns = turns
+        self.imageGenerations = imageGenerations
+        self.estimatedCostUsd = estimatedCostUsd
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        inputTokens = try c.decodeIfPresent(UInt64.self, forKey: .inputTokens) ?? 0
+        outputTokens = try c.decodeIfPresent(UInt64.self, forKey: .outputTokens) ?? 0
+        cachedTokens = try c.decodeIfPresent(UInt64.self, forKey: .cachedTokens) ?? 0
+        audioInputTokens = try c.decodeIfPresent(UInt64.self, forKey: .audioInputTokens) ?? 0
+        audioOutputTokens = try c.decodeIfPresent(UInt64.self, forKey: .audioOutputTokens) ?? 0
+        turns = try c.decodeIfPresent(UInt64.self, forKey: .turns) ?? 0
+        imageGenerations = try c.decodeIfPresent(UInt64.self, forKey: .imageGenerations) ?? 0
+        estimatedCostUsd = try c.decodeIfPresent(Double.self, forKey: .estimatedCostUsd) ?? 0
+    }
+
+    public var totalTokens: UInt64 {
+        inputTokens &+ outputTokens
+    }
+}
+
+public struct ApiUsageModelBreakdown: Codable, Identifiable, Hashable, Sendable {
+    public var provider: String
+    public var model: String
+    public var inputTokens: UInt64
+    public var outputTokens: UInt64
+    public var cachedTokens: UInt64
+    public var audioInputTokens: UInt64
+    public var audioOutputTokens: UInt64
+    public var turns: UInt64
+    public var imageGenerations: UInt64
+    public var estimatedCostUsd: Double
+
+    public var id: String { "\(provider)/\(model)" }
+
+    enum CodingKeys: String, CodingKey {
+        case provider, model, turns
+        case inputTokens = "input_tokens"
+        case outputTokens = "output_tokens"
+        case cachedTokens = "cached_tokens"
+        case audioInputTokens = "audio_input_tokens"
+        case audioOutputTokens = "audio_output_tokens"
+        case imageGenerations = "image_generations"
+        case estimatedCostUsd = "estimated_cost_usd"
+    }
+
+    public init(
+        provider: String,
+        model: String,
+        inputTokens: UInt64 = 0,
+        outputTokens: UInt64 = 0,
+        cachedTokens: UInt64 = 0,
+        audioInputTokens: UInt64 = 0,
+        audioOutputTokens: UInt64 = 0,
+        turns: UInt64 = 0,
+        imageGenerations: UInt64 = 0,
+        estimatedCostUsd: Double = 0
+    ) {
+        self.provider = provider
+        self.model = model
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.cachedTokens = cachedTokens
+        self.audioInputTokens = audioInputTokens
+        self.audioOutputTokens = audioOutputTokens
+        self.turns = turns
+        self.imageGenerations = imageGenerations
+        self.estimatedCostUsd = estimatedCostUsd
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        provider = try c.decodeIfPresent(String.self, forKey: .provider) ?? "unknown"
+        model = try c.decodeIfPresent(String.self, forKey: .model) ?? "unknown"
+        inputTokens = try c.decodeIfPresent(UInt64.self, forKey: .inputTokens) ?? 0
+        outputTokens = try c.decodeIfPresent(UInt64.self, forKey: .outputTokens) ?? 0
+        cachedTokens = try c.decodeIfPresent(UInt64.self, forKey: .cachedTokens) ?? 0
+        audioInputTokens = try c.decodeIfPresent(UInt64.self, forKey: .audioInputTokens) ?? 0
+        audioOutputTokens = try c.decodeIfPresent(UInt64.self, forKey: .audioOutputTokens) ?? 0
+        turns = try c.decodeIfPresent(UInt64.self, forKey: .turns) ?? 0
+        imageGenerations = try c.decodeIfPresent(UInt64.self, forKey: .imageGenerations) ?? 0
+        estimatedCostUsd = try c.decodeIfPresent(Double.self, forKey: .estimatedCostUsd) ?? 0
+    }
+}
+
+public struct ApiUsageSnapshot: Codable, Hashable, Sendable {
+    public var estimated: Bool
+    public var pricingNote: String?
+    public var todayKey: String
+    public var billingCycleStart: String
+    public var billingCycleEnd: String
+    public var monthlyBudgetUsd: Double?
+    public var budgetResetDay: Int
+    public var todayCostUsd: Double
+    public var monthCostUsd: Double
+    public var allTimeCostUsd: Double
+    public var remainingBudgetUsd: Double?
+    public var budgetUsedRatio: Double?
+    public var today: ApiUsageTotals
+    public var month: ApiUsageTotals
+    public var allTime: ApiUsageTotals
+    public var models: [ApiUsageModelBreakdown]
+    public var updatedAtUnix: UInt64?
+
+    enum CodingKeys: String, CodingKey {
+        case estimated, today, month, models
+        case pricingNote = "pricing_note"
+        case todayKey = "today_key"
+        case billingCycleStart = "billing_cycle_start"
+        case billingCycleEnd = "billing_cycle_end"
+        case monthlyBudgetUsd = "monthly_budget_usd"
+        case budgetResetDay = "budget_reset_day"
+        case todayCostUsd = "today_cost_usd"
+        case monthCostUsd = "month_cost_usd"
+        case allTimeCostUsd = "all_time_cost_usd"
+        case remainingBudgetUsd = "remaining_budget_usd"
+        case budgetUsedRatio = "budget_used_ratio"
+        case allTime = "all_time"
+        case updatedAtUnix = "updated_at_unix"
+    }
+
+    public init(
+        estimated: Bool = true,
+        pricingNote: String? = nil,
+        todayKey: String = "",
+        billingCycleStart: String = "",
+        billingCycleEnd: String = "",
+        monthlyBudgetUsd: Double? = nil,
+        budgetResetDay: Int = 1,
+        todayCostUsd: Double = 0,
+        monthCostUsd: Double = 0,
+        allTimeCostUsd: Double = 0,
+        remainingBudgetUsd: Double? = nil,
+        budgetUsedRatio: Double? = nil,
+        today: ApiUsageTotals = ApiUsageTotals(),
+        month: ApiUsageTotals = ApiUsageTotals(),
+        allTime: ApiUsageTotals = ApiUsageTotals(),
+        models: [ApiUsageModelBreakdown] = [],
+        updatedAtUnix: UInt64? = nil
+    ) {
+        self.estimated = estimated
+        self.pricingNote = pricingNote
+        self.todayKey = todayKey
+        self.billingCycleStart = billingCycleStart
+        self.billingCycleEnd = billingCycleEnd
+        self.monthlyBudgetUsd = monthlyBudgetUsd
+        self.budgetResetDay = budgetResetDay
+        self.todayCostUsd = todayCostUsd
+        self.monthCostUsd = monthCostUsd
+        self.allTimeCostUsd = allTimeCostUsd
+        self.remainingBudgetUsd = remainingBudgetUsd
+        self.budgetUsedRatio = budgetUsedRatio
+        self.today = today
+        self.month = month
+        self.allTime = allTime
+        self.models = models
+        self.updatedAtUnix = updatedAtUnix
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        estimated = try c.decodeIfPresent(Bool.self, forKey: .estimated) ?? true
+        pricingNote = try c.decodeIfPresent(String.self, forKey: .pricingNote)
+        todayKey = try c.decodeIfPresent(String.self, forKey: .todayKey) ?? ""
+        billingCycleStart = try c.decodeIfPresent(String.self, forKey: .billingCycleStart) ?? ""
+        billingCycleEnd = try c.decodeIfPresent(String.self, forKey: .billingCycleEnd) ?? ""
+        monthlyBudgetUsd = try c.decodeIfPresent(Double.self, forKey: .monthlyBudgetUsd)
+        budgetResetDay = max(1, min(28, try c.decodeIfPresent(Int.self, forKey: .budgetResetDay) ?? 1))
+        todayCostUsd = try c.decodeIfPresent(Double.self, forKey: .todayCostUsd) ?? 0
+        monthCostUsd = try c.decodeIfPresent(Double.self, forKey: .monthCostUsd) ?? 0
+        allTimeCostUsd = try c.decodeIfPresent(Double.self, forKey: .allTimeCostUsd) ?? 0
+        remainingBudgetUsd = try c.decodeIfPresent(Double.self, forKey: .remainingBudgetUsd)
+        budgetUsedRatio = try c.decodeIfPresent(Double.self, forKey: .budgetUsedRatio)
+        today = try c.decodeIfPresent(ApiUsageTotals.self, forKey: .today) ?? ApiUsageTotals()
+        month = try c.decodeIfPresent(ApiUsageTotals.self, forKey: .month) ?? ApiUsageTotals()
+        allTime = try c.decodeIfPresent(ApiUsageTotals.self, forKey: .allTime) ?? ApiUsageTotals()
+        models = try c.decodeIfPresent([ApiUsageModelBreakdown].self, forKey: .models) ?? []
+        updatedAtUnix = try c.decodeIfPresent(UInt64.self, forKey: .updatedAtUnix)
+    }
+
+    public var isOverBudget: Bool {
+        guard let cap = monthlyBudgetUsd, cap > 0 else { return false }
+        return monthCostUsd > cap
+    }
+
+    public var clampedProgress: Double {
+        if let ratio = budgetUsedRatio, ratio.isFinite {
+            return min(max(ratio, 0), 1)
+        }
+        guard let cap = monthlyBudgetUsd, cap > 0 else { return 0 }
+        return min(max(monthCostUsd / cap, 0), 1)
+    }
+
+    public static func formatUSD(_ value: Double) -> String {
+        let clamped = value.isFinite && value > 0 ? value : 0
+        return String(format: "$%.2f", clamped)
+    }
+
+    public static func formatCompactCap(_ value: Double) -> String {
+        let clamped = value.isFinite && value > 0 ? value : 0
+        if abs(clamped - clamped.rounded()) < 0.005 {
+            return String(format: "$%.0f", clamped.rounded())
+        }
+        return String(format: "$%.2f", clamped)
+    }
+
+    public static func formatCompactTokens(_ count: UInt64) -> String {
+        if count >= 1_000_000 {
+            return String(format: "%.1fM", Double(count) / 1_000_000.0)
+        }
+        if count >= 1_000 {
+            return String(format: "%.1fk", Double(count) / 1_000.0)
+        }
+        return "\(count)"
+    }
+
+    public func conciseUsageLine(canSetCap: Bool) -> String {
+        let spent = Self.formatUSD(monthCostUsd)
+        if let cap = monthlyBudgetUsd, cap > 0 {
+            let capText = Self.formatCompactCap(cap)
+            if monthCostUsd > cap {
+                let over = Self.formatUSD(monthCostUsd - cap)
+                return "Est. \(spent) / \(capText) this month · \(over) over"
+            }
+            let left = Self.formatUSD(remainingBudgetUsd ?? max(cap - monthCostUsd, 0))
+            return "Est. \(spent) / \(capText) this month · \(left) left"
+        }
+        return canSetCap
+            ? "Est. \(spent) this month · Set credit cap"
+            : "Est. \(spent) this month"
     }
 }
 
@@ -1527,6 +1809,7 @@ public struct CompanionStateResponse: Codable, Hashable, Sendable {
     public var music: MusicStatusSnapshot
     public var wake: WakeStatusSnapshot
     public var auth: AIAuthStatusSnapshot
+    public var apiUsage: ApiUsageSnapshot?
     public var homeAssistant: HomeAssistantStatusSnapshot
     public var currentDevice: CurrentDeviceIdentity
     public var pairedDevices: [PairedDeviceSummary]
@@ -1535,6 +1818,7 @@ public struct CompanionStateResponse: Codable, Hashable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case unit, device, settings, screensaver, music, wake, auth, family
+        case apiUsage = "api_usage"
         case homeAssistant = "home_assistant"
         case currentDevice = "current_device"
         case pairedDevices = "paired_devices"
@@ -1549,6 +1833,7 @@ public struct CompanionStateResponse: Codable, Hashable, Sendable {
         music: MusicStatusSnapshot,
         wake: WakeStatusSnapshot,
         auth: AIAuthStatusSnapshot,
+        apiUsage: ApiUsageSnapshot? = nil,
         homeAssistant: HomeAssistantStatusSnapshot = HomeAssistantStatusSnapshot(),
         currentDevice: CurrentDeviceIdentity,
         pairedDevices: [PairedDeviceSummary],
@@ -1562,6 +1847,7 @@ public struct CompanionStateResponse: Codable, Hashable, Sendable {
         self.music = music
         self.wake = wake
         self.auth = auth
+        self.apiUsage = apiUsage
         self.homeAssistant = homeAssistant
         self.currentDevice = currentDevice
         self.pairedDevices = pairedDevices
@@ -1578,6 +1864,7 @@ public struct CompanionStateResponse: Codable, Hashable, Sendable {
         music = try c.decode(MusicStatusSnapshot.self, forKey: .music)
         wake = try c.decode(WakeStatusSnapshot.self, forKey: .wake)
         auth = try c.decode(AIAuthStatusSnapshot.self, forKey: .auth)
+        apiUsage = try c.decodeIfPresent(ApiUsageSnapshot.self, forKey: .apiUsage)
         homeAssistant = try c.decodeIfPresent(HomeAssistantStatusSnapshot.self, forKey: .homeAssistant)
             ?? HomeAssistantStatusSnapshot(
                 configured: device.homeConfigured,

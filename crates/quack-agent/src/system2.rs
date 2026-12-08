@@ -403,6 +403,33 @@ fn sensitive_header(val: &str) -> Result<HeaderValue, System2Error> {
 // Adapter 1: Gemini (`x-goog-api-key`, never `?key=`)
 // ---------------------------------------------------------------------------
 
+type UsageSink = Arc<std::sync::RwLock<Option<Arc<crate::api_usage::ApiUsageStore>>>>;
+
+fn empty_usage_sink() -> UsageSink {
+    Arc::new(std::sync::RwLock::new(None))
+}
+
+fn record_system2_usage(
+    sink: &UsageSink,
+    provider: &str,
+    model: &str,
+    usage: Option<crate::api_usage::TurnTokenUsage>,
+) {
+    if let Some(usage) = usage
+        && let Ok(guard) = sink.read()
+        && let Some(ref store) = *guard
+    {
+        store.record(crate::api_usage::ApiUsageEvent::new(
+            provider,
+            model,
+            crate::api_usage::UsageModality::Reasoning,
+            usage,
+            1,
+            0,
+        ));
+    }
+}
+
 pub struct GeminiSystem2Provider {
     id: String,
     model: String,
@@ -410,6 +437,7 @@ pub struct GeminiSystem2Provider {
     api_key: String,
     roles: Vec<System2Role>,
     client: reqwest::Client,
+    usage_sink: UsageSink,
 }
 
 impl fmt::Debug for GeminiSystem2Provider {
@@ -452,7 +480,20 @@ impl GeminiSystem2Provider {
             api_key,
             roles,
             client: build_http_client(timeout_secs)?,
+            usage_sink: empty_usage_sink(),
         })
+    }
+
+    pub fn with_api_usage(self, store: Arc<crate::api_usage::ApiUsageStore>) -> Self {
+        if let Ok(mut guard) = self.usage_sink.write() {
+            *guard = Some(store);
+        }
+        self
+    }
+
+    fn with_usage_sink(mut self, sink: UsageSink) -> Self {
+        self.usage_sink = sink;
+        self
     }
 }
 
@@ -502,6 +543,14 @@ impl System2Provider for GeminiSystem2Provider {
             provider_id: self.id.clone(),
             message: format!("invalid JSON response: {e}"),
         })?;
+        record_system2_usage(
+            &self.usage_sink,
+            "gemini",
+            &self.model,
+            raw.get("usageMetadata")
+                .or_else(|| raw.get("usage_metadata"))
+                .and_then(crate::api_usage::TurnTokenUsage::from_gemini_usage_metadata),
+        );
         let text = raw["candidates"][0]["content"]["parts"]
             .as_array()
             .map(|parts| {
@@ -542,6 +591,7 @@ pub struct OpenAiCompatibleSystem2Provider {
     api_key: Option<String>,
     roles: Vec<System2Role>,
     client: reqwest::Client,
+    usage_sink: UsageSink,
 }
 
 impl fmt::Debug for OpenAiCompatibleSystem2Provider {
@@ -577,7 +627,20 @@ impl OpenAiCompatibleSystem2Provider {
             api_key,
             roles,
             client: build_http_client(timeout_secs)?,
+            usage_sink: empty_usage_sink(),
         })
+    }
+
+    pub fn with_api_usage(self, store: Arc<crate::api_usage::ApiUsageStore>) -> Self {
+        if let Ok(mut guard) = self.usage_sink.write() {
+            *guard = Some(store);
+        }
+        self
+    }
+
+    fn with_usage_sink(mut self, sink: UsageSink) -> Self {
+        self.usage_sink = sink;
+        self
     }
 }
 
@@ -633,6 +696,13 @@ impl System2Provider for OpenAiCompatibleSystem2Provider {
             provider_id: self.id.clone(),
             message: format!("invalid JSON response: {e}"),
         })?;
+        record_system2_usage(
+            &self.usage_sink,
+            "openai",
+            &self.model,
+            raw.get("usage")
+                .and_then(crate::api_usage::TurnTokenUsage::from_openai_usage),
+        );
         let text = raw["choices"][0]["message"]["content"]
             .as_str()
             .map(str::to_string)
@@ -667,6 +737,7 @@ pub struct AnthropicSystem2Provider {
     api_key: String,
     roles: Vec<System2Role>,
     client: reqwest::Client,
+    usage_sink: UsageSink,
 }
 
 impl fmt::Debug for AnthropicSystem2Provider {
@@ -709,7 +780,20 @@ impl AnthropicSystem2Provider {
             api_key,
             roles,
             client: build_http_client(timeout_secs)?,
+            usage_sink: empty_usage_sink(),
         })
+    }
+
+    pub fn with_api_usage(self, store: Arc<crate::api_usage::ApiUsageStore>) -> Self {
+        if let Ok(mut guard) = self.usage_sink.write() {
+            *guard = Some(store);
+        }
+        self
+    }
+
+    fn with_usage_sink(mut self, sink: UsageSink) -> Self {
+        self.usage_sink = sink;
+        self
     }
 }
 
@@ -753,6 +837,13 @@ impl System2Provider for AnthropicSystem2Provider {
             provider_id: self.id.clone(),
             message: format!("invalid JSON response: {e}"),
         })?;
+        record_system2_usage(
+            &self.usage_sink,
+            "anthropic",
+            &self.model,
+            raw.get("usage")
+                .and_then(crate::api_usage::TurnTokenUsage::from_anthropic_usage),
+        );
         let text = raw["content"]
             .as_array()
             .map(|blocks| {
@@ -793,6 +884,7 @@ pub struct HttpPluginSystem2Provider {
     api_key: Option<String>,
     roles: Vec<System2Role>,
     client: reqwest::Client,
+    usage_sink: UsageSink,
 }
 
 impl fmt::Debug for HttpPluginSystem2Provider {
@@ -826,7 +918,20 @@ impl HttpPluginSystem2Provider {
             api_key,
             roles,
             client: build_http_client(timeout_secs)?,
+            usage_sink: empty_usage_sink(),
         })
+    }
+
+    pub fn with_api_usage(self, store: Arc<crate::api_usage::ApiUsageStore>) -> Self {
+        if let Ok(mut guard) = self.usage_sink.write() {
+            *guard = Some(store);
+        }
+        self
+    }
+
+    fn with_usage_sink(mut self, sink: UsageSink) -> Self {
+        self.usage_sink = sink;
+        self
     }
 }
 
@@ -873,6 +978,14 @@ impl System2Provider for HttpPluginSystem2Provider {
             provider_id: self.id.clone(),
             message: format!("invalid JSON response: {e}"),
         })?;
+        let plugin_usage = raw
+            .get("usageMetadata")
+            .and_then(crate::api_usage::TurnTokenUsage::from_gemini_usage_metadata)
+            .or_else(|| {
+                raw.get("usage")
+                    .and_then(crate::api_usage::TurnTokenUsage::from_openai_usage)
+            });
+        record_system2_usage(&self.usage_sink, &self.id, &self.model, plugin_usage);
         let parsed_json = raw.get("json").cloned().filter(|v| !v.is_null());
         let text = raw
             .get("text")
@@ -1237,6 +1350,7 @@ pub struct System2Router {
     slots: Vec<ProviderSlot>,
     semaphore: Arc<Semaphore>,
     default_timeout_secs: u64,
+    usage_sink: UsageSink,
 }
 
 impl fmt::Debug for System2Router {
@@ -1276,11 +1390,13 @@ impl System2Router {
     ) -> Result<Self, System2Error> {
         let concurrency = cfg.max_concurrent_jobs.clamp(1, MAX_CONCURRENT_JOBS_CAP);
         let default_timeout = cfg.default_timeout_secs.clamp(1, MAX_SYSTEM2_TIMEOUT_SECS);
+        let usage_sink = empty_usage_sink();
         if !cfg.enabled {
             return Ok(Self {
                 slots: Vec::new(),
                 semaphore: Arc::new(Semaphore::new(concurrency)),
                 default_timeout_secs: default_timeout,
+                usage_sink,
             });
         }
 
@@ -1318,15 +1434,18 @@ impl System2Router {
                         ))
                     })?;
                     let key = resolve_api_key_or_state("gemini", key_env, state_dir)?;
-                    Arc::new(GeminiSystem2Provider::new(
-                        &src.id,
-                        &src.model,
-                        src.base_url.as_deref(),
-                        key,
-                        roles,
-                        src_timeout,
-                        src.allow_loopback,
-                    )?)
+                    Arc::new(
+                        GeminiSystem2Provider::new(
+                            &src.id,
+                            &src.model,
+                            src.base_url.as_deref(),
+                            key,
+                            roles,
+                            src_timeout,
+                            src.allow_loopback,
+                        )?
+                        .with_usage_sink(Arc::clone(&usage_sink)),
+                    )
                 }
                 "openai_compatible" => {
                     let key = src
@@ -1334,15 +1453,18 @@ impl System2Router {
                         .as_deref()
                         .map(|env_name| resolve_api_key_or_state("openai", env_name, state_dir))
                         .transpose()?;
-                    Arc::new(OpenAiCompatibleSystem2Provider::new(
-                        &src.id,
-                        &src.model,
-                        src.base_url.as_deref(),
-                        key,
-                        roles,
-                        src_timeout,
-                        src.allow_loopback,
-                    )?)
+                    Arc::new(
+                        OpenAiCompatibleSystem2Provider::new(
+                            &src.id,
+                            &src.model,
+                            src.base_url.as_deref(),
+                            key,
+                            roles,
+                            src_timeout,
+                            src.allow_loopback,
+                        )?
+                        .with_usage_sink(Arc::clone(&usage_sink)),
+                    )
                 }
                 "anthropic" => {
                     let key_env = src.api_key_env.as_deref().ok_or_else(|| {
@@ -1352,15 +1474,18 @@ impl System2Router {
                         ))
                     })?;
                     let key = resolve_api_key_or_state("anthropic", key_env, state_dir)?;
-                    Arc::new(AnthropicSystem2Provider::new(
-                        &src.id,
-                        &src.model,
-                        src.base_url.as_deref(),
-                        key,
-                        roles,
-                        src_timeout,
-                        src.allow_loopback,
-                    )?)
+                    Arc::new(
+                        AnthropicSystem2Provider::new(
+                            &src.id,
+                            &src.model,
+                            src.base_url.as_deref(),
+                            key,
+                            roles,
+                            src_timeout,
+                            src.allow_loopback,
+                        )?
+                        .with_usage_sink(Arc::clone(&usage_sink)),
+                    )
                 }
                 "http_plugin" => {
                     let base = src.base_url.as_deref().ok_or_else(|| {
@@ -1374,15 +1499,18 @@ impl System2Router {
                         .as_deref()
                         .map(resolve_api_key_env)
                         .transpose()?;
-                    Arc::new(HttpPluginSystem2Provider::new(
-                        &src.id,
-                        &src.model,
-                        base,
-                        key,
-                        roles,
-                        src_timeout,
-                        src.allow_loopback,
-                    )?)
+                    Arc::new(
+                        HttpPluginSystem2Provider::new(
+                            &src.id,
+                            &src.model,
+                            base,
+                            key,
+                            roles,
+                            src_timeout,
+                            src.allow_loopback,
+                        )?
+                        .with_usage_sink(Arc::clone(&usage_sink)),
+                    )
                 }
                 "fixture" => Arc::new(FixtureSystem2Provider::with_id_and_roles(&src.id, roles)),
                 other => {
@@ -1408,6 +1536,7 @@ impl System2Router {
             slots,
             semaphore: Arc::new(Semaphore::new(concurrency)),
             default_timeout_secs: default_timeout,
+            usage_sink,
         })
     }
 
@@ -1429,7 +1558,19 @@ impl System2Router {
             slots,
             semaphore: Arc::new(Semaphore::new(concurrency)),
             default_timeout_secs: default_timeout,
+            usage_sink: empty_usage_sink(),
         }
+    }
+
+    pub fn set_api_usage(&self, store: Arc<crate::api_usage::ApiUsageStore>) {
+        if let Ok(mut guard) = self.usage_sink.write() {
+            *guard = Some(store);
+        }
+    }
+
+    pub fn with_api_usage(self, store: Arc<crate::api_usage::ApiUsageStore>) -> Self {
+        self.set_api_usage(store);
+        self
     }
 
     /// Generate a System-2 response under family-safety, concurrency, timeout, and size guards.

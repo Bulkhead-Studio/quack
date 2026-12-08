@@ -560,6 +560,10 @@ export component CompanionWindow inherits Window {
     in property <string> quack-ha-status: "Connected";
     in property <string> quack-calendar-status: "Linked";
     in property <string> quack-airplay-status: "HLS ready";
+    in property <string> quack-api-usage-summary: "";
+    in property <bool> quack-api-usage-has-budget: false;
+    in property <float> quack-api-usage-budget-progress: 0.0;
+    in property <bool> quack-api-usage-over-budget: false;
     in property <int> quack-settings-revision: 4;
     in property <bool> quack-settings-can-undo: true;
     callback quack-clock-face-changed(string);
@@ -2913,6 +2917,10 @@ export component CompanionWindow inherits Window {
             ha-status: root.quack-ha-status;
             calendar-status: root.quack-calendar-status;
             airplay-status: root.quack-airplay-status;
+            api-usage-summary: root.quack-api-usage-summary;
+            api-usage-has-budget: root.quack-api-usage-has-budget;
+            api-usage-budget-progress: root.quack-api-usage-budget-progress;
+            api-usage-over-budget: root.quack-api-usage-over-budget;
             open-presence-setup => {
                 root.quack-presence-setup-open = true;
                 root.quack-presence-open-setup();

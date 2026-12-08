@@ -1310,6 +1310,10 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
         ha_status: "Connected".into(),
         calendar_status: "Linked".into(),
         airplay_status: "HLS ready".into(),
+        api_usage_summary: "Est. $2.40 / $10 · $7.60 left".into(),
+        api_usage_has_budget: true,
+        api_usage_budget_progress: 0.24,
+        api_usage_over_budget: false,
         revision: 4,
         can_undo: true,
     });
@@ -6072,4 +6076,70 @@ fn screensaver_focal_crop_keeps_offcenter_subjects_framed_single_and_diptych() {
 
     w.set_still(true);
     Screen::set_screensaver_active(w, false);
+
+fn render_quack_settings_api_usage_landscape_and_portrait() {
+    let root = repo_root();
+    let out_dir = qa_output_dir(&root);
+    std::fs::create_dir_all(&out_dir).expect("create out/ui-qa");
+
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).expect("headless fb prepares");
+    let w = &prepared.screen;
+    w.set_still(true);
+    Screen::set_night(w, false, "", false);
+    w.set_character_visible(false);
+    Screen::set_palette(w, "citrus");
+    Screen::set_clock(w, "09:41");
+    w.set_quack_voice_configured(true);
+    Screen::set_quack_settings(w, &QuackSettingsView {
+        clock_face: "flip".into(),
+        apps_layout: "grid".into(),
+        speech_pace: "normal".into(),
+        volume: 65,
+        brightness: 80,
+        focus_mode: quack_agent::FocusMode::Off,
+        focus_subtitle: String::new(),
+        wake_word_label: "Hey Quack".into(),
+        wake_word_subtitle: "1 of 4 active".into(),
+        wake_word_switchable: true,
+        orientation_mode: quack_agent::OrientationMode::Auto,
+        orientation_sensor_available: true,
+        ha_status: "Connected".into(),
+        calendar_status: "Linked".into(),
+        airplay_status: "HLS ready".into(),
+        api_usage_summary: "Est. $2.40 / $10 · $7.60 left".into(),
+        api_usage_has_budget: true,
+        api_usage_budget_progress: 0.24,
+        api_usage_over_budget: false,
+        revision: 5,
+        can_undo: false,
+    });
+    Screen::set_page(w, "quack-settings");
+
+    // 1. Landscape 1280x800
+    prepared
+        .fb_window()
+        .unwrap()
+        .set_size(slint::PhysicalSize::new(1280, 800));
+    let land = render_and_save_at_size(
+        w,
+        &out_dir,
+        "settings-api-usage-landscape-1280x800.png",
+        (1280, 800),
+    );
+    assert_eq!(land.width(), 1280);
+    assert_eq!(land.height(), 800);
+
+    // 2. Portrait 800x1280
+    prepared
+        .fb_window()
+        .unwrap()
+        .set_size(slint::PhysicalSize::new(800, 1280));
+    let port = render_and_save_at_size(
+        w,
+        &out_dir,
+        "settings-api-usage-portrait-800x1280.png",
+        (800, 1280),
+    );
+    assert_eq!(port.width(), 800);
+    assert_eq!(port.height(), 1280);
 }

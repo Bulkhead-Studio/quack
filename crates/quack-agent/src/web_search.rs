@@ -99,6 +99,8 @@ pub struct WebSearchResult {
     pub answer: String,
     pub sources: Vec<WebSearchSource>,
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<crate::api_usage::TurnTokenUsage>,
 }
 
 /// Pluggable backend trait for `web.search`.
@@ -146,6 +148,7 @@ impl FixtureWebSearchProvider {
                 answer: answer.into(),
                 sources,
                 model: "fixture".to_string(),
+                usage: None,
             }),
         }
     }
@@ -228,6 +231,7 @@ pub struct GeminiGroundedSearchProvider {
     api_key_override: Option<String>,
     base_url: String,
     client: reqwest::Client,
+    api_usage: Option<Arc<crate::api_usage::ApiUsageStore>>,
 }
 
 impl fmt::Debug for GeminiGroundedSearchProvider {
@@ -286,11 +290,17 @@ impl GeminiGroundedSearchProvider {
             api_key_override: None,
             base_url,
             client,
+            api_usage: None,
         })
     }
 
     pub fn with_api_key(mut self, api_key: impl Into<String>) -> Self {
         self.api_key_override = Some(api_key.into());
+        self
+    }
+
+    pub fn with_api_usage(mut self, api_usage: Arc<crate::api_usage::ApiUsageStore>) -> Self {
+        self.api_usage = Some(api_usage);
         self
     }
 
@@ -452,7 +462,18 @@ impl WebSearchProvider for GeminiGroundedSearchProvider {
         let payload: Value = serde_json::from_slice(&bytes)
             .map_err(|e| format!("web search response JSON parse failed: {e}"))?;
 
-        parse_gemini_grounded_response(clean_query, &clean_model, &payload)
+        let result = parse_gemini_grounded_response(clean_query, &clean_model, &payload)?;
+        if let (Some(store), Some(usage)) = (&self.api_usage, result.usage.clone()) {
+            store.record(crate::api_usage::ApiUsageEvent::new(
+                "gemini",
+                &clean_model,
+                crate::api_usage::UsageModality::GroundedSearch,
+                usage,
+                1,
+                0,
+            ));
+        }
+        Ok(result)
     }
 }
 
@@ -573,11 +594,17 @@ fn parse_gemini_grounded_response(
         }
     }
 
+    let usage = payload
+        .get("usageMetadata")
+        .or_else(|| payload.get("usage_metadata"))
+        .and_then(crate::api_usage::TurnTokenUsage::from_gemini_usage_metadata);
+
     Ok(WebSearchResult {
         query: query.to_string(),
         answer,
         sources,
         model: model.to_string(),
+        usage,
     })
 }
 
@@ -1072,5 +1099,68 @@ mod tests {
             }],
         );
         assert!(fx.is_configured());
+    }
+
+    #[tokio::test]
+    async fn grounded_search_records_usage_metadata_into_api_usage_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(crate::api_usage::ApiUsageStore::open(dir.path()).unwrap());
+        let response_json = json!({
+            "candidates": [{
+                "content": { "parts": [{ "text": "The Eiffel Tower is 330 meters tall." }] },
+                "groundingMetadata": {
+                    "groundingChunks": [
+                        { "web": { "uri": "https://example.org/eiffel", "title": "Eiffel Tower" } }
+                    ]
+                }
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 420,
+                "candidatesTokenCount": 85,
+                "cachedContentTokenCount": 60
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload_str = response_json.to_string();
+        let srv = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut stream).await;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload_str.len(),
+                payload_str
+            );
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        });
+        let cfg = WebSearchConfig {
+            enabled: true,
+            model: "gemini-3.8-flash".into(),
+            base_url: Some(format!("http://{addr}")),
+            allow_loopback: true,
+            ..Default::default()
+        };
+        let provider = GeminiGroundedSearchProvider::new(cfg, dir.path())
+            .unwrap()
+            .with_api_key("AIza-test-usage-key")
+            .with_api_usage(Arc::clone(&store));
+
+        let res = provider.search("How tall is the Eiffel Tower?", Some("en")).await.unwrap();
+        srv.await.unwrap();
+        let usage = res.usage.expect("web search result must capture usageMetadata");
+        assert_eq!(usage.input_tokens, 420);
+        assert_eq!(usage.output_tokens, 85);
+        assert_eq!(usage.cached_tokens, 60);
+
+        let summary = store.summary();
+        assert!(summary.estimated);
+        assert_eq!(summary.month.turns, 1);
+        assert_eq!(summary.month.input_tokens, 420);
+        assert_eq!(summary.month.output_tokens, 85);
+        assert_eq!(summary.month.cached_tokens, 60);
+        assert!(summary.month_cost_usd > 0.0);
+        assert_eq!(summary.models.len(), 1);
+        assert_eq!(summary.models[0].provider, "gemini");
+        assert_eq!(summary.models[0].model, "gemini-3.8-flash");
     }
 }

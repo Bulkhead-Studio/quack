@@ -1,0 +1,1448 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+//! Local estimated API usage ledger, per-model pricing table, and monthly credit budget.
+//!
+//! Google AI Studio / Gemini API keys (`AIza...`) do not expose a Google Billing REST endpoint
+//! for remaining Cloud Prepay or Google Developer Program credits. Instead, Quack records real
+//! per-turn token and image counts emitted by Gemini Live, grounded search, image generation,
+//! visual critic, and System 2 providers into a durable, `0600`, zero-PII local ledger
+//! (`api_usage.json`) and computes honest estimated spend against an optional monthly cap.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use chrono::{Datelike, Duration, Local, NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Persisted local API usage ledger filename inside `<state_dir>` (`0600` permissions).
+pub const API_USAGE_FILE: &str = "api_usage.json";
+
+/// Default billing cycle reset day of month (`1..=28`).
+pub const DEFAULT_BUDGET_RESET_DAY: u8 = 1;
+
+/// Upper bound on user-configured monthly credit budget USD to guard against runaway inputs.
+pub const MAX_MONTHLY_BUDGET_USD: f64 = 100_000.0;
+
+/// Maximum daily buckets retained in `api_usage.json` (`all_time` retains cumulative history).
+const MAX_RETAINED_DAYS: i64 = 90;
+
+/// User-facing honesty note explaining that spend figures are local estimates.
+pub const PRICING_ESTIMATE_NOTE: &str =
+    "Local estimate from model token/image counts (pinned rates; API keys have no live billing balance endpoint).";
+
+/// High-level workload category for structured telemetry and pricing fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageModality {
+    VoiceLive,
+    GroundedSearch,
+    ImageGen,
+    Reasoning,
+    VisualCritic,
+    Decision,
+}
+
+impl UsageModality {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::VoiceLive => "voice_live",
+            Self::GroundedSearch => "grounded_search",
+            Self::ImageGen => "image_gen",
+            Self::Reasoning => "reasoning",
+            Self::VisualCritic => "visual_critic",
+            Self::Decision => "decision",
+        }
+    }
+}
+
+/// Zero-PII per-turn / per-request token counts parsed from provider usage metadata.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnTokenUsage {
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cached_tokens: u64,
+    #[serde(default)]
+    pub audio_input_tokens: u64,
+    #[serde(default)]
+    pub audio_output_tokens: u64,
+    #[serde(default)]
+    pub text_input_tokens: u64,
+    #[serde(default)]
+    pub text_output_tokens: u64,
+    #[serde(default)]
+    pub image_output_tokens: u64,
+}
+
+impl TurnTokenUsage {
+    pub fn is_empty(&self) -> bool {
+        self.input_tokens == 0
+            && self.output_tokens == 0
+            && self.cached_tokens == 0
+            && self.audio_input_tokens == 0
+            && self.audio_output_tokens == 0
+            && self.text_input_tokens == 0
+            && self.text_output_tokens == 0
+            && self.image_output_tokens == 0
+    }
+
+    /// Accumulate another sub-turn or response usage payload into this turn.
+    pub fn add(&mut self, other: &Self) {
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.cached_tokens = self.cached_tokens.saturating_add(other.cached_tokens);
+        self.audio_input_tokens = self
+            .audio_input_tokens
+            .saturating_add(other.audio_input_tokens);
+        self.audio_output_tokens = self
+            .audio_output_tokens
+            .saturating_add(other.audio_output_tokens);
+        self.text_input_tokens = self
+            .text_input_tokens
+            .saturating_add(other.text_input_tokens);
+        self.text_output_tokens = self
+            .text_output_tokens
+            .saturating_add(other.text_output_tokens);
+        self.image_output_tokens = self
+            .image_output_tokens
+            .saturating_add(other.image_output_tokens);
+    }
+
+    /// Parse Gemini REST (`generateContent`) or Gemini Live (`BidiGenerateContent`) `usageMetadata`.
+    pub fn from_gemini_usage_metadata(meta: &Value) -> Option<Self> {
+        let obj = meta.as_object()?;
+        let prompt = read_u64_any(obj, &["promptTokenCount", "prompt_token_count"]);
+        let tool_use_prompt =
+            read_u64_any(obj, &["toolUsePromptTokenCount", "tool_use_prompt_token_count"]);
+        let candidates = read_u64_any(
+            obj,
+            &[
+                "candidatesTokenCount",
+                "candidates_token_count",
+                "responseTokenCount",
+                "response_token_count",
+            ],
+        );
+        let thoughts = read_u64_any(obj, &["thoughtsTokenCount", "thoughts_token_count"]);
+        let cached = read_u64_any(
+            obj,
+            &["cachedContentTokenCount", "cached_content_token_count"],
+        );
+
+        let mut audio_in = 0u64;
+        let mut text_in = 0u64;
+        for key in ["promptTokensDetails", "prompt_tokens_details"] {
+            if let Some(arr) = obj.get(key).and_then(Value::as_array) {
+                for entry in arr {
+                    let count = entry
+                        .get("tokenCount")
+                        .or_else(|| entry.get("token_count"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    match entry
+                        .get("modality")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_uppercase()
+                        .as_str()
+                    {
+                        "AUDIO" => audio_in = audio_in.saturating_add(count),
+                        "TEXT" => text_in = text_in.saturating_add(count),
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let mut audio_out = 0u64;
+        let mut text_out = 0u64;
+        let mut image_out = 0u64;
+        for key in [
+            "responseTokensDetails",
+            "response_tokens_details",
+            "candidatesTokensDetails",
+            "candidates_tokens_details",
+        ] {
+            if let Some(arr) = obj.get(key).and_then(Value::as_array) {
+                for entry in arr {
+                    let count = entry
+                        .get("tokenCount")
+                        .or_else(|| entry.get("token_count"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    match entry
+                        .get("modality")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_uppercase()
+                        .as_str()
+                    {
+                        "AUDIO" => audio_out = audio_out.saturating_add(count),
+                        "TEXT" => text_out = text_out.saturating_add(count),
+                        "IMAGE" => image_out = image_out.saturating_add(count),
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let input_tokens = prompt.saturating_add(tool_use_prompt);
+        let output_tokens = candidates.saturating_add(thoughts);
+        let usage = Self {
+            input_tokens,
+            output_tokens,
+            cached_tokens: cached,
+            audio_input_tokens: audio_in,
+            audio_output_tokens: audio_out,
+            text_input_tokens: text_in,
+            text_output_tokens: text_out,
+            image_output_tokens: image_out,
+        };
+        if usage.is_empty() { None } else { Some(usage) }
+    }
+
+    /// Parse OpenAI `/v1/chat/completions` or `/v1/images/generations` `usage` payload.
+    pub fn from_openai_usage(usage_val: &Value) -> Option<Self> {
+        let obj = usage_val.as_object()?;
+        let input_tokens = read_u64_any(obj, &["prompt_tokens", "input_tokens"]);
+        let output_tokens = read_u64_any(obj, &["completion_tokens", "output_tokens"]);
+        let cached_tokens = usage_val
+            .pointer("/prompt_tokens_details/cached_tokens")
+            .or_else(|| usage_val.pointer("/input_tokens_details/cached_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let audio_input_tokens = usage_val
+            .pointer("/prompt_tokens_details/audio_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let audio_output_tokens = usage_val
+            .pointer("/completion_tokens_details/audio_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let usage = Self {
+            input_tokens,
+            output_tokens,
+            cached_tokens,
+            audio_input_tokens,
+            audio_output_tokens,
+            text_input_tokens: input_tokens.saturating_sub(audio_input_tokens),
+            text_output_tokens: output_tokens.saturating_sub(audio_output_tokens),
+            image_output_tokens: 0,
+        };
+        if usage.is_empty() { None } else { Some(usage) }
+    }
+
+    /// Parse Anthropic `/v1/messages` `usage` payload.
+    pub fn from_anthropic_usage(usage_val: &Value) -> Option<Self> {
+        let obj = usage_val.as_object()?;
+        let input_tokens = read_u64_any(obj, &["input_tokens"]);
+        let output_tokens = read_u64_any(obj, &["output_tokens"]);
+        let cache_read = read_u64_any(obj, &["cache_read_input_tokens"]);
+        let cache_create = read_u64_any(obj, &["cache_creation_input_tokens"]);
+        let total_in = input_tokens
+            .saturating_add(cache_read)
+            .saturating_add(cache_create);
+        let usage = Self {
+            input_tokens: total_in,
+            output_tokens,
+            cached_tokens: cache_read,
+            audio_input_tokens: 0,
+            audio_output_tokens: 0,
+            text_input_tokens: total_in,
+            text_output_tokens: output_tokens,
+            image_output_tokens: 0,
+        };
+        if usage.is_empty() { None } else { Some(usage) }
+    }
+}
+
+fn read_u64_any(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> u64 {
+    for k in keys {
+        if let Some(v) = obj.get(*k).and_then(Value::as_u64) {
+            return v;
+        }
+    }
+    0
+}
+
+/// One recorded API usage event (voice turn, grounded search, image generation, or reasoning call).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiUsageEvent {
+    pub provider: String,
+    pub model: String,
+    pub modality: UsageModality,
+    pub tokens: TurnTokenUsage,
+    pub turns: u64,
+    pub image_generations: u64,
+}
+
+impl ApiUsageEvent {
+    pub fn new(
+        provider: impl Into<String>,
+        model: impl Into<String>,
+        modality: UsageModality,
+        tokens: TurnTokenUsage,
+        turns: u64,
+        image_generations: u64,
+    ) -> Self {
+        Self {
+            provider: normalize_provider(&provider.into()),
+            model: normalize_model_id(&model.into()),
+            modality,
+            tokens,
+            turns,
+            image_generations,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tokens.is_empty() && self.turns == 0 && self.image_generations == 0
+    }
+}
+
+/// Pinned estimated pricing entry (USD per 1M tokens and per generated image).
+///
+/// Pricing table reviewed: 2026-12. All rates are local estimates for budgeting visibility
+/// and do not represent official provider invoices.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ModelPricing {
+    /// Exact or prefix model identifier (lowercase, without `models/` prefix).
+    pub model_prefix: &'static str,
+    pub text_input_per_1m: f64,
+    pub audio_input_per_1m: f64,
+    pub cached_input_per_1m: f64,
+    pub text_output_per_1m: f64,
+    pub audio_output_per_1m: f64,
+    pub image_output_per_1m: f64,
+    pub per_image_usd: f64,
+}
+
+/// Pinned per-model estimated pricing table (ordered most-specific prefix first).
+pub const MODEL_PRICING: &[ModelPricing] = &[
+    // --- Gemini Live native audio ---
+    ModelPricing {
+        model_prefix: "gemini-4-live",
+        text_input_per_1m: 0.50,
+        audio_input_per_1m: 3.00,
+        cached_input_per_1m: 0.125,
+        text_output_per_1m: 2.00,
+        audio_output_per_1m: 12.00,
+        image_output_per_1m: 0.0,
+        per_image_usd: 0.0,
+    },
+    ModelPricing {
+        model_prefix: "gemini-3.8-live",
+        text_input_per_1m: 0.50,
+        audio_input_per_1m: 3.00,
+        cached_input_per_1m: 0.125,
+        text_output_per_1m: 2.00,
+        audio_output_per_1m: 12.00,
+        image_output_per_1m: 0.0,
+        per_image_usd: 0.0,
+    },
+    ModelPricing {
+        model_prefix: "gemini-3.1-flash-live",
+        text_input_per_1m: 0.50,
+        audio_input_per_1m: 3.00,
+        cached_input_per_1m: 0.125,
+        text_output_per_1m: 2.00,
+        audio_output_per_1m: 12.00,
+        image_output_per_1m: 0.0,
+        per_image_usd: 0.0,
+    },
+    ModelPricing {
+        model_prefix: "gemini-2.5-flash-native-audio",
+        text_input_per_1m: 0.50,
+        audio_input_per_1m: 3.00,
+        cached_input_per_1m: 0.125,
+        text_output_per_1m: 2.00,
+        audio_output_per_1m: 12.00,
+        image_output_per_1m: 0.0,
+        per_image_usd: 0.0,
+    },
+    // --- Gemini Image Generation & Imagen ---
+    ModelPricing {
+        model_prefix: "gemini-nano-banana-2.1",
+        text_input_per_1m: 0.30,
+        audio_input_per_1m: 1.00,
+        cached_input_per_1m: 0.075,
+        text_output_per_1m: 2.50,
+        audio_output_per_1m: 0.0,
+        image_output_per_1m: 30.00,
+        per_image_usd: 0.039,
+    },
+    ModelPricing {
+        model_prefix: "gemini-3.1-flash-lite-image",
+        text_input_per_1m: 0.15,
+        audio_input_per_1m: 0.50,
+        cached_input_per_1m: 0.04,
+        text_output_per_1m: 1.00,
+        audio_output_per_1m: 0.0,
+        image_output_per_1m: 20.00,
+        per_image_usd: 0.025,
+    },
+    ModelPricing {
+        model_prefix: "gemini-2.5-flash-image",
+        text_input_per_1m: 0.30,
+        audio_input_per_1m: 1.00,
+        cached_input_per_1m: 0.075,
+        text_output_per_1m: 2.50,
+        audio_output_per_1m: 0.0,
+        image_output_per_1m: 30.00,
+        per_image_usd: 0.039,
+    },
+    ModelPricing {
+        model_prefix: "imagen-4",
+        text_input_per_1m: 0.0,
+        audio_input_per_1m: 0.0,
+        cached_input_per_1m: 0.0,
+        text_output_per_1m: 0.0,
+        audio_output_per_1m: 0.0,
+        image_output_per_1m: 0.0,
+        per_image_usd: 0.04,
+    },
+    ModelPricing {
+        model_prefix: "imagen-3",
+        text_input_per_1m: 0.0,
+        audio_input_per_1m: 0.0,
+        cached_input_per_1m: 0.0,
+        text_output_per_1m: 0.0,
+        audio_output_per_1m: 0.0,
+        image_output_per_1m: 0.0,
+        per_image_usd: 0.03,
+    },
+    // --- Gemini REST (Grounded Search, System 2, Visual Critic) ---
+    ModelPricing {
+        model_prefix: "gemini-3.8-flash",
+        text_input_per_1m: 0.30,
+        audio_input_per_1m: 1.00,
+        cached_input_per_1m: 0.075,
+        text_output_per_1m: 2.50,
+        audio_output_per_1m: 2.50,
+        image_output_per_1m: 0.0,
+        per_image_usd: 0.0,
+    },
+    ModelPricing {
+        model_prefix: "gemini-3.5-flash-lite",
+        text_input_per_1m: 0.10,
+        audio_input_per_1m: 0.30,
+        cached_input_per_1m: 0.025,
+        text_output_per_1m: 0.40,
+        audio_output_per_1m: 0.40,
+        image_output_per_1m: 0.0,
+        per_image_usd: 0.0,
+    },
+    ModelPricing {
+        model_prefix: "gemini-2.5-flash-lite",
+        text_input_per_1m: 0.10,
+        audio_input_per_1m: 0.30,
+        cached_input_per_1m: 0.025,
+        text_output_per_1m: 0.40,
+        audio_output_per_1m: 0.40,
+        image_output_per_1m: 0.0,
+        per_image_usd: 0.0,
+    },
+    ModelPricing {
+        model_prefix: "gemini-2.5-flash",
+        text_input_per_1m: 0.30,
+        audio_input_per_1m: 1.00,
+        cached_input_per_1m: 0.075,
+        text_output_per_1m: 2.50,
+        audio_output_per_1m: 2.50,
+        image_output_per_1m: 0.0,
+        per_image_usd: 0.0,
+    },
+    ModelPricing {
+        model_prefix: "gemini-2.5-pro",
+        text_input_per_1m: 1.25,
+        audio_input_per_1m: 1.25,
+        cached_input_per_1m: 0.3125,
+        text_output_per_1m: 10.00,
+        audio_output_per_1m: 10.00,
+        image_output_per_1m: 0.0,
+        per_image_usd: 0.0,
+    },
+    // --- OpenAI (System 2 & Images) ---
+    ModelPricing {
+        model_prefix: "gpt-4o-mini",
+        text_input_per_1m: 0.15,
+        audio_input_per_1m: 0.15,
+        cached_input_per_1m: 0.075,
+        text_output_per_1m: 0.60,
+        audio_output_per_1m: 0.60,
+        image_output_per_1m: 0.0,
+        per_image_usd: 0.0,
+    },
+    ModelPricing {
+        model_prefix: "gpt-4o",
+        text_input_per_1m: 2.50,
+        audio_input_per_1m: 2.50,
+        cached_input_per_1m: 1.25,
+        text_output_per_1m: 10.00,
+        audio_output_per_1m: 10.00,
+        image_output_per_1m: 0.0,
+        per_image_usd: 0.0,
+    },
+    ModelPricing {
+        model_prefix: "gpt-image-1",
+        text_input_per_1m: 5.00,
+        audio_input_per_1m: 0.0,
+        cached_input_per_1m: 1.25,
+        text_output_per_1m: 40.00,
+        audio_output_per_1m: 0.0,
+        image_output_per_1m: 40.00,
+        per_image_usd: 0.04,
+    },
+    ModelPricing {
+        model_prefix: "dall-e-3",
+        text_input_per_1m: 0.0,
+        audio_input_per_1m: 0.0,
+        cached_input_per_1m: 0.0,
+        text_output_per_1m: 0.0,
+        audio_output_per_1m: 0.0,
+        image_output_per_1m: 0.0,
+        per_image_usd: 0.04,
+    },
+    // --- Anthropic (System 2) ---
+    ModelPricing {
+        model_prefix: "claude-3-5-haiku",
+        text_input_per_1m: 0.80,
+        audio_input_per_1m: 0.80,
+        cached_input_per_1m: 0.08,
+        text_output_per_1m: 4.00,
+        audio_output_per_1m: 4.00,
+        image_output_per_1m: 0.0,
+        per_image_usd: 0.0,
+    },
+    ModelPricing {
+        model_prefix: "claude-haiku-4-5",
+        text_input_per_1m: 1.00,
+        audio_input_per_1m: 1.00,
+        cached_input_per_1m: 0.10,
+        text_output_per_1m: 5.00,
+        audio_output_per_1m: 5.00,
+        image_output_per_1m: 0.0,
+        per_image_usd: 0.0,
+    },
+    ModelPricing {
+        model_prefix: "claude-sonnet-4",
+        text_input_per_1m: 3.00,
+        audio_input_per_1m: 3.00,
+        cached_input_per_1m: 0.30,
+        text_output_per_1m: 15.00,
+        audio_output_per_1m: 15.00,
+        image_output_per_1m: 0.0,
+        per_image_usd: 0.0,
+    },
+];
+
+const FALLBACK_PRICING: ModelPricing = ModelPricing {
+    model_prefix: "fallback",
+    text_input_per_1m: 0.50,
+    audio_input_per_1m: 2.00,
+    cached_input_per_1m: 0.125,
+    text_output_per_1m: 2.00,
+    audio_output_per_1m: 8.00,
+    image_output_per_1m: 30.00,
+    per_image_usd: 0.04,
+};
+
+pub fn normalize_provider(raw: &str) -> String {
+    let clean = raw.trim().to_ascii_lowercase();
+    if clean.is_empty() {
+        "unknown".to_string()
+    } else {
+        clean
+    }
+}
+
+pub fn normalize_model_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("models/")
+        .or_else(|| trimmed.strip_prefix("MODELS/"))
+        .unwrap_or(trimmed)
+        .trim()
+        .to_ascii_lowercase();
+    if stripped.is_empty() {
+        "unknown".to_string()
+    } else {
+        stripped
+    }
+}
+
+/// Look up pinned estimated pricing for a normalized or raw model identifier.
+pub fn lookup_model_pricing(model: &str) -> ModelPricing {
+    let norm = normalize_model_id(model);
+    for entry in MODEL_PRICING {
+        if norm == entry.model_prefix || norm.starts_with(entry.model_prefix) {
+            return *entry;
+        }
+    }
+    FALLBACK_PRICING
+}
+
+/// Compute estimated USD cost for a single API usage event using [`MODEL_PRICING`].
+pub fn estimate_event_cost_usd(event: &ApiUsageEvent) -> f64 {
+    let pricing = lookup_model_pricing(&event.model);
+    let t = &event.tokens;
+
+    let cached = t.cached_tokens.min(t.input_tokens);
+    let uncached_in = t.input_tokens.saturating_sub(cached);
+    let audio_in = t.audio_input_tokens.min(uncached_in);
+    let text_in = uncached_in.saturating_sub(audio_in);
+
+    let audio_out = t.audio_output_tokens.min(t.output_tokens);
+    let remaining_out = t.output_tokens.saturating_sub(audio_out);
+    let image_out = t.image_output_tokens.min(remaining_out);
+    let text_out = remaining_out.saturating_sub(image_out);
+
+    let mut cost = 0.0;
+    cost += (text_in as f64 / 1_000_000.0) * pricing.text_input_per_1m;
+    cost += (audio_in as f64 / 1_000_000.0) * pricing.audio_input_per_1m;
+    cost += (cached as f64 / 1_000_000.0) * pricing.cached_input_per_1m;
+    cost += (text_out as f64 / 1_000_000.0) * pricing.text_output_per_1m;
+    cost += (audio_out as f64 / 1_000_000.0) * pricing.audio_output_per_1m;
+    if image_out > 0 && pricing.image_output_per_1m > 0.0 {
+        cost += (image_out as f64 / 1_000_000.0) * pricing.image_output_per_1m;
+    } else if event.image_generations > 0 && pricing.per_image_usd > 0.0 {
+        // Avoid double-counting when image output tokens were already priced separately.
+        cost += (event.image_generations as f64) * pricing.per_image_usd;
+    }
+
+    if cost.is_finite() && cost > 0.0 {
+        round_micro_usd(cost)
+    } else {
+        0.0
+    }
+}
+
+fn round_micro_usd(v: f64) -> f64 {
+    if !v.is_finite() || v <= 0.0 {
+        0.0
+    } else {
+        (v * 1_000_000.0).round() / 1_000_000.0
+    }
+}
+
+/// Validate an optional monthly credit budget in USD (`> 0.0` and `<= 100_000.0`).
+pub fn validate_monthly_budget_usd(budget: Option<f64>) -> Result<Option<f64>, String> {
+    match budget {
+        None => Ok(None),
+        Some(v) => {
+            if !v.is_finite() || v <= 0.0 || v > MAX_MONTHLY_BUDGET_USD {
+                return Err(format!(
+                    "monthly_budget_usd must be finite and within (0, {MAX_MONTHLY_BUDGET_USD}]"
+                ));
+            }
+            // Round to cents so UI displays match stored cap cleanly.
+            Ok(Some((v * 100.0).round() / 100.0))
+        }
+    }
+}
+
+/// Validate a billing cycle reset day (`1..=28`).
+pub fn validate_budget_reset_day(day: u8) -> Result<u8, String> {
+    if !(1..=28).contains(&day) {
+        return Err("budget_reset_day must be within 1..=28".to_string());
+    }
+    Ok(day)
+}
+
+/// Compute inclusive `(cycle_start, cycle_end)` dates for `today` given `reset_day` (`1..=28`).
+pub fn billing_cycle_bounds(today: NaiveDate, reset_day: u8) -> (NaiveDate, NaiveDate) {
+    let day = u32::from(reset_day.clamp(1, 28));
+    let (start_year, start_month, next_year, next_month) = if today.day() >= day {
+        let (ny, nm) = if today.month() == 12 {
+            (today.year() + 1, 1)
+        } else {
+            (today.year(), today.month() + 1)
+        };
+        (today.year(), today.month(), ny, nm)
+    } else {
+        let (py, pm) = if today.month() == 1 {
+            (today.year() - 1, 12)
+        } else {
+            (today.year(), today.month() - 1)
+        };
+        (py, pm, today.year(), today.month())
+    };
+    let start = NaiveDate::from_ymd_opt(start_year, start_month, day).unwrap_or(today);
+    let next_start = NaiveDate::from_ymd_opt(next_year, next_month, day).unwrap_or(today);
+    let end = next_start
+        .checked_sub_signed(Duration::days(1))
+        .unwrap_or(today);
+    (start, end)
+}
+
+/// Per-provider/model usage breakdown within a bucket or billing month.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ModelUsageStats {
+    pub provider: String,
+    pub model: String,
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cached_tokens: u64,
+    #[serde(default)]
+    pub audio_input_tokens: u64,
+    #[serde(default)]
+    pub audio_output_tokens: u64,
+    #[serde(default)]
+    pub turns: u64,
+    #[serde(default)]
+    pub image_generations: u64,
+    #[serde(default)]
+    pub estimated_cost_usd: f64,
+}
+
+impl ModelUsageStats {
+    fn add_event(&mut self, event: &ApiUsageEvent, cost_usd: f64) {
+        self.input_tokens = self.input_tokens.saturating_add(event.tokens.input_tokens);
+        self.output_tokens = self
+            .output_tokens
+            .saturating_add(event.tokens.output_tokens);
+        self.cached_tokens = self
+            .cached_tokens
+            .saturating_add(event.tokens.cached_tokens);
+        self.audio_input_tokens = self
+            .audio_input_tokens
+            .saturating_add(event.tokens.audio_input_tokens);
+        self.audio_output_tokens = self
+            .audio_output_tokens
+            .saturating_add(event.tokens.audio_output_tokens);
+        self.turns = self.turns.saturating_add(event.turns);
+        self.image_generations = self
+            .image_generations
+            .saturating_add(event.image_generations);
+        self.estimated_cost_usd = round_micro_usd(self.estimated_cost_usd + cost_usd);
+    }
+
+    fn merge(&mut self, other: &Self) {
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.cached_tokens = self.cached_tokens.saturating_add(other.cached_tokens);
+        self.audio_input_tokens = self
+            .audio_input_tokens
+            .saturating_add(other.audio_input_tokens);
+        self.audio_output_tokens = self
+            .audio_output_tokens
+            .saturating_add(other.audio_output_tokens);
+        self.turns = self.turns.saturating_add(other.turns);
+        self.image_generations = self
+            .image_generations
+            .saturating_add(other.image_generations);
+        self.estimated_cost_usd =
+            round_micro_usd(self.estimated_cost_usd + other.estimated_cost_usd);
+    }
+}
+
+/// Summary totals for a single window (today, billing month, or all-time).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageTotalsSummary {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_tokens: u64,
+    pub audio_input_tokens: u64,
+    pub audio_output_tokens: u64,
+    pub turns: u64,
+    pub image_generations: u64,
+    pub estimated_cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct UsageBucket {
+    #[serde(default)]
+    input_tokens: u64,
+    #[serde(default)]
+    output_tokens: u64,
+    #[serde(default)]
+    cached_tokens: u64,
+    #[serde(default)]
+    audio_input_tokens: u64,
+    #[serde(default)]
+    audio_output_tokens: u64,
+    #[serde(default)]
+    turns: u64,
+    #[serde(default)]
+    image_generations: u64,
+    #[serde(default)]
+    estimated_cost_usd: f64,
+    #[serde(default)]
+    by_model: BTreeMap<String, ModelUsageStats>,
+}
+
+impl UsageBucket {
+    fn add_event(&mut self, event: &ApiUsageEvent, cost_usd: f64) {
+        self.input_tokens = self.input_tokens.saturating_add(event.tokens.input_tokens);
+        self.output_tokens = self
+            .output_tokens
+            .saturating_add(event.tokens.output_tokens);
+        self.cached_tokens = self
+            .cached_tokens
+            .saturating_add(event.tokens.cached_tokens);
+        self.audio_input_tokens = self
+            .audio_input_tokens
+            .saturating_add(event.tokens.audio_input_tokens);
+        self.audio_output_tokens = self
+            .audio_output_tokens
+            .saturating_add(event.tokens.audio_output_tokens);
+        self.turns = self.turns.saturating_add(event.turns);
+        self.image_generations = self
+            .image_generations
+            .saturating_add(event.image_generations);
+        self.estimated_cost_usd = round_micro_usd(self.estimated_cost_usd + cost_usd);
+
+        let key = format!("{}/{}", event.provider, event.model);
+        let entry = self
+            .by_model
+            .entry(key)
+            .or_insert_with(|| ModelUsageStats {
+                provider: event.provider.clone(),
+                model: event.model.clone(),
+                ..Default::default()
+            });
+        entry.add_event(event, cost_usd);
+    }
+
+    fn merge(&mut self, other: &Self) {
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.cached_tokens = self.cached_tokens.saturating_add(other.cached_tokens);
+        self.audio_input_tokens = self
+            .audio_input_tokens
+            .saturating_add(other.audio_input_tokens);
+        self.audio_output_tokens = self
+            .audio_output_tokens
+            .saturating_add(other.audio_output_tokens);
+        self.turns = self.turns.saturating_add(other.turns);
+        self.image_generations = self
+            .image_generations
+            .saturating_add(other.image_generations);
+        self.estimated_cost_usd =
+            round_micro_usd(self.estimated_cost_usd + other.estimated_cost_usd);
+        for (key, stats) in &other.by_model {
+            let entry = self
+                .by_model
+                .entry(key.clone())
+                .or_insert_with(|| ModelUsageStats {
+                    provider: stats.provider.clone(),
+                    model: stats.model.clone(),
+                    ..Default::default()
+                });
+            entry.merge(stats);
+        }
+    }
+
+    fn to_totals(&self) -> UsageTotalsSummary {
+        UsageTotalsSummary {
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            cached_tokens: self.cached_tokens,
+            audio_input_tokens: self.audio_input_tokens,
+            audio_output_tokens: self.audio_output_tokens,
+            turns: self.turns,
+            image_generations: self.image_generations,
+            estimated_cost_usd: round_micro_usd(self.estimated_cost_usd),
+        }
+    }
+}
+
+fn default_schema_version() -> u32 {
+    1
+}
+
+fn default_budget_reset_day() -> u8 {
+    DEFAULT_BUDGET_RESET_DAY
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedApiUsage {
+    #[serde(default = "default_schema_version")]
+    version: u32,
+    #[serde(default)]
+    monthly_budget_usd: Option<f64>,
+    #[serde(default = "default_budget_reset_day")]
+    budget_reset_day: u8,
+    #[serde(default)]
+    days: BTreeMap<String, UsageBucket>,
+    #[serde(default)]
+    all_time: UsageBucket,
+    #[serde(default)]
+    updated_at_unix: Option<u64>,
+}
+
+impl Default for PersistedApiUsage {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            monthly_budget_usd: None,
+            budget_reset_day: DEFAULT_BUDGET_RESET_DAY,
+            days: BTreeMap::new(),
+            all_time: UsageBucket::default(),
+            updated_at_unix: None,
+        }
+    }
+}
+
+/// Complete API usage & credit budget snapshot exposed in `/api/state`, `/api/usage`, and `device.diagnostics`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiUsageSummary {
+    /// Always `true`: local estimate from token/image counts.
+    pub estimated: bool,
+    pub pricing_note: String,
+    pub today_key: String,
+    pub billing_cycle_start: String,
+    pub billing_cycle_end: String,
+    pub monthly_budget_usd: Option<f64>,
+    pub budget_reset_day: u8,
+    pub today_cost_usd: f64,
+    pub month_cost_usd: f64,
+    pub all_time_cost_usd: f64,
+    pub remaining_budget_usd: Option<f64>,
+    pub budget_used_ratio: Option<f64>,
+    pub today: UsageTotalsSummary,
+    pub month: UsageTotalsSummary,
+    pub all_time: UsageTotalsSummary,
+    pub models: Vec<ModelUsageStats>,
+    pub updated_at_unix: Option<u64>,
+}
+
+impl ApiUsageSummary {
+    /// Compact read-only usage/remaining line for on-device Quack Settings.
+    pub fn format_on_device_line(&self, ui_lang: &str) -> String {
+        let spent = format_usd(self.month_cost_usd);
+        let lang = crate::state::normalize_lang_tag(ui_lang);
+        if let Some(budget) = self.monthly_budget_usd {
+            let cap = format_compact_cap_usd(budget);
+            if self.month_cost_usd > budget {
+                let over = format_usd(self.month_cost_usd - budget);
+                return match lang.as_str() {
+                    "he" => format!("משוער {spent} / {cap} · חריגה {over}"),
+                    "ru" => format!("~{spent} / {cap} · +{over}"),
+                    _ => format!("Est. {spent} / {cap} · {over} over"),
+                };
+            }
+            let left = format_usd(self.remaining_budget_usd.unwrap_or(0.0));
+            return match lang.as_str() {
+                "he" => format!("משוער {spent} / {cap} · נותר {left}"),
+                "ru" => format!("~{spent} / {cap} · ост. {left}"),
+                _ => format!("Est. {spent} / {cap} · {left} left"),
+            };
+        }
+        match lang.as_str() {
+            "he" => format!("משוער {spent} החודש"),
+            "ru" => format!("~{spent} за месяц"),
+            _ => format!("Est. {spent} this month"),
+        }
+    }
+
+    /// Progress fraction (`0.0..=1.0`) when a monthly cap is configured, or `-1.0` when unset.
+    pub fn on_device_budget_progress(&self) -> f32 {
+        match self.budget_used_ratio {
+            Some(r) if r.is_finite() => r.clamp(0.0, 1.0) as f32,
+            _ => -1.0,
+        }
+    }
+
+    /// Whether current billing-month estimated spend exceeds the configured monthly cap.
+    pub fn is_over_budget(&self) -> bool {
+        self.monthly_budget_usd
+            .is_some_and(|cap| self.month_cost_usd > cap)
+    }
+}
+
+fn format_usd(value: f64) -> String {
+    let clamped = if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        0.0
+    };
+    format!("${clamped:.2}")
+}
+
+fn format_compact_cap_usd(value: f64) -> String {
+    let clamped = if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        0.0
+    };
+    if (clamped - clamped.round()).abs() < 0.005 {
+        format!("${:.0}", clamped.round())
+    } else {
+        format!("${clamped:.2}")
+    }
+}
+
+fn load_usage_file(path: &Path) -> Result<PersistedApiUsage, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let mut parsed: PersistedApiUsage =
+        serde_json::from_str(&raw).map_err(|e| format!("parse {}: {e}", path.display()))?;
+    parsed.budget_reset_day = parsed.budget_reset_day.clamp(1, 28);
+    if let Some(cap) = parsed.monthly_budget_usd
+        && (!cap.is_finite() || cap <= 0.0 || cap > MAX_MONTHLY_BUDGET_USD)
+    {
+        parsed.monthly_budget_usd = None;
+    }
+    Ok(parsed)
+}
+
+/// Thread-safe, atomic `0600` local API usage ledger persisted in `<state_dir>/api_usage.json`.
+pub struct ApiUsageStore {
+    path: PathBuf,
+    inner: Mutex<PersistedApiUsage>,
+    writes: Mutex<()>,
+}
+
+impl std::fmt::Debug for ApiUsageStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApiUsageStore")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ApiUsageStore {
+    pub fn open(state_dir: &Path) -> Result<Self, String> {
+        std::fs::create_dir_all(state_dir).map_err(|e| format!("create api_usage dir: {e}"))?;
+        let path = state_dir.join(API_USAGE_FILE);
+        let bak_path = crate::backup::backup_sidecar_path(&path).ok();
+        let persisted = if path.exists() {
+            match load_usage_file(&path) {
+                Ok(p) => p,
+                Err(primary_err) => {
+                    tracing::warn!(error = %primary_err, "api_usage.json unreadable; checking .bak fallback");
+                    match bak_path
+                        .as_deref()
+                        .filter(|p| p.exists())
+                        .map(load_usage_file)
+                    {
+                        Some(Ok(bak)) => bak,
+                        _ => PersistedApiUsage::default(),
+                    }
+                }
+            }
+        } else if let Some(Ok(bak)) = bak_path
+            .as_deref()
+            .filter(|p| p.exists())
+            .map(load_usage_file)
+        {
+            bak
+        } else {
+            PersistedApiUsage::default()
+        };
+
+        let store = Self {
+            path,
+            inner: Mutex::new(persisted),
+            writes: Mutex::new(()),
+        };
+        if !store.path.exists() {
+            let guard = store.inner.lock().unwrap().clone();
+            store.persist(&guard)?;
+        }
+        Ok(store)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn persist(&self, state: &PersistedApiUsage) -> Result<(), String> {
+        let bytes = serde_json::to_vec_pretty(state).map_err(|e| e.to_string())?;
+        crate::backup::write_file_atomic_durable_with_bak(&self.path, &bytes, 0o600)
+            .map_err(|e| format!("persist api_usage: {e}"))
+    }
+
+    /// Record one usage event at the current local date and return its estimated USD cost.
+    pub fn record(&self, event: ApiUsageEvent) -> f64 {
+        let today = Local::now().date_naive();
+        let now_unix = Utc::now().timestamp().max(0) as u64;
+        self.record_at(event, today, now_unix)
+    }
+
+    /// Deterministic recording entry point for tests across midnight/month boundaries.
+    pub fn record_at(&self, event: ApiUsageEvent, today: NaiveDate, now_unix: u64) -> f64 {
+        if event.is_empty() {
+            return 0.0;
+        }
+        let event = ApiUsageEvent {
+            provider: normalize_provider(&event.provider),
+            model: normalize_model_id(&event.model),
+            ..event
+        };
+        let cost_usd = estimate_event_cost_usd(&event);
+        let date_key = today.format("%Y-%m-%d").to_string();
+
+        let month_cost_usd = {
+            let _write = self.writes.lock().unwrap();
+            let mut next = self.inner.lock().unwrap().clone();
+            next.days
+                .entry(date_key)
+                .or_default()
+                .add_event(&event, cost_usd);
+            next.all_time.add_event(&event, cost_usd);
+            next.updated_at_unix = Some(now_unix);
+
+            // Retain bounded recent daily buckets while keeping `all_time` cumulative forever.
+            if let Some(cutoff) = today.checked_sub_signed(Duration::days(MAX_RETAINED_DAYS)) {
+                let cutoff_key = cutoff.format("%Y-%m-%d").to_string();
+                next.days.retain(|k, _| k.as_str() >= cutoff_key.as_str());
+            }
+
+            let month_cost = compute_summary_from_state(&next, today).month_cost_usd;
+            if let Err(err) = self.persist(&next) {
+                tracing::warn!(error = %err, "failed persisting api_usage.json");
+            }
+            *self.inner.lock().unwrap() = next;
+            month_cost
+        };
+
+        log::info!(
+            event = "api_usage_recorded",
+            provider = event.provider.as_str(),
+            model = event.model.as_str(),
+            modality = event.modality.as_str(),
+            input_tokens = event.tokens.input_tokens,
+            output_tokens = event.tokens.output_tokens,
+            cached_tokens = event.tokens.cached_tokens,
+            audio_input_tokens = event.tokens.audio_input_tokens,
+            audio_output_tokens = event.tokens.audio_output_tokens,
+            turns = event.turns,
+            image_generations = event.image_generations,
+            estimated_cost_usd = cost_usd,
+            month_cost_usd = month_cost_usd;
+            "recorded estimated API usage"
+        );
+
+        cost_usd
+    }
+
+    /// Update or clear the optional monthly credit budget cap and reset day (`1..=28`).
+    pub fn set_budget(
+        &self,
+        monthly_budget_usd: Option<f64>,
+        budget_reset_day: Option<u8>,
+    ) -> Result<ApiUsageSummary, String> {
+        let validated_budget = validate_monthly_budget_usd(monthly_budget_usd)?;
+        let validated_day = match budget_reset_day {
+            Some(day) => Some(validate_budget_reset_day(day)?),
+            None => None,
+        };
+        let today = Local::now().date_naive();
+        let now_unix = Utc::now().timestamp().max(0) as u64;
+
+        let summary = {
+            let _write = self.writes.lock().unwrap();
+            let mut next = self.inner.lock().unwrap().clone();
+            next.monthly_budget_usd = validated_budget;
+            if let Some(day) = validated_day {
+                next.budget_reset_day = day;
+            }
+            next.updated_at_unix = Some(now_unix);
+            self.persist(&next)?;
+            let summary = compute_summary_from_state(&next, today);
+            *self.inner.lock().unwrap() = next;
+            summary
+        };
+
+        log::info!(
+            event = "api_usage_budget_updated",
+            budget_configured = summary.monthly_budget_usd.is_some(),
+            monthly_budget_usd = summary.monthly_budget_usd.unwrap_or(0.0),
+            budget_reset_day = summary.budget_reset_day;
+            "updated monthly API credit budget"
+        );
+
+        Ok(summary)
+    }
+
+    /// Read the currently configured `(monthly_budget_usd, budget_reset_day)`.
+    pub fn budget_config(&self) -> (Option<f64>, u8) {
+        let g = self.inner.lock().unwrap();
+        (g.monthly_budget_usd, g.budget_reset_day)
+    }
+
+    /// Return the current usage summary as of today's local date.
+    pub fn summary(&self) -> ApiUsageSummary {
+        self.summary_for_date(Local::now().date_naive())
+    }
+
+    /// Deterministic summary computation for a given calendar date.
+    pub fn summary_for_date(&self, today: NaiveDate) -> ApiUsageSummary {
+        let guard = self.inner.lock().unwrap();
+        compute_summary_from_state(&guard, today)
+    }
+}
+
+fn compute_summary_from_state(state: &PersistedApiUsage, today: NaiveDate) -> ApiUsageSummary {
+    let reset_day = state.budget_reset_day.clamp(1, 28);
+    let today_key = today.format("%Y-%m-%d").to_string();
+    let (cycle_start, cycle_end) = billing_cycle_bounds(today, reset_day);
+    let cycle_start_key = cycle_start.format("%Y-%m-%d").to_string();
+    let cycle_end_key = cycle_end.format("%Y-%m-%d").to_string();
+
+    let today_totals = state
+        .days
+        .get(&today_key)
+        .map(UsageBucket::to_totals)
+        .unwrap_or_default();
+
+    let mut month_bucket = UsageBucket::default();
+    for (date_key, bucket) in &state.days {
+        if date_key.as_str() >= cycle_start_key.as_str()
+            && date_key.as_str() <= cycle_end_key.as_str()
+        {
+            month_bucket.merge(bucket);
+        }
+    }
+    let month_totals = month_bucket.to_totals();
+    let all_time_totals = state.all_time.to_totals();
+
+    let mut models: Vec<ModelUsageStats> = month_bucket.by_model.into_values().collect();
+    models.sort_by(|a, b| {
+        b.estimated_cost_usd
+            .total_cmp(&a.estimated_cost_usd)
+            .then_with(|| a.provider.cmp(&b.provider))
+            .then_with(|| a.model.cmp(&b.model))
+    });
+
+    let remaining_budget_usd = state
+        .monthly_budget_usd
+        .map(|cap| round_micro_usd((cap - month_totals.estimated_cost_usd).max(0.0)));
+    let budget_used_ratio = state.monthly_budget_usd.and_then(|cap| {
+        if cap > 0.0 {
+            Some(round_micro_usd(month_totals.estimated_cost_usd / cap))
+        } else {
+            None
+        }
+    });
+
+    ApiUsageSummary {
+        estimated: true,
+        pricing_note: PRICING_ESTIMATE_NOTE.to_string(),
+        today_key,
+        billing_cycle_start: cycle_start_key,
+        billing_cycle_end: cycle_end_key,
+        monthly_budget_usd: state.monthly_budget_usd,
+        budget_reset_day: reset_day,
+        today_cost_usd: today_totals.estimated_cost_usd,
+        month_cost_usd: month_totals.estimated_cost_usd,
+        all_time_cost_usd: all_time_totals.estimated_cost_usd,
+        remaining_budget_usd,
+        budget_used_ratio,
+        today: today_totals,
+        month: month_totals,
+        all_time: all_time_totals,
+        models,
+        updated_at_unix: state.updated_at_unix,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tempfile::tempdir;
+
+    #[test]
+    fn parses_gemini_live_and_rest_usage_metadata_with_modalities() {
+        let live_meta = json!({
+            "promptTokenCount": 1200,
+            "responseTokenCount": 450,
+            "cachedContentTokenCount": 200,
+            "thoughtsTokenCount": 50,
+            "promptTokensDetails": [
+                { "modality": "TEXT", "tokenCount": 700 },
+                { "modality": "AUDIO", "tokenCount": 500 }
+            ],
+            "responseTokensDetails": [
+                { "modality": "AUDIO", "tokenCount": 400 },
+                { "modality": "TEXT", "tokenCount": 50 }
+            ]
+        });
+        let parsed = TurnTokenUsage::from_gemini_usage_metadata(&live_meta).unwrap();
+        assert_eq!(parsed.input_tokens, 1200);
+        assert_eq!(parsed.output_tokens, 500); // 450 + 50 thoughts
+        assert_eq!(parsed.cached_tokens, 200);
+        assert_eq!(parsed.text_input_tokens, 700);
+        assert_eq!(parsed.audio_input_tokens, 500);
+        assert_eq!(parsed.audio_output_tokens, 400);
+        assert_eq!(parsed.text_output_tokens, 50);
+
+        let event = ApiUsageEvent::new(
+            "gemini",
+            "models/gemini-4-live",
+            UsageModality::VoiceLive,
+            parsed,
+            1,
+            0,
+        );
+        // uncached_in = 1000 -> audio_in 500 ($3/1M = 0.0015), text_in 500 ($0.5/1M = 0.00025)
+        // cached = 200 ($0.125/1M = 0.000025)
+        // audio_out = 400 ($12/1M = 0.0048), text_out = 100 ($2/1M = 0.0002)
+        // total = 0.006775
+        let cost = estimate_event_cost_usd(&event);
+        assert!((cost - 0.006775).abs() < 1e-6, "unexpected cost: {cost}");
+    }
+
+    #[test]
+    fn imagen_flat_image_rate_and_gemini_image_token_rate_avoid_double_counting() {
+        let imagen = ApiUsageEvent::new(
+            "gemini",
+            "imagen-3.0-generate-002",
+            UsageModality::ImageGen,
+            TurnTokenUsage::default(),
+            0,
+            1,
+        );
+        assert!((estimate_event_cost_usd(&imagen) - 0.03).abs() < 1e-6);
+
+        let gemini_img_tokens = ApiUsageEvent::new(
+            "gemini",
+            "gemini-nano-banana-2.1",
+            UsageModality::ImageGen,
+            TurnTokenUsage {
+                input_tokens: 100,
+                output_tokens: 1290,
+                image_output_tokens: 1290,
+                ..Default::default()
+            },
+            0,
+            1,
+        );
+        // 100 * 0.30/1M + 1290 * 30/1M = 0.00003 + 0.0387 = 0.03873 (no double-counted +0.039)
+        let cost = estimate_event_cost_usd(&gemini_img_tokens);
+        assert!((cost - 0.03873).abs() < 1e-5, "unexpected image cost: {cost}");
+    }
+
+    #[test]
+    fn billing_cycle_bounds_handle_first_mid_month_and_year_wrap() {
+        assert_eq!(
+            billing_cycle_bounds(NaiveDate::from_ymd_opt(2026, 12, 8).unwrap(), 1),
+            (
+                NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+                NaiveDate::from_ymd_opt(2026, 12, 31).unwrap(),
+            )
+        );
+        assert_eq!(
+            billing_cycle_bounds(NaiveDate::from_ymd_opt(2026, 12, 8).unwrap(), 15),
+            (
+                NaiveDate::from_ymd_opt(2026, 11, 15).unwrap(),
+                NaiveDate::from_ymd_opt(2026, 12, 14).unwrap(),
+            )
+        );
+        assert_eq!(
+            billing_cycle_bounds(NaiveDate::from_ymd_opt(2026, 1, 5).unwrap(), 15),
+            (
+                NaiveDate::from_ymd_opt(2025, 12, 15).unwrap(),
+                NaiveDate::from_ymd_opt(2026, 1, 14).unwrap(),
+            )
+        );
+    }
+
+    #[test]
+    fn ledger_persists_0600_survives_reopen_and_tracks_today_month_all_time() {
+        let dir = tempdir().unwrap();
+        let store = ApiUsageStore::open(dir.path()).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(store.path()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "api_usage.json must be 0600");
+        }
+
+        let prev_month = NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
+        let this_month_earlier = NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 8).unwrap();
+
+        // Previous month: 100 images @ $0.03 = $3.00
+        store.record_at(
+            ApiUsageEvent::new(
+                "gemini",
+                "imagen-3.0-generate-002",
+                UsageModality::ImageGen,
+                TurnTokenUsage::default(),
+                0,
+                100,
+            ),
+            prev_month,
+            1_795_000_000,
+        );
+        // Earlier this month: 50 images @ $0.04 = $2.00
+        store.record_at(
+            ApiUsageEvent::new(
+                "gemini",
+                "imagen-4.0-generate-001",
+                UsageModality::ImageGen,
+                TurnTokenUsage::default(),
+                0,
+                50,
+            ),
+            this_month_earlier,
+            1_796_000_000,
+        );
+        // Today: 10 images @ $0.04 = $0.40
+        store.record_at(
+            ApiUsageEvent::new(
+                "gemini",
+                "imagen-4.0-generate-001",
+                UsageModality::ImageGen,
+                TurnTokenUsage::default(),
+                0,
+                10,
+            ),
+            today,
+            1_796_500_000,
+        );
+        store.set_budget(Some(10.0), Some(1)).unwrap();
+
+        // Reopen from disk to prove durability.
+        drop(store);
+        let reopened = ApiUsageStore::open(dir.path()).unwrap();
+        let summary = reopened.summary_for_date(today);
+        assert!(summary.estimated);
+        assert_eq!(summary.monthly_budget_usd, Some(10.0));
+        assert_eq!(summary.budget_reset_day, 1);
+        assert!((summary.today_cost_usd - 0.40).abs() < 1e-6);
+        assert!((summary.month_cost_usd - 2.40).abs() < 1e-6);
+        assert!((summary.all_time_cost_usd - 5.40).abs() < 1e-6);
+        assert!((summary.remaining_budget_usd.unwrap() - 7.60).abs() < 1e-6);
+        assert!((summary.budget_used_ratio.unwrap() - 0.24).abs() < 1e-6);
+        assert_eq!(summary.models.len(), 1);
+        assert_eq!(summary.models[0].model, "imagen-4.0-generate-001");
+        assert_eq!(
+            summary.format_on_device_line("en"),
+            "Est. $2.40 / $10 · $7.60 left"
+        );
+
+        // Changing reset_day to 15 dynamically includes Nov 20 ($3.00) in current cycle ($5.40 total).
+        reopened.set_budget(Some(10.0), Some(15)).unwrap();
+        let mid_summary = reopened.summary_for_date(today);
+        assert!((mid_summary.month_cost_usd - 5.40).abs() < 1e-6);
+        assert!((mid_summary.remaining_budget_usd.unwrap() - 4.60).abs() < 1e-6);
+    }
+
+    #[test]
+    fn budget_validation_rejects_invalid_values() {
+        assert!(validate_monthly_budget_usd(Some(0.0)).is_err());
+        assert!(validate_monthly_budget_usd(Some(-1.0)).is_err());
+        assert!(validate_monthly_budget_usd(Some(f64::NAN)).is_err());
+        assert!(validate_monthly_budget_usd(Some(f64::INFINITY)).is_err());
+        assert!(validate_monthly_budget_usd(Some(100_001.0)).is_err());
+        assert_eq!(validate_monthly_budget_usd(Some(10.0)).unwrap(), Some(10.0));
+        assert_eq!(validate_monthly_budget_usd(None).unwrap(), None);
+        assert!(validate_budget_reset_day(0).is_err());
+        assert!(validate_budget_reset_day(29).is_err());
+        assert_eq!(validate_budget_reset_day(1).unwrap(), 1);
+        assert_eq!(validate_budget_reset_day(28).unwrap(), 28);
+    }
+}

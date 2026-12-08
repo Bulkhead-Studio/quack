@@ -720,6 +720,16 @@ pub struct DeviceSettings {
     /// Persistent weather unit preference (`Some(true)` = °F, `Some(false)` = °C).
     #[serde(default)]
     pub weather_fahrenheit: Option<bool>,
+    /// Optional user-configured monthly API credit budget cap in USD (e.g. `10.0`).
+    #[serde(default)]
+    pub monthly_budget_usd: Option<f64>,
+    /// Billing-cycle reset day of month (`1..=28`, default `1`).
+    #[serde(default = "default_budget_reset_day")]
+    pub budget_reset_day: u8,
+}
+
+fn default_budget_reset_day() -> u8 {
+    crate::api_usage::DEFAULT_BUDGET_RESET_DAY
 }
 
 fn default_character_id() -> String {
@@ -811,6 +821,8 @@ impl Default for DeviceSettings {
             weather_latitude: None,
             weather_longitude: None,
             weather_fahrenheit: None,
+            monthly_budget_usd: None,
+            budget_reset_day: default_budget_reset_day(),
         }
     }
 }
@@ -877,6 +889,9 @@ pub struct SettingsPatch {
     pub weather_longitude: Option<f64>,
     pub weather_fahrenheit: Option<bool>,
     pub weather_location_clear: Option<bool>,
+    pub monthly_budget_usd: Option<f64>,
+    pub monthly_budget_clear: Option<bool>,
+    pub budget_reset_day: Option<u8>,
 }
 
 /// Declarative layout proposal validated by `layout.preview` and committed by `layout.apply`.
@@ -1142,6 +1157,14 @@ impl SettingsStore {
             {
                 return Err("weather_longitude must be within -180.0..=180.0".into());
             }
+            let validated_monthly_budget = match patch.monthly_budget_usd {
+                Some(v) => crate::api_usage::validate_monthly_budget_usd(Some(v))?,
+                None => None,
+            };
+            let validated_budget_reset_day = match patch.budget_reset_day {
+                Some(day) => Some(crate::api_usage::validate_budget_reset_day(day)?),
+                None => None,
+            };
             let validated_screensaver_style = match patch.screensaver_style {
                 Some(s) => {
                     let norm = s.trim().to_ascii_lowercase();
@@ -1440,6 +1463,14 @@ impl SettingsStore {
                 if let Some(f) = patch.weather_fahrenheit {
                     cur.weather_fahrenheit = Some(f);
                 }
+            }
+            if patch.monthly_budget_clear == Some(true) {
+                cur.monthly_budget_usd = None;
+            } else if let Some(budget) = validated_monthly_budget {
+                cur.monthly_budget_usd = Some(budget);
+            }
+            if let Some(day) = validated_budget_reset_day {
+                cur.budget_reset_day = day;
             }
             cur.revision += 1;
             Ok(())

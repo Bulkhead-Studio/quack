@@ -37,6 +37,10 @@ export component QuackSettingsPage inherits Rectangle {
     in property <string> ha-status: "Connected";
     in property <string> calendar-status: "Linked";
     in property <string> airplay-status: "HLS ready";
+    in property <string> api-usage-summary: "";
+    in property <bool> api-usage-has-budget: false;
+    in property <float> api-usage-budget-progress: 0.0;
+    in property <bool> api-usage-over-budget: false;
     in property <int> revision: 4;
     in property <bool> camera-available: false;
     in property <bool> camera-allow: false;
@@ -711,6 +715,44 @@ export component QuackSettingsPage inherits Rectangle {
                     color: Theme.idle-ink;
                     horizontal-alignment: root.is-rtl ? right : left;
                     overflow: elide;
+                }
+
+                if root.voice-configured && root.api-usage-summary != "": VerticalLayout {
+                    spacing: 5px;
+                    padding-top: 2px;
+
+                    Text {
+                        text: root.api-usage-summary;
+                        font-family: "DM Sans Tnum";
+                        font-size: root.portrait ? 14px : 15px;
+                        font-weight: 600;
+                        color: root.api-usage-over-budget ? Theme.danger
+                            : root.api-usage-budget-progress >= 0.8 ? Theme.warn
+                            : Theme.panel-accent;
+                        horizontal-alignment: root.is-rtl ? right : left;
+                        overflow: elide;
+                    }
+
+                    if root.api-usage-has-budget: Rectangle {
+                        height: 5px;
+                        border-radius: 2.5px;
+                        background: Theme.track-bg;
+                        border-width: 1px;
+                        border-color: Theme.track-border;
+
+                        Rectangle {
+                            x: root.is-rtl ? (parent.width - self.width) : 0px;
+                            y: 0px;
+                            width: root.api-usage-budget-progress > 0.0
+                                ? max(6px, parent.width * clamp(root.api-usage-budget-progress, 0.0, 1.0))
+                                : 0px;
+                            height: parent.height;
+                            border-radius: 2.5px;
+                            background: root.api-usage-over-budget ? Theme.danger
+                                : root.api-usage-budget-progress >= 0.8 ? Theme.warn
+                                : Theme.sky;
+                        }
+                    }
                 }
             }
 

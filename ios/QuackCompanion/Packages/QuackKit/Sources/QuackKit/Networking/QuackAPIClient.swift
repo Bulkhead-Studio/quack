@@ -277,6 +277,7 @@ public protocol QuackAPIClientProtocol: Sendable {
     ) async throws -> PhotoFocalBackfillResponse
     func saveAIProviderKey(baseURL: URL, bearerToken: String, provider: String, apiKey: String) async throws -> AIAuthStatusSnapshot
     func disconnectAIProvider(baseURL: URL, bearerToken: String, provider: String) async throws -> AIAuthStatusSnapshot
+    func updateApiUsageBudget(baseURL: URL, bearerToken: String, monthlyBudgetUsd: Double?, budgetResetDay: Int?) async throws -> ApiUsageSnapshot
     func startOAuth(baseURL: URL, bearerToken: String, provider: String, redirectURI: String) async throws -> OAuthStartResponse
     func exchangeOAuth(baseURL: URL, bearerToken: String, provider: String, state: String, code: String) async throws
     func updateVoiceMemory(baseURL: URL, bearerToken: String, action: String, requestId: String?) async throws -> VoiceMemoryStatus
@@ -573,6 +574,52 @@ public actor QuackAPIClient: QuackAPIClientProtocol {
             body: Payload(provider: provider, disconnect: true)
         )
         return resp.status
+    }
+
+    public func updateApiUsageBudget(
+        baseURL: URL,
+        bearerToken: String,
+        monthlyBudgetUsd: Double?,
+        budgetResetDay: Int?
+    ) async throws -> ApiUsageSnapshot {
+        struct Payload: Encodable {
+            let monthly_budget_usd: Double?
+            let clear: Bool
+            let budget_reset_day: Int?
+
+            func encode(to encoder: Encoder) throws {
+                var c = encoder.container(keyedBy: CodingKeys.self)
+                if let monthly_budget_usd {
+                    try c.encode(monthly_budget_usd, forKey: .monthly_budget_usd)
+                } else {
+                    try c.encodeNil(forKey: .monthly_budget_usd)
+                    try c.encode(true, forKey: .clear)
+                }
+                if let budget_reset_day {
+                    try c.encode(budget_reset_day, forKey: .budget_reset_day)
+                }
+            }
+
+            enum CodingKeys: String, CodingKey {
+                case monthly_budget_usd
+                case clear
+                case budget_reset_day
+            }
+        }
+        struct Wrapper: Decodable {
+            let api_usage: ApiUsageSnapshot
+        }
+        let resp: Wrapper = try await sendJSON(
+            method: "POST",
+            url: try endpoint(baseURL, path: "api/usage/budget"),
+            bearerToken: bearerToken,
+            body: Payload(
+                monthly_budget_usd: monthlyBudgetUsd,
+                clear: monthlyBudgetUsd == nil,
+                budget_reset_day: budgetResetDay
+            )
+        )
+        return resp.api_usage
     }
 
     public func startOAuth(

@@ -206,6 +206,7 @@ fn is_owner_only_route(method: &str, path: &str) -> bool {
             | ("POST", "/api/auth/provider")
             | ("POST", "/api/auth/oauth/start")
             | ("POST", "/api/auth/oauth/exchange")
+            | ("POST", "/api/usage/budget")
             | ("GET", "/api/ha/status")
             | ("POST", "/api/ha/oauth/start")
             | ("POST", "/api/ha/connect")
@@ -2115,6 +2116,10 @@ async fn dispatch_request(
         ("POST", "/api/auth/provider") => handle_auth_provider(state, req).await,
         ("POST", "/api/auth/oauth/start") => handle_auth_oauth_start(state, req).await,
         ("POST", "/api/auth/oauth/exchange") => handle_auth_oauth_exchange(state, req).await,
+        ("GET", "/api/usage") => {
+            HttpResponse::json("200 OK", json!(state.runtime.ctx.api_usage.summary()))
+        }
+        ("POST", "/api/usage/budget") => handle_usage_budget(state, req).await,
         ("GET", "/api/ha/status") => HttpResponse::json("200 OK", build_ha_status(state)),
         ("POST", "/api/ha/oauth/start") => handle_ha_oauth_start(state, req, peer, &device.id).await,
         ("POST", "/api/ha/connect") => handle_ha_connect(state, req, &device.id).await,
@@ -2621,6 +2626,7 @@ async fn handle_get_state(
             "music": music.output,
             "wake": wake.output,
             "auth": auth,
+            "api_usage": state.runtime.ctx.api_usage.summary(),
             "home_assistant": home_assistant,
             "current_device": {
                 "id": device.id,
@@ -2806,6 +2812,22 @@ async fn handle_post_tool(
         );
     }
     let args = payload.get("args").cloned().unwrap_or_else(|| json!({}));
+    if canonical_tool == "settings.patch" && device.role != DeviceRole::Owner {
+        let clean = crate::policy::sanitize_json(args.clone(), 2048);
+        let touches_owner_budget = [
+            "monthly_budget_usd",
+            "monthly_budget_clear",
+            "budget_reset_day",
+        ]
+        .iter()
+        .any(|k| args.get(*k).is_some() || clean.get(*k).is_some());
+        if touches_owner_budget {
+            return HttpResponse::json(
+                "403 Forbidden",
+                json!({ "error": "owner role required" }),
+            );
+        }
+    }
     let remove_companion_slug = if canonical_tool == "screensaver.remove_album" {
         args.get("album_id")
             .and_then(Value::as_str)
@@ -4772,6 +4794,83 @@ fn load_ai_auth(path: &Path) -> Result<PersistedAiAuth, String> {
 fn save_ai_auth(path: &Path, data: &PersistedAiAuth) -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(data).map_err(|e| format!("serialize ai-auth.json: {e}"))?;
     write_file_atomic_0600(path, &bytes)
+}
+
+async fn handle_usage_budget(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpResponse {
+    let Ok(payload) = serde_json::from_slice::<Value>(&req.body) else {
+        return HttpResponse::json("400 Bad Request", json!({ "error": "invalid json" }));
+    };
+    let Some(obj) = payload.as_object() else {
+        return HttpResponse::json(
+            "400 Bad Request",
+            json!({ "error": "expected JSON object" }),
+        );
+    };
+
+    let (current_budget, current_reset_day) = state.runtime.ctx.api_usage.budget_config();
+    let clear = obj.get("clear").and_then(Value::as_bool) == Some(true);
+    let next_budget = if clear {
+        None
+    } else if let Some(raw_budget) = obj.get("monthly_budget_usd") {
+        if raw_budget.is_null() {
+            None
+        } else if let Some(v) = raw_budget.as_f64() {
+            match crate::api_usage::validate_monthly_budget_usd(Some(v)) {
+                Ok(valid) => valid,
+                Err(msg) => return HttpResponse::json("400 Bad Request", json!({ "error": msg })),
+            }
+        } else {
+            return HttpResponse::json(
+                "400 Bad Request",
+                json!({ "error": "monthly_budget_usd must be a positive number or null" }),
+            );
+        }
+    } else {
+        current_budget
+    };
+
+    let next_reset_day = match obj.get("budget_reset_day") {
+        None | Some(Value::Null) => current_reset_day,
+        Some(v) => {
+            let Some(day) = v.as_u64().and_then(|d| u8::try_from(d).ok()) else {
+                return HttpResponse::json(
+                    "400 Bad Request",
+                    json!({ "error": "budget_reset_day must be an integer within 1..=28" }),
+                );
+            };
+            match crate::api_usage::validate_budget_reset_day(day) {
+                Ok(valid) => valid,
+                Err(msg) => return HttpResponse::json("400 Bad Request", json!({ "error": msg })),
+            }
+        }
+    };
+
+    let patch = crate::state::SettingsPatch {
+        monthly_budget_usd: next_budget,
+        monthly_budget_clear: next_budget.is_none().then_some(true),
+        budget_reset_day: Some(next_reset_day),
+        ..Default::default()
+    };
+    if let Err(err) = state.runtime.ctx.settings.patch(patch) {
+        return HttpResponse::json("400 Bad Request", json!({ "error": err }));
+    }
+    let summary = match state
+        .runtime
+        .ctx
+        .api_usage
+        .set_budget(next_budget, Some(next_reset_day))
+    {
+        Ok(s) => s,
+        Err(err) => return HttpResponse::json("400 Bad Request", json!({ "error": err })),
+    };
+    state.mark_ui_dirty();
+    HttpResponse::json(
+        "200 OK",
+        json!({
+            "ok": true,
+            "api_usage": summary,
+        }),
+    )
 }
 
 fn build_auth_status(path: &Path) -> Value {
@@ -12181,6 +12280,215 @@ mod tests {
         let rep_json: Value = repeat.json().await.unwrap();
         assert_eq!(rep_json["updated"], 0);
         assert_eq!(rep_json["unchanged"], 1);
+
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn api_usage_state_diagnostics_and_owner_only_budget_controls() {
+        let dir = tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let rt = QuackRuntime::new(QuackRuntimeConfig::new(&state_dir)).unwrap();
+        rt.ctx.api_usage.record(crate::api_usage::ApiUsageEvent::new(
+            "gemini",
+            "models/gemini-4-live",
+            crate::api_usage::UsageModality::VoiceLive,
+            crate::api_usage::TurnTokenUsage {
+                input_tokens: 100_000,
+                output_tokens: 50_000,
+                cached_tokens: 20_000,
+                audio_input_tokens: 80_000,
+                audio_output_tokens: 40_000,
+                text_input_tokens: 0,
+                text_output_tokens: 10_000,
+                image_output_tokens: 0,
+            },
+            4,
+            0,
+        ));
+
+        let handle = start_companion_server(
+            rt.clone(),
+            CompanionConfig {
+                bind_addr: "127.0.0.1:0".into(),
+                friendly_name: "Kitchen".into(),
+                mdns_hostname: "quack-usage-test".into(),
+                state_dir: state_dir.clone(),
+                ui_dirty: None,
+            },
+        )
+        .await
+        .unwrap();
+        let base = format!("http://127.0.0.1:{}", handle.local_addr().port());
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        // Pair Owner device.
+        let owner_snap = handle.start_qr_pairing("127.0.0.1");
+        let owner_code = owner_snap
+            .qr_pair_url
+            .unwrap()
+            .split("pair=")
+            .nth(1)
+            .unwrap()
+            .to_string();
+        let owner_claim: Value = client
+            .post(format!("{base}/api/pair/claim"))
+            .header("X-Quack-Client", "ios-native")
+            .json(&json!({ "code": owner_code, "device_name": "Owner iPhone" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let owner_tok = owner_claim["token"].as_str().unwrap().to_string();
+
+        // Pair Member device (second device defaults to Member).
+        let member_snap = handle.start_qr_pairing("127.0.0.1");
+        let member_code = member_snap
+            .qr_pair_url
+            .unwrap()
+            .split("pair=")
+            .nth(1)
+            .unwrap()
+            .to_string();
+        let member_claim: Value = client
+            .post(format!("{base}/api/pair/claim"))
+            .header("X-Quack-Client", "ios-native")
+            .json(&json!({ "code": member_code, "device_name": "Member iPad" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let member_tok = member_claim["token"].as_str().unwrap().to_string();
+
+        // 1. Owner sets monthly credit budget ($10, reset day 15) via POST /api/usage/budget.
+        let set_resp = client
+            .post(format!("{base}/api/usage/budget"))
+            .bearer_auth(&owner_tok)
+            .json(&json!({ "monthly_budget_usd": 10.0, "budget_reset_day": 15 }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(set_resp.status().as_u16(), 200);
+        let set_body: Value = set_resp.json().await.unwrap();
+        assert_eq!(set_body["ok"], true);
+        assert_eq!(set_body["api_usage"]["estimated"], true);
+        assert_eq!(set_body["api_usage"]["monthly_budget_usd"], 10.0);
+        assert_eq!(set_body["api_usage"]["budget_reset_day"], 15);
+        assert!(set_body["api_usage"]["month_cost_usd"].as_f64().unwrap() > 0.0);
+        assert!(set_body["api_usage"]["remaining_budget_usd"].as_f64().unwrap() < 10.0);
+
+        // 2. Both Owner and Member can read GET /api/state and GET /api/usage.
+        let member_state: Value = client
+            .get(format!("{base}/api/state"))
+            .bearer_auth(&member_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(member_state["api_usage"]["estimated"], true);
+        assert_eq!(member_state["api_usage"]["monthly_budget_usd"], 10.0);
+        assert_eq!(member_state["api_usage"]["budget_reset_day"], 15);
+        assert_eq!(member_state["api_usage"]["month"]["turns"], 4);
+
+        let member_usage = client
+            .get(format!("{base}/api/usage"))
+            .bearer_auth(&member_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(member_usage.status().as_u16(), 200);
+
+        // 3. Negative control: Member receives 403 on POST /api/usage/budget AND settings.patch budget keys.
+        let denied_budget = client
+            .post(format!("{base}/api/usage/budget"))
+            .bearer_auth(&member_tok)
+            .json(&json!({ "monthly_budget_usd": 50.0 }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied_budget.status().as_u16(), 403);
+
+        for forbidden_args in [
+            json!({ "monthly_budget_usd": 25.0 }),
+            json!({ "monthly_budget_clear": true }),
+            json!({ "budget_reset_day": 5 }),
+            json!({ "monthly\u{200B}_budget_usd": 99.0 }),
+        ] {
+            let denied_tool = client
+                .post(format!("{base}/api/tool"))
+                .bearer_auth(&member_tok)
+                .json(&json!({ "tool": "settings.patch", "args": forbidden_args }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                denied_tool.status().as_u16(),
+                403,
+                "member must be denied budget settings.patch: {forbidden_args}"
+            );
+        }
+        assert_eq!(rt.ctx.api_usage.budget_config(), (Some(10.0), 15));
+
+        // 4. Negative control: invalid budget values return 400.
+        for bad_payload in [
+            json!({ "monthly_budget_usd": -5.0 }),
+            json!({ "monthly_budget_usd": 0.0 }),
+            json!({ "budget_reset_day": 0 }),
+            json!({ "budget_reset_day": 29 }),
+        ] {
+            let bad = client
+                .post(format!("{base}/api/usage/budget"))
+                .bearer_auth(&owner_tok)
+                .json(&bad_payload)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(bad.status().as_u16(), 400, "expected 400 for {bad_payload}");
+        }
+
+        // 5. Negative control: FamilyVoice cannot modify monthly_budget_usd via settings.patch.
+        let voice_denied = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "settings.patch",
+                json!({ "monthly_budget_usd": 2.0 }),
+            )
+            .await;
+        assert!(!voice_denied.ok);
+
+        // 6. device.diagnostics exposes api_usage summary.
+        let diag = rt
+            .invoke(CallerPrincipal::MaintainerCli, "device.diagnostics", json!({}))
+            .await;
+        assert!(diag.ok);
+        assert_eq!(diag.output["api_usage"]["estimated"], true);
+        assert_eq!(diag.output["api_usage"]["monthly_budget_usd"], 10.0);
+        assert_eq!(diag.output["api_usage"]["month"]["input_tokens"], 100_000);
+
+        // 7. Owner can clear budget cleanly via settings.patch (null) or POST /api/usage/budget.
+        let clear_resp = client
+            .post(format!("{base}/api/tool"))
+            .bearer_auth(&owner_tok)
+            .json(&json!({
+                "tool": "settings.patch",
+                "args": { "monthly_budget_usd": null, "budget_reset_day": 1 }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(clear_resp.status().as_u16(), 200);
+        assert_eq!(rt.ctx.api_usage.budget_config(), (None, 1));
+        assert!(rt.ctx.api_usage.summary().remaining_budget_usd.is_none());
 
         handle.shutdown();
     }

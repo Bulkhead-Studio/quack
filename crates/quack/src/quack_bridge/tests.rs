@@ -3809,6 +3809,54 @@ mod voice_canvas_tests {
         assert!(responses.iter().any(|(id, _, _)| id == "c-media-stop"));
         assert!(responses.iter().any(|(id, _, p)| id == "c-home" && p["ok"] != json!(false)));
     }
+
+    #[test]
+    fn live_voice_usage_metadata_records_on_turn_trace_and_usage_ledger() {
+        let dir = TestDir::new("live-voice-usage-metadata");
+        let cfg = test_config(&dir.0);
+        let rt_cfg = QuackRuntimeConfig::new(dir.0.clone());
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+        let runtime = controller.runtime();
+        runtime.ctx.api_usage.set_budget(Some(10.0), Some(1)).unwrap();
+        let session = RecordingMockVoiceSession::new();
+        session.push(VoiceEvent::SessionReady);
+        session.push(VoiceEvent::InputTranscriptComplete(Some("What time is it?".into())));
+        session.push(VoiceEvent::OutputTranscript("It is 9:41 AM.".into()));
+        session.push(VoiceEvent::UsageMetadata(quack_agent::api_usage::TurnTokenUsage {
+            input_tokens: 1_200,
+            output_tokens: 450,
+            cached_tokens: 200,
+            audio_input_tokens: 500,
+            audio_output_tokens: 400,
+            text_input_tokens: 700,
+            text_output_tokens: 50,
+            image_output_tokens: 0,
+        }));
+        session.push(VoiceEvent::TurnComplete);
+
+        let outcome = controller
+            .run_direct_voice_turn(&session, "What time is it?", None)
+            .expect("direct voice turn should succeed");
+        assert!(!outcome.interrupted);
+
+        let traces = runtime.ctx.traces.recent(4);
+        let trace = traces.last().expect("recorded TurnTrace");
+        assert_eq!(trace.input_tokens, Some(1_200));
+        assert_eq!(trace.output_tokens, Some(450));
+        assert_eq!(trace.cached_tokens, Some(200));
+        assert_eq!(trace.audio_input_tokens, Some(500));
+        assert_eq!(trace.audio_output_tokens, Some(400));
+        assert!(trace.estimated_cost_usd.unwrap_or(0.0) > 0.0);
+
+        let summary = runtime.ctx.api_usage.summary();
+        assert!(summary.estimated);
+        assert_eq!(summary.month.turns, 1);
+        assert_eq!(summary.month.input_tokens, 1_200);
+        assert_eq!(summary.month.output_tokens, 450);
+        assert_eq!(summary.monthly_budget_usd, Some(10.0));
+        assert!(summary.format_on_device_line("en").contains("/ $10"));
+    }
 }
 
 #[cfg(test)]

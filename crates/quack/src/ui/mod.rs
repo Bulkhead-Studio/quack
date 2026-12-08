@@ -288,6 +288,10 @@ pub struct QuackSettingsView {
     pub ha_status: String,
     pub calendar_status: String,
     pub airplay_status: String,
+    pub api_usage_summary: String,
+    pub api_usage_has_budget: bool,
+    pub api_usage_budget_progress: f32,
+    pub api_usage_over_budget: bool,
     pub revision: i32,
     pub can_undo: bool,
 }
@@ -3362,6 +3366,13 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_quack_ha_status(self, v.ha_status.as_str().into());
                 $m::CompanionWindow::set_quack_calendar_status(self, v.calendar_status.as_str().into());
                 $m::CompanionWindow::set_quack_airplay_status(self, v.airplay_status.as_str().into());
+                $m::CompanionWindow::set_quack_api_usage_summary(self, v.api_usage_summary.as_str().into());
+                $m::CompanionWindow::set_quack_api_usage_has_budget(self, v.api_usage_has_budget);
+                $m::CompanionWindow::set_quack_api_usage_budget_progress(
+                    self,
+                    v.api_usage_budget_progress.clamp(0.0, 1.0),
+                );
+                $m::CompanionWindow::set_quack_api_usage_over_budget(self, v.api_usage_over_budget);
                 $m::CompanionWindow::set_quack_settings_revision(self, v.revision);
                 $m::CompanionWindow::set_quack_settings_can_undo(self, v.can_undo);
             }

@@ -1476,6 +1476,7 @@ impl QuackApplianceController {
 
             let mut turn_id = initial_turn_id;
             let mut timer = ActiveTurnTimer::start(turn_id, presentation_id);
+            let mut turn_usage = quack_agent::api_usage::TurnTokenUsage::default();
             timer.trace.spatial_epoch = Some(spatial_epoch);
             timer.trace.trigger = Some("live".to_string());
             timer.trace.language_hint = wake_language_hint.clone();
@@ -1486,6 +1487,22 @@ impl QuackApplianceController {
             let prompt_sha256 =
                 quack_agent::security::sha256_hex(system_instruction.as_bytes());
             let voice_model_id = model.clone();
+            let flush_turn_usage = |usage: &mut quack_agent::api_usage::TurnTokenUsage,
+                                    timer: &mut ActiveTurnTimer| {
+                if !usage.is_empty() {
+                    let taken = std::mem::take(usage);
+                    let cost = runtime.ctx.api_usage.record(quack_agent::api_usage::ApiUsageEvent::new(
+                        "gemini",
+                        &voice_model_id,
+                        quack_agent::api_usage::UsageModality::VoiceLive,
+                        taken.clone(),
+                        1,
+                        0,
+                    ));
+                    timer.record_token_usage(&taken, cost);
+                    ui_dirty.mark();
+                }
+            };
             let stamp_live_acoustics = |trace: &mut TurnTrace| {
                 let snr = f32::from_bits(mic_snr_db_bits_bg.load(Ordering::Acquire));
                 if snr.is_finite() {
@@ -3753,6 +3770,9 @@ impl QuackApplianceController {
                                 "Gemini Live GoAway received (time_left_ms={time_left_ms:?}); will rotate cleanly at next idle boundary"
                             );
                         }
+                        Ok(Some(VoiceEvent::UsageMetadata(usage))) => {
+                            turn_usage.add(&usage);
+                        }
                         Ok(Some(VoiceEvent::Interrupted)) => {
                             if !is_local_barge_in && local_barge_in_generation.take() == Some(provider_turn) {
                                 local_barge_in_suppress_output = false;
@@ -3849,6 +3869,7 @@ impl QuackApplianceController {
                                 st.abort();
                             }
 
+                            flush_turn_usage(&mut turn_usage, &mut timer);
                             runtime.ctx.traces.push(timer.finish("interrupted"));
                             let _ = runtime.ctx.traces.reset_spatial_turn_if_epoch(spatial_epoch);
                             turn_id = runtime.ctx.sessions.barge_in();
@@ -4133,6 +4154,7 @@ impl QuackApplianceController {
                             } else {
                                 "ok"
                             };
+                            flush_turn_usage(&mut turn_usage, &mut timer);
                             runtime.ctx.traces.push(timer.finish(turn_status));
                             timer = ActiveTurnTimer::start(
                                 turn_id,
@@ -4571,6 +4593,7 @@ impl QuackApplianceController {
             }
             timer.trace.dropped_pcm_frames = dropped;
             timer.trace.go_away = go_away_received;
+            flush_turn_usage(&mut turn_usage, &mut timer);
             if !closed_for_terminal_action {
                 runtime.ctx.traces.push(timer.finish(status));
             }
@@ -4663,6 +4686,7 @@ impl QuackApplianceController {
             let mut tool_calls = Vec::new();
             let mut seen_tool_calls = VoiceToolCallIds::default();
             let mut stale_events_dropped = 0usize;
+            let mut turn_usage = quack_agent::api_usage::TurnTokenUsage::default();
 
             loop {
                 let maybe_evt = session.next_event(DIRECT_VOICE_EVENT_TIMEOUT).await?;
@@ -4759,6 +4783,9 @@ impl QuackApplianceController {
                             "direct voice turn received GoAway (time_left_ms={time_left_ms:?})"
                         );
                     }
+                    VoiceEvent::UsageMetadata(usage) => {
+                        turn_usage.add(&usage);
+                    }
                     VoiceEvent::Interrupted => {
                         sessions.barge_in();
                         timer.mark_barge_in();
@@ -4801,6 +4828,19 @@ impl QuackApplianceController {
                 false,
                 false,
             );
+            if !turn_usage.is_empty() {
+                let cost = self.runtime.ctx.api_usage.record(
+                    quack_agent::api_usage::ApiUsageEvent::new(
+                        "gemini",
+                        &self.model,
+                        quack_agent::api_usage::UsageModality::VoiceLive,
+                        turn_usage.clone(),
+                        1,
+                        0,
+                    ),
+                );
+                timer.record_token_usage(&turn_usage, cost);
+            }
             self.runtime.ctx.traces.push(timer.finish(status));
 
             Ok(DirectVoiceTurnOutcome {

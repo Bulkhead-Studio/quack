@@ -15,6 +15,7 @@ struct AccountsSyncTab: View {
     let unit: SavedUnit
 
     @State private var editingAIProvider: AIProviderStatus?
+    @State private var showUsageBudgetSheet = false
     @State private var showHomeAssistantSheet = false
     @State private var showCalendarPicker = false
     @State private var showBackupSheet = false
@@ -88,6 +89,23 @@ struct AccountsSyncTab: View {
                     Task { await coordinator.disconnectAIProvider(unit: unit, providerId: provider.id) }
                 },
                 onCancel: { editingAIProvider = nil }
+            )
+            .environment(\.quackPalette, palette)
+        }
+        .sheet(isPresented: $showUsageBudgetSheet) {
+            ApiUsageBudgetSheet(
+                unitName: unit.friendlyName,
+                usage: state?.apiUsage ?? ApiUsageSnapshot(),
+                onSave: { budget, resetDay in
+                    let ok = await coordinator.updateApiUsageBudget(
+                        unit: unit,
+                        monthlyBudgetUsd: budget,
+                        budgetResetDay: resetDay
+                    )
+                    if ok { showUsageBudgetSheet = false }
+                    return ok
+                },
+                onDismiss: { showUsageBudgetSheet = false }
             )
             .environment(\.quackPalette, palette)
         }
@@ -218,7 +236,7 @@ struct AccountsSyncTab: View {
         }
     }
 
-    // MARK: - AI Provider (Google Gemini — Live Voice, Search & Images)
+    // MARK: - AI Provider & API Usage (Google Gemini — Live Voice, Search & Images)
 
     private var aiProvidersCard: some View {
         let gemini = (state?.auth.providers ?? []).first(where: { $0.id.lowercased() == "gemini" })
@@ -261,6 +279,82 @@ struct AccountsSyncTab: View {
                         }
                     }
                 }
+
+                if let usage = state?.apiUsage {
+                    Divider().overlay(palette.ruleTop.color)
+                    apiUsageStrip(usage)
+                }
+            }
+        }
+    }
+
+    private func apiUsageStrip(_ usage: ApiUsageSnapshot) -> some View {
+        let hasBudget = (usage.monthlyBudgetUsd ?? 0) > 0
+        let barColor: Color = usage.isOverBudget
+            ? QuackTokens.Semantic.danger.color
+            : (usage.clampedProgress >= 0.80 ? QuackTokens.Semantic.warn.color : palette.sky.color)
+        let stripShape = RoundedRectangle(cornerRadius: QuackTokens.Radii.track, style: .continuous)
+        let barShape = RoundedRectangle(cornerRadius: QuackTokens.Radii.thumb, style: .continuous)
+
+        let imagesPart = usage.month.imageGenerations > 0
+            ? " · \(usage.month.imageGenerations) img"
+            : ""
+        let resetPart = hasBudget ? " · Resets day \(usage.budgetResetDay)" : ""
+        let detailLine = "Today ~\(ApiUsageSnapshot.formatUSD(usage.todayCostUsd)) · \(usage.month.turns) turns\(imagesPart)\(resetPart)"
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text("API USAGE")
+                    .font(QuackFont.eyebrow())
+                    .tracking(0.8)
+                    .foregroundStyle(palette.idleInk.color)
+                QuackStampBadge(text: "Est.")
+                Spacer()
+                if isOwner {
+                    QuackActionButton(
+                        title: hasBudget ? "Cap" : "Set cap",
+                        tone: hasBudget ? .panel : .butter,
+                        compact: true
+                    ) {
+                        showUsageBudgetSheet = true
+                    }
+                }
+            }
+
+            Text(usage.conciseUsageLine(canSetCap: isOwner))
+                .font(QuackFont.tabular(13.5, bold: true))
+                .foregroundStyle(usage.isOverBudget ? QuackTokens.Semantic.danger.color : palette.inkWhite.color)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if hasBudget {
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        barShape
+                            .fill(palette.raisedBg.color)
+                            .frame(height: 6)
+                        barShape
+                            .fill(barColor)
+                            .frame(
+                                width: max(usage.clampedProgress > 0 ? 6 : 0, geo.size.width * usage.clampedProgress),
+                                height: 6
+                            )
+                    }
+                }
+                .frame(height: 6)
+            }
+
+            Text(detailLine)
+                .font(QuackFont.caption())
+                .foregroundStyle(palette.idleInk.color)
+                .lineLimit(1)
+        }
+        .padding(12)
+        .background(palette.trackBg.color, in: stripShape)
+        .overlay(stripShape.strokeBorder(palette.trackBorder.color, lineWidth: 1))
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if isOwner {
+                showUsageBudgetSheet = true
             }
         }
     }
@@ -1460,6 +1554,233 @@ private struct HomeAssistantConnectSheet: View {
                 }
             } message: {
                 Text("Smart Home controls turn off on this display immediately and on secure same-home Flock displays as they sync.")
+            }
+        }
+        .presentationDetents([.large])
+        .presentationCornerRadius(QuackTokens.Radii.screen)
+    }
+}
+
+// MARK: - Monthly AI Credit Cap Sheet (Owner Only)
+
+private struct ApiUsageBudgetSheet: View {
+    @Environment(\.quackPalette) private var palette
+
+    let unitName: String
+    let usage: ApiUsageSnapshot
+    let onSave: (Double?, Int) async -> Bool
+    let onDismiss: () -> Void
+
+    @State private var budgetText: String
+    @State private var resetDay: Int
+    @State private var isSaving = false
+    @State private var validationError: String?
+
+    private let quickPresets: [Double] = [5, 10, 25, 50]
+
+    init(
+        unitName: String,
+        usage: ApiUsageSnapshot,
+        onSave: @escaping (Double?, Int) async -> Bool,
+        onDismiss: @escaping () -> Void
+    ) {
+        self.unitName = unitName
+        self.usage = usage
+        self.onSave = onSave
+        self.onDismiss = onDismiss
+        if let cap = usage.monthlyBudgetUsd, cap > 0 {
+            let formatted = abs(cap - cap.rounded()) < 0.005
+                ? String(format: "%.0f", cap.rounded())
+                : String(format: "%.2f", cap)
+            _budgetText = State(initialValue: formatted)
+        } else {
+            _budgetText = State(initialValue: "10")
+        }
+        _resetDay = State(initialValue: max(1, min(28, usage.budgetResetDay)))
+    }
+
+    private var parsedBudget: Double? {
+        let cleaned = budgetText
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "$", with: "")
+            .replacingOccurrences(of: ",", with: ".")
+        guard !cleaned.isEmpty, let value = Double(cleaned), value.isFinite, value > 0, value <= 100_000 else {
+            return nil
+        }
+        return (value * 100).rounded() / 100
+    }
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                palette.screenBg.color.ignoresSafeArea()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        QuackBentoCard(role: .panel) {
+                            VStack(alignment: .leading, spacing: 12) {
+                                HStack {
+                                    QuackSectionEyebrow(title: "Monthly Credit Cap (USD)")
+                                    Spacer()
+                                    QuackStampBadge(text: "Estimated")
+                                }
+
+                                Text("Track estimated spend on \(unitName) against your monthly credit allowance (e.g. $10 Google Developer Program credit).")
+                                    .font(QuackFont.caption())
+                                    .foregroundStyle(palette.idleInk.color)
+
+                                HStack(spacing: 6) {
+                                    ForEach(quickPresets, id: \.self) { amount in
+                                        let isPicked = parsedBudget.map { abs($0 - amount) < 0.01 } ?? false
+                                        let keyShape = RoundedRectangle(cornerRadius: QuackTokens.Radii.key, style: .continuous)
+                                        Button {
+                                            budgetText = String(format: "%.0f", amount)
+                                            validationError = nil
+                                        } label: {
+                                            Text(ApiUsageSnapshot.formatCompactCap(amount))
+                                                .font(QuackFont.tabular(14, bold: true))
+                                                .foregroundStyle(isPicked ? palette.butterInk.color : palette.inkWhite.color)
+                                                .frame(maxWidth: .infinity)
+                                                .frame(minHeight: 40)
+                                                .background(
+                                                    isPicked ? palette.butter.color : palette.trackBg.color,
+                                                    in: keyShape
+                                                )
+                                                .overlay(
+                                                    keyShape.strokeBorder(
+                                                        isPicked ? .clear : palette.trackBorder.color,
+                                                        lineWidth: 1
+                                                    )
+                                                )
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+
+                                HStack(spacing: 8) {
+                                    Text("$")
+                                        .font(QuackFont.tabular(18, bold: true))
+                                        .foregroundStyle(palette.idleInk.color)
+                                    TextField("10.00", text: $budgetText)
+                                        .keyboardType(.decimalPad)
+                                        .font(QuackFont.tabular(17, bold: true))
+                                        .onChange(of: budgetText) { _, _ in
+                                            validationError = nil
+                                        }
+                                }
+                                .padding(12)
+                                .background(
+                                    palette.trackBg.color,
+                                    in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous)
+                                        .strokeBorder(palette.trackBorder.color, lineWidth: 1)
+                                )
+
+                                if let validationError {
+                                    Text(validationError)
+                                        .font(QuackFont.caption())
+                                        .foregroundStyle(QuackTokens.Semantic.danger.color)
+                                }
+
+                                Divider().overlay(palette.ruleTop.color)
+
+                                Stepper(value: $resetDay, in: 1...28) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("Cycle resets on day \(resetDay)")
+                                            .font(QuackFont.body())
+                                        Text("Window: \(usage.billingCycleStart) → \(usage.billingCycleEnd)")
+                                            .font(QuackFont.caption())
+                                            .foregroundStyle(palette.idleInk.color)
+                                    }
+                                }
+                                .tint(palette.butter.color)
+                            }
+                        }
+
+                        if !usage.models.isEmpty {
+                            QuackBentoCard(role: .panelAlt) {
+                                VStack(alignment: .leading, spacing: 10) {
+                                    HStack {
+                                        QuackSectionEyebrow(title: "This Month by Model")
+                                        Spacer()
+                                        Text(ApiUsageSnapshot.formatUSD(usage.monthCostUsd))
+                                            .font(QuackFont.tabular(13, bold: true))
+                                            .foregroundStyle(palette.sky.color)
+                                    }
+
+                                    ForEach(Array(usage.models.enumerated()), id: \.element.id) { idx, item in
+                                        if idx > 0 { Divider().overlay(palette.ruleTop.color) }
+                                        HStack(spacing: 10) {
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(item.model)
+                                                    .font(QuackFont.tabular(13, bold: true))
+                                                    .lineLimit(1)
+                                                let tokenTotal = item.inputTokens &+ item.outputTokens
+                                                let counts = item.imageGenerations > 0
+                                                    ? "\(item.imageGenerations) image\(item.imageGenerations == 1 ? "" : "s") · \(ApiUsageSnapshot.formatCompactTokens(tokenTotal)) tok"
+                                                    : "\(item.turns) turn\(item.turns == 1 ? "" : "s") · \(ApiUsageSnapshot.formatCompactTokens(tokenTotal)) tok"
+                                                Text("\(item.provider.capitalized) · \(counts)")
+                                                    .font(QuackFont.caption())
+                                                    .foregroundStyle(palette.idleInk.color)
+                                            }
+                                            Spacer()
+                                            Text("~\(ApiUsageSnapshot.formatUSD(item.estimatedCostUsd))")
+                                                .font(QuackFont.tabular(13, bold: true))
+                                                .foregroundStyle(palette.inkWhite.color)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Text(usage.pricingNote ?? "Local estimate from model token/image counts. Google AI Studio API keys do not expose a live credit balance endpoint.")
+                            .font(QuackFont.caption())
+                            .foregroundStyle(palette.idleInk.color)
+
+                        QuackActionButton(
+                            title: isSaving ? "Saving…" : "Save Credit Cap",
+                            systemImage: "checkmark",
+                            tone: .butter,
+                            fullWidth: true,
+                            isLoading: isSaving,
+                            isDisabled: isSaving
+                        ) {
+                            guard let valid = parsedBudget else {
+                                validationError = "Enter a valid USD amount greater than $0."
+                                return
+                            }
+                            isSaving = true
+                            Task {
+                                _ = await onSave(valid, resetDay)
+                                isSaving = false
+                            }
+                        }
+
+                        if usage.monthlyBudgetUsd != nil {
+                            QuackActionButton(
+                                title: "Clear Monthly Cap",
+                                tone: .panel,
+                                fullWidth: true,
+                                isDisabled: isSaving
+                            ) {
+                                isSaving = true
+                                Task {
+                                    _ = await onSave(nil, resetDay)
+                                    isSaving = false
+                                }
+                            }
+                        }
+                    }
+                    .padding(18)
+                }
+            }
+            .navigationTitle("API Credit Cap")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel", action: onDismiss)
+                }
             }
         }
         .presentationDetents([.large])

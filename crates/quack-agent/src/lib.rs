@@ -8,6 +8,7 @@
 //! `adk-plugin`) with zero WebRTC/LiveKit/Opus bloat.
 
 pub mod ambient;
+pub mod api_usage;
 pub mod asr_filter;
 pub mod backup;
 pub mod calendar_ical;
@@ -60,6 +61,12 @@ pub mod youtube_policy;
 pub use ambient::{
     AmbientController, AmbientPlaybackBackend, AmbientPreset, AmbientSessionState, SleepTarget,
     SleepTimerAction, match_ambient_preset, night_fallback_preset,
+};
+pub use api_usage::{
+    API_USAGE_FILE, ApiUsageEvent, ApiUsageStore, ApiUsageSummary, DEFAULT_BUDGET_RESET_DAY,
+    MODEL_PRICING, ModelPricing, ModelUsageStats, PRICING_ESTIMATE_NOTE, TurnTokenUsage,
+    UsageModality, UsageTotalsSummary, billing_cycle_bounds, estimate_event_cost_usd,
+    lookup_model_pricing, validate_budget_reset_day, validate_monthly_budget_usd,
 };
 pub use asr_filter::{AsrFilterOutcome, classify_input_transcript, sanitize_input_transcript};
 pub use backup::{

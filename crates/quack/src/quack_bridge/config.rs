@@ -205,13 +205,19 @@ fn sanitize_env_api_key(raw: &str) -> Option<String> {
 pub(super) fn build_visual_provider(
     state_dir: &Path,
     decisions: Option<Arc<quack_agent::decisions::DecisionSelector>>,
+    api_usage: Option<Arc<quack_agent::ApiUsageStore>>,
 ) -> Result<ChainedVisualProvider, String> {
-    Ok(ChainedVisualProvider::from_state_dir(state_dir)?.with_decisions(decisions))
+    Ok(
+        ChainedVisualProvider::from_state_dir_with_usage(state_dir, api_usage)?
+            .with_decisions(decisions),
+    )
 }
 
 pub(super) fn build_runtime_config(cfg: &Config, characters_dir: &Path) -> Result<QuackRuntimeConfig, String> {
     let data_dir = cfg.state_dir();
+    let api_usage = Arc::new(quack_agent::ApiUsageStore::open(&data_dir)?);
     let mut rt_cfg = QuackRuntimeConfig::new(data_dir.clone());
+    rt_cfg.api_usage = Some(Arc::clone(&api_usage));
     rt_cfg.characters_dir = Some(characters_dir.to_path_buf());
     rt_cfg.locale = cfg.quack.locale.to_agent_locale();
     rt_cfg.packs_dir = Some(resolve_packs_dir(cfg));
@@ -236,6 +242,7 @@ pub(super) fn build_runtime_config(cfg: &Config, characters_dir: &Path) -> Resul
     rt_cfg.visual_provider = Some(Arc::new(build_visual_provider(
         &data_dir,
         decisions.clone(),
+        Some(Arc::clone(&api_usage)),
     )?));
     rt_cfg.audio_provider = Some(Arc::new(
         ChainedAudioProvider::from_state_dir(&data_dir)?.with_decisions(decisions.clone()),
@@ -370,7 +377,7 @@ mod tests {
             std::fs::set_permissions(&auth_path, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
 
-        let chain = build_visual_provider(dir.path(), None).unwrap();
+        let chain = build_visual_provider(dir.path(), None, None).unwrap();
         let names = chain.provider_names();
         assert!(names.contains(&"wikimedia"));
         assert!(names.contains(&"inaturalist"));

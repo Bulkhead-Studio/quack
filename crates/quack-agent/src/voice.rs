@@ -253,6 +253,7 @@ pub enum VoiceEvent {
     GoAway {
         time_left_ms: Option<u64>,
     },
+    UsageMetadata(crate::api_usage::TurnTokenUsage),
     Interrupted,
     TurnComplete,
     ResumeToken(String),
@@ -1257,6 +1258,11 @@ impl TungsteniteGeminiLiveSession {
                 .or_else(|| ga.get("time_left"))
                 .and_then(parse_go_away_time_left_ms);
             events.push(VoiceEvent::GoAway { time_left_ms });
+        }
+        if let Some(meta) = v.get("usageMetadata").or_else(|| v.get("usage_metadata"))
+            && let Some(usage) = crate::api_usage::TurnTokenUsage::from_gemini_usage_metadata(meta)
+        {
+            events.push(VoiceEvent::UsageMetadata(usage));
         }
         Ok((events, stripped_meta_asr_only))
     }
@@ -2489,6 +2495,40 @@ mod tests {
             go_away_missing.as_slice(),
             [VoiceEvent::GoAway { time_left_ms: None }]
         ));
+    }
+
+    #[test]
+    fn parse_frame_extracts_usage_metadata_event_with_modalities() {
+        let frame = r#"{
+            "serverContent": { "turnComplete": true },
+            "usageMetadata": {
+                "promptTokenCount": 900,
+                "responseTokenCount": 320,
+                "cachedContentTokenCount": 100,
+                "promptTokensDetails": [
+                    { "modality": "TEXT", "tokenCount": 500 },
+                    { "modality": "AUDIO", "tokenCount": 400 }
+                ],
+                "responseTokensDetails": [
+                    { "modality": "AUDIO", "tokenCount": 300 },
+                    { "modality": "TEXT", "tokenCount": 20 }
+                ]
+            }
+        }"#;
+        let events = TungsteniteGeminiLiveSession::parse_frame(frame).unwrap();
+        assert!(events.iter().any(|e| matches!(e, VoiceEvent::TurnComplete)));
+        let usage = events
+            .iter()
+            .find_map(|e| match e {
+                VoiceEvent::UsageMetadata(u) => Some(u),
+                _ => None,
+            })
+            .expect("expected VoiceEvent::UsageMetadata");
+        assert_eq!(usage.input_tokens, 900);
+        assert_eq!(usage.output_tokens, 320);
+        assert_eq!(usage.cached_tokens, 100);
+        assert_eq!(usage.audio_input_tokens, 400);
+        assert_eq!(usage.audio_output_tokens, 300);
     }
 
     #[test]

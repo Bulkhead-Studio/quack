@@ -3872,6 +3872,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "image",
+ "log",
  "reqwest",
  "ring",
  "rusqlite",

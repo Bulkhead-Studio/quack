@@ -264,6 +264,52 @@ public enum DemoFlockData {
                 AIProviderStatus(id: "anthropic", label: "Anthropic", configured: false),
                 AIProviderStatus(id: "openrouter", label: "OpenRouter", configured: false)
             ]),
+            apiUsage: isLiving
+                ? ApiUsageSnapshot(
+                    estimated: true,
+                    pricingNote: "Local estimate from model token/image counts.",
+                    todayKey: "2026-12-08",
+                    billingCycleStart: "2026-12-01",
+                    billingCycleEnd: "2026-12-31",
+                    monthlyBudgetUsd: nil,
+                    budgetResetDay: 1,
+                    todayCostUsd: 0.09,
+                    monthCostUsd: 1.15,
+                    allTimeCostUsd: 3.42,
+                    remainingBudgetUsd: nil,
+                    budgetUsedRatio: nil,
+                    today: ApiUsageTotals(inputTokens: 18_400, outputTokens: 5_200, cachedTokens: 4_100, audioInputTokens: 11_000, audioOutputTokens: 4_200, turns: 6, imageGenerations: 0, estimatedCostUsd: 0.09),
+                    month: ApiUsageTotals(inputTokens: 215_000, outputTokens: 64_000, cachedTokens: 42_000, audioInputTokens: 132_000, audioOutputTokens: 51_000, turns: 28, imageGenerations: 2, estimatedCostUsd: 1.15),
+                    allTime: ApiUsageTotals(inputTokens: 610_000, outputTokens: 192_000, cachedTokens: 120_000, audioInputTokens: 380_000, audioOutputTokens: 152_000, turns: 84, imageGenerations: 6, estimatedCostUsd: 3.42),
+                    models: [
+                        ApiUsageModelBreakdown(provider: "gemini", model: "gemini-4-live", inputTokens: 190_000, outputTokens: 58_000, cachedTokens: 40_000, audioInputTokens: 132_000, audioOutputTokens: 51_000, turns: 24, imageGenerations: 0, estimatedCostUsd: 1.07),
+                        ApiUsageModelBreakdown(provider: "gemini", model: "gemini-nano-banana-2.1", inputTokens: 25_000, outputTokens: 6_000, cachedTokens: 2_000, turns: 4, imageGenerations: 2, estimatedCostUsd: 0.08)
+                    ],
+                    updatedAtUnix: 1796550000
+                )
+                : ApiUsageSnapshot(
+                    estimated: true,
+                    pricingNote: "Local estimate from model token/image counts.",
+                    todayKey: "2026-12-08",
+                    billingCycleStart: "2026-12-01",
+                    billingCycleEnd: "2026-12-31",
+                    monthlyBudgetUsd: 10.0,
+                    budgetResetDay: 1,
+                    todayCostUsd: 0.18,
+                    monthCostUsd: 2.40,
+                    allTimeCostUsd: 8.95,
+                    remainingBudgetUsd: 7.60,
+                    budgetUsedRatio: 0.24,
+                    today: ApiUsageTotals(inputTokens: 34_200, outputTokens: 11_400, cachedTokens: 8_200, audioInputTokens: 21_500, audioOutputTokens: 9_100, turns: 8, imageGenerations: 1, estimatedCostUsd: 0.18),
+                    month: ApiUsageTotals(inputTokens: 462_000, outputTokens: 148_000, cachedTokens: 112_000, audioInputTokens: 295_000, audioOutputTokens: 116_000, turns: 42, imageGenerations: 5, estimatedCostUsd: 2.40),
+                    allTime: ApiUsageTotals(inputTokens: 1_640_000, outputTokens: 530_000, cachedTokens: 390_000, audioInputTokens: 1_040_000, audioOutputTokens: 415_000, turns: 158, imageGenerations: 18, estimatedCostUsd: 8.95),
+                    models: [
+                        ApiUsageModelBreakdown(provider: "gemini", model: "gemini-4-live", inputTokens: 412_000, outputTokens: 132_000, cachedTokens: 102_000, audioInputTokens: 295_000, audioOutputTokens: 116_000, turns: 34, imageGenerations: 0, estimatedCostUsd: 2.11),
+                        ApiUsageModelBreakdown(provider: "gemini", model: "gemini-nano-banana-2.1", inputTokens: 14_000, outputTokens: 6_450, cachedTokens: 0, turns: 0, imageGenerations: 5, estimatedCostUsd: 0.19),
+                        ApiUsageModelBreakdown(provider: "gemini", model: "gemini-3.8-flash", inputTokens: 36_000, outputTokens: 9_550, cachedTokens: 10_000, turns: 8, imageGenerations: 0, estimatedCostUsd: 0.10)
+                    ],
+                    updatedAtUnix: 1796550000
+                ),
             homeAssistant: HomeAssistantStatusSnapshot(
                 configured: true,
                 linked: true,
@@ -580,6 +626,27 @@ public actor DemoQuackAPIClient: QuackAPIClientProtocol {
         state.auth = AIAuthStatusSnapshot(providers: updated)
         statesByHost[key] = state
         return state.auth
+    }
+    public func updateApiUsageBudget(baseURL: URL, bearerToken: String, monthlyBudgetUsd: Double?, budgetResetDay: Int?) async throws -> ApiUsageSnapshot {
+        let key = hostKey(baseURL)
+        var state = statesByHost[key] ?? DemoFlockData.makeState(for: DemoFlockData.kitchenUnitId)
+        var usage = state.apiUsage ?? ApiUsageSnapshot()
+        usage.monthlyBudgetUsd = monthlyBudgetUsd
+        if let resetDay = budgetResetDay {
+            usage.budgetResetDay = max(1, min(28, resetDay))
+        }
+        if let cap = monthlyBudgetUsd, cap > 0 {
+            usage.remainingBudgetUsd = max(cap - usage.monthCostUsd, 0)
+            usage.budgetUsedRatio = usage.monthCostUsd / cap
+        } else {
+            usage.remainingBudgetUsd = nil
+            usage.budgetUsedRatio = nil
+        }
+        state.apiUsage = usage
+        state.settings.settings.monthlyBudgetUsd = monthlyBudgetUsd
+        state.settings.settings.budgetResetDay = usage.budgetResetDay
+        statesByHost[key] = state
+        return usage
     }
     public func startOAuth(baseURL: URL, bearerToken: String, provider: String, redirectURI: String) async throws -> OAuthStartResponse {
         OAuthStartResponse(provider: provider, authorizeUrl: "https://quack.example/oauth", state: "demo-state", expiresAt: UInt64(Date().addingTimeInterval(300).timeIntervalSince1970))

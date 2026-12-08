@@ -133,6 +133,7 @@ pub struct RuntimeContext {
     pub sessions: Arc<SessionManager>,
     pub traces: Arc<TraceStore>,
     pub wake_telemetry: Arc<crate::trace::WakeTelemetryStore>,
+    pub api_usage: Arc<crate::api_usage::ApiUsageStore>,
     pub memory: Arc<HouseholdMemory>,
     pub voice_memory: Arc<crate::voice_memory::VoiceMemory>,
     pub prompts: Arc<PromptAssembler>,
@@ -1272,6 +1273,7 @@ pub struct QuackRuntimeConfig {
     pub weather: WeatherConfig,
     pub web_search: WebSearchConfig,
     pub web_search_provider: Option<Arc<dyn WebSearchProvider>>,
+    pub api_usage: Option<Arc<crate::api_usage::ApiUsageStore>>,
     pub(crate) voice_memory_helper: Option<PathBuf>,
 }
 
@@ -1309,6 +1311,7 @@ impl QuackRuntimeConfig {
             weather: WeatherConfig::default(),
             web_search: WebSearchConfig::default(),
             web_search_provider: None,
+            api_usage: None,
             voice_memory_helper: None,
         }
     }
@@ -1548,6 +1551,35 @@ impl QuackRuntime {
             cfg.data_dir.join(crate::trace::WAKE_TELEMETRY_FILE),
             crate::trace::DEFAULT_PERSISTED_TRACE_CAPACITY,
         ));
+        let api_usage = match cfg.api_usage {
+            Some(store) => store,
+            None => Arc::new(crate::api_usage::ApiUsageStore::open(&cfg.data_dir)?),
+        };
+        // Keep persisted settings and api_usage.json budget config in sync on boot.
+        {
+            let cur_settings = settings.get();
+            let (ledger_budget, ledger_reset_day) = api_usage.budget_config();
+            if cur_settings.monthly_budget_usd.is_some()
+                || cur_settings.budget_reset_day != crate::api_usage::DEFAULT_BUDGET_RESET_DAY
+            {
+                if cur_settings.monthly_budget_usd != ledger_budget
+                    || cur_settings.budget_reset_day != ledger_reset_day
+                {
+                    let _ = api_usage.set_budget(
+                        cur_settings.monthly_budget_usd,
+                        Some(cur_settings.budget_reset_day),
+                    );
+                }
+            } else if ledger_budget.is_some()
+                || ledger_reset_day != crate::api_usage::DEFAULT_BUDGET_RESET_DAY
+            {
+                let _ = settings.patch(SettingsPatch {
+                    monthly_budget_usd: ledger_budget,
+                    budget_reset_day: Some(ledger_reset_day),
+                    ..Default::default()
+                });
+            }
+        }
         let memory = Arc::new(
             HouseholdMemory::open(&cfg.data_dir.join("memory.db"))
                 .map_err(|e| format!("open memory.db: {e}"))?,
@@ -1570,7 +1602,8 @@ impl QuackRuntime {
             .unwrap_or_else(|| Arc::new(FixtureAudioProvider::default()));
         let system2 = Arc::new(
             System2Router::from_config_with_state_dir(&cfg.system2_config, Some(&cfg.data_dir))
-                .unwrap_or_else(|_| System2Router::with_providers(Vec::new(), 2, 25)),
+                .unwrap_or_else(|_| System2Router::with_providers(Vec::new(), 2, 25))
+                .with_api_usage(Arc::clone(&api_usage)),
         );
         let sounds_pipeline = Arc::new(
             SoundsPipeline::new(
@@ -1679,9 +1712,10 @@ impl QuackRuntime {
         let weather = Arc::new(WeatherService::new(cfg.weather));
         let web_search_provider: Arc<dyn WebSearchProvider> = match cfg.web_search_provider {
             Some(provider) => provider,
-            None if cfg.web_search.enabled => {
-                Arc::new(GeminiGroundedSearchProvider::new(cfg.web_search, &cfg.data_dir)?)
-            }
+            None if cfg.web_search.enabled => Arc::new(
+                GeminiGroundedSearchProvider::new(cfg.web_search, &cfg.data_dir)?
+                    .with_api_usage(Arc::clone(&api_usage)),
+            ),
             None => Arc::new(UnconfiguredWebSearchProvider),
         };
         let web_search = Arc::new(WebSearchService::new(web_search_provider));
@@ -1777,6 +1811,7 @@ impl QuackRuntime {
             sessions,
             traces,
             wake_telemetry,
+            api_usage,
             memory,
             prompts,
             locale: std::sync::RwLock::new(effective_locale),
@@ -3442,6 +3477,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     Ok(json!({
                         "diagnostics": diag,
                         "session": c.sessions.status(),
+                        "api_usage": c.api_usage.summary(),
                     }))
                 }
             },
@@ -3606,6 +3642,33 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         locale_patch = Some(loc.normalized());
                     }
                     let locale_dirty = locale_patch.is_some();
+                    let mut monthly_budget_usd = None;
+                    let mut monthly_budget_clear = args
+                        .get("monthly_budget_clear")
+                        .and_then(Value::as_bool);
+                    if let Some(raw_budget) = args.get("monthly_budget_usd") {
+                        if raw_budget.is_null() {
+                            monthly_budget_clear = Some(true);
+                        } else if let Some(val) = raw_budget.as_f64() {
+                            monthly_budget_usd = Some(val);
+                        } else {
+                            return Err(tool_err(
+                                "monthly_budget_usd must be a positive number or null",
+                            ));
+                        }
+                    }
+                    let budget_reset_day = match args.get("budget_reset_day") {
+                        None | Some(Value::Null) => None,
+                        Some(v) => {
+                            let raw = v.as_u64().ok_or_else(|| {
+                                tool_err("budget_reset_day must be an integer within 1..=28")
+                            })?;
+                            let day = u8::try_from(raw).map_err(|_| {
+                                tool_err("budget_reset_day must be an integer within 1..=28")
+                            })?;
+                            Some(day)
+                        }
+                    };
                     let patch = SettingsPatch {
                         expected_revision: args.get("expected_revision").and_then(Value::as_u64),
                         volume: args
@@ -3781,7 +3844,13 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         weather_location_clear: args
                             .get("weather_location_clear")
                             .and_then(Value::as_bool),
+                        monthly_budget_usd,
+                        monthly_budget_clear,
+                        budget_reset_day,
                     };
+                    let budget_dirty = patch.monthly_budget_clear == Some(true)
+                        || patch.monthly_budget_usd.is_some()
+                        || patch.budget_reset_day.is_some();
                     let weather_location_dirty = patch.weather_location_clear == Some(true)
                         || patch.weather_location_name.is_some()
                         || patch.weather_latitude.is_some()
@@ -3838,6 +3907,11 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     if locale_dirty {
                         c.set_locale(updated.locale.clone());
                     }
+                    if budget_dirty {
+                        c.api_usage
+                            .set_budget(updated.monthly_budget_usd, Some(updated.budget_reset_day))
+                            .map_err(tool_err)?;
+                    }
                     Ok(json!({
                         "settings": settings_output(&updated, maintainer),
                         "undo_depth": c.settings.undo_depth(),
@@ -3860,6 +3934,9 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     "palette": { "type": "string", "enum": ["citrus", "alabaster", "lagoon"], "description": "Quack OS v3 color palette alias for accent." },
                     "launcher": { "type": "string", "enum": ["carousel", "watch", "grid"] },
                     "muted": { "type": "boolean", "description": "Software mute state." },
+                    "monthly_budget_usd": { "type": "number", "description": "Optional monthly API credit budget cap in USD (use monthly_budget_clear=true to clear)." },
+                    "monthly_budget_clear": { "type": "boolean", "description": "Clear the configured monthly API credit budget cap." },
+                    "budget_reset_day": { "type": "integer", "minimum": 1, "maximum": 28, "description": "Day of month (1..=28) when the monthly API usage cycle resets." },
                     "clock_scale": { "type": "number", "description": "Clock scale factor 0.75..1.5." },
                     "wake_word": { "type": "string", "description": "Legacy single wake word model ID or path (empty resets to default)." },
                     "active_wake_words": { "type": "array", "items": { "type": "string" }, "description": "Up to 4 simultaneously active wake word IDs." },
@@ -4001,6 +4078,9 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 async move {
                     let maintainer = CallerPrincipal::from_user_id(tctx.user_id()).is_maintainer();
                     let restored = c.settings.undo_with_maintenance_access(maintainer).map_err(tool_err)?;
+                    let _ = c
+                        .api_usage
+                        .set_budget(restored.monthly_budget_usd, Some(restored.budget_reset_day));
                     // Sync active character RAM state with restored settings.
                     if maintainer && restored.character_visible {
                         let _ = c.characters.activate(&restored.active_character_id, true);

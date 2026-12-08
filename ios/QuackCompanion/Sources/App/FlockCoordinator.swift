@@ -984,6 +984,38 @@ final class FlockCoordinator {
         }
     }
 
+    func updateApiUsageBudget(
+        unit: SavedUnit,
+        monthlyBudgetUsd: Double?,
+        budgetResetDay: Int
+    ) async -> Bool {
+        guard let ctx = connectionContext(for: unit) else { return false }
+        do {
+            let updated = try await apiClient.updateApiUsageBudget(
+                baseURL: ctx.baseURL,
+                bearerToken: ctx.token,
+                monthlyBudgetUsd: monthlyBudgetUsd,
+                budgetResetDay: budgetResetDay
+            )
+            if var state = statesByUnitId[unit.id] {
+                state.apiUsage = updated
+                state.settings.settings.monthlyBudgetUsd = updated.monthlyBudgetUsd
+                state.settings.settings.budgetResetDay = updated.budgetResetDay
+                statesByUnitId[unit.id] = state
+            }
+            if let cap = monthlyBudgetUsd {
+                statusNotice = "Monthly AI credit cap set to \(ApiUsageSnapshot.formatCompactCap(cap)) on \(unit.friendlyName)."
+            } else {
+                statusNotice = "Monthly AI credit cap cleared on \(unit.friendlyName)."
+            }
+            await refreshUnit(unit, includeSecondary: false)
+            return true
+        } catch {
+            handleError(error, for: unit.id)
+            return false
+        }
+    }
+
     func runNativeOAuth(unit: SavedUnit, providerId: String) async {
         if isDemoMode {
             _ = await saveAIProviderKey(unit: unit, providerId: providerId, apiKey: "demo-oauth")

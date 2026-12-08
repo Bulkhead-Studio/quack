@@ -49,6 +49,7 @@ private actor FakePairingAPI: QuackAPIClientProtocol {
     func updatePhotoFocalPoints(baseURL: URL, bearerToken: String, albumSlug: String, updates: [PhotoFocalUpdateItem]) async throws -> PhotoFocalBackfillResponse { PhotoFocalBackfillResponse() }
     func saveAIProviderKey(baseURL: URL, bearerToken: String, provider: String, apiKey: String) async throws -> AIAuthStatusSnapshot { AIAuthStatusSnapshot() }
     func disconnectAIProvider(baseURL: URL, bearerToken: String, provider: String) async throws -> AIAuthStatusSnapshot { AIAuthStatusSnapshot() }
+    func updateApiUsageBudget(baseURL: URL, bearerToken: String, monthlyBudgetUsd: Double?, budgetResetDay: Int?) async throws -> ApiUsageSnapshot { ApiUsageSnapshot(monthlyBudgetUsd: monthlyBudgetUsd, budgetResetDay: budgetResetDay ?? 1) }
     func startOAuth(baseURL: URL, bearerToken: String, provider: String, redirectURI: String) async throws -> OAuthStartResponse { OAuthStartResponse(provider: provider, authorizeUrl: "https://quack.example", state: "s", expiresAt: 0) }
     func exchangeOAuth(baseURL: URL, bearerToken: String, provider: String, state: String, code: String) async throws {}
     func updateVoiceMemory(baseURL: URL, bearerToken: String, action: String, requestId: String?) async throws -> VoiceMemoryStatus { VoiceMemoryStatus() }

@@ -144,6 +144,15 @@ impl QuackApplianceController {
             screen.set_wake_enroll(&WakeEnrollView::default());
         }
         let orientation_snap = ctx.orientation_snapshot();
+        let ui_lang_norm = quack_agent::state::normalize_lang_tag(&ctx.locale().ui_language);
+        let usage_snap = ctx.api_usage.summary();
+        let api_usage_summary = usage_snap.format_on_device_line(&ui_lang_norm);
+        let api_usage_has_budget = usage_snap.monthly_budget_usd.is_some();
+        let api_usage_budget_progress = usage_snap
+            .budget_used_ratio
+            .map(|r| r.clamp(0.0, 1.0) as f32)
+            .unwrap_or(0.0);
+        let api_usage_over_budget = usage_snap.is_over_budget();
         screen.set_quack_settings(&QuackSettingsView {
             clock_face: ui_clock_face.to_string(),
             apps_layout: ui_launcher.to_string(),
@@ -164,6 +173,10 @@ impl QuackApplianceController {
             ha_status: ha_status.to_string(),
             calendar_status: cal_status.to_string(),
             airplay_status: airplay_status.to_string(),
+            api_usage_summary,
+            api_usage_has_budget,
+            api_usage_budget_progress,
+            api_usage_over_budget,
             revision: settings.revision as i32,
             can_undo: undo_depth > 0,
         });

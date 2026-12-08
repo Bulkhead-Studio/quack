@@ -267,6 +267,7 @@ pub struct HttpVisualProvider {
     max_bytes: usize,
     cancel_flag: Option<Arc<AtomicBool>>,
     retry_delays: Vec<Duration>,
+    api_usage: Option<Arc<crate::api_usage::ApiUsageStore>>,
 }
 
 impl HttpVisualProvider {
@@ -286,7 +287,13 @@ impl HttpVisualProvider {
                 .min(MAX_VISUAL_BODY_BYTES),
             cancel_flag,
             retry_delays: DEFAULT_GEMINI_RETRY_DELAYS.to_vec(),
+            api_usage: None,
         })
+    }
+
+    pub fn with_api_usage(mut self, api_usage: Option<Arc<crate::api_usage::ApiUsageStore>>) -> Self {
+        self.api_usage = api_usage;
+        self
     }
 
     #[cfg(test)]
@@ -753,6 +760,10 @@ impl HttpVisualProvider {
                 };
                 let v: Value = serde_json::from_slice(&body)
                     .map_err(|e| format!("OpenAI Images JSON decode: {e}"))?;
+                let openai_usage = v
+                    .get("usage")
+                    .and_then(crate::api_usage::TurnTokenUsage::from_openai_usage)
+                    .unwrap_or_default();
                 let raw_bytes = extract_image_bytes_from_json(
                     &self.client,
                     &v,
@@ -761,6 +772,16 @@ impl HttpVisualProvider {
                 )
                 .await?;
                 let bytes = normalize_generated_landscape_16_10(&raw_bytes)?;
+                if let Some(ref store) = self.api_usage {
+                    store.record(crate::api_usage::ApiUsageEvent::new(
+                        "openai",
+                        model,
+                        crate::api_usage::UsageModality::ImageGen,
+                        openai_usage,
+                        0,
+                        1,
+                    ));
+                }
                 Ok(VisualAsset {
                     extension: "jpg".to_string(),
                     bytes,
@@ -1183,6 +1204,10 @@ impl HttpVisualProvider {
                     .map_err(|e| (is_transient_body_error(&e), e))?;
                 let v: Value = serde_json::from_slice(&body)
                     .map_err(|e| (false, format!("Gemini Image JSON decode: {e}")))?;
+                let parsed_usage = v
+                    .get("usageMetadata")
+                    .or_else(|| v.get("usage_metadata"))
+                    .and_then(crate::api_usage::TurnTokenUsage::from_gemini_usage_metadata);
 
                 let block_reason = v.pointer("/promptFeedback/blockReason").and_then(Value::as_str);
                 let finish_reason = v.pointer("/candidates/0/finishReason").and_then(Value::as_str);
@@ -1278,6 +1303,16 @@ impl HttpVisualProvider {
                 }
                 let bytes = normalize_generated_landscape_16_10(&raw_bytes)
                     .map_err(|e| (false, e))?;
+                if let Some(ref store) = self.api_usage {
+                    store.record(crate::api_usage::ApiUsageEvent::new(
+                        "gemini",
+                        &model_owned,
+                        crate::api_usage::UsageModality::ImageGen,
+                        parsed_usage.unwrap_or_default(),
+                        0,
+                        1,
+                    ));
+                }
                 Ok(GeminiAttemptOutcome::Success(VisualAsset {
                     extension: "jpg".into(),
                     bytes,
@@ -1399,6 +1434,16 @@ impl HttpVisualProvider {
                 }
                 let bytes = normalize_generated_landscape_16_10(&raw_bytes)
                     .map_err(|e| (false, e))?;
+                if let Some(ref store) = self.api_usage {
+                    store.record(crate::api_usage::ApiUsageEvent::new(
+                        "gemini",
+                        &model_owned,
+                        crate::api_usage::UsageModality::ImageGen,
+                        crate::api_usage::TurnTokenUsage::default(),
+                        0,
+                        1,
+                    ));
+                }
                 Ok(GeminiAttemptOutcome::Success(VisualAsset {
                     extension: "jpg".into(),
                     bytes,
@@ -3490,6 +3535,7 @@ pub struct GeminiVisualCritic {
     api_key: String,
     model: String,
     client: reqwest::Client,
+    api_usage: Option<Arc<crate::api_usage::ApiUsageStore>>,
 }
 
 impl fmt::Debug for GeminiVisualCritic {
@@ -3536,7 +3582,13 @@ impl GeminiVisualCritic {
             api_key: api_key.into(),
             model: model.into(),
             client,
+            api_usage: None,
         })
+    }
+
+    pub fn with_api_usage(mut self, api_usage: Option<Arc<crate::api_usage::ApiUsageStore>>) -> Self {
+        self.api_usage = api_usage;
+        self
     }
 }
 
@@ -3642,6 +3694,19 @@ impl VisualCritic for GeminiVisualCritic {
         let body = read_bounded_body(resp, 64 * 1024, None).await?;
         let v: Value =
             serde_json::from_slice(&body).map_err(|e| format!("visual critic JSON decode: {e}"))?;
+        if let Some(ref store) = self.api_usage
+            && let Some(meta) = v.get("usageMetadata").or_else(|| v.get("usage_metadata"))
+            && let Some(usage) = crate::api_usage::TurnTokenUsage::from_gemini_usage_metadata(meta)
+        {
+            store.record(crate::api_usage::ApiUsageEvent::new(
+                "gemini",
+                &self.model,
+                crate::api_usage::UsageModality::VisualCritic,
+                usage,
+                0,
+                0,
+            ));
+        }
 
         if let Some(block) = v.pointer("/promptFeedback/blockReason").and_then(Value::as_str) {
             return Ok(VisualCriticVerdict {
@@ -3734,6 +3799,14 @@ impl ChainedVisualProvider {
         api_key: &str,
         primary_model: Option<&str>,
     ) -> Result<Vec<(String, Arc<dyn VisualProvider>)>, String> {
+        Self::gemini_visual_chain_entries_with_usage(api_key, primary_model, None)
+    }
+
+    pub fn gemini_visual_chain_entries_with_usage(
+        api_key: &str,
+        primary_model: Option<&str>,
+        api_usage: Option<Arc<crate::api_usage::ApiUsageStore>>,
+    ) -> Result<Vec<(String, Arc<dyn VisualProvider>)>, String> {
         let primary = primary_model
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -3742,15 +3815,18 @@ impl ChainedVisualProvider {
         if primary.starts_with("imagen-") {
             entries.push((
                 "gemini-imagen".to_string(),
-                Arc::new(HttpVisualProvider::gemini_imagen(api_key, Some(primary))?),
+                Arc::new(
+                    HttpVisualProvider::gemini_imagen(api_key, Some(primary))?
+                        .with_api_usage(api_usage.clone()),
+                ),
             ));
         } else {
             entries.push((
                 "gemini-image".to_string(),
-                Arc::new(HttpVisualProvider::gemini_generate_image(
-                    api_key,
-                    Some(primary),
-                )?),
+                Arc::new(
+                    HttpVisualProvider::gemini_generate_image(api_key, Some(primary))?
+                        .with_api_usage(api_usage.clone()),
+                ),
             ));
         }
         let fallback_model = env_non_empty("QUACK_GEMINI_IMAGE_FALLBACK_MODEL")
@@ -3760,19 +3836,19 @@ impl ChainedVisualProvider {
         {
             entries.push((
                 "gemini-image-fallback".to_string(),
-                Arc::new(HttpVisualProvider::gemini_generate_image(
-                    api_key,
-                    Some(&fallback_model),
-                )?),
+                Arc::new(
+                    HttpVisualProvider::gemini_generate_image(api_key, Some(&fallback_model))?
+                        .with_api_usage(api_usage.clone()),
+                ),
             ));
         }
         if !primary.eq_ignore_ascii_case(DEFAULT_GEMINI_IMAGEN_MODEL) {
             entries.push((
                 "gemini-imagen".to_string(),
-                Arc::new(HttpVisualProvider::gemini_imagen(
-                    api_key,
-                    Some(DEFAULT_GEMINI_IMAGEN_MODEL),
-                )?),
+                Arc::new(
+                    HttpVisualProvider::gemini_imagen(api_key, Some(DEFAULT_GEMINI_IMAGEN_MODEL))?
+                        .with_api_usage(api_usage),
+                ),
             ));
         }
         Ok(entries)
@@ -3781,12 +3857,21 @@ impl ChainedVisualProvider {
     /// Build the default production visual chain from `<state_dir>/ai-auth.json` with
     /// process environment fallback.
     pub fn from_state_dir(state_dir: &Path) -> Result<Self, String> {
+        Self::from_state_dir_with_usage(state_dir, None)
+    }
+
+    /// Build the default production visual chain from `<state_dir>/ai-auth.json` with
+    /// local API usage telemetry attached to Gemini and OpenAI visual providers.
+    pub fn from_state_dir_with_usage(
+        state_dir: &Path,
+        api_usage: Option<Arc<crate::api_usage::ApiUsageStore>>,
+    ) -> Result<Self, String> {
         let gemini_key = env_non_empty("QUACK_IMAGEN_API_KEY").or_else(|| {
             crate::companion::resolve_provider_api_key(state_dir, "gemini", "GEMINI_API_KEY")
         });
         let openai_key =
             crate::companion::resolve_provider_api_key(state_dir, "openai", "OPENAI_API_KEY");
-        Self::from_resolved_keys(gemini_key, openai_key)
+        Self::from_resolved_keys(gemini_key, openai_key, api_usage)
     }
 
     /// Build the default production visual chain from environment credentials:
@@ -3799,12 +3884,13 @@ impl ChainedVisualProvider {
         let gemini_key =
             env_non_empty("QUACK_IMAGEN_API_KEY").or_else(|| env_non_empty("GEMINI_API_KEY"));
         let openai_key = env_non_empty("OPENAI_API_KEY");
-        Self::from_resolved_keys(gemini_key, openai_key)
+        Self::from_resolved_keys(gemini_key, openai_key, None)
     }
 
     fn from_resolved_keys(
         gemini_key: Option<String>,
         openai_key: Option<String>,
+        api_usage: Option<Arc<crate::api_usage::ApiUsageStore>>,
     ) -> Result<Self, String> {
         let mut chain: Vec<(String, Arc<dyn VisualProvider>)> = Vec::new();
         chain.push((
@@ -3819,13 +3905,17 @@ impl ChainedVisualProvider {
         if let Some(key) = gemini_key {
             let model = env_non_empty("QUACK_GEMINI_IMAGE_MODEL")
                 .or_else(|| env_non_empty("QUACK_IMAGEN_MODEL"));
-            chain.extend(Self::gemini_visual_chain_entries(&key, model.as_deref())?);
+            chain.extend(Self::gemini_visual_chain_entries_with_usage(
+                &key,
+                model.as_deref(),
+                api_usage.clone(),
+            )?);
             let critic_disabled = env_non_empty("QUACK_VISUAL_CRITIC")
                 .is_some_and(|v| matches!(v.as_str(), "0" | "false" | "off" | "no"));
             if !critic_disabled {
                 let critic_model = env_non_empty("QUACK_VISUAL_CRITIC_MODEL");
                 if let Ok(c) = GeminiVisualCritic::new(&key, critic_model.as_deref()) {
-                    critic = Some(Arc::new(c));
+                    critic = Some(Arc::new(c.with_api_usage(api_usage.clone())));
                 }
             }
         }
@@ -3834,16 +3924,19 @@ impl ChainedVisualProvider {
                 .unwrap_or_else(|| "gpt-image-2.6-flare".to_string());
             chain.push((
                 "openai-images".to_string(),
-                Arc::new(HttpVisualProvider::new(
-                    VisualBackend::OpenAiImages {
-                        endpoint: "https://api.openai.com/v1/images/generations".to_string(),
-                        api_key: key,
-                        model,
-                    },
-                    None,
-                    None,
-                    None,
-                )?),
+                Arc::new(
+                    HttpVisualProvider::new(
+                        VisualBackend::OpenAiImages {
+                            endpoint: "https://api.openai.com/v1/images/generations".to_string(),
+                            api_key: key,
+                            model,
+                        },
+                        None,
+                        None,
+                        None,
+                    )?
+                    .with_api_usage(api_usage),
+                ),
             ));
         }
         if let Some(url) = env_non_empty("QUACK_VISUAL_ENDPOINT") {

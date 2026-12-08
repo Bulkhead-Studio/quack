@@ -240,6 +240,20 @@ pub struct TurnTrace {
     pub aec_erle_db: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mic_snr_db: Option<f32>,
+
+    // --- Zero-PII per-turn API token & estimated cost telemetry ---
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_cost_usd: Option<f64>,
 }
 
 /// Standalone zero-PII wake-word event / periodic rollup persisted to `wake-telemetry.jsonl`.
@@ -382,7 +396,38 @@ impl ActiveTurnTimer {
                 local_barge_in_retracted: false,
                 aec_erle_db: None,
                 mic_snr_db: None,
+                input_tokens: None,
+                output_tokens: None,
+                cached_tokens: None,
+                audio_input_tokens: None,
+                audio_output_tokens: None,
+                estimated_cost_usd: None,
             },
+        }
+    }
+
+    /// Stamp zero-PII token counts and local estimated USD spend onto this turn trace.
+    pub fn record_token_usage(
+        &mut self,
+        usage: &crate::api_usage::TurnTokenUsage,
+        estimated_cost_usd: f64,
+    ) {
+        if usage.is_empty() && estimated_cost_usd <= 0.0 {
+            return;
+        }
+        let add_opt = |slot: &mut Option<u64>, delta: u64| {
+            if delta > 0 {
+                *slot = Some(slot.unwrap_or(0).saturating_add(delta));
+            }
+        };
+        add_opt(&mut self.trace.input_tokens, usage.input_tokens);
+        add_opt(&mut self.trace.output_tokens, usage.output_tokens);
+        add_opt(&mut self.trace.cached_tokens, usage.cached_tokens);
+        add_opt(&mut self.trace.audio_input_tokens, usage.audio_input_tokens);
+        add_opt(&mut self.trace.audio_output_tokens, usage.audio_output_tokens);
+        if estimated_cost_usd.is_finite() && estimated_cost_usd > 0.0 {
+            let next = self.trace.estimated_cost_usd.unwrap_or(0.0) + estimated_cost_usd;
+            self.trace.estimated_cost_usd = Some((next * 1_000_000.0).round() / 1_000_000.0);
         }
     }
 
