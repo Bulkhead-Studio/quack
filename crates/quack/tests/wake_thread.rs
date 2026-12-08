@@ -404,3 +404,102 @@ fn standalone_english_stop_detects_only_in_ringing_capture() {
         "the neutral timer bell must not trigger the Stop detector"
     );
 }
+
+#[test]
+fn standalone_english_stop_detects_at_0db_snr_over_music_noise() {
+    let dir = tempfile::tempdir().unwrap();
+    let system_stop = dir.path().join("opt/stopwords");
+    std::fs::create_dir_all(&system_stop).unwrap();
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wakewords/en");
+    for name in ["stop.json", "stop.tflite"] {
+        std::fs::copy(source.join(name), system_stop.join(name)).unwrap();
+    }
+    let mut cfg = quack::config::Config::default();
+    cfg.paths.state_dir = dir.path().join("state").display().to_string();
+    cfg.character.dir.clear();
+    cfg.quack.characters_dir = dir.path().join("opt/characters").display().to_string();
+
+    let clean = hound::WavReader::new(std::io::Cursor::new(include_bytes!(
+        "../fixtures/e2e-stop-en.wav"
+    )))
+    .unwrap()
+    .into_samples::<i16>()
+    .collect::<Result<Vec<_>, _>>()
+    .unwrap();
+
+    // Measure active-speech RMS of the clean "Stop." utterance.
+    let active_sq: Vec<f64> = clean
+        .chunks_exact(FRAME_SAMPLES)
+        .map(|c| c.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>() / FRAME_SAMPLES as f64)
+        .filter(|&ms| ms > 500.0 * 500.0)
+        .collect();
+    let speech_rms = (active_sq.iter().sum::<f64>() / active_sq.len().max(1) as f64).sqrt();
+    assert!(speech_rms > 1000.0, "expected voiced speech in e2e-stop-en.wav");
+
+    // Deterministic multi-harmonic music/hum interferer scaled to exact 0 dB SNR (equal RMS).
+    let raw_noise: Vec<f64> = (0..clean.len())
+        .map(|i| {
+            let t = i as f64 / 16_000.0;
+            0.45 * (std::f64::consts::TAU * 220.0 * t).sin()
+                + 0.30 * (std::f64::consts::TAU * 330.0 * t).sin()
+                + 0.20 * (std::f64::consts::TAU * 523.25 * t).sin()
+                + 0.15 * (std::f64::consts::TAU * 783.99 * t).sin()
+        })
+        .collect();
+    let noise_rms = (raw_noise.iter().map(|v| v * v).sum::<f64>() / raw_noise.len() as f64).sqrt();
+    let gain = speech_rms / noise_rms.max(1e-9);
+    let noise_only: Vec<i16> = raw_noise
+        .iter()
+        .map(|&v| (v * gain).clamp(i16::MIN as f64, i16::MAX as f64) as i16)
+        .collect();
+    let mixed_0db: Vec<i16> = clean
+        .iter()
+        .zip(noise_only.iter())
+        .map(|(&s, &n)| s.saturating_add(n))
+        .collect();
+
+    let run_stop = |pcm: &[i16]| {
+        let mut stop_mgr = quack::build_quack_stop_manager(&cfg)
+            .expect("standalone installation must load stop.tflite");
+        stop_mgr.reset();
+        let (tx, rx) = mpsc::sync_channel(pcm.len() / FRAME_SAMPLES + 1);
+        for (i, chunk) in pcm.chunks_exact(FRAME_SAMPLES).enumerate() {
+            tx.send(CaptureFrame {
+                samples: chunk.to_vec().into(),
+                index: i as u64,
+                level: Level::of(chunk),
+            })
+            .unwrap();
+        }
+        drop(tx);
+        let mic = Arc::new(MicControl::default());
+        mic.set(MicMode::Wake);
+        mic.set_stop_listening(true);
+        let (core_tx, core_rx) = mpsc::channel();
+        quack::wake_thread::spawn_manager(
+            rx,
+            None,
+            Some(stop_mgr),
+            std::time::Duration::from_secs(2),
+            mic,
+            core_tx,
+            None,
+            Arc::new(Mutex::new(None)),
+        )
+        .unwrap()
+        .join()
+        .unwrap();
+        core_rx.try_iter().collect::<Vec<_>>()
+    };
+
+    assert!(
+        run_stop(&noise_only).is_empty(),
+        "0 dB music interferer alone must produce 0 false Stop triggers"
+    );
+    let hits = run_stop(&mixed_0db);
+    assert!(
+        matches!(hits.as_slice(), [CoreEvent::StopWord(d)] if d.name == "stop"),
+        "stop.tflite must detect spoken 'Stop' at 0 dB SNR over music interferer; got {} event(s)",
+        hits.len()
+    );
+}

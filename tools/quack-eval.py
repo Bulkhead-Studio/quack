@@ -48,7 +48,7 @@ STOP_TFLITE_REPRO = (
     "./tools/quack-cargo.sh cargo test --locked -p quack --test wake_thread "
     "--no-default-features --features fbdev,gpu,qa,webrtc-system -- --nocapture"
 )
-WAKE_BENCH_REPRO = "uv run --script tools/quack-wake-bench.py --auto-compile --json"
+WAKE_BENCH_REPRO = "uv run --script tools/quack-wake-bench.py --neg-hours 1.6 --auto-compile --json"
 DUPLEX_SCORECARD_REPRO = (
     "./tools/quack-cargo.sh cargo test --locked -p quack --test quack_voice_closed_loop_eval "
     "--test quack_voice_multiturn_e2e --no-default-features "
@@ -2804,7 +2804,15 @@ def run_whisper_wake_bench_gate(
     out_dir = Path(out_dir_override or DEFAULT_VOICE_OFFLINE_OUT).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     out_json = out_dir / "whisper-wake-bench.json"
-    cmd = [*_python_script_cmd("tools/quack-wake-bench.py"), "--auto-compile", "--out", str(out_json), "--json"]
+    cmd = [
+        *_python_script_cmd("tools/quack-wake-bench.py"),
+        "--neg-hours",
+        "1.6",
+        "--auto-compile",
+        "--out",
+        str(out_json),
+        "--json",
+    ]
     res = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True, check=False)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     metrics_out: dict[str, float] = {}
@@ -3135,17 +3143,25 @@ def evaluate_soak_health_report(
     counters = health_data.get("counters") if isinstance(health_data.get("counters"), dict) else health_data
     metrics_blk = health_data.get("metrics") if isinstance(health_data.get("metrics"), dict) else {}
 
-    def _get_num(key: str) -> float:
-        for src in (counters, metrics_blk, health_data):
-            val = src.get(key)
-            if isinstance(val, (int, float)) and not isinstance(val, bool):
-                return float(val)
+    def _get_num(src_obj: dict[str, Any], *keys: str) -> float:
+        sources = (src_obj,)
+        if src_obj is health_data:
+            sources = (health_data, counters, metrics_blk)
+        for key in keys:
+            for src in sources:
+                val = src.get(key)
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    return float(val)
         return 0.0
 
-    self_echo = _get_num("self_echo")
-    pcm_drop = _get_num("pcm24k_zero_dropout")
-    wake_duty_p95 = _get_num("wake_eval_duty_p95_pct")
-    wedged_resume = _get_num("wedged_resume_without_transcript")
+    self_echo = _get_num(health_data, "self_echo_count", "self_echo")
+    pcm_drop = _get_num(health_data, "pcm24k_zero_dropout_count", "pcm24k_zero_dropout")
+    wake_duty_p95 = _get_num(health_data, "wake_eval_duty_p95_pct")
+    wedged_resume = _get_num(
+        health_data,
+        "wedged_resume_without_transcript_count",
+        "wedged_resume_without_transcript",
+    )
 
     hard_failures: list[dict[str, Any]] = []
     if self_echo > 0:
@@ -3160,35 +3176,75 @@ def evaluate_soak_health_report(
         hard_failures.append(
             {"invariant": "wedged_resume_without_transcript", "observed": wedged_resume, "expected": 0}
         )
+    raw_hard_viols = health_data.get("hard_violations")
+    if isinstance(raw_hard_viols, list):
+        seen_invs = {f.get("invariant") for f in hard_failures}
+        for viol in raw_hard_viols:
+            if isinstance(viol, dict):
+                code = str(viol.get("code") or "health_hard_violation")
+                if code not in seen_invs:
+                    hard_failures.append(
+                        {
+                            "invariant": code,
+                            "observed": viol.get("count", 1),
+                            "expected": 0,
+                            "details": str(viol.get("message") or code),
+                        }
+                    )
+                    seen_invs.add(code)
+    if str(health_data.get("status") or "").lower() == "fail" and not hard_failures:
+        hard_failures.append({"invariant": "quackctl_health_status", "observed": "fail", "expected": "pass"})
 
     # Multi-SHA candidate vs previous SHA diff when multiple SHAs are present in soak report.
     sha_diff: dict[str, Any] = {}
-    sha_entries = health_data.get("by_sha") or health_data.get("shas") or health_data.get("versions")
-    if isinstance(sha_entries, list) and len(sha_entries) >= 2:
+    sha_entries: list[dict[str, Any]] = []
+    by_git_sha = health_data.get("by_git_sha")
+    if isinstance(by_git_sha, dict):
+        for sha_key, entry in sorted(by_git_sha.items()):
+            if isinstance(entry, dict):
+                sha_entries.append({"git_sha": str(entry.get("git_sha") or sha_key), **entry})
+    else:
+        raw_list = health_data.get("by_sha") or health_data.get("shas") or health_data.get("versions")
+        if isinstance(raw_list, list):
+            sha_entries = [e for e in raw_list if isinstance(e, dict)]
+    if len(sha_entries) >= 2:
         prev_sha = sha_entries[-2]
         cand_sha = sha_entries[-1]
-        if isinstance(prev_sha, dict) and isinstance(cand_sha, dict):
-            prev_id = str(prev_sha.get("git_sha") or prev_sha.get("sha") or "previous")
-            cand_id = str(cand_sha.get("git_sha") or cand_sha.get("sha") or "candidate")
-            metric_diffs: dict[str, Any] = {}
-            for k in ("self_echo", "pcm24k_zero_dropout", "wake_eval_duty_p95_pct", "wedged_resume_without_transcript"):
-                pv = prev_sha.get(k)
-                cv = cand_sha.get(k)
-                if isinstance(pv, (int, float)) and isinstance(cv, (int, float)):
-                    d = round(float(cv) - float(pv), 4)
-                    regressed = float(cv) > float(pv) + (1.0 if k == "wake_eval_duty_p95_pct" else 0.0)
-                    metric_diffs[k] = {"previous": pv, "candidate": cv, "delta": d, "regressed": regressed}
-                    if regressed:
-                        hard_failures.append(
-                            {
-                                "invariant": f"sha_regression:{k}",
-                                "previous_sha": prev_id,
-                                "candidate_sha": cand_id,
-                                "observed": cv,
-                                "previous": pv,
-                            }
-                        )
-            sha_diff = {"previous_sha": prev_id, "candidate_sha": cand_id, "metrics": metric_diffs}
+        prev_id = str(prev_sha.get("git_sha") or prev_sha.get("sha") or "previous")
+        cand_id = str(cand_sha.get("git_sha") or cand_sha.get("sha") or "candidate")
+        metric_diffs: dict[str, Any] = {}
+        for canonical_k, aliases in (
+            ("self_echo", ("self_echo_count", "self_echo")),
+            ("pcm24k_zero_dropout", ("pcm24k_zero_dropout_count", "pcm24k_zero_dropout")),
+            ("wake_eval_duty_p95_pct", ("wake_eval_duty_p95_pct",)),
+            (
+                "wedged_resume_without_transcript",
+                ("wedged_resume_without_transcript_count", "wedged_resume_without_transcript"),
+            ),
+        ):
+            pv = next(
+                (float(prev_sha[a]) for a in aliases if isinstance(prev_sha.get(a), (int, float)) and not isinstance(prev_sha.get(a), bool)),
+                None,
+            )
+            cv = next(
+                (float(cand_sha[a]) for a in aliases if isinstance(cand_sha.get(a), (int, float)) and not isinstance(cand_sha.get(a), bool)),
+                None,
+            )
+            if pv is not None and cv is not None:
+                d = round(cv - pv, 4)
+                regressed = cv > pv + (1.0 if canonical_k == "wake_eval_duty_p95_pct" else 0.0)
+                metric_diffs[canonical_k] = {"previous": pv, "candidate": cv, "delta": d, "regressed": regressed}
+                if regressed:
+                    hard_failures.append(
+                        {
+                            "invariant": f"sha_regression:{canonical_k}",
+                            "previous_sha": prev_id,
+                            "candidate_sha": cand_id,
+                            "observed": cv,
+                            "previous": pv,
+                        }
+                    )
+        sha_diff = {"previous_sha": prev_id, "candidate_sha": cand_id, "metrics": metric_diffs}
 
     soak_deltas = {
         "unit": unit,
@@ -3225,8 +3281,6 @@ def run_soak_gate(
     t0 = time.perf_counter()
     repro = f"python3 tools/quack-eval.py --gate soak --unit {shlex.quote(unit)} --since {shlex.quote(since)} --json"
     remote_cmd = f"/opt/quack/quackctl health --since {shlex.quote(since)} --json"
-    if export_failures_dir:
-        remote_cmd += " --export-failures"
     res = subprocess.run(
         ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", unit, remote_cmd],
         cwd=REPO_ROOT,
@@ -3474,18 +3528,31 @@ def run_verdict_selftest() -> int:
             print(f"hard invariant violation {h_key}=1 was not rejected", file=sys.stderr)
             return 1
 
-    # Soak gate evaluation + multi-SHA regression check
+    # Soak gate evaluation + multi-SHA regression check (exact HealthScorecard wire schema)
     soak_clean = {
-        "counters": {
-            "self_echo": 0,
-            "pcm24k_zero_dropout": 0,
-            "wake_eval_duty_p95_pct": 12.5,
-            "wedged_resume_without_transcript": 0,
+        "schema_version": 1,
+        "status": "pass",
+        "self_echo_count": 0,
+        "pcm24k_zero_dropout_count": 0,
+        "wake_eval_duty_p95_pct": 12.5,
+        "wedged_resume_without_transcript_count": 0,
+        "hard_violations": [],
+        "by_git_sha": {
+            "aaaa111": {
+                "git_sha": "aaaa111",
+                "self_echo_count": 0,
+                "pcm24k_zero_dropout_count": 0,
+                "wake_eval_duty_p95_pct": 13.0,
+                "wedged_resume_without_transcript_count": 0,
+            },
+            "bbbb222": {
+                "git_sha": "bbbb222",
+                "self_echo_count": 0,
+                "pcm24k_zero_dropout_count": 0,
+                "wake_eval_duty_p95_pct": 12.5,
+                "wedged_resume_without_transcript_count": 0,
+            },
         },
-        "by_sha": [
-            {"git_sha": "aaaa111", "self_echo": 0, "pcm24k_zero_dropout": 0, "wake_eval_duty_p95_pct": 13.0, "wedged_resume_without_transcript": 0},
-            {"git_sha": "bbbb222", "self_echo": 0, "pcm24k_zero_dropout": 0, "wake_eval_duty_p95_pct": 12.5, "wedged_resume_without_transcript": 0},
-        ],
     }
     gs_ok, hfs_ok, _ = evaluate_soak_health_report(
         soak_clean, baseline=baseline, unit="quack@192.0.2.10", since="24h", repro_cmd="test"
@@ -3495,12 +3562,13 @@ def run_verdict_selftest() -> int:
         return 1
 
     for bad_soak in (
-        {"self_echo": 1},
-        {"pcm24k_zero_dropout": 2},
+        {"self_echo_count": 1},
+        {"pcm24k_zero_dropout_count": 2},
         {"wake_eval_duty_p95_pct": 25.5},
-        {"wedged_resume_without_transcript": 1},
+        {"wedged_resume_without_transcript_count": 1},
+        {"hard_violations": [{"code": "voice_sound_overlap", "severity": "hard", "count": 1, "message": "overlap"}]},
     ):
-        bad_payload = {"counters": {**soak_clean["counters"], **bad_soak}}
+        bad_payload = {**soak_clean, **bad_soak}
         gs_bad, hfs_bad, _ = evaluate_soak_health_report(
             bad_payload, baseline=baseline, unit="quack@192.0.2.10", since="24h", repro_cmd="test"
         )

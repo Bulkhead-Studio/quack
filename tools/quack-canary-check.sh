@@ -194,21 +194,25 @@ if not isinstance(data, dict):
     sys.exit(1)
 counters = data.get("counters") if isinstance(data.get("counters"), dict) else data
 metrics = data.get("metrics") if isinstance(data.get("metrics"), dict) else {}
-def num(k):
-    for src in (counters, metrics, data):
-        v = src.get(k)
-        if isinstance(v, (int, float)) and not isinstance(v, bool):
-            return float(v)
+def num(*keys):
+    for k in keys:
+        for src in (data, counters, metrics):
+            v = src.get(k)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                return float(v)
     return 0.0
 violations = []
 st = data.get("status")
 ok_flag = data.get("ok")
 if ok_flag is False or str(st or "").lower() == "fail":
     violations.append(f"status={st!r} ok={ok_flag!r}")
-se = num("self_echo")
-pd = num("pcm24k_zero_dropout")
+for hv in data.get("hard_violations") or []:
+    if isinstance(hv, dict):
+        violations.append(f"hard_violation={hv.get('code', 'unknown')}:{hv.get('count', 1)}")
+se = num("self_echo_count", "self_echo")
+pd = num("pcm24k_zero_dropout_count", "pcm24k_zero_dropout")
 wd = num("wake_eval_duty_p95_pct")
-wr = num("wedged_resume_without_transcript")
+wr = num("wedged_resume_without_transcript_count", "wedged_resume_without_transcript")
 if se > 0:
     violations.append(f"self_echo={se}")
 if pd > 0:

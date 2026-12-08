@@ -2505,26 +2505,29 @@ def v2_sessions() -> list[dict[str, Any]]:
                    "היי תודה. What sound does a truck make?",
                    "en", "sounds",
                    accepted_tools=["sounds", "sounds.play"],
-                   expected_tool_args={"subject": "truck"},
+                   expected_tool_args={"action": "play"},
+                   expect_sound_pack=True,
                    require_expected_lang_script=True),
             speech("banana_photos_trap",
                    "Show me a picture of a banana.",
                    "en", None,
-                   forbidden_tools=["photos"],
+                   forbidden_tools=["photos", "screensaver.show"],
                    idle_gap_ms_before=800),
         ]),
         dict(id="s13_echo_contrast_backchannel_vs_bargein", turns=[
-            speech("story_start", "Count slowly from one to fifteen out loud.", "en"),
-            speech("backchannel_mmhmm", "mm-hmm", "en", expect_barge_in=False),
-            speech("bargein_wait_stop", "Wait, stop.", "en", expect_barge_in=True),
+            speech("story_start", "Tell me one short sentence about a duck.", "en"),
+            speech("backchannel_mmhmm", "Mm-hmm, now count slowly from one to fifteen out loud.", "en",
+                   expect_barge_in=False, idle_gap_ms_before=800),
+            speech("bargein_wait_stop", "Wait, stop. What is two plus two?", "en", expect_barge_in=True),
         ]),
-        dict(id="s14_music_restart_from_beginning", background_media=True, turns=[
+        dict(id="s14_music_restart_from_beginning", background_media=True, enable_music=True, turns=[
             speech("restart_song",
                    "Start the song from the beginning.",
                    "en", "music.control",
-                   accepted_tools=["music.control", "music.seek"],
+                   accepted_tools=["music.control", "music.seek", "music"],
                    expected_tool_args={"action": "seek", "position_secs": 0},
-                   forbidden_tools=["music.previous"]),
+                   forbidden_tools=["music.previous"],
+                   expect_silent_ack=True),
         ]),
     ]
 
@@ -3566,12 +3569,17 @@ def harvest_anomalies(
     date_slug = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
     raw_failures: list[dict[str, Any]] = []
-    for list_key in ("exported_failures", "failures", "incidents", "anomalies"):
+    for list_key in ("exported_failures", "failures", "incidents", "anomalies", "hard_violations"):
         cand = payload.get(list_key)
         if isinstance(cand, list):
             for entry in cand:
                 if isinstance(entry, dict):
-                    raw_failures.append(entry)
+                    norm = dict(entry)
+                    if list_key == "hard_violations":
+                        norm.setdefault("kind", str(entry.get("code") or "hard_violation"))
+                        norm.setdefault("severity", str(entry.get("severity") or "hard"))
+                        norm.setdefault("summary", str(entry.get("message") or norm["kind"]))
+                    raw_failures.append(norm)
 
     # Synthesize structured failure records from hard-zero / ceiling violation counters if not already exported.
     seen_kinds = {
@@ -3579,16 +3587,26 @@ def harvest_anomalies(
         for item in raw_failures
     }
     counters = payload.get("counters") if isinstance(payload.get("counters"), dict) else payload
-    hard_counter_rules: list[tuple[str, float, str]] = [
-        ("self_echo", 0.0, "gt"),
-        ("pcm24k_zero_dropout", 0.0, "gt"),
-        ("wake_eval_duty_p95_pct", 25.0, "gt"),
-        ("wedged_resume_without_transcript", 0.0, "gt"),
+    hard_counter_rules: list[tuple[str, tuple[str, ...], float, str]] = [
+        ("self_echo", ("self_echo_count", "self_echo"), 0.0, "gt"),
+        ("pcm24k_zero_dropout", ("pcm24k_zero_dropout_count", "pcm24k_zero_dropout"), 0.0, "gt"),
+        ("wake_eval_duty_p95_pct", ("wake_eval_duty_p95_pct",), 25.0, "gt"),
+        (
+            "wedged_resume_without_transcript",
+            ("wedged_resume_without_transcript_count", "wedged_resume_without_transcript"),
+            0.0,
+            "gt",
+        ),
     ]
-    for metric_key, ceiling, op in hard_counter_rules:
-        raw_val = counters.get(metric_key)
-        if raw_val is None and isinstance(payload.get("metrics"), dict):
-            raw_val = payload["metrics"].get(metric_key)
+    for metric_key, aliases, ceiling, op in hard_counter_rules:
+        raw_val = None
+        for alias in aliases:
+            for src in (payload, counters, payload.get("metrics") if isinstance(payload.get("metrics"), dict) else {}):
+                if alias in src and isinstance(src.get(alias), (int, float)) and not isinstance(src.get(alias), bool):
+                    raw_val = src[alias]
+                    break
+            if raw_val is not None:
+                break
         if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
             violated = (float(raw_val) > ceiling) if op == "gt" else (float(raw_val) < ceiling)
             if violated and metric_key not in seen_kinds:
@@ -3698,7 +3716,7 @@ def _fetch_quackctl_health_export(
             return {}, f"failed to parse health JSON {p}: {exc}"
 
     if unit_ssh:
-        remote_cmd = f"/opt/quack/quackctl health --since {shlex.quote(since)} --json --export-failures"
+        remote_cmd = f"/opt/quack/quackctl health --since {shlex.quote(since)} --json"
         try:
             res = subprocess.run(
                 ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", unit_ssh, remote_cmd],
@@ -3721,7 +3739,7 @@ def _fetch_quackctl_health_export(
     if quackctl and Path(quackctl).is_file() and os.access(quackctl, os.X_OK):
         try:
             res = subprocess.run(
-                [quackctl, "health", "--since", since, "--json", "--export-failures"],
+                [quackctl, "health", "--since", since, "--json"],
                 capture_output=True,
                 text=True,
                 timeout=20,

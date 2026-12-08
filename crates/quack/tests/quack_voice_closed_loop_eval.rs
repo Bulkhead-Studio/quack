@@ -7401,6 +7401,8 @@ struct V2SessionSpec {
     #[serde(default)]
     enable_web_search: bool,
     #[serde(default)]
+    enable_music: bool,
+    #[serde(default)]
     inject_fault: Option<String>,
     #[serde(default)]
     pre_wake_silence_ms: u64,
@@ -7707,7 +7709,14 @@ fn prune_stale_turn_wavs(dir: &Path) -> Result<(), String> {
 impl V2TurnSpec {
     fn expectations(&self, calls: &[Value], output: &str) -> (Option<bool>, bool, bool) {
         let matching: Vec<_> = calls.iter().filter(|call| self.expected_tool_args.as_ref()
-            .is_none_or(|args| json_subset(args, &call["args"]))).cloned().collect();
+            .is_none_or(|args| {
+                json_subset(args, &call["args"])
+                    || call
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .and_then(|n| resolve_voice_facade_call(n, call["args"].clone()).ok())
+                        .is_some_and(|(_, canon_args)| json_subset(args, &canon_args))
+            })).cloned().collect();
         let matched = resolve_v2_tool_matched(self.expected_tool.as_deref(), &self.accepted_tools, &matching);
         let forbidden = self.forbidden_tools.iter().any(|name| resolve_v2_tool_matched(Some(name), &[], calls) == Some(true));
         let lower = output.to_lowercase();
@@ -8512,9 +8521,25 @@ fn run_v2_session_job(
             rt.audio_provider = Some(Arc::new(DecodeFault(calls.clone())));
         }
         if session_spec.enable_web_search { attach_grounded_search(rt, api_key); }
+        if session_spec.enable_music { rt.allow_media_fixtures = true; }
     });
     assert!(!session_spec.enable_web_search || app.controller.runtime().web_search_configured());
     assert!(backend.is_none() || app.controller.runtime().music_configured());
+    assert!(!session_spec.enable_music || app.controller.runtime().music_configured());
+    if session_spec.enable_music {
+        let rt = app.controller.runtime().clone();
+        let play_res = app.controller.block_on(rt.invoke(
+            quack_agent::CallerPrincipal::FamilyVoice,
+            "music.play",
+            json!({ "query": "smooth jazz" }),
+        ));
+        if !play_res.ok {
+            return Err(LiveJobError::Fatal(format!(
+                "fixture music.play failed for {}: {}",
+                session_spec.id, play_res.output
+            )));
+        }
+    }
     app.controller.set_qa_close_on_terminal_turn(true);
     for pack in ["duck", "cat", "jet", "dump-truck"] {
         app.sound_fixture(pack);
@@ -9134,10 +9159,14 @@ fn run_v2_session_job(
             let slice = &rec.right_16k[turn_speaker_start.min(rec.right_16k.len())..];
             if !session_spec.background_media {
                 rms_dbfs_i16(slice) < -50.0
-            } else if slice.len() >= 3_200 {
-                rms_dbfs_i16(&slice[slice.len() - 3_200..]) < -55.0
+            } else if turn.expected_tool.as_deref() == Some("media_stop") {
+                if slice.len() >= 3_200 {
+                    rms_dbfs_i16(&slice[slice.len() - 3_200..]) < -55.0
+                } else {
+                    true
+                }
             } else {
-                true
+                app.player.voice_output_rms_dbfs() < -50.0
             }
         };
         if silent_ack && !rendered_speech {
