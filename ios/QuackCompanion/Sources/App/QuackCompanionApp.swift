@@ -44,6 +44,7 @@ struct QuackCompanionApp: App {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var coordinator: FlockCoordinator
+    @State private var workspaceTabOverride: DisplayWorkspaceTab?
     private let demoConfig: DemoLaunchConfig
 
     init() {
@@ -62,23 +63,28 @@ struct QuackCompanionApp: App {
 
     var body: some Scene {
         WindowGroup {
-            RootAppView(coordinator: coordinator, demoConfig: demoConfig)
-                .environment(\.quackPalette, activePalette)
-                .environment(\.quackStill, activePalette.id == .night || reduceMotion)
-                .preferredColorScheme(activePalette.id.isLight ? .light : .dark)
-                .tint(activePalette.id.isLight ? activePalette.panelAccent.color : activePalette.butter.color)
-                .onOpenURL { url in
-                    handleIncomingURL(url)
-                }
+            RootAppView(
+                coordinator: coordinator,
+                demoConfig: demoConfig,
+                workspaceTabOverride: workspaceTabOverride,
+                onToggleDemoMode: toggleDemoMode
+            )
+            .environment(\.quackPalette, activePalette)
+            .environment(\.quackStill, activePalette.id == .night || reduceMotion)
+            .preferredColorScheme(activePalette.id.isLight ? .light : .dark)
+            .tint(activePalette.id.isLight ? activePalette.panelAccent.color : activePalette.butter.color)
+            .onOpenURL { url in
+                handleIncomingURL(url)
+            }
         }
         .onChange(of: scenePhase) { _, newPhase in
             guard !coordinator.isDemoMode else { return }
             switch newPhase {
             case .active:
-                coordinator.discovery.start()
+                coordinator.startConnectivity()
                 Task { await coordinator.refreshFlock() }
             case .background:
-                coordinator.discovery.stop()
+                coordinator.stopConnectivity()
                 if coordinator.unitStore.savedUnits.contains(where: { !$0.linkedAlbums.isEmpty }) {
                     PhotoKitSyncBridge.scheduleBackgroundSync()
                 }
@@ -93,19 +99,61 @@ struct QuackCompanionApp: App {
     }
 
     private var activePalette: QuackPaletteTokens {
-        if let override = demoConfig.palette, demoConfig.enabled {
-            return QuackTokens.palette(override)
-        }
         if let active = coordinator.unitStore.activeUnit {
             return QuackTokens.palette(coordinator.effectivePalette(for: active))
         }
         return QuackTokens.citrus
     }
 
+    private func toggleDemoMode(_ enable: Bool) {
+        if enable {
+            coordinator.stopConnectivity()
+            workspaceTabOverride = nil
+            coordinator = FlockCoordinator.makeDemo()
+        } else {
+            workspaceTabOverride = nil
+            let live = FlockCoordinator()
+            live.startConnectivity()
+            coordinator = live
+        }
+    }
+
     private func handleIncomingURL(_ url: URL) {
         guard url.scheme?.lowercased() == "quack" else { return }
-        if url.host == "switch-unit" {
+        switch url.host?.lowercased() {
+        case "switch-unit":
             coordinator.unitStore.clearActiveUnit()
+        case "pair":
+            Task { await coordinator.handlePairingDeepLink(url) }
+        case "demo":
+            let screen = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+            let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            let paletteParam = comps?.queryItems?.first(where: { $0.name == "palette" })?.value?.lowercased()
+            let palette = paletteParam.flatMap(QuackPaletteID.init(rawValue:))
+            coordinator.stopConnectivity()
+            let demo = FlockCoordinator.makeDemo(palette: palette)
+            switch screen {
+            case "display":
+                demo.unitStore.activeUnitId = DemoFlockData.kitchenUnitId
+                workspaceTabOverride = .display
+            case "photos":
+                demo.unitStore.activeUnitId = DemoFlockData.kitchenUnitId
+                workspaceTabOverride = .photos
+            case "accounts":
+                demo.unitStore.activeUnitId = DemoFlockData.kitchenUnitId
+                workspaceTabOverride = .accounts
+            case "history":
+                demo.unitStore.activeUnitId = DemoFlockData.kitchenUnitId
+                workspaceTabOverride = .history
+            default:
+                demo.unitStore.activeUnitId = nil
+                workspaceTabOverride = nil
+            }
+            coordinator = demo
+        case "live":
+            toggleDemoMode(false)
+        default:
+            break
         }
     }
 }
@@ -113,6 +161,8 @@ struct QuackCompanionApp: App {
 private struct RootAppView: View {
     @Bindable var coordinator: FlockCoordinator
     let demoConfig: DemoLaunchConfig
+    let workspaceTabOverride: DisplayWorkspaceTab?
+    let onToggleDemoMode: (Bool) -> Void
 
     var body: some View {
         Group {
@@ -120,12 +170,14 @@ private struct RootAppView: View {
                 DisplayWorkspaceView(
                     coordinator: coordinator,
                     unit: activeUnit,
-                    initialTab: initialWorkspaceTab
+                    initialTab: workspaceTabOverride ?? initialWorkspaceTab
                 )
+                .id("\(activeUnit.id)-\(workspaceTabOverride?.rawValue ?? "default")")
             } else {
                 FlockHomeView(
                     coordinator: coordinator,
-                    autoPresentDemoPairing: demoConfig.enabled && demoConfig.screen == "pairing"
+                    autoPresentDemoPairing: demoConfig.enabled && demoConfig.screen == "pairing",
+                    onToggleDemoMode: onToggleDemoMode
                 )
             }
         }

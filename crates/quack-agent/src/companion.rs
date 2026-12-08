@@ -20,11 +20,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs::OpenOptions;
 use std::io::Read;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -412,6 +412,20 @@ struct CompanionPhotoManifest {
     assets: Vec<CompanionPhotoManifestEntry>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct DirectEndpoint {
+    kind: String, // "lan" | "tailnet"
+    url: String,
+}
+
+#[derive(Debug, Default)]
+struct CachedEndpointProbe {
+    tailnet_https_url: Option<String>,
+    observed_tailnet_https_url: Option<String>,
+    last_probed: Option<Instant>,
+    probing: bool,
+}
+
 struct CompanionState {
     runtime: Arc<QuackRuntime>,
     config: CompanionConfig,
@@ -442,6 +456,7 @@ struct CompanionState {
     auth_file_lock: Arc<Mutex<()>>,
     photos_lock: AsyncMutex<()>,
     backup_op_sem: Arc<Semaphore>,
+    endpoint_probe: Mutex<CachedEndpointProbe>,
 }
 
 /// Handle to a running Local Web Companion server.
@@ -629,7 +644,10 @@ pub async fn start_companion_server(
         auth_file_lock: Arc::new(Mutex::new(())),
         photos_lock: AsyncMutex::new(()),
         backup_op_sem: Arc::new(Semaphore::new(1)),
+        endpoint_probe: Mutex::new(CachedEndpointProbe::default()),
     });
+
+    maybe_refresh_tailnet_endpoint_async(&state);
 
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
     let srv_state = Arc::clone(&state);
@@ -1810,6 +1828,8 @@ async fn dispatch_request(
         }
     }
 
+    record_observed_tailnet_origin(state, req, peer);
+
     let caller_token = extract_auth_token(&req.headers);
     let authenticated_device = caller_token
         .as_deref()
@@ -1818,26 +1838,27 @@ async fn dispatch_request(
     // 2. Public API endpoints (info & pairing)
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/info") => {
-            return HttpResponse::json(
-                "200 OK",
-                json!({
-                    "name": state.config.friendly_name,
-                    "unit_id": state.runtime.ctx.family_link.unit_id(),
-                    "friendly_url": state.friendly_url,
-                    "version": env!("CARGO_PKG_VERSION"),
-                    "paired": authenticated_device.is_some(),
-                    "role": authenticated_device.as_ref().map(|d| d.role),
-                    "capabilities": {
-                        "photos": true,
-                        "oauth": true,
-                        "tools": true,
-                        "backup": true,
-                        "family": true,
-                        "linked_units": true,
-                        "home_assistant": true,
-                    },
-                }),
-            );
+            let mut body = json!({
+                "name": state.config.friendly_name,
+                "unit_id": state.runtime.ctx.family_link.unit_id(),
+                "friendly_url": state.friendly_url,
+                "version": env!("CARGO_PKG_VERSION"),
+                "paired": authenticated_device.is_some(),
+                "role": authenticated_device.as_ref().map(|d| d.role),
+                "capabilities": {
+                    "photos": true,
+                    "oauth": true,
+                    "tools": true,
+                    "backup": true,
+                    "family": true,
+                    "linked_units": true,
+                    "home_assistant": true,
+                },
+            });
+            if authenticated_device.is_some() {
+                body["endpoints"] = json!(collect_direct_endpoints(state));
+            }
+            return HttpResponse::json("200 OK", body);
         }
         ("POST", "/api/pair/claim") => {
             return handle_pair_claim(state, req, peer).await;
@@ -2569,6 +2590,8 @@ async fn handle_get_state(
     let today = Local::now().date_naive();
     let now_unix = now_epoch_u64();
 
+    let endpoints = collect_direct_endpoints(state);
+
     HttpResponse::json(
         "200 OK",
         json!({
@@ -2576,6 +2599,8 @@ async fn handle_get_state(
                 "name": state.config.friendly_name,
                 "unit_id": fl.unit_id(),
                 "friendly_url": state.friendly_url,
+                "version": env!("CARGO_PKG_VERSION"),
+                "endpoints": endpoints,
             },
             "device": device_status.output,
             "settings": settings.output,
@@ -3256,6 +3281,184 @@ fn effective_base_url(
         return format!("http://{host_hdr}");
     }
     state.friendly_url.clone()
+}
+
+const ENDPOINT_PROBE_TTL: Duration = Duration::from_secs(60);
+const TAILSCALE_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+
+fn record_observed_tailnet_origin(state: &CompanionState, req: &ParsedRequest, peer: SocketAddr) {
+    if !is_loopback_https_proxy(req, peer) {
+        return;
+    }
+    let forwarded: Vec<&str> = req
+        .headers
+        .iter()
+        .filter(|(k, _)| k == "x-forwarded-host")
+        .map(|(_, v)| v.trim())
+        .collect();
+    if forwarded.len() == 1
+        && let Some((fwd_host, _)) = split_host_and_port(forwarded[0])
+        && is_valid_ts_net_host(&fwd_host)
+    {
+        let origin = format!("https://{}/", forwarded[0].trim_end_matches('/'));
+        if let Ok(mut guard) = state.endpoint_probe.lock() {
+            guard.observed_tailnet_https_url = Some(origin);
+        }
+    }
+}
+
+fn detect_private_lan_ipv4() -> Option<Ipv4Addr> {
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("192.0.2.1:80").ok()?;
+    let IpAddr::V4(ip) = sock.local_addr().ok()?.ip() else {
+        return None;
+    };
+    if ip.is_private() && !ip.is_loopback() && !ip.is_link_local() {
+        Some(ip)
+    } else {
+        None
+    }
+}
+
+/// Parses `tailscale serve status --json` output and extracts the HTTPS URL only when an active
+/// HTTPS serve proxy forwards to this companion server's local port (`127.0.0.1:<port>` or `localhost:<port>`).
+fn parse_tailscale_serve_https_url(raw_json: &str, local_port: u16) -> Option<String> {
+    let root: Value = serde_json::from_str(raw_json).ok()?;
+    let web = root.get("Web")?.as_object()?;
+    let expected_loopback = format!("http://127.0.0.1:{local_port}");
+    let expected_localhost = format!("http://localhost:{local_port}");
+
+    for (host_port, cfg) in web {
+        let Some((host, port_opt)) = split_host_and_port(host_port.trim()) else {
+            continue;
+        };
+        if !is_valid_ts_net_host(&host) {
+            continue;
+        }
+        let Some(handlers) = cfg.get("Handlers").and_then(Value::as_object) else {
+            continue;
+        };
+        let forwards_companion = handlers.values().any(|handler| {
+            handler
+                .get("Proxy")
+                .and_then(Value::as_str)
+                .map(|proxy| {
+                    let clean = proxy.trim().trim_end_matches('/');
+                    clean.eq_ignore_ascii_case(&expected_loopback)
+                        || clean.eq_ignore_ascii_case(&expected_localhost)
+                })
+                .unwrap_or(false)
+        });
+        if forwards_companion {
+            let port = port_opt.unwrap_or(443);
+            return Some(if port == 443 {
+                format!("https://{host}/")
+            } else {
+                format!("https://{host}:{port}/")
+            });
+        }
+    }
+    None
+}
+
+async fn probe_tailscale_serve_https_url(local_port: u16) -> Option<String> {
+    let mut cmd = tokio::process::Command::new("tailscale");
+    cmd.env_clear()
+        .env("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+        .args(["serve", "status", "--json"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(TAILSCALE_PROBE_TIMEOUT, cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    parse_tailscale_serve_https_url(&text, local_port)
+}
+
+fn maybe_refresh_tailnet_endpoint_async(state: &Arc<CompanionState>) {
+    if state.local_addr.ip().is_loopback() {
+        return;
+    }
+    let should_spawn = {
+        let Ok(mut guard) = state.endpoint_probe.lock() else {
+            return;
+        };
+        let is_fresh = guard
+            .last_probed
+            .is_some_and(|t| t.elapsed() < ENDPOINT_PROBE_TTL);
+        if guard.probing || is_fresh {
+            false
+        } else {
+            guard.probing = true;
+            true
+        }
+    };
+    if !should_spawn {
+        return;
+    }
+    let cloned = Arc::clone(state);
+    let local_port = state.local_addr.port();
+    tokio::spawn(async move {
+        let probed = probe_tailscale_serve_https_url(local_port).await;
+        if let Ok(mut guard) = cloned.endpoint_probe.lock() {
+            guard.tailnet_https_url = probed;
+            guard.last_probed = Some(Instant::now());
+            guard.probing = false;
+        }
+    });
+}
+
+fn collect_direct_endpoints(state: &Arc<CompanionState>) -> Vec<DirectEndpoint> {
+    maybe_refresh_tailnet_endpoint_async(state);
+
+    let mut out: Vec<DirectEndpoint> = Vec::new();
+    let port = state.local_addr.port();
+
+    if !state.local_addr.ip().is_loopback() {
+        if let Some(lan_ip) = detect_private_lan_ipv4() {
+            let url = if port == 80 {
+                format!("http://{lan_ip}/")
+            } else {
+                format!("http://{lan_ip}:{port}/")
+            };
+            out.push(DirectEndpoint {
+                kind: "lan".to_string(),
+                url,
+            });
+        }
+        let friendly = format!("{}/", state.friendly_url.trim_end_matches('/'));
+        if !out.iter().any(|e| e.url == friendly) {
+            out.push(DirectEndpoint {
+                kind: "lan".to_string(),
+                url: friendly,
+            });
+        }
+    }
+
+    if let Ok(guard) = state.endpoint_probe.lock() {
+        for candidate in [
+            guard.tailnet_https_url.as_ref(),
+            guard.observed_tailnet_https_url.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !out.iter().any(|e| &e.url == candidate) {
+                out.push(DirectEndpoint {
+                    kind: "tailnet".to_string(),
+                    url: candidate.clone(),
+                });
+            }
+        }
+    }
+
+    out
 }
 
 async fn apply_peer_focus_from_reports(
@@ -11292,5 +11495,157 @@ mod tests {
 
         h_a.shutdown();
         h_b.shutdown();
+    }
+
+    #[test]
+    fn parse_tailscale_serve_https_url_matches_active_companion_port_only() {
+        let serve_json = r#"{
+            "Web": {
+                "kitchen.tail12345.ts.net:443": {
+                    "Handlers": {
+                        "/": { "Proxy": "http://127.0.0.1:8080" }
+                    }
+                }
+            }
+        }"#;
+        assert_eq!(
+            parse_tailscale_serve_https_url(serve_json, 8080).as_deref(),
+            Some("https://kitchen.tail12345.ts.net/")
+        );
+        assert_eq!(parse_tailscale_serve_https_url(serve_json, 9090), None);
+
+        let custom_port_json = r#"{
+            "Web": {
+                "kitchen.tail12345.ts.net:8443": {
+                    "Handlers": {
+                        "/": { "Proxy": "http://localhost:8080/" }
+                    }
+                }
+            }
+        }"#;
+        assert_eq!(
+            parse_tailscale_serve_https_url(custom_port_json, 8080).as_deref(),
+            Some("https://kitchen.tail12345.ts.net:8443/")
+        );
+
+        let spoofed_host = r#"{
+            "Web": {
+                "evil.example.com:443": {
+                    "Handlers": {
+                        "/": { "Proxy": "http://127.0.0.1:8080" }
+                    }
+                }
+            }
+        }"#;
+        assert_eq!(parse_tailscale_serve_https_url(spoofed_host, 8080), None);
+    }
+
+    #[tokio::test]
+    async fn api_info_hides_endpoints_unauthenticated_and_state_exposes_version_and_endpoints() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = Arc::new(QuackRuntime::new(QuackRuntimeConfig::new(dir.path().join("runtime"))).unwrap());
+        let handle = start_companion_server(
+            Arc::clone(&rt),
+            CompanionConfig {
+                bind_addr: "127.0.0.1:0".into(),
+                friendly_name: "Kitchen".into(),
+                mdns_hostname: "kitchen".into(),
+                state_dir: dir.path().join("state"),
+                ui_dirty: None,
+            },
+        )
+        .await
+        .unwrap();
+        let base = format!("http://{}", handle.local_addr());
+        let client = reqwest::Client::new();
+
+        let public_info: Value = client
+            .get(format!("{base}/api/info"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            public_info.get("endpoints").is_none(),
+            "unauthenticated /api/info must not expose private endpoints"
+        );
+
+        let snap = handle.start_qr_pairing("127.0.0.1");
+        let pair_code = snap
+            .qr_pair_url
+            .unwrap()
+            .split("pair=")
+            .nth(1)
+            .unwrap()
+            .to_string();
+        let claim: Value = client
+            .post(format!("{base}/api/pair/claim"))
+            .header("X-Quack-Client", "ios-native")
+            .json(&json!({ "code": pair_code, "device_name": "Test iPhone" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let token = claim["token"].as_str().unwrap().to_string();
+
+        // Negative control: loopback request without X-Forwarded-Proto: https must NOT inject Tailscale origin.
+        let unproxied_info: Value = client
+            .get(format!("{base}/api/info"))
+            .bearer_auth(&token)
+            .header("X-Forwarded-Host", "evil.tail12345.ts.net")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let unproxied_endpoints = unproxied_info["endpoints"].as_array().unwrap();
+        assert!(
+            !unproxied_endpoints.iter().any(|e| e["url"] == "https://evil.tail12345.ts.net/"),
+            "loopback request without X-Forwarded-Proto: https must not record tailnet origin: {unproxied_endpoints:?}"
+        );
+
+        let auth_info: Value = client
+            .get(format!("{base}/api/info"))
+            .bearer_auth(&token)
+            .header("X-Forwarded-Proto", "https")
+            .header("X-Forwarded-Host", "kitchen.tail12345.ts.net")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let auth_endpoints = auth_info["endpoints"].as_array().unwrap();
+        assert!(
+            auth_endpoints.iter().any(|e| {
+                e["kind"] == "tailnet" && e["url"] == "https://kitchen.tail12345.ts.net/"
+            }),
+            "authenticated /api/info should report learned Tailscale Serve HTTPS endpoint: {auth_endpoints:?}"
+        );
+
+        let state_json: Value = client
+            .get(format!("{base}/api/state"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(state_json["unit"]["version"], env!("CARGO_PKG_VERSION"));
+        let state_endpoints = state_json["unit"]["endpoints"].as_array().unwrap();
+        assert!(
+            state_endpoints.iter().any(|e| {
+                e["kind"] == "tailnet" && e["url"] == "https://kitchen.tail12345.ts.net/"
+            }),
+            "authenticated /api/state should carry learned endpoints under unit.endpoints"
+        );
+
+        handle.shutdown();
     }
 }

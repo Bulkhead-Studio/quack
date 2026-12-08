@@ -367,9 +367,10 @@ mod tests {
         assert_eq!(screen.get_quack_settings_revision(), settings.revision as i32);
         assert!(screen.get_quack_settings_can_undo());
         assert!(jobs == screen.get_jobs(), "volume drag rebuilt job rows");
-        assert!(core_rx.try_iter().any(|event| matches!(
-            event, CoreEvent::QuackVolume
-        )));
+        assert_eq!(
+            core_rx.try_iter().filter(|event| matches!(event, CoreEvent::QuackVolume)).count(),
+            1
+        );
 
         // A simultaneous non-volume update must still run the full projection.
         controller.runtime.ctx.settings.patch(SettingsPatch {
@@ -380,6 +381,96 @@ mod tests {
         driver.poll(screen, crate::core::Phase::Home);
         assert_eq!(screen.get_volume(), 53);
         assert!(jobs != screen.get_jobs(), "non-volume settings were skipped");
+    }
+
+    #[test]
+    fn driver_forwards_mute_only_volume_and_explicit_brightness_without_boot_flash() {
+        let temp = TestDirectory::new("mute-brightness-forward");
+        let config = config(&temp.0);
+        let controller = QuackApplianceController::from_config_with_override(&config, None).unwrap();
+        let _yt_test_guard = controller
+            .tokio_rt
+            .block_on(crate::youtube_player::NATIVE_YT_TEST_LOCK.lock());
+        let audio = audio::Audio::start(&config.audio_config(), Box::new(|_| {})).unwrap();
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let screen = &prepared.screen;
+        let mut driver = QuackUiDriver::new(controller.clone(), audio.player(), core_tx);
+
+        // Startup sync_now must NOT emit QuackVolume or QuackBrightness.
+        driver.sync_now(screen);
+        let boot_events: Vec<CoreEvent> = core_rx.try_iter().collect();
+        assert!(
+            !boot_events.iter().any(|e| matches!(e, CoreEvent::QuackVolume | CoreEvent::QuackBrightness(_))),
+            "startup boot sync must not emit QuackVolume or QuackBrightness"
+        );
+        controller.take_ui_dirty();
+        let jobs = screen.get_jobs();
+
+        // Mute-only patch (e.g. from iOS Companion Mute button) forwards CoreEvent::QuackVolume
+        // via the fast volume-only path without rebuilding unrelated models.
+        controller
+            .runtime
+            .ctx
+            .settings
+            .patch(SettingsPatch {
+                muted: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        driver.last_sync = Instant::now();
+        driver.poll(screen, crate::core::Phase::Home);
+        assert!(
+            core_rx.try_iter().any(|e| matches!(e, CoreEvent::QuackVolume)),
+            "mute-only settings patch must emit CoreEvent::QuackVolume"
+        );
+        assert!(jobs == screen.get_jobs(), "mute-only patch should stay on volume-only fast path");
+
+        // Unmute-only patch also forwards CoreEvent::QuackVolume.
+        controller
+            .runtime
+            .ctx
+            .settings
+            .patch(SettingsPatch {
+                muted: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        driver.last_sync = Instant::now();
+        driver.poll(screen, crate::core::Phase::Home);
+        assert!(
+            core_rx.try_iter().any(|e| matches!(e, CoreEvent::QuackVolume)),
+            "unmute-only settings patch must emit CoreEvent::QuackVolume"
+        );
+
+        // Explicit brightness change (e.g. from iOS Companion slider) forwards CoreEvent::QuackBrightness.
+        let initial_b = controller.runtime.ctx.settings.get().brightness;
+        let next_b = if initial_b == 64 { 42 } else { 64 };
+        controller
+            .runtime
+            .ctx
+            .settings
+            .patch(SettingsPatch {
+                brightness: Some(next_b),
+                ..Default::default()
+            })
+            .unwrap();
+        driver.poll(screen, crate::core::Phase::Home);
+        assert!(
+            core_rx
+                .try_iter()
+                .any(|e| matches!(e, CoreEvent::QuackBrightness(p) if p == next_b)),
+            "explicit brightness settings patch must emit CoreEvent::QuackBrightness({next_b})"
+        );
+
+        // Subsequent unchanged poll must not re-emit either event.
+        driver.poll(screen, crate::core::Phase::Home);
+        assert!(
+            !core_rx
+                .try_iter()
+                .any(|e| matches!(e, CoreEvent::QuackVolume | CoreEvent::QuackBrightness(_))),
+            "unchanged poll must not re-emit volume or brightness events"
+        );
     }
 
     #[test]

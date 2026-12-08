@@ -160,4 +160,133 @@ struct FlockDiscoveryAndStoreTests {
         let hebrewSlug = LinkedAlbum.makeSlug(label: "חופשה משפחתית", identifier: "local-he-1")
         #expect(hebrewSlug.hasPrefix("album-"))
     }
+
+    @Test("Unified multi-route learning merges Tailscale HTTPS onto LAN unit while blocking HTTP downgrade on HTTPS-only units")
+    @MainActor
+    func unifiedMultiRouteLearningAndSecurity() throws {
+        final class CountingTokenStore: TokenStoreProtocol, @unchecked Sendable {
+            private let lock = NSLock()
+            private var backing: [String: String] = [:]
+            var loadCount = 0
+
+            func saveToken(_ token: String, for unitId: String) throws {
+                lock.lock(); backing[unitId] = token; lock.unlock()
+            }
+            func loadToken(for unitId: String) -> String? {
+                lock.lock(); defer { lock.unlock() }
+                loadCount += 1
+                return backing[unitId]
+            }
+            func deleteToken(for unitId: String) {
+                lock.lock(); backing.removeValue(forKey: unitId); lock.unlock()
+            }
+        }
+
+        let tokenStore = CountingTokenStore()
+        let suite = UserDefaults(suiteName: "quack.test.routes.\(UUID().uuidString)")!
+        let store = UnitStore(defaults: suite, tokenStore: tokenStore)
+
+        let kitchen = try store.registerPairedUnit(
+            unitId: "u-kitchen",
+            friendlyName: "Kitchen",
+            bonjourServiceName: "Kitchen",
+            endpointURL: URL(string: "http://192.0.2.10:8080/")!,
+            bearerToken: "tok-k-1"
+        )
+
+        // In-memory Keychain cache prevents repeated SecItemCopyMatching IPC on SwiftUI renders.
+        let beforeLoads = tokenStore.loadCount
+        _ = store.hasToken(for: kitchen.id)
+        _ = store.token(for: kitchen.id)
+        _ = store.hasToken(for: kitchen.id)
+        #expect(tokenStore.loadCount == beforeLoads)
+
+        // Authenticated /api/state advertises LAN + Tailscale HTTPS + loopback (loopback must be ignored).
+        store.mergeLearnedRoutes(for: kitchen.id, reported: [
+            DirectEndpointSummary(kind: "lan", url: "http://127.0.0.1:8080/"),
+            DirectEndpointSummary(kind: "lan", url: "http://192.0.2.10:8080/"),
+            DirectEndpointSummary(kind: "tailnet", url: "https://kitchen.tail999.ts.net/")
+        ])
+
+        let updated = try #require(store.savedUnits.first(where: { $0.id == kitchen.id }))
+        #expect(updated.usableRoutes.count == 2)
+        #expect(updated.usableRoutes[0].kind == .lan)
+        #expect(updated.usableRoutes[1].kind == .tailscale)
+        #expect(updated.hasTailscaleRoute)
+
+        // Sticky winner promotes Tailscale when away from home, then switches back to LAN when home.
+        store.recordRouteSuccess(for: kitchen.id, url: URL(string: "https://kitchen.tail999.ts.net/")!, latencyMs: 24)
+        #expect(store.orderedCandidateRoutes(for: updated).first?.kind == .tailscale)
+        #expect(store.activeRoute(for: kitchen.id)?.lastLatencyMs == 24)
+
+        // HTTPS-only paired unit NEVER learns cleartext HTTP routes.
+        let remoteOnly = try store.addRemoteUnit(
+            friendlyName: "Cabin",
+            remoteURL: URL(string: "https://cabin.tail999.ts.net/")!,
+            bearerToken: "tok-cabin"
+        )
+        store.mergeLearnedRoutes(for: remoteOnly.id, reported: [
+            DirectEndpointSummary(kind: "lan", url: "http://192.0.2.55:8080/"),
+            DirectEndpointSummary(kind: "tailnet", url: "https://cabin-alt.tail999.ts.net/")
+        ])
+        let updatedRemote = try #require(store.savedUnits.first(where: { $0.id == remoteOnly.id }))
+        let allHTTPS = updatedRemote.usableRoutes.allSatisfy(\.isHTTPS)
+        #expect(allHTTPS)
+        #expect(updatedRemote.usableRoutes.count == 2)
+    }
+
+    @Test("UnitStateDiskCache persists and reloads state snapshots and thumbnails atomically")
+    func diskStateCacheRoundTrip() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("quack-cache-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let cache = UnitStateDiskCache(directory: dir)
+        let kitchenState = DemoFlockData.makeState(for: DemoFlockData.kitchenUnitId)
+        await cache.saveStates([DemoFlockData.kitchenUnitId: kitchenState])
+        await cache.saveThumbnail(Data([0xFF, 0xD8, 0xFF]), for: DemoFlockData.kitchenUnitId)
+
+        let loaded = await cache.loadAllStates()
+        #expect(loaded[DemoFlockData.kitchenUnitId]?.unit.name == "Kitchen")
+        #expect(await cache.loadThumbnail(for: DemoFlockData.kitchenUnitId) == Data([0xFF, 0xD8, 0xFF]))
+    }
+
+    @Test("Re-pairing an already-saved display migrates verified unitId, overwrites token, and preserves linked albums without Forget")
+    @MainActor
+    func repairingMigratesUnitIdAndPreservesAlbums() throws {
+        let suiteName = "quack-repair-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let tokenStore = InMemoryTokenStore()
+        let store = UnitStore(defaults: defaults, tokenStore: tokenStore)
+
+        let oldUnit = try store.registerPairedUnit(
+            unitId: nil,
+            friendlyName: "QuackDev",
+            bonjourServiceName: "QuackDev",
+            endpointURL: URL(string: "http://192.0.2.10:8080/")!,
+            bearerToken: "stale-old-token"
+        )
+        store.linkAlbum(
+            LinkedAlbum(id: "alb-1", slug: "favorites", label: "Favorites", syncedCount: 42),
+            to: oldUnit.id
+        )
+        store.activeUnitId = oldUnit.id
+
+        let repaired = try store.registerPairedUnit(
+            unitId: "unit-dev-verified-uuid",
+            friendlyName: "QuackDev",
+            bonjourServiceName: "QuackDev",
+            endpointURL: URL(string: "http://192.0.2.10:8080/")!,
+            bearerToken: "fresh-new-token",
+            firmwareVersion: "0.3.2"
+        )
+
+        #expect(store.savedUnits.count == 1)
+        #expect(repaired.id == "unit-dev-verified-uuid")
+        #expect(repaired.linkedAlbums.count == 1)
+        #expect(repaired.linkedAlbums.first?.label == "Favorites")
+        #expect(store.token(for: repaired.id) == "fresh-new-token")
+        #expect(store.token(for: oldUnit.id) == nil)
+        #expect(store.activeUnitId == "unit-dev-verified-uuid")
+    }
 }

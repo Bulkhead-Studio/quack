@@ -3789,6 +3789,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         || patch.weather_fahrenheit.is_some();
                     let screensaver_scheduler_dirty = patch.screensaver_on_this_day.is_some()
                         || patch.screensaver_album_mix.is_some();
+                    let screensaver_style_dirty = patch.screensaver_style.is_some();
                     let prev_lead = c.settings.get().effective_lead_character_id().to_string();
                     let updated = c.settings.patch(patch).map_err(tool_err)?;
                     if updated.effective_lead_character_id() != prev_lead {
@@ -3827,6 +3828,12 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                             error = %err,
                             "failed rebuilding screensaver scheduler after settings.patch"
                         );
+                    }
+                    if screensaver_style_dirty {
+                        let portrait = c.orientation_snapshot().active_stance == "portrait";
+                        let _ = c
+                            .screensaver
+                            .apply_style_change(portrait, &updated.screensaver_style);
                     }
                     if locale_dirty {
                         c.set_locale(updated.locale.clone());
@@ -12155,12 +12162,28 @@ mod tests {
             .await;
         assert!(!bad_style.ok);
 
-        // Start, next, prev, pause, hide_current.
+        // Start, live-switch to single ("classic"), next, prev, pause, hide_current.
         let started = rt
             .invoke(CallerPrincipal::FamilyVoice, "screensaver_start", json!({}))
             .await;
         assert!(started.ok, "{:?}", started.output);
         assert!(started.output["slide"]["primary"]["guid"].is_string());
+
+        let switched_single = rt
+            .invoke(
+                CallerPrincipal::TouchUi,
+                "settings.patch",
+                json!({ "screensaver_style": "classic" }),
+            )
+            .await;
+        assert!(switched_single.ok, "{:?}", switched_single.output);
+        let status_after = rt.ctx.screensaver.status_json(&rt.ctx.settings.get());
+        assert_eq!(status_after["style"], "classic");
+        assert_eq!(
+            status_after["current_slide"]["layout"], "single",
+            "switching screensaver_style to classic while active must immediately transition current slide to single"
+        );
+        assert!(status_after["current_slide"]["secondary"].is_null());
 
         let next = rt
             .invoke(CallerPrincipal::TouchUi, "screensaver.next", json!({}))

@@ -23,9 +23,22 @@ impl<S: Screen> Ui<S> {
             });
     }
 
+    pub(super) fn hide_volume(&self) {
+        self.volume_timer.stop();
+        self.volume_hud_dragging.set(false);
+        self.screen.set_volume_shown(false);
+    }
+
+    pub(super) fn hide_brightness(&self) {
+        self.brightness_timer.stop();
+        self.brightness_hud_dragging.set(false);
+        self.screen.set_brightness_shown(false);
+    }
+
     /// Reveal the last published speaker state until [`VOLUME_BAR`] after the last call.
     /// Suspends the auto-hide timer while the user is actively holding/dragging the VolumeHud slider.
     pub(super) fn show_volume(&self) {
+        self.hide_brightness();
         self.screen.set_volume_shown(true);
         if self.volume_hud_dragging.get() {
             self.volume_timer.stop();
@@ -56,10 +69,43 @@ impl<S: Screen> Ui<S> {
     pub(super) fn set_volume_hud_dragging(&self, dragging: bool) {
         self.volume_hud_dragging.set(dragging);
         if dragging {
+            self.hide_brightness();
             self.volume_timer.stop();
             self.screen.set_volume_shown(true);
         } else {
             self.show_volume();
+        }
+    }
+
+    /// Reveal the top BrightnessHud until [`VOLUME_BAR`] after the last call.
+    /// Mutually exclusive with VolumeHud and suspends auto-hide while the slider is dragged.
+    pub(super) fn show_brightness(&self) {
+        self.hide_volume();
+        self.screen.set_brightness_shown(true);
+        if self.brightness_hud_dragging.get() {
+            self.brightness_timer.stop();
+            return;
+        }
+        let ui = self.this.borrow().clone();
+        self.brightness_timer
+            .start(TimerMode::SingleShot, VOLUME_BAR, move || {
+                if let Some(ui) = ui.upgrade()
+                    && !ui.brightness_hud_dragging.get()
+                {
+                    ui.screen.set_brightness_shown(false);
+                }
+            });
+    }
+
+    /// Handle BrightnessHud pointer hold/drag rescue: suspends auto-hide while dragging.
+    pub(super) fn set_brightness_hud_dragging(&self, dragging: bool) {
+        self.brightness_hud_dragging.set(dragging);
+        if dragging {
+            self.hide_volume();
+            self.brightness_timer.stop();
+            self.screen.set_brightness_shown(true);
+        } else {
+            self.show_brightness();
         }
     }
 
@@ -148,6 +194,8 @@ impl<S: Screen> Ui<S> {
     pub fn open_control(&self) {
         *self.wifi_name.borrow_mut() = self.wifi_cache.ssid();
         self.wake(WakeSource::Touch);
+        self.hide_volume();
+        self.hide_brightness();
         self.screen.set_control_open(true);
         self.refresh_control();
         self.trigger_wifi_refresh();

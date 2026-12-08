@@ -675,12 +675,20 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn on_volume_hud_mute_toggled(&self, f: impl Fn() + 'static);
     fn on_volume_hud_toggled(&self, f: impl Fn() + 'static);
     fn on_volume_hud_drag_changed(&self, f: impl Fn(bool) + 'static);
+    /// Reveal or dismiss the brightness HUD (mutually exclusive with VolumeHud).
+    fn get_brightness_shown(&self) -> bool;
+    fn set_brightness_shown(&self, shown: bool);
+    fn set_brightness_hud(&self, percent: u8);
+    fn on_brightness_hud_changed(&self, f: impl Fn(i32) + 'static);
+    fn on_brightness_hud_drag_changed(&self, f: impl Fn(bool) + 'static);
     fn set_orient_delta_deg(&self, delta_deg: i32);
     fn get_orient_tilt_deg(&self) -> f32;
     fn get_orient_active_angle_deg(&self) -> f32;
     fn get_qa_top_push_inset(&self) -> f32;
     fn get_qa_volume_hud_inset(&self) -> f32;
     fn get_qa_volume_hud_dragging(&self) -> bool;
+    fn get_qa_brightness_hud_inset(&self) -> f32;
+    fn get_qa_brightness_hud_dragging(&self) -> bool;
     fn get_character_cx(&self) -> f32;
     fn get_character_top(&self) -> f32;
     fn get_character_height(&self) -> f32;
@@ -1004,7 +1012,6 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn on_quack_screensaver_exit(&self, f: impl Fn() + 'static);
     fn on_quack_screensaver_next(&self, f: impl Fn() + 'static);
     fn on_quack_screensaver_prev(&self, f: impl Fn() + 'static);
-    fn on_quack_screensaver_toggle_pause(&self, f: impl Fn() + 'static);
     fn on_quack_screensaver_hide_current(&self, f: impl Fn() + 'static);
     fn on_quack_screensaver_undo_hide(&self, f: impl Fn() + 'static);
     fn on_quack_screensaver_restore_hidden(&self, f: impl Fn() + 'static);
@@ -1354,6 +1361,7 @@ macro_rules! impl_screen {
                     "dnd_line": self.get_dnd_line().as_str(),
                     "control_tiles": self.get_control_tiles().iter().map(|tile| tile.key.to_string()).collect::<Vec<_>>(),
                     "volume_shown": self.get_volume_shown(),
+                    "brightness_shown": self.get_brightness_shown(),
                     "volume": self.get_quack_volume(),
                     "brightness": self.get_quack_brightness(),
                     "character_visible": self.get_character_visible(),
@@ -1401,6 +1409,7 @@ macro_rules! impl_screen {
                     obj.insert("youtube_kids_block_reason".into(), serde_json::json!(self.get_youtube_kids_block_reason().as_str()));
                     obj.insert("speaker_volume_percent".into(), serde_json::json!(self.get_volume_hud_percent()));
                     obj.insert("speaker_muted".into(), serde_json::json!(self.get_volume_hud_muted()));
+                    obj.insert("brightness_hud_percent".into(), serde_json::json!(self.get_brightness_hud_percent()));
                     obj.insert("orientation_mode".into(), serde_json::json!(self.get_orientation_mode().as_str()));
                     obj.insert("portrait".into(), serde_json::json!(self.get_portrait()));
                     obj.insert("orient_settle".into(), serde_json::json!(self.get_orient_settle_progress()));
@@ -2264,6 +2273,21 @@ macro_rules! impl_screen {
             fn on_volume_hud_drag_changed(&self, f: impl Fn(bool) + 'static) {
                 $m::CompanionWindow::on_volume_hud_drag_changed(self, f)
             }
+            fn get_brightness_shown(&self) -> bool {
+                $m::CompanionWindow::get_brightness_shown(self)
+            }
+            fn set_brightness_shown(&self, shown: bool) {
+                $m::CompanionWindow::set_brightness_shown(self, shown);
+            }
+            fn set_brightness_hud(&self, percent: u8) {
+                $m::CompanionWindow::set_brightness_hud_percent(self, i32::from(percent));
+            }
+            fn on_brightness_hud_changed(&self, f: impl Fn(i32) + 'static) {
+                $m::CompanionWindow::on_brightness_hud_changed(self, f)
+            }
+            fn on_brightness_hud_drag_changed(&self, f: impl Fn(bool) + 'static) {
+                $m::CompanionWindow::on_brightness_hud_drag_changed(self, f)
+            }
             fn set_orient_delta_deg(&self, delta_deg: i32) {
                 $m::CompanionWindow::set_orient_delta_deg(self, delta_deg);
             }
@@ -2281,6 +2305,12 @@ macro_rules! impl_screen {
             }
             fn get_qa_volume_hud_dragging(&self) -> bool {
                 $m::CompanionWindow::get_qa_volume_hud_dragging(self)
+            }
+            fn get_qa_brightness_hud_inset(&self) -> f32 {
+                $m::CompanionWindow::get_qa_brightness_hud_inset(self)
+            }
+            fn get_qa_brightness_hud_dragging(&self) -> bool {
+                $m::CompanionWindow::get_qa_brightness_hud_dragging(self)
             }
             fn get_character_cx(&self) -> f32 {
                 $m::CompanionWindow::get_character_cx(self)
@@ -3562,9 +3592,6 @@ macro_rules! impl_screen {
             }
             fn on_quack_screensaver_prev(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_quack_screensaver_prev(self, f)
-            }
-            fn on_quack_screensaver_toggle_pause(&self, f: impl Fn() + 'static) {
-                $m::CompanionWindow::on_quack_screensaver_toggle_pause(self, f)
             }
             fn on_quack_screensaver_hide_current(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_quack_screensaver_hide_current(self, f)

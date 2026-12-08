@@ -247,6 +247,8 @@ pub struct Volume {
     alarm_dirty_since: Option<Instant>,
     /// Hardware/software output temporarily raised to `max(percent, alarm_percent)` while ringing.
     alarm_override_active: bool,
+    /// True while user speaker mute is engaged (silences hardware ALSA amp while preserving `percent`).
+    muted: bool,
     /// Pre-lease percentage saved while hardware shadow-mute is active (QA 0 dB guard).
     shadow_mute_saved: Option<u8>,
 }
@@ -292,6 +294,7 @@ impl Volume {
             dirty_since: None,
             alarm_dirty_since: None,
             alarm_override_active: false,
+            muted: false,
             shadow_mute_saved: None,
         };
         let found = v.read();
@@ -330,17 +333,61 @@ impl Volume {
 
     fn effective_output_percent(&self) -> u8 {
         if self.alarm_override_active {
-            self.percent.max(self.alarm_percent)
+            if self.muted {
+                self.alarm_percent
+            } else {
+                self.percent.max(self.alarm_percent)
+            }
         } else {
             self.percent
         }
     }
 
     fn write(&mut self) {
+        if self.muted && !self.alarm_override_active {
+            if let Err(e) = self.write_muted() {
+                log::warn!("volume: {e}");
+            }
+            return;
+        }
         let eff = self.effective_output_percent();
         if let Err(e) = self.write_percent(eff) {
             log::warn!("volume: {e}");
         }
+    }
+
+    fn write_muted(&mut self) -> Result<(), String> {
+        if self.shadow_mute_saved.is_some() {
+            return Ok(());
+        }
+        match &mut self.out {
+            #[cfg(target_os = "linux")]
+            Output::Amp(a) => a.set(a.range().0)?,
+            // Software gain relies on MixBus::set_speaker_muted so Alarms bypass mute
+            // and 0 dB QA silent_tap can still observe internal AudioTap frames.
+            Output::Gain { .. } => {}
+            Output::Memory(v) => *v = 0,
+        }
+        Ok(())
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.muted
+    }
+
+    pub fn set_muted(&mut self, muted: bool) {
+        if self.muted == muted {
+            return;
+        }
+        self.muted = muted;
+        self.write();
+        log::info!(
+            event = "volume_mute",
+            muted = muted,
+            percent = self.percent as u64;
+            "volume {}",
+            if muted { "muted" } else { "unmuted" }
+        );
     }
 
     fn write_percent(&mut self, percent: u8) -> Result<(), String> {
@@ -481,8 +528,12 @@ impl Volume {
             return Ok(false);
         }
         self.percent = new;
-        let eff = self.effective_output_percent();
-        self.write_percent(eff)?;
+        if self.muted && !self.alarm_override_active {
+            self.write_muted()?;
+        } else {
+            let eff = self.effective_output_percent();
+            self.write_percent(eff)?;
+        }
         self.dirty_since = Some(now);
         log::debug!("volume {}% = {}", new, self.amp());
         Ok(true)
@@ -920,5 +971,29 @@ mod tests {
         assert_eq!(player.volume(), 0.0);
         vg.begin_alarm_override();
         assert_eq!(player.volume(), 0.0);
+    }
+
+    #[test]
+    fn user_mute_silences_hardware_output_while_preserving_percent_and_allowing_alarm_override() {
+        let mut v = Volume::with_output(C, Output::Memory(85), Some(60));
+        assert_eq!(v.memory(), Some(C.amp(60)));
+        assert!(!v.is_muted());
+
+        // Muting pins hardware output to 0 while preserving 60%.
+        v.set_muted(true);
+        assert!(v.is_muted());
+        assert_eq!(v.percent(), 60);
+        assert_eq!(v.memory(), Some(0));
+
+        // Alarm override still lifts hardware amp to alarm_percent, then returns to 0 on end.
+        v.begin_alarm_override();
+        assert_eq!(v.memory(), Some(C.amp(ALARM_VOLUME_DEFAULT_PERCENT)));
+        v.end_alarm_override();
+        assert_eq!(v.memory(), Some(0));
+
+        // Unmuting restores the preserved 60% hardware amp level.
+        v.set_muted(false);
+        assert!(!v.is_muted());
+        assert_eq!(v.memory(), Some(C.amp(60)));
     }
 }

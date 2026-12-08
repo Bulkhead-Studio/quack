@@ -11,6 +11,8 @@ struct DisplayControlsTab: View {
 
     @State private var brightness: Double = 80
     @State private var volume: Double = 65
+    @State private var isDraggingBrightness = false
+    @State private var isDraggingVolume = false
     @State private var showWeatherSheet = false
     @State private var showRoomSheet = false
 
@@ -52,11 +54,11 @@ struct DisplayControlsTab: View {
                 QuackBentoCard(role: .panel, padding: 16) {
                     VStack(alignment: .leading, spacing: 16) {
                         VStack(alignment: .leading, spacing: 8) {
-                            QuackSectionEyebrow(title: "Color Palette")
+                            QuackSectionEyebrow(title: "Palette")
                             QuackSegmentedTrack(
                                 items: [
-                                    QuackSegmentItem(id: QuackPaletteID.citrus, label: "Citrus", swatch: QuackTokens.citrus.butter.color),
-                                    QuackSegmentItem(id: QuackPaletteID.alabaster, label: "Alabaster", swatch: QuackTokens.alabaster.screenBg.color),
+                                    QuackSegmentItem(id: QuackPaletteID.citrus, label: "Citrus", swatch: QuackTokens.citrus.orange.color),
+                                    QuackSegmentItem(id: QuackPaletteID.alabaster, label: "Alabaster", swatch: QuackTokens.alabaster.cream.color),
                                     QuackSegmentItem(id: QuackPaletteID.lagoon, label: "Lagoon", swatch: QuackTokens.lagoon.sky.color)
                                 ],
                                 selection: settings.resolvedDayPalette,
@@ -70,7 +72,7 @@ struct DisplayControlsTab: View {
                         }
 
                         VStack(alignment: .leading, spacing: 8) {
-                            QuackSectionEyebrow(title: "Focus Mode")
+                            QuackSectionEyebrow(title: "Focus")
                             QuackSegmentedTrack(
                                 items: QuackFocusMode.allCases.map { QuackSegmentItem(id: $0, label: $0.displayName) },
                                 selection: settings.resolvedFocus,
@@ -85,7 +87,7 @@ struct DisplayControlsTab: View {
                     }
                 }
 
-                // 3. Brightness & Volume
+                // 3. Brightness & Volume (live scrubbing + 1:1 hardware sync)
                 QuackBentoCard(role: .panel, padding: 16) {
                     VStack(alignment: .leading, spacing: 14) {
                         QuackSliderRow(
@@ -93,7 +95,15 @@ struct DisplayControlsTab: View {
                             systemImage: "sun.max.fill",
                             value: $brightness,
                             range: 5...100,
-                            tint: palette.butter.color
+                            tint: palette.butter.color,
+                            onLiveChange: { live in
+                                Task {
+                                    await coordinator.patchSettingsLive(unit: unit, args: ["brightness": .int(live)])
+                                }
+                            },
+                            onEditingChanged: { editing in
+                                isDraggingBrightness = editing
+                            }
                         ) { committed in
                             Task {
                                 await coordinator.patchSettings(unit: unit, args: ["brightness": .int(committed)])
@@ -110,7 +120,15 @@ struct DisplayControlsTab: View {
                                 systemImage: settings.muted ? "speaker.slash.fill" : "speaker.wave.2.fill",
                                 value: $volume,
                                 range: 0...100,
-                                tint: palette.sky.color
+                                tint: palette.sky.color,
+                                onLiveChange: { live in
+                                    Task {
+                                        await coordinator.patchSettingsLive(unit: unit, args: ["volume": .int(live)])
+                                    }
+                                },
+                                onEditingChanged: { editing in
+                                    isDraggingVolume = editing
+                                }
                             ) { committed in
                                 Task {
                                     await coordinator.patchSettings(unit: unit, args: ["volume": .int(committed)])
@@ -120,7 +138,8 @@ struct DisplayControlsTab: View {
                             QuackActionButton(
                                 title: settings.muted ? "Unmute" : "Mute",
                                 tone: settings.muted ? .butter : .panel,
-                                compact: true
+                                compact: true,
+                                minWidth: 74
                             ) {
                                 Task {
                                     await coordinator.patchSettings(unit: unit, args: ["muted": .bool(!settings.muted)])
@@ -134,8 +153,8 @@ struct DisplayControlsTab: View {
                 QuackBentoCard(role: .panel, padding: 14) {
                     VStack(spacing: 0) {
                         compactRow(
-                            title: "Weather Location",
-                            value: settings.weatherLocationName ?? "Automatic",
+                            title: "Weather",
+                            value: settings.weatherLocationName ?? "Auto",
                             icon: "cloud.sun.fill"
                         ) {
                             showWeatherSheet = true
@@ -144,7 +163,7 @@ struct DisplayControlsTab: View {
                         Divider().overlay(palette.ruleTop.color).padding(.vertical, 10)
 
                         compactRow(
-                            title: "Languages, Wake & Presence",
+                            title: "Voice & Presence",
                             value: settings.locale.spokenLanguages.map { $0.uppercased() }.joined(separator: " · "),
                             icon: "waveform"
                         ) {
@@ -157,14 +176,29 @@ struct DisplayControlsTab: View {
                 YouTubeKidsModeSection(coordinator: coordinator, unit: unit)
             }
             .padding(.horizontal, 18)
-            .padding(.vertical, 16)
+            .padding(.top, 14)
+            .padding(.bottom, 20)
         }
         .refreshable {
             await coordinator.refreshUnit(unit, includeSecondary: true)
         }
         .onAppear { syncSliders() }
-        .onChange(of: settings.brightness) { _, newValue in brightness = Double(newValue) }
-        .onChange(of: settings.volume) { _, newValue in volume = Double(newValue) }
+        .onChange(of: settings.brightness) { _, newValue in
+            if !isDraggingBrightness { brightness = Double(newValue) }
+        }
+        .onChange(of: settings.volume) { _, newValue in
+            if !isDraggingVolume { volume = Double(newValue) }
+        }
+        .task(id: unit.id) {
+            guard !coordinator.isDemoMode else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(3))
+                guard !Task.isCancelled else { return }
+                if !isDraggingBrightness && !isDraggingVolume {
+                    await coordinator.refreshUnit(unit, includeSecondary: false, silent: true)
+                }
+            }
+        }
         .sheet(isPresented: $showWeatherSheet) {
             WeatherCitySheet(
                 currentCity: settings.weatherLocationName ?? "",
@@ -382,11 +416,11 @@ private struct RoomVoiceSettingsSheet: View {
                         // Presence & Orientation
                         QuackBentoCard(role: .panel) {
                             VStack(alignment: .leading, spacing: 12) {
-                                QuackSectionEyebrow(title: "Presence & Ambient")
-                                Toggle("Auto Wake on Approach", isOn: binding(\.presenceAutoWake, key: "presence_auto_wake"))
-                                Toggle("Soft Sleep in Dark Room", isOn: binding(\.presenceDarkSleep, key: "presence_dark_sleep"))
-                                Toggle("Wave Gestures", isOn: binding(\.presenceWaveGestures, key: "presence_wave_gestures"))
-                                Toggle("First-Sight Morning Weather", isOn: binding(\.morningWeatherEnabled, key: "morning_weather_enabled"))
+                                QuackSectionEyebrow(title: "Presence")
+                                Toggle("Wake on approach", isOn: binding(\.presenceAutoWake, key: "presence_auto_wake"))
+                                Toggle("Dark room sleep", isOn: binding(\.presenceDarkSleep, key: "presence_dark_sleep"))
+                                Toggle("Wave gestures", isOn: binding(\.presenceWaveGestures, key: "presence_wave_gestures"))
+                                Toggle("Morning weather", isOn: binding(\.morningWeatherEnabled, key: "morning_weather_enabled"))
                             }
                             .font(QuackFont.body())
                             .tint(palette.butter.color)

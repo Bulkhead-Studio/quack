@@ -178,12 +178,93 @@ public struct LinkedAlbum: Codable, Identifiable, Hashable, Sendable {
     }
 }
 
+public enum UnitRouteKind: String, Codable, Hashable, CaseIterable, Sendable {
+    case lan
+    case tailscale
+    case remoteHTTPS = "remote_https"
+
+    /// Lower rank is preferred when racing or sorting candidate routes (LAN first, then Tailscale, then generic HTTPS).
+    public var priorityRank: Int {
+        switch self {
+        case .lan: 0
+        case .tailscale: 1
+        case .remoteHTTPS: 2
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .lan: "Wi-Fi"
+        case .tailscale: "Tailscale"
+        case .remoteHTTPS: "HTTPS"
+        }
+    }
+
+    public static func classify(url: URL, hintedKind: String? = nil) -> UnitRouteKind {
+        let host = (url.host ?? "").lowercased()
+        if hintedKind == "tailnet" || host.hasSuffix(".ts.net") {
+            return .tailscale
+        }
+        if url.scheme?.lowercased() == "https" {
+            return .remoteHTTPS
+        }
+        return .lan
+    }
+}
+
+/// A reachable route for a single `SavedUnit` (t3code-inspired identity-independent multi-route model).
+public struct UnitRoute: Codable, Identifiable, Hashable, Sendable {
+    public let urlString: String
+    public let kind: UnitRouteKind
+    public let isLearned: Bool
+    public var lastLatencyMs: Int?
+    public var lastSuccessAt: Date?
+
+    public var id: String { urlString }
+
+    public var url: URL? { URL(string: urlString) }
+
+    public var isHTTPS: Bool {
+        url?.scheme?.lowercased() == "https"
+    }
+
+    public init(
+        urlString: String,
+        kind: UnitRouteKind,
+        isLearned: Bool = false,
+        lastLatencyMs: Int? = nil,
+        lastSuccessAt: Date? = nil
+    ) {
+        self.urlString = Self.normalize(urlString)
+        self.kind = kind
+        self.isLearned = isLearned
+        self.lastLatencyMs = lastLatencyMs
+        self.lastSuccessAt = lastSuccessAt
+    }
+
+    public static func normalize(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return trimmed
+        }
+        comps.scheme = comps.scheme?.lowercased()
+        comps.host = comps.host?.lowercased()
+        if comps.path.isEmpty {
+            comps.path = "/"
+        }
+        return comps.url?.absoluteString ?? trimmed
+    }
+}
+
 public struct SavedUnit: Codable, Identifiable, Hashable, Sendable {
     public let id: String
     public var friendlyName: String
     public var bonjourServiceName: String?
     public var remoteURLString: String?
     public var lastKnownEndpointURLString: String?
+    public var routes: [UnitRoute]
+    public var pairedOverHTTPSOnly: Bool
     public var linkedAlbums: [LinkedAlbum]
     public var lastConnectedAt: Date?
     public var homeGroup: HomeGroup
@@ -200,6 +281,8 @@ public struct SavedUnit: Codable, Identifiable, Hashable, Sendable {
         case bonjourServiceName
         case remoteURLString
         case lastKnownEndpointURLString
+        case routes
+        case pairedOverHTTPSOnly
         case linkedAlbums
         case lastConnectedAt
         case homeGroup
@@ -217,6 +300,8 @@ public struct SavedUnit: Codable, Identifiable, Hashable, Sendable {
         bonjourServiceName: String? = nil,
         remoteURLString: String? = nil,
         lastKnownEndpointURLString: String? = nil,
+        routes: [UnitRoute]? = nil,
+        pairedOverHTTPSOnly: Bool? = nil,
         linkedAlbums: [LinkedAlbum] = [],
         lastConnectedAt: Date? = nil,
         homeGroup: HomeGroup = .myHome,
@@ -232,6 +317,12 @@ public struct SavedUnit: Codable, Identifiable, Hashable, Sendable {
         self.bonjourServiceName = bonjourServiceName
         self.remoteURLString = remoteURLString
         self.lastKnownEndpointURLString = lastKnownEndpointURLString
+        self.pairedOverHTTPSOnly = pairedOverHTTPSOnly ?? (remoteURLString != nil && lastKnownEndpointURLString == nil)
+        self.routes = Self.seedRoutes(
+            explicit: routes,
+            localURLString: lastKnownEndpointURLString,
+            remoteURLString: remoteURLString
+        )
         self.linkedAlbums = linkedAlbums
         self.lastConnectedAt = lastConnectedAt
         self.homeGroup = homeGroup
@@ -250,6 +341,14 @@ public struct SavedUnit: Codable, Identifiable, Hashable, Sendable {
         bonjourServiceName = try container.decodeIfPresent(String.self, forKey: .bonjourServiceName)
         remoteURLString = try container.decodeIfPresent(String.self, forKey: .remoteURLString)
         lastKnownEndpointURLString = try container.decodeIfPresent(String.self, forKey: .lastKnownEndpointURLString)
+        let decodedRoutes = try container.decodeIfPresent([UnitRoute].self, forKey: .routes)
+        pairedOverHTTPSOnly = try container.decodeIfPresent(Bool.self, forKey: .pairedOverHTTPSOnly)
+            ?? (remoteURLString != nil && lastKnownEndpointURLString == nil)
+        routes = Self.seedRoutes(
+            explicit: decodedRoutes,
+            localURLString: lastKnownEndpointURLString,
+            remoteURLString: remoteURLString
+        )
         linkedAlbums = try container.decodeIfPresent([LinkedAlbum].self, forKey: .linkedAlbums) ?? []
         lastConnectedAt = try container.decodeIfPresent(Date.self, forKey: .lastConnectedAt)
         homeGroup = try container.decodeIfPresent(HomeGroup.self, forKey: .homeGroup) ?? .myHome
@@ -261,6 +360,32 @@ public struct SavedUnit: Codable, Identifiable, Hashable, Sendable {
         lastKnownPalette = try container.decodeIfPresent(QuackPaletteID.self, forKey: .lastKnownPalette)
     }
 
+    private static func seedRoutes(
+        explicit: [UnitRoute]?,
+        localURLString: String?,
+        remoteURLString: String?
+    ) -> [UnitRoute] {
+        var result: [UnitRoute] = explicit ?? []
+        var seen = Set(result.map(\.urlString))
+
+        func appendIfMissing(_ raw: String?, isLearned: Bool = false) {
+            guard let raw, !raw.isEmpty, let url = URL(string: raw) else { return }
+            let normalized = UnitRoute.normalize(raw)
+            guard !seen.contains(normalized) else { return }
+            seen.insert(normalized)
+            result.append(UnitRoute(urlString: normalized, kind: UnitRouteKind.classify(url: url), isLearned: isLearned))
+        }
+
+        appendIfMissing(localURLString)
+        appendIfMissing(remoteURLString)
+        return result.sorted { lhs, rhs in
+            if lhs.kind.priorityRank != rhs.kind.priorityRank {
+                return lhs.kind.priorityRank < rhs.kind.priorityRank
+            }
+            return lhs.isLearned == false && rhs.isLearned == true
+        }
+    }
+
     public var remoteURL: URL? {
         guard let remoteURLString, !remoteURLString.isEmpty else { return nil }
         return URL(string: remoteURLString)
@@ -269,6 +394,24 @@ public struct SavedUnit: Codable, Identifiable, Hashable, Sendable {
     public var lastKnownEndpointURL: URL? {
         guard let lastKnownEndpointURLString, !lastKnownEndpointURLString.isEmpty else { return nil }
         return URL(string: lastKnownEndpointURLString)
+    }
+
+    /// All usable routes sorted by priority (LAN -> Tailscale -> Remote HTTPS).
+    /// Security invariant: a token paired exclusively over HTTPS never emits cleartext HTTP routes.
+    public var usableRoutes: [UnitRoute] {
+        let base = routes.isEmpty
+            ? Self.seedRoutes(explicit: nil, localURLString: lastKnownEndpointURLString, remoteURLString: remoteURLString)
+            : routes
+        return base.filter { route in
+            if pairedOverHTTPSOnly {
+                return route.isHTTPS
+            }
+            return true
+        }
+    }
+
+    public var hasTailscaleRoute: Bool {
+        usableRoutes.contains { $0.kind == .tailscale }
     }
 }
 
@@ -303,12 +446,14 @@ public struct PhotoAlbumInfo: Identifiable, Hashable, Sendable {
     public let title: String
     public let category: String
     public let assetCount: Int
+    public let coverAssetId: String?
 
-    public init(id: String, title: String, category: String, assetCount: Int) {
+    public init(id: String, title: String, category: String, assetCount: Int, coverAssetId: String? = nil) {
         self.id = id
         self.title = title
         self.category = category
         self.assetCount = assetCount
+        self.coverAssetId = coverAssetId
     }
 }
 

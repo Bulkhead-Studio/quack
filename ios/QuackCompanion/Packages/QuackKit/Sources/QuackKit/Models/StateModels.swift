@@ -55,6 +55,16 @@ public enum DeviceRole: String, Codable, Hashable, Sendable {
     case member
 }
 
+public struct DirectEndpointSummary: Codable, Hashable, Sendable {
+    public let kind: String // "lan" | "tailnet"
+    public let url: String
+
+    public init(kind: String, url: String) {
+        self.kind = kind
+        self.url = url
+    }
+}
+
 public struct UnitInfoResponse: Codable, Hashable, Sendable {
     public let name: String
     public let unitId: String?
@@ -63,6 +73,7 @@ public struct UnitInfoResponse: Codable, Hashable, Sendable {
     public let paired: Bool
     public let role: DeviceRole?
     public let capabilities: UnitCapabilities
+    public let endpoints: [DirectEndpointSummary]
 
     enum CodingKeys: String, CodingKey {
         case name
@@ -72,6 +83,7 @@ public struct UnitInfoResponse: Codable, Hashable, Sendable {
         case paired
         case role
         case capabilities
+        case endpoints
     }
 
     public init(
@@ -81,7 +93,8 @@ public struct UnitInfoResponse: Codable, Hashable, Sendable {
         version: String,
         paired: Bool,
         role: DeviceRole?,
-        capabilities: UnitCapabilities = UnitCapabilities()
+        capabilities: UnitCapabilities = UnitCapabilities(),
+        endpoints: [DirectEndpointSummary] = []
     ) {
         self.name = name
         self.unitId = unitId
@@ -90,6 +103,7 @@ public struct UnitInfoResponse: Codable, Hashable, Sendable {
         self.paired = paired
         self.role = role
         self.capabilities = capabilities
+        self.endpoints = endpoints
     }
 
     public init(from decoder: Decoder) throws {
@@ -101,6 +115,7 @@ public struct UnitInfoResponse: Codable, Hashable, Sendable {
         paired = try c.decodeIfPresent(Bool.self, forKey: .paired) ?? false
         role = try c.decodeIfPresent(DeviceRole.self, forKey: .role)
         capabilities = try c.decodeIfPresent(UnitCapabilities.self, forKey: .capabilities) ?? UnitCapabilities()
+        endpoints = try c.decodeIfPresent([DirectEndpointSummary].self, forKey: .endpoints) ?? []
     }
 }
 
@@ -110,17 +125,38 @@ public struct CompanionUnitIdentity: Codable, Hashable, Sendable {
     public let name: String
     public let unitId: String
     public let friendlyUrl: String
+    public let version: String?
+    public let endpoints: [DirectEndpointSummary]
 
     enum CodingKeys: String, CodingKey {
         case name
         case unitId = "unit_id"
         case friendlyUrl = "friendly_url"
+        case version
+        case endpoints
     }
 
-    public init(name: String, unitId: String, friendlyUrl: String) {
+    public init(
+        name: String,
+        unitId: String,
+        friendlyUrl: String,
+        version: String? = nil,
+        endpoints: [DirectEndpointSummary] = []
+    ) {
         self.name = name
         self.unitId = unitId
         self.friendlyUrl = friendlyUrl
+        self.version = version
+        self.endpoints = endpoints
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? "Quack"
+        unitId = try c.decodeIfPresent(String.self, forKey: .unitId) ?? ""
+        friendlyUrl = try c.decodeIfPresent(String.self, forKey: .friendlyUrl) ?? ""
+        version = try c.decodeIfPresent(String.self, forKey: .version)
+        endpoints = try c.decodeIfPresent([DirectEndpointSummary].self, forKey: .endpoints) ?? []
     }
 }
 
@@ -255,16 +291,16 @@ public enum QuackFocusMode: String, Codable, CaseIterable, Hashable, Sendable, I
 
 public enum ScreensaverStyle: String, Codable, CaseIterable, Hashable, Sendable, Identifiable {
     case memories
-    case diptych
     case classic
+    case diptych
 
     public var id: String { rawValue }
 
     public var displayName: String {
         switch self {
-        case .memories: "Memories"
-        case .diptych: "Diptych"
-        case .classic: "Classic"
+        case .memories: "Auto"
+        case .classic: "Single"
+        case .diptych: "Split"
         }
     }
 }

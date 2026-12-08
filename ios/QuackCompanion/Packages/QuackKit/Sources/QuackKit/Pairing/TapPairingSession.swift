@@ -17,18 +17,58 @@ public struct ParsedPairingQR: Hashable, Sendable {
     }
 
     public static func parse(_ raw: String) -> ParsedPairingQR? {
-        guard let components = URLComponents(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
-              let scheme = components.scheme?.lowercased(),
-              scheme == "http" || scheme == "https",
-              let host = components.host, !host.isEmpty else {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased() else {
             return nil
         }
+
         let queryItems = components.queryItems ?? []
-        guard let code = queryItems.first(where: { $0.name == "pair" || $0.name == "code" })?.value,
-              !code.isEmpty else {
+        let fragmentItems: [URLQueryItem]
+        if let fragment = components.fragment, !fragment.isEmpty {
+            fragmentItems = URLComponents(string: "https://fragment.invalid/?\(fragment)")?.queryItems ?? []
+        } else {
+            fragmentItems = []
+        }
+
+        func firstParam(_ names: [String]) -> String? {
+            for name in names {
+                if let val = fragmentItems.first(where: { $0.name == name })?.value, !val.isEmpty {
+                    return val
+                }
+                if let val = queryItems.first(where: { $0.name == name })?.value, !val.isEmpty {
+                    return val
+                }
+            }
             return nil
         }
-        let unitName = queryItems.first(where: { $0.name == "name" })?.value
+
+        // Native deep link format (t3code-inspired): `quack://pair?host=https://kitchen.ts.net#code=<hex>`
+        if scheme == "quack" {
+            guard components.host?.lowercased() == "pair",
+                  let rawHost = firstParam(["host", "url"]),
+                  let targetComponents = URLComponents(string: rawHost),
+                  let targetScheme = targetComponents.scheme?.lowercased(),
+                  targetScheme == "http" || targetScheme == "https",
+                  let targetHost = targetComponents.host, !targetHost.isEmpty,
+                  let code = firstParam(["code", "pair", "token"]) else {
+                return nil
+            }
+            var baseComponents = URLComponents()
+            baseComponents.scheme = targetScheme
+            baseComponents.host = targetHost
+            baseComponents.port = targetComponents.port
+            baseComponents.path = "/"
+            guard let baseURL = baseComponents.url else { return nil }
+            return ParsedPairingQR(baseURL: baseURL, code: code, unitName: firstParam(["name"]))
+        }
+
+        guard (scheme == "http" || scheme == "https"),
+              let host = components.host, !host.isEmpty,
+              let code = firstParam(["pair", "code", "token"]) else {
+            return nil
+        }
+        let unitName = firstParam(["name"])
 
         var baseComponents = URLComponents()
         baseComponents.scheme = scheme
@@ -155,6 +195,9 @@ public final class TapPairingController {
                                 firmwareVersion: info?.version ?? unit.firmwareVersion,
                                 homeGroup: unit.preferredHomeGroup
                             )
+                            if let endpoints = info?.endpoints, !endpoints.isEmpty {
+                                unitStore.mergeLearnedRoutes(for: saved.id, reported: endpoints)
+                            }
                             self.phase = .approved(saved)
                             return
                         case "denied":
@@ -216,7 +259,7 @@ public final class TapPairingController {
         try Task.checkCancellation()
         let friendlyName = info?.name ?? response.unitName ?? response.name ?? parsed.unitName ?? "Quack Display"
         let unitId = info?.unitId ?? response.unitId
-        return try unitStore.registerPairedUnit(
+        let saved = try unitStore.registerPairedUnit(
             unitId: unitId,
             friendlyName: friendlyName,
             bonjourServiceName: nil,
@@ -224,6 +267,10 @@ public final class TapPairingController {
             bearerToken: token,
             firmwareVersion: info?.version
         )
+        if let endpoints = info?.endpoints, !endpoints.isEmpty {
+            unitStore.mergeLearnedRoutes(for: saved.id, reported: endpoints)
+        }
+        return saved
     }
 
     public func cancel() {

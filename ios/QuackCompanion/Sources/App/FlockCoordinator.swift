@@ -23,29 +23,42 @@ final class FlockCoordinator {
     private(set) var backupByUnitId: [String: BackupStatusSnapshot] = [:]
     private(set) var youtubePolicyByUnitId: [String: YouTubePolicySnapshot] = [:]
     private(set) var pinnedMusicByUnitId: [String: PinnedMusicList] = [:]
-    private(set) var thumbDataByUnitId: [String: Data] = [:]
     private(set) var loadingUnitIds: Set<String> = []
     private(set) var authExpiredUnitIds: Set<String> = []
-    private(set) var activeSyncProgress: SyncProgress?
+    private(set) var activeSyncByUnitId: [String: SyncProgress] = [:]
     private(set) var activeMusicChallenge: MusicLinkChallenge?
+
+    func activeSyncProgress(for unitId: String) -> SyncProgress? {
+        activeSyncByUnitId[unitId]
+    }
     private var haStatusesByUnitId: [String: HomeAssistantStatusSnapshot] = [:]
     var statusNotice: String?
     var errorMessage: String?
 
     private let oauthBridge = OAuthSessionBridge()
+    private let networkWatcher = NetworkPathWatcher()
+    private let stateCache: UnitStateDiskCache
     private var refreshGenerations: [String: UInt64] = [:]
     private var haRefreshGenerations: [String: UInt64] = [:]
+    private var discoveryDebounceTask: Task<Void, Never>?
+    private var pathWakeupTask: Task<Void, Never>?
+    private var didHydrateCache = false
 
     init(
         unitStore: UnitStore = UnitStore(),
         apiClient: any QuackAPIClientProtocol = QuackAPIClient.shared,
+        stateCache: UnitStateDiskCache = .shared,
         isDemoMode: Bool = false
     ) {
         self.unitStore = unitStore
         self.apiClient = apiClient
+        self.stateCache = stateCache
         self.discovery = BonjourFlockDiscovery(apiClient: apiClient)
         self.haDiscovery = HomeAssistantDiscovery()
         self.isDemoMode = isDemoMode
+        if !isDemoMode {
+            Task { await self.hydrateDiskCache() }
+        }
     }
 
     static func makeDemo(palette: QuackPaletteID? = nil) -> FlockCoordinator {
@@ -71,6 +84,12 @@ final class FlockCoordinator {
             for: DemoFlockData.livingRoomUnitId,
             paletteOverride: palette == .night ? .night : nil
         )
+        if let kURL = URL(string: "http://192.0.2.10:8080/") {
+            coordinator.unitStore.recordRouteSuccess(for: DemoFlockData.kitchenUnitId, url: kURL, latencyMs: 4)
+        }
+        if let lURL = URL(string: "http://192.0.2.11:8080/") {
+            coordinator.unitStore.recordRouteSuccess(for: DemoFlockData.livingRoomUnitId, url: lURL, latencyMs: 6)
+        }
         coordinator.eventsByUnitId[DemoFlockData.kitchenUnitId] = DemoFlockData.makeEvents()
         coordinator.eventsByUnitId[DemoFlockData.livingRoomUnitId] = DemoFlockData.makeEvents()
         coordinator.backupByUnitId[DemoFlockData.kitchenUnitId] = DemoFlockData.backupStatus
@@ -79,6 +98,132 @@ final class FlockCoordinator {
         coordinator.pinnedMusicByUnitId[DemoFlockData.kitchenUnitId] = DemoFlockData.pinnedMusic
         coordinator.pinnedMusicByUnitId[DemoFlockData.livingRoomUnitId] = DemoFlockData.pinnedMusic
         return coordinator
+    }
+
+    // MARK: - Connectivity, Cache Hydration & Deep Links
+
+    func startConnectivity() {
+        guard !isDemoMode else { return }
+        discovery.start()
+        networkWatcher.start { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.scheduleNetworkWakeupRefresh()
+            }
+        }
+    }
+
+    func stopConnectivity() {
+        discoveryDebounceTask?.cancel()
+        pathWakeupTask?.cancel()
+        discovery.stop()
+        networkWatcher.stop()
+    }
+
+    func scheduleDiscoveryRefresh(units: [DiscoveredUnit]) {
+        guard !isDemoMode else { return }
+        unitStore.refreshDiscoveredMatch(units)
+        discoveryDebounceTask?.cancel()
+        discoveryDebounceTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled else { return }
+            await self?.refreshFlock()
+        }
+    }
+
+    private func scheduleNetworkWakeupRefresh() {
+        pathWakeupTask?.cancel()
+        pathWakeupTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled, let self else { return }
+            self.discovery.refresh()
+            await self.refreshFlock()
+        }
+    }
+
+    private func hydrateDiskCache() async {
+        guard !didHydrateCache else { return }
+        didHydrateCache = true
+        let cached = await stateCache.loadAllStates()
+        for (unitId, state) in cached where statesByUnitId[unitId] == nil {
+            statesByUnitId[unitId] = state
+        }
+    }
+
+    func handlePairingDeepLink(_ url: URL) async {
+        guard !isDemoMode else { return }
+        let helper = TapPairingController(apiClient: apiClient)
+        do {
+            let unit = try await helper.claimQRCode(
+                rawPayload: url.absoluteString,
+                deviceName: UIDevice.current.name,
+                unitStore: unitStore
+            )
+            statusNotice = "Paired \(unit.friendlyName)."
+            await handleUnitPaired(unit)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    /// Reconciles coordinator state immediately after pairing or re-pairing a display so stale
+    /// `401` expired flags and cached errors never block a freshly issued token.
+    func handleUnitPaired(_ unit: SavedUnit) async {
+        let validIds = Set(unitStore.savedUnits.map(\.id))
+        authExpiredUnitIds = authExpiredUnitIds.intersection(validIds)
+        authExpiredUnitIds.remove(unit.id)
+        errorMessage = nil
+        unitStore.activeUnitId = unit.id
+        if !isDemoMode {
+            await refreshUnit(unit, includeSecondary: true)
+        }
+    }
+
+    /// Removes a saved display and clears all in-memory & cached state cleanly.
+    func forgetUnit(id unitId: String) {
+        unitStore.removeUnit(id: unitId)
+        statesByUnitId.removeValue(forKey: unitId)
+        eventsByUnitId.removeValue(forKey: unitId)
+        backupByUnitId.removeValue(forKey: unitId)
+        youtubePolicyByUnitId.removeValue(forKey: unitId)
+        pinnedMusicByUnitId.removeValue(forKey: unitId)
+        authExpiredUnitIds.remove(unitId)
+        activeSyncByUnitId.removeValue(forKey: unitId)
+        haStatusesByUnitId.removeValue(forKey: unitId)
+        if !isDemoMode {
+            let snapshotToCache = statesByUnitId
+            Task { await stateCache.saveStates(snapshotToCache) }
+        }
+    }
+
+    /// True only during the initial cold load of a unit that has no cached/live snapshot yet.
+    func isInitialLoading(unitId: String) -> Bool {
+        loadingUnitIds.contains(unitId) && statesByUnitId[unitId] == nil
+    }
+
+    func activeRoute(for unit: SavedUnit) -> UnitRoute? {
+        unitStore.activeRoute(for: unit.id) ?? unit.usableRoutes.first
+    }
+
+    func buildRedactedDiagnostics(for unit: SavedUnit) -> String {
+        let appVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.0"
+        let buildNo = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
+        let active = activeRoute(for: unit)
+        let routeSummary = active.map { route in
+            let rtt = route.lastLatencyMs.map { "\($0)ms" } ?? "n/a"
+            return "\(route.kind.shortLabel) (\(rtt))"
+        } ?? "none"
+        let routesList = unit.usableRoutes.map { route in
+            let scheme = route.isHTTPS ? "https" : "http"
+            let tag = route.isLearned ? "learned" : "paired"
+            let rtt = route.lastLatencyMs.map { "\($0)ms" } ?? "-"
+            return "\(route.kind.rawValue):\(scheme):\(tag):\(rtt)"
+        }.joined(separator: ", ")
+        return """
+        Quack iOS \(appVer) (\(buildNo)) · iOS \(UIDevice.current.systemVersion)
+        Display: \(unit.friendlyName) · fw v\(unit.lastKnownVersion ?? "unknown") · rev #\(statesByUnitId[unit.id]?.settings.settings.revision ?? 0)
+        Active route: \(routeSummary) · Routes: [\(routesList)]
+        Bonjour nearby: \(discovery.discoveredUnits.count) · Demo: \(isDemoMode)
+        """
     }
 
     // MARK: - Helpers
@@ -158,11 +303,17 @@ final class FlockCoordinator {
         }
     }
 
-    func refreshUnit(_ unit: SavedUnit, includeSecondary: Bool = true) async {
-        guard let ctx = connectionContext(for: unit) else { return }
+    func refreshUnit(_ unit: SavedUnit, includeSecondary: Bool = true, silent: Bool = false) async {
+        let currentSaved = unitStore.savedUnits.first(where: { $0.id == unit.id }) ?? unit
+        guard let token = unitStore.token(for: currentSaved.id) else { return }
+        let candidates = unitStore.orderedCandidateRoutes(for: currentSaved)
+        guard !candidates.isEmpty else { return }
+
         let nextGen = (refreshGenerations[unit.id] ?? 0) &+ 1
         refreshGenerations[unit.id] = nextGen
-        loadingUnitIds.insert(unit.id)
+        if !silent {
+            loadingUnitIds.insert(unit.id)
+        }
         defer {
             if refreshGenerations[unit.id] == nextGen {
                 loadingUnitIds.remove(unit.id)
@@ -170,9 +321,21 @@ final class FlockCoordinator {
         }
 
         do {
-            let state = try await apiClient.fetchState(baseURL: ctx.baseURL, bearerToken: ctx.token)
+            let outcome = try await UnitRouteRacer.fetchStateRacing(
+                routes: candidates,
+                expectedUnitId: currentSaved.id,
+                bearerToken: token,
+                apiClient: apiClient
+            )
             guard !Task.isCancelled, refreshGenerations[unit.id] == nextGen else { return }
+
+            let state = outcome.state
+            let winningURL = outcome.route.url ?? candidates.first!.url!
             statesByUnitId[unit.id] = state
+            unitStore.recordRouteSuccess(for: unit.id, url: winningURL, latencyMs: outcome.latencyMs)
+            if !state.unit.endpoints.isEmpty {
+                unitStore.mergeLearnedRoutes(for: unit.id, reported: state.unit.endpoints)
+            }
             if !state.isOwner {
                 haStatusesByUnitId.removeValue(forKey: unit.id)
                 youtubePolicyByUnitId.removeValue(forKey: unit.id)
@@ -180,16 +343,35 @@ final class FlockCoordinator {
             }
             authExpiredUnitIds.remove(unit.id)
 
-            let info = try? await apiClient.fetchInfo(baseURL: ctx.baseURL, bearerToken: ctx.token)
+            // Use embedded `unit.version` when available to skip an extra `/api/info` roundtrip.
+            let version: String?
+            if let embeddedVersion = state.unit.version, !embeddedVersion.isEmpty {
+                version = embeddedVersion
+            } else if currentSaved.lastKnownVersion == nil {
+                let info = try? await apiClient.fetchInfo(baseURL: winningURL, bearerToken: token)
+                if let endpoints = info?.endpoints, !endpoints.isEmpty {
+                    unitStore.mergeLearnedRoutes(for: unit.id, reported: endpoints)
+                }
+                version = info?.version
+            } else {
+                version = currentSaved.lastKnownVersion
+            }
+
             guard !Task.isCancelled, refreshGenerations[unit.id] == nextGen else { return }
             unitStore.updateUnitMetadata(
                 unitId: unit.id,
                 friendlyName: state.unit.name,
-                version: info?.version,
+                version: version,
                 palette: state.settings.settings.resolvedPalette
             )
 
+            if !isDemoMode {
+                let snapshotToCache = statesByUnitId
+                Task { await stateCache.saveStates(snapshotToCache) }
+            }
+
             if includeSecondary {
+                let ctx = (baseURL: winningURL, token: token)
                 async let eventsTask: EventBusSnapshot? = try? apiClient.fetchRecentEvents(baseURL: ctx.baseURL, bearerToken: ctx.token)
                 async let backupTask: BackupStatusSnapshot? = state.isOwner
                     ? (try? apiClient.fetchBackupStatus(baseURL: ctx.baseURL, bearerToken: ctx.token))
@@ -199,10 +381,7 @@ final class FlockCoordinator {
                     : nil
                 async let pinnedTask: PinnedMusicList? = try? apiClient.fetchPinnedMusic(baseURL: ctx.baseURL, bearerToken: ctx.token)
 
-                let ev = await eventsTask
-                let bk = await backupTask
-                let yt = await ytPolicyTask
-                let pinned = await pinnedTask
+                let (ev, bk, yt, pinned) = await (eventsTask, backupTask, ytPolicyTask, pinnedTask)
                 guard !Task.isCancelled, refreshGenerations[unit.id] == nextGen else { return }
                 if let ev {
                     eventsByUnitId[unit.id] = ev
@@ -216,53 +395,133 @@ final class FlockCoordinator {
                 if let pinned {
                     pinnedMusicByUnitId[unit.id] = pinned
                 }
-                await loadPreviewThumbnailIfAvailable(unit: unit, state: state, ctx: ctx, generation: nextGen)
             }
         } catch {
             guard !Task.isCancelled, refreshGenerations[unit.id] == nextGen else { return }
-            handleError(error, for: unit.id, surfaceError: includeSecondary)
+            handleError(error, for: unit.id, surfaceError: includeSecondary && !silent)
         }
     }
 
-    private func loadPreviewThumbnailIfAvailable(
-        unit: SavedUnit,
-        state: CompanionStateResponse,
-        ctx: (baseURL: URL, token: String),
-        generation: UInt64
-    ) async {
-        guard !isDemoMode else { return }
-        guard let firstCompanion = state.screensaver.albums.first(where: \.isCompanionUploaded),
-              let slug = firstCompanion.companionSlug else {
-            return
-        }
-        if let manifest = try? await apiClient.fetchSyncedManifest(baseURL: ctx.baseURL, bearerToken: ctx.token, albumSlug: slug),
-           let latest = manifest.assets.last,
-           let jpeg = try? await apiClient.fetchPhotoThumb(baseURL: ctx.baseURL, bearerToken: ctx.token, albumSlug: slug, filename: latest.filename),
-           !jpeg.isEmpty,
-           !Task.isCancelled,
-           refreshGenerations[unit.id] == generation {
-            thumbDataByUnitId[unit.id] = jpeg
-        }
-    }
+    // MARK: - Optimistic Display & Settings Mutations
 
-    // MARK: - Display & Settings Mutations
+    private func applyOptimisticPatch(unitId: String, args: [String: JSONValue]) -> CompanionStateResponse? {
+        guard var current = statesByUnitId[unitId] else { return nil }
+        let previous = current
+        if case .string(let v) = args["clock_face"] {
+            current.settings.settings.clockFace = v
+            current.device.clockFace = v
+        }
+        if case .string(let v) = args["palette"] ?? args["accent"] {
+            current.settings.settings.accent = v
+            current.device.accent = v
+            current.device.palette = v
+        }
+        if case .int(let v) = args["brightness"] {
+            current.settings.settings.brightness = v
+            current.device.brightness = v
+        }
+        if case .int(let v) = args["volume"] {
+            current.settings.settings.volume = v
+            current.device.volume = v
+        }
+        if case .bool(let v) = args["muted"] {
+            current.settings.settings.muted = v
+            current.device.muted = v
+        }
+        if case .bool(let v) = args["screensaver_enabled"] {
+            current.settings.settings.screensaverEnabled = v
+            current.screensaver.enabled = v
+        }
+        if case .string(let v) = args["screensaver_style"] {
+            current.settings.settings.screensaverStyle = v
+            current.screensaver.style = v
+        }
+        if case .int(let v) = args["screensaver_slide_seconds"] {
+            current.settings.settings.screensaverSlideSeconds = v
+            current.screensaver.slideSeconds = v
+        }
+        if case .int(let v) = args["screensaver_idle_seconds"] {
+            current.settings.settings.screensaverIdleSeconds = v
+            current.screensaver.idleSeconds = v
+        }
+        if case .bool(let v) = args["screensaver_show_clock"] {
+            current.settings.settings.screensaverShowClock = v
+            current.screensaver.showClock = v
+        }
+        if case .bool(let v) = args["screensaver_show_caption"] {
+            current.settings.settings.screensaverShowCaption = v
+            current.screensaver.showCaption = v
+        }
+        if case .bool(let v) = args["screensaver_on_this_day"] {
+            current.settings.settings.screensaverOnThisDay = v
+            current.screensaver.onThisDayPriority = v
+        }
+        if case .bool(let v) = args["presence_auto_wake"] { current.settings.settings.presenceAutoWake = v }
+        if case .bool(let v) = args["presence_dark_sleep"] { current.settings.settings.presenceDarkSleep = v }
+        if case .bool(let v) = args["presence_wave_gestures"] { current.settings.settings.presenceWaveGestures = v }
+        if case .bool(let v) = args["morning_weather_enabled"] { current.settings.settings.morningWeatherEnabled = v }
+        if case .string(let v) = args["wake_sensitivity"] { current.settings.settings.wakeSensitivity = v }
+        if case .string(let lang) = args["add_spoken_language"],
+           !current.settings.settings.locale.spokenLanguages.contains(lang) {
+            current.settings.settings.locale.spokenLanguages.append(lang)
+        }
+        if case .string(let lang) = args["remove_spoken_language"] {
+            current.settings.settings.locale.spokenLanguages.removeAll { $0 == lang }
+        }
+        if case .array(let arr) = args["active_wake_words"] {
+            let ids = arr.compactMap { if case .string(let s) = $0 { return s } else { return nil } }
+            current.wake = WakeStatusSnapshot(
+                models: current.wake.models.map {
+                    WakeModelSummary(id: $0.id, phrase: $0.phrase, engine: $0.engine, languageHint: $0.languageHint, active: ids.contains($0.id))
+                },
+                active: ids,
+                sensitivity: current.wake.sensitivity
+            )
+        }
+        statesByUnitId[unitId] = current
+        return previous
+    }
 
     func patchSettings(unit: SavedUnit, args: [String: JSONValue]) async {
         guard let ctx = connectionContext(for: unit) else { return }
+        let rollback = applyOptimisticPatch(unitId: unit.id, args: args)
         do {
             _ = try await apiClient.invokeTool(baseURL: ctx.baseURL, bearerToken: ctx.token, tool: "settings.patch", args: args)
-            await refreshUnit(unit, includeSecondary: false)
+            await refreshUnit(unit, includeSecondary: false, silent: true)
         } catch {
+            if let rollback { statesByUnitId[unit.id] = rollback }
             handleError(error, for: unit.id)
         }
     }
 
+    /// Lightweight throttled patch for continuous slider drags — updates optimistic state and sends
+    /// `settings.patch` without triggering a full state refresh until finger-lift commit.
+    func patchSettingsLive(unit: SavedUnit, args: [String: JSONValue]) async {
+        guard let ctx = connectionContext(for: unit) else { return }
+        _ = applyOptimisticPatch(unitId: unit.id, args: args)
+        _ = try? await apiClient.invokeTool(
+            baseURL: ctx.baseURL,
+            bearerToken: ctx.token,
+            tool: "settings.patch",
+            args: args
+        )
+    }
+
     func setFocus(unit: SavedUnit, mode: QuackFocusMode) async {
         guard let ctx = connectionContext(for: unit) else { return }
+        let rollback = statesByUnitId[unit.id]
+        if var optimistic = rollback {
+            optimistic.settings.settings.focusMode = mode.rawValue
+            optimistic.settings.settings.nightMode = (mode == .sleep)
+            optimistic.device.focusMode = mode.rawValue
+            optimistic.device.nightMode = (mode == .sleep)
+            statesByUnitId[unit.id] = optimistic
+        }
         do {
             _ = try await apiClient.invokeTool(baseURL: ctx.baseURL, bearerToken: ctx.token, tool: "focus.set", args: ["mode": .string(mode.rawValue)])
-            await refreshUnit(unit, includeSecondary: false)
+            await refreshUnit(unit, includeSecondary: false, silent: true)
         } catch {
+            if let rollback { statesByUnitId[unit.id] = rollback }
             handleError(error, for: unit.id)
         }
     }
@@ -271,8 +530,8 @@ final class FlockCoordinator {
         guard let ctx = connectionContext(for: unit) else { return }
         do {
             _ = try await apiClient.invokeTool(baseURL: ctx.baseURL, bearerToken: ctx.token, tool: "settings.undo", args: [:])
-            statusNotice = "Reverted the previous setting change."
-            await refreshUnit(unit, includeSecondary: true)
+            statusNotice = "Reverted last change."
+            await refreshUnit(unit, includeSecondary: true, silent: true)
         } catch {
             handleError(error, for: unit.id)
         }
@@ -335,11 +594,27 @@ final class FlockCoordinator {
     @discardableResult
     func runScreensaverCommand(unit: SavedUnit, tool: String, args: [String: JSONValue] = [:]) async -> Bool {
         guard let ctx = connectionContext(for: unit) else { return false }
+        let rollback = statesByUnitId[unit.id]
+        if var optimistic = rollback {
+            switch tool {
+            case "screensaver.start":
+                optimistic.screensaver.active = true
+                optimistic.screensaver.paused = false
+            case "screensaver.stop":
+                optimistic.screensaver.active = false
+            case "screensaver.restore_hidden":
+                optimistic.screensaver.hiddenCount = 0
+            default:
+                break
+            }
+            statesByUnitId[unit.id] = optimistic
+        }
         do {
             _ = try await apiClient.invokeTool(baseURL: ctx.baseURL, bearerToken: ctx.token, tool: tool, args: args)
-            await refreshUnit(unit, includeSecondary: false)
+            await refreshUnit(unit, includeSecondary: false, silent: true)
             return true
         } catch {
+            if let rollback { statesByUnitId[unit.id] = rollback }
             handleError(error, for: unit.id)
             return false
         }
@@ -358,6 +633,12 @@ final class FlockCoordinator {
             selected.append(albumId)
         }
 
+        let rollback = statesByUnitId[unit.id]
+        if var optimistic = rollback {
+            optimistic.screensaver.selectedAlbums = selected
+            statesByUnitId[unit.id] = optimistic
+        }
+
         do {
             _ = try await apiClient.invokeTool(
                 baseURL: ctx.baseURL,
@@ -365,8 +646,9 @@ final class FlockCoordinator {
                 tool: "screensaver.set_albums",
                 args: ["album_ids": .array(selected.map { .string($0) })]
             )
-            await refreshUnit(unit, includeSecondary: false)
+            await refreshUnit(unit, includeSecondary: false, silent: true)
         } catch {
+            if let rollback { statesByUnitId[unit.id] = rollback }
             handleError(error, for: unit.id)
         }
     }
@@ -433,17 +715,107 @@ final class FlockCoordinator {
         }
     }
 
+    private func upsertOptimisticAlbum(unitId: String, slug: String, label: String, photoCount: Int = 0) {
+        guard var current = statesByUnitId[unitId] else { return }
+        let albumId = "companion_\(slug)"
+        if let idx = current.screensaver.albums.firstIndex(where: { $0.id == albumId || $0.companionSlug == slug }) {
+            let existing = current.screensaver.albums[idx]
+            let updatedCount = max(existing.photoCount, photoCount)
+            current.screensaver.albums[idx] = AlbumSummary(
+                id: existing.id,
+                label: label,
+                kind: existing.kind,
+                enabled: true,
+                priority: existing.priority,
+                photoCount: updatedCount,
+                cachedCount: max(existing.cachedCount, photoCount),
+                lastSyncEpoch: existing.lastSyncEpoch,
+                lastError: nil
+            )
+        } else {
+            let optimistic = AlbumSummary(
+                id: albumId,
+                label: label,
+                kind: "local_folder",
+                enabled: true,
+                priority: 10,
+                photoCount: photoCount,
+                cachedCount: photoCount,
+                lastSyncEpoch: nil,
+                lastError: nil
+            )
+            current.screensaver.albums.insert(optimistic, at: 0)
+            if !current.screensaver.selectedAlbums.isEmpty,
+               !current.screensaver.selectedAlbums.contains(albumId) {
+                current.screensaver.selectedAlbums.append(albumId)
+            }
+        }
+        if photoCount > 0 {
+            current.screensaver.photoCount = current.screensaver.albums.reduce(0) { $0 + $1.photoCount }
+        }
+        statesByUnitId[unitId] = current
+    }
+
     func linkAndSyncAppleAlbum(unit: SavedUnit, albumInfo: PhotoAlbumInfo) async {
+        let slug = LinkedAlbum.makeSlug(label: albumInfo.title, identifier: albumInfo.id)
+        let hadAlbumBefore = statesByUnitId[unit.id]?.screensaver.albums.contains {
+            $0.id == "companion_\(slug)" || $0.companionSlug == slug
+        } ?? false
+
+        if isDemoMode {
+            let linked = LinkedAlbum(
+                id: albumInfo.id,
+                slug: slug,
+                label: albumInfo.title,
+                lastSyncedAt: Date(),
+                syncedCount: albumInfo.assetCount
+            )
+            unitStore.linkAlbum(linked, to: unit.id)
+            upsertOptimisticAlbum(unitId: unit.id, slug: slug, label: albumInfo.title, photoCount: 0)
+            let total = max(1, albumInfo.assetCount)
+            let steps = [0, max(1, total / 3), max(1, (total * 2) / 3), total]
+            for step in steps {
+                activeSyncByUnitId[unit.id] = SyncProgress(
+                    albumSlug: slug,
+                    albumLabel: albumInfo.title,
+                    phase: step >= total ? "done" : "uploading",
+                    current: step,
+                    total: total,
+                    uploaded: step,
+                    deleted: 0,
+                    failed: 0,
+                    message: nil
+                )
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+            upsertOptimisticAlbum(unitId: unit.id, slug: slug, label: albumInfo.title, photoCount: albumInfo.assetCount)
+            activeSyncByUnitId[unit.id] = nil
+            return
+        }
+
         guard let ctx = connectionContext(for: unit) else { return }
         let linked = LinkedAlbum(
             id: albumInfo.id,
-            slug: LinkedAlbum.makeSlug(label: albumInfo.title, identifier: albumInfo.id),
+            slug: slug,
             label: albumInfo.title,
             lastSyncedAt: nil,
             syncedCount: 0
         )
         unitStore.linkAlbum(linked, to: unit.id)
         _ = PhotoKitSyncBridge.scheduleBackgroundSync()
+
+        upsertOptimisticAlbum(unitId: unit.id, slug: slug, label: albumInfo.title, photoCount: 0)
+        activeSyncByUnitId[unit.id] = SyncProgress(
+            albumSlug: slug,
+            albumLabel: albumInfo.title,
+            phase: "preparing",
+            current: 0,
+            total: albumInfo.assetCount,
+            uploaded: 0,
+            deleted: 0,
+            failed: 0,
+            message: nil
+        )
 
         do {
             let summary = try await PhotoKitSyncBridge.shared.syncAlbum(
@@ -452,25 +824,32 @@ final class FlockCoordinator {
                 bearerToken: ctx.token,
                 progressHandler: { [weak self] progress in
                     Task { @MainActor [weak self] in
-                        self?.activeSyncProgress = progress
+                        self?.activeSyncByUnitId[unit.id] = progress
                     }
                 }
             )
-            activeSyncProgress = nil
+            upsertOptimisticAlbum(unitId: unit.id, slug: slug, label: summary.albumLabel, photoCount: summary.totalInAlbum)
             if summary.failed == 0 {
                 unitStore.updateAlbumSyncStats(unitId: unit.id, albumId: linked.id, syncedCount: summary.totalInAlbum)
-                statusNotice = "Synced \(summary.albumLabel) (\(summary.uploaded) new, \(summary.deleted) removed)."
             } else {
                 errorMessage = "Partially synced \(summary.albumLabel): \(summary.uploaded) uploaded, \(summary.failed) failed."
             }
-            await refreshUnit(unit, includeSecondary: true)
+            await refreshUnit(unit, includeSecondary: true, silent: true)
+            activeSyncByUnitId[unit.id] = nil
         } catch {
-            activeSyncProgress = nil
+            activeSyncByUnitId[unit.id] = nil
+            if !hadAlbumBefore {
+                await refreshUnit(unit, includeSecondary: false, silent: true)
+            }
             handleError(error, for: unit.id)
         }
     }
 
     func syncAllLinkedAppleAlbums(unit: SavedUnit) async {
+        if isDemoMode {
+            statusNotice = "Albums up to date on \(unit.friendlyName)."
+            return
+        }
         guard let ctx = connectionContext(for: unit) else { return }
         let saved = unitStore.savedUnits.first(where: { $0.id == unit.id }) ?? unit
         guard !saved.linkedAlbums.isEmpty else {
@@ -478,7 +857,7 @@ final class FlockCoordinator {
                 let failedAlbums = (statesByUnitId[unit.id]?.screensaver.albums ?? [])
                     .filter { $0.enabled && ($0.lastError?.isEmpty == false) }
                 if let firstErr = failedAlbums.first {
-                    errorMessage = "Album refresh reported an error on \(firstErr.label): \(firstErr.lastError ?? "sync failed")"
+                    errorMessage = "Album refresh error on \(firstErr.label): \(firstErr.lastError ?? "sync failed")"
                 } else {
                     statusNotice = "Refreshed albums on \(unit.friendlyName)."
                 }
@@ -489,13 +868,25 @@ final class FlockCoordinator {
             var totalUploaded = 0
             var totalFailed = 0
             for album in saved.linkedAlbums {
+                upsertOptimisticAlbum(unitId: unit.id, slug: album.slug, label: album.label, photoCount: album.syncedCount)
+                activeSyncByUnitId[unit.id] = SyncProgress(
+                    albumSlug: album.slug,
+                    albumLabel: album.label,
+                    phase: "preparing",
+                    current: 0,
+                    total: album.syncedCount,
+                    uploaded: 0,
+                    deleted: 0,
+                    failed: 0,
+                    message: nil
+                )
                 let summary = try await PhotoKitSyncBridge.shared.syncAlbum(
                     album,
                     baseURL: ctx.baseURL,
                     bearerToken: ctx.token,
                     progressHandler: { [weak self] progress in
                         Task { @MainActor [weak self] in
-                            self?.activeSyncProgress = progress
+                            self?.activeSyncByUnitId[unit.id] = progress
                         }
                     }
                 )
@@ -505,42 +896,64 @@ final class FlockCoordinator {
                 totalUploaded += summary.uploaded
                 totalFailed += summary.failed
             }
-            activeSyncProgress = nil
             if totalFailed > 0 {
                 errorMessage = "Photo sync finished with \(totalFailed) failure(s) (\(totalUploaded) uploaded)."
             } else {
-                statusNotice = "All linked iPhone albums up to date (\(totalUploaded) uploaded)."
+                statusNotice = "All albums up to date (\(totalUploaded) new)."
             }
-            await refreshUnit(unit, includeSecondary: true)
+            await refreshUnit(unit, includeSecondary: true, silent: true)
+            activeSyncByUnitId[unit.id] = nil
         } catch {
-            activeSyncProgress = nil
+            activeSyncByUnitId[unit.id] = nil
             handleError(error, for: unit.id)
         }
     }
 
     func uploadPickedPhotos(unit: SavedUnit, results: PickerResultsBox, albumLabel: String) async {
-        guard !results.items.isEmpty, let ctx = connectionContext(for: unit) else { return }
+        guard !results.items.isEmpty else { return }
+        let cleanLabel = albumLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveLabel = cleanLabel.isEmpty ? "Shared from iPhone" : cleanLabel
+        let slug = LinkedAlbum.makeSlug(label: effectiveLabel, identifier: "manual-picker")
+
+        if isDemoMode {
+            upsertOptimisticAlbum(unitId: unit.id, slug: slug, label: effectiveLabel, photoCount: results.items.count)
+            statusNotice = "Uploaded \(results.items.count) photo(s) to \(effectiveLabel)."
+            return
+        }
+        guard let ctx = connectionContext(for: unit) else { return }
+        upsertOptimisticAlbum(unitId: unit.id, slug: slug, label: effectiveLabel, photoCount: 0)
+        activeSyncByUnitId[unit.id] = SyncProgress(
+            albumSlug: slug,
+            albumLabel: effectiveLabel,
+            phase: "uploading",
+            current: 0,
+            total: results.items.count,
+            uploaded: 0,
+            deleted: 0,
+            failed: 0,
+            message: nil
+        )
         do {
             let summary = try await PhotoKitSyncBridge.shared.uploadPickedPhotos(
                 results,
-                albumLabel: albumLabel,
+                albumLabel: effectiveLabel,
                 baseURL: ctx.baseURL,
                 bearerToken: ctx.token,
                 progressHandler: { [weak self] progress in
                     Task { @MainActor [weak self] in
-                        self?.activeSyncProgress = progress
+                        self?.activeSyncByUnitId[unit.id] = progress
                     }
                 }
             )
-            activeSyncProgress = nil
+            upsertOptimisticAlbum(unitId: unit.id, slug: slug, label: summary.albumLabel, photoCount: summary.uploaded)
             if summary.failed > 0 {
                 errorMessage = "Uploaded \(summary.uploaded) of \(summary.total) photos (\(summary.failed) failed)."
-            } else {
-                statusNotice = "Uploaded \(summary.uploaded) of \(summary.total) photos to \(summary.albumLabel)."
             }
-            await refreshUnit(unit, includeSecondary: true)
+            await refreshUnit(unit, includeSecondary: true, silent: true)
+            activeSyncByUnitId[unit.id] = nil
         } catch {
-            activeSyncProgress = nil
+            activeSyncByUnitId[unit.id] = nil
+            await refreshUnit(unit, includeSecondary: false, silent: true)
             handleError(error, for: unit.id)
         }
     }
@@ -572,6 +985,11 @@ final class FlockCoordinator {
     }
 
     func runNativeOAuth(unit: SavedUnit, providerId: String) async {
+        if isDemoMode {
+            _ = await saveAIProviderKey(unit: unit, providerId: providerId, apiKey: "demo-oauth")
+            statusNotice = "Connected \(providerId.capitalized)."
+            return
+        }
         guard let ctx = connectionContext(for: unit) else { return }
         do {
             let started = try await apiClient.startOAuth(
@@ -746,6 +1164,14 @@ final class FlockCoordinator {
 
     func setDefaultMusicProvider(unit: SavedUnit, providerId: String) async {
         guard let ctx = connectionContext(for: unit) else { return }
+        let rollback = statesByUnitId[unit.id]
+        if var optimistic = rollback {
+            let updated = optimistic.music.providers.map { p in
+                MusicProviderSummary(id: p.id, name: p.name, isDefault: p.id == providerId, accounts: p.accounts, supportsAccountLink: p.supportsAccountLink)
+            }
+            optimistic.music = MusicStatusSnapshot(defaultProvider: providerId, defaultAccount: optimistic.music.defaultAccount, activeChallenge: optimistic.music.activeChallenge, providers: updated)
+            statesByUnitId[unit.id] = optimistic
+        }
         do {
             _ = try await apiClient.invokeTool(
                 baseURL: ctx.baseURL,
@@ -753,8 +1179,9 @@ final class FlockCoordinator {
                 tool: "music.set_default",
                 args: ["provider": .string(providerId)]
             )
-            await refreshUnit(unit, includeSecondary: false)
+            await refreshUnit(unit, includeSecondary: false, silent: true)
         } catch {
+            if let rollback { statesByUnitId[unit.id] = rollback }
             handleError(error, for: unit.id)
         }
     }
@@ -771,6 +1198,10 @@ final class FlockCoordinator {
     }
 
     func finishSpotifyLink(unit: SavedUnit, challenge: MusicLinkChallenge) async {
+        if isDemoMode {
+            await musicAccountLinked(unit: unit, challenge: challenge)
+            return
+        }
         guard let context = connectionContext(for: unit),
               let rawURL = challenge.qrUrl, let id = challenge.challengeId else { return }
         do {
@@ -877,6 +1308,17 @@ final class FlockCoordinator {
 
     func updateVoiceMemory(unit: SavedUnit, action: String, requestId: String? = nil) async {
         guard let ctx = connectionContext(for: unit) else { return }
+        let rollback = statesByUnitId[unit.id]
+        if var optimistic = rollback {
+            optimistic.voiceMemory = VoiceMemoryStatus(
+                enabled: action == "enable" || action == "arm" || action == "confirm",
+                roomListening: action == "room" || action == "enable",
+                available: optimistic.voiceMemory.available,
+                consent: (action == "erase" || action == "forget_me") ? "idle" : optimistic.voiceMemory.consent,
+                privateRequest: (action == "allow_private" || action == "deny_private") ? nil : optimistic.voiceMemory.privateRequest
+            )
+            statesByUnitId[unit.id] = optimistic
+        }
         do {
             _ = try await apiClient.updateVoiceMemory(
                 baseURL: ctx.baseURL,
@@ -884,8 +1326,9 @@ final class FlockCoordinator {
                 action: action,
                 requestId: requestId
             )
-            await refreshUnit(unit, includeSecondary: false)
+            await refreshUnit(unit, includeSecondary: false, silent: true)
         } catch {
+            if let rollback { statesByUnitId[unit.id] = rollback }
             handleError(error, for: unit.id)
         }
     }

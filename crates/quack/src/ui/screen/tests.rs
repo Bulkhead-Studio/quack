@@ -149,6 +149,131 @@ fn music_volume_key_toggles_the_shared_hud_and_preserves_a_drag() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[test]
+fn brightness_hud_reveals_auto_hides_suspends_on_drag_excludes_volume_and_ignores_boot_or_lux() {
+    let dir = std::env::temp_dir().join(format!(
+        "quack-brightness-hud-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let bl_path = dir.join("brightness");
+    std::fs::write(&bl_path, "2000\n").unwrap();
+    std::fs::write(dir.join("max_brightness"), "4095\n").unwrap();
+
+    let prepared = super::super::renderer::prepare_fb(
+        super::super::renderer::Kind::Headless,
+        Path::new(""),
+        0,
+    )
+    .unwrap();
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let curve = Curve {
+        dark: (0.2, super::super::backlight::Levels { idle: 40, active: 400 }),
+        room: (20.0, super::super::backlight::Levels { idle: 600, active: 2200 }),
+        bright: (100.0, super::super::backlight::Levels { idle: 1200, active: 4095 }),
+    };
+    let opts = UiOptions {
+        locales: locale::repo_locales(),
+        language: "en".into(),
+        sample_weather: false,
+        demo: None,
+        screen: ScreenOptions {
+            animations: false,
+            backlight: dir.display().to_string(),
+            levels: super::super::backlight::Levels {
+                active: 4095,
+                idle: 1200,
+            },
+            auto: Some(curve),
+            ..Default::default()
+        },
+        state_dir: Some(dir.clone()),
+        ha_linked: false,
+        ha_host: None,
+        setup_at_start: false,
+        first_start: crate::settings::FirstStart {
+            language: false,
+            home_assistant: false,
+        },
+        link: None,
+        quack_managed_character: true,
+    };
+    let ui = Ui::new(prepared.screen, None, opts, tx).unwrap();
+    let screen = &ui.screen;
+
+    // 1. Boot state: BrightnessHud stays hidden (no boot popup).
+    assert!(!screen.get_brightness_shown());
+    assert!(!ui.brightness_timer.running());
+
+    // 2. Silent ambient lux auto-brightness + sunrise (`reveal: false`) never pop BrightnessHud.
+    let _ = ui.auto.borrow_mut().as_mut().unwrap().feed(100.0);
+    ui.step();
+    assert!(!screen.get_brightness_shown());
+    assert!(!ui.brightness_timer.running());
+    ui.apply(crate::core::UiCommand::Brightness {
+        percent: 45,
+        reveal: false,
+    });
+    assert!(
+        !screen.get_brightness_shown() && !ui.brightness_timer.running(),
+        "silent brightness update (reveal=false) must not pop BrightnessHud"
+    );
+
+    // 3. Explicit brightness command (`reveal: true`) shows BrightnessHud and starts auto-hide timer.
+    ui.apply(crate::core::UiCommand::Brightness {
+        percent: 72,
+        reveal: true,
+    });
+    assert!(screen.get_brightness_shown());
+    assert!(ui.brightness_timer.running());
+    assert!(!screen.get_volume_shown());
+
+    // 4. Drag rescue: pointer hold suspends auto-hide timer; release restarts it.
+    screen.invoke_brightness_hud_drag_changed(true);
+    assert!(screen.get_brightness_shown());
+    assert!(
+        !ui.brightness_timer.running(),
+        "auto-hide timer must suspend while dragging BrightnessHud"
+    );
+    screen.invoke_brightness_hud_drag_changed(false);
+    assert!(screen.get_brightness_shown());
+    assert!(
+        ui.brightness_timer.running(),
+        "auto-hide timer must resume on BrightnessHud pointer release"
+    );
+
+    // 5. Mutual exclusivity: showing VolumeHud dismisses BrightnessHud, and vice versa.
+    ui.apply(crate::core::UiCommand::Volume {
+        percent: 55,
+        muted: false,
+        reveal: true,
+    });
+    assert!(screen.get_volume_shown() && ui.volume_timer.running());
+    assert!(!screen.get_brightness_shown() && !ui.brightness_timer.running());
+
+    ui.apply(crate::core::UiCommand::Brightness {
+        percent: 64,
+        reveal: true,
+    });
+    assert!(screen.get_brightness_shown() && ui.brightness_timer.running());
+    assert!(!screen.get_volume_shown() && !ui.volume_timer.running());
+
+    // 6. Opening Control Tray hides top HUD bars and suppresses HUD flashes while Control Tray is open.
+    ui.open_control();
+    assert!(!screen.get_brightness_shown() && !screen.get_volume_shown());
+    ui.apply(crate::core::UiCommand::Brightness {
+        percent: 88,
+        reveal: true,
+    });
+    assert!(
+        !screen.get_brightness_shown(),
+        "BrightnessHud must not flash over an open Control Tray"
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// First-start routing and wake-sensitivity controls on a headless window.
 #[test]
 fn first_start_and_wake_controls_do_something() {

@@ -121,7 +121,7 @@ pub struct QuackUiDriver {
     pub(super) projected_focus: Option<FocusMode>,
     pub(super) projected_settings: Option<DeviceSettings>,
     pub(super) projected_wake_key: Option<(Vec<String>, String, u64)>,
-    pub(super) last_volume: Option<u8>,
+    pub(super) last_volume: Option<(u8, bool)>,
     pub(super) last_brightness: Option<u8>,
     pub(super) last_active_app: String,
     pub(super) last_observed_screensaver_active: bool,
@@ -683,7 +683,7 @@ impl QuackUiDriver {
                 settings.revision as i32,
                 self.controller.runtime.ctx.settings.undo_depth() > 0,
             );
-            self.forward_volume(settings.volume);
+            self.forward_volume(settings.volume, settings.muted);
             self.projected_settings = Some(settings);
         }
         self.canvas
@@ -826,7 +826,7 @@ impl QuackUiDriver {
             screen.set_screensaver_setup_open(true);
         }
 
-        self.forward_volume(settings.volume);
+        self.forward_volume(settings.volume, settings.muted);
         if self.projected_focus != Some(settings.focus_mode) {
             let _ = self.core_tx.send(CoreEvent::QuackFocus(settings.focus_mode));
             let remote_echo = {
@@ -852,10 +852,7 @@ impl QuackUiDriver {
             self.projected_focus = Some(settings.focus_mode);
         }
         self.sync_wake_slots(|phrase| screen.set_phrase_idle(phrase));
-        if self.last_brightness != Some(settings.brightness) {
-            let _ = self.core_tx.send(CoreEvent::QuackBrightness(settings.brightness));
-            self.last_brightness = Some(settings.brightness);
-        }
+        self.forward_brightness(settings.brightness);
         if self.has_ha_presence_sources {
             self.sync_ha_presence_zones(screen, &settings, self.last_phase);
         }
@@ -903,12 +900,20 @@ impl QuackUiDriver {
         }
     }
 
-    pub(super) fn forward_volume(&mut self, volume: u8) {
-        if self.initialized && self.last_volume != Some(volume) {
+    pub(super) fn forward_volume(&mut self, volume: u8, muted: bool) {
+        let next = (volume, muted);
+        if self.initialized && self.last_volume != Some(next) {
             // The core reads the latest settings so a delayed projection cannot undo a voice action.
             let _ = self.core_tx.send(CoreEvent::QuackVolume);
         }
-        self.last_volume = Some(volume);
+        self.last_volume = Some(next);
+    }
+
+    pub(super) fn forward_brightness(&mut self, brightness: u8) {
+        if self.initialized && self.last_brightness != Some(brightness) {
+            let _ = self.core_tx.send(CoreEvent::QuackBrightness(brightness));
+        }
+        self.last_brightness = Some(brightness);
     }
 }
 

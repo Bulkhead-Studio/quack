@@ -4395,6 +4395,14 @@ fn render_bento_shell_reference_states() {
     let cancellations = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let cancelled = cancellations.clone();
     Screen::on_quack_timer_cancel(w, move |id| cancelled.borrow_mut().push(id));
+    let saver_nav = std::rc::Rc::new(std::cell::RefCell::new(Vec::<&'static str>::new()));
+    let nav_next = saver_nav.clone();
+    Screen::on_quack_screensaver_next(w, move || nav_next.borrow_mut().push("next"));
+    let nav_prev = saver_nav.clone();
+    Screen::on_quack_screensaver_prev(w, move || nav_prev.borrow_mut().push("prev"));
+    let saver_exits = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let nav_exit = saver_exits.clone();
+    Screen::on_quack_screensaver_exit(w, move || nav_exit.set(nav_exit.get() + 1));
     for (orientation, size) in [("landscape", (1280, 800)), ("portrait", (800, 1280))] {
         fb.set_size(slint::PhysicalSize::new(size.0, size.1));
         let capture = |name: &str| {
@@ -4545,24 +4553,193 @@ fn render_bento_shell_reference_states() {
             );
         }
         Screen::set_night(w, false, "", false);
-        lane_b_dispatch_tap(w.window(), size.0 as f32 / 2.0, size.1 as f32 / 2.0);
+        let mid_y = size.1 as f32 / 2.0;
+        // Swipe browsing works while HUD is hidden and never pauses the screensaver.
+        saver_nav.borrow_mut().clear();
+        lane_b_dispatch_swipe(
+            w.window(),
+            size.0 as f32 * 0.75,
+            mid_y,
+            size.0 as f32 * 0.25,
+            mid_y,
+            8,
+        );
+        lane_b_dispatch_swipe(
+            w.window(),
+            size.0 as f32 * 0.25,
+            mid_y,
+            size.0 as f32 * 0.75,
+            mid_y,
+            8,
+        );
+        assert_eq!(
+            saver_nav.take(),
+            ["next", "prev"],
+            "{orientation}: swipe-left/right must fire next/prev when screensaver HUD is hidden"
+        );
+        assert!(
+            !Screen::get_quack_screensaver_paused(w),
+            "{orientation}: swiping with HUD hidden must never pause screensaver"
+        );
+        // Even if paused state is set externally, no Paused badge renders on the overlay.
+        Screen::set_screensaver_paused(w, true);
+        slint::platform::update_timers_and_animations();
+        let (paused_tree, _) = w.qa_ui_tree();
+        assert!(
+            !paused_tree["elements"].as_array().unwrap().iter().any(|item| {
+                let id = item["id"].as_str().unwrap_or("");
+                id.starts_with("QuackScreensaverOverlay::")
+                    && (item["label"].as_str() == Some("Paused") || id.contains("pause-badge"))
+            }),
+            "{orientation}: QuackScreensaverOverlay must not render a Paused badge"
+        );
+        Screen::set_screensaver_paused(w, false);
+
+        lane_b_dispatch_tap(w.window(), size.0 as f32 / 2.0, mid_y);
         let hud = capture("saver-hud");
+        assert!(
+            day.as_bytes() != hud.as_bytes(),
+            "{orientation}: revealing the HUD changes the frame"
+        );
+        // Opening the top HUD must not lift or shift bottom clock/caption whispers or scrim.
+        let half_pixels = (size.1 as usize / 2) * size.0 as usize;
+        assert_eq!(
+            &day.as_slice()[half_pixels..],
+            &hud.as_slice()[half_pixels..],
+            "{orientation}: bottom half (clock/caption whispers) must stay rock-steady when HUD opens"
+        );
         let (tree, _) = w.qa_ui_tree();
-        let pause = tree["elements"]
-            .as_array()
-            .unwrap()
+        let elements = tree["elements"].as_array().unwrap();
+        let saver_scrim_z = elements
             .iter()
+            .rev()
             .find(|item| {
-                item["label"] == "Pause"
-                    && item["interactive"] == true
-                    && item["center"][1].as_f64().unwrap() > size.1 as f64 - 100.0
+                item["type"] == "TouchArea"
+                    && item["label"].is_null()
+                    && item["bounds"][0].as_f64() == Some(0.0)
+                    && item["bounds"][1].as_f64() == Some(0.0)
+                    && item["bounds"][2].as_f64() == Some(size.0 as f64)
+                    && item["bounds"][3].as_f64() == Some(size.1 as f64)
             })
-            .expect("visible photo transport");
-        assert!((pause["center"][0].as_f64().unwrap() - size.0 as f64 / 2.0).abs() < 1.0);
-        assert!(day.as_bytes() != hud.as_bytes(), "revealing the HUD changes the frame");
-        tap_button("Diptych");
-        assert_eq!(w.get_quack_screensaver_style().as_str(), "diptych");
-        lane_b_dispatch_tap(w.window(), size.0 as f32 / 2.0, size.1 as f32 / 2.0);
+            .and_then(|item| item["z_index"].as_u64())
+            .expect("screensaver modal scrim in qa_ui_tree");
+        let saver_elements: Vec<_> = elements
+            .iter()
+            .filter(|item| {
+                item["z_index"].as_u64().is_some_and(|z| z >= saver_scrim_z)
+                    || item["id"]
+                        .as_str()
+                        .is_some_and(|id| id.starts_with("QuackScreensaverOverlay::"))
+            })
+            .collect();
+        for expected_label in ["Clock", "Hide", "Photos"] {
+            assert!(
+                saver_elements.iter().any(|item| {
+                    item["label"] == expected_label
+                        && item["role"] == "Button"
+                        && item["interactive"] == true
+                        && item["enabled"] != false
+                        && item["center"][1].as_f64().is_some_and(|y| y < 100.0)
+                }),
+                "{orientation}: missing top HUD button {expected_label:?} in screensaver overlay"
+            );
+        }
+        for forbidden_label in ["Diptych", "Single", "Pause", "Play", "Previous", "Next", "Paused"] {
+            assert!(
+                !saver_elements
+                    .iter()
+                    .any(|item| item["label"] == forbidden_label),
+                "{orientation}: forbidden screensaver HUD chip/transport/badge {forbidden_label:?} found in accessibility tree"
+            );
+        }
+        assert!(
+            !saver_elements.iter().any(|item| {
+                let id = item["id"].as_str().unwrap_or("");
+                id.contains("diptych-touch")
+                    || id.contains("pause-touch")
+                    || id.contains("prev-touch")
+                    || id.contains("next-touch")
+                    || id.contains("pause-badge")
+            }),
+            "{orientation}: forbidden screensaver HUD/transport element id found"
+        );
+        // Swipe browsing also works cleanly while the top HUD is visible.
+        saver_nav.borrow_mut().clear();
+        lane_b_dispatch_swipe(
+            w.window(),
+            size.0 as f32 * 0.75,
+            mid_y,
+            size.0 as f32 * 0.25,
+            mid_y,
+            8,
+        );
+        lane_b_dispatch_swipe(
+            w.window(),
+            size.0 as f32 * 0.25,
+            mid_y,
+            size.0 as f32 * 0.75,
+            mid_y,
+            8,
+        );
+        assert_eq!(
+            saver_nav.take(),
+            ["next", "prev"],
+            "{orientation}: swipe-left/right must fire next/prev when screensaver HUD is visible"
+        );
+        assert!(
+            !Screen::get_quack_screensaver_paused(w),
+            "{orientation}: swiping with HUD visible must never pause screensaver"
+        );
+        // Edge taps navigate next/prev without opening/closing the HUD.
+        lane_b_dispatch_tap(w.window(), size.0 as f32 / 2.0, mid_y);
+        saver_nav.borrow_mut().clear();
+        lane_b_dispatch_tap(w.window(), size.0 as f32 * 0.88, mid_y);
+        lane_b_dispatch_tap(w.window(), size.0 as f32 * 0.12, mid_y);
+        assert_eq!(
+            saver_nav.take(),
+            ["next", "prev"],
+            "{orientation}: right/left edge taps must fire next/prev"
+        );
+        // ThinkSmart release-jump resilience: dragging left then releasing near pressed-x still fires next.
+        {
+            use slint::LogicalPosition;
+            use slint::platform::{PointerEventButton, WindowEvent};
+            let button = PointerEventButton::Left;
+            let start = LogicalPosition::new(size.0 as f32 * 0.75, mid_y);
+            w.window().dispatch_event(WindowEvent::PointerMoved { position: start });
+            w.window().dispatch_event(WindowEvent::PointerPressed { position: start, button });
+            for i in 1..=6 {
+                let x = size.0 as f32 * (0.75 - 0.50 * (i as f32 / 6.0));
+                w.window().dispatch_event(WindowEvent::PointerMoved {
+                    position: LogicalPosition::new(x, mid_y),
+                });
+            }
+            w.window().dispatch_event(WindowEvent::PointerReleased {
+                position: LogicalPosition::new(size.0 as f32 * 0.74, mid_y),
+                button,
+            });
+            slint::platform::update_timers_and_animations();
+        }
+        assert_eq!(
+            saver_nav.take(),
+            ["next"],
+            "{orientation}: ThinkSmart release jump back toward pressed-x must still commit swipe"
+        );
+        // iOS-style bottom-up swipe dismisses screensaver cleanly.
+        saver_exits.set(0);
+        lane_b_dispatch_swipe(
+            w.window(),
+            size.0 as f32 * 0.50,
+            size.1 as f32 * 0.85,
+            size.0 as f32 * 0.50,
+            size.1 as f32 * 0.30,
+            8,
+        );
+        assert_eq!(
+            saver_exits.get(),
+            1,
+            "{orientation}: bottom-up swipe must dismiss screensaver"
+        );
         Screen::set_screensaver_slot(
             w,
             0,
@@ -5465,4 +5642,150 @@ fn home_receipt_close_leaves_music_and_youtube_playing() {
             w.set_voice_tool_pill("", true, false);
         }
     }
+}
+
+#[test]
+fn brightness_hud_and_screensaver_empty_caption_render_landscape_and_portrait() {
+    use quack::ui::ScreensaverSlideSlotView;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+    let fb = prepared.fb_window().unwrap();
+    let w = &prepared.screen;
+    let out = qa_output_dir(&repo_root());
+    std::fs::create_dir_all(&out).unwrap();
+    w.set_still(true);
+    Screen::set_page(w, "home");
+    Screen::set_state(w, "home");
+    Screen::set_clock(w, "07:24");
+    Screen::set_date(w, "Tue, Dec 8");
+    Screen::set_clock_face(w, "flip");
+
+    let drag_events: Rc<RefCell<Vec<bool>>> = Rc::new(RefCell::new(Vec::new()));
+    let bright_events: Rc<RefCell<Vec<i32>>> = Rc::new(RefCell::new(Vec::new()));
+    let drag_cb = drag_events.clone();
+    Screen::on_brightness_hud_drag_changed(w, move |dragging| drag_cb.borrow_mut().push(dragging));
+    let bright_cb = bright_events.clone();
+    Screen::on_brightness_hud_changed(w, move |pct| bright_cb.borrow_mut().push(pct));
+
+    // 1. BrightnessHud solo -> 70px inset, qa-transitions-settled == true, mutually exclusive with VolumeHud.
+    Screen::set_volume_shown(w, false);
+    Screen::set_brightness_hud(w, 75);
+    Screen::set_brightness_shown(w, true);
+    let _ = w.window().take_snapshot().expect("brightness solo snap");
+    assert!(
+        (Screen::get_qa_brightness_hud_inset(w) - 70.0).abs() < 0.5,
+        "solo BrightnessHud inset must be 70px, got {}",
+        Screen::get_qa_brightness_hud_inset(w)
+    );
+    assert!(
+        (Screen::get_qa_top_push_inset(w) - 70.0).abs() < 0.5,
+        "solo top-push-inset must equal BrightnessHud inset (70px), got {}",
+        Screen::get_qa_top_push_inset(w)
+    );
+    assert!(w.get_qa_transitions_settled());
+
+    // Save Landscape & Portrait captures for direct visual inspection.
+    for (label, width, height) in [("landscape", 1280u32, 800u32), ("portrait", 800u32, 1280u32)] {
+        fb.set_size(slint::PhysicalSize::new(width, height));
+        let _ = w.window().take_snapshot().expect("brightness hud render");
+        save_png(w, &out.join(format!("brightness-hud-{label}.png")))
+            .expect("save brightness hud png");
+    }
+    fb.set_size(slint::PhysicalSize::new(1280, 800));
+
+    // 2. Stacked with docked voice bar on non-home app -> 64 + 112 = 176px.
+    Screen::set_page(w, "quack-settings");
+    Screen::set_state(w, "listening");
+    let _ = w.window().take_snapshot().expect("brightness stacked snap");
+    assert!(
+        (Screen::get_qa_brightness_hud_inset(w) - 64.0).abs() < 0.5,
+        "stacked BrightnessHud inset must compact to 64px, got {}",
+        Screen::get_qa_brightness_hud_inset(w)
+    );
+    assert!(
+        (Screen::get_qa_top_push_inset(w) - 176.0).abs() < 0.5,
+        "stacked top-push-inset must equal 64 + 112 = 176px, got {}",
+        Screen::get_qa_top_push_inset(w)
+    );
+    Screen::set_page(w, "home");
+    Screen::set_state(w, "home");
+
+    // 3. Mutual exclusion in Slint: showing VolumeHud suppresses BrightnessHud cleanly.
+    Screen::set_volume_hud(w, 55, false);
+    Screen::set_volume_shown(w, true);
+    let _ = w.window().take_snapshot().expect("mutual exclusion snap");
+    assert!(Screen::get_qa_volume_hud_inset(w) >= 69.5);
+    assert!(Screen::get_qa_brightness_hud_inset(w) <= 0.5);
+    assert!((Screen::get_qa_top_push_inset(w) - 70.0).abs() < 0.5);
+    Screen::set_volume_shown(w, false);
+
+    // 4. Pointer-drag rescue on BrightnessHud: holding slider overrides `brightness-shown = false`.
+    Screen::set_brightness_shown(w, true);
+    let _ = w.window().take_snapshot().expect("brightness pre-drag snap");
+    w.window().dispatch_event(slint::platform::WindowEvent::PointerPressed {
+        position: slint::LogicalPosition::new(600.0, 35.0),
+        button: slint::platform::PointerEventButton::Left,
+    });
+    assert!(Screen::get_qa_brightness_hud_dragging(w));
+    assert_eq!(*drag_events.borrow(), vec![true]);
+    Screen::set_brightness_shown(w, false);
+    let _ = w.window().take_snapshot().expect("brightness held-drag snap");
+    assert!(Screen::get_qa_brightness_hud_inset(w) >= 69.5);
+    w.window().dispatch_event(slint::platform::WindowEvent::PointerMoved {
+        position: slint::LogicalPosition::new(960.0, 35.0),
+    });
+    assert!(
+        bright_events.borrow().last().copied().unwrap_or(0) > 70,
+        "dragging right along BrightnessHud track must increase brightness, got {:?}",
+        *bright_events.borrow()
+    );
+    w.window().dispatch_event(slint::platform::WindowEvent::PointerReleased {
+        position: slint::LogicalPosition::new(960.0, 35.0),
+        button: slint::platform::PointerEventButton::Left,
+    });
+    assert!(!Screen::get_qa_brightness_hud_dragging(w));
+    let _ = w.window().take_snapshot().expect("brightness post-release snap");
+    assert!(Screen::get_qa_brightness_hud_inset(w) <= 0.5);
+    assert!(w.get_qa_transitions_settled());
+
+    // 5. Screensaver with empty caption + coarse location renders cleanly in Landscape & Portrait.
+    let mut photo_buf = SharedPixelBuffer::<Rgba8Pixel>::new(64, 48);
+    for (i, px) in photo_buf.make_mut_slice().iter_mut().enumerate() {
+        let y = (i / 64) as u8;
+        *px = Rgba8Pixel {
+            r: 40u8.saturating_add(y * 2),
+            g: 90u8.saturating_add(y),
+            b: 145,
+            a: 255,
+        };
+    }
+    let slot = ScreensaverSlideSlotView {
+        image: Image::from_rgba8(photo_buf),
+        image_secondary: Image::default(),
+        diptych: false,
+        caption: String::new(),
+        album_label: "Tel Aviv · Nov 2024".into(),
+        memory_badge: String::new(),
+        start_scale: 1.01,
+        end_scale: 1.01,
+        start_x: 0.0,
+        end_x: 0.0,
+        start_y: 0.0,
+        end_y: 0.0,
+    };
+    Screen::set_screensaver_settings(
+        w, true, "iPhone Photos · 18s", true, true, "memories", 18, 60, "shuffle", false, 18_000,
+    );
+    Screen::set_screensaver_slot(w, 0, &slot);
+    Screen::set_screensaver_active_slot(w, 0);
+    Screen::set_screensaver_active(w, true);
+    for (label, width, height) in [("landscape", 1280u32, 800u32), ("portrait", 800u32, 1280u32)] {
+        fb.set_size(slint::PhysicalSize::new(width, height));
+        let _ = w.window().take_snapshot().expect("screensaver empty caption render");
+        save_png(w, &out.join(format!("screensaver-empty-caption-{label}.png")))
+            .expect("save screensaver empty caption png");
+    }
+    Screen::set_screensaver_active(w, false);
 }
