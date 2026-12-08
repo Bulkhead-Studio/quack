@@ -3,6 +3,7 @@
 
 import QuackKit
 import SwiftUI
+import UIKit
 
 struct VersionHistoryTab: View {
     @Environment(\.quackPalette) private var palette
@@ -33,49 +34,109 @@ struct VersionHistoryTab: View {
                 flockSyncHistoryCard
             }
             .padding(.horizontal, 18)
-            .padding(.vertical, 16)
+            .padding(.top, 14)
+            .padding(.bottom, 20)
         }
         .refreshable {
             await coordinator.refreshUnit(unit, includeSecondary: true)
         }
     }
 
-    // MARK: - Current Version & Identity Card
+    // MARK: - Current Version, Routes & Diagnostics Card
 
     private var versionIdentityCard: some View {
         let rev = state?.settings.settings.revision ?? 0
         let undoDepth = state?.settings.undoDepth ?? 0
+        let activeRoute = coordinator.activeRoute(for: unit)
+        let routes = unit.usableRoutes
 
         return QuackBentoCard(role: .panel, padding: 16) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(alignment: .top) {
                     VStack(alignment: .leading, spacing: 3) {
-                        QuackSectionEyebrow(title: "Current Version")
+                        QuackSectionEyebrow(title: "Display & Connection")
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                             Text("v\(unit.lastKnownVersion ?? "0.1.0")")
                                 .font(QuackFont.tabular(26, bold: true))
                             if rev > 0 {
-                                QuackStampBadge(text: "rev #\(rev)")
+                                QuackStampBadge(text: "#\(rev)")
                             }
                         }
                     }
 
                     Spacer()
 
-                    if undoDepth > 0 {
-                        QuackActionButton(title: "Undo", systemImage: "arrow.uturn.backward", tone: .panel, compact: true) {
-                            Task { await coordinator.undoSettings(unit: unit) }
+                    HStack(spacing: 6) {
+                        if undoDepth > 0 {
+                            QuackActionButton(title: "Undo", systemImage: "arrow.uturn.backward", tone: .panel, compact: true) {
+                                Task { await coordinator.undoSettings(unit: unit) }
+                            }
                         }
+                        QuackActionButton(title: "", systemImage: "doc.on.doc", tone: .panel, compact: true) {
+                            UIPasteboard.general.string = coordinator.buildRedactedDiagnostics(for: unit)
+                            coordinator.statusNotice = "Diagnostics copied."
+                        }
+                        .accessibilityLabel("Copy Diagnostics")
                     }
                 }
 
                 Divider().overlay(palette.ruleTop.color)
 
+                HStack {
+                    Text("Active Route")
+                        .font(QuackFont.caption())
+                        .foregroundStyle(palette.idleInk.color)
+                    Spacer()
+                    HStack(spacing: 6) {
+                        QuackRouteBadge(route: activeRoute, showLatency: true)
+                        Text(activeRoute?.kind.shortLabel ?? "Offline")
+                            .font(QuackFont.tabular(12.5, bold: true))
+                            .foregroundStyle(palette.inkWhite.color)
+                    }
+                }
+
+                if !routes.isEmpty {
+                    HStack(alignment: .center, spacing: 8) {
+                        Text("Routes")
+                            .font(QuackFont.caption())
+                            .foregroundStyle(palette.idleInk.color)
+                        Spacer()
+                        HStack(spacing: 6) {
+                            ForEach(routes) { route in
+                                let isCurrent = activeRoute?.urlString == route.urlString
+                                HStack(spacing: 4) {
+                                    if route.kind == .tailscale {
+                                        QuackBrandIcon(
+                                            assetName: "brand-tailscale",
+                                            size: 11,
+                                            tint: isCurrent ? QuackTokens.Semantic.ok.color : palette.idleInk.color
+                                        )
+                                    } else {
+                                        Image(systemName: route.kind == .lan ? "wifi" : "lock.fill")
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .foregroundStyle(isCurrent ? QuackTokens.Semantic.ok.color : palette.idleInk.color)
+                                    }
+                                    Text(route.kind.shortLabel)
+                                        .font(QuackFont.tabular(11, bold: isCurrent))
+                                        .foregroundStyle(isCurrent ? palette.inkWhite.color : palette.idleInk.color)
+                                }
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3.5)
+                                .background(palette.trackBg.color, in: RoundedRectangle(cornerRadius: QuackTokens.Radii.stamp, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: QuackTokens.Radii.stamp, style: .continuous)
+                                        .strokeBorder(isCurrent ? QuackTokens.Semantic.ok.color.opacity(0.45) : palette.trackBorder.color, lineWidth: 1)
+                                )
+                            }
+                        }
+                    }
+                }
+
                 infoRow("Unit ID", value: state?.unit.unitId ?? unit.id)
-                infoRow("Active Screen", value: (state?.device.activeApp ?? "clock").capitalized)
-                infoRow("Access Tier", value: (state?.currentDevice.role.rawValue ?? "member").capitalized)
-                if let url = coordinator.unitStore.resolveConnectionURL(for: unit, discovered: coordinator.discovery.discoveredUnits) {
-                    infoRow("Endpoint", value: url.host ?? url.absoluteString)
+                infoRow("Screen", value: (state?.device.activeApp ?? "clock").capitalized)
+                infoRow("Role", value: (state?.currentDevice.role.rawValue ?? "member").capitalized)
+                if let url = activeRoute?.url ?? coordinator.unitStore.resolveConnectionURL(for: unit, discovered: coordinator.discovery.discoveredUnits) {
+                    infoRow("Host", value: url.host ?? url.absoluteString)
                 }
                 if let morningDate = eventsSnap.lastMorningWeatherDate {
                     infoRow("Morning Reveal", value: morningDate)
@@ -183,7 +244,7 @@ struct VersionHistoryTab: View {
                 }
 
                 if peers.isEmpty {
-                    Text("Not linked to other Quack displays yet. Use Flock Link on the home screen to connect displays on the same Wi-Fi.")
+                    Text("Not linked yet. Use Flock Sync on Home.")
                         .font(QuackFont.subheadline())
                         .foregroundStyle(palette.idleInk.color)
                 } else {

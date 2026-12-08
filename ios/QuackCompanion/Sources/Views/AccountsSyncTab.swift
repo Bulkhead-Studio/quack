@@ -20,7 +20,6 @@ struct AccountsSyncTab: View {
     @State private var showBackupSheet = false
     @State private var showEraseVoiceConfirm = false
     @State private var revealedKeyText: String?
-    @State private var revealedPullToken: PullTokenResponse?
 
     private var state: CompanionStateResponse? {
         coordinator.state(for: unit.id)
@@ -44,7 +43,8 @@ struct AccountsSyncTab: View {
                 }
             }
             .padding(.horizontal, 18)
-            .padding(.vertical, 16)
+            .padding(.top, 14)
+            .padding(.bottom, 20)
         }
         .refreshable {
             await coordinator.refreshUnit(unit, includeSecondary: true)
@@ -162,14 +162,7 @@ struct AccountsSyncTab: View {
                 }
 
                 HStack(spacing: 12) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: QuackTokens.Radii.track, style: .continuous)
-                            .fill(palette.raisedBg.color)
-                            .frame(width: 40, height: 40)
-                        Image(systemName: ha.configured ? "house.fill" : "house")
-                            .font(.system(size: 17, weight: .semibold))
-                            .foregroundStyle(ha.configured ? QuackTokens.Semantic.ok.color : palette.butter.color)
-                    }
+                    QuackBrandIcon(assetName: "brand-home-assistant", size: 22, framed: true)
 
                     VStack(alignment: .leading, spacing: 2) {
                         if ha.configured {
@@ -180,9 +173,9 @@ struct AccountsSyncTab: View {
                                 .font(QuackFont.caption())
                                 .foregroundStyle(palette.idleInk.color)
                         } else {
-                            Text("Smart Home & Presence")
+                            Text("Smart Home")
                                 .font(QuackFont.body())
-                            Text("Auto-detect on Wi-Fi · 1-tap Safari sign-in")
+                            Text("Wi-Fi auto-detect · Safari sign-in")
                                 .font(QuackFont.caption())
                                 .foregroundStyle(palette.idleInk.color)
                         }
@@ -194,7 +187,8 @@ struct AccountsSyncTab: View {
                         QuackActionButton(
                             title: ha.configured ? "Manage" : "Connect",
                             tone: ha.configured ? .panel : .butter,
-                            compact: true
+                            compact: true,
+                            minWidth: 76
                         ) {
                             showHomeAssistantSheet = true
                         }
@@ -224,56 +218,46 @@ struct AccountsSyncTab: View {
         }
     }
 
-    // MARK: - AI Providers
+    // MARK: - AI Provider (Google Gemini — Live Voice, Search & Images)
 
     private var aiProvidersCard: some View {
-        QuackBentoCard(role: .panel, padding: 16) {
+        let gemini = (state?.auth.providers ?? []).first(where: { $0.id.lowercased() == "gemini" })
+            ?? AIProviderStatus(id: "gemini", label: "Google Gemini", configured: false, source: nil, hint: nil, updatedAt: nil)
+
+        return QuackBentoCard(role: .panel, padding: 16) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    QuackSectionEyebrow(title: "AI Providers")
+                    QuackSectionEyebrow(title: "AI Engine")
                     Spacer()
-                    Text("Stored on display")
-                        .font(QuackFont.caption())
-                        .foregroundStyle(palette.idleInk.color)
+                    QuackStampBadge(
+                        text: gemini.configured ? "Active" : "Not set",
+                        color: gemini.configured ? QuackTokens.Semantic.ok.color : nil
+                    )
                 }
 
-                let providers = state?.auth.providers ?? []
-                if providers.isEmpty {
-                    Text("Connect to \(unit.friendlyName) to manage AI keys.")
-                        .font(QuackFont.subheadline())
-                        .foregroundStyle(palette.idleInk.color)
-                } else {
-                    ForEach(Array(providers.enumerated()), id: \.element.id) { idx, provider in
-                        if idx > 0 { Divider().overlay(palette.ruleTop.color) }
-                        HStack(spacing: 10) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(provider.label)
-                                    .font(QuackFont.body())
-                                if provider.configured {
-                                    Text(provider.hint ?? "Configured")
-                                        .font(QuackFont.tabular(11.5, bold: false))
-                                        .foregroundStyle(QuackTokens.Semantic.ok.color)
-                                } else {
-                                    Text("Not configured")
-                                        .font(QuackFont.caption())
-                                        .foregroundStyle(palette.idleInk.color)
-                                }
-                            }
-                            Spacer()
-                            if isOwner {
-                                if provider.supportsOAuth && !provider.configured {
-                                    QuackActionButton(title: "Sign in", tone: .sky, compact: true) {
-                                        Task { await coordinator.runNativeOAuth(unit: unit, providerId: provider.id) }
-                                    }
-                                }
-                                QuackActionButton(
-                                    title: provider.configured ? "Edit" : "Key",
-                                    tone: .panel,
-                                    compact: true
-                                ) {
-                                    editingAIProvider = provider
-                                }
-                            }
+                HStack(spacing: 12) {
+                    QuackBrandIcon(assetName: "brand-gemini", size: 20, framed: true)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Google Gemini")
+                            .font(QuackFont.body())
+                            .lineLimit(1)
+                        Text(gemini.configured ? (gemini.hint ?? "Voice · Search · Images") : "Voice · Search · Images")
+                            .font(gemini.configured ? QuackFont.tabular(11.5, bold: false) : QuackFont.caption())
+                            .foregroundStyle(gemini.configured ? QuackTokens.Semantic.ok.color : palette.idleInk.color)
+                            .lineLimit(1)
+                    }
+
+                    Spacer()
+
+                    if isOwner {
+                        QuackActionButton(
+                            title: gemini.configured ? "Edit" : "Add Key",
+                            tone: gemini.configured ? .panel : .butter,
+                            compact: true,
+                            minWidth: 76
+                        ) {
+                            editingAIProvider = gemini
                         }
                     }
                 }
@@ -287,7 +271,7 @@ struct AccountsSyncTab: View {
         QuackBentoCard(role: .panel, padding: 16) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    QuackSectionEyebrow(title: "Music Services")
+                    QuackSectionEyebrow(title: "Music")
                     Spacer()
                     if let def = state?.music.defaultProvider {
                         QuackStampBadge(text: def.replacingOccurrences(of: "_", with: " ").capitalized)
@@ -296,40 +280,57 @@ struct AccountsSyncTab: View {
 
                 let providers = state?.music.providers ?? []
                 if providers.isEmpty {
-                    Text("No music providers available on this display.")
+                    Text("No music providers available.")
                         .font(QuackFont.subheadline())
                         .foregroundStyle(palette.idleInk.color)
                 } else {
                     ForEach(Array(providers.enumerated()), id: \.element.id) { idx, provider in
                         if idx > 0 { Divider().overlay(palette.ruleTop.color) }
-                        HStack(spacing: 10) {
+                        HStack(spacing: 12) {
+                            if let asset = QuackBrandIcon.musicAssetName(for: provider.id) {
+                                QuackBrandIcon(assetName: asset, size: 20, framed: true)
+                            } else {
+                                QuackIconBadge(systemImage: "music.note", tint: palette.sky.color)
+                            }
+
                             VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 6) {
-                                    Text(provider.name).font(QuackFont.body())
-                                    if provider.isDefault {
-                                        QuackStampBadge(text: "Default", color: QuackTokens.Semantic.ok.color)
-                                    }
-                                }
-                                Text(provider.accountStatusText)
+                                Text(provider.name)
+                                    .font(QuackFont.body())
+                                    .lineLimit(1)
+                                Text(musicStatusSubtitle(for: provider))
                                     .font(QuackFont.caption())
-                                    .foregroundStyle(palette.idleInk.color)
+                                    .foregroundStyle(provider.isDefault ? QuackTokens.Semantic.ok.color : palette.idleInk.color)
                                     .lineLimit(1)
                             }
-                            Spacer()
+
+                            Spacer(minLength: 8)
+
                             if isOwner {
-                                if !provider.isDefault {
-                                    QuackActionButton(title: "Default", tone: .panel, compact: true) {
-                                        Task { await coordinator.setDefaultMusicProvider(unit: unit, providerId: provider.id) }
+                                HStack(spacing: 8) {
+                                    if let linkTitle = musicActionLabel(for: provider) {
+                                        QuackActionButton(
+                                            title: linkTitle,
+                                            tone: provider.accounts.isEmpty && provider.id != "apple_music" ? .butter : .panel,
+                                            compact: true,
+                                            minWidth: 72
+                                        ) {
+                                            Task { await coordinator.startMusicAccountLink(unit: unit, providerId: provider.id) }
+                                        }
                                     }
-                                }
-                                if let linkTitle = provider.accountLinkTitle {
-                                    QuackActionButton(
-                                        title: linkTitle,
-                                        tone: provider.accounts.isEmpty ? .butter : .panel,
-                                        compact: true
-                                    ) {
-                                        Task { await coordinator.startMusicAccountLink(unit: unit, providerId: provider.id) }
+
+                                    Button {
+                                        if !provider.isDefault {
+                                            Task { await coordinator.setDefaultMusicProvider(unit: unit, providerId: provider.id) }
+                                        }
+                                    } label: {
+                                        Image(systemName: provider.isDefault ? "checkmark.circle.fill" : "circle")
+                                            .font(.system(size: 21, weight: .semibold))
+                                            .foregroundStyle(provider.isDefault ? QuackTokens.Semantic.ok.color : palette.idleInk.color.opacity(0.55))
+                                            .frame(width: 34, height: 34)
+                                            .contentShape(Rectangle())
                                     }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel(provider.isDefault ? "\(provider.name) is default" : "Set \(provider.name) as default")
                                 }
                             }
                         }
@@ -339,19 +340,33 @@ struct AccountsSyncTab: View {
         }
     }
 
+    private func musicStatusSubtitle(for provider: MusicProviderSummary) -> String {
+        if provider.id == "apple_music" && provider.accounts.isEmpty {
+            return "AirPlay from iPhone"
+        }
+        return provider.accountStatusText
+    }
+
+    private func musicActionLabel(for provider: MusicProviderSummary) -> String? {
+        guard let raw = provider.accountLinkTitle else { return nil }
+        if provider.id == "apple_music" { return "AirPlay" }
+        return raw
+    }
+
     // MARK: - Apple Calendar & Birthdays
 
     private var calendarCard: some View {
         QuackBentoCard(role: .panel, padding: 16) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    QuackSectionEyebrow(title: "Apple Calendar & Birthdays")
+                    QuackSectionEyebrow(title: "Calendar & Birthdays")
                     Spacer()
                     let count = state?.family.events.count ?? 0
                     QuackStampBadge(text: "\(count) saved")
                 }
 
                 HStack(spacing: 12) {
+                    QuackIconBadge(systemImage: "calendar", tint: palette.orange.color)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("iPhone Calendars")
                             .font(QuackFont.body())
@@ -360,7 +375,7 @@ struct AccountsSyncTab: View {
                             .foregroundStyle(palette.idleInk.color)
                     }
                     Spacer()
-                    QuackActionButton(title: "Choose", systemImage: "calendar", tone: .butter, compact: true) {
+                    QuackActionButton(title: "Choose", tone: .butter, compact: true, minWidth: 76) {
                         showCalendarPicker = true
                     }
                 }
@@ -382,10 +397,10 @@ struct AccountsSyncTab: View {
     private var calendarSubtitle: String {
         if unit.calendarSyncEnabled && !unit.syncedCalendarIds.isEmpty {
             let count = unit.syncedCalendarIds.count
-            let suffix = unit.shareCalendarWithLinked ? " · shared with Flock" : " · this display only"
-            return "\(count) calendar\(count == 1 ? "" : "s") selected\(suffix)"
+            let suffix = unit.shareCalendarWithLinked ? " · Flock" : " · Local"
+            return "\(count) selected\(suffix)"
         }
-        return "Choose specific calendars to sync locally without signing in on the display."
+        return "Local sync · no display sign-in"
     }
 
     // MARK: - Voice Memory Privacy
@@ -406,9 +421,9 @@ struct AccountsSyncTab: View {
                 if let requestId = vm.privateRequest, !requestId.isEmpty {
                     QuackBentoCard(role: .butter, radius: QuackTokens.Radii.track, padding: 12) {
                         VStack(alignment: .leading, spacing: 10) {
-                            Text("Private Voice Memory Request")
+                            Text("Private Recall Request")
                                 .font(QuackFont.headline())
-                            Text("Approve this private recall on \(unit.friendlyName) for your voice profile.")
+                            Text("Allow private recall on \(unit.friendlyName)?")
                                 .font(QuackFont.caption())
                                 .opacity(0.85)
                             HStack(spacing: 8) {
@@ -462,7 +477,7 @@ struct AccountsSyncTab: View {
                         }
                     } else if consentLower == "armed" || consentLower == "listening" {
                         HStack(spacing: 10) {
-                            Text("Speak to \(unit.friendlyName) to capture your voice sample.")
+                            Text("Speak to \(unit.friendlyName) now.")
                                 .font(QuackFont.caption())
                                 .foregroundStyle(palette.idleInk.color)
                             Spacer()
@@ -472,7 +487,7 @@ struct AccountsSyncTab: View {
                         }
                     } else if consentLower == "idle" {
                         HStack(spacing: 8) {
-                            QuackActionButton(title: "Learn My Voice", tone: .butter, compact: true) {
+                            QuackActionButton(title: "Learn Voice", tone: .butter, compact: true) {
                                 Task { await coordinator.updateVoiceMemory(unit: unit, action: "arm") }
                             }
                             Spacer()
@@ -511,7 +526,12 @@ struct AccountsSyncTab: View {
 
                 ForEach(Array(devices.enumerated()), id: \.element.id) { idx, dev in
                     if idx > 0 { Divider().overlay(palette.ruleTop.color) }
-                    HStack {
+                    HStack(spacing: 12) {
+                        QuackIconBadge(
+                            systemImage: deviceIcon(for: dev.clientKind),
+                            tint: dev.role == .owner ? palette.butter.color : palette.idleInk.color,
+                            size: 32
+                        )
                         VStack(alignment: .leading, spacing: 2) {
                             Text(dev.deviceName).font(QuackFont.body())
                             Text(dev.clientKind.uppercased())
@@ -551,23 +571,46 @@ struct AccountsSyncTab: View {
 
     private var backupCard: some View {
         let bk = coordinator.backup(for: unit.id)
+        let initialized = bk?.recoveryKeyInitialized == true
         return QuackBentoCard(role: .panelAlt, padding: 16) {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 12) {
                 HStack {
                     QuackSectionEyebrow(title: "Encrypted Backup")
                     Spacer()
-                    if let bk {
-                        QuackStampBadge(text: "\(bk.trackedFiles) files")
+                    if let bk, initialized {
+                        QuackStampBadge(
+                            text: bk.recoveryKeyLocked ? "Locked" : "\(bk.trackedFiles) files",
+                            color: bk.recoveryKeyLocked ? QuackTokens.Semantic.warn.color : QuackTokens.Semantic.ok.color
+                        )
+                    } else {
+                        QuackStampBadge(text: "Not set")
                     }
                 }
 
-                Text(bk?.recoveryKeyLocked == true
-                     ? "Recovery key is locked after Unpair All. Rotate with your saved key or run quackctl locally."
-                     : (bk?.recoveryKeyInitialized == true
-                        ? "AES-256-GCM household backup ready. Recovery key is shown once offline."
-                        : "Initialize your recovery key to enable encrypted backups."))
-                    .font(QuackFont.caption())
-                    .foregroundStyle(palette.idleInk.color)
+                HStack(spacing: 12) {
+                    QuackIconBadge(systemImage: "lock.shield.fill", tint: palette.panelAccent.color)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Local AES-256 Archive")
+                            .font(QuackFont.body())
+                        Text(bk?.recoveryKeyLocked == true
+                             ? "Key locked · rotate with saved key"
+                             : (initialized
+                                ? "Ready to export or restore"
+                                : "Initialize recovery key to enable"))
+                            .font(QuackFont.caption())
+                            .foregroundStyle(palette.idleInk.color)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    QuackActionButton(
+                        title: initialized ? "Manage" : "Set Up",
+                        tone: initialized ? .panel : .butter,
+                        compact: true,
+                        minWidth: 76
+                    ) {
+                        showBackupSheet = true
+                    }
+                }
 
                 if let key = revealedKeyText {
                     HStack {
@@ -577,51 +620,23 @@ struct AccountsSyncTab: View {
                         Spacer()
                         QuackActionButton(title: "Copy", tone: .butter, compact: true) {
                             UIPasteboard.general.string = key
-                            coordinator.statusNotice = "Recovery key copied to clipboard."
+                            coordinator.statusNotice = "Recovery key copied."
                         }
                     }
                     .padding(10)
                     .background(palette.trackBg.color, in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous))
-                }
-
-                if let pull = revealedPullToken, let tok = pull.resolvedToken {
-                    HStack {
-                        Text(tok)
-                            .font(QuackFont.tabular(11, bold: true))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Spacer()
-                        QuackActionButton(title: "Copy", tone: .sky, compact: true) {
-                            UIPasteboard.general.string = tok
-                            coordinator.statusNotice = "Nightly backup pull token copied."
-                        }
-                    }
-                    .padding(10)
-                    .background(palette.trackBg.color, in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous))
-                }
-
-                HStack(spacing: 8) {
-                    QuackActionButton(title: "Key", tone: .panel, compact: true) {
-                        Task {
-                            if let res = await coordinator.revealRecoveryKey(unit: unit),
-                               let key = res.resolvedKey {
-                                revealedKeyText = key
-                            }
-                        }
-                    }
-                    QuackActionButton(title: "Pull Token", tone: .panel, compact: true) {
-                        Task {
-                            if let res = await coordinator.generatePullToken(unit: unit) {
-                                revealedPullToken = res
-                            }
-                        }
-                    }
-                    QuackActionButton(title: "Manage", tone: .butter, compact: true) {
-                        showBackupSheet = true
-                    }
-                    Spacer()
                 }
             }
+        }
+    }
+
+    private func deviceIcon(for clientKind: String) -> String {
+        switch clientKind.lowercased() {
+        case "ios", "iphone": "iphone"
+        case "ipad": "ipad"
+        case "macos", "mac": "laptopcomputer"
+        case "web": "globe"
+        default: "desktopcomputer"
         }
     }
 }
@@ -667,8 +682,8 @@ private struct CalendarSyncPickerSheet: View {
                         VStack(alignment: .leading, spacing: 14) {
                             QuackBentoCard(role: .panel) {
                                 VStack(alignment: .leading, spacing: 10) {
-                                    QuackSectionEyebrow(title: "Select Calendars to Sync")
-                                    Text("Only the calendars you check below are sent to \(unit.friendlyName). Each paired iPhone keeps its own separate calendar list.")
+                                    QuackSectionEyebrow(title: "Calendars")
+                                    Text("Synced locally to \(unit.friendlyName).")
                                         .font(QuackFont.caption())
                                         .foregroundStyle(palette.idleInk.color)
 
@@ -710,9 +725,9 @@ private struct CalendarSyncPickerSheet: View {
                             QuackBentoCard(role: .panelAlt) {
                                 Toggle(isOn: $shareWithLinked) {
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text("Share Birthdays with Linked Displays")
+                                        Text("Share with Linked Displays")
                                             .font(QuackFont.body())
-                                        Text("Off by default. When enabled, birthdays and anniversaries may sync to linked Flock displays.")
+                                        Text("Syncs birthdays across linked Flock units.")
                                             .font(QuackFont.caption())
                                             .foregroundStyle(palette.idleInk.color)
                                     }
@@ -809,6 +824,8 @@ private struct BackupRecoverySheet: View {
 
     @State private var currentKey = ""
     @State private var restoreKey = ""
+    @State private var revealedKey: String?
+    @State private var pullToken: String?
     @State private var exportDoc: QuackBackupDocument?
     @State private var showExporter = false
     @State private var showImporter = false
@@ -829,11 +846,76 @@ private struct BackupRecoverySheet: View {
                             QuackInlineNotice(message: localError, isError: true) { self.localError = nil }
                         }
 
+                        // Recovery Key & Automated Pull Token
+                        QuackBentoCard(role: .panel) {
+                            VStack(alignment: .leading, spacing: 10) {
+                                QuackSectionEyebrow(title: "Recovery Key & Pull Token")
+                                Text("Shown once offline. Required to restore an encrypted archive.")
+                                    .font(QuackFont.caption())
+                                    .foregroundStyle(palette.idleInk.color)
+
+                                if let revealedKey {
+                                    HStack {
+                                        Text(revealedKey)
+                                            .font(QuackFont.tabular(12, bold: true))
+                                            .textSelection(.enabled)
+                                        Spacer()
+                                        QuackActionButton(title: "Copy", tone: .butter, compact: true) {
+                                            UIPasteboard.general.string = revealedKey
+                                            localNotice = "Recovery key copied."
+                                        }
+                                    }
+                                    .padding(10)
+                                    .background(palette.trackBg.color, in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous))
+                                }
+
+                                if let pullToken {
+                                    HStack {
+                                        Text(pullToken)
+                                            .font(QuackFont.tabular(11, bold: true))
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                        Spacer()
+                                        QuackActionButton(title: "Copy", tone: .sky, compact: true) {
+                                            UIPasteboard.general.string = pullToken
+                                            localNotice = "Pull token copied."
+                                        }
+                                    }
+                                    .padding(10)
+                                    .background(palette.trackBg.color, in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous))
+                                }
+
+                                HStack(spacing: 8) {
+                                    QuackActionButton(title: "Reveal Key", systemImage: "key.fill", tone: .butter, fullWidth: true, compact: true, isDisabled: isWorking) {
+                                        isWorking = true
+                                        Task {
+                                            if let res = await coordinator.revealRecoveryKey(unit: unit),
+                                               let key = res.resolvedKey {
+                                                revealedKey = key
+                                                onKeyRotated(key)
+                                            }
+                                            isWorking = false
+                                        }
+                                    }
+                                    QuackActionButton(title: "Pull Token", systemImage: "arrow.triangle.2.circlepath", tone: .panel, fullWidth: true, compact: true, isDisabled: isWorking) {
+                                        isWorking = true
+                                        Task {
+                                            if let res = await coordinator.generatePullToken(unit: unit),
+                                               let tok = res.resolvedToken {
+                                                pullToken = tok
+                                            }
+                                            isWorking = false
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         // Download archive
                         QuackBentoCard(role: .panel) {
                             VStack(alignment: .leading, spacing: 10) {
-                                QuackSectionEyebrow(title: "Download Archive")
-                                Text("Exports an AES-256-GCM encrypted `.quack-backup` snapshot of \(unit.friendlyName) to iPhone Files or iCloud Drive.")
+                                QuackSectionEyebrow(title: "Export Archive")
+                                Text("AES-256 encrypted `.quack-backup` snapshot.")
                                     .font(QuackFont.caption())
                                     .foregroundStyle(palette.idleInk.color)
                                 QuackActionButton(
@@ -1087,7 +1169,7 @@ private struct AIKeyEntrySheet: View {
                                 .autocorrectionDisabled()
                                 .padding(12)
                                 .background(palette.trackBg.color, in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous))
-                            Text("Sent directly over your LAN to the display's 0600 local vault. Never leaves your network.")
+                            Text("Saved locally on this display. Never leaves your network.")
                                 .font(QuackFont.caption())
                                 .foregroundStyle(palette.idleInk.color)
                         }
@@ -1155,8 +1237,12 @@ private struct HomeAssistantConnectSheet: View {
                                             hassURL = server.url
                                         } label: {
                                             HStack(spacing: 10) {
-                                                Image(systemName: isSelected ? "checkmark.square.fill" : "house.fill")
-                                                    .foregroundStyle(isSelected ? QuackTokens.Semantic.ok.color : palette.butter.color)
+                                                if isSelected {
+                                                    Image(systemName: "checkmark.square.fill")
+                                                        .foregroundStyle(QuackTokens.Semantic.ok.color)
+                                                } else {
+                                                    QuackBrandIcon(assetName: "brand-home-assistant", size: 18)
+                                                }
                                                 VStack(alignment: .leading, spacing: 2) {
                                                     Text(server.name)
                                                         .font(QuackFont.body())
@@ -1194,7 +1280,7 @@ private struct HomeAssistantConnectSheet: View {
                                     .font(QuackFont.tabular(15, bold: false))
                                     .padding(12)
                                     .background(palette.trackBg.color, in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous))
-                                Text("Sign in to Home Assistant in Safari. Quack saves the connection on this display and syncs it across secure same-home Flock links.")
+                                Text("Sign in via Safari. Syncs across same-home Flock displays.")
                                     .font(QuackFont.caption())
                                     .foregroundStyle(palette.idleInk.color)
                             }

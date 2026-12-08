@@ -212,6 +212,7 @@ struct QuackActionButton: View {
     var tone: QuackButtonTone = .butter
     var fullWidth: Bool = false
     var compact: Bool = false
+    var minWidth: CGFloat? = nil
     var isLoading: Bool = false
     var isDisabled: Bool = false
     let action: () -> Void
@@ -231,12 +232,12 @@ struct QuackActionButton: View {
                     Text(title)
                         .font(compact ? QuackFont.caption() : QuackFont.keyLabel())
                         .lineLimit(1)
-                        .fixedSize(horizontal: !fullWidth, vertical: false)
+                        .fixedSize(horizontal: !fullWidth && minWidth == nil, vertical: false)
                 }
             }
             .foregroundStyle(foregroundColor)
             .padding(.horizontal, title.isEmpty ? 11 : (compact ? 12 : 16))
-            .frame(minWidth: title.isEmpty ? 38 : nil, minHeight: compact ? 36 : 44)
+            .frame(minWidth: minWidth ?? (title.isEmpty ? 38 : nil), minHeight: compact ? 36 : 44)
             .frame(maxWidth: fullWidth ? .infinity : nil)
             .background(backgroundColor, in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous))
             .overlay {
@@ -246,7 +247,7 @@ struct QuackActionButton: View {
                 }
             }
             .opacity(isDisabled ? 0.45 : 1.0)
-            .frame(minWidth: 44, minHeight: 44)
+            .frame(minWidth: max(44, minWidth ?? 0), minHeight: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(QuackPressButtonStyle(isStill: isStill))
@@ -382,7 +383,13 @@ struct QuackSliderRow: View {
     @Binding var value: Double
     let range: ClosedRange<Double>
     let tint: Color
+    var onLiveChange: ((Int) -> Void)? = nil
+    var onEditingChanged: ((Bool) -> Void)? = nil
     let onCommit: (Int) -> Void
+
+    @State private var isDragging = false
+    @State private var lastSentValue: Int?
+    @State private var lastSentAt: Date = .distantPast
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -404,11 +411,26 @@ struct QuackSliderRow: View {
             }
 
             Slider(value: $value, in: range, step: 1) { editing in
+                isDragging = editing
+                onEditingChanged?(editing)
                 if !editing {
-                    onCommit(Int(value.rounded()))
+                    let committed = Int(value.rounded())
+                    lastSentValue = committed
+                    lastSentAt = Date()
+                    onCommit(committed)
                 }
             }
             .tint(tint)
+            .onChange(of: value) { _, newVal in
+                guard isDragging, let onLiveChange else { return }
+                let rounded = Int(newVal.rounded())
+                let now = Date()
+                if rounded != lastSentValue && now.timeIntervalSince(lastSentAt) >= 0.12 {
+                    lastSentValue = rounded
+                    lastSentAt = now
+                    onLiveChange(rounded)
+                }
+            }
         }
     }
 }
@@ -447,5 +469,106 @@ struct QuackInlineNotice: View {
         .padding(.vertical, 10)
         .background(palette.raisedBg.color, in: shape)
         .overlay(shape.strokeBorder(accent.opacity(0.45), lineWidth: 1))
+    }
+}
+
+// MARK: - Vector Brand & Service Icons
+
+struct QuackBrandIcon: View {
+    @Environment(\.quackPalette) private var palette
+
+    let assetName: String
+    var size: CGFloat = 20
+    var tint: Color? = nil
+    var framed: Bool = false
+
+    var body: some View {
+        let icon = Image(assetName)
+            .resizable()
+            .scaledToFit()
+            .frame(width: size, height: size)
+            .foregroundStyle(tint ?? palette.inkWhite.color)
+
+        if framed {
+            let boxSize = max(size + 14, 34)
+            let shape = RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous)
+            ZStack {
+                shape
+                    .fill(palette.raisedBg.color)
+                    .frame(width: boxSize, height: boxSize)
+                icon
+            }
+            .overlay(shape.strokeBorder(palette.ruleTop.color, lineWidth: 1))
+        } else {
+            icon
+        }
+    }
+
+    static func aiAssetName(for providerId: String) -> String? {
+        switch providerId.lowercased() {
+        case "gemini", "google", "google_gemini": "brand-gemini"
+        case "openai", "chatgpt": "brand-openai"
+        case "anthropic", "claude": "brand-anthropic"
+        case "openrouter": "brand-openrouter"
+        default: nil
+        }
+    }
+
+    static func musicAssetName(for providerId: String) -> String? {
+        switch providerId.lowercased() {
+        case "spotify": "brand-spotify"
+        case "youtube_music", "ytmusic": "brand-youtube-music"
+        case "youtube": "brand-youtube"
+        case "apple_music", "applemusic": "brand-apple-music"
+        default: nil
+        }
+    }
+}
+
+struct QuackIconBadge: View {
+    @Environment(\.quackPalette) private var palette
+
+    let systemImage: String
+    var tint: Color? = nil
+    var size: CGFloat = 34
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous)
+        ZStack {
+            shape
+                .fill(palette.raisedBg.color)
+                .frame(width: size, height: size)
+            Image(systemName: systemImage)
+                .font(.system(size: size * 0.44, weight: .semibold))
+                .foregroundStyle(tint ?? palette.butter.color)
+        }
+        .overlay(shape.strokeBorder(palette.ruleTop.color, lineWidth: 1))
+    }
+}
+
+struct QuackRouteBadge: View {
+    @Environment(\.quackPalette) private var palette
+
+    let route: UnitRoute?
+    var showLatency: Bool = false
+
+    var body: some View {
+        let kind = route?.kind ?? .lan
+        HStack(spacing: 4) {
+            if kind == .tailscale {
+                QuackBrandIcon(assetName: "brand-tailscale", size: 11, tint: palette.panelAccent.color)
+            } else {
+                Image(systemName: kind == .lan ? "wifi" : "lock.fill")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(kind == .lan ? palette.idleInk.color : palette.panelAccent.color)
+            }
+            if showLatency, let ms = route?.lastLatencyMs {
+                Text("\(ms)ms")
+                    .font(QuackFont.tabular(10.5, bold: false))
+                    .foregroundStyle(palette.idleInk.color)
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(kind.shortLabel)
     }
 }

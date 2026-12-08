@@ -10,6 +10,7 @@ import Observation
 @Observable
 public final class UnitStore {
     public private(set) var savedUnits: [SavedUnit] = []
+    public private(set) var activeRouteByUnitId: [String: UnitRoute] = [:]
     public var activeUnitId: String? {
         didSet {
             if let activeUnitId {
@@ -25,6 +26,9 @@ public final class UnitStore {
     private let savedUnitsDefaultsKey = "org.projectquack.companion.savedUnits"
     private let activeUnitDefaultsKey = "org.projectquack.companion.activeUnitId"
     private var tokenVersion: Int = 0
+    /// In-memory cache of loaded Keychain bearer tokens so SwiftUI body evaluation
+    /// never performs synchronous `SecItemCopyMatching` IPC on the main thread.
+    @ObservationIgnored private var tokenCache: [String: String?] = [:]
 
     public init(
         defaults: UserDefaults = .standard,
@@ -47,21 +51,27 @@ public final class UnitStore {
 
     public func token(for unitId: String) -> String? {
         _ = tokenVersion
-        return tokenStore.loadToken(for: unitId)
+        if let cached = tokenCache[unitId] {
+            return cached
+        }
+        let loaded = tokenStore.loadToken(for: unitId)
+        tokenCache[unitId] = loaded
+        return loaded
     }
 
     public func hasToken(for unitId: String) -> Bool {
-        _ = tokenVersion
-        return tokenStore.loadToken(for: unitId) != nil
+        token(for: unitId) != nil
     }
 
     public func saveBearerToken(_ token: String, for unitId: String) throws {
         try tokenStore.saveToken(token, for: unitId)
+        tokenCache[unitId] = token
         tokenVersion &+= 1
     }
 
     public func clearToken(for unitId: String) {
         tokenStore.deleteToken(for: unitId)
+        tokenCache[unitId] = .some(nil)
         tokenVersion &+= 1
     }
 
@@ -190,11 +200,19 @@ public final class UnitStore {
             ?? UUID().uuidString
 
         let isHTTPSRemote = endpointURL.scheme?.lowercased() == "https"
+        let normalizedEndpoint = UnitRoute.normalize(endpointURL.absoluteString)
+        let newRoute = UnitRoute(
+            urlString: normalizedEndpoint,
+            kind: UnitRouteKind.classify(url: endpointURL),
+            isLearned: false,
+            lastSuccessAt: Date()
+        )
         let index = savedUnits.firstIndex {
             $0.id == resolvedId ||
             (bonjourServiceName != nil && $0.bonjourServiceName == bonjourServiceName) ||
             $0.lastKnownEndpointURLString == endpointURL.absoluteString ||
-            $0.remoteURLString == endpointURL.absoluteString
+            $0.remoteURLString == endpointURL.absoluteString ||
+            $0.routes.contains { $0.urlString == normalizedEndpoint }
         }
 
         let unit: SavedUnit
@@ -209,7 +227,9 @@ public final class UnitStore {
                 savedUnits[index].remoteURLString = endpointURL.absoluteString
             } else {
                 savedUnits[index].lastKnownEndpointURLString = endpointURL.absoluteString
+                savedUnits[index].pairedOverHTTPSOnly = false
             }
+            Self.upsertRoute(newRoute, into: &savedUnits[index].routes)
             if let homeGroup {
                 savedUnits[index].homeGroup = homeGroup
             }
@@ -225,6 +245,8 @@ public final class UnitStore {
                 bonjourServiceName: bonjourServiceName,
                 remoteURLString: isHTTPSRemote ? endpointURL.absoluteString : nil,
                 lastKnownEndpointURLString: isHTTPSRemote ? nil : endpointURL.absoluteString,
+                routes: [newRoute],
+                pairedOverHTTPSOnly: isHTTPSRemote,
                 linkedAlbums: [],
                 lastConnectedAt: Date(),
                 homeGroup: homeGroup ?? .myHome,
@@ -233,6 +255,7 @@ public final class UnitStore {
             savedUnits.append(unit)
         }
 
+        activeRouteByUnitId[unit.id] = newRoute
         try saveBearerToken(bearerToken, for: unit.id)
         persist()
         return unit
@@ -350,6 +373,7 @@ public final class UnitStore {
 
     public func removeUnit(id unitId: String) {
         savedUnits.removeAll { $0.id == unitId }
+        activeRouteByUnitId.removeValue(forKey: unitId)
         clearToken(for: unitId)
         if activeUnitId == unitId {
             activeUnitId = nil
@@ -361,27 +385,200 @@ public final class UnitStore {
         activeUnitId = nil
     }
 
-    /// Resolves the pinned authenticated endpoint origin for a paired unit.
+    /// Merges server-advertised direct endpoints (`lan`, `tailnet`) learned from an authenticated
+    /// `/api/info` or `/api/state` response onto the unified `SavedUnit` (t3code `mergeLearnedRoutes`).
     ///
-    /// Security invariant: credentials are bound strictly to the origin established during
-    /// pairing (or explicit HTTPS remote configuration). Unauthenticated Bonjour probes can
-    /// NEVER redirect a saved bearer token onto a different IP/port or downgrade an HTTPS
-    /// remote unit to cleartext HTTP.
+    /// Security invariants:
+    /// - Never learns loopback hosts (`localhost`, `127.x.x.x`, `::1`).
+    /// - Never adds cleartext `http://` routes onto an HTTPS-only paired unit.
+    /// - Preserves explicit user-paired routes and sorts LAN -> Tailscale -> HTTPS.
+    public func mergeLearnedRoutes(for unitId: String, reported: [DirectEndpointSummary]) {
+        guard !reported.isEmpty,
+              let index = savedUnits.firstIndex(where: { $0.id == unitId }) else { return }
+
+        let allowPlainHTTP = !savedUnits[index].pairedOverHTTPSOnly
+        var routes = savedUnits[index].routes
+        var changed = false
+
+        for endpoint in reported {
+            let trimmed = endpoint.url.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let url = URL(string: trimmed),
+                  let scheme = url.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https",
+                  let host = url.host?.lowercased(),
+                  !host.isEmpty,
+                  !Self.isLoopbackHost(host) else {
+                continue
+            }
+            if scheme == "http" && !allowPlainHTTP {
+                continue
+            }
+            if scheme == "https" && Self.sanitizeRemoteURL(trimmed) == nil {
+                continue
+            }
+            let kind = UnitRouteKind.classify(url: url, hintedKind: endpoint.kind.lowercased())
+            let candidate = UnitRoute(
+                urlString: UnitRoute.normalize(trimmed),
+                kind: kind,
+                isLearned: true
+            )
+            if Self.upsertRoute(candidate, into: &routes, preserveExplicit: true) {
+                changed = true
+            }
+            if scheme == "https" && savedUnits[index].remoteURLString == nil {
+                savedUnits[index].remoteURLString = candidate.urlString
+                changed = true
+            }
+        }
+
+        if changed {
+            savedUnits[index].routes = routes
+            persist()
+        }
+    }
+
+    /// Attaches an explicit HTTPS remote / Tailscale route onto an existing display (preventing duplicates).
+    public func attachRemoteRoute(to unitId: String, remoteURL: URL) throws {
+        guard let sanitized = Self.sanitizeRemoteURL(remoteURL.absoluteString),
+              let index = savedUnits.firstIndex(where: { $0.id == unitId }) else {
+            throw QuackAPIError.invalidEndpoint
+        }
+        let route = UnitRoute(
+            urlString: UnitRoute.normalize(sanitized.absoluteString),
+            kind: UnitRouteKind.classify(url: sanitized),
+            isLearned: false
+        )
+        Self.upsertRoute(route, into: &savedUnits[index].routes, preserveExplicit: false)
+        savedUnits[index].remoteURLString = route.urlString
+        persist()
+    }
+
+    public func activeRoute(for unitId: String) -> UnitRoute? {
+        activeRouteByUnitId[unitId]
+    }
+
+    /// Records the winning route and RTT after a successful authenticated response.
+    public func recordRouteSuccess(for unitId: String, url: URL, latencyMs: Int?) {
+        let normalized = UnitRoute.normalize(url.absoluteString)
+        guard let index = savedUnits.firstIndex(where: { $0.id == unitId }) else { return }
+
+        let now = Date()
+        if let routeIdx = savedUnits[index].routes.firstIndex(where: { $0.urlString == normalized }) {
+            savedUnits[index].routes[routeIdx].lastLatencyMs = latencyMs
+            savedUnits[index].routes[routeIdx].lastSuccessAt = now
+            activeRouteByUnitId[unitId] = savedUnits[index].routes[routeIdx]
+        } else {
+            let route = UnitRoute(
+                urlString: normalized,
+                kind: UnitRouteKind.classify(url: url),
+                isLearned: false,
+                lastLatencyMs: latencyMs,
+                lastSuccessAt: now
+            )
+            if !savedUnits[index].pairedOverHTTPSOnly || route.isHTTPS {
+                Self.upsertRoute(route, into: &savedUnits[index].routes, preserveExplicit: true)
+                activeRouteByUnitId[unitId] = route
+            }
+        }
+    }
+
+    /// Returns candidate routes ordered for responsive racing: sticky winner first (when valid),
+    /// then LAN -> Tailscale HTTPS -> Remote HTTPS. Never downgrades HTTPS-only units to HTTP.
+    public func orderedCandidateRoutes(for unit: SavedUnit) -> [UnitRoute] {
+        var candidates = unit.usableRoutes
+        if let active = activeRouteByUnitId[unit.id],
+           let idx = candidates.firstIndex(where: { $0.urlString == active.urlString }) {
+            let winning = candidates.remove(at: idx)
+            candidates.insert(winning, at: 0)
+        }
+        return candidates
+    }
+
+    /// Resolves the best pinned authenticated endpoint origin for a paired unit.
+    ///
+    /// Security invariant: credentials are bound strictly to paired or server-verified origins.
+    /// Unauthenticated Bonjour probes can NEVER redirect a saved bearer token onto a different
+    /// IP/port or downgrade an HTTPS-only remote unit to cleartext HTTP.
     public func resolveConnectionURL(for unit: SavedUnit, discovered: [DiscoveredUnit]) -> URL? {
+        if unit.pairedOverHTTPSOnly {
+            if let active = activeRouteByUnitId[unit.id], active.isHTTPS, let url = active.url {
+                return url
+            }
+            return unit.remoteURL ?? unit.usableRoutes.first(where: \.isHTTPS)?.url
+        }
+        if let active = activeRouteByUnitId[unit.id], let url = active.url {
+            return url
+        }
+        if let lan = unit.lastKnownEndpointURL {
+            return lan
+        }
         if let remote = unit.remoteURL {
             return remote
         }
-        return unit.lastKnownEndpointURL
+        return unit.usableRoutes.first?.url
     }
 
     public func isOnline(_ unit: SavedUnit, discovered: [DiscoveredUnit]) -> Bool {
+        if activeRouteByUnitId[unit.id]?.lastSuccessAt != nil {
+            return true
+        }
         // Remote-only HTTPS units never derive online presence from unauthenticated LAN Bonjour.
-        guard unit.remoteURL == nil, let pinnedLocal = unit.lastKnownEndpointURL else {
+        guard !unit.pairedOverHTTPSOnly, let pinnedLocal = unit.lastKnownEndpointURL else {
             return false
         }
         return discovered.contains { item in
             Self.strictlyMatches(unit, discovered: item) && item.baseURL == pinnedLocal
         }
+    }
+
+    @discardableResult
+    private nonisolated static func upsertRoute(
+        _ route: UnitRoute,
+        into routes: inout [UnitRoute],
+        preserveExplicit: Bool = false
+    ) -> Bool {
+        if let idx = routes.firstIndex(where: { $0.urlString == route.urlString }) {
+            let existing = routes[idx]
+            if preserveExplicit && !existing.isLearned && route.isLearned {
+                return false
+            }
+            let merged = UnitRoute(
+                urlString: route.urlString,
+                kind: route.kind,
+                isLearned: existing.isLearned && route.isLearned,
+                lastLatencyMs: route.lastLatencyMs ?? existing.lastLatencyMs,
+                lastSuccessAt: route.lastSuccessAt ?? existing.lastSuccessAt
+            )
+            if merged != existing {
+                routes[idx] = merged
+                sortRoutes(&routes)
+                return true
+            }
+            return false
+        }
+        routes.append(route)
+        sortRoutes(&routes)
+        return true
+    }
+
+    private nonisolated static func sortRoutes(_ routes: inout [UnitRoute]) {
+        routes.sort { lhs, rhs in
+            if lhs.kind.priorityRank != rhs.kind.priorityRank {
+                return lhs.kind.priorityRank < rhs.kind.priorityRank
+            }
+            if lhs.isLearned != rhs.isLearned {
+                return !lhs.isLearned
+            }
+            return lhs.urlString < rhs.urlString
+        }
+    }
+
+    private nonisolated static func isLoopbackHost(_ host: String) -> Bool {
+        let lower = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        return lower == "localhost"
+            || lower == "::1"
+            || lower == "127.0.0.1"
+            || lower.hasPrefix("127.")
     }
 
     public func refreshDiscoveredMatch(_ discovered: [DiscoveredUnit]) {

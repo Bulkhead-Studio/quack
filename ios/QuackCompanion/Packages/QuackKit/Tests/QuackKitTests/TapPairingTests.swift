@@ -151,8 +151,19 @@ struct TapPairingTests {
         #expect(valid?.unitName == "Kitchen")
         #expect(valid?.baseURL.absoluteString == "http://192.0.2.42:8080/")
 
+        // Fragment-secret HTTP(S) link and `quack://pair` deep link (t3code pattern).
+        let fragmentLink = ParsedPairingQR.parse("https://kitchen.tail999.ts.net/#code=deadbeef01&name=Kitchen")
+        #expect(fragmentLink?.code == "deadbeef01")
+        #expect(fragmentLink?.baseURL.absoluteString == "https://kitchen.tail999.ts.net/")
+
+        let deepLink = ParsedPairingQR.parse("quack://pair?host=https://kitchen.tail999.ts.net&name=Kitchen#code=cafebabe22")
+        #expect(deepLink?.code == "cafebabe22")
+        #expect(deepLink?.unitName == "Kitchen")
+        #expect(deepLink?.baseURL.absoluteString == "https://kitchen.tail999.ts.net/")
+
         #expect(ParsedPairingQR.parse("ftp://192.0.2.42/?pair=abc") == nil)
         #expect(ParsedPairingQR.parse("http://192.0.2.42:8080/") == nil)
+        #expect(ParsedPairingQR.parse("quack://pair?host=ftp://evil.example#code=abc") == nil)
         #expect(ParsedPairingQR.parse("not-a-url") == nil)
     }
 

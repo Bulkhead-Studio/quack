@@ -45,12 +45,13 @@ struct PairingSheetView: View {
 
                         mainPhaseCard
 
-                        QuackBentoCard(role: .panelAlt, padding: 14) {
-                            VStack(alignment: .leading, spacing: 6) {
-                                QuackSectionEyebrow(title: "Local & Private")
-                                bullet("Stored as a 256-bit local token in iPhone Keychain")
-                                bullet("Configures display language and timezone automatically")
-                                bullet("Zero cloud account or QR glare required")
+                        QuackBentoCard(role: .panelAlt, padding: 12) {
+                            HStack(spacing: 8) {
+                                trustChip("Keychain", icon: "key.fill")
+                                Spacer(minLength: 4)
+                                trustChip("Local", icon: "wifi")
+                                Spacer(minLength: 4)
+                                trustChip("Zero Cloud", icon: "icloud.slash")
                             }
                         }
                     }
@@ -113,7 +114,7 @@ struct PairingSheetView: View {
                         Text("·")
                             .foregroundStyle(palette.idleInk.color)
                     }
-                    Text("Same Wi-Fi · Tap to Approve")
+                    Text("Tap Approve on display")
                         .font(QuackFont.caption())
                         .foregroundStyle(palette.idleInk.color)
                 }
@@ -134,7 +135,7 @@ struct PairingSheetView: View {
                         .tint(palette.butter.color)
                     Text("Waking \(unit.displayName)…")
                         .font(QuackFont.headline())
-                    Text("Sending a local pairing request over Wi-Fi.")
+                    Text("Sending local request…")
                         .font(QuackFont.subheadline())
                         .foregroundStyle(palette.idleInk.color)
                 }
@@ -147,9 +148,9 @@ struct PairingSheetView: View {
 
             QuackBentoCard(role: .panel, padding: 20) {
                 VStack(spacing: 14) {
-                    QuackSectionEyebrow(title: "Check \(unit.displayName)'s Screen", color: palette.panelAccent.color)
+                    QuackSectionEyebrow(title: "Match on \(unit.displayName)", color: palette.panelAccent.color)
 
-                    Text("Match this code & tap Approve")
+                    Text("Tap Approve on display")
                         .font(QuackFont.title())
                         .multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
@@ -158,7 +159,7 @@ struct PairingSheetView: View {
                         .padding(.vertical, 4)
 
                     HStack {
-                        Text("Waiting for approval on display")
+                        Text("Waiting on display")
                             .font(QuackFont.caption())
                             .foregroundStyle(palette.idleInk.color)
                         Spacer()
@@ -227,10 +228,10 @@ struct PairingSheetView: View {
         }
     }
 
-    private func bullet(_ text: String) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            Text("·")
-                .font(QuackFont.headline())
+    private func trustChip(_ text: String, icon: String) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: icon)
+                .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(palette.butter.color)
             Text(text)
                 .font(QuackFont.caption())
@@ -267,6 +268,7 @@ struct AddRemoteUnitSheet: View {
     @State private var urlString = ""
     @State private var bearerToken = ""
     @State private var homeGroup: HomeGroup = .linkedHome
+    @State private var attachToUnitId: String = ""
     @State private var errorMessage: String?
 
     var body: some View {
@@ -274,32 +276,57 @@ struct AddRemoteUnitSheet: View {
             ZStack {
                 palette.screenBg.color.ignoresSafeArea()
                 Form {
+                    if !coordinator.unitStore.savedUnits.isEmpty {
+                        Section {
+                            Picker("Attach to", selection: $attachToUnitId) {
+                                Text("New Display").tag("")
+                                ForEach(coordinator.unitStore.savedUnits) { saved in
+                                    Text(saved.friendlyName).tag(saved.id)
+                                }
+                            }
+                        } header: {
+                            HStack(spacing: 6) {
+                                QuackBrandIcon(assetName: "brand-tailscale", size: 13)
+                                Text("Route Target")
+                            }
+                        } footer: {
+                            Text("Attach a Tailscale URL to an existing display to unify Wi-Fi + remote access.")
+                        }
+                        .listRowBackground(palette.panel.color)
+                    }
+
                     Section {
-                        TextField("Display Name (e.g. Parents Kitchen)", text: $friendlyName)
-                        TextField("https://quack.example", text: $urlString)
+                        if attachToUnitId.isEmpty {
+                            TextField("Display Name", text: $friendlyName)
+                        }
+                        TextField("https://quack.ts.net", text: $urlString)
                             .keyboardType(.URL)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
-                        Picker("Group", selection: $homeGroup) {
-                            Text("My Home").tag(HomeGroup.myHome)
-                            Text("Linked Homes").tag(HomeGroup.linkedHome)
+                        if attachToUnitId.isEmpty {
+                            Picker("Group", selection: $homeGroup) {
+                                Text("My Home").tag(HomeGroup.myHome)
+                                Text("Linked Homes").tag(HomeGroup.linkedHome)
+                            }
+                            .pickerStyle(.segmented)
                         }
-                        .pickerStyle(.segmented)
                     } header: {
-                        Text("Remote / Tailscale Display")
+                        Text("Tailscale / HTTPS")
                     } footer: {
-                        Text("Remote displays require HTTPS (for example Tailscale Serve/Funnel). Leave Session Token blank to pair via 6-digit code.")
+                        Text("Requires HTTPS. Leave token blank to pair with a 6-digit code.")
                     }
                     .listRowBackground(palette.panel.color)
 
-                    Section {
-                        SecureField("Optional Bearer Token", text: $bearerToken)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                    } header: {
-                        Text("Session Token")
+                    if attachToUnitId.isEmpty {
+                        Section {
+                            SecureField("Optional Bearer Token", text: $bearerToken)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                        } header: {
+                            Text("Session Token")
+                        }
+                        .listRowBackground(palette.panel.color)
                     }
-                    .listRowBackground(palette.panel.color)
 
                     if let errorMessage {
                         Section {
@@ -311,14 +338,19 @@ struct AddRemoteUnitSheet: View {
                 }
                 .scrollContentBackground(.hidden)
             }
-            .navigationTitle("Add Remote Unit")
+            .navigationTitle("Tailscale / Remote")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel", action: onDismiss)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(bearerToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Pair" : "Save", action: save)
+                    Button(
+                        !attachToUnitId.isEmpty
+                            ? "Attach"
+                            : (bearerToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Pair" : "Save"),
+                        action: save
+                    )
                 }
             }
         }
@@ -328,7 +360,21 @@ struct AddRemoteUnitSheet: View {
 
     private func save() {
         guard let sanitizedURL = UnitStore.sanitizeRemoteURL(urlString) else {
-            errorMessage = "Enter a valid https:// display address without query parameters or embedded credentials."
+            errorMessage = "Enter a valid https:// address without query parameters."
+            return
+        }
+        if !attachToUnitId.isEmpty {
+            do {
+                try coordinator.unitStore.attachRemoteRoute(to: attachToUnitId, remoteURL: sanitizedURL)
+                if let updated = coordinator.unitStore.savedUnits.first(where: { $0.id == attachToUnitId }) {
+                    coordinator.statusNotice = "Attached route to \(updated.friendlyName)."
+                    onAddedWithToken(updated)
+                } else {
+                    onDismiss()
+                }
+            } catch {
+                errorMessage = error.localizedDescription
+            }
             return
         }
         let cleanToken = bearerToken.trimmingCharacters(in: .whitespacesAndNewlines)

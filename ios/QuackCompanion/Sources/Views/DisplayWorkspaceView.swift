@@ -29,6 +29,15 @@ enum DisplayWorkspaceTab: String, CaseIterable, Hashable, Identifiable {
         case .history: "clock.arrow.circlepath"
         }
     }
+
+    var selectedSystemImage: String {
+        switch self {
+        case .display: "dial.medium.fill"
+        case .photos: "photo.fill.on.rectangle.fill"
+        case .accounts: "person.crop.circle.fill"
+        case .history: "clock.arrow.circlepath"
+        }
+    }
 }
 
 struct DisplayWorkspaceView: View {
@@ -80,23 +89,38 @@ struct DisplayWorkspaceView: View {
                     .padding(.top, 10)
                 }
 
-                Group {
-                    switch activeTab {
-                    case .display:
-                        DisplayControlsTab(coordinator: coordinator, unit: currentUnit)
-                    case .photos:
-                        ScreensaverAlbumsTab(coordinator: coordinator, unit: currentUnit)
-                    case .accounts:
-                        AccountsSyncTab(coordinator: coordinator, unit: currentUnit)
-                    case .history:
-                        VersionHistoryTab(coordinator: coordinator, unit: currentUnit)
-                    }
+                TabView(selection: $activeTab) {
+                    DisplayControlsTab(coordinator: coordinator, unit: currentUnit)
+                        .background(palette.screenBg.color.ignoresSafeArea())
+                        .tag(DisplayWorkspaceTab.display)
+                        .tabItem {
+                            Label(DisplayWorkspaceTab.display.label, systemImage: DisplayWorkspaceTab.display.systemImage)
+                        }
+
+                    ScreensaverAlbumsTab(coordinator: coordinator, unit: currentUnit)
+                        .background(palette.screenBg.color.ignoresSafeArea())
+                        .tag(DisplayWorkspaceTab.photos)
+                        .tabItem {
+                            Label(DisplayWorkspaceTab.photos.label, systemImage: DisplayWorkspaceTab.photos.systemImage)
+                        }
+
+                    AccountsSyncTab(coordinator: coordinator, unit: currentUnit)
+                        .background(palette.screenBg.color.ignoresSafeArea())
+                        .tag(DisplayWorkspaceTab.accounts)
+                        .tabItem {
+                            Label(DisplayWorkspaceTab.accounts.label, systemImage: DisplayWorkspaceTab.accounts.systemImage)
+                        }
+
+                    VersionHistoryTab(coordinator: coordinator, unit: currentUnit)
+                        .background(palette.screenBg.color.ignoresSafeArea())
+                        .tag(DisplayWorkspaceTab.history)
+                        .tabItem {
+                            Label(DisplayWorkspaceTab.history.label, systemImage: DisplayWorkspaceTab.history.systemImage)
+                        }
                 }
+                .tint(palette.id.isLight ? palette.panelAccent.color : palette.butter.color)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-        }
-        .safeAreaInset(edge: .bottom) {
-            bottomTabTrack
         }
         .sheet(item: $repairTarget) { target in
             PairingSheetView(coordinator: coordinator, unit: target) { _ in
@@ -154,12 +178,13 @@ struct DisplayWorkspaceView: View {
                         .lineLimit(1)
 
                     HStack(spacing: 6) {
+                        QuackRouteBadge(route: coordinator.activeRoute(for: currentUnit))
                         if let ver = currentUnit.lastKnownVersion {
                             Text("v\(ver)")
                                 .font(QuackFont.tabular(11.5, bold: true))
                         }
                         if let rev = liveState?.settings.settings.revision {
-                            Text("· rev #\(rev)")
+                            Text("· #\(rev)")
                                 .font(QuackFont.tabular(11.5, bold: false))
                         } else if !isOnline {
                             Text("· Offline")
@@ -171,13 +196,7 @@ struct DisplayWorkspaceView: View {
 
                 Spacer()
 
-                if coordinator.loadingUnitIds.contains(unit.id) {
-                    ProgressView()
-                        .controlSize(.small)
-                        .tint(palette.butter.color)
-                } else {
-                    statusPill
-                }
+                statusPill
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 10)
@@ -191,9 +210,13 @@ struct DisplayWorkspaceView: View {
 
     private var statusPill: some View {
         let focus = liveState?.settings.settings.resolvedFocus ?? .off
+        let isInitialLoad = coordinator.isInitialLoading(unitId: unit.id)
         let label: String
         let dotColor: Color
-        if !isOnline {
+        if isInitialLoad {
+            label = "Syncing"
+            dotColor = palette.butter.color
+        } else if !isOnline {
             label = "Offline"
             dotColor = palette.idleInk.color
         } else if focus != .off {
@@ -206,40 +229,29 @@ struct DisplayWorkspaceView: View {
 
         let shape = RoundedRectangle(cornerRadius: QuackTokens.Radii.stamp, style: .continuous)
         return HStack(spacing: 6) {
-            QuackLiveDot(color: dotColor, size: 7)
+            if isInitialLoad {
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(palette.butter.color)
+                    .frame(width: 7, height: 7)
+            } else {
+                QuackLiveDot(color: dotColor, size: 7)
+            }
             Text(label)
                 .font(QuackFont.tabular(11, bold: true))
                 .foregroundStyle(palette.inkWhite.color)
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
         }
+        .frame(minWidth: 56)
         .padding(.horizontal, 9)
         .padding(.vertical, 5)
         .background(palette.trackBg.color, in: shape)
         .overlay(shape.strokeBorder(palette.trackBorder.color, lineWidth: 1))
-    }
-
-    private var bottomTabTrack: some View {
-        VStack(spacing: 0) {
-            Rectangle()
-                .fill(palette.ruleTop.color)
-                .frame(height: 1)
-
-            QuackSegmentedTrack(
-                items: DisplayWorkspaceTab.allCases.map {
-                    QuackSegmentItem(id: $0, label: $0.label, systemImage: $0.systemImage)
-                },
-                selection: activeTab,
-                tone: .butter,
-                keyHeight: 46
-            ) { newTab in
-                activeTab = newTab
-            }
-            .padding(.horizontal, 16)
-            .padding(.top, 10)
-            .padding(.bottom, 6)
+        .transaction { txn in
+            // Prevent jarring text crossfades/jumps on routine settings refreshes.
+            txn.animation = nil
         }
-        .background(palette.screenBg.color)
     }
 
     private var sessionExpiredBanner: some View {
@@ -248,7 +260,7 @@ struct DisplayWorkspaceView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Session Expired")
                         .font(QuackFont.headline())
-                    Text("Pair again with a 6-digit code to resume control.")
+                    Text("Re-pair to resume control.")
                         .font(QuackFont.caption())
                         .opacity(0.85)
                 }

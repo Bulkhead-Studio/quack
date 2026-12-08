@@ -63,8 +63,13 @@ public enum DemoFlockData {
             id: kitchenUnitId,
             friendlyName: "Kitchen",
             bonjourServiceName: "Kitchen",
-            remoteURLString: nil,
+            remoteURLString: "https://kitchen.quack-demo.ts.net/",
             lastKnownEndpointURLString: "http://192.0.2.10:8080/",
+            routes: [
+                UnitRoute(urlString: "http://192.0.2.10:8080/", kind: .lan, isLearned: false, lastLatencyMs: 4, lastSuccessAt: Date()),
+                UnitRoute(urlString: "https://kitchen.quack-demo.ts.net/", kind: .tailscale, isLearned: true, lastLatencyMs: 28, lastSuccessAt: Date())
+            ],
+            pairedOverHTTPSOnly: false,
             linkedAlbums: [
                 LinkedAlbum(
                     id: "apple-album-favorites",
@@ -87,6 +92,10 @@ public enum DemoFlockData {
             bonjourServiceName: "Living Room",
             remoteURLString: nil,
             lastKnownEndpointURLString: "http://192.0.2.11:8080/",
+            routes: [
+                UnitRoute(urlString: "http://192.0.2.11:8080/", kind: .lan, isLearned: false, lastLatencyMs: 6, lastSuccessAt: Date())
+            ],
+            pairedOverHTTPSOnly: false,
             linkedAlbums: [],
             lastConnectedAt: Date().addingTimeInterval(-320),
             homeGroup: .myHome,
@@ -139,7 +148,14 @@ public enum DemoFlockData {
             unit: CompanionUnitIdentity(
                 name: name,
                 unitId: unitId,
-                friendlyUrl: isLiving ? "http://living.quack.example:8080" : "http://kitchen.quack.example:8080"
+                friendlyUrl: isLiving ? "http://living.quack.example:8080" : "http://kitchen.quack.example:8080",
+                version: "0.3.2",
+                endpoints: isLiving
+                    ? [DirectEndpointSummary(kind: "lan", url: "http://192.0.2.11:8080/")]
+                    : [
+                        DirectEndpointSummary(kind: "lan", url: "http://192.0.2.10:8080/"),
+                        DirectEndpointSummary(kind: "tailnet", url: "https://kitchen.quack-demo.ts.net/")
+                    ]
             ),
             device: DeviceStatusSnapshot(
                 activeApp: settings.activeApp,
@@ -410,14 +426,47 @@ public actor DemoQuackAPIClient: QuackAPIClientProtocol {
                     sensitivity: state.wake.sensitivity
                 )
             }
+            if case .string(let v) = args["wake_sensitivity"] { state.settings.settings.wakeSensitivity = v }
+            if case .string(let lang) = args["add_spoken_language"] {
+                if !state.settings.settings.locale.spokenLanguages.contains(lang) {
+                    state.settings.settings.locale.spokenLanguages.append(lang)
+                }
+            }
+            if case .string(let lang) = args["remove_spoken_language"] {
+                state.settings.settings.locale.spokenLanguages.removeAll { $0 == lang }
+            }
             state.settings.settings.revision += 1
             state.device.revision = state.settings.settings.revision
+        case "settings.undo":
+            if state.settings.undoDepth > 0 {
+                state.settings.undoDepth -= 1
+                state.settings.settings.revision += 1
+                state.device.revision = state.settings.settings.revision
+            }
         case "focus.set":
             if case .string(let mode) = args["mode"] {
                 state.settings.settings.focusMode = mode
                 state.settings.settings.nightMode = (mode == "sleep")
                 state.device.focusMode = mode
                 state.device.nightMode = (mode == "sleep")
+            }
+        case "music.set_default":
+            if case .string(let providerId) = args["provider"] {
+                let updatedProviders = state.music.providers.map { p in
+                    MusicProviderSummary(
+                        id: p.id,
+                        name: p.name,
+                        isDefault: p.id == providerId,
+                        accounts: p.accounts,
+                        supportsAccountLink: p.supportsAccountLink
+                    )
+                }
+                state.music = MusicStatusSnapshot(
+                    defaultProvider: providerId,
+                    defaultAccount: state.music.defaultAccount,
+                    activeChallenge: state.music.activeChallenge,
+                    providers: updatedProviders
+                )
             }
         case "screensaver.start":
             state.screensaver.active = true
@@ -426,9 +475,16 @@ public actor DemoQuackAPIClient: QuackAPIClientProtocol {
             state.screensaver.active = false
         case "screensaver.pause":
             if case .bool(let p) = args["paused"] { state.screensaver.paused = p } else { state.screensaver.paused.toggle() }
+        case "screensaver.restore_hidden":
+            state.screensaver.hiddenCount = 0
         case "screensaver.set_albums":
             if case .array(let arr) = args["album_ids"] {
                 state.screensaver.selectedAlbums = arr.compactMap { if case .string(let s) = $0 { return s } else { return nil } }
+            }
+        case "screensaver.remove_album":
+            if case .string(let id) = args["album_id"] {
+                state.screensaver.albums.removeAll { $0.id == id }
+                state.screensaver.selectedAlbums.removeAll { $0 == id }
             }
         case "weather.set_location":
             if case .string(let loc) = args["location"] {
@@ -445,17 +501,44 @@ public actor DemoQuackAPIClient: QuackAPIClientProtocol {
     public func fetchPhotoThumb(baseURL: URL, bearerToken: String, albumSlug: String, filename: String) async throws -> Data { Data() }
     public func fetchSyncedManifest(baseURL: URL, bearerToken: String, albumSlug: String) async throws -> SyncedAssetsManifest { SyncedAssetsManifest(albumId: "companion_\(albumSlug)", slug: albumSlug, assets: []) }
     public func saveAIProviderKey(baseURL: URL, bearerToken: String, provider: String, apiKey: String) async throws -> AIAuthStatusSnapshot {
-        DemoFlockData.makeState(for: DemoFlockData.kitchenUnitId).auth
+        let key = hostKey(baseURL)
+        var state = statesByHost[key] ?? DemoFlockData.makeState(for: DemoFlockData.kitchenUnitId)
+        let suffix = String(apiKey.trimmingCharacters(in: .whitespacesAndNewlines).suffix(4))
+        let updated = state.auth.providers.map { p in
+            p.id == provider
+                ? AIProviderStatus(id: p.id, label: p.label, configured: true, source: "saved", hint: "...\(suffix.isEmpty ? "demo" : suffix)", updatedAt: UInt64(Date().timeIntervalSince1970))
+                : p
+        }
+        state.auth = AIAuthStatusSnapshot(providers: updated)
+        statesByHost[key] = state
+        return state.auth
     }
     public func disconnectAIProvider(baseURL: URL, bearerToken: String, provider: String) async throws -> AIAuthStatusSnapshot {
-        DemoFlockData.makeState(for: DemoFlockData.kitchenUnitId).auth
+        let key = hostKey(baseURL)
+        var state = statesByHost[key] ?? DemoFlockData.makeState(for: DemoFlockData.kitchenUnitId)
+        let updated = state.auth.providers.map { p in
+            p.id == provider ? AIProviderStatus(id: p.id, label: p.label, configured: false) : p
+        }
+        state.auth = AIAuthStatusSnapshot(providers: updated)
+        statesByHost[key] = state
+        return state.auth
     }
     public func startOAuth(baseURL: URL, bearerToken: String, provider: String, redirectURI: String) async throws -> OAuthStartResponse {
         OAuthStartResponse(provider: provider, authorizeUrl: "https://quack.example/oauth", state: "demo-state", expiresAt: UInt64(Date().addingTimeInterval(300).timeIntervalSince1970))
     }
     public func exchangeOAuth(baseURL: URL, bearerToken: String, provider: String, state: String, code: String) async throws {}
     public func updateVoiceMemory(baseURL: URL, bearerToken: String, action: String, requestId: String?) async throws -> VoiceMemoryStatus {
-        VoiceMemoryStatus(enabled: action != "erase" && action != "pause", roomListening: action != "erase", available: true, consent: "enrolled")
+        let key = hostKey(baseURL)
+        var state = statesByHost[key] ?? DemoFlockData.makeState(for: DemoFlockData.kitchenUnitId)
+        let next = VoiceMemoryStatus(
+            enabled: action == "enable" || action == "arm" || action == "confirm",
+            roomListening: action == "room" || action == "enable",
+            available: true,
+            consent: action == "erase" || action == "forget_me" ? "idle" : "enrolled"
+        )
+        state.voiceMemory = next
+        statesByHost[key] = state
+        return next
     }
     public func setDeviceRole(baseURL: URL, bearerToken: String, deviceId: String, role: DeviceRole) async throws {}
     public func revokeDevice(baseURL: URL, bearerToken: String, deviceId: String) async throws {}

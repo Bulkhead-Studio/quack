@@ -44,6 +44,7 @@ STARTUP_RIG_DIR = STARTUP_DIR / "rig"
 COMPANION_WEB = ROOT / "crates" / "quack-agent" / "src" / "companion_web"
 IOS_ASSETS = ROOT / "ios" / "QuackCompanion" / "Resources" / "Assets.xcassets"
 IOS_APPICON = IOS_ASSETS / "AppIcon.appiconset"
+IOS_LAUNCH_MARK = IOS_ASSETS / "LaunchMark.imageset"
 SLINT_QUACK_ICONS = ROOT / "crates" / "spike-ui" / "ui" / "design" / "icons" / "quack"
 FONTS_DIR = ROOT / "crates" / "spike-ui" / "fixtures" / "fonts"
 
@@ -544,6 +545,37 @@ def build_companion_manifest(tokens: dict) -> str:
     return json.dumps(manifest, indent=2) + "\n"
 
 
+def rasterize_ios_appicon(
+    verts: list[tuple[float, float]],
+    size: int,
+    fill_hex: str,
+    bg_top_hex: str,
+    bg_bottom_hex: str,
+    glow_hex: str | None = None,
+    glow_strength: float = 0.0,
+    scale: float = 0.72,
+    ss: int = 4,
+) -> Image.Image:
+    """Render deterministic Citrus Espresso / Dark / Tinted iOS App Icon (1024x1024)."""
+    y, x = np.mgrid[0:size, 0:size].astype(np.float32) / float(max(size - 1, 1))
+    # Subtle 155-degree diagonal plate gradient for tactile hardware depth
+    grad = np.clip(0.32 * x + 0.68 * y, 0.0, 1.0)
+    top_rgb = np.array(hex_to_rgba(bg_top_hex)[:3], dtype=np.float32)
+    bot_rgb = np.array(hex_to_rgba(bg_bottom_hex)[:3], dtype=np.float32)
+    bg = top_rgb * (1.0 - grad[..., None]) + bot_rgb * grad[..., None]
+
+    if glow_hex and glow_strength > 0.0:
+        dist = np.hypot((x - 0.5) / 0.44, (y - 0.48) / 0.44)
+        bloom = (np.clip(1.0 - dist, 0.0, 1.0) ** 2.1) * glow_strength
+        glow_rgb = np.array(hex_to_rgba(glow_hex)[:3], dtype=np.float32)
+        bg = bg * (1.0 - bloom[..., None]) + glow_rgb * bloom[..., None]
+
+    canvas = Image.fromarray(np.clip(np.round(bg), 0, 255).astype(np.uint8), mode="RGB").convert("RGBA")
+    mark = rasterize_mark(verts, size, fill_hex, bg_hex=None, scale=scale, ss=ss)
+    canvas.alpha_composite(mark, (0, 0))
+    return canvas
+
+
 def build_ios_assets_root_json() -> str:
     return json.dumps({"info": {"author": "xcode", "version": 1}}, indent=2) + "\n"
 
@@ -558,7 +590,21 @@ def build_ios_appicon_contents_json() -> str:
                         "idiom": "universal",
                         "platform": "ios",
                         "size": "1024x1024",
-                    }
+                    },
+                    {
+                        "appearances": [{"appearance": "luminosity", "value": "dark"}],
+                        "filename": "AppIcon-Dark-1024.png",
+                        "idiom": "universal",
+                        "platform": "ios",
+                        "size": "1024x1024",
+                    },
+                    {
+                        "appearances": [{"appearance": "luminosity", "value": "tinted"}],
+                        "filename": "AppIcon-Tinted-1024.png",
+                        "idiom": "universal",
+                        "platform": "ios",
+                        "size": "1024x1024",
+                    },
                 ],
                 "info": {"author": "xcode", "version": 1},
             },
@@ -568,8 +614,30 @@ def build_ios_appicon_contents_json() -> str:
     )
 
 
+def build_ios_launch_mark_contents_json() -> str:
+    return (
+        json.dumps(
+            {
+                "images": [
+                    {
+                        "filename": "LaunchMark.svg",
+                        "idiom": "universal",
+                    }
+                ],
+                "info": {"author": "xcode", "version": 1},
+                "properties": {
+                    "preserves-vector-representation": True,
+                },
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+
+
 def generate_all(tokens: dict) -> dict[pathlib.Path, bytes]:
     c = tokens["colors"]
+    citrus = tokens["palettes"]["citrus"]
     path_d = tokens["mark"]["path_d"]
     safe_scale = float(tokens["mark"]["icon_safe_scale"])
     verts = parse_svg_cubic_path(path_d)
@@ -578,7 +646,49 @@ def generate_all(tokens: dict) -> dict[pathlib.Path, bytes]:
     icon_180 = img_to_png_bytes(rasterize_mark(verts, 180, c["ivory"], bg_hex=c["obsidian"], scale=safe_scale), rgb_opaque=True)
     icon_192 = img_to_png_bytes(rasterize_mark(verts, 192, c["ivory"], bg_hex=c["obsidian"], scale=safe_scale), rgb_opaque=True)
     icon_512 = img_to_png_bytes(rasterize_mark(verts, 512, c["ivory"], bg_hex=c["obsidian"], scale=safe_scale), rgb_opaque=True)
-    icon_1024 = img_to_png_bytes(rasterize_mark(verts, 1024, c["ivory"], bg_hex=c["obsidian"], scale=safe_scale), rgb_opaque=True)
+    # Branding A (Citrus Espresso): warm tactile Citrus plate + Butter Pure Monolith Duck
+    ios_icon_default = img_to_png_bytes(
+        rasterize_ios_appicon(
+            verts,
+            1024,
+            fill_hex=citrus["butter"],
+            bg_top_hex=citrus["raised_bg"],
+            bg_bottom_hex=citrus["plate_lower"],
+            glow_hex=citrus["butter"],
+            glow_strength=0.065,
+            scale=0.72,
+        ),
+        rgb_opaque=True,
+    )
+    ios_icon_dark = img_to_png_bytes(
+        rasterize_ios_appicon(
+            verts,
+            1024,
+            fill_hex=citrus["butter"],
+            bg_top_hex=citrus["plate_upper"],
+            bg_bottom_hex=citrus["plate_hinge"],
+            glow_hex=citrus["butter"],
+            glow_strength=0.05,
+            scale=0.72,
+        ),
+        rgb_opaque=True,
+    )
+    ios_icon_tinted = img_to_png_bytes(
+        rasterize_ios_appicon(
+            verts,
+            1024,
+            fill_hex="#ffffff",
+            bg_top_hex="#262626",
+            bg_bottom_hex="#141414",
+            scale=0.72,
+        ),
+        rgb_opaque=True,
+    )
+    ios_launch_mark_svg = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="112" height="112" viewBox="0 0 256 256">\n'
+        f'  <path d="{path_d}" fill="{citrus["butter"]}"/>\n'
+        f'</svg>\n'
+    ).encode("utf-8")
     favicon_ico = build_favicon_ico(verts, c["ivory"], c["obsidian"], safe_scale)
     banner_png = build_banner_png(tokens, verts)
 
@@ -611,10 +721,14 @@ def generate_all(tokens: dict) -> dict[pathlib.Path, bytes]:
         COMPANION_WEB / "apple-touch-icon.png": icon_180,
         COMPANION_WEB / "icon-192.png": icon_192,
         COMPANION_WEB / "icon-512.png": icon_512,
-        # iOS Companion Asset Catalog
+        # iOS Companion Asset Catalog (Branding A: Citrus Espresso + Dark/Tinted + LaunchMark)
         IOS_ASSETS / "Contents.json": build_ios_assets_root_json().encode("utf-8"),
         IOS_APPICON / "Contents.json": build_ios_appicon_contents_json().encode("utf-8"),
-        IOS_APPICON / "AppIcon-1024.png": icon_1024,
+        IOS_APPICON / "AppIcon-1024.png": ios_icon_default,
+        IOS_APPICON / "AppIcon-Dark-1024.png": ios_icon_dark,
+        IOS_APPICON / "AppIcon-Tinted-1024.png": ios_icon_tinted,
+        IOS_LAUNCH_MARK / "Contents.json": build_ios_launch_mark_contents_json().encode("utf-8"),
+        IOS_LAUNCH_MARK / "LaunchMark.svg": ios_launch_mark_svg,
         # Native Slint startup & brand glyph
         SLINT_QUACK_ICONS / "brand-duck.svg": svg_mark(path_d, c["ivory"]).encode("utf-8"),
     }
@@ -642,10 +756,18 @@ def _assets_equal(path: pathlib.Path, expected: bytes) -> bool:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Sync Project Quack brand assets from brand/tokens.json.")
     parser.add_argument("--check", action="store_true", help="Verify derived assets match brand/tokens.json without writing.")
+    parser.add_argument(
+        "--scope",
+        choices=("all", "ios"),
+        default="all",
+        help="Limit generation/checking to all assets or only iOS asset catalog outputs.",
+    )
     args = parser.parse_args()
 
     tokens = json.loads((BRAND_DIR / "tokens.json").read_text(encoding="utf-8"))
     outputs = generate_all(tokens)
+    if args.scope == "ios":
+        outputs = {p: b for p, b in outputs.items() if IOS_ASSETS in p.parents}
 
     drifted = []
     for path, expected in sorted(outputs.items()):
