@@ -3,8 +3,7 @@
 //
 // The protocol between the body (quack) and the web view helper (quack-web): SOCK_SEQPACKET Unix
 // socket, one message per packet, 8-byte header, little-endian fields, dma-buf fds as
-// SCM_RIGHTS. Kept in sync by hand with crates/webview-proto (its tests check the same sizes and byte layout;
-// see `.agents/skills/quack-packs-and-canvas/SKILL.md`).
+// SCM_RIGHTS. Kept in sync by hand with crates/webview-proto (its tests check the same sizes and byte layout).
 //
 // The structs below are the wire layout on a little-endian host (aarch64, x86-64): every
 // field is naturally aligned, so there is no padding the compiler could add.

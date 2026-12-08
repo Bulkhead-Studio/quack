@@ -4,8 +4,8 @@
 # SPDX-FileCopyrightText: 2026 Guy Dahan
 #
 # Builds the release bundle quack-<version>-arm64.tar.gz: the binaries cross-built for arm64 and
-# stripped, the character, the locales, the systemd units, the firewall and udev files, install.sh and the
-# licences, in one tree that install.sh installs on the device (packaging/INSTALL.md).
+# stripped, the locales, wake/stop/quick-phrase models, systemd units, firewall and udev files,
+# install.sh and the licences, in one tree that install.sh installs on the device (packaging/INSTALL.md).
 #
 #   tools/release/build-bundle.sh <version> [out-dir]        # out-dir defaults to out/release
 #

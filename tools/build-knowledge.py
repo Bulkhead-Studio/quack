@@ -546,7 +546,7 @@ def generate_architecture_mermaid(crates: list[dict[str, Any]]) -> str:
     group_meta = (
         (0, "core_body", "Core Body & Agent"),
         (1, "subsystems", "Hardware, Audio, Media & UI"),
-        (2, "helpers", "WPE WebView & Spike Helpers"),
+        (2, "helpers", "WPE WebView & UI Helpers"),
     )
 
     lines = ["flowchart LR"]
@@ -629,6 +629,7 @@ def generate_crates_svg(
 
     edge_count = sum(len(c["internal_deps"]) for c in crates)
     mark_path = brand_tokens["mark"]["path_d"]
+    font_sans = html.escape(brand_tokens["typography"]["sans"])
 
     parts: list[str] = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {svg_w} {svg_h}" width="{svg_w}" height="{svg_h}" role="img" aria-label="Project Quack Workspace Crate Graph">',
@@ -645,8 +646,8 @@ def generate_crates_svg(
         "</defs>",
         f'<rect width="{svg_w}" height="{svg_h}" fill="{obsidian}"/>',
         f'<g transform="translate(48, 28) scale(0.145)"><path d="{mark_path}" fill="{ivory}"/></g>',
-        f'<text x="98" y="45" fill="{ivory}" font-family="Inter,system-ui,sans-serif" font-size="20" font-weight="600" letter-spacing="-0.02em">Workspace Crate Architecture</text>',
-        f'<text x="98" y="68" fill="{muted}" font-family="Inter,system-ui,sans-serif" font-size="13">Project Quack v{html.escape(version)} · {html.escape(short_sha)} · {len(crates)} crates · {edge_count} internal dependency edges</text>',
+        f'<text x="98" y="45" fill="{ivory}" font-family="{font_sans},system-ui,sans-serif" font-size="20" font-weight="600" letter-spacing="-0.02em">Workspace Crate Architecture</text>',
+        f'<text x="98" y="68" fill="{muted}" font-family="{font_sans},system-ui,sans-serif" font-size="13">Project Quack v{html.escape(version)} · {html.escape(short_sha)} · {len(crates)} crates · {edge_count} internal dependency edges</text>',
     ]
 
     legend_x = 670
@@ -655,7 +656,7 @@ def generate_crates_svg(
         col_hex = layer_colors[col_idx]
         parts.append(f'<circle cx="{lx}" cy="44" r="4.5" fill="{col_hex}"/>')
         parts.append(
-            f'<text x="{lx + 11}" y="48" fill="{muted}" font-family="Inter,system-ui,sans-serif" font-size="12">{html.escape(layer_titles[col_idx])}</text>'
+            f'<text x="{lx + 11}" y="48" fill="{muted}" font-family="{font_sans},system-ui,sans-serif" font-size="12">{html.escape(layer_titles[col_idx])}</text>'
         )
 
     parts.append(f'<line x1="48" y1="92" x2="{svg_w - 48}" y2="92" stroke="{hairline}" stroke-width="1"/>')
@@ -663,7 +664,7 @@ def generate_crates_svg(
     for col_idx in (0, 1, 2):
         hx = col_x[col_idx]
         parts.append(
-            f'<text x="{hx}" y="128" fill="{layer_colors[col_idx]}" font-family="Inter,system-ui,sans-serif" font-size="11" font-weight="600" letter-spacing="0.08em">{html.escape(layer_titles[col_idx].upper())}</text>'
+            f'<text x="{hx}" y="128" fill="{layer_colors[col_idx]}" font-family="{font_sans},system-ui,sans-serif" font-size="11" font-weight="600" letter-spacing="0.08em">{html.escape(layer_titles[col_idx].upper())}</text>'
         )
 
     marker_by_col = {0: "url(#arrow-cool)", 1: "url(#arrow-ok)", 2: "url(#arrow-gold)"}
@@ -735,9 +736,9 @@ def generate_crates_svg(
                 f'<g>',
                 f'  <rect x="{x}" y="{y}" width="{card_w}" height="{card_h}" rx="12" fill="{surface}" stroke="{hairline}" stroke-width="1"/>',
                 f'  <rect x="{x}" y="{y + 14}" width="3" height="{card_h - 28}" rx="1.5" fill="{accent}"/>',
-                f'  <text x="{x + 14}" y="{y + 25}" fill="{ivory}" font-family="Inter,system-ui,sans-serif" font-size="13.5" font-weight="600">{html.escape(name)}</text>',
+                f'  <text x="{x + 14}" y="{y + 25}" fill="{ivory}" font-family="{font_sans},system-ui,sans-serif" font-size="13.5" font-weight="600">{html.escape(name)}</text>',
                 f'  <text x="{x + card_w - 14}" y="{y + 24}" text-anchor="end" fill="{dim}" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10.5">{html.escape(deps_badge)}</text>',
-                f'  <text x="{x + 14}" y="{y + 47}" fill="{muted}" font-family="Inter,system-ui,sans-serif" font-size="11.2">{html.escape(desc)}</text>',
+                f'  <text x="{x + 14}" y="{y + 47}" fill="{muted}" font-family="{font_sans},system-ui,sans-serif" font-size="11.2">{html.escape(desc)}</text>',
                 f'</g>',
             ]
         )

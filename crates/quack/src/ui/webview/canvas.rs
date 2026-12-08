@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
 
 //! On-demand WPE WebKit Canvas Mode controller, canonical `quack-asset://` resolver,
-//! bidirectional `window.quack` event/command types, and headless simulator fallback (`.agents/skills/quack-packs-and-canvas/SKILL.md`).
+//! bidirectional `window.quack` event/command types, and headless simulator fallback.
 
 use std::collections::{HashMap, VecDeque};
 use std::fs;

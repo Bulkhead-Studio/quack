@@ -3,8 +3,7 @@
 
 //! Character packages: `characters/<id>/character.toml` plus `poses/<state>.png` and, optionally,
 //! `animations/*.png` (sheets of frames, decoded by [`Sheet::load`]).
-//! The schema and its validation rules are enforced here (see also
-//! `.agents/skills/quack-packs-and-canvas/SKILL.md`); [`load`] applies
+//! The schema and its validation rules are enforced here; [`load`] applies
 //! every rule and returns all the problems at once, so a pull request with a
 //! new character gets one complete list.
 

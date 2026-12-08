@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Andrea Mattera
 # quack on the ThinkSmart View (thinksmart-view-debian). Layout: packaging/INSTALL.md.
-# First version (M1): no automatic rollback yet (M2b).
 [Unit]
 Description=Project Quack (voice satellite and screen)
 After=thinksmart-audio.service sound.target

@@ -65,7 +65,7 @@ fi
 case "$cmd" in
     enable)
         if ! tailscale status >/dev/null 2>&1; then
-            echo "error: tailscale is not running or not logged in; run 'sudo tailscale up' first" >&2
+            echo "error: tailscale is not running or not logged in; run 'tailscale up' as root first" >&2
             exit 1
         fi
         tailscale serve --bg "http://127.0.0.1:${port}"

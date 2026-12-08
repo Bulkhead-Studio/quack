@@ -673,7 +673,7 @@ fn build_stage_view(
                             id: ch.id.clone(),
                             label: ch.label.clone(),
                             sublabel: ch.sublabel.clone(),
-                            // Embedded Inter subset lacks color emoji fonts; keep cards crisp & centered
+                            // Embedded DM Sans subset lacks color emoji fonts; keep cards crisp & centered
                             // in native Slint Mode B while WPE WebKit HTML keeps full color emoji.
                             emoji: String::new(),
                             selected: state != "idle",

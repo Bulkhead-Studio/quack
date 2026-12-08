@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
 
-//! The body's own words per language: `locales/<code>.toml` (workflow in
-//! `.agents/skills/quack-packs-and-canvas/SKILL.md`). English (`locales/en.toml`) is the default and the reference: a key another file
+//! The body's own words per language: `locales/<code>.toml`. English (`locales/en.toml`) is the default and the reference: a key another file
 //! lacks is taken from English, one by one; a key English does not
 //! have is an error (a typo). [`load_or_english`] falls back to English as a whole only
 //! when the file is missing or broken.
