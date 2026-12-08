@@ -2124,6 +2124,14 @@ def run_workflows(
                 cards = client.call("qa.ui_tree")["elements"]
                 title = next((element for element in cards
                               if element.get("role") == "Text" and element.get("label") == label), None)
+        # Wait for the Home middle-column expansion (`middle-share`) to settle so
+        # the timer card does not slide >14px under the stationary tap press/release.
+        client.call("qa.wait_for", page="home", settled=True, timeout_ms=3000)
+        cards = client.call("qa.ui_tree")["elements"]
+        title = next((element for element in cards
+                      if element.get("role") == "Text" and element.get("label") == label), None)
+        if title is None:
+            raise RuntimeError("timer card disappeared before settling on the Clock")
         client.call("qa.act", action="tap", dispatch=dispatch, ref=title["ref"], settle_ms=300)
         client.call("qa.wait_for", page="timers", timeout_ms=3000)
 

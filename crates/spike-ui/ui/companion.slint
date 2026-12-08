@@ -342,7 +342,8 @@ export component CompanionWindow inherits Window {
         }
     }
     changed norm-page => {
-        let was-back-drag = root.back-dragging;
+        let was-back-drag = root.back-dragging
+            || (root.back-dismiss-page != "" && root.norm-page == "home");
         if (root.back-dismiss-page != "" && root.norm-page == "home") {
             root.home-body-dragging = false;
             home-view.lp-armed = false;

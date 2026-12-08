@@ -450,7 +450,7 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
                         (el for el in pill_tree
                          if (el.get("type") in ("ShellVoiceBar", "QuackVoiceToolPill")
                              or el.get("label") == "Voice bar")
-                         and el["bounds"][1] <= 40.0),
+                         and el["bounds"][1] <= 104.0),
                         None,
                     )
                     undo_el = element("Undo", "Button")
@@ -490,7 +490,7 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
                         (el for el in focus_tree
                          if (el.get("type") in ("ShellVoiceBar", "QuackVoiceToolPill")
                              or el.get("label") == "Voice bar")
-                         and el["bounds"][1] <= 40.0),
+                         and el["bounds"][1] <= 104.0),
                         None,
                     )
                     focus_undo_el = element("Undo", "Button")

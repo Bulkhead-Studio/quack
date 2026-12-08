@@ -984,3 +984,61 @@ fn test_ringing_screen_hint_honors_mic_and_hides_sounds_overlay() {
     app.settle(Duration::from_millis(120));
     assert_eq!(app.snap()["state"], "home");
 }
+
+#[test]
+fn test_edge_swipe_back_to_home_does_not_jerk_stage_left() {
+    // Regression: on edge-swipe back commit to Home, Slint fires `changed norm-page`
+    // after `pointer-event` clears `back-dragging = false`. `was-back-drag` must treat
+    // `back-dismiss-page != "" && norm-page == "home"` as a back-drag slide-out so
+    // `active-stage.x` never snaps `-20px` left on release in Landscape or Portrait.
+    let mut app = Appliance::new(true);
+    for mode in ["landscape", "portrait"] {
+        app.call("display.orientation_set", json!({ "mode": mode }));
+        app.app("clock");
+        app.settle(ANIMATE);
+        app.app("settings");
+        app.settle(ANIMATE);
+        assert_eq!(app.snap()["page"], "quack-settings");
+
+        // Record Home dock "Sounds" x during the live back-drag preview before release.
+        let start = slint::LogicalPosition::new(30.0, 400.0);
+        let mid = slint::LogicalPosition::new(130.0, 400.0);
+        let end = slint::LogicalPosition::new(230.0, 400.0);
+        app.ui.screen.window().dispatch_event(WindowEvent::PointerMoved { position: start });
+        app.ui.screen.window().dispatch_event(WindowEvent::PointerPressed {
+            position: start,
+            button: PointerEventButton::Left,
+        });
+        app.tick();
+        app.ui.screen.window().dispatch_event(WindowEvent::PointerMoved { position: mid });
+        app.tick();
+        app.ui.screen.window().dispatch_event(WindowEvent::PointerMoved { position: end });
+        app.tick();
+
+        let sounds_x = |app: &Appliance| -> f32 {
+            let tree = app.ui.screen.qa_ui_tree().0;
+            tree["elements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|el| el["role"] == "Button" && el["label"] == "Sounds")
+                .map(|el| el["bounds"][0].as_f64().unwrap() as f32)
+                .unwrap_or_else(|| panic!("{mode}: missing Home Sounds button during back-drag"))
+        };
+        let drag_x = sounds_x(&app);
+
+        // Release commits back-to-Home slide-out; check immediately without full settle.
+        app.ui.screen.window().dispatch_event(WindowEvent::PointerReleased {
+            position: end,
+            button: PointerEventButton::Left,
+        });
+        app.tick();
+        assert_eq!(app.snap()["page"], "home", "{mode}: swipe did not commit Home");
+        let release_x = sounds_x(&app);
+        assert!(
+            (release_x - drag_x).abs() <= 2.0,
+            "{mode}: Home stage jumped horizontally on back-swipe release (drag_x={drag_x}, release_x={release_x})"
+        );
+        app.settle(ANIMATE);
+    }
+}
