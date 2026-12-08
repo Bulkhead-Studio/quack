@@ -233,14 +233,14 @@ if [[ -f "/wake-pack/tiny-encoder.int8.onnx" ]]; then
 fi
 if [[ -f "/work/crates/wakeword/build.rs" ]]; then
     _ww_sha=\$(sha256sum /work/crates/wakeword/build.rs | awk '{print \$1}')
-    _ww_bs_sha=\$({ sha256sum /target/*/build/wakeword*/build-script-build 2>/dev/null || true; } | LC_ALL=C sort | sha256sum | awk '{print \$1}')
+    _ww_bs_sha=\$(find /target -maxdepth 7 -path '*/build/wakeword*' -name 'build*script*build' -type f 2>/dev/null | LC_ALL=C sort | xargs -r sha256sum 2>/dev/null | sha256sum | awk '{print \$1}')
     if [[ "\$(cat /target/.wakeword-build-rs.sha256 2>/dev/null || true)" != "\$_ww_sha" ]] || \
        [[ "\$(cat /target/.wakeword-build-script.sha256 2>/dev/null || true)" != "\$_ww_bs_sha" ]]; then
         rm -rf /target/debug/build/wakeword* /target/debug/.fingerprint/wakeword* /target/release/build/wakeword* /target/release/.fingerprint/wakeword* /target/release-canary/build/wakeword* /target/release-canary/.fingerprint/wakeword*
     fi
     _record_ww_stamp() {
         printf '%s\n' "\$_ww_sha" > /target/.wakeword-build-rs.sha256 2>/dev/null || true
-        { sha256sum /target/*/build/wakeword*/build-script-build 2>/dev/null || true; } | LC_ALL=C sort | sha256sum | awk '{print \$1}' > /target/.wakeword-build-script.sha256 2>/dev/null || true
+        find /target -maxdepth 7 -path '*/build/wakeword*' -name 'build*script*build' -type f 2>/dev/null | LC_ALL=C sort | xargs -r sha256sum 2>/dev/null | sha256sum | awk '{print \$1}' > /target/.wakeword-build-script.sha256 2>/dev/null || true
     }
     trap _record_ww_stamp EXIT
 fi

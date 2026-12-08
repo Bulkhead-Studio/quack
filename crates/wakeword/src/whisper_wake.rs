@@ -83,6 +83,12 @@ const MAX_ADAPT_POSITIVES: usize = 24;
 const MAX_ADAPT_FALSE_WAKES: usize = 24;
 /// Maximum L2 drift from the shipped base hyperplane allowed during online adaptation.
 const MAX_ADAPT_DRIFT: f32 = 3.0;
+/// Minimum cosine alignment with the shipped base hyperplane required for any adapted probe.
+/// Prevents misattributed false-wake feedback from rotating the detector away from the wake phrase.
+pub const ADAPT_MIN_BASE_COSINE: f32 = 0.90;
+/// Maximum allowed drop in logit score along the canonical base wake direction (`u_base`).
+/// Guarantees online adaptation can never deafen the appliance to real wake-word utterances.
+pub const ADAPT_MAX_BASE_SCORE_DROP: f32 = 0.35;
 /// Strict minimum headroom below `base.threshold` required for every row in `neg_bank`.
 pub const ADAPT_NEG_BANK_MIN_MARGIN: f32 = 0.55;
 /// Maximum upward rise in `neg_bank` max score allowed relative to the unadapted base probe.
@@ -1084,6 +1090,47 @@ pub enum AdaptationOutcome {
     RejectedSafetyGate(String),
 }
 
+fn check_adapted_probe_recall_guard(
+    base_probe: &WhisperPhraseProbe,
+    cand_w: &[f32],
+    cand_b: f32,
+) -> Result<(), String> {
+    let base_norm = base_probe
+        .weights
+        .iter()
+        .map(|&x| (x as f64).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    let cand_norm = cand_w
+        .iter()
+        .map(|&x| (x as f64).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    if !base_norm.is_finite() || !cand_norm.is_finite() || base_norm < 1e-6 || cand_norm < 1e-6 {
+        return Err("degenerate probe weight norm".into());
+    }
+    let dot: f64 = cand_w
+        .iter()
+        .zip(base_probe.weights.iter())
+        .map(|(&a, &b)| (a as f64) * (b as f64))
+        .sum();
+    let cosine = (dot / (base_norm * cand_norm)) as f32;
+    if !cosine.is_finite() || cosine < ADAPT_MIN_BASE_COSINE {
+        return Err(format!(
+            "base cosine {cosine:.3} fell below recall guard {ADAPT_MIN_BASE_COSINE:.2}"
+        ));
+    }
+    let base_canon_score = base_norm + (base_probe.bias as f64);
+    let cand_canon_score = (dot / base_norm) + (cand_b as f64);
+    let canon_drop = (base_canon_score - cand_canon_score) as f32;
+    if !canon_drop.is_finite() || canon_drop > ADAPT_MAX_BASE_SCORE_DROP {
+        return Err(format!(
+            "canonical base score dropped by {canon_drop:.3} > recall guard {ADAPT_MAX_BASE_SCORE_DROP:.2}"
+        ));
+    }
+    Ok(())
+}
+
 /// Safety-gated MAP adaptation of `base_probe` using confirmed household positive turns and
 /// `not_addressed` false-wake embeddings against `neg_bank`.
 ///
@@ -1193,6 +1240,15 @@ pub fn adapt_probe_online(
                 "neg_bank max {max_neg:.3} exceeds guard (cap {hard_neg_ceiling:.3}, base {base_max_neg:.3}, thr {:.3})",
                 base_probe.threshold
             )),
+        ));
+    }
+
+    // Safety Gate 3: Positive-recall retention floor ensures misattributed false-wake feedback
+    // can never rotate or depress the hyperplane enough to deafen the unit to real wake speech.
+    if let Err(reason) = check_adapted_probe_recall_guard(base_probe, &new_w, new_b) {
+        return Ok((
+            base_probe.clone(),
+            AdaptationOutcome::RejectedSafetyGate(reason),
         ));
     }
 
@@ -1370,6 +1426,13 @@ fn load_validated_adapted_probe(
     if !drift_l2.is_finite() || drift_l2 > MAX_ADAPT_DRIFT {
         log::warn!(
             "whisper_wake ignoring drifted persisted probe for {} (drift={drift_l2:.3} > {MAX_ADAPT_DRIFT:.1})",
+            crate::redacted_wake_id(&base.id)
+        );
+        return (base.clone(), false);
+    }
+    if let Err(reason) = check_adapted_probe_recall_guard(base, &cand.weights, cand.bias) {
+        log::warn!(
+            "whisper_wake ignoring recall-degraded persisted probe for {} ({reason})",
             crate::redacted_wake_id(&base.id)
         );
         return (base.clone(), false);
@@ -2395,6 +2458,70 @@ mod tests {
             updated_steps >= 25,
             "expected healthy non-drifting adaptation updates across 50 steps, got {updated_steps}"
         );
+    }
+
+    #[test]
+    fn online_map_adaptation_and_load_reject_recall_deafening_fp_poisoning() {
+        let dims = 64;
+        let mut w_base = vec![0.0f32; dims];
+        w_base[0] = 2.2;
+        w_base[1] = 1.8;
+        let base = WhisperPhraseProbe {
+            id: "hey_quack".into(),
+            phrase: "Hey Quack".into(),
+            language_hint: None,
+            dims,
+            n_bins: 5,
+            win_mel_frames: 100,
+            threshold: 1.171,
+            media_delta: 0.10,
+            sens_delta: 0.25,
+            bias: -0.10,
+            weights: w_base,
+        };
+        let norm = |mut v: Vec<f32>| -> Vec<f32> {
+            let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            for x in &mut v {
+                *x /= n + 1e-8;
+            }
+            v
+        };
+        // Live-incident regression: 3 real "Hey Quack" wake embeddings misattributed as
+        // false wakes (`pos=0, fp=3`) must NEVER be allowed to deafen the canonical wake direction.
+        let real_wake = norm(base.weights.clone());
+        let before = base.score_embedding(&real_wake);
+        let (kept, outcome) = adapt_probe_online(
+            &base,
+            &[],
+            &[real_wake.clone(), real_wake.clone(), real_wake.clone()],
+            None,
+        )
+        .unwrap();
+        assert!(
+            matches!(outcome, AdaptationOutcome::RejectedSafetyGate(_)),
+            "3 misattributed real wakes as FP must be rejected by recall guard, got {outcome:?}"
+        );
+        assert_eq!(kept.score_embedding(&real_wake), before);
+
+        // Startup loader must also ignore a previously persisted deafened probe (`drift ~ 0.90`).
+        let dir = std::env::temp_dir().join(format!("quack-ww-recall-guard-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let persisted = dir.join("hey_quack.qwake");
+        let mut poisoned = base.clone();
+        poisoned.weights[0] -= 0.70;
+        poisoned.weights[1] -= 0.56;
+        poisoned.bias -= 0.25;
+        poisoned.save_atomic(&persisted).unwrap();
+
+        let (loaded, is_adapted) = load_validated_adapted_probe(&base, Some(&persisted));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            !is_adapted,
+            "persisted recall-degraded probe must be rejected on startup load"
+        );
+        assert_eq!(loaded.weights, base.weights);
+        assert_eq!(loaded.bias, base.bias);
     }
 
     #[test]

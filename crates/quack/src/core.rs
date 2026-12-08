@@ -2029,7 +2029,11 @@ impl Core {
                         if can_recover_dropout {
                             self.pcm24k_dropout_retried = true;
                             self.wedged_retry_audio.clear();
-                            self.quack_voice = None;
+                            let prev = self.quack_voice.take();
+                            self.settle_wake_feedback_before_handle_replace(
+                                prev.as_ref(),
+                                Instant::now(),
+                            );
                             self.quack.runtime().ctx.clear_resume_token();
                             log::info!(
                                 event = "quack_voice_pcm24k_dropout_recovering",
@@ -2286,6 +2290,30 @@ impl Core {
         }
     }
 
+    /// Settle or clear pending `WhisperWake` feedback whenever an active live voice handle is
+    /// replaced or torn down outside normal session completion (e.g. wedged-resume recovery,
+    /// `pcm24k_zero_dropout` recovery, or thinking-stall recovery).
+    ///
+    /// If the superseded handle already completed at least one confirmed addressed turn, flush
+    /// `Confirmed` immediately; otherwise clear `active_wake_phrase_id` so a fresh recovery handle
+    /// (`completed_confirmed_turns == 0`) that later exits via `not_addressed` or dead air can
+    /// NEVER retract an earlier real wake as `RejectedFalseWake`.
+    fn settle_wake_feedback_before_handle_replace(
+        &mut self,
+        handle: Option<&crate::quack_bridge::LiveVoiceTurnHandle>,
+        now: Instant,
+    ) {
+        let confirmed = handle.is_some_and(|h| {
+            h.completed_confirmed_turns() > 0 || h.wake_outcome() == 1
+        });
+        if confirmed {
+            self.emit_wake_feedback_for_session(handle, false, false, false, now);
+        } else {
+            self.active_wake_phrase_id = None;
+            self.active_wake_started_at = None;
+        }
+    }
+
     /// Back to waiting for the wake word.
     fn go_idle(&mut self) {
         self.mic_pause_started_at = None;
@@ -2293,6 +2321,7 @@ impl Core {
         self.wedged_resume_retried = false;
         self.pcm24k_dropout_retried = false;
         self.wedged_retry_audio.clear();
+        self.active_wake_phrase_id = None;
         self.active_wake_started_at = None;
         self.last_wake_detection = None;
         self.last_wake_mode = None;
@@ -2320,7 +2349,10 @@ impl Core {
     fn recover_wedged_resumed_session(&mut self) {
         self.wedged_resume_retried = true;
         if let Some(handle) = self.quack_voice.take() {
+            self.settle_wake_feedback_before_handle_replace(Some(&handle), Instant::now());
             handle.finish_idle_with_speech_seen(&self.quack, true);
+        } else {
+            self.settle_wake_feedback_before_handle_replace(None, Instant::now());
         }
         self.quack.runtime().ctx.clear_resume_token();
         let replay: Vec<CaptureFrame> = self.wedged_retry_audio.drain(..).collect();
@@ -4509,6 +4541,7 @@ impl Core {
                 elapsed_ms
             );
             if let Some(handle) = self.quack_voice.take() {
+                self.settle_wake_feedback_before_handle_replace(Some(&handle), now);
                 handle.cancel(&self.quack);
             }
             self.duplex.on_voice_done();
@@ -9781,5 +9814,119 @@ mod tests {
         );
 
         core.handle(CoreEvent::Ui(UiEvent::Stop));
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn wedged_recovery_after_confirmed_wake_never_retracts_as_false_wake() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.paths.state_dir = dir.path().display().to_string();
+        let runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
+            &config,
+            Some(runtime),
+        )
+        .unwrap();
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui, _commands) = std::sync::mpsc::channel();
+        let mic = Arc::new(MicControl::default());
+        let mut core = Core::new(
+            CoreConfig {
+                aec_enabled: true,
+                ..Default::default()
+            },
+            Deps {
+                player: audio::Player::headless(48_000),
+                ui,
+                mic: Arc::clone(&mic),
+                audio: None,
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: None,
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            Arc::clone(&quack),
+            core_tx,
+        );
+
+        // 1. Real WhisperWake detection ("hey_quack") completes 1 confirmed addressed turn.
+        let first_voice = Arc::new(crate::quack_qa::ScriptedVoice::default());
+        first_voice.push(quack_agent::voice::VoiceEvent::SessionReady);
+        first_voice.push(quack_agent::voice::VoiceEvent::InputTranscriptComplete(Some(
+            "What time is it?".into(),
+        )));
+        first_voice.push(quack_agent::voice::VoiceEvent::OutputTranscript(
+            "It is 6:23.".into(),
+        ));
+        first_voice.push(quack_agent::voice::VoiceEvent::TurnComplete);
+        quack.inject_qa_voice(first_voice);
+        core.handle(CoreEvent::QuackWakeDetected(wakeword::WakeDetection {
+            id: "hey_quack".into(),
+            phrase: "Hey Quack".into(),
+            score: 1.605,
+            threshold: 1.171,
+            language_hint: None,
+            engine: wakeword::WakeEngineKind::WhisperWake,
+            at_samples: 0,
+            at: Duration::ZERO,
+        }));
+        assert_eq!(core.phase, Phase::Listening);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && !core
+                .quack_voice
+                .as_ref()
+                .is_some_and(|h| h.completed_confirmed_turns() > 0)
+        {
+            while let Ok(ev) = core_rx.try_recv() {
+                core.handle(ev);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            core.quack_voice
+                .as_ref()
+                .is_some_and(|h| h.completed_confirmed_turns() > 0),
+            "first handle must record >= 1 confirmed turn before wedged recovery"
+        );
+
+        // 2. A subsequent wedged follow-up triggers `recover_wedged_resumed_session()`.
+        let recovery_voice = Arc::new(crate::quack_qa::ScriptedVoice::default());
+        recovery_voice.push(quack_agent::voice::VoiceEvent::SessionReady);
+        recovery_voice.push(quack_agent::voice::VoiceEvent::ToolCall {
+            call_id: "c-na".into(),
+            name: "conversation_end".into(),
+            arguments: serde_json::json!({ "reason": "not_addressed" }),
+        });
+        quack.inject_qa_voice(recovery_voice);
+        core.recover_wedged_resumed_session();
+
+        // 3. Recovery handle exits via `conversation_end(not_addressed)` (`completed_turns == 0`).
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && core.quack_voice.is_some() {
+            while let Ok(ev) = core_rx.try_recv() {
+                core.handle(ev);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let feedbacks = mic.take_wake_feedback();
+        assert!(
+            feedbacks.iter().any(|fb| matches!(
+                fb,
+                wakeword::WakeFeedback::Confirmed { phrase_id } if phrase_id == "hey_quack"
+            )),
+            "confirmed wake must be flushed as Confirmed on wedged recovery; got {feedbacks:?}"
+        );
+        assert!(
+            !feedbacks
+                .iter()
+                .any(|fb| matches!(fb, wakeword::WakeFeedback::RejectedFalseWake { .. })),
+            "recovered follow-up not_addressed exit must NEVER emit RejectedFalseWake for an already-confirmed wake; got {feedbacks:?}"
+        );
     }
 }
