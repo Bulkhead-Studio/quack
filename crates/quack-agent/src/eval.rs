@@ -1062,6 +1062,19 @@ pub fn default_facade_ab_cases() -> Vec<FacadeAbCase> {
             true,
         ),
         ab_case(
+            "ab_music_seek_restart_beginning",
+            "en",
+            "Start the song from the beginning",
+            "music",
+            json!({ "action": "seek", "position_secs": 0 }),
+            json!({ "action": "seek", "position_secs": 0 }),
+            "music.control",
+            true,
+            None,
+            None,
+            true,
+        ),
+        ab_case(
             "ab_music_pause",
             "en",
             "Pause the music",
@@ -1710,7 +1723,7 @@ pub async fn run_facade_ab_eval() -> Result<FacadeAbReport, String> {
         }
         if matches!(
             case.expected_canonical_tool.as_str(),
-            "speaker.volume" | "youtube.control" | "app.open" | "web.search"
+            "speaker.volume" | "youtube.control" | "music.control" | "app.open" | "web.search"
         ) && canon_args != case.granular_args
         {
             reasons.push(format!(
@@ -2024,5 +2037,98 @@ mod tests {
             assert_eq!(canon_tool, c.expected_canonical_tool);
             assert_eq!(canon_args, c.granular_args);
         }
+    }
+
+    #[tokio::test]
+    async fn generic_picture_prompts_never_route_to_photos_and_restart_song_seeks_zero() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("quack-routing-eval-{}", uuid::Uuid::new_v4()));
+        let characters = tmp_dir.join("characters");
+        std::fs::create_dir_all(&characters).unwrap();
+        let rt = build_ab_eval_runtime(&tmp_dir.join("rt"), &characters)
+            .await
+            .unwrap();
+
+        // 1. Generic object/animal/food picture prompts must NEVER route to personal `photos` /
+        //    `screensaver.*` tools or switch `active_app` to `"photos"`.
+        for prompt in [
+            "Show me a picture of a banana",
+            "Show me a picture of a computer",
+            "Show me a picture of a Portuguese water dog",
+        ] {
+            let res = rt
+                .invoke(
+                    CallerPrincipal::MaintainerCli,
+                    "agent.turn",
+                    json!({ "text": prompt, "language_hint": "en", "confirmed": false }),
+                )
+                .await;
+            let calls = res
+                .output
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            for call in &calls {
+                let tool = call["tool"].as_str().unwrap_or("");
+                assert!(
+                    tool != "photos"
+                        && !tool.starts_with("photos.")
+                        && !tool.starts_with("screensaver."),
+                    "generic picture prompt {prompt:?} must NEVER route to photos/screensaver (got {tool:?})"
+                );
+            }
+            assert_ne!(
+                rt.ctx.settings.get().active_app,
+                "photos",
+                "generic picture prompt {prompt:?} must not open personal photos screensaver"
+            );
+        }
+
+        // 2. Facade tool schema + voice rules explicitly guard `photos` and map restarting the
+        //    current song to `music(action="seek", position_secs=0)` (NOT `previous`).
+        let defs = voice_facade_tool_definitions(&rt);
+        let photos_def = defs.iter().find(|d| d.name == "photos").unwrap();
+        let photos_desc = photos_def.description.as_deref().unwrap_or("");
+        assert!(photos_desc.contains("Personal photo library"));
+        assert!(photos_desc.contains("no generic"));
+        assert!(
+            crate::prompt::DEFAULT_VOICE_RULES_MD.contains("personal photo library/albums/screensaver")
+        );
+        assert!(
+            crate::prompt::DEFAULT_VOICE_RULES_MD
+                .contains(r#"music(action="seek", position_secs=0)"#)
+        );
+
+        // 3. "Start the song from the beginning" resolves to `music.control(seek, position_secs=0)`
+        //    (NEVER `previous`) and executes cleanly against active music playback.
+        let restart_case = default_facade_ab_cases()
+            .into_iter()
+            .find(|c| c.id == "ab_music_seek_restart_beginning")
+            .expect("missing ab_music_seek_restart_beginning case");
+        assert_eq!(restart_case.prompt, "Start the song from the beginning");
+        let (canon_tool, canon_args) =
+            resolve_voice_facade_call(&restart_case.facade_tool, restart_case.facade_args.clone())
+                .unwrap();
+        assert_eq!(canon_tool, "music.control");
+        assert_eq!(canon_args, json!({ "action": "seek", "position_secs": 0 }));
+        assert_ne!(canon_args["action"], "previous");
+
+        let play_res = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "music.play",
+                json!({ "query": "smooth jazz" }),
+            )
+            .await;
+        assert!(play_res.ok, "{:?}", play_res.output);
+        let seek_res = rt
+            .invoke(CallerPrincipal::FamilyVoice, &canon_tool, canon_args)
+            .await;
+        assert!(seek_res.ok, "{:?}", seek_res.output);
+        assert_eq!(seek_res.output["action"], "seek");
+        assert_eq!(seek_res.output["now_playing"]["position_ms"], 0);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

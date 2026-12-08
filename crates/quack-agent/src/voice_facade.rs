@@ -101,7 +101,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
                 "properties": {
                     "action": { "type": "string", "enum": ["play", "search", "ambient", "remix", "replay", "different", "close", "create"] },
                     "subject": { "type": "string" },
-                    "qualifier": { "type": "string", "description": "Subtype or remix edit." },
+                    "qualifier": { "type": "string", "description": "Subtype/remix." },
                     "category": { "type": "string" },
                     "ambient_bed": { "type": "string" },
                     "sleep_mins": { "type": "integer" },
@@ -114,14 +114,15 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
     if runtime.music_configured() {
         defs.push(
             ToolDefinition::new("music")
-                .with_description("Music & YouTube Music.")
+                .with_description("Music; restart song=seek(0), not prev.")
                 .with_parameters(json!({
                     "type": "object",
                     "properties": {
-                        "action": { "type": "string", "enum": ["play", "discover", "pause", "resume", "next", "previous", "stop", "lyrics", "sleep_timer", "transfer"] },
+                        "action": { "type": "string", "enum": ["play", "discover", "pause", "resume", "next", "previous", "seek", "stop", "lyrics", "sleep_timer", "transfer"] },
                         "query": { "type": "string" },
                         "provider": { "type": "string" },
                         "account": { "type": "string" },
+                        "position_secs": { "type": "integer" },
                         "sleep_mins": { "type": "integer" },
                         "target_room": { "type": "string" }
                     },
@@ -163,7 +164,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("photos")
-            .with_description("Photos.")
+            .with_description("Personal photo library only; no generic/web pics.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
@@ -374,7 +375,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("conversation_end")
-            .with_description("End turn: 'done' or 'not_addressed' (alone on noise).")
+            .with_description("End: 'done' or 'not_addressed' (alone on noise).")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
@@ -563,6 +564,20 @@ pub fn resolve_voice_facade_call(name: &str, args: Value) -> Result<(String, Val
                 "pause" | "resume" | "next" | "previous" | "stop" => {
                     let mut out = Map::new();
                     out.insert("action".into(), json!(action));
+                    copy_opt_str(&mut out, &obj, "provider");
+                    Ok(("music.control".into(), Value::Object(out)))
+                }
+                "seek" => {
+                    let mut out = Map::new();
+                    out.insert("action".into(), json!("seek"));
+                    let pos = obj
+                        .get("position_secs")
+                        .and_then(parse_i64_value)
+                        .unwrap_or(0);
+                    if pos < 0 {
+                        return Err("music seek position_secs must be >= 0".into());
+                    }
+                    out.insert("position_secs".into(), json!(pos as u64));
                     copy_opt_str(&mut out, &obj, "provider");
                     Ok(("music.control".into(), Value::Object(out)))
                 }
@@ -1898,5 +1913,65 @@ mod tests {
         assert_eq!(tool, "canvas.interact");
         assert_eq!(args["command"], "select_answer");
         assert_eq!(args["args"]["id"], "duck");
+    }
+
+    #[test]
+    fn music_facade_resolves_seek_restart_and_photos_schema_blocks_generic_images() {
+        assert_eq!(
+            resolve_voice_facade_call("music", json!({ "action": "seek", "position_secs": 0 }))
+                .unwrap(),
+            (
+                "music.control".into(),
+                json!({ "action": "seek", "position_secs": 0 })
+            )
+        );
+        assert_eq!(
+            resolve_voice_facade_call("music", json!({ "action": "seek" })).unwrap(),
+            (
+                "music.control".into(),
+                json!({ "action": "seek", "position_secs": 0 })
+            )
+        );
+        assert_eq!(
+            resolve_voice_facade_call(
+                "music",
+                json!({ "action": "seek", "position_secs": 42, "provider": "spotify" })
+            )
+            .unwrap(),
+            (
+                "music.control".into(),
+                json!({ "action": "seek", "position_secs": 42, "provider": "spotify" })
+            )
+        );
+        assert!(
+            resolve_voice_facade_call("music", json!({ "action": "seek", "position_secs": -1 }))
+                .is_err()
+        );
+
+        let dir = tempdir().unwrap();
+        let rt = build_full_test_runtime_with_web_search(dir.path(), true);
+        let defs = voice_facade_tool_definitions(&rt);
+        let music = defs.iter().find(|d| d.name == "music").unwrap();
+        let actions = music.parameters.as_ref().unwrap()["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap();
+        assert!(actions.contains(&json!("seek")));
+        assert!(
+            music.parameters.as_ref().unwrap()["properties"]
+                .get("position_secs")
+                .is_some()
+        );
+        assert!(
+            music
+                .description
+                .as_deref()
+                .unwrap_or("")
+                .contains("seek(0)")
+        );
+
+        let photos = defs.iter().find(|d| d.name == "photos").unwrap();
+        let photos_desc = photos.description.as_deref().unwrap_or("");
+        assert!(photos_desc.contains("Personal photo library"));
+        assert!(photos_desc.contains("no generic"));
     }
 }
