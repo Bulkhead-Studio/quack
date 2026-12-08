@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 
-//! Acoustic front-end for open-vocabulary neural wake-word detection (`ZIPA` CTC):
+//! Acoustic front-end utilities for neural wake-word detection (`WhisperWake`):
 //!
-//! 1. **Window RMS normalizer** (`window_rms_normalize`): lifts quiet far-field `-46 dBFS` speech
-//!    to `-20 dBFS` (`target_rms = 0.10`, max `+24 dB` gain) without clipping loud near-field
-//!    speech or amplifying digital silence.
+//! 1. **Window RMS normalizer** (`window_rms_normalize`): lifts far-field speech above the
+//!    `-44 dBFS` speech floor (`WINDOW_RMS_MIN_SPEECH_FLOOR = 0.0063`) toward `-20 dBFS`
+//!    (`target_rms = 0.10`) with a conservative `+15.5 dB` gain cap
+//!    (`WINDOW_RMS_DEFAULT_MAX_GAIN = 6.0`) so quiet `-48 dBFS` room hum is never amplified
+//!    into speech amplitude.
 //! 2. **Fast STFT Minimum-Statistics Wiener denoiser** (`stft_wiener_denoise`): 512-pt Hann STFT
-//!    (`hop = 128`, 75% overlap-add) tracking per-bin noise PSD from the 15th-percentile quietest
-//!    frames with oversubtracted Wiener gain and mild temporal smoothing (~2 ms per 1.6 s window
-//!    on Cortex-A53 — 250x faster than neural RNN denoisers and higher +5 dB SNR wake recall).
+//!    (`hop = 128`, 75% overlap-add) tracking per-bin noise PSD from quiet frames with
+//!    oversubtracted Wiener gain and mild temporal smoothing.
 //! 3. **Kaldi-compatible 80-bin log-mel filterbank** (`KaldiFbank`): matches `kaldi-native-fbank`
 //!    (`16 kHz`, 25 ms Povey window, 10 ms shift, `snip_edges = false`, DC removal, `0.97`
 //!    preemphasis, `20..7600 Hz`, 80 triangular mel bins, natural log) to `< 1e-3`.
@@ -36,8 +37,17 @@ const WIENER_OVERSUB: f32 = 2.00;
 const WIENER_GAIN_FLOOR: f32 = 0.18;
 const WIENER_SMOOTH: f32 = 0.40;
 
+/// Minimum window RMS (`~-44 dBFS`) required before applying upward normalization gain.
+/// Leaves digital silence and quiet `-48 dBFS` ambient room hum unamplified so background noise
+/// is never boosted into speech amplitude.
+pub const WINDOW_RMS_MIN_SPEECH_FLOOR: f32 = 0.0063;
+/// Hard ceiling on upward normalization gain (`6.0` ≈ `+15.56 dB`) preventing `+24 dB` room-noise
+/// pumping on quiet windows.
+pub const WINDOW_RMS_DEFAULT_MAX_GAIN: f32 = 6.0;
+
 /// Normalizes a 16 kHz `i16` speech window to float `[-1, 1]` with target RMS (`0.10` = `-20 dBFS`)
-/// and bounded gain (`[0.5, max_gain]`), leaving near-digital silence untouched.
+/// and bounded gain (`[0.5, min(max_gain, 6.0)]`), leaving silence and sub-`-44 dBFS` ambient room
+/// hum untouched.
 pub fn window_rms_normalize(pcm: &[i16], target_rms: f32, max_gain: f32) -> Vec<f32> {
     let mut out = Vec::with_capacity(pcm.len());
     if pcm.is_empty() {
@@ -50,10 +60,11 @@ pub fn window_rms_normalize(pcm: &[i16], target_rms: f32, max_gain: f32) -> Vec<
         out.push(f);
     }
     let rms = (sq_sum / pcm.len() as f64).sqrt() as f32;
-    if rms < 1e-4 {
+    if rms < WINDOW_RMS_MIN_SPEECH_FLOOR {
         return out;
     }
-    let gain = (target_rms / rms).clamp(0.5, max_gain.max(1.0));
+    let cap = max_gain.clamp(1.0, WINDOW_RMS_DEFAULT_MAX_GAIN);
+    let gain = (target_rms / rms).clamp(0.5, cap);
     for x in &mut out {
         *x = (*x * gain).clamp(-1.0, 1.0);
     }
@@ -266,7 +277,7 @@ impl KaldiFbank {
     /// Runs window RMS normalization + fast STFT Wiener denoising + 80-bin Kaldi log-mel fbank.
     /// Returns `(num_frames, flat_features)` of length `num_frames * 80`.
     pub fn extract_denoised_pcm(&self, pcm: &[i16]) -> (usize, Vec<f32>) {
-        let norm = window_rms_normalize(pcm, 0.10, 16.0);
+        let norm = window_rms_normalize(pcm, 0.10, WINDOW_RMS_DEFAULT_MAX_GAIN);
         let clean = stft_wiener_denoise_with_plans(&norm, &*self.fft_fwd, &*self.fft_inv);
         self.extract_f32(&clean)
     }
@@ -458,20 +469,46 @@ mod tests {
     }
 
     #[test]
-    fn window_rms_normalize_lifts_quiet_speech_and_ignores_silence() {
+    fn window_rms_normalize_lifts_quiet_speech_caps_gain_and_ignores_ambient_hum() {
         let silence = vec![0i16; 1600];
-        let norm_sil = window_rms_normalize(&silence, 0.10, 16.0);
+        let norm_sil = window_rms_normalize(&silence, 0.10, WINDOW_RMS_DEFAULT_MAX_GAIN);
         assert!(norm_sil.iter().all(|&x| x == 0.0));
 
-        // -40 dBFS sine (~328 int16 rms) lifted to ~0.10 (-20 dBFS).
-        let quiet: Vec<i16> = (0..1600)
+        // -48 dBFS ambient room hum (~184 peak / ~130 int16 rms ≈ 0.004) must NOT be amplified.
+        let hum: Vec<i16> = (0..1600)
+            .map(|i| (184.0 * (2.0 * PI * 120.0 * i as f32 / 16_000.0).sin()) as i16)
+            .collect();
+        let norm_hum = window_rms_normalize(&hum, 0.10, 16.0);
+        let hum_out_rms =
+            (norm_hum.iter().map(|&x| x * x).sum::<f32>() / norm_hum.len() as f32).sqrt();
+        assert!(
+            hum_out_rms < 0.005,
+            "-48 dBFS room hum must remain unamplified, got {hum_out_rms:.5}"
+        );
+
+        // -40 dBFS soft far-field sine (~460 peak / ~0.0099 rms) must have gain capped at <= 6.0x
+        // (+15.5 dB, never +24 dB).
+        let soft: Vec<i16> = (0..1600)
             .map(|i| (460.0 * (2.0 * PI * 440.0 * i as f32 / 16_000.0).sin()) as i16)
             .collect();
-        let norm = window_rms_normalize(&quiet, 0.10, 16.0);
-        let out_rms = (norm.iter().map(|&x| x * x).sum::<f32>() / norm.len() as f32).sqrt();
+        let norm_soft = window_rms_normalize(&soft, 0.10, 16.0);
+        let soft_out_rms =
+            (norm_soft.iter().map(|&x| x * x).sum::<f32>() / norm_soft.len() as f32).sqrt();
         assert!(
-            (out_rms - 0.10).abs() < 0.015,
-            "expected ~0.10 RMS, got {out_rms:.4}"
+            (soft_out_rms - 0.060).abs() < 0.008,
+            "expected gain capped at 6x (~0.060 RMS), got {soft_out_rms:.4}"
+        );
+
+        // -34 dBFS far-field speech (~925 peak / ~0.020 rms) lifts cleanly to ~0.10 (-20 dBFS).
+        let speech: Vec<i16> = (0..1600)
+            .map(|i| (925.0 * (2.0 * PI * 440.0 * i as f32 / 16_000.0).sin()) as i16)
+            .collect();
+        let norm_speech = window_rms_normalize(&speech, 0.10, WINDOW_RMS_DEFAULT_MAX_GAIN);
+        let speech_out_rms =
+            (norm_speech.iter().map(|&x| x * x).sum::<f32>() / norm_speech.len() as f32).sqrt();
+        assert!(
+            (speech_out_rms - 0.10).abs() < 0.015,
+            "expected ~0.10 RMS for far-field speech, got {speech_out_rms:.4}"
         );
     }
 

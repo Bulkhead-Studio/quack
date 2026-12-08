@@ -2,30 +2,34 @@
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 
-//! On-device wake-word enrollment signal processing, quality validation, negative self-calibration,
-//! localized OSS Quack presets, and atomic multi-cluster `.rpw` + `.quack-wake.json` persistence.
+//! On-device WhisperWake wake-word enrollment: quality validation, Whisper-mel consistency check,
+//! MAP logistic `.qwake` probe compilation against `NegativeEmbeddingBank`, localized OSS Quack
+//! presets, and atomic `<state_dir>/wakewords/<id>.qwake` persistence.
 
 use std::f32::consts::PI;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::SAMPLE_RATE;
 use crate::engine::{WakeEngineKind, WakeModelMeta};
-use crate::rustpotter_ref::{
-    RPW_DEFAULT_MFCC_SIZE, RPW_SPEECH_SAFE_THRESHOLD_FLOOR, WakewordRef,
-    calibrate_cluster_thresholds, score_take_consistency,
+use crate::whisper_wake::{
+    ADAPT_NEG_BANK_MIN_MARGIN, NegativeEmbeddingBank, WHISPER_N_MELS, WHISPER_PYRAMID_BINS,
+    WHISPER_WAKE_WINDOW_SAMPLES, WHISPER_WIN_MEL_FRAMES, WhisperMelExtractor, WhisperPhraseProbe,
+    WhisperWakePack, WhisperWakeSyncEvaluator, solve_map_logreg,
 };
 
-/// Required takes per speaker voice cluster (sweet spot of Rustpotter's 3..=8 range).
+/// Required takes per speaker voice enrollment pass.
 pub const ENROLL_TAKES_REQUIRED: usize = 4;
-/// Maximum speaker voice clusters per custom wake word (e.g. Adult 1, Adult 2, Child).
+/// Maximum household speaker voices folded into one custom `.qwake` probe (`+ Voice`).
 pub const MAX_VOICE_CLUSTERS: usize = 3;
 
 const MIN_TRIMMED_MS: usize = 450;
 const MAX_TRIMMED_MS: usize = 2200;
 const ENDPOINT_PAD_MS: usize = 100;
 const FRAME_10MS_SAMPLES: usize = (SAMPLE_RATE as usize) / 100;
+const CONSISTENCY_BINS: usize = 5;
+const MIN_MEL_CONSISTENCY: f32 = 0.38;
 
 /// Localized 1-tap Quack wake-word preset shown in Step 1 of the enrollment wizard.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,6 +154,57 @@ pub fn estimate_ambient_floor_dbfs(samples: &[i16]) -> f32 {
     vals[vals.len() / 4].clamp(-80.0, -10.0)
 }
 
+/// Volume-invariant 5-bin temporal Whisper log-mel profile cosine similarity between two takes.
+fn score_take_consistency_mel(ref_pcm: &[i16], cand_pcm: &[i16]) -> Option<f32> {
+    let ext = WhisperMelExtractor::new();
+    let (t_ref, mel_ref) = ext.extract_pcm(ref_pcm);
+    let (t_cand, mel_cand) = ext.extract_pcm(cand_pcm);
+    if t_ref < 6 || t_cand < 6 {
+        return None;
+    }
+    let dur_ratio = (t_ref.min(t_cand) as f32) / (t_ref.max(t_cand) as f32);
+    if dur_ratio < 0.45 {
+        return Some(0.0);
+    }
+    let pool = |mel: &[f32], t_even: usize| -> Vec<f32> {
+        let mut v = vec![0.0f32; CONSISTENCY_BINS * WHISPER_N_MELS];
+        for b in 0..CONSISTENCY_BINS {
+            let i0 = (b * t_even) / CONSISTENCY_BINS;
+            let i1 = (((b + 1) * t_even) / CONSISTENCY_BINS)
+                .max(i0 + 1)
+                .min(t_even);
+            let inv = 1.0 / ((i1 - i0) as f32);
+            for m in 0..WHISPER_N_MELS {
+                let mut acc = 0.0f32;
+                let row = m * t_even;
+                for t in i0..i1 {
+                    acc += mel[row + t];
+                }
+                v[b * WHISPER_N_MELS + m] = acc * inv;
+            }
+        }
+        let mean = v.iter().copied().sum::<f32>() / (v.len() as f32);
+        for x in &mut v {
+            *x -= mean;
+        }
+        let norm = v.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt() as f32;
+        if norm > 1e-6 {
+            for x in &mut v {
+                *x /= norm;
+            }
+        }
+        v
+    };
+    let a = pool(&mel_ref, t_ref);
+    let b = pool(&mel_cand, t_cand);
+    let dot: f64 = a
+        .iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| (x as f64) * (y as f64))
+        .sum();
+    Some(dot as f32)
+}
+
 /// Trims leading/trailing silence (100 ms pad) and enforces all 5 enrollment quality gates.
 pub fn trim_and_validate_take(
     raw_pcm: &[i16],
@@ -213,9 +268,9 @@ pub fn trim_and_validate_take(
     }
 
     if let Some(ref_pcm) = reference_take {
-        let consistency = score_take_consistency(ref_pcm, &trimmed, RPW_DEFAULT_MFCC_SIZE)
-            .map_err(|_| EnrollRejectReason::Inconsistent)?;
-        if consistency < 0.38 {
+        let consistency = score_take_consistency_mel(ref_pcm, &trimmed)
+            .ok_or(EnrollRejectReason::Inconsistent)?;
+        if consistency < MIN_MEL_CONSISTENCY {
             return Err(EnrollRejectReason::Inconsistent);
         }
     }
@@ -229,7 +284,7 @@ pub fn trim_and_validate_take(
 }
 
 /// Deterministic ~10 s synthetic multi-condition speech/kitchen negative clip for on-device
-/// calibration (zero extra fixture files on disk):
+/// calibration and QA (zero extra fixture files on disk):
 /// - 0..2 s: lower-pitch conversational speech formants
 /// - 2..4 s: higher-pitch conversational speech formants + fricatives
 /// - 4..6 s: rapid multi-talker overlapping syllables / kitchen babble
@@ -251,7 +306,6 @@ pub fn synthetic_kitchen_negative_pcm() -> Vec<i16> {
 
     for i in 0..total {
         let t = i as f32 * inv_sr;
-        // LCG white noise + 1-pole low-pass (water/fan) + 1st-diff high-pass (fricatives).
         rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
         let white = ((rng >> 16) as i16) as f32 / 32768.0;
         pink_lp = pink_lp * 0.92 + white * 0.08;
@@ -261,7 +315,6 @@ pub fn synthetic_kitchen_negative_pcm() -> Vec<i16> {
         let seg = i / (sr * 2);
         let s = match seg {
             0 => {
-                // Lower-pitch conversational speech formants (F0 ~110..145 Hz, gliding F1/F2/F3).
                 let f0 = 125.0 + 18.0 * (2.0 * PI * 1.1 * t).sin();
                 let f1 = 520.0 + 210.0 * (2.0 * PI * 2.3 * t).sin();
                 let f2 = 1480.0 + 520.0 * (2.0 * PI * 1.7 * t).cos();
@@ -279,7 +332,6 @@ pub fn synthetic_kitchen_negative_pcm() -> Vec<i16> {
                 voice * syl * 0.42 + pink_lp * 0.12 + white * 0.03
             }
             1 => {
-                // Higher-pitch conversational speech (F0 ~215..295 Hz) + consonant fricatives.
                 let f0 = 255.0 + 38.0 * (2.0 * PI * 1.4 * t).sin();
                 let f1 = 680.0 + 240.0 * (2.0 * PI * 2.9 * t).cos();
                 let f2 = 1920.0 + 580.0 * (2.0 * PI * 2.1 * t).sin();
@@ -297,7 +349,6 @@ pub fn synthetic_kitchen_negative_pcm() -> Vec<i16> {
                 voice * syl * 0.40 + fric * fric_gate * 0.22 + white * 0.03
             }
             2 => {
-                // Rapid overlapping syllables / multi-talker kitchen babble.
                 let f0_a = 140.0 + 25.0 * (2.0 * PI * 2.2 * t).sin();
                 let f0_b = 235.0 + 35.0 * (2.0 * PI * 2.7 * t).cos();
                 let f1 = 610.0 + 260.0 * (2.0 * PI * 4.1 * t).sin();
@@ -313,7 +364,6 @@ pub fn synthetic_kitchen_negative_pcm() -> Vec<i16> {
                 (talk_a + talk_b) * 0.45 + fric * 0.08 + pink_lp * 0.14
             }
             3 => {
-                // Broadband running tap water + range hood fan rumble.
                 let fan = 0.16 * (2.0 * PI * 60.0 * t).sin()
                     + 0.12 * (2.0 * PI * 120.0 * t).sin()
                     + 0.07 * (2.0 * PI * 240.0 * t).sin();
@@ -321,7 +371,6 @@ pub fn synthetic_kitchen_negative_pcm() -> Vec<i16> {
                 fan + (white * 0.20 + pink_lp * 0.55 + fric * 0.14) * water_surge
             }
             _ => {
-                // Sharp metallic dish clinks / cutlery clatter over distant background speech.
                 let clink_pos = i % 6_400;
                 let clink_env = if clink_pos < 960 {
                     (-(clink_pos as f32) / 190.0).exp()
@@ -347,45 +396,6 @@ pub fn synthetic_kitchen_negative_pcm() -> Vec<i16> {
         out.push((s.clamp(-0.92, 0.92) * 32767.0) as i16);
     }
     out
-}
-
-/// Managed sidecar JSON stored alongside on-device Rustpotter `.rpw` cluster file(s).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct QuackWakeSidecar {
-    pub version: u32,
-    pub id: String,
-    pub phrase: String,
-    pub engine: WakeEngineKind,
-    #[serde(default)]
-    pub language_hint: Option<String>,
-    /// Ordered relative `.rpw` filenames (1..=3 speaker voice clusters).
-    pub clusters: Vec<String>,
-    pub calibrated_threshold: f32,
-    pub calibrated_avg_threshold: f32,
-    pub created_unix: i64,
-}
-
-/// Current managed sidecar schema version (`3`: far-field-calibrated P75 + centroid scoring).
-pub const QUACK_WAKE_SIDECAR_VERSION: u32 = 3;
-
-/// Builds and calibrates a [`WakewordRef`] speaker cluster from validated takes.
-/// Returns `(cluster, threshold, pos_median, peak_neg)`.
-pub fn build_calibrated_cluster(
-    id: &str,
-    takes: &[&[i16]],
-) -> Result<(WakewordRef, f32, f32, f32), String> {
-    let mut rpw = WakewordRef::build_from_pcm_takes(
-        id.to_string(),
-        takes,
-        None,
-        None,
-        RPW_DEFAULT_MFCC_SIZE,
-    )?;
-    let neg = synthetic_kitchen_negative_pcm();
-    let (th, avg_th, pos_med, peak_neg) = calibrate_cluster_thresholds(&rpw, &neg);
-    rpw.threshold = Some(th);
-    rpw.avg_threshold = Some(avg_th);
-    Ok((rpw, th, pos_med, peak_neg))
 }
 
 /// Sanitizes a phrase or requested slug into a safe lowercase ASCII filename stem.
@@ -425,17 +435,7 @@ pub fn sanitize_wake_id(phrase: &str, language_hint: Option<&str>, existing_ids:
     format!("{base}_custom")
 }
 
-/// Saves a newly recorded `.rpw` cluster (or appends a new speaker cluster to an existing custom
-/// wake word up to [`MAX_VOICE_CLUSTERS`]) atomically inside `wakewords_dir`.
-pub fn save_enrolled_wakeword(
-    wakewords_dir: &Path,
-    id: &str,
-    phrase: &str,
-    language_hint: Option<String>,
-    cluster: &WakewordRef,
-    append_to_existing: bool,
-    now_unix: i64,
-) -> Result<WakeModelMeta, String> {
+fn validate_safe_wake_id(id: &str) -> Result<(), String> {
     if id.is_empty()
         || !id
             .chars()
@@ -443,150 +443,276 @@ pub fn save_enrolled_wakeword(
     {
         return Err(format!("unsafe wake word id '{id}'"));
     }
+    Ok(())
+}
+
+/// Compiles or refines a [`WhisperPhraseProbe`] directly from extracted temporal-pyramid
+/// embeddings against `hard_neg_embs` and `neg_bank` using convex MAP logistic regression.
+///
+/// Returns `(probe, positive_median_score, negative_ceiling_score)`.
+#[allow(clippy::too_many_arguments)]
+pub fn compile_probe_from_embeddings(
+    id: &str,
+    phrase: &str,
+    language_hint: Option<String>,
+    pos_embs: &[Vec<f32>],
+    hard_neg_embs: &[Vec<f32>],
+    neg_bank: Option<&NegativeEmbeddingBank>,
+    existing_probe: Option<&WhisperPhraseProbe>,
+) -> Result<(WhisperPhraseProbe, f32, f32), String> {
+    validate_safe_wake_id(id)?;
+    let first = pos_embs
+        .first()
+        .ok_or_else(|| "no positive embeddings extracted from enrollment takes".to_string())?;
+    let dims = first.len();
+    if dims == 0 || pos_embs.iter().any(|e| e.len() != dims) {
+        return Err("inconsistent positive embedding dimensions".into());
+    }
+
+    let (w_prior, b_prior, solve_thr, pos_weight, hard_neg_weight, neg_bank_weight, lam, max_iters) =
+        if let Some(prev) = existing_probe.filter(|p| p.dims == dims) {
+            (
+                prev.weights.clone(),
+                prev.bias,
+                prev.threshold,
+                4.0,
+                8.0,
+                80.0,
+                10.0,
+                45,
+            )
+        } else {
+            (vec![0.0f32; dims], -2.0f32, 0.0f32, 6.0, 8.0, 50.0, 15.0, 50)
+        };
+
+    let (weights, bias) = solve_map_logreg(
+        dims,
+        &w_prior,
+        b_prior,
+        solve_thr,
+        pos_embs,
+        pos_weight,
+        hard_neg_embs,
+        hard_neg_weight,
+        neg_bank,
+        neg_bank_weight,
+        lam,
+        max_iters,
+    )?;
+
+    let score_vec = |x: &[f32]| -> f32 {
+        let mut acc = bias as f64;
+        for (&w, &v) in weights.iter().zip(x.iter()) {
+            acc += (w as f64) * (v as f64);
+        }
+        acc as f32
+    };
+
+    let mut pos_scores: Vec<f32> = pos_embs.iter().map(|e| score_vec(e)).collect();
+    pos_scores.sort_by(|a, b| a.total_cmp(b));
+    let pos_med = pos_scores[pos_scores.len() / 2];
+
+    let bank_max = neg_bank.map_or(f32::NEG_INFINITY, |nb| nb.max_score(&weights, bias));
+    let hard_max = hard_neg_embs
+        .iter()
+        .filter(|e| e.len() == dims)
+        .map(|e| score_vec(e))
+        .fold(f32::NEG_INFINITY, f32::max);
+    let neg_ceil = bank_max.max(hard_max);
+
+    let threshold = if neg_ceil.is_finite() {
+        let sep = pos_med - neg_ceil;
+        if sep < 0.25 {
+            return Err(
+                "phrase sounded too similar to background speech — try a distinct 2–3 word phrase"
+                    .into(),
+            );
+        }
+        let min_safe = neg_ceil + ADAPT_NEG_BANK_MIN_MARGIN;
+        let upper = (pos_med - 0.25).max(neg_ceil + 0.20);
+        let midpoint = neg_ceil + 0.40 * sep;
+        if upper >= min_safe {
+            midpoint.clamp(min_safe, upper)
+        } else {
+            upper
+        }
+    } else {
+        (pos_med - 0.35).max(0.25)
+    };
+
+    let normalized_lang = if id.eq_ignore_ascii_case("hey_quack") {
+        None
+    } else {
+        language_hint
+            .map(|l| normalize_iso_lang(&l))
+            .filter(|l| !l.is_empty())
+    };
+    let probe = WhisperPhraseProbe {
+        id: id.to_string(),
+        phrase: phrase.trim().to_string(),
+        language_hint: normalized_lang,
+        dims,
+        n_bins: WHISPER_PYRAMID_BINS,
+        win_mel_frames: WHISPER_WIN_MEL_FRAMES,
+        threshold,
+        media_delta: 0.10,
+        sens_delta: 0.25,
+        bias,
+        weights,
+    };
+    Ok((probe, pos_med, neg_ceil))
+}
+
+/// Encodes validated PCM takes through the installed `WhisperWakePack` encoder
+/// (`extract_pyramid_windows` + `NegativeEmbeddingBank` + `solve_map_logreg`) to compile a
+/// calibrated `.qwake` probe. Temporary padded PCM buffers are zeroed before returning.
+pub fn compile_enrolled_qwake(
+    id: &str,
+    phrase: &str,
+    language_hint: Option<String>,
+    takes: &[&[i16]],
+    pack: &WhisperWakePack,
+    existing_probe: Option<&WhisperPhraseProbe>,
+) -> Result<(WhisperPhraseProbe, f32, f32), String> {
+    validate_safe_wake_id(id)?;
+    if takes.is_empty() {
+        return Err("no enrollment takes provided".into());
+    }
+    let mut eval = WhisperWakeSyncEvaluator::open(&pack.encoder_path, None, 4)?;
+    let mut pos_embs: Vec<Vec<f32>> = Vec::new();
+    let pad = 1_600usize; // 100 ms lead/trail silence matching live streaming alignment
+    for take in takes {
+        let mut padded = Vec::with_capacity(take.len() + 2 * pad);
+        padded.resize(pad, 0);
+        padded.extend_from_slice(take);
+        padded.resize(padded.len() + pad, 0);
+        let windows = eval.extract_embeddings(&padded);
+        for s in &mut padded {
+            *s = 0;
+        }
+        let windows = windows?;
+        for (_, _, emb) in windows.into_iter().take(3) {
+            pos_embs.push(emb);
+        }
+    }
+    if pos_embs.is_empty() {
+        return Err("could not extract Whisper embeddings from takes".into());
+    }
+
+    let neg_bank = pack
+        .neg_bank_path
+        .as_deref()
+        .and_then(|p| NegativeEmbeddingBank::load(p).ok());
+
+    let kitchen = synthetic_kitchen_negative_pcm();
+    let mut hard_neg_embs: Vec<Vec<f32>> = Vec::new();
+    for chunk in kitchen.chunks(WHISPER_WAKE_WINDOW_SAMPLES) {
+        if chunk.len() >= 8_000
+            && let Ok(wins) = eval.extract_embeddings(chunk)
+        {
+            for (_, _, emb) in wins {
+                hard_neg_embs.push(emb);
+            }
+        }
+    }
+
+    compile_probe_from_embeddings(
+        id,
+        phrase,
+        language_hint,
+        &pos_embs,
+        &hard_neg_embs,
+        neg_bank.as_ref(),
+        existing_probe,
+    )
+}
+
+/// Atomically writes a checksummed `QWK1` `.qwake` probe to `path` via [`WhisperPhraseProbe::to_bytes`].
+pub fn write_qwake(path: &Path, probe: &WhisperPhraseProbe) -> Result<(), String> {
+    probe.save_atomic(path)
+}
+
+/// Atomically persists an enrolled WhisperWake `.qwake` probe to `<wakewords_dir>/<id>.qwake`,
+/// clears any stale online-adapted override for `id`, and returns its [`WakeModelMeta`].
+pub fn save_enrolled_qwake(
+    wakewords_dir: &Path,
+    probe: &WhisperPhraseProbe,
+    encoder_path: &Path,
+) -> Result<WakeModelMeta, String> {
+    validate_safe_wake_id(&probe.id)?;
     std::fs::create_dir_all(wakewords_dir)
         .map_err(|e| format!("mkdir {}: {e}", wakewords_dir.display()))?;
 
-    let sidecar_path = wakewords_dir.join(format!("{id}.quack-wake.json"));
-    let (mut sidecar, rpw_filename) = if append_to_existing && sidecar_path.is_file() {
-        let raw = std::fs::read_to_string(&sidecar_path).map_err(|e| e.to_string())?;
-        let sc: QuackWakeSidecar = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-        if sc.clusters.len() >= MAX_VOICE_CLUSTERS {
-            return Err(format!(
-                "wake word '{id}' already has maximum {MAX_VOICE_CLUSTERS} voice clusters"
-            ));
-        }
-        let next_file = format!("{id}.c{}.rpw", sc.clusters.len());
-        (sc, next_file)
+    let qwake_path = wakewords_dir.join(format!("{}.qwake", probe.id));
+    write_qwake(&qwake_path, probe)?;
+
+    let adapted_dir = wakewords_dir.join("whisper-adapted");
+    let adapted_path = adapted_dir.join(format!("{}.qwake", probe.id));
+    if adapted_path.is_file() {
+        let _ = std::fs::remove_file(&adapted_path);
+    }
+
+    let language_hint = if probe.id.eq_ignore_ascii_case("hey_quack") {
+        None
     } else {
-        let sc = QuackWakeSidecar {
-            version: QUACK_WAKE_SIDECAR_VERSION,
-            id: id.to_string(),
-            phrase: phrase.trim().to_string(),
-            engine: WakeEngineKind::Rustpotter,
-            language_hint: language_hint
-                .map(|l| normalize_iso_lang(&l))
-                .filter(|l| !l.is_empty()),
-            clusters: Vec::new(),
-            calibrated_threshold: cluster
-                .threshold
-                .unwrap_or(RPW_SPEECH_SAFE_THRESHOLD_FLOOR)
-                .max(RPW_SPEECH_SAFE_THRESHOLD_FLOOR),
-            calibrated_avg_threshold: cluster.avg_threshold.unwrap_or(0.42).max(0.38),
-            created_unix: now_unix,
-        };
-        (sc, format!("{id}.rpw"))
+        probe.language_hint.clone()
     };
-
-    let rpw_path = wakewords_dir.join(&rpw_filename);
-    cluster.save_to_file(&rpw_path)?;
-    sidecar.clusters.push(rpw_filename);
-
-    let json = serde_json::to_string_pretty(&sidecar).map_err(|e| e.to_string())?;
-    let tmp = sidecar_path.with_extension("json.tmp");
-    std::fs::write(&tmp, format!("{json}\n")).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &sidecar_path).map_err(|e| e.to_string())?;
-
-    let cluster_paths: Vec<PathBuf> = sidecar
-        .clusters
-        .iter()
-        .map(|f| wakewords_dir.join(f))
-        .collect();
     Ok(WakeModelMeta {
-        id: sidecar.id,
-        phrase: sidecar.phrase,
-        engine: WakeEngineKind::Rustpotter,
-        path: sidecar_path,
-        cluster_paths,
-        language_hint: sidecar.language_hint,
+        id: probe.id.clone(),
+        phrase: probe.phrase.clone(),
+        engine: WakeEngineKind::WhisperWake,
+        path: encoder_path.to_path_buf(),
+        cluster_paths: vec![qwake_path, adapted_path],
+        language_hint,
         user_recorded: true,
-        voice_clusters: sidecar.clusters.len() as u8,
+        voice_clusters: 1,
         read_only: false,
     })
 }
 
-/// Inspects a `.quack-wake.json` sidecar or bare `.rpw` drop-in file into [`WakeModelMeta`].
-pub fn inspect_rustpotter_entry(path: &Path, user_recorded: bool, read_only: bool) -> Option<WakeModelMeta> {
-    let fname = path.file_name()?.to_str()?;
-    let dir = path.parent()?;
-    if fname.ends_with(".quack-wake.json") {
-        let raw = std::fs::read_to_string(path).ok()?;
-        let sc: QuackWakeSidecar = serde_json::from_str(&raw).ok()?;
-        if sc.engine != WakeEngineKind::Rustpotter || sc.clusters.is_empty() {
-            return None;
-        }
-        let cluster_paths: Vec<PathBuf> = sc
-            .clusters
-            .iter()
-            .filter_map(|rel| {
-                // Reject path traversal outside wakewords_dir.
-                if rel.contains('/') || rel.contains('\\') || rel.contains("..") {
-                    return None;
-                }
-                let p = dir.join(rel);
-                p.is_file().then_some(p)
-            })
-            .collect();
-        if cluster_paths.is_empty() {
-            return None;
-        }
-        let id = sc.id.to_ascii_lowercase();
-        // `"Hey Quack"` is a universal multilingual brand wake phrase; never lock it to one language.
-        let language_hint = if id == "hey_quack" {
-            None
-        } else {
-            sc.language_hint
-        };
-        return Some(WakeModelMeta {
-            id,
-            phrase: sc.phrase,
-            engine: WakeEngineKind::Rustpotter,
-            path: path.to_path_buf(),
-            voice_clusters: cluster_paths.len() as u8,
-            cluster_paths,
-            language_hint,
-            user_recorded,
-            read_only,
-        });
-    }
-    if path.extension().and_then(|e| e.to_str()) == Some("rpw") {
-        // Skip secondary cluster files (`*.c1.rpw`, `*.c2.rpw`) managed by a sidecar.
-        if fname.contains(".c1.rpw") || fname.contains(".c2.rpw") {
-            return None;
-        }
-        let stem = path.file_stem()?.to_str()?.to_ascii_lowercase();
-        // If a sidecar exists for this stem, the sidecar owns discovery.
-        if dir.join(format!("{stem}.quack-wake.json")).is_file() {
-            return None;
-        }
-        let rpw = WakewordRef::load_from_file(path).ok()?;
-        return Some(WakeModelMeta {
-            id: stem,
-            phrase: rpw.name,
-            engine: WakeEngineKind::Rustpotter,
-            path: path.to_path_buf(),
-            cluster_paths: vec![path.to_path_buf()],
-            language_hint: None,
-            user_recorded,
-            voice_clusters: 1,
-            read_only,
-        });
-    }
-    None
-}
-
-/// Returns the managed sidecar schema version when `path` is a `.quack-wake.json` sidecar, or
-/// `None` for bare `.rpw` drop-ins or unreadable files.
-pub fn rustpotter_sidecar_version(path: &Path) -> Option<u32> {
-    let fname = path.file_name()?.to_str()?;
-    if !fname.ends_with(".quack-wake.json") {
+/// Inspects a checksummed `.qwake` WhisperWake probe into [`WakeModelMeta`].
+pub fn inspect_qwake_entry(
+    path: &Path,
+    encoder_path: &Path,
+    adapted_dir: Option<&Path>,
+    user_recorded: bool,
+    read_only: bool,
+) -> Option<WakeModelMeta> {
+    if path.extension().and_then(|e| e.to_str()) != Some("qwake") {
         return None;
     }
-    let raw = std::fs::read_to_string(path).ok()?;
-    let sc: QuackWakeSidecar = serde_json::from_str(&raw).ok()?;
-    Some(sc.version)
+    let probe = WhisperPhraseProbe::load(path).ok()?;
+    let id = {
+        let raw = probe.id.trim().to_ascii_lowercase();
+        if raw.is_empty() {
+            path.file_stem()?.to_str()?.to_ascii_lowercase()
+        } else {
+            raw
+        }
+    };
+    let language_hint = if id == "hey_quack" {
+        None
+    } else {
+        probe.language_hint
+    };
+    let mut cluster_paths = vec![path.to_path_buf()];
+    if let Some(ad) = adapted_dir {
+        cluster_paths.push(ad.join(format!("{id}.qwake")));
+    }
+    Some(WakeModelMeta {
+        id,
+        phrase: probe.phrase,
+        engine: WakeEngineKind::WhisperWake,
+        path: encoder_path.to_path_buf(),
+        cluster_paths,
+        language_hint,
+        user_recorded,
+        voice_clusters: if user_recorded { 1 } else { 0 },
+        read_only,
+    })
 }
 
-/// Deletes a user-recorded wake word (`.quack-wake.json` + all cluster `.rpw` files) inside
+/// Deletes a user-recorded WhisperWake probe (`<id>.qwake` + any adapted override) inside
 /// `wakewords_dir`. Refuses any unsafe ID or path traversal.
 pub fn delete_user_wakeword(wakewords_dir: &Path, id: &str) -> Result<bool, String> {
     if id.is_empty()
@@ -597,23 +723,14 @@ pub fn delete_user_wakeword(wakewords_dir: &Path, id: &str) -> Result<bool, Stri
         return Err(format!("invalid wake word id '{id}'"));
     }
     let mut removed = false;
-    let sidecar_path = wakewords_dir.join(format!("{id}.quack-wake.json"));
-    if sidecar_path.is_file() {
-        if let Ok(raw) = std::fs::read_to_string(&sidecar_path)
-            && let Ok(sc) = serde_json::from_str::<QuackWakeSidecar>(&raw)
-        {
-            for rel in sc.clusters {
-                if !rel.contains('/') && !rel.contains('\\') && !rel.contains("..") {
-                    let _ = std::fs::remove_file(wakewords_dir.join(rel));
-                }
-            }
-        }
-        let _ = std::fs::remove_file(&sidecar_path);
+    let qwake_path = wakewords_dir.join(format!("{id}.qwake"));
+    if qwake_path.is_file() {
+        let _ = std::fs::remove_file(&qwake_path);
         removed = true;
     }
-    let bare = wakewords_dir.join(format!("{id}.rpw"));
-    if bare.is_file() {
-        let _ = std::fs::remove_file(&bare);
+    let adapted_path = wakewords_dir.join("whisper-adapted").join(format!("{id}.qwake"));
+    if adapted_path.is_file() {
+        let _ = std::fs::remove_file(&adapted_path);
         removed = true;
     }
     Ok(removed)
@@ -640,11 +757,15 @@ mod tests {
     }
 
     #[test]
-    fn quality_gates_reject_quiet_clipped_short_noisy_and_accept_good_take() {
+    fn quality_gates_reject_quiet_clipped_short_noisy_inconsistent_and_accept_good_take() {
         let good = make_take(0.28, 900, 260.0, 880.0);
         let floor = estimate_ambient_floor_dbfs(&good[..8000]);
         let ok = trim_and_validate_take(&good, floor, None).expect("good take");
         assert!((900..=1200).contains(&ok.duration_ms), "dur={}", ok.duration_ms);
+
+        // Matching take passes Whisper-mel consistency gate.
+        let matching = make_take(0.25, 880, 268.0, 895.0);
+        assert!(trim_and_validate_take(&matching, floor, Some(&ok.pcm)).is_ok());
 
         // Too quiet
         let quiet = make_take(0.005, 900, 260.0, 880.0);
@@ -676,89 +797,124 @@ mod tests {
             EnrollRejectReason::RoomTooNoisy
         );
 
-        // Inconsistent take vs reference
+        // Inconsistent take vs reference (completely inverted frequency sweep)
         let diff = make_take(0.28, 900, 3200.0, 700.0);
-        let diff_ok = trim_and_validate_take(&diff, floor, None).unwrap();
-        let res = trim_and_validate_take(&diff, floor, Some(&ok.pcm));
-        assert!(
-            matches!(res, Err(EnrollRejectReason::Inconsistent)) || diff_ok.duration_ms > 0,
-            "consistency gate executed cleanly"
+        assert_eq!(
+            trim_and_validate_take(&diff, floor, Some(&ok.pcm)).unwrap_err(),
+            EnrollRejectReason::Inconsistent
         );
     }
 
     #[test]
-    fn localized_presets_and_multi_cluster_persistence() {
+    fn localized_presets_and_qwake_enrollment_persistence() {
         let presets = localized_quack_presets(&["en".into(), "he".into(), "ru".into()]);
         assert_eq!(presets.len(), 3);
         assert_eq!(presets[0].phrase, "Hey Quack");
         assert_eq!(presets[1].phrase, "היי קוואק");
         assert_eq!(presets[2].phrase, "Привет Квак");
 
-        let dir = std::env::temp_dir().join(format!("quack-enroll-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("quack-enroll-qwake-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let t1 = make_take(0.30, 850, 260.0, 880.0);
-        let t2 = make_take(0.28, 860, 270.0, 900.0);
-        let t3 = make_take(0.32, 840, 255.0, 870.0);
-        let t4 = make_take(0.29, 855, 265.0, 890.0);
-        let floor = estimate_ambient_floor_dbfs(&t1[..8000]);
-        let v1 = trim_and_validate_take(&t1, floor, None).unwrap();
-        let v2 = trim_and_validate_take(&t2, floor, Some(&v1.pcm)).unwrap();
-        let v3 = trim_and_validate_take(&t3, floor, Some(&v1.pcm)).unwrap();
-        let v4 = trim_and_validate_take(&t4, floor, Some(&v1.pcm)).unwrap();
+        let dims = 64;
+        let norm = |mut v: Vec<f32>| -> Vec<f32> {
+            let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            for x in &mut v {
+                *x /= n + 1e-8;
+            }
+            v
+        };
+        let neg_rows: Vec<Vec<f32>> = (10..50)
+            .map(|k| {
+                let mut v = vec![0.0f32; dims];
+                v[k] = 1.0;
+                v
+            })
+            .collect();
+        let bank = NegativeEmbeddingBank::from_embeddings(&neg_rows).unwrap();
+        let speaker1: Vec<Vec<f32>> = (0..4)
+            .map(|k| {
+                let mut v = vec![0.0f32; dims];
+                v[0] = 0.70 + 0.02 * k as f32;
+                v[1] = 0.65 - 0.02 * k as f32;
+                v[2] = 0.25;
+                norm(v)
+            })
+            .collect();
 
-        let (rpw, th, pos_med, peak_neg) =
-            build_calibrated_cluster("quack_he", &[&v1.pcm, &v2.pcm, &v3.pcm, &v4.pcm]).unwrap();
-        assert!(peak_neg > 0.05, "peak_neg={peak_neg}");
-        assert!(pos_med > 0.50, "pos_med={pos_med}");
-        assert!(th >= (peak_neg + 0.08).clamp(0.42, 0.68) - 1e-5, "th={th}");
-        assert!(th <= 0.68, "th={th}");
-
-        let meta1 = save_enrolled_wakeword(
-            &dir,
+        let (probe1, pos_med1, neg_ceil1) = compile_probe_from_embeddings(
             "quack_he",
             "היי קוואק",
             Some("he".into()),
-            &rpw,
-            false,
-            1_700_000_000,
+            &speaker1,
+            &[],
+            Some(&bank),
+            None,
         )
         .unwrap();
+        assert!(pos_med1 > probe1.threshold, "pos_med={pos_med1} thr={}", probe1.threshold);
+        assert!(
+            neg_ceil1 + ADAPT_NEG_BANK_MIN_MARGIN - 1e-3 <= probe1.threshold,
+            "neg_ceil={neg_ceil1} thr={}",
+            probe1.threshold
+        );
+
+        let enc_path = dir.join("whisper-wake/tiny-encoder.int8.onnx");
+        let meta1 = save_enrolled_qwake(&dir, &probe1, &enc_path).unwrap();
+        assert_eq!(meta1.engine, WakeEngineKind::WhisperWake);
         assert_eq!(meta1.voice_clusters, 1);
+        assert!(dir.join("quack_he.qwake").is_file());
 
-        // Append second family member voice cluster.
-        let meta2 = save_enrolled_wakeword(
-            &dir,
+        // Fold a second household speaker (+ Voice) onto the existing probe.
+        let speaker2: Vec<Vec<f32>> = (0..4)
+            .map(|k| {
+                let mut v = vec![0.0f32; dims];
+                v[0] = 0.55 + 0.02 * k as f32;
+                v[1] = 0.45;
+                v[3] = 0.68;
+                norm(v)
+            })
+            .collect();
+        let (probe2, _, _) = compile_probe_from_embeddings(
             "quack_he",
             "היי קוואק",
             Some("he".into()),
-            &rpw,
-            true,
-            1_700_000_010,
+            &speaker2,
+            &[],
+            Some(&bank),
+            Some(&probe1),
         )
         .unwrap();
-        assert_eq!(meta2.voice_clusters, 2);
-        assert_eq!(meta2.cluster_paths.len(), 2);
+        assert!(probe2.score_embedding(&speaker1[0]) > probe2.threshold);
+        assert!(probe2.score_embedding(&speaker2[0]) > probe2.threshold);
+        assert!(bank.max_score(&probe2.weights, probe2.bias) < probe2.threshold);
 
-        let inspected = inspect_rustpotter_entry(&meta2.path, true, false).unwrap();
+        let _ = save_enrolled_qwake(&dir, &probe2, &enc_path).unwrap();
+        let inspected = inspect_qwake_entry(
+            &dir.join("quack_he.qwake"),
+            &enc_path,
+            Some(&dir.join("whisper-adapted")),
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(inspected.id, "quack_he");
         assert_eq!(inspected.phrase, "היי קוואק");
         assert_eq!(inspected.language_hint.as_deref(), Some("he"));
-        assert_eq!(inspected.voice_clusters, 2);
+        assert_eq!(inspected.engine, WakeEngineKind::WhisperWake);
 
         assert!(delete_user_wakeword(&dir, "quack_he").unwrap());
-        assert!(!meta2.path.exists());
+        assert!(!dir.join("quack_he.qwake").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn synthetic_kitchen_negative_covers_10s_and_sidecar_is_v3() {
-        assert_eq!(QUACK_WAKE_SIDECAR_VERSION, 3);
+    fn synthetic_kitchen_negative_covers_10s() {
         let neg = synthetic_kitchen_negative_pcm();
         assert!(
             neg.len() >= SAMPLE_RATE as usize * 10,
             "expected >= 10 s synthetic kitchen negative clip, got {} samples",
             neg.len()
         );
-        // Every 2 s acoustic segment must have non-trivial energy (no dead/silent tail).
         let seg_len = SAMPLE_RATE as usize * 2;
         for (idx, seg) in neg.chunks_exact(seg_len).enumerate() {
             let db = frame_rms_dbfs(seg);

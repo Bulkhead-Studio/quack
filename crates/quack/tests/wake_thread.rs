@@ -138,8 +138,8 @@ fn the_stop_word_is_heard_only_when_asked() {
     assert_eq!(wakes, 0);
 }
 
-/// Pluggable multi-slot WakeManager thread: runs concurrent microWakeWord + Rustpotter slots,
-/// emits CoreEvent::QuackWakeDetected with language_hint, and forwards MicMode::Enroll frames
+/// Pluggable multi-slot WakeManager thread: runs concurrent slots, emits
+/// CoreEvent::QuackWakeDetected with language_hint, and forwards MicMode::Enroll frames
 /// non-blockingly without triggering wake detection.
 #[test]
 fn manager_thread_runs_concurrent_slots_and_enroll_mode() {

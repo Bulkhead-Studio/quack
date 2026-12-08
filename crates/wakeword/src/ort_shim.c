@@ -2,12 +2,12 @@
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 //
 // Minimal POSIX `dlopen` shim for ONNX Runtime C API (`OrtGetApiBase()->GetApi(17)`), verified
-// against `onnxruntime_c_api.h` v1.28.2 via `offsetof(OrtApi, ...)`. All 23 function slots used
+// against `onnxruntime_c_api.h` v1.28.2 via `offsetof(OrtApi, ...)`. All 22 function slots used
 // lie in ORT API v1 indices 0..=100 (ABI-frozen across ORT 1.1..1.28.2+).
 
 #define _POSIX_C_SOURCE 200809L
 
-#include "zipa_shim.h"
+#include "ort_shim.h"
 
 #include <dlfcn.h>
 #include <pthread.h>
@@ -48,7 +48,6 @@ enum {
   SLOT_GET_TENSOR_ELEMENT_TYPE = 60,
   SLOT_GET_DIMENSIONS_COUNT = 61,
   SLOT_GET_DIMENSIONS = 62,
-  SLOT_GET_TENSOR_SHAPE_ELEMENT_COUNT = 64,
   SLOT_GET_TENSOR_TYPE_AND_SHAPE = 65,
   SLOT_CREATE_CPU_MEMORY_INFO = 69,
   SLOT_RELEASE_ENV = 92,
@@ -66,7 +65,6 @@ enum {
   QUACK_ORT_ARENA_ALLOCATOR = 1,
   QUACK_ORT_MEM_TYPE_DEFAULT = 0,
   QUACK_ONNX_TENSOR_FLOAT = 1,
-  QUACK_ONNX_TENSOR_INT64 = 7,
 };
 
 typedef const char* (*FnGetErrorMessage)(const OrtStatus*);
@@ -85,7 +83,6 @@ typedef OrtStatus* (*FnGetTensorMutableData)(OrtValue*, void**);
 typedef OrtStatus* (*FnGetTensorElementType)(const OrtTensorTypeAndShapeInfo*, int*);
 typedef OrtStatus* (*FnGetDimensionsCount)(const OrtTensorTypeAndShapeInfo*, size_t*);
 typedef OrtStatus* (*FnGetDimensions)(const OrtTensorTypeAndShapeInfo*, int64_t*, size_t);
-typedef OrtStatus* (*FnGetTensorShapeElementCount)(const OrtTensorTypeAndShapeInfo*, size_t*);
 typedef OrtStatus* (*FnGetTensorTypeAndShape)(const OrtValue*, OrtTensorTypeAndShapeInfo**);
 typedef OrtStatus* (*FnCreateCpuMemoryInfo)(int, int, OrtMemoryInfo**);
 typedef void (*FnReleaseEnv)(OrtEnv*);
@@ -110,7 +107,6 @@ typedef struct OrtVtable {
   FnGetTensorElementType GetTensorElementType;
   FnGetDimensionsCount GetDimensionsCount;
   FnGetDimensions GetDimensions;
-  FnGetTensorShapeElementCount GetTensorShapeElementCount;
   FnGetTensorTypeAndShape GetTensorTypeAndShape;
   FnCreateCpuMemoryInfo CreateCpuMemoryInfo;
   FnReleaseEnv ReleaseEnv;
@@ -164,7 +160,6 @@ static int populate_vtable(const void* raw_api, OrtVtable* dst) {
   LOAD_SLOT(GetTensorElementType, SLOT_GET_TENSOR_ELEMENT_TYPE);
   LOAD_SLOT(GetDimensionsCount, SLOT_GET_DIMENSIONS_COUNT);
   LOAD_SLOT(GetDimensions, SLOT_GET_DIMENSIONS);
-  LOAD_SLOT(GetTensorShapeElementCount, SLOT_GET_TENSOR_SHAPE_ELEMENT_COUNT);
   LOAD_SLOT(GetTensorTypeAndShape, SLOT_GET_TENSOR_TYPE_AND_SHAPE);
   LOAD_SLOT(CreateCpuMemoryInfo, SLOT_CREATE_CPU_MEMORY_INFO);
   LOAD_SLOT(ReleaseEnv, SLOT_RELEASE_ENV);
@@ -263,14 +258,15 @@ static int load_ort_locked(const char* explicit_lib) {
   return -1;
 }
 
-struct ZipaSession {
+struct QuackOrtSession {
   OrtSession* session;
   OrtMemoryInfo* mem_info;
 };
 
-const char* zipa_last_error(void) { return g_err; }
+const char* ort_last_error(void) { return g_err; }
 
-ZipaSession* zipa_session_new(const char* model_path, const char* ort_lib_path, int intra_threads) {
+QuackOrtSession* ort_session_new(const char* model_path, const char* ort_lib_path,
+                                 int intra_threads) {
   g_err[0] = '\0';
   if (model_path == NULL || model_path[0] == '\0') {
     set_err("empty model_path");
@@ -313,178 +309,19 @@ ZipaSession* zipa_session_new(const char* model_path, const char* ort_lib_path, 
     return NULL;
   }
 
-  ZipaSession* z = (ZipaSession*)calloc(1, sizeof(ZipaSession));
-  if (z == NULL) {
+  QuackOrtSession* s = (QuackOrtSession*)calloc(1, sizeof(QuackOrtSession));
+  if (s == NULL) {
     g_api.ReleaseMemoryInfo(mem_info);
     g_api.ReleaseSession(session);
     set_err("out of memory");
     return NULL;
   }
-  z->session = session;
-  z->mem_info = mem_info;
-  return z;
+  s->session = session;
+  s->mem_info = mem_info;
+  return s;
 }
 
-int zipa_session_run(ZipaSession* sess, const float* feats, int64_t num_frames,
-                     float* out_log_probs, size_t out_capacity, size_t* out_frames,
-                     size_t* out_vocab) {
-  g_err[0] = '\0';
-  if (sess == NULL || feats == NULL || num_frames <= 0 || out_log_probs == NULL ||
-      out_frames == NULL || out_vocab == NULL) {
-    set_err("invalid arguments to zipa_session_run");
-    return -1;
-  }
-
-  // Checked byte-size arithmetic for input tensor `[1, num_frames, 80]`.
-  size_t nf = (size_t)num_frames;
-  if (nf > SIZE_MAX / (80 * sizeof(float))) {
-    set_err("num_frames overflow (%lld)", (long long)num_frames);
-    return -1;
-  }
-  size_t x_bytes = nf * 80 * sizeof(float);
-
-  int64_t x_shape[3] = {1, num_frames, 80};
-  int64_t x_lens_data[1] = {num_frames};
-  int64_t x_lens_shape[1] = {1};
-
-  OrtValue* x_val = NULL;
-  OrtValue* xl_val = NULL;
-  OrtValue* outputs[2] = {NULL, NULL};
-  OrtTensorTypeAndShapeInfo* shape_info = NULL;
-  OrtTensorTypeAndShapeInfo* len_shape_info = NULL;
-  int rc = -1;
-
-  if (check_status(&g_api,
-                   g_api.CreateTensorWithData(sess->mem_info, (void*)feats, x_bytes, x_shape, 3,
-                                              QUACK_ONNX_TENSOR_FLOAT, &x_val),
-                   "CreateTensor(x)") != 0) {
-    goto cleanup;
-  }
-  if (check_status(&g_api,
-                   g_api.CreateTensorWithData(sess->mem_info, x_lens_data, sizeof(x_lens_data),
-                                              x_lens_shape, 1, QUACK_ONNX_TENSOR_INT64, &xl_val),
-                   "CreateTensor(x_lens)") != 0) {
-    goto cleanup;
-  }
-
-  const char* in_names[2] = {"x", "x_lens"};
-  const OrtValue* in_vals[2] = {x_val, xl_val};
-  const char* out_names[2] = {"log_probs", "log_probs_len"};
-
-  if (check_status(&g_api, g_api.Run(sess->session, NULL, in_names, in_vals, 2, out_names, 2,
-                                     outputs),
-                   "Run") != 0) {
-    goto cleanup;
-  }
-
-  // Validate `outputs[0]` (`log_probs`): float32, rank 3, `[1, T, V]`.
-  if (outputs[0] == NULL) {
-    set_err("ORT returned NULL log_probs tensor");
-    goto cleanup;
-  }
-  if (check_status(&g_api, g_api.GetTensorTypeAndShape(outputs[0], &shape_info),
-                   "GetTensorTypeAndShape(log_probs)") != 0) {
-    goto cleanup;
-  }
-  int lp_elem_type = 0;
-  if (check_status(&g_api, g_api.GetTensorElementType(shape_info, &lp_elem_type),
-                   "GetTensorElementType(log_probs)") != 0) {
-    goto cleanup;
-  }
-  if (lp_elem_type != QUACK_ONNX_TENSOR_FLOAT) {
-    set_err("unexpected log_probs element type %d (expected float32=%d)", lp_elem_type,
-            QUACK_ONNX_TENSOR_FLOAT);
-    goto cleanup;
-  }
-  size_t ndims = 0;
-  if (check_status(&g_api, g_api.GetDimensionsCount(shape_info, &ndims), "GetDimensionsCount") !=
-          0 ||
-      ndims != 3) {
-    set_err("unexpected log_probs rank %zu (expected 3)", ndims);
-    goto cleanup;
-  }
-  int64_t dims[3] = {0, 0, 0};
-  if (check_status(&g_api, g_api.GetDimensions(shape_info, dims, 3), "GetDimensions") != 0) {
-    goto cleanup;
-  }
-  if (dims[0] != 1 || dims[1] <= 0 || dims[2] <= 0) {
-    set_err("invalid log_probs dims [%lld, %lld, %lld]", (long long)dims[0], (long long)dims[1],
-            (long long)dims[2]);
-    goto cleanup;
-  }
-
-  // Validate `outputs[1]` (`log_probs_len`): int64 scalar/1-element tensor in `0..=dims[1]`.
-  int64_t valid_frames = dims[1];
-  if (outputs[1] != NULL) {
-    if (check_status(&g_api, g_api.GetTensorTypeAndShape(outputs[1], &len_shape_info),
-                     "GetTensorTypeAndShape(log_probs_len)") != 0) {
-      goto cleanup;
-    }
-    int len_elem_type = 0;
-    size_t len_count = 0;
-    if (check_status(&g_api, g_api.GetTensorElementType(len_shape_info, &len_elem_type),
-                     "GetTensorElementType(log_probs_len)") != 0 ||
-        check_status(&g_api, g_api.GetTensorShapeElementCount(len_shape_info, &len_count),
-                     "GetTensorShapeElementCount(log_probs_len)") != 0) {
-      goto cleanup;
-    }
-    if (len_elem_type != QUACK_ONNX_TENSOR_INT64 || len_count != 1) {
-      set_err("unexpected log_probs_len type=%d count=%zu (expected int64[1])", len_elem_type,
-              len_count);
-      goto cleanup;
-    }
-    void* len_ptr = NULL;
-    if (check_status(&g_api, g_api.GetTensorMutableData(outputs[1], &len_ptr),
-                     "GetTensorMutableData(log_probs_len)") != 0 ||
-        len_ptr == NULL) {
-      goto cleanup;
-    }
-    int64_t reported = *(const int64_t*)len_ptr;
-    if (reported < 0 || reported > dims[1]) {
-      set_err("log_probs_len %lld out of range [0, %lld]", (long long)reported,
-              (long long)dims[1]);
-      goto cleanup;
-    }
-    valid_frames = reported;
-  }
-
-  // Checked multiply for output copy length.
-  size_t vf = (size_t)valid_frames;
-  size_t vv = (size_t)dims[2];
-  if (vv > 0 && vf > SIZE_MAX / vv) {
-    set_err("output element count overflow (%zu * %zu)", vf, vv);
-    goto cleanup;
-  }
-  size_t total = vf * vv;
-  if (total > out_capacity) {
-    set_err("output buffer too small (%zu < %zu)", out_capacity, total);
-    goto cleanup;
-  }
-
-  if (total > 0) {
-    void* lp_ptr = NULL;
-    if (check_status(&g_api, g_api.GetTensorMutableData(outputs[0], &lp_ptr),
-                     "GetTensorMutableData(log_probs)") != 0 ||
-        lp_ptr == NULL) {
-      goto cleanup;
-    }
-    memcpy(out_log_probs, lp_ptr, total * sizeof(float));
-  }
-  *out_frames = vf;
-  *out_vocab = vv;
-  rc = 0;
-
-cleanup:
-  if (len_shape_info != NULL) g_api.ReleaseTensorTypeAndShapeInfo(len_shape_info);
-  if (shape_info != NULL) g_api.ReleaseTensorTypeAndShapeInfo(shape_info);
-  if (outputs[0] != NULL) g_api.ReleaseValue(outputs[0]);
-  if (outputs[1] != NULL) g_api.ReleaseValue(outputs[1]);
-  if (xl_val != NULL) g_api.ReleaseValue(xl_val);
-  if (x_val != NULL) g_api.ReleaseValue(x_val);
-  return rc;
-}
-
-int whisper_enc_session_run(ZipaSession* sess, const float* mel, int64_t num_frames,
+int whisper_enc_session_run(QuackOrtSession* sess, const float* mel, int64_t num_frames,
                             float* out_hidden, size_t out_capacity, size_t* out_frames,
                             size_t* out_dims) {
   g_err[0] = '\0';
@@ -614,7 +451,7 @@ cleanup:
   return rc;
 }
 
-void zipa_session_free(ZipaSession* sess) {
+void ort_session_free(QuackOrtSession* sess) {
   if (sess == NULL) return;
   if (sess->mem_info != NULL) g_api.ReleaseMemoryInfo(sess->mem_info);
   if (sess->session != NULL) g_api.ReleaseSession(sess->session);

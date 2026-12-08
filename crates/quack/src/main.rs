@@ -470,13 +470,13 @@ fn go<S: Screen>(
         active_ids.join(", "),
         sensitivity.as_str()
     );
-    // Multi-engine stop-word manager (shared MwwFrontend + optional Rustpotter .rpw drop-ins).
+    // Offline microWakeWord v2 stop-word manager (shared MwwFrontend for `stop` / `basta`).
     let stop_manager = quack::build_quack_stop_manager(cfg);
     let stop_word_enabled = stop_manager.is_some();
     let (enroll_tx, enroll_rx) = mpsc::sync_channel::<audio::CaptureFrame>(32);
     let refractory = Duration::from_secs_f32(cfg.wake_word.refractory_seconds.max(0.0));
     // Subscribe to capture frames immediately before spawning the draining wake thread so
-    // model initialization (e.g. ZIPA ONNX session creation) never overflows the 16-frame queue.
+    // model initialization (e.g. WhisperWake ONNX session creation) never overflows the 16-frame queue.
     let frames = audio.subscribe_wake(16);
     let wake = match wake_thread::spawn_manager_wake(
         frames,
