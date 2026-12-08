@@ -557,6 +557,7 @@ public actor DemoQuackAPIClient: QuackAPIClientProtocol {
     public func fetchRecentEvents(baseURL: URL, bearerToken: String) async throws -> EventBusSnapshot { events }
     public func fetchPhotoThumb(baseURL: URL, bearerToken: String, albumSlug: String, filename: String) async throws -> Data { Data() }
     public func fetchSyncedManifest(baseURL: URL, bearerToken: String, albumSlug: String) async throws -> SyncedAssetsManifest { SyncedAssetsManifest(albumId: "companion_\(albumSlug)", slug: albumSlug, assets: []) }
+    public func updatePhotoFocalPoints(baseURL: URL, bearerToken: String, albumSlug: String, updates: [PhotoFocalUpdateItem]) async throws -> PhotoFocalBackfillResponse { PhotoFocalBackfillResponse(ok: true, albumId: "companion_\(albumSlug)", updated: updates.count, unchanged: 0, skipped: 0) }
     public func saveAIProviderKey(baseURL: URL, bearerToken: String, provider: String, apiKey: String) async throws -> AIAuthStatusSnapshot {
         let key = hostKey(baseURL)
         var state = statesByHost[key] ?? DemoFlockData.makeState(for: DemoFlockData.kitchenUnitId)

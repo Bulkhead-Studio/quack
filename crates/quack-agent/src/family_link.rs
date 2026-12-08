@@ -41,6 +41,7 @@ use crate::home_ha::StoredHaAuth;
 use crate::policy::sanitize_text;
 use crate::screensaver::{
     DEFAULT_MAX_LONG_EDGE, LocalPhotoMeta, ScreensaverService, process_and_strip_photo,
+    sanitize_focal_coord, sanitize_focal_source,
 };
 use crate::state::{FocusMode, SoundPackEntry, SoundPackTomlManifest};
 use crate::voice::ensure_rustls_crypto_provider;
@@ -797,6 +798,12 @@ struct FeedSharedPhoto {
     location_label: Option<String>,
     #[serde(default)]
     people: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    focal_x: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    focal_y: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    focal_source: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2237,6 +2244,17 @@ impl FamilyLinkService {
                     photos_downloaded += 1;
                 }
 
+                let (focal_x, focal_y, focal_source) = match (
+                    item.focal_x.and_then(sanitize_focal_coord),
+                    item.focal_y.and_then(sanitize_focal_coord),
+                ) {
+                    (Some(fx), Some(fy)) => (
+                        Some(fx),
+                        Some(fy),
+                        sanitize_focal_source(item.focal_source.as_deref()),
+                    ),
+                    _ => (None, None, None),
+                };
                 let meta = LocalPhotoMeta {
                     location: None,
                     location_label: item
@@ -2258,6 +2276,9 @@ impl FamilyLinkService {
                         .map(|p| sanitize_text(p.trim(), 48))
                         .filter(|p| !p.is_empty())
                         .collect(),
+                    focal_x,
+                    focal_y,
+                    focal_source,
                 };
                 if let Ok(meta_bytes) = serde_json::to_vec_pretty(&meta) {
                     let _ = write_file_atomic_durable(&peer_photos_dir.join(&meta_name), &meta_bytes, 0o600);
@@ -3368,6 +3389,13 @@ fn collect_shared_feed_photos(photos_root: &Path, shared_albums: &[String]) -> V
                     (None, None) => None,
                 }
             });
+            let focal_x = meta.as_ref().and_then(|m| m.focal_x).and_then(sanitize_focal_coord);
+            let focal_y = meta.as_ref().and_then(|m| m.focal_y).and_then(sanitize_focal_coord);
+            let focal_source = if focal_x.is_some() && focal_y.is_some() {
+                sanitize_focal_source(meta.as_ref().and_then(|m| m.focal_source.as_deref()))
+            } else {
+                None
+            };
             out.push(FeedSharedPhoto {
                 album_slug: clean_slug.clone(),
                 sha256: asset.sha256,
@@ -3388,6 +3416,9 @@ fn collect_shared_feed_photos(photos_root: &Path, shared_albums: &[String]) -> V
                             .collect()
                     })
                     .unwrap_or_default(),
+                focal_x,
+                focal_y,
+                focal_source,
             });
         }
     }

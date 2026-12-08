@@ -1626,11 +1626,41 @@ public struct PhotoManifestEntry: Codable, Hashable, Sendable {
     public let filename: String
     public let sha256: String
     public let uploadedAt: UInt64
+    public let focalX: Double?
+    public let focalY: Double?
+    public let focalSource: String?
 
     enum CodingKeys: String, CodingKey {
         case filename, sha256
         case assetId = "asset_id"
         case uploadedAt = "uploaded_at"
+        case focalX = "focal_x"
+        case focalY = "focal_y"
+        case focalSource = "focal_source"
+    }
+
+    public init(
+        assetId: String,
+        filename: String,
+        sha256: String,
+        uploadedAt: UInt64,
+        focalX: Double? = nil,
+        focalY: Double? = nil,
+        focalSource: String? = nil
+    ) {
+        self.assetId = assetId
+        self.filename = filename
+        self.sha256 = sha256
+        self.uploadedAt = uploadedAt
+        self.focalX = focalX
+        self.focalY = focalY
+        self.focalSource = focalSource
+    }
+
+    /// True once this already-synced asset has authoritative on-device Vision or manual focal metadata.
+    public var hasAuthoritativeFocal: Bool {
+        guard let focalSource else { return false }
+        return PhotoFocalSource(rawValue: focalSource)?.isClientAuthoritative ?? false
     }
 }
 

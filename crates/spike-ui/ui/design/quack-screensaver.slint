@@ -29,6 +29,10 @@ export struct ScreensaverSlideSlot {
     caption: string,
     album-label: string,
     memory-badge: string,
+    focal-x: float,
+    focal-y: float,
+    focal-x-secondary: float,
+    focal-y-secondary: float,
     start-scale: float,
     end-scale: float,
     start-x: float,
@@ -37,7 +41,105 @@ export struct ScreensaverSlideSlot {
     end-y: float,
 }
 
-// Single slide slot renderer: full-bleed 12%-oversized 1.01->1.08 Ken Burns OR 12px-guttered Diptych.
+// Hardware-accelerated focal-point source-clip cover crop with bounded sub-pixel Ken Burns motion.
+// Mirrors QuackPhotoCard's source-clip math while anchoring zoom on `(vis-fx, vis-fy)` and doubly
+// clamping pan drift so neither empty borders nor off-screen subject drift can occur.
+component ScreensaverFocalImage inherits Rectangle {
+    in property <image> source;
+    in property <float> focal-x: 0.5;
+    in property <float> focal-y: 0.35;
+    in property <float> scale: 1.0;
+    in property <length> desired-drift-x: 0px;
+    in property <length> desired-drift-y: 0px;
+    in property <float> image-opacity: 1.0;
+    in property <bool> still: false;
+
+    private property <int> src-w: root.source.width;
+    private property <int> src-h: root.source.height;
+    private property <bool> has-image: root.src-w > 0 && root.src-h > 0;
+    private property <float> eff-fx: (root.focal-x <= 0.0 && root.focal-y <= 0.0)
+        ? 0.5
+        : clamp(root.focal-x, 0.0, 1.0);
+    private property <float> eff-fy: (root.focal-x <= 0.0 && root.focal-y <= 0.0)
+        ? (root.src-h > root.src-w ? 0.30 : 0.38)
+        : clamp(root.focal-y, 0.0, 1.0);
+    private property <float> view-aspect: max(0.05, (root.width / 1px) / max(1.0, root.height / 1px));
+    private property <float> img-aspect: root.has-image
+        ? ((root.src-w * 1.0) / max(1.0, root.src-h * 1.0))
+        : root.view-aspect;
+    private property <bool> crop-horizontal: root.img-aspect > root.view-aspect;
+    private property <int> clip-w: !root.has-image ? 1
+        : root.crop-horizontal ? clamp(round(root.src-h * root.view-aspect), 1, root.src-w) : root.src-w;
+    private property <int> clip-h: !root.has-image ? 1
+        : root.crop-horizontal ? root.src-h : clamp(round(root.src-w / root.view-aspect), 1, root.src-h);
+    private property <int> clip-x: (!root.has-image || !root.crop-horizontal) ? 0
+        : clamp(
+            round(root.src-w * root.eff-fx - root.clip-w / 2.0),
+            0,
+            max(0, root.src-w - root.clip-w)
+        );
+    private property <int> clip-y: (!root.has-image || root.crop-horizontal) ? 0
+        : clamp(
+            round(root.src-h * root.eff-fy - root.clip-h / 2.0),
+            0,
+            max(0, root.src-h - root.clip-h)
+        );
+
+    private property <float> vis-fx: root.has-image
+        ? clamp((root.src-w * root.eff-fx - root.clip-x) / max(1.0, root.clip-w * 1.0), 0.0, 1.0)
+        : 0.5;
+    private property <float> vis-fy: root.has-image
+        ? clamp((root.src-h * root.eff-fy - root.clip-y) / max(1.0, root.clip-h * 1.0), 0.0, 1.0)
+        : 0.35;
+
+    private property <float> eff-scale: root.still ? 1.0 : clamp(root.scale, 1.0, 1.12);
+    private property <length> img-w: root.width * root.eff-scale;
+    private property <length> img-h: root.height * root.eff-scale;
+    private property <length> slack-x: (root.img-w - root.width) / 2.0;
+    private property <length> slack-y: (root.img-h - root.height) / 2.0;
+    private property <length> anchor-dx: -(root.vis-fx - 0.5) * root.width * (root.eff-scale - 1.0);
+    private property <length> anchor-dy: -(root.vis-fy - 0.5) * root.height * (root.eff-scale - 1.0);
+    private property <float> safe-min-x: min(root.vis-fx, 0.16);
+    private property <float> safe-max-x: max(root.vis-fx, 0.84);
+    private property <float> safe-min-y: min(root.vis-fy, 0.14);
+    private property <float> safe-max-y: max(root.vis-fy, 0.82);
+    private property <length> min-delta-x: min(0px, max(-root.slack-x - root.anchor-dx, (root.safe-min-x - root.vis-fx) * root.width));
+    private property <length> max-delta-x: max(0px, min(root.slack-x - root.anchor-dx, (root.safe-max-x - root.vis-fx) * root.width));
+    private property <length> min-delta-y: min(0px, max(-root.slack-y - root.anchor-dy, (root.safe-min-y - root.vis-fy) * root.height));
+    private property <length> max-delta-y: max(0px, min(root.slack-y - root.anchor-dy, (root.safe-max-y - root.vis-fy) * root.height));
+    private property <length> final-dx: root.still
+        ? 0px
+        : clamp(
+            root.anchor-dx + clamp(root.desired-drift-x, root.min-delta-x, root.max-delta-x),
+            -root.slack-x,
+            root.slack-x
+        );
+    private property <length> final-dy: root.still
+        ? 0px
+        : clamp(
+            root.anchor-dy + clamp(root.desired-drift-y, root.min-delta-y, root.max-delta-y),
+            -root.slack-y,
+            root.slack-y
+        );
+
+    clip: true;
+
+    if root.has-image: Image {
+        width: root.img-w;
+        height: root.img-h;
+        x: (parent.width - self.width) / 2.0 + root.final-dx;
+        y: (parent.height - self.height) / 2.0 + root.final-dy;
+        source: root.source;
+        source-clip-x: root.clip-x;
+        source-clip-y: root.clip-y;
+        source-clip-width: root.clip-w;
+        source-clip-height: root.clip-h;
+        image-fit: fill;
+        opacity: root.image-opacity;
+    }
+}
+
+// Single slide slot renderer: focal-cropped Single OR 12px-guttered Smart Diptych with bounded Ken Burns.
 component ScreensaverSlotView inherits Rectangle {
     in property <ScreensaverSlideSlot> slot;
     in property <float> motion-t: 0.0;
@@ -45,27 +147,31 @@ component ScreensaverSlotView inherits Rectangle {
     in property <float> open-progress: 0.0;
     in property <bool> portrait: false;
     in property <bool> night: false;
+    in property <bool> still: false;
     in property <string> style: "memories";
     in property <length> top-inset: 0px;
 
     property <bool> is-diptych: root.slot.diptych && root.slot.image-secondary.width > 0;
     property <bool> is-night: root.night || Theme.is-night;
-    property <float> s0: root.slot.start-scale > 0.1 ? root.slot.start-scale : 1.01;
+    property <bool> is-still: root.still || self.is-night;
+    property <float> s0: root.slot.start-scale > 0.1
+        ? (root.style == "classic" ? min(root.slot.start-scale, 1.04) : root.slot.start-scale)
+        : 1.01;
     property <float> s1: root.slot.end-scale > 0.1
         ? (root.style == "classic" ? min(root.slot.end-scale, 1.04) : root.slot.end-scale)
         : (root.style == "classic" ? 1.03 : 1.08);
-    property <float> cur-scale: clamp(self.s0 + (self.s1 - self.s0) * root.motion-t, 1.0, 1.16);
+    property <float> cur-scale: self.is-still ? 1.0 : clamp(self.s0 + (self.s1 - self.s0) * root.motion-t, 1.0, 1.12);
     property <float> max-pan: max(
         max(abs(root.slot.start-x), abs(root.slot.end-x)),
         max(abs(root.slot.start-y), abs(root.slot.end-y))
     );
     property <length> pan-unit: self.max-pan <= 1.05 ? 24px : 1px;
-    property <length> pan-x: root.style == "classic"
+    property <length> pan-x: (self.is-still || root.style == "classic")
         ? 0px
-        : clamp((root.slot.start-x + (root.slot.end-x - root.slot.start-x) * root.motion-t) * self.pan-unit, -36px, 36px);
-    property <length> pan-y: root.style == "classic"
+        : clamp((root.slot.start-x + (root.slot.end-x - root.slot.start-x) * root.motion-t) * self.pan-unit, -28px, 28px);
+    property <length> pan-y: (self.is-still || root.style == "classic")
         ? 0px
-        : clamp((root.slot.start-y + (root.slot.end-y - root.slot.start-y) * root.motion-t) * self.pan-unit, -36px, 36px);
+        : clamp((root.slot.start-y + (root.slot.end-y - root.slot.start-y) * root.motion-t) * self.pan-unit, -28px, 28px);
     property <float> leaf-opacity: clamp(root.open-progress * root.slot-opacity, 0.0, 1.0);
     // Night mode gently dims photo luminance to 0.42 over pure #000000 backdrop.
     property <float> photo-opacity: self.leaf-opacity * (self.is-night ? 0.42 : 1.0);
@@ -74,57 +180,52 @@ component ScreensaverSlotView inherits Rectangle {
     height: 100%;
     clip: true;
 
-    // Single full-bleed photo with 12% oversize so ±28px Ken Burns pan never reveals edges.
-    if !root.is-diptych && root.slot.image.width > 0: Image {
-        property <length> full-h: parent.height + root.top-inset;
-        width: parent.width * 1.12;
-        height: self.full-h * 1.12;
-        x: (parent.width - self.width) / 2 + root.pan-x;
-        y: (self.full-h - self.height) / 2 + root.pan-y;
-        transform-scale: root.cur-scale;
+    // Single full-bleed photo with exact focal-point crop and bounded Ken Burns.
+    if !root.is-diptych && root.slot.image.width > 0: ScreensaverFocalImage {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height + root.top-inset;
         source: root.slot.image;
-        image-fit: cover;
-        opacity: root.photo-opacity;
+        focal-x: root.slot.focal-x;
+        focal-y: root.slot.focal-y;
+        scale: root.cur-scale;
+        desired-drift-x: root.pan-x;
+        desired-drift-y: root.pan-y;
+        image-opacity: root.photo-opacity;
+        still: root.is-still;
     }
 
-    // Smart Diptych Pane A (forward 1.01 -> 1.08 Ken Burns).
-    if root.is-diptych && root.slot.image.width > 0: Rectangle {
+    // Smart Diptych Pane A (focal-cropped, forward 1.01 -> 1.08 Ken Burns).
+    if root.is-diptych && root.slot.image.width > 0: ScreensaverFocalImage {
         x: 0px;
         y: 0px;
         width: root.portrait ? parent.width : (parent.width - 12px) / 2;
         height: root.portrait ? (parent.height - 12px) / 2 : parent.height;
-        clip: true;
-
-        Image {
-            width: parent.width * 1.10;
-            height: parent.height * 1.10;
-            x: (parent.width - self.width) / 2 - 8px * root.motion-t;
-            y: (parent.height - self.height) / 2;
-            transform-scale: 1.01 + 0.07 * root.motion-t;
-            source: root.slot.image;
-            image-fit: cover;
-            opacity: root.photo-opacity;
-        }
+        source: root.slot.image;
+        focal-x: root.slot.focal-x;
+        focal-y: root.slot.focal-y;
+        scale: root.style == "classic" ? (1.01 + 0.03 * root.motion-t) : (1.01 + 0.07 * root.motion-t);
+        desired-drift-x: root.style == "classic" ? 0px : (-10px * root.motion-t);
+        desired-drift-y: 0px;
+        image-opacity: root.photo-opacity;
+        still: root.is-still;
     }
 
-    // Smart Diptych Pane B (counter-motion 1.08 -> 1.01 Ken Burns).
-    if root.is-diptych && root.slot.image.width > 0: Rectangle {
+    // Smart Diptych Pane B (focal-cropped, counter-motion 1.08 -> 1.01 Ken Burns).
+    if root.is-diptych && root.slot.image.width > 0: ScreensaverFocalImage {
         x: root.portrait ? 0px : (parent.width - 12px) / 2 + 12px;
         y: root.portrait ? (parent.height - 12px) / 2 + 12px : 0px;
         width: root.portrait ? parent.width : (parent.width - 12px) / 2;
         height: root.portrait ? (parent.height - 12px) / 2 : parent.height;
-        clip: true;
-
-        Image {
-            width: parent.width * 1.10;
-            height: parent.height * 1.10;
-            x: (parent.width - self.width) / 2 + 8px * (1.0 - root.motion-t);
-            y: (parent.height - self.height) / 2;
-            transform-scale: 1.08 - 0.07 * root.motion-t;
-            source: root.slot.image-secondary;
-            image-fit: cover;
-            opacity: root.photo-opacity;
-        }
+        source: root.slot.image-secondary;
+        focal-x: root.slot.focal-x-secondary;
+        focal-y: root.slot.focal-y-secondary;
+        scale: root.style == "classic" ? (1.04 - 0.03 * root.motion-t) : (1.08 - 0.07 * root.motion-t);
+        desired-drift-x: root.style == "classic" ? 0px : (10px * (1.0 - root.motion-t));
+        desired-drift-y: 0px;
+        image-opacity: root.photo-opacity;
+        still: root.is-still;
     }
 }
 
@@ -317,6 +418,7 @@ export component QuackScreensaverOverlay inherits Rectangle {
             open-progress: root.open-progress;
             portrait: root.portrait;
             night: root.is-night;
+            still: root.is-still;
             style: root.style;
             top-inset: root.top-inset;
         }
@@ -329,6 +431,7 @@ export component QuackScreensaverOverlay inherits Rectangle {
             open-progress: root.open-progress;
             portrait: root.portrait;
             night: root.is-night;
+            still: root.is-still;
             style: root.style;
             top-inset: root.top-inset;
         }

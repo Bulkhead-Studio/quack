@@ -845,4 +845,77 @@ struct APIClientTests {
         #expect(afterPinned.items.count == 1)
         #expect(afterPinned.totalBytes < beforePinned.totalBytes)
     }
+
+    @Test("Synced manifest decodes focal metadata and updatePhotoFocalPoints posts idempotent backfill batch")
+    func photoFocalSyncAndBackfillRESTContract() async throws {
+        let testTok = "tok-photos-focal"
+        MockURLProtocol.setHandler { req in
+            #expect(req.value(forHTTPHeaderField: "Authorization") == "Bearer \(testTok)")
+            #expect(req.value(forHTTPHeaderField: "X-Quack-Client") == "ios-native")
+            switch req.url?.path {
+            case "/api/photos/synced":
+                let body = Data(#"""
+                {
+                  "album_id": "companion_favorites",
+                  "slug": "favorites",
+                  "assets": [
+                    {
+                      "asset_id": "a-1",
+                      "filename": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.jpg",
+                      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                      "uploaded_at": 1733680000,
+                      "focal_x": 0.22,
+                      "focal_y": 0.16,
+                      "focal_source": "vision_face"
+                    },
+                    {
+                      "asset_id": "a-2",
+                      "filename": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.jpg",
+                      "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                      "uploaded_at": 1733680001
+                    }
+                  ]
+                }
+                """#.utf8)
+                return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!, body)
+            case "/api/photos/focal":
+                #expect(req.httpMethod == "POST")
+                let body = Data(#"""
+                {
+                  "ok": true,
+                  "album_id": "companion_favorites",
+                  "updated": 1,
+                  "unchanged": 0,
+                  "skipped": 0
+                }
+                """#.utf8)
+                return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!, body)
+            default:
+                return (HTTPURLResponse(url: req.url!, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: nil)!, Data())
+            }
+        }
+        defer { MockURLProtocol.setHandler(nil) }
+
+        let client = makeClient()
+        let manifest = try await client.fetchSyncedManifest(baseURL: baseURL, bearerToken: testTok, albumSlug: "favorites")
+        #expect(manifest.assets.count == 2)
+        #expect(manifest.assets[0].hasAuthoritativeFocal == true)
+        #expect(manifest.assets[0].focalSource == "vision_face")
+        #expect(manifest.assets[1].hasAuthoritativeFocal == false)
+
+        let resp = try await client.updatePhotoFocalPoints(
+            baseURL: baseURL,
+            bearerToken: testTok,
+            albumSlug: "favorites",
+            updates: [
+                PhotoFocalUpdateItem(
+                    assetId: "a-2",
+                    focal: PhotoFocalPoint(x: 0.78, y: 0.21, source: .visionFace, faceCount: 1)
+                )
+            ]
+        )
+        #expect(resp.ok == true)
+        #expect(resp.updated == 1)
+        #expect(resp.skipped == 0)
+    }
 }

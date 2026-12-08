@@ -396,6 +396,7 @@ public actor PhotoKitSyncBridge {
                     takenAt: prepared.takenAt,
                     city: place.city,
                     country: place.country,
+                    focal: prepared.focal,
                     albumSlug: slug,
                     albumLabel: effectiveLabel,
                     baseURL: baseURL,
@@ -471,7 +472,7 @@ public actor PhotoKitSyncBridge {
 
         let localById = Dictionary(uniqueKeysWithValues: localAssets.map { ($0.localIdentifier, $0) })
 
-        let remoteAssetIds = try await fetchSyncedAssetIds(
+        let remoteAssets = try await fetchSyncedAssets(
             albumSlug: album.slug,
             baseURL: baseURL,
             bearerToken: bearerToken
@@ -479,7 +480,7 @@ public actor PhotoKitSyncBridge {
 
         let plan = PhotoDeltaPlan.compute(
             localAssetIds: localAssets.map(\.localIdentifier),
-            remoteAssetIds: remoteAssetIds,
+            remoteAssets: remoteAssets,
             allowDeletions: allowDeletions
         )
 
@@ -502,16 +503,17 @@ public actor PhotoKitSyncBridge {
                     guard let asset = localById[assetId] else { continue }
                     group.addTask {
                         do {
-                            async let jpegTask = self.loadDownscaledJPEG(forAssetId: asset.localIdentifier)
+                            async let photoTask = self.loadDownscaledPhoto(forAssetId: asset.localIdentifier)
                             async let placeTask = self.resolveCoarsePlace(latitude: asset.latitude, longitude: asset.longitude)
-                            let jpegData = try await jpegTask
+                            let prepared = try await photoTask
                             let place = await placeTask
                             try await self.uploadJPEG(
-                                jpegData,
+                                prepared.jpegData,
                                 assetId: asset.localIdentifier,
                                 takenAt: asset.creationDate,
                                 city: place.city,
                                 country: place.country,
+                                focal: prepared.focal,
                                 albumSlug: album.slug,
                                 albumLabel: album.label,
                                 baseURL: baseURL,
@@ -562,6 +564,84 @@ public actor PhotoKitSyncBridge {
                     )
                 )
                 enqueueNext()
+            }
+        }
+
+        // Metadata-only Apple Vision focal backfill for already-synced photos (zero raw JPEG re-upload).
+        if !plan.assetIdsToBackfillFocal.isEmpty {
+            let backfillIds = plan.assetIdsToBackfillFocal
+            let batchSize = 40
+            var pendingUpdates: [PhotoFocalUpdateItem] = []
+            pendingUpdates.reserveCapacity(batchSize)
+            var nextBackfillIdx = 0
+            var endpointSupported = true
+
+            try await withThrowingTaskGroup(of: PhotoFocalUpdateItem?.self) { group in
+                func enqueueNextBackfill() {
+                    guard endpointSupported else { return }
+                    while nextBackfillIdx < backfillIds.count {
+                        let assetId = backfillIds[nextBackfillIdx]
+                        nextBackfillIdx += 1
+                        group.addTask {
+                            guard let focal = await self.analyzeFocalForBackfill(assetId: assetId) else {
+                                return nil
+                            }
+                            return PhotoFocalUpdateItem(assetId: assetId, focal: focal)
+                        }
+                        break
+                    }
+                }
+
+                for _ in 0..<min(maxConcurrentUploads, backfillIds.count) {
+                    enqueueNextBackfill()
+                }
+
+                while let item = try await group.next() {
+                    if Task.isCancelled {
+                        group.cancelAll()
+                        throw CancellationError()
+                    }
+                    processed += 1
+                    if let item {
+                        pendingUpdates.append(item)
+                        if pendingUpdates.count >= batchSize {
+                            let batch = pendingUpdates
+                            pendingUpdates.removeAll(keepingCapacity: true)
+                            endpointSupported = try await self.sendFocalBackfillBatch(
+                                batch,
+                                albumSlug: album.slug,
+                                baseURL: baseURL,
+                                bearerToken: bearerToken
+                            )
+                            if !endpointSupported {
+                                group.cancelAll()
+                                break
+                            }
+                        }
+                    }
+                    progressHandler(
+                        SyncProgress(
+                            albumSlug: album.slug,
+                            albumLabel: album.label,
+                            phase: "framing",
+                            current: processed,
+                            total: totalWork,
+                            uploaded: uploadedCount,
+                            deleted: deletedCount,
+                            failed: failedCount,
+                            message: "Framing \(album.label) (\(processed)/\(max(totalWork, 1)))…"
+                        )
+                    )
+                    enqueueNextBackfill()
+                }
+            }
+            if endpointSupported && !pendingUpdates.isEmpty {
+                _ = try await sendFocalBackfillBatch(
+                    pendingUpdates,
+                    albumSlug: album.slug,
+                    baseURL: baseURL,
+                    bearerToken: bearerToken
+                )
             }
         }
 
@@ -626,18 +706,45 @@ public actor PhotoKitSyncBridge {
 
     // MARK: - HTTP Sync API
 
-    private func fetchSyncedAssetIds(
+    private func sendFocalBackfillBatch(
+        _ batch: [PhotoFocalUpdateItem],
         albumSlug: String,
         baseURL: URL,
         bearerToken: String
-    ) async throws -> Set<String> {
+    ) async throws -> Bool {
+        guard !batch.isEmpty else { return true }
+        do {
+            _ = try await QuackAPIClient.shared.updatePhotoFocalPoints(
+                baseURL: baseURL,
+                bearerToken: bearerToken,
+                albumSlug: albumSlug,
+                updates: batch
+            )
+            return true
+        } catch QuackAPIError.unauthorized {
+            throw PhotoSyncError.unauthorized
+        } catch QuackAPIError.httpError(let statusCode, _) where statusCode == 404 {
+            // Older display firmware without `/api/photos/focal`: degrade gracefully.
+            return false
+        } catch {
+            // Best-effort backfill; never fail an otherwise healthy album sync.
+            Self.logger.warning("Focal backfill batch failed: \(error.localizedDescription, privacy: .public)")
+            return true
+        }
+    }
+
+    private func fetchSyncedAssets(
+        albumSlug: String,
+        baseURL: URL,
+        bearerToken: String
+    ) async throws -> [PhotoManifestEntry] {
         do {
             let manifest = try await QuackAPIClient.shared.fetchSyncedManifest(
                 baseURL: baseURL,
                 bearerToken: bearerToken,
                 albumSlug: albumSlug
             )
-            return Set(manifest.assets.map(\.assetId))
+            return manifest.assets
         } catch QuackAPIError.unauthorized {
             throw PhotoSyncError.unauthorized
         }
@@ -649,6 +756,7 @@ public actor PhotoKitSyncBridge {
         takenAt: Date?,
         city: String?,
         country: String?,
+        focal: PhotoFocalPoint?,
         albumSlug: String,
         albumLabel: String,
         baseURL: URL,
@@ -683,6 +791,11 @@ public actor PhotoKitSyncBridge {
             if !safeCountry.isEmpty {
                 request.setValue(safeCountry, forHTTPHeaderField: "X-Quack-Country")
             }
+        }
+        if let focal {
+            request.setValue(focal.headerX, forHTTPHeaderField: "X-Quack-Focal-X")
+            request.setValue(focal.headerY, forHTTPHeaderField: "X-Quack-Focal-Y")
+            request.setValue(focal.source.rawValue, forHTTPHeaderField: "X-Quack-Focal-Source")
         }
 
         let (data, response) = try await session.data(for: request)
@@ -818,7 +931,12 @@ public actor PhotoKitSyncBridge {
         return .accessible(assets: list, allowDeletions: authStatus == .authorized)
     }
 
-    private func loadDownscaledJPEG(forAssetId assetId: String) async throws -> Data {
+    private struct DownscaledPhoto: Sendable {
+        let jpegData: Data
+        let focal: PhotoFocalPoint
+    }
+
+    private func loadDownscaledPhoto(forAssetId assetId: String) async throws -> DownscaledPhoto {
         guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [assetId], options: nil).firstObject else {
             throw PhotoSyncError.invalidResponse
         }
@@ -847,16 +965,65 @@ public actor PhotoKitSyncBridge {
             }
         }
 
-        guard let source = CGImageSourceCreateWithData(imageData as CFData, nil),
-              let jpeg = Self.downscaleImageSourceToJPEG(source) else {
-            throw PhotoSyncError.invalidResponse
+        return try await Task.detached(priority: .utility) {
+            guard let source = CGImageSourceCreateWithData(imageData as CFData, nil),
+                  let analyzed = PhotoFocalDetector.downscaleAndAnalyze(
+                    source,
+                    maxLongEdgePixels: Self.maxLongEdgePixels,
+                    jpegQuality: Self.jpegQuality
+                  ) else {
+                throw PhotoSyncError.invalidResponse
+            }
+            return DownscaledPhoto(jpegData: analyzed.jpegData, focal: analyzed.focal)
+        }.value
+    }
+
+    /// Lightweight 640 px thumbnail fetch + on-device Vision analysis for metadata-only focal
+    /// backfills of already-synced photos (avoids fetching/re-uploading full JPEGs).
+    private func analyzeFocalForBackfill(assetId: String) async -> PhotoFocalPoint? {
+        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [assetId], options: nil).firstObject else {
+            return nil
         }
-        return jpeg
+        let opts = PHImageRequestOptions()
+        opts.isNetworkAccessAllowed = true
+        opts.deliveryMode = .highQualityFormat
+        opts.resizeMode = .fast
+        opts.isSynchronous = false
+
+        let thumb: UIImage? = await withCheckedContinuation { continuation in
+            let once = OnceFlag()
+            PHImageManager.default().requestImage(
+                for: asset,
+                targetSize: CGSize(width: 640, height: 640),
+                contentMode: .aspectFit,
+                options: opts
+            ) { img, info in
+                let isDegraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
+                if isDegraded { return }
+                if once.tryTrigger() {
+                    continuation.resume(returning: img)
+                }
+            }
+        }
+
+        if let thumb, let cgImage = thumb.cgImage {
+            let orientation = PhotoFocalDetector.cgImageOrientation(from: thumb.imageOrientation)
+            return await Task.detached(priority: .utility) {
+                PhotoFocalDetector.detect(cgImage: cgImage, orientation: orientation)
+            }.value
+        }
+
+        // Fallback if PhotoKit returned a CIImage-backed UIImage without cgImage.
+        guard let fallback = try? await loadDownscaledPhoto(forAssetId: assetId) else {
+            return nil
+        }
+        return fallback.focal
     }
 
     private struct PreparedPickerUpload: Sendable {
         let assetId: String
         let jpegData: Data
+        let focal: PhotoFocalPoint
         let takenAt: Date?
         let latitude: Double?
         let longitude: Double?
@@ -878,7 +1045,7 @@ public actor PhotoKitSyncBridge {
         let provider = result.itemProvider
         let typeIdentifier = UTType.image.identifier
 
-        let downscaled: (data: Data, exifDate: Date?, lat: Double?, lon: Double?) = try await withCheckedThrowingContinuation { continuation in
+        let downscaled: (data: Data, focal: PhotoFocalPoint, exifDate: Date?, lat: Double?, lon: Double?) = try await withCheckedThrowingContinuation { continuation in
             let once = OnceFlag()
             _ = provider.loadFileRepresentation(forTypeIdentifier: typeIdentifier) { url, error in
                 if let error {
@@ -887,13 +1054,19 @@ public actor PhotoKitSyncBridge {
                 }
                 guard let url,
                       let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-                      let jpeg = Self.downscaleImageSourceToJPEG(source) else {
+                      let analyzed = PhotoFocalDetector.downscaleAndAnalyze(
+                        source,
+                        maxLongEdgePixels: Self.maxLongEdgePixels,
+                        jpegQuality: Self.jpegQuality
+                      ) else {
                     if once.tryTrigger() { continuation.resume(throwing: PhotoSyncError.invalidResponse) }
                     return
                 }
                 let exifDate = Self.extractExifDate(from: source)
                 let gps = Self.extractExifGPS(from: source)
-                if once.tryTrigger() { continuation.resume(returning: (jpeg, exifDate, gps?.lat, gps?.lon)) }
+                if once.tryTrigger() {
+                    continuation.resume(returning: (analyzed.jpegData, analyzed.focal, exifDate, gps?.lat, gps?.lon))
+                }
             }
         }
 
@@ -903,42 +1076,11 @@ public actor PhotoKitSyncBridge {
         return PreparedPickerUpload(
             assetId: stableId,
             jpegData: downscaled.data,
+            focal: downscaled.focal,
             takenAt: takenAt,
             latitude: assetMetadata?.latitude ?? downscaled.lat,
             longitude: assetMetadata?.longitude ?? downscaled.lon
         )
-    }
-
-    private nonisolated static func downscaleImageSourceToJPEG(_ source: CGImageSource) -> Data? {
-        let thumbnailOptions: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxLongEdgePixels,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceShouldCacheImmediately: true
-        ]
-        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary) else {
-            return nil
-        }
-
-        let output = NSMutableData()
-        guard let destination = CGImageDestinationCreateWithData(
-            output as CFMutableData,
-            UTType.jpeg.identifier as CFString,
-            1,
-            nil
-        ) else {
-            return nil
-        }
-
-        // Write only pixels + JPEG quality so EXIF/GPS tags are stripped completely on iPhone.
-        let destinationOptions: [CFString: Any] = [
-            kCGImageDestinationLossyCompressionQuality: jpegQuality
-        ]
-        CGImageDestinationAddImage(destination, cgImage, destinationOptions as CFDictionary)
-        guard CGImageDestinationFinalize(destination) else {
-            return nil
-        }
-        return output as Data
     }
 
     private nonisolated static func extractExifDate(from source: CGImageSource) -> Date? {

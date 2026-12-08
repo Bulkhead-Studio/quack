@@ -269,6 +269,12 @@ public protocol QuackAPIClientProtocol: Sendable {
     func fetchRecentEvents(baseURL: URL, bearerToken: String) async throws -> EventBusSnapshot
     func fetchPhotoThumb(baseURL: URL, bearerToken: String, albumSlug: String, filename: String) async throws -> Data
     func fetchSyncedManifest(baseURL: URL, bearerToken: String, albumSlug: String) async throws -> SyncedAssetsManifest
+    func updatePhotoFocalPoints(
+        baseURL: URL,
+        bearerToken: String,
+        albumSlug: String,
+        updates: [PhotoFocalUpdateItem]
+    ) async throws -> PhotoFocalBackfillResponse
     func saveAIProviderKey(baseURL: URL, bearerToken: String, provider: String, apiKey: String) async throws -> AIAuthStatusSnapshot
     func disconnectAIProvider(baseURL: URL, bearerToken: String, provider: String) async throws -> AIAuthStatusSnapshot
     func startOAuth(baseURL: URL, bearerToken: String, provider: String, redirectURI: String) async throws -> OAuthStartResponse
@@ -502,6 +508,25 @@ public actor QuackAPIClient: QuackAPIClientProtocol {
             query: [URLQueryItem(name: "album", value: albumSlug)]
         )
         return try await sendJSON(method: "GET", url: url, bearerToken: bearerToken, body: Optional<EmptyPayload>.none)
+    }
+
+    public func updatePhotoFocalPoints(
+        baseURL: URL,
+        bearerToken: String,
+        albumSlug: String,
+        updates: [PhotoFocalUpdateItem]
+    ) async throws -> PhotoFocalBackfillResponse {
+        struct Payload: Encodable {
+            let album: String
+            let updates: [PhotoFocalUpdateItem]
+        }
+        let url = try endpoint(baseURL, path: "api/photos/focal")
+        return try await sendJSON(
+            method: "POST",
+            url: url,
+            bearerToken: bearerToken,
+            body: Payload(album: albumSlug, updates: updates)
+        )
     }
 
     // MARK: - AI Auth & OAuth

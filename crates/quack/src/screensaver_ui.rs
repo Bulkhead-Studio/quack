@@ -37,8 +37,21 @@ pub struct SlideKey {
     layout: String,
     primary_guid: String,
     primary_preset: usize,
+    primary_focal_q: (u16, u16),
     secondary_guid: Option<String>,
     secondary_preset: Option<usize>,
+    secondary_focal_q: Option<(u16, u16)>,
+}
+
+fn quantize_focal(x: f32, y: f32) -> (u16, u16) {
+    let q = |v: f32| {
+        if v.is_finite() {
+            (v.clamp(0.0, 1.0) * 1000.0).round() as u16
+        } else {
+            500
+        }
+    };
+    (q(x), q(y))
 }
 
 impl SlideKey {
@@ -47,8 +60,13 @@ impl SlideKey {
             layout: pres.layout.clone(),
             primary_guid: pres.primary.guid.clone(),
             primary_preset: pres.primary.motion.preset_index,
+            primary_focal_q: quantize_focal(pres.primary.focal_x, pres.primary.focal_y),
             secondary_guid: pres.secondary.as_ref().map(|s| s.guid.clone()),
             secondary_preset: pres.secondary.as_ref().map(|s| s.motion.preset_index),
+            secondary_focal_q: pres
+                .secondary
+                .as_ref()
+                .map(|s| quantize_focal(s.focal_x, s.focal_y)),
         }
     }
 }
@@ -233,6 +251,13 @@ impl ScreensaverUiState {
             1 - self.active_slot
         };
         let layout = decoded.presentation.layout.clone();
+        let primary_focal_source = decoded.presentation.primary.focal_source.clone();
+        let secondary_focal_source = decoded
+            .presentation
+            .secondary
+            .as_ref()
+            .map(|s| s.focal_source.clone())
+            .unwrap_or_else(|| "none".to_string());
         let slot_view =
             slide_slot_from_decoded(decoded.presentation, decoded.primary, decoded.secondary);
         screen.set_screensaver_slot(target_slot, &slot_view);
@@ -259,11 +284,15 @@ impl ScreensaverUiState {
             cache_hit = cache_hit,
             layout = layout.as_str(),
             slot = self.active_slot,
-            slide_gen = self.slide_gen;
-            "screensaver slide published (manual={}, cache_hit={}, layout={})",
+            slide_gen = self.slide_gen,
+            primary_focal_source = primary_focal_source.as_str(),
+            secondary_focal_source = secondary_focal_source.as_str();
+            "screensaver slide published (manual={}, cache_hit={}, layout={}, focal={}/{})",
             decoded.manual,
             cache_hit,
-            layout
+            layout,
+            primary_focal_source,
+            secondary_focal_source
         );
     }
 
@@ -1163,6 +1192,14 @@ pub fn format_screensaver_summary(
     format!("{} albums · {}s · {mix_label}", active.len(), slide_seconds)
 }
 
+fn clamp_focal(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        fallback
+    }
+}
+
 fn slide_slot_from_decoded(
     pres: SlidePresentation,
     primary: Option<SharedPixelBuffer<Rgba8Pixel>>,
@@ -1176,6 +1213,25 @@ fn slide_slot_from_decoded(
         &pres.primary.album_label,
     );
     let diptych = pres.layout == "diptych" && secondary.is_some();
+    let focal_x = clamp_focal(pres.primary.focal_x, 0.5);
+    let focal_y = clamp_focal(
+        pres.primary.focal_y,
+        if pres.primary.height > pres.primary.width {
+            0.30
+        } else {
+            0.38
+        },
+    );
+    let (focal_x_secondary, focal_y_secondary) = match pres.secondary.as_ref().filter(|_| diptych) {
+        Some(sec) => (
+            clamp_focal(sec.focal_x, 0.5),
+            clamp_focal(
+                sec.focal_y,
+                if sec.height > sec.width { 0.30 } else { 0.38 },
+            ),
+        ),
+        None => (0.5, 0.35),
+    };
     ScreensaverSlideSlotView {
         image: primary.map(Image::from_rgba8).unwrap_or_default(),
         image_secondary: secondary.map(Image::from_rgba8).unwrap_or_default(),
@@ -1189,6 +1245,10 @@ fn slide_slot_from_decoded(
         },
         album_label: subtitle,
         memory_badge: pres.primary.memory_badge,
+        focal_x,
+        focal_y,
+        focal_x_secondary,
+        focal_y_secondary,
         start_scale: m.start_scale,
         end_scale: m.end_scale,
         start_x: map_pan(m.start_x),
@@ -1381,6 +1441,7 @@ mod tests {
             height: 800,
             focal_x: 0.5,
             focal_y: 0.5,
+            focal_source: "default".into(),
             asset_path: PathBuf::new(),
             motion: KenBurnsMotion {
                 start_scale: 1.01,
@@ -1547,6 +1608,63 @@ mod tests {
         assert!(
             saver.decoded_cache.is_empty(),
             "deactivate must release decoded slide LRU buffers"
+        );
+    }
+
+    #[test]
+    fn slide_slot_forwards_clamped_primary_and_secondary_focal_points_and_invalidates_key() {
+        use quack_agent::screensaver::{KenBurnsMotion, SlidePhoto};
+        use std::path::PathBuf;
+
+        let mk_photo = |guid: &str, fx: f32, fy: f32, w: u32, h: u32| SlidePhoto {
+            album_id: "companion_family".into(),
+            album_label: "Family".into(),
+            guid: guid.into(),
+            caption: String::new(),
+            taken_at_epoch: 0,
+            width: w,
+            height: h,
+            focal_x: fx,
+            focal_y: fy,
+            focal_source: "vision_face".into(),
+            asset_path: PathBuf::new(),
+            motion: KenBurnsMotion {
+                start_scale: 1.01,
+                end_scale: 1.08,
+                start_x: 0.5,
+                end_x: 0.5,
+                start_y: 0.5,
+                end_y: 0.5,
+                preset_index: 0,
+            },
+            memory_badge: String::new(),
+            location_label: String::new(),
+            people: Vec::new(),
+        };
+
+        let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(4, 4);
+        buf.make_mut_slice()
+            .fill(Rgba8Pixel { r: 20, g: 30, b: 40, a: 255 });
+
+        let pres_a = SlidePresentation {
+            layout: "diptych".into(),
+            primary: mk_photo("p1", 0.14, 0.18, 900, 1200),
+            secondary: Some(mk_photo("p2", 1.4, f32::NAN, 900, 1200)),
+        };
+        let key_a = SlideKey::from_presentation(&pres_a);
+        let slot = slide_slot_from_decoded(pres_a.clone(), Some(buf.clone()), Some(buf));
+        assert!(slot.diptych);
+        assert!((slot.focal_x - 0.14).abs() < 1e-4);
+        assert!((slot.focal_y - 0.18).abs() < 1e-4);
+        assert!((slot.focal_x_secondary - 1.0).abs() < 1e-4, "out-of-range focal_x must clamp to 1.0");
+        assert!((slot.focal_y_secondary - 0.30).abs() < 1e-4, "NaN portrait focal_y must fall back to 0.30");
+
+        let mut pres_b = pres_a;
+        pres_b.primary.focal_y = 0.82;
+        assert_ne!(
+            key_a,
+            SlideKey::from_presentation(&pres_b),
+            "SlideKey must invalidate cached slide when focal coordinates update"
         );
     }
 }

@@ -1019,6 +1019,65 @@ pub fn validate_image_dimensions(bytes: &[u8]) -> Result<(u32, u32), Screensaver
     Ok((width, height))
 }
 
+pub const FOCAL_SOURCE_VISION_FACE: &str = "vision_face";
+pub const FOCAL_SOURCE_VISION_ATTENTION: &str = "vision_attention";
+pub const FOCAL_SOURCE_VISION_DEFAULT: &str = "vision_default";
+pub const FOCAL_SOURCE_MANUAL: &str = "manual";
+pub const FOCAL_SOURCE_SALIENCY: &str = "saliency";
+pub const FOCAL_SOURCE_DEFAULT: &str = "default";
+
+/// Clamp a finite normalized focal coordinate into `[0.0, 1.0]`; rejects `NaN` and infinities.
+pub fn sanitize_focal_coord(raw: f32) -> Option<f32> {
+    raw.is_finite().then(|| raw.clamp(0.0, 1.0))
+}
+
+/// Parse and clamp a normalized focal coordinate HTTP header (`X-Quack-Focal-X` / `X-Quack-Focal-Y`).
+pub fn parse_focal_header(raw: &str) -> Option<f32> {
+    raw.trim().parse::<f32>().ok().and_then(sanitize_focal_coord)
+}
+
+/// Allowlist canonical zero-PII focal-point provenance labels.
+pub fn sanitize_focal_source(raw: Option<&str>) -> Option<String> {
+    let token = raw?.trim().to_ascii_lowercase();
+    match token.as_str() {
+        FOCAL_SOURCE_VISION_FACE
+        | FOCAL_SOURCE_VISION_ATTENTION
+        | FOCAL_SOURCE_VISION_DEFAULT
+        | FOCAL_SOURCE_MANUAL
+        | FOCAL_SOURCE_SALIENCY
+        | FOCAL_SOURCE_DEFAULT => Some(token),
+        _ => None,
+    }
+}
+
+/// Returns `true` for client-derived (Apple Vision) or explicit manual focal points that take
+/// precedence over Rust luminance/edge saliency fallback.
+pub fn is_client_authoritative_focal_source(source: &str) -> bool {
+    matches!(
+        source,
+        FOCAL_SOURCE_VISION_FACE
+            | FOCAL_SOURCE_VISION_ATTENTION
+            | FOCAL_SOURCE_VISION_DEFAULT
+            | FOCAL_SOURCE_MANUAL
+    )
+}
+
+fn default_focal_y_for_dimensions(width: u32, height: u32) -> f32 {
+    if height > width { 0.30 } else { 0.38 }
+}
+
+fn default_focal_source() -> String {
+    FOCAL_SOURCE_DEFAULT.to_string()
+}
+
+fn resolve_asset_focal(asset: &PhotoAsset) -> Option<(f32, f32, String)> {
+    let fx = asset.focal_x.and_then(sanitize_focal_coord)?;
+    let fy = asset.focal_y.and_then(sanitize_focal_coord)?;
+    let src = sanitize_focal_source(asset.focal_source.as_deref())
+        .unwrap_or_else(|| FOCAL_SOURCE_MANUAL.to_string());
+    Some((fx, fy, src))
+}
+
 #[derive(Debug, Clone)]
 pub struct ProcessedPhoto {
     pub jpeg_bytes: Vec<u8>,
@@ -1080,21 +1139,44 @@ pub fn process_and_strip_photo(
 }
 
 fn compute_focal_saliency(img: &DynamicImage) -> (f32, f32) {
+    let is_portrait = img.height() > img.width();
+    let default_fy = default_focal_y_for_dimensions(img.width(), img.height());
+    let y_anchor = if is_portrait { 0.34_f64 } else { 0.40_f64 };
+
     let thumb = img.resize_exact(64, 64, FilterType::Triangle).to_rgb8();
     let luma = |x: u32, y: u32| -> f32 {
         let p = thumb.get_pixel(x, y).0;
         0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2])
     };
+    let chroma_at = |x: u32, y: u32| -> f64 {
+        let p = thumb.get_pixel(x, y).0;
+        f64::from(p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2]))
+    };
 
+    const INTERIOR_CELLS: f64 = 62.0 * 62.0;
+    let mut chroma_sum = 0.0_f64;
+    for y in 1..63_u32 {
+        for x in 1..63_u32 {
+            chroma_sum += chroma_at(x, y);
+        }
+    }
+    let mean_chroma = chroma_sum / INTERIOR_CELLS;
+
+    let mut edge_sum = 0.0_f64;
+    let mut chroma_contrast_sum = 0.0_f64;
     let mut weight_sum = 0.0_f64;
     let mut wx_sum = 0.0_f64;
     let mut wy_sum = 0.0_f64;
 
     for y in 1..63_u32 {
+        let ny = f64::from(y) / 63.0;
+        // Favor upper-third headroom (y ~ 0.34 portrait, 0.40 landscape) so faces/heads stay framed.
+        let y_bias = 1.0 + 0.28 * (-((ny - y_anchor).powi(2)) / 0.12).exp();
         for x in 1..63_u32 {
             let gx = (luma(x + 1, y) - luma(x - 1, y)).abs();
             let gy = (luma(x, y + 1) - luma(x, y - 1)).abs();
             let edge = f64::from(gx + gy);
+            edge_sum += edge;
 
             let p = thumb.get_pixel(x, y).0;
             let r = p[0];
@@ -1102,6 +1184,8 @@ fn compute_focal_saliency(img: &DynamicImage) -> (f32, f32) {
             let b = p[2];
             let max_c = r.max(g).max(b);
             let min_c = r.min(g).min(b);
+            let chroma_contrast = (f64::from(max_c - min_c) - mean_chroma).max(0.0) * 0.45;
+            chroma_contrast_sum += chroma_contrast;
             let skin_bonus = if r > 95
                 && g > 40
                 && b > 20
@@ -1110,19 +1194,18 @@ fn compute_focal_saliency(img: &DynamicImage) -> (f32, f32) {
                 && (r - g) > 15
                 && (max_c - min_c) > 15
             {
-                28.0_f64
+                if ny <= 0.72 { 32.0_f64 } else { 14.0_f64 }
             } else {
                 0.0_f64
             };
 
             let nx = f64::from(x) / 63.0;
-            let ny = f64::from(y) / 63.0;
-            let dx = (nx - 0.5).abs() * 2.0;
-            let dy = (ny - 0.5).abs() * 2.0;
-            let center_bias = (1.15 - 0.35 * (dx * dx + dy * dy)).max(0.4);
+            // Mild additive center prior preserves strong off-center subjects near left/right edges.
+            let x_bias = 1.0 + 0.14 * (-((nx - 0.50).powi(2)) / 0.20).exp();
 
-            let w = (edge + skin_bonus) * center_bias;
-            if w > 1.0 {
+            let signal = edge + chroma_contrast + skin_bonus;
+            let w = signal * x_bias * y_bias;
+            if w > 1.5 {
                 weight_sum += w;
                 wx_sum += w * nx;
                 wy_sum += w * ny;
@@ -1130,11 +1213,13 @@ fn compute_focal_saliency(img: &DynamicImage) -> (f32, f32) {
         }
     }
 
-    if weight_sum <= 1e-3 {
-        return (0.5, 0.5);
+    let mean_edge = edge_sum / INTERIOR_CELLS;
+    let mean_chroma_contrast = chroma_contrast_sum / INTERIOR_CELLS;
+    if weight_sum <= 1e-3 || (mean_edge < 2.5 && mean_chroma_contrast < 2.0) {
+        return (0.5, default_fy);
     }
-    let fx = (wx_sum / weight_sum).clamp(0.1, 0.9) as f32;
-    let fy = (wy_sum / weight_sum).clamp(0.1, 0.9) as f32;
+    let fx = (wx_sum / weight_sum).clamp(0.08, 0.92) as f32;
+    let fy = (wy_sum / weight_sum).clamp(0.08, 0.92) as f32;
     (fx, fy)
 }
 
@@ -1145,7 +1230,7 @@ fn now_epoch() -> i64 {
         .unwrap_or(0)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PhotoAsset {
     pub guid: String,
     pub checksum: String,
@@ -1164,6 +1249,12 @@ pub struct PhotoAsset {
     pub plugin_url: Option<String>,
     #[serde(default)]
     pub people: Vec<String>,
+    #[serde(default)]
+    pub focal_x: Option<f32>,
+    #[serde(default)]
+    pub focal_y: Option<f32>,
+    #[serde(default)]
+    pub focal_source: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1697,6 +1788,9 @@ impl PhotoProvider for IcloudSharedAlbumProvider {
                 local_path: None,
                 plugin_url: None,
                 people: Vec::new(),
+                focal_x: None,
+                focal_y: None,
+                focal_source: None,
             });
         }
 
@@ -2423,6 +2517,9 @@ impl PhotoProvider for GooglePhotosSharedAlbumProvider {
                 local_path: None,
                 plugin_url: Some(format!("{}=w1600-h1600", entry.base_url)),
                 people: Vec::new(),
+                focal_x: None,
+                focal_y: None,
+                focal_source: None,
             });
         }
 
@@ -2478,6 +2575,12 @@ pub(crate) struct LocalPhotoMeta {
     pub(crate) caption: Option<String>,
     #[serde(default)]
     pub(crate) people: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) focal_x: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) focal_y: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) focal_source: Option<String>,
 }
 
 fn resolve_meta_location(
@@ -2730,6 +2833,16 @@ impl LocalFolderPhotoProvider {
             let people = json_meta
                 .map(|m| sanitize_people_list(&m.people))
                 .unwrap_or_default();
+            let (focal_x, focal_y, focal_source) = match json_meta.and_then(|m| {
+                let fx = m.focal_x.and_then(sanitize_focal_coord)?;
+                let fy = m.focal_y.and_then(sanitize_focal_coord)?;
+                let src = sanitize_focal_source(m.focal_source.as_deref())
+                    .unwrap_or_else(|| FOCAL_SOURCE_MANUAL.to_string());
+                Some((fx, fy, src))
+            }) {
+                Some((fx, fy, src)) => (Some(fx), Some(fy), Some(src)),
+                None => (None, None, None),
+            };
             let guid_input = format!("{}:{}:{}", self.id, name, meta.len());
             let guid = format!("local-{}", &sha256_hex(guid_input.as_bytes())[..24]);
             let csum_input = format!("{}:{}:{}", name, meta.len(), mtime);
@@ -2747,6 +2860,9 @@ impl LocalFolderPhotoProvider {
                 local_path: Some(file_path),
                 plugin_url: None,
                 people,
+                focal_x,
+                focal_y,
+                focal_source,
             });
         }
 
@@ -2834,6 +2950,12 @@ struct PluginPhotoEntry {
     country: Option<String>,
     #[serde(default)]
     people: Vec<String>,
+    #[serde(default)]
+    focal_x: Option<f32>,
+    #[serde(default)]
+    focal_y: Option<f32>,
+    #[serde(default)]
+    focal_source: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3005,6 +3127,20 @@ impl PhotoProvider for HttpPluginPhotoProvider {
                     p.city.as_deref(),
                     p.country.as_deref(),
                 );
+                let (focal_x, focal_y, focal_source) = match (
+                    p.focal_x.and_then(sanitize_focal_coord),
+                    p.focal_y.and_then(sanitize_focal_coord),
+                ) {
+                    (Some(fx), Some(fy)) => (
+                        Some(fx),
+                        Some(fy),
+                        Some(
+                            sanitize_focal_source(p.focal_source.as_deref())
+                                .unwrap_or_else(|| FOCAL_SOURCE_MANUAL.to_string()),
+                        ),
+                    ),
+                    _ => (None, None, None),
+                };
                 PhotoAsset {
                     guid: p.guid,
                     checksum,
@@ -3018,6 +3154,9 @@ impl PhotoProvider for HttpPluginPhotoProvider {
                     local_path: None,
                     plugin_url: Some(p.url),
                     people: sanitize_people_list(&p.people),
+                    focal_x,
+                    focal_y,
+                    focal_source,
                 }
             })
             .collect();
@@ -3468,6 +3607,8 @@ pub struct SlidePhoto {
     pub height: u32,
     pub focal_x: f32,
     pub focal_y: f32,
+    #[serde(default = "default_focal_source")]
+    pub focal_source: String,
     pub asset_path: PathBuf,
     pub motion: KenBurnsMotion,
     #[serde(default)]
@@ -3485,6 +3626,17 @@ pub struct SlidePresentation {
     pub secondary: Option<SlidePhoto>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FocalCoverageSummary {
+    pub total: usize,
+    pub vision_face: usize,
+    pub vision_attention: usize,
+    pub vision_default: usize,
+    pub manual: usize,
+    pub saliency: usize,
+    pub default: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct ScheduledPhotoCandidate {
     pub album_id: String,
@@ -3496,6 +3648,7 @@ pub struct ScheduledPhotoCandidate {
     pub height: u32,
     pub focal_x: f32,
     pub focal_y: f32,
+    pub focal_source: String,
     pub asset_path: PathBuf,
     pub years_ago: Option<u32>,
     pub location_label: String,
@@ -4043,6 +4196,7 @@ impl PhotoScheduler {
             height: cand.height,
             focal_x: cand.focal_x,
             focal_y: cand.focal_y,
+            focal_source: cand.focal_source.clone(),
             asset_path: cand.asset_path.clone(),
             motion,
             memory_badge,
@@ -4140,6 +4294,7 @@ impl PhotoScheduler {
         self.history.get(pos - 1).cloned()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update_cached_photo(
         &mut self,
         album_id: &str,
@@ -4149,6 +4304,7 @@ impl PhotoScheduler {
         height: u32,
         focal_x: f32,
         focal_y: f32,
+        focal_source: &str,
     ) {
         for cand in &mut self.pool {
             if cand.album_id == album_id && cand.guid == guid {
@@ -4157,6 +4313,7 @@ impl PhotoScheduler {
                 cand.height = height;
                 cand.focal_x = focal_x;
                 cand.focal_y = focal_y;
+                cand.focal_source = focal_source.to_string();
             }
         }
         for pres in &mut self.history {
@@ -4166,6 +4323,7 @@ impl PhotoScheduler {
                 pres.primary.height = height;
                 pres.primary.focal_x = focal_x;
                 pres.primary.focal_y = focal_y;
+                pres.primary.focal_source = focal_source.to_string();
             }
             if let Some(sec) = &mut pres.secondary
                 && sec.album_id == album_id
@@ -4176,6 +4334,7 @@ impl PhotoScheduler {
                 sec.height = height;
                 sec.focal_x = focal_x;
                 sec.focal_y = focal_y;
+                sec.focal_source = focal_source.to_string();
             }
         }
     }
@@ -4314,6 +4473,7 @@ impl ScreensaverService {
                  height INTEGER NOT NULL,
                  focal_x REAL NOT NULL DEFAULT 0.5,
                  focal_y REAL NOT NULL DEFAULT 0.5,
+                 focal_source TEXT NOT NULL DEFAULT 'default',
                  asset_sha256 TEXT,
                  cached_bytes INTEGER NOT NULL DEFAULT 0,
                  last_shown_epoch INTEGER NOT NULL DEFAULT 0,
@@ -4358,6 +4518,7 @@ impl ScreensaverService {
                 ("local_path", "TEXT"),
                 ("location_label", "TEXT NOT NULL DEFAULT ''"),
                 ("people_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("focal_source", "TEXT NOT NULL DEFAULT 'default'"),
             ] {
                 if !existing_cols.contains(col) {
                     conn.execute(
@@ -4885,9 +5046,9 @@ impl ScreensaverService {
             }
 
             for asset in &manifest.assets {
-                let prev: Option<(String, Option<String>, u64, i64, f32, f32, u32, u32)> = tx
+                let prev: Option<(String, Option<String>, u64, i64, f32, f32, u32, u32, String)> = tx
                     .query_row(
-                        "SELECT checksum, asset_sha256, cached_bytes, last_shown_epoch, focal_x, focal_y, width, height
+                        "SELECT checksum, asset_sha256, cached_bytes, last_shown_epoch, focal_x, focal_y, width, height, focal_source
                          FROM photos WHERE album_id = ?1 AND guid = ?2",
                         params![manifest.album_id, asset.guid],
                         |r| {
@@ -4900,6 +5061,7 @@ impl ScreensaverService {
                                 r.get(5)?,
                                 r.get(6)?,
                                 r.get(7)?,
+                                r.get(8)?,
                             ))
                         },
                     )
@@ -4913,19 +5075,38 @@ impl ScreensaverService {
                 let clean_location = sanitize_coarse_location(&asset.location_label);
                 let people_json = serde_json::to_string(&sanitize_people_list(&asset.people))
                     .unwrap_or_else(|_| "[]".to_string());
+                let sidecar_focal = resolve_asset_focal(asset);
                 if let Some(proc_photo) = processed_map.get(&asset.guid) {
-                    if let Some((_, Some(ref old_sha), _, _, _, _, _, _)) = prev
+                    if let Some((_, Some(ref old_sha), _, _, _, _, _, _, _)) = prev
                         && old_sha != &proc_photo.sha256
                     {
                         stale_shas.push(old_sha.clone());
                     }
                     let last_shown = prev.as_ref().map(|p| p.3).unwrap_or(0);
+                    let (eff_fx, eff_fy, eff_focal_source) = match sidecar_focal {
+                        Some((fx, fy, src)) if is_client_authoritative_focal_source(&src) => {
+                            (fx, fy, src)
+                        }
+                        _ => match prev.as_ref() {
+                            Some((prev_cs, _, _, _, pfx, pfy, _, _, psrc))
+                                if prev_cs == &asset.checksum
+                                    && is_client_authoritative_focal_source(psrc) =>
+                            {
+                                (*pfx, *pfy, psrc.clone())
+                            }
+                            _ => (
+                                proc_photo.focal_x,
+                                proc_photo.focal_y,
+                                FOCAL_SOURCE_SALIENCY.to_string(),
+                            ),
+                        },
+                    };
                     tx.execute(
                         "INSERT INTO photos (
                             album_id, guid, checksum, caption, taken_at_epoch, width, height,
-                            focal_x, focal_y, asset_sha256, cached_bytes, last_shown_epoch, cached_at_epoch,
+                            focal_x, focal_y, focal_source, asset_sha256, cached_bytes, last_shown_epoch, cached_at_epoch,
                             derivative_key, remote_url, local_path, location_label, people_json
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
                          ON CONFLICT(album_id, guid) DO UPDATE SET
                            checksum = excluded.checksum,
                            caption = excluded.caption,
@@ -4934,6 +5115,7 @@ impl ScreensaverService {
                            height = excluded.height,
                            focal_x = excluded.focal_x,
                            focal_y = excluded.focal_y,
+                           focal_source = excluded.focal_source,
                            asset_sha256 = excluded.asset_sha256,
                            cached_bytes = excluded.cached_bytes,
                            cached_at_epoch = excluded.cached_at_epoch,
@@ -4950,8 +5132,9 @@ impl ScreensaverService {
                             asset.taken_at_epoch,
                             proc_photo.width,
                             proc_photo.height,
-                            proc_photo.focal_x,
-                            proc_photo.focal_y,
+                            eff_fx,
+                            eff_fy,
+                            eff_focal_source,
                             proc_photo.sha256,
                             proc_photo.jpeg_bytes.len() as i64,
                             last_shown,
@@ -4964,12 +5147,56 @@ impl ScreensaverService {
                         ],
                     )
                     .map_err(|e| ScreensaverError::Storage(format!("upsert photo asset: {e}")))?;
-                } else {
+                } else if let Some((fx, fy, src)) = sidecar_focal {
+                    let authoritative = i64::from(is_client_authoritative_focal_source(&src));
                     tx.execute(
                         "INSERT INTO photos (
                             album_id, guid, checksum, caption, taken_at_epoch, width, height,
+                            focal_x, focal_y, focal_source,
                             derivative_key, remote_url, local_path, location_label, people_json
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                         ON CONFLICT(album_id, guid) DO UPDATE SET
+                           checksum = excluded.checksum,
+                           caption = excluded.caption,
+                           taken_at_epoch = excluded.taken_at_epoch,
+                           width = CASE WHEN photos.asset_sha256 IS NULL THEN excluded.width ELSE photos.width END,
+                           height = CASE WHEN photos.asset_sha256 IS NULL THEN excluded.height ELSE photos.height END,
+                           focal_x = CASE WHEN ?16 = 1 OR photos.focal_source NOT IN ('vision_face', 'vision_attention', 'vision_default', 'manual') THEN excluded.focal_x ELSE photos.focal_x END,
+                           focal_y = CASE WHEN ?16 = 1 OR photos.focal_source NOT IN ('vision_face', 'vision_attention', 'vision_default', 'manual') THEN excluded.focal_y ELSE photos.focal_y END,
+                           focal_source = CASE WHEN ?16 = 1 OR photos.focal_source NOT IN ('vision_face', 'vision_attention', 'vision_default', 'manual') THEN excluded.focal_source ELSE photos.focal_source END,
+                           derivative_key = excluded.derivative_key,
+                           remote_url = excluded.remote_url,
+                           local_path = excluded.local_path,
+                           location_label = excluded.location_label,
+                           people_json = excluded.people_json",
+                        params![
+                            manifest.album_id,
+                            asset.guid,
+                            asset.checksum,
+                            asset.caption,
+                            asset.taken_at_epoch,
+                            asset.width,
+                            asset.height,
+                            fx,
+                            fy,
+                            src,
+                            asset.derivative_id,
+                            asset.plugin_url,
+                            local_path_str,
+                            clean_location,
+                            people_json,
+                            authoritative,
+                        ],
+                    )
+                    .map_err(|e| ScreensaverError::Storage(format!("upsert photo metadata with focal: {e}")))?;
+                } else {
+                    let default_fy = default_focal_y_for_dimensions(asset.width, asset.height);
+                    tx.execute(
+                        "INSERT INTO photos (
+                            album_id, guid, checksum, caption, taken_at_epoch, width, height,
+                            focal_x, focal_y, focal_source,
+                            derivative_key, remote_url, local_path, location_label, people_json
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0.5, ?8, 'default', ?9, ?10, ?11, ?12, ?13)
                          ON CONFLICT(album_id, guid) DO UPDATE SET
                            checksum = excluded.checksum,
                            caption = excluded.caption,
@@ -4989,6 +5216,7 @@ impl ScreensaverService {
                             asset.taken_at_epoch,
                             asset.width,
                             asset.height,
+                            default_fy,
                             asset.derivative_id,
                             asset.plugin_url,
                             local_path_str,
@@ -5187,7 +5415,7 @@ impl ScreensaverService {
             .prepare(
                 "SELECT p.album_id, a.label, p.guid, p.caption, p.taken_at_epoch,
                         p.width, p.height, p.focal_x, p.focal_y, p.asset_sha256,
-                        p.location_label, p.people_json, p.local_path
+                        p.location_label, p.people_json, p.local_path, p.focal_source
                  FROM photos p
                  JOIN albums a ON a.album_id = p.album_id",
             )
@@ -5208,6 +5436,7 @@ impl ScreensaverService {
                     r.get::<_, String>(10)?,
                     r.get::<_, String>(11)?,
                     r.get::<_, Option<String>>(12)?,
+                    r.get::<_, String>(13)?,
                 ))
             })
             .map_err(|e| ScreensaverError::Storage(format!("map photo candidates: {e}")))?;
@@ -5242,6 +5471,8 @@ impl ScreensaverService {
                         .filter(|p| p.is_file())
                 })
                 .unwrap_or_default();
+            let focal_source = sanitize_focal_source(Some(&row.13))
+                .unwrap_or_else(|| FOCAL_SOURCE_DEFAULT.to_string());
             cands.push(ScheduledPhotoCandidate {
                 album_id: row.0,
                 album_label: row.1,
@@ -5250,8 +5481,10 @@ impl ScreensaverService {
                 taken_at_epoch: row.4,
                 width: row.5,
                 height: row.6,
-                focal_x: row.7,
-                focal_y: row.8,
+                focal_x: sanitize_focal_coord(row.7).unwrap_or(0.5),
+                focal_y: sanitize_focal_coord(row.8)
+                    .unwrap_or_else(|| default_focal_y_for_dimensions(row.5, row.6)),
+                focal_source,
                 asset_path,
                 years_ago: None,
                 location_label: sanitize_coarse_location(&row.10),
@@ -5259,6 +5492,30 @@ impl ScreensaverService {
             });
         }
         Ok((cands, hidden))
+    }
+
+    pub fn focal_coverage_summary(&self) -> FocalCoverageSummary {
+        let mut summary = FocalCoverageSummary::default();
+        let db = self.db.lock().unwrap();
+        let Ok(mut stmt) = db.prepare("SELECT focal_source, COUNT(*) FROM photos GROUP BY focal_source") else {
+            return summary;
+        };
+        let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) else {
+            return summary;
+        };
+        for (src, count) in rows.flatten() {
+            let n = count.max(0) as usize;
+            summary.total = summary.total.saturating_add(n);
+            match src.as_str() {
+                FOCAL_SOURCE_VISION_FACE => summary.vision_face = summary.vision_face.saturating_add(n),
+                FOCAL_SOURCE_VISION_ATTENTION => summary.vision_attention = summary.vision_attention.saturating_add(n),
+                FOCAL_SOURCE_VISION_DEFAULT => summary.vision_default = summary.vision_default.saturating_add(n),
+                FOCAL_SOURCE_MANUAL => summary.manual = summary.manual.saturating_add(n),
+                FOCAL_SOURCE_SALIENCY => summary.saliency = summary.saliency.saturating_add(n),
+                _ => summary.default = summary.default.saturating_add(n),
+            }
+        }
+        summary
     }
 
     pub fn on_this_day_priority(&self) -> bool {
@@ -5285,6 +5542,20 @@ impl ScreensaverService {
     ) -> Result<(), ScreensaverError> {
         *self.on_this_day_priority.lock().unwrap() = on_this_day_priority;
         let (cands, hidden) = self.load_candidates_and_hidden()?;
+        if !cands.is_empty() {
+            let cov = self.focal_coverage_summary();
+            tracing::info!(
+                event = "screensaver_focal_coverage",
+                total = cov.total,
+                vision_face = cov.vision_face,
+                vision_attention = cov.vision_attention,
+                vision_default = cov.vision_default,
+                manual = cov.manual,
+                saliency = cov.saliency,
+                default = cov.default,
+                "screensaver scheduler focal coverage rebuilt"
+            );
+        }
         let mut pb = self.playback.lock().unwrap();
         let selected = pb.selected_albums.clone();
         pb.scheduler.rebuild_with_options(
@@ -6135,6 +6406,7 @@ impl ScreensaverService {
                 pres.primary.height,
                 pres.primary.focal_x,
                 pres.primary.focal_y,
+                &pres.primary.focal_source,
             );
             if let Some(sec) = &pres.secondary {
                 pb.scheduler.update_cached_photo(
@@ -6145,6 +6417,7 @@ impl ScreensaverService {
                     sec.height,
                     sec.focal_x,
                     sec.focal_y,
+                    &sec.focal_source,
                 );
             }
             if pb
@@ -6164,7 +6437,7 @@ impl ScreensaverService {
             return Ok(());
         }
 
-        let (existing_cached, asset, shard_host, old_sha) = {
+        let (existing_cached, asset, shard_host, old_sha, db_focal) = {
             let db = self.db.lock().unwrap();
             let row: (
                 String,
@@ -6179,10 +6452,12 @@ impl ScreensaverService {
                 Option<String>,
                 Option<String>,
                 String,
+                String,
             ) = db
                 .query_row(
                     "SELECT checksum, caption, taken_at_epoch, width, height, focal_x, focal_y,
-                            asset_sha256, derivative_key, remote_url, local_path, location_label
+                            asset_sha256, derivative_key, remote_url, local_path, location_label,
+                            focal_source
                      FROM photos
                      WHERE album_id = ?1 AND guid = ?2",
                     params![photo.album_id, photo.guid],
@@ -6200,6 +6475,7 @@ impl ScreensaverService {
                             r.get(9)?,
                             r.get(10)?,
                             r.get(11)?,
+                            r.get(12)?,
                         ))
                     },
                 )
@@ -6212,10 +6488,16 @@ impl ScreensaverService {
                     ))
                 })?;
 
+            let db_focal_source = sanitize_focal_source(Some(&row.12))
+                .unwrap_or_else(|| FOCAL_SOURCE_DEFAULT.to_string());
+            let db_fx = sanitize_focal_coord(row.5).unwrap_or(0.5);
+            let db_fy = sanitize_focal_coord(row.6)
+                .unwrap_or_else(|| default_focal_y_for_dimensions(row.3, row.4));
+
             let existing_cached = row.7.as_deref().and_then(|sha| {
                 let p = self.assets_dir.join(format!("{sha}.jpg"));
                 if p.is_file() {
-                    Some((p, row.3, row.4, row.5, row.6))
+                    Some((p, row.3, row.4, db_fx, db_fy, db_focal_source.clone()))
                 } else {
                     None
                 }
@@ -6249,16 +6531,26 @@ impl ScreensaverService {
                 local_path: row.10.map(PathBuf::from),
                 plugin_url: row.9,
                 people: photo.people.clone(),
+                focal_x: Some(db_fx),
+                focal_y: Some(db_fy),
+                focal_source: Some(db_focal_source.clone()),
             };
-            (existing_cached, asset, shard_host, row.7)
+            (
+                existing_cached,
+                asset,
+                shard_host,
+                row.7,
+                (db_fx, db_fy, db_focal_source),
+            )
         };
 
-        if let Some((path, width, height, focal_x, focal_y)) = existing_cached {
+        if let Some((path, width, height, focal_x, focal_y, focal_source)) = existing_cached {
             photo.asset_path = path;
             photo.width = width;
             photo.height = height;
             photo.focal_x = focal_x;
             photo.focal_y = focal_y;
+            photo.focal_source = focal_source;
             return Ok(());
         }
 
@@ -6270,6 +6562,28 @@ impl ScreensaverService {
                 photo.width = asset.width;
                 photo.height = asset.height;
             }
+            let (mut eff_fx, mut eff_fy, mut eff_src) = db_focal;
+            if !is_client_authoritative_focal_source(&eff_src)
+                && let Some(meta) = read_sibling_photo_meta(local)
+                && let (Some(fx), Some(fy)) = (
+                    meta.focal_x.and_then(sanitize_focal_coord),
+                    meta.focal_y.and_then(sanitize_focal_coord),
+                )
+            {
+                let src = sanitize_focal_source(meta.focal_source.as_deref())
+                    .unwrap_or_else(|| FOCAL_SOURCE_MANUAL.to_string());
+                eff_fx = fx;
+                eff_fy = fy;
+                eff_src = src.clone();
+                let db = self.db.lock().unwrap();
+                let _ = db.execute(
+                    "UPDATE photos SET focal_x = ?1, focal_y = ?2, focal_source = ?3 WHERE album_id = ?4 AND guid = ?5",
+                    params![eff_fx, eff_fy, eff_src, photo.album_id, photo.guid],
+                );
+            }
+            photo.focal_x = eff_fx;
+            photo.focal_y = eff_fy;
+            photo.focal_source = eff_src;
             return Ok(());
         }
 
@@ -6314,6 +6628,16 @@ impl ScreensaverService {
             }
         }
 
+        let (eff_fx, eff_fy, eff_focal_source) = if is_client_authoritative_focal_source(&db_focal.2) {
+            db_focal
+        } else {
+            (
+                processed.focal_x,
+                processed.focal_y,
+                FOCAL_SOURCE_SALIENCY.to_string(),
+            )
+        };
+
         let now = now_epoch();
         {
             let db = self.db.lock().unwrap();
@@ -6323,15 +6647,17 @@ impl ScreensaverService {
                      cached_bytes = ?2,
                      focal_x = ?3,
                      focal_y = ?4,
-                     width = ?5,
-                     height = ?6,
-                     cached_at_epoch = ?7
-                 WHERE album_id = ?8 AND guid = ?9",
+                     focal_source = ?5,
+                     width = ?6,
+                     height = ?7,
+                     cached_at_epoch = ?8
+                 WHERE album_id = ?9 AND guid = ?10",
                 params![
                     processed.sha256,
                     processed.jpeg_bytes.len() as i64,
-                    processed.focal_x,
-                    processed.focal_y,
+                    eff_fx,
+                    eff_fy,
+                    eff_focal_source,
                     processed.width,
                     processed.height,
                     now,
@@ -6350,8 +6676,9 @@ impl ScreensaverService {
         photo.asset_path = final_path;
         photo.width = processed.width;
         photo.height = processed.height;
-        photo.focal_x = processed.focal_x;
-        photo.focal_y = processed.focal_y;
+        photo.focal_x = eff_fx;
+        photo.focal_y = eff_fy;
+        photo.focal_source = eff_focal_source;
         Ok(())
     }
 
@@ -6401,7 +6728,7 @@ impl ScreensaverService {
             let Ok(mut stmt) = db.prepare(
                 "SELECT p.album_id, a.label, p.guid, p.caption, p.taken_at_epoch,
                         p.width, p.height, p.focal_x, p.focal_y, p.asset_sha256, p.last_shown_epoch,
-                        p.location_label, p.people_json
+                        p.location_label, p.people_json, p.focal_source
                  FROM photos p
                  JOIN albums a ON a.album_id = p.album_id
                  WHERE p.asset_sha256 IS NOT NULL",
@@ -6423,6 +6750,7 @@ impl ScreensaverService {
                     r.get::<_, i64>(10)?,
                     r.get::<_, String>(11)?,
                     r.get::<_, String>(12)?,
+                    r.get::<_, String>(13)?,
                 ))
             }) else {
                 return None;
@@ -6459,6 +6787,8 @@ impl ScreensaverService {
                 } else {
                     None
                 };
+                let focal_source = sanitize_focal_source(Some(&row.13))
+                    .unwrap_or_else(|| FOCAL_SOURCE_DEFAULT.to_string());
                 out.push((
                     shown_ts,
                     ScheduledPhotoCandidate {
@@ -6469,8 +6799,10 @@ impl ScreensaverService {
                         taken_at_epoch: row.4,
                         width: row.5,
                         height: row.6,
-                        focal_x: row.7,
-                        focal_y: row.8,
+                        focal_x: sanitize_focal_coord(row.7).unwrap_or(0.5),
+                        focal_y: sanitize_focal_coord(row.8)
+                            .unwrap_or_else(|| default_focal_y_for_dimensions(row.5, row.6)),
+                        focal_source,
                         asset_path,
                         years_ago,
                         location_label: sanitize_coarse_location(&row.11),
@@ -6564,6 +6896,7 @@ impl ScreensaverService {
         let cache_bytes = self.cache_bytes();
         let hidden_count = self.hidden_count();
         let hidden_people = self.hidden_people_list();
+        let focal_coverage = self.focal_coverage_summary();
         let pb = self.playback.lock().unwrap();
         let current_slide = pb.scheduler.current_presentation().cloned();
         let effective_style = pb
@@ -6596,6 +6929,7 @@ impl ScreensaverService {
             "scheduler_pool_count": pb.scheduler.pool_len(),
             "hidden_count": hidden_count,
             "hidden_people": hidden_people,
+            "focal_coverage": focal_coverage,
         })
     }
 
@@ -7517,6 +7851,7 @@ mod tests {
                 height: 1200, // portrait
                 focal_x: 0.5,
                 focal_y: 0.4,
+                focal_source: "default".into(),
                 asset_path: PathBuf::from(format!("/tmp/a_{i}.jpg")),
                 years_ago: None,
                 location_label: String::new(),
@@ -7532,6 +7867,7 @@ mod tests {
                 height: 1200, // portrait
                 focal_x: 0.45,
                 focal_y: 0.5,
+                focal_source: "default".into(),
                 asset_path: PathBuf::from(format!("/tmp/b_{i}.jpg")),
                 years_ago: None,
                 location_label: String::new(),
@@ -8493,6 +8829,7 @@ mod tests {
                 height: 1000,
                 focal_x: 0.5,
                 focal_y: 0.5,
+                focal_source: "default".into(),
                 asset_path: PathBuf::from("/tmp/otd1.jpg"),
                 years_ago: None,
                 location_label: String::new(),
@@ -8508,6 +8845,7 @@ mod tests {
                 height: 1000,
                 focal_x: 0.5,
                 focal_y: 0.5,
+                focal_source: "default".into(),
                 asset_path: PathBuf::from("/tmp/otd2.jpg"),
                 years_ago: None,
                 location_label: String::new(),
@@ -8525,6 +8863,7 @@ mod tests {
                 height: 1000,
                 focal_x: 0.5,
                 focal_y: 0.5,
+                focal_source: "default".into(),
                 asset_path: PathBuf::from(format!("/tmp/reg{i}.jpg")),
                 years_ago: None,
                 location_label: String::new(),
@@ -8733,6 +9072,9 @@ mod tests {
             local_path: None,
             plugin_url: Some(url),
             people: Vec::new(),
+            focal_x: None,
+            focal_y: None,
+            focal_source: None,
         };
 
         // 1. Cross-origin fetch must NOT receive Bearer token.
@@ -8791,6 +9133,7 @@ mod tests {
                 height: 1000,
                 focal_x: 0.5,
                 focal_y: 0.5,
+                focal_source: "default".into(),
                 asset_path: PathBuf::from(format!("/tmp/h_{i:02}.jpg")),
                 years_ago: None,
                 location_label: String::new(),
@@ -9666,5 +10009,118 @@ mod tests {
             reloaded_slide.primary.asset_path, photo_path,
             "reloaded candidate must point directly to local_path when cache file is absent"
         );
+    }
+
+    #[test]
+    fn rust_saliency_fallback_biases_flat_portraits_upper_third_and_tracks_offcenter_subjects() {
+        // 1. Flat portrait (600x900) -> upper-third headroom default (0.5, 0.30).
+        let flat_portrait = DynamicImage::ImageRgb8(RgbImage::from_pixel(600, 900, Rgb([48, 56, 70])));
+        let (pf_x, pf_y) = compute_focal_saliency(&flat_portrait);
+        assert!((pf_x - 0.5).abs() < 1e-4);
+        assert!((pf_y - 0.30).abs() < 1e-4, "flat portrait must bias upper third (0.30), got {pf_y}");
+
+        // 2. Flat landscape (900x600) -> gentle upper-center default (0.5, 0.38).
+        let flat_land = DynamicImage::ImageRgb8(RgbImage::from_pixel(900, 600, Rgb([48, 56, 70])));
+        let (lf_x, lf_y) = compute_focal_saliency(&flat_land);
+        assert!((lf_x - 0.5).abs() < 1e-4);
+        assert!((lf_y - 0.38).abs() < 1e-4, "flat landscape must bias upper-center (0.38), got {lf_y}");
+
+        // 3. Off-center high-contrast warm skin/subject block near top-right (x=0.75..0.95, y=0.08..0.32).
+        let mut img = RgbImage::from_pixel(640, 480, Rgb([28, 36, 48]));
+        for y in 40..160 {
+            for x in 480..600 {
+                let stripe = if (x + y) % 8 < 4 { 235 } else { 195 };
+                img.put_pixel(x, y, Rgb([stripe, 145, 110]));
+            }
+        }
+        let (sx, sy) = compute_focal_saliency(&DynamicImage::ImageRgb8(img));
+        assert!(sx > 0.72, "off-center right subject should pull focal_x > 0.72, got {sx}");
+        assert!(sy < 0.32, "upper subject should pull focal_y < 0.32, got {sy}");
+    }
+
+    #[tokio::test]
+    async fn vision_sidecar_focal_overrides_saliency_and_survives_companion_direct_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let album_dir = dir.path().join("companion-photos").join("vision-family");
+        std::fs::create_dir_all(&album_dir).unwrap();
+        let sha_name = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210.jpg";
+        let photo_path = album_dir.join(sha_name);
+        // Create an image whose luminance saliency would pull toward bottom-right, while Vision
+        // sidecar pins a face near top-left (0.19, 0.14).
+        let mut img = RgbImage::from_pixel(600, 900, Rgb([25, 30, 40]));
+        for y in 650..850 {
+            for x in 400..560 {
+                img.put_pixel(x, y, Rgb([240, 150, 110]));
+            }
+        }
+        let mut jpeg_bytes = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpeg_bytes, 88)
+            .encode(img.as_raw(), 600, 900, ExtendedColorType::Rgb8)
+            .unwrap();
+        std::fs::write(&photo_path, &jpeg_bytes).unwrap();
+        std::fs::write(
+            album_dir.join(format!("{sha_name}.json")),
+            serde_json::to_vec_pretty(&LocalPhotoMeta {
+                city: Some("Haifa".into()),
+                country: Some("Israel".into()),
+                focal_x: Some(0.19),
+                focal_y: Some(0.14),
+                focal_source: Some(FOCAL_SOURCE_VISION_FACE.into()),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let cfg = ScreensaverConfig {
+            cache_budget_mib: 1,
+            sources: vec![ScreensaverSourceConfig::LocalFolder {
+                id: "companion_vision-family".into(),
+                label: "Vision Family".into(),
+                path: album_dir.clone(),
+                enabled: true,
+                priority: 10,
+            }],
+            ..Default::default()
+        };
+        let state_dir = dir.path().join("state");
+        let cache_dir = dir.path().join("cache");
+        let svc = ScreensaverService::new(cfg.clone(), &state_dir, &cache_dir, false).unwrap();
+        svc.sync_all().await.unwrap();
+
+        // Status JSON reports zero-PII focal_coverage breakdown.
+        let status = svc.status_json(&crate::state::DeviceSettings::default());
+        assert_eq!(status["focal_coverage"]["total"], 1);
+        assert_eq!(status["focal_coverage"]["vision_face"], 1);
+        assert_eq!(status["focal_coverage"]["saliency"], 0);
+
+        // Simulate cache eviction -> companion_* direct-read path must preserve Vision focal point.
+        for entry in std::fs::read_dir(&svc.assets_dir).unwrap().flatten() {
+            let _ = std::fs::remove_file(entry.path());
+        }
+        let slide = svc
+            .start(None, None, false, "classic", "alternate")
+            .unwrap()
+            .expect("slide starts");
+        let hydrated = svc
+            .hydrate_slide(slide, false, "classic")
+            .await
+            .expect("direct-read hydrate succeeds");
+        assert_eq!(hydrated.primary.asset_path, photo_path);
+        assert!((hydrated.primary.focal_x - 0.19).abs() < 1e-4);
+        assert!((hydrated.primary.focal_y - 0.14).abs() < 1e-4);
+        assert_eq!(hydrated.primary.focal_source, FOCAL_SOURCE_VISION_FACE);
+
+        // Fresh restart reload also preserves Vision focal point on direct-read candidate.
+        drop(svc);
+        let svc_reloaded = ScreensaverService::new(cfg, &state_dir, &cache_dir, false).unwrap();
+        let reloaded = svc_reloaded
+            .start(None, None, false, "classic", "alternate")
+            .unwrap()
+            .expect("reloaded slide");
+        assert_eq!(reloaded.primary.asset_path, photo_path);
+        assert!((reloaded.primary.focal_x - 0.19).abs() < 1e-4);
+        assert!((reloaded.primary.focal_y - 0.14).abs() < 1e-4);
+        assert_eq!(reloaded.primary.focal_source, FOCAL_SOURCE_VISION_FACE);
     }
 }

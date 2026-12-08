@@ -3714,6 +3714,7 @@ fn render_youtube_touch_timers_and_screensaver_backdrop() {
         end_x: 0.0,
         start_y: 0.0,
         end_y: 0.0,
+        ..Default::default()
     };
     Screen::set_screensaver_slot(w, 0, &slot);
     Screen::set_screensaver_slot(w, 1, &slot);
@@ -3801,6 +3802,7 @@ fn screensaver_clock_never_double_renders_with_home_clock_during_fade() {
         end_x: 0.0,
         start_y: 0.0,
         end_y: 0.0,
+        ..Default::default()
     };
     Screen::set_screensaver_slot(w, 0, &slot);
     Screen::set_screensaver_slot(w, 1, &slot);
@@ -5774,6 +5776,7 @@ fn brightness_hud_and_screensaver_empty_caption_render_landscape_and_portrait() 
         end_x: 0.0,
         start_y: 0.0,
         end_y: 0.0,
+        ..Default::default()
     };
     Screen::set_screensaver_settings(
         w, true, "iPhone Photos · 18s", true, true, "memories", 18, 60, "shuffle", false, 18_000,
@@ -5787,5 +5790,286 @@ fn brightness_hud_and_screensaver_empty_caption_render_landscape_and_portrait() 
         save_png(w, &out.join(format!("screensaver-empty-caption-{label}.png")))
             .expect("save screensaver empty caption png");
     }
+    Screen::set_screensaver_active(w, false);
+}
+
+#[test]
+fn screensaver_focal_crop_keeps_offcenter_subjects_framed_single_and_diptych() {
+    use quack::ui::ScreensaverSlideSlotView;
+
+    /// Build a synthetic photo with a vivid face+hair target centered at normalized `(cx, cy)`
+    /// over a deep navy grid so clipping or empty borders are unmistakably detectable in PNG pixels.
+    fn make_face_box_photo(
+        w: u32,
+        h: u32,
+        cx: f32,
+        cy: f32,
+        face_rgb: [u8; 3],
+    ) -> SharedPixelBuffer<Rgba8Pixel> {
+        let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
+        let fx = (cx * w as f32).round() as i32;
+        let fy = (cy * h as f32).round() as i32;
+        let half_w = (w as f32 * 0.08).round().max(16.0) as i32;
+        let half_h = (h as f32 * 0.06).round().max(16.0) as i32;
+        let crown_h = (half_h / 2).max(10);
+        let pixels = buf.make_mut_slice();
+        for y in 0..h as i32 {
+            for x in 0..w as i32 {
+                let grid = if (x % 48 < 2) || (y % 48 < 2) { 18 } else { 0 };
+                let mut rgb = [26u8 + grid, 40u8 + grid, 68u8 + grid];
+                // Bright yellow hair/headroom crown immediately above the face box.
+                if (x - fx).abs() <= half_w && y >= fy - half_h - crown_h && y < fy - half_h {
+                    rgb = [252, 218, 44];
+                }
+                // Vivid face box centered at (fx, fy).
+                if (x - fx).abs() <= half_w && (y - fy).abs() <= half_h {
+                    rgb = face_rgb;
+                }
+                pixels[(y as u32 * w + x as u32) as usize] = Rgba8Pixel {
+                    r: rgb[0],
+                    g: rgb[1],
+                    b: rgb[2],
+                    a: 255,
+                };
+            }
+        }
+        buf
+    }
+
+    fn count_matching_pixels(
+        img: &SharedPixelBuffer<Rgba8Pixel>,
+        x0: u32,
+        y0: u32,
+        x1: u32,
+        y1: u32,
+        pred: impl Fn(Rgba8Pixel) -> bool,
+    ) -> usize {
+        let w = img.width();
+        let h = img.height();
+        let px = img.as_slice();
+        let mut count = 0usize;
+        for y in y0.min(h)..y1.min(h) {
+            let row = (y * w) as usize;
+            for x in x0.min(w)..x1.min(w) {
+                if pred(px[row + x as usize]) {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    fn assert_no_empty_black_borders(img: &SharedPixelBuffer<Rgba8Pixel>, context: &str) {
+        let w = img.width();
+        let h = img.height();
+        let px = img.as_slice();
+        let is_black = |p: Rgba8Pixel| p.r < 6 && p.g < 6 && p.b < 6;
+        // Sample along top, bottom, left, right borders (skipping bottom whisper scrim area at y > h-120
+        // and the center 12px diptych gutter).
+        let top_black = (0..w)
+            .filter(|&x| (x as i32 - (w as i32 / 2)).abs() > 16)
+            .filter(|&x| is_black(px[x as usize]))
+            .count();
+        let left_black = (0..(h * 3 / 5))
+            .filter(|&y| (y as i32 - (h as i32 / 2)).abs() > 16)
+            .filter(|&y| is_black(px[(y * w) as usize]))
+            .count();
+        let right_black = (0..(h * 3 / 5))
+            .filter(|&y| (y as i32 - (h as i32 / 2)).abs() > 16)
+            .filter(|&y| is_black(px[(y * w + w - 1) as usize]))
+            .count();
+        assert_eq!(top_black, 0, "{context}: top edge exposed empty black border pixels");
+        assert_eq!(left_black, 0, "{context}: left edge exposed empty black border pixels");
+        assert_eq!(right_black, 0, "{context}: right edge exposed empty black border pixels");
+    }
+
+    let is_magenta = |p: Rgba8Pixel| p.r > 200 && p.g < 95 && p.b > 130;
+    let is_cyan = |p: Rgba8Pixel| p.r < 90 && p.g > 180 && p.b > 190;
+    let is_gold_crown = |p: Rgba8Pixel| p.r > 200 && p.g > 170 && p.b < 90;
+
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+    let fb = prepared.fb_window().unwrap();
+    let w = &prepared.screen;
+    let out = qa_output_dir(&repo_root());
+    std::fs::create_dir_all(&out).unwrap();
+
+    w.set_still(true);
+    Screen::set_page(w, "home");
+    Screen::set_state(w, "home");
+    Screen::set_clock(w, "09:41");
+    Screen::set_date(w, "Tue, Dec 8");
+    // Hide clock & caption during pure framing pixel assertions so whispers never occlude lower targets.
+    Screen::set_screensaver_settings(
+        w, true, "Family · 18s", false, false, "memories", 18, 60, "shuffle", false, 18_000,
+    );
+    Screen::set_screensaver_active_slot(w, 0);
+    Screen::set_screensaver_active(w, true);
+
+    // 1. Portrait photo (600x900) with head near TOP (0.50, 0.12) in Landscape 1280x800 & Portrait 800x1280.
+    let portrait_top = make_face_box_photo(600, 900, 0.50, 0.12, [252, 42, 178]);
+    let slot_top = ScreensaverSlideSlotView {
+        image: Image::from_rgba8(portrait_top),
+        focal_x: 0.50,
+        focal_y: 0.12,
+        start_scale: 1.0,
+        end_scale: 1.0,
+        ..Default::default()
+    };
+    Screen::set_screensaver_slot(w, 0, &slot_top);
+    for (label, vw, vh) in [("landscape", 1280u32, 800u32), ("portrait", 800u32, 1280u32)] {
+        fb.set_size(slint::PhysicalSize::new(vw, vh));
+        let snap = w.window().take_snapshot().expect("portrait-top snap");
+        save_png(w, &out.join(format!("screensaver-focal-single-top-{label}.png"))).unwrap();
+        assert_no_empty_black_borders(&snap, &format!("single-top-{label}"));
+        let face_px = count_matching_pixels(&snap, 0, 0, vw, vh, is_magenta);
+        let crown_px = count_matching_pixels(&snap, 0, 0, vw, vh, is_gold_crown);
+        assert!(face_px > 5000, "single-top-{label}: top face was clipped (face_px={face_px})");
+        assert!(crown_px > 1200, "single-top-{label}: top hair crown was clipped (crown_px={crown_px})");
+    }
+
+    // 2. Portrait photo (600x900) with subject near BOTTOM (0.50, 0.86) in Landscape 1280x800.
+    let portrait_bottom = make_face_box_photo(600, 900, 0.50, 0.86, [252, 42, 178]);
+    Screen::set_screensaver_slot(
+        w,
+        0,
+        &ScreensaverSlideSlotView {
+            image: Image::from_rgba8(portrait_bottom),
+            focal_x: 0.50,
+            focal_y: 0.86,
+            start_scale: 1.0,
+            end_scale: 1.0,
+            ..Default::default()
+        },
+    );
+    fb.set_size(slint::PhysicalSize::new(1280, 800));
+    let snap_bottom = w.window().take_snapshot().expect("portrait-bottom snap");
+    save_png(w, &out.join("screensaver-focal-single-bottom-landscape.png")).unwrap();
+    assert_no_empty_black_borders(&snap_bottom, "single-bottom-landscape");
+    assert!(
+        count_matching_pixels(&snap_bottom, 0, 0, 1280, 800, is_magenta) > 5000,
+        "single-bottom-landscape: bottom face was clipped"
+    );
+
+    // 3. Landscape photo (960x600) with subjects near LEFT (0.12) and RIGHT (0.88) in Portrait 800x1280.
+    fb.set_size(slint::PhysicalSize::new(800, 1280));
+    for (side, fx) in [("left", 0.12_f32), ("right", 0.88_f32)] {
+        let land_side = make_face_box_photo(960, 600, fx, 0.45, [252, 42, 178]);
+        Screen::set_screensaver_slot(
+            w,
+            0,
+            &ScreensaverSlideSlotView {
+                image: Image::from_rgba8(land_side),
+                focal_x: fx,
+                focal_y: 0.45,
+                start_scale: 1.0,
+                end_scale: 1.0,
+                ..Default::default()
+            },
+        );
+        let snap = w.window().take_snapshot().expect("land-side portrait snap");
+        save_png(w, &out.join(format!("screensaver-focal-single-{side}-portrait.png"))).unwrap();
+        assert_no_empty_black_borders(&snap, &format!("single-{side}-portrait"));
+        let face_px = count_matching_pixels(&snap, 0, 0, 800, 1280, is_magenta);
+        assert!(face_px > 4000, "single-{side}-portrait: off-center face was clipped (face_px={face_px})");
+    }
+
+    // 4. Split (Diptych) with off-center LEFT landscape in Pane A + TOP portrait in Pane B across
+    //    BOTH Landscape (1280x800 side-by-side) and Portrait (800x1280 stacked).
+    let pane_a = make_face_box_photo(960, 600, 0.12, 0.30, [252, 42, 178]);
+    let pane_b = make_face_box_photo(600, 900, 0.50, 0.12, [40, 232, 240]);
+    Screen::set_screensaver_slot(
+        w,
+        0,
+        &ScreensaverSlideSlotView {
+            image: Image::from_rgba8(pane_a),
+            image_secondary: Image::from_rgba8(pane_b),
+            diptych: true,
+            focal_x: 0.12,
+            focal_y: 0.30,
+            focal_x_secondary: 0.50,
+            focal_y_secondary: 0.12,
+            start_scale: 1.0,
+            end_scale: 1.0,
+            ..Default::default()
+        },
+    );
+    // Landscape Diptych (Pane A = x:[0..634], Pane B = x:[646..1280])
+    fb.set_size(slint::PhysicalSize::new(1280, 800));
+    let dip_land = w.window().take_snapshot().expect("diptych landscape snap");
+    save_png(w, &out.join("screensaver-focal-diptych-landscape.png")).unwrap();
+    assert_no_empty_black_borders(&dip_land, "diptych-landscape");
+    assert_rgb(&dip_land, 640, 400, [0, 0, 0]);
+    assert!(
+        count_matching_pixels(&dip_land, 0, 0, 634, 800, is_magenta) > 2000,
+        "diptych-landscape: Pane A left-edge subject was clipped"
+    );
+    assert!(
+        count_matching_pixels(&dip_land, 646, 0, 1280, 800, is_cyan) > 2000,
+        "diptych-landscape: Pane B top-edge subject was clipped"
+    );
+    assert!(
+        count_matching_pixels(&dip_land, 646, 0, 1280, 800, is_gold_crown) > 600,
+        "diptych-landscape: Pane B top hair crown was clipped"
+    );
+
+    // Portrait Diptych (Pane A = y:[0..634], Pane B = y:[646..1280])
+    fb.set_size(slint::PhysicalSize::new(800, 1280));
+    let dip_port = w.window().take_snapshot().expect("diptych portrait snap");
+    save_png(w, &out.join("screensaver-focal-diptych-portrait.png")).unwrap();
+    assert_no_empty_black_borders(&dip_port, "diptych-portrait");
+    assert_rgb(&dip_port, 400, 640, [0, 0, 0]);
+    assert!(
+        count_matching_pixels(&dip_port, 0, 0, 800, 634, is_magenta) > 2000,
+        "diptych-portrait: Pane A left-edge subject was clipped"
+    );
+    assert!(
+        count_matching_pixels(&dip_port, 0, 646, 800, 1280, is_cyan) > 2000,
+        "diptych-portrait: Pane B top-edge subject was clipped"
+    );
+    assert!(
+        count_matching_pixels(&dip_port, 0, 646, 800, 1280, is_gold_crown) > 600,
+        "diptych-portrait: Pane B top hair crown was clipped"
+    );
+
+    // 5. Active Ken Burns at max zoom (1.08) + extreme pan (±1.0) must NEVER drift an edge subject
+    //    off-screen or expose empty black borders.
+    w.set_still(false);
+    // Advance past overlay enter fade so open-progress settles to 1.0 while still == false.
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(400));
+    for (label, vw, vh, img_w, img_h, fx, fy, pan_dir) in [
+        ("kb-top-landscape", 1280u32, 800u32, 600u32, 900u32, 0.50_f32, 0.10_f32, -1.0_f32),
+        ("kb-left-portrait", 800u32, 1280u32, 960u32, 600u32, 0.10_f32, 0.50_f32, -1.0_f32),
+        ("kb-right-portrait", 800u32, 1280u32, 960u32, 600u32, 0.90_f32, 0.50_f32, 1.0_f32),
+    ] {
+        let kb_photo = make_face_box_photo(img_w, img_h, fx, fy, [252, 42, 178]);
+        Screen::set_screensaver_slot(
+            w,
+            0,
+            &ScreensaverSlideSlotView {
+                image: Image::from_rgba8(kb_photo),
+                focal_x: fx,
+                focal_y: fy,
+                start_scale: 1.08,
+                end_scale: 1.08,
+                start_x: pan_dir,
+                end_x: pan_dir,
+                start_y: pan_dir,
+                end_y: pan_dir,
+                ..Default::default()
+            },
+        );
+        fb.set_size(slint::PhysicalSize::new(vw, vh));
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(50));
+        let snap = w.window().take_snapshot().expect("ken burns clamped snap");
+        save_png(w, &out.join(format!("screensaver-focal-{label}.png"))).unwrap();
+        assert_no_empty_black_borders(&snap, label);
+        let face_px = count_matching_pixels(&snap, 0, 0, vw, vh, is_magenta);
+        assert!(
+            face_px > 4000,
+            "{label}: Ken Burns zoom+pan pushed edge subject off-screen (face_px={face_px})"
+        );
+    }
+
+    w.set_still(true);
     Screen::set_screensaver_active(w, false);
 }

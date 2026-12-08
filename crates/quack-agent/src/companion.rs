@@ -56,8 +56,11 @@ use crate::music::{
 };
 use crate::policy::{CallerPrincipal, sanitize_text};
 use crate::screensaver::{
-    DEFAULT_MAX_LONG_EDGE, LocalPhotoMeta, QR_LINK_MAX_BODY_BYTES, QR_LINK_PATH,
-    handle_qr_link, process_and_strip_photo,
+    DEFAULT_MAX_LONG_EDGE, FOCAL_SOURCE_MANUAL, FOCAL_SOURCE_SALIENCY,
+    FOCAL_SOURCE_VISION_ATTENTION, FOCAL_SOURCE_VISION_DEFAULT, FOCAL_SOURCE_VISION_FACE,
+    LocalPhotoMeta, QR_LINK_MAX_BODY_BYTES, QR_LINK_PATH, handle_qr_link,
+    is_client_authoritative_focal_source, parse_focal_header, process_and_strip_photo,
+    sanitize_focal_coord, sanitize_focal_source,
 };
 use crate::state::{
     FocusMode, LocaleConfig, MAX_SPOKEN_LANGUAGES, normalize_lang_list, normalize_lang_tag,
@@ -403,6 +406,12 @@ struct CompanionPhotoManifestEntry {
     filename: String,
     sha256: String,
     uploaded_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    focal_x: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    focal_y: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    focal_source: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -2096,6 +2105,7 @@ async fn dispatch_request(
         ("GET", "/api/photos/synced") => handle_photos_synced(state, req).await,
         ("GET", "/api/photos/thumb") => handle_photos_thumb(state, req).await,
         ("POST", "/api/photos/upload") => handle_photos_upload(state, req).await,
+        ("POST", "/api/photos/focal") => handle_photos_focal(state, req).await,
         ("DELETE", "/api/photos/upload") => handle_photos_delete(state, req).await,
         ("GET", "/api/auth/status") => {
             let status = build_auth_status(&state.ai_auth_path);
@@ -2926,7 +2936,27 @@ async fn handle_photos_synced(state: &Arc<CompanionState>, req: &ParsedRequest) 
     };
     let manifest_path = album_dir.join("manifest.json");
     match load_photo_manifest(&manifest_path, &album_id, &slug) {
-        Ok(m) => HttpResponse::json("200 OK", serde_json::to_value(m).unwrap()),
+        Ok(mut m) => {
+            for entry in &mut m.assets {
+                if entry.focal_source.is_none()
+                    && is_valid_photo_filename(&entry.filename)
+                    && let Some(meta_path) =
+                        resolve_contained_album_file(&album_dir, &format!("{}.json", entry.filename))
+                    && let Ok(raw) = std::fs::read_to_string(&meta_path)
+                    && let Ok(meta) = serde_json::from_str::<LocalPhotoMeta>(&raw)
+                    && let (Some(fx), Some(fy)) = (
+                        meta.focal_x.and_then(sanitize_focal_coord),
+                        meta.focal_y.and_then(sanitize_focal_coord),
+                    )
+                {
+                    entry.focal_x = Some(fx);
+                    entry.focal_y = Some(fy);
+                    entry.focal_source = sanitize_focal_source(meta.focal_source.as_deref())
+                        .or_else(|| Some(FOCAL_SOURCE_MANUAL.to_string()));
+                }
+            }
+            HttpResponse::json("200 OK", serde_json::to_value(m).unwrap())
+        }
         Err(e) => HttpResponse::json("500 Internal Server Error", json!({ "error": e })),
     }
 }
@@ -3081,6 +3111,26 @@ async fn handle_photos_upload(state: &Arc<CompanionState>, req: &ParsedRequest) 
         })
         .unwrap_or_default();
 
+    let client_focal = match (
+        read_header(&req.headers, "x-quack-focal-x").and_then(parse_focal_header),
+        read_header(&req.headers, "x-quack-focal-y").and_then(parse_focal_header),
+    ) {
+        (Some(fx), Some(fy)) => {
+            let src = sanitize_focal_source(read_header(&req.headers, "x-quack-focal-source"))
+                .unwrap_or_else(|| FOCAL_SOURCE_MANUAL.to_string());
+            Some((fx, fy, src))
+        }
+        _ => None,
+    };
+    let (effective_focal_x, effective_focal_y, effective_focal_source) = match &client_focal {
+        Some((fx, fy, src)) => (*fx, *fy, src.clone()),
+        None => (
+            processed.focal_x,
+            processed.focal_y,
+            FOCAL_SOURCE_SALIENCY.to_string(),
+        ),
+    };
+
     let meta = LocalPhotoMeta {
         location: None,
         location_label: None,
@@ -3089,6 +3139,9 @@ async fn handle_photos_upload(state: &Arc<CompanionState>, req: &ParsedRequest) 
         taken_at_epoch,
         caption,
         people,
+        focal_x: Some(effective_focal_x),
+        focal_y: Some(effective_focal_y),
+        focal_source: Some(effective_focal_source.clone()),
     };
 
     let filename = format!("{}.jpg", processed.sha256);
@@ -3127,6 +3180,9 @@ async fn handle_photos_upload(state: &Arc<CompanionState>, req: &ParsedRequest) 
         filename: filename.clone(),
         sha256: processed.sha256.clone(),
         uploaded_at: now_epoch_u64(),
+        focal_x: Some(effective_focal_x),
+        focal_y: Some(effective_focal_y),
+        focal_source: Some(effective_focal_source.clone()),
     });
     if let Some(prev_file) = old_filename
         && prev_file != filename
@@ -3155,6 +3211,14 @@ async fn handle_photos_upload(state: &Arc<CompanionState>, req: &ParsedRequest) 
         return HttpResponse::json("500 Internal Server Error", json!({ "error": e.to_string() }));
     }
 
+    tracing::info!(
+        event = "screensaver_photo_focal_saved",
+        route = "upload",
+        focal_source = effective_focal_source.as_str(),
+        client_supplied = client_focal.is_some(),
+        "saved companion photo focal metadata"
+    );
+
     state.mark_ui_dirty();
     HttpResponse::json(
         "200 OK",
@@ -3165,6 +3229,194 @@ async fn handle_photos_upload(state: &Arc<CompanionState>, req: &ParsedRequest) 
             "asset_id": asset_id,
             "filename": filename,
             "sha256": processed.sha256,
+            "focal_x": effective_focal_x,
+            "focal_y": effective_focal_y,
+            "focal_source": effective_focal_source,
+        }),
+    )
+}
+
+#[derive(Debug, Deserialize)]
+struct FocalBackfillItem {
+    asset_id: String,
+    focal_x: f32,
+    focal_y: f32,
+    #[serde(default)]
+    focal_source: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FocalBackfillRequest {
+    album: String,
+    updates: Vec<FocalBackfillItem>,
+}
+
+const MAX_FOCAL_BACKFILL_BATCH: usize = 200;
+
+async fn handle_photos_focal(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpResponse {
+    let payload: FocalBackfillRequest = match serde_json::from_slice(&req.body) {
+        Ok(p) => p,
+        Err(e) => return HttpResponse::json("400 Bad Request", json!({ "error": format!("invalid json: {e}") })),
+    };
+    let slug = match validate_album_slug(&payload.album) {
+        Ok(s) => s,
+        Err(msg) => return HttpResponse::json("400 Bad Request", json!({ "error": msg })),
+    };
+    if payload.updates.len() > MAX_FOCAL_BACKFILL_BATCH {
+        return HttpResponse::json(
+            "400 Bad Request",
+            json!({ "error": format!("too many focal updates (max {MAX_FOCAL_BACKFILL_BATCH})") }),
+        );
+    }
+    let album_id = format!("companion_{slug}");
+
+    let _guard = state.photos_lock.lock().await;
+    let album_dir = match canonical_album_dir(&state.photos_root, &slug, false) {
+        Ok(d) => d,
+        Err(e) => return HttpResponse::json("400 Bad Request", json!({ "error": e })),
+    };
+    let manifest_path = album_dir.join("manifest.json");
+    if !manifest_path.exists() {
+        return HttpResponse::json("404 Not Found", json!({ "error": "album not found" }));
+    }
+    let mut manifest = match load_photo_manifest(&manifest_path, &album_id, &slug) {
+        Ok(m) => m,
+        Err(e) => return HttpResponse::json("500 Internal Server Error", json!({ "error": e })),
+    };
+
+    let mut updated = 0usize;
+    let mut skipped = 0usize;
+    let mut unchanged = 0usize;
+    let mut vision_face = 0usize;
+    let mut vision_attention = 0usize;
+    let mut vision_default = 0usize;
+    let mut any_changed = false;
+
+    for item in payload.updates {
+        let clean_asset_id = sanitize_text(&item.asset_id, 96).trim().to_string();
+        let (Some(fx), Some(fy)) = (
+            sanitize_focal_coord(item.focal_x),
+            sanitize_focal_coord(item.focal_y),
+        ) else {
+            skipped += 1;
+            continue;
+        };
+        if clean_asset_id.is_empty() {
+            skipped += 1;
+            continue;
+        }
+        let source = match item.focal_source.as_deref() {
+            None => FOCAL_SOURCE_MANUAL.to_string(),
+            Some(raw) => match sanitize_focal_source(Some(raw)) {
+                Some(s) if is_client_authoritative_focal_source(&s) => s,
+                _ => {
+                    skipped += 1;
+                    continue;
+                }
+            },
+        };
+
+        let Some(entry) = manifest.assets.iter_mut().find(|a| a.asset_id == clean_asset_id) else {
+            skipped += 1;
+            continue;
+        };
+        if !is_valid_photo_filename(&entry.filename) {
+            skipped += 1;
+            continue;
+        }
+        // Verify the image file actually exists inside album_dir without symlink escape.
+        if resolve_contained_album_file(&album_dir, &entry.filename).is_none() {
+            skipped += 1;
+            continue;
+        }
+
+        let same_as_manifest = entry.focal_x.is_some_and(|x| (x - fx).abs() < 1e-4)
+            && entry.focal_y.is_some_and(|y| (y - fy).abs() < 1e-4)
+            && entry.focal_source.as_deref() == Some(source.as_str());
+        if same_as_manifest {
+            unchanged += 1;
+            continue;
+        }
+
+        let meta_name = format!("{}.json", entry.filename);
+        let meta_path = album_dir.join(&meta_name);
+        if let Ok(sm) = std::fs::symlink_metadata(&meta_path)
+            && sm.file_type().is_symlink()
+        {
+            skipped += 1;
+            continue;
+        }
+        let mut meta = std::fs::read_to_string(&meta_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<LocalPhotoMeta>(&raw).ok())
+            .unwrap_or_default();
+        meta.focal_x = Some(fx);
+        meta.focal_y = Some(fy);
+        meta.focal_source = Some(source.clone());
+
+        let Ok(meta_bytes) = serde_json::to_vec_pretty(&meta) else {
+            skipped += 1;
+            continue;
+        };
+        if write_file_atomic_0600(&meta_path, &meta_bytes).is_err() {
+            skipped += 1;
+            continue;
+        }
+
+        entry.focal_x = Some(fx);
+        entry.focal_y = Some(fy);
+        entry.focal_source = Some(source.clone());
+        any_changed = true;
+        updated += 1;
+        match source.as_str() {
+            FOCAL_SOURCE_VISION_FACE => vision_face += 1,
+            FOCAL_SOURCE_VISION_ATTENTION => vision_attention += 1,
+            FOCAL_SOURCE_VISION_DEFAULT => vision_default += 1,
+            _ => {}
+        }
+    }
+
+    if any_changed {
+        let manifest_bytes = match serde_json::to_vec_pretty(&manifest) {
+            Ok(b) => b,
+            Err(e) => return HttpResponse::json("500 Internal Server Error", json!({ "error": e.to_string() })),
+        };
+        if let Err(e) = write_file_atomic_0600(&manifest_path, &manifest_bytes) {
+            return HttpResponse::json("500 Internal Server Error", json!({ "error": e }));
+        }
+        if state
+            .runtime
+            .ctx
+            .screensaver
+            .all_sources()
+            .iter()
+            .any(|s| s.id() == album_id)
+            && let Err(e) = state.runtime.ctx.screensaver.sync_album(&album_id).await
+        {
+            return HttpResponse::json("500 Internal Server Error", json!({ "error": e.to_string() }));
+        }
+        state.mark_ui_dirty();
+    }
+
+    tracing::info!(
+        event = "screensaver_photo_focal_backfill",
+        updated = updated,
+        unchanged = unchanged,
+        skipped = skipped,
+        vision_face = vision_face,
+        vision_attention = vision_attention,
+        vision_default = vision_default,
+        "processed companion photo focal backfill batch"
+    );
+
+    HttpResponse::json(
+        "200 OK",
+        json!({
+            "ok": true,
+            "album_id": album_id,
+            "updated": updated,
+            "unchanged": unchanged,
+            "skipped": skipped,
         }),
     )
 }
@@ -11645,6 +11897,173 @@ mod tests {
             }),
             "authenticated /api/state should carry learned endpoints under unit.endpoints"
         );
+
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn photo_upload_persists_vision_focal_headers_and_backfill_endpoint_is_idempotent() {
+        let dir = tempdir().unwrap();
+        let (rt, handle, _dirty) = spawn_test_server(dir.path()).await;
+        let base = format!("http://{}", handle.local_addr());
+        let client = reqwest::Client::new();
+        let tok = pair_via_qr(&handle, &client).await;
+        let auth_hdr = format!("Bearer {tok}");
+
+        // 1. Upload with explicit Vision focal headers (clamping out-of-range values cleanly).
+        let up_vision = client
+            .post(format!("{base}/api/photos/upload"))
+            .header("Authorization", &auth_hdr)
+            .header("X-Quack-Album", "family-crop")
+            .header("X-Quack-Album-Label", "Family Crop")
+            .header("X-Quack-Asset-Id", "asset-face-1")
+            .header("X-Quack-City", "Tel Aviv")
+            .header("X-Quack-Focal-X", "0.2150")
+            .header("X-Quack-Focal-Y", "0.1450")
+            .header("X-Quack-Focal-Source", "vision_face")
+            .body(make_png_bytes(120, 180))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(up_vision.status().as_u16(), 200);
+        let up_v_json: Value = up_vision.json().await.unwrap();
+        assert!((up_v_json["focal_x"].as_f64().unwrap() - 0.215).abs() < 1e-4);
+        assert!((up_v_json["focal_y"].as_f64().unwrap() - 0.145).abs() < 1e-4);
+        assert_eq!(up_v_json["focal_source"], "vision_face");
+
+        // 2. Upload legacy photo WITHOUT focal headers -> falls back to Rust saliency.
+        let up_legacy = client
+            .post(format!("{base}/api/photos/upload"))
+            .header("Authorization", &auth_hdr)
+            .header("X-Quack-Album", "family-crop")
+            .header("X-Quack-Album-Label", "Family Crop")
+            .header("X-Quack-Asset-Id", "asset-legacy-2")
+            .header("X-Quack-City", "Haifa")
+            .header("X-Quack-Caption", "Beach Day")
+            .body(make_png_bytes(180, 120))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(up_legacy.status().as_u16(), 200);
+        let up_l_json: Value = up_legacy.json().await.unwrap();
+        assert_eq!(up_l_json["focal_source"], "saliency");
+        let legacy_file = up_l_json["filename"].as_str().unwrap().to_string();
+
+        // 3. Upload with NaN focal header -> safely falls back to Rust saliency.
+        let up_nan = client
+            .post(format!("{base}/api/photos/upload"))
+            .header("Authorization", &auth_hdr)
+            .header("X-Quack-Album", "family-crop")
+            .header("X-Quack-Asset-Id", "asset-nan-3")
+            .header("X-Quack-Focal-X", "NaN")
+            .header("X-Quack-Focal-Y", "0.25")
+            .body(make_png_bytes(120, 120))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(up_nan.status().as_u16(), 200);
+        let up_n_json: Value = up_nan.json().await.unwrap();
+        assert_eq!(up_n_json["focal_source"], "saliency");
+
+        // 4. Unauthenticated POST /api/photos/focal rejected with 401.
+        let unauth = client
+            .post(format!("{base}/api/photos/focal"))
+            .json(&json!({ "album": "family-crop", "updates": [] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status().as_u16(), 401);
+
+        // 5. Backfill legacy asset via POST /api/photos/focal without re-uploading raw JPEG.
+        let backfill = client
+            .post(format!("{base}/api/photos/focal"))
+            .header("Authorization", &auth_hdr)
+            .json(&json!({
+                "album": "family-crop",
+                "updates": [
+                    {
+                        "asset_id": "asset-legacy-2",
+                        "focal_x": 0.84,
+                        "focal_y": 0.18,
+                        "focal_source": "vision_face"
+                    },
+                    {
+                        "asset_id": "asset-nan-3",
+                        "focal_x": 0.5,
+                        "focal_y": 0.5,
+                        "focal_source": "evil_arbitrary_string"
+                    }
+                ]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(backfill.status().as_u16(), 200);
+        let bf_json: Value = backfill.json().await.unwrap();
+        assert_eq!(bf_json["ok"], true);
+        assert_eq!(bf_json["updated"], 1);
+        assert_eq!(bf_json["skipped"], 1);
+
+        // Verify sidecar preserved existing city & caption while writing Vision focal metadata.
+        let sidecar_raw = std::fs::read_to_string(
+            dir.path()
+                .join(format!("companion_state/companion-photos/family-crop/{legacy_file}.json")),
+        )
+        .unwrap();
+        let sidecar: LocalPhotoMeta = serde_json::from_str(&sidecar_raw).unwrap();
+        assert_eq!(sidecar.city.as_deref(), Some("Haifa"));
+        assert_eq!(sidecar.caption.as_deref(), Some("Beach Day"));
+        assert!((sidecar.focal_x.unwrap() - 0.84).abs() < 1e-4);
+        assert!((sidecar.focal_y.unwrap() - 0.18).abs() < 1e-4);
+        assert_eq!(sidecar.focal_source.as_deref(), Some("vision_face"));
+
+        // Verify GET /api/photos/synced reflects updated focal metadata.
+        let synced: Value = client
+            .get(format!("{base}/api/photos/synced?album=family-crop"))
+            .header("Authorization", &auth_hdr)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let legacy_entry = synced["assets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["asset_id"] == "asset-legacy-2")
+            .unwrap();
+        assert_eq!(legacy_entry["focal_source"], "vision_face");
+        assert!((legacy_entry["focal_x"].as_f64().unwrap() - 0.84).abs() < 1e-4);
+
+        // Verify SQLite / screensaver status picked up both Vision face focal points.
+        let status = rt
+            .ctx
+            .screensaver
+            .status_json(&crate::state::DeviceSettings::default());
+        assert_eq!(status["focal_coverage"]["vision_face"], 2);
+        assert_eq!(status["focal_coverage"]["saliency"], 1);
+
+        // 6. Repeating identical backfill is strictly idempotent (updated == 0, unchanged == 1).
+        let repeat = client
+            .post(format!("{base}/api/photos/focal"))
+            .header("Authorization", &auth_hdr)
+            .json(&json!({
+                "album": "family-crop",
+                "updates": [{
+                    "asset_id": "asset-legacy-2",
+                    "focal_x": 0.84,
+                    "focal_y": 0.18,
+                    "focal_source": "vision_face"
+                }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(repeat.status().as_u16(), 200);
+        let rep_json: Value = repeat.json().await.unwrap();
+        assert_eq!(rep_json["updated"], 0);
+        assert_eq!(rep_json["unchanged"], 1);
 
         handle.shutdown();
     }
