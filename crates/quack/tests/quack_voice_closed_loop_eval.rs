@@ -9149,10 +9149,16 @@ fn run_v2_session_job(
             }
         });
         let langs = app.controller.runtime().ctx.locale().spoken_languages;
-        let out_of_household_output_lang = !lang_script_ok || has_out_of_household_language("", &output_transcript)
-            || (!output_transcript.is_empty() && quack_agent::asr_filter::sanitize_output_caption_for_locale(&output_transcript, &langs).is_none());
+        let output_sanitized = if output_transcript.is_empty() {
+            Some(String::new())
+        } else {
+            quack_agent::asr_filter::sanitize_output_caption_for_locale(&output_transcript, &langs)
+        };
+        let out_of_household_output_lang = !lang_script_ok
+            || output_sanitized.is_none()
+            || has_out_of_household_language("", output_sanitized.as_deref().unwrap_or(&output_transcript));
         let out_of_household_input_asr = has_out_of_household_language(&input_transcript, "");
-        let computed_echo_ratio = if prev_assistant_output.is_empty() {
+        let computed_echo_ratio = if prev_assistant_output.is_empty() || turn.idle_gap_ms_before >= 2_500 {
             0.0
         } else {
             quack_agent::health::compute_self_echo_ratio(&prev_assistant_output, &input_transcript)

@@ -235,7 +235,25 @@ pub fn compute_self_echo_ratio(prev_output: &str, curr_input: &str) -> f32 {
     };
 
     let jaccard = 0.5 * word_jaccard + 0.5 * tri_jaccard;
-    let containment = 0.5 * word_containment + 0.5 * tri_containment;
+    let containment = if curr_words.len() >= 3 {
+        // Weight contiguous word-bigram containment alongside unigram and trigram containment so
+        // scattered vocabulary overlap in legitimate follow-ups (e.g. `"Play that sound again."`
+        // after `"I couldn't create that rainstorm sound... try again?"`) stays well below
+        // `SELF_ECHO_THRESHOLD`, while verbatim and truncated echoes still score >= 0.80.
+        let prev_bigrams: HashSet<(&str, &str)> = prev_words
+            .windows(2)
+            .map(|w| (w[0].as_str(), w[1].as_str()))
+            .collect();
+        let curr_bigram_count = curr_words.len() - 1;
+        let bigram_hits = curr_words
+            .windows(2)
+            .filter(|w| prev_bigrams.contains(&(w[0].as_str(), w[1].as_str())))
+            .count() as f32;
+        let bigram_containment = bigram_hits / curr_bigram_count as f32;
+        0.35 * word_containment + 0.35 * bigram_containment + 0.30 * tri_containment
+    } else {
+        0.5 * word_containment + 0.5 * tri_containment
+    };
     let curr_chars = curr_words.iter().map(|w| w.chars().count()).sum::<usize>();
 
     let score = if curr_words.len() >= 3 && curr_chars >= 8 {
@@ -1780,6 +1798,22 @@ mod tests {
         assert!(
             one_word < SELF_ECHO_THRESHOLD,
             "single-word legitimate follow-up must not trip self-echo, got {one_word}"
+        );
+        let one_drop_echo = compute_self_echo_ratio(
+            "I'm sorry, I can only speak English, Hebrew, and Russian.",
+            "sorry can only speak English",
+        );
+        assert!(
+            one_drop_echo >= 0.8,
+            "1-word-dropped truncated self-echo must still score >= 0.8, got {one_drop_echo}"
+        );
+        let conversational_followup = compute_self_echo_ratio(
+            "I'm sorry, I couldn't create that rainstorm sound right now. Would you like to try again?",
+            "Play that sound again.",
+        );
+        assert!(
+            conversational_followup < SELF_ECHO_THRESHOLD,
+            "legitimate follow-up sharing scattered words must not trip self-echo, got {conversational_followup}"
         );
     }
 

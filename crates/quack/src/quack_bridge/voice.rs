@@ -558,22 +558,37 @@ impl TurnToolLoopGuard {
     fn check_and_record(&mut self, canonical_tool: &str, canonical_args: &Value) -> Option<Value> {
         let is_guarded = matches!(
             canonical_tool,
-            "youtube.control" | "music.control" | "media.stop" | "speaker.volume"
+            "youtube.control"
+                | "music.control"
+                | "media.stop"
+                | "speaker.volume"
+                | "clock.now"
+                | "weather.get"
+                | "calendar.next"
         );
         if !is_guarded {
             return None;
         }
         let key = (canonical_tool.to_owned(), canonical_args.to_string());
         let is_media_transport = matches!(canonical_tool, "youtube.control" | "music.control");
+        let is_readonly_query = matches!(
+            canonical_tool,
+            "clock.now" | "weather.get" | "calendar.next"
+        );
         let committed = self.committed_ok.get(&key).copied();
         if committed.is_some() || (is_media_transport && self.media_control_count >= 3) {
             let ok = committed == Some(true);
-            return Some(json!({
+            let mut receipt = json!({
                 "ok": ok,
                 "deduplicated": true,
                 "status": if ok { "already_applied" } else { "duplicate_or_blocked" },
                 "retryable": false,
-            }));
+            });
+            if is_readonly_query {
+                receipt["instruction"] =
+                    json!("Already answered in this turn; do not repeat the confirmation.");
+            }
+            return Some(receipt);
         }
         self.committed_ok.insert(key, false);
         if is_media_transport {
@@ -1495,6 +1510,7 @@ impl QuackApplianceController {
                     .sessions
                     .resume_token_for_language(Some(&turn_lang_key))
             };
+            let prior_resume_handle = resume_handle.clone();
             timer.trace.resumed = resume_handle.is_some();
             let opts = VoiceConnectOptions::default().with_resume_handle(resume_handle);
             let connection = if let Some(session) = injected {
@@ -1850,11 +1866,21 @@ impl QuackApplianceController {
                 macro_rules! finalize_tool_batch {
                     ($force:expr) => {
                         if ($force || in_flight_tools.is_empty()) && !pending_tool_responses.is_empty() {
+                            let pending_ids: Vec<&str> = pending_tool_responses
+                                .iter()
+                                .map(|(id, _, _)| id.as_str())
+                                .collect();
+                            let waiting_on_batch_siblings =
+                                session.has_pending_batch_siblings(&pending_ids);
                             // Sync screen state & Screen Eyes BEFORE sending non-sound tool
-                            // responses, but defer while a Sound Pack lead-in is pending so a
-                            // `role: "user"` JPEG/update never elicits visual descriptions ahead
-                            // of the 2–4 word sound lead-in.
-                            if pending_sound.is_none() && draining_sound.is_none() && !turn_complete_pending {
+                            // responses, but defer while a Sound Pack lead-in or multi-call sibling
+                            // batch is still in progress so intermediate `role: "user"` updates
+                            // never split a batch or provoke duplicate post-tool TTS confirmations.
+                            if !waiting_on_batch_siblings
+                                && pending_sound.is_none()
+                                && draining_sound.is_none()
+                                && !turn_complete_pending
+                            {
                                 pending_screen_sync = false;
                                 let delta = runtime.live_screen_context_delta();
                                 if delta != last_pushed_context
@@ -2833,13 +2859,13 @@ impl QuackApplianceController {
                                 || audio_feeder.is_some()
                                 || last_assistant_playback_ended_at
                                     .is_some_and(|ended| ended.elapsed() <= SELF_ECHO_TAIL_WINDOW);
-                            if !last_assistant_output.is_empty() {
+                            if echo_window_active && !last_assistant_output.is_empty() {
                                 let ratio =
                                     compute_self_echo_ratio(&last_assistant_output, &heard);
                                 if ratio > turn_self_echo_ratio {
                                     turn_self_echo_ratio = ratio;
                                 }
-                                if echo_window_active && ratio >= SELF_ECHO_SUPPRESS_THRESHOLD {
+                                if ratio >= SELF_ECHO_SUPPRESS_THRESHOLD {
                                     if !self_echo_suppressed_in_turn {
                                         log::warn!(
                                             event = "quack_voice_self_echo_suppressed",
@@ -2931,13 +2957,16 @@ impl QuackApplianceController {
                                 || audio_feeder.is_some()
                                 || last_assistant_playback_ended_at
                                     .is_some_and(|ended| ended.elapsed() <= SELF_ECHO_TAIL_WINDOW);
-                            if !last_assistant_output.is_empty() && !heard.trim().is_empty() {
+                            if echo_window_active
+                                && !last_assistant_output.is_empty()
+                                && !heard.trim().is_empty()
+                            {
                                 let ratio =
                                     compute_self_echo_ratio(&last_assistant_output, &heard);
                                 if ratio > turn_self_echo_ratio {
                                     turn_self_echo_ratio = ratio;
                                 }
-                                if echo_window_active && ratio >= SELF_ECHO_SUPPRESS_THRESHOLD {
+                                if ratio >= SELF_ECHO_SUPPRESS_THRESHOLD {
                                     if !self_echo_suppressed_in_turn {
                                         log::warn!(
                                             event = "quack_voice_self_echo_suppressed",
@@ -2957,6 +2986,8 @@ impl QuackApplianceController {
                                 } else if self_echo_suppressed_in_turn {
                                     self_echo_suppressed_in_turn = false;
                                 }
+                            } else if self_echo_suppressed_in_turn && !heard.trim().is_empty() {
+                                self_echo_suppressed_in_turn = false;
                             }
                             if !self_echo_suppressed_in_turn && !heard.is_empty() {
                                 let spoken_langs = runtime.ctx.locale().spoken_languages;
@@ -4357,6 +4388,19 @@ impl QuackApplianceController {
                     go_away_rotated,
                 ) {
                     runtime.ctx.clear_resume_token();
+                } else if not_addressed_closed && completed_confirmed_turns_in_session == 0 {
+                    // A pure false-wake / side-talk session with zero confirmed turns closes right
+                    // after `conversation_end(not_addressed)` without waiting for a server
+                    // `TurnComplete`. Restore any pre-turn resume token (or clear when none
+                    // existed) so a half-aborted `not_addressed`-only session never wedges the
+                    // next wake turn or leaks overheard side-talk into a later conversation.
+                    match prior_resume_handle.as_deref() {
+                        Some(prior) => runtime
+                            .ctx
+                            .sessions
+                            .set_resume_token_with_language(prior.to_string(), Some(&turn_lang_key)),
+                        None => runtime.ctx.clear_resume_token(),
+                    }
                 }
                 sound_boundary.store(0, Ordering::Release);
             }
@@ -7752,13 +7796,22 @@ mod capture_tests {
         assert!(guard.check_and_record("media.stop", &json!({})).is_none());
         assert!(guard.check_and_record("media.stop", &json!({})).is_some());
 
+        // Read-only idempotent queries deduplicate within one provider turn to stop double-speak.
+        assert!(guard.check_and_record("clock.now", &json!({})).is_none());
+        let dup_clock = guard
+            .check_and_record("clock.now", &json!({}))
+            .expect("duplicate clock.now in same turn must be deduplicated");
+        assert_eq!(dup_clock["deduplicated"], true);
+        assert!(dup_clock["instruction"].as_str().is_some());
+
         // Non-guarded tools are unaffected.
-        assert!(guard.check_and_record("clock.now", &json!({})).is_none());
-        assert!(guard.check_and_record("clock.now", &json!({})).is_none());
+        assert!(guard.check_and_record("home.set", &json!({})).is_none());
+        assert!(guard.check_and_record("home.set", &json!({})).is_none());
 
         // New provider turn resets counts cleanly.
         guard.reset();
         assert!(guard.check_and_record("youtube.control", &json!({ "action": "pause" })).is_none());
+        assert!(guard.check_and_record("clock.now", &json!({})).is_none());
     }
 
     #[cfg(feature = "qa")]

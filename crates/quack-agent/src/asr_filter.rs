@@ -845,9 +845,83 @@ pub fn sanitize_input_transcript(raw: &str, spoken_languages: &[String]) -> Opti
     }
 }
 
+/// Strips at most 2 isolated non-household script characters ONLY when every disallowed character
+/// is embedded directly inside a word alongside an allowed household-script letter in a
+/// predominantly valid household utterance (`allowed >= 6` and `disallowed / total <= 20%`).
+///
+/// Gemini Live `outputTranscription` occasionally emits a 1–2 char BPE glyph slip inside a valid
+/// Russian/Hebrew word (e.g. `"Поставил тайمر на 3 минуты."` with 2 Arabic letters fused onto
+/// Cyrillic `"тай"`). Genuine foreign words or clauses (`"Hello こんにちは"`, `"Hello מר"`,
+/// `"مرحبا"`) are never stripped and remain rejected as `None`.
+pub fn strip_isolated_midword_bpe_glitch(
+    cleaned: &str,
+    spoken_languages: &[String],
+) -> Option<String> {
+    let allowed = AllowedScripts::from_languages(spoken_languages);
+    let chars: Vec<char> = cleaned.chars().collect();
+    let mut allowed_letters = 0usize;
+    let mut disallowed_indices = Vec::new();
+    for (idx, &ch) in chars.iter().enumerate() {
+        let Some(script) = classify_char_script(ch) else {
+            continue;
+        };
+        if script == ScriptKind::Latin || allowed.allows_script(script) {
+            allowed_letters += 1;
+        } else {
+            disallowed_indices.push(idx);
+        }
+    }
+    if disallowed_indices.is_empty() {
+        return Some(cleaned.to_string());
+    }
+    let total_letters = allowed_letters + disallowed_indices.len();
+    if allowed_letters < 6
+        || disallowed_indices.len() > 2
+        || disallowed_indices.len() * 5 > total_letters
+    {
+        return None;
+    }
+    // Every disallowed character must live inside a whitespace-delimited token that ALSO contains
+    // at least one allowed non-Latin/Latin household letter (never a standalone foreign word).
+    let mut token_start = 0usize;
+    while token_start < chars.len() {
+        if chars[token_start].is_whitespace() {
+            token_start += 1;
+            continue;
+        }
+        let mut token_end = token_start;
+        while token_end < chars.len() && !chars[token_end].is_whitespace() {
+            token_end += 1;
+        }
+        let mut tok_allowed = 0usize;
+        let mut tok_disallowed = 0usize;
+        for &ch in &chars[token_start..token_end] {
+            if let Some(script) = classify_char_script(ch) {
+                if script == ScriptKind::Latin || allowed.allows_script(script) {
+                    tok_allowed += 1;
+                } else {
+                    tok_disallowed += 1;
+                }
+            }
+        }
+        if tok_disallowed > 0 && tok_allowed == 0 {
+            return None;
+        }
+        token_start = token_end;
+    }
+    let stripped: String = chars
+        .into_iter()
+        .enumerate()
+        .filter(|(idx, _)| !disallowed_indices.contains(idx))
+        .map(|(_, ch)| ch)
+        .collect();
+    Some(stripped)
+}
+
 /// Sanitizes a live model `outputTranscription` caption and validates its scripts against
 /// `spoken_languages` so out-of-locale scripts (e.g. CJK/Arabic/Devanagari when `["en", "he", "ru"]`)
-/// never reach UI captions, while preserving legitimate mixed-script household utterances.
+/// never reach UI captions, while preserving legitimate mixed-script household utterances and
+/// tolerating isolated 1–2 char mid-word BPE caption glitches without dead-muting spoken replies.
 pub fn sanitize_output_caption_for_locale(
     raw: &str,
     spoken_languages: &[String],
@@ -858,9 +932,12 @@ pub fn sanitize_output_caption_for_locale(
     if cleaned.trim().is_empty() {
         return None;
     }
+    let candidate = strip_isolated_midword_bpe_glitch(&cleaned, spoken_languages)?;
     let allowed = AllowedScripts::from_languages(spoken_languages);
-    let words = extract_lowercase_alpha_words(&cleaned);
-    locale_suppression_reason(&cleaned, &words, &allowed).is_none().then_some(cleaned)
+    let words = extract_lowercase_alpha_words(&candidate);
+    locale_suppression_reason(&candidate, &words, &allowed)
+        .is_none()
+        .then_some(candidate)
 }
 
 /// Infer a unique household language from script, allowing Latin names in non-Latin speech.
@@ -1298,6 +1375,7 @@ mod tests {
             "مرحبا كيف حالك",
             "नमस्ते दुनिया",
             "Hello こんにちは",
+            "Поставил مر на 3 минуты.",
             "<noise> [laughter]",
             "No speech.",
         ] {
@@ -1307,5 +1385,12 @@ mod tests {
                 "expected output caption suppression for {blocked:?}"
             );
         }
+
+        // Isolated 2-char mid-word BPE glyph glitch inside a predominantly Cyrillic reply must
+        // strip the stray glyphs rather than dead-muting the entire spoken response.
+        assert_eq!(
+            sanitize_output_caption_for_locale("Поставил тайمر на 3 минуты.", &langs).as_deref(),
+            Some("Поставил тай на 3 минуты.")
+        );
     }
 }

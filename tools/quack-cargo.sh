@@ -231,6 +231,13 @@ if [[ -f "/wake-pack/tiny-encoder.int8.onnx" ]]; then
     export QUACK_WHISPER_WAKE_PACK="/wake-pack"
     export QUACK_WHISPER_WAKE_DIR="/wake-pack"
 fi
+if [[ -f "/work/crates/wakeword/build.rs" ]]; then
+    _ww_sha=\$(sha256sum /work/crates/wakeword/build.rs | awk '{print \$1}')
+    if [[ "\$(cat /target/.wakeword-build-rs.sha256 2>/dev/null || true)" != "\$_ww_sha" ]]; then
+        rm -rf /target/debug/build/wakeword* /target/debug/.fingerprint/wakeword* /target/release/build/wakeword* /target/release/.fingerprint/wakeword*
+        printf '%s\n' "\$_ww_sha" > /target/.wakeword-build-rs.sha256
+    fi
+fi
 $script
 EOF
 )

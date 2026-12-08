@@ -3138,6 +3138,14 @@ mod voice_canvas_tests {
 
         let (core_tx, core_rx) = std::sync::mpsc::channel();
         let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        // Seed a prior confirmed conversation token so we verify that a false-wake
+        // `not_addressed` exit restores the pre-turn token (and does NOT overwrite it with a
+        // half-aborted `not_addressed`-only session token).
+        controller
+            .runtime()
+            .ctx
+            .sessions
+            .set_resume_token("tok-1612-keep");
         let session = Arc::new(RecordingMockVoiceSession::new());
         controller.inject_qa_voice(session.clone());
         let _handle = controller
@@ -3147,7 +3155,7 @@ mod voice_canvas_tests {
         // Exact 16:12:00 forensic replay: empty/noise wake turn, no active canvas,
         // [canvas_interact, conversation_end("not_addressed")] + "No speech" PCM.
         session.push(VoiceEvent::SessionReady);
-        session.push(VoiceEvent::ResumeToken("tok-1612-keep".into()));
+        session.push(VoiceEvent::ResumeToken("tok-1612-dirty-false-wake".into()));
         session.push(VoiceEvent::InputTranscript("   ".into()));
         session.push(VoiceEvent::ToolCall {
             call_id: "c-canvas".into(),
@@ -3203,7 +3211,7 @@ mod voice_canvas_tests {
         assert_eq!(
             controller.runtime().ctx.sessions.resume_token().as_deref(),
             Some("tok-1612-keep"),
-            "ResumeToken must be preserved on silent not_addressed exit"
+            "Pre-existing ResumeToken must be restored (not overwritten by false-wake token) on silent not_addressed exit"
         );
         let traces = controller.runtime().ctx.traces.recent(5);
         assert!(
@@ -3270,6 +3278,44 @@ mod voice_canvas_tests {
         assert_eq!(
             controller.runtime().ctx.sessions.resume_token().as_deref(),
             Some("tok-1612-keep")
+        );
+
+        // Fresh false-wake session with NO prior conversation token must clear the dirty
+        // `not_addressed`-only token so the next real wake opens cleanly without wedging.
+        controller.runtime().ctx.clear_resume_token();
+        let (core_tx3, core_rx3) = std::sync::mpsc::channel();
+        let (ui_tx3, _ui_rx3) = std::sync::mpsc::channel();
+        let session3 = Arc::new(RecordingMockVoiceSession::new());
+        controller.inject_qa_voice(session3.clone());
+        let _handle3 = controller
+            .start_live_voice_turn(player.clone(), core_tx3, ui_tx3, None)
+            .unwrap();
+        session3.push(VoiceEvent::SessionReady);
+        session3.push(VoiceEvent::ResumeToken("tok-fresh-false-wake".into()));
+        session3.push(VoiceEvent::ToolCall {
+            call_id: "c-end-fresh".into(),
+            name: "conversation_end".into(),
+            arguments: json!({ "reason": "not_addressed" }),
+        });
+        let deadline3 = Instant::now() + Duration::from_secs(2);
+        let mut done_ok3 = None;
+        while Instant::now() < deadline3 {
+            while let Ok(evt) = core_rx3.try_recv() {
+                if let CoreEvent::QuackVoiceDone { ok, .. } = evt {
+                    done_ok3 = Some(ok);
+                }
+            }
+            if session3.is_closed() && done_ok3.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(session3.is_closed());
+        assert_eq!(done_ok3, Some(true));
+        assert_eq!(
+            controller.runtime().ctx.sessions.resume_token(),
+            None,
+            "Fresh not_addressed-only session with no prior conversation must not persist a dirty ResumeToken"
         );
     }
 
@@ -3375,6 +3421,11 @@ mod voice_canvas_tests {
 
         let (core_tx, core_rx) = std::sync::mpsc::channel();
         let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        controller
+            .runtime()
+            .ctx
+            .sessions
+            .set_resume_token("tok-canvas-misfire");
         let session = Arc::new(RecordingMockVoiceSession::new());
         controller.inject_qa_voice(session.clone());
         let _handle = controller
@@ -3382,7 +3433,7 @@ mod voice_canvas_tests {
             .unwrap();
 
         session.push(VoiceEvent::SessionReady);
-        session.push(VoiceEvent::ResumeToken("tok-canvas-misfire".into()));
+        session.push(VoiceEvent::ResumeToken("tok-canvas-misfire-dirty".into()));
         session.push(VoiceEvent::ToolCall {
             call_id: "c-canvas-alone".into(),
             name: "canvas_interact".into(),
