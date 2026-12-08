@@ -1069,6 +1069,211 @@ def check_no_retired_inter_font(root: pathlib.Path) -> list[str]:
     return errs
 
 
+def check_no_legacy_wake_and_eval_relics(root: pathlib.Path) -> list[str]:
+    """Ban re-introducing legacy OpenVocab, hey_quack.tflite, stop_alfred, legacy_stage_fixture, rustpotter_ref, or okay_nabu.json in voice evals."""
+    errs: list[str] = []
+
+    rust_banned: list[tuple[re.Pattern[str], str]] = [
+        (re.compile(r"\bOpenVocab\b"), "retired `OpenVocab` wake engine (use WhisperWake)"),
+        (re.compile(r"hey_quack\.tflite"), "retired `hey_quack.tflite` MWW wake model (use WhisperWake hey_quack.qwake)"),
+        (re.compile(r"\bstop_alfred\b"), "retired `stop_alfred` stopword relic (use Apache-2.0 stop.tflite)"),
+        (re.compile(r"\brustpotter_ref\b"), "retired `rustpotter_ref` module (use WhisperWake)"),
+    ]
+    for p in _iter_rust_prod_files(root):
+        src = _read_rust_prod_code(p)
+        rel = p.relative_to(root).as_posix()
+        for pat, desc in rust_banned:
+            for m in pat.finditer(src):
+                errs.append(f"{rel}:{_line_of(src, m.start())}: forbidden {desc}")
+
+    # Voice eval harnesses must use WhisperWake (`hey_quack.qwake`), never legacy `okay_nabu.json` or retired engines.
+    voice_eval_targets = [
+        root / "tools" / "quack-qa.py",
+        root / "tools" / "quack-eval.py",
+        root / "tools" / "quack-e2e-voice.py",
+        root / "crates" / "quack" / "tests" / "quack_voice_closed_loop_eval.rs",
+    ]
+    voice_eval_banned: list[tuple[re.Pattern[str], str]] = [
+        *rust_banned,
+        (re.compile(r"\blegacy_stage_fixture\b"), "retired `legacy_stage_fixture` branch"),
+        (re.compile(r"okay_nabu\.json"), "retired `okay_nabu.json` MWW fixture in voice evals (use WhisperWake hey_quack.qwake)"),
+        (re.compile(r"\bopen_vocab_ort\b"), "retired `open_vocab_ort` naming (use whisper_wake_ort)"),
+    ]
+    for vp in voice_eval_targets:
+        if not vp.is_file():
+            continue
+        raw = vp.read_text(encoding="utf-8", errors="replace")
+        src = _strip_rust_comments(raw) if vp.suffix == ".rs" else raw
+        rel = vp.relative_to(root).as_posix()
+        for idx, line in enumerate(src.splitlines(), start=1):
+            code_part = line if vp.suffix == ".rs" else line.split("#", 1)[0]
+            for pat, desc in voice_eval_banned:
+                if pat.search(code_part):
+                    errs.append(f"{rel}:{idx}: forbidden {desc}")
+
+    # Also ban `legacy_stage_fixture` and `open_vocab_ort` across all Python tools (except check-invariants.py).
+    tools_dir = root / "tools"
+    if tools_dir.is_dir():
+        extra_py_banned = [
+            (re.compile(r"\blegacy_stage_fixture\b"), "retired `legacy_stage_fixture` branch"),
+            (re.compile(r"\bopen_vocab_ort\b"), "retired `open_vocab_ort` naming (use whisper_wake_ort)"),
+        ]
+        already = {p.resolve() for p in voice_eval_targets if p.is_file()}
+        for tp in sorted(tools_dir.glob("*.py")):
+            if tp.name == "check-invariants.py" or tp.resolve() in already:
+                continue
+            txt = tp.read_text(encoding="utf-8", errors="replace")
+            rel = tp.relative_to(root).as_posix()
+            for idx, line in enumerate(txt.splitlines(), start=1):
+                code_part = line.split("#", 1)[0]
+                for pat, desc in extra_py_banned:
+                    if pat.search(code_part):
+                        errs.append(f"{rel}:{idx}: forbidden {desc}")
+
+    return errs
+
+
+def check_eval_baseline_contract(root: pathlib.Path) -> list[str]:
+    """Verify git-tracked `eval/baseline.json` exists and parses cleanly with monotonic threshold fields."""
+    errs: list[str] = []
+    baseline_path = root / "eval" / "baseline.json"
+    if not baseline_path.is_file():
+        return ["eval/baseline.json: missing git-tracked monotonic eval baseline"]
+
+    def _reject_const(tok: str) -> None:
+        raise ValueError(f"non-finite JSON constant {tok!r}")
+
+    try:
+        data = json.loads(baseline_path.read_text(encoding="utf-8"), parse_constant=_reject_const)
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        return [f"eval/baseline.json: invalid JSON ({exc})"]
+
+    if not isinstance(data, dict):
+        return ["eval/baseline.json: root must be a JSON object"]
+
+    for req_key in (
+        "schema_version",
+        "baseline_sha",
+        "updated_utc",
+        "hard_invariants",
+        "audio_thresholds",
+        "stochastic_thresholds",
+        "measured_metrics",
+    ):
+        if req_key not in data:
+            errs.append(f"eval/baseline.json: missing required key `{req_key}`")
+
+    if not isinstance(data.get("schema_version"), int) or isinstance(data.get("schema_version"), bool) or data.get("schema_version", 0) < 2:
+        errs.append("eval/baseline.json: `schema_version` must be integer >= 2")
+    if not isinstance(data.get("baseline_sha"), str) or not data["baseline_sha"].strip():
+        errs.append("eval/baseline.json: `baseline_sha` must be a non-empty string")
+
+    hard = data.get("hard_invariants")
+    if not isinstance(hard, dict):
+        errs.append("eval/baseline.json: `hard_invariants` must be an object")
+    else:
+        for hk in (
+            "hw_nonzero_samples",
+            "voice_sound_overlap_ms",
+            "pcm_dropped",
+            "wedged_resume",
+            "self_echo_count",
+            "duplicate_tts_count",
+            "ws_error",
+        ):
+            val = hard.get(hk)
+            if type(val) not in (int, float) or float(val) != 0.0:
+                errs.append(f"eval/baseline.json: hard_invariants.{hk} must equal 0 (got {val!r})")
+
+    audio = data.get("audio_thresholds")
+    if not isinstance(audio, dict):
+        errs.append("eval/baseline.json: `audio_thresholds` must be an object")
+    else:
+        bounds = (
+            ("max_faph", lambda v: 0.0 < v <= 0.5, "<= 0.5"),
+            ("max_frr", lambda v: 0.0 < v <= 0.05, "<= 0.05"),
+            ("max_eval_duty_pct", lambda v: 0.0 < v <= 15.0, "<= 15.0"),
+            ("min_adapt_max_neg_margin", lambda v: v >= 0.35, ">= 0.35"),
+        )
+        for ak, pred, desc in bounds:
+            val = audio.get(ak)
+            if type(val) not in (int, float) or not pred(float(val)):
+                errs.append(f"eval/baseline.json: audio_thresholds.{ak} must satisfy {desc} (got {val!r})")
+
+    stoch = data.get("stochastic_thresholds")
+    if not isinstance(stoch, dict):
+        errs.append("eval/baseline.json: `stochastic_thresholds` must be an object")
+    else:
+        trials = stoch.get("default_trials")
+        if type(trials) is not int or trials < 3:
+            errs.append(f"eval/baseline.json: stochastic_thresholds.default_trials must be int >= 3 (got {trials!r})")
+        pk = stoch.get("min_pass_pow_k")
+        if type(pk) not in (int, float) or not (0.85 <= float(pk) <= 1.0):
+            errs.append(f"eval/baseline.json: stochastic_thresholds.min_pass_pow_k must be in [0.85, 1.0] (got {pk!r})")
+        pak = stoch.get("min_pass_at_k_per_scenario")
+        if type(pak) not in (int, float) or float(pak) != 1.0:
+            errs.append(f"eval/baseline.json: stochastic_thresholds.min_pass_at_k_per_scenario must equal 1.0 (got {pak!r})")
+        kappa = stoch.get("judge_min_kappa")
+        if type(kappa) not in (int, float) or not (0.80 <= float(kappa) <= 1.0):
+            errs.append(f"eval/baseline.json: stochastic_thresholds.judge_min_kappa must be in [0.80, 1.0] (got {kappa!r})")
+
+    measured = data.get("measured_metrics")
+    if not isinstance(measured, dict):
+        errs.append("eval/baseline.json: `measured_metrics` must be an object")
+    else:
+        for mk in ("faph", "frr", "eval_duty_pct", "adapt_max_neg_margin", "pass_pow_3", "min_scenario_pass_at_3"):
+            val = measured.get(mk)
+            if type(val) not in (int, float):
+                errs.append(f"eval/baseline.json: measured_metrics.{mk} must be numeric (got {val!r})")
+
+    return errs
+
+
+def check_eval_harnesses_selftest(root: pathlib.Path) -> list[str]:
+    """Verify `tools/quack-eval.py --self-test` and `tools/quack-qa.py --self-test` stay green."""
+    errs: list[str] = []
+    if os.environ.get("QUACK_SKIP_HARNESS_SELFTEST", "").strip() == "1":
+        return errs
+    eval_py = root / "tools" / "quack-eval.py"
+    if eval_py.is_file():
+        res = subprocess.run(
+            [sys.executable, str(eval_py), "--self-test"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        if res.returncode != 0:
+            tail = ((res.stderr or "") + "\n" + (res.stdout or "")).strip().splitlines()
+            errs.append(
+                f"tools/quack-eval.py --self-test failed (rc={res.returncode}): {tail[-1] if tail else 'no output'}"
+            )
+    qa_py = root / "tools" / "quack-qa.py"
+    if qa_py.is_file():
+        res = subprocess.run(
+            [sys.executable, str(qa_py), "--self-test", "--json"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        if res.returncode != 0:
+            tail = ((res.stderr or "") + "\n" + (res.stdout or "")).strip().splitlines()
+            errs.append(
+                f"tools/quack-qa.py --self-test failed (rc={res.returncode}): {tail[-1] if tail else 'no output'}"
+            )
+        else:
+            try:
+                sc = json.loads(res.stdout)
+                if not isinstance(sc, dict) or int(sc.get("failed", 1)) != 0:
+                    errs.append(f"tools/quack-qa.py --self-test reported failed={sc.get('failed') if isinstance(sc, dict) else 'invalid'}")
+            except json.JSONDecodeError as exc:
+                errs.append(f"tools/quack-qa.py --self-test returned invalid JSON: {exc}")
+    return errs
+
+
 CHECKS: list[tuple[str, Callable[[pathlib.Path], list[str]]]] = [
     ("slint_words_nonempty_defaults", check_slint_words_nonempty_defaults),
     ("no_swallowed_invoke_sync", check_no_swallowed_invoke_sync),
@@ -1091,6 +1296,9 @@ CHECKS: list[tuple[str, Callable[[pathlib.Path], list[str]]]] = [
     ("apple_container_build_jobs", check_apple_container_build_jobs),
     ("no_sudo_in_device_scripts", check_no_sudo_in_device_scripts),
     ("no_retired_inter_font", check_no_retired_inter_font),
+    ("no_legacy_wake_and_eval_relics", check_no_legacy_wake_and_eval_relics),
+    ("eval_baseline_contract", check_eval_baseline_contract),
+    ("eval_harnesses_selftest", check_eval_harnesses_selftest),
 ]
 
 
@@ -1443,6 +1651,128 @@ def run_self_test() -> int:
                 '<svg><text font-family="Inter, sans-serif">Quack</text></svg>\n',
             ),
             "retired Inter font reference",
+        ),
+        (
+            "no_legacy_open_vocab_rust",
+            check_no_legacy_wake_and_eval_relics,
+            lambda r: _write_file(
+                r / "crates/wakeword/src/engine.rs",
+                "enum K { OpenVocab, WhisperWake }\n",
+            ),
+            "retired `OpenVocab` wake engine",
+        ),
+        (
+            "no_legacy_hey_quack_tflite_rust",
+            check_no_legacy_wake_and_eval_relics,
+            lambda r: _write_file(
+                r / "crates/quack/src/wake_models.rs",
+                'const M: &str = "wakewords/hey_quack.tflite";\n',
+            ),
+            "retired `hey_quack.tflite`",
+        ),
+        (
+            "no_legacy_stop_alfred_rust",
+            check_no_legacy_wake_and_eval_relics,
+            lambda r: _write_file(
+                r / "crates/wakeword/src/lib.rs",
+                'const S: &str = "stop_alfred";\n',
+            ),
+            "retired `stop_alfred`",
+        ),
+        (
+            "no_legacy_rustpotter_ref_rust",
+            check_no_legacy_wake_and_eval_relics,
+            lambda r: _write_file(
+                r / "crates/wakeword/src/enroll.rs",
+                "use crate::rustpotter_ref::Score;\n",
+            ),
+            "retired `rustpotter_ref`",
+        ),
+        (
+            "no_legacy_stage_fixture_e2e_voice",
+            check_no_legacy_wake_and_eval_relics,
+            lambda r: _write_file(
+                r / "tools/quack-e2e-voice.py",
+                "def run_conversation_checks(legacy_stage_fixture=False):\n    pass\n",
+            ),
+            "retired `legacy_stage_fixture`",
+        ),
+        (
+            "no_legacy_okay_nabu_in_quack_qa",
+            check_no_legacy_wake_and_eval_relics,
+            lambda r: _write_file(
+                r / "tools/quack-qa.py",
+                'MANIFEST = "crates/wakeword/fixtures/okay_nabu/okay_nabu.json"\n',
+            ),
+            "retired `okay_nabu.json`",
+        ),
+        (
+            "no_legacy_okay_nabu_in_closed_loop_eval",
+            check_no_legacy_wake_and_eval_relics,
+            lambda r: _write_file(
+                r / "crates/quack/tests/quack_voice_closed_loop_eval.rs",
+                'fn test_wake() { let _ = "crates/wakeword/fixtures/okay_nabu/okay_nabu.json"; }\n',
+            ),
+            "retired `okay_nabu.json`",
+        ),
+        (
+            "eval_baseline_missing",
+            check_eval_baseline_contract,
+            lambda _r: None,
+            "missing git-tracked monotonic eval baseline",
+        ),
+        (
+            "eval_baseline_loose_faph_threshold",
+            check_eval_baseline_contract,
+            lambda r: _write_file(
+                r / "eval/baseline.json",
+                json.dumps(
+                    {
+                        "schema_version": 2,
+                        "baseline_sha": "abc1234",
+                        "updated_utc": "2026-12-08T00:00:00Z",
+                        "hard_invariants": {
+                            "hw_nonzero_samples": 0,
+                            "voice_sound_overlap_ms": 0,
+                            "pcm_dropped": 0,
+                            "wedged_resume": 0,
+                            "self_echo_count": 0,
+                            "duplicate_tts_count": 0,
+                            "ws_error": 0,
+                        },
+                        "audio_thresholds": {
+                            "max_faph": 1.5,
+                            "max_frr": 0.05,
+                            "max_eval_duty_pct": 15.0,
+                            "min_adapt_max_neg_margin": 0.35,
+                        },
+                        "stochastic_thresholds": {
+                            "default_trials": 3,
+                            "min_pass_pow_k": 0.85,
+                            "min_pass_at_k_per_scenario": 1.0,
+                            "judge_min_kappa": 0.8,
+                        },
+                        "measured_metrics": {
+                            "faph": 0.5,
+                            "frr": 0.05,
+                            "eval_duty_pct": 15.0,
+                            "adapt_max_neg_margin": 0.35,
+                            "pass_pow_3": 0.85,
+                            "min_scenario_pass_at_3": 1.0,
+                        },
+                    }
+                ),
+            ),
+            "audio_thresholds.max_faph must satisfy <= 0.5",
+        ),
+        (
+            "eval_harnesses_selftest_catches_broken_eval",
+            check_eval_harnesses_selftest,
+            lambda r: _write_file(
+                r / "tools/quack-eval.py",
+                "import sys\nsys.exit(1)\n",
+            ),
+            "tools/quack-eval.py --self-test failed",
         ),
     ]
 

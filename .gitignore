@@ -10,3 +10,4 @@ crates/*/third_party/
 crates/*/models/
 crates/*/out/
 /out/
+.quack-eval-receipt.json

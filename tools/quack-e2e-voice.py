@@ -13,7 +13,7 @@ from PIL import Image, ImageChops
 
 def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
                             negative_control=False, verify_history=False, history_file_exists=None,
-                            legacy_stage_fixture=False, unit01=False):
+                            unit01=False):
     def element(label, role):
         elements = client.call("qa.ui_tree")["elements"]
         return next((el for el in elements if el.get("role") == role and el.get("label") == label), None)
@@ -47,16 +47,6 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
         hist = diff.histogram()
         channels = max(1, crop_a.size[0] * crop_a.size[1] * 3)
         return sum((idx % 256) * count for idx, count in enumerate(hist)) / channels
-
-    def bright_color_pixels(portrait):
-        png, _ = capture_image()
-        # Inspect the Clock stage below the docked 76px top voice bar (whose left cyan
-        # waveform occupies y=24..52 in landscape).
-        bounds = (36, 324, 764, 950) if portrait else (36, 84, 250, 620)
-        _, saturation, value = png.crop(bounds).convert("HSV").split()
-        strong = saturation.point(lambda n: 255 if n >= 128 else 0)
-        bright = value.point(lambda n: 255 if n >= 68 else 0)
-        return ImageChops.multiply(strong, bright).histogram()[255]
 
     def assert_topbar_bounds(label_to_check=None, role="Text"):
         if element("Read thread", "Button") is not None:
@@ -233,16 +223,8 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
 
     def avatar_free_voice(portrait, orientation, size):
         client.call("app.open", app="clock")
-        before = client.call("settings.get")["settings"] if legacy_stage_fixture else {}
-        legacy_available = "character_visible" in before and "presence_auto_sync" in before
-        if legacy_available:
-            client.call("settings.patch", character_visible=True, presence_auto_sync=False)
         try:
             client.call("qa.wait_for", page="home", state="home", settled=True, timeout_ms=4000)
-            if legacy_available:
-                deadline = time.monotonic() + 1.5
-                while bright_color_pixels(portrait) <= 100 and time.monotonic() < deadline:
-                    time.sleep(0.08)
             grab(f"09-voice-stage-before-{orientation}", annotate=False, expected_size=size)
             client.call("qa.voice", step="start")
             full_snap = client.call("qa.wait_for", page="home", state="listening",
@@ -256,16 +238,12 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
         finally:
             if client.call("qa.snapshot")["state"] != "home":
                 client.call("qa.voice", step="finish")
-            if legacy_available:
-                client.call("settings.patch", character_visible=before["character_visible"],
-                            presence_auto_sync=before["presence_auto_sync"])
         check(
             f"09-voice-avatar-free-{orientation}",
             full_snap.get("character_visible") is False
             and full_snap.get("family_sprites") == []
             and full_snap.get("voice_bar_height") == 0,
-            f"Home Full Voice Display stayed avatar-free (voice_bar_height={full_snap.get('voice_bar_height')}, "
-            f"legacy fixture={legacy_available})",
+            f"Home Full Voice Display stayed avatar-free (voice_bar_height={full_snap.get('voice_bar_height')})",
         )
 
     def conversation_history(portrait, orientation, size):

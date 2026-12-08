@@ -24,9 +24,13 @@ import tempfile
 import time
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_BASELINE_PATH = REPO_ROOT / "eval" / "baseline.json"
+DEFAULT_RECEIPT_PATH = REPO_ROOT / ".quack-eval-receipt.json"
 DEFAULT_SIM_OUT = Path("/tmp/quack-sim-e2e")
 DEFAULT_VOICE_LIVE_OUT = Path("/tmp/quack-voice-live-eval")
 DEFAULT_VOICE_OFFLINE_OUT = Path("/tmp/quack-voice-eval")
@@ -36,6 +40,15 @@ MEDIA_E2E_REPRO = (
     "./tools/quack-cargo.sh cargo test --locked -p quack --test quack_media_playback_e2e "
     "--no-default-features --features fbdev,gpu,qa,webrtc-system -- --nocapture"
 )
+FAST_VOICE_REPRO = (
+    "./tools/quack-cargo.sh cargo test --locked -p quack --test quack_voice_closed_loop_eval "
+    "fast_ --no-default-features --features fbdev,gpu,qa,webrtc-system -- --test-threads=1 --nocapture"
+)
+STOP_TFLITE_REPRO = (
+    "./tools/quack-cargo.sh cargo test --locked -p quack --test wake_thread "
+    "--no-default-features --features fbdev,gpu,qa,webrtc-system -- --nocapture"
+)
+WAKE_BENCH_REPRO = "uv run --script tools/quack-wake-bench.py --auto-compile --json"
 DUPLEX_SCORECARD_REPRO = (
     "./tools/quack-cargo.sh cargo test --locked -p quack --test quack_voice_closed_loop_eval "
     "--test quack_voice_multiturn_e2e --no-default-features "
@@ -52,8 +65,33 @@ DOCKER_VOICE_REPRO = (
     'quack-gate2-builder:trixie /target/release/quackctl eval'
 )
 VOICE_LIVE_REPRO = (
-    "QUACK_VOICE_LIVE_EVAL=1 python3 tools/quack-eval.py --scope voice-live --json"
+    "QUACK_VOICE_LIVE_EVAL=1 python3 tools/quack-eval.py --gate release --json"
 )
+
+HARD_INVARIANT_ALIASES: dict[str, tuple[str, ...]] = {
+    "hw_nonzero_samples": ("hw_nonzero_samples",),
+    "voice_sound_overlap_ms": ("voice_sound_overlap_ms", "overlap_ms_max", "overlap_ms"),
+    "pcm_dropped": ("pcm_dropped", "pcm_dropped_frames", "pcm24k_zero_dropout"),
+    "wedged_resume": ("wedged_resume", "wedged_resume_count", "wedged_resume_without_transcript"),
+    "self_echo_count": ("self_echo_count", "self_echo", "self_barge_in_count"),
+    "duplicate_tts_count": ("duplicate_tts_count", "duplicate_tts"),
+    "ws_error": ("ws_error", "ws_error_count", "ws_errors"),
+}
+
+LOWER_IS_BETTER_METRICS: frozenset[str] = frozenset({
+    "faph",
+    "frr",
+    "eval_duty_pct",
+    "ttfa_p95_ms",
+    "barge_in_cutoff_p95_ms",
+    "false_interrupt_retract_p95_ms",
+})
+HIGHER_IS_BETTER_METRICS: frozenset[str] = frozenset({
+    "adapt_max_neg_margin",
+    "pass_pow_3",
+    "min_scenario_pass_at_3",
+    "tool_accuracy_rate",
+})
 
 
 @dataclass
@@ -1035,6 +1073,39 @@ def _run_quack_cargo_test(
             local_tp.mkdir(parents=True, exist_ok=True)
             cmd.extend(["-v", f"{shared_wake_tp}:/work/crates/wakeword/third_party:ro"])
 
+        wake_bench_cache = Path(
+            os.environ.get("QUACK_WAKE_BENCH_DIR") or (Path.home() / ".cache" / "quack-wake-bench")
+        )
+        wake_pack_dir = Path(
+            os.environ.get("QUACK_WAKE_PACK_DIR") or (Path.home() / ".cache" / "quack-wake-pack")
+        )
+        resolved_wake_pack: Path | None = None
+        if (wake_pack_dir / "tiny-encoder.int8.onnx").is_file():
+            resolved_wake_pack = wake_pack_dir.resolve()
+        elif not os.environ.get("QUACK_WAKE_PACK_DIR") and (REPO_ROOT / "out" / "whisper-wake" / "tiny-encoder.int8.onnx").is_file():
+            resolved_wake_pack = (REPO_ROOT / "out" / "whisper-wake").resolve()
+        elif (wake_bench_cache / "models" / "whisper-tiny" / "tiny-encoder.int8.onnx").is_file():
+            (wake_pack_dir / "presets").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(
+                wake_bench_cache / "models" / "whisper-tiny" / "tiny-encoder.int8.onnx",
+                wake_pack_dir / "tiny-encoder.int8.onnx",
+            )
+            resolved_wake_pack = wake_pack_dir.resolve()
+        if resolved_wake_pack is not None:
+            cmd.extend(["-v", f"{resolved_wake_pack}:/wake-pack:ro"])
+
+        ort_lib_dir = Path(
+            os.environ.get("QUACK_ORT_LIB_DIR")
+            or (
+                wake_bench_cache
+                / "ort-1.28.2"
+                / "onnxruntime-linux-aarch64-glibc2_17-Release-1.28.2"
+                / "lib"
+            )
+        )
+        if (ort_lib_dir / "libonnxruntime.so").is_file():
+            cmd.extend(["-v", f"{ort_lib_dir.resolve()}:/ort-lib:ro"])
+
         inner_env = (
             (
                 'source /work/tools/lib/container-runtime.sh && '
@@ -1043,6 +1114,10 @@ def _run_quack_cargo_test(
                 else ""
             )
             + 'if [[ "${QUACK_NO_SCCACHE:-0}" != 1 ]] && command -v sccache >/dev/null; then export RUSTC_WRAPPER=sccache; fi; '
+            'if [[ -d /ort-lib ]]; then export LD_LIBRARY_PATH="/ort-lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"; '
+            '[[ -f /ort-lib/libonnxruntime.so ]] && export QUACK_ORT_LIB=/ort-lib/libonnxruntime.so; fi; '
+            'if [[ -f /wake-pack/tiny-encoder.int8.onnx ]]; then export QUACK_WHISPER_WAKE_PACK=/wake-pack; '
+            'export QUACK_WHISPER_WAKE_DIR=/wake-pack; fi; '
             'if command -v mold >/dev/null; then export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=mold"; '
             'elif command -v ld.lld >/dev/null; then export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=lld"; fi; '
         )
@@ -2551,6 +2626,747 @@ def require_executed_gates(gates: list[GateResult]) -> None:
             gate.details = f"Required gate skipped: {gate.details}"
 
 
+def _current_git_sha() -> str:
+    res = subprocess.run(
+        ["git", "rev-parse", "--short=12", "HEAD"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode == 0 and res.stdout.strip():
+        return res.stdout.strip()
+    return "unknown"
+
+
+def load_baseline(path: Path = DEFAULT_BASELINE_PATH) -> dict[str, Any]:
+    """Load and validate git-tracked eval/baseline.json monotonic contract."""
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"{path}: baseline root must be a JSON object")
+    required_keys = (
+        "schema_version",
+        "baseline_sha",
+        "updated_utc",
+        "hard_invariants",
+        "audio_thresholds",
+        "stochastic_thresholds",
+        "measured_metrics",
+    )
+    missing = [k for k in required_keys if k not in raw]
+    if missing:
+        raise ValueError(f"{path}: missing required baseline keys: {', '.join(missing)}")
+    return raw
+
+
+def compare_metrics_against_baseline(
+    candidate_metrics: dict[str, float],
+    baseline: dict[str, Any],
+) -> tuple[dict[str, Any], list[str]]:
+    """Compute candidate - baseline deltas and return monotonic regression violations."""
+    base_measured = baseline.get("measured_metrics") or {}
+    deltas: dict[str, Any] = {}
+    regressions: list[str] = []
+    for key, cand_val in sorted(candidate_metrics.items()):
+        if not isinstance(cand_val, (int, float)) or isinstance(cand_val, bool) or not math.isfinite(float(cand_val)):
+            continue
+        cand_f = float(cand_val)
+        base_raw = base_measured.get(key)
+        if not isinstance(base_raw, (int, float)) or isinstance(base_raw, bool):
+            deltas[key] = {"candidate": round(cand_f, 4), "baseline": None, "delta": None, "regressed": False}
+            continue
+        base_f = float(base_raw)
+        delta = round(cand_f - base_f, 6)
+        regressed = False
+        if key in LOWER_IS_BETTER_METRICS and cand_f > base_f + 1e-9:
+            regressed = True
+            regressions.append(f"{key}={cand_f:.4f} regressed above baseline {base_f:.4f} (delta={delta:+.4f})")
+        elif key in HIGHER_IS_BETTER_METRICS and cand_f < base_f - 1e-9:
+            regressed = True
+            regressions.append(f"{key}={cand_f:.4f} regressed below baseline {base_f:.4f} (delta={delta:+.4f})")
+        deltas[key] = {
+            "candidate": round(cand_f, 4),
+            "baseline": round(base_f, 4),
+            "delta": delta,
+            "regressed": regressed,
+        }
+    return deltas, regressions
+
+
+def write_eval_receipt(receipt_path: Path, payload: dict[str, Any]) -> Path:
+    """Write a SHA-stamped release eval receipt for deploy-unit01.sh verification."""
+    receipt = {
+        "schema_version": 2,
+        "gate": payload.get("gate"),
+        "status": payload.get("status"),
+        "git_sha": payload.get("git_sha"),
+        "baseline_sha": payload.get("baseline_sha"),
+        "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "hard_failures": payload.get("hard_failures") or [],
+        "stochastic_rates": payload.get("stochastic_rates") or {},
+        "deltas_vs_baseline": payload.get("deltas_vs_baseline") or {},
+        "repro_cmd": payload.get("repro_cmd") or "",
+    }
+    receipt_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = receipt_path.with_suffix(receipt_path.suffix + ".tmp")
+    tmp.write_text(_dumps_strict_json(receipt, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, receipt_path)
+    return receipt_path
+
+
+def run_wake_bench_selftest_gate() -> GateResult:
+    cmd = [sys.executable, "tools/quack-wake-bench.py", "--self-test", "--json"]
+    repro_cmd = "python3 tools/quack-wake-bench.py --self-test --json"
+    t0 = time.perf_counter()
+    res = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True, check=False)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    try:
+        sc = json.loads(res.stdout)
+    except json.JSONDecodeError as exc:
+        return GateResult(
+            id="wake-bench-selftest",
+            status="fail",
+            duration_ms=elapsed_ms,
+            details=f"invalid JSON from quack-wake-bench.py --self-test (rc={res.returncode}): {_tail_line(res.stderr or res.stdout, str(exc))}",
+            repro_cmd=repro_cmd,
+            subchecks=[],
+        )
+    passed = int(sc.get("passed", 0))
+    failed = int(sc.get("failed", 0))
+    return GateResult(
+        id="wake-bench-selftest",
+        status="pass" if res.returncode == 0 and failed == 0 and passed > 0 else "fail",
+        duration_ms=elapsed_ms,
+        details=f"{passed} passed, {failed} failed",
+        repro_cmd=repro_cmd,
+        subchecks=sc.get("gates", []),
+    )
+
+
+def run_fast_voice_closed_loop_gate(require_runnable: bool = True) -> GateResult:
+    """Run fast virtual-clock `fast_` tests in `quack_voice_closed_loop_eval` strictly at 0 dB."""
+    t0 = time.perf_counter()
+    unavailable_status = "fail" if require_runnable else "skip"
+    cargo_args = [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "quack",
+        "--test",
+        "quack_voice_closed_loop_eval",
+        "fast_",
+        "--no-default-features",
+        "--features",
+        "fbdev,gpu,qa,webrtc-system",
+        "--",
+        "--test-threads=1",
+        "--nocapture",
+    ]
+    res, unavailable_reason = _run_quack_cargo_test(cargo_args)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    if res is None:
+        return GateResult(
+            id="voice-fast-closed-loop",
+            status=unavailable_status,
+            duration_ms=elapsed_ms,
+            details=unavailable_reason or "builder runtime unavailable",
+            repro_cmd=FAST_VOICE_REPRO,
+        )
+    combined = (res.stdout or "") + ("\n" + res.stderr if res.stderr else "")
+    summary_line = next(
+        (line.strip() for line in reversed(combined.splitlines()) if "test result:" in line),
+        _tail_line(combined, f"exit {res.returncode}"),
+    )
+    ok = res.returncode == 0
+    return GateResult(
+        id="voice-fast-closed-loop",
+        status="pass" if ok else "fail",
+        duration_ms=elapsed_ms,
+        details=summary_line if ok else f"rc={res.returncode}: {summary_line}",
+        repro_cmd=FAST_VOICE_REPRO,
+    )
+
+
+def run_quackctl_health_selfcheck_gate(require_runnable: bool = True) -> GateResult:
+    """Run `quackctl health --since 24h --json` self-check to validate health CLI schema."""
+    t0 = time.perf_counter()
+    unavailable_status = "fail" if require_runnable else "skip"
+    fallback = "./tools/quack-cargo.sh exec '/target/release-canary/quackctl health --since 24h --json'"
+    res, repro_cmd, skip_reason = _run_quackctl(["health", "--since", "24h", "--json"], fallback)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    if res is None:
+        return GateResult(
+            id="quackctl-health-selfcheck",
+            status=unavailable_status,
+            duration_ms=elapsed_ms,
+            details=skip_reason or "quackctl unavailable",
+            repro_cmd=repro_cmd,
+        )
+    combined = (res.stdout or "") + ("\n" + res.stderr if res.stderr else "")
+    try:
+        payload = _materialize_json_tree(_loads_strict_json(res.stdout))
+        if not isinstance(payload, dict):
+            raise ValueError("expected JSON object from quackctl health")
+        ok = res.returncode == 0
+        details = f"ok=True, keys={sorted(payload.keys())[:6]}" if ok else f"rc={res.returncode}: {_tail_line(combined)}"
+    except ValueError as exc:
+        ok = False
+        details = f"invalid quackctl health JSON (rc={res.returncode}): {exc}"
+    return GateResult(
+        id="quackctl-health-selfcheck",
+        status="pass" if ok else "fail",
+        duration_ms=elapsed_ms,
+        details=details,
+        repro_cmd=repro_cmd,
+    )
+
+
+def run_whisper_wake_bench_gate(
+    out_dir_override: str | None = None,
+) -> tuple[GateResult, dict[str, float]]:
+    """Run real WhisperWake streaming FAPH/FRR/CPU-duty + 50-step MAP drift benchmark ($0, 0 dB)."""
+    t0 = time.perf_counter()
+    out_dir = Path(out_dir_override or DEFAULT_VOICE_OFFLINE_OUT).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_json = out_dir / "whisper-wake-bench.json"
+    cmd = [*_python_script_cmd("tools/quack-wake-bench.py"), "--auto-compile", "--out", str(out_json), "--json"]
+    res = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True, check=False)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    metrics_out: dict[str, float] = {}
+    try:
+        sc = _materialize_json_tree(_loads_strict_json(res.stdout))
+        if not isinstance(sc, dict):
+            raise ValueError("expected JSON object from quack-wake-bench.py")
+        m = sc.get("metrics") if isinstance(sc.get("metrics"), dict) else {}
+        for k in ("faph", "frr", "eval_duty_pct", "adapt_max_neg_margin"):
+            if isinstance(m.get(k), (int, float)) and not isinstance(m.get(k), bool):
+                metrics_out[k] = float(m[k])
+        subchecks = sc.get("gates") if isinstance(sc.get("gates"), list) else []
+        failed_cnt = int(sc.get("failed", 1))
+        ok = res.returncode == 0 and failed_cnt == 0 and bool(metrics_out)
+        details = (
+            f"faph={metrics_out.get('faph')}, frr={metrics_out.get('frr')}, "
+            f"eval_duty_pct={metrics_out.get('eval_duty_pct')}%, "
+            f"adapt_max_neg_margin={metrics_out.get('adapt_max_neg_margin')}"
+        )
+        return (
+            GateResult(
+                id="whisper-wake-bench",
+                status="pass" if ok else "fail",
+                duration_ms=elapsed_ms,
+                details=details if ok else f"rc={res.returncode}: {details}",
+                repro_cmd=WAKE_BENCH_REPRO,
+                artifacts=[str(out_json)] if out_json.is_file() else [],
+                subchecks=subchecks,
+            ),
+            metrics_out,
+        )
+    except ValueError as exc:
+        err_tail = _tail_line((res.stderr or "") + "\n" + (res.stdout or ""), str(exc))
+        return (
+            GateResult(
+                id="whisper-wake-bench",
+                status="fail",
+                duration_ms=elapsed_ms,
+                details=f"invalid whisper-wake-bench JSON (rc={res.returncode}): {err_tail}",
+                repro_cmd=WAKE_BENCH_REPRO,
+            ),
+            metrics_out,
+        )
+
+
+def run_stop_tflite_recall_gate(require_runnable: bool = True) -> GateResult:
+    """Run offline 0 dB SNR stop.tflite recall tests (`wake_thread`)."""
+    t0 = time.perf_counter()
+    unavailable_status = "fail" if require_runnable else "skip"
+    cargo_args = [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "quack",
+        "--test",
+        "wake_thread",
+        "--no-default-features",
+        "--features",
+        "fbdev,gpu,qa,webrtc-system",
+        "--",
+        "--nocapture",
+    ]
+    res, unavailable_reason = _run_quack_cargo_test(cargo_args)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    if res is None:
+        return GateResult(
+            id="stop-tflite-0db-recall",
+            status=unavailable_status,
+            duration_ms=elapsed_ms,
+            details=unavailable_reason or "builder runtime unavailable",
+            repro_cmd=STOP_TFLITE_REPRO,
+        )
+    combined = (res.stdout or "") + ("\n" + res.stderr if res.stderr else "")
+    summary_line = next(
+        (line.strip() for line in reversed(combined.splitlines()) if "test result:" in line),
+        _tail_line(combined, f"exit {res.returncode}"),
+    )
+    ok = res.returncode == 0
+    return GateResult(
+        id="stop-tflite-0db-recall",
+        status="pass" if ok else "fail",
+        duration_ms=elapsed_ms,
+        details=summary_line if ok else f"rc={res.returncode}: {summary_line}",
+        repro_cmd=STOP_TFLITE_REPRO,
+    )
+
+
+def _extract_hard_metric(report: dict[str, Any], canonical: str) -> float:
+    metrics = report.get("metrics") if isinstance(report.get("metrics"), dict) else {}
+    for alias in HARD_INVARIANT_ALIASES.get(canonical, (canonical,)):
+        for src in (report, metrics):
+            val = src.get(alias)
+            if isinstance(val, dict) and isinstance(val.get("max_ms"), (int, float)):
+                return float(val["max_ms"])
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                return float(val)
+    return 0.0
+
+
+def aggregate_stochastic_v2_trials(
+    trial_reports: list[dict[str, Any]],
+    *,
+    baseline: dict[str, Any],
+    trials: int,
+    repro_cmd: str,
+) -> tuple[GateResult, list[dict[str, Any]], dict[str, Any], dict[str, float]]:
+    """Aggregate k live V2 trials separating hard invariants (pass^k = 100%) from stochastic behavioral scenarios."""
+    hard_failures: list[dict[str, Any]] = []
+    scenario_outcomes: dict[str, list[bool]] = {}
+    ttfa_vals: list[float] = []
+    tool_acc_vals: list[float] = []
+
+    if not trial_reports or len(trial_reports) < trials:
+        hard_failures.append(
+            {
+                "invariant": "trial_completeness",
+                "expected": trials,
+                "observed": len(trial_reports),
+                "details": f"only {len(trial_reports)}/{trials} live V2 trials produced reports",
+            }
+        )
+
+    for t_idx, rep in enumerate(trial_reports, start=1):
+        # 1. Hard Invariants (pass^k = 100%: zero violations across every trial)
+        for inv_name in HARD_INVARIANT_ALIASES:
+            val = _extract_hard_metric(rep, inv_name)
+            if not math.isfinite(val) or val != 0.0:
+                hard_failures.append(
+                    {
+                        "trial": t_idx,
+                        "invariant": inv_name,
+                        "expected": 0,
+                        "observed": val,
+                        "details": f"trial {t_idx}: {inv_name}={val} (must be 0)",
+                    }
+                )
+        m = rep.get("metrics") if isinstance(rep.get("metrics"), dict) else rep
+        if isinstance(m.get("ttfa_p95_ms"), (int, float)) and not isinstance(m.get("ttfa_p95_ms"), bool):
+            ttfa_vals.append(float(m["ttfa_p95_ms"]))
+        if isinstance(m.get("tool_accuracy_rate"), (int, float)) and not isinstance(m.get("tool_accuracy_rate"), bool):
+            tool_acc_vals.append(float(m["tool_accuracy_rate"]))
+
+        # 2. Per-scenario binary pass/fail outcomes
+        sessions = rep.get("sessions") if isinstance(rep.get("sessions"), list) else []
+        for sess in sessions:
+            if not isinstance(sess, dict):
+                continue
+            sid = str(sess.get("id") or sess.get("name") or "")
+            if not sid:
+                continue
+            passed_flag = sess.get("passed")
+            if passed_flag is None:
+                passed_flag = str(sess.get("status") or "").lower() == "pass"
+            scenario_outcomes.setdefault(sid, []).append(bool(passed_flag))
+
+    stoch_cfg = baseline.get("stochastic_thresholds") or {}
+    min_pass_pow_k = float(stoch_cfg.get("min_pass_pow_k", 0.85))
+    min_pass_at_k = float(stoch_cfg.get("min_pass_at_k_per_scenario", 1.0))
+
+    per_scenario: dict[str, dict[str, Any]] = {}
+    for sid, outcomes in sorted(scenario_outcomes.items()):
+        n_obs = len(outcomes)
+        c_pass = sum(1 for x in outcomes if x)
+        all_k = (n_obs >= trials) and (c_pass == n_obs) and (n_obs > 0)
+        any_k = c_pass >= 1
+        p_hat = (c_pass / n_obs) if n_obs else 0.0
+        per_scenario[sid] = {
+            "passes": c_pass,
+            "trials": n_obs,
+            f"pass_pow_{trials}": 1.0 if all_k else 0.0,
+            f"pass_pow_{trials}_binomial": round(p_hat ** trials, 4),
+            f"pass_at_{trials}": 1.0 if any_k else 0.0,
+        }
+
+    if per_scenario:
+        overall_pass_pow_k = round(
+            sum(v[f"pass_pow_{trials}"] for v in per_scenario.values()) / len(per_scenario),
+            4,
+        )
+        min_scen_pass_at_k = min(v[f"pass_at_{trials}"] for v in per_scenario.values())
+        failed_pass_at_k = [sid for sid, v in per_scenario.items() if v[f"pass_at_{trials}"] < min_pass_at_k]
+    else:
+        overall_pass_pow_k = 0.0
+        min_scen_pass_at_k = 0.0
+        failed_pass_at_k = ["<no-scenarios>"]
+
+    stochastic_rates = {
+        "trials": trials,
+        "scenario_count": len(per_scenario),
+        "pass_pow_k": overall_pass_pow_k,
+        f"pass_pow_{trials}": overall_pass_pow_k,
+        "min_scenario_pass_at_k": min_scen_pass_at_k,
+        "min_pass_pow_k_threshold": min_pass_pow_k,
+        "min_pass_at_k_threshold": min_pass_at_k,
+        "scenarios_failing_pass_at_k": failed_pass_at_k,
+        "per_scenario": per_scenario,
+    }
+
+    cand_metrics: dict[str, float] = {
+        "pass_pow_3": overall_pass_pow_k,
+        "min_scenario_pass_at_3": min_scen_pass_at_k,
+    }
+    if ttfa_vals:
+        cand_metrics["ttfa_p95_ms"] = round(max(ttfa_vals), 2)
+    if tool_acc_vals:
+        cand_metrics["tool_accuracy_rate"] = round(min(tool_acc_vals), 4)
+
+    ok = (
+        not hard_failures
+        and bool(per_scenario)
+        and overall_pass_pow_k >= min_pass_pow_k
+        and min_scen_pass_at_k >= min_pass_at_k
+    )
+    subchecks = [
+        {
+            "id": "hard-invariants-pass-pow-k-100pct",
+            "status": "pass" if not hard_failures else "fail",
+            "details": f"hard_failures={len(hard_failures)}",
+        },
+        {
+            "id": f"stochastic-pass-pow-{trials}",
+            "status": "pass" if overall_pass_pow_k >= min_pass_pow_k else "fail",
+            "details": f"pass^{trials}={overall_pass_pow_k:.4f} (threshold >= {min_pass_pow_k:.2f})",
+        },
+        {
+            "id": f"stochastic-pass-at-{trials}-every-scenario",
+            "status": "pass" if (bool(per_scenario) and not failed_pass_at_k) else "fail",
+            "details": f"min_pass@{trials}={min_scen_pass_at_k:.2f}, failing={failed_pass_at_k}",
+        },
+    ]
+    gate = GateResult(
+        id="voice-release-v2-trials",
+        status="pass" if ok else "fail",
+        duration_ms=0.0,
+        details=(
+            f"trials={len(trial_reports)}/{trials}, hard_failures={len(hard_failures)}, "
+            f"pass^{trials}={overall_pass_pow_k:.4f} (>={min_pass_pow_k:.2f}), "
+            f"min_pass@{trials}={min_scen_pass_at_k:.2f}"
+        ),
+        repro_cmd=repro_cmd,
+        subchecks=subchecks,
+    )
+    return gate, hard_failures, stochastic_rates, cand_metrics
+
+
+def run_release_live_v2_trials(
+    trials: int,
+    out_dir_override: str | None,
+    baseline: dict[str, Any],
+) -> tuple[list[GateResult], list[dict[str, Any]], dict[str, Any], dict[str, float]]:
+    """Run k trials of the canonical WhisperWake live V2 duplex suite strictly at 0 dB."""
+    repro = f"QUACK_VOICE_LIVE_EVAL=1 python3 tools/quack-eval.py --gate release --trials {trials} --json"
+    t0 = time.perf_counter()
+    if os.environ.get("QUACK_VOICE_LIVE_EVAL", "").strip() != "1":
+        gate = GateResult(
+            id="voice-release-v2-trials",
+            status="fail",
+            duration_ms=0.0,
+            details="QUACK_VOICE_LIVE_EVAL=1 required for --gate release live V2 duplex trials (strictly 0 dB)",
+            repro_cmd=repro,
+        )
+        return [gate], [{"invariant": "live_eval_opt_in", "details": gate.details}], {}, {}
+
+    out_root = Path(out_dir_override or DEFAULT_VOICE_LIVE_OUT).resolve()
+    out_root.mkdir(parents=True, exist_ok=True)
+    trial_reports: list[dict[str, Any]] = []
+    trial_gates: list[GateResult] = []
+
+    for trial_idx in range(1, max(1, trials) + 1):
+        trial_dir = out_root / f"trial-{trial_idx:02d}"
+        trial_dir.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            sys.executable,
+            "tools/quack-qa.py",
+            "voice-bench",
+            "--provider",
+            "gemini",
+            "--out",
+            str(trial_dir),
+            "--json",
+        ]
+        env = os.environ.copy()
+        env.pop("QUACK_ALLOW_SPEAKER_AUDIO", None)
+        env["QUACK_0DB_QA"] = "1"
+        env["QUACK_VOICE_LIVE_EVAL"] = "1"
+        t_trial = time.perf_counter()
+        res = subprocess.run(cmd, cwd=REPO_ROOT, env=env, capture_output=True, text=True, check=False)
+        trial_ms = (time.perf_counter() - t_trial) * 1000.0
+        report_path = trial_dir / "v2-report.json"
+        if report_path.is_file():
+            try:
+                trial_reports.append(json.loads(report_path.read_text(encoding="utf-8")))
+            except (OSError, json.JSONDecodeError):
+                pass
+        trial_gates.append(
+            GateResult(
+                id=f"voice-v2-trial-{trial_idx}",
+                status="pass" if res.returncode == 0 else "fail",
+                duration_ms=trial_ms,
+                details=_tail_line((res.stderr or "") + "\n" + (res.stdout or ""), f"exit {res.returncode}"),
+                repro_cmd=shlex.join(cmd),
+                artifacts=[str(report_path)] if report_path.is_file() else [],
+            )
+        )
+
+    agg_gate, hard_failures, stochastic_rates, cand_metrics = aggregate_stochastic_v2_trials(
+        trial_reports,
+        baseline=baseline,
+        trials=trials,
+        repro_cmd=repro,
+    )
+    agg_gate.duration_ms = (time.perf_counter() - t0) * 1000.0
+    return [*trial_gates, agg_gate], hard_failures, stochastic_rates, cand_metrics
+
+
+def evaluate_soak_health_report(
+    health_data: dict[str, Any],
+    *,
+    baseline: dict[str, Any],
+    unit: str,
+    since: str,
+    repro_cmd: str,
+) -> tuple[GateResult, list[dict[str, Any]], dict[str, Any]]:
+    """Evaluate production `quackctl health --since <window> --json` output for hard violations and SHA regressions."""
+    audio_cfg = baseline.get("audio_thresholds") or {}
+    max_soak_duty = float(audio_cfg.get("max_soak_wake_eval_duty_p95_pct", 25.0))
+    counters = health_data.get("counters") if isinstance(health_data.get("counters"), dict) else health_data
+    metrics_blk = health_data.get("metrics") if isinstance(health_data.get("metrics"), dict) else {}
+
+    def _get_num(key: str) -> float:
+        for src in (counters, metrics_blk, health_data):
+            val = src.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                return float(val)
+        return 0.0
+
+    self_echo = _get_num("self_echo")
+    pcm_drop = _get_num("pcm24k_zero_dropout")
+    wake_duty_p95 = _get_num("wake_eval_duty_p95_pct")
+    wedged_resume = _get_num("wedged_resume_without_transcript")
+
+    hard_failures: list[dict[str, Any]] = []
+    if self_echo > 0:
+        hard_failures.append({"invariant": "self_echo", "observed": self_echo, "expected": 0})
+    if pcm_drop > 0:
+        hard_failures.append({"invariant": "pcm24k_zero_dropout", "observed": pcm_drop, "expected": 0})
+    if wake_duty_p95 > max_soak_duty:
+        hard_failures.append(
+            {"invariant": "wake_eval_duty_p95_pct", "observed": wake_duty_p95, "expected": f"<={max_soak_duty}"}
+        )
+    if wedged_resume > 0:
+        hard_failures.append(
+            {"invariant": "wedged_resume_without_transcript", "observed": wedged_resume, "expected": 0}
+        )
+
+    # Multi-SHA candidate vs previous SHA diff when multiple SHAs are present in soak report.
+    sha_diff: dict[str, Any] = {}
+    sha_entries = health_data.get("by_sha") or health_data.get("shas") or health_data.get("versions")
+    if isinstance(sha_entries, list) and len(sha_entries) >= 2:
+        prev_sha = sha_entries[-2]
+        cand_sha = sha_entries[-1]
+        if isinstance(prev_sha, dict) and isinstance(cand_sha, dict):
+            prev_id = str(prev_sha.get("git_sha") or prev_sha.get("sha") or "previous")
+            cand_id = str(cand_sha.get("git_sha") or cand_sha.get("sha") or "candidate")
+            metric_diffs: dict[str, Any] = {}
+            for k in ("self_echo", "pcm24k_zero_dropout", "wake_eval_duty_p95_pct", "wedged_resume_without_transcript"):
+                pv = prev_sha.get(k)
+                cv = cand_sha.get(k)
+                if isinstance(pv, (int, float)) and isinstance(cv, (int, float)):
+                    d = round(float(cv) - float(pv), 4)
+                    regressed = float(cv) > float(pv) + (1.0 if k == "wake_eval_duty_p95_pct" else 0.0)
+                    metric_diffs[k] = {"previous": pv, "candidate": cv, "delta": d, "regressed": regressed}
+                    if regressed:
+                        hard_failures.append(
+                            {
+                                "invariant": f"sha_regression:{k}",
+                                "previous_sha": prev_id,
+                                "candidate_sha": cand_id,
+                                "observed": cv,
+                                "previous": pv,
+                            }
+                        )
+            sha_diff = {"previous_sha": prev_id, "candidate_sha": cand_id, "metrics": metric_diffs}
+
+    soak_deltas = {
+        "unit": unit,
+        "since": since,
+        "self_echo": self_echo,
+        "pcm24k_zero_dropout": pcm_drop,
+        "wake_eval_duty_p95_pct": wake_duty_p95,
+        "wedged_resume_without_transcript": wedged_resume,
+        "sha_diff": sha_diff,
+    }
+    ok = not hard_failures
+    gate = GateResult(
+        id="soak-production-health",
+        status="pass" if ok else "fail",
+        duration_ms=0.0,
+        details=(
+            f"unit={unit}, since={since}, self_echo={self_echo}, pcm24k_zero_dropout={pcm_drop}, "
+            f"wake_eval_duty_p95_pct={wake_duty_p95}%, wedged_resume_without_transcript={wedged_resume}, "
+            f"hard_failures={len(hard_failures)}"
+        ),
+        repro_cmd=repro_cmd,
+    )
+    return gate, hard_failures, soak_deltas
+
+
+def run_soak_gate(
+    unit: str,
+    *,
+    since: str,
+    export_failures_dir: str | None,
+    baseline: dict[str, Any],
+) -> tuple[GateResult, list[dict[str, Any]], dict[str, Any]]:
+    """Query remote `/opt/quack/quackctl health --since <since> --json` over read-only SSH."""
+    t0 = time.perf_counter()
+    repro = f"python3 tools/quack-eval.py --gate soak --unit {shlex.quote(unit)} --since {shlex.quote(since)} --json"
+    remote_cmd = f"/opt/quack/quackctl health --since {shlex.quote(since)} --json"
+    if export_failures_dir:
+        remote_cmd += " --export-failures"
+    res = subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", unit, remote_cmd],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    if res.returncode != 0:
+        err = _tail_line((res.stderr or "") + "\n" + (res.stdout or ""), f"exit {res.returncode}")
+        gate = GateResult(
+            id="soak-production-health",
+            status="fail",
+            duration_ms=elapsed_ms,
+            details=f"remote quackctl health failed (rc={res.returncode}): {err}",
+            repro_cmd=repro,
+        )
+        return gate, [{"invariant": "soak_ssh_health", "details": gate.details}], {}
+
+    try:
+        health_data = _materialize_json_tree(_loads_strict_json(res.stdout))
+        if not isinstance(health_data, dict):
+            raise ValueError("expected JSON object from remote quackctl health")
+    except ValueError as exc:
+        gate = GateResult(
+            id="soak-production-health",
+            status="fail",
+            duration_ms=elapsed_ms,
+            details=f"invalid remote quackctl health JSON: {exc}",
+            repro_cmd=repro,
+        )
+        return gate, [{"invariant": "soak_health_json", "details": gate.details}], {}
+
+    gate, hard_failures, soak_deltas = evaluate_soak_health_report(
+        health_data,
+        baseline=baseline,
+        unit=unit,
+        since=since,
+        repro_cmd=repro,
+    )
+    gate.duration_ms = elapsed_ms
+
+    if export_failures_dir:
+        out_dir = Path(export_failures_dir).resolve()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        tmp_health = out_dir / ".soak-health-raw.json"
+        tmp_health.write_text(_dumps_strict_json(health_data, indent=2) + "\n", encoding="utf-8")
+        try:
+            subprocess.run(
+                [
+                    sys.executable,
+                    "tools/quack-qa.py",
+                    "harvest",
+                    "--health-file",
+                    str(tmp_health),
+                    "--since",
+                    since,
+                    "--out-dir",
+                    str(out_dir),
+                    "--json",
+                ],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            idx = out_dir / "failure-fixtures.json"
+            if idx.is_file():
+                gate.artifacts.append(str(idx))
+        finally:
+            tmp_health.unlink(missing_ok=True)
+    return gate, hard_failures, soak_deltas
+
+
+def build_eval_scorecard_v2(
+    *,
+    gate_label: str,
+    scope_label: str | None,
+    gates: list[GateResult],
+    git_sha: str,
+    baseline_sha: str,
+    deltas_vs_baseline: dict[str, Any],
+    hard_failures: list[dict[str, Any]],
+    stochastic_rates: dict[str, Any],
+    repro_cmd: str,
+    total_ms: float,
+    status_override: str | None = None,
+) -> dict[str, Any]:
+    passed = sum(1 for g in gates if g.status == "pass")
+    skipped = sum(1 for g in gates if g.status == "skip")
+    failed = sum(1 for g in gates if g.status == "fail")
+    overall_ok = (passed > 0 and failed == 0 and not hard_failures)
+    status = status_override or ("pass" if overall_ok else "fail")
+    return {
+        "schema_version": 2,
+        "suite": "quack-eval",
+        "gate": gate_label,
+        "scope": scope_label or gate_label,
+        "status": status,
+        "git_sha": git_sha,
+        "baseline_sha": baseline_sha,
+        "deltas_vs_baseline": deltas_vs_baseline,
+        "hard_failures": hard_failures,
+        "stochastic_rates": stochastic_rates,
+        "passed": passed,
+        "skipped": skipped,
+        "failed": failed,
+        "total_ms": round(total_ms, 2),
+        "gates": [g.to_dict() for g in gates],
+        "repro_cmd": repro_cmd,
+    }
+
+
 def run_verdict_selftest() -> int:
     from unittest.mock import patch
 
@@ -2573,7 +3389,7 @@ def run_verdict_selftest() -> int:
     ]:
         res = subprocess.CompletedProcess([], 0, raw, "")
         if suite == "os":
-            with patch.object(subprocess, "run", return_value=res):
+            with patch.object(subprocess, "run", return_value=res), patch(__name__ + "._container_runtime", return_value=None):
                 gate = run_quackos_offline_gate(None)
         else:
             with patch(__name__ + "._run_quackctl", return_value=(res, "quackctl eval", None)):
@@ -2582,7 +3398,8 @@ def run_verdict_selftest() -> int:
             print(f"{suite} verdict self-test failed for {raw}: {gate}", file=sys.stderr)
             return 1
 
-    gate = run_quackos_offline_gate("no-such-quackos-check")
+    with patch(__name__ + "._container_runtime", return_value=None):
+        gate = run_quackos_offline_gate("no-such-quackos-check")
     if gate.status != "fail" or not any(
         c.get("id") == "case-filter" and c.get("status") == "fail" for c in gate.subchecks or []
     ):
@@ -2593,23 +3410,226 @@ def run_verdict_selftest() -> int:
     require_executed_gates([required, optional])
     if (required.status, optional.status) != ("fail", "skip"):
         return 1
-    print("quack-eval self-test: OS, voice, unmatched case and required-skip verdicts passed")
+
+    # Baseline loading & monotonic regression detection
+    baseline = load_baseline(DEFAULT_BASELINE_PATH)
+    clean_cand = {
+        "faph": 0.25,
+        "frr": 0.02,
+        "eval_duty_pct": 11.0,
+        "adapt_max_neg_margin": 0.45,
+        "pass_pow_3": 0.9333,
+        "min_scenario_pass_at_3": 1.0,
+    }
+    deltas_ok, regs_ok = compare_metrics_against_baseline(clean_cand, baseline)
+    if regs_ok or deltas_ok["faph"]["regressed"]:
+        print(f"clean baseline comparison unexpectedly regressed: {regs_ok}", file=sys.stderr)
+        return 1
+    for bad_key, bad_val in (
+        ("faph", 0.55),
+        ("frr", 0.08),
+        ("eval_duty_pct", 18.0),
+        ("adapt_max_neg_margin", 0.30),
+        ("pass_pow_3", 0.80),
+    ):
+        _, regs_bad = compare_metrics_against_baseline({**clean_cand, bad_key: bad_val}, baseline)
+        if not regs_bad:
+            print(f"baseline regression not caught for {bad_key}={bad_val}", file=sys.stderr)
+            return 1
+
+    # Hard invariants (pass^3=100%) vs stochastic behavioral pass^3 / pass@3
+    def _mk_trial(flaky_fail: set[str] | None = None, hard_override: dict[str, Any] | None = None) -> dict[str, Any]:
+        flaky_fail = flaky_fail or set()
+        rep: dict[str, Any] = {
+            "hw_nonzero_samples": 0,
+            "voice_sound_overlap_ms": 0,
+            "pcm_dropped": 0,
+            "wedged_resume": 0,
+            "self_echo_count": 0,
+            "duplicate_tts_count": 0,
+            "ws_error": 0,
+            "metrics": {"ttfa_p95_ms": 1350.0, "tool_accuracy_rate": 0.96},
+            "sessions": [{"id": f"s{i:02d}", "passed": f"s{i:02d}" not in flaky_fail} for i in range(1, 16)],
+        }
+        if hard_override:
+            rep.update(hard_override)
+        return rep
+
+    # 14/15 pass 3/3, 1 passes 2/3 -> pass^3 = 14/15 = 0.9333 >= 0.85, all pass@3 == 1.0 -> PASS
+    g_pass, hf_pass, sr_pass, _ = aggregate_stochastic_v2_trials(
+        [_mk_trial(), _mk_trial(), _mk_trial(flaky_fail={"s09"})],
+        baseline=baseline,
+        trials=3,
+        repro_cmd="test",
+    )
+    if g_pass.status != "pass" or hf_pass or sr_pass["pass_pow_3"] < 0.85 or sr_pass["min_scenario_pass_at_k"] != 1.0:
+        print(f"clean 3-trial stochastic aggregation failed: {g_pass} {hf_pass} {sr_pass}", file=sys.stderr)
+        return 1
+
+    # 3/15 scenarios fail 1 trial -> pass^3 = 12/15 = 0.80 < 0.85 -> FAIL
+    g_low_pow, _, _, _ = aggregate_stochastic_v2_trials(
+        [_mk_trial(flaky_fail={"s01"}), _mk_trial(flaky_fail={"s02"}), _mk_trial(flaky_fail={"s03"})],
+        baseline=baseline,
+        trials=3,
+        repro_cmd="test",
+    )
+    if g_low_pow.status != "fail":
+        print("pass^3 < 0.85 was not rejected", file=sys.stderr)
+        return 1
+
+    # 1 scenario fails all 3 trials -> pass@3 == 0.0 -> FAIL
+    g_zero_at, _, _, _ = aggregate_stochastic_v2_trials(
+        [_mk_trial(flaky_fail={"s12"}), _mk_trial(flaky_fail={"s12"}), _mk_trial(flaky_fail={"s12"})],
+        baseline=baseline,
+        trials=3,
+        repro_cmd="test",
+    )
+    if g_zero_at.status != "fail":
+        print("pass@3 == 0.0 scenario was not rejected", file=sys.stderr)
+        return 1
+
+    # Any single hard invariant breach -> FAIL
+    for h_key in HARD_INVARIANT_ALIASES:
+        g_hard, hf_hard, _, _ = aggregate_stochastic_v2_trials(
+            [_mk_trial(), _mk_trial(hard_override={h_key: 1}), _mk_trial()],
+            baseline=baseline,
+            trials=3,
+            repro_cmd="test",
+        )
+        if g_hard.status != "fail" or not hf_hard:
+            print(f"hard invariant violation {h_key}=1 was not rejected", file=sys.stderr)
+            return 1
+
+    # Soak gate evaluation + multi-SHA regression check
+    soak_clean = {
+        "counters": {
+            "self_echo": 0,
+            "pcm24k_zero_dropout": 0,
+            "wake_eval_duty_p95_pct": 12.5,
+            "wedged_resume_without_transcript": 0,
+        },
+        "by_sha": [
+            {"git_sha": "aaaa111", "self_echo": 0, "pcm24k_zero_dropout": 0, "wake_eval_duty_p95_pct": 13.0, "wedged_resume_without_transcript": 0},
+            {"git_sha": "bbbb222", "self_echo": 0, "pcm24k_zero_dropout": 0, "wake_eval_duty_p95_pct": 12.5, "wedged_resume_without_transcript": 0},
+        ],
+    }
+    gs_ok, hfs_ok, _ = evaluate_soak_health_report(
+        soak_clean, baseline=baseline, unit="quack@192.0.2.10", since="24h", repro_cmd="test"
+    )
+    if gs_ok.status != "pass" or hfs_ok:
+        print(f"clean soak failed: {gs_ok} {hfs_ok}", file=sys.stderr)
+        return 1
+
+    for bad_soak in (
+        {"self_echo": 1},
+        {"pcm24k_zero_dropout": 2},
+        {"wake_eval_duty_p95_pct": 25.5},
+        {"wedged_resume_without_transcript": 1},
+    ):
+        bad_payload = {"counters": {**soak_clean["counters"], **bad_soak}}
+        gs_bad, hfs_bad, _ = evaluate_soak_health_report(
+            bad_payload, baseline=baseline, unit="quack@192.0.2.10", since="24h", repro_cmd="test"
+        )
+        if gs_bad.status != "fail" or not hfs_bad:
+            print(f"soak violation {bad_soak} was not rejected", file=sys.stderr)
+            return 1
+
+    # Schema v2 + receipt write roundtrip
+    sc_v2 = build_eval_scorecard_v2(
+        gate_label="release",
+        scope_label=None,
+        gates=[g_pass],
+        git_sha="deadbeef1234",
+        baseline_sha=str(baseline["baseline_sha"]),
+        deltas_vs_baseline=deltas_ok,
+        hard_failures=[],
+        stochastic_rates=sr_pass,
+        repro_cmd="python3 tools/quack-eval.py --gate release --json",
+        total_ms=12.5,
+    )
+    req_v2 = {
+        "schema_version",
+        "gate",
+        "status",
+        "git_sha",
+        "baseline_sha",
+        "deltas_vs_baseline",
+        "hard_failures",
+        "stochastic_rates",
+        "gates",
+        "repro_cmd",
+    }
+    if sc_v2["schema_version"] != 2 or not req_v2.issubset(sc_v2.keys()):
+        print(f"schema v2 envelope incomplete: {sc_v2.keys()}", file=sys.stderr)
+        return 1
+    with tempfile.TemporaryDirectory(prefix="quack-receipt-") as rtd:
+        rp = write_eval_receipt(Path(rtd) / ".quack-eval-receipt.json", sc_v2)
+        rcpt = json.loads(rp.read_text(encoding="utf-8"))
+        if rcpt["git_sha"] != "deadbeef1234" or rcpt["status"] != "pass":
+            print(f"receipt roundtrip failed: {rcpt}", file=sys.stderr)
+            return 1
+
+    print(
+        "quack-eval self-test: OS, voice, baseline monotonicity, 3-trial pass^3/pass@3, "
+        "hard-invariant separation, soak violations, schema v2, and receipt roundtrip passed"
+    )
     return 0
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--self-test", action="store_true", help="Test OS and voice scorecard verdicts")
+    parser.add_argument("--self-test", action="store_true", help="Test OS, voice, 3-gate baseline, stochastic pass^k, and soak verdicts")
+    parser.add_argument(
+        "--gate",
+        choices=["fast", "audio", "release", "soak"],
+        default=None,
+        help="Canonical 3-gate + soak release workflow: fast (<60s $0), audio (<3m $0), release (k=3 live 0 dB), soak (remote unit health)",
+    )
     parser.add_argument(
         "--scope",
         choices=["hygiene", "docs", "os", "gpu", "spatial", "voice", "voice-live", "voice-v2", "media", "ui", "qa-v2", "all"],
-        default="os",
-        help="Evaluation scope to execute (default: os; spatial runs 0 dB dual-mic MVDR+CDR+AEC3 scorecard; qa-v2 runs unified QA v2 self-tests)",
+        default=None,
+        help="Legacy scope selector (mapped cleanly onto gates; default: os when --gate is omitted)",
+    )
+    parser.add_argument(
+        "--trials",
+        type=int,
+        default=3,
+        help="Number of trials k for --gate release stochastic pass^k / pass@k evaluation (default: 3)",
+    )
+    parser.add_argument(
+        "--unit",
+        metavar="USER@HOST",
+        default=None,
+        help="SSH target (<user@host>) for --gate soak",
+    )
+    parser.add_argument(
+        "--since",
+        default="24h",
+        help="Lookback window for --gate soak (default: 24h)",
+    )
+    parser.add_argument(
+        "--export-failures-dir",
+        metavar="DIR",
+        default=None,
+        help="Optional directory for anonymized failure fixture export during --gate soak",
+    )
+    parser.add_argument(
+        "--baseline",
+        type=Path,
+        default=DEFAULT_BASELINE_PATH,
+        help=f"Path to monotonic baseline JSON (default: {DEFAULT_BASELINE_PATH})",
+    )
+    parser.add_argument(
+        "--write-receipt",
+        type=Path,
+        default=None,
+        help="Optional SHA-stamped receipt output path (default on --gate release: .quack-eval-receipt.json)",
     )
     parser.add_argument(
         "--json",
         action="store_true",
-        help="Print ONLY a single valid JSON scorecard to stdout",
+        help="Print ONLY a single valid schema_version=2 JSON scorecard to stdout",
     )
     parser.add_argument(
         "--case",
@@ -2621,72 +3641,181 @@ def main() -> int:
         "--out",
         metavar="DIR",
         default=None,
-        help="Output directory override for --scope voice-live artifacts",
+        help="Output directory override for voice/audio/release artifacts",
     )
     args = parser.parse_args()
     if args.self_test:
         return run_verdict_selftest()
 
+    if args.gate == "soak" and not args.unit:
+        print("Error: --gate soak requires --unit <user@host>", file=sys.stderr)
+        return 2
+
     t_start = time.perf_counter()
+    git_sha = _current_git_sha()
+    try:
+        baseline = load_baseline(args.baseline)
+        baseline_sha = str(baseline.get("baseline_sha") or "unknown")
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        baseline = {"baseline_sha": "invalid", "measured_metrics": {}, "audio_thresholds": {}, "stochastic_thresholds": {}}
+        baseline_sha = "invalid"
+        baseline_err = str(exc)
+    else:
+        baseline_err = None
+
     gates: list[GateResult] = []
+    hard_failures: list[dict[str, Any]] = []
+    stochastic_rates: dict[str, Any] = {}
+    candidate_metrics: dict[str, float] = {}
+    deltas_vs_baseline: dict[str, Any] = {}
 
-    if args.scope in ("hygiene", "docs", "os", "all"):
+    if baseline_err is not None:
+        gates.append(
+            GateResult(
+                id="baseline-contract",
+                status="fail",
+                duration_ms=0.0,
+                details=f"invalid baseline {args.baseline}: {baseline_err}",
+                repro_cmd="python3 tools/check-invariants.py",
+            )
+        )
+        hard_failures.append({"invariant": "baseline_contract", "details": baseline_err})
+
+    def _run_gate_fast() -> None:
         gates.extend(run_hygiene_gates())
-
-    if args.scope in ("os", "all"):
-        gates.append(run_quackos_offline_gate(args.case))
-        gates.append(
-            run_simple_gate(
-                "qemu-virt-dry-run",
-                ["./os/boards/qemu-virt/run-qemu-test.sh", "--dry-run"],
-                "./os/boards/qemu-virt/run-qemu-test.sh --dry-run",
-            )
-        )
-        gates.append(run_quack_init_qemu_gate())
-
-    if args.scope in ("gpu", "all"):
-        gates.append(run_gpu_gles3_gate())
-
-    if args.scope == "spatial":
-        gates.append(
-            run_spatial_scorecard_gate(
-                require_runnable=True,
-                out_dir_override=args.out,
-            )
-        )
-
-    if args.scope in ("voice", "all"):
         gates.append(run_voice_bakeoff_selftest_gate())
         gates.append(run_quack_qa_selftest_gate())
-        gates.append(run_voice_gate(require_runnable=args.scope == "voice"))
-        gates.append(run_voice_facade_ab_gate(require_runnable=args.scope == "voice"))
-        gates.append(run_spatial_scorecard_gate(require_runnable=args.scope == "voice"))
-        gates.append(run_voice_duplex_scorecard_gate(require_runnable=args.scope == "voice"))
+        gates.append(run_wake_bench_selftest_gate())
+        gates.append(run_voice_gate(require_runnable=True))
+        gates.append(run_voice_facade_ab_gate(require_runnable=True))
+        gates.append(run_fast_voice_closed_loop_gate(require_runnable=True))
+        gates.append(run_quackctl_health_selfcheck_gate(require_runnable=True))
 
-    if args.scope in ("media", "all"):
-        gates.append(run_media_gate(require_runnable=args.scope == "media"))
+    def _run_gate_audio() -> None:
+        wb_gate, wb_metrics = run_whisper_wake_bench_gate(out_dir_override=args.out)
+        gates.append(wb_gate)
+        candidate_metrics.update(wb_metrics)
+        gates.append(run_spatial_scorecard_gate(require_runnable=True, out_dir_override=args.out))
+        gates.append(run_stop_tflite_recall_gate(require_runnable=True))
 
-    if args.scope == "voice-v2":
-        cmd = [sys.executable, "tools/quack-qa.py", "voice-bench", "--provider", "gemini", "--json"]
-        if os.environ.get("QUACK_VOICE_LIVE_EVAL") == "1":
-            cmd.append("--critic")
-        if args.out:
-            cmd.extend(["--out", args.out])
-        gates.append(run_simple_gate("voice-v2", cmd, shlex.join(cmd)))
+    effective_scope = args.scope or ("os" if args.gate is None else None)
+    gate_label = args.gate or f"scope:{effective_scope}"
 
-    if args.scope == "voice-live":
-        gates.extend(run_voice_live_gates(args.out))
-
-    if args.scope == "qa-v2":
-        gates.append(run_quack_qa_selftest_gate())
-
-    if args.scope in ("ui", "all"):
-        if args.scope == "ui":
-            gates.append(run_quack_qa_selftest_gate())
-        gates.append(run_ui_gate())
-
-    if args.scope in ("all", "voice", "media", "os"):
+    if args.gate == "fast":
+        _run_gate_fast()
         require_executed_gates(gates)
+        repro_cmd = "python3 tools/quack-eval.py --gate fast --json"
+    elif args.gate == "audio":
+        _run_gate_audio()
+        require_executed_gates(gates)
+        repro_cmd = "python3 tools/quack-eval.py --gate audio --json"
+    elif args.gate == "release":
+        _run_gate_fast()
+        _run_gate_audio()
+        rel_gates, rel_hard, rel_stoch, rel_metrics = run_release_live_v2_trials(
+            trials=max(1, int(args.trials)),
+            out_dir_override=args.out,
+            baseline=baseline,
+        )
+        gates.extend(rel_gates)
+        hard_failures.extend(rel_hard)
+        stochastic_rates.update(rel_stoch)
+        candidate_metrics.update(rel_metrics)
+        require_executed_gates(gates)
+        repro_cmd = f"QUACK_VOICE_LIVE_EVAL=1 python3 tools/quack-eval.py --gate release --trials {args.trials} --json"
+    elif args.gate == "soak":
+        soak_gate, soak_hard, soak_deltas = run_soak_gate(
+            args.unit,
+            since=args.since,
+            export_failures_dir=args.export_failures_dir,
+            baseline=baseline,
+        )
+        gates.append(soak_gate)
+        hard_failures.extend(soak_hard)
+        deltas_vs_baseline.update(soak_deltas)
+        repro_cmd = f"python3 tools/quack-eval.py --gate soak --unit {shlex.quote(args.unit)} --since {shlex.quote(args.since)} --json"
+    else:
+        assert effective_scope is not None
+        repro_cmd = f"python3 tools/quack-eval.py --scope {effective_scope} --json"
+        if effective_scope in ("hygiene", "docs", "os", "all"):
+            gates.extend(run_hygiene_gates())
+
+        if effective_scope in ("os", "all"):
+            gates.append(run_quackos_offline_gate(args.case))
+            gates.append(
+                run_simple_gate(
+                    "qemu-virt-dry-run",
+                    ["./os/boards/qemu-virt/run-qemu-test.sh", "--dry-run"],
+                    "./os/boards/qemu-virt/run-qemu-test.sh --dry-run",
+                )
+            )
+            gates.append(run_quack_init_qemu_gate())
+
+        if effective_scope in ("gpu", "all"):
+            gates.append(run_gpu_gles3_gate())
+
+        if effective_scope == "spatial":
+            gates.append(
+                run_spatial_scorecard_gate(
+                    require_runnable=True,
+                    out_dir_override=args.out,
+                )
+            )
+
+        if effective_scope in ("voice", "all"):
+            gates.append(run_voice_bakeoff_selftest_gate())
+            gates.append(run_quack_qa_selftest_gate())
+            gates.append(run_wake_bench_selftest_gate())
+            gates.append(run_voice_gate(require_runnable=effective_scope == "voice"))
+            gates.append(run_voice_facade_ab_gate(require_runnable=effective_scope == "voice"))
+            gates.append(run_spatial_scorecard_gate(require_runnable=effective_scope == "voice"))
+            gates.append(run_voice_duplex_scorecard_gate(require_runnable=effective_scope == "voice"))
+
+        if effective_scope in ("media", "all"):
+            gates.append(run_media_gate(require_runnable=effective_scope == "media"))
+
+        if effective_scope == "voice-v2":
+            cmd = [sys.executable, "tools/quack-qa.py", "voice-bench", "--provider", "gemini", "--json"]
+            if os.environ.get("QUACK_VOICE_LIVE_EVAL") == "1":
+                cmd.append("--critic")
+            if args.out:
+                cmd.extend(["--out", args.out])
+            gates.append(run_simple_gate("voice-v2", cmd, shlex.join(cmd)))
+
+        if effective_scope == "voice-live":
+            gates.extend(run_voice_live_gates(args.out))
+
+        if effective_scope == "qa-v2":
+            gates.append(run_quack_qa_selftest_gate())
+
+        if effective_scope in ("ui", "all"):
+            if effective_scope == "ui":
+                gates.append(run_quack_qa_selftest_gate())
+            gates.append(run_ui_gate())
+
+        if effective_scope in ("all", "voice", "media", "os"):
+            require_executed_gates(gates)
+
+    if candidate_metrics:
+        metric_deltas, baseline_regs = compare_metrics_against_baseline(candidate_metrics, baseline)
+        deltas_vs_baseline.update(metric_deltas)
+        if baseline_regs:
+            for reg in baseline_regs:
+                hard_failures.append({"invariant": "baseline_regression", "details": reg})
+        gates.append(
+            GateResult(
+                id="monotonic-baseline-lock",
+                status="pass" if not baseline_regs else "fail",
+                duration_ms=0.0,
+                details=(
+                    f"zero regressions vs baseline {baseline_sha} ({len(candidate_metrics)} metrics checked)"
+                    if not baseline_regs
+                    else "; ".join(baseline_regs)
+                ),
+                repro_cmd=repro_cmd,
+                artifacts=[str(args.baseline)],
+            )
+        )
 
     total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
     passed = sum(1 for g in gates if g.status == "pass")
@@ -2694,25 +3823,40 @@ def main() -> int:
     failed = sum(1 for g in gates if g.status == "fail")
     nested_skipped = sum(_count_nested_skipped(g.subchecks) for g in gates)
 
+    ok_overall = (
+        passed > 0
+        and failed == 0
+        and not hard_failures
+        and not (skipped > 0 and effective_scope == "voice-live")
+        and not (effective_scope == "voice-live" and nested_skipped > 0)
+    )
+    scorecard = build_eval_scorecard_v2(
+        gate_label=gate_label,
+        scope_label=effective_scope,
+        gates=gates,
+        git_sha=git_sha,
+        baseline_sha=baseline_sha,
+        deltas_vs_baseline=deltas_vs_baseline,
+        hard_failures=hard_failures,
+        stochastic_rates=stochastic_rates,
+        repro_cmd=repro_cmd,
+        total_ms=total_ms,
+        status_override="pass" if ok_overall else "fail",
+    )
+
+    receipt_target = args.write_receipt or (DEFAULT_RECEIPT_PATH if args.gate == "release" else None)
+    if receipt_target is not None:
+        write_eval_receipt(receipt_target, scorecard)
+
     if args.json:
-        scorecard = {
-            "schema_version": 1,
-            "suite": "quack-eval",
-            "scope": args.scope,
-            "passed": passed,
-            "skipped": skipped,
-            "failed": failed,
-            "total_ms": total_ms,
-            "gates": [g.to_dict() for g in gates],
-        }
         print(_dumps_strict_json(scorecard, indent=2))
     else:
-        print(f"\nQuack Unified Evaluation (scope={args.scope})")
+        print(f"\nQuack Unified Evaluation (gate={gate_label}, sha={git_sha}, baseline={baseline_sha})")
         print("=" * 96)
-        print(f"{'Gate':<24} {'Status':<8} {'Time':>9}  Details")
+        print(f"{'Gate':<28} {'Status':<8} {'Time':>9}  Details")
         print("-" * 96)
         for g in gates:
-            print(f"{g.id:<24} {g.status.upper():<8} {g.duration_ms:>7.1f}ms  {g.details}")
+            print(f"{g.id:<28} {g.status.upper():<8} {g.duration_ms:>7.1f}ms  {g.details}")
             if g.artifacts:
                 print(f"  artifacts: {', '.join(g.artifacts)}")
             if g.subchecks:
@@ -2724,16 +3868,11 @@ def main() -> int:
                         )
         print("=" * 96)
         print(
-            f"Total ({total_ms:.1f}ms): {passed} passed, {skipped} skipped, {failed} failed"
+            f"Total ({total_ms:.1f}ms): {passed} passed, {skipped} skipped, {failed} failed, "
+            f"hard_failures={len(hard_failures)} -> {scorecard['status'].upper()}"
         )
 
-    return (
-        0
-        if passed > 0 and failed == 0
-        and not (skipped > 0 and args.scope == "voice-live")
-        and not (args.scope == "voice-live" and nested_skipped > 0)
-        else 1
-    )
+    return 0 if ok_overall else 1
 
 
 if __name__ == "__main__":
