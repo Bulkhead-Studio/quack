@@ -5186,7 +5186,8 @@ impl ScreensaverService {
         let mut stmt = db
             .prepare(
                 "SELECT p.album_id, a.label, p.guid, p.caption, p.taken_at_epoch,
-                        p.width, p.height, p.focal_x, p.focal_y, p.asset_sha256, p.location_label, p.people_json
+                        p.width, p.height, p.focal_x, p.focal_y, p.asset_sha256,
+                        p.location_label, p.people_json, p.local_path
                  FROM photos p
                  JOIN albums a ON a.album_id = p.album_id",
             )
@@ -5206,6 +5207,7 @@ impl ScreensaverService {
                     r.get::<_, Option<String>>(9)?,
                     r.get::<_, String>(10)?,
                     r.get::<_, String>(11)?,
+                    r.get::<_, Option<String>>(12)?,
                 ))
             })
             .map_err(|e| ScreensaverError::Storage(format!("map photo candidates: {e}")))?;
@@ -5229,6 +5231,16 @@ impl ScreensaverService {
                 .as_deref()
                 .map(|sha| self.assets_dir.join(format!("{sha}.jpg")))
                 .filter(|p| p.is_file())
+                .or_else(|| {
+                    // Companion-synced albums are already EXIF-stripped and downscaled on upload;
+                    // read directly from `local_path` when evicted from the 64 MiB remote-album cache
+                    // so manual swipes never block re-encoding JPEGs on CPU.
+                    row.0
+                        .starts_with("companion_")
+                        .then(|| row.12.as_deref().map(PathBuf::from))
+                        .flatten()
+                        .filter(|p| p.is_file())
+                })
                 .unwrap_or_default();
             cands.push(ScheduledPhotoCandidate {
                 album_id: row.0,
@@ -6074,11 +6086,13 @@ impl ScreensaverService {
                 }
                 return fallback;
             }
-            let protect = [(
-                pres.primary.album_id.as_str(),
-                pres.primary.guid.as_str(),
-            )];
-            let _ = self.enforce_cache_budget_protecting(&protect);
+            if pres.primary.asset_path.starts_with(&self.assets_dir) {
+                let protect = [(
+                    pres.primary.album_id.as_str(),
+                    pres.primary.guid.as_str(),
+                )];
+                let _ = self.enforce_cache_budget_protecting(&protect);
+            }
         }
 
         let mut downgraded = false;
@@ -6094,11 +6108,13 @@ impl ScreensaverService {
                 );
                 downgraded = true;
             } else {
-                let protect = [
-                    (pres.primary.album_id.as_str(), pres.primary.guid.as_str()),
-                    (sec.album_id.as_str(), sec.guid.as_str()),
-                ];
-                let _ = self.enforce_cache_budget_protecting(&protect);
+                if sec.asset_path.starts_with(&self.assets_dir) {
+                    let protect = [
+                        (pres.primary.album_id.as_str(), pres.primary.guid.as_str()),
+                        (sec.album_id.as_str(), sec.guid.as_str()),
+                    ];
+                    let _ = self.enforce_cache_budget_protecting(&protect);
+                }
                 if !sec.asset_path.is_file() {
                     downgraded = true;
                 }
@@ -6243,6 +6259,17 @@ impl ScreensaverService {
             photo.height = height;
             photo.focal_x = focal_x;
             photo.focal_y = focal_y;
+            return Ok(());
+        }
+
+        if photo.album_id.starts_with("companion_")
+            && let Some(local) = asset.local_path.as_ref().filter(|p| p.is_file())
+        {
+            photo.asset_path = local.clone();
+            if photo.width == 0 && asset.width > 0 {
+                photo.width = asset.width;
+                photo.height = asset.height;
+            }
             return Ok(());
         }
 
@@ -9559,5 +9586,85 @@ mod tests {
 
         let descriptive_asset = by_name("Alpine_Golden_Hour.jpg");
         assert_eq!(descriptive_asset.caption, "Alpine Golden Hour");
+    }
+
+    #[tokio::test]
+    async fn companion_evicted_photos_resolve_directly_from_local_path_without_reencode() {
+        let dir = tempfile::tempdir().unwrap();
+        let album_dir = dir.path().join("companion-photos").join("favorites-demo");
+        std::fs::create_dir_all(&album_dir).unwrap();
+        let photo_path = album_dir.join("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.jpg");
+        std::fs::write(&photo_path, make_test_jpeg(640, 480, [80, 120, 200])).unwrap();
+
+        let cfg = ScreensaverConfig {
+            cache_budget_mib: 1,
+            sources: vec![ScreensaverSourceConfig::LocalFolder {
+                id: "companion_favorites-demo".into(),
+                label: "Favorites".into(),
+                path: album_dir.clone(),
+                enabled: true,
+                priority: 10,
+            }],
+            ..Default::default()
+        };
+        let state_dir = dir.path().join("state");
+        let cache_dir = dir.path().join("cache");
+        let svc = ScreensaverService::new(cfg, &state_dir, &cache_dir, false).unwrap();
+        svc.sync_all().await.unwrap();
+
+        // Simulate 64 MiB cache eviction of the duplicate copy under `assets/`.
+        for entry in std::fs::read_dir(&svc.assets_dir).unwrap().flatten() {
+            let _ = std::fs::remove_file(entry.path());
+        }
+        assert_eq!(
+            std::fs::read_dir(&svc.assets_dir).unwrap().count(),
+            0,
+            "assets cache must start empty after simulated eviction"
+        );
+
+        // Case A: Mid-session cache eviction (scheduler still holds stale deleted cache path) ->
+        // `hydrate_slide` must fall back directly to `local_path` without re-encoding into `assets_dir`.
+        let slide = svc
+            .start(None, None, false, "classic", "alternate")
+            .unwrap()
+            .expect("evicted companion photo must still start immediately");
+        assert!(
+            !slide.primary.asset_path.is_file(),
+            "simulated mid-session eviction leaves stale cache path absent on disk"
+        );
+        let hydrated = svc
+            .hydrate_slide(slide, false, "classic")
+            .await
+            .expect("hydrate_slide succeeds directly from local_path");
+        assert_eq!(hydrated.primary.asset_path, photo_path);
+        assert_eq!(
+            std::fs::read_dir(&svc.assets_dir).unwrap().count(),
+            0,
+            "direct companion read must not re-encode or duplicate into assets_dir"
+        );
+
+        // Case B: Fresh reload from SQLite after restart -> `load_candidates_and_hidden`
+        // points directly to `local_path` before `hydrate_slide` even runs.
+        drop(svc);
+        let cfg_reload = ScreensaverConfig {
+            cache_budget_mib: 1,
+            sources: vec![ScreensaverSourceConfig::LocalFolder {
+                id: "companion_favorites-demo".into(),
+                label: "Favorites".into(),
+                path: album_dir,
+                enabled: true,
+                priority: 10,
+            }],
+            ..Default::default()
+        };
+        let svc_reloaded = ScreensaverService::new(cfg_reload, &state_dir, &cache_dir, false).unwrap();
+        let reloaded_slide = svc_reloaded
+            .start(None, None, false, "classic", "alternate")
+            .unwrap()
+            .expect("reloaded companion photo starts immediately");
+        assert_eq!(
+            reloaded_slide.primary.asset_path, photo_path,
+            "reloaded candidate must point directly to local_path when cache file is absent"
+        );
     }
 }
