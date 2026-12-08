@@ -25,7 +25,6 @@ CONSTITUTIONAL_DOCS = (
     "SECURITY.md",
 )
 INSTALL_DOC = "packaging/INSTALL.md"
-USER_INTEGRATOR_SKILLS = frozenset({"quack-setup", "quack-integrations", "quack-arch-view"})
 
 
 def run_git(repo_root: pathlib.Path, *args: str) -> str:
@@ -972,7 +971,7 @@ def compile_knowledge(repo_root: pathlib.Path, out_dir: pathlib.Path, repo_url: 
         fm, body_start = parse_yaml_frontmatter(content)
         skill_name = fm.get("name", sp.parent.name)
         skill_desc = fm.get("description", "")
-        audience = "user-integrator" if skill_name in USER_INTEGRATOR_SKILLS else "contributor"
+        audience = fm.get("audience", "contributor")
         title, fallback_desc = extract_doc_title_and_desc(content, skill_name)
         documents.append(
             {

@@ -1274,6 +1274,15 @@ def check_eval_harnesses_selftest(root: pathlib.Path) -> list[str]:
     return errs
 
 
+def check_no_legacy_characters_dir(root: pathlib.Path) -> list[str]:
+    """Keep private household character assets out of public OSS repo main."""
+    if (root / "characters").is_dir():
+        return [
+            "unexpected legacy characters/ directory in OSS repo -> keep private character kits in QuackHouse out of public main"
+        ]
+    return []
+
+
 CHECKS: list[tuple[str, Callable[[pathlib.Path], list[str]]]] = [
     ("slint_words_nonempty_defaults", check_slint_words_nonempty_defaults),
     ("no_swallowed_invoke_sync", check_no_swallowed_invoke_sync),
@@ -1297,14 +1306,17 @@ CHECKS: list[tuple[str, Callable[[pathlib.Path], list[str]]]] = [
     ("no_sudo_in_device_scripts", check_no_sudo_in_device_scripts),
     ("no_retired_inter_font", check_no_retired_inter_font),
     ("no_legacy_wake_and_eval_relics", check_no_legacy_wake_and_eval_relics),
+    ("no_legacy_characters_dir", check_no_legacy_characters_dir),
     ("eval_baseline_contract", check_eval_baseline_contract),
     ("eval_harnesses_selftest", check_eval_harnesses_selftest),
 ]
 
 
-def run_all(root: pathlib.Path) -> list[dict[str, Any]]:
+def run_all(root: pathlib.Path, scopes: set[str] | None = None) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
     for name, fn in CHECKS:
+        if scopes is not None and name not in scopes:
+            continue
         t0 = time.perf_counter()
         errs = fn(root)
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -1813,7 +1825,14 @@ def run_self_test() -> int:
         if any("zero-pill violation" in err for err in check_brand_token_parity_and_pure_mark(root)):
             print("self-test FAIL: literal or commented radius flagged", file=sys.stderr)
             failed += 1
-    for name, fn, setup, expected_substr in cases:
+    for name, fn, setup, expected_substr in cases + [
+        (
+            "no_legacy_characters_dir",
+            check_no_legacy_characters_dir,
+            lambda r: (r / "characters").mkdir(parents=True, exist_ok=True),
+            "legacy characters/",
+        ),
+    ]:
         with tempfile.TemporaryDirectory(prefix=f"inv-neg-{name}-") as td:
             root = pathlib.Path(td)
             setup(root)
@@ -1836,13 +1855,25 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--root", type=pathlib.Path, default=pathlib.Path(__file__).resolve().parent.parent)
     parser.add_argument("--json", action="store_true", help="Emit JSON scorecard")
     parser.add_argument("--self-test", action="store_true", help="Run negative-control falsification suite")
+    parser.add_argument("--scope", action="append", default=[], help="Comma-separated/repeatable check IDs")
     args = parser.parse_args(argv)
 
     if args.self_test:
         return run_self_test()
 
+    scopes: set[str] | None = None
+    if args.scope:
+        requested = [tok.strip() for raw in args.scope for tok in raw.split(",") if tok.strip()]
+        if not requested:
+            parser.error("--scope requires at least one non-empty check ID")
+        available = {name for name, _ in CHECKS}
+        unknown = sorted(set(requested) - available)
+        if unknown:
+            parser.error(f"unknown --scope check ID(s): {', '.join(unknown)}")
+        scopes = set(requested)
+
     t0 = time.perf_counter()
-    results = run_all(args.root.resolve())
+    results = run_all(args.root.resolve(), scopes=scopes)
     total_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     passed = sum(1 for r in results if r["status"] == "pass")
     failed = sum(1 for r in results if r["status"] == "fail")
