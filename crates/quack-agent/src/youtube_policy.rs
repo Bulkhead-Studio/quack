@@ -293,8 +293,9 @@ impl PersistedYouTubePolicy {
         {
             return Some("bedtime".to_string());
         }
+        let limit_secs = self.room.daily_limit_secs();
         let counts_toward_limit = !is_audio_only || self.room.count_audio_only_towards_limit;
-        if counts_toward_limit && self.used_secs_today >= self.room.daily_limit_secs() {
+        if limit_secs > 0 && counts_toward_limit && self.used_secs_today >= limit_secs {
             return Some("daily_limit".to_string());
         }
         None
@@ -428,6 +429,7 @@ impl YouTubePolicyStore {
         let (snap, persisted_clone, kids_enabled, calm_browse, allowlist_len) = {
             let mut inner = self.inner.lock().unwrap();
             let _ = inner.persisted.maybe_rollover(year, ymd);
+            let allowlist_changed = validated_allowlist.is_some();
             if let Some(list) = validated_allowlist {
                 inner.persisted.household_allowlist = list;
             }
@@ -440,11 +442,17 @@ impl YouTubePolicyStore {
             if update.reset_used_today == Some(true) {
                 inner.persisted.used_secs_today = 0;
             }
-            let next_ts = now_unix_ms().max(inner.persisted.revision.timestamp_ms.saturating_add(1));
-            inner.persisted.revision = YouTubePolicyRevision {
-                timestamp_ms: next_ts,
-                unit_id: self.unit_id.clone(),
-            };
+            // Only advance the Household-Shared allowlist sync revision when `household_allowlist`
+            // is updated; Device-Local room edits must never cause `409 stale_revision` conflicts
+            // against peer household allowlist pushes.
+            if allowlist_changed {
+                let next_ts =
+                    now_unix_ms().max(inner.persisted.revision.timestamp_ms.saturating_add(1));
+                inner.persisted.revision = YouTubePolicyRevision {
+                    timestamp_ms: next_ts,
+                    unit_id: self.unit_id.clone(),
+                };
+            }
             inner.unsaved_watch_secs = 0;
             inner.last_persist_at = Some(Instant::now());
             let snap = inner.persisted.to_snapshot(hour);
@@ -526,7 +534,7 @@ impl YouTubePolicyStore {
             .map_err(|e| format!("parse youtube policy from disk: {e}"))?
             .normalized();
 
-        let (downgraded, kids_disabled, allowlist_widened) = {
+        let (downgraded, kids_disabled, allowlist_widened, to_persist) = {
             let mut inner = self.inner.lock().unwrap();
             let prev = &inner.persisted;
             let kids_disabled = prev.room.kids_mode_enabled && !loaded.room.kids_mode_enabled;
@@ -539,11 +547,20 @@ impl YouTubePolicyStore {
                 .household_allowlist
                 .iter()
                 .any(|c| !prev_ids.contains(c.channel_id.as_str()));
-            // Preserve monotonic daily watch usage if backup predates or matches today's usage date.
+            // Preserve monotonic daily watch usage if backup predates or matches today's usage date,
+            // and persist the merged file durably so an immediate restart cannot lose preserved usage.
+            let mut usage_preserved = false;
             if prev.usage_date_ymd > 0 && loaded.usage_date_ymd <= prev.usage_date_ymd {
-                loaded.usage_date_ymd = prev.usage_date_ymd;
-                loaded.used_secs_today = loaded.used_secs_today.max(prev.used_secs_today);
+                let merged_used = loaded.used_secs_today.max(prev.used_secs_today);
+                if loaded.usage_date_ymd != prev.usage_date_ymd
+                    || merged_used != loaded.used_secs_today
+                {
+                    loaded.usage_date_ymd = prev.usage_date_ymd;
+                    loaded.used_secs_today = merged_used;
+                    usage_preserved = true;
+                }
             }
+            let to_persist = usage_preserved.then(|| loaded.clone());
             inner.persisted = loaded;
             inner.unsaved_watch_secs = 0;
             inner.last_persist_at = Some(Instant::now());
@@ -551,8 +568,12 @@ impl YouTubePolicyStore {
                 kids_disabled || allowlist_widened,
                 kids_disabled,
                 allowlist_widened,
+                to_persist,
             )
         };
+        if let Some(merged) = to_persist {
+            self.persist_snapshot(&merged)?;
+        }
         if downgraded {
             tracing::warn!(
                 event = "yt_policy_restore_downgrade",
@@ -689,7 +710,7 @@ impl YouTubePolicyStore {
             let limit_secs = inner.persisted.room.daily_limit_secs();
             let mut hit_threshold_now = false;
             if counts && delta_secs > 0 {
-                let was_below = inner.persisted.used_secs_today < limit_secs;
+                let was_below = limit_secs > 0 && inner.persisted.used_secs_today < limit_secs;
                 inner.persisted.used_secs_today =
                     inner.persisted.used_secs_today.saturating_add(delta_secs);
                 inner.unsaved_watch_secs = inner.unsaved_watch_secs.saturating_add(delta_secs);
@@ -697,7 +718,7 @@ impl YouTubePolicyStore {
                     hit_threshold_now = true;
                 }
             }
-            let at_cap = counts && inner.persisted.used_secs_today >= limit_secs;
+            let at_cap = limit_secs > 0 && counts && inner.persisted.used_secs_today >= limit_secs;
             let periodic_due = inner.unsaved_watch_secs >= WATCH_PERSIST_INTERVAL_SECS
                 || (inner.unsaved_watch_secs > 0
                     && inner.last_persist_at.is_none_or(|t| {
@@ -1254,5 +1275,71 @@ mod tests {
         reloaded.erase_all().unwrap();
         assert!(reloaded.latest().is_none());
         assert!(!dir.path().join(YOUTUBE_HISTORY_FILE).exists());
+    }
+
+    #[test]
+    fn daily_limit_zero_means_unlimited_room_edit_preserves_allowlist_revision_and_antidowngrade_persists() {
+        let dir = tempdir().unwrap();
+        let (clock, _, _, _) = make_clock(2026, 20261208, 12);
+        let store = YouTubePolicyStore::open(dir.path(), "unit-a".into()).with_clock(clock.clone());
+
+        // 1. daily_limit_mins == 0 means unlimited (never hard-blocks with daily_limit).
+        let snap0 = store
+            .apply_owner_update(YouTubePolicyUpdate {
+                household_allowlist: Some(vec![AllowedYouTubeChannel {
+                    channel_id: "UCAllowedChannel00000001".into(),
+                    name: "Ch1".into(),
+                }]),
+                room: Some(RoomYouTubePolicy {
+                    kids_mode_enabled: true,
+                    daily_limit_mins: 0,
+                    bedtime_start_hour: 21,
+                    bedtime_end_hour: 7,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(snap0.status.blocked_reason, None);
+        assert_eq!(store.blocked_reason(false, false), None);
+        assert_eq!(store.record_monotonic_watch_secs(3600, false), None);
+        assert_eq!(store.blocked_reason(false, false), None);
+
+        // 2. Device-Local-only room edit does NOT bump the Household-Shared allowlist revision.
+        let rev_after_allowlist = store.snapshot().revision;
+        let after_room_edit = store
+            .apply_owner_update(YouTubePolicyUpdate {
+                room: Some(RoomYouTubePolicy {
+                    kids_mode_enabled: true,
+                    daily_limit_mins: 60,
+                    bedtime_start_hour: 20,
+                    bedtime_end_hour: 7,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(after_room_edit.revision, rev_after_allowlist);
+
+        // 3. reload_from_disk_with_antidowngrade persists preserved used_secs_today durably to disk.
+        let _ = store.record_monotonic_watch_secs(120, false);
+        assert_eq!(store.snapshot().status.used_secs_today, 3720);
+        let stale_backup = serde_json::json!({
+            "revision": {"timestamp_ms": rev_after_allowlist.timestamp_ms, "unit_id": "unit-a"},
+            "household_allowlist": [{"channel_id": "UCAllowedChannel00000001", "name": "Ch1"}],
+            "room": {"kids_mode_enabled": true, "daily_limit_mins": 60, "bedtime_start_hour": 20, "bedtime_end_hour": 7},
+            "used_secs_today": 10,
+            "usage_date_ymd": 20261208
+        });
+        write_file_atomic_durable(
+            &dir.path().join(YOUTUBE_POLICY_FILE),
+            &serde_json::to_vec(&stale_backup).unwrap(),
+            0o600,
+        )
+        .unwrap();
+        assert!(!store.reload_from_disk_with_antidowngrade().unwrap());
+        // Cold reopen simulates restart after backup restore — preserved 3720s must survive!
+        let reopened = YouTubePolicyStore::open(dir.path(), "unit-a".into()).with_clock(clock);
+        assert_eq!(reopened.snapshot().status.used_secs_today, 3720);
     }
 }

@@ -2349,17 +2349,31 @@ async fn media_playback_e2e_lrclib_four_kitchen_tracks_and_plain_lyrics() {
     assert!(strict_plain.is_none());
 }
 
-fn ogg_crc32_for_test(data: &[u8]) -> u32 {
-    let mut crc: u32 = 0;
-    for &byte in data {
-        crc ^= u32::from(byte) << 24;
-        for _ in 0..8 {
+const TEST_OGG_CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = (i as u32) << 24;
+        let mut bit = 0;
+        while bit < 8 {
             if (crc & 0x8000_0000) != 0 {
                 crc = (crc << 1) ^ 0x04C1_1DB7;
             } else {
                 crc <<= 1;
             }
+            bit += 1;
         }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
+fn ogg_crc32_for_test(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0;
+    for &byte in data {
+        let idx = ((crc >> 24) ^ u32::from(byte)) as usize;
+        crc = (crc << 8) ^ TEST_OGG_CRC32_TABLE[idx];
     }
     crc
 }
@@ -2799,7 +2813,7 @@ async fn media_playback_e2e_kids_mode_security_boundaries_and_pinned_budget() {
     );
 
     // Exercise actual 80 MiB total LRU eviction using 4 valid ~22.2 MiB Ogg/Opus fixtures.
-    let big_ogg = build_valid_ogg_opus_fixture(340, false);
+    let big_ogg = build_valid_ogg_opus_fixture(340, true);
     assert!(
         (big_ogg.len() as u64) > 21 * 1024 * 1024
             && (big_ogg.len() as u64) < MAX_PINNED_FILE_BYTES,

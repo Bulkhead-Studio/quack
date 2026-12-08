@@ -3279,6 +3279,8 @@ pub fn encode_minimal_ogg_opus_fixture(sample_rate: u32, channels: u8, payload_l
     out.push(extra_len as u8);
     out.extend_from_slice(&opus_head);
     out.resize(out.len() + extra_len, 0x55);
+    let crc = crate::music_pinned::ogg_crc32(&out);
+    out[22..26].copy_from_slice(&crc.to_le_bytes());
     out
 }
 

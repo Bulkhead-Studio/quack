@@ -1698,7 +1698,7 @@ public struct RoomYouTubePolicy: Codable, Hashable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        calmBrowse = try c.decodeIfPresent(Bool.self, forKey: .calmBrowse) ?? true
+        calmBrowse = try c.decodeIfPresent(Bool.self, forKey: .calmBrowse) ?? false
         kidsModeEnabled = try c.decodeIfPresent(Bool.self, forKey: .kidsModeEnabled) ?? false
         dailyLimitMins = try c.decodeIfPresent(Int.self, forKey: .dailyLimitMins) ?? 30
         bedtimeStartHour = try c.decodeIfPresent(Int.self, forKey: .bedtimeStartHour) ?? 20

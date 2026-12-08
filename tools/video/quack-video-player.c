@@ -1767,13 +1767,19 @@ static bool handle_line(PlayerApp *app, const char *line) {
     } else if (strcmp(line, "pause") == 0) {
         int flag = 1;
         app->user_paused = true;
-        app->seek_paused_mpv = false;
+        if (!app->seek_in_flight) {
+            app->seek_paused_mpv = false;
+        }
         set_audio_flags(app, -1, 1, -1);
         (void)mpv_set_property_async(app->mpv, 0, "pause", MPV_FORMAT_FLAG, &flag);
     } else if (strcmp(line, "resume") == 0 || strcmp(line, "play") == 0) {
         int flag = 0;
         app->user_paused = false;
-        if (!app->seek_paused_mpv) {
+        if (app->seek_in_flight) {
+            /* Keep mpv paused until MPV_EVENT_PLAYBACK_RESTART finishes the seek;
+             * transfer pause ownership so PLAYBACK_RESTART will unpause mpv. */
+            app->seek_paused_mpv = true;
+        } else if (!app->seek_paused_mpv) {
             set_audio_flags(app, -1, 0, -1);
             (void)mpv_set_property_async(app->mpv, 0, "pause", MPV_FORMAT_FLAG, &flag);
         }
@@ -1910,6 +1916,11 @@ static void process_mpv_events(PlayerApp *app) {
         }
         case MPV_EVENT_PLAYBACK_RESTART: {
             if (app->stop_requested || app->active_file_id != app->requested_file_id) break;
+            if (app->pending_seek_req != 0) {
+                /* Ignore stale PLAYBACK_RESTART from initial load or a superseded seek until
+                 * MPV_EVENT_COMMAND_REPLY acknowledges the latest pending_seek_req. */
+                break;
+            }
             bool was_seeking = app->seek_in_flight;
             if (was_seeking) {
                 app->seek_in_flight = false;
@@ -1965,7 +1976,7 @@ static void process_mpv_events(PlayerApp *app) {
             if (strcmp(prop->name, "pause") == 0
                 && prop->format == MPV_FORMAT_FLAG && prop->data) {
                 int p = *(int *)prop->data;
-                if (app->seek_paused_mpv || p != (app->user_paused ? 1 : 0)) {
+                if (app->seek_paused_mpv || app->seek_in_flight || p != (app->user_paused ? 1 : 0)) {
                     break;
                 }
                 set_audio_flags(app, -1, p, -1);

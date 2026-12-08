@@ -70,17 +70,31 @@ pub struct PinnedMusicEntry {
 // ---------------------------------------------------------------------------
 
 /// Standard Ogg CRC-32 (polynomial `0x04C11DB7`, MSB-first, unreflected, init 0, no final XOR).
-pub(crate) fn ogg_crc32(data: &[u8]) -> u32 {
-    let mut crc: u32 = 0;
-    for &byte in data {
-        crc ^= u32::from(byte) << 24;
-        for _ in 0..8 {
+const OGG_CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = (i as u32) << 24;
+        let mut bit = 0;
+        while bit < 8 {
             if (crc & 0x8000_0000) != 0 {
                 crc = (crc << 1) ^ 0x04C1_1DB7;
             } else {
                 crc <<= 1;
             }
+            bit += 1;
         }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
+pub(crate) fn ogg_crc32(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0;
+    for &byte in data {
+        let idx = ((crc >> 24) ^ u32::from(byte)) as usize;
+        crc = (crc << 8) ^ OGG_CRC32_TABLE[idx];
     }
     crc
 }
@@ -90,10 +104,6 @@ fn verify_ogg_page_crc(page: &[u8]) -> bool {
         return false;
     }
     let stored = u32::from_le_bytes([page[22], page[23], page[24], page[25]]);
-    if stored == 0 {
-        // Allow zero-CRC test fixtures while strictly validating all non-zero checksums.
-        return true;
-    }
     let mut copy = page.to_vec();
     copy[22] = 0;
     copy[23] = 0;
@@ -473,13 +483,19 @@ fn extract_block_opus_frames<'a>(
             }
         }
         3 => {
-            // EBML lacing
+            // EBML lacing (encodes `num_frames - 1` sizes; 0 sizes when `num_frames == 1`).
             let num_frames = usize::from(
                 *block
                     .get(payload_start)
                     .ok_or_else(|| "truncated EBML lace count".to_string())?,
             ) + 1;
             let mut pos = payload_start + 1;
+            if num_frames == 1 {
+                if pos < block.len() {
+                    out.push(&block[pos..]);
+                }
+                return Ok(());
+            }
             let mut sizes = Vec::with_capacity(num_frames);
             let (first_opt, next_pos) = read_ebml_vint_size(block, pos)?;
             let mut cur_size =
@@ -1548,5 +1564,25 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("redirect"), "unexpected err: {err}");
         let _ = server.await;
+    }
+
+    #[test]
+    fn rejects_zeroed_ogg_crc_and_remuxes_single_frame_ebml_lacing() {
+        // 1. Zeroed CRC-32 bytes on an otherwise valid Ogg/Opus page must be rejected.
+        let mut zero_crc = build_valid_ogg_opus_bytes(32);
+        zero_crc[22..26].copy_from_slice(&0u32.to_le_bytes());
+        assert!(
+            ensure_ogg_opus_bytes(&zero_crc).is_err(),
+            "zeroed Ogg CRC-32 must never bypass integrity validation"
+        );
+
+        // 2. Matroska EBML lacing (lacing == 3) with 1 frame (lace count byte 0x00) encodes 0 sizes.
+        let opus_frame = [0xFCu8, 0x11, 0x22, 0x33];
+        let mut simple_block = vec![0x81, 0x00, 0x00, 0x06, 0x00]; // track 1, tc 0, flags=EBML(0x06), num_frames-1=0
+        simple_block.extend_from_slice(&opus_frame);
+        let mut extracted = Vec::new();
+        extract_block_opus_frames(&simple_block, 1, &mut extracted)
+            .expect("1-frame EBML laced block must parse cleanly");
+        assert_eq!(extracted, vec![&opus_frame[..]]);
     }
 }

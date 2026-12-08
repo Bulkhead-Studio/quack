@@ -230,6 +230,8 @@ impl YouTubeViewerBackend {
 pub struct ResolvedYouTubeStreams {
     pub video_url: Option<String>,
     pub audio_url: Option<String>,
+    #[serde(default)]
+    pub opus_audio_url: Option<String>,
     pub muxed_url: Option<String>,
     pub duration_secs: Option<u64>,
     pub title: Option<String>,
@@ -245,6 +247,15 @@ pub struct ResolvedYouTubeStreams {
     pub short_description: Option<String>,
     #[serde(default)]
     pub caption_tracks: Vec<YouTubeCaptionTrack>,
+}
+
+/// Resolved WebM/Opus or Ogg/Opus audio stream + verified metadata for offline pinning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedPinnedAudioStream {
+    pub audio_url: String,
+    pub title: Option<String>,
+    pub channel_id: Option<String>,
+    pub user_agent: Option<String>,
 }
 
 /// One searchable/playable YouTube video with 16:9 thumbnail metadata.
@@ -2163,11 +2174,59 @@ impl YouTubeService {
     }
 
     /// Toggle audio-only mode for YouTube playback, bumping `control_revision`.
-    pub fn set_audio_only(&self, enabled: bool) -> bool {
+    /// Disabling `audio_only` (restoring video) re-checks Kids Mode daily video cap, bedtime,
+    /// and channel allowlist fail-closed so audio-only mode cannot bypass the video cap.
+    pub fn set_audio_only(&self, enabled: bool) -> Result<bool, String> {
         let mut pb = self.playback.lock().unwrap();
+        if !enabled && matches!(pb.status, YouTubeStatus::Playing | YouTubeStatus::Paused) {
+            let active_ch = pb.channel_id.clone().or_else(|| {
+                pb.video_id
+                    .as_deref()
+                    .and_then(|vid| self.cached_streams_if_fresh(vid))
+                    .and_then(|s| s.channel_id)
+            });
+            self.check_video_policy(active_ch.as_deref(), false, false)?;
+        }
         pb.audio_only = enabled;
         self.control_revision.fetch_add(1, Ordering::AcqRel);
-        pb.audio_only
+        Ok(pb.audio_only)
+    }
+
+    /// Re-evaluate active playback against current Kids Mode / allowlist / bedtime / daily-cap
+    /// policy (e.g. immediately after Owner updates policy or syncs household allowlist).
+    /// Stops active playback and returns `Some(reason)` if now disallowed.
+    pub fn enforce_active_policy(&self) -> Option<String> {
+        let mut pb = self.playback.lock().unwrap();
+        if !matches!(pb.status, YouTubeStatus::Playing | YouTubeStatus::Paused) {
+            return None;
+        }
+        let active_ch = pb.channel_id.clone().or_else(|| {
+            pb.video_id
+                .as_deref()
+                .and_then(|vid| self.cached_streams_if_fresh(vid))
+                .and_then(|s| s.channel_id)
+        });
+        let Err(reason) = self.check_video_policy(active_ch.as_deref(), pb.audio_only, false)
+        else {
+            return None;
+        };
+        self.record_history_from_pb_locked(&pb, true);
+        let autoplay_next = pb.autoplay_next;
+        *pb = YouTubePlaybackState {
+            status: YouTubeStatus::Idle,
+            viewer_backend: self.viewer_backend,
+            autoplay_next,
+            ..YouTubePlaybackState::default()
+        };
+        self.clear_enrichment_for_video_locked(None);
+        self.bump_stop_revision_locked();
+        self.control_revision.fetch_add(1, Ordering::AcqRel);
+        drop(pb);
+        tracing::info!(
+            event = "yt_policy_enforced_stop",
+            "stopped active youtube playback after policy update"
+        );
+        Some(reason)
     }
 
     /// Enable/disable captions and optionally set a validated `^[a-z]{2,3}$` language code,
@@ -2289,6 +2348,25 @@ impl YouTubeService {
             }
             (vid, launch_rev, stop_rev, desired_lang, tracks, translatable)
         };
+
+        let mut tracks = tracks;
+        if tracks.is_empty() && !self.is_kids_mode_active() && !self.is_bot_wall_active() {
+            let clean_base = self.innertube_base_url.trim_end_matches('/');
+            let allow_loopback = reqwest::Url::parse(clean_base)
+                .ok()
+                .and_then(|u| u.host_str().map(is_loopback_host))
+                .unwrap_or(false);
+            let policy = youtube_ssrf_policy(allow_loopback);
+            let player_url = format!("{clean_base}/youtubei/v1/player?prettyPrint=false");
+            let vr_profile = EffectiveInnertubeProfile::from(&ANDROID_VR_CAPTION_PROFILE);
+            if let Ok(vr_streams) = self
+                .fetch_innertube_player_streams(&player_url, &vid, &vr_profile, allow_loopback, policy)
+                .await
+                && !vr_streams.caption_tracks.is_empty()
+            {
+                tracks = vr_streams.caption_tracks;
+            }
+        }
 
         let Some((track, tlang)) = crate::youtube_enrichment::select_caption_track(
             &tracks,
@@ -3216,6 +3294,7 @@ impl YouTubeService {
         &self,
         video_id: Option<&str>,
         query: Option<&str>,
+        audio_only: bool,
     ) -> Result<(YouTubeVideo, Option<Vec<YouTubeVideo>>), String> {
         if self.viewer_backend == YouTubeViewerBackend::NativeGStreamer && !self.viewer_ready() {
             return Err(
@@ -3223,7 +3302,7 @@ impl YouTubeService {
             );
         }
         if let Some(policy) = self.policy_store()
-            && let Some(reason) = policy.blocked_reason(false, false)
+            && let Some(reason) = policy.blocked_reason(audio_only, false)
         {
             return Err(format!("YouTube playback blocked by Kids Mode ({reason})"));
         }
@@ -3260,7 +3339,7 @@ impl YouTubeService {
         } else {
             return Err("youtube.play requires video_id or query".into());
         };
-        self.check_video_policy(video.channel_id.as_deref(), false, false)?;
+        self.check_video_policy(video.channel_id.as_deref(), audio_only, false)?;
         Ok((video, results_opt))
     }
 
@@ -3270,7 +3349,7 @@ impl YouTubeService {
         video_id: Option<&str>,
         query: Option<&str>,
     ) -> Result<YouTubePlaybackState, String> {
-        let (video, search_results) = self.resolve_play_video(video_id, query).await?;
+        let (video, search_results) = self.resolve_play_video(video_id, query, false).await?;
         let mut pb = self.playback.lock().unwrap();
         if let Some(results) = search_results {
             *self.last_results.lock().unwrap() = results;
@@ -3301,10 +3380,31 @@ impl YouTubeService {
         expected_stop_rev: u64,
         on_commit: impl FnOnce() -> R,
     ) -> Result<Option<(YouTubePlaybackState, R)>, String> {
-        self.play_if_current_and_run(
+        self.play_if_stop_unmodified_with_audio_only_and_run(
             video_id,
             query,
             expected_stop_rev,
+            false,
+            on_commit,
+        )
+        .await
+    }
+
+    /// Resolve a video and commit playback (optionally in `audio_only` mode) plus `on_commit`
+    /// atomically under `self.playback` ONLY if `stop_revision` remains `expected_stop_rev`.
+    pub async fn play_if_stop_unmodified_with_audio_only_and_run<R>(
+        &self,
+        video_id: Option<&str>,
+        query: Option<&str>,
+        expected_stop_rev: u64,
+        audio_only: bool,
+        on_commit: impl FnOnce() -> R,
+    ) -> Result<Option<(YouTubePlaybackState, R)>, String> {
+        self.play_if_current_and_run_with_audio_only(
+            video_id,
+            query,
+            expected_stop_rev,
+            audio_only,
             |commit| Some(commit()),
             on_commit,
         )
@@ -3323,10 +3423,34 @@ impl YouTubeService {
         ) -> Option<(YouTubePlaybackState, R)>,
         on_commit: impl FnOnce() -> R,
     ) -> Result<Option<(YouTubePlaybackState, R)>, String> {
+        self.play_if_current_and_run_with_audio_only(
+            video_id,
+            query,
+            expected_stop_rev,
+            false,
+            with_guard,
+            on_commit,
+        )
+        .await
+    }
+
+    async fn play_if_current_and_run_with_audio_only<R>(
+        &self,
+        video_id: Option<&str>,
+        query: Option<&str>,
+        expected_stop_rev: u64,
+        audio_only: bool,
+        with_guard: impl FnOnce(
+            &mut dyn FnMut() -> (YouTubePlaybackState, R),
+        ) -> Option<(YouTubePlaybackState, R)>,
+        on_commit: impl FnOnce() -> R,
+    ) -> Result<Option<(YouTubePlaybackState, R)>, String> {
         if self.stop_revision.load(Ordering::Acquire) != expected_stop_rev {
             return Ok(None);
         }
-        let (video, search_results) = self.resolve_play_video(video_id, query).await?;
+        let (video, search_results) = self
+            .resolve_play_video(video_id, query, audio_only)
+            .await?;
         #[cfg(test)]
         if let Some(hook) = self.before_commit_lock_hook.lock().unwrap().take() {
             hook();
@@ -3335,7 +3459,7 @@ impl YouTubeService {
         if self.stop_revision.load(Ordering::Acquire) != expected_stop_rev {
             return Ok(None);
         }
-        self.check_video_policy(video.channel_id.as_deref(), false, false)?;
+        self.check_video_policy(video.channel_id.as_deref(), audio_only, false)?;
         let mut commit_slot = Some((video, search_results, on_commit));
         let mut commit_now = || -> (YouTubePlaybackState, R) {
             let (video, search_results, on_commit) = commit_slot
@@ -3344,7 +3468,8 @@ impl YouTubeService {
             if let Some(results) = search_results {
                 *self.last_results.lock().unwrap() = results;
             }
-            let state = self.commit_video_playback_validated_locked(&mut pb, video, 0, false, true);
+            let state =
+                self.commit_video_playback_validated_locked(&mut pb, video, 0, audio_only, true);
             #[cfg(test)]
             if let Some(hook) = self.in_commit_hook.lock().unwrap().take() {
                 hook();
@@ -4305,6 +4430,136 @@ impl YouTubeService {
         let audio_only = self.playback.lock().unwrap().audio_only;
         self.resolve_media_streams_with_policy_flags(video_id, ytdlp_bin, None, audio_only, false)
             .await
+    }
+
+    /// Resolve a WebM/Opus or Ogg/Opus audio stream URL (plus verified `channel_id` and `title`)
+    /// for offline pinned-music caching (`PinnedAudioCache`).
+    ///
+    /// Primary Apple InnerTube clients (`VISIONOS` / `IOS_PRODUCER`) return AAC/M4A streams, so
+    /// when `opus_audio_url` is absent this explicitly queries `ANDROID_KIDS` (and sandboxed
+    /// `yt-dlp` outside Kids Mode) for an Opus stream before falling back to `audio_url`.
+    pub async fn resolve_pinned_opus_stream(
+        &self,
+        video_id: &str,
+    ) -> Result<ResolvedPinnedAudioStream, String> {
+        let vid = video_id.trim();
+        let clean_base = self.innertube_base_url.trim_end_matches('/');
+        let ytdlp_bin = (clean_base == DEFAULT_YOUTUBE_INNERTUBE_BASE_URL).then_some("yt-dlp");
+        let allow_loopback = reqwest::Url::parse(clean_base)
+            .ok()
+            .and_then(|u| u.host_str().map(is_loopback_host))
+            .unwrap_or(false);
+        let policy = youtube_ssrf_policy(allow_loopback);
+        let should_probe_url = |u: &str| {
+            clean_base == DEFAULT_YOUTUBE_INNERTUBE_BASE_URL
+                || (allow_loopback
+                    && reqwest::Url::parse(u)
+                        .ok()
+                        .and_then(|p| p.host_str().map(is_loopback_host))
+                        .unwrap_or(false))
+        };
+
+        let streams = self
+            .resolve_media_streams_with_policy_flags(vid, ytdlp_bin, None, true, true)
+            .await?;
+
+        if let Some(opus_url) = streams.opus_audio_url.clone().filter(|u| !u.trim().is_empty()) {
+            let ok = if should_probe_url(&opus_url) {
+                probe_stream_url(&self.http, &opus_url, streams.user_agent.as_deref(), policy)
+                    .await
+                    .is_ok()
+            } else {
+                validate_ssrf_url_with_dns(&opus_url, policy).await.is_ok()
+            };
+            if ok {
+                return Ok(ResolvedPinnedAudioStream {
+                    audio_url: opus_url,
+                    title: streams.title,
+                    channel_id: streams.channel_id,
+                    user_agent: streams.user_agent,
+                });
+            }
+        }
+
+        // Apple clients (VISIONOS / IOS_PRODUCER) typically serve only M4A/AAC adaptive audio;
+        // query ANDROID_KIDS for a direct WebM/Opus adaptive stream.
+        if let Some(android_profile) = self
+            .effective_player_profiles()
+            .into_iter()
+            .find(|p| p.client_name.eq_ignore_ascii_case("ANDROID_KIDS"))
+        {
+            let player_url = format!("{clean_base}/youtubei/v1/player?prettyPrint=false");
+            if let Ok(android_streams) = self
+                .fetch_innertube_player_streams(
+                    &player_url,
+                    vid,
+                    &android_profile,
+                    allow_loopback,
+                    policy,
+                )
+                .await
+            {
+                let channel_id = android_streams.channel_id.or(streams.channel_id.clone());
+                let title = android_streams.title.or(streams.title.clone());
+                if let Some(yt_policy) = self.policy_store()
+                    && yt_policy.is_kids_mode_active()
+                    && !yt_policy.is_channel_allowed(channel_id.as_deref())
+                {
+                    return Err(
+                        "YouTube stream blocked by Kids Mode: channel is not allowlisted".into(),
+                    );
+                }
+                if let Some(opus_url) = android_streams
+                    .opus_audio_url
+                    .filter(|u| !u.trim().is_empty())
+                {
+                    let ok = if should_probe_url(&opus_url) {
+                        probe_stream_url(
+                            &self.http,
+                            &opus_url,
+                            android_streams.user_agent.as_deref(),
+                            policy,
+                        )
+                        .await
+                        .is_ok()
+                    } else {
+                        validate_ssrf_url_with_dns(&opus_url, policy).await.is_ok()
+                    };
+                    if ok {
+                        return Ok(ResolvedPinnedAudioStream {
+                            audio_url: opus_url,
+                            title,
+                            channel_id,
+                            user_agent: android_streams.user_agent,
+                        });
+                    }
+                }
+            }
+        }
+
+        if !self.is_kids_mode_active()
+            && let Some(bin) = ytdlp_bin
+            && let Ok(opus_url) = resolve_opus_with_yt_dlp_cmd(vid, policy, bin, None).await
+        {
+            return Ok(ResolvedPinnedAudioStream {
+                audio_url: opus_url,
+                title: streams.title,
+                channel_id: streams.channel_id,
+                user_agent: Some("Mozilla/5.0".to_string()),
+            });
+        }
+
+        let audio_url = streams
+            .audio_url
+            .or(streams.muxed_url)
+            .filter(|u| !u.trim().is_empty())
+            .ok_or_else(|| "no playable audio stream available".to_string())?;
+        Ok(ResolvedPinnedAudioStream {
+            audio_url,
+            title: streams.title,
+            channel_id: streams.channel_id,
+            user_agent: streams.user_agent,
+        })
     }
 
     fn cached_streams_if_fresh(&self, vid: &str) -> Option<ResolvedYouTubeStreams> {
@@ -5496,7 +5751,6 @@ const INNERTUBE_PLAYER_PROFILES: &[InnertubePlayerProfile] = &[
 
 /// Caption-only InnerTube profile retained strictly for subtitle fallback when primary
 /// streaming profiles omit `captionTracks`. Never included in `INNERTUBE_PLAYER_PROFILES`.
-#[allow(dead_code)]
 pub(crate) const ANDROID_VR_CAPTION_PROFILE: InnertubePlayerProfile = InnertubePlayerProfile {
     client_name: "ANDROID_VR",
     client_id: "28",
@@ -5546,7 +5800,7 @@ pub(crate) fn compute_loudness_gain_milli(loudness_db: Option<f64>) -> u16 {
     }
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn parse_innertube_player_streams(
     val: &Value,
     client_name: &str,
@@ -5611,6 +5865,7 @@ fn parse_innertube_player_streams_with_caption_meta(
 
     let mut best_video: Option<(i32, u64, String)> = None;
     let mut best_audio: Option<((u8, u8, i32), u64, String)> = None;
+    let mut best_opus_audio: Option<((u8, u8), u64, String)> = None;
     if let Some(adaptive) = val
         .pointer("/streamingData/adaptiveFormats")
         .and_then(Value::as_array)
@@ -5687,6 +5942,18 @@ fn parse_innertube_player_streams_with_caption_meta(
                 {
                     best_audio = Some((score, bitrate, raw_url.to_string()));
                 }
+                let is_opus_container = mime.contains("opus")
+                    || mime.contains("audio/webm")
+                    || mime.contains("audio/ogg");
+                if is_opus_container {
+                    let opus_score = (track_rank, non_drc_rank);
+                    if best_opus_audio
+                        .as_ref()
+                        .is_none_or(|(s, br, _)| (opus_score, bitrate) > (*s, *br))
+                    {
+                        best_opus_audio = Some((opus_score, bitrate, raw_url.to_string()));
+                    }
+                }
             }
         }
     }
@@ -5741,6 +6008,7 @@ fn parse_innertube_player_streams_with_caption_meta(
         ResolvedYouTubeStreams {
             video_url: best_video.map(|(_, _, u)| u),
             audio_url: best_audio.map(|(_, _, u)| u),
+            opus_audio_url: best_opus_audio.map(|(_, _, u)| u),
             muxed_url: best_muxed.map(|(_, _, u)| u).or(hls_fallback),
             duration_secs,
             title,
@@ -6816,6 +7084,7 @@ async fn resolve_with_yt_dlp_cmd(
     Ok(ResolvedYouTubeStreams {
         video_url,
         audio_url,
+        opus_audio_url: None,
         muxed_url,
         duration_secs: None,
         title: None,
@@ -6826,6 +7095,61 @@ async fn resolve_with_yt_dlp_cmd(
         short_description: None,
         caption_tracks: Vec::new(),
     })
+}
+
+async fn resolve_opus_with_yt_dlp_cmd(
+    video_id: &str,
+    policy: SsrfPolicy,
+    ytdlp_bin: &str,
+    qjs_override: Option<&Path>,
+) -> Result<String, String> {
+    let watch_url = format!("https://www.youtube.com/watch?v={video_id}");
+    let mut cmd = tokio::process::Command::new(ytdlp_bin);
+    crate::security::apply_allowlisted_tokio_subprocess_env(
+        &mut cmd,
+        crate::security::MINIMAL_SUBPROCESS_ENV_KEYS,
+        &[],
+    );
+    cmd.args(["--no-config", "--no-playlist", "--no-warnings", "-g"]);
+    let qjs_path = qjs_override.unwrap_or_else(|| Path::new("/usr/bin/qjs"));
+    if qjs_path.is_file() {
+        cmd.args([
+            "--js-runtimes",
+            &format!("quickjs:{}", qjs_path.display()),
+        ]);
+    } else if binary_in_path("quickjs") || binary_in_path("qjs") {
+        cmd.args(["--js-runtimes", "quickjs"]);
+    }
+    cmd.args([
+        "-f",
+        "bestaudio[acodec=opus]/bestaudio[ext=webm]/bestaudio[ext=ogg]",
+        &watch_url,
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
+
+    let output = tokio::time::timeout(Duration::from_secs(20), cmd.output())
+        .await
+        .map_err(|_| "yt-dlp timed out after 20s".to_string())?
+        .map_err(|e| format!("yt-dlp spawn failed: {e}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let snippet: String = stderr.trim().chars().take(160).collect();
+        return Err(format!("exit {}: {snippet}", output.status));
+    }
+    if output.stdout.len() > 64 * 1024 {
+        return Err("yt-dlp -g output exceeded 64 KiB cap".into());
+    }
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && validate_ssrf_url_with_dns(trimmed, policy).await.is_ok() {
+            return Ok(trimmed.to_string());
+        }
+    }
+    Err("yt-dlp returned no valid HTTPS Opus audio URL".into())
 }
 
 /// Persisted YouTube Lounge screen registration state (`<state_dir>/youtube-lounge.json`).
@@ -9438,7 +9762,7 @@ mod tests {
         let _ = yt.play(Some(vid), None).await.unwrap();
 
         let rev_before = yt.control_revision();
-        assert!(yt.set_audio_only(true));
+        assert!(yt.set_audio_only(true).unwrap());
         assert!(yt.control_revision() > rev_before);
         assert!(yt.playback_state().audio_only);
 
@@ -9843,5 +10167,152 @@ mod tests {
             Some("ANDROID_KIDS")
         );
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn adversarial_audio_only_video_cap_midstream_policy_and_pinned_opus_fallback() {
+        use crate::youtube_policy::{
+            AllowedYouTubeChannel, RoomYouTubePolicy, YouTubeHistoryEntry, YouTubePolicyStore,
+            YouTubePolicyUpdate,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Mock InnerTube: VISIONOS serves AAC/MP4 only; ANDROID_KIDS serves WebM/Opus + channelId.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let resp: Vec<u8> = if req.starts_with("GET /opus.webm") || req.starts_with("HEAD /opus.webm") {
+                    b"HTTP/1.1 200 OK\r\nContent-Type: audio/webm\r\nContent-Length: 4\r\nConnection: close\r\n\r\n\x1a\x45\xdf\xa3".to_vec()
+                } else if req.starts_with("GET /aac.m4a") || req.starts_with("GET /vid.mp4") {
+                    b"HTTP/1.1 200 OK\r\nContent-Type: audio/mp4\r\nContent-Length: 4\r\nConnection: close\r\n\r\n0000".to_vec()
+                } else {
+                    let is_android_kids = req.contains("ANDROID_KIDS");
+                    let adaptive = if is_android_kids {
+                        serde_json::json!([
+                            {
+                                "url": format!("http://{addr}/aac.m4a"),
+                                "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                                "bitrate": 128000
+                            },
+                            {
+                                "url": format!("http://{addr}/opus.webm"),
+                                "mimeType": "audio/webm; codecs=\"opus\"",
+                                "bitrate": 160000
+                            }
+                        ])
+                    } else {
+                        serde_json::json!([
+                            {
+                                "url": format!("http://{addr}/vid.mp4"),
+                                "mimeType": "video/mp4; codecs=\"avc1.4d401f\"",
+                                "height": 720,
+                                "fps": 30,
+                                "bitrate": 900000
+                            },
+                            {
+                                "url": format!("http://{addr}/aac.m4a"),
+                                "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                                "bitrate": 128000
+                            }
+                        ])
+                    };
+                    let body = serde_json::json!({
+                        "playabilityStatus": { "status": "OK" },
+                        "videoDetails": {
+                            "videoId": "qkDuckSng01",
+                            "title": "Five Little Ducks",
+                            "lengthSeconds": "185",
+                            "channelId": "UCQuackFixture0000000002"
+                        },
+                        "streamingData": { "adaptiveFormats": adaptive }
+                    })
+                    .to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                    .into_bytes()
+                };
+                let _ = sock.write_all(&resp).await;
+            }
+        });
+
+        let yt = YouTubeService::with_fixture()
+            .with_innertube_base_url(format!("http://{addr}"))
+            .unwrap();
+        let pinned_stream = yt.resolve_pinned_opus_stream("qkDuckSng01").await.unwrap();
+        assert!(
+            pinned_stream.audio_url.ends_with("/opus.webm"),
+            "resolve_pinned_opus_stream must prefer ANDROID_KIDS WebM/Opus over AAC/MP4, got {}",
+            pinned_stream.audio_url
+        );
+        assert_eq!(
+            pinned_stream.channel_id.as_deref(),
+            Some("UCQuackFixture0000000002")
+        );
+        server.abort();
+
+        // 2. set_audio_only(false) must refuse restoring video once daily video cap is exhausted.
+        let policy = Arc::new(
+            YouTubePolicyStore::in_memory("unit-kids".into())
+                .with_clock(Arc::new(|| (2026, 20261208, 14))),
+        );
+        policy
+            .apply_owner_update(YouTubePolicyUpdate {
+                household_allowlist: Some(vec![AllowedYouTubeChannel {
+                    channel_id: "UCQuackFixture0000000002".into(),
+                    name: "Little Pond Music".into(),
+                }]),
+                room: Some(RoomYouTubePolicy {
+                    kids_mode_enabled: true,
+                    daily_limit_mins: 1,
+                    count_audio_only_towards_limit: false,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(policy.record_monotonic_watch_secs(60, false).as_deref(), Some("daily_limit"));
+
+        let yt2 = YouTubeService::with_fixture();
+        yt2.set_policy_store(Arc::clone(&policy));
+        let entry = YouTubeHistoryEntry {
+            video_id: "qkDuckSng01".into(),
+            title: "Five Little Ducks".into(),
+            channel: "Little Pond Music".into(),
+            channel_id: Some("UCQuackFixture0000000002".into()),
+            position_secs: 20,
+            duration_secs: 185,
+            audio_only: true,
+            updated_at_epoch: 1_760_000_000,
+        };
+        let (pb, _) = yt2
+            .play_history_entry_if_stop_unmodified_and_run(&entry, yt2.stop_revision(), || ())
+            .unwrap()
+            .unwrap();
+        assert!(pb.audio_only);
+        assert!(
+            yt2.set_audio_only(false).is_err(),
+            "set_audio_only(false) must not bypass exhausted daily video cap"
+        );
+        assert!(yt2.playback_state().audio_only);
+
+        // 3. Revoking active channel from allowlist stops active playback via enforce_active_policy.
+        policy
+            .apply_owner_update(YouTubePolicyUpdate {
+                household_allowlist: Some(vec![]),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(yt2.enforce_active_policy().is_some());
+        assert_eq!(yt2.playback_state().status, YouTubeStatus::Idle);
     }
 }

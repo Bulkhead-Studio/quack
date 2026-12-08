@@ -6346,9 +6346,18 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         .unwrap_or_else(|| c.youtube.stop_revision());
                     let video_id = args.get("video_id").and_then(Value::as_str);
                     let query = args.get("query").and_then(Value::as_str);
+                    let audio_only = args
+                        .get("audio_only")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
                     let Some((playback, (stopped_sound, stopped_music))) = c
                         .youtube
-                        .play_if_stop_unmodified_and_run(video_id, query, expected_stop_rev, || {
+                        .play_if_stop_unmodified_with_audio_only_and_run(
+                            video_id,
+                            query,
+                            expected_stop_rev,
+                            audio_only,
+                            || {
                             // Advance presentation fence under `YouTubeService::playback` so no
                             // slow in-flight `sounds.play` rehydration or `sounds.remix` can commit
                             // afterward and stop this newly started YouTube video.
@@ -6383,7 +6392,8 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
             "type": "object",
             "properties": {
                 "video_id": { "type": "string", "description": "YouTube video ID to play." },
-                "query": { "type": "string", "description": "Search query when video_id is omitted." }
+                "query": { "type": "string", "description": "Search query when video_id is omitted." },
+                "audio_only": { "type": "boolean", "description": "Start playback in audio-only (listen-only) mode." }
             }
         })));
     }
@@ -6428,7 +6438,10 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                         Some(_) => true,
                                     }
                                 };
-                            let audio_only = c.youtube.set_audio_only(next_enabled);
+                            let audio_only = c
+                                .youtube
+                                .set_audio_only(next_enabled)
+                                .map_err(tool_err)?;
                             Ok(json!({
                                 "status": "ok",
                                 "action": "audio_only",

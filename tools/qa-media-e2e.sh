@@ -468,11 +468,12 @@ try:
         assert pcm_stats["max_abs"] >= 1000, f"expected strong 440 Hz PCM peak, got {pcm_stats}"
         pcm_stats["seek_marked"] = True
 
-    proc.stdin.write(b"seek 0.600\n")
+    # Rapid consecutive seeks: stale seek A must not emit bogus seek_done or leak pre-B PCM.
+    proc.stdin.write(b"seek 0.400\nseek 0.600\n")
     proc.stdin.flush()
     seek_ev = wait_event(lambda e: e.get("event") == "seek_done", 10.0, "seek_done")
     seek_pos = float(seek_ev.get("position", -1.0))
-    assert 0.0 <= seek_pos <= 2.0, f"unexpected seek_done position: {seek_ev}"
+    assert 0.45 <= seek_pos <= 2.0, f"expected rapid seek_done near 0.600s, got {seek_ev}"
 
     post_seek_deadline = time.monotonic() + 5.0
     while time.monotonic() < post_seek_deadline:
@@ -483,6 +484,25 @@ try:
     with pcm_lock:
         assert pcm_stats["after_seek_bytes"] >= 4096 and pcm_stats["after_seek_nonzero"] > 0, (
             f"expected post-seek non-zero PCM, got {pcm_stats}"
+        )
+        pcm_stats["after_seek_bytes"] = 0
+        pcm_stats["after_seek_nonzero"] = 0
+
+    # pause -> seek -> immediate resume must keep mpv paused until PLAYBACK_RESTART and deliver post-seek PCM.
+    proc.stdin.write(b"pause\nseek 0.500\nresume\n")
+    proc.stdin.flush()
+    seek_ev2 = wait_event(lambda e: e.get("event") == "seek_done", 10.0, "seek_done_after_pause_resume")
+    seek_pos2 = float(seek_ev2.get("position", -1.0))
+    assert 0.0 <= seek_pos2 <= 2.0, f"unexpected pause->seek->resume seek_done: {seek_ev2}"
+    post_seek2_deadline = time.monotonic() + 5.0
+    while time.monotonic() < post_seek2_deadline:
+        with pcm_lock:
+            if pcm_stats["after_seek_bytes"] >= 4096 and pcm_stats["after_seek_nonzero"] > 0:
+                break
+        time.sleep(0.02)
+    with pcm_lock:
+        assert pcm_stats["after_seek_bytes"] >= 4096 and pcm_stats["after_seek_nonzero"] > 0, (
+            f"expected post-pause-seek-resume non-zero PCM, got {pcm_stats}"
         )
 
     proc.stdin.write(b"quit\n")

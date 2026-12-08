@@ -142,6 +142,7 @@ pub fn apply_librespot_event(
 /// Single-owner audio arbitration gate for `librespot` PCM draining: audible ONLY while the
 /// matching Spotify Connect provider owns `active_provider_id` and `np.playing` is `true`
 /// (`None` -> silenced immediately so `stop_local()` / `media.stop` cuts speaker output at once).
+#[cfg(test)]
 pub(crate) fn spotify_pcm_audible(np: &NowPlayingState, pcm_provider_id: &str) -> bool {
     spotify_pcm_gate_should_play(np, pcm_provider_id, false)
 }

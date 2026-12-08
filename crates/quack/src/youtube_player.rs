@@ -1170,6 +1170,34 @@ impl YouTubePlayer {
     /// Toggle YouTube audio-only (`vid=no`) mode mid-stream, reloading the active stream at the
     /// current playback position so video HTTP download & decoding cleanly stop or resume.
     pub fn set_audio_only(&self, enabled: bool) {
+        if !enabled
+            && let Some(policy) = lock(&self.0.youtube_policy).clone()
+            && policy.is_kids_mode_active()
+        {
+            let active_ch = lock(&self.0.state)
+                .active_channel_id
+                .clone()
+                .or_else(|| self.0.youtube.playback_state().channel_id);
+            let blocked = policy.blocked_reason(false, false).or_else(|| {
+                (!policy.is_channel_allowed(active_ch.as_deref()))
+                    .then(|| "channel_not_allowlisted".to_string())
+            });
+            if let Some(reason) = blocked {
+                log::info!(
+                    event = "yt_audio_only_video_blocked",
+                    reason = reason.as_str();
+                    "blocked restoring youtube video due to kids policy"
+                );
+                if reason == "bedtime" || reason == "channel_not_allowlisted" {
+                    self.stop();
+                    let _ = self.0.youtube.stop();
+                } else if !self.0.youtube.playback_state().audio_only {
+                    let _ = self.0.youtube.set_audio_only(true);
+                }
+                (self.0.ui_wake)();
+                return;
+            }
+        }
         let mut async_reload: Option<(
             u64,
             String,
@@ -2233,7 +2261,13 @@ impl YouTubePlayer {
                 let mut prewarm_vid: Option<String> = None;
                 let mut sponsor_skip: Option<(u64, u64, Instant)> = None;
                 let mut periodic_history: Option<YouTubeHistoryEntry> = None;
-                let mut budget_tick: Option<(bool, u64, Option<(u64, u64)>, Option<YouTubeHistoryEntry>)> = None;
+                let mut budget_tick: Option<(
+                    bool,
+                    u64,
+                    Option<String>,
+                    Option<(u64, u64)>,
+                    Option<YouTubeHistoryEntry>,
+                )> = None;
                 {
                     let mut st = lock(&self.0.state);
                     if !self.child_matches_locked(&st, generation, child_seq) {
@@ -2280,30 +2314,37 @@ impl YouTubePlayer {
                             None,
                             None,
                         );
-                        if updated && !st.recovering && !st.paused {
-                            let now = Instant::now();
-                            let elapsed_secs = match st.last_budget_tick {
-                                Some(last) => {
-                                    let whole_secs = now.saturating_duration_since(last).as_secs();
-                                    if whole_secs >= MAX_MONOTONIC_BUDGET_STEP_SECS {
+                        if updated && !st.recovering {
+                            let elapsed_secs = if !st.paused {
+                                let now = Instant::now();
+                                match st.last_budget_tick {
+                                    Some(last) => {
+                                        let whole_secs =
+                                            now.saturating_duration_since(last).as_secs();
+                                        if whole_secs >= MAX_MONOTONIC_BUDGET_STEP_SECS {
+                                            st.last_budget_tick = Some(now);
+                                            MAX_MONOTONIC_BUDGET_STEP_SECS
+                                        } else if whole_secs > 0 {
+                                            st.last_budget_tick =
+                                                Some(last + Duration::from_secs(whole_secs));
+                                            whole_secs
+                                        } else {
+                                            0
+                                        }
+                                    }
+                                    None => {
                                         st.last_budget_tick = Some(now);
-                                        MAX_MONOTONIC_BUDGET_STEP_SECS
-                                    } else if whole_secs > 0 {
-                                        st.last_budget_tick =
-                                            Some(last + Duration::from_secs(whole_secs));
-                                        whole_secs
-                                    } else {
                                         0
                                     }
                                 }
-                                None => {
-                                    st.last_budget_tick = Some(now);
-                                    0
-                                }
+                            } else {
+                                st.last_budget_tick = None;
+                                0
                             };
                             let eff_pos = pos.unwrap_or(position_secs);
-                            let save_now = eff_pos.abs_diff(st.last_history_save_pos)
-                                >= HISTORY_SAVE_DELTA_SECS;
+                            let save_now = !st.paused
+                                && eff_pos.abs_diff(st.last_history_save_pos)
+                                    >= HISTORY_SAVE_DELTA_SECS;
                             let snapshot = self.build_history_snapshot_locked(
                                 &st,
                                 Some(eff_pos),
@@ -2313,7 +2354,13 @@ impl YouTubePlayer {
                                 st.last_history_save_pos = eff_pos;
                                 periodic_history = snapshot.clone();
                             }
-                            budget_tick = Some((st.audio_only, elapsed_secs, revs, snapshot));
+                            budget_tick = Some((
+                                st.audio_only,
+                                elapsed_secs,
+                                st.active_channel_id.clone(),
+                                revs,
+                                snapshot,
+                            ));
                         }
                         if updated
                             && !st.recovering
@@ -2403,12 +2450,23 @@ impl YouTubePlayer {
                         }
                     }
                 }
-                if let Some((audio_only, elapsed_secs, revs, cap_history)) = budget_tick
+                if let Some((audio_only, elapsed_secs, active_ch, revs, cap_history)) = budget_tick
                     && let Some(policy) = lock(&self.0.youtube_policy).clone()
                 {
-                    let reason = policy
-                        .record_monotonic_watch_secs(elapsed_secs, audio_only)
-                        .or_else(|| policy.blocked_reason(audio_only, false));
+                    let channel_id =
+                        active_ch.or_else(|| self.0.youtube.playback_state().channel_id);
+                    let reason = if elapsed_secs > 0 {
+                        policy
+                            .record_monotonic_watch_secs(elapsed_secs, audio_only)
+                            .or_else(|| policy.blocked_reason(audio_only, false))
+                    } else {
+                        policy.blocked_reason(audio_only, false)
+                    }
+                    .or_else(|| {
+                        (policy.is_kids_mode_active()
+                            && !policy.is_channel_allowed(channel_id.as_deref()))
+                        .then(|| "channel_not_allowlisted".to_string())
+                    });
                     if let Some(reason) = reason {
                         self.save_history_entry(periodic_history.or(cap_history));
                         let stopped = self.stop_if_revisions_and_current(revs, |revs_match, commit_stop| {
@@ -2758,6 +2816,38 @@ impl YouTubePlayer {
                         .seek_hold
                         .map_or(job.resume_pos_secs, |(target, _)| target);
                     let effective_audio_only = st.audio_only;
+                    if st.child.is_some() && !effective_audio_only && st.child_cli_audio_only {
+                        let revs_match = this
+                            .0
+                            .youtube
+                            .run_if_revisions(
+                                Some(&job.video_id),
+                                job.expected_revs.0,
+                                job.expected_revs.1,
+                                || (),
+                            )
+                            .is_some();
+                        st.recovering = false;
+                        if !revs_match {
+                            return;
+                        }
+                        if let Some(stream) = st.audio_stream.take() {
+                            stream.abort();
+                        }
+                        this.schedule_reap_locked(&mut st);
+                        st.active_client = new_streams.client_name.clone();
+                        st.active_streams = Some(new_streams.clone());
+                        drop(st);
+                        this.spawn_audio_only_reload(
+                            job.generation,
+                            job.video_id,
+                            position,
+                            Some(new_streams),
+                            Some(job.expected_revs),
+                        );
+                        (this.0.ui_wake)();
+                        return;
+                    }
                     let mut cmd =
                         build_load_command_line(&new_streams, position, effective_audio_only);
                     if st.paused {
@@ -3642,6 +3732,7 @@ mod tests {
         let streams = ResolvedYouTubeStreams {
             video_url: Some("https://rr1.googlevideo.com/v?a=1&b=2".into()),
             audio_url: Some("https://rr1.googlevideo.com/a".into()),
+            opus_audio_url: None,
             muxed_url: None,
             duration_secs: Some(180),
             title: Some("Ducks".into()),
@@ -3666,6 +3757,7 @@ mod tests {
         let both = ResolvedYouTubeStreams {
             video_url: Some("https://rr1.googlevideo.com/v720".into()),
             audio_url: Some("https://rr1.googlevideo.com/a140".into()),
+            opus_audio_url: None,
             muxed_url: Some("https://rr1.googlevideo.com/muxed18".into()),
             duration_secs: Some(180),
             title: Some("Ducks".into()),
@@ -3692,6 +3784,7 @@ mod tests {
         let muxed_only = ResolvedYouTubeStreams {
             video_url: None,
             audio_url: None,
+            opus_audio_url: None,
             muxed_url: Some("https://rr1.googlevideo.com/muxed18".into()),
             duration_secs: Some(180),
             title: Some("Ducks".into()),
@@ -4622,6 +4715,7 @@ mod tests {
         let dummy_streams = ResolvedYouTubeStreams {
             video_url: Some("https://192.0.2.50/v.mp4".into()),
             audio_url: Some("https://192.0.2.50/a.m4a".into()),
+            opus_audio_url: None,
             muxed_url: None,
             duration_secs: Some(180),
             title: Some("Lullaby".into()),
@@ -5925,6 +6019,7 @@ mod tests {
         let streams = ResolvedYouTubeStreams {
             video_url: Some("https://rr1.googlevideo.com/v720".into()),
             audio_url: Some("https://rr1.googlevideo.com/a140".into()),
+            opus_audio_url: None,
             muxed_url: None,
             duration_secs: Some(185),
             title: Some("Ducks".into()),
@@ -6644,6 +6739,7 @@ mod tests {
         let streams = ResolvedYouTubeStreams {
             video_url: Some("https://rr1.googlevideo.com/v720".into()),
             audio_url: Some("https://rr1.googlevideo.com/a140".into()),
+            opus_audio_url: None,
             muxed_url: Some("https://rr1.googlevideo.com/muxed18".into()),
             duration_secs: Some(185),
             title: Some("Ducks".into()),

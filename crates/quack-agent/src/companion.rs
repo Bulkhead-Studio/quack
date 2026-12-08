@@ -3523,7 +3523,7 @@ async fn handle_link_media_transfer(
                 json!({ "ok": false, "error": format!("youtube transfer blocked by Kids Mode ({reason})") }),
             );
         }
-        let mut play_args = json!({});
+        let mut play_args = json!({ "audio_only": payload.audio_only });
         if let Some(vid) = video_id {
             play_args["video_id"] = json!(vid);
         }
@@ -3543,16 +3543,6 @@ async fn handle_link_media_transfer(
                         CallerPrincipal::TouchUi,
                         "youtube.control",
                         json!({ "action": "seek", "position_secs": seek_secs as i64 }),
-                    )
-                    .await;
-            }
-            if payload.audio_only {
-                let _ = state
-                    .runtime
-                    .invoke(
-                        CallerPrincipal::TouchUi,
-                        "youtube.control",
-                        json!({ "action": "audio_only", "enabled": true }),
                     )
                     .await;
             }
@@ -3581,7 +3571,7 @@ async fn handle_link_media_transfer(
     if clean_query.is_empty() {
         return HttpResponse::json("400 Bad Request", json!({ "error": "missing query" }));
     }
-    if let Some(reason) = state.runtime.ctx.youtube_policy.blocked_reason(false, true) {
+    if let Some(reason) = state.runtime.ctx.youtube_policy.blocked_reason(true, true) {
         tracing::info!(
             event = "link_media_transfer_blocked",
             media_kind = "music",
@@ -3637,6 +3627,8 @@ async fn handle_youtube_policy_post(
     let allowlist_updated = update.household_allowlist.is_some();
     match state.runtime.ctx.youtube_policy.apply_owner_update(update) {
         Ok(snap) => {
+            let _ = state.runtime.ctx.youtube.enforce_active_policy();
+            let _ = state.runtime.ctx.music.enforce_active_policy();
             state.mark_ui_dirty();
             if allowlist_updated {
                 let sync_payload = crate::family_link::YouTubePolicySyncPayload {
@@ -3688,6 +3680,8 @@ fn handle_link_youtube_policy(
     {
         Ok(applied) => {
             if applied {
+                let _ = state.runtime.ctx.youtube.enforce_active_policy();
+                let _ = state.runtime.ctx.music.enforce_active_policy();
                 state.mark_ui_dirty();
             }
             let snap = state.runtime.ctx.youtube_policy.snapshot();
@@ -3744,7 +3738,7 @@ async fn handle_music_pinned_add(state: &Arc<CompanionState>, req: &ParsedReques
     if vid.is_empty() {
         return HttpResponse::json("400 Bad Request", json!({ "error": "missing video_id" }));
     }
-    let streams = match state.runtime.ctx.youtube.resolve_media_streams(vid).await {
+    let resolved = match state.runtime.ctx.youtube.resolve_pinned_opus_stream(vid).await {
         Ok(s) => s,
         Err(err) => {
             return HttpResponse::json(
@@ -3753,24 +3747,14 @@ async fn handle_music_pinned_add(state: &Arc<CompanionState>, req: &ParsedReques
             );
         }
     };
-    let Some(audio_url) = streams
-        .audio_url
-        .as_deref()
-        .or(streams.muxed_url.as_deref())
-        .filter(|u| !u.trim().is_empty())
-    else {
-        return HttpResponse::json(
-            "422 Unprocessable Entity",
-            json!({ "error": "no playable audio stream available" }),
-        );
-    };
+    let audio_url = resolved.audio_url;
     let title = body
         .title
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .or(streams.title)
+        .or(resolved.title)
         .unwrap_or_else(|| vid.to_string());
     let artist = body
         .artist
@@ -3783,7 +3767,8 @@ async fn handle_music_pinned_add(state: &Arc<CompanionState>, req: &ParsedReques
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string);
+        .map(str::to_string)
+        .or(resolved.channel_id);
     let strict_policy = crate::security::SsrfPolicy {
         scheme: crate::security::HttpSchemePolicy::HttpsOnly,
         allow_loopback: false,
@@ -3803,8 +3788,8 @@ async fn handle_music_pinned_add(state: &Arc<CompanionState>, req: &ParsedReques
             &title,
             &artist,
             channel_id,
-            audio_url,
-            streams.user_agent.as_deref(),
+            &audio_url,
+            resolved.user_agent.as_deref(),
             strict_policy,
         )
         .await

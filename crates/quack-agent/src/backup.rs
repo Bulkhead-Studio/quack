@@ -1391,6 +1391,16 @@ pub fn restore_encrypted_backup_with_options(
                     preserved_device_local_files += 1;
                     continue;
                 }
+                if state_rel == crate::youtube_policy::YOUTUBE_POLICY_FILE {
+                    let existing = read_existing_regular_file(&dst)?;
+                    let merged =
+                        merge_youtube_policy_preserving_device_local(existing.as_deref(), &bytes)?;
+                    write_file_atomic_durable(&dst, &merged, mode)
+                        .map_err(|e| format!("restore {state_rel}: {e}"))?;
+                    restored_files += 1;
+                    preserved_device_local_files += 1;
+                    continue;
+                }
                 if crate::family_link::classify_state_file(state_rel)
                     == crate::family_link::SyncScope::DeviceLocal
                 {
@@ -1491,6 +1501,36 @@ fn merge_settings_json_preserving_device_local(
     }
 
     Err("archived settings.json is not a JSON object".into())
+}
+
+fn merge_youtube_policy_preserving_device_local(
+    existing_bytes: Option<&[u8]>,
+    archived_bytes: &[u8],
+) -> Result<Vec<u8>, String> {
+    let archived: serde_json::Value = serde_json::from_slice(archived_bytes)
+        .map_err(|e| format!("parse archived youtube-policy.json: {e}"))?;
+    let Some(archived_obj) = archived.as_object() else {
+        return Err("archived youtube-policy.json is not a JSON object".into());
+    };
+    let mut merged = existing_bytes
+        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(raw).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_else(|| {
+            let mut obj = serde_json::Map::new();
+            if let Ok(default_room) =
+                serde_json::to_value(crate::youtube_policy::RoomYouTubePolicy::default())
+            {
+                obj.insert("room".into(), default_room);
+            }
+            obj
+        });
+    for shared_key in ["household_allowlist", "revision"] {
+        if let Some(val) = archived_obj.get(shared_key) {
+            merged.insert(shared_key.into(), val.clone());
+        }
+    }
+    serde_json::to_vec_pretty(&serde_json::Value::Object(merged))
+        .map_err(|e| format!("serialize merged youtube-policy.json: {e}"))
 }
 
 fn merge_settings_toml_preserving_device_local(
@@ -2449,5 +2489,79 @@ mod tests {
             );
             assert!(!dst.path().join(forbidden).exists());
         }
+    }
+
+    #[test]
+    fn new_room_unit_restore_merges_youtube_allowlist_preserving_device_local_room() {
+        let src = tempdir().unwrap();
+        let key = ensure_recovery_key(src.path()).unwrap();
+
+        let archived_policy = serde_json::json!({
+            "revision": {"timestamp_ms": 5000, "unit_id": "unit-kitchen"},
+            "household_allowlist": [
+                {"channel_id": "UCSharedKidsCh0000000001", "name": "Shared Kids"}
+            ],
+            "room": {
+                "calm_browse": true,
+                "kids_mode_enabled": true,
+                "daily_limit_mins": 30,
+                "bedtime_start_hour": 19,
+                "bedtime_end_hour": 7
+            },
+            "used_secs_today": 1200,
+            "usage_date_ymd": 20261208
+        });
+        fs::write(
+            src.path().join("youtube-policy.json"),
+            serde_json::to_vec(&archived_policy).unwrap(),
+        )
+        .unwrap();
+        let exported = export_encrypted_backup(src.path(), &BackupOptions::default()).unwrap();
+
+        let dst = tempdir().unwrap();
+        let local_policy = serde_json::json!({
+            "revision": {"timestamp_ms": 1000, "unit_id": "unit-bedroom"},
+            "household_allowlist": [],
+            "room": {
+                "calm_browse": false,
+                "kids_mode_enabled": false,
+                "daily_limit_mins": 45,
+                "bedtime_start_hour": 21,
+                "bedtime_end_hour": 8
+            },
+            "used_secs_today": 250,
+            "usage_date_ymd": 20261208
+        });
+        fs::write(
+            dst.path().join("youtube-policy.json"),
+            serde_json::to_vec(&local_policy).unwrap(),
+        )
+        .unwrap();
+
+        restore_encrypted_backup_with_options(
+            dst.path(),
+            &exported.bytes,
+            &key,
+            None,
+            &RestoreOptions {
+                mode: RestoreMode::NewRoomUnit,
+                preserve_device_local: true,
+            },
+        )
+        .unwrap();
+
+        let merged: serde_json::Value =
+            serde_json::from_slice(&fs::read(dst.path().join("youtube-policy.json")).unwrap())
+                .unwrap();
+        assert_eq!(merged["household_allowlist"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            merged["household_allowlist"][0]["channel_id"],
+            "UCSharedKidsCh0000000001"
+        );
+        assert_eq!(merged["revision"]["timestamp_ms"], 5000);
+        // Device-Local room settings and daily usage remain untouched.
+        assert_eq!(merged["room"]["kids_mode_enabled"], false);
+        assert_eq!(merged["room"]["daily_limit_mins"], 45);
+        assert_eq!(merged["used_secs_today"], 250);
     }
 }

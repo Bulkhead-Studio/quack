@@ -171,26 +171,36 @@ set -euo pipefail
 export QUACK_UI_QA_DIR="\${QUACK_UI_QA_DIR:-/target/quack-ui-qa}"
 export QUACK_PORTRAIT_QA_DIR="\${QUACK_PORTRAIT_QA_DIR:-/target/quack-ui-qa}"
 if [[ -w /target ]]; then
-    _stamp=/target/.quack-last-work-stamp
+    _stamp=/target/.quack-last-work-stamp-v3
     _root_file=/target/.quack-last-work-root
     _prev_root=\$(cat "\$_root_file" 2>/dev/null || true)
     _stale=0
     if [[ "\$_prev_root" != "\${QUACK_WORK_ROOT:-}" || ! -f "\$_stamp" ]]; then
         _stale=1
-    elif find /target/debug/.fingerprint /target/release/.fingerprint /target/release-canary/.fingerprint \
-        -maxdepth 2 \\( -path '*/.fingerprint/wakeword-*' -o -path '*/.fingerprint/quack-ui-*' \
-        -o -path '*/.fingerprint/quack-agent-*' -o -path '*/.fingerprint/quack-*' \
-        -o -path '*/.fingerprint/audio-*' \\) -newer "\$_stamp" 2>/dev/null | grep -q .; then
+    elif { find /target -maxdepth 4 \\( -path '/target/*/build/wakeword/*' \
+        -o -path '/target/*/build/quack-ui/*' \
+        -o -path '/target/*/build/quack-agent/*' \
+        -o -path '/target/*/build/quack/*' \
+        -o -path '/target/*/build/audio/*' \
+        -o -path '/target/*/.fingerprint/wakeword-*' \
+        -o -path '/target/*/.fingerprint/quack-ui-*' \
+        -o -path '/target/*/.fingerprint/quack-agent-*' \
+        -o -path '/target/*/.fingerprint/quack-*' \
+        -o -path '/target/*/.fingerprint/audio-*' \\) -newer "\$_stamp" 2>/dev/null || true; } | grep -q .; then
         _stale=1
     fi
     if [[ "\$_stale" == 1 ]]; then
         for _prof in debug release release-canary; do
             for _pkg in audio character locale quack quack-agent quack-boot-splash quack-fw-loader quack-init quack-ui wakeword webview-proto; do
-                rm -rf "/target/\${_prof}/build/\${_pkg}-"* "/target/\${_prof}/.fingerprint/\${_pkg}-"*
+                _pkg_u="\${_pkg//-/_}"
+                rm -rf "/target/\${_prof}/build/\${_pkg}" \
+                       "/target/\${_prof}/build/\${_pkg}-"* \
+                       "/target/\${_prof}/.fingerprint/\${_pkg}-"* \
+                       "/target/\${_prof}/deps/lib\${_pkg_u}-"*
             done
         done
     fi
-    trap 'printf "%s\n" "\${QUACK_WORK_ROOT:-}" > /target/.quack-last-work-root 2>/dev/null || true; touch /target/.quack-last-work-stamp 2>/dev/null || true' EXIT
+    trap 'printf "%s\n" "\${QUACK_WORK_ROOT:-}" > /target/.quack-last-work-root 2>/dev/null || true; touch /target/.quack-last-work-stamp-v3 2>/dev/null || true' EXIT
 fi
 if [[ "\${QUACK_NO_SCCACHE:-0}" != 1 ]] && command -v sccache >/dev/null; then
     export RUSTC_WRAPPER=sccache

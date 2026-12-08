@@ -233,6 +233,10 @@ impl QuackApplianceController {
                 paused: false,
             });
         }
+        // Enforce Kids Mode / bedtime / daily-cap mid-stream across active Music & YouTube.
+        let _ = ctx.music.tick_active_policy_budget_now();
+        let _ = ctx.youtube.enforce_active_policy();
+
         // The Clock card below reads the current playback title.
         let yt = ctx.youtube.playback_state();
         let yt_playing = matches!(yt.status, YouTubeStatus::Playing | YouTubeStatus::Paused);

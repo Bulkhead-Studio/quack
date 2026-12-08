@@ -3106,6 +3106,7 @@ pub struct MusicService {
     /// Most recently started track and whether it played via `native_audio` (preserved across EOF
     /// so post-EOF Seek/Previous/Play can re-launch it).
     last_played_track: Mutex<Option<(MusicTrack, bool)>>,
+    last_policy_tick: Mutex<Option<(u64, Instant, u64)>>,
     autoplay_radio: AtomicBool,
     created_at: Instant,
     local_play_started_ms: AtomicU64,
@@ -3218,6 +3219,7 @@ impl MusicService {
             youtube_audio_resolver: std::sync::RwLock::new(None),
             radio_seed_epoch: Arc::new(AtomicU64::new(0)),
             last_played_track: Mutex::new(None),
+            last_policy_tick: Mutex::new(None),
             autoplay_radio: AtomicBool::new(true),
             created_at: Instant::now(),
             local_play_started_ms: AtomicU64::new(0),
@@ -3293,6 +3295,7 @@ impl MusicService {
             youtube_audio_resolver: std::sync::RwLock::new(None),
             radio_seed_epoch: Arc::new(AtomicU64::new(0)),
             last_played_track: Mutex::new(None),
+            last_policy_tick: Mutex::new(None),
             autoplay_radio: AtomicBool::new(true),
             created_at: Instant::now(),
             local_play_started_ms: AtomicU64::new(0),
@@ -3351,6 +3354,152 @@ impl MusicService {
         }
         self.policy_store()
             .is_none_or(|p| p.is_channel_allowed(track.channel_id.as_deref()))
+    }
+
+    fn check_active_local_track_policy(
+        &self,
+        provider_kind: Option<MusicProviderKind>,
+        active_track: Option<&MusicTrack>,
+    ) -> Result<(), MusicError> {
+        let kind = provider_kind
+            .or_else(|| active_track.map(|t| t.provider_kind))
+            .unwrap_or(MusicProviderKind::YouTubeMusic);
+        self.check_music_policy_blocked(kind)?;
+        if is_youtube_provider(kind)
+            && let Some(policy) = self.policy_store()
+            && policy.is_kids_mode_active()
+            && !active_track.is_some_and(|t| self.is_track_allowed_by_policy(t))
+        {
+            return Err(MusicError::Unavailable(
+                "Playback blocked by Kids Mode: channel is not allowlisted".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Re-evaluate active local music playback against current Kids Mode / bedtime / allowlist
+    /// policy (e.g. immediately when Owner enables Kids Mode or revokes a channel).
+    /// Stops active local playback and returns `true` when stopped.
+    pub fn enforce_active_policy(&self) -> bool {
+        let active_track = self
+            .last_played_track
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(t, _)| t.clone());
+        let (local_active, provider_kind) = {
+            let state = self.now_playing.lock().unwrap();
+            (state.playing || state.paused, state.provider_kind)
+        };
+        if !local_active {
+            return false;
+        }
+        if self
+            .check_active_local_track_policy(provider_kind, active_track.as_ref())
+            .is_err()
+        {
+            let stopped = self.stop_local();
+            if stopped {
+                tracing::info!(
+                    event = "music_policy_enforced_stop",
+                    "stopped local music playback after policy update"
+                );
+            }
+            return stopped;
+        }
+        false
+    }
+
+    /// Account monotonic watch time and enforce bedtime/daily-cap/allowlist for active local music.
+    /// Stops playback and returns `Some(reason)` if now blocked.
+    pub fn tick_active_policy_budget(&self, elapsed_secs: u64) -> Option<String> {
+        let policy = self.policy_store()?;
+        if !policy.is_kids_mode_active() {
+            return None;
+        }
+        let active_track = self
+            .last_played_track
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(t, _)| t.clone());
+        let (local_playing, local_paused, provider_kind) = {
+            let state = self.now_playing.lock().unwrap();
+            (state.playing, state.paused, state.provider_kind)
+        };
+        if !local_playing && !local_paused {
+            return None;
+        }
+        let kind = provider_kind
+            .or_else(|| active_track.as_ref().map(|t| t.provider_kind))
+            .unwrap_or(MusicProviderKind::YouTubeMusic);
+        let (is_audio_only, is_music) = if kind == MusicProviderKind::YouTube {
+            (false, false)
+        } else {
+            (true, true)
+        };
+        let reason = if local_playing && elapsed_secs > 0 {
+            policy
+                .record_monotonic_watch_secs(elapsed_secs, is_audio_only)
+                .or_else(|| policy.blocked_reason(is_audio_only, is_music))
+        } else {
+            policy.blocked_reason(is_audio_only, is_music)
+        }
+        .or_else(|| {
+            (is_youtube_provider(kind)
+                && !active_track
+                    .as_ref()
+                    .is_some_and(|t| self.is_track_allowed_by_policy(t)))
+            .then(|| "channel_not_allowlisted".to_string())
+        });
+        if let Some(ref r) = reason {
+            let _ = self.stop_local();
+            tracing::info!(
+                event = "music_policy_enforced_stop",
+                reason = r.as_str(),
+                "stopped local music playback due to kids policy"
+            );
+        }
+        reason
+    }
+
+    /// Periodic bridge tick that accumulates monotonic watch seconds for active local music
+    /// (preserving sub-second remainder, capped at 10 s/tick) and enforces Kids Mode mid-stream.
+    pub fn tick_active_policy_budget_now(&self) -> Option<String> {
+        let (local_playing, local_paused, local_epoch) = {
+            let state = self.now_playing.lock().unwrap();
+            (
+                state.playing,
+                state.paused,
+                self.local_playback_epoch.load(Ordering::Acquire),
+            )
+        };
+        if !local_playing && !local_paused {
+            *self.last_policy_tick.lock().unwrap() = None;
+            return None;
+        }
+        let elapsed_secs = if local_playing {
+            let now = Instant::now();
+            let mut slot = self.last_policy_tick.lock().unwrap();
+            match *slot {
+                Some((ep, prev, rem_ms)) if ep == local_epoch => {
+                    let delta_ms = (now.saturating_duration_since(prev).as_millis() as u64)
+                        .min(10_000)
+                        .saturating_add(rem_ms);
+                    let secs = delta_ms / 1_000;
+                    *slot = Some((ep, now, delta_ms % 1_000));
+                    secs
+                }
+                _ => {
+                    *slot = Some((local_epoch, now, 0));
+                    0
+                }
+            }
+        } else {
+            *self.last_policy_tick.lock().unwrap() = None;
+            0
+        };
+        self.tick_active_policy_budget(elapsed_secs)
     }
 
     fn resolve_pinned_ogg_for_track(&self, track: &MusicTrack) -> Option<PathBuf> {
@@ -6304,6 +6453,15 @@ impl MusicService {
             action,
             MusicTransportAction::Pause | MusicTransportAction::Stop | MusicTransportAction::Play
         ) || (action == MusicTransportAction::Toggle);
+        let active_track_for_policy = if instant_local && targets_local_session {
+            self.last_played_track
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(t, _)| t.clone())
+        } else {
+            None
+        };
         let updated_local = if instant_local && targets_local_session {
             let mut state = self.now_playing.lock().unwrap();
             let same_session = (state.playing || state.paused)
@@ -6327,6 +6485,18 @@ impl MusicService {
                     drop(hook_guard);
                 }
                 return Ok(self.now_playing());
+            }
+            let resumes_local = action == MusicTransportAction::Play
+                || (action == MusicTransportAction::Toggle && state.paused);
+            if resumes_local
+                && let Err(err) = self.check_active_local_track_policy(
+                    state.provider_kind,
+                    active_track_for_policy.as_ref(),
+                )
+            {
+                drop(state);
+                let _ = self.stop_local();
+                return Err(err);
             }
             let is_native_owner = observed_session_epoch != 0
                 && self.native_session_epoch.load(Ordering::Acquire) == observed_session_epoch;
@@ -11677,5 +11847,54 @@ mod tests {
             .map(|t| t.track_id)
             .collect();
         assert_eq!(queued, vec!["qkAllowed02".to_string()]);
+
+        // 4. Pause active track, then revoke its channel in Kids Mode -> Play/Toggle must refuse
+        //    resuming and stop playback instead of leaking disallowed audio.
+        let paused = svc
+            .control(MusicTransportAction::Pause, None)
+            .await
+            .expect("pause must succeed");
+        assert!(paused.paused);
+        policy
+            .apply_owner_update(YouTubePolicyUpdate {
+                household_allowlist: Some(vec![]),
+                ..Default::default()
+            })
+            .unwrap();
+        let resume_err = svc.control(MusicTransportAction::Play, None).await;
+        assert!(
+            resume_err.is_err(),
+            "Play must refuse resuming paused track once its channel is revoked in Kids Mode"
+        );
+        assert!(!svc.now_playing().playing && !svc.now_playing().paused);
+
+        // 5. Re-allow channel, enable count_audio_only_towards_limit with 1 min cap, start playback,
+        //    and verify tick_active_policy_budget accounts watch time and stops at daily_limit.
+        policy
+            .apply_owner_update(YouTubePolicyUpdate {
+                household_allowlist: Some(vec![AllowedYouTubeChannel {
+                    channel_id: "UCQuackFixture0000000001".into(),
+                    name: "Quack Lounge".into(),
+                }]),
+                room: Some(RoomYouTubePolicy {
+                    kids_mode_enabled: true,
+                    daily_limit_mins: 1,
+                    count_audio_only_towards_limit: true,
+                    ..Default::default()
+                }),
+                reset_used_today: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        svc.play("Cozy Kitchen Jazz", Some("youtube_music"), None)
+            .await
+            .unwrap();
+        assert_eq!(svc.tick_active_policy_budget(30), None);
+        assert_eq!(policy.snapshot().status.used_secs_today, 30);
+        assert_eq!(
+            svc.tick_active_policy_budget(30).as_deref(),
+            Some("daily_limit")
+        );
+        assert!(!svc.now_playing().playing && !svc.now_playing().paused);
     }
 }
