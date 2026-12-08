@@ -475,7 +475,7 @@ mod tests {
                 "stop_spatial",
                 &[
                     ("event", Value::from("stop_spatial")),
-                    ("id", Value::from("stop_alfred")),
+                    ("id", Value::from("basta")),
                     ("engine", Value::from("micro_wake_word")),
                     ("score", Value::from(0.93f64)),
                     ("threshold", Value::from(0.75f64)),
@@ -537,12 +537,9 @@ mod tests {
         ];
 
         assert_eq!(crate::wake_thread::redacted_wake_id("hey_quack"), "hey_quack");
-        assert_eq!(crate::wake_thread::redacted_wake_id("okay_alfred"), "okay_alfred");
-        assert_eq!(crate::wake_thread::redacted_wake_id("stop_alfred"), "stop_alfred");
         assert_eq!(crate::wake_thread::redacted_wake_id("snooze"), "snooze");
         assert_eq!(crate::wake_thread::redacted_wake_id("stop"), "stop");
         assert_eq!(crate::wake_thread::redacted_wake_id("basta"), "basta");
-        assert_eq!(crate::wake_thread::redacted_wake_id("alfred"), "alfred");
         assert_eq!(crate::wake_thread::redacted_wake_id("quack"), "quack");
         assert_eq!(crate::wake_thread::redacted_wake_id("hey_dana"), "custom_phrase");
         assert_eq!(

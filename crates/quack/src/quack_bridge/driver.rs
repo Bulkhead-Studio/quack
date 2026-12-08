@@ -920,33 +920,23 @@ impl Drop for QuackUiDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::MicMode;
-    use audio::{CaptureFrame, FRAME_SAMPLES, Level};
 
-    fn make_take(freq0: f32, freq1: f32, ms: usize) -> Vec<i16> {
-        let n = ms * 16;
-        (0..n)
-            .map(|i| {
-                let t = i as f32 / 16_000.0;
-                let env = (std::f32::consts::PI * (i as f32 / n as f32)).sin().powf(0.4);
-                let f = freq0 + (freq1 - freq0) * (i as f32 / n as f32);
-                (0.28 * env * (std::f32::consts::TAU * f * t).sin() * 32767.0) as i16
-            })
-            .collect()
-    }
-
-    fn send_pcm(tx: &std::sync::mpsc::Sender<CaptureFrame>, pcm: &[i16], idx: &mut u64) {
-        for chunk in pcm.chunks(FRAME_SAMPLES) {
-            let mut padded = chunk.to_vec();
-            padded.resize(FRAME_SAMPLES, 0);
-            let level = Level::of(&padded);
-            tx.send(CaptureFrame {
-                samples: padded.into(),
-                index: *idx,
-                level,
-            })
-            .unwrap();
-            *idx += 1;
+    fn make_test_qwake(id: &str, phrase: &str) -> wakeword::WhisperPhraseProbe {
+        let mut weights = vec![0.0f32; 64];
+        weights[0] = 2.0;
+        weights[1] = 1.5;
+        wakeword::WhisperPhraseProbe {
+            id: id.into(),
+            phrase: phrase.into(),
+            language_hint: Some("en".into()),
+            dims: 64,
+            n_bins: 4,
+            win_mel_frames: 100,
+            threshold: 1.15,
+            media_delta: 0.10,
+            sens_delta: 0.25,
+            bias: -0.50,
+            weights,
         }
     }
 
@@ -958,33 +948,39 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         let wake_dir = dir.join("wakewords");
-        std::fs::create_dir_all(&wake_dir).unwrap();
+        let pack_dir = wake_dir.join("whisper-wake");
+        let presets_dir = pack_dir.join("presets");
+        std::fs::create_dir_all(&presets_dir).unwrap();
 
-        // Seed two custom enrolled wake words so hey_quack is active on boot.
-        let t1 = make_take(280.0, 900.0, 820);
-        let t2 = make_take(284.0, 908.0, 825);
-        let t3 = make_take(278.0, 896.0, 815);
-        let t4 = make_take(282.0, 904.0, 820);
-        let (rpw, _, _, _) =
-            wakeword::build_calibrated_cluster("hey_quack", &[&t1, &t2, &t3, &t4]).unwrap();
-        wakeword::save_enrolled_wakeword(
-            &wake_dir,
-            "hey_quack",
-            "Hey Quack",
-            Some("en".into()),
-            &rpw,
-            false,
-            1_700_000_000,
+        // Seed a minimal WhisperWake pack so discovery activates WhisperWake without ORT inference.
+        let encoder_path = pack_dir.join("tiny-encoder.int8.onnx");
+        std::fs::write(&encoder_path, b"test-onnx").unwrap();
+        let neg_rows: Vec<Vec<f32>> = (10..30)
+            .map(|k| {
+                let mut v = vec![0.0f32; 64];
+                v[k] = 1.0;
+                v
+            })
+            .collect();
+        let neg_bank = wakeword::NegativeEmbeddingBank::from_embeddings(&neg_rows).unwrap();
+        std::fs::write(pack_dir.join("neg_bank.qnb1"), neg_bank.to_bytes()).unwrap();
+        wakeword::write_qwake(
+            &presets_dir.join("hey_quack.qwake"),
+            &make_test_qwake("hey_quack", "Hey Quack"),
         )
         .unwrap();
-        wakeword::save_enrolled_wakeword(
+
+        // Seed two user-enrolled WhisperWake .qwake probes so hey_quack is active on boot.
+        wakeword::save_enrolled_qwake(
             &wake_dir,
-            "hello_quack",
-            "Hello Quack",
-            Some("en".into()),
-            &rpw,
-            false,
-            1_700_000_001,
+            &make_test_qwake("hey_quack", "Hey Quack"),
+            &encoder_path,
+        )
+        .unwrap();
+        wakeword::save_enrolled_qwake(
+            &wake_dir,
+            &make_test_qwake("hello_quack", "Hello Quack"),
+            &encoder_path,
         )
         .unwrap();
 
@@ -1011,131 +1007,7 @@ mod tests {
                 assert!(!apply_engine);
                 assert_eq!(slots.len(), 1);
                 assert_eq!(slots[0].meta.id, "hey_quack");
-                assert_eq!(slots[0].meta.voice_clusters, 1);
-            }
-            _ => panic!("unexpected CoreEvent"),
-        }
-
-        // Attach live enrollment and append a 2nd voice (+ Voice) to the ALREADY-ACTIVE `hey_quack`.
-        let mic = Arc::new(MicControl::default());
-        mic.set(MicMode::Wake);
-        let (frame_tx, frame_rx) = std::sync::mpsc::channel();
-        controller.attach_wake_enrollment(Arc::clone(&mic), frame_rx);
-        let enroll = controller.wake_enroll_controller().unwrap();
-        let existing_meta = controller
-            .available_wake_models()
-            .into_iter()
-            .find(|m| m.id == "hey_quack")
-            .unwrap()
-            .to_wake_meta();
-        enroll.open_add_voice(vec!["en".into()], existing_meta);
-
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while enroll.snapshot().phase != "calibrating" {
-            assert!(Instant::now() < deadline, "timed out waiting for calibrating");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let mut idx = 0u64;
-        send_pcm(&frame_tx, &vec![4i16; 9_600], &mut idx);
-        while enroll.snapshot().phase != "waiting" {
-            assert!(Instant::now() < deadline, "timed out waiting for waiting");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let gap = vec![4i16; 9_600];
-        for k in 0..4 {
-            let take = make_take(280.0 + k as f32 * 4.0, 900.0 + k as f32 * 6.0, 820);
-            send_pcm(&frame_tx, &take, &mut idx);
-            send_pcm(&frame_tx, &gap, &mut idx);
-            if k < 3 {
-                while enroll.snapshot().takes_done != (k + 1) as i32 {
-                    assert!(Instant::now() < deadline, "timed out waiting for take {}", k + 1);
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-            }
-        }
-        while enroll.snapshot().phase != "testing" {
-            assert!(Instant::now() < deadline, "timed out waiting for testing");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        enroll.save();
-        while enroll.snapshot().phase != "idle" {
-            assert!(Instant::now() < deadline, "timed out waiting for idle");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        controller.flush_touch_queue();
-
-        // Active ID (`hey_quack`) and sensitivity (`normal`) are UNCHANGED, yet QuackUiDriver MUST
-        // emit CoreEvent::QuackWakeSlots with apply_engine = true and voice_clusters == 2!
-        let gen_after_add_voice = controller.wake_reload_generation();
-        assert!(gen_after_add_voice >= 1);
-        driver.sync_wake_slots(|_| {});
-        match core_rx
-            .try_recv()
-            .expect("same-ID + Voice save MUST trigger hot-reload CoreEvent::QuackWakeSlots")
-        {
-            CoreEvent::QuackWakeSlots {
-                slots,
-                apply_engine,
-                ..
-            } => {
-                assert!(apply_engine, "same-ID + Voice must set apply_engine=true");
-                assert_eq!(slots.len(), 1);
-                assert_eq!(slots[0].meta.id, "hey_quack");
-                assert_eq!(slots[0].meta.voice_clusters, 2);
-                assert_eq!(slots[0].meta.cluster_paths.len(), 2);
-            }
-            _ => panic!("unexpected CoreEvent"),
-        }
-
-        // Fresh same-ID re-enrollment of the already-active `hey_quack` (overwriting clusters
-        // from 2 -> 1) MUST also bump generation and emit apply_engine = true.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        enroll.open(vec!["en".into()], Some("Hey Quack".into()), Some("en".into()));
-        while enroll.snapshot().phase != "calibrating" {
-            assert!(Instant::now() < deadline, "timed out waiting for re-enroll calibrating");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        send_pcm(&frame_tx, &vec![4i16; 9_600], &mut idx);
-        while enroll.snapshot().phase != "waiting" {
-            assert!(Instant::now() < deadline, "timed out waiting for re-enroll waiting");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        for k in 0..4 {
-            let take = make_take(282.0 + k as f32 * 4.0, 902.0 + k as f32 * 6.0, 820);
-            send_pcm(&frame_tx, &take, &mut idx);
-            send_pcm(&frame_tx, &gap, &mut idx);
-            if k < 3 {
-                while enroll.snapshot().takes_done != (k + 1) as i32 {
-                    assert!(Instant::now() < deadline, "timed out waiting for re-enroll take {}", k + 1);
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-            }
-        }
-        while enroll.snapshot().phase != "testing" {
-            assert!(Instant::now() < deadline, "timed out waiting for re-enroll testing");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        enroll.save();
-        while enroll.snapshot().phase != "idle" {
-            assert!(Instant::now() < deadline, "timed out waiting for re-enroll idle");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        controller.flush_touch_queue();
-        assert!(controller.wake_reload_generation() > gen_after_add_voice);
-        driver.sync_wake_slots(|_| {});
-        match core_rx
-            .try_recv()
-            .expect("same-ID fresh re-enroll MUST trigger hot-reload CoreEvent::QuackWakeSlots")
-        {
-            CoreEvent::QuackWakeSlots {
-                slots,
-                apply_engine,
-                ..
-            } => {
-                assert!(apply_engine, "same-ID re-enroll must set apply_engine=true");
-                assert_eq!(slots.len(), 1);
-                assert_eq!(slots[0].meta.id, "hey_quack");
-                assert_eq!(slots[0].meta.voice_clusters, 1);
+                assert_eq!(slots[0].meta.engine, wakeword::WakeEngineKind::WhisperWake);
             }
             _ => panic!("unexpected CoreEvent"),
         }
@@ -1160,7 +1032,13 @@ mod tests {
             _ => panic!("unexpected CoreEvent"),
         }
 
-        // Explicit refresh_wake_models() also bumps generation and hot-reloads the engine.
+        // Same-ID .qwake overwrite + refresh_wake_models() bumps generation and hot-reloads engine.
+        wakeword::save_enrolled_qwake(
+            &wake_dir,
+            &make_test_qwake("hey_quack", "Hey Quack"),
+            &encoder_path,
+        )
+        .unwrap();
         controller.refresh_wake_models();
         driver.sync_wake_slots(|_| {});
         match core_rx
@@ -1177,7 +1055,7 @@ mod tests {
         let del_res = controller.invoke_sync(
             CallerPrincipal::TouchUi,
             "wake.delete",
-            json!({ "id": "hey_quack" }),
+            json!({ "id": "hello_quack" }),
         );
         assert!(del_res.ok, "{}", del_res.output);
         driver.sync_wake_slots(|_| {});
@@ -1191,7 +1069,7 @@ mod tests {
                 ..
             } => {
                 assert!(apply_engine, "wake.delete must set apply_engine=true");
-                assert_eq!(slots[0].meta.id, "hello_quack");
+                assert_eq!(slots[0].meta.id, "hey_quack");
             }
             _ => panic!("unexpected CoreEvent"),
         }

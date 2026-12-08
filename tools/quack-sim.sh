@@ -363,7 +363,7 @@ dir = "/tmp/sim-chars/alfred"
 language = "en"
 
 [wake_word]
-model = "/work/wakewords/hey_quack.json"
+model = "off"
 stop_model = "off"
 
 [audio]
@@ -761,10 +761,6 @@ def compute_assets_sha256(root: Path) -> str:
     for p in sorted((root / "locales").glob("*.toml")):
         if p.is_file():
             entries.append((p.relative_to(root).as_posix(), p))
-    for name in ("hey_quack.json", "hey_quack.tflite", "LICENSE-hey-quack"):
-        p = root / "wakewords" / name
-        if p.is_file():
-            entries.append((f"wakewords/{name}", p))
     stop_src = root / "wakewords" / "en"
     for name in ("stop.json", "stop.tflite", "LICENSE-stop"):
         p = stop_src / name

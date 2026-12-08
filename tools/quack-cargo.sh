@@ -100,7 +100,7 @@ elif [[ -f "$WAKE_BENCH_CACHE/models/whisper-tiny/tiny-encoder.int8.onnx" ]]; th
     mkdir -p "$WAKE_PACK_DIR/presets"
     install -m 0644 "$WAKE_BENCH_CACHE/models/whisper-tiny/tiny-encoder.int8.onnx" \
         "$WAKE_PACK_DIR/tiny-encoder.int8.onnx"
-    if [[ "${QUACK_WAKE_PACK_AUTO_COMPILE:-1}" == "1" ]] \
+    if [[ "${QUACK_WAKE_PACK_AUTO_COMPILE:-0}" == "1" ]] \
         && [[ ! -s "$WAKE_PACK_DIR/presets/hey_quack.qwake" ]] \
         && [[ -f "$REPO_ROOT/packaging/wake-pack/compile_whisper_wake_pack.py" ]] \
         && [[ -f "$WAKE_BENCH_CACHE/data/librispeech_test_other.parquet" ]] \
@@ -109,7 +109,8 @@ elif [[ -f "$WAKE_BENCH_CACHE/models/whisper-tiny/tiny-encoder.int8.onnx" ]]; th
             python3 "$REPO_ROOT/packaging/wake-pack/compile_whisper_wake_pack.py" \
             --encoder "$WAKE_PACK_DIR/tiny-encoder.int8.onnx" \
             --out-dir "$WAKE_PACK_DIR" \
-            --bench-cache "$WAKE_BENCH_CACHE" >&2 || \
+            --bench-cache "$WAKE_BENCH_CACHE" \
+            --max-neg-hours "${QUACK_WAKE_PACK_MAX_NEG_HOURS:-3.0}" >&2 || \
             printf 'Warning: WhisperWake probe auto-compile failed; mounted staged tiny-encoder.int8.onnx only\n' >&2
     fi
     WAKE_PACK_RESOLVED="$WAKE_PACK_DIR"

@@ -1979,18 +1979,11 @@ impl QuackUiDriver {
                     room_rt60_ms,
                 );
                 let wake_mgr = if wake_word {
-                    let manifest_path = resolve_qa_wake_manifest(
+                    let meta = resolve_qa_wake_meta(
                         wake_model.as_deref(),
                         &state_dir,
                         &character_dir,
                     )?;
-                    let meta = wakeword::inspect_mww_manifest(&manifest_path, true)
-                        .ok_or_else(|| {
-                            format!(
-                                "invalid wake word manifest at {}",
-                                manifest_path.display()
-                            )
-                        })?;
                     let slot = wakeword::WakeSlotSpec {
                         meta,
                         detector_cfg: wake_detector_cfg,
@@ -2749,33 +2742,28 @@ fn read_qa_input_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(feature = "qa")]
-fn resolve_qa_wake_manifest(
+fn resolve_qa_wake_meta(
     explicit: Option<&str>,
     state_dir: &Path,
     character_dir: &Path,
-) -> Result<PathBuf, String> {
+) -> Result<wakeword::WakeModelMeta, String> {
     if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         let p = PathBuf::from(raw);
         validate_qa_input_file(&p)?;
-        return Ok(p);
+        if p.extension().and_then(|e| e.to_str()) == Some("qwake") {
+            let pack = wakeword::find_whisper_wake_pack(Some(state_dir), Some(character_dir))
+                .ok_or_else(|| "WhisperWake pack not found for explicit .qwake probe".to_string())?;
+            return wakeword::inspect_qwake_entry(&p, &pack.encoder_path, true)
+                .ok_or_else(|| format!("invalid WhisperWake probe at {}", p.display()));
+        }
+        return wakeword::inspect_mww_manifest(&p, true)
+            .ok_or_else(|| format!("invalid microWakeWord manifest at {}", p.display()));
     }
-    let mut candidates = vec![state_dir.join("wakewords/hey_quack.json")];
-    if let Some(opt_root) = character_dir.parent().and_then(|p| p.parent()) {
-        candidates.push(opt_root.join("wakewords/hey_quack.json"));
-    }
-    if let Some(repo_root) = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent())
-    {
-        candidates.push(repo_root.join("wakewords/hey_quack.json"));
-    }
-    candidates.push(PathBuf::from("/work/wakewords/hey_quack.json"));
-    candidates.push(PathBuf::from("/opt/quack/wakewords/hey_quack.json"));
-    candidates.push(PathBuf::from("/opt/home-companion/wakewords/hey_quack.json"));
-    candidates
-        .into_iter()
-        .find(|p| p.is_file())
-        .ok_or_else(|| "no hey_quack.json wake word manifest found".to_string())
+    let pack = wakeword::find_whisper_wake_pack(Some(state_dir), Some(character_dir))
+        .ok_or_else(|| "WhisperWake pack not found (set QUACK_WHISPER_WAKE_PACK)".to_string())?;
+    let probe_path = pack.presets_dir.join("hey_quack.qwake");
+    wakeword::inspect_qwake_entry(&probe_path, &pack.encoder_path, true)
+        .ok_or_else(|| format!("missing or invalid WhisperWake probe at {}", probe_path.display()))
 }
 
 #[cfg(any(test, feature = "qa"))]

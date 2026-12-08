@@ -141,9 +141,6 @@ cp tools/speaker/quack-speaker.c "$STAGE/source/"
 echo "== data, packaging, docs"
 cp -R locales "$STAGE/opt/locales"
 mkdir -p "$STAGE/opt/wakewords"
-for file in hey_quack.json hey_quack.tflite LICENSE-hey-quack; do
-    install -m 0644 "wakewords/$file" "$STAGE/opt/wakewords/$file"
-done
 if [ -n "${WHISPER_WAKE_PACK:-}" ]; then
     wake_stage=$STAGE/opt/wakewords/whisper-wake
     if [ ! -d "$WHISPER_WAKE_PACK" ] || [ -n "$(find "$WHISPER_WAKE_PACK" ! -type d ! -type f -print)" ]; then
@@ -169,7 +166,7 @@ mkdir -p "$STAGE/opt/stopwords"
 for file in stop.json stop.tflite LICENSE-stop; do
     install -m 0644 "wakewords/en/$file" "$STAGE/opt/stopwords/$file"
 done
-for file in basta.json basta.tflite stop_alfred.json stop_alfred.tflite README.md; do
+for file in basta.json basta.tflite README.md; do
     install -m 0644 "wakewords/stopwords/$file" "$STAGE/opt/stopwords/$file"
 done
 mkdir -p "$STAGE/opt/quickphrases"
@@ -223,10 +220,9 @@ cp tools/airplay/uxplay-1.73.7-home-companion.patch tools/airplay/uxplay-1.73.7-
     echo
     echo "quack itself is GPL-3.0-or-later (LICENSE)."
     echo "Bundled stop-word and quick-phrase model licences live alongside their models"
-    echo "(opt/stopwords/README.md: \"basta\" and \"stop_alfred\" were trained with"
+    echo "(opt/stopwords/README.md: \"basta\" was trained with"
     echo "synthetic voices that include Piper voices under non-commercial licences)."
     echo
-    echo "- opt/wakewords/hey_quack.tflite: Project Quack built-in multi-accent Hey Quack microWakeWord v2 model, CC0-1.0 (opt/wakewords/LICENSE-hey-quack)."
     if [ -n "${WHISPER_WAKE_PACK:-}" ]; then
         echo "- opt/wakewords/whisper-wake: MIT-licensed OpenAI Whisper tiny encoder, exported by sherpa-onnx."
         echo "  See opt/wakewords/whisper-wake/SOURCES and opt/wakewords/whisper-wake/licenses/ATTRIBUTION.txt."
