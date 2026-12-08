@@ -139,7 +139,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
                 .with_parameters(json!({
                     "type": "object",
                     "properties": {
-                        "action": { "type": "string", "enum": ["play", "search", "pause", "resume", "next", "previous", "seek", "close", "audio_only", "captions", "find_moment"] },
+                        "action": { "type": "string", "enum": ["play", "search", "pause", "resume", "next", "previous", "seek", "close", "audio_only", "captions", "find_moment", "continue", "transfer"] },
                         "query": { "type": "string" },
                         "position_secs": { "type": "integer" },
                         "delta_secs": { "type": "integer" }
@@ -667,6 +667,16 @@ pub fn resolve_voice_facade_call(name: &str, args: Value) -> Result<(String, Val
                     Ok((
                         "youtube.control".into(),
                         json!({ "action": "find_moment", "query": query }),
+                    ))
+                }
+                "continue" => Ok(("youtube.control".into(), json!({ "action": "continue" }))),
+                "transfer" => {
+                    let target = non_empty_str(&obj, "target_room")
+                        .or_else(|| non_empty_str(&obj, "query"))
+                        .ok_or_else(|| "youtube transfer requires target_room".to_string())?;
+                    Ok((
+                        "youtube.control".into(),
+                        json!({ "action": "transfer", "target_room": target }),
                     ))
                 }
                 other => Err(format!("unsupported youtube action '{other}'")),
@@ -2105,5 +2115,76 @@ mod tests {
         let r3 = rt.invoke(CallerPrincipal::FamilyVoice, &c3, a3).await;
         assert!(r3.ok, "{:?}", r3.output);
         assert_eq!(r3.output["status"], "not_found");
+    }
+
+    #[tokio::test]
+    async fn youtube_facade_resolves_continue_and_transfer_within_6800_byte_cap() {
+        assert_eq!(
+            resolve_voice_facade_call("youtube", json!({ "action": "continue", "confirmed": true }))
+                .unwrap(),
+            ("youtube.control".into(), json!({ "action": "continue" }))
+        );
+        assert_eq!(
+            resolve_voice_facade_call(
+                "youtube",
+                json!({ "action": "transfer", "query": "Living Room", "confirmed": true })
+            )
+            .unwrap(),
+            (
+                "youtube.control".into(),
+                json!({ "action": "transfer", "target_room": "Living Room" })
+            )
+        );
+        assert!(resolve_voice_facade_call("youtube", json!({ "action": "transfer" })).is_err());
+
+        let dir = tempdir().unwrap();
+        crate::backup::write_file_atomic_durable(
+            &dir.path().join("runtime/voice-learning-consent"),
+            b"enabled",
+            0o600,
+        )
+        .unwrap();
+        let rt = build_full_test_runtime_with_web_search(dir.path(), true);
+        rt.ctx.set_locale(crate::state::LocaleConfig {
+            ui_language: "en".into(),
+            spoken_languages: vec!["en".into(), "he".into(), "ru".into(), "ar".into()],
+            follow_spoken_language: true,
+        });
+        let defs = voice_facade_tool_definitions(&rt);
+        assert_eq!(defs.len(), 21);
+        let yt_def = defs.iter().find(|d| d.name == "youtube").unwrap();
+        let actions = yt_def.parameters.as_ref().unwrap()["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap();
+        assert!(actions.contains(&json!("continue")));
+        assert!(actions.contains(&json!("transfer")));
+        let metrics = measure_tool_definitions(&defs);
+        assert!(
+            metrics.schema_bytes <= MAX_FACADE_SCHEMA_BYTES,
+            "worst-case 21-tool facade schema_bytes {} > {}",
+            metrics.schema_bytes,
+            MAX_FACADE_SCHEMA_BYTES
+        );
+
+        // End-to-end continue resumes saved watch history at its recorded position.
+        rt.ctx
+            .youtube_history
+            .record_position(crate::youtube_policy::YouTubeHistoryEntry {
+                video_id: "qkPasta0003".into(),
+                title: "10-Minute Weeknight Tomato Pasta".into(),
+                channel: "Everyday Kitchen".into(),
+                channel_id: Some("UCQuackFixture0000000004".into()),
+                position_secs: 145,
+                duration_secs: 612,
+                audio_only: false,
+                updated_at_epoch: 1_760_000_000,
+            });
+        let (c_cont, a_cont) =
+            resolve_voice_facade_call("youtube", json!({ "action": "continue" })).unwrap();
+        let res = rt.invoke(CallerPrincipal::FamilyVoice, &c_cont, a_cont).await;
+        assert!(res.ok, "{:?}", res.output);
+        assert_eq!(res.output["status"], "playing");
+        assert_eq!(res.output["playback"]["video_id"], "qkPasta0003");
+        assert_eq!(res.output["playback"]["position_secs"], 145);
     }
 }

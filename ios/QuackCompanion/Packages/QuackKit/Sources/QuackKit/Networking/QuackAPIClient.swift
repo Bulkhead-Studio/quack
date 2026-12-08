@@ -309,6 +309,15 @@ public protocol QuackAPIClientProtocol: Sendable {
         token: String
     ) async throws -> HomeAssistantStatusSnapshot
     func disconnectHomeAssistant(baseURL: URL, bearerToken: String) async throws -> HomeAssistantStatusSnapshot
+
+    func fetchYouTubePolicy(baseURL: URL, bearerToken: String) async throws -> YouTubePolicySnapshot
+    func updateYouTubePolicy(
+        baseURL: URL,
+        bearerToken: String,
+        _ update: YouTubePolicyUpdate
+    ) async throws -> YouTubePolicySnapshot
+    func fetchPinnedMusic(baseURL: URL, bearerToken: String) async throws -> PinnedMusicList
+    func deletePinnedMusic(baseURL: URL, bearerToken: String, id: String) async throws -> Bool
 }
 
 public actor QuackAPIClient: QuackAPIClientProtocol {
@@ -605,6 +614,67 @@ public actor QuackAPIClient: QuackAPIClientProtocol {
             bearerToken: bearerToken, body: Payload(challenge_id: challengeId, code: code),
             allowRedirects: false
         )
+    }
+
+    // MARK: - YouTube Kids Mode Policy & Pinned Music
+
+    public func fetchYouTubePolicy(
+        baseURL: URL,
+        bearerToken: String
+    ) async throws -> YouTubePolicySnapshot {
+        try await sendJSON(
+            method: "GET",
+            url: try endpoint(baseURL, path: "api/youtube/policy"),
+            bearerToken: bearerToken,
+            body: Optional<EmptyPayload>.none
+        )
+    }
+
+    public func updateYouTubePolicy(
+        baseURL: URL,
+        bearerToken: String,
+        _ update: YouTubePolicyUpdate
+    ) async throws -> YouTubePolicySnapshot {
+        try await sendJSON(
+            method: "POST",
+            url: try endpoint(baseURL, path: "api/youtube/policy"),
+            bearerToken: bearerToken,
+            body: update
+        )
+    }
+
+    public func fetchPinnedMusic(
+        baseURL: URL,
+        bearerToken: String
+    ) async throws -> PinnedMusicList {
+        try await sendJSON(
+            method: "GET",
+            url: try endpoint(baseURL, path: "api/music/pinned"),
+            bearerToken: bearerToken,
+            body: Optional<EmptyPayload>.none
+        )
+    }
+
+    public func deletePinnedMusic(
+        baseURL: URL,
+        bearerToken: String,
+        id: String
+    ) async throws -> Bool {
+        struct Wrapper: Decodable {
+            let removed: Bool
+        }
+        let url = try endpoint(
+            baseURL,
+            path: "api/music/pinned",
+            query: [URLQueryItem(name: "id", value: id)]
+        )
+        let resp: Wrapper = try await sendJSON(
+            method: "DELETE",
+            url: url,
+            bearerToken: bearerToken,
+            body: Optional<EmptyPayload>.none
+        )
+        return resp.removed
     }
 
     public func fetchHomeAssistantStatus(

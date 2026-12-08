@@ -143,10 +143,60 @@ pub fn apply_librespot_event(
 /// matching Spotify Connect provider owns `active_provider_id` and `np.playing` is `true`
 /// (`None` -> silenced immediately so `stop_local()` / `media.stop` cuts speaker output at once).
 pub(crate) fn spotify_pcm_audible(np: &NowPlayingState, pcm_provider_id: &str) -> bool {
+    spotify_pcm_gate_should_play(np, pcm_provider_id, false)
+}
+
+/// Spotify Connect PCM gate combining single-owner arbitration with Kids Mode external-receiver
+/// blocking. When `kids_blocked` is `true`, returns `false` unconditionally so zero audio leaks.
+pub(crate) fn spotify_pcm_gate_should_play(
+    np: &NowPlayingState,
+    pcm_provider_id: &str,
+    kids_blocked: bool,
+) -> bool {
+    if kids_blocked {
+        return false;
+    }
     matches!(
         np.active_provider_id.as_deref(),
         Some(id) if id == pcm_provider_id && np.playing
     )
+}
+
+type KidsModeBlocker = Arc<dyn Fn() -> bool + Send + Sync>;
+
+fn is_kids_mode_blocked(blocker: &Mutex<Option<KidsModeBlocker>>) -> bool {
+    blocker
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|f| f())
+}
+
+/// Apply one parsed `librespot` event while honoring Kids Mode external-receiver blocking.
+/// Returns `true` when the event was suppressed by Kids Mode.
+pub(crate) fn apply_librespot_event_gated(
+    music: &MusicService,
+    provider_id: &str,
+    ev: &LibrespotEvent,
+    last_user: &Mutex<Option<String>>,
+    kids_blocked: bool,
+) -> bool {
+    if kids_blocked && !matches!(ev.event.as_str(), "stopped" | "session_disconnected") {
+        let _ = music.stop_receiver(provider_id);
+        if matches!(
+            ev.event.as_str(),
+            "session_connected" | "track_changed" | "playing"
+        ) {
+            log::info!(
+                event = "kids_external_receiver_blocked",
+                receiver = "spotify";
+                "blocked Spotify Connect receiver event due to Kids Mode"
+            );
+        }
+        return true;
+    }
+    apply_librespot_event(music, provider_id, ev, last_user);
+    false
 }
 
 /// Build the exact `librespot` v0.8.0 CLI argument vector for pipe + Avahi Zeroconf mode.
@@ -240,6 +290,7 @@ pub struct SpotifyConnectSupervisor {
     child: Mutex<Option<Child>>,
     pcm_thread: Option<JoinHandle<()>>,
     event_thread: Option<JoinHandle<()>>,
+    kids_mode_blocker: Arc<Mutex<Option<KidsModeBlocker>>>,
     sock_path: PathBuf,
     device_name: String,
     zeroconf_port: u16,
@@ -254,6 +305,14 @@ impl SpotifyConnectSupervisor {
         self.zeroconf_port
     }
 
+    /// Update or clear the optional Kids Mode external-receiver blocker at runtime.
+    pub fn set_kids_mode_blocker(&self, blocker: Option<KidsModeBlocker>) {
+        *self
+            .kids_mode_blocker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = blocker;
+    }
+
     /// Start `librespot` if enabled and binary exists. Returns `Ok(None)` cleanly if disabled or
     /// `librespot` is not installed (0 MB RAM overhead).
     pub fn start_if_available(
@@ -263,6 +322,7 @@ impl SpotifyConnectSupervisor {
         player: Player,
         music: Arc<MusicService>,
         ui_dirty: Option<Arc<AtomicBool>>,
+        kids_mode_blocker: Option<KidsModeBlocker>,
     ) -> io::Result<Option<Self>> {
         if !cfg.enabled || cfg.kind != MusicProviderKind::Spotify {
             return Ok(None);
@@ -320,26 +380,60 @@ impl SpotifyConnectSupervisor {
             cfg.id.clone()
         };
         let stop = Arc::new(AtomicBool::new(false));
+        let blocker_slot = Arc::new(Mutex::new(kids_mode_blocker));
         let stdout = child.stdout.take();
         let stop_pcm = Arc::clone(&stop);
         let music_pcm = Arc::clone(&music);
         let pcm_provider_id = provider_id.clone();
+        let blocker_pcm = Arc::clone(&blocker_slot);
+        let dirty_pcm = ui_dirty.clone();
         let pcm_thread = stdout.map(|mut pipe| {
             thread::Builder::new()
                 .name("spotify-pcm".into())
                 .spawn(move || {
                     let mut buf = [0u8; 4096];
-                    let mut active_stream = None;
+                    let mut active_stream: Option<Stream> = None;
                     let mut last_audible = true;
+                    let mut was_kids_blocked = false;
                     while !stop_pcm.load(Ordering::Relaxed) {
                         match pipe.read(&mut buf) {
                             Ok(0) => break,
                             Ok(n) => {
-                                let stream = active_stream.get_or_insert_with(|| {
-                                    player.open_stream(SPOTIFY_PCM)
-                                });
+                                let kids_blocked = is_kids_mode_blocked(&blocker_pcm);
+                                if kids_blocked {
+                                    // Drop incoming Spotify Connect PCM cleanly with zero audio leak
+                                    // while continuing to drain the pipe so `librespot` cannot wedge.
+                                    if let Some(stream) = active_stream.take() {
+                                        stream.abort();
+                                    }
+                                    last_audible = false;
+                                    if !was_kids_blocked {
+                                        was_kids_blocked = true;
+                                        let _ = music_pcm.stop_receiver(&pcm_provider_id);
+                                        if let Some(ref dirty) = dirty_pcm {
+                                            dirty.store(true, Ordering::Release);
+                                        }
+                                        log::info!(
+                                            event = "kids_external_receiver_blocked",
+                                            receiver = "spotify";
+                                            "blocked Spotify Connect PCM playback due to Kids Mode"
+                                        );
+                                    }
+                                    continue;
+                                }
+                                was_kids_blocked = false;
                                 let np = music_pcm.now_playing();
-                                let audible = spotify_pcm_audible(&np, &pcm_provider_id);
+                                let audible = spotify_pcm_gate_should_play(
+                                    &np,
+                                    &pcm_provider_id,
+                                    false,
+                                );
+                                let stream = active_stream.get_or_insert_with(|| {
+                                    let s = player.open_stream(SPOTIFY_PCM);
+                                    s.set_gain(if audible { 1.0 } else { 0.0 });
+                                    last_audible = audible;
+                                    s
+                                });
                                 if audible != last_audible {
                                     stream.set_gain(if audible { 1.0 } else { 0.0 });
                                     last_audible = audible;
@@ -357,6 +451,7 @@ impl SpotifyConnectSupervisor {
 
         let stop_ev = Arc::clone(&stop);
         let sock_clone = sock_path.clone();
+        let blocker_ev = Arc::clone(&blocker_slot);
         let event_thread = listener.map(|listener| {
             let _ = listener.set_nonblocking(true);
             thread::Builder::new()
@@ -371,11 +466,13 @@ impl SpotifyConnectSupervisor {
                                     for line in raw.lines() {
                                         if let Ok(ev) = serde_json::from_str::<LibrespotEvent>(line)
                                         {
-                                            apply_librespot_event(
+                                            let kids_blocked = is_kids_mode_blocked(&blocker_ev);
+                                            let _ = apply_librespot_event_gated(
                                                 &music,
                                                 &provider_id,
                                                 &ev,
                                                 &last_user,
+                                                kids_blocked,
                                             );
                                             if let Some(ref dirty) = ui_dirty {
                                                 dirty.store(true, Ordering::Release);
@@ -400,6 +497,7 @@ impl SpotifyConnectSupervisor {
             child: Mutex::new(Some(child)),
             pcm_thread,
             event_thread,
+            kids_mode_blocker: blocker_slot,
             sock_path,
             device_name: device_name.to_string(),
             zeroconf_port: cfg.zeroconf_port,
@@ -599,6 +697,72 @@ const LIBMPV_SEEK_FENCE: Duration = Duration::from_millis(80);
 const MAX_STDERR_LOG_LINES: usize = 20;
 const MAX_STDERR_LINE_BYTES: usize = 512;
 const MAX_STDOUT_LINE_BYTES: usize = 4_096;
+/// Hard byte cap for locally pinned offline `.ogg` tracks (25 MiB).
+const MAX_PINNED_OGG_BYTES: u64 = 25 * 1024 * 1024;
+
+/// Strictly open and read a locally pinned `.ogg` file under `pinned_root`:
+/// - Fails closed if `pinned_root` is `None`.
+/// - Opens with `O_NOFOLLOW` so symlinks are rejected atomically.
+/// - Verifies `metadata().is_file()` and `<= 25 MiB` bounded read.
+/// - Verifies canonical path containment inside canonical `pinned_root` and inode parity.
+fn read_verified_pinned_ogg(path: &Path, pinned_root: Option<&Path>) -> Result<Vec<u8>, String> {
+    let root = pinned_root.ok_or_else(|| "pinned audio root is not configured".to_string())?;
+    let canon_root = std::fs::canonicalize(root)
+        .map_err(|e| format!("pinned audio root unavailable: {e}"))?;
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("pinned audio open rejected: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("pinned audio stat failed: {e}"))?;
+    if !meta.is_file() {
+        return Err("pinned audio path is not a regular file".into());
+    }
+    if meta.len() > MAX_PINNED_OGG_BYTES {
+        return Err(format!(
+            "pinned audio file exceeds {} MiB limit",
+            MAX_PINNED_OGG_BYTES >> 20
+        ));
+    }
+
+    let canon_path = std::fs::canonicalize(path)
+        .map_err(|e| format!("pinned audio canonicalize failed: {e}"))?;
+    if !canon_path.starts_with(&canon_root) {
+        return Err("pinned audio path escapes pinned_root".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let canon_meta = std::fs::metadata(&canon_path)
+            .map_err(|e| format!("pinned audio canonical stat failed: {e}"))?;
+        if meta.dev() != canon_meta.dev() || meta.ino() != canon_meta.ino() {
+            return Err("pinned audio path changed during open".into());
+        }
+    }
+
+    let mut bytes = Vec::with_capacity(meta.len().min(MAX_PINNED_OGG_BYTES) as usize);
+    file.take(MAX_PINNED_OGG_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("read pinned audio failed: {e}"))?;
+    if (bytes.len() as u64) > MAX_PINNED_OGG_BYTES {
+        return Err(format!(
+            "pinned audio file exceeds {} MiB limit",
+            MAX_PINNED_OGG_BYTES >> 20
+        ));
+    }
+    if bytes.is_empty() {
+        return Err("pinned audio file is empty".into());
+    }
+    Ok(bytes)
+}
 
 type LocalEventCallback = Arc<dyn Fn(LocalPlaybackEvent) + Send + Sync>;
 
@@ -913,6 +1077,9 @@ struct WorkerPlayParams {
     local_playback_epoch: u64,
     allow_loopback: bool,
     bin_override: Option<PathBuf>,
+    /// Verified local pinned `.ogg` bytes decoded exclusively in-process via Symphonia
+    /// (never passed as a filesystem path to any subprocess decoder).
+    local_ogg_bytes: Option<Vec<u8>>,
 }
 
 struct NativePlaybackSlot {
@@ -967,6 +1134,7 @@ pub struct NativeAudioPlayer {
     allow_loopback: bool,
     startup_timeout: Duration,
     bin_override: Option<PathBuf>,
+    pinned_root: Option<PathBuf>,
     event_cb: Arc<Mutex<Option<LocalEventCallback>>>,
     active: Mutex<Option<NativePlaybackSlot>>,
     #[cfg(test)]
@@ -985,6 +1153,7 @@ impl NativeAudioPlayer {
             allow_loopback,
             startup_timeout: DEFAULT_NATIVE_STARTUP_TIMEOUT,
             bin_override: None,
+            pinned_root: None,
             event_cb: Arc::new(Mutex::new(None)),
             active: Mutex::new(None),
             #[cfg(test)]
@@ -994,6 +1163,11 @@ impl NativeAudioPlayer {
 
     pub fn with_bin_override(mut self, bin: PathBuf) -> Self {
         self.bin_override = Some(bin);
+        self
+    }
+
+    pub fn with_pinned_root(mut self, root: PathBuf) -> Self {
+        self.pinned_root = Some(root);
         self
     }
 
@@ -1008,6 +1182,7 @@ impl NativeAudioPlayer {
             allow_loopback,
             startup_timeout,
             bin_override: None,
+            pinned_root: None,
             event_cb: Arc::new(Mutex::new(None)),
             active: Mutex::new(None),
             before_startup_ack_hook: Mutex::new(None),
@@ -1153,11 +1328,18 @@ impl NativeAudioPlayer {
             start_pos_secs: 0,
             loudness_gain_milli: 1000,
             local_playback_epoch: 0,
+            local_ogg_path: None,
         })
     }
 
     pub fn play_request(&self, req: &LocalPlayRequest) -> Result<(), String> {
-        let url = validate_audio_stream_url(&req.url, self.allow_loopback)?;
+        let (url, local_ogg_bytes) = if let Some(ref local_path) = req.local_ogg_path {
+            let bytes = read_verified_pinned_ogg(local_path, self.pinned_root.as_deref())?;
+            (String::new(), Some(bytes))
+        } else {
+            let url = validate_audio_stream_url(&req.url, self.allow_loopback)?;
+            (url.to_string(), None)
+        };
         let track_gain = f32::from(req.loudness_gain_milli.clamp(100, 1000)) / 1000.0;
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -1171,13 +1353,14 @@ impl NativeAudioPlayer {
         let (accept_tx, accept_rx) = mpsc::sync_channel::<bool>(1);
 
         let params = WorkerPlayParams {
-            url: url.to_string(),
+            url,
             user_agent: req.user_agent.clone(),
             start_pos_secs: req.start_pos_secs,
             track_gain,
             local_playback_epoch: req.local_playback_epoch,
             allow_loopback: self.allow_loopback,
             bin_override: self.bin_override.clone(),
+            local_ogg_bytes,
         };
         let stop_t = Arc::clone(&stop);
         let cancel_t = Arc::clone(&cancel);
@@ -1321,6 +1504,125 @@ impl NativeAudioPlayer {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn run_symphonia_clip(
+        clip: Arc<Clip>,
+        start_pos_secs: u64,
+        track_gain: f32,
+        local_playback_epoch: u64,
+        stop: &AtomicBool,
+        cancel: &Arc<AtomicBool>,
+        worker_done: &AtomicBool,
+        paused: &AtomicBool,
+        stream_holder: &Mutex<Option<Stream>>,
+        event_cb: &Arc<Mutex<Option<LocalEventCallback>>>,
+        startup_tx: mpsc::SyncSender<Result<NativeStartupReady, String>>,
+        accept_rx: mpsc::Receiver<bool>,
+        #[cfg(test)] mut before_ack: Option<Box<dyn FnOnce() + Send>>,
+    ) {
+        if clip.samples.is_empty() {
+            let _ = startup_tx.send(Err("native audio clip is empty".into()));
+            cancel.store(true, Ordering::Release);
+            stop.store(true, Ordering::Release);
+            worker_done.store(true, Ordering::Release);
+            return;
+        }
+        let start_idx = ((start_pos_secs as u128).saturating_mul(48_000) as usize)
+            .min(clip.samples.len().saturating_sub(1));
+        let first_end = (start_idx + NATIVE_AUDIO_PREBUFFER_FRAMES).min(clip.samples.len());
+        let first_bytes: Vec<u8> = clip.samples[start_idx..first_end]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let cursor = Arc::new(AtomicUsize::new(first_end));
+        #[cfg(test)]
+        if let Some(hook) = before_ack.take() {
+            hook();
+        }
+        if cancel.load(Ordering::Acquire) {
+            return;
+        }
+        let _ = startup_tx.send(Ok(NativeStartupReady {
+            format: NATIVE_AUDIO_MONO_48K,
+            first_pcm: first_bytes,
+            seek_target: SeekTarget::Symphonia {
+                cursor: Arc::clone(&cursor),
+                total_samples: clip.samples.len(),
+            },
+        }));
+        if accept_rx.recv() != Ok(true) || cancel.load(Ordering::Acquire) {
+            if let Some(stream) = stream_holder.lock().unwrap().take() {
+                stream.abort();
+            }
+            cancel.store(true, Ordering::Release);
+            stop.store(true, Ordering::Release);
+            worker_done.store(true, Ordering::Release);
+            return;
+        }
+        let mut reached_eof = false;
+        while !cancel.load(Ordering::Acquire) {
+            if paused.load(Ordering::Acquire) {
+                if let Some(ref stream) = *stream_holder.lock().unwrap() {
+                    stream.set_gain(0.0);
+                }
+                thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            let mut sleep_needed = false;
+            {
+                let guard = stream_holder.lock().unwrap();
+                let Some(ref stream) = *guard else {
+                    break;
+                };
+                if stream.queued() >= Duration::from_millis(500) {
+                    sleep_needed = true;
+                } else {
+                    let idx = cursor.load(Ordering::Acquire);
+                    if idx >= clip.samples.len() {
+                        worker_done.store(true, Ordering::Release);
+                        stream.finish();
+                        reached_eof = true;
+                        break;
+                    }
+                    stream.set_gain(track_gain);
+                    let end = (idx + 1_920).min(clip.samples.len());
+                    let pcm: Vec<u8> = clip.samples[idx..end]
+                        .iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect();
+                    if stream.push(&pcm).is_err() {
+                        break;
+                    }
+                    cursor.store(end, Ordering::Release);
+                }
+            }
+            thread::sleep(Duration::from_millis(if sleep_needed { 20 } else { 25 }));
+        }
+        if cancel.load(Ordering::Acquire) {
+            worker_done.store(true, Ordering::Release);
+            if let Some(stream) = stream_holder.lock().unwrap().take() {
+                stream.abort();
+            }
+            stop.store(true, Ordering::Release);
+            return;
+        }
+        if !reached_eof {
+            worker_done.store(true, Ordering::Release);
+            if let Some(ref stream) = *stream_holder.lock().unwrap() {
+                stream.finish();
+            }
+        }
+        stop.store(true, Ordering::Release);
+        Self::wait_for_mixbus_tail_drain(stream_holder, cancel);
+        Self::dispatch_event(
+            event_cb,
+            cancel,
+            LocalPlaybackEvent::Eof {
+                local_playback_epoch,
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn worker(
         params: WorkerPlayParams,
         stop: &AtomicBool,
@@ -1335,6 +1637,41 @@ impl NativeAudioPlayer {
         accept_rx: mpsc::Receiver<bool>,
         #[cfg(test)] mut before_ack: Option<Box<dyn FnOnce() + Send>>,
     ) {
+        // Pinned local `.ogg` tracks decode strictly in-process via Symphonia — never via
+        // `quack-video-player` or any subprocess decoder.
+        if let Some(bytes) = params.local_ogg_bytes {
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
+            match Clip::from_opus_or_ogg(&bytes) {
+                Ok(clip) => {
+                    Self::run_symphonia_clip(
+                        clip,
+                        params.start_pos_secs,
+                        params.track_gain,
+                        params.local_playback_epoch,
+                        stop,
+                        cancel,
+                        worker_done,
+                        paused,
+                        stream_holder,
+                        event_cb,
+                        startup_tx,
+                        accept_rx,
+                        #[cfg(test)]
+                        before_ack.take(),
+                    );
+                }
+                Err(e) => {
+                    let _ = startup_tx.send(Err(format!("pinned local ogg decode failed: {e}")));
+                    cancel.store(true, Ordering::Release);
+                    stop.store(true, Ordering::Release);
+                    worker_done.store(true, Ordering::Release);
+                }
+            }
+            return;
+        }
+
         // Prefer zero-subprocess pure-Rust decode when URL points to WAV/Ogg or downloads as one.
         let lower = params.url.to_ascii_lowercase();
         if lower.contains(".wav") || lower.contains(".ogg") || lower.contains(".opus") {
@@ -1358,108 +1695,21 @@ impl NativeAudioPlayer {
             };
             match clip_res {
                 Ok(clip) => {
-                    if clip.samples.is_empty() {
-                        let _ = startup_tx.send(Err("native audio clip is empty".into()));
-                        cancel.store(true, Ordering::Release);
-                        stop.store(true, Ordering::Release);
-                        worker_done.store(true, Ordering::Release);
-                        return;
-                    }
-                    let start_idx = ((params.start_pos_secs as u128).saturating_mul(48_000)
-                        as usize)
-                        .min(clip.samples.len().saturating_sub(1));
-                    let first_end =
-                        (start_idx + NATIVE_AUDIO_PREBUFFER_FRAMES).min(clip.samples.len());
-                    let first_bytes: Vec<u8> = clip.samples[start_idx..first_end]
-                        .iter()
-                        .flat_map(|v| v.to_le_bytes())
-                        .collect();
-                    let cursor = Arc::new(AtomicUsize::new(first_end));
-                    #[cfg(test)]
-                    if let Some(hook) = before_ack.take() {
-                        hook();
-                    }
-                    if cancel.load(Ordering::Acquire) {
-                        return;
-                    }
-                    let _ = startup_tx.send(Ok(NativeStartupReady {
-                        format: NATIVE_AUDIO_MONO_48K,
-                        first_pcm: first_bytes,
-                        seek_target: SeekTarget::Symphonia {
-                            cursor: Arc::clone(&cursor),
-                            total_samples: clip.samples.len(),
-                        },
-                    }));
-                    if accept_rx.recv() != Ok(true) || cancel.load(Ordering::Acquire) {
-                        if let Some(stream) = stream_holder.lock().unwrap().take() {
-                            stream.abort();
-                        }
-                        cancel.store(true, Ordering::Release);
-                        stop.store(true, Ordering::Release);
-                        worker_done.store(true, Ordering::Release);
-                        return;
-                    }
-                    let mut reached_eof = false;
-                    while !cancel.load(Ordering::Acquire) {
-                        if paused.load(Ordering::Acquire) {
-                            if let Some(ref stream) = *stream_holder.lock().unwrap() {
-                                stream.set_gain(0.0);
-                            }
-                            thread::sleep(Duration::from_millis(20));
-                            continue;
-                        }
-                        let mut sleep_needed = false;
-                        {
-                            let guard = stream_holder.lock().unwrap();
-                            let Some(ref stream) = *guard else {
-                                break;
-                            };
-                            if stream.queued() >= Duration::from_millis(500) {
-                                sleep_needed = true;
-                            } else {
-                                let idx = cursor.load(Ordering::Acquire);
-                                if idx >= clip.samples.len() {
-                                    worker_done.store(true, Ordering::Release);
-                                    stream.finish();
-                                    reached_eof = true;
-                                    break;
-                                }
-                                stream.set_gain(params.track_gain);
-                                let end = (idx + 1_920).min(clip.samples.len());
-                                let pcm: Vec<u8> = clip.samples[idx..end]
-                                    .iter()
-                                    .flat_map(|v| v.to_le_bytes())
-                                    .collect();
-                                if stream.push(&pcm).is_err() {
-                                    break;
-                                }
-                                cursor.store(end, Ordering::Release);
-                            }
-                        }
-                        thread::sleep(Duration::from_millis(if sleep_needed { 20 } else { 25 }));
-                    }
-                    if cancel.load(Ordering::Acquire) {
-                        worker_done.store(true, Ordering::Release);
-                        if let Some(stream) = stream_holder.lock().unwrap().take() {
-                            stream.abort();
-                        }
-                        stop.store(true, Ordering::Release);
-                        return;
-                    }
-                    if !reached_eof {
-                        worker_done.store(true, Ordering::Release);
-                        if let Some(ref stream) = *stream_holder.lock().unwrap() {
-                            stream.finish();
-                        }
-                    }
-                    stop.store(true, Ordering::Release);
-                    Self::wait_for_mixbus_tail_drain(stream_holder, cancel);
-                    Self::dispatch_event(
-                        event_cb,
+                    Self::run_symphonia_clip(
+                        clip,
+                        params.start_pos_secs,
+                        params.track_gain,
+                        params.local_playback_epoch,
+                        stop,
                         cancel,
-                        LocalPlaybackEvent::Eof {
-                            local_playback_epoch: params.local_playback_epoch,
-                        },
+                        worker_done,
+                        paused,
+                        stream_holder,
+                        event_cb,
+                        startup_tx,
+                        accept_rx,
+                        #[cfg(test)]
+                        before_ack.take(),
                     );
                     return;
                 }
@@ -2286,6 +2536,7 @@ mod tests {
                 start_pos_secs: 12,
                 loudness_gain_milli: 500,
                 local_playback_epoch: 7,
+                local_ogg_path: None,
             })
             .expect("interactive libmpv fake worker must start");
         assert!(native.is_active());
@@ -2441,6 +2692,7 @@ mod tests {
                 start_pos_secs: 0,
                 loudness_gain_milli: 1000,
                 local_playback_epoch: 11,
+                local_ogg_path: None,
             })
             .expect("initial PCM should start playback");
 
@@ -2494,6 +2746,7 @@ mod tests {
                 start_pos_secs: 0,
                 loudness_gain_milli: 1000,
                 local_playback_epoch: 12,
+                local_ogg_path: None,
             })
             .expect("hold worker should start");
         native_hold.stop();
@@ -2556,6 +2809,7 @@ mod tests {
                 start_pos_secs: 0,
                 loudness_gain_milli: 500,
                 local_playback_epoch: 99,
+                local_ogg_path: None,
             })
             .expect("WAV playback must start");
 
@@ -3362,5 +3616,304 @@ mod tests {
         srv_done.store(true, Ordering::Release);
         let _ = TcpStream::connect(addr);
         let _ = srv.join();
+    }
+
+    #[test]
+    fn native_audio_pinned_local_ogg_plays_locally_rejects_symlinks_and_escapes_without_video_player() {
+        #[cfg(unix)]
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let workspace_dir = tempfile::tempdir().unwrap();
+        let pinned_root = workspace_dir.path().join("pinned");
+        let outside_dir = workspace_dir.path().join("outside");
+        std::fs::create_dir_all(&pinned_root).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let fixture_ogg = Path::new(env!("CARGO_MANIFEST_DIR")).join("../audio/fixtures/clip-tone.ogg");
+        let pinned_ogg = pinned_root.join("lullaby.ogg");
+        let outside_ogg = outside_dir.join("escape.ogg");
+        std::fs::copy(&fixture_ogg, &pinned_ogg).unwrap();
+        std::fs::copy(&fixture_ogg, &outside_ogg).unwrap();
+
+        let trap_marker = workspace_dir.path().join("video-player-launched.marker");
+        let trap_bin = workspace_dir.path().join("trap-quack-video-player.sh");
+        std::fs::write(
+            &trap_bin,
+            format!("#!/bin/sh\ntouch '{}'\nexit 1\n", trap_marker.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&trap_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let player = Player::headless(48_000);
+        player.set_silent_tap(true, 48_000 * 4);
+
+        // 1. Fail closed when `pinned_root` is unconfigured (`None`).
+        let unconfigured = NativeAudioPlayer::with_allow_loopback(player.clone(), false)
+            .with_bin_override(trap_bin.clone());
+        let err_unconfigured = unconfigured
+            .play_request(&LocalPlayRequest {
+                url: String::new(),
+                user_agent: None,
+                start_pos_secs: 0,
+                loudness_gain_milli: 1000,
+                local_playback_epoch: 1,
+                local_ogg_path: Some(pinned_ogg.clone()),
+            })
+            .expect_err("unconfigured pinned_root must fail closed");
+        assert!(err_unconfigured.contains("pinned audio root"));
+        assert!(!trap_marker.exists(), "quack-video-player must never be invoked");
+
+        // 2. Configured `pinned_root` rejects symlinks, outside paths, traversal, and directories.
+        let native = Arc::new(
+            NativeAudioPlayer::with_allow_loopback(player.clone(), false)
+                .with_bin_override(trap_bin)
+                .with_pinned_root(pinned_root.clone()),
+        );
+        #[cfg(unix)]
+        {
+            let sym_inside = pinned_root.join("sym-inside.ogg");
+            symlink(&pinned_ogg, &sym_inside).unwrap();
+            assert!(
+                native
+                    .play_request(&LocalPlayRequest {
+                        url: String::new(),
+                        user_agent: None,
+                        start_pos_secs: 0,
+                        loudness_gain_milli: 1000,
+                        local_playback_epoch: 2,
+                        local_ogg_path: Some(sym_inside),
+                    })
+                    .is_err(),
+                "O_NOFOLLOW must reject symlinks inside pinned_root"
+            );
+
+            let sym_escape = pinned_root.join("sym-escape.ogg");
+            symlink(&outside_ogg, &sym_escape).unwrap();
+            assert!(
+                native
+                    .play_request(&LocalPlayRequest {
+                        url: String::new(),
+                        user_agent: None,
+                        start_pos_secs: 0,
+                        loudness_gain_milli: 1000,
+                        local_playback_epoch: 3,
+                        local_ogg_path: Some(sym_escape),
+                    })
+                    .is_err(),
+                "O_NOFOLLOW must reject escaping symlinks"
+            );
+        }
+        assert!(
+            native
+                .play_request(&LocalPlayRequest {
+                    url: String::new(),
+                    user_agent: None,
+                    start_pos_secs: 0,
+                    loudness_gain_milli: 1000,
+                    local_playback_epoch: 4,
+                    local_ogg_path: Some(outside_ogg),
+                })
+                .is_err(),
+            "regular file outside pinned_root must be rejected"
+        );
+        assert!(
+            native
+                .play_request(&LocalPlayRequest {
+                    url: String::new(),
+                    user_agent: None,
+                    start_pos_secs: 0,
+                    loudness_gain_milli: 1000,
+                    local_playback_epoch: 5,
+                    local_ogg_path: Some(pinned_root.join("../outside/escape.ogg")),
+                })
+                .is_err(),
+            "dotdot traversal outside pinned_root must be rejected"
+        );
+        assert!(
+            native
+                .play_request(&LocalPlayRequest {
+                    url: String::new(),
+                    user_agent: None,
+                    start_pos_secs: 0,
+                    loudness_gain_milli: 1000,
+                    local_playback_epoch: 6,
+                    local_ogg_path: Some(pinned_root.clone()),
+                })
+                .is_err(),
+            "directory path must be rejected"
+        );
+
+        // 3. Verified regular `.ogg` under `pinned_root` plays strictly via local Symphonia path
+        //    with full gain, pause, tail-preserving EOF, and zero `quack-video-player` launches.
+        let (ev_tx, ev_rx) = mpsc::channel::<LocalPlaybackEvent>();
+        native.set_event_callback(Arc::new(move |ev| {
+            let _ = ev_tx.send(ev);
+        }));
+        native
+            .play_request(&LocalPlayRequest {
+                url: String::new(),
+                user_agent: None,
+                start_pos_secs: 0,
+                loudness_gain_milli: 750,
+                local_playback_epoch: 42,
+                local_ogg_path: Some(pinned_ogg),
+            })
+            .expect("verified local pinned .ogg must play via Symphonia");
+
+        let ready_deadline = Instant::now() + Duration::from_secs(2);
+        while player.tap_snapshot().nonzero_frames < 480 && Instant::now() < ready_deadline {
+            let hw = player.render_frames(480, 1);
+            assert!(hw.iter().all(|&s| s == 0), "0 dB QA gate must stay silent");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            player.tap_snapshot().nonzero_frames >= 480,
+            "pinned .ogg must produce nonzero Symphonia PCM on Media rail"
+        );
+
+        let eof_deadline = Instant::now() + Duration::from_secs(3);
+        let mut got_eof = None;
+        while Instant::now() < eof_deadline {
+            let _ = player.render_frames(960, 1);
+            if let Ok(ev) = ev_rx.try_recv() {
+                got_eof = Some(ev);
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            matches!(got_eof, Some(LocalPlaybackEvent::Eof { local_playback_epoch: 42 })),
+            "expected tail-preserving Eof for epoch 42, got {got_eof:?}"
+        );
+        assert!(
+            !trap_marker.exists(),
+            "pinned .ogg playback must NEVER spawn quack-video-player"
+        );
+    }
+
+    #[test]
+    fn spotify_connect_kids_mode_blocker_drops_events_and_pcm_with_zero_audio_leak() {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let svc = Arc::new(MusicService::from_config(&MusicConfig::default(), dir.path()).unwrap());
+        let last_user = Mutex::new(None);
+        let playing_ev = LibrespotEvent {
+            event: "playing".into(),
+            user_name: None,
+            name: Some("Loud Track".into()),
+            artists: Some("Band".into()),
+            album: None,
+            covers: None,
+            duration_ms: Some(180_000),
+            position_ms: Some(0),
+        };
+
+        // 1. Gated event ingestion suppresses playback while Kids Mode blocks external receivers.
+        assert!(apply_librespot_event_gated(
+            &svc,
+            "spotify",
+            &playing_ev,
+            &last_user,
+            true
+        ));
+        assert!(!svc.now_playing().playing);
+        assert!(svc.now_playing().active_provider_id.is_none());
+
+        // 2. Live supervisor PCM drain emits zero PCM frames while blocker returns `true`.
+        let pcm_chunk = 14_000i16.to_le_bytes().repeat(1_024); // 2,048 bytes stereo S16LE
+        let pcm_file = dir.path().join("spotify.pcm");
+        std::fs::write(&pcm_file, &pcm_chunk).unwrap();
+        let fake_librespot = dir.path().join("fake-librespot.sh");
+        std::fs::write(
+            &fake_librespot,
+            format!(
+                "#!/bin/sh\nwhile true; do cat '{}'; sleep 0.02; done\n",
+                pcm_file.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&fake_librespot, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let player = Player::headless(48_000);
+        player.set_silent_tap(true, 48_000 * 4);
+        let kids_blocked = Arc::new(AtomicBool::new(true));
+        let blocker_flag = Arc::clone(&kids_blocked);
+        let cfg = MusicSourceConfig {
+            id: "spotify".into(),
+            kind: MusicProviderKind::Spotify,
+            enabled: true,
+            librespot_bin: fake_librespot.display().to_string(),
+            ..Default::default()
+        };
+        let _sup = SpotifyConnectSupervisor::start_if_available(
+            &cfg,
+            "Quack Kids",
+            dir.path(),
+            player.clone(),
+            Arc::clone(&svc),
+            None,
+            Some(Arc::new(move || blocker_flag.load(Ordering::Acquire))),
+        )
+        .unwrap()
+        .expect("fake librespot supervisor started");
+
+        // Even if someone forces receiver state, blocked PCM thread must emit 0 nonzero frames.
+        assert!(!spotify_pcm_gate_should_play(
+            &NowPlayingState {
+                active_provider_id: Some("spotify".into()),
+                playing: true,
+                ..NowPlayingState::default()
+            },
+            "spotify",
+            true
+        ));
+        for _ in 0..8 {
+            let hw = player.render_frames(960, 1);
+            assert!(hw.iter().all(|&s| s == 0), "0 dB QA gate must stay silent");
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(
+            player.tap_snapshot().nonzero_frames,
+            0,
+            "Spotify Connect must leak zero audio frames while Kids Mode blocks external receivers"
+        );
+
+        // Negative control: unblocking Kids Mode + playing event lets Spotify PCM flow cleanly.
+        kids_blocked.store(false, Ordering::Release);
+        assert!(!apply_librespot_event_gated(
+            &svc,
+            "spotify",
+            &playing_ev,
+            &last_user,
+            false
+        ));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while player.tap_snapshot().nonzero_frames < 480 && Instant::now() < deadline {
+            let _ = player.render_frames(960, 1);
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            player.tap_snapshot().nonzero_frames >= 480,
+            "negative control: unblocked Spotify Connect should render audio frames"
+        );
+
+        // Re-enabling Kids Mode mid-stream aborts active stream immediately to zero PCM.
+        kids_blocked.store(true, Ordering::Release);
+        thread::sleep(Duration::from_millis(80));
+        let _ = player.render_frames(960, 1);
+        player.clear_tap();
+        for _ in 0..4 {
+            let _ = player.render_frames(960, 1);
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            player.tap_snapshot().nonzero_frames,
+            0,
+            "re-enabling Kids Mode mid-stream must cut Spotify Connect audio cleanly"
+        );
     }
 }

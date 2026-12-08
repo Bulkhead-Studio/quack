@@ -26,6 +26,7 @@ use audio::{Player, Stream, StreamFormat};
 use quack_agent::youtube::{
     EosAutoplayAdvance, EosCountdownTick, ResolvedYouTubeStreams, YouTubeService, YouTubeStatus,
 };
+use quack_agent::youtube_policy::{YouTubeHistoryEntry, YouTubeHistoryStore, YouTubePolicyStore};
 use serde_json::{json, Value};
 
 use crate::airplay::apply_safe_subprocess_env;
@@ -46,6 +47,10 @@ const PREWARM_MIN_DURATION_SECS: u64 = 20;
 const PREWARM_LEAD_SECS: u64 = 15;
 const MAX_STDERR_LOG_LINES: usize = 20;
 const MAX_STDERR_LINE_BYTES: usize = 4096;
+/// Cap any single monotonic budget tick delta (e.g. after suspend/resume) cleanly.
+const MAX_MONOTONIC_BUDGET_STEP_SECS: u64 = 10;
+/// Minimum playback position delta (seconds) between periodic local watch-history saves.
+const HISTORY_SAVE_DELTA_SECS: u64 = 15;
 
 fn track_gain_from_milli(loudness_gain_milli: u16) -> f32 {
     (loudness_gain_milli.clamp(100, 1000) as f32) / 1000.0
@@ -287,6 +292,7 @@ struct InnerState {
     reaping: Option<std::thread::JoinHandle<()>>,
     audio_stream: Option<Arc<Stream>>,
     active_video_id: Option<String>,
+    active_channel_id: Option<String>,
     active_client: Option<String>,
     active_streams: Option<ResolvedYouTubeStreams>,
     active_launch_revision: Option<u64>,
@@ -307,6 +313,9 @@ struct InnerState {
     seek_hold: Option<(u64, Instant)>,
     audio_seek_fence_until: Option<Instant>,
     last_reported_pos_secs: Option<u64>,
+    last_duration_secs: u64,
+    last_budget_tick: Option<Instant>,
+    last_history_save_pos: u64,
     seek_allow_pos_release: bool,
     seek_min_fence_until: Option<Instant>,
 }
@@ -321,6 +330,8 @@ impl InnerState {
 struct Inner {
     dir: PathBuf,
     youtube: Arc<YouTubeService>,
+    youtube_policy: Mutex<Option<Arc<YouTubePolicyStore>>>,
+    youtube_history: Mutex<Option<Arc<YouTubeHistoryStore>>>,
     audio: Mutex<Option<Player>>,
     tokio_rt: tokio::runtime::Handle,
     duck: f32,
@@ -380,6 +391,8 @@ impl YouTubePlayer {
         Self(Arc::new(Inner {
             dir,
             youtube,
+            youtube_policy: Mutex::new(None),
+            youtube_history: Mutex::new(None),
             audio: Mutex::new(audio),
             tokio_rt,
             duck,
@@ -399,6 +412,7 @@ impl YouTubePlayer {
                 reaping: None,
                 audio_stream: None,
                 active_video_id: None,
+                active_channel_id: None,
                 active_client: None,
                 active_streams: None,
                 active_launch_revision: None,
@@ -419,6 +433,9 @@ impl YouTubePlayer {
                 seek_hold: None,
                 audio_seek_fence_until: None,
                 last_reported_pos_secs: None,
+                last_duration_secs: 0,
+                last_budget_tick: None,
+                last_history_save_pos: 0,
                 seek_allow_pos_release: false,
                 seek_min_fence_until: None,
             }),
@@ -451,6 +468,74 @@ impl YouTubePlayer {
         hook: impl FnOnce() + Send + 'static,
     ) {
         *self.0.stop_before_bump_hook.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    /// Attach the Kids/Calm policy store and local watch-history store for monotonic budget
+    /// enforcement and resume persistence.
+    pub fn with_policy_and_history(
+        self,
+        policy: Arc<YouTubePolicyStore>,
+        history: Arc<YouTubeHistoryStore>,
+    ) -> Self {
+        *lock(&self.0.youtube_policy) = Some(policy);
+        *lock(&self.0.youtube_history) = Some(history);
+        self
+    }
+
+    fn build_history_entry_from_pb(
+        st: &InnerState,
+        pb: &quack_agent::youtube::YouTubePlaybackState,
+        pos_override: Option<u64>,
+        dur_override: Option<u64>,
+    ) -> Option<YouTubeHistoryEntry> {
+        let video_id = st.active_video_id.clone()?;
+        let position_secs = pos_override
+            .or(st.last_reported_pos_secs)
+            .unwrap_or(pb.position_secs);
+        let duration_secs = dur_override
+            .filter(|&d| d > 0)
+            .or((st.last_duration_secs > 0).then_some(st.last_duration_secs))
+            .unwrap_or(pb.duration_secs);
+        let title = pb
+            .title
+            .clone()
+            .or_else(|| st.active_streams.as_ref().and_then(|s| s.title.clone()))
+            .unwrap_or_default();
+        let channel = pb.channel.clone().unwrap_or_default();
+        let channel_id = st
+            .active_channel_id
+            .clone()
+            .or_else(|| st.active_streams.as_ref().and_then(|s| s.channel_id.clone()));
+        Some(YouTubeHistoryEntry {
+            video_id,
+            title,
+            channel,
+            channel_id,
+            position_secs,
+            duration_secs,
+            audio_only: st.audio_only,
+            updated_at_epoch: 0,
+        })
+    }
+
+    fn build_history_snapshot_locked(
+        &self,
+        st: &InnerState,
+        pos_override: Option<u64>,
+        dur_override: Option<u64>,
+    ) -> Option<YouTubeHistoryEntry> {
+        if st.active_video_id.is_none() {
+            return None;
+        }
+        self.0.youtube.with_playback_locked(|pb, _, _| {
+            Self::build_history_entry_from_pb(st, pb, pos_override, dur_override)
+        })
+    }
+
+    fn save_history_entry(&self, entry: Option<YouTubeHistoryEntry>) {
+        if let (Some(entry), Some(history)) = (entry, lock(&self.0.youtube_history).clone()) {
+            history.record_position(entry);
+        }
     }
 
     /// Attach or update the shared `audio::Player` once the audio subsystem is bound.
@@ -531,6 +616,7 @@ impl YouTubePlayer {
             |pb| {
                 let generation = self.0.generation.fetch_add(1, Ordering::AcqRel) + 1;
                 st.active_video_id = Some(video_id.to_owned());
+                st.active_channel_id = None;
                 st.active_client = None;
                 st.active_streams = None;
                 st.active_launch_revision = Some(launch_rev);
@@ -548,6 +634,9 @@ impl YouTubePlayer {
                 st.seek_hold = None;
                 st.audio_seek_fence_until = None;
                 st.last_reported_pos_secs = None;
+                st.last_duration_secs = pb.duration_secs;
+                st.last_budget_tick = (!st.paused).then(Instant::now);
+                st.last_history_save_pos = pb.position_secs;
                 st.seek_allow_pos_release = false;
                 st.seek_min_fence_until = None;
                 if let Some(stream) = st.audio_stream.take() {
@@ -859,9 +948,13 @@ impl YouTubePlayer {
         st.seek_hold = None;
         st.audio_seek_fence_until = None;
         st.last_reported_pos_secs = None;
+        st.last_duration_secs = 0;
+        st.last_budget_tick = None;
+        st.last_history_save_pos = 0;
         st.seek_allow_pos_release = false;
         st.seek_min_fence_until = None;
         st.active_video_id = None;
+        st.active_channel_id = None;
         st.active_client = None;
         st.active_streams = None;
         st.active_launch_revision = None;
@@ -1035,6 +1128,12 @@ impl YouTubePlayer {
                     return Err("quack-video-player command queue unavailable");
                 }
                 st.active_client = streams.client_name.clone();
+                st.active_channel_id = streams.channel_id.clone();
+                if let Some(d) = streams.duration_secs
+                    && d > 0
+                {
+                    st.last_duration_secs = d;
+                }
                 st.active_streams = Some(streams.clone());
                 let track_gain = track_gain_from_milli(streams.loudness_gain_milli);
                 self.apply_track_gain_locked(&mut st, track_gain);
@@ -1078,7 +1177,6 @@ impl YouTubePlayer {
             Option<ResolvedYouTubeStreams>,
             Option<(u64, u64)>,
         )> = None;
-        let mut toggled = false;
         let mut wake_ui = false;
         {
             let mut st = lock(&self.0.state);
@@ -1090,7 +1188,6 @@ impl YouTubePlayer {
                 return;
             };
             st.audio_only = enabled;
-            toggled = true;
             if enabled {
                 NATIVE_YT_VISIBLE.store(false, Ordering::Release);
             }
@@ -1163,16 +1260,14 @@ impl YouTubePlayer {
                 wake_ui = true;
             }
         }
-        if toggled {
-            if self.0.youtube.playback_state().audio_only != enabled {
-                let _ = self.0.youtube.set_audio_only(enabled);
-            }
-            log::info!(
-                event = "yt_audio_only_toggle",
-                audio_only = enabled;
-                "switched youtube audio-only mode"
-            );
+        if self.0.youtube.playback_state().audio_only != enabled {
+            let _ = self.0.youtube.set_audio_only(enabled);
         }
+        log::info!(
+            event = "yt_audio_only_toggle",
+            audio_only = enabled;
+            "switched youtube audio-only mode"
+        );
         if let Some((generation, vid, resume_pos_secs, cached_streams, revs)) = async_reload {
             self.spawn_audio_only_reload(generation, vid, resume_pos_secs, cached_streams, revs);
         }
@@ -1270,6 +1365,7 @@ impl YouTubePlayer {
                         }
                         st.active_streams = Some(streams.clone());
                         st.active_client = streams.client_name.clone();
+                        st.active_channel_id = streams.channel_id.clone();
                         let track_gain = track_gain_from_milli(streams.loudness_gain_milli);
                         this.apply_track_gain_locked(&mut st, track_gain);
                         NATIVE_YT_VISIBLE.store(!effective_audio_only, Ordering::Release);
@@ -1280,6 +1376,7 @@ impl YouTubePlayer {
                 if child.commands.try_send(cmd).is_ok() {
                     st.active_streams = Some(streams.clone());
                     st.active_client = streams.client_name.clone();
+                    st.active_channel_id = streams.channel_id.clone();
                     let track_gain = track_gain_from_milli(streams.loudness_gain_milli);
                     this.apply_track_gain_locked(&mut st, track_gain);
                     NATIVE_YT_VISIBLE.store(!effective_audio_only, Ordering::Release);
@@ -1299,6 +1396,7 @@ impl YouTubePlayer {
 
     fn apply_pause_locked(&self, st: &mut InnerState) {
         st.paused = true;
+        st.last_budget_tick = None;
         st.seek_hold = None;
         st.seek_allow_pos_release = false;
         st.seek_min_fence_until = None;
@@ -1310,6 +1408,7 @@ impl YouTubePlayer {
 
     fn apply_resume_locked(&self, st: &mut InnerState) {
         st.paused = false;
+        st.last_budget_tick = Some(Instant::now());
         self.send_command_locked(st, "resume\n".into());
     }
 
@@ -1344,8 +1443,16 @@ impl YouTubePlayer {
     }
 
     pub fn pause(&self) {
-        let mut st = lock(&self.0.state);
-        self.apply_pause_locked(&mut st);
+        let history_entry = {
+            let mut st = lock(&self.0.state);
+            let entry = self.build_history_snapshot_locked(&st, None, None);
+            if let Some(ref e) = entry {
+                st.last_history_save_pos = e.position_secs;
+            }
+            self.apply_pause_locked(&mut st);
+            entry
+        };
+        self.save_history_entry(history_entry);
     }
 
     fn apply_transport_for_revisions(
@@ -1356,30 +1463,43 @@ impl YouTubePlayer {
         expected_status: YouTubeStatus,
         apply: impl FnOnce(&mut InnerState),
     ) -> bool {
-        let mut st = lock(&self.0.state);
-        if !st.owns_revisions(expected_launch_rev, expected_stop_rev) {
-            return false;
-        }
-        self.0
-            .youtube
-            .with_playback_all_revisions_locked(|pb, cur_l, cur_s, cur_c, _cur_seek| {
-                if cur_l != expected_launch_rev
-                    || cur_s != expected_stop_rev
-                    || cur_c != expected_control_rev
-                    || pb.status != expected_status
-                {
-                    return false;
-                }
-                if st.applied_control_rev == Some(expected_control_rev)
-                    || st.paused == (expected_status == YouTubeStatus::Paused)
-                {
+        let (applied, history_entry) = {
+            let mut st = lock(&self.0.state);
+            if !st.owns_revisions(expected_launch_rev, expected_stop_rev) {
+                return false;
+            }
+            self.0
+                .youtube
+                .with_playback_all_revisions_locked(|pb, cur_l, cur_s, cur_c, _cur_seek| {
+                    if cur_l != expected_launch_rev
+                        || cur_s != expected_stop_rev
+                        || cur_c != expected_control_rev
+                        || pb.status != expected_status
+                    {
+                        return (false, None);
+                    }
+                    if st.applied_control_rev == Some(expected_control_rev)
+                        || st.paused == (expected_status == YouTubeStatus::Paused)
+                    {
+                        st.applied_control_rev = Some(expected_control_rev);
+                        return (true, None);
+                    }
+                    let entry = if expected_status == YouTubeStatus::Paused {
+                        let e = Self::build_history_entry_from_pb(&st, pb, None, None);
+                        if let Some(ref saved) = e {
+                            st.last_history_save_pos = saved.position_secs;
+                        }
+                        e
+                    } else {
+                        None
+                    };
                     st.applied_control_rev = Some(expected_control_rev);
-                    return true;
-                }
-                st.applied_control_rev = Some(expected_control_rev);
-                apply(&mut st);
-                true
-            })
+                    apply(&mut st);
+                    (true, entry)
+                })
+        };
+        self.save_history_entry(history_entry);
+        applied
     }
 
     pub fn pause_for_revisions(
@@ -1467,6 +1587,7 @@ impl YouTubePlayer {
     fn stop_player_locked(&self, st: &mut InnerState, clear_service_eos: bool) {
         self.0.generation.fetch_add(1, Ordering::AcqRel);
         st.active_video_id = None;
+        st.active_channel_id = None;
         st.active_client = None;
         st.active_streams = None;
         st.active_launch_revision = None;
@@ -1482,6 +1603,9 @@ impl YouTubePlayer {
         st.seek_hold = None;
         st.audio_seek_fence_until = None;
         st.last_reported_pos_secs = None;
+        st.last_duration_secs = 0;
+        st.last_budget_tick = None;
+        st.last_history_save_pos = 0;
         st.seek_allow_pos_release = false;
         st.seek_min_fence_until = None;
         if let Some(stream) = st.audio_stream.take() {
@@ -1497,10 +1621,13 @@ impl YouTubePlayer {
     }
 
     pub fn stop(&self) {
-        {
+        let history_entry = {
             let mut st = lock(&self.0.state);
+            let entry = self.build_history_snapshot_locked(&st, None, None);
             self.stop_player_locked(&mut st, true);
-        }
+            entry
+        };
+        self.save_history_entry(history_entry);
         (self.0.ui_wake)();
     }
 
@@ -1518,9 +1645,10 @@ impl YouTubePlayer {
         expected_revs: Option<(u64, u64)>,
         run: impl FnOnce(bool, &mut dyn FnMut()),
     ) -> bool {
-        let stopped = {
+        let (stopped, history_entry) = {
             let mut st = lock(&self.0.state);
-            self.0
+            let pre_entry = self.build_history_snapshot_locked(&st, None, None);
+            let stopped = self.0
                 .youtube
                 .stop_if_revisions_and_current(expected_revs, |revs_match, commit_service_stop| {
                     let mut committed = false;
@@ -1538,8 +1666,10 @@ impl YouTubePlayer {
                     };
                     run(revs_match, &mut commit_all);
                 })
-                .is_some()
+                .is_some();
+            (stopped, stopped.then_some(pre_entry).flatten())
         };
+        self.save_history_entry(history_entry);
         if stopped {
             (self.0.ui_wake)();
         }
@@ -1555,9 +1685,10 @@ impl YouTubePlayer {
         expected_stop_rev: u64,
         try_commit: impl FnOnce(&mut dyn FnMut() -> u64),
     ) -> Option<u64> {
-        let stopped = {
+        let (stopped, history_entry) = {
             let mut st = lock(&self.0.state);
-            self.0.youtube.stop_if_revisions_when_inactive(
+            let pre_entry = self.build_history_snapshot_locked(&st, None, None);
+            let stopped = self.0.youtube.stop_if_revisions_when_inactive(
                 expected_launch_rev,
                 expected_stop_rev,
                 |commit_service_stop| {
@@ -1577,8 +1708,10 @@ impl YouTubePlayer {
                     };
                     try_commit(&mut commit_all);
                 },
-            )
+            );
+            (stopped, stopped.is_some().then_some(pre_entry).flatten())
         };
+        self.save_history_entry(history_entry);
         if stopped.is_some() {
             (self.0.ui_wake)();
         }
@@ -1592,7 +1725,7 @@ impl YouTubePlayer {
         target_gen: u64,
         try_commit: impl FnOnce(&mut dyn FnMut() -> u64),
     ) -> Option<u64> {
-        let stopped = {
+        let (stopped, history_entry) = {
             let mut st = lock(&self.0.state);
             if self.0.generation.load(Ordering::Acquire) != target_gen
                 || NATIVE_YT_ACTIVE_GEN.load(Ordering::Acquire) != target_gen
@@ -1607,7 +1740,8 @@ impl YouTubePlayer {
             else {
                 return None;
             };
-            self.0.youtube.stop_if_active_for_revisions(
+            let pre_entry = self.build_history_snapshot_locked(&st, None, None);
+            let stopped = self.0.youtube.stop_if_active_for_revisions(
                 expected_l,
                 expected_s,
                 |commit_service_stop| {
@@ -1627,8 +1761,10 @@ impl YouTubePlayer {
                     };
                     try_commit(&mut commit_all);
                 },
-            )
+            );
+            (stopped, stopped.is_some().then_some(pre_entry).flatten())
         };
+        self.save_history_entry(history_entry);
         if stopped.is_some() {
             (self.0.ui_wake)();
         }
@@ -1644,20 +1780,22 @@ impl YouTubePlayer {
         expected_stop_rev: u64,
         on_stopped: impl FnOnce(),
     ) -> bool {
-        let stopped = {
+        let (stopped, history_entry) = {
             let mut st = lock(&self.0.state);
             self.0.youtube.with_playback_locked(|pb, cur_l, cur_s| {
                 if cur_l != expected_launch_rev
                     || cur_s != expected_stop_rev
                     || !matches!(pb.status, YouTubeStatus::Idle | YouTubeStatus::Browsing)
                 {
-                    return false;
+                    return (false, None);
                 }
+                let entry = Self::build_history_entry_from_pb(&st, pb, None, None);
                 self.stop_player_locked(&mut st, false);
                 on_stopped();
-                true
+                (true, entry)
             })
         };
+        self.save_history_entry(history_entry);
         if stopped {
             (self.0.ui_wake)();
         }
@@ -1667,12 +1805,14 @@ impl YouTubePlayer {
     pub fn shutdown(&self) {
         self.0.generation.fetch_add(1, Ordering::AcqRel);
         let _spawn_guard = lock(&self.0.spawn_mu);
-        let (child, reaper) = {
+        let (child, reaper, history_entry) = {
             let mut st = lock(&self.0.state);
+            let entry = self.build_history_snapshot_locked(&st, None, None);
             self.0.generation.fetch_add(1, Ordering::AcqRel);
             clear_native_active();
             NATIVE_YT_VISIBLE.store(false, Ordering::Release);
             st.active_video_id = None;
+            st.active_channel_id = None;
             st.active_client = None;
             st.active_streams = None;
             st.active_launch_revision = None;
@@ -1684,13 +1824,17 @@ impl YouTubePlayer {
             st.recovering = false;
             st.prewarmed_video_id = None;
             st.skipped_sponsor_segments.clear();
+            st.last_duration_secs = 0;
+            st.last_budget_tick = None;
+            st.last_history_save_pos = 0;
             st.child_cli_audio_only = false;
             if let Some(stream) = st.audio_stream.take() {
                 stream.abort();
             }
             self.apply_track_gain_locked(&mut st, 1.0);
-            (st.child.take(), st.reaping.take())
+            (st.child.take(), st.reaping.take(), entry)
         };
+        self.save_history_entry(history_entry);
         if let Some(mut c) = child {
             drop(c.commands);
             let _ = c.child.kill();
@@ -2088,12 +2232,17 @@ impl YouTubePlayer {
             } => {
                 let mut prewarm_vid: Option<String> = None;
                 let mut sponsor_skip: Option<(u64, u64, Instant)> = None;
+                let mut periodic_history: Option<YouTubeHistoryEntry> = None;
+                let mut budget_tick: Option<(bool, u64, Option<(u64, u64)>, Option<YouTubeHistoryEntry>)> = None;
                 {
                     let mut st = lock(&self.0.state);
                     if !self.child_matches_locked(&st, generation, child_seq) {
                         return;
                     }
                     st.last_reported_pos_secs = Some(position_secs);
+                    if duration_secs > 0 {
+                        st.last_duration_secs = duration_secs;
+                    }
                     if position_secs > 0 {
                         st.had_first_frame = true;
                     }
@@ -2131,6 +2280,41 @@ impl YouTubePlayer {
                             None,
                             None,
                         );
+                        if updated && !st.recovering && !st.paused {
+                            let now = Instant::now();
+                            let elapsed_secs = match st.last_budget_tick {
+                                Some(last) => {
+                                    let whole_secs = now.saturating_duration_since(last).as_secs();
+                                    if whole_secs >= MAX_MONOTONIC_BUDGET_STEP_SECS {
+                                        st.last_budget_tick = Some(now);
+                                        MAX_MONOTONIC_BUDGET_STEP_SECS
+                                    } else if whole_secs > 0 {
+                                        st.last_budget_tick =
+                                            Some(last + Duration::from_secs(whole_secs));
+                                        whole_secs
+                                    } else {
+                                        0
+                                    }
+                                }
+                                None => {
+                                    st.last_budget_tick = Some(now);
+                                    0
+                                }
+                            };
+                            let eff_pos = pos.unwrap_or(position_secs);
+                            let save_now = eff_pos.abs_diff(st.last_history_save_pos)
+                                >= HISTORY_SAVE_DELTA_SECS;
+                            let snapshot = self.build_history_snapshot_locked(
+                                &st,
+                                Some(eff_pos),
+                                (duration_secs > 0).then_some(duration_secs),
+                            );
+                            if save_now {
+                                st.last_history_save_pos = eff_pos;
+                                periodic_history = snapshot.clone();
+                            }
+                            budget_tick = Some((st.audio_only, elapsed_secs, revs, snapshot));
+                        }
                         if updated
                             && !st.recovering
                             && !st.paused
@@ -2219,6 +2403,33 @@ impl YouTubePlayer {
                         }
                     }
                 }
+                if let Some((audio_only, elapsed_secs, revs, cap_history)) = budget_tick
+                    && let Some(policy) = lock(&self.0.youtube_policy).clone()
+                {
+                    let reason = policy
+                        .record_monotonic_watch_secs(elapsed_secs, audio_only)
+                        .or_else(|| policy.blocked_reason(audio_only, false));
+                    if let Some(reason) = reason {
+                        self.save_history_entry(periodic_history.or(cap_history));
+                        let stopped = self.stop_if_revisions_and_current(revs, |revs_match, commit_stop| {
+                            if revs_match {
+                                commit_stop();
+                            }
+                        });
+                        if !stopped && revs.is_none() {
+                            self.stop();
+                            let _ = self.0.youtube.stop();
+                        }
+                        log::info!(
+                            event = "kids_budget_cap",
+                            reason = reason.as_str();
+                            "stopped youtube playback due to kids policy"
+                        );
+                        (self.0.ui_wake)();
+                        return;
+                    }
+                }
+                self.save_history_entry(periodic_history);
                 if let Some((end_secs, skipped_secs, armed_at)) = sponsor_skip {
                     self.spawn_seek_hold_clear(end_secs, armed_at);
                     log::info!(
@@ -3439,6 +3650,7 @@ mod tests {
             loudness_gain_milli: 1000,
             short_description: None,
             caption_tracks: Vec::new(),
+            channel_id: None,
         };
         let line = build_load_command_line(&streams, 42, false);
         assert!(line.starts_with("load "));
@@ -3462,6 +3674,7 @@ mod tests {
             loudness_gain_milli: 1000,
             short_description: None,
             caption_tracks: Vec::new(),
+            channel_id: None,
         };
         let split_line = build_load_command_line(&both, 0, false);
         let split_json: Value = serde_json::from_str(split_line.strip_prefix("load ").unwrap().trim()).unwrap();
@@ -3487,6 +3700,7 @@ mod tests {
             loudness_gain_milli: 1000,
             short_description: None,
             caption_tracks: Vec::new(),
+            channel_id: None,
         };
         let mux_line = build_load_command_line(&muxed_only, 0, false);
         let mux_json: Value = serde_json::from_str(mux_line.strip_prefix("load ").unwrap().trim()).unwrap();
@@ -3596,6 +3810,7 @@ mod tests {
             video_id: "qkLullaby02".into(),
             title: "Lullaby".into(),
             channel: "Quiet".into(),
+            channel_id: None,
             duration_secs: 1800,
             thumb_url: "https://i.ytimg.com/vi/qkLullaby02/hqdefault.jpg".into(),
         }]);
@@ -3632,6 +3847,7 @@ mod tests {
             video_id: "qkPasta0003".into(),
             title: "Pasta".into(),
             channel: "Kitchen".into(),
+            channel_id: None,
             duration_secs: 612,
             thumb_url: "https://i.ytimg.com/vi/qkPasta0003/hqdefault.jpg".into(),
         }]);
@@ -3693,6 +3909,7 @@ mod tests {
             video_id: "qkLullaby02".into(),
             title: "Lullaby".into(),
             channel: "Quiet Night".into(),
+            channel_id: None,
             duration_secs: 180,
             thumb_url: "https://i.ytimg.com/vi/qkLullaby02/hqdefault.jpg".into(),
         }]);
@@ -3978,6 +4195,7 @@ mod tests {
             video_id: "qkLullaby02".into(),
             title: "Lullaby".into(),
             channel: "Quiet Night".into(),
+            channel_id: None,
             duration_secs: 180,
             thumb_url: "https://i.ytimg.com/vi/qkLullaby02/hqdefault.jpg".into(),
         }]);
@@ -4059,6 +4277,7 @@ mod tests {
             video_id: "qkLullaby02".into(),
             title: "Lullaby".into(),
             channel: "Quiet Night".into(),
+            channel_id: None,
             duration_secs: 180,
             thumb_url: "https://i.ytimg.com/vi/qkLullaby02/hqdefault.jpg".into(),
         }]);
@@ -4209,6 +4428,7 @@ mod tests {
             video_id: "qkLullaby02".into(),
             title: "Lullaby".into(),
             channel: "Quiet Night".into(),
+            channel_id: None,
             duration_secs: 180,
             thumb_url: "https://i.ytimg.com/vi/qkLullaby02/hqdefault.jpg".into(),
         }]);
@@ -4252,6 +4472,7 @@ mod tests {
             video_id: "qkLullaby02".into(),
             title: "Lullaby".into(),
             channel: "Quiet Night".into(),
+            channel_id: None,
             duration_secs: 180,
             thumb_url: "https://i.ytimg.com/vi/qkLullaby02/hqdefault.jpg".into(),
         }]);
@@ -4409,6 +4630,7 @@ mod tests {
             loudness_gain_milli: 1000,
             short_description: None,
             caption_tracks: Vec::new(),
+            channel_id: None,
         };
         let p_launch = player.clone();
         let streams_clone = dummy_streams.clone();
@@ -5051,6 +5273,7 @@ mod tests {
             video_id: "qkDuckSng01".into(),
             title: "Next".into(),
             channel: "Quack".into(),
+            channel_id: None,
             duration_secs: 180,
             thumb_url: "https://i.ytimg.com/vi/qkDuckSng01/hqdefault.jpg".into(),
         }]);
@@ -5282,6 +5505,7 @@ mod tests {
             video_id: "qkDuckSng01".into(),
             title: "Next".into(),
             channel: "Quack".into(),
+            channel_id: None,
             duration_secs: 180,
             thumb_url: "https://i.ytimg.com/vi/qkDuckSng01/hqdefault.jpg".into(),
         }]);
@@ -5709,6 +5933,7 @@ mod tests {
             loudness_gain_milli: 500,
             short_description: None,
             caption_tracks: Vec::new(),
+            channel_id: None,
         };
         player
             .launch_streams(gen1, "qkDuckSng01", &streams, 0, false, (l, s))
@@ -6198,6 +6423,7 @@ mod tests {
             video_id: "qkLullaby02".into(),
             title: "Lullaby".into(),
             channel: "Quiet Night".into(),
+            channel_id: None,
             duration_secs: 180,
             thumb_url: "https://i.ytimg.com/vi/qkLullaby02/hqdefault.jpg".into(),
         }]);
@@ -6426,6 +6652,7 @@ mod tests {
             loudness_gain_milli: 1000,
             short_description: None,
             caption_tracks: Vec::new(),
+            channel_id: None,
         };
         player
             .launch_streams(gen1, "qkDuckSng01", &streams, 0, false, (l, s))
@@ -6484,6 +6711,228 @@ mod tests {
         assert_eq!(video_json["video_url"], "https://rr1.googlevideo.com/v720");
         assert_eq!(video_json["audio_url"], "https://rr1.googlevideo.com/a140");
         assert!(is_active() && is_visible());
+
+        player.shutdown();
+    }
+
+    #[tokio::test]
+    async fn kids_monotonic_budget_cap_and_bedtime_stop_playback_and_record_watch_history() {
+        use quack_agent::youtube::FixtureYouTubeProvider;
+        use quack_agent::youtube_policy::{
+            AllowedYouTubeChannel, RoomYouTubePolicy, YouTubePolicyUpdate,
+        };
+        use std::sync::atomic::{AtomicU8, AtomicUsize};
+
+        let _yt_lock = NATIVE_YT_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let yt = Arc::new(
+            YouTubeService::with_backend(
+                Arc::new(FixtureYouTubeProvider::default()),
+                quack_agent::youtube::YouTubeViewerBackend::NativeGStreamer,
+                None,
+            )
+            .unwrap(),
+        );
+        let hour = Arc::new(AtomicU8::new(14));
+        let hour_c = Arc::clone(&hour);
+        let policy = Arc::new(
+            YouTubePolicyStore::in_memory("kids-room".into()).with_clock(Arc::new(move || {
+                (2026, 20261208, hour_c.load(Ordering::Acquire))
+            })),
+        );
+        let channel_id = "UC1234567890123456789012";
+        policy
+            .apply_owner_update(YouTubePolicyUpdate {
+                household_allowlist: Some(vec![
+                    AllowedYouTubeChannel::validated(channel_id, "Duck Kids").unwrap(),
+                ]),
+                room: Some(RoomYouTubePolicy {
+                    kids_mode_enabled: true,
+                    daily_limit_mins: 1, // 60 seconds
+                    bedtime_start_hour: 20,
+                    bedtime_end_hour: 7,
+                    count_audio_only_towards_limit: false,
+                    ..Default::default()
+                }),
+                unlock_today: Some(false),
+                reset_used_today: Some(true),
+            })
+            .unwrap();
+        // Pre-seed 52 s watched today (8 s remaining before the 60 s daily cap).
+        assert_eq!(policy.record_monotonic_watch_secs(52, false), None);
+
+        let history = Arc::new(YouTubeHistoryStore::in_memory());
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_c = Arc::clone(&wakes);
+        let player = YouTubePlayer::new(
+            dir.path().to_path_buf(),
+            Arc::clone(&yt),
+            None,
+            tokio::runtime::Handle::current(),
+            0.35,
+            Arc::new(move || {
+                wakes_c.fetch_add(1, Ordering::AcqRel);
+            }),
+        )
+        .with_policy_and_history(Arc::clone(&policy), Arc::clone(&history));
+
+        let _ = yt.play(Some("qkDuckSng01"), None).await.unwrap();
+        let (l, s) = (yt.launch_revision(), yt.stop_revision());
+        assert!(player.activate_for_test("qkDuckSng01", l, s));
+        let _cmd_rx = player.install_mock_child_for_test();
+        let (gen1, child_seq) = {
+            let mut st = lock(&player.0.state);
+            st.active_channel_id = Some(channel_id.to_string());
+            st.last_budget_tick = Some(Instant::now() - Duration::from_secs(4));
+            (
+                player.0.generation.load(Ordering::Acquire),
+                st.child.as_ref().unwrap().seq,
+            )
+        };
+
+        // 1. Sub-15s progress tick adds 4 monotonic seconds (56/60s) and does not save history yet.
+        player.on_event_for_child(
+            YouTubePlayerEvent::Position {
+                position_secs: 10,
+                duration_secs: 240,
+            },
+            gen1,
+            Some(child_seq),
+            Some("qkDuckSng01"),
+            Some((l, s)),
+        );
+        assert!(is_active());
+        assert_eq!(yt.playback_state().status, YouTubeStatus::Playing);
+        assert!(
+            history.latest().is_none(),
+            "position delta < 15s should not trigger periodic history save"
+        );
+        assert_eq!(policy.snapshot().status.used_secs_today, 56);
+
+        // 2. >= 15s delta records watch history while still within budget (58/60s).
+        {
+            let mut st = lock(&player.0.state);
+            st.last_budget_tick = Some(Instant::now() - Duration::from_secs(2));
+        }
+        player.on_event_for_child(
+            YouTubePlayerEvent::Position {
+                position_secs: 18,
+                duration_secs: 240,
+            },
+            gen1,
+            Some(child_seq),
+            Some("qkDuckSng01"),
+            Some((l, s)),
+        );
+        let saved = history
+            .latest()
+            .expect("delta >= 15s must persist watch history");
+        assert_eq!(saved.video_id, "qkDuckSng01");
+        assert_eq!(saved.position_secs, 18);
+        assert_eq!(saved.duration_secs, 240);
+        assert_eq!(saved.channel_id.as_deref(), Some(channel_id));
+        assert!(!saved.audio_only);
+        assert_eq!(policy.snapshot().status.used_secs_today, 58);
+
+        // 3. Paused playback records history on pause and consumes zero daily budget.
+        {
+            let mut st = lock(&player.0.state);
+            st.last_reported_pos_secs = Some(22);
+        }
+        player.pause();
+        assert_eq!(history.latest().unwrap().position_secs, 22);
+        player.on_event_for_child(
+            YouTubePlayerEvent::Position {
+                position_secs: 22,
+                duration_secs: 240,
+            },
+            gen1,
+            Some(child_seq),
+            Some("qkDuckSng01"),
+            Some((l, s)),
+        );
+        assert_eq!(
+            policy.snapshot().status.used_secs_today,
+            58,
+            "paused playback must not consume daily watch budget"
+        );
+
+        // 4. Resume and tick 3 more monotonic seconds (61 >= 60s): stops player + service cleanly.
+        player.resume();
+        {
+            let mut st = lock(&player.0.state);
+            st.last_budget_tick = Some(Instant::now() - Duration::from_secs(3));
+        }
+        let wakes_before = wakes.load(Ordering::Acquire);
+        player.on_event_for_child(
+            YouTubePlayerEvent::Position {
+                position_secs: 25,
+                duration_secs: 240,
+            },
+            gen1,
+            Some(child_seq),
+            Some("qkDuckSng01"),
+            Some((l, s)),
+        );
+        assert!(
+            !is_active(),
+            "daily budget cap must stop native YouTube playback immediately"
+        );
+        assert_eq!(
+            yt.playback_state().status,
+            YouTubeStatus::Idle,
+            "daily budget cap must transition YouTubeService to Idle"
+        );
+        assert!(
+            lock(&player.0.state).child.is_none(),
+            "daily budget cap must reap quack-video-player child"
+        );
+        assert!(wakes.load(Ordering::Acquire) > wakes_before);
+        assert_eq!(
+            policy.blocked_reason(false, false).as_deref(),
+            Some("daily_limit")
+        );
+        assert_eq!(
+            history.latest().unwrap().position_secs,
+            25,
+            "budget-cap stop must persist final playback position to watch history"
+        );
+
+        // 5. Bedtime enforcement also stops active playback even with remaining daily budget.
+        policy
+            .apply_owner_update(YouTubePolicyUpdate {
+                reset_used_today: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        let _ = yt.play(Some("qkDuckSng01"), None).await.unwrap();
+        let (l2, s2) = (yt.launch_revision(), yt.stop_revision());
+        assert!(player.activate_for_test("qkDuckSng01", l2, s2));
+        let _cmd_rx2 = player.install_mock_child_for_test();
+        let (gen2, child_seq2) = {
+            let st = lock(&player.0.state);
+            (
+                player.0.generation.load(Ordering::Acquire),
+                st.child.as_ref().unwrap().seq,
+            )
+        };
+        hour.store(21, Ordering::Release); // inside 20..7 bedtime window
+        player.on_event_for_child(
+            YouTubePlayerEvent::Position {
+                position_secs: 4,
+                duration_secs: 240,
+            },
+            gen2,
+            Some(child_seq2),
+            Some("qkDuckSng01"),
+            Some((l2, s2)),
+        );
+        assert!(!is_active(), "bedtime window must stop playback immediately");
+        assert_eq!(yt.playback_state().status, YouTubeStatus::Idle);
+        assert_eq!(
+            policy.blocked_reason(false, false).as_deref(),
+            Some("bedtime")
+        );
 
         player.shutdown();
     }

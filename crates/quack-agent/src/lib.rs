@@ -30,6 +30,7 @@ pub mod mcp_server;
 pub mod memory_eval;
 pub mod music;
 pub mod music_cache;
+pub mod music_pinned;
 pub mod notebook;
 pub mod pack_index;
 pub mod policy;
@@ -53,6 +54,7 @@ pub mod weather;
 pub mod web_search;
 pub mod youtube;
 pub mod youtube_enrichment;
+pub mod youtube_policy;
 
 pub use ambient::{
     AmbientController, AmbientPlaybackBackend, AmbientPreset, AmbientSessionState, SleepTarget,
@@ -119,6 +121,10 @@ pub use music_cache::{
     SpeculativePlayIntent, SpeculativePrefetchCache, TRACK_CACHE_TTL_SECS, TrackMemoryCache,
     extract_speculative_play_intent, extract_speculative_play_query,
 };
+pub use music_pinned::{
+    MAX_PINNED_CACHE_BYTES, MAX_PINNED_FILE_BYTES, PINNED_MUSIC_DIR, PinnedAudioCache,
+    PinnedMusicEntry, ensure_ogg_opus_bytes,
+};
 pub use pack_index::{PackIndex, PackRecord, PackSearchHit, PackSearchResponse};
 pub use policy::{CallerPrincipal, Gate, SafetyConfig};
 pub use screensaver::{
@@ -172,4 +178,9 @@ pub use youtube::{
     YOUTUBE_DEVICE_SCOPES, YOUTUBE_TV_URL, YouTubeCaptionCue, YouTubeCaptionTrack,
     YouTubeCatalogProvider, YouTubeChapter, YouTubeDeviceFlowConfig, YouTubeLinkState,
     YouTubePlaybackState, YouTubeService, YouTubeStatus, YouTubeVideo, YouTubeViewerBackend,
+};
+pub use youtube_policy::{
+    AllowedYouTubeChannel, RoomYouTubePolicy, YOUTUBE_HISTORY_FILE, YOUTUBE_POLICY_FILE,
+    YouTubeHistoryEntry, YouTubeHistoryStore, YouTubePolicyRevision, YouTubePolicySnapshot,
+    YouTubePolicyStatus, YouTubePolicyStore, YouTubePolicyUpdate,
 };

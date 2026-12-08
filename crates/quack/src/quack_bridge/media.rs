@@ -278,6 +278,14 @@ impl QuackApplianceController {
             .is_some_and(|s| s.is_audio_session() && s.playing);
         // Check cleared seqs BEFORE taking `airplay_music` to respect canonical lock order
         // (`now_playing -> external_session -> airplay_music`).
+        if is_audio && self.runtime.ctx.youtube_policy.should_block_external_receivers() {
+            log::info!(
+                event = "kids_external_receiver_blocked",
+                receiver = "airplay";
+                "blocked AirPlay audio session due to Kids Mode"
+            );
+            return;
+        }
         if is_audio && self.is_airplay_seq_cleared(seq) {
             return;
         }
@@ -3154,6 +3162,7 @@ duration_ms = 1200
                     video_id: "dQw4w9WgXcQ".into(),
                     title: "Unknown length".into(),
                     channel: "Channel".into(),
+                    channel_id: None,
                     duration_secs: 0,
                     thumb_url: String::new(),
                 },
@@ -3162,6 +3171,7 @@ duration_ms = 1200
                     video_id: "9bZkp7q19f0".into(),
                     title: "Known length".into(),
                     channel: "Channel".into(),
+                    channel_id: None,
                     duration_secs: 134,
                     thumb_url: String::new(),
                 },

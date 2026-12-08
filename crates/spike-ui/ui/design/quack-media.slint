@@ -577,6 +577,8 @@ export component QuackYouTubeApp inherits Rectangle {
     in property <string> caption-text: "";
     in property <[float]> chapter-ratios: [];
     in property <[ScrubberBand]> sponsor-bands: [];
+    in property <bool> kids-blocked: false;
+    in property <string> kids-block-reason: "";
     in-out property <length> browse-scroll-y: 0px;
     in property <bool> still: false;
     in property <string> talk-label: "Talk";
@@ -597,6 +599,7 @@ export component QuackYouTubeApp inherits Rectangle {
     callback play-up-next();
     callback cancel-autoplay();
     callback back-to-browse();
+    callback back-to-clock();
     callback stop();
     callback back();
     callback talk-clicked();
@@ -756,8 +759,122 @@ export component QuackYouTubeApp inherits Rectangle {
     height: 100%;
     background: Theme.screen-bg;
 
+    // ---- Kids Mode calm full-bleed Zero-Pill blocked card (zero PIN, zero browse/search) ----
+    if root.kids-blocked: Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: Theme.screen-bg;
+
+        QuackBentoCard {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: min(720px, parent.width - 64px);
+            height: root.portrait ? 440px : 408px;
+            role: "panel";
+            still: root.still || Theme.is-night;
+
+            VerticalLayout {
+                padding-top: 44px;
+                padding-bottom: 44px;
+                padding-left: root.portrait ? 36px : 52px;
+                padding-right: root.portrait ? 36px : 52px;
+                spacing: 18px;
+                alignment: center;
+
+                HorizontalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 72px;
+                        height: 72px;
+                        border-radius: Grid.tile-radius;
+                        background: root.kids-block-reason == "bedtime" ? Theme.sky : Theme.butter;
+
+                        Icon {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            width: 36px;
+                            height: 36px;
+                            source: root.kids-block-reason == "bedtime" ? QuackIcons.focus-moon : QuackIcons.clock;
+                            color: root.kids-block-reason == "bedtime" ? Theme.sky-ink : Theme.butter-ink;
+                        }
+                    }
+                }
+
+                Text {
+                    text: root.kids-block-reason == "bedtime" ? @tr("Quiet hours") : @tr("Time's up for today");
+                    font-size: root.portrait ? 36px : 40px;
+                    font-weight: 700;
+                    color: Theme.ink-white;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                    accessible-role: text;
+                    accessible-label: self.text;
+                }
+
+                Text {
+                    text: @tr("Ask a parent on the Quack phone app to unlock.");
+                    font-size: 22px;
+                    font-weight: 400;
+                    color: Theme.idle-ink;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                    accessible-role: text;
+                    accessible-label: self.text;
+                }
+
+                Rectangle {
+                    height: 8px;
+                    background: transparent;
+                }
+
+                HorizontalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: max(232px, back-clock-row.preferred-width);
+                        height: 56px;
+                        border-radius: Grid.control-radius;
+                        background: back-clock-touch.pressed ? Theme.butter.darker(0.12) : Theme.butter;
+                        transform-scale: back-clock-touch.pressed ? 0.96 : 1.0;
+
+                        animate transform-scale {
+                            duration: (root.still || Theme.is-night) ? 0ms : 120ms;
+                            easing: ease-out;
+                        }
+
+                        back-clock-row := HorizontalLayout {
+                            padding-left: 28px;
+                            padding-right: 28px;
+                            alignment: center;
+
+                            Text {
+                                text: @tr("Back to Clock");
+                                font-size: 20px;
+                                font-weight: 700;
+                                color: Theme.butter-ink;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        back-clock-touch := TouchArea {
+                            accessible-role: button;
+                            accessible-label: @tr("Back to Clock");
+                            accessible-action-default => {
+                                Feedback.back();
+                                root.back-to-clock();
+                            }
+                            clicked => {
+                                Feedback.back();
+                                root.back-to-clock();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // ---- Browse mode ----
-    if !root.playing && !root.loading: Rectangle {
+    if !root.kids-blocked && !root.playing && !root.loading: Rectangle {
         width: parent.width;
         height: parent.height;
         background: Theme.screen-bg;
@@ -884,7 +1001,7 @@ export component QuackYouTubeApp inherits Rectangle {
     }
 
     // A cached poster can sit behind the duck while the first frame buffers.
-    if !root.playing && root.loading: Rectangle {
+    if !root.kids-blocked && !root.playing && root.loading: Rectangle {
         width: parent.width;
         height: parent.height;
         background: Theme.screen-bg;
@@ -933,7 +1050,7 @@ export component QuackYouTubeApp inherits Rectangle {
     }
 
     // ---- Playback stage: Aspect-preserving (16:9 contain + auto-hiding 4s HUD + double-tap seek) ----
-    if root.playing: Rectangle {
+    if !root.kids-blocked && root.playing: Rectangle {
         width: parent.width;
         height: parent.height;
         background: #000000;
@@ -1553,7 +1670,7 @@ export component QuackYouTubeApp inherits Rectangle {
         }
     }
 
-    if root.playing && root.queue-open: Rectangle {
+    if !root.kids-blocked && root.playing && root.queue-open: Rectangle {
         background: Theme.scrim;
         TouchArea { clicked => { root.queue-open = false; } }
         Rectangle {

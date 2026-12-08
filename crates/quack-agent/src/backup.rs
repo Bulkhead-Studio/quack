@@ -61,6 +61,7 @@ const TRACKED_ROOT_FILES: &[&str] = &[
     "ai-auth.json",
     "family-events.json",
     "linked-units.json",
+    "youtube-policy.json",
     PULL_TOKEN_FILE,
 ];
 
@@ -1141,6 +1142,11 @@ fn validate_archive_rel_path(path: &Path, is_dir: bool) -> Result<String, String
         || state_rel == crate::music::SPEAKER_MUSIC_PREFS_FILE
         || state_rel == crate::voice_memory::NOTEBOOK_FILE
         || state_rel == crate::voice_memory::CONSENT_FILE
+        || state_rel == "youtube-history.json"
+        || state_rel == "youtube-visitor.json"
+        || state_rel == "youtube-clients.json"
+        || state_rel == "music-pinned"
+        || state_rel.starts_with("music-pinned/")
     {
         return Err(format!("forbidden file in backup archive: {normalized}"));
     }
@@ -2364,5 +2370,84 @@ mod tests {
         .unwrap();
         assert!(!verify_pull_token(state, &tok));
         assert!(!pull_token_configured(state));
+    }
+
+    #[test]
+    fn youtube_policy_survives_backup_while_history_visitor_clients_and_pinned_music_are_rejected() {
+        assert_eq!(crate::youtube_policy::YOUTUBE_POLICY_FILE, "youtube-policy.json");
+        assert_eq!(crate::youtube_policy::YOUTUBE_HISTORY_FILE, "youtube-history.json");
+        assert_eq!(crate::music_pinned::PINNED_MUSIC_DIR, "music-pinned");
+
+        let src = tempdir().unwrap();
+        let key = ensure_recovery_key(src.path()).unwrap();
+        let key_bytes = decode_recovery_key(&key).unwrap();
+        let policy_bytes = br#"{"revision":{"timestamp_ms":1000,"unit_id":"unit-a"},"household_allowlist":[{"channel_id":"UC1234567890123456789012","name":"Science Kids"}],"room":{"calm_browse":true,"kids_mode_enabled":true,"daily_limit_mins":30,"bedtime_start_hour":20,"bedtime_end_hour":7,"count_audio_only_towards_limit":false,"allow_music_during_bedtime":false,"block_external_receivers_in_kids_mode":true}}"#;
+        fs::write(src.path().join("youtube-policy.json"), policy_bytes).unwrap();
+        fs::write(src.path().join("youtube-history.json"), br#"[{"video_id":"abc12345678"}]"#).unwrap();
+        fs::write(src.path().join("youtube-visitor.json"), br#"{"visitor_data":"secret-visitor"}"#).unwrap();
+        fs::write(src.path().join("youtube-clients.json"), br#"{"order":["VISIONOS"]}"#).unwrap();
+        fs::create_dir_all(src.path().join("music-pinned")).unwrap();
+        fs::write(src.path().join("music-pinned").join("a.ogg"), b"OggS-fake-audio").unwrap();
+
+        let exported = export_encrypted_backup(src.path(), &BackupOptions::default()).unwrap();
+        assert_eq!(
+            exported.file_count, 1,
+            "export must include only youtube-policy.json and exclude history, visitor, clients, and music-pinned"
+        );
+
+        let dst = tempdir().unwrap();
+        restore_encrypted_backup(dst.path(), &exported.bytes, &key, None).unwrap();
+        assert_eq!(
+            fs::read(dst.path().join("youtube-policy.json")).unwrap(),
+            policy_bytes
+        );
+        assert!(!dst.path().join("youtube-history.json").exists());
+        assert!(!dst.path().join("youtube-visitor.json").exists());
+        assert!(!dst.path().join("youtube-clients.json").exists());
+        assert!(!dst.path().join("music-pinned").exists());
+
+        assert_eq!(
+            validate_archive_rel_path(Path::new("state/youtube-policy.json"), false).as_deref(),
+            Ok("state/youtube-policy.json")
+        );
+
+        for forbidden in [
+            "youtube-history.json",
+            "youtube-visitor.json",
+            "youtube-clients.json",
+            "music-pinned",
+            "music-pinned/a.ogg",
+        ] {
+            let rel = format!("state/{forbidden}");
+            assert!(
+                validate_archive_rel_path(Path::new(&rel), false).is_err(),
+                "validate_archive_rel_path must reject {rel}"
+            );
+            let payload = b"forged-youtube-or-pinned-blob";
+            let manifest = serde_json::to_vec(&BackupManifest {
+                format_version: 1,
+                created_at_unix: 100,
+                include_packs: false,
+                content_etag: "abc".into(),
+                files: vec![ManifestFileEntry {
+                    path: rel.clone(),
+                    size: payload.len() as u64,
+                    sha256: sha256_hex(payload),
+                }],
+            })
+            .unwrap();
+            let forged = build_custom_encrypted_archive(
+                &key_bytes,
+                &[
+                    ("manifest.json", tar::EntryType::Regular, &manifest, None),
+                    (&rel, tar::EntryType::Regular, payload, None),
+                ],
+            );
+            assert!(
+                restore_encrypted_backup(dst.path(), &forged, &key, None).is_err(),
+                "restore must reject forged archive containing {rel}"
+            );
+            assert!(!dst.path().join(forbidden).exists());
+        }
     }
 }

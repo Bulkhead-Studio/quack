@@ -469,6 +469,7 @@ mod tests {
             provider_kind: MusicProviderKind::YouTubeMusic,
             title: "Midnight Jazz".into(),
             artist: "Bill Evans".into(),
+            channel_id: Some("UCBillEvansChannel000001".into()),
             album: None,
             duration_ms: Some(210_000),
             cover_url: None,

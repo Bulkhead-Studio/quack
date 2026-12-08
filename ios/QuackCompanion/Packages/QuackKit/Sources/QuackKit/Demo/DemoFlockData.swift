@@ -331,6 +331,53 @@ public enum DemoFlockData {
             isInternal: true
         )
     ]
+
+    public static func makeYouTubePolicy(for unitId: String) -> YouTubePolicySnapshot {
+        YouTubePolicySnapshot(
+            revision: YouTubePolicyRevision(timestampMs: 1_796_550_000_000, unitId: unitId),
+            householdAllowlist: [
+                AllowedYouTubeChannel(channelId: "UCdemoChannelRaffi000001", name: "Raffi"),
+                AllowedYouTubeChannel(channelId: "UCdemoChannelSciKids0002", name: "SciShow Kids")
+            ],
+            room: RoomYouTubePolicy(
+                calmBrowse: true,
+                kidsModeEnabled: unitId == kitchenUnitId,
+                dailyLimitMins: 30,
+                bedtimeStartHour: 20,
+                bedtimeEndHour: 7,
+                countAudioOnlyTowardsLimit: false,
+                allowMusicDuringBedtime: false,
+                blockExternalReceiversInKidsMode: true
+            ),
+            status: YouTubePolicyStatus(
+                usedSecsToday: 420,
+                remainingSecsToday: 1380,
+                blockedReason: nil,
+                unlockedForToday: false
+            )
+        )
+    }
+
+    public static let pinnedMusic = PinnedMusicList(
+        totalBytes: 11_534_336,
+        maxBytes: PinnedMusicList.defaultMaxBytes,
+        items: [
+            PinnedMusicItem(
+                id: "pin-morning-1",
+                title: "Here Comes the Sun",
+                artist: "Acoustic Morning",
+                sizeBytes: 5_242_880,
+                pinnedAtEpoch: 1_796_400_000
+            ),
+            PinnedMusicItem(
+                id: "pin-morning-2",
+                title: "Baby Beluga",
+                artist: "Raffi",
+                sizeBytes: 6_291_456,
+                pinnedAtEpoch: 1_796_450_000
+            )
+        ]
+    )
 }
 
 /// Interactive in-memory API client used in `--demo-mode` so every toggle/slider/action feels alive.
@@ -338,11 +385,21 @@ public actor DemoQuackAPIClient: QuackAPIClientProtocol {
     private var statesByHost: [String: CompanionStateResponse]
     private var events: EventBusSnapshot = DemoFlockData.makeEvents()
     private var backup: BackupStatusSnapshot = DemoFlockData.backupStatus
+    private var youtubePoliciesByHost: [String: YouTubePolicySnapshot]
+    private var pinnedMusicByHost: [String: PinnedMusicList]
 
     public init(paletteOverride: QuackPaletteID? = nil) {
         self.statesByHost = [
             "192.0.2.10": DemoFlockData.makeState(for: DemoFlockData.kitchenUnitId, paletteOverride: paletteOverride),
             "192.0.2.11": DemoFlockData.makeState(for: DemoFlockData.livingRoomUnitId, paletteOverride: paletteOverride)
+        ]
+        self.youtubePoliciesByHost = [
+            "192.0.2.10": DemoFlockData.makeYouTubePolicy(for: DemoFlockData.kitchenUnitId),
+            "192.0.2.11": DemoFlockData.makeYouTubePolicy(for: DemoFlockData.livingRoomUnitId)
+        ]
+        self.pinnedMusicByHost = [
+            "192.0.2.10": DemoFlockData.pinnedMusic,
+            "192.0.2.11": DemoFlockData.pinnedMusic
         ]
     }
 
@@ -544,5 +601,62 @@ public actor DemoQuackAPIClient: QuackAPIClientProtocol {
         state.device.homeConfigured = false
         statesByHost[key] = state
         return disconnected
+    }
+
+    public func fetchYouTubePolicy(baseURL: URL, bearerToken: String) async throws -> YouTubePolicySnapshot {
+        let key = hostKey(baseURL)
+        return youtubePoliciesByHost[key] ?? DemoFlockData.makeYouTubePolicy(for: DemoFlockData.kitchenUnitId)
+    }
+
+    public func updateYouTubePolicy(
+        baseURL: URL,
+        bearerToken: String,
+        _ update: YouTubePolicyUpdate
+    ) async throws -> YouTubePolicySnapshot {
+        let key = hostKey(baseURL)
+        var policy = youtubePoliciesByHost[key] ?? DemoFlockData.makeYouTubePolicy(for: DemoFlockData.kitchenUnitId)
+        if let allowlist = update.householdAllowlist {
+            policy.householdAllowlist = allowlist
+            for host in youtubePoliciesByHost.keys {
+                youtubePoliciesByHost[host]?.householdAllowlist = allowlist
+            }
+        }
+        if let room = update.room {
+            policy.room = room
+        }
+        let used = update.resetUsedToday == true ? 0 : policy.status.usedSecsToday
+        let unlocked = update.unlockToday ?? policy.status.unlockedForToday
+        let remaining: Int? = policy.room.dailyLimitMins > 0
+            ? max(0, policy.room.dailyLimitMins * 60 - used)
+            : nil
+        let blockedReason: String? = (!unlocked && policy.room.kidsModeEnabled && remaining == 0)
+            ? "daily_limit_reached"
+            : nil
+        policy.status = YouTubePolicyStatus(
+            usedSecsToday: used,
+            remainingSecsToday: remaining,
+            blockedReason: blockedReason,
+            unlockedForToday: unlocked
+        )
+        policy.revision = YouTubePolicyRevision(
+            timestampMs: max(policy.revision.timestampMs + 1, UInt64(Date().timeIntervalSince1970 * 1000)),
+            unitId: policy.revision.unitId
+        )
+        youtubePoliciesByHost[key] = policy
+        return policy
+    }
+
+    public func fetchPinnedMusic(baseURL: URL, bearerToken: String) async throws -> PinnedMusicList {
+        pinnedMusicByHost[hostKey(baseURL)] ?? DemoFlockData.pinnedMusic
+    }
+
+    public func deletePinnedMusic(baseURL: URL, bearerToken: String, id: String) async throws -> Bool {
+        let key = hostKey(baseURL)
+        let current = pinnedMusicByHost[key] ?? DemoFlockData.pinnedMusic
+        let filtered = current.items.filter { $0.id != id }
+        let removed = filtered.count != current.items.count
+        let total = filtered.reduce(UInt64(0)) { $0 + $1.sizeBytes }
+        pinnedMusicByHost[key] = PinnedMusicList(totalBytes: total, maxBytes: current.maxBytes, items: filtered)
+        return removed
     }
 }

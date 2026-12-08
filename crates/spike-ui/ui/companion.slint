@@ -455,6 +455,8 @@ export component CompanionWindow inherits Window {
     in-out property <string> youtube-caption-text: "";
     in-out property <[float]> youtube-chapter-ratios: [];
     in-out property <[ScrubberBand]> youtube-sponsor-bands: [];
+    in-out property <bool> youtube-kids-blocked: false;
+    in-out property <string> youtube-kids-block-reason: "";
     callback youtube-video-clicked(string);
     callback youtube-category-changed(string);
     callback youtube-toggle-play();
@@ -1731,7 +1733,7 @@ export component CompanionWindow inherits Window {
         if (direction == 1 && (root.has-back-overlay || root.sounds-title != "")) {
             return;
         }
-        if (direction == -1 && root.norm-page == "youtube" && root.youtube-playing) {
+        if (direction == -1 && root.norm-page == "youtube" && root.youtube-playing && !root.youtube-kids-blocked) {
             Feedback.back();
             root.youtube-back-to-browse();
             return;
@@ -2702,8 +2704,8 @@ export component CompanionWindow inherits Window {
             receiver-available: root.youtube-receiver-available;
             discoverable: root.youtube-discoverable;
             receiver-active: root.youtube-receiver-active;
-            playing: root.youtube-playing && (root.youtube-frame-ready || root.youtube-audio-only);
-            loading: youtube-page.active && (root.youtube-playing || root.youtube-receiver-active) && !root.youtube-frame-ready && !root.youtube-audio-only;
+            playing: !root.youtube-kids-blocked && root.youtube-playing && (root.youtube-frame-ready || root.youtube-audio-only);
+            loading: !root.youtube-kids-blocked && youtube-page.active && (root.youtube-playing || root.youtube-receiver-active) && !root.youtube-frame-ready && !root.youtube-audio-only;
             frame: root.youtube-frame;
             poster: root.youtube-poster;
             current-title: root.youtube-current-title;
@@ -2722,6 +2724,8 @@ export component CompanionWindow inherits Window {
             caption-text: root.youtube-caption-text;
             chapter-ratios: root.youtube-chapter-ratios;
             sponsor-bands: root.youtube-sponsor-bands;
+            kids-blocked: root.youtube-kids-blocked;
+            kids-block-reason: root.youtube-kids-block-reason;
             still: root.quiet-motion || !youtube-page.active;
             talk-label: root.t.talk;
             video-clicked(id) => {
@@ -2763,6 +2767,9 @@ export component CompanionWindow inherits Window {
             }
             back-to-browse => {
                 root.youtube-back-to-browse();
+            }
+            back-to-clock => {
+                root.move-shell(0);
             }
             stop => {
                 root.youtube-stop();

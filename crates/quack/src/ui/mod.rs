@@ -922,6 +922,7 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn set_youtube_audio_only(&self, _audio_only: bool) {}
     fn set_youtube_captions(&self, _enabled: bool, _text: &str) {}
     fn set_youtube_scrubber_markers(&self, _chapter_ratios: &[f32], _sponsor_bands: &[(f32, f32)]) {}
+    fn set_youtube_kids_blocked(&self, _blocked: bool, _reason: &str) {}
     fn on_youtube_toggle_audio_only(&self, _f: impl Fn() + 'static) {}
     fn on_youtube_toggle_captions(&self, _f: impl Fn() + 'static) {}
     fn set_airplay_meta(&self, device_name: &str, hls_enabled: bool);
@@ -1396,6 +1397,8 @@ macro_rules! impl_screen {
                     obj.insert("youtube_caption_text".into(), serde_json::json!(self.get_youtube_caption_text().as_str()));
                     obj.insert("youtube_chapter_count".into(), serde_json::json!(self.get_youtube_chapter_ratios().row_count()));
                     obj.insert("youtube_sponsor_band_count".into(), serde_json::json!(self.get_youtube_sponsor_bands().row_count()));
+                    obj.insert("youtube_kids_blocked".into(), serde_json::json!(self.get_youtube_kids_blocked()));
+                    obj.insert("youtube_kids_block_reason".into(), serde_json::json!(self.get_youtube_kids_block_reason().as_str()));
                     obj.insert("speaker_volume_percent".into(), serde_json::json!(self.get_volume_hud_percent()));
                     obj.insert("speaker_muted".into(), serde_json::json!(self.get_volume_hud_muted()));
                     obj.insert("orientation_mode".into(), serde_json::json!(self.get_orientation_mode().as_str()));
@@ -3165,6 +3168,14 @@ macro_rules! impl_screen {
             fn set_youtube_audio_only(&self, audio_only: bool) {
                 $m::CompanionWindow::set_youtube_audio_only(self, audio_only);
             }
+            fn set_youtube_kids_blocked(&self, blocked: bool, reason: &str) {
+                if $m::CompanionWindow::get_youtube_kids_blocked(self) != blocked {
+                    $m::CompanionWindow::set_youtube_kids_blocked(self, blocked);
+                }
+                if $m::CompanionWindow::get_youtube_kids_block_reason(self).as_str() != reason {
+                    $m::CompanionWindow::set_youtube_kids_block_reason(self, reason.into());
+                }
+            }
             fn set_youtube_captions(&self, enabled: bool, text: &str) {
                 if $m::CompanionWindow::get_youtube_captions_enabled(self) != enabled {
                     $m::CompanionWindow::set_youtube_captions_enabled(self, enabled);
@@ -4300,6 +4311,10 @@ mod tests {
         Screen::set_youtube_audio_only(screen, true);
         assert!(screen.get_youtube_audio_only());
 
+        Screen::set_youtube_kids_blocked(screen, true, "daily_limit");
+        assert!(screen.get_youtube_kids_blocked());
+        assert_eq!(screen.get_youtube_kids_block_reason().as_str(), "daily_limit");
+
         Screen::set_youtube_captions(screen, true, "שלום YouTube");
         assert!(screen.get_youtube_captions_enabled());
         assert_eq!(
@@ -4346,6 +4361,8 @@ mod tests {
         {
             let snap = Screen::qa_snapshot(screen);
             assert_eq!(snap["youtube_audio_only"], serde_json::json!(true));
+            assert_eq!(snap["youtube_kids_blocked"], serde_json::json!(true));
+            assert_eq!(snap["youtube_kids_block_reason"], serde_json::json!("daily_limit"));
             assert_eq!(snap["youtube_captions_enabled"], serde_json::json!(true));
             assert_eq!(snap["youtube_chapter_count"], serde_json::json!(2));
             assert_eq!(snap["youtube_sponsor_band_count"], serde_json::json!(1));

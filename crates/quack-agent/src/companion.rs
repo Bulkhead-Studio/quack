@@ -215,6 +215,10 @@ fn is_owner_only_route(method: &str, path: &str) -> bool {
             | ("DELETE", "/api/link/peer")
             | ("POST", "/api/link/shared-albums")
             | ("POST", "/api/pair/devices/role")
+            | ("GET", "/api/youtube/policy")
+            | ("POST", "/api/youtube/policy")
+            | ("POST", "/api/music/pinned")
+            | ("DELETE", "/api/music/pinned")
     )
 }
 
@@ -495,6 +499,7 @@ impl CompanionServerHandle {
                 "failed to lock recovery key and revoke pull token after unpair-all"
             );
         }
+        self.state.wipe_youtube_private_state();
         self.state.mark_ui_dirty();
         Ok(count)
     }
@@ -503,14 +508,16 @@ impl CompanionServerHandle {
         let (revoked, remaining) = self.state.revoke_device(device_id)?;
         if let Some(owner) = revoked {
             self.state.forget_revoked_owners(&[owner])?;
-            if remaining == 0
-                && let Err(err) =
+            if remaining == 0 {
+                if let Err(err) =
                     backup::lock_recovery_key_and_revoke_pull_token(&self.state.config.state_dir)
-            {
-                tracing::warn!(
-                    error = %err,
-                    "failed to lock recovery key after revoking last companion device"
-                );
+                {
+                    tracing::warn!(
+                        error = %err,
+                        "failed to lock recovery key after revoking last companion device"
+                    );
+                }
+                self.state.wipe_youtube_private_state();
             }
             self.state.mark_ui_dirty();
             Ok(true)
@@ -892,6 +899,21 @@ impl CompanionState {
         Ok(())
     }
 
+    fn wipe_youtube_private_state(&self) {
+        if let Err(err) = self.runtime.ctx.youtube_history.erase_all() {
+            tracing::warn!(
+                event = "youtube_history_erase_failed",
+                error = %err,
+                "failed to erase youtube watch history on unpair"
+            );
+        }
+        let _ = self.runtime.ctx.youtube.erase_visitor_data();
+        tracing::info!(
+            event = "youtube_private_state_wiped",
+            "wiped youtube history and visitor data on unpair"
+        );
+    }
+
     fn mint_session(&self, device_name: &str, client_kind: &str) -> Result<(String, PairedDeviceSummary), String> {
         let raw_token = csprng_hex(32)?;
         let token_hash = sha256_hex(raw_token.as_bytes());
@@ -1170,6 +1192,7 @@ async fn handle_connection(
             | ("POST", "/api/link/focus")
             | ("POST", "/api/link/media-transfer")
             | ("POST", "/api/link/ha")
+            | ("POST", "/api/link/youtube-policy")
     );
     if is_api && !is_public_api {
         if is_peer_route {
@@ -1192,6 +1215,20 @@ async fn handle_connection(
             {
                 let mut stream = reader.into_inner();
                 return write_json_error(&mut stream, "403 Forbidden", "secure same-home link required", true).await;
+            }
+            if head.path == "/api/link/youtube-policy"
+                && !authenticated_peer
+                    .as_ref()
+                    .is_some_and(|linked| linked.scope == LinkScope::SameHome)
+            {
+                let mut stream = reader.into_inner();
+                return write_json_error(
+                    &mut stream,
+                    "403 Forbidden",
+                    "youtube policy sync requires same_home scope",
+                    true,
+                )
+                .await;
             }
         } else if head.method == "GET" && head.path == "/api/backup/latest" {
             let auth_device = extract_auth_token(&head.headers)
@@ -1875,6 +1912,15 @@ async fn dispatch_request(
             };
             return handle_link_media_transfer(state, req, &auth_peer).await;
         }
+        ("POST", "/api/link/youtube-policy") => {
+            let Some(auth_peer) = authenticate_peer_bearer(state, req) else {
+                return HttpResponse::json(
+                    "401 Unauthorized",
+                    json!({ "error": "peer authentication required" }),
+                );
+            };
+            return handle_link_youtube_policy(state, req, &auth_peer);
+        }
         _ => {}
     }
 
@@ -1966,8 +2012,10 @@ async fn dispatch_request(
                     .await;
                     if remaining == 0 {
                         let state_dir = state.config.state_dir.clone();
+                        let st = Arc::clone(state);
                         let _ = tokio::task::spawn_blocking(move || {
-                            backup::lock_recovery_key_and_revoke_pull_token(&state_dir)
+                            let _ = backup::lock_recovery_key_and_revoke_pull_token(&state_dir);
+                            st.wipe_youtube_private_state();
                         })
                         .await;
                     }
@@ -2041,6 +2089,11 @@ async fn dispatch_request(
         ("POST", "/api/ha/disconnect") => handle_ha_disconnect(state, &device.id).await,
         ("POST", "/api/music/link/start") => handle_music_link_start(state, req, &device.id).await,
         ("POST", "/api/music/link/finish") => handle_music_link_finish(state, req, &device.id).await,
+        ("GET", "/api/youtube/policy") => handle_youtube_policy_get(state),
+        ("POST", "/api/youtube/policy") => handle_youtube_policy_post(state, req).await,
+        ("GET", "/api/music/pinned") => handle_music_pinned_list(state),
+        ("POST", "/api/music/pinned") => handle_music_pinned_add(state, req).await,
+        ("DELETE", "/api/music/pinned") => handle_music_pinned_delete(state, req),
         _ => HttpResponse::json("404 Not Found", json!({ "error": "not found" })),
     }
 }
@@ -3404,6 +3457,26 @@ async fn handle_link_focus(
     }
 }
 
+fn is_kids_mode_refusal(output: &Value, kids_mode_active: bool) -> bool {
+    let text = output.to_string().to_ascii_lowercase();
+    if text.contains("kids")
+        || text.contains("bedtime")
+        || text.contains("allowlist")
+        || text.contains("daily_limit")
+        || text.contains("daily limit")
+        || text.contains("screen_time")
+        || text.contains("screen time")
+        || text.contains("kids_mode")
+    {
+        return true;
+    }
+    kids_mode_active
+        && (text.contains("blocked")
+            || text.contains("not allowed")
+            || text.contains("policy")
+            || text.contains("limit"))
+}
+
 async fn handle_link_media_transfer(
     state: &Arc<CompanionState>,
     req: &ParsedRequest,
@@ -3419,9 +3492,106 @@ async fn handle_link_media_transfer(
     else {
         return HttpResponse::json("400 Bad Request", json!({ "error": "invalid transfer payload" }));
     };
+
+    if payload.media_kind.as_deref() == Some("youtube") {
+        let video_id = payload
+            .video_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let clean_query = payload.query.trim();
+        if video_id.is_none() && clean_query.is_empty() {
+            return HttpResponse::json(
+                "400 Bad Request",
+                json!({ "error": "missing video_id or query" }),
+            );
+        }
+        if let Some(reason) = state
+            .runtime
+            .ctx
+            .youtube_policy
+            .blocked_reason(payload.audio_only, false)
+        {
+            tracing::info!(
+                event = "link_media_transfer_blocked",
+                media_kind = "youtube",
+                reason = %reason,
+                "blocked same-home youtube handoff due to Kids Mode"
+            );
+            return HttpResponse::json(
+                "403 Forbidden",
+                json!({ "ok": false, "error": format!("youtube transfer blocked by Kids Mode ({reason})") }),
+            );
+        }
+        let mut play_args = json!({});
+        if let Some(vid) = video_id {
+            play_args["video_id"] = json!(vid);
+        }
+        if !clean_query.is_empty() {
+            play_args["query"] = json!(clean_query);
+        }
+        let res = state
+            .runtime
+            .invoke(CallerPrincipal::TouchUi, "youtube.play", play_args)
+            .await;
+        if res.ok {
+            let seek_secs = payload.position_ms / 1000;
+            if seek_secs > 0 {
+                let _ = state
+                    .runtime
+                    .invoke(
+                        CallerPrincipal::TouchUi,
+                        "youtube.control",
+                        json!({ "action": "seek", "position_secs": seek_secs as i64 }),
+                    )
+                    .await;
+            }
+            if payload.audio_only {
+                let _ = state
+                    .runtime
+                    .invoke(
+                        CallerPrincipal::TouchUi,
+                        "youtube.control",
+                        json!({ "action": "audio_only", "enabled": true }),
+                    )
+                    .await;
+            }
+            state.mark_ui_dirty();
+            tracing::info!(
+                event = "link_media_transfer_youtube",
+                audio_only = payload.audio_only,
+                position_secs = seek_secs,
+                "applied same-home youtube handoff"
+            );
+            return HttpResponse::json(
+                "200 OK",
+                json!({ "ok": true, "media_kind": "youtube", "result": res.output }),
+            );
+        }
+        let kids_active = state.runtime.ctx.youtube_policy.is_kids_mode_active();
+        let status = if is_kids_mode_refusal(&res.output, kids_active) {
+            "403 Forbidden"
+        } else {
+            "400 Bad Request"
+        };
+        return HttpResponse::json(status, json!({ "ok": false, "error": res.output }));
+    }
+
     let clean_query = payload.query.trim();
     if clean_query.is_empty() {
         return HttpResponse::json("400 Bad Request", json!({ "error": "missing query" }));
+    }
+    if let Some(reason) = state.runtime.ctx.youtube_policy.blocked_reason(false, true) {
+        tracing::info!(
+            event = "link_media_transfer_blocked",
+            media_kind = "music",
+            reason = %reason,
+            "blocked same-home music handoff due to Kids Mode"
+        );
+        return HttpResponse::json(
+            "403 Forbidden",
+            json!({ "ok": false, "error": format!("music transfer blocked by Kids Mode ({reason})") }),
+        );
     }
     let mut play_args = json!({ "query": clean_query });
     if let Some(ref prov) = payload.provider
@@ -3437,7 +3607,239 @@ async fn handle_link_media_transfer(
         state.mark_ui_dirty();
         HttpResponse::json("200 OK", json!({ "ok": true, "result": res.output }))
     } else {
-        HttpResponse::json("400 Bad Request", json!({ "ok": false, "error": res.output }))
+        let kids_active = state.runtime.ctx.youtube_policy.is_kids_mode_active();
+        let status = if is_kids_mode_refusal(&res.output, kids_active) {
+            "403 Forbidden"
+        } else {
+            "400 Bad Request"
+        };
+        HttpResponse::json(status, json!({ "ok": false, "error": res.output }))
+    }
+}
+
+fn handle_youtube_policy_get(state: &Arc<CompanionState>) -> HttpResponse {
+    let snap = state.runtime.ctx.youtube_policy.snapshot();
+    HttpResponse::json("200 OK", json!(snap))
+}
+
+async fn handle_youtube_policy_post(
+    state: &Arc<CompanionState>,
+    req: &ParsedRequest,
+) -> HttpResponse {
+    let Ok(update) =
+        serde_json::from_slice::<crate::youtube_policy::YouTubePolicyUpdate>(&req.body)
+    else {
+        return HttpResponse::json(
+            "400 Bad Request",
+            json!({ "error": "invalid youtube policy update payload" }),
+        );
+    };
+    let allowlist_updated = update.household_allowlist.is_some();
+    match state.runtime.ctx.youtube_policy.apply_owner_update(update) {
+        Ok(snap) => {
+            state.mark_ui_dirty();
+            if allowlist_updated {
+                let sync_payload = crate::family_link::YouTubePolicySyncPayload {
+                    revision: snap.revision.clone(),
+                    household_allowlist: snap.household_allowlist.clone(),
+                };
+                let fl = Arc::clone(&state.runtime.ctx.family_link);
+                tokio::spawn(async move {
+                    let reports = fl.push_youtube_policy_to_peer(&sync_payload).await;
+                    let delivered = reports.iter().filter(|(_, ok)| *ok).count();
+                    tracing::info!(
+                        event = "youtube_policy_sync_push",
+                        peer_count = reports.len(),
+                        delivered = delivered,
+                        "pushed household youtube allowlist to same-home peers"
+                    );
+                });
+            }
+            HttpResponse::json("200 OK", json!(snap))
+        }
+        Err(err) => HttpResponse::json("400 Bad Request", json!({ "error": err })),
+    }
+}
+
+fn handle_link_youtube_policy(
+    state: &Arc<CompanionState>,
+    req: &ParsedRequest,
+    auth_peer: &AuthenticatedPeer,
+) -> HttpResponse {
+    if auth_peer.scope != LinkScope::SameHome {
+        return HttpResponse::json(
+            "403 Forbidden",
+            json!({ "error": "youtube policy sync requires same_home scope" }),
+        );
+    }
+    let Ok(payload) =
+        serde_json::from_slice::<crate::family_link::YouTubePolicySyncPayload>(&req.body)
+    else {
+        return HttpResponse::json(
+            "400 Bad Request",
+            json!({ "error": "invalid youtube policy sync payload" }),
+        );
+    };
+    match state
+        .runtime
+        .ctx
+        .youtube_policy
+        .apply_household_allowlist_sync(payload.revision, payload.household_allowlist)
+    {
+        Ok(applied) => {
+            if applied {
+                state.mark_ui_dirty();
+            }
+            let snap = state.runtime.ctx.youtube_policy.snapshot();
+            HttpResponse::json(
+                "200 OK",
+                json!({
+                    "ok": true,
+                    "applied": applied,
+                    "revision": snap.revision,
+                }),
+            )
+        }
+        Err(err) if err == "stale_revision" => {
+            tracing::info!(
+                event = "youtube_policy_sync_stale",
+                "rejected stale household youtube allowlist revision"
+            );
+            HttpResponse::json("409 Conflict", json!({ "error": "stale_revision" }))
+        }
+        Err(err) => HttpResponse::json("400 Bad Request", json!({ "error": err })),
+    }
+}
+
+fn handle_music_pinned_list(state: &Arc<CompanionState>) -> HttpResponse {
+    let cache = &state.runtime.ctx.pinned_music;
+    HttpResponse::json(
+        "200 OK",
+        json!({
+            "total_bytes": cache.total_bytes(),
+            "max_bytes": crate::music_pinned::MAX_PINNED_CACHE_BYTES,
+            "items": cache.list(),
+        }),
+    )
+}
+
+async fn handle_music_pinned_add(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpResponse {
+    #[derive(Deserialize)]
+    struct PinMusicBody {
+        video_id: String,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        artist: Option<String>,
+        #[serde(default)]
+        channel_id: Option<String>,
+    }
+    let Ok(body) = serde_json::from_slice::<PinMusicBody>(&req.body) else {
+        return HttpResponse::json(
+            "400 Bad Request",
+            json!({ "error": "invalid pinned music request payload" }),
+        );
+    };
+    let vid = body.video_id.trim();
+    if vid.is_empty() {
+        return HttpResponse::json("400 Bad Request", json!({ "error": "missing video_id" }));
+    }
+    let streams = match state.runtime.ctx.youtube.resolve_media_streams(vid).await {
+        Ok(s) => s,
+        Err(err) => {
+            return HttpResponse::json(
+                "422 Unprocessable Entity",
+                json!({ "error": format!("failed to resolve audio stream: {err}") }),
+            );
+        }
+    };
+    let Some(audio_url) = streams
+        .audio_url
+        .as_deref()
+        .or(streams.muxed_url.as_deref())
+        .filter(|u| !u.trim().is_empty())
+    else {
+        return HttpResponse::json(
+            "422 Unprocessable Entity",
+            json!({ "error": "no playable audio stream available" }),
+        );
+    };
+    let title = body
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(streams.title)
+        .unwrap_or_else(|| vid.to_string());
+    let artist = body
+        .artist
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let channel_id = body
+        .channel_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let strict_policy = crate::security::SsrfPolicy {
+        scheme: crate::security::HttpSchemePolicy::HttpsOnly,
+        allow_loopback: false,
+        allow_private_lan: false,
+        allow_cgnat: false,
+        allow_query_or_fragment: true,
+        block_local_tld: true,
+        block_internal_tld: true,
+        block_env_placeholders: true,
+    };
+    match state
+        .runtime
+        .ctx
+        .pinned_music
+        .pin_from_url(
+            vid,
+            &title,
+            &artist,
+            channel_id,
+            audio_url,
+            streams.user_agent.as_deref(),
+            strict_policy,
+        )
+        .await
+    {
+        Ok(entry) => {
+            state.mark_ui_dirty();
+            tracing::info!(
+                event = "music_pinned_added",
+                total_bytes = state.runtime.ctx.pinned_music.total_bytes(),
+                "pinned morning favorite audio stream"
+            );
+            HttpResponse::json("200 OK", json!(entry))
+        }
+        Err(err) => HttpResponse::json("400 Bad Request", json!({ "error": err })),
+    }
+}
+
+fn handle_music_pinned_delete(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpResponse {
+    let params = parse_query(&req.query);
+    let Some(id) = params.get("id").map(String::as_str).filter(|s| !s.is_empty()) else {
+        return HttpResponse::json("400 Bad Request", json!({ "error": "missing id" }));
+    };
+    match state.runtime.ctx.pinned_music.unpin(id) {
+        Ok(removed) => {
+            if removed {
+                state.mark_ui_dirty();
+            }
+            tracing::info!(
+                event = "music_pinned_removed",
+                removed = removed,
+                "processed unpin request for morning favorite"
+            );
+            HttpResponse::json("200 OK", json!({ "removed": removed }))
+        }
+        Err(err) => HttpResponse::json("400 Bad Request", json!({ "error": err })),
     }
 }
 
@@ -5840,17 +6242,43 @@ async fn handle_backup_restore(state: &Arc<CompanionState>, req: &ParsedRequest)
     let state_dir = state.config.state_dir.clone();
     let archive = req.body.clone();
     let memory = state.runtime.ctx.voice_memory.clone();
+    let yt_policy = state.runtime.ctx.youtube_policy.clone();
     match tokio::task::spawn_blocking(move || {
         memory.during_restore(|| {
-            backup::restore_encrypted_backup(&state_dir, &archive, &recovery_key, None)
+            let summary =
+                backup::restore_encrypted_backup(&state_dir, &archive, &recovery_key, None)?;
+            let policy_downgrade_warning = match yt_policy.reload_from_disk_with_antidowngrade() {
+                Ok(downgraded) => downgraded,
+                Err(err) => {
+                    tracing::warn!(
+                        event = "backup_restore_youtube_policy_reload_failed",
+                        error = %err,
+                        "failed to reload youtube policy after backup restore"
+                    );
+                    false
+                }
+            };
+            Ok::<(RestoreSummary, bool), String>((summary, policy_downgrade_warning))
         })
     })
     .await
     {
-        Ok(Ok(summary)) => {
-            let summary: RestoreSummary = summary;
+        Ok(Ok((summary, policy_downgrade_warning))) => {
+            if policy_downgrade_warning {
+                tracing::warn!(
+                    event = "backup_restore_policy_downgrade_warning",
+                    "backup restore relaxed Kids Mode or widened YouTube allowlist"
+                );
+            }
             state.mark_ui_dirty();
-            HttpResponse::json("200 OK", json!({ "ok": true, "summary": summary }))
+            HttpResponse::json(
+                "200 OK",
+                json!({
+                    "ok": true,
+                    "summary": summary,
+                    "policy_downgrade_warning": policy_downgrade_warning,
+                }),
+            )
         }
         Ok(Err(_)) => HttpResponse::json(
             "400 Bad Request",
@@ -10456,5 +10884,428 @@ mod tests {
 
         ha_task.abort();
         handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn member_blocked_on_youtube_policy_and_pinned_music_mutations_while_reading_pinned_list()
+    {
+        let dir = tempdir().unwrap();
+        let (_rt, handle, _dirty) = spawn_test_server(dir.path()).await;
+        let base = format!("http://{}", handle.local_addr());
+        let client = reqwest::Client::new();
+
+        let owner_tok = pair_via_qr(&handle, &client).await;
+        let member_tok = pair_via_qr(&handle, &client).await;
+
+        // Member MUST receive 403 Forbidden on YouTube policy GET/POST and pinned music POST/DELETE.
+        for (method, path, body) in [
+            ("GET", "/api/youtube/policy", None),
+            (
+                "POST",
+                "/api/youtube/policy",
+                Some(json!({ "unlock_today": true })),
+            ),
+            (
+                "POST",
+                "/api/music/pinned",
+                Some(json!({ "video_id": "qkPasta0003" })),
+            ),
+            ("DELETE", "/api/music/pinned?id=qkPasta0003", None),
+        ] {
+            let url = format!("{base}{path}");
+            let mut req = match method {
+                "GET" => client.get(&url),
+                "POST" => client.post(&url),
+                "DELETE" => client.delete(&url),
+                _ => unreachable!(),
+            }
+            .bearer_auth(&member_tok);
+            if let Some(b) = body {
+                req = req.json(&b);
+            }
+            let resp = req.send().await.unwrap();
+            assert_eq!(
+                resp.status().as_u16(),
+                403,
+                "Member must receive 403 on {method} {path}"
+            );
+        }
+
+        // Pre-body gate: Member posting huge /api/youtube/policy fails immediately with 403.
+        let mut raw = tokio::net::TcpStream::connect(handle.local_addr())
+            .await
+            .unwrap();
+        let req_head = format!(
+            "POST /api/youtube/policy HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {member_tok}\r\nContent-Length: 5000000\r\n\r\n",
+            handle.local_addr()
+        );
+        raw.write_all(req_head.as_bytes()).await.unwrap();
+        raw.flush().await.unwrap();
+        let mut raw_resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), raw.read_to_end(&mut raw_resp))
+            .await
+            .expect("Member /api/youtube/policy must fail immediately pre-body")
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&raw_resp).starts_with("HTTP/1.1 403 Forbidden\r\n"),
+            "expected pre-body 403 Forbidden, got: {}",
+            String::from_utf8_lossy(&raw_resp)
+        );
+
+        // Member CAN read GET /api/music/pinned (200 OK).
+        let member_pinned = client
+            .get(format!("{base}/api/music/pinned"))
+            .bearer_auth(&member_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(member_pinned.status().as_u16(), 200);
+        let pinned_json: Value = member_pinned.json().await.unwrap();
+        assert_eq!(pinned_json["total_bytes"], 0);
+        assert_eq!(
+            pinned_json["max_bytes"],
+            json!(crate::music_pinned::MAX_PINNED_CACHE_BYTES)
+        );
+        assert!(pinned_json["items"].as_array().unwrap().is_empty());
+
+        // Owner CAN read GET /api/youtube/policy and DELETE /api/music/pinned.
+        let owner_policy = client
+            .get(format!("{base}/api/youtube/policy"))
+            .bearer_auth(&owner_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(owner_policy.status().as_u16(), 200);
+
+        let owner_unpin = client
+            .delete(format!("{base}/api/music/pinned?id=nonexistent"))
+            .bearer_auth(&owner_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(owner_unpin.status().as_u16(), 200);
+        let unpin_json: Value = owner_unpin.json().await.unwrap();
+        assert_eq!(unpin_json["removed"], false);
+
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn owner_youtube_policy_syncs_allowlist_over_same_home_preserves_room_and_rejects_stale()
+    {
+        let dir_a = tempdir().unwrap();
+        let dir_b = tempdir().unwrap();
+        let dir_c = tempdir().unwrap();
+        let (rt_a, h_a, _) = spawn_link_test_server(dir_a.path(), "Kitchen", "kitchen").await;
+        let (rt_b, h_b, _) =
+            spawn_link_test_server(dir_b.path(), "Kids Room", "kids-room").await;
+        let (_rt_c, h_c, _) =
+            spawn_link_test_server(dir_c.path(), "Parents House", "parents").await;
+
+        let base_a = format!("http://{}", h_a.local_addr());
+        let base_b = format!("http://{}", h_b.local_addr());
+        let base_c = format!("http://{}", h_c.local_addr());
+        let client = reqwest::Client::new();
+
+        let owner_a = pair_via_qr(&h_a, &client).await;
+        let owner_b = pair_via_qr(&h_b, &client).await;
+        let owner_c = pair_via_qr(&h_c, &client).await;
+
+        // Link A <-> B as SameHome and A <-> C as FamilyHome.
+        for (peer_base, peer_owner, scope) in [
+            (&base_b, &owner_b, "same_home"),
+            (&base_c, &owner_c, "family_home"),
+        ] {
+            let invite: Value = client
+                .post(format!("{base_a}/api/link/invite"))
+                .bearer_auth(&owner_a)
+                .json(&json!({ "scope": scope, "peer_url": &base_a }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let join = client
+                .post(format!("{peer_base}/api/link/join"))
+                .bearer_auth(peer_owner)
+                .json(&json!({
+                    "peer_url": &base_a,
+                    "self_url": peer_base,
+                    "scope": scope,
+                    "invite_code": invite["code"],
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(join.status().as_u16(), 200);
+        }
+
+        // Configure Device-Local room schedule on Unit B (15 min limit, 19:00-07:00 bedtime).
+        let set_b = client
+            .post(format!("{base_b}/api/youtube/policy"))
+            .bearer_auth(&owner_b)
+            .json(&json!({
+                "room": {
+                    "calm_browse": true,
+                    "kids_mode_enabled": true,
+                    "daily_limit_mins": 15,
+                    "bedtime_start_hour": 19,
+                    "bedtime_end_hour": 7,
+                    "count_audio_only_towards_limit": true,
+                    "allow_music_during_bedtime": false,
+                    "block_external_receivers_in_kids_mode": true
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(set_b.status().as_u16(), 200);
+
+        // Owner on Unit A updates allowlist AND sets A's own room limit to 90 min.
+        let upd_a = client
+            .post(format!("{base_a}/api/youtube/policy"))
+            .bearer_auth(&owner_a)
+            .json(&json!({
+                "household_allowlist": [
+                    { "channel_id": "UC1234567890123456789012", "name": "Science Kids" }
+                ],
+                "room": {
+                    "calm_browse": false,
+                    "kids_mode_enabled": false,
+                    "daily_limit_mins": 90,
+                    "bedtime_start_hour": 22,
+                    "bedtime_end_hour": 6,
+                    "count_audio_only_towards_limit": false,
+                    "allow_music_during_bedtime": true,
+                    "block_external_receivers_in_kids_mode": false
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(upd_a.status().as_u16(), 200);
+        let snap_a: Value = upd_a.json().await.unwrap();
+        let rev_a_ts = snap_a["revision"]["timestamp_ms"].as_u64().unwrap();
+        assert!(rev_a_ts > 0);
+
+        // Wait for async SameHome allowlist push to arrive on Unit B.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut synced_b = Value::Null;
+        while tokio::time::Instant::now() < deadline {
+            synced_b = client
+                .get(format!("{base_b}/api/youtube/policy"))
+                .bearer_auth(&owner_b)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if synced_b["household_allowlist"]
+                .as_array()
+                .is_some_and(|arr| arr.len() == 1)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            synced_b["household_allowlist"][0]["channel_id"],
+            "UC1234567890123456789012"
+        );
+        // Unit B's Device-Local room settings MUST remain completely preserved!
+        assert_eq!(synced_b["room"]["kids_mode_enabled"], true);
+        assert_eq!(synced_b["room"]["daily_limit_mins"], 15);
+        assert_eq!(synced_b["room"]["bedtime_start_hour"], 19);
+        assert_eq!(synced_b["room"]["count_audio_only_towards_limit"], true);
+
+        // Stale revision pushed over /api/link/youtube-policy MUST return 409 Conflict.
+        let tok_a_to_b =
+            read_outbound_token(&dir_a.path().join("runtime"), &rt_b.ctx.family_link.unit_id());
+        let stale = client
+            .post(format!("{base_b}/api/link/youtube-policy"))
+            .bearer_auth(&tok_a_to_b)
+            .json(&json!({
+                "revision": {
+                    "timestamp_ms": rev_a_ts.saturating_sub(1),
+                    "unit_id": rt_a.ctx.family_link.unit_id(),
+                },
+                "household_allowlist": []
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stale.status().as_u16(), 409);
+        assert_eq!(
+            rt_b.ctx.youtube_policy.snapshot().household_allowlist.len(),
+            1,
+            "stale sync must not overwrite Unit B allowlist"
+        );
+
+        // FamilyHome peer C MUST NOT receive allowlist and MUST get 403 on /api/link/youtube-policy.
+        let policy_c: Value = client
+            .get(format!("{base_c}/api/youtube/policy"))
+            .bearer_auth(&owner_c)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(policy_c["household_allowlist"].as_array().unwrap().is_empty());
+
+        let tok_c_to_a =
+            read_outbound_token(&dir_c.path().join("runtime"), &rt_a.ctx.family_link.unit_id());
+        let fam_forbidden = client
+            .post(format!("{base_a}/api/link/youtube-policy"))
+            .bearer_auth(&tok_c_to_a)
+            .json(&json!({
+                "revision": {
+                    "timestamp_ms": rev_a_ts + 5000,
+                    "unit_id": "unit-family-c",
+                },
+                "household_allowlist": []
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fam_forbidden.status().as_u16(), 403);
+
+        h_a.shutdown();
+        h_b.shutdown();
+        h_c.shutdown();
+    }
+
+    #[tokio::test]
+    async fn same_home_youtube_media_transfer_succeeds_unrestricted_and_blocks_kids_mode_unit() {
+        let dir_a = tempdir().unwrap();
+        let dir_b = tempdir().unwrap();
+
+        async fn spawn_yt_fixture_unit(
+            dir: &Path,
+            name: &str,
+            host: &str,
+        ) -> (Arc<QuackRuntime>, CompanionServerHandle) {
+            let mut cfg_rt = QuackRuntimeConfig::new(dir.join("runtime"));
+            cfg_rt.unit_name = Some(name.to_string());
+            cfg_rt.allow_loopback_link_http = true;
+            cfg_rt.allow_media_fixtures = true;
+            let rt = QuackRuntime::new(cfg_rt).unwrap();
+            let handle = start_companion_server(
+                rt.clone(),
+                CompanionConfig {
+                    bind_addr: "127.0.0.1:0".to_string(),
+                    friendly_name: name.to_string(),
+                    mdns_hostname: host.to_string(),
+                    state_dir: dir.join("companion_state"),
+                    ui_dirty: None,
+                },
+            )
+            .await
+            .unwrap();
+            (rt, handle)
+        }
+
+        let (_rt_a, h_a) = spawn_yt_fixture_unit(dir_a.path(), "Kitchen", "kitchen").await;
+        let (rt_b, h_b) = spawn_yt_fixture_unit(dir_b.path(), "Kids Room", "kids-room").await;
+
+        let base_a = format!("http://{}", h_a.local_addr());
+        let base_b = format!("http://{}", h_b.local_addr());
+        let client = reqwest::Client::new();
+
+        let owner_a = pair_via_qr(&h_a, &client).await;
+        let owner_b = pair_via_qr(&h_b, &client).await;
+
+        // Link Kitchen <-> Kids Room as SameHome.
+        let inv_b: Value = client
+            .post(format!("{base_b}/api/link/invite"))
+            .bearer_auth(&owner_b)
+            .json(&json!({ "scope": "same_home", "peer_url": &base_b }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let join = client
+            .post(format!("{base_a}/api/link/join"))
+            .bearer_auth(&owner_a)
+            .json(&json!({
+                "invite_code": inv_b["code"],
+                "peer_url": &base_b,
+                "self_url": &base_a
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(join.status().as_u16(), 200);
+
+        let tok_a_to_b =
+            read_outbound_token(&dir_a.path().join("runtime"), &rt_b.ctx.family_link.unit_id());
+
+        // 1. Unrestricted unit accepts YouTube video transfer with seek + audio_only.
+        let ok_xfer = client
+            .post(format!("{base_b}/api/link/media-transfer"))
+            .bearer_auth(&tok_a_to_b)
+            .json(&json!({
+                "query": "10-Minute Weeknight Tomato Pasta",
+                "media_kind": "youtube",
+                "video_id": "qkPasta0003",
+                "position_ms": 45000,
+                "audio_only": true,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_xfer.status().as_u16(), 200);
+        let pb = rt_b.ctx.youtube.playback_state();
+        assert_eq!(pb.video_id.as_deref(), Some("qkPasta0003"));
+        assert_eq!(pb.position_secs, 45);
+        assert!(pb.audio_only);
+
+        // 2. Enable Kids Mode on Unit B with empty allowlist -> YouTube handoff MUST return 403!
+        let enable_kids = client
+            .post(format!("{base_b}/api/youtube/policy"))
+            .bearer_auth(&owner_b)
+            .json(&json!({
+                "household_allowlist": [],
+                "room": {
+                    "calm_browse": true,
+                    "kids_mode_enabled": true,
+                    "daily_limit_mins": 30,
+                    "bedtime_start_hour": 0,
+                    "bedtime_end_hour": 0,
+                    "count_audio_only_towards_limit": false,
+                    "allow_music_during_bedtime": false,
+                    "block_external_receivers_in_kids_mode": true
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(enable_kids.status().as_u16(), 200);
+
+        let blocked_xfer = client
+            .post(format!("{base_b}/api/link/media-transfer"))
+            .bearer_auth(&tok_a_to_b)
+            .json(&json!({
+                "query": "10-Minute Weeknight Tomato Pasta",
+                "media_kind": "youtube",
+                "video_id": "qkPasta0003",
+                "position_ms": 10000,
+                "audio_only": false,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            blocked_xfer.status().as_u16(),
+            403,
+            "Kids Mode unit must block unallowlisted YouTube transfer with 403"
+        );
+
+        h_a.shutdown();
+        h_b.shutdown();
     }
 }

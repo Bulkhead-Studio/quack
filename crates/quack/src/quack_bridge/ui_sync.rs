@@ -259,6 +259,11 @@ impl QuackApplianceController {
             }
         }
         screen.set_youtube_audio_only(yt.audio_only);
+        let yt_kids_block = ctx.youtube_policy.blocked_reason(yt.audio_only, false);
+        screen.set_youtube_kids_blocked(
+            yt_kids_block.is_some(),
+            yt_kids_block.as_deref().unwrap_or(""),
+        );
         let caption_text = if yt.captions_enabled && yt_playing {
             ctx.youtube
                 .active_caption_line(yt.position_secs.saturating_mul(1_000))

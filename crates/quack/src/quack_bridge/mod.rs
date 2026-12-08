@@ -876,6 +876,14 @@ impl QuackApplianceController {
             runtime: Arc::clone(&controller.runtime),
             ui_dirty: controller.ui_dirty.clone(),
         }));
+        if production {
+            let weak_rt = Arc::downgrade(&controller.runtime);
+            crate::airplay::set_default_kids_mode_blocker(Some(Arc::new(move || {
+                weak_rt
+                    .upgrade()
+                    .is_some_and(|rt| rt.ctx.youtube_policy.should_block_external_receivers())
+            })));
+        }
         Ok(controller)
     }
 
@@ -946,9 +954,21 @@ impl QuackApplianceController {
             self.tokio_rt.handle().clone(),
             self.airplay_duck,
             Arc::new(move || dirty.mark()),
+        )
+        .with_policy_and_history(
+            Arc::clone(&self.runtime.ctx.youtube_policy),
+            Arc::clone(&self.runtime.ctx.youtube_history),
         );
         *slot = Some(player.clone());
         player
+    }
+
+    /// Bind an `airplay::Music` receiver directly to this controller's Kids Mode external-receiver gate.
+    pub fn bind_airplay_kids_gate(&self, airplay: &crate::airplay::Music) {
+        let policy = Arc::clone(&self.runtime.ctx.youtube_policy);
+        airplay.set_kids_mode_blocker(Some(Arc::new(move || {
+            policy.should_block_external_receivers()
+        })));
     }
 
     fn stop_competing_media_callback(self: &Arc<Self>) -> Arc<dyn Fn() + Send + Sync> {
@@ -988,6 +1008,7 @@ impl QuackApplianceController {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "quack-lounge-device".to_string());
         let dirty = self.ui_dirty.clone();
+        let lounge_policy = Arc::clone(&self.runtime.ctx.youtube_policy);
         let lounge = crate::youtube_lounge::YouTubeLounge::start(
             self.state_dir.clone(),
             device_id,
@@ -998,6 +1019,9 @@ impl QuackApplianceController {
             Arc::clone(&self.dial),
             self.stop_competing_media_callback(),
             Arc::new(move || dirty.mark()),
+            Some(Arc::new(move || {
+                lounge_policy.should_block_external_receivers()
+            })),
         );
         *slot = Some(Arc::clone(&lounge));
         lounge
@@ -1014,6 +1038,7 @@ impl QuackApplianceController {
         let yt_player = self.ensure_youtube_player(None);
         let stop_competing = self.stop_competing_media_callback();
         let youtube = Arc::clone(&self.runtime.ctx.youtube);
+        let youtube_policy = Arc::clone(&self.runtime.ctx.youtube_policy);
         let name = self.airplay_device_name.clone();
         let state_dir = cfg.state_dir();
         let dirty = self.ui_dirty.clone();
@@ -1087,11 +1112,23 @@ impl QuackApplianceController {
                         if !is_current {
                             continue;
                         }
+                        if youtube_policy.should_block_external_receivers() {
+                            log::info!(
+                                event = "kids_external_receiver_blocked",
+                                receiver = "dial";
+                                "blocked DIAL /apps/YouTube launch due to Kids Mode"
+                            );
+                            if let Some(server) = owner.lock().unwrap().as_ref() {
+                                let _ = server.cancel_launch_if_event_current(&dial_event);
+                            }
+                            continue;
+                        }
                         let expected_revs = expected_revs
                             .unwrap_or_else(|| (youtube.launch_revision(), youtube.stop_revision()));
                         let params = crate::dial::parse_launch_params(&url);
                         let ui_wake_dirty = dirty.clone();
-                        let _ = crate::youtube_lounge::YouTubeLounge::dispatch_dial_launch(
+                        let dial_policy = Arc::clone(&youtube_policy);
+                        let _ = crate::youtube_lounge::YouTubeLounge::dispatch_dial_launch_with_blocker(
                             dial_event,
                             params,
                             expected_revs,
@@ -1101,6 +1138,9 @@ impl QuackApplianceController {
                             &owner,
                             Arc::clone(&stop_competing),
                             Arc::new(move || ui_wake_dirty.mark()),
+                            Some(Arc::new(move || {
+                                dial_policy.should_block_external_receivers()
+                            })),
                         );
                     }
                     stop_ev @ crate::dial::DialEvent::StopYouTube { .. } => {
@@ -1134,6 +1174,7 @@ impl QuackApplianceController {
         else {
             return;
         };
+        let spotify_policy = Arc::clone(&self.runtime.ctx.youtube_policy);
         match crate::music::SpotifyConnectSupervisor::start_if_available(
             &source,
             &self.airplay_device_name,
@@ -1141,6 +1182,9 @@ impl QuackApplianceController {
             player,
             Arc::clone(&self.runtime.ctx.music),
             Some(self.ui_dirty.dirty_flag()),
+            Some(Arc::new(move || {
+                spotify_policy.should_block_external_receivers()
+            })),
         ) {
             Ok(Some(supervisor)) => {
                 log::info!(
@@ -1196,7 +1240,10 @@ impl QuackApplianceController {
             .attach_backend(Arc::new(PlayerAmbientBackend {
                 player: player.clone(),
             }));
-        let native = Arc::new(crate::music::NativeAudioPlayer::new(player));
+        let native = Arc::new(
+            crate::music::NativeAudioPlayer::new(player)
+                .with_pinned_root(self.runtime.ctx.pinned_music.root_dir().to_path_buf()),
+        );
         self.runtime
             .ctx
             .music
@@ -1746,6 +1793,14 @@ impl QuackApplianceController {
             // (zero Slint-tick lag for Screen Eyes privacy authorization).
             self.runtime.ctx.set_mirror_surface(false, None);
             self.mark_ui_dirty();
+            return;
+        }
+        if self.runtime.ctx.youtube_policy.should_block_external_receivers() {
+            log::info!(
+                event = "kids_external_receiver_blocked",
+                receiver = "airplay";
+                "blocked AirPlay mirror session due to Kids Mode"
+            );
             return;
         }
         self.airplay_mirror_seen_seq.fetch_max(seq, Ordering::AcqRel);

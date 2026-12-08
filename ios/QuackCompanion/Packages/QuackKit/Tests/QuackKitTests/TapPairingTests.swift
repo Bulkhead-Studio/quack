@@ -77,6 +77,10 @@ private actor FakePairingAPI: QuackAPIClientProtocol {
     }
     func connectHomeAssistantToken(baseURL: URL, bearerToken: String, hassURL: String, token: String) async throws -> HomeAssistantStatusSnapshot { HomeAssistantStatusSnapshot(configured: true, linked: true, source: "token", hassUrl: hassURL) }
     func disconnectHomeAssistant(baseURL: URL, bearerToken: String) async throws -> HomeAssistantStatusSnapshot { HomeAssistantStatusSnapshot() }
+    func fetchYouTubePolicy(baseURL: URL, bearerToken: String) async throws -> YouTubePolicySnapshot { YouTubePolicySnapshot() }
+    func updateYouTubePolicy(baseURL: URL, bearerToken: String, _ update: YouTubePolicyUpdate) async throws -> YouTubePolicySnapshot { YouTubePolicySnapshot() }
+    func fetchPinnedMusic(baseURL: URL, bearerToken: String) async throws -> PinnedMusicList { PinnedMusicList() }
+    func deletePinnedMusic(baseURL: URL, bearerToken: String, id: String) async throws -> Bool { true }
 }
 
 @Suite("Nest-Style Zero-QR Tap Pairing State Machine")

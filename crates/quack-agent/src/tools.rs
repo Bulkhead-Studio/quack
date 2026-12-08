@@ -108,7 +108,10 @@ pub struct RuntimeContext {
     pub voice_inbox: Arc<VoiceInbox>,
     pub canvas: Arc<CanvasService>,
     pub youtube: Arc<YouTubeService>,
+    pub youtube_policy: Arc<crate::youtube_policy::YouTubePolicyStore>,
+    pub youtube_history: Arc<crate::youtube_policy::YouTubeHistoryStore>,
     pub music: Arc<MusicService>,
+    pub pinned_music: Arc<crate::music_pinned::PinnedAudioCache>,
     pub calendar: Arc<CalendarService>,
     pub screensaver: Arc<ScreensaverService>,
     pub family_link: Arc<FamilyLinkService>,
@@ -1594,6 +1597,29 @@ impl QuackRuntime {
             jobs.clone(),
         )?);
 
+        let unit_name = cfg
+            .unit_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Quack")
+            .to_string();
+        let family_link = Arc::new(FamilyLinkService::new(
+            cfg.data_dir.clone(),
+            unit_name,
+            cfg.allow_loopback_link_http,
+        ));
+        let youtube_policy = Arc::new(crate::youtube_policy::YouTubePolicyStore::open(
+            &cfg.data_dir,
+            family_link.unit_id(),
+        ));
+        let youtube_history = Arc::new(crate::youtube_policy::YouTubeHistoryStore::open(
+            &cfg.data_dir,
+        ));
+        let pinned_music = Arc::new(crate::music_pinned::PinnedAudioCache::open(
+            &cfg.data_dir,
+        ));
+
         let youtube = cfg.youtube_service.unwrap_or_else(|| {
             if cfg.allow_media_fixtures {
                 Arc::new(YouTubeService::with_fixture().with_state_dir(cfg.data_dir.clone()))
@@ -1609,6 +1635,8 @@ impl QuackRuntime {
             }
         });
         youtube.set_state_dir_if_unset(cfg.data_dir.clone());
+        youtube.set_policy_store(Arc::clone(&youtube_policy));
+        youtube.set_history_store(Arc::clone(&youtube_history));
         let mut music_config = cfg.music_config;
         if cfg.allow_media_fixtures {
             music_config.allow_fixture_fallback = true;
@@ -1620,6 +1648,8 @@ impl QuackRuntime {
                     .map_err(|err| err.to_string())?,
             ),
         };
+        music.set_policy_store(Arc::clone(&youtube_policy));
+        music.set_pinned_audio_cache(Arc::clone(&pinned_music));
         if !cfg.allow_media_fixtures {
             let resolver: Arc<dyn crate::music::YouTubeAudioStreamResolver> =
                 youtube.clone() as Arc<dyn crate::music::YouTubeAudioStreamResolver>;
@@ -1640,18 +1670,6 @@ impl QuackRuntime {
             )
             .map_err(|err| err.to_string())?,
         );
-        let unit_name = cfg
-            .unit_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Quack")
-            .to_string();
-        let family_link = Arc::new(FamilyLinkService::new(
-            cfg.data_dir.clone(),
-            unit_name,
-            cfg.allow_loopback_link_http,
-        ));
         let events = Arc::new(QuackEventBus::new());
         let weather = Arc::new(WeatherService::new(cfg.weather));
         let web_search_provider: Arc<dyn WebSearchProvider> = match cfg.web_search_provider {
@@ -1730,7 +1748,10 @@ impl QuackRuntime {
             voice_inbox,
             canvas,
             youtube,
+            youtube_policy,
+            youtube_history,
             music,
+            pinned_music,
             calendar,
             screensaver,
             family_link,
@@ -6367,12 +6388,12 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         })));
     }
 
-    // 29. youtube.control (pause, resume, seek, seek_delta, stop, next, previous, autoplay, audio_only, captions, find_moment)
+    // 29. youtube.control (pause, resume, seek, seek_delta, stop, next, previous, autoplay, audio_only, captions, find_moment, continue, transfer)
     {
         let c = ctx.clone();
         add(FunctionTool::new(
             "youtube.control",
-            "Control active YouTube playback (pause, resume, seek, seek_delta, browse, stop, next, previous, toggle_autoplay, autoplay_on, autoplay_off, cancel_autoplay, audio_only, captions, find_moment).",
+            "Control active YouTube playback (pause, resume, seek, seek_delta, browse, stop, next, previous, toggle_autoplay, autoplay_on, autoplay_off, cancel_autoplay, audio_only, captions, find_moment, continue, transfer).",
             move |_tctx, args| {
                 let c = c.clone();
                 async move {
@@ -6467,6 +6488,108 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                 }))
                             }
                         }
+                        "continue" => {
+                            let Some(entry) = c.youtube_history.latest() else {
+                                return Err(tool_err("No YouTube watch history to continue."));
+                            };
+                            let expected_stop_rev =
+                                crate::youtube::current_expected_play_stop_rev()
+                                    .unwrap_or_else(|| c.youtube.stop_revision());
+                            let Some((playback, (stopped_sound, stopped_music))) = c
+                                .youtube
+                                .play_history_entry_if_stop_unmodified_and_run(
+                                    &entry,
+                                    expected_stop_rev,
+                                    || {
+                                        let _ = c.sessions.begin_presentation();
+                                        let active_pid =
+                                            c.sounds.active().map(|p| p.presentation_id);
+                                        let stopped_sound = c.sounds.stop();
+                                        if let Some(pid) = active_pid {
+                                            let _ = c.ambient.stop_if_owner(pid);
+                                        }
+                                        let stopped_music = c.music.stop_local();
+                                        let _ = c.settings.set_active_app("youtube");
+                                        (stopped_sound, stopped_music)
+                                    },
+                                )
+                                .map_err(tool_err)?
+                            else {
+                                return Ok(json!({
+                                    "status": "superseded",
+                                    "reason": "media.stop",
+                                    "action": "continue",
+                                }));
+                            };
+                            Ok(json!({
+                                "status": "playing",
+                                "action": "continue",
+                                "stopped_sound": stopped_sound,
+                                "stopped_music": stopped_music,
+                                "playback": playback,
+                            }))
+                        }
+                        "transfer" => {
+                            let target = args
+                                .get("target_room")
+                                .or_else(|| args.get("room"))
+                                .or_else(|| args.get("peer"))
+                                .or_else(|| args.get("query"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .ok_or_else(|| {
+                                    tool_err("youtube.control transfer requires target_room")
+                                })?;
+                            let pb = c.youtube.playback_state();
+                            let Some(vid) =
+                                pb.video_id.clone().filter(|s| !s.trim().is_empty())
+                            else {
+                                return Err(tool_err("No active YouTube video to transfer."));
+                            };
+                            if !matches!(
+                                pb.status,
+                                crate::youtube::YouTubeStatus::Playing
+                                    | crate::youtube::YouTubeStatus::Paused
+                            ) {
+                                return Err(tool_err("No active YouTube video to transfer."));
+                            }
+                            let title_str = pb
+                                .title
+                                .clone()
+                                .unwrap_or_else(|| "YouTube Video".to_string());
+                            let channel_str = pb.channel.clone().unwrap_or_default();
+                            let query_str = if channel_str.trim().is_empty() {
+                                title_str.clone()
+                            } else {
+                                format!("{} {}", title_str.trim(), channel_str.trim())
+                            };
+                            let payload = crate::family_link::MusicTransferPayload {
+                                query: query_str,
+                                provider: Some("youtube".to_string()),
+                                title: Some(title_str.clone()),
+                                artist: (!channel_str.trim().is_empty()).then_some(channel_str),
+                                position_ms: pb.position_secs.saturating_mul(1000),
+                                source_unit_name: Some(c.family_link.unit_name()),
+                                media_kind: Some("youtube".to_string()),
+                                video_id: Some(vid),
+                                audio_only: pb.audio_only,
+                            };
+                            let peer = c
+                                .family_link
+                                .transfer_music_to_peer(target, &payload)
+                                .await
+                                .map_err(tool_err)?;
+                            let _ = c.youtube.stop();
+                            Ok(json!({
+                                "status": "transferred",
+                                "action": "transfer",
+                                "transferred": true,
+                                "target": peer,
+                                "title": title_str,
+                                "quiet_ack": true,
+                            }))
+                        }
                         _ => {
                             let position_secs = args
                                 .get("position_secs")
@@ -6505,7 +6628,9 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         "cancel_autoplay",
                         "audio_only",
                         "captions",
-                        "find_moment"
+                        "find_moment",
+                        "continue",
+                        "transfer"
                     ],
                     "description": "Playback control action."
                 },
@@ -6519,7 +6644,11 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 },
                 "query": {
                     "type": "string",
-                    "description": "Optional query/mode for audio_only (off/video), captions (off or ISO-639 language), or find_moment search phrase."
+                    "description": "Optional query/mode for audio_only (off/video), captions (off or ISO-639 language), find_moment search phrase, or transfer room."
+                },
+                "target_room": {
+                    "type": "string",
+                    "description": "Target linked SameHome room name for transfer."
                 }
             },
             "required": ["action"]
@@ -7312,6 +7441,9 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         artist: (!np.artist.is_empty()).then_some(np.artist.clone()),
                         position_ms: np.position_ms,
                         source_unit_name: Some(c.family_link.unit_name()),
+                        media_kind: None,
+                        video_id: None,
+                        audio_only: false,
                     };
                     let peer = c
                         .family_link
@@ -13465,6 +13597,7 @@ mod tests {
                     video_id: "qkDuckSng01".into(),
                     title: "Slow Search Duck".into(),
                     channel: "Quack".into(),
+                    channel_id: None,
                     duration_secs: 60,
                     thumb_url: "https://i.ytimg.com/vi/qkDuckSng01/hqdefault.jpg".into(),
                 }])
@@ -13481,6 +13614,7 @@ mod tests {
                     video_id: video_id.to_string(),
                     title: "Slow Lookup Duck".into(),
                     channel: "Quack".into(),
+                    channel_id: None,
                     duration_secs: 60,
                     thumb_url: format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"),
                 }))
@@ -13715,6 +13849,7 @@ mod tests {
                     provider_kind: self.kind,
                     title: "Mock Song".into(),
                     artist: "Quack".into(),
+                    channel_id: None,
                     album: None,
                     duration_ms: Some(120_000),
                     cover_url: None,
@@ -14025,6 +14160,7 @@ mod tests {
                     video_id: video_id.to_string(),
                     title: "YT Music Track".into(),
                     channel: "YouTube".into(),
+                    channel_id: None,
                     duration_secs: 60,
                     thumb_url: format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"),
                 }))
@@ -14369,6 +14505,7 @@ mod tests {
                     video_id: video_id.to_string(),
                     title: "Racy Duck".into(),
                     channel: "Quack".into(),
+                    channel_id: None,
                     duration_secs: 60,
                     thumb_url: format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"),
                 }))
@@ -14666,6 +14803,7 @@ mod tests {
                     provider_kind: self.kind(),
                     title: format!("Song {query}"),
                     artist: "Quack".into(),
+                    channel_id: None,
                     album: None,
                     duration_ms: Some(180_000),
                     cover_url: None,
@@ -15009,6 +15147,7 @@ mod tests {
                         video_id: video_id.to_string(),
                         title: "Existing Video".into(),
                         channel: "Quack".into(),
+                        channel_id: None,
                         duration_secs: 60,
                         thumb_url: "https://i.ytimg.com/vi/qkSeedVid01/hqdefault.jpg".into(),
                     }));
@@ -15026,6 +15165,7 @@ mod tests {
                             video_id: video_id.to_string(),
                             title: "WPE Song Video".into(),
                             channel: "YouTube Music".into(),
+                            channel_id: None,
                             duration_secs: 90,
                             thumb_url: format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"),
                         }))
@@ -15084,6 +15224,7 @@ mod tests {
                     track_id: "qkWpeSong01".into(),
                     title: format!("WPE Track {q}"),
                     artist: "Quack".into(),
+                    channel_id: None,
                     album: None,
                     cover_url: None,
                     duration_ms: Some(90_000),
@@ -16201,5 +16342,215 @@ duration_ms = 3200
             .await;
         assert!(miss.ok, "{:?}", miss.output);
         assert_eq!(miss.output["status"], "not_found");
+    }
+
+    #[tokio::test]
+    async fn kids_mode_blocks_music_play_youtube_and_external_mcp_and_continue_transfer_work() {
+        use crate::family_link::{AcceptInviteRequest, LinkScope, MusicTransferPayload};
+        use crate::youtube::YouTubeStatus;
+        use crate::youtube_policy::{
+            AllowedYouTubeChannel, RoomYouTubePolicy, YouTubeHistoryEntry, YouTubePolicyUpdate,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempdir().unwrap();
+        let mut cfg = QuackRuntimeConfig::new(dir.path().to_path_buf());
+        cfg.allow_media_fixtures = true;
+        cfg.allow_loopback_link_http = true;
+        let rt = QuackRuntime::new(cfg).unwrap();
+
+        // Pin deterministic daytime clock so tests are independent of host wall-clock hour.
+        rt.ctx
+            .youtube_policy
+            .set_clock(Arc::new(|| (2026, 20261208, 14)));
+
+        // Enable Kids Mode allowlisting ONLY Little Pond Music (qkDuckSng01 => UCQuackFixture0000000002).
+        rt.ctx
+            .youtube_policy
+            .apply_owner_update(YouTubePolicyUpdate {
+                household_allowlist: Some(vec![AllowedYouTubeChannel {
+                    channel_id: "UCQuackFixture0000000002".into(),
+                    name: "Little Pond Music".into(),
+                }]),
+                room: Some(RoomYouTubePolicy {
+                    kids_mode_enabled: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 1. music.play(provider="youtube") is blocked fail-closed for unallowlisted channels.
+        let blocked_music_yt = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "music.play",
+                json!({ "query": "Cozy Kitchen Jazz", "provider": "youtube" }),
+            )
+            .await;
+        assert!(
+            !blocked_music_yt.ok,
+            "music.play(provider=youtube) must fail closed in Kids Mode: {:?}",
+            blocked_music_yt.output
+        );
+
+        // 2. ExternalMcp cannot bypass Kids Mode on youtube.play or music.play.
+        let mcp_yt_blocked = rt
+            .invoke(
+                CallerPrincipal::ExternalMcp,
+                "youtube.play",
+                json!({ "video_id": "dQw4w9WgXcQ" }),
+            )
+            .await;
+        assert!(
+            !mcp_yt_blocked.ok,
+            "ExternalMcp youtube.play must fail closed in Kids Mode: {:?}",
+            mcp_yt_blocked.output
+        );
+        let mcp_music_blocked = rt
+            .invoke(
+                CallerPrincipal::ExternalMcp,
+                "music.play",
+                json!({ "query": "Cozy Kitchen Jazz", "provider": "youtube_music" }),
+            )
+            .await;
+        assert!(
+            !mcp_music_blocked.ok,
+            "ExternalMcp music.play(youtube_music) must fail closed in Kids Mode: {:?}",
+            mcp_music_blocked.output
+        );
+
+        // 3. History continue is blocked in Kids Mode when latest history entry is unallowlisted.
+        rt.ctx.youtube_history.record_position(YouTubeHistoryEntry {
+            video_id: "dQw4w9WgXcQ".into(),
+            title: "Blocked Jazz".into(),
+            channel: "Quack Lounge".into(),
+            channel_id: Some("UCQuackFixture0000000001".into()),
+            position_secs: 88,
+            duration_secs: 3600,
+            audio_only: false,
+            updated_at_epoch: 1_760_000_000,
+        });
+        let cont_blocked = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "youtube.control",
+                json!({ "action": "continue" }),
+            )
+            .await;
+        assert!(!cont_blocked.ok, "continue must fail closed on unallowlisted history");
+
+        // 4. Allowlisted history entry resumes cleanly at saved position_secs and audio_only.
+        rt.ctx.youtube_history.record_position(YouTubeHistoryEntry {
+            video_id: "qkDuckSng01".into(),
+            title: "Five Little Ducks — Kids Sing-Along".into(),
+            channel: "Little Pond Music".into(),
+            channel_id: Some("UCQuackFixture0000000002".into()),
+            position_secs: 77,
+            duration_secs: 185,
+            audio_only: true,
+            updated_at_epoch: 1_760_000_100,
+        });
+        let cont_ok = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "youtube.control",
+                json!({ "action": "continue" }),
+            )
+            .await;
+        assert!(cont_ok.ok, "{:?}", cont_ok.output);
+        assert_eq!(cont_ok.output["status"], "playing");
+        assert_eq!(cont_ok.output["playback"]["video_id"], "qkDuckSng01");
+        assert_eq!(cont_ok.output["playback"]["position_secs"], 77);
+        assert_eq!(cont_ok.output["playback"]["audio_only"], true);
+
+        // 5. youtube.control(action="transfer") posts backward-compatible MusicTransferPayload to SameHome peer.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        let captured_body = Arc::new(Mutex::new(String::new()));
+        let captured_clone = Arc::clone(&captured_body);
+        let peer_server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut content_len: Option<usize> = None;
+                let mut header_end: Option<usize> = None;
+                while raw.len() < 32 * 1024 {
+                    let n = sock.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdrs = String::from_utf8_lossy(&raw[..pos]);
+                        content_len = hdrs.lines().find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        });
+                    }
+                    if let Some(he) = header_end
+                        && raw.len().saturating_sub(he) >= content_len.unwrap_or(0)
+                    {
+                        break;
+                    }
+                }
+                if let Some(he) = header_end {
+                    *captured_clone.lock().unwrap() =
+                        String::from_utf8_lossy(&raw[he..]).to_string();
+                }
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+                    )
+                    .await;
+            }
+        });
+
+        let invite = rt
+            .ctx
+            .family_link
+            .create_invite(LinkScope::SameHome, None, None)
+            .unwrap();
+        let peer_secret = "peer-return-secret-for-test-only";
+        rt.ctx
+            .family_link
+            .accept_invite(AcceptInviteRequest {
+                code: invite.code,
+                peer_unit_id: "unit-living-room".into(),
+                peer_name: "Living Room".into(),
+                peer_url: Some(format!("http://{peer_addr}")),
+                return_token: Some(peer_secret.into()),
+                scope: Some(LinkScope::SameHome),
+            })
+            .unwrap();
+
+        let xfer = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "youtube.control",
+                json!({ "action": "transfer", "target_room": "Living Room" }),
+            )
+            .await;
+        assert!(xfer.ok, "{:?}", xfer.output);
+        assert_eq!(xfer.output["status"], "transferred");
+        assert_eq!(rt.ctx.youtube.playback_state().status, YouTubeStatus::Idle);
+
+        let _ = peer_server.await;
+        let payload: MusicTransferPayload =
+            serde_json::from_str(&captured_body.lock().unwrap()).expect("valid transfer payload");
+        assert_eq!(payload.media_kind.as_deref(), Some("youtube"));
+        assert_eq!(payload.video_id.as_deref(), Some("qkDuckSng01"));
+        assert_eq!(payload.position_ms, 77_000);
+        assert!(payload.audio_only);
+        assert!(
+            !payload.query.trim().is_empty(),
+            "backward-compatible query field must be populated"
+        );
     }
 }

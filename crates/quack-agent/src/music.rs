@@ -164,9 +164,11 @@ impl Default for NativeAudioDispatchMeta {
 }
 
 /// Play request forwarded from `MusicService` to `NativeAudioPlayer`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalPlayRequest {
     pub url: String,
+    #[serde(default)]
+    pub local_ogg_path: Option<PathBuf>,
     pub user_agent: Option<String>,
     pub start_pos_secs: u64,
     /// Fixed-point linear attenuation in [100, 1000] (1000 == 1.0 unity gain).
@@ -503,6 +505,8 @@ pub struct MusicTrack {
     pub provider_kind: MusicProviderKind,
     pub title: String,
     pub artist: String,
+    #[serde(default)]
+    pub channel_id: Option<String>,
     pub album: Option<String>,
     pub duration_ms: Option<u64>,
     pub cover_url: Option<String>,
@@ -1366,6 +1370,7 @@ impl SpotifyProvider {
                 provider_kind: MusicProviderKind::Spotify,
                 title: "Midnight Kitchen Jazz".into(),
                 artist: "Quack Quartet".into(),
+                channel_id: None,
                 album: Some("Late Counter Sessions".into()),
                 duration_ms: Some(214_000),
                 cover_url: None,
@@ -1377,6 +1382,7 @@ impl SpotifyProvider {
                 provider_kind: MusicProviderKind::Spotify,
                 title: "Bohemian Rhapsody".into(),
                 artist: "Queen".into(),
+                channel_id: None,
                 album: Some("A Night at the Opera".into()),
                 duration_ms: Some(354_000),
                 cover_url: None,
@@ -1852,6 +1858,7 @@ impl YouTubeMusicProvider {
                 provider_kind: kind,
                 title: "Cozy Kitchen Jazz & Rain".into(),
                 artist: "Quack Lounge".into(),
+                channel_id: Some("UCQuackFixture0000000001".into()),
                 album: Some("Countertop Chill".into()),
                 duration_ms: Some(240_000),
                 cover_url: Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg".into()),
@@ -1867,6 +1874,7 @@ impl YouTubeMusicProvider {
                 provider_kind: kind,
                 title: "Warm Acoustic Chill Beats".into(),
                 artist: "Evening Studio".into(),
+                channel_id: Some("UCQuackFixture0000000099".into()),
                 album: Some("Focus Flow".into()),
                 duration_ms: Some(195_000),
                 cover_url: Some("https://i.ytimg.com/vi/qkChillBeats01/hqdefault.jpg".into()),
@@ -2094,6 +2102,7 @@ impl MusicProvider for YouTubeMusicProvider {
                     provider_kind: kind,
                     title: v.title,
                     artist: v.channel,
+                    channel_id: v.channel_id,
                     album: None,
                     duration_ms: (v.duration_secs > 0)
                         .then(|| v.duration_secs.saturating_mul(1000)),
@@ -2417,6 +2426,7 @@ impl AppleMusicProvider {
             provider_kind: MusicProviderKind::AppleMusic,
             title: "Get Lucky".into(),
             artist: "Daft Punk".into(),
+            channel_id: None,
             album: Some("Random Access Memories".into()),
             duration_ms: Some(369_000),
             cover_url: None,
@@ -2768,6 +2778,12 @@ impl MusicProvider for HttpPluginMusicProvider {
                     item.get("artist").and_then(Value::as_str).unwrap_or(""),
                     120,
                 ),
+                channel_id: item
+                    .get("channel_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| crate::youtube_policy::is_valid_channel_id(id))
+                    .map(ToString::to_string),
                 album: item
                     .get("album")
                     .and_then(Value::as_str)
@@ -2996,6 +3012,8 @@ pub struct MusicService {
     speaker_prefs: Arc<SpeakerMusicPrefStore>,
     track_cache: Option<Arc<TrackMemoryCache>>,
     prefetch_cache: Arc<SpeculativePrefetchCache>,
+    youtube_policy: std::sync::RwLock<Option<Arc<crate::youtube_policy::YouTubePolicyStore>>>,
+    pinned_audio: std::sync::RwLock<Option<Arc<crate::music_pinned::PinnedAudioCache>>>,
     local_control_hook: std::sync::RwLock<Option<Arc<dyn Fn(MusicTransportAction) + Send + Sync>>>,
     local_play_request_hook: std::sync::RwLock<Option<LocalPlayRequestHook>>,
     local_seek_hook: std::sync::RwLock<Option<LocalSeekHook>>,
@@ -3145,6 +3163,8 @@ impl MusicService {
             speaker_prefs,
             track_cache,
             prefetch_cache: Arc::new(SpeculativePrefetchCache::default()),
+            youtube_policy: std::sync::RwLock::new(None),
+            pinned_audio: std::sync::RwLock::new(None),
             local_control_hook: std::sync::RwLock::new(None),
             local_play_request_hook: std::sync::RwLock::new(None),
             local_seek_hook: std::sync::RwLock::new(None),
@@ -3218,6 +3238,8 @@ impl MusicService {
             speaker_prefs: Arc::new(SpeakerMusicPrefStore::in_memory()),
             track_cache: TrackMemoryCache::open_in_memory().ok().map(Arc::new),
             prefetch_cache: Arc::new(SpeculativePrefetchCache::default()),
+            youtube_policy: std::sync::RwLock::new(None),
+            pinned_audio: std::sync::RwLock::new(None),
             local_control_hook: std::sync::RwLock::new(None),
             local_play_request_hook: std::sync::RwLock::new(None),
             local_seek_hook: std::sync::RwLock::new(None),
@@ -3284,6 +3306,113 @@ impl MusicService {
         }
     }
 
+    pub fn set_policy_store(&self, store: Arc<crate::youtube_policy::YouTubePolicyStore>) {
+        *self.youtube_policy.write().unwrap() = Some(store);
+    }
+
+    pub fn policy_store(&self) -> Option<Arc<crate::youtube_policy::YouTubePolicyStore>> {
+        self.youtube_policy.read().unwrap().clone()
+    }
+
+    pub fn set_pinned_audio_cache(&self, cache: Arc<crate::music_pinned::PinnedAudioCache>) {
+        *self.pinned_audio.write().unwrap() = Some(cache);
+    }
+
+    pub fn pinned_audio_cache(&self) -> Option<Arc<crate::music_pinned::PinnedAudioCache>> {
+        self.pinned_audio.read().unwrap().clone()
+    }
+
+    fn check_music_policy_blocked(&self, provider_kind: MusicProviderKind) -> Result<(), MusicError> {
+        let Some(policy) = self.policy_store() else {
+            return Ok(());
+        };
+        let (is_audio_only, is_music) = if provider_kind == MusicProviderKind::YouTube {
+            (false, false)
+        } else {
+            (true, true)
+        };
+        if let Some(reason) = policy.blocked_reason(is_audio_only, is_music) {
+            tracing::info!(
+                event = "music_policy_blocked",
+                reason = reason.as_str(),
+                provider_kind = provider_kind.as_str(),
+                "music playback blocked by kids policy"
+            );
+            return Err(MusicError::Unavailable(format!(
+                "Playback blocked by Kids Mode ({reason})"
+            )));
+        }
+        Ok(())
+    }
+
+    fn is_track_allowed_by_policy(&self, track: &MusicTrack) -> bool {
+        if !is_youtube_provider(track.provider_kind) {
+            return true;
+        }
+        self.policy_store()
+            .is_none_or(|p| p.is_channel_allowed(track.channel_id.as_deref()))
+    }
+
+    fn resolve_pinned_ogg_for_track(&self, track: &MusicTrack) -> Option<PathBuf> {
+        if track.provider_kind == MusicProviderKind::YouTube {
+            return None;
+        }
+        self.pinned_audio_cache()
+            .and_then(|cache| cache.resolve_local_ogg(&track.track_id))
+    }
+
+    fn find_pinned_track_for_query(
+        &self,
+        query: &str,
+        provider: &dyn MusicProvider,
+    ) -> Option<(MusicTrack, PathBuf)> {
+        if provider.kind() != MusicProviderKind::YouTubeMusic {
+            return None;
+        }
+        let cache = self.pinned_audio_cache()?;
+        let norm_q = TrackMemoryCache::normalize_query(query);
+        if norm_q.is_empty() {
+            return None;
+        }
+        let policy = self.policy_store();
+        for entry in cache.list() {
+            if let Some(ref p) = policy
+                && !p.is_channel_allowed(entry.channel_id.as_deref())
+            {
+                continue;
+            }
+            let id_match = entry.id.eq_ignore_ascii_case(query.trim());
+            let title_norm = TrackMemoryCache::normalize_query(&entry.title);
+            let combined_norm =
+                TrackMemoryCache::normalize_query(&format!("{} {}", entry.title, entry.artist));
+            let text_match = norm_q.len() >= 2
+                && (title_norm == norm_q
+                    || combined_norm == norm_q
+                    || title_norm.contains(&norm_q)
+                    || combined_norm.contains(&norm_q));
+            if !id_match && !text_match {
+                continue;
+            }
+            let Some(local_path) = cache.resolve_local_ogg(&entry.id) else {
+                continue;
+            };
+            let track = MusicTrack {
+                track_id: entry.id.clone(),
+                provider_id: provider.id().to_string(),
+                provider_kind: provider.kind(),
+                title: entry.title,
+                artist: entry.artist,
+                channel_id: entry.channel_id,
+                album: None,
+                duration_ms: None,
+                cover_url: Some(format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", entry.id)),
+                play_uri: format!("https://music.youtube.com/watch?v={}", entry.id),
+            };
+            return Some((track, local_path));
+        }
+        None
+    }
+
     fn resolve_youtube_audio_resolver(
         &self,
         provider_id: Option<&str>,
@@ -3303,6 +3432,7 @@ impl MusicService {
         provider_id: &str,
         current_track_id: Option<&str>,
         tracks: Vec<MusicTrack>,
+        policy: Option<&crate::youtube_policy::YouTubePolicyStore>,
     ) -> usize {
         const MAX_MUSIC_QUEUE: usize = 50;
         let mut excluded: HashSet<String> = HashSet::new();
@@ -3323,6 +3453,12 @@ impl MusicService {
         for mut track in tracks {
             if q.len() >= MAX_MUSIC_QUEUE {
                 break;
+            }
+            if let Some(p) = policy
+                && p.is_kids_mode_active()
+                && !p.is_channel_allowed(track.channel_id.as_deref())
+            {
+                continue;
             }
             let tid = track.track_id.trim().to_string();
             if tid.is_empty() || !excluded.insert(tid) {
@@ -3361,6 +3497,7 @@ impl MusicService {
         let queue = Arc::clone(&self.queue);
         let history = Arc::clone(&self.history);
         let radio_seed_epoch = Arc::clone(&self.radio_seed_epoch);
+        let policy = self.policy_store();
         let provider_id = track.provider_id.clone();
         let seed_vid = seed_vid.to_string();
         tokio::spawn(async move {
@@ -3383,6 +3520,7 @@ impl MusicService {
                 &provider_id,
                 Some(&seed_vid),
                 tracks,
+                policy.as_deref(),
             );
         });
     }
@@ -3421,12 +3559,14 @@ impl MusicService {
         {
             return 0;
         }
+        let policy = self.policy_store();
         Self::enqueue_radio_tracks_deduped_into(
             &self.queue,
             &self.history,
             provider_id,
             Some(seed_video_id),
             tracks,
+            policy.as_deref(),
         )
     }
 
@@ -3535,6 +3675,14 @@ impl MusicService {
             Ok(p) => p,
             Err(e) => return DirectLaunchResult::FailedBeforeCommit(e),
         };
+        if let Err(e) = self.check_music_policy_blocked(provider.kind()) {
+            return DirectLaunchResult::FailedBeforeCommit(e);
+        }
+        if !self.is_track_allowed_by_policy(&track) {
+            return DirectLaunchResult::FailedBeforeCommit(MusicError::Unavailable(
+                "Track is not on the household Kids Mode allowlist".into(),
+            ));
+        }
         let account = self.accounts.active_for(provider.id());
         let fresh_account = match self.ensure_fresh_account(provider.as_ref(), account).await {
             Ok(a) => a,
@@ -3555,11 +3703,23 @@ impl MusicService {
                     self.playback_session_epoch.load(Ordering::Acquire),
                 )
             };
-        let (dispatch, stream_meta) =
+        let pinned_ogg_path = self.resolve_pinned_ogg_for_track(&track);
+        let (dispatch, stream_meta) = if let Some(ref local_path) = pinned_ogg_path {
+            (
+                PlaybackDispatch {
+                    started: true,
+                    mode: "native_audio".into(),
+                    message: format!("Playing {} (offline pinned)", track.title),
+                    handoff_url: Some(format!("file://{}", local_path.display())),
+                },
+                NativeAudioDispatchMeta::default(),
+            )
+        } else {
             match provider.play_with_meta(&track, fresh_account.as_ref()).await {
                 Ok(pair) => pair,
                 Err(e) => return DirectLaunchResult::FailedBeforeCommit(e),
-            };
+            }
+        };
         if !dispatch.started {
             return DirectLaunchResult::FailedBeforeCommit(MusicError::Unavailable(
                 dispatch.message,
@@ -3686,6 +3846,7 @@ impl MusicService {
             {
                 let req = LocalPlayRequest {
                     url: url.to_string(),
+                    local_ogg_path: pinned_ogg_path.clone(),
                     user_agent: stream_meta.user_agent.clone(),
                     start_pos_secs: opts.start_pos_secs,
                     loudness_gain_milli: stream_meta
@@ -4794,9 +4955,13 @@ impl MusicService {
         let Ok(fresh_acc) = self.ensure_fresh_account(provider.as_ref(), account).await else {
             return;
         };
-        let Ok(tracks) = provider.search(trimmed, 3, fresh_acc.as_ref()).await else {
+        let Ok(mut tracks) = provider.search(trimmed, 3, fresh_acc.as_ref()).await else {
             return;
         };
+        tracks.retain(|t| self.is_track_allowed_by_policy(t));
+        if tracks.is_empty() {
+            return;
+        }
         let cover_bytes = match tracks.first().and_then(|t| t.cover_url.as_deref()) {
             Some(url) => fetch_cover_art_bytes(url).await,
             None => None,
@@ -4823,7 +4988,9 @@ impl MusicService {
         if let Some(pref) = provider_filter.map(str::trim).filter(|s| !s.is_empty()) {
             let (provider, account) = self.resolve_target(Some(pref), None)?;
             let fresh_acc = self.ensure_fresh_account(provider.as_ref(), account).await?;
-            return provider.search(query, limit, fresh_acc.as_ref()).await;
+            let mut tracks = provider.search(query, limit, fresh_acc.as_ref()).await?;
+            tracks.retain(|t| self.is_track_allowed_by_policy(t));
+            return Ok(tracks);
         }
         let futs = self.providers.iter().map(|p| {
             let p = Arc::clone(p);
@@ -4849,6 +5016,9 @@ impl MusicService {
             match outcome {
                 Ok(tracks) => {
                     for t in tracks {
+                        if !self.is_track_allowed_by_policy(&t) {
+                            continue;
+                        }
                         let key = format!(
                             "{}::{}",
                             t.title.to_ascii_lowercase(),
@@ -5106,6 +5276,7 @@ impl MusicService {
             speaker_id,
             now_epoch(),
         )?;
+        self.check_music_policy_blocked(provider.kind())?;
         let fresh_account = self
             .ensure_fresh_account(provider.as_ref(), account)
             .await?;
@@ -5116,23 +5287,35 @@ impl MusicService {
         };
         let account_id = fresh_account.as_ref().map(|a| a.account_id.as_str());
 
+        let mut pinned_ogg_path: Option<PathBuf> = None;
         let track = if recent.is_none()
             && let Some(hit) =
                 self.prefetch_cache
                     .get(query, provider.id(), account_id, Instant::now())
-            && let Some(t) = hit.tracks.into_iter().next()
+            && let Some(t) = hit
+                .tracks
+                .into_iter()
+                .find(|t| self.is_track_allowed_by_policy(t))
         {
             t
         } else if recent.is_none()
             && let Some(ref cache) = self.track_cache
             && let Some(t) = cache.lookup(query, provider.id(), now_epoch() as i64)
+            && self.is_track_allowed_by_policy(&t)
         {
             t
+        } else if recent.is_none()
+            && let Some((pinned_track, local_path)) =
+                self.find_pinned_track_for_query(query, provider.as_ref())
+        {
+            pinned_ogg_path = Some(local_path);
+            pinned_track
         } else {
             let mut tracks = provider
                 .search(query, 5, fresh_account.as_ref())
                 .await?
-                .into_iter();
+                .into_iter()
+                .filter(|t| self.is_track_allowed_by_policy(t));
             match recent {
                 None => tracks.next(),
                 Some(recent) => tracks
@@ -5149,12 +5332,27 @@ impl MusicService {
                     .map(|(_, track)| track),
             }
             .ok_or_else(|| {
-                MusicError::Backend(format!(
-                    "no results for '{query}' on {}",
-                    provider.display_name()
-                ))
+                if is_youtube_provider(provider.kind())
+                    && self
+                        .policy_store()
+                        .is_some_and(|p| p.is_kids_mode_active())
+                {
+                    MusicError::Unavailable(
+                        "No allowlisted tracks found in Kids Mode".into(),
+                    )
+                } else {
+                    MusicError::Backend(format!(
+                        "no results for '{query}' on {}",
+                        provider.display_name()
+                    ))
+                }
             })?
         };
+        if !self.is_track_allowed_by_policy(&track) {
+            return Err(MusicError::Unavailable(
+                "Track is not on the household Kids Mode allowlist".into(),
+            ));
+        }
         if self.stop_fence_epoch.load(Ordering::Acquire) != start_stop_epoch
             || self.playback_session_epoch.load(Ordering::Acquire) != start_session_epoch
         {
@@ -5166,8 +5364,22 @@ impl MusicService {
             };
             return Ok((track, dispatch, self.now_playing(), MusicPlayOwnership::Superseded));
         }
-        let (mut dispatch, stream_meta) =
-            provider.play_with_meta(&track, fresh_account.as_ref()).await?;
+        if pinned_ogg_path.is_none() {
+            pinned_ogg_path = self.resolve_pinned_ogg_for_track(&track);
+        }
+        let (mut dispatch, stream_meta) = if let Some(ref local_path) = pinned_ogg_path {
+            (
+                PlaybackDispatch {
+                    started: true,
+                    mode: "native_audio".into(),
+                    message: format!("Playing {} (offline pinned)", track.title),
+                    handoff_url: Some(format!("file://{}", local_path.display())),
+                },
+                NativeAudioDispatchMeta::default(),
+            )
+        } else {
+            provider.play_with_meta(&track, fresh_account.as_ref()).await?
+        };
         if self.stop_fence_epoch.load(Ordering::Acquire) != start_stop_epoch
             || self.playback_session_epoch.load(Ordering::Acquire) != start_session_epoch
         {
@@ -5347,6 +5559,7 @@ impl MusicService {
                     {
                         let req = LocalPlayRequest {
                             url: url.to_string(),
+                            local_ogg_path: pinned_ogg_path.clone(),
                             user_agent: stream_meta.user_agent.clone(),
                             start_pos_secs: 0,
                             loudness_gain_milli: stream_meta
@@ -6846,6 +7059,7 @@ pub fn parse_spotify_tracks(body: &Value, provider_id: &str, limit: usize) -> Ve
                 provider_kind: MusicProviderKind::Spotify,
                 title: sanitize_text(title, 160),
                 artist: sanitize_text(&artist, 120),
+                channel_id: None,
                 album: album.map(|s| sanitize_text(&s, 120)),
                 duration_ms: item.get("duration_ms").and_then(Value::as_u64),
                 cover_url,
@@ -6885,6 +7099,7 @@ pub fn parse_itunes_tracks(body: &Value, provider_id: &str, limit: usize) -> Vec
                 provider_kind: MusicProviderKind::AppleMusic,
                 title: sanitize_text(title, 160),
                 artist: sanitize_text(artist, 120),
+                channel_id: None,
                 album,
                 duration_ms: item.get("trackTimeMillis").and_then(Value::as_u64),
                 cover_url,
@@ -8084,6 +8299,7 @@ mod tests {
                 provider_kind: self.kind(),
                 title: format!("Title {query}"),
                 artist: "Mock Artist".into(),
+                channel_id: None,
                 album: None,
                 duration_ms: Some(120_000),
                 cover_url: None,
@@ -10728,6 +10944,7 @@ mod tests {
             provider_kind: MusicProviderKind::YouTubeMusic,
             title: "Title B".into(),
             artist: "Mock Artist".into(),
+            channel_id: None,
             album: None,
             duration_ms: Some(120_000),
             cover_url: None,
@@ -10801,6 +11018,7 @@ mod tests {
             provider_kind: MusicProviderKind::YouTubeMusic,
             title: "Title C".into(),
             artist: "Mock Artist".into(),
+            channel_id: None,
             album: None,
             duration_ms: Some(120_000),
             cover_url: None,
@@ -11196,6 +11414,7 @@ mod tests {
                     provider_kind: MusicProviderKind::YouTubeMusic,
                     title: title.into(),
                     artist: "Claude Debussy".into(),
+                    channel_id: None,
                     album: Some("Suite bergamasque".into()),
                     duration_ms: Some(215_000),
                     cover_url: None,
@@ -11243,6 +11462,7 @@ mod tests {
             provider_kind: MusicProviderKind::YouTubeMusic,
             title: "Already Played".into(),
             artist: "Claude Debussy".into(),
+            channel_id: None,
             album: None,
             duration_ms: Some(180_000),
             cover_url: None,
@@ -11299,5 +11519,163 @@ mod tests {
         assert_eq!(svc.up_next_snapshot().len(), 1);
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn kids_mode_blocks_unverified_track_cache_filters_rdamvm_and_plays_pinned_offline() {
+        use crate::music_pinned::PinnedAudioCache;
+        use crate::sounds_pipeline::encode_minimal_ogg_opus_fixture;
+        use crate::youtube_policy::{
+            AllowedYouTubeChannel, RoomYouTubePolicy, YouTubePolicyStore, YouTubePolicyUpdate,
+        };
+
+        struct FailingNetworkResolver;
+        #[async_trait]
+        impl YouTubeAudioStreamResolver for FailingNetworkResolver {
+            async fn resolve_audio_stream(
+                &self,
+                _video_id: &str,
+            ) -> Result<ResolvedAudioStream, String> {
+                Err("offline network unavailable".into())
+            }
+
+            async fn resolve_radio_mix(
+                &self,
+                _video_id: &str,
+                _limit: usize,
+            ) -> Result<Vec<MusicTrack>, String> {
+                Ok(vec![
+                    MusicTrack {
+                        track_id: "qkBlocked01".into(),
+                        provider_id: "youtube_music".into(),
+                        provider_kind: MusicProviderKind::YouTubeMusic,
+                        title: "Blocked Radio Track".into(),
+                        artist: "Blocked Artist".into(),
+                        channel_id: Some("UCBlockedRadio0000000001".into()),
+                        album: None,
+                        duration_ms: Some(180_000),
+                        cover_url: None,
+                        play_uri: "https://music.youtube.com/watch?v=qkBlocked01".into(),
+                    },
+                    MusicTrack {
+                        track_id: "qkAllowed02".into(),
+                        provider_id: "youtube_music".into(),
+                        provider_kind: MusicProviderKind::YouTubeMusic,
+                        title: "Allowed Radio Track".into(),
+                        artist: "Kids Band".into(),
+                        channel_id: Some("UCQuackFixture0000000001".into()),
+                        album: None,
+                        duration_ms: Some(180_000),
+                        cover_url: None,
+                        play_uri: "https://music.youtube.com/watch?v=qkAllowed02".into(),
+                    },
+                ])
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MusicConfig {
+            allow_fixture_fallback: true,
+            innertube_enabled: false,
+            default_provider: Some("youtube_music".into()),
+            ..MusicConfig::default()
+        };
+        let svc = MusicService::from_config(&cfg, dir.path()).unwrap();
+        svc.attach_youtube_audio_resolver(Arc::new(FailingNetworkResolver));
+
+        let seen_reqs = Arc::new(Mutex::new(Vec::<LocalPlayRequest>::new()));
+        let seen_clone = Arc::clone(&seen_reqs);
+        svc.attach_local_play_request_hook(Arc::new(move |req: &LocalPlayRequest| {
+            seen_clone.lock().unwrap().push(req.clone());
+            Ok(())
+        }));
+
+        let policy = Arc::new(
+            YouTubePolicyStore::in_memory("unit-music".into())
+                .with_clock(Arc::new(|| (2026, 20261208, 14))),
+        );
+        policy
+            .apply_owner_update(YouTubePolicyUpdate {
+                household_allowlist: Some(vec![AllowedYouTubeChannel {
+                    channel_id: "UCQuackFixture0000000001".into(),
+                    name: "Quack Lounge".into(),
+                }]),
+                room: Some(RoomYouTubePolicy {
+                    kids_mode_enabled: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        let pinned = Arc::new(PinnedAudioCache::open(dir.path()));
+        svc.set_policy_store(Arc::clone(&policy));
+        svc.set_pinned_audio_cache(Arc::clone(&pinned));
+
+        // 1. Seed TrackMemoryCache with a stale track missing channel_id; Kids Mode MUST ignore it!
+        svc.track_cache()
+            .unwrap()
+            .record_play(
+                "warm acoustic",
+                &MusicTrack {
+                    track_id: "qkChillBeats01".into(),
+                    provider_id: "youtube_music".into(),
+                    provider_kind: MusicProviderKind::YouTubeMusic,
+                    title: "Warm Acoustic Chill Beats".into(),
+                    artist: "Evening Studio".into(),
+                    channel_id: None,
+                    album: None,
+                    duration_ms: Some(195_000),
+                    cover_url: None,
+                    play_uri: "https://music.youtube.com/watch?v=qkChillBeats01".into(),
+                },
+                now_epoch() as i64,
+            )
+            .unwrap();
+        assert!(
+            svc.play("warm acoustic", Some("youtube_music"), None)
+                .await
+                .is_err(),
+            "Kids Mode must ignore unverified TrackMemoryCache hit and reject unallowlisted track"
+        );
+
+        // 2. Pin an allowlisted track locally and play while resolver fails (offline!) -> < 100 ms with local_ogg_path.
+        let ogg_bytes = encode_minimal_ogg_opus_fixture(48_000, 2, 128);
+        pinned
+            .pin_from_bytes(
+                "dQw4w9WgXcQ",
+                "Cozy Kitchen Jazz & Rain",
+                "Quack Lounge",
+                Some("UCQuackFixture0000000001".into()),
+                &ogg_bytes,
+            )
+            .unwrap();
+
+        let t0 = Instant::now();
+        let (track, dispatch, np) = svc
+            .play("Cozy Kitchen Jazz", Some("youtube_music"), None)
+            .await
+            .expect("pinned offline track must play without network");
+        assert!(t0.elapsed() < Duration::from_millis(500));
+        assert_eq!(track.track_id, "dQw4w9WgXcQ");
+        assert_eq!(dispatch.mode, "native_audio");
+        assert!(np.playing);
+
+        let req = seen_reqs.lock().unwrap().last().unwrap().clone();
+        assert!(
+            req.local_ogg_path.as_ref().is_some_and(|p| p.is_file()),
+            "LocalPlayRequest must carry verified local_ogg_path"
+        );
+
+        // 3. Wait briefly for background RDAMVM radio prefill and verify only allowlisted track entered queue.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while svc.up_next_snapshot().is_empty() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let queued: Vec<String> = svc
+            .up_next_snapshot()
+            .into_iter()
+            .map(|t| t.track_id)
+            .collect();
+        assert_eq!(queued, vec!["qkAllowed02".to_string()]);
     }
 }
