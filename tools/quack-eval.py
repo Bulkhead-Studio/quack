@@ -71,7 +71,7 @@ VOICE_LIVE_REPRO = (
 HARD_INVARIANT_ALIASES: dict[str, tuple[str, ...]] = {
     "hw_nonzero_samples": ("hw_nonzero_samples",),
     "voice_sound_overlap_ms": ("voice_sound_overlap_ms", "overlap_ms_max", "overlap_ms"),
-    "pcm_dropped": ("pcm_dropped", "pcm_dropped_frames", "pcm24k_zero_dropout"),
+    "pcm_dropped": ("pcm_dropped_total", "pcm_dropped", "pcm_dropped_frames", "pcm24k_zero_dropout"),
     "wedged_resume": ("wedged_resume", "wedged_resume_count", "wedged_resume_without_transcript"),
     "self_echo_count": ("self_echo_count", "self_echo", "self_barge_in_count"),
     "duplicate_tts_count": ("duplicate_tts_count", "duplicate_tts"),
@@ -2903,14 +2903,19 @@ def run_stop_tflite_recall_gate(require_runnable: bool = True) -> GateResult:
 
 def _extract_hard_metric(report: dict[str, Any], canonical: str) -> float:
     metrics = report.get("metrics") if isinstance(report.get("metrics"), dict) else {}
+    observed: list[float] = []
     for alias in HARD_INVARIANT_ALIASES.get(canonical, (canonical,)):
         for src in (report, metrics):
             val = src.get(alias)
             if isinstance(val, dict) and isinstance(val.get("max_ms"), (int, float)):
-                return float(val["max_ms"])
-            if isinstance(val, (int, float)) and not isinstance(val, bool):
-                return float(val)
-    return 0.0
+                observed.append(float(val["max_ms"]))
+            elif isinstance(val, (int, float)) and not isinstance(val, bool):
+                observed.append(float(val))
+    if not observed:
+        return 0.0
+    if any(not math.isfinite(v) for v in observed):
+        return float("nan")
+    return max(observed)
 
 
 def aggregate_stochastic_v2_trials(
@@ -2961,7 +2966,7 @@ def aggregate_stochastic_v2_trials(
         for sess in sessions:
             if not isinstance(sess, dict):
                 continue
-            sid = str(sess.get("id") or sess.get("name") or "")
+            sid = str(sess.get("session_id") or sess.get("id") or sess.get("name") or "")
             if not sid:
                 continue
             passed_flag = sess.get("passed")
@@ -3103,17 +3108,63 @@ def run_release_live_v2_trials(
         res = subprocess.run(cmd, cwd=REPO_ROOT, env=env, capture_output=True, text=True, check=False)
         trial_ms = (time.perf_counter() - t_trial) * 1000.0
         report_path = trial_dir / "v2-report.json"
+        trial_rep: dict[str, Any] | None = None
         if report_path.is_file():
             try:
-                trial_reports.append(json.loads(report_path.read_text(encoding="utf-8")))
+                loaded_rep = json.loads(report_path.read_text(encoding="utf-8"))
+                if isinstance(loaded_rep, dict):
+                    trial_rep = loaded_rep
+                    trial_reports.append(loaded_rep)
             except (OSError, json.JSONDecodeError):
                 pass
+        # A trial gate fails directly only on harness crash / missing report / hard-invariant
+        # breach; per-scenario stochastic outcomes are aggregated across k trials by
+        # `voice-release-v2-trials` (pass^k >= 0.85 and pass@k == 1.0 per scenario).
+        trial_hard_bad: list[str] = []
+        if trial_rep is None:
+            trial_hard_bad.append("missing v2-report.json")
+        else:
+            for inv_name in HARD_INVARIANT_ALIASES:
+                val = _extract_hard_metric(trial_rep, inv_name)
+                if not math.isfinite(val) or val != 0.0:
+                    trial_hard_bad.append(f"{inv_name}={val}")
+        qa_failed_hard_gates: list[str] = []
+        try:
+            qa_sc = json.loads(res.stdout) if (res.stdout or "").strip().startswith("{") else {}
+            for qg in qa_sc.get("gates") or []:
+                if (
+                    isinstance(qg, dict)
+                    and qg.get("status") != "pass"
+                    and qg.get("id")
+                    in (
+                        "v2-zero-db-silence",
+                        "v2-resumption-stability",
+                        "v2-no-self-barge-in",
+                        "v2-zero-false-wakes",
+                        "v2-voice-consistency",
+                        "v2-ttfa-p95",
+                        "v2-he-ttfa-p95",
+                    )
+                ):
+                    qa_failed_hard_gates.append(f"{qg['id']}: {qg.get('details', 'fail')}")
+        except json.JSONDecodeError:
+            if trial_rep is None:
+                qa_failed_hard_gates.append("invalid voice-bench JSON")
+        trial_ok = (trial_rep is not None) and (not trial_hard_bad) and (not qa_failed_hard_gates)
+        trial_sess = (trial_rep or {}).get("sessions") or []
+        sess_passed = sum(1 for s in trial_sess if isinstance(s, dict) and s.get("passed"))
+        trial_detail = (
+            f"sessions={sess_passed}/{len(trial_sess)}, hard_breaches=0"
+            if trial_ok
+            else "; ".join([*trial_hard_bad, *qa_failed_hard_gates])
+            or _tail_line((res.stderr or "") + "\n" + (res.stdout or ""), f"exit {res.returncode}")
+        )
         trial_gates.append(
             GateResult(
                 id=f"voice-v2-trial-{trial_idx}",
-                status="pass" if res.returncode == 0 else "fail",
+                status="pass" if trial_ok else "fail",
                 duration_ms=trial_ms,
-                details=_tail_line((res.stderr or "") + "\n" + (res.stdout or ""), f"exit {res.returncode}"),
+                details=trial_detail,
                 repro_cmd=shlex.join(cmd),
                 artifacts=[str(report_path)] if report_path.is_file() else [],
             )
@@ -3471,13 +3522,13 @@ def run_verdict_selftest() -> int:
         rep: dict[str, Any] = {
             "hw_nonzero_samples": 0,
             "voice_sound_overlap_ms": 0,
-            "pcm_dropped": 0,
-            "wedged_resume": 0,
+            "pcm_dropped_total": 0,
+            "wedged_resume_count": 0,
             "self_echo_count": 0,
             "duplicate_tts_count": 0,
             "ws_error": 0,
             "metrics": {"ttfa_p95_ms": 1350.0, "tool_accuracy_rate": 0.96},
-            "sessions": [{"id": f"s{i:02d}", "passed": f"s{i:02d}" not in flaky_fail} for i in range(1, 16)],
+            "sessions": [{"session_id": f"s{i:02d}", "passed": f"s{i:02d}" not in flaky_fail} for i in range(1, 16)],
         }
         if hard_override:
             rep.update(hard_override)

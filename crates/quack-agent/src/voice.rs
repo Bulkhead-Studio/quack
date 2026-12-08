@@ -193,7 +193,7 @@ impl Default for VoiceConnectOptions {
             resume_handle: None,
             uplink_batch_ms: DEFAULT_UPLINK_BATCH_MS,
             thinking_budget: Some(0),
-            thinking_level: None,
+            thinking_level: Some("MINIMAL".into()),
             vad: Some(VoiceVadConfig::balanced()),
         }
     }
@@ -2364,17 +2364,17 @@ mod tests {
             tools: spike_tool_definitions(),
             manual_vad: false,
         };
-        let minimal = build_gemini_live_setup(
-            &cfg,
-            &VoiceConnectOptions::default().with_thinking_level(Some("MINIMAL".into())),
-        );
+        let minimal = build_gemini_live_setup(&cfg, &VoiceConnectOptions::default());
         assert_eq!(
             minimal["generationConfig"]["thinkingConfig"],
             json!({ "thinkingLevel": "MINIMAL" })
         );
         assert!(minimal["generationConfig"]["thinkingConfig"].get("thinkingBudget").is_none());
 
-        let omitted = build_gemini_live_setup(&cfg, &VoiceConnectOptions::default());
+        let omitted = build_gemini_live_setup(
+            &cfg,
+            &VoiceConnectOptions::default().with_thinking_level(None),
+        );
         assert!(omitted["generationConfig"].get("thinkingConfig").is_none());
     }
 

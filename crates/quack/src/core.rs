@@ -772,15 +772,25 @@ impl ListeningAudioGate {
     }
 
     fn mark_speech_seen(&mut self) -> Vec<CaptureFrame> {
-        let flushed = match self {
-            Self::PreSpeechBuffering { preroll, .. } => preroll.drain(..).collect(),
-            Self::PostSpeechGated { lookback, .. } => lookback.drain(..).collect(),
-            Self::UnconfirmedTransient { .. } | Self::SpeechConfirmed { .. } => Vec::new(),
-        };
-        *self = Self::SpeechConfirmed {
-            trailing_nonspeech: 0,
-        };
-        flushed
+        match self {
+            Self::PreSpeechBuffering { preroll, .. } => {
+                let flushed = preroll.drain(..).collect();
+                *self = Self::SpeechConfirmed {
+                    trailing_nonspeech: 0,
+                };
+                flushed
+            }
+            Self::UnconfirmedTransient { .. } => {
+                *self = Self::SpeechConfirmed {
+                    trailing_nonspeech: 0,
+                };
+                Vec::new()
+            }
+            // Once speech has ended and `PostSpeechGated` is streaming low comfort noise, a late
+            // server-side `InputTranscript` chunk belongs to the completed utterance — never yank
+            // the gate back open and flush raw kitchen noise into Gemini's end-of-speech window.
+            Self::SpeechConfirmed { .. } | Self::PostSpeechGated { .. } => Vec::new(),
+        }
     }
 
     fn zero_frame_like(frame: &CaptureFrame) -> CaptureFrame {
@@ -7872,7 +7882,8 @@ mod tests {
             }
         ));
 
-        // 4. mark_speech_seen() immediately transitions PreSpeechBuffering past 60 ms warmup.
+        // 4. mark_speech_seen() immediately transitions PreSpeechBuffering past 60 ms warmup,
+        //    but never re-opens PostSpeechGated on late server InputTranscript arrivals.
         gate.reset();
         let pre = gate.mark_speech_seen();
         assert!(pre.is_empty());
@@ -7881,6 +7892,18 @@ mod tests {
             gate.process(&mk_frame(100, 777), mk_vad(false, 20)),
             ListeningGateOutput::Raw
         ));
+        for i in 0..=POST_SPEECH_HOLD_FRAMES {
+            let _ = gate.process(&mk_frame(200 + i as u64, 420), mk_vad(false, 0));
+        }
+        assert!(matches!(gate, ListeningAudioGate::PostSpeechGated { .. }));
+        assert!(
+            gate.mark_speech_seen().is_empty(),
+            "late InputTranscript must not flush raw noise out of PostSpeechGated"
+        );
+        assert!(
+            matches!(gate, ListeningAudioGate::PostSpeechGated { .. }),
+            "PostSpeechGated must stay gated until genuine local speech resumes"
+        );
     }
 
     #[cfg(feature = "qa")]

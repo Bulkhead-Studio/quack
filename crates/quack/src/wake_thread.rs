@@ -35,8 +35,9 @@ const WAKE_VAD_HANGOVER_MS: u32 = 650;
 /// evaluation finish cleanly without burning CPU over 650 ms of trailing silence.
 const WAKE_NEURAL_HANGOVER_MS: u32 = 220;
 /// Minimum onset SNR margin (dB) above `WakeVadGate`'s adaptive noise floor required before
-/// opening neural `WhisperWake` dispatch, keeping ambient chatter/clatter duty well under 15%.
-const WAKE_NEURAL_ONSET_MARGIN_DB: f32 = 4.0;
+/// opening neural `WhisperWake` dispatch, matching `VadConfig::for_wake_gate().voiced_margin_db`
+/// so active-music AEC3 double-talk still dispatches cleanly while keeping ambient duty under 15%.
+const WAKE_NEURAL_ONSET_MARGIN_DB: f32 = 2.5;
 /// Sentinel quiet-NaN bit pattern representing `None` for atomic `adapt_max_neg_margin` storage.
 const NO_MARGIN_BITS: u32 = 0x7fc0_0000;
 /// Rolling 1.0 s (50 x 20 ms) utterance peak RMS buffer used by high-confidence bypass so
