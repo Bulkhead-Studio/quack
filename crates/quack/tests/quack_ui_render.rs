@@ -6076,7 +6076,9 @@ fn screensaver_focal_crop_keeps_offcenter_subjects_framed_single_and_diptych() {
 
     w.set_still(true);
     Screen::set_screensaver_active(w, false);
+}
 
+#[test]
 fn render_quack_settings_api_usage_landscape_and_portrait() {
     let root = repo_root();
     let out_dir = qa_output_dir(&root);

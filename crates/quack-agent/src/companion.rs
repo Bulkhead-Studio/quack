@@ -12481,16 +12481,18 @@ mod tests {
             )
             .await;
         assert!(!voice_denied.ok);
-        let _ = rt
+        let voice_brightness = rt
             .invoke(
                 CallerPrincipal::FamilyVoice,
                 "settings.patch",
-                json!({ "volume": 65 }),
+                json!({ "brightness": 65 }),
             )
             .await;
-        let _ = rt
+        assert!(voice_brightness.ok, "{}", voice_brightness.output);
+        let voice_undo = rt
             .invoke(CallerPrincipal::FamilyVoice, "settings.undo", json!({}))
             .await;
+        assert!(voice_undo.ok, "{}", voice_undo.output);
         assert_eq!(rt.ctx.api_usage.budget_config(), (Some(10.0), 15));
         assert_eq!(rt.ctx.settings.get().monthly_budget_usd, Some(10.0));
         assert_eq!(rt.ctx.settings.get().budget_reset_day, 15);
