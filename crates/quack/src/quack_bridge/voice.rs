@@ -697,6 +697,15 @@ impl TurnToolLoopGuard {
                 }
             };
         }
+        // Guard against a model hallucinating `sounds.close` or `canvas.close` milliseconds after
+        // launching `sounds.play` or `canvas.show` in the exact same provider turn, which would
+        // destroy the presentation it just started and provoke a duplicate spoken intro.
+        if matches!(canonical_tool, "sounds.close" | "canvas.close") {
+            let family = if canonical_tool == "sounds.close" { "sounds" } else { "canvas" };
+            if self.launches.contains_key(family) {
+                return Some(already_applied_launch_receipt());
+            }
+        }
         let is_guarded = matches!(
             canonical_tool,
             "youtube.control"
@@ -4639,9 +4648,14 @@ impl QuackApplianceController {
                             let turn_output_suppressed =
                                 std::mem::take(&mut post_tool_output_suppressed)
                                     || meta_asr_suppressed_turn;
-                            let turn_had_sound =
-                                pending_sound.is_some() || draining_sound.is_some();
-                            if turn_had_sound {
+                            let sound_still_active = pending_sound.or(draining_sound).is_some_and(|id| {
+                                runtime.ctx.sounds.active().is_some_and(|sound| {
+                                    sound.playing
+                                        && !sound.audio_stopped
+                                        && sound.presentation_id == id
+                                })
+                            });
+                            if sound_still_active {
                                 sound_post_turn_fence = true;
                                 post_tool_stray_fence.lift();
                             } else if should_arm_post_tool_stray_fence(
@@ -8394,6 +8408,10 @@ mod capture_tests {
             .check_and_record("sounds.replay", &json!({}))
             .expect("same-family sounds.replay after playing must be deduped");
         assert_eq!(replay["status"], "already_applied");
+        let self_close = guard
+            .check_and_record("sounds.close", &json!({}))
+            .expect("same-turn sounds.close right after sounds.play must be rejected");
+        assert_eq!(self_close["status"], "already_applied");
 
         // Independent launch families (canvas.show, youtube.play, music.play) each cap at 1.
         let canvas_a = json!({"title": "a"});
@@ -8405,6 +8423,10 @@ mod capture_tests {
         );
         assert_eq!(
             guard.check_and_record("canvas.show", &json!({"title": "b"})).unwrap()["status"],
+            "already_applied"
+        );
+        assert_eq!(
+            guard.check_and_record("canvas.close", &json!({})).unwrap()["status"],
             "already_applied"
         );
         let yt_lofi = json!({"query": "lofi"});
