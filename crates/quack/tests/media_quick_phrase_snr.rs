@@ -21,7 +21,7 @@ use audio::virtual_room::{
 use audio::{Aec3, CAPTURE_RATE, CaptureFrame, FRAME_SAMPLES, Level, WakeCaptureFrame};
 use quack::core::{MicControl, MicMode};
 use quack::wake_thread::{
-    STOP_WORD_MEDIA_MIN_SNR_DB, WakeVadGate, spawn_manager_wake,
+    STOP_WORD_MEDIA_MIN_SNR_DB, WakeVadGate, spawn_manager_wake, stop_word_passes_media_gate,
     stop_word_passes_media_snr_gate,
 };
 use wakeword::engine::{MWW_MEDIA_CUTOFF_BOOST, MWW_MEDIA_CUTOFF_CAP};
@@ -260,18 +260,19 @@ fn mww_stop_word_media_bleed_negative_control_and_snr_gate() {
         "0.844 incident score triggers under quiet cutoff {quiet_cutoff:.3}"
     );
 
-    // Enabling external media raises stop cutoff by +0.12 (0.800 -> 0.920 <= 0.960),
-    // rejecting the 0.844 media-bleed score outright.
+    // Enabling external media raises stop cutoff by +0.04 (0.800 -> 0.840 <= 0.960)
+    // to tighten media bleed without deafening real double-talk; residual 0.844 bleed
+    // at -0.3 dB SNR is still rejected by `stop_word_passes_media_gate`.
     group.set_media_playing(true);
     let media_cutoff = active_cutoff(&group);
     assert!(
         (media_cutoff - (quiet_cutoff + MWW_MEDIA_CUTOFF_BOOST)).abs() < 1e-5
             && media_cutoff <= MWW_MEDIA_CUTOFF_CAP + 1e-5,
-        "expected raised media cutoff 0.920 (<= 0.960), got {media_cutoff:.4}"
+        "expected raised media cutoff 0.840 (<= 0.960), got {media_cutoff:.4}"
     );
     assert!(
-        incident_score < media_cutoff,
-        "0.844 media-bleed score must be rejected under raised media cutoff {media_cutoff:.3}"
+        !stop_word_passes_media_gate(true, -50.4, -50.1, incident_score, media_cutoff),
+        "0.844 media-bleed at -0.3 dB SNR must be rejected by media stop gate (cutoff={media_cutoff:.3})"
     );
 
     // Changing sensitivity while media plays preserves the media boost; stopping playback
@@ -279,9 +280,12 @@ fn mww_stop_word_media_bleed_negative_control_and_snr_gate() {
     group.set_sensitivity(WakeSensitivityLevel::More);
     let more_media_cutoff = active_cutoff(&group);
     assert!(
-        (more_media_cutoff - (0.76 + MWW_MEDIA_CUTOFF_BOOST)).abs() < 1e-5
-            && incident_score < more_media_cutoff,
-        "More sensitivity under media playback must keep +0.12 boost (0.880 > 0.844), got {more_media_cutoff:.4}"
+        (more_media_cutoff - (0.76 + MWW_MEDIA_CUTOFF_BOOST)).abs() < 1e-5,
+        "More sensitivity under media playback must keep +{MWW_MEDIA_CUTOFF_BOOST:.2} boost (0.800), got {more_media_cutoff:.4}"
+    );
+    assert!(
+        !stop_word_passes_media_gate(true, -50.4, -50.1, incident_score, more_media_cutoff),
+        "More sensitivity under media playback must still reject -0.3 dB Kitchen media bleed"
     );
     group.set_media_playing(false);
     assert!(
@@ -316,22 +320,26 @@ fn mww_stop_word_media_bleed_negative_control_and_snr_gate() {
     );
 
     // Pre-AGC media SNR gate: Kitchen incident (-50.4 dBFS vs -50.1 dBFS floor = -0.3 dB SNR)
-    // is rejected, while nearby double-talk "stop" (-24.0 dBFS vs -50.1 dBFS = +26.1 dB SNR) passes.
+    // is rejected, while nearby double-talk "stop" (>= +3.0 dB SNR) passes.
     assert!(
         !stop_word_passes_media_snr_gate(true, -50.4, -50.1),
         "2026-12-08 Kitchen incident (-0.3 dB SNR) must be rejected under media playback"
     );
     assert!(
-        !stop_word_passes_media_snr_gate(true, -44.2, -50.1),
-        "+5.9 dB SNR below 6.0 dB floor must be rejected"
+        !stop_word_passes_media_snr_gate(true, -47.2, -50.1),
+        "+2.9 dB SNR below 3.0 dB floor must be rejected"
     );
     assert!(
         stop_word_passes_media_snr_gate(true, -50.0 + STOP_WORD_MEDIA_MIN_SNR_DB, -50.0),
-        "exact +6.0 dB SNR floor must pass"
+        "exact +3.0 dB SNR floor must pass"
     );
     assert!(
         stop_word_passes_media_snr_gate(true, -24.0, -50.1),
         "nearby double-talk 'stop' (+26.1 dB SNR) must pass under media playback"
+    );
+    assert!(
+        stop_word_passes_media_gate(true, -45.0, -46.0, 0.91, 0.84),
+        "high-confidence double-talk stop (+0.07 above cutoff, -45 dBFS, +1 dB SNR) must pass"
     );
     assert!(
         stop_word_passes_media_snr_gate(false, -50.4, -50.1),
