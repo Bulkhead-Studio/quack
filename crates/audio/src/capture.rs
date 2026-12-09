@@ -23,11 +23,12 @@ const SPATIAL_LOG_ACTIVE_INTERVAL: Duration = Duration::from_secs(5);
 const SPATIAL_LOG_IDLE_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Rate-limits zero-PII `spatial_telemetry` logs to every 5 s when active, 60 s when idle,
-/// plus immediate emission on `MicArrayHealth` failover/recovery or `aec_active` transitions.
+/// plus immediate emission on `MicArrayHealth` failover/recovery, `aec_active`, or polarity latch.
 struct SpatialLogGate {
     last_emit: Option<Instant>,
     last_health: Option<MicArrayHealth>,
     last_aec_active: Option<bool>,
+    last_polarity_inverted: Option<bool>,
 }
 
 impl SpatialLogGate {
@@ -36,6 +37,7 @@ impl SpatialLogGate {
             last_emit: None,
             last_health: None,
             last_aec_active: None,
+            last_polarity_inverted: None,
         }
     }
 
@@ -50,7 +52,12 @@ impl SpatialLogGate {
             || telem.mvdr_suppression_db >= 2.0
             || telem.health != MicArrayHealth::DualSteered;
 
-        let reason = if self.last_health.is_some_and(|prev| prev != telem.health) {
+        let reason = if self
+            .last_polarity_inverted
+            .is_some_and(|prev| prev != telem.polarity_inverted)
+        {
+            Some("polarity_corrected")
+        } else if self.last_health.is_some_and(|prev| prev != telem.health) {
             Some("health_change")
         } else if self
             .last_aec_active
@@ -82,6 +89,7 @@ impl SpatialLogGate {
         }
         self.last_health = Some(telem.health);
         self.last_aec_active = Some(telem.aec_active);
+        self.last_polarity_inverted = Some(telem.polarity_inverted);
         reason
     }
 }
@@ -586,9 +594,10 @@ fn capture_loop(
                         cdr_avg_gain = (telem.cdr_avg_gain * 1000.0).round() / 1000.0,
                         noise_frozen = telem.noise_frozen,
                         aec_active = telem.aec_active,
+                        polarity_inverted = telem.polarity_inverted,
                         noise_hops = telem.noise_hops,
                         rollbacks = telem.rollbacks;
-                        "spatial: reason={} health={} tdoa={:+.2} coh={:.3} mvdr={:.2} dB cdr={:.3} frozen={} aec={} hops={} rollbacks={}",
+                        "spatial: reason={} health={} tdoa={:+.2} coh={:.3} mvdr={:.2} dB cdr={:.3} frozen={} aec={} pol_inv={} hops={} rollbacks={}",
                         reason,
                         telem.health.as_str(),
                         telem.tdoa_samples,
@@ -597,6 +606,7 @@ fn capture_loop(
                         telem.cdr_avg_gain,
                         telem.noise_frozen,
                         telem.aec_active,
+                        telem.polarity_inverted,
                         telem.noise_hops,
                         telem.rollbacks
                     );
@@ -760,6 +770,7 @@ mod tests {
             noise_hops: 50,
             rollbacks: 0,
             aec_active: false,
+            polarity_inverted: false,
         };
 
         assert_eq!(gate.poll(t0, &idle, false), Some("idle_heartbeat"));
@@ -793,6 +804,13 @@ mod tests {
             gate.poll(t1 + Duration::from_secs(7), &aec_off, false),
             Some("aec_end")
         );
+
+        let mut pol_inv = aec_off;
+        pol_inv.polarity_inverted = true;
+        assert_eq!(
+            gate.poll(t1 + Duration::from_secs(8), &pol_inv, false),
+            Some("polarity_corrected")
+        );
     }
 
     #[test]
@@ -810,6 +828,7 @@ mod tests {
             noise_hops: 40,
             rollbacks: 2,
             aec_active: false,
+            polarity_inverted: false,
         };
         shared.record_spatial(base);
         shared.reset_spatial_turn_window();

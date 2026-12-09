@@ -2253,6 +2253,16 @@ impl Core {
             ev.adapt_max_neg_margin = snap.adapt_max_neg_margin;
             this.quack.runtime().ctx.wake_telemetry.push(ev);
         };
+        if completed_turns > 0 {
+            // Once a multi-turn session completes at least one confirmed addressed turn, ALWAYS
+            // emit `Confirmed` and never emit `RejectedFalseWake` even if a later follow-up ends
+            // as `not_addressed`, idle, or an explicit FalseWake tap.
+            record_feedback(self, &phrase_id, quack_agent::trace::WakeFeedbackKind::Confirmed);
+            self.d
+                .mic
+                .push_wake_feedback(wakeword::WakeFeedback::Confirmed { phrase_id });
+            return;
+        }
         if explicit_false_wake {
             if let Some(h) = handle {
                 h.mark_wake_rejected_fp();
@@ -2261,15 +2271,6 @@ impl Core {
             self.d
                 .mic
                 .push_wake_feedback(wakeword::WakeFeedback::RejectedFalseWake { phrase_id });
-            return;
-        }
-        if completed_turns > 0 {
-            // Once a multi-turn session completes at least one confirmed addressed turn, never
-            // emit `RejectedFalseWake` when a later follow-up ends as `not_addressed` or idle.
-            record_feedback(self, &phrase_id, quack_agent::trace::WakeFeedbackKind::Confirmed);
-            self.d
-                .mic
-                .push_wake_feedback(wakeword::WakeFeedback::Confirmed { phrase_id });
             return;
         }
         if dead_air_retract {
@@ -9010,8 +9011,8 @@ mod tests {
         );
         assert_eq!(
             audio::VadConfig::for_speaking_barge_in().barge_in_min_speech_ms,
-            220,
-            "220 ms speaking barge-in VAD window must remain untouched"
+            350,
+            "350 ms speaking barge-in VAD window must guard against 224-240 ms TTS echo bursts"
         );
     }
 
@@ -10293,6 +10294,119 @@ mod tests {
                 .iter()
                 .any(|fb| matches!(fb, wakeword::WakeFeedback::RejectedFalseWake { .. })),
             "recovered follow-up not_addressed exit must NEVER emit RejectedFalseWake for an already-confirmed wake; got {feedbacks:?}"
+        );
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn completed_turn_session_emits_confirmed_even_on_explicit_false_wake() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.paths.state_dir = dir.path().display().to_string();
+        let runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
+            &config,
+            Some(runtime),
+        )
+        .unwrap();
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui, _commands) = std::sync::mpsc::channel();
+        let mic = Arc::new(MicControl::default());
+        let mut core = Core::new(
+            CoreConfig {
+                aec_enabled: true,
+                ..Default::default()
+            },
+            Deps {
+                player: audio::Player::headless(48_000),
+                ui,
+                mic: Arc::clone(&mic),
+                audio: None,
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: None,
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            Arc::clone(&quack),
+            core_tx,
+        );
+
+        // 1. Multi-turn session with >= 1 completed confirmed turn: even an explicit FalseWake
+        //    event must emit Confirmed and NEVER RejectedFalseWake.
+        let voice_done = Arc::new(crate::quack_qa::ScriptedVoice::default());
+        voice_done.push(quack_agent::voice::VoiceEvent::SessionReady);
+        voice_done.push(quack_agent::voice::VoiceEvent::InputTranscriptComplete(Some(
+            "What time is it?".into(),
+        )));
+        voice_done.push(quack_agent::voice::VoiceEvent::OutputTranscript(
+            "It is noon.".into(),
+        ));
+        voice_done.push(quack_agent::voice::VoiceEvent::TurnComplete);
+        quack.inject_qa_voice(voice_done);
+        core.handle(CoreEvent::QuackWakeDetected(wakeword::WakeDetection {
+            id: "hey_quack".into(),
+            phrase: "Hey Quack".into(),
+            score: 1.50,
+            threshold: 0.543,
+            language_hint: None,
+            engine: wakeword::WakeEngineKind::WhisperWake,
+            at_samples: 0,
+            at: Duration::ZERO,
+        }));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && !core
+                .quack_voice
+                .as_ref()
+                .is_some_and(|h| h.completed_confirmed_turns() > 0)
+        {
+            while let Ok(ev) = core_rx.try_recv() {
+                core.handle(ev);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            core.quack_voice
+                .as_ref()
+                .is_some_and(|h| h.completed_confirmed_turns() > 0),
+            "session must record >= 1 completed confirmed turn"
+        );
+        core.handle(CoreEvent::Ui(UiEvent::FalseWake));
+        let fb_after_confirmed = mic.take_wake_feedback();
+        assert_eq!(
+            fb_after_confirmed,
+            vec![wakeword::WakeFeedback::Confirmed {
+                phrase_id: "hey_quack".into()
+            }],
+            "completed_turns > 0 must always emit Confirmed even when explicit_false_wake is set"
+        );
+
+        // 2. Zero completed turns + explicit FalseWake must still emit RejectedFalseWake.
+        while core_rx.try_recv().is_ok() {}
+        let voice_fp = Arc::new(crate::quack_qa::ScriptedVoice::default());
+        voice_fp.push(quack_agent::voice::VoiceEvent::SessionReady);
+        quack.inject_qa_voice(voice_fp);
+        core.handle(CoreEvent::QuackWakeDetected(wakeword::WakeDetection {
+            id: "hey_quack".into(),
+            phrase: "Hey Quack".into(),
+            score: 0.60,
+            threshold: 0.543,
+            language_hint: None,
+            engine: wakeword::WakeEngineKind::WhisperWake,
+            at_samples: 0,
+            at: Duration::ZERO,
+        }));
+        core.handle(CoreEvent::Ui(UiEvent::FalseWake));
+        let fb_zero_turns = mic.take_wake_feedback();
+        assert_eq!(
+            fb_zero_turns,
+            vec![wakeword::WakeFeedback::RejectedFalseWake {
+                phrase_id: "hey_quack".into()
+            }],
+            "zero-turn explicit FalseWake must emit RejectedFalseWake"
         );
     }
 }

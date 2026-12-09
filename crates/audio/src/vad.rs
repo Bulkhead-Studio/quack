@@ -103,12 +103,13 @@ impl VadConfig {
             ..Self::default()
         }
     }
-    /// Profile for local post-AEC3 barge-in during Gemini TTS playback (`>= 220 ms`, `>= -32 dBFS`,
-    /// `prob >= 0.62`): detects crisp short-word human interruptions ("Stop!") reliably under AEC3.
+    /// Profile for local post-AEC3 barge-in during Gemini TTS playback (`>= 350 ms`, `>= -30 dBFS`,
+    /// `prob >= 0.62`): rejects `224–240 ms` cold/residual TTS echo bursts on ThinkSmart speakers
+    /// while detecting genuine human interruptions reliably under AEC3.
     pub fn for_speaking_barge_in() -> Self {
         Self {
-            barge_in_min_speech_ms: 220,
-            barge_in_min_rms_dbfs: -32.0,
+            barge_in_min_speech_ms: 350,
+            barge_in_min_rms_dbfs: -30.0,
             ..Self::default()
         }
     }
@@ -665,10 +666,51 @@ mod tests {
     }
 
     #[test]
-    fn speaking_barge_in_config_preserves_220ms_invariant() {
+    fn speaking_barge_in_config_enforces_350ms_and_minus_30_dbfs_echo_margin() {
         let cfg = VadConfig::for_speaking_barge_in();
-        assert_eq!(cfg.barge_in_min_speech_ms, 220);
-        assert_eq!(cfg.barge_in_min_rms_dbfs, -32.0);
+        assert_eq!(cfg.barge_in_min_speech_ms, 350);
+        assert_eq!(cfg.barge_in_min_rms_dbfs, -30.0);
+    }
+
+    #[test]
+    fn speaking_barge_in_rejects_240ms_tts_echo_burst_and_accepts_sustained_interruption() {
+        let mut vad = NeuralVad::new(VadConfig::for_speaking_barge_in());
+        // Live ThinkSmart regression: 240 ms residual TTS echo burst at -24 dBFS (prob 0.84..0.97)
+        // must NOT self-trigger local speaking barge-in under the 350 ms window.
+        let echo_burst_240ms = active_real_speech_slice(240, -24.0);
+        for chunk in echo_burst_240ms.chunks_exact(FRAME_SAMPLES) {
+            let upd = vad.feed_during_playback(chunk);
+            assert!(
+                !upd.barge_in_triggered,
+                "240 ms residual TTS echo burst must not trigger 350 ms speaking barge-in (sustained={}ms)",
+                upd.sustained_speech_ms
+            );
+        }
+
+        // Low-level -31.5 dBFS residual echo even if sustained 500 ms stays below -30.0 dBFS gate.
+        // Normalize each 16 ms inference chunk to exact -31.5 dBFS so no WAV crest exceeds -30.0 dBFS.
+        vad.reset();
+        let low_echo_raw = active_real_speech_slice(500, -31.5);
+        for chunk in low_echo_raw.chunks_exact(VAD_FRAME_SAMPLES) {
+            let exact_chunk = scale_to_dbfs(chunk, -31.5);
+            let upd = vad.feed_during_playback(&exact_chunk);
+            assert!(
+                !upd.barge_in_triggered,
+                "-31.5 dBFS residual echo must stay below -30.0 dBFS speaking barge-in RMS gate"
+            );
+        }
+
+        // Genuine sustained human interruption (900 ms at -18 dBFS) still triggers barge-in cleanly.
+        vad.reset();
+        let human_interrupt = active_real_speech_slice(900, -18.0);
+        let mut saw_barge = false;
+        for chunk in human_interrupt.chunks_exact(FRAME_SAMPLES) {
+            saw_barge |= vad.feed_during_playback(chunk).barge_in_triggered;
+        }
+        assert!(
+            saw_barge,
+            "900 ms human interruption at -18 dBFS must trigger 350 ms speaking barge-in"
+        );
     }
 
     #[test]

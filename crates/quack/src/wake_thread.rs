@@ -34,10 +34,21 @@ const WAKE_VAD_HANGOVER_MS: u32 = 650;
 /// bridges brief inter-word pauses while letting `WhisperWakeGroup`'s single post-speech tail
 /// evaluation finish cleanly without burning CPU over 650 ms of trailing silence.
 const WAKE_NEURAL_HANGOVER_MS: u32 = 220;
+/// Extended neural `WhisperWake` hangover window (ms) while external media plays so brief AEC3
+/// residual-echo-suppressor dips between `"Hey"` and `"Quack"` never reset `active_speech_samples`
+/// mid-utterance.
+const WAKE_NEURAL_MEDIA_HANGOVER_MS: u32 = 400;
 /// Minimum onset SNR margin (dB) above `WakeVadGate`'s adaptive noise floor required before
 /// opening neural `WhisperWake` dispatch, matching `VadConfig::for_wake_gate().voiced_margin_db`
 /// so active-music AEC3 double-talk still dispatches cleanly while keeping ambient duty under 15%.
 const WAKE_NEURAL_ONSET_MARGIN_DB: f32 = 2.5;
+/// Relaxed VAD voiced SNR margin (dB) during active external media playback when residual speaker
+/// bleed lifts `noise_floor_dbfs`, preventing far-field `"Hey Quack"` from being choked off before
+/// reaching `WhisperWake`.
+const WAKE_MEDIA_VOICED_MARGIN_DB: f32 = 1.5;
+/// Relaxed neural onset SNR margin (dB) during active external media playback once `NeuralVad`
+/// has already confirmed consecutive voiced frames.
+const WAKE_NEURAL_MEDIA_ONSET_MARGIN_DB: f32 = 1.0;
 /// Sentinel quiet-NaN bit pattern representing `None` for atomic `adapt_max_neg_margin` storage.
 const NO_MARGIN_BITS: u32 = 0x7fc0_0000;
 /// Rolling 1.0 s (50 x 20 ms) utterance peak RMS buffer used by high-confidence bypass so
@@ -69,6 +80,7 @@ pub struct WakeVadGate {
     speech_streak_frames: u32,
     hangover_remaining_ms: u32,
     neural_hangover_remaining_ms: u32,
+    media_mode: bool,
 }
 
 impl WakeVadGate {
@@ -81,6 +93,7 @@ impl WakeVadGate {
             speech_streak_frames: 0,
             hangover_remaining_ms: 0,
             neural_hangover_remaining_ms: 0,
+            media_mode: false,
         }
     }
 
@@ -93,6 +106,21 @@ impl WakeVadGate {
     }
 
     pub fn feed(&mut self, samples: &[i16]) -> bool {
+        self.feed_with_media(samples, false)
+    }
+
+    /// Feeds one pre-AGC2 capture frame with awareness of active external media playback.
+    /// When `external_media_playing` is `true`, relaxes the SNR margin above the elevated media
+    /// noise floor and extends neural hangover so AEC3 double-talk dips never starve `WhisperWake`.
+    pub fn feed_with_media(&mut self, samples: &[i16], external_media_playing: bool) -> bool {
+        if external_media_playing != self.media_mode {
+            self.media_mode = external_media_playing;
+            let mut cfg = audio::VadConfig::for_wake_gate();
+            if external_media_playing {
+                cfg.voiced_margin_db = WAKE_MEDIA_VOICED_MARGIN_DB;
+            }
+            self.vad.set_config(cfg);
+        }
         let frame_ms = ((samples.len() as u64 * 1000) / audio::CAPTURE_RATE as u64) as u32;
         let frame_rms_dbfs = audio::Level::of(samples).rms_dbfs;
         let update = self.vad.feed(samples);
@@ -107,10 +135,20 @@ impl WakeVadGate {
             self.speech_streak_frames = self.speech_streak_frames.saturating_add(1);
             if self.speech_streak_frames >= WAKE_VAD_MIN_STREAK_FRAMES {
                 self.hangover_remaining_ms = WAKE_VAD_HANGOVER_MS;
+                let onset_margin_db = if external_media_playing {
+                    WAKE_NEURAL_MEDIA_ONSET_MARGIN_DB
+                } else {
+                    WAKE_NEURAL_ONSET_MARGIN_DB
+                };
+                let neural_hangover_ms = if external_media_playing {
+                    WAKE_NEURAL_MEDIA_HANGOVER_MS
+                } else {
+                    WAKE_NEURAL_HANGOVER_MS
+                };
                 let onset_energy_ok = frame_rms_dbfs.is_finite()
-                    && frame_rms_dbfs >= self.vad.noise_floor_dbfs() + WAKE_NEURAL_ONSET_MARGIN_DB;
+                    && frame_rms_dbfs >= self.vad.noise_floor_dbfs() + onset_margin_db;
                 if self.neural_hangover_remaining_ms > 0 || onset_energy_ok {
-                    self.neural_hangover_remaining_ms = WAKE_NEURAL_HANGOVER_MS;
+                    self.neural_hangover_remaining_ms = neural_hangover_ms;
                 } else {
                     self.neural_hangover_remaining_ms =
                         self.neural_hangover_remaining_ms.saturating_sub(frame_ms);
@@ -127,6 +165,11 @@ impl WakeVadGate {
                 self.neural_hangover_remaining_ms.saturating_sub(frame_ms);
         }
         self.is_open()
+    }
+
+    #[cfg(test)]
+    fn seed_noise_floor_dbfs(&mut self, floor_dbfs: f32) {
+        self.vad.seed_noise_floor_dbfs(floor_dbfs);
     }
 
     pub fn is_open(&self) -> bool {
@@ -529,13 +572,19 @@ fn high_confidence_mww_bypass(score: f32, threshold: f32, rms_dbfs: f32) -> bool
 
 /// Minimum pre-AGC SNR (dB above `WakeVadGate`'s ambient noise floor) required for a local
 /// stop-word trigger while external media playback (AirPlay/YouTube/Music) is active.
-pub const STOP_WORD_MEDIA_MIN_SNR_DB: f32 = 6.0;
+/// Calibrated to `+3.0 dB` (still rejecting `-0.3 dB` media bleed cleanly while preserving genuine
+/// `"stop"` commands when playback elevates `noise_floor_dbfs`).
+pub const STOP_WORD_MEDIA_MIN_SNR_DB: f32 = 3.0;
+/// High-confidence score margin above the active media cutoff (`score >= cutoff + 0.06`) that
+/// bypasses the `+3.0 dB` single-frame SNR floor when pre-AGC energy is still non-silent and at
+/// or above the ambient noise floor (protecting post-vowel `/p/` closure dips in `"Stop!"`).
+pub const STOP_WORD_MEDIA_HIGH_CONF_MARGIN: f32 = 0.06;
 
 /// Returns `true` when a local stop-word hit clears the media-playback pre-AGC SNR floor.
 ///
 /// When `media_playing` is `false`, returns `true` unconditionally so quiet-room alarm/timer
 /// stop words keep full recall. While external media plays, requires finite pre-AGC RMS and
-/// ambient noise-floor readings with `pre_agc_rms_dbfs - noise_floor_dbfs >= 6.0 dB`.
+/// ambient noise-floor readings with `pre_agc_rms_dbfs - noise_floor_dbfs >= 3.0 dB`.
 pub fn stop_word_passes_media_snr_gate(
     media_playing: bool,
     pre_agc_rms_dbfs: f32,
@@ -548,6 +597,33 @@ pub fn stop_word_passes_media_snr_gate(
         return false;
     }
     (pre_agc_rms_dbfs - noise_floor_dbfs) >= STOP_WORD_MEDIA_MIN_SNR_DB
+}
+
+/// Full media-playback gate for offline stop words: passes when the pre-AGC frame clears
+/// [`STOP_WORD_MEDIA_MIN_SNR_DB`] (`+3.0 dB`) OR when the stop model achieved high-confidence
+/// separation (`score >= threshold + STOP_WORD_MEDIA_HIGH_CONF_MARGIN` on a real `>= 0.50`
+/// cutoff) with non-silent energy (`>= -48.0 dBFS`) at or above the ambient noise floor.
+pub fn stop_word_passes_media_gate(
+    media_playing: bool,
+    pre_agc_rms_dbfs: f32,
+    noise_floor_dbfs: f32,
+    score: f32,
+    threshold: f32,
+) -> bool {
+    if stop_word_passes_media_snr_gate(media_playing, pre_agc_rms_dbfs, noise_floor_dbfs) {
+        return true;
+    }
+    if !pre_agc_rms_dbfs.is_finite()
+        || !noise_floor_dbfs.is_finite()
+        || !score.is_finite()
+        || !threshold.is_finite()
+    {
+        return false;
+    }
+    threshold >= 0.50
+        && score >= threshold + STOP_WORD_MEDIA_HIGH_CONF_MARGIN
+        && pre_agc_rms_dbfs >= -48.0
+        && (pre_agc_rms_dbfs - noise_floor_dbfs) >= 0.0
 }
 
 struct MediaBargeInGuard {
@@ -1273,8 +1349,9 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                         || telemetry.is_some());
                 let wake_vad_open = if run_wake_vad {
                     // Feed clean post-AEC3 pre-AGC2 audio to WakeVadGate so AGC2's +24 dB quiet-room
-                    // gain never lifts fridge/fan ambience above the VAD noise floor ceiling.
-                    let open = wake_vad.feed(&wake_samples);
+                    // gain never lifts fridge/fan ambience above the VAD noise floor ceiling, while
+                    // relaxing SNR margins when active media playback elevates the ambient floor.
+                    let open = wake_vad.feed_with_media(&wake_samples, external_media_playing);
                     utterance_rms.push(frame.level.rms_dbfs);
                     if mode == MicMode::Wake && frame.index % 10 == 0 {
                         mic.set_ambient_noise_floor_dbfs(wake_vad.noise_floor_dbfs());
@@ -1369,10 +1446,12 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                                 );
                             }
                             Ok(Some(det))
-                                if !stop_word_passes_media_snr_gate(
+                                if !stop_word_passes_media_gate(
                                     external_media_playing,
                                     wake_level.rms_dbfs,
                                     noise_floor_dbfs,
+                                    det.score,
+                                    det.threshold,
                                 ) =>
                             {
                                 sm.cancel_last_refractory();
@@ -3184,14 +3263,16 @@ mod tests {
     fn stop_word_media_snr_gate_rejects_low_snr_bleed_and_passes_double_talk() {
         // 2026-12-08 Kitchen incident: -50.4 dBFS pre-AGC vs -50.1 dBFS ambient floor (-0.3 dB SNR).
         assert!(!stop_word_passes_media_snr_gate(true, -50.4, -50.1));
-        // Just below the 6.0 dB SNR floor (+5.9 dB SNR).
-        assert!(!stop_word_passes_media_snr_gate(true, -44.2, -50.1));
-        // Exact 6.0 dB boundary passes cleanly.
+        // Just below the 3.0 dB SNR floor (+2.9 dB SNR).
+        assert!(!stop_word_passes_media_snr_gate(true, -47.2, -50.1));
+        // Exact 3.0 dB boundary passes cleanly (rescuing genuine "stop" over elevated media floor).
         assert!(stop_word_passes_media_snr_gate(
             true,
             -50.0 + STOP_WORD_MEDIA_MIN_SNR_DB,
             -50.0
         ));
+        // Genuine +4.5 dB SNR over elevated -35 dBFS media floor passes cleanly.
+        assert!(stop_word_passes_media_snr_gate(true, -30.5, -35.0));
         // Nearby double-talk "stop" (+26.1 dB SNR) passes cleanly.
         assert!(stop_word_passes_media_snr_gate(true, -24.0, -50.1));
         // Quiet-room alarm/timer stop words (media_playing = false) are not gated.
@@ -3200,6 +3281,87 @@ mod tests {
         assert!(!stop_word_passes_media_snr_gate(true, f32::NAN, -50.1));
         assert!(!stop_word_passes_media_snr_gate(true, f32::NEG_INFINITY, -50.1));
         assert!(!stop_word_passes_media_snr_gate(true, -24.0, f32::NAN));
+
+        // High-confidence media gate bypass (`score >= cutoff + 0.06`):
+        // - Rescues a clear "Stop!" (score=0.91 vs thr=0.84) whose trailing /p/ frame dipped to +1.0 dB SNR.
+        assert!(stop_word_passes_media_gate(true, -34.0, -35.0, 0.91, 0.84));
+        // - Still rejects low-margin score (+0.02 < +0.06) below 3.0 dB SNR.
+        assert!(!stop_word_passes_media_gate(true, -34.0, -35.0, 0.86, 0.84));
+        // - Still rejects negative-SNR / quiet -50.4 dBFS bleed even with inflated score.
+        assert!(!stop_word_passes_media_gate(true, -50.4, -50.1, 0.96, 0.84));
+        // - Still rejects synthetic/debug ultra-low cutoffs (< 0.50).
+        assert!(!stop_word_passes_media_gate(true, -34.0, -35.0, 0.25, 0.05));
+    }
+
+    #[test]
+    fn wake_vad_gate_keeps_neural_dispatch_open_for_speech_over_elevated_media_floor() {
+        let speech = load_speech_fixture();
+        // Collect continuous active voiced chunks (no mid-phrase pauses) and normalize to
+        // -29.8 dBFS (+2.2 dB above a -32.0 dBFS media-elevated floor): previously choked by the
+        // 2.5 dB quiet margin; media mode must open WakeVadGate and neural_speech_active!
+        let active_samples: Vec<i16> = speech
+            .chunks_exact(audio::FRAME_SAMPLES)
+            .filter(|w| audio::Level::of(w).rms_dbfs > -24.0)
+            .take(25)
+            .flatten()
+            .copied()
+            .collect();
+        assert!(
+            active_samples.len() >= audio::FRAME_SAMPLES * 10,
+            "expected >= 200 ms active speech frames"
+        );
+        let sq_sum: f64 = active_samples
+            .iter()
+            .map(|&s| f64::from(s) * f64::from(s))
+            .sum();
+        let cur_rms = (sq_sum / active_samples.len().max(1) as f64).sqrt().max(1.0);
+        let target_rms = 10.0f64.powf(-29.8 / 20.0) * 32768.0;
+        let gain = target_rms / cur_rms;
+        let media_speech: Vec<i16> = active_samples
+            .iter()
+            .map(|&s| (f64::from(s) * gain).round().clamp(-32768.0, 32767.0) as i16)
+            .collect();
+
+        let mut gate = WakeVadGate::new();
+        let silence = vec![0i16; audio::FRAME_SAMPLES];
+        // Burn through 3-frame warmup, then seed an elevated -32.0 dBFS media noise floor.
+        for _ in 0..4 {
+            let _ = gate.feed_with_media(&silence, true);
+        }
+        gate.seed_noise_floor_dbfs(-32.0);
+
+        let mut saw_open = false;
+        let mut saw_neural = false;
+        for chunk in media_speech.chunks_exact(audio::FRAME_SAMPLES) {
+            if gate.feed_with_media(chunk, true) {
+                saw_open = true;
+            }
+            if gate.neural_speech_active() {
+                saw_neural = true;
+                break;
+            }
+        }
+        assert!(
+            saw_open && saw_neural,
+            "media-mode WakeVadGate must open neural_speech_active for +2.2 dB speech over -32 dBFS floor (open={saw_open}, neural={saw_neural})"
+        );
+
+        // Verify extended 400 ms neural hangover survives a 300 ms AEC3 double-talk dip between
+        // words and then drops cleanly after 500 ms of silence.
+        for _ in 0..15 {
+            let _ = gate.feed_with_media(&silence, true);
+        }
+        assert!(
+            gate.neural_speech_active(),
+            "media-mode neural_speech_active must survive a 300 ms inter-word AEC3 dip (400 ms hangover)"
+        );
+        for _ in 0..10 {
+            let _ = gate.feed_with_media(&silence, true);
+        }
+        assert!(
+            !gate.neural_speech_active(),
+            "media-mode neural_speech_active must expire cleanly after 500 ms of silence"
+        );
     }
 
     #[test]

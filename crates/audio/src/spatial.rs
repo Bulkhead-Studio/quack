@@ -73,11 +73,30 @@ const DEAD_HOLD_BLOCKS: u32 = 25;
 const NOISE_COV_ALPHA: f32 = 0.98;
 /// Minimum learned noise-only hops (`~80 ms`) before enabling MVDR and noise-subtracted DOA.
 const MIN_NOISE_HOPS_FOR_MVDR: u32 = 20;
-/// Internal onset guard hangover (`200 ms` = `50` hops).
-const INTERNAL_GUARD_HANGOVER_HOPS: u32 = 50;
+/// Internal onset guard hangover (`120 ms` = `30` hops): bridges unvoiced plosive closures
+/// across syllables without chaining isolated ambient fluctuations into permanent freeze.
+const INTERNAL_GUARD_HANGOVER_HOPS: u32 = 30;
+/// Consecutive triggered hops (`8 ms` = `2` hops) required before the internal onset guard
+/// latches freeze & 80 ms rollback, rejecting isolated 4 ms broadband room clicks/spikes.
+const INTERNAL_ONSET_CONFIRM_HOPS: u32 = 2;
+/// Minimum speech-band STFT energy (`~ -50 dBFS` across both mics) before the internal onset guard
+/// can freeze noise adaptation, preventing `-55..-60 dBFS` quiet-room MEMS self-noise from
+/// tripping false freezes and rollback churn.
+const MIN_ONSET_SPEECH_ENERGY: f32 = 0.20;
+/// Energy jump multiplier (`+5.8 dB`) above the tracked ambient baseline for internal onset freeze.
+const INTERNAL_ENERGY_JUMP_RATIO: f32 = 3.8;
+/// Whitened Mahalanobis spatial innovation threshold for internal speech onset detection.
+const INTERNAL_SPATIAL_INNOVATION_THRESHOLD: f32 = 3.8;
+/// Per-bin Mahalanobis cap so quiet-to-loud transients cannot explode `whitened_ema` and hold
+/// noise updates frozen for hundreds of hops after returning to steady state.
+const INTERNAL_MAHA_BIN_CAP: f32 = 40.0;
 /// Continuous low-flux duration (`~1.5 s` = `375` hops) after which a constant new noise floor
 /// (e.g. switching on a range hood from silence) releases the internal onset guard.
 const STATIONARY_REACQUIRE_HOPS: u32 = 375;
+/// Continuous non-speech moderate-flux duration (`~3.0 s` = `750` hops) after which sustained
+/// room ambience (e.g. external TV/music or noisy kitchen bed without external VAD) releases
+/// the internal onset guard so MVDR can adapt instead of locking frozen permanently.
+const AMBIENCE_REACQUIRE_HOPS: u32 = 750;
 /// Fast coherence PSD EMA (`tau ≈ 28 ms` at 4 ms hop) for Schwarz–Kellermann CDR.
 const CDR_PSD_ALPHA: f32 = 0.86;
 /// Asymmetric temporal gain smoothing on CDR post-filter (fast attack, smooth release).
@@ -216,6 +235,8 @@ pub struct SpatialTelemetry {
     pub rollbacks: u64,
     /// True when per-mic playback-gated AEC3 was active for this frame.
     pub aec_active: bool,
+    /// True when sustained inverted inter-channel polarity was confirmed and ch1 inversion latched.
+    pub polarity_inverted: bool,
 }
 
 /// Bounded per-turn rollup tracking peak/worst-case spatial DSP metrics across an entire voice
@@ -469,6 +490,7 @@ pub struct DualMicSpatialProcessor {
     energy_var_ema: f32,
     whitened_ema: f32,
     internal_speech_hangover: u32,
+    internal_onset_streak: u32,
     internal_high_streak: u32,
     internal_init_hops: u32,
     reacquire_hold_until_mvdr: bool,
@@ -490,6 +512,7 @@ pub struct DualMicSpatialProcessor {
     logged_fallback: bool,
     inverted_polarity_streak: u32,
     polarity_warned: bool,
+    invert_ch1: bool,
     rollback_count: u64,
 }
 
@@ -596,6 +619,7 @@ impl DualMicSpatialProcessor {
             energy_var_ema: 0.0,
             whitened_ema: 2.0,
             internal_speech_hangover: 0,
+            internal_onset_streak: 0,
             internal_high_streak: 0,
             internal_init_hops: 0,
             reacquire_hold_until_mvdr: false,
@@ -615,6 +639,7 @@ impl DualMicSpatialProcessor {
             logged_fallback: false,
             inverted_polarity_streak: 0,
             polarity_warned: false,
+            invert_ch1: false,
             rollback_count: 0,
         }
     }
@@ -640,6 +665,7 @@ impl DualMicSpatialProcessor {
             noise_hops: self.noise_hops_learned,
             rollbacks: self.rollback_count,
             aec_active: self.last_playback_active,
+            polarity_inverted: self.invert_ch1,
         }
     }
 
@@ -656,7 +682,13 @@ impl DualMicSpatialProcessor {
     }
 
     pub fn inverted_polarity_suspected(&self) -> bool {
-        self.polarity_warned
+        self.polarity_warned || self.invert_ch1
+    }
+
+    /// True once sustained inverted inter-channel polarity has been confirmed and channel 1
+    /// sign inversion is actively latched before STFT/GCC-PHAT/MVDR.
+    pub fn polarity_inverted(&self) -> bool {
+        self.invert_ch1
     }
 
     /// Number of 80 ms pre-onset covariance rollbacks executed (for telemetry/tests).
@@ -712,7 +744,8 @@ impl DualMicSpatialProcessor {
                     self.block_clip1 += 1;
                 }
                 let y0 = self.dc0.step(s0 as f32 / 32768.0);
-                let y1 = self.dc1.step(s1 as f32 / 32768.0);
+                let y1_raw = self.dc1.step(s1 as f32 / 32768.0);
+                let y1 = if self.invert_ch1 { -y1_raw } else { y1_raw };
                 self.block_e0 += (y0 as f64) * (y0 as f64);
                 self.block_e1 += (y1 as f64) * (y1 as f64);
                 self.hop_l[j] = y0;
@@ -733,7 +766,8 @@ impl DualMicSpatialProcessor {
                 self.block_clip1 += 1;
             }
             let y0 = self.dc0.step(s0 as f32 / 32768.0);
-            let y1 = self.dc1.step(s1 as f32 / 32768.0);
+            let y1_raw = self.dc1.step(s1 as f32 / 32768.0);
+            let y1 = if self.invert_ch1 { -y1_raw } else { y1_raw };
             self.block_e0 += (y0 as f64) * (y0 as f64);
             self.block_e1 += (y1 as f64) * (y1 as f64);
             self.block_samples += 1;
@@ -818,7 +852,8 @@ impl DualMicSpatialProcessor {
                     self.block_clip1 += 1;
                 }
                 let y0 = self.dc0.step(s0 as f32 / 32768.0);
-                let y1 = self.dc1.step(s1 as f32 / 32768.0);
+                let y1_raw = self.dc1.step(s1 as f32 / 32768.0);
+                let y1 = if self.invert_ch1 { -y1_raw } else { y1_raw };
                 self.block_e0 += (y0 as f64) * (y0 as f64);
                 self.block_e1 += (y1 as f64) * (y1 as f64);
                 self.hop_l[j] = y0;
@@ -838,7 +873,8 @@ impl DualMicSpatialProcessor {
                 self.block_clip1 += 1;
             }
             let y0 = self.dc0.step(s0 as f32 / 32768.0);
-            let y1 = self.dc1.step(s1 as f32 / 32768.0);
+            let y1_raw = self.dc1.step(s1 as f32 / 32768.0);
+            let y1 = if self.invert_ch1 { -y1_raw } else { y1_raw };
             self.block_e0 += (y0 as f64) * (y0 as f64);
             self.block_e1 += (y1 as f64) * (y1 as f64);
             self.block_samples += 1;
@@ -1316,6 +1352,8 @@ impl DualMicSpatialProcessor {
     ) -> bool {
         if playback_active {
             self.internal_high_streak = 0;
+            self.internal_onset_streak = 0;
+            self.internal_speech_hangover = 0;
             return false;
         }
 
@@ -1338,7 +1376,7 @@ impl DualMicSpatialProcessor {
                 let maha = (a00 * (x0r * x0r + x0i * x0i)
                     + a11 * (x1r * x1r + x1i * x1i)
                     + 2.0 * cross)
-                    .max(0.0);
+                    .clamp(0.0, INTERNAL_MAHA_BIN_CAP);
                 whitened_sum += maha;
             }
         }
@@ -1364,18 +1402,45 @@ impl DualMicSpatialProcessor {
         self.energy_ema_short = 0.85 * self.energy_ema_short + 0.15 * speech_energy;
         self.energy_var_ema = 0.96 * self.energy_var_ema + 0.04 * rel_diff;
 
-        let energy_jump = speech_energy > (self.base_speech_energy * 2.5).max(1e-4);
-        let spatial_innovation =
-            use_whitened && self.whitened_ema > 3.6 && speech_energy > 1e-4;
+        if external_speech_active {
+            // External VAD already owns speech freeze; keep internal counters clean so a long
+            // human utterance never trips stationary/ambience reacquisition or lingers afterward.
+            self.internal_high_streak = 0;
+            self.internal_onset_streak = 0;
+            self.internal_speech_hangover = self.internal_speech_hangover.saturating_sub(1);
+            return self.internal_speech_hangover > 0;
+        }
+
+        let energy_jump = speech_energy
+            > (self.base_speech_energy * INTERNAL_ENERGY_JUMP_RATIO).max(MIN_ONSET_SPEECH_ENERGY);
+        let spatial_innovation = use_whitened
+            && self.whitened_ema > INTERNAL_SPATIAL_INNOVATION_THRESHOLD
+            && speech_energy > MIN_ONSET_SPEECH_ENERGY;
         let triggered = energy_jump || spatial_innovation;
 
-        if triggered && !external_speech_active {
-            self.internal_high_streak = self.internal_high_streak.saturating_add(1);
-            if self.internal_high_streak >= STATIONARY_REACQUIRE_HOPS
-                && self.energy_var_ema < 0.22
+        if triggered {
+            self.internal_onset_streak = self.internal_onset_streak.saturating_add(1).min(16);
+            if self.internal_onset_streak >= INTERNAL_ONSET_CONFIRM_HOPS
+                || self.internal_speech_hangover > 0
             {
+                self.internal_speech_hangover = INTERNAL_GUARD_HANGOVER_HOPS;
+            }
+        } else {
+            self.internal_onset_streak = 0;
+            self.internal_speech_hangover = self.internal_speech_hangover.saturating_sub(1);
+        }
+
+        if self.internal_speech_hangover > 0 {
+            self.internal_high_streak = self.internal_high_streak.saturating_add(1);
+            let reacquire_stationary = self.internal_high_streak >= STATIONARY_REACQUIRE_HOPS
+                && self.energy_var_ema < 0.22;
+            let reacquire_ambience = self.internal_high_streak >= AMBIENCE_REACQUIRE_HOPS
+                && self.energy_var_ema < 0.45;
+            if reacquire_stationary || reacquire_ambience {
                 self.base_speech_energy = self.energy_ema_short;
+                self.whitened_ema = 2.0;
                 self.internal_high_streak = 0;
+                self.internal_onset_streak = 0;
                 self.internal_speech_hangover = 0;
                 self.noise_hops_learned = 0;
                 self.cov_ring_valid = 0;
@@ -1388,21 +1453,17 @@ impl DualMicSpatialProcessor {
                 self.reacquire_hold_until_mvdr = true;
                 return false;
             }
-            self.internal_speech_hangover = INTERNAL_GUARD_HANGOVER_HOPS;
         } else {
-            if !triggered {
-                self.internal_high_streak = 0;
-            }
-            self.internal_speech_hangover = self.internal_speech_hangover.saturating_sub(1);
-            if !external_speech_active && self.internal_speech_hangover == 0 {
-                let alpha = if speech_energy < self.base_speech_energy {
-                    0.92
-                } else {
-                    0.992
-                };
-                self.base_speech_energy =
-                    alpha * self.base_speech_energy + (1.0 - alpha) * speech_energy;
-            }
+            self.internal_high_streak = 0;
+            // Balanced baseline tracking (2:1 instead of 10:1) so stationary ambient noise
+            // tracks its true mean instead of collapsing to the 10th-percentile trough.
+            let alpha = if speech_energy < self.base_speech_energy {
+                0.980
+            } else {
+                0.990
+            };
+            self.base_speech_energy =
+                alpha * self.base_speech_energy + (1.0 - alpha) * speech_energy;
         }
 
         self.internal_speech_hangover > 0
@@ -1491,12 +1552,16 @@ impl DualMicSpatialProcessor {
             && ms0 >= MIN_STEER_ENERGY
             && ms1 >= MIN_STEER_ENERGY
         {
+            let was_inverted = self.invert_ch1;
             let (raw_lag, raw_coh) = self.estimate_gcc_phat_512(false, false);
             self.last_coherence = raw_coh;
 
             let mut chosen_lag = None;
             let mut chosen_alpha = 0.25f32;
-            if mvdr_ready && self.noise_is_directional {
+            if !was_inverted && self.invert_ch1 {
+                // Polarity correction just latched and reset covariance/EMA buffers; skip steering
+                // on pre-flip cross-spectrum data for this block.
+            } else if mvdr_ready && self.noise_is_directional {
                 // Only steer target DOA during active speech when a stationary directional
                 // interferer is present (so stochastic hood surges never hijack steering).
                 // During active AEC3 playback, real per-mic RES gains scale observed PSD below
@@ -1725,21 +1790,19 @@ impl DualMicSpatialProcessor {
         // `exclude_noise` mutates `best_val`/`best_m` across all `(subtract_noise, exclude_noise)`
         // combinations so neither normal MVDR nor playback steering selects an inverted sidelobe.
         if min_val < -0.55 && (-min_val) > best_val.max(0.0) * 1.05 {
-            if !subtract_noise && !exclude_noise {
+            if !subtract_noise && !exclude_noise && !self.last_playback_active {
                 self.inverted_polarity_streak = self.inverted_polarity_streak.saturating_add(1);
-                if self.inverted_polarity_streak >= DEAD_HOLD_BLOCKS && !self.polarity_warned {
-                    self.polarity_warned = true;
-                    log::warn!(
-                        "dual-mic spatial front-end detected sustained inverted inter-channel polarity \
-                         (min_corr={:.2}, max_corr={:.2}); inspect DMIC channel wiring",
-                        min_val,
-                        best_val
-                    );
+                if self.inverted_polarity_streak >= DEAD_HOLD_BLOCKS && !self.invert_ch1 {
+                    self.latch_inverted_polarity(min_val, best_val);
                 }
             }
             return (self.smoothed_lag, 0.0);
         } else if !subtract_noise && !exclude_noise {
-            self.inverted_polarity_streak = 0;
+            if best_val >= 0.45 && best_val > (-min_val).max(0.0) * 1.05 {
+                self.inverted_polarity_streak = 0;
+            } else {
+                self.inverted_polarity_streak = self.inverted_polarity_streak.saturating_sub(1);
+            }
         }
 
         // When a stationary directional interferer (e.g. range hood) is present, prefer a genuine
@@ -1796,6 +1859,69 @@ impl DualMicSpatialProcessor {
         }
         let lag_samples = (frac_m * 0.5).clamp(-MAX_TDOA_SAMPLES, MAX_TDOA_SAMPLES);
         (lag_samples, best_val.clamp(0.0, 1.0))
+    }
+
+    /// Latches permanent channel-1 polarity inversion once sustained inverted inter-channel
+    /// correlation is confirmed (e.g. ThinkSmart DMIC wiring), aligning the active analysis buffer
+    /// and resetting noise/covariance/steering state cleanly once.
+    fn latch_inverted_polarity(&mut self, min_val: f32, best_val: f32) {
+        self.invert_ch1 = true;
+        self.polarity_warned = true;
+        self.inverted_polarity_streak = 0;
+
+        // Flip already-buffered DC-blocked ch1 samples and current-hop spectrum in place so the
+        // very next hop and current DAS output are immediately phase-aligned without a DC pop.
+        for s in &mut self.in_r {
+            *s = -*s;
+        }
+        for bin in &mut self.x1_spec {
+            bin.0 = -bin.0;
+            bin.1 = -bin.1;
+        }
+
+        // Clean one-time reset of pre-flip noise covariance, rollback ring, CDR PSD, and steering.
+        self.noise_cov.fill(Cov2x2::default());
+        for frame in self.cov_ring.iter_mut() {
+            frame.fill(Cov2x2::default());
+        }
+        self.cov_ring_hops.fill(0);
+        self.cov_ring_wr = 0;
+        self.cov_ring_valid = 0;
+        self.noise_hops_learned = 0;
+        self.prev_speech_frozen = false;
+        self.cdr_psd.fill(Cov2x2::default());
+        self.post_mvdr_psd.fill(0.0);
+        self.cdr_gain_raw.fill(1.0);
+        self.cdr_gain_smooth.fill(1.0);
+        self.noise_is_directional = false;
+        self.noise_lag = 0.0;
+        self.has_speech_lag_lock = false;
+        self.ema_initialized = false;
+        self.ema_p10.fill((0.0, 0.0));
+        self.ema_p00.fill(0.0);
+        self.ema_p11.fill(0.0);
+        self.smoothed_lag = 0.0;
+        self.has_lag_lock = false;
+        self.onset_fast_steer_blocks = 0;
+        self.last_coherence = 0.0;
+        self.last_mvdr_suppression_db = 0.0;
+        self.last_cdr_avg_gain = 1.0;
+        self.internal_high_streak = 0;
+        self.internal_onset_streak = 0;
+        self.internal_speech_hangover = 0;
+        self.reacquire_hold_until_mvdr = false;
+        self.whitened_ema = 2.0;
+
+        log::warn!(
+            event = "spatial_polarity_corrected",
+            polarity_inverted = true,
+            min_corr = (min_val * 1000.0).round() / 1000.0,
+            max_corr = (best_val * 1000.0).round() / 1000.0;
+            "dual-mic spatial front-end confirmed sustained inverted inter-channel polarity \
+             (min_corr={:.2}, max_corr={:.2}); latching ch1 sign inversion and resetting noise covariance",
+            min_val,
+            best_val
+        );
     }
 
     /// Estimates the dominant interferer TDOA directly from `noise_cov` (`Phi_nn,10 = conj(r01)`).
@@ -2103,6 +2229,245 @@ mod tests {
         assert!(
             !proc.polarity_warned,
             "subtracted-mode polarity rejection must not trip hardware polarity_warned"
+        );
+    }
+
+    #[test]
+    fn auto_polarity_correction_latches_ch1_flip_and_recovers_coherence_and_mvdr() {
+        use crate::virtual_room::synth_speech_band_16k;
+
+        let kitchen = VirtualSpatialKitchen::thinksmart_kitchen();
+        let mut proc = DualMicSpatialProcessor::with_config(SpatialConfig::default());
+        let hood_len = 320 * 100; // 2.0 s directional range hood at -55 deg
+        let speech_len = 320 * 60; // 1.2 s talker at +25 deg
+        let total = hood_len + speech_len;
+
+        let hood_mono = kitchen.synth_range_hood(total, 0x501A_0001, 0.08);
+        let (hood_l, hood_r) = kitchen.place_point_source(&hood_mono, -55.0);
+        let talker_i16 = synth_speech_band_16k(speech_len, 0x501A_0002, 0.35);
+        let mut talker_full = vec![0.0f32; total];
+        for (dst, &s) in talker_full[hood_len..].iter_mut().zip(talker_i16.iter()) {
+            *dst = s as f32 / 32_768.0;
+        }
+        let (talk_l, talk_r) = kitchen.place_point_source(&talker_full, 25.0);
+
+        let mut left = [0i16; 320];
+        let mut right = [0i16; 320];
+        let mut out = [0i16; 320];
+
+        // Feed inverted-polarity DMIC2 (`ch1 = -(hood_r + talk_r)`) matching ThinkSmart wiring.
+        let mut coh_before_latch = 0.0f32;
+        let mut peak_coh_after_latch = 0.0f32;
+        let mut peak_mvdr_after_latch = 0.0f32;
+        for blk in 0..(total / 320) {
+            let base = blk * 320;
+            for i in 0..320 {
+                let l = hood_l[base + i] + talk_l[base + i];
+                let r = -(hood_r[base + i] + talk_r[base + i]);
+                left[i] = f32_to_i16(l);
+                right[i] = f32_to_i16(r);
+            }
+            let speech = base >= hood_len;
+            proc.process_stereo_16k_into(&left, &right, speech, false, &mut out);
+            let t = proc.telemetry();
+            if blk == 10 {
+                assert!(
+                    !proc.polarity_inverted(),
+                    "polarity inversion must wait for sustained DEAD_HOLD_BLOCKS confirmation"
+                );
+                coh_before_latch = t.coherence;
+            }
+            if blk >= 55 && !speech {
+                peak_coh_after_latch = peak_coh_after_latch.max(t.coherence);
+            }
+            if speech && blk >= (hood_len / 320) + 15 {
+                peak_mvdr_after_latch = peak_mvdr_after_latch.max(t.mvdr_suppression_db);
+            }
+        }
+
+        assert_eq!(
+            coh_before_latch, 0.0,
+            "before auto-polarity latch, inverted DMIC2 must zero raw coherence"
+        );
+        assert!(
+            proc.polarity_inverted()
+                && proc.inverted_polarity_suspected()
+                && proc.telemetry().polarity_inverted,
+            "sustained inverted DMIC2 must latch auto-polarity correction"
+        );
+        assert!(
+            peak_coh_after_latch >= 0.65,
+            "coherence must recover cleanly after ch1 sign flip, got {peak_coh_after_latch:.3}"
+        );
+        assert!(
+            peak_mvdr_after_latch >= 4.0,
+            "MVDR directional suppression must recover after ch1 sign flip, got {peak_mvdr_after_latch:.2} dB"
+        );
+        let true_talk_tau = kitchen.tdoa_samples_for_deg(25.0);
+        assert!(
+            (proc.last_lag_samples() - true_talk_tau).abs() <= 1.2,
+            "steered TDOA must track talker ({true_talk_tau:.2}) after ch1 flip, got {:.2}",
+            proc.last_lag_samples()
+        );
+    }
+
+    #[test]
+    fn auto_polarity_correction_never_false_triggers_on_in_phase_dual_mic() {
+        let kitchen = VirtualSpatialKitchen::thinksmart_kitchen();
+        let mut proc = DualMicSpatialProcessor::with_config(SpatialConfig::default());
+        let hood_mono = kitchen.synth_range_hood(320 * 60, 0x501A_0003, 0.06);
+        let (hood_l, hood_r) = kitchen.place_point_source(&hood_mono, -45.0);
+        let mut left = [0i16; 320];
+        let mut right = [0i16; 320];
+        let mut out = [0i16; 320];
+        for blk in 0..60 {
+            let base = blk * 320;
+            for i in 0..320 {
+                left[i] = f32_to_i16(hood_l[base + i]);
+                right[i] = f32_to_i16(hood_r[base + i]);
+            }
+            proc.process_stereo_16k_into(&left, &right, false, false, &mut out);
+        }
+        assert!(
+            !proc.polarity_inverted()
+                && !proc.inverted_polarity_suspected()
+                && !proc.telemetry().polarity_inverted,
+            "in-phase dual-mic array must never trip auto-polarity correction"
+        );
+        assert!(
+            proc.last_coherence() >= 0.65,
+            "in-phase directional source should keep high coherence, got {:.3}",
+            proc.last_coherence()
+        );
+    }
+
+    #[test]
+    fn stationary_room_and_media_ambience_unfreeze_and_adapt_while_speech_onset_freezes() {
+        use crate::virtual_room::{db_to_linear, synth_speech_band_16k};
+
+        let make_mod_pink = |len: usize, base_db: f32, mod_db: f32, mod_hz: f32, seed: u64| -> Vec<f32> {
+            let mut st = seed;
+            let mut next_norm = || -> f32 {
+                st ^= st << 13;
+                st ^= st >> 7;
+                st ^= st << 17;
+                let u1 = (((st >> 40) as f32) / ((1u64 << 24) as f32)).max(1e-6);
+                st ^= st << 13;
+                st ^= st >> 7;
+                st ^= st << 17;
+                let u2 = ((st >> 40) as f32) / ((1u64 << 24) as f32);
+                (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()
+            };
+            let mut b0 = 0.0f32;
+            let mut b1 = 0.0f32;
+            let mut out = Vec::with_capacity(len);
+            for i in 0..len {
+                let w = next_norm();
+                b0 = 0.99 * b0 + 0.01 * w;
+                b1 = 0.90 * b1 + 0.10 * w;
+                let p = 0.6 * b0 + 0.3 * b1 + 0.1 * w;
+                let env = db_to_linear(
+                    base_db + mod_db * (2.0 * PI * mod_hz * (i as f32) / 16_000.0).sin(),
+                );
+                out.push(p * env * 2.5);
+            }
+            out
+        };
+
+        // 1. Quiet Office room ambience (-55 dBFS pink with ±5 dB slow HVAC modulation, 10 s):
+        //    must stay unfrozen (< 20% frozen) with zero rollback churn.
+        let mut office = DualMicSpatialProcessor::with_config(SpatialConfig::default());
+        let n_office = 16_000 * 10;
+        let off_l = make_mod_pink(n_office, -55.0, 5.0, 0.5, 0x0FF1_CE01);
+        let off_r = make_mod_pink(n_office, -55.0, 5.0, 0.5, 0x0FF1_CE02);
+        let mut left = [0i16; 320];
+        let mut right = [0i16; 320];
+        let mut out = [0i16; 320];
+        let mut office_frozen = 0usize;
+        let office_blocks = n_office / 320;
+        for blk in 0..office_blocks {
+            let base = blk * 320;
+            for i in 0..320 {
+                left[i] = f32_to_i16(off_l[base + i]);
+                right[i] = f32_to_i16(off_r[base + i]);
+            }
+            office.process_stereo_16k_into(&left, &right, false, false, &mut out);
+            if office.telemetry().noise_frozen {
+                office_frozen += 1;
+            }
+        }
+        let office_frozen_pct = (office_frozen as f32) * 100.0 / (office_blocks as f32);
+        assert!(
+            office_frozen_pct < 20.0 && office.rollback_count() <= 2,
+            "quiet office ambience must stay unfrozen (<20%) without rollback churn; got frozen={office_frozen_pct:.1}% rollbacks={}",
+            office.rollback_count()
+        );
+
+        // 2. Continuous directional media/kitchen ambience (-32 dBFS, 10 s):
+        //    must stay mostly unfrozen (< 20% frozen) and adapt noise_cov cleanly.
+        let mut media_proc = DualMicSpatialProcessor::with_config(SpatialConfig::default());
+        let n_media = 16_000 * 10;
+        let mut st: u64 = 0x4ED1_A001;
+        let mut lp = 0.0f32;
+        let mut media_mono = Vec::with_capacity(n_media);
+        let media_gain = db_to_linear(-32.0);
+        for i in 0..n_media {
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            let w = (((st >> 40) as f32) / ((1u64 << 24) as f32)) * 2.0 - 1.0;
+            lp = 0.85 * lp + 0.15 * w;
+            let t = i as f32 / 16_000.0;
+            let beat = if ((t * 2.0) % 1.0) < 0.18 { 1.0 } else { 0.0 };
+            let dyn_env = 0.65 + 0.35 * (2.0 * PI * 0.8 * t).sin();
+            let s = dyn_env
+                * (lp
+                    + 0.6 * beat * (2.0 * PI * 92.0 * t).sin()
+                    + 0.35 * (2.0 * PI * 440.0 * t).sin()
+                    + 0.25 * (2.0 * PI * 660.0 * t).sin());
+            media_mono.push(s * media_gain);
+        }
+        let kitchen = VirtualSpatialKitchen::thinksmart_kitchen();
+        let (med_l, med_r) = kitchen.place_point_source(&media_mono, -45.0);
+        let mut media_frozen = 0usize;
+        let media_blocks = n_media / 320;
+        for blk in 0..media_blocks {
+            let base = blk * 320;
+            for i in 0..320 {
+                left[i] = f32_to_i16(med_l[base + i]);
+                right[i] = f32_to_i16(med_r[base + i]);
+            }
+            media_proc.process_stereo_16k_into(&left, &right, false, false, &mut out);
+            if media_proc.telemetry().noise_frozen {
+                media_frozen += 1;
+            }
+        }
+        let media_frozen_pct = (media_frozen as f32) * 100.0 / (media_blocks as f32);
+        assert!(
+            media_frozen_pct < 20.0 && media_proc.noise_hops_learned() >= 500,
+            "continuous media ambience must unfreeze and adapt (<20% frozen, >=500 hops); got frozen={media_frozen_pct:.1}% hops={} rollbacks={}",
+            media_proc.noise_hops_learned(),
+            media_proc.rollback_count()
+        );
+
+        // 3. True transient near-field speech onset over the learned quiet office room
+        //    must still freeze noise adaptation and trigger an 80 ms pre-onset rollback!
+        let rb_before = office.rollback_count();
+        let speech = synth_speech_band_16k(16_000, 0x59EE_C401, 0.25);
+        let mut speech_frozen_blocks = 0usize;
+        for chunk in speech.chunks_exact(320) {
+            office.process_stereo_16k_into(chunk, chunk, false, false, &mut out);
+            if office.telemetry().noise_frozen {
+                speech_frozen_blocks += 1;
+            }
+        }
+        assert!(
+            office.rollback_count() > rb_before,
+            "transient near-field speech onset must trigger 80 ms pre-onset covariance rollback"
+        );
+        assert!(
+            speech_frozen_blocks >= 35,
+            "near-field speech must freeze noise covariance across active speech (frozen {speech_frozen_blocks}/50 blocks)"
         );
     }
 }
