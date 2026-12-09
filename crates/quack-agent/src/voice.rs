@@ -1099,11 +1099,12 @@ impl TungsteniteGeminiLiveSession {
                 .position(|b| b.pending_ids.iter().any(|id| id == &call_id))
             {
                 batches[pos].pending_ids.retain(|id| id != &call_id);
-                if matches!(name.as_str(), "media_stop" | "media.stop") {
-                    ready.push(entry);
-                } else {
-                    batches[pos].responses.push(entry);
-                }
+                // WHY: Local audio/media playback already stopped synchronously during `media_stop`
+                // execution before `send_tool_response_batch` is called. Flushing `media_stop`
+                // ahead of sibling calls splits one multi-call turn (e.g. `[media_stop, clock_now]`)
+                // into two wire `toolResponse` frames and provokes Gemini Live into repeating the
+                // spoken confirmation twice (`duplicate_tts`). Always coalesce the full batch.
+                batches[pos].responses.push(entry);
                 if batches[pos].pending_ids.is_empty() {
                     ready.extend(batches.remove(pos).responses);
                 }
@@ -3867,7 +3868,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stage_tool_responses_flushes_media_stop_immediately_without_waiting_for_slow_sibling() {
+    async fn stage_tool_responses_coalesces_media_stop_with_batch_siblings_into_one_frame() {
         use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::Message;
 
@@ -3895,21 +3896,14 @@ mod tests {
             .await
             .unwrap();
 
-            let msg1 = ws.next().await.unwrap().unwrap();
-            let v1: Value = serde_json::from_str(msg1.to_text().unwrap()).unwrap();
-            let r1 = v1["toolResponse"]["functionResponses"]
+            let msg = ws.next().await.unwrap().unwrap();
+            let v: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+            let responses = v["toolResponse"]["functionResponses"]
                 .as_array()
-                .expect("media_stop must flush immediately");
-            assert_eq!(r1.len(), 1);
-            assert_eq!(r1[0]["id"], json!("c-stop"));
-
-            let msg2 = ws.next().await.unwrap().unwrap();
-            let v2: Value = serde_json::from_str(msg2.to_text().unwrap()).unwrap();
-            let r2 = v2["toolResponse"]["functionResponses"]
-                .as_array()
-                .expect("sibling home_control must flush once completed");
-            assert_eq!(r2.len(), 1);
-            assert_eq!(r2[0]["id"], json!("c-home"));
+                .expect("media_stop and sibling must coalesce into one toolResponse frame");
+            assert_eq!(responses.len(), 2);
+            assert_eq!(responses[0]["id"], json!("c-stop"));
+            assert_eq!(responses[1]["id"], json!("c-home"));
         });
 
         let cfg = VoiceSessionConfig {
