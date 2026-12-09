@@ -3,21 +3,15 @@
 <!-- SPDX-FileCopyrightText: 2026 Andrea Mattera -->
 
 <p align="center">
-  <a href="brand/tokens.json">
-    <img src="brand/quack-banner.png" width="820" alt="Quack — Open-source family voice hub" />
-  </a>
-</p>
-
-<p align="center">
-  <em>Quack!</em>
+  <img src="brand/quack-banner.svg" width="820" alt="Quack — Open-source family voice hub" />
 </p>
 
 <p align="center">
   <a href="#quick-start"><img src="https://img.shields.io/badge/Rust-1.85%2B-efe9df?style=flat-square&logo=rust&logoColor=efe9df&labelColor=101116" alt="Rust 1.85+" /></a>
   <a href="brand/tokens.json"><img src="https://img.shields.io/badge/UI-Slint_60_fps-efe9df?style=flat-square&labelColor=101116" alt="Slint 60 fps UI" /></a>
   <a href="os/boards/"><img src="https://img.shields.io/badge/Linux-ARM64-efe9df?style=flat-square&logo=linux&logoColor=efe9df&labelColor=101116" alt="Linux ARM64" /></a>
-  <a href="DECISIONS.md"><img src="https://img.shields.io/badge/Local--First-Zero_Cloud_Lock--In-6ec49c?style=flat-square&labelColor=101116" alt="Local-First, Zero Cloud Lock-In" /></a>
-  <a href="SECURITY.md"><img src="https://img.shields.io/badge/Security-SECURITY.md-6ec49c?style=flat-square&labelColor=101116" alt="Security Policy" /></a>
+  <a href="DECISIONS.md"><img src="https://img.shields.io/badge/Local--First-Zero_Lock--In-3f9972?style=flat-square&labelColor=101116" alt="Local-First, Zero Lock-In" /></a>
+  <a href="SECURITY.md"><img src="https://img.shields.io/badge/Security-SECURITY.md-3f9972?style=flat-square&labelColor=101116" alt="Security Policy" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--or--later-efe9df?style=flat-square&labelColor=101116" alt="GPL-3.0-or-later License" /></a>
 </p>
 

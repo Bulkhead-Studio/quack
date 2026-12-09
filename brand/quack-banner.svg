@@ -1,14 +1,31 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640">
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="320" viewBox="0 0 1280 320" role="img" aria-labelledby="quack-title quack-desc">
+  <title id="quack-title">Quack</title>
+  <desc id="quack-desc">Quack — Open-source family voice hub.</desc>
   <defs>
-    <radialGradient id="quack-bg" cx="50%" cy="44%" r="62%">
-      <stop offset="0%" stop-color="#111216"/>
+    <radialGradient id="quack-bg" cx="28%" cy="32%" r="88%">
+      <stop offset="0%" stop-color="#14151a"/>
+      <stop offset="55%" stop-color="#090a0d"/>
       <stop offset="100%" stop-color="#000000"/>
     </radialGradient>
+    <radialGradient id="quack-aura" cx="80.5%" cy="50%" r="30%">
+      <stop offset="0%" stop-color="#efe9df" stop-opacity="0.11"/>
+      <stop offset="55%" stop-color="#efe9df" stop-opacity="0.03"/>
+      <stop offset="100%" stop-color="#efe9df" stop-opacity="0"/>
+    </radialGradient>
   </defs>
-  <rect width="1280" height="640" fill="url(#quack-bg)"/>
-  <g transform="translate(506,96) scale(1.05)">
+
+  <!-- Unified 1280x320 card frame (dark + light theme safe) -->
+  <rect x="0.5" y="0.5" width="1279" height="319" rx="18" fill="url(#quack-bg)" stroke="#242730" stroke-width="1"/>
+  <rect x="1" y="1" width="1278" height="318" rx="17.5" fill="url(#quack-aura)"/>
+
+  <!-- Left: pure display wordmark + whisper tagline -->
+  <g transform="translate(96 0)">
+    <text x="-3" y="170" fill="#efe9df" font-family="DM Sans, -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', sans-serif" font-size="88" font-weight="700" letter-spacing="-3.2">Quack</text>
+    <text x="1" y="218" fill="#8b857b" font-family="DM Sans, -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', sans-serif" font-size="22" font-weight="400" letter-spacing="0.1">Open-source family voice hub.</text>
+  </g>
+
+  <!-- Right: sculptural Pure Monolith duck silhouette -->
+  <g transform="translate(1030 160) scale(0.92) translate(-128 -128)">
     <path d="M 231.99 86.06 C 230.99 87.41, 230.95 88.84, 228.99 90.10 C 227.03 91.36, 223.77 92.77, 220.23 93.62 C 216.69 94.48, 213.31 95.22, 207.74 95.25 C 202.17 95.27, 191.28 93.67, 186.81 93.78 C 182.35 93.89, 182.54 94.96, 180.96 95.93 C 179.38 96.91, 178.21 98.02, 177.32 99.63 C 176.42 101.24, 175.64 103.60, 175.59 105.60 C 175.55 107.60, 173.92 107.60, 177.05 111.64 C 180.18 115.69, 190.24 124.74, 194.40 129.88 C 198.55 135.02, 200.08 137.66, 201.98 142.48 C 203.88 147.31, 205.28 154.01, 205.81 158.84 C 206.34 163.66, 206.09 166.82, 205.17 171.42 C 204.25 176.01, 201.93 182.56, 200.29 186.40 C 198.64 190.24, 197.18 191.93, 195.30 194.46 C 193.42 196.98, 192.36 198.77, 189.00 201.54 C 185.64 204.31, 180.14 208.64, 175.16 211.07 C 170.18 213.50, 167.60 215.16, 159.13 216.12 C 150.66 217.07, 133.98 217.09, 124.36 216.81 C 114.73 216.53, 108.90 215.93, 101.37 214.43 C 93.85 212.93, 85.93 210.63, 79.19 207.79 C 72.44 204.94, 66.72 201.76, 60.90 197.35 C 55.08 192.93, 48.97 187.10, 44.27 181.29 C 39.57 175.48, 35.83 169.45, 32.69 162.47 C 29.54 155.48, 26.86 145.33, 25.41 139.40 C 23.97 133.46, 24.18 130.35, 24.03 126.87 C 23.88 123.39, 24.36 121.29, 24.52 118.49 C 27.10 122.12, 29.80 126.49, 32.26 129.36 C 34.72 132.23, 36.85 134.03, 39.28 135.71 C 41.71 137.38, 44.02 138.53, 46.83 139.39 C 49.65 140.25, 52.20 141.10, 56.15 140.87 C 60.10 140.64, 63.56 140.73, 70.54 138.01 C 77.51 135.29, 91.27 127.56, 98.01 124.57 C 104.74 121.58, 106.35 121.14, 110.93 120.06 C 115.51 118.98, 120.63 118.23, 125.50 118.10 C 130.37 117.97, 135.25 118.88, 140.13 119.27 C 139.19 116.72, 139.76 116.01, 137.31 111.62 C 134.86 107.24, 127.80 97.43, 125.42 92.98 C 123.03 88.53, 123.54 87.83, 123.00 84.92 C 122.47 82.01, 121.99 78.98, 122.20 75.53 C 122.41 72.07, 123.15 67.63, 124.28 64.17 C 125.41 60.72, 126.87 57.74, 128.98 54.78 C 131.09 51.83, 134.09 48.66, 136.96 46.44 C 139.83 44.22, 142.07 42.66, 146.20 41.46 C 150.33 40.26, 156.79 38.96, 161.73 39.24 C 166.67 39.52, 171.70 41.10, 175.84 43.15 C 179.98 45.21, 183.37 47.54, 186.56 51.55 C 189.75 55.57, 192.46 63.53, 194.98 67.26 C 197.50 70.98, 198.74 71.75, 201.67 73.91 C 204.61 76.07, 208.06 78.60, 212.61 80.20 C 217.17 81.81, 225.80 82.56, 229.02 83.54 C 232.25 84.52, 231.00 85.22, 231.99 86.06 Z" fill="#efe9df"/>
   </g>
-  <text x="640" y="458" text-anchor="middle" fill="#efe9df" font-family="DM Sans, -apple-system, SF Pro Display, sans-serif" font-size="92" font-weight="700" letter-spacing="-3.5">Quack</text>
-  <text x="640" y="508" text-anchor="middle" fill="#8b857b" font-family="DM Sans, -apple-system, sans-serif" font-size="24" font-weight="400">Open-source family voice hub.</text>
 </svg>

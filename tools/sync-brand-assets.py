@@ -9,7 +9,7 @@
 """Deterministic single-source-of-truth generator for Project Quack brand assets.
 
 Reads `brand/tokens.json` and emits all canonical and derived brand artifacts across:
-  - `brand/` (SVGs, 1280x640 GitHub banner PNG, 512x512 repo avatar PNG)
+  - `brand/` (SVGs, 1280x320 GitHub hero banner PNG, 512x512 repo avatar PNG)
   - `brand/startup/` (Option 1B `rig.json`, lossless transparent WebP layers,
     48 kHz chime-only `chime.wav`, and standalone/WPE `welcome.html`)
   - `crates/quack-agent/src/companion_web/` (`icon.svg`, `manifest.json`,
@@ -157,40 +157,74 @@ def build_favicon_ico(verts: list[tuple[float, float]], fill_hex: str, bg_hex: s
 
 
 def build_banner_png(tokens: dict, verts: list[tuple[float, float]]) -> bytes:
-    """Render 1280x640 GitHub social preview / README hero banner using bundled DM Sans fonts."""
-    w, h = 1280, 640
-    # Subtle radial obsidian depth matching quack-banner.svg
+    """Render 1280x320 (4:1) unified README hero banner PNG using bundled DM Sans fonts."""
+    w, h = 1280, 320
+    rx = int(tokens["radii"]["card"])
+    ivory = tokens["colors"]["ivory"]
+    edge = tokens["colors"]["surface_pressed"]
+
+    # Subtle obsidian-to-black radial surface + warm alabaster aura matching quack-banner.svg
     y, x = np.mgrid[0:h, 0:w].astype(np.float32)
-    dist = np.hypot((x - w * 0.5) / (w * 0.52), (y - h * 0.44) / (h * 0.62))
-    t = np.clip(1.0 - dist, 0.0, 1.0) ** 1.6
-    bg = np.zeros((h, w, 3), dtype=np.uint8)
-    bg[..., 0] = np.round(t * 17.0).astype(np.uint8)
-    bg[..., 1] = np.round(t * 18.0).astype(np.uint8)
-    bg[..., 2] = np.round(t * 22.0).astype(np.uint8)
-    canvas = Image.fromarray(bg, mode="RGB").convert("RGBA")
+    d = np.clip(np.hypot((x - w * 0.28) / (w * 0.88), (y - h * 0.32) / (h * 0.88)), 0.0, 1.0)
+    c0 = np.array([20.0, 21.0, 26.0], dtype=np.float32)  # #14151a
+    c1 = np.array([9.0, 10.0, 13.0], dtype=np.float32)   # #090a0d
+    c2 = np.array([0.0, 0.0, 0.0], dtype=np.float32)     # #000000
+    t_lo = np.clip(d / 0.55, 0.0, 1.0)[..., None]
+    t_hi = np.clip((d - 0.55) / 0.45, 0.0, 1.0)[..., None]
+    bg = np.where(d[..., None] <= 0.55, c0 * (1.0 - t_lo) + c1 * t_lo, c1 * (1.0 - t_hi) + c2 * t_hi)
 
-    # Centered Pure Ivory duck monolith (268px box at y=96)
-    mark_size = 268
-    mark = rasterize_mark(verts, mark_size, tokens["colors"]["ivory"], bg_hex=None, scale=1.0, ss=4)
-    canvas.alpha_composite(mark, ((w - mark_size) // 2, 96))
+    ad = np.clip(np.hypot((x - w * 0.805) / (w * 0.30), (y - h * 0.50) / (h * 0.30)), 0.0, 1.0)
+    aura_alpha = np.where(
+        ad <= 0.55,
+        0.11 * (1.0 - ad / 0.55) + 0.03 * (ad / 0.55),
+        0.03 * (1.0 - (ad - 0.55) / 0.45),
+    )[..., None]
+    ivory_rgb = np.array(hex_to_rgba(ivory)[:3], dtype=np.float32)
+    bg = bg * (1.0 - aura_alpha) + ivory_rgb * aura_alpha
 
-    draw = ImageDraw.Draw(canvas)
+    card = Image.fromarray(np.clip(np.round(bg), 0, 255).astype(np.uint8), mode="RGB").convert("RGBA")
+
+    # Right: sculptural Pure Monolith duck silhouette centered at (1030, 160)
+    mark = rasterize_mark(verts, 256, ivory, bg_hex=None, scale=0.92, ss=4)
+    card.alpha_composite(mark, (1030 - 128, 160 - 128))
+
+    # Left: pure display wordmark + whisper tagline (same horizontal anchor as quack-banner.svg)
+    draw = ImageDraw.Draw(card)
     bold_path = FONTS_DIR / "DMSans-Bold-subset.ttf"
     reg_path = FONTS_DIR / "DMSans-Regular-subset.ttf"
     if bold_path.is_file():
-        font_title = ImageFont.truetype(str(bold_path), 92)
+        font_title = ImageFont.truetype(str(bold_path), 88)
     else:
         font_title = ImageFont.load_default()
     if reg_path.is_file():
-        font_sub = ImageFont.truetype(str(reg_path), 24)
+        font_sub = ImageFont.truetype(str(reg_path), 22)
     else:
         font_sub = ImageFont.load_default()
 
     title = tokens["brand"]["wordmark"]
     sub = tokens["brand"]["tagline"]
-    draw.text((w / 2, 424), title, font=font_title, fill=hex_to_rgba(tokens["colors"]["ivory"]), anchor="mm")
-    draw.text((w / 2, 496), sub, font=font_sub, fill=hex_to_rgba("#8b857b"), anchor="mm")
-    return img_to_png_bytes(canvas, rgb_opaque=True)
+    draw.text((93, 170), title, font=font_title, fill=hex_to_rgba(ivory), anchor="ls")
+    draw.text((97, 218), sub, font=font_sub, fill=hex_to_rgba("#8b857b"), anchor="ls")
+
+    # Supersampled rx=18 rounded card clip + subtle 1px edge stroke for dark & light themes
+    ss = 4
+    mask_hi = Image.new("L", (w * ss, h * ss), 0)
+    ImageDraw.Draw(mask_hi).rounded_rectangle(
+        [0, 0, w * ss - 1, h * ss - 1], radius=rx * ss, fill=255
+    )
+    mask = mask_hi.resize((w, h), Image.Resampling.LANCZOS)
+    canvas = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    canvas.paste(card, (0, 0), mask)
+
+    border_hi = Image.new("RGBA", (w * ss, h * ss), (0, 0, 0, 0))
+    ImageDraw.Draw(border_hi).rounded_rectangle(
+        [ss // 2, ss // 2, w * ss - 1 - ss // 2, h * ss - 1 - ss // 2],
+        radius=rx * ss,
+        outline=hex_to_rgba(edge, 255),
+        width=ss,
+    )
+    canvas.alpha_composite(border_hi.resize((w, h), Image.Resampling.LANCZOS))
+    return img_to_png_bytes(canvas, rgb_opaque=False)
 
 
 def build_startup_chime_wav(tokens: dict) -> bytes:
@@ -280,26 +314,46 @@ def svg_icon(path_d: str, fill_hex: str, bg_hex: str, scale: float) -> str:
 def svg_banner(tokens: dict) -> str:
     path_d = tokens["mark"]["path_d"]
     ivory = tokens["colors"]["ivory"]
+    edge = tokens["colors"]["surface_pressed"]
+    rx = int(tokens["radii"]["card"])
     wordmark = tokens["brand"]["wordmark"]
     tagline = tokens["brand"]["tagline"]
     return (
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640">\n'
+        '<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="320" viewBox="0 0 1280 320" '
+        'role="img" aria-labelledby="quack-title quack-desc">\n'
+        f'  <title id="quack-title">{wordmark}</title>\n'
+        f'  <desc id="quack-desc">{wordmark} — {tagline}</desc>\n'
         "  <defs>\n"
-        '    <radialGradient id="quack-bg" cx="50%" cy="44%" r="62%">\n'
-        '      <stop offset="0%" stop-color="#111216"/>\n'
+        '    <radialGradient id="quack-bg" cx="28%" cy="32%" r="88%">\n'
+        '      <stop offset="0%" stop-color="#14151a"/>\n'
+        '      <stop offset="55%" stop-color="#090a0d"/>\n'
         '      <stop offset="100%" stop-color="#000000"/>\n'
         "    </radialGradient>\n"
+        '    <radialGradient id="quack-aura" cx="80.5%" cy="50%" r="30%">\n'
+        f'      <stop offset="0%" stop-color="{ivory}" stop-opacity="0.11"/>\n'
+        f'      <stop offset="55%" stop-color="{ivory}" stop-opacity="0.03"/>\n'
+        f'      <stop offset="100%" stop-color="{ivory}" stop-opacity="0"/>\n'
+        "    </radialGradient>\n"
         "  </defs>\n"
-        '  <rect width="1280" height="640" fill="url(#quack-bg)"/>\n'
-        '  <g transform="translate(506,96) scale(1.05)">\n'
+        "\n"
+        "  <!-- Unified 1280x320 card frame (dark + light theme safe) -->\n"
+        f'  <rect x="0.5" y="0.5" width="1279" height="319" rx="{rx}" fill="url(#quack-bg)" stroke="{edge}" stroke-width="1"/>\n'
+        f'  <rect x="1" y="1" width="1278" height="318" rx="{rx - 0.5:g}" fill="url(#quack-aura)"/>\n'
+        "\n"
+        "  <!-- Left: pure display wordmark + whisper tagline -->\n"
+        '  <g transform="translate(96 0)">\n'
+        f'    <text x="-3" y="170" fill="{ivory}" '
+        "font-family=\"DM Sans, -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', sans-serif\" "
+        f'font-size="88" font-weight="700" letter-spacing="-3.2">{wordmark}</text>\n'
+        '    <text x="1" y="218" fill="#8b857b" '
+        "font-family=\"DM Sans, -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', sans-serif\" "
+        f'font-size="22" font-weight="400" letter-spacing="0.1">{tagline}</text>\n'
+        "  </g>\n"
+        "\n"
+        "  <!-- Right: sculptural Pure Monolith duck silhouette -->\n"
+        '  <g transform="translate(1030 160) scale(0.92) translate(-128 -128)">\n'
         f'    <path d="{path_d}" fill="{ivory}"/>\n'
         "  </g>\n"
-        f'  <text x="640" y="458" text-anchor="middle" fill="{ivory}" '
-        'font-family="DM Sans, -apple-system, SF Pro Display, sans-serif" '
-        f'font-size="92" font-weight="700" letter-spacing="-3.5">{wordmark}</text>\n'
-        '  <text x="640" y="508" text-anchor="middle" fill="#8b857b" '
-        'font-family="DM Sans, -apple-system, sans-serif" '
-        f'font-size="24" font-weight="400">{tagline}</text>\n'
         "</svg>\n"
     )
 
