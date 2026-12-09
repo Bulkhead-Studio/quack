@@ -2036,34 +2036,27 @@ fn render_airplay_apple_music_and_mirror_transport_visuals() {
 }
 
 fn assert_music_transport(frame: &SharedPixelBuffer<Rgba8Pixel>) {
-    let portrait = frame.width() < frame.height();
+    let w = frame.width() as usize;
     let h = frame.height() as usize;
-    let left = if portrait { 260 } else { 976 };
-    let (sleep_x, sleep_y) = if portrait { (280, h-166) } else { (110, h-85) };
-    assert_rgb(frame, sleep_x, sleep_y, [255, 218, 135]);
-    assert_rgb(frame, sleep_x + 110, sleep_y, [26, 24, 22]);
+    let left = (w - 280) / 2;
     for x in [left, left + 216] {
-        assert_rgb(frame, x+8, h-65, [26, 24, 22]);
-        assert!(count_bright_pixels(frame, x+18, h-80, x+46, h-50, 140) > 25);
-        assert_rgb(frame, x+2, h-95, [36, 33, 30]);
+        assert_rgb(frame, x + 8, h - 65, [26, 24, 22]);
+        assert!(count_bright_pixels(frame, x + 18, h - 80, x + 46, h - 50, 140) > 25);
+        assert_rgb(frame, x + 2, h - 95, [36, 33, 30]);
     }
-    assert_rgb(frame, left+110, h-65, [255, 218, 135]);
+    assert_rgb(frame, left + 110, h - 65, [255, 218, 135]);
     // Two dark bars in the pause key, separated by the butter fill.
-    for x in [left+132, left+145] {
-        let px = pixel_at(frame, x, h-65);
+    for x in [left + 132, left + 145] {
+        let px = pixel_at(frame, x, h - 65);
         assert!(px.r < 120 && px.g < 120);
     }
-    assert_rgb(frame, left+139, h-65, [255,218,135]);
-    for y in h-18..h {
-        for x in 0..frame.width() as usize {
+    assert_rgb(frame, left + 139, h - 65, [255, 218, 135]);
+    // Right-flanked Stop button (56x56 at x = w - 80, y = h - 92).
+    assert_rgb(frame, w - 72, h - 64, [26, 24, 22]);
+    assert!(count_bright_pixels(frame, w - 68, h - 80, w - 36, h - 48, 140) > 25);
+    for y in h - 16..h {
+        for x in 0..w {
             assert_rgb(frame, x, y, [36, 33, 30]);
-        }
-    }
-    for y in h-20..h-18 {
-        for x in 0..frame.width() as usize {
-            if x < left + 96 || x > left + 180 {
-                assert_rgb(frame, x, y, [36, 33, 30]);
-            }
         }
     }
 }
@@ -6144,4 +6137,79 @@ fn render_quack_settings_api_usage_landscape_and_portrait() {
     );
     assert_eq!(port.width(), 800);
     assert_eq!(port.height(), 1280);
+}
+
+#[test]
+fn render_youtube_tv_code_landscape_and_portrait() {
+    let root = repo_root();
+    let out_dir = qa_output_dir(&root);
+    std::fs::create_dir_all(&out_dir).expect("create out/ui-qa");
+
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).expect("headless fb prepares");
+    let w = &prepared.screen;
+    w.set_still(true);
+    Screen::set_night(w, false, "", false);
+    w.set_character_visible(false);
+    Screen::set_clock(w, "09:41");
+    Screen::set_youtube_receiver_available(w, true, true);
+    Screen::set_youtube_tv_code(w, "412 839 017 564");
+    Screen::set_youtube_browse(
+        w,
+        &[
+            YouTubeVideoView {
+                category: "Music".into(),
+                id: "qkDuckSng01".into(),
+                title: "Morning Kitchen Jazz".into(),
+                channel: "Quack Lounge".into(),
+                duration: "14:20".into(),
+                thumb: Image::default(),
+            },
+            YouTubeVideoView {
+                category: "Cooking".into(),
+                id: "qkPasta0003".into(),
+                title: "Quick Weeknight Pasta".into(),
+                channel: "Home Kitchen".into(),
+                duration: "09:15".into(),
+                thumb: Image::default(),
+            },
+        ],
+        "All",
+    );
+    Screen::set_page(w, "youtube");
+
+    // 1. Landscape 1280x800: centered TV code footer sits cleanly at y = 762..788.
+    prepared
+        .fb_window()
+        .unwrap()
+        .set_size(slint::PhysicalSize::new(1280, 800));
+    let land = render_and_save_at_size(
+        w,
+        &out_dir,
+        "youtube-tv-code-landscape-1280x800.png",
+        (1280, 800),
+    );
+    assert_eq!(land.width(), 1280);
+    assert_eq!(land.height(), 800);
+    assert!(
+        count_bright_pixels(&land, 380, 756, 900, 794, 100) > 120,
+        "Landscape YouTube browse footer must render TV link code legibly"
+    );
+
+    // 2. Portrait 800x1280: centered TV code footer sits cleanly at y = 1242..1268.
+    prepared
+        .fb_window()
+        .unwrap()
+        .set_size(slint::PhysicalSize::new(800, 1280));
+    let port = render_and_save_at_size(
+        w,
+        &out_dir,
+        "youtube-tv-code-portrait-800x1280.png",
+        (800, 1280),
+    );
+    assert_eq!(port.width(), 800);
+    assert_eq!(port.height(), 1280);
+    assert!(
+        count_bright_pixels(&port, 160, 1236, 640, 1274, 100) > 120,
+        "Portrait YouTube browse footer must render TV link code legibly"
+    );
 }

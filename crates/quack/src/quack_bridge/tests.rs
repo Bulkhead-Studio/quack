@@ -2747,7 +2747,11 @@ mod voice_canvas_tests {
             .expect("sounds.play turn trace must be persisted to voice-traces.jsonl");
         assert!(sound_trace.duplicate_leadin_suppressed);
         assert!(sound_trace.audio_chunks_pre_tool >= 1);
-        assert!(sound_trace.audio_chunks_post_tool >= 1);
+        assert_eq!(
+            sound_trace.audio_chunks_post_tool, 0,
+            "suppressed post-tool audio chunks must never inflate audio_chunks_post_tool"
+        );
+        assert!(sound_trace.suppressed_audio_chunks >= 1);
 
         handle.cancel(&controller);
     }
@@ -3092,7 +3096,8 @@ mod voice_canvas_tests {
             first[0].2
         );
 
-        // 2. Model supplies empty `"lang": ""` with Hebrew transcript -> cleanly filled with `"he"`.
+        // 2. New turn where model supplies empty `"lang": ""` with Hebrew transcript -> cleanly filled with `"he"`.
+        session.push(VoiceEvent::TurnComplete);
         session.push(VoiceEvent::InputTranscriptComplete(Some("ברווז".into())));
         session.push(VoiceEvent::ToolCall {
             call_id: "sound-empty".into(),

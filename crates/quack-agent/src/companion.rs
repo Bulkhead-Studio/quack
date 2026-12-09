@@ -12882,7 +12882,11 @@ mod tests {
         let dir = tempdir().unwrap();
         let state_dir = dir.path().join("state");
         std::fs::create_dir_all(&state_dir).unwrap();
-        let rt = QuackRuntime::new(QuackRuntimeConfig::new(&state_dir)).unwrap();
+        let youtube = Arc::new(crate::youtube::YouTubeService::with_fixture());
+        youtube.set_viewer_ready(true);
+        let mut rt_cfg = QuackRuntimeConfig::new(&state_dir);
+        rt_cfg.youtube_service = Some(youtube);
+        let rt = QuackRuntime::new(rt_cfg).unwrap();
 
         let handle = start_companion_server(
             rt.clone(),

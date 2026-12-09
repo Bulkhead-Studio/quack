@@ -2746,8 +2746,12 @@ impl QuackApplianceController {
                         if !late {
                             tool_loop_guard.record_launch_outcome(
                                 &completed.res.tool,
-                                completed.res.ok,
-                                &completed.res.output,
+                                &completed.canonical_args,
+                                launch_applied(
+                                    &completed.res.tool,
+                                    completed.res.ok,
+                                    &completed.res.output,
+                                ),
                             );
                         }
                         if !late && completed.res.ok && completed.res.output["ok"] != false
@@ -8287,19 +8291,19 @@ mod capture_tests {
     fn launch_family_loop_guard_dedupes_applied_launches_and_allows_retry_after_miss() {
         let mut guard = TurnToolLoopGuard::default();
         // First sounds.play miss does NOT lock out a corrected sounds.play in the same turn.
-        assert!(guard.check_and_record("sounds.play", &json!({"query": "fox"})).is_none());
-        guard.record_launch_outcome(
-            "sounds.play",
-            true,
-            &json!({"ok": true, "status": "ambiguous_miss", "presentation": {"playing": false}}),
-        );
-        assert!(guard.check_and_record("sounds.play", &json!({"query": "red fox"})).is_none());
+        let fox_args = json!({"query": "fox"});
+        assert!(guard.check_and_record("sounds.play", &fox_args).is_none());
+        let miss_out =
+            json!({"ok": true, "status": "ambiguous_miss", "presentation": {"playing": false}});
+        assert!(!launch_applied("sounds.play", true, &miss_out));
+        guard.record_launch_outcome("sounds.play", &fox_args, launch_applied("sounds.play", true, &miss_out));
+
+        let red_fox_args = json!({"query": "red fox"});
+        assert!(guard.check_and_record("sounds.play", &red_fox_args).is_none());
         // Once a sound actually plays, every subsequent sounds.play / sounds.replay is deduped.
-        guard.record_launch_outcome(
-            "sounds.play",
-            true,
-            &json!({"ok": true, "status": "playing", "presentation": {"playing": true}}),
-        );
+        let play_out = json!({"ok": true, "status": "playing", "presentation": {"playing": true}});
+        assert!(launch_applied("sounds.play", true, &play_out));
+        guard.record_launch_outcome("sounds.play", &red_fox_args, launch_applied("sounds.play", true, &play_out));
         let dup = guard
             .check_and_record("sounds.play", &json!({"query": "duck"}))
             .expect("second applied sounds.play in same turn must be deduped");
@@ -8311,14 +8315,24 @@ mod capture_tests {
         assert_eq!(replay["status"], "already_applied");
 
         // Independent launch families (canvas.show, youtube.play, music.play) each cap at 1.
-        assert!(guard.check_and_record("canvas.show", &json!({"title": "a"})).is_none());
-        guard.record_launch_outcome("canvas.show", true, &json!({"ok": true}));
+        let canvas_a = json!({"title": "a"});
+        assert!(guard.check_and_record("canvas.show", &canvas_a).is_none());
+        guard.record_launch_outcome(
+            "canvas.show",
+            &canvas_a,
+            launch_applied("canvas.show", true, &json!({"ok": true})),
+        );
         assert_eq!(
             guard.check_and_record("canvas.show", &json!({"title": "b"})).unwrap()["status"],
             "already_applied"
         );
-        assert!(guard.check_and_record("youtube.play", &json!({"query": "lofi"})).is_none());
-        guard.record_launch_outcome("youtube.play", true, &json!({"ok": true}));
+        let yt_lofi = json!({"query": "lofi"});
+        assert!(guard.check_and_record("youtube.play", &yt_lofi).is_none());
+        guard.record_launch_outcome(
+            "youtube.play",
+            &yt_lofi,
+            launch_applied("youtube.play", true, &json!({"ok": true})),
+        );
         assert_eq!(
             guard.check_and_record("youtube.play", &json!({"query": "jazz"})).unwrap()["status"],
             "already_applied"

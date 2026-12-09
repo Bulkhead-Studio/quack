@@ -9011,8 +9011,8 @@ mod tests {
         );
         assert_eq!(
             audio::VadConfig::for_speaking_barge_in().barge_in_min_speech_ms,
-            350,
-            "350 ms speaking barge-in VAD window must guard against 224-240 ms TTS echo bursts"
+            240,
+            "240 ms speaking barge-in VAD window must guard against <=224 ms TTS echo bursts"
         );
     }
 

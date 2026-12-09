@@ -103,12 +103,14 @@ impl VadConfig {
             ..Self::default()
         }
     }
-    /// Profile for local post-AEC3 barge-in during Gemini TTS playback (`>= 350 ms`, `>= -30 dBFS`,
-    /// `prob >= 0.62`): rejects `224–240 ms` cold/residual TTS echo bursts on ThinkSmart speakers
-    /// while detecting genuine human interruptions reliably under AEC3.
+    /// Profile for local post-AEC3 barge-in during Gemini TTS playback (`>= 240 ms`, `>= -30 dBFS`,
+    /// `prob >= 0.62`): rejects `<= 224 ms` (`<= 14` chunks) residual TTS echo bursts and `-31.5 dBFS`
+    /// echo tails on ThinkSmart speakers while preserving single-word/two-word human barge-in
+    /// (`240 ms` continuous loud speech) over noisy `-30 dBFS` kitchens. Paired with the 650 ms
+    /// speaking onset grace in `duplex.rs`.
     pub fn for_speaking_barge_in() -> Self {
         Self {
-            barge_in_min_speech_ms: 350,
+            barge_in_min_speech_ms: 240,
             barge_in_min_rms_dbfs: -30.0,
             ..Self::default()
         }
@@ -666,9 +668,9 @@ mod tests {
     }
 
     #[test]
-    fn speaking_barge_in_config_enforces_350ms_and_minus_30_dbfs_echo_margin() {
+    fn speaking_barge_in_config_enforces_240ms_and_minus_30_dbfs_echo_margin() {
         let cfg = VadConfig::for_speaking_barge_in();
-        assert_eq!(cfg.barge_in_min_speech_ms, 350);
+        assert_eq!(cfg.barge_in_min_speech_ms, 240);
         assert_eq!(cfg.barge_in_min_rms_dbfs, -30.0);
     }
 
