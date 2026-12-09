@@ -1478,6 +1478,13 @@ impl QuackApplianceController {
             let mut timer = ActiveTurnTimer::start(turn_id, presentation_id);
             let mut turn_usage = quack_agent::api_usage::TurnTokenUsage::default();
             let mut step_usage = quack_agent::api_usage::TurnTokenUsage::default();
+            let mut turn_dropped_pcm_base: u64 = 0;
+            let mut take_turn_dropped_pcm = || -> u64 {
+                let total = dropped_bg.load(Ordering::Relaxed);
+                let delta = total.saturating_sub(turn_dropped_pcm_base);
+                turn_dropped_pcm_base = total;
+                delta
+            };
             timer.trace.spatial_epoch = Some(spatial_epoch);
             timer.trace.trigger = Some("live".to_string());
             timer.trace.language_hint = wake_language_hint.clone();
@@ -3838,7 +3845,7 @@ impl QuackApplianceController {
                                 .trace
                                 .barge_in_source
                                 .set_trace_barge_in_source(barge_source);
-                            timer.trace.dropped_pcm_frames = dropped_bg.load(Ordering::Relaxed);
+                            timer.trace.dropped_pcm_frames = take_turn_dropped_pcm();
                             timer.trace.go_away = go_away_received;
                             let interrupted_echo_ratio = std::mem::take(&mut turn_self_echo_ratio);
                             let interrupted_self_echo =
@@ -4105,7 +4112,7 @@ impl QuackApplianceController {
                             let playback_pending =
                                 audio_feeder.is_some() || stream_bg.lock().unwrap().is_some();
 
-                            timer.trace.dropped_pcm_frames = dropped_bg.load(Ordering::Relaxed);
+                            timer.trace.dropped_pcm_frames = take_turn_dropped_pcm();
                             timer.trace.go_away = go_away_received;
                             timer.trace.turn_complete_seen = true;
                             let has_prev_output =
@@ -4597,7 +4604,7 @@ impl QuackApplianceController {
                     .wake_feedback
                     .set_trace_wake_feedback(WakeFeedbackKind::Confirmed);
             }
-            timer.trace.dropped_pcm_frames = dropped;
+            timer.trace.dropped_pcm_frames = take_turn_dropped_pcm();
             timer.trace.go_away = go_away_received;
             flush_turn_usage(&mut turn_usage, &mut step_usage, &mut timer);
             if !closed_for_terminal_action {

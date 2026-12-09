@@ -30,6 +30,53 @@ use crate::ui::{CanvasLibraryCardView, CanvasOptionItemView, CanvasStageView, Sc
 pub const CANVAS_STAGE_IDLE_RETURN: Duration = Duration::from_secs(90);
 
 const LIBRARY_SYNC_INTERVAL: Duration = Duration::from_millis(500);
+const CANVAS_RECONNECT_MAX_ATTEMPTS: u8 = 5;
+const CANVAS_RECONNECT_BASE_BACKOFF: Duration = Duration::from_millis(500);
+
+/// Bounds WPE helper respawn attempts for a failing HTML payload with exponential backoff
+/// (`500 ms -> 1 s -> 2 s -> 4 s -> 8 s`) and a hard retry cap so a crashing helper cannot
+/// spin a 60 Hz respawn loop.
+#[derive(Debug, Default)]
+struct CanvasReconnectGuard {
+    fingerprint: Option<(u64, usize, u64)>,
+    attempts: u8,
+    next_retry_at: Option<Instant>,
+}
+
+impl CanvasReconnectGuard {
+    fn reset(&mut self) {
+        self.fingerprint = None;
+        self.attempts = 0;
+        self.next_retry_at = None;
+    }
+
+    fn record_disconnect(&mut self, fp: (u64, usize, u64), now: Instant) -> (u8, Option<Duration>) {
+        if self.fingerprint != Some(fp) {
+            self.fingerprint = Some(fp);
+            self.attempts = 0;
+        }
+        self.attempts = self.attempts.saturating_add(1);
+        if self.attempts > CANVAS_RECONNECT_MAX_ATTEMPTS {
+            self.next_retry_at = None;
+            return (self.attempts, None);
+        }
+        let shift = u32::from(self.attempts.saturating_sub(1)).min(4);
+        let delay = CANVAS_RECONNECT_BASE_BACKOFF.saturating_mul(1u32 << shift);
+        self.next_retry_at = Some(now + delay);
+        (self.attempts, Some(delay))
+    }
+
+    fn allow_open(&mut self, fp: (u64, usize, u64), now: Instant) -> bool {
+        if self.fingerprint != Some(fp) {
+            self.reset();
+            return true;
+        }
+        if self.attempts > CANVAS_RECONNECT_MAX_ATTEMPTS {
+            return false;
+        }
+        self.next_retry_at.is_none_or(|deadline| now >= deadline)
+    }
+}
 
 /// Single shared monotonic counter across all accepted Canvas `State` and `Prompt` bridge
 /// events so rapid same-round updates never coalesce in `EventBus::record_screen_moment`.
@@ -47,6 +94,7 @@ pub struct CanvasUiState {
     last_page_was_play: bool,
     last_cards: Vec<CanvasLibraryCardView>,
     last_html_fingerprint: Option<(u64, usize, u64)>,
+    reconnect_guard: CanvasReconnectGuard,
     last_stage_fingerprint: Option<StageFingerprint>,
     story_illustration_rx: Option<tokio::sync::oneshot::Receiver<Option<DecodedRgba>>>,
     story_illustration: Image,
@@ -86,6 +134,7 @@ impl CanvasUiState {
             last_page_was_play: false,
             last_cards: Vec::new(),
             last_html_fingerprint: None,
+            reconnect_guard: CanvasReconnectGuard::default(),
             last_stage_fingerprint: None,
             story_illustration_rx: None,
             story_illustration: Image::default(),
@@ -282,8 +331,27 @@ impl CanvasUiState {
         }
 
         if self.web.is_disconnected() {
+            let disconnected_fp = self.last_html_fingerprint;
             // Clear Slint's borrowed texture BEFORE forgetting WPE GL textures on helper EOF!
             self.clear_stage(screen);
+            if let Some(fp) = disconnected_fp {
+                let (attempts, delay) = self.reconnect_guard.record_disconnect(fp, now);
+                if let Some(backoff) = delay {
+                    log::warn!(
+                        event = "canvas_wpe_reconnect_backoff",
+                        attempt = attempts,
+                        backoff_ms = backoff.as_millis() as u64;
+                        "canvas helper disconnected; delaying respawn attempt {attempts} by {} ms",
+                        backoff.as_millis()
+                    );
+                } else if attempts == CANVAS_RECONNECT_MAX_ATTEMPTS + 1 {
+                    log::warn!(
+                        event = "canvas_wpe_reconnect_exhausted",
+                        max_attempts = CANVAS_RECONNECT_MAX_ATTEMPTS;
+                        "canvas helper exceeded {CANVAS_RECONNECT_MAX_ATTEMPTS} reconnect attempts for current payload; halting respawns until next session/HTML"
+                    );
+                }
+            }
         }
 
         if Some(portrait) != self.last_portrait {
@@ -334,8 +402,8 @@ impl CanvasUiState {
             }
             if !snap.html.is_empty() {
                 let fp = (snap.session_id, snap.html.len(), hash_str(&snap.html));
-                if self.last_html_fingerprint != Some(fp) {
-                    self.last_html_fingerprint = Some(fp);
+                if self.last_html_fingerprint != Some(fp) && self.reconnect_guard.allow_open(fp, now)
+                {
                     // Sync target viewport dimensions BEFORE first open so portrait launches
                     // immediately at 800x1280 instead of landscape 1280x800.
                     let (vw, vh) = if portrait { (800, 1280) } else { (1280, 800) };
@@ -343,7 +411,14 @@ impl CanvasUiState {
                         let _ = self.web.resize(vw, vh);
                     }
                     if let Err(err) = self.web.open_html(&snap.html, None) {
-                        log::warn!("canvas open_html failed: {err}");
+                        let (attempts, _) = self.reconnect_guard.record_disconnect(fp, now);
+                        log::warn!(
+                            event = "canvas_open_html_failed",
+                            attempt = attempts;
+                            "canvas open_html failed: {err}"
+                        );
+                    } else {
+                        self.last_html_fingerprint = Some(fp);
                     }
                 }
             }
@@ -400,6 +475,9 @@ impl CanvasUiState {
             }
 
             let wpe_frame = self.web.latest_frame();
+            if wpe_frame.is_some() {
+                self.reconnect_guard.reset();
+            }
             let wpe_frame_seq = wpe_frame.as_ref().map(|(seq, _)| *seq);
             let stage_fp = StageFingerprint::from_snapshot(&snap, wpe_frame_seq);
             // Session and round IDs are part of the fingerprint, along with live WPE frame sequence.
@@ -441,6 +519,7 @@ impl CanvasUiState {
         } else {
             let _ = canvas_svc.take_pending_bridge_commands();
             self.pending_wpe_touches.lock().unwrap().clear();
+            self.reconnect_guard.reset();
             self.clear_stage(screen);
         }
 
@@ -880,5 +959,45 @@ mod tests {
         let fp_seq2 = StageFingerprint::from_snapshot(&snap, Some(2));
         assert!(fp_none != fp_seq1);
         assert!(fp_seq1 != fp_seq2);
+    }
+
+    #[test]
+    fn canvas_reconnect_guard_backs_off_caps_retries_and_resets_on_new_html_or_frame() {
+        let mut guard = CanvasReconnectGuard::default();
+        let fp_a = (1, 128, 0xAAAA);
+        let fp_b = (2, 128, 0xBBBB);
+        let mut t = Instant::now();
+
+        assert!(guard.allow_open(fp_a, t));
+        let expected_ms = [500u64, 1_000, 2_000, 4_000, 8_000];
+        for (idx, ms) in expected_ms.into_iter().enumerate() {
+            let (attempt, delay) = guard.record_disconnect(fp_a, t);
+            assert_eq!(attempt, (idx + 1) as u8);
+            assert_eq!(delay, Some(Duration::from_millis(ms)));
+            assert!(
+                !guard.allow_open(fp_a, t + Duration::from_millis(ms - 1)),
+                "must not reopen before backoff deadline"
+            );
+            t += Duration::from_millis(ms);
+            assert!(
+                guard.allow_open(fp_a, t),
+                "must allow reopen once backoff deadline elapses"
+            );
+        }
+
+        // 6th disconnect trips the circuit breaker for the same payload.
+        let (attempt, delay) = guard.record_disconnect(fp_a, t);
+        assert_eq!(attempt, CANVAS_RECONNECT_MAX_ATTEMPTS + 1);
+        assert_eq!(delay, None);
+        assert!(!guard.allow_open(fp_a, t + Duration::from_secs(600)));
+
+        // A new HTML payload immediately resets the breaker.
+        assert!(guard.allow_open(fp_b, t));
+
+        // Healthy frame/close reset clears breaker even for the same payload.
+        let _ = guard.record_disconnect(fp_b, t);
+        assert!(!guard.allow_open(fp_b, t));
+        guard.reset();
+        assert!(guard.allow_open(fp_b, t));
     }
 }

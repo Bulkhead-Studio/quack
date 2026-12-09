@@ -4088,6 +4088,10 @@ mod voice_canvas_tests {
                 "usageMetadata": { "promptTokenCount": 1300, "responseTokenCount": 50 }
             }"#,
         );
+        // Simulate 7 dropped PCM frames during Turn 1; Turn 2 must record delta 0 (not cumulative 7).
+        handle
+            .dropped_pcm_frames
+            .fetch_add(7, std::sync::atomic::Ordering::Relaxed);
         session.push_raw_frame(
             r#"{
                 "serverContent": {
@@ -4105,6 +4109,7 @@ mod voice_canvas_tests {
         assert_eq!(traces_after_t1.len(), 1);
         assert_eq!(traces_after_t1[0].input_tokens, Some(2_300));
         assert_eq!(traces_after_t1[0].output_tokens, Some(200));
+        assert_eq!(traces_after_t1[0].dropped_pcm_frames, 7);
 
         // Turn 2: interrupted turn with same-frame `usageMetadata` + `interrupted: true`.
         session.push_raw_frame(
@@ -4126,9 +4131,14 @@ mod voice_canvas_tests {
         assert_eq!(traces_after_t2[0].status, "interrupted");
         assert_eq!(traces_after_t2[0].input_tokens, Some(500));
         assert_eq!(traces_after_t2[0].output_tokens, Some(90));
+        assert_eq!(
+            traces_after_t2[0].dropped_pcm_frames, 0,
+            "Turn 2 must record per-turn delta (0), not Turn 1's cumulative 7"
+        );
         assert_eq!(traces_after_t2[1].status, "ok");
         assert_eq!(traces_after_t2[1].input_tokens, Some(2_300));
         assert_eq!(traces_after_t2[1].output_tokens, Some(200));
+        assert_eq!(traces_after_t2[1].dropped_pcm_frames, 7);
 
         let summary = runtime.ctx.api_usage.summary();
         assert_eq!(summary.month.turns, 2);

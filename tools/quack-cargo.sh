@@ -220,7 +220,7 @@ if [[ -w /target ]]; then
     _stale=0
     if [[ "\$_prev_root" != "\${QUACK_WORK_ROOT:-}" || ! -f "\$_stamp" ]]; then
         _stale=1
-    elif { find /target -maxdepth 4 \\( -path '/target/*/build/wakeword/*' \
+    elif { find /target -maxdepth 7 \\( -path '/target/*/build/wakeword/*' \
         -o -path '/target/*/build/quack-ui/*' \
         -o -path '/target/*/build/quack-agent/*' \
         -o -path '/target/*/build/quack/*' \

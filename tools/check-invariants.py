@@ -1504,6 +1504,25 @@ def check_innertube_no_retired_primary_video_clients(root: pathlib.Path) -> list
     return errs
 
 
+def check_no_gemini_union_schema_type(root: pathlib.Path) -> list[str]:
+    """Ban JSON schema array union types (`"type": [...]`) in quack-agent tool definitions (Gemini Live rejects them with WS 1007)."""
+    errs: list[str] = []
+    agent_src = root / "crates" / "quack-agent" / "src"
+    if not agent_src.is_dir():
+        return errs
+    pat = re.compile(r'"type"\s*:\s*\[')
+    for rs in sorted(agent_src.rglob("*.rs")):
+        src = _read_rust_prod_code(rs)
+        for m in pat.finditer(src):
+            line_no = _line_of(src, m.start())
+            rel = rs.relative_to(root).as_posix()
+            errs.append(
+                f"{rel}:{line_no}: Gemini-incompatible JSON schema union `\"type\": [...]` "
+                '(use a single string type like `"type": "number"` and an optional sibling clear flag)'
+            )
+    return errs
+
+
 CHECKS: list[tuple[str, Callable[[pathlib.Path], list[str]]]] = [
     ("slint_words_nonempty_defaults", check_slint_words_nonempty_defaults),
     ("no_swallowed_invoke_sync", check_no_swallowed_invoke_sync),
@@ -1535,6 +1554,7 @@ CHECKS: list[tuple[str, Callable[[pathlib.Path], list[str]]]] = [
     ("idle_gate_respects_music_paused", check_idle_gate_respects_music_paused),
     ("video_player_url_and_protocol_whitelist", check_video_player_url_and_protocol_whitelist),
     ("innertube_no_retired_primary_video_clients", check_innertube_no_retired_primary_video_clients),
+    ("no_gemini_union_schema_type", check_no_gemini_union_schema_type),
 ]
 
 
@@ -2121,6 +2141,15 @@ def run_self_test() -> int:
             'retired InnerTube primary video client `"IOS"`',
         ),
         (
+            "gemini_union_schema_type_array",
+            check_no_gemini_union_schema_type,
+            lambda r: _write_file(
+                r / "crates/quack-agent/src/tools.rs",
+                'fn schema() -> Value { json!({ "type": ["number", "null"] }) }\n',
+            ),
+            'Gemini-incompatible JSON schema union',
+        ),
+        (
             "innertube_retired_android_vr",
             check_innertube_no_retired_primary_video_clients,
             lambda r: _write_file(
@@ -2190,6 +2219,15 @@ def run_self_test() -> int:
                 'pub(crate) const ANDROID_VR_CAPTION_PROFILE: InnertubePlayerProfile = InnertubePlayerProfile {\n'
                 '    client_name: "ANDROID_VR",\n'
                 '};\n',
+            ),
+        ),
+        (
+            "gemini_scalar_schema_type_ok",
+            check_no_gemini_union_schema_type,
+            lambda r: _write_file(
+                r / "crates/quack-agent/src/tools.rs",
+                'fn schema() -> Value { json!({ "type": "number", "description": "USD cap" }) }\n'
+                '#[cfg(test)]\nmod tests { fn t() { let _ = json!({ "type": ["number", "null"] }); } }\n',
             ),
         ),
     ]
