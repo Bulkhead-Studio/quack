@@ -1,0 +1,72 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* SPDX-FileCopyrightText: 2026 Guy Dahan */
+
+html, body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #000000;
+  color: #ececf0;
+  font-family: "DM Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+#canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+}
+
+.boot-overlay {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+  background: #000000;
+  z-index: 20;
+}
+
+.boot-overlay.hidden,
+.hidden {
+  display: none !important;
+}
+
+.boot-status {
+  font-size: 20px;
+  font-weight: 600;
+  color: #a5bbc7;
+  letter-spacing: -0.01em;
+}
+
+.boot-btn {
+  padding: 14px 28px;
+  border-radius: 14px;
+  border: 1px solid #38342f;
+  background: #64d6ef;
+  color: #171513;
+  font-size: 18px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.boot-code {
+  font-size: 40px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  color: #ffffff;
+  font-variant-numeric: tabular-nums;
+}
+
+.boot-link {
+  color: #9fa7b4;
+  font-size: 14px;
+  text-decoration: underline;
+}
