@@ -22,6 +22,7 @@ final class FlockCoordinator {
     private(set) var eventsByUnitId: [String: EventBusSnapshot] = [:]
     private(set) var backupByUnitId: [String: BackupStatusSnapshot] = [:]
     private(set) var youtubePolicyByUnitId: [String: YouTubePolicySnapshot] = [:]
+    private(set) var youtubeLoungeByUnitId: [String: YouTubeLoungeStatus] = [:]
     private(set) var pinnedMusicByUnitId: [String: PinnedMusicList] = [:]
     private(set) var loadingUnitIds: Set<String> = []
     private(set) var authExpiredUnitIds: Set<String> = []
@@ -95,6 +96,8 @@ final class FlockCoordinator {
         coordinator.backupByUnitId[DemoFlockData.kitchenUnitId] = DemoFlockData.backupStatus
         coordinator.youtubePolicyByUnitId[DemoFlockData.kitchenUnitId] = DemoFlockData.makeYouTubePolicy(for: DemoFlockData.kitchenUnitId)
         coordinator.youtubePolicyByUnitId[DemoFlockData.livingRoomUnitId] = DemoFlockData.makeYouTubePolicy(for: DemoFlockData.livingRoomUnitId)
+        coordinator.youtubeLoungeByUnitId[DemoFlockData.kitchenUnitId] = DemoFlockData.makeYouTubeLounge(for: DemoFlockData.kitchenUnitId)
+        coordinator.youtubeLoungeByUnitId[DemoFlockData.livingRoomUnitId] = DemoFlockData.makeYouTubeLounge(for: DemoFlockData.livingRoomUnitId)
         coordinator.pinnedMusicByUnitId[DemoFlockData.kitchenUnitId] = DemoFlockData.pinnedMusic
         coordinator.pinnedMusicByUnitId[DemoFlockData.livingRoomUnitId] = DemoFlockData.pinnedMusic
         return coordinator
@@ -185,6 +188,7 @@ final class FlockCoordinator {
         eventsByUnitId.removeValue(forKey: unitId)
         backupByUnitId.removeValue(forKey: unitId)
         youtubePolicyByUnitId.removeValue(forKey: unitId)
+        youtubeLoungeByUnitId.removeValue(forKey: unitId)
         pinnedMusicByUnitId.removeValue(forKey: unitId)
         authExpiredUnitIds.remove(unitId)
         activeSyncByUnitId.removeValue(forKey: unitId)
@@ -250,6 +254,10 @@ final class FlockCoordinator {
 
     func youtubePolicy(for unitId: String) -> YouTubePolicySnapshot? {
         youtubePolicyByUnitId[unitId]
+    }
+
+    func youtubeLounge(for unitId: String) -> YouTubeLoungeStatus? {
+        youtubeLoungeByUnitId[unitId]
     }
 
     func pinnedMusic(for unitId: String) -> PinnedMusicList? {
@@ -379,9 +387,13 @@ final class FlockCoordinator {
                 async let ytPolicyTask: YouTubePolicySnapshot? = state.isOwner
                     ? (try? apiClient.fetchYouTubePolicy(baseURL: ctx.baseURL, bearerToken: ctx.token))
                     : nil
+                async let ytLoungeTask: YouTubeLoungeStatus? = try? apiClient.fetchYouTubeLounge(
+                    baseURL: ctx.baseURL,
+                    bearerToken: ctx.token
+                )
                 async let pinnedTask: PinnedMusicList? = try? apiClient.fetchPinnedMusic(baseURL: ctx.baseURL, bearerToken: ctx.token)
 
-                let (ev, bk, yt, pinned) = await (eventsTask, backupTask, ytPolicyTask, pinnedTask)
+                let (ev, bk, yt, lounge, pinned) = await (eventsTask, backupTask, ytPolicyTask, ytLoungeTask, pinnedTask)
                 guard !Task.isCancelled, refreshGenerations[unit.id] == nextGen else { return }
                 if let ev {
                     eventsByUnitId[unit.id] = ev
@@ -391,6 +403,9 @@ final class FlockCoordinator {
                 }
                 if let yt {
                     youtubePolicyByUnitId[unit.id] = yt
+                }
+                if let lounge {
+                    youtubeLoungeByUnitId[unit.id] = lounge
                 }
                 if let pinned {
                     pinnedMusicByUnitId[unit.id] = pinned
@@ -1542,7 +1557,23 @@ final class FlockCoordinator {
         }
     }
 
-    // MARK: - YouTube Kids Mode Policy & Pinned Music
+    // MARK: - YouTube Kids Mode Policy, Lounge TV Link & Pinned Music
+
+    func refreshYouTubeLounge(unit: SavedUnit, surfaceError: Bool = false) async {
+        guard let ctx = connectionContext(for: unit) else { return }
+        do {
+            let lounge = try await apiClient.fetchYouTubeLounge(
+                baseURL: ctx.baseURL,
+                bearerToken: ctx.token
+            )
+            guard !Task.isCancelled else { return }
+            youtubeLoungeByUnitId[unit.id] = lounge
+        } catch {
+            if surfaceError {
+                handleError(error, for: unit.id)
+            }
+        }
+    }
 
     func refreshYouTubeAndPinnedMusic(unit: SavedUnit) async {
         guard let ctx = connectionContext(for: unit) else { return }
@@ -1550,13 +1581,19 @@ final class FlockCoordinator {
         async let policyTask: YouTubePolicySnapshot? = isOwner
             ? (try? apiClient.fetchYouTubePolicy(baseURL: ctx.baseURL, bearerToken: ctx.token))
             : nil
+        async let loungeTask: YouTubeLoungeStatus? = try? apiClient.fetchYouTubeLounge(
+            baseURL: ctx.baseURL,
+            bearerToken: ctx.token
+        )
         async let pinnedTask: PinnedMusicList? = try? apiClient.fetchPinnedMusic(baseURL: ctx.baseURL, bearerToken: ctx.token)
 
-        let policy = await policyTask
-        let pinned = await pinnedTask
+        let (policy, lounge, pinned) = await (policyTask, loungeTask, pinnedTask)
         guard !Task.isCancelled else { return }
         if let policy {
             youtubePolicyByUnitId[unit.id] = policy
+        }
+        if let lounge {
+            youtubeLoungeByUnitId[unit.id] = lounge
         }
         if let pinned {
             pinnedMusicByUnitId[unit.id] = pinned

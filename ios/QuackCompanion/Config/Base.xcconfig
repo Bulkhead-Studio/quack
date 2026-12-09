@@ -6,5 +6,7 @@
 // Apple Developer Org Team ID and custom bundle ID prefix for TestFlight.
 
 QUACK_BUNDLE_ID_PREFIX = org.projectquack
+QUACK_APP_GROUP_ID = group.$(QUACK_BUNDLE_ID_PREFIX).companion
+QUACK_KEYCHAIN_ACCESS_GROUP_SUFFIX = $(QUACK_BUNDLE_ID_PREFIX).companion.shared
 
 #include? "LocalSigning.xcconfig"

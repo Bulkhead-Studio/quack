@@ -59,6 +59,10 @@
 	<string>Quack discovers your home displays and Home Assistant on Wi-Fi automatically for zero-QR pairing and local control.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Quack syncs selected iPhone photo albums to your display’s Photo Frame over local Wi-Fi with location tags stripped.</string>
+	<key>QuackAppGroupIdentifier</key>
+	<string>$(QUACK_APP_GROUP_ID)</string>
+	<key>QuackKeychainAccessGroup</key>
+	<string>$(AppIdentifierPrefix)$(QUACK_KEYCHAIN_ACCESS_GROUP_SUFFIX)</string>
 	<key>UIAppFonts</key>
 	<array>
 		<string>DMSans-Regular-subset.ttf</string>

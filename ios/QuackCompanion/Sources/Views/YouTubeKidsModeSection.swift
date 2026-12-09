@@ -3,6 +3,7 @@
 
 import QuackKit
 import SwiftUI
+import UIKit
 
 struct YouTubeKidsModeSection: View {
     @Environment(\.quackPalette) private var palette
@@ -13,8 +14,12 @@ struct YouTubeKidsModeSection: View {
 
     @State private var showAddChannelSheet = false
     @State private var isLoadingInitial = false
+    @State private var isLoadingLounge = false
     @State private var isUpdatingPolicy = false
     @State private var unpinningItemId: String?
+    @State private var copiedTVCode = false
+    @State private var copyFeedbackTrigger = false
+    @State private var copyResetTask: Task<Void, Never>?
 
     private var state: CompanionStateResponse? {
         coordinator.state(for: unit.id)
@@ -28,20 +33,32 @@ struct YouTubeKidsModeSection: View {
         coordinator.youtubePolicy(for: unit.id)
     }
 
+    private var lounge: YouTubeLoungeStatus? {
+        coordinator.youtubeLounge(for: unit.id)
+    }
+
     private var pinnedMusic: PinnedMusicList {
         coordinator.pinnedMusic(for: unit.id) ?? PinnedMusicList()
     }
 
     var body: some View {
-        Group {
+        VStack(alignment: .leading, spacing: 14) {
+            youtubeTVLinkCard
+
             if isOwner {
-                VStack(alignment: .leading, spacing: 14) {
-                    roomControlsCard
-                    householdAllowlistCard
-                    pinnedFavoritesCard
-                }
+                roomControlsCard
+                householdAllowlistCard
+                pinnedFavoritesCard
             } else if state != nil {
                 memberNoticeCard
+            }
+        }
+        .sensoryFeedback(.success, trigger: copyFeedbackTrigger)
+        .task(id: unit.id) {
+            if coordinator.youtubeLounge(for: unit.id) == nil {
+                isLoadingLounge = true
+                await coordinator.refreshYouTubeLounge(unit: unit)
+                isLoadingLounge = false
             }
         }
         .task(id: "\(unit.id)-\(isOwner)") {
@@ -51,6 +68,9 @@ struct YouTubeKidsModeSection: View {
                 await coordinator.refreshYouTubeAndPinnedMusic(unit: unit)
                 isLoadingInitial = false
             }
+        }
+        .onDisappear {
+            copyResetTask?.cancel()
         }
         .sheet(isPresented: $showAddChannelSheet) {
             AddAllowedChannelSheet(
@@ -62,6 +82,129 @@ struct YouTubeKidsModeSection: View {
             )
             .environment(\.quackPalette, palette)
             .environment(\.quackStill, isStill)
+        }
+    }
+
+    // MARK: - YouTube TV Link ("Link with TV code")
+
+    private var youtubeTVLinkCard: some View {
+        let plateShape = RoundedRectangle(cornerRadius: QuackTokens.Radii.track, style: .continuous)
+        return QuackBentoCard(role: .panel, padding: 16) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    QuackSectionEyebrow(title: "Link with TV Code")
+                    Spacer()
+                    if let lounge {
+                        QuackStampBadge(
+                            text: lounge.connected ? "Connected" : "Ready",
+                            color: lounge.connected ? QuackTokens.Semantic.ok.color : nil
+                        )
+                    } else if isLoadingLounge {
+                        QuackStampBadge(text: "Loading")
+                    } else {
+                        QuackStampBadge(text: "YouTube")
+                    }
+                }
+
+                if let lounge, let formattedCode = lounge.formattedPairingCode {
+                    HStack(spacing: 12) {
+                        QuackBrandIcon(assetName: "brand-youtube", size: 20, framed: true)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(lounge.dialName)
+                                .font(QuackFont.body())
+                                .lineLimit(1)
+                            Text("YouTube app → Watch on TV → Link with TV code")
+                                .font(QuackFont.caption())
+                                .foregroundStyle(palette.idleInk.color)
+                                .lineLimit(2)
+                        }
+                        Spacer(minLength: 0)
+                    }
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(formattedCode)
+                            .font(QuackFont.tabular(22, bold: true))
+                            .tracking(1.6)
+                            .foregroundStyle(palette.inkWhite.color)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .padding(.vertical, 6)
+
+                        HStack(spacing: 8) {
+                            QuackActionButton(
+                                title: copiedTVCode ? "Copied" : "Copy TV Code",
+                                systemImage: copiedTVCode ? "checkmark" : "doc.on.doc",
+                                tone: .butter,
+                                fullWidth: true,
+                                compact: true
+                            ) {
+                                copyTVCode(formattedCode, dialName: lounge.dialName)
+                            }
+
+                            QuackActionButton(
+                                title: "",
+                                systemImage: "arrow.clockwise",
+                                tone: .panel,
+                                compact: true,
+                                isLoading: isLoadingLounge
+                            ) {
+                                Task {
+                                    isLoadingLounge = true
+                                    await coordinator.refreshYouTubeLounge(unit: unit, surfaceError: true)
+                                    isLoadingLounge = false
+                                }
+                            }
+                            .accessibilityLabel("Refresh TV code")
+                        }
+                    }
+                    .padding(12)
+                    .background(palette.trackBg.color, in: plateShape)
+                    .overlay(plateShape.strokeBorder(palette.trackBorder.color, lineWidth: 1))
+                } else if isLoadingLounge {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(palette.butter.color)
+                        Text("Fetching YouTube TV code…")
+                            .font(QuackFont.caption())
+                            .foregroundStyle(palette.idleInk.color)
+                    }
+                    .padding(.vertical, 4)
+                } else {
+                    HStack(spacing: 10) {
+                        Text("TV link code isn’t active yet on \(unit.friendlyName).")
+                            .font(QuackFont.caption())
+                            .foregroundStyle(palette.idleInk.color)
+                        Spacer()
+                        QuackActionButton(
+                            title: "Refresh",
+                            systemImage: "arrow.clockwise",
+                            tone: .panel,
+                            compact: true,
+                            isLoading: isLoadingLounge
+                        ) {
+                            Task {
+                                isLoadingLounge = true
+                                await coordinator.refreshYouTubeLounge(unit: unit, surfaceError: true)
+                                isLoadingLounge = false
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func copyTVCode(_ code: String, dialName: String) {
+        UIPasteboard.general.string = code
+        copiedTVCode = true
+        copyFeedbackTrigger.toggle()
+        coordinator.statusNotice = "Copied YouTube TV code for \(dialName)."
+        copyResetTask?.cancel()
+        copyResetTask = Task {
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            copiedTVCode = false
         }
     }
 

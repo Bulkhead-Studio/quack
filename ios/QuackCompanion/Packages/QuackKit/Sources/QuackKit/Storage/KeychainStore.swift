@@ -29,11 +29,19 @@ public protocol TokenStoreProtocol: Sendable {
 }
 
 public struct KeychainTokenStore: TokenStoreProtocol, Sendable {
-    public static let shared = KeychainTokenStore()
+    public static let shared = KeychainTokenStore(
+        accessGroup: QuackSharedContainer.resolveKeychainAccessGroup()
+    )
     private let serviceName: String
+    public let accessGroup: String?
 
-    public init(serviceName: String = "org.projectquack.companion.tokens") {
+    public init(
+        serviceName: String = "org.projectquack.companion.tokens",
+        accessGroup: String? = nil
+    ) {
         self.serviceName = serviceName
+        let trimmed = accessGroup?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.accessGroup = (trimmed?.isEmpty == false) ? trimmed : nil
     }
 
     public func saveToken(_ token: String, for unitId: String) throws {
@@ -41,12 +49,75 @@ public struct KeychainTokenStore: TokenStoreProtocol, Sendable {
             throw KeychainError.encodingFailed
         }
 
-        let query: [CFString: Any] = [
+        if let accessGroup {
+            do {
+                try upsertTokenData(data, for: unitId, accessGroup: accessGroup)
+                return
+            } catch KeychainError.unexpectedStatus(errSecMissingEntitlement) {
+                // Unsigned Simulator / macOS host fallback when shared Keychain entitlement is absent.
+            }
+        }
+
+        try upsertTokenData(data, for: unitId, accessGroup: nil)
+    }
+
+    public func loadToken(for unitId: String) -> String? {
+        if let accessGroup {
+            let (status, token) = queryToken(for: unitId, accessGroup: accessGroup)
+            if status == errSecSuccess, let token {
+                return token
+            }
+            if status == errSecItemNotFound {
+                // Migrate a legacy pre-App-Group token from the default app Keychain into the shared group.
+                let (legacyStatus, legacyToken) = queryToken(for: unitId, accessGroup: nil)
+                if legacyStatus == errSecSuccess, let legacyToken {
+                    if let data = legacyToken.data(using: .utf8) {
+                        try? upsertTokenData(data, for: unitId, accessGroup: accessGroup)
+                    }
+                    return legacyToken
+                }
+                return nil
+            }
+            // Fall back to default access group on errSecMissingEntitlement or other group-level errors.
+        }
+
+        let (_, token) = queryToken(for: unitId, accessGroup: nil)
+        return token
+    }
+
+    public func deleteToken(for unitId: String) {
+        if let accessGroup {
+            var groupQuery = baseQuery(for: unitId, accessGroup: accessGroup)
+            groupQuery[kSecAttrAccessGroup] = accessGroup
+            SecItemDelete(groupQuery as CFDictionary)
+        }
+        // Also clear any legacy default-group entry so revoked units leave zero orphaned tokens.
+        SecItemDelete(baseQuery(for: unitId, accessGroup: nil) as CFDictionary)
+    }
+
+    /// Promotes any pre-existing default-Keychain bearer tokens into the shared Keychain access group
+    /// so `QuackShareExtension` can authenticate immediately after app upgrade.
+    public func migrateLegacyTokens(for unitIds: [String]) {
+        guard accessGroup != nil else { return }
+        for unitId in unitIds {
+            _ = loadToken(for: unitId)
+        }
+    }
+
+    private func baseQuery(for unitId: String, accessGroup: String?) -> [CFString: Any] {
+        var query: [CFString: Any] = [
             kSecClass: kSecClassGenericPassword,
             kSecAttrService: serviceName,
             kSecAttrAccount: unitId
         ]
+        if let accessGroup {
+            query[kSecAttrAccessGroup] = accessGroup
+        }
+        return query
+    }
 
+    private func upsertTokenData(_ data: Data, for unitId: String, accessGroup: String?) throws {
+        let query = baseQuery(for: unitId, accessGroup: accessGroup)
         let attributes: [CFString: Any] = [
             kSecValueData: data,
             kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
@@ -70,14 +141,10 @@ public struct KeychainTokenStore: TokenStoreProtocol, Sendable {
         }
     }
 
-    public func loadToken(for unitId: String) -> String? {
-        let query: [CFString: Any] = [
-            kSecClass: kSecClassGenericPassword,
-            kSecAttrService: serviceName,
-            kSecAttrAccount: unitId,
-            kSecReturnData: true,
-            kSecMatchLimit: kSecMatchLimitOne
-        ]
+    private func queryToken(for unitId: String, accessGroup: String?) -> (OSStatus, String?) {
+        var query = baseQuery(for: unitId, accessGroup: accessGroup)
+        query[kSecReturnData] = true
+        query[kSecMatchLimit] = kSecMatchLimitOne
 
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
@@ -85,18 +152,9 @@ public struct KeychainTokenStore: TokenStoreProtocol, Sendable {
               let data = result as? Data,
               let token = String(data: data, encoding: .utf8),
               !token.isEmpty else {
-            return nil
+            return (status, nil)
         }
-        return token
-    }
-
-    public func deleteToken(for unitId: String) {
-        let query: [CFString: Any] = [
-            kSecClass: kSecClassGenericPassword,
-            kSecAttrService: serviceName,
-            kSecAttrAccount: unitId
-        ]
-        SecItemDelete(query as CFDictionary)
+        return (status, token)
     }
 }
 

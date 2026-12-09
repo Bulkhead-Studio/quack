@@ -81,6 +81,8 @@ private actor FakePairingAPI: QuackAPIClientProtocol {
     func disconnectHomeAssistant(baseURL: URL, bearerToken: String) async throws -> HomeAssistantStatusSnapshot { HomeAssistantStatusSnapshot() }
     func fetchYouTubePolicy(baseURL: URL, bearerToken: String) async throws -> YouTubePolicySnapshot { YouTubePolicySnapshot() }
     func updateYouTubePolicy(baseURL: URL, bearerToken: String, _ update: YouTubePolicyUpdate) async throws -> YouTubePolicySnapshot { YouTubePolicySnapshot() }
+    func playYouTube(baseURL: URL, bearerToken: String, url: String, videoID: String?, positionSecs: UInt64?) async throws -> YouTubePlayResponse { YouTubePlayResponse(ok: true, videoID: videoID, title: "Test", status: "playing") }
+    func fetchYouTubeLounge(baseURL: URL, bearerToken: String) async throws -> YouTubeLoungeStatus { YouTubeLoungeStatus(ok: true, dialName: "Quack", pairingCode: "123 456 789 012", connected: true) }
     func fetchPinnedMusic(baseURL: URL, bearerToken: String) async throws -> PinnedMusicList { PinnedMusicList() }
     func deletePinnedMusic(baseURL: URL, bearerToken: String, id: String) async throws -> Bool { true }
 }

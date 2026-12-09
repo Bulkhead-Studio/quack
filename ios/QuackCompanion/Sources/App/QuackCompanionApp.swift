@@ -81,6 +81,12 @@ struct QuackCompanionApp: App {
             guard !coordinator.isDemoMode else { return }
             switch newPhase {
             case .active:
+                let unitIds = coordinator.unitStore.savedUnits.map(\.id)
+                if !unitIds.isEmpty {
+                    Task.detached(priority: .utility) {
+                        KeychainTokenStore.shared.migrateLegacyTokens(for: unitIds)
+                    }
+                }
                 coordinator.startConnectivity()
                 Task { await coordinator.refreshFlock() }
             case .background:

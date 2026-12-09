@@ -420,6 +420,17 @@ public enum DemoFlockData {
         )
     }
 
+    public static func makeYouTubeLounge(for unitId: String) -> YouTubeLoungeStatus {
+        let isLiving = unitId == livingRoomUnitId
+        return YouTubeLoungeStatus(
+            ok: true,
+            dialName: isLiving ? "QuackLivingRoom" : "QuackKitchen",
+            screenID: isLiving ? "demo-screen-living-01" : "demo-screen-kitchen-01",
+            pairingCode: isLiving ? "987 654 321 098" : "123 456 789 012",
+            connected: true
+        )
+    }
+
     public static let pinnedMusic = PinnedMusicList(
         totalBytes: 11_534_336,
         maxBytes: PinnedMusicList.defaultMaxBytes,
@@ -799,6 +810,31 @@ public actor DemoQuackAPIClient: QuackAPIClientProtocol {
 
     public func fetchPinnedMusic(baseURL: URL, bearerToken: String) async throws -> PinnedMusicList {
         pinnedMusicByHost[hostKey(baseURL)] ?? DemoFlockData.pinnedMusic
+    }
+
+    public func playYouTube(
+        baseURL: URL,
+        bearerToken: String,
+        url: String,
+        videoID: String?,
+        positionSecs: UInt64?
+    ) async throws -> YouTubePlayResponse {
+        let parsed = YouTubeShareURLParser.parse(urlString: url)
+        let resolvedID = videoID ?? parsed?.videoID
+        guard let resolvedID, YouTubeShareURLParser.isValidVideoID(resolvedID) else {
+            throw QuackAPIError.httpError(statusCode: 400, message: "Invalid YouTube URL.")
+        }
+        return YouTubePlayResponse(
+            ok: true,
+            videoID: resolvedID,
+            title: parsed?.shareTitle ?? "Demo YouTube Video",
+            status: "playing"
+        )
+    }
+
+    public func fetchYouTubeLounge(baseURL: URL, bearerToken: String) async throws -> YouTubeLoungeStatus {
+        let unitId = hostKey(baseURL) == "192.0.2.11" ? DemoFlockData.livingRoomUnitId : DemoFlockData.kitchenUnitId
+        return DemoFlockData.makeYouTubeLounge(for: unitId)
     }
 
     public func deletePinnedMusic(baseURL: URL, bearerToken: String, id: String) async throws -> Bool {

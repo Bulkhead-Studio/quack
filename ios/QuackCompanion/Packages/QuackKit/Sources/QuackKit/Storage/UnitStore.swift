@@ -23,19 +23,26 @@ public final class UnitStore {
 
     private let defaults: UserDefaults
     private let tokenStore: any TokenStoreProtocol
-    private let savedUnitsDefaultsKey = "org.projectquack.companion.savedUnits"
-    private let activeUnitDefaultsKey = "org.projectquack.companion.activeUnitId"
+    private let savedUnitsDefaultsKey = QuackSharedContainer.savedUnitsDefaultsKey
+    private let activeUnitDefaultsKey = QuackSharedContainer.activeUnitDefaultsKey
+    private let lastShareUnitDefaultsKey = QuackSharedContainer.lastShareUnitDefaultsKey
     private var tokenVersion: Int = 0
     /// In-memory cache of loaded Keychain bearer tokens so SwiftUI body evaluation
     /// never performs synchronous `SecItemCopyMatching` IPC on the main thread.
     @ObservationIgnored private var tokenCache: [String: String?] = [:]
 
     public init(
-        defaults: UserDefaults = .standard,
+        defaults: UserDefaults? = nil,
+        legacyDefaults: UserDefaults? = nil,
         tokenStore: any TokenStoreProtocol = KeychainTokenStore.shared,
         preloadUnits: [SavedUnit]? = nil
     ) {
-        self.defaults = defaults
+        let resolvedDefaults = defaults ?? QuackSharedContainer.sharedUserDefaults()
+        let migrationSource = legacyDefaults ?? (defaults == nil ? UserDefaults.standard : nil)
+        if let migrationSource {
+            QuackSharedContainer.migrateDefaultsIfNeeded(from: migrationSource, to: resolvedDefaults)
+        }
+        self.defaults = resolvedDefaults
         self.tokenStore = tokenStore
         if let preloadUnits {
             self.savedUnits = preloadUnits
@@ -419,6 +426,9 @@ public final class UnitStore {
         clearToken(for: unitId)
         if activeUnitId == unitId {
             activeUnitId = nil
+        }
+        if defaults.string(forKey: lastShareUnitDefaultsKey) == unitId {
+            defaults.removeObject(forKey: lastShareUnitDefaultsKey)
         }
         persist()
     }

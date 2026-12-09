@@ -323,8 +323,34 @@ public protocol QuackAPIClientProtocol: Sendable {
         bearerToken: String,
         _ update: YouTubePolicyUpdate
     ) async throws -> YouTubePolicySnapshot
+    func playYouTube(
+        baseURL: URL,
+        bearerToken: String,
+        url: String,
+        videoID: String?,
+        positionSecs: UInt64?
+    ) async throws -> YouTubePlayResponse
+    func fetchYouTubeLounge(baseURL: URL, bearerToken: String) async throws -> YouTubeLoungeStatus
     func fetchPinnedMusic(baseURL: URL, bearerToken: String) async throws -> PinnedMusicList
     func deletePinnedMusic(baseURL: URL, bearerToken: String, id: String) async throws -> Bool
+}
+
+public extension QuackAPIClientProtocol {
+    func playYouTube(
+        baseURL: URL,
+        bearerToken: String,
+        url: String,
+        videoID: String? = nil,
+        positionSecs: UInt64? = nil
+    ) async throws -> YouTubePlayResponse {
+        try await playYouTube(
+            baseURL: baseURL,
+            bearerToken: bearerToken,
+            url: url,
+            videoID: videoID,
+            positionSecs: positionSecs
+        )
+    }
 }
 
 public actor QuackAPIClient: QuackAPIClientProtocol {
@@ -714,6 +740,56 @@ public actor QuackAPIClient: QuackAPIClientProtocol {
             bearerToken: bearerToken,
             body: update
         )
+    }
+
+    public func playYouTube(
+        baseURL: URL,
+        bearerToken: String,
+        url: String,
+        videoID: String? = nil,
+        positionSecs: UInt64? = nil
+    ) async throws -> YouTubePlayResponse {
+        let payload = YouTubePlayRequest(
+            url: url,
+            videoID: videoID,
+            positionSecs: positionSecs
+        )
+        let response: YouTubePlayResponse = try await sendJSON(
+            method: "POST",
+            url: try endpoint(baseURL, path: "api/youtube/play"),
+            bearerToken: bearerToken,
+            body: payload,
+            timeout: 10
+        )
+        guard response.ok else {
+            let message = response.error?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            throw QuackAPIError.httpError(
+                statusCode: 200,
+                message: message.isEmpty ? "Display could not start YouTube playback." : message
+            )
+        }
+        return response
+    }
+
+    public func fetchYouTubeLounge(
+        baseURL: URL,
+        bearerToken: String
+    ) async throws -> YouTubeLoungeStatus {
+        let response: YouTubeLoungeStatus = try await sendJSON(
+            method: "GET",
+            url: try endpoint(baseURL, path: "api/youtube/lounge"),
+            bearerToken: bearerToken,
+            body: Optional<EmptyPayload>.none,
+            timeout: 8
+        )
+        guard response.ok else {
+            let message = response.error?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            throw QuackAPIError.httpError(
+                statusCode: 200,
+                message: message.isEmpty ? "YouTube TV Link is unavailable on this display." : message
+            )
+        }
+        return response
     }
 
     public func fetchPinnedMusic(

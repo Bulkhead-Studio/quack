@@ -2332,3 +2332,125 @@ public struct PinnedMusicList: Codable, Hashable, Sendable {
         String(format: "%.1f / %.0f MB", usedMegabytes, maxMegabytes)
     }
 }
+
+// MARK: - YouTube Share Play & Lounge TV Link
+
+/// Request body for `POST /api/youtube/play`.
+public struct YouTubePlayRequest: Codable, Hashable, Sendable {
+    public let url: String
+    public let videoID: String?
+    public let positionSecs: UInt64?
+
+    enum CodingKeys: String, CodingKey {
+        case url
+        case videoID = "video_id"
+        case positionSecs = "position_secs"
+    }
+
+    public init(url: String, videoID: String? = nil, positionSecs: UInt64? = nil) {
+        self.url = url
+        self.videoID = videoID
+        self.positionSecs = positionSecs
+    }
+}
+
+/// Response body for `POST /api/youtube/play`.
+public struct YouTubePlayResponse: Codable, Hashable, Sendable {
+    public let ok: Bool
+    public let videoID: String?
+    public let title: String?
+    public let status: String?
+    public let error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, title, status, error
+        case videoID = "video_id"
+    }
+
+    public init(
+        ok: Bool = true,
+        videoID: String? = nil,
+        title: String? = nil,
+        status: String? = "playing",
+        error: String? = nil
+    ) {
+        self.ok = ok
+        self.videoID = videoID
+        self.title = title
+        self.status = status
+        self.error = error
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        videoID = try c.decodeIfPresent(String.self, forKey: .videoID)
+        title = try c.decodeIfPresent(String.self, forKey: .title)
+        status = try c.decodeIfPresent(String.self, forKey: .status)
+        error = try c.decodeIfPresent(String.self, forKey: .error)
+    }
+}
+
+/// Response body for `GET /api/youtube/lounge` ("Link with TV code").
+public struct YouTubeLoungeStatus: Codable, Hashable, Sendable {
+    public let ok: Bool
+    public let dialName: String
+    public let screenID: String?
+    public let pairingCode: String?
+    public let connected: Bool
+    public let error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, connected, error
+        case dialName = "dial_name"
+        case screenID = "screen_id"
+        case pairingCode = "pairing_code"
+    }
+
+    public init(
+        ok: Bool = true,
+        dialName: String = "Quack",
+        screenID: String? = nil,
+        pairingCode: String? = nil,
+        connected: Bool = false,
+        error: String? = nil
+    ) {
+        self.ok = ok
+        self.dialName = dialName
+        self.screenID = screenID
+        self.pairingCode = pairingCode
+        self.connected = connected
+        self.error = error
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        dialName = try c.decodeIfPresent(String.self, forKey: .dialName) ?? "Quack"
+        screenID = try c.decodeIfPresent(String.self, forKey: .screenID)
+        pairingCode = try c.decodeIfPresent(String.self, forKey: .pairingCode)
+        connected = try c.decodeIfPresent(Bool.self, forKey: .connected) ?? false
+        error = try c.decodeIfPresent(String.self, forKey: .error)
+    }
+
+    /// 12-digit code grouped into 3-digit blocks (`"123 456 789 012"`) for scannable display and paste.
+    public var formattedPairingCode: String? {
+        guard let raw = pairingCode?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        let digits = raw.filter { $0.isASCII && $0.isNumber }
+        if digits.count == 12 {
+            var groups: [String] = []
+            groups.reserveCapacity(4)
+            var idx = digits.startIndex
+            for _ in 0..<4 {
+                let next = digits.index(idx, offsetBy: 3)
+                groups.append(String(digits[idx..<next]))
+                idx = next
+            }
+            return groups.joined(separator: " ")
+        }
+        return raw
+    }
+}
