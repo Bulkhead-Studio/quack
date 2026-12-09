@@ -8,7 +8,15 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use chrono::{Duration, Utc};
+use chrono::{Duration, Timelike, Utc};
+use quack_agent::cast_satellite::{
+    APP_ID_BACKDROP, APP_ID_DASHCAST, CastSatelliteClient, CastSatelliteConfig,
+    DEFAULT_CAST_PORT, DEFAULT_LAUNCH_GRACE_SECS, SilentLaunchMode, WatchdogAction,
+    evaluate_audio_safety, evaluate_watchdog_tick, redact_url_for_log, validate_display_url,
+    watchdog_retry_backoff,
+};
+use quack_agent::companion::{CompanionConfig, start_companion_server};
+use quack_agent::weather::{AutoLocationWeatherProvider, DiscoveredLocation, geocode_place};
 use quack_agent::eval::{run_facade_ab_eval, run_golden_eval};
 use quack_agent::health::{HealthScorecard, evaluate_health_window, export_failure_fixtures};
 use quack_agent::mcp_server::{bind_http, serve_http, serve_stdio};
@@ -56,6 +64,22 @@ fn has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
 }
 
+/// Strict flag parser: if `flag` appears in `args`, requires a following non-empty value that does
+/// not start with `--` so unset shell vars (e.g. `--pin-sha256 "$PIN"`) fail closed instead of
+/// silently disabling security flags.
+fn parse_flag_strict(args: &[String], flag: &str) -> Result<Option<String>, String> {
+    let Some(idx) = args.iter().position(|a| a == flag) else {
+        return Ok(None);
+    };
+    let Some(val) = args.get(idx + 1) else {
+        return Err(format!("missing value for {flag}"));
+    };
+    if val.trim().is_empty() || val.starts_with("--") {
+        return Err(format!("missing or invalid value for {flag}"));
+    }
+    Ok(Some(val.clone()))
+}
+
 fn print_usage() {
     eprintln!(
         "\
@@ -76,6 +100,8 @@ USAGE:
   quackctl backup <keygen [--rotate]|hash|export|restore> [--state-dir <dir>] [--config <path>] [--out <file>] [--in <file>] [--key <recovery_key>] [--no-packs]
   quackctl live-spike [--model <id>] [--out-dir <path>]
   quackctl packs <sync-stock|stamp-stock|status> [--packs-dir <dir>] [--file <tar>] [--url <url>] [--sha256 <hex>] [--version <ver>] [--pack-count <n>] [--force] [--json]
+  quackctl cast-satellite <status|launch|stop|keep> --host <lan-ip> [--port 8009] [--url <http://.../display>] [--pin-sha256 <hex>|--allow-unpinned-tofu] [--mute-mode require-muted|mute-before-cast|allow-audible-daytime] [--impatient] [--interval-secs 30] [--json]
+  quackctl satellite-serve [--bind 0.0.0.0:8088] [--state-dir <dir>] [--name <label>] [--mdns-host <host>] [--weather-location <city>] [--cast-host <lan-ip> --cast-pin <hex> --cast-url <http://.../display>] [--mute-mode require-muted|mute-before-cast] [--cast-interval-secs 30]
 "
     );
 }
@@ -193,6 +219,7 @@ async fn run_cli() -> Result<(), String> {
         "traces" => run_traces_cli(&args[1..]),
         "health" => run_health_cli(&args[1..]),
         "packs" => run_packs_cli(&args[1..]).await,
+        "cast-satellite" => run_cast_satellite_cli(&args[1..]).await,
         "eval" => {
             if has_flag(&args, "--compare-facade") {
                 match run_facade_ab_eval().await {
@@ -322,6 +349,7 @@ async fn run_cli() -> Result<(), String> {
                 }
             }
         }
+        "satellite-serve" => run_satellite_serve_cli(&args[1..]).await,
         other => {
             print_usage();
             Err(format!("unknown subcommand '{other}'"))
@@ -1140,6 +1168,500 @@ async fn run_packs_cli(args: &[String]) -> Result<(), String> {
     }
 }
 
+async fn run_cast_satellite_cli(args: &[String]) -> Result<(), String> {
+    const USAGE: &str = "usage: quackctl cast-satellite <status|launch|stop|keep> --host <lan-ip> [--port 8009] [--url <http://.../display>] [--pin-sha256 <hex>|--allow-unpinned-tofu] [--mute-mode require-muted|mute-before-cast|allow-audible-daytime] [--impatient] [--interval-secs 30] [--max-ticks <n>] [--json]";
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    if !matches!(sub, "status" | "launch" | "stop" | "keep") {
+        return Err(USAGE.to_string());
+    }
+    let rest = &args[1..];
+    let as_json = has_flag(rest, "--json");
+    let host_raw = parse_flag_strict(rest, "--host")?.ok_or_else(|| {
+        "missing --host <lan-ip> (example: quackctl cast-satellite status --host 192.0.2.10 --json)"
+            .to_string()
+    })?;
+    let host: std::net::IpAddr = host_raw
+        .parse()
+        .map_err(|e| format!("invalid --host '{host_raw}': {e}"))?;
+    let port = parse_flag_strict(rest, "--port")?
+        .map(|s| s.parse::<u16>().map_err(|e| format!("invalid --port '{s}': {e}")))
+        .transpose()?
+        .unwrap_or(DEFAULT_CAST_PORT);
+    let pin = parse_flag_strict(rest, "--pin-sha256")?;
+    let allow_tofu = has_flag(rest, "--allow-unpinned-tofu");
+    let mode = match parse_flag_strict(rest, "--mute-mode")? {
+        Some(raw) => SilentLaunchMode::parse_cli(&raw).ok_or_else(|| {
+            format!(
+                "invalid --mute-mode '{raw}' (expected require-muted|mute-before-cast|allow-audible-daytime)"
+            )
+        })?,
+        None => SilentLaunchMode::RequireAlreadyMuted,
+    };
+
+    let mut cfg = CastSatelliteConfig::new(host);
+    cfg.port = port;
+    cfg.expected_cert_sha256 = pin;
+    // Read-only `status` may discover the initial device fingerprint when unpinned; mutating
+    // subcommands (`launch`, `stop`, `keep`) fail closed without `--pin-sha256` unless the user
+    // explicitly opts into `--allow-unpinned-tofu`.
+    cfg.allow_unpinned_tls = (sub == "status" && cfg.expected_cert_sha256.is_none()) || allow_tofu;
+    cfg.validate().map_err(|e| e.to_string())?;
+
+    match sub {
+        "status" => {
+            let mut client = CastSatelliteClient::connect(&cfg)
+                .await
+                .map_err(|e| e.to_string())?;
+            let status = client.get_status().await.map_err(|e| e.to_string())?;
+            let avail = client
+                .get_app_availability(&[APP_ID_DASHCAST, APP_ID_BACKDROP])
+                .await
+                .map_err(|e| e.to_string())?;
+            if as_json {
+                let out = serde_json::to_string_pretty(&json!({
+                    "status": status,
+                    "availability": avail,
+                }))
+                .map_err(|e| e.to_string())?;
+                println!("{out}");
+            } else {
+                let app_name = status
+                    .primary_app()
+                    .map(|a| a.display_name.as_str())
+                    .unwrap_or("Idle");
+                println!(
+                    "cast-satellite: app={} muted={} volume={:.2} dashcast={} cert_sha256={}",
+                    app_name,
+                    status.volume_muted,
+                    status.volume_level,
+                    avail
+                        .get(APP_ID_DASHCAST)
+                        .map(String::as_str)
+                        .unwrap_or("UNKNOWN"),
+                    status.peer_cert_sha256,
+                );
+            }
+            Ok(())
+        }
+        "launch" => {
+            let url = parse_flag_strict(rest, "--url")?
+                .ok_or_else(|| "missing --url <http://.../display>".to_string())?;
+            validate_display_url(&url).map_err(|e| e.to_string())?;
+            let force = !has_flag(rest, "--no-force");
+            let mut client = CastSatelliteClient::connect(&cfg)
+                .await
+                .map_err(|e| e.to_string())?;
+            let app = client
+                .launch_dashcast_url(&url, force, mode)
+                .await
+                .map_err(|e| e.to_string())?;
+            let safe_url = redact_url_for_log(&url);
+            if as_json {
+                let out = serde_json::to_string_pretty(&json!({
+                    "launched": true,
+                    "app": app,
+                    "url": safe_url,
+                    "force": force,
+                    "peer_cert_sha256": client.peer_cert_sha256(),
+                }))
+                .map_err(|e| e.to_string())?;
+                println!("{out}");
+            } else {
+                println!(
+                    "cast-satellite: launched app={} session={} url={}",
+                    app.display_name, app.session_id, safe_url
+                );
+            }
+            Ok(())
+        }
+        "stop" => {
+            let explicit_session = parse_flag_strict(rest, "--session-id")?;
+            let stop_any = has_flag(rest, "--any-app");
+            let mut client = CastSatelliteClient::connect(&cfg)
+                .await
+                .map_err(|e| e.to_string())?;
+            let target_session = match explicit_session {
+                Some(s) => Some(s),
+                None => {
+                    let st = client.get_status().await.map_err(|e| e.to_string())?;
+                    st.applications
+                        .into_iter()
+                        .find(|a| {
+                            if stop_any {
+                                !a.is_idle_screen && a.app_id != APP_ID_BACKDROP
+                            } else {
+                                a.app_id == APP_ID_DASHCAST
+                            }
+                        })
+                        .map(|a| a.session_id)
+                }
+            };
+            let after = match target_session {
+                Some(sid) => client
+                    .stop_session(&sid)
+                    .await
+                    .map_err(|e| e.to_string())?,
+                None => client.get_status().await.map_err(|e| e.to_string())?,
+            };
+            if as_json {
+                let out = serde_json::to_string_pretty(&after).map_err(|e| e.to_string())?;
+                println!("{out}");
+            } else {
+                println!(
+                    "cast-satellite: stopped; muted={} volume={:.2}",
+                    after.volume_muted, after.volume_level
+                );
+            }
+            Ok(())
+        }
+        "keep" => {
+            let url = parse_flag_strict(rest, "--url")?
+                .ok_or_else(|| "missing --url <http://.../display>".to_string())?;
+            validate_display_url(&url).map_err(|e| e.to_string())?;
+            let interval_secs = parse_flag_strict(rest, "--interval-secs")?
+                .map(|s| s.parse::<u64>().map_err(|e| format!("invalid --interval-secs '{s}': {e}")))
+                .transpose()?
+                .unwrap_or(30)
+                .clamp(5, 300);
+            let patient = !has_flag(rest, "--impatient");
+            let max_ticks = parse_flag_strict(rest, "--max-ticks")?
+                .map(|s| s.parse::<u64>().map_err(|e| format!("invalid --max-ticks '{s}': {e}")))
+                .transpose()?;
+            let mut failures = 0u32;
+            let mut last_launch: Option<std::time::Instant> = None;
+            let mut tick_count = 0u64;
+            loop {
+                tick_count += 1;
+                let tick_res: Result<(WatchdogAction, String), String> = async {
+                    let mut client = CastSatelliteClient::connect(&cfg)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let observed_pin = client.peer_cert_sha256().to_string();
+                    let st = client.get_status().await.map_err(|e| e.to_string())?;
+                    let action = evaluate_watchdog_tick(
+                        &st,
+                        APP_ID_DASHCAST,
+                        patient,
+                        false,
+                        last_launch.map(|t| t.elapsed()),
+                        std::time::Duration::from_secs(DEFAULT_LAUNCH_GRACE_SECS),
+                    );
+                    if action == WatchdogAction::LaunchTarget {
+                        client
+                            .launch_dashcast_url(&url, true, mode)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        last_launch = Some(std::time::Instant::now());
+                    }
+                    Ok((action, observed_pin))
+                }
+                .await;
+
+                let wait = match tick_res {
+                    Ok((action, observed_pin)) => {
+                        failures = 0;
+                        // TOFU-pin after the first successful connection so subsequent ticks fail
+                        // closed on any certificate substitution.
+                        if cfg.expected_cert_sha256.is_none() && observed_pin.len() == 64 {
+                            cfg.expected_cert_sha256 = Some(observed_pin);
+                            cfg.allow_unpinned_tls = false;
+                        }
+                        if as_json {
+                            let out = serde_json::to_string(&json!({
+                                "tick": tick_count,
+                                "decision": action,
+                            }))
+                            .map_err(|e| e.to_string())?;
+                            println!("{out}");
+                        } else {
+                            eprintln!("cast-satellite keep tick={tick_count}: {action:?}");
+                        }
+                        std::time::Duration::from_secs(interval_secs)
+                    }
+                    Err(err) => {
+                        failures = failures.saturating_add(1);
+                        let backoff = watchdog_retry_backoff(failures);
+                        eprintln!(
+                            "cast-satellite keep tick={tick_count} err={err} backoff={}s",
+                            backoff.as_secs()
+                        );
+                        backoff
+                    }
+                };
+                if max_ticks.is_some_and(|m| tick_count >= m) {
+                    return Ok(());
+                }
+                tokio::time::sleep(wait).await;
+            }
+        }
+        _ => Err(USAGE.to_string()),
+    }
+}
+
+fn env_nonempty(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+#[derive(Debug, Clone)]
+struct SatelliteServeArgs {
+    bind_addr: String,
+    state_dir: PathBuf,
+    friendly_name: String,
+    mdns_hostname: String,
+    weather_location: Option<String>,
+    cast: Option<(CastSatelliteConfig, String, SilentLaunchMode, u64, bool)>,
+}
+
+fn parse_satellite_serve_args(args: &[String]) -> Result<SatelliteServeArgs, String> {
+    let bind_addr = parse_flag_strict(args, "--bind")?
+        .or_else(|| env_nonempty("QUACK_BIND_ADDR"))
+        .unwrap_or_else(|| "0.0.0.0:8088".to_string());
+    let state_dir = parse_flag_strict(args, "--state-dir")?
+        .map(PathBuf::from)
+        .unwrap_or_else(default_data_dir);
+    let friendly_name = parse_flag_strict(args, "--name")?
+        .or_else(|| env_nonempty("QUACK_UNIT_NAME"))
+        .unwrap_or_else(|| "Quack Satellite".to_string());
+    let mdns_hostname = parse_flag_strict(args, "--mdns-host")?
+        .or_else(|| env_nonempty("QUACK_MDNS_HOST"))
+        .unwrap_or_else(|| "quack-satellite".to_string());
+    let weather_location = parse_flag_strict(args, "--weather-location")?
+        .or_else(|| env_nonempty("QUACK_WEATHER_LOCATION"));
+
+    let cast_host_raw = parse_flag_strict(args, "--cast-host")?
+        .or_else(|| env_nonempty("QUACK_CAST_HOST"));
+    let cast = if let Some(host_raw) = cast_host_raw {
+        let host: std::net::IpAddr = host_raw
+            .parse()
+            .map_err(|e| format!("invalid --cast-host '{host_raw}': {e}"))?;
+        let port = parse_flag_strict(args, "--cast-port")?
+            .or_else(|| env_nonempty("QUACK_CAST_PORT"))
+            .map(|s| s.parse::<u16>().map_err(|e| format!("invalid --cast-port '{s}': {e}")))
+            .transpose()?
+            .unwrap_or(DEFAULT_CAST_PORT);
+        let cast_pin_flag = parse_flag_strict(args, "--cast-pin")?;
+        let pin_sha_flag = parse_flag_strict(args, "--pin-sha256")?;
+        let pin = cast_pin_flag
+            .or(pin_sha_flag)
+            .or_else(|| env_nonempty("QUACK_CAST_PIN_SHA256"));
+        let allow_tofu = has_flag(args, "--allow-unpinned-tofu");
+        let url = parse_flag_strict(args, "--cast-url")?
+            .or_else(|| env_nonempty("QUACK_CAST_URL"))
+            .ok_or_else(|| "missing --cast-url (or QUACK_CAST_URL) when --cast-host is set".to_string())?;
+        validate_display_url(&url).map_err(|e| e.to_string())?;
+        let mode_raw = parse_flag_strict(args, "--mute-mode")?
+            .or_else(|| env_nonempty("QUACK_CAST_MUTE_MODE"));
+        let mode = match mode_raw {
+            Some(raw) => match SilentLaunchMode::parse_cli(&raw) {
+                Some(SilentLaunchMode::RequireAlreadyMuted) => SilentLaunchMode::RequireAlreadyMuted,
+                Some(SilentLaunchMode::MuteBeforeCast) => {
+                    if env_nonempty("TZ").is_none() {
+                        return Err(
+                            "mute-before-cast in satellite-serve requires an explicit TZ env var (e.g. TZ=Asia/Jerusalem) so quiet hours (20:00-09:00) match local household time"
+                                .to_string(),
+                        );
+                    }
+                    SilentLaunchMode::MuteBeforeCast
+                }
+                Some(SilentLaunchMode::AllowAudibleDaytime) | None => {
+                    return Err(format!(
+                        "invalid --mute-mode '{raw}' for satellite-serve (expected require-muted|mute-before-cast)"
+                    ));
+                }
+            },
+            None => SilentLaunchMode::RequireAlreadyMuted,
+        };
+        let interval_secs = parse_flag_strict(args, "--cast-interval-secs")?
+            .or_else(|| env_nonempty("QUACK_CAST_INTERVAL_SECS"))
+            .map(|s| {
+                s.parse::<u64>()
+                    .map_err(|e| format!("invalid --cast-interval-secs '{s}': {e}"))
+            })
+            .transpose()?
+            .unwrap_or(30)
+            .clamp(5, 300);
+        let patient = !has_flag(args, "--impatient");
+
+        let mut cfg = CastSatelliteConfig::new(host);
+        cfg.port = port;
+        cfg.expected_cert_sha256 = pin;
+        cfg.allow_unpinned_tls = allow_tofu;
+        cfg.validate().map_err(|e| e.to_string())?;
+        Some((cfg, url, mode, interval_secs, patient))
+    } else {
+        None
+    };
+
+    Ok(SatelliteServeArgs {
+        bind_addr,
+        state_dir,
+        friendly_name,
+        mdns_hostname,
+        weather_location,
+        cast,
+    })
+}
+
+async fn run_satellite_serve_cli(args: &[String]) -> Result<(), String> {
+    let parsed = parse_satellite_serve_args(args)?;
+    let rt = Arc::new(QuackRuntime::new(QuackRuntimeConfig::new(
+        parsed.state_dir.join("runtime"),
+    ))?);
+
+    // Wire Open-Meteo auto-location weather provider + optional explicit city override so
+    // headless satellite containers display live local weather without requiring API keys.
+    rt.ctx
+        .weather
+        .add_fallback_provider(Arc::new(AutoLocationWeatherProvider::new(None, None)));
+    if let Some(city) = parsed.weather_location.clone() {
+        let rt_geo = Arc::clone(&rt);
+        tokio::spawn(async move {
+            match geocode_place(&city).await {
+                Ok(place) => {
+                    rt_geo.ctx.weather.set_home_override(Some(DiscoveredLocation {
+                        latitude: place.latitude,
+                        longitude: place.longitude,
+                        location_name: place.name,
+                        fahrenheit: false,
+                    }));
+                    let _ = rt_geo.ctx.weather.refresh().await;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        event = "satellite_weather_geocode_failed",
+                        error = %err,
+                        "failed to geocode configured satellite weather location"
+                    );
+                }
+            }
+        });
+    }
+    let rt_weather = Arc::clone(&rt);
+    tokio::spawn(async move {
+        loop {
+            let _ = rt_weather.ctx.weather.refresh().await;
+            tokio::time::sleep(std::time::Duration::from_secs(900)).await;
+        }
+    });
+
+    let handle = start_companion_server(
+        Arc::clone(&rt),
+        CompanionConfig {
+            bind_addr: parsed.bind_addr.clone(),
+            friendly_name: parsed.friendly_name.clone(),
+            mdns_hostname: parsed.mdns_hostname.clone(),
+            state_dir: parsed.state_dir.join("companion"),
+            ui_dirty: None,
+        },
+    )
+    .await?;
+
+    let cast_enabled = parsed.cast.is_some();
+    tracing::info!(
+        event = "satellite_serve_started",
+        bind = %handle.local_addr(),
+        cast_enabled,
+        "quack satellite display server listening"
+    );
+    eprintln!(
+        "quack-satellite listening on http://{} (cast_keeper={})",
+        handle.local_addr(),
+        cast_enabled
+    );
+
+    if let Some((mut cfg, base_url, mode, interval_secs, patient)) = parsed.cast {
+        let cast_handle = handle.clone();
+        let display_name = parsed.friendly_name.clone();
+        tokio::spawn(async move {
+            let mut failures = 0u32;
+            let mut last_launch: Option<std::time::Instant> = None;
+            loop {
+                let tick_res: Result<(WatchdogAction, String), String> = async {
+                    let mut client = CastSatelliteClient::connect(&cfg)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let observed_pin = client.peer_cert_sha256().to_string();
+                    let st = client.get_status().await.map_err(|e| e.to_string())?;
+                    let action = evaluate_watchdog_tick(
+                        &st,
+                        APP_ID_DASHCAST,
+                        patient,
+                        false,
+                        last_launch.map(|t| t.elapsed()),
+                        std::time::Duration::from_secs(DEFAULT_LAUNCH_GRACE_SECS),
+                    );
+                    if action == WatchdogAction::LaunchTarget {
+                        // Pre-check 0 dB / quiet-hours safety BEFORE minting a single-use nonce so
+                        // blocked quiet-hours ticks never churn or evict active nonces.
+                        let local_hour = chrono::Local::now().hour();
+                        evaluate_audio_safety(mode, &st, local_hour).map_err(|e| e.to_string())?;
+                        let nonce =
+                            cast_handle.mint_display_bootstrap_nonce(&display_name, Some(cfg.host))?;
+                        let base_no_frag = base_url.split('#').next().unwrap_or(&base_url);
+                        let launch_url = format!("{base_no_frag}#bootstrap={nonce}");
+                        client
+                            .launch_dashcast_url_at_hour(&launch_url, true, mode, local_hour)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        last_launch = Some(std::time::Instant::now());
+                    }
+                    Ok((action, observed_pin))
+                }
+                .await;
+
+                let wait = match tick_res {
+                    Ok((action, observed_pin)) => {
+                        failures = 0;
+                        if cfg.expected_cert_sha256.is_none() && observed_pin.len() == 64 {
+                            cfg.expected_cert_sha256 = Some(observed_pin);
+                            cfg.allow_unpinned_tls = false;
+                        }
+                        tracing::info!(
+                            event = "satellite_cast_keeper_tick",
+                            action = ?action,
+                            "cast keeper tick completed"
+                        );
+                        std::time::Duration::from_secs(interval_secs)
+                    }
+                    Err(err) => {
+                        failures = failures.saturating_add(1);
+                        let backoff = watchdog_retry_backoff(failures);
+                        tracing::warn!(
+                            event = "satellite_cast_keeper_error",
+                            backoff_secs = backoff.as_secs(),
+                            error = %err,
+                            "cast keeper tick failed"
+                        );
+                        backoff
+                    }
+                };
+                tokio::time::sleep(wait).await;
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .map_err(|e| format!("register SIGTERM handler: {e}"))?;
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = sigterm.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+
+    handle.shutdown();
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1272,5 +1794,145 @@ mod tests {
         assert_eq!(parse_since_hours("7d").unwrap(), 168.0);
         assert!(parse_since_hours("0h").is_err());
         assert!(parse_since_hours("bogus").is_err());
+    }
+
+    #[tokio::test]
+    async fn cast_satellite_cli_validates_subcommand_ssrf_pin_and_url() {
+        let missing = run_cast_satellite_cli(&[]).await.unwrap_err();
+        assert!(missing.contains("usage: quackctl cast-satellite"));
+
+        let ssrf = run_cast_satellite_cli(&[
+            "status".into(),
+            "--host".into(),
+            "8.8.8.8".into(),
+        ])
+        .await
+        .unwrap_err();
+        assert!(ssrf.contains("outside allowed private LAN"), "got: {ssrf}");
+
+        let imds_ip = std::net::Ipv4Addr::new(169, 254, 169, 254).to_string();
+        let imds = run_cast_satellite_cli(&[
+            "status".into(),
+            "--host".into(),
+            imds_ip,
+        ])
+        .await
+        .unwrap_err();
+        assert!(imds.contains("outside allowed private LAN"), "got: {imds}");
+
+        // Dangling --pin-sha256 without value MUST fail closed (never downgrade to unpinned).
+        let dangling_pin = run_cast_satellite_cli(&[
+            "status".into(),
+            "--host".into(),
+            "127.0.0.1".into(),
+            "--pin-sha256".into(),
+        ])
+        .await
+        .unwrap_err();
+        assert!(dangling_pin.contains("missing value for --pin-sha256"), "got: {dangling_pin}");
+
+        // Mutating launch without --pin-sha256 or --allow-unpinned-tofu MUST fail closed.
+        let unpinned_launch = run_cast_satellite_cli(&[
+            "launch".into(),
+            "--host".into(),
+            "127.0.0.1".into(),
+            "--url".into(),
+            "http://192.0.2.10:8080/display".into(),
+        ])
+        .await
+        .unwrap_err();
+        assert!(
+            unpinned_launch.contains("unpinned Cast TLS connection blocked"),
+            "got: {unpinned_launch}"
+        );
+
+        let bad_pin = run_cast_satellite_cli(&[
+            "status".into(),
+            "--host".into(),
+            "127.0.0.1".into(),
+            "--pin-sha256".into(),
+            "not-a-sha256".into(),
+        ])
+        .await
+        .unwrap_err();
+        assert!(bad_pin.contains("invalid certificate SHA-256"), "got: {bad_pin}");
+
+        let bad_mode = run_cast_satellite_cli(&[
+            "status".into(),
+            "--host".into(),
+            "127.0.0.1".into(),
+            "--mute-mode".into(),
+            "loud".into(),
+        ])
+        .await
+        .unwrap_err();
+        assert!(bad_mode.contains("invalid --mute-mode"), "got: {bad_mode}");
+
+        let bad_url = run_cast_satellite_cli(&[
+            "launch".into(),
+            "--host".into(),
+            "127.0.0.1".into(),
+            "--allow-unpinned-tofu".into(),
+            "--url".into(),
+            "javascript:alert(1)".into(),
+        ])
+        .await
+        .unwrap_err();
+        assert!(bad_url.contains("scheme must be http:// or https://"), "got: {bad_url}");
+
+        // satellite-serve fails closed on unpinned cast-host or missing cast-url.
+        let unpinned_serve = parse_satellite_serve_args(&[
+            "--cast-host".into(),
+            "127.0.0.1".into(),
+            "--cast-url".into(),
+            "http://192.0.2.10:8088/display".into(),
+        ])
+        .unwrap_err();
+        assert!(
+            unpinned_serve.contains("unpinned Cast TLS connection blocked"),
+            "got: {unpinned_serve}"
+        );
+
+        let pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let ok_serve = parse_satellite_serve_args(&[
+            "--bind".into(),
+            "127.0.0.1:8088".into(),
+            "--cast-host".into(),
+            "127.0.0.1".into(),
+            "--cast-pin".into(),
+            pin.into(),
+            "--cast-url".into(),
+            "http://192.0.2.10:8088/display".into(),
+            "--mute-mode".into(),
+            "require-muted".into(),
+        ])
+        .unwrap();
+        assert_eq!(ok_serve.bind_addr, "127.0.0.1:8088");
+        assert!(ok_serve.cast.is_some());
+
+        // Dangling --pin-sha256 must fail closed even in satellite-serve.
+        let dangling_serve = parse_satellite_serve_args(&[
+            "--cast-host".into(),
+            "127.0.0.1".into(),
+            "--cast-url".into(),
+            "http://192.0.2.10:8088/display".into(),
+            "--pin-sha256".into(),
+        ])
+        .unwrap_err();
+        assert!(dangling_serve.contains("missing value for --pin-sha256"), "got: {dangling_serve}");
+
+        // Audible daytime mode is disallowed on headless satellite-serve.
+        let audible_serve = parse_satellite_serve_args(&[
+            "--cast-host".into(),
+            "127.0.0.1".into(),
+            "--cast-pin".into(),
+            pin.into(),
+            "--cast-url".into(),
+            "http://192.0.2.10:8088/display".into(),
+            "--mute-mode".into(),
+            "allow-audible-daytime".into(),
+        ])
+        .unwrap_err();
+        assert!(audible_serve.contains("invalid --mute-mode"), "got: {audible_serve}");
     }
 }

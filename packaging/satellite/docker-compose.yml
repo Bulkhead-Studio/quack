@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Guy Dahan
+
+# Standalone Docker Compose stack for Project Quack Satellite Display + CastKeeper.
+# Copy `.env.example` or pass environment variables for your LAN host and Cast device.
+
+services:
+  quack-satellite:
+    build:
+      context: ../..
+      dockerfile: packaging/satellite/Dockerfile
+    image: quack-satellite:latest
+    container_name: quack-satellite
+    restart: unless-stopped
+    cpus: "0.50"
+    mem_limit: 256m
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid,nodev
+    # On Linux homelab hosts using CastKeeper's IP-bound bootstrap nonce, prefer
+    # `network_mode: host` (removing `ports:`) so Docker proxy preserves the Cast device's LAN IP.
+    ports:
+      - "${QUACK_BIND_HOST:-127.0.0.1}:${QUACK_PORT:-8088}:8088"
+    environment:
+      TZ: "${TZ:-}"
+      QUACK_BIND_ADDR: "0.0.0.0:8088"
+      QUACK_DATA_DIR: "/var/lib/quack-satellite"
+      QUACK_DISPLAY_WASM_DIR: "/opt/quack/display-wasm"
+      QUACK_UNIT_NAME: "${QUACK_UNIT_NAME:-Quack Satellite}"
+      QUACK_MDNS_HOST: "${QUACK_MDNS_HOST:-quack-satellite}"
+      QUACK_WEATHER_LOCATION: "${QUACK_WEATHER_LOCATION:-}"
+      # Optional: pin a LAN Cast display (e.g. Nest Hub) to auto-keep `/display` on screen.
+      # Discover the device leaf TLS SHA-256 once via:
+      #   docker exec quack-satellite quackctl cast-satellite status --host 192.0.2.10 --json
+      # Default mode is strict 0 dB `require-muted`; set `mute-before-cast` ONLY with explicit TZ.
+      QUACK_CAST_HOST: "${QUACK_CAST_HOST:-}"
+      QUACK_CAST_PIN_SHA256: "${QUACK_CAST_PIN_SHA256:-}"
+      QUACK_CAST_URL: "${QUACK_CAST_URL:-}"
+      QUACK_CAST_MUTE_MODE: "${QUACK_CAST_MUTE_MODE:-require-muted}"
+      QUACK_CAST_INTERVAL_SECS: "${QUACK_CAST_INTERVAL_SECS:-30}"
+    volumes:
+      - "${QUACK_DATA_VOLUME:-quack-satellite-data}:/var/lib/quack-satellite"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  quack-satellite-data:

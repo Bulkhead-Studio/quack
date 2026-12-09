@@ -1,0 +1,21 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- SPDX-FileCopyrightText: 2026 Guy Dahan -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <title>Project Quack Display</title>
+  <link rel="stylesheet" href="/display/boot.css">
+</head>
+<body>
+  <canvas id="canvas"></canvas>
+  <div id="boot-overlay" class="boot-overlay">
+    <div id="boot-status" class="boot-status">Starting Quack…</div>
+    <button id="boot-pair-btn" class="boot-btn hidden" type="button">Pair This Display</button>
+    <div id="boot-pair-code" class="boot-code hidden"></div>
+    <a id="boot-lite-link" class="boot-link hidden" href="/display/lite">Open Lite Display</a>
+  </div>
+  <script type="module" src="/display/boot.js"></script>
+</body>
+</html>
