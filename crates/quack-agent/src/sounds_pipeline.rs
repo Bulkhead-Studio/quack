@@ -2063,6 +2063,7 @@ impl SoundsPipeline {
         // `photos/remix_*.jpg`) & manifest lists; fail closed if any copy/symlink check fails.
         if metadata.add_take && existing_dest.is_dir() {
             copy_dir_files(&existing_dest, stage_path)?;
+            drop_stale_legacy_manifest(stage_path, &pack_id)?;
             if let Ok(prev_toml_raw) = std::fs::read_to_string(existing_dest.join("pack.toml"))
                 && let Ok(prev) = toml::from_str::<SoundPackTomlManifest>(&prev_toml_raw)
             {
@@ -3070,11 +3071,31 @@ pub fn validate_wav_bytes(bytes: &[u8]) -> Result<WavInfo, String> {
     })
 }
 
+/// Removes a legacy v1 `manifest.json` carried into staging from an installed hybrid pack.
+///
+/// WHY: staging rewrites `thumb.jpg` and `pack.toml` only, so a carried-over v1 manifest keeps
+/// the previous thumbnail SHA-256 and would fail verification (`sounds.different` on hybrid packs).
+fn drop_stale_legacy_manifest(stage_dir: &Path, pack_id: &str) -> Result<(), String> {
+    match std::fs::remove_file(stage_dir.join("manifest.json")) {
+        Ok(()) => {
+            tracing::info!(
+                event = "sounds_legacy_manifest_dropped",
+                pack_id = %pack_id,
+                "dropped stale legacy manifest.json while staging pack.toml"
+            );
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("remove stale staged manifest.json: {e}")),
+    }
+}
+
 /// Verify staged Pack manifest (`pack.toml` primary, legacy `manifest.json` fallback),
 /// file presence, dimensions, audio validity, and SHA-256 checksums on disk.
 pub fn verify_staged_pack(stage_dir: &Path) -> Result<PackManifest, String> {
     let legacy_json = stage_dir.join("manifest.json");
-    if legacy_json.is_file() {
+    // INVARIANT: `pack.toml` wins when both exist, matching `SoundPackEntry::from_pack_dir`.
+    if legacy_json.is_file() && !stage_dir.join("pack.toml").is_file() {
         let raw = std::fs::read_to_string(&legacy_json)
             .map_err(|e| format!("read staged manifest: {e}"))?;
         let manifest: PackManifest =
@@ -3734,6 +3755,88 @@ mod tests {
         assert_eq!(entry.takes.len(), 2);
         assert_eq!(entry.images.len(), 2);
         assert_eq!(entry.title_for_lang("ru"), "Кот");
+    }
+
+    #[tokio::test]
+    async fn add_take_on_legacy_hybrid_pack_drops_stale_manifest_json_and_verifies() {
+        let dir = tempdir().unwrap();
+        let catalog = Arc::new(SoundsCatalog::empty());
+        let pack_index = Arc::new(PackIndex::open(&dir.path().join("packs.db")).unwrap());
+        let pipeline = Arc::new(
+            SoundsPipeline::new(
+                dir.path().join("packs"),
+                None,
+                PackBudget::default(),
+                Arc::new(FixtureVisualProvider::default()),
+                Arc::new(FixtureAudioProvider::default()),
+                catalog.clone(),
+                pack_index,
+                Arc::new(SessionManager::default()),
+                Arc::new(JobRegistry::new()),
+            )
+            .unwrap(),
+        );
+        let first = pipeline
+            .create_and_wait_with_metadata("cat", None, false, CreatePackMetadata::default())
+            .await
+            .unwrap();
+        assert!(matches!(first.state, CreateJobState::Installed), "{first:?}");
+
+        // Live hybrid layout: a v1 `manifest.json` next to v2 `pack.toml` whose thumbnail
+        // SHA-256 no longer matches `thumb.jpg`.
+        let pack_dir = dir.path().join("packs/cat");
+        let visual = std::fs::read(pack_dir.join("visual.jpg")).unwrap();
+        let audio = std::fs::read(pack_dir.join("audio.wav")).unwrap();
+        let stale = PackManifest {
+            schema_version: 1,
+            id: "cat".into(),
+            subject: "cat".into(),
+            title: "Cat".into(),
+            qualifier: None,
+            generated: true,
+            pinned: false,
+            visual_file: "visual.jpg".into(),
+            thumb_file: Some("thumb.jpg".into()),
+            audio_file: "audio.wav".into(),
+            visual_format: "jpeg".into(),
+            audio_format: "wav".into(),
+            visual_sha256: sha256_hex(&visual),
+            thumb_sha256: Some("0".repeat(64)),
+            thumb_bytes: 0,
+            audio_sha256: sha256_hex(&audio),
+            width: 1280,
+            height: 800,
+            sample_rate: 48_000,
+            channels: 1,
+            duration_ms: 100,
+            provenance_visual: "legacy".into(),
+            provenance_audio: "legacy".into(),
+            total_bytes: 0,
+            last_used_unix: 0,
+        };
+        std::fs::write(pack_dir.join("manifest.json"), serde_json::to_vec(&stale).unwrap())
+            .unwrap();
+        verify_staged_pack(&pack_dir).expect("pack.toml takes precedence over stale manifest.json");
+
+        let second = pipeline
+            .create_and_wait_with_metadata(
+                "cat",
+                None,
+                false,
+                CreatePackMetadata {
+                    add_take: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(second.state, CreateJobState::Installed), "{second:?}");
+        assert!(pack_dir.join("pack.toml").is_file());
+        assert!(
+            !pack_dir.join("manifest.json").exists(),
+            "stale legacy manifest.json must not survive a v2 restage"
+        );
+        assert_eq!(catalog.get_pack("cat").unwrap().takes.len(), 2);
     }
 
     fn crc32_ieee(data: &[u8]) -> u32 {

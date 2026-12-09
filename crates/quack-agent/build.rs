@@ -56,19 +56,30 @@ fn main() {
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| OsString::from("/usr/local/bin:/usr/bin:/bin"));
 
-    let git_sha = Command::new("git")
-        .env_clear()
-        .env("PATH", safe_path)
-        .current_dir(&repo_root)
-        .args(["-c", "safe.directory=*", "rev-parse", "--short=12", "HEAD"])
-        .output()
+    // Precedence: `QUACK_GIT_SHA` (tools/quack-cargo.sh passes the host commit: a worktree's `.git`
+    // file does not resolve inside the build container), then a `.git-sha` stamp, then git.
+    let sha_file = repo_root.join(".git-sha");
+    if sha_file.is_file() {
+        println!("cargo:rerun-if-changed=../../.git-sha");
+    }
+    let git_sha = std::env::var("QUACK_GIT_SHA")
         .ok()
-        .filter(|out| out.status.success())
-        .and_then(|out| String::from_utf8(out.stdout).ok())
         .and_then(|s| sanitize_sha(&s))
         .or_else(|| {
-            std::env::var("QUACK_GIT_SHA")
+            std::fs::read_to_string(&sha_file)
                 .ok()
+                .and_then(|s| sanitize_sha(&s))
+        })
+        .or_else(|| {
+            Command::new("git")
+                .env_clear()
+                .env("PATH", safe_path)
+                .current_dir(&repo_root)
+                .args(["-c", "safe.directory=*", "rev-parse", "--short=12", "HEAD"])
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .and_then(|out| String::from_utf8(out.stdout).ok())
                 .and_then(|s| sanitize_sha(&s))
         })
         .unwrap_or_else(|| "unknown".to_string());

@@ -103,6 +103,19 @@ for bin in /opt/quack/quack /opt/quack/quackctl /opt/quack/quack-video-player; d
 done
 echo "  ldd: clean"
 
+# Operators run `quackctl` from PATH (/usr/local/bin) first; check the same binary they use.
+QUACKCTL=/opt/quack/quackctl
+if [ -x /usr/local/bin/quackctl ]; then
+  QUACKCTL=/usr/local/bin/quackctl
+fi
+qc_rc=0
+qc_probe="$("$QUACKCTL" health --since 1h --json 2>&1)" || qc_rc=$?
+if [ "$qc_rc" -ne 0 ] && grep -Fq "unknown subcommand" <<<"$qc_probe"; then
+  echo "FAIL: $QUACKCTL lacks the \`health\` subcommand (stale quackctl; reinstall to match /opt/quack)" >&2
+  exit 1
+fi
+echo "  quackctl: $QUACKCTL (health available)"
+
 actual_sha="$(sha256sum /var/lib/quack/prompts/voice_rules.md | awk '{print $1}')"
 echo "  voice_rules.md sha256: $actual_sha"
 [ "$actual_sha" = "$EXPECTED_SHA" ] || {
@@ -170,7 +183,7 @@ if ! python3 -c 'import json, sys; sys.exit(json.load(open(sys.argv[1]))["versio
   echo "FAIL: missing or invalid v3.0 stock Sound Packs stamp under $packs" >&2
   exit 1
 fi
-if ! /opt/quack/quackctl packs status --packs-dir "$packs" --json |
+if ! "$QUACKCTL" packs status --packs-dir "$packs" --json |
     python3 -c 'import json, sys; s = json.load(sys.stdin); sys.exit(s.get("synced") is not True or s.get("expected_version") != "v3.0")'; then
   echo "FAIL: stock Sound Packs must report synced=true and expected_version=v3.0" >&2
   exit 1
@@ -180,7 +193,7 @@ echo "  stock Sound Packs: synced v3.0"
 if [ "$RUN_SOAK" = "1" ]; then
   echo "=== Soak Health Check (since=$SINCE) ==="
   soak_rc=0
-  soak_json="$(/opt/quack/quackctl health --since "$SINCE" --strict --json)" || soak_rc=$?
+  soak_json="$("$QUACKCTL" health --since "$SINCE" --strict --json)" || soak_rc=$?
   if [ "$soak_rc" -ne 0 ]; then
     echo "FAIL: quackctl health --since $SINCE --strict --json exited $soak_rc" >&2
     printf '%s\n' "$soak_json" >&2

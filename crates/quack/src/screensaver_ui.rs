@@ -5,7 +5,7 @@
 //! Sleep suppression, periodic background album sync, and zero-typing QR phone link.
 
 use std::collections::{HashSet, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -78,6 +78,82 @@ pub struct DecodedSlide {
     pub presentation: SlidePresentation,
     pub primary: Option<SharedPixelBuffer<Rgba8Pixel>>,
     pub secondary: Option<SharedPixelBuffer<Rgba8Pixel>>,
+    /// Pixels came from the decoded-slide LRU instead of a fresh decode.
+    pub cache_hit: bool,
+}
+
+/// Pixel identity of a slide: exactly what `decode_slide_off_thread` reads (layout => max edge,
+/// photo assets). Focal points and Ken Burns presets only shape the slot view.
+///
+/// WHY: keying the LRU on `SlideKey` (focal + preset) never matched a revisited photo, whose
+/// preset rotates and whose focal changes on hydration (0/931 hits on the reference units).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DecodeKey {
+    layout: String,
+    primary_guid: String,
+    primary_asset: PathBuf,
+    secondary: Option<(String, PathBuf)>,
+}
+
+impl DecodeKey {
+    fn from_presentation(pres: &SlidePresentation) -> Self {
+        Self {
+            layout: pres.layout.clone(),
+            primary_guid: pres.primary.guid.clone(),
+            primary_asset: pres.primary.asset_path.clone(),
+            secondary: pres
+                .secondary
+                .as_ref()
+                .map(|s| (s.guid.clone(), s.asset_path.clone())),
+        }
+    }
+}
+
+type DecodedPixels = (
+    SharedPixelBuffer<Rgba8Pixel>,
+    Option<SharedPixelBuffer<Rgba8Pixel>>,
+);
+
+/// Bounded LRU of decoded slide pixels, shared by the UI thread and the decode workers so
+/// automatic advances skip re-decoding photos shown recently.
+#[derive(Default)]
+struct DecodedPixelCache {
+    entries: VecDeque<(DecodeKey, DecodedPixels)>,
+}
+
+impl DecodedPixelCache {
+    fn get(&mut self, key: &DecodeKey) -> Option<DecodedPixels> {
+        let pos = self.entries.iter().position(|(k, _)| k == key)?;
+        let entry = self.entries.remove(pos)?;
+        let pixels = entry.1.clone();
+        self.entries.push_back(entry);
+        Some(pixels)
+    }
+
+    fn put(&mut self, key: DecodeKey, pixels: DecodedPixels) {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
+            self.entries.remove(pos);
+        }
+        while self.entries.len() >= DECODED_SLIDE_CACHE_CAPACITY {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((key, pixels));
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+type SharedPixelCache = Arc<std::sync::Mutex<DecodedPixelCache>>;
+
+fn lock_cache(cache: &SharedPixelCache) -> std::sync::MutexGuard<'_, DecodedPixelCache> {
+    cache.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub enum ScreensaverWorkerMsg {
@@ -135,7 +211,7 @@ pub struct ScreensaverUiState {
     has_playable_photos: bool,
     last_hidden_count: usize,
     toast_until: Option<Instant>,
-    decoded_cache: VecDeque<DecodedSlide>,
+    decoded_cache: SharedPixelCache,
 }
 
 impl ScreensaverUiState {
@@ -171,7 +247,7 @@ impl ScreensaverUiState {
             has_playable_photos: false,
             last_hidden_count: 0,
             toast_until: None,
-            decoded_cache: VecDeque::with_capacity(DECODED_SLIDE_CACHE_CAPACITY),
+            decoded_cache: SharedPixelCache::default(),
         }
     }
 
@@ -209,7 +285,7 @@ impl ScreensaverUiState {
             self.started_on_page = None;
             self.started_active_app = None;
             self.toast_until = None;
-            self.decoded_cache.clear();
+            lock_cache(&self.decoded_cache).clear();
             self.undo_toast_flag.store(false, Ordering::Release);
             screen.set_screensaver_toast("", false);
             screen.set_screensaver_active(false);
@@ -217,24 +293,28 @@ impl ScreensaverUiState {
         }
     }
 
-    fn cache_decoded_slide(&mut self, slide: &DecodedSlide) {
-        if slide.primary.is_none() {
+    fn cache_decoded_slide(&self, slide: &DecodedSlide) {
+        let Some(primary) = slide.primary.clone() else {
             return;
-        }
-        if let Some(pos) = self.decoded_cache.iter().position(|s| s.key == slide.key) {
-            self.decoded_cache.remove(pos);
-        }
-        if self.decoded_cache.len() >= DECODED_SLIDE_CACHE_CAPACITY {
-            self.decoded_cache.pop_front();
-        }
-        self.decoded_cache.push_back(slide.clone());
+        };
+        lock_cache(&self.decoded_cache).put(
+            DecodeKey::from_presentation(&slide.presentation),
+            (primary, slide.secondary.clone()),
+        );
     }
 
-    fn lookup_cached_slide(&mut self, key: &SlideKey) -> Option<DecodedSlide> {
-        let pos = self.decoded_cache.iter().position(|s| &s.key == key)?;
-        let slide = self.decoded_cache.remove(pos)?;
-        self.decoded_cache.push_back(slide.clone());
-        Some(slide)
+    /// Synchronous LRU hit for `pres` (manual scrub, focal refresh): no decode round trip.
+    fn lookup_cached_slide(&self, pres: &SlidePresentation) -> Option<DecodedSlide> {
+        let (primary, secondary) =
+            lock_cache(&self.decoded_cache).get(&DecodeKey::from_presentation(pres))?;
+        Some(DecodedSlide {
+            key: SlideKey::from_presentation(pres),
+            manual: false,
+            presentation: pres.clone(),
+            primary: Some(primary),
+            secondary,
+            cache_hit: true,
+        })
     }
 
     fn publish_decoded_slide(
@@ -242,9 +322,9 @@ impl ScreensaverUiState {
         screen: &impl Screen,
         settings: &quack_agent::state::DeviceSettings,
         decoded: DecodedSlide,
-        cache_hit: bool,
     ) {
         self.cache_decoded_slide(&decoded);
+        let cache_hit = decoded.cache_hit;
         let target_slot = if !self.active {
             0
         } else {
@@ -427,7 +507,7 @@ impl ScreensaverUiState {
                     if status["active"].as_bool() != Some(true) {
                         continue;
                     }
-                    self.publish_decoded_slide(screen, &settings, decoded, false);
+                    self.publish_decoded_slide(screen, &settings, decoded);
                 }
                 ScreensaverWorkerMsg::SlideEmpty { activate } => {
                     self.decode_in_flight = false;
@@ -718,19 +798,20 @@ impl ScreensaverUiState {
                 let frozen = self.active && screen.screensaver_night() && !manual_pending;
                 if !frozen && Some(&key) != self.last_requested_slide_key.as_ref() && !self.decode_in_flight {
                     let manual = self.manual_scrub_flag.swap(false, Ordering::AcqRel) || style_changed;
-                    if let Some(mut cached) = self.lookup_cached_slide(&key) {
+                    if let Some(mut cached) = self.lookup_cached_slide(&pres) {
                         cached.manual = manual;
-                        cached.presentation = pres;
-                        self.publish_decoded_slide(screen, settings, cached, true);
+                        self.publish_decoded_slide(screen, settings, cached);
                     } else {
                         self.decode_in_flight = true;
                         self.last_requested_slide_key = Some(key);
                         let svc = Arc::clone(&controller.runtime().ctx.screensaver);
                         let tx = self.tx.clone();
                         let c_wake = Arc::clone(controller);
+                        let cache = Arc::clone(&self.decoded_cache);
                         controller.tokio_handle().spawn(async move {
                             let msg = hydrate_and_decode_slide(
                                 svc,
+                                cache,
                                 pres,
                                 portrait,
                                 effective_style,
@@ -771,6 +852,7 @@ impl ScreensaverUiState {
         let svc = Arc::clone(&controller.runtime().ctx.screensaver);
         let tx = self.tx.clone();
         let c_wake = Arc::clone(controller);
+        let cache = Arc::clone(&self.decoded_cache);
         controller.tokio_handle().spawn(async move {
             let start_svc = Arc::clone(&svc);
             let style_for_start = style.clone();
@@ -787,7 +869,7 @@ impl ScreensaverUiState {
             .await;
             let msg = match start_res {
                 Ok(Ok(Some(pres))) => {
-                    hydrate_and_decode_slide(svc, pres, portrait, style, true, false).await
+                    hydrate_and_decode_slide(svc, cache, pres, portrait, style, true, false).await
                 }
                 Ok(Ok(None)) => ScreensaverWorkerMsg::SlideEmpty { activate: true },
                 Ok(Err(err)) => {
@@ -817,6 +899,7 @@ impl ScreensaverUiState {
         let svc = Arc::clone(&controller.runtime().ctx.screensaver);
         let tx = self.tx.clone();
         let c_wake = Arc::clone(controller);
+        let cache = Arc::clone(&self.decoded_cache);
         controller.tokio_handle().spawn(async move {
             let next_svc = Arc::clone(&svc);
             let style_for_next = default_style.clone();
@@ -826,7 +909,7 @@ impl ScreensaverUiState {
             .await;
             let msg = match next_res {
                 Ok(Some(pres)) => {
-                    hydrate_and_decode_slide(svc, pres, portrait, default_style, false, false).await
+                    hydrate_and_decode_slide(svc, cache, pres, portrait, default_style, false, false).await
                 }
                 Ok(None) | Err(_) => ScreensaverWorkerMsg::SlideEmpty { activate: false },
             };
@@ -836,8 +919,29 @@ impl ScreensaverUiState {
     }
 }
 
+/// Pixels for a hydrated slide: the shared LRU when it holds them, else a fresh decode.
+/// Returns `(primary, secondary, cache_hit)`.
+///
+/// INVARIANT: workers only read the LRU; `publish_decoded_slide` (UI thread) fills it, so a decode
+/// finishing after `deactivate` cannot re-pin released buffers.
+fn decode_or_reuse(
+    cache: &SharedPixelCache,
+    pres: &SlidePresentation,
+) -> (
+    Option<SharedPixelBuffer<Rgba8Pixel>>,
+    Option<SharedPixelBuffer<Rgba8Pixel>>,
+    bool,
+) {
+    if let Some((primary, secondary)) = lock_cache(cache).get(&DecodeKey::from_presentation(pres)) {
+        return (Some(primary), secondary, true);
+    }
+    let (primary, secondary) = decode_slide_off_thread(pres);
+    (primary, secondary, false)
+}
+
 async fn hydrate_and_decode_slide(
     svc: Arc<ScreensaverService>,
+    cache: SharedPixelCache,
     pres: SlidePresentation,
     portrait: bool,
     style: String,
@@ -854,24 +958,26 @@ async fn hydrate_and_decode_slide(
     let key = SlideKey::from_presentation(&hydrated);
     let t_decode = Instant::now();
     match tokio::task::spawn_blocking(move || {
-        let (primary, secondary) = decode_slide_off_thread(&hydrated);
-        (hydrated, primary, secondary)
+        let (primary, secondary, cache_hit) = decode_or_reuse(&cache, &hydrated);
+        (hydrated, primary, secondary, cache_hit)
     })
     .await
     {
-        Ok((presentation, primary, secondary)) => {
+        Ok((presentation, primary, secondary, cache_hit)) => {
             let decode_ms = t_decode.elapsed().as_millis() as u64;
             log::info!(
                 event = "screensaver_slide_decoded",
                 manual = manual,
+                cache_hit = cache_hit,
                 layout = presentation.layout.as_str(),
                 hydrate_ms = hydrate_ms,
                 decode_ms = decode_ms,
                 total_ms = t0.elapsed().as_millis() as u64;
-                "screensaver slide decoded in {}ms (hydrate={}ms, decode={}ms, manual={})",
+                "screensaver slide decoded in {}ms (hydrate={}ms, decode={}ms, cache_hit={}, manual={})",
                 t0.elapsed().as_millis(),
                 hydrate_ms,
                 decode_ms,
+                cache_hit,
                 manual
             );
             ScreensaverWorkerMsg::SlideReady(DecodedSlide {
@@ -880,6 +986,7 @@ async fn hydrate_and_decode_slide(
                 presentation,
                 primary,
                 secondary,
+                cache_hit,
             })
         }
         Err(_) => ScreensaverWorkerMsg::SlideEmpty {
@@ -1329,7 +1436,7 @@ mod tests {
         saver.manual_scrub_flag.store(true, Ordering::Release);
         saver.tx.send(ScreensaverWorkerMsg::SlideReady(DecodedSlide {
             key: SlideKey::from_presentation(&presentation), manual: false,
-            presentation: presentation.clone(), primary: None, secondary: None,
+            presentation: presentation.clone(), primary: None, secondary: None, cache_hit: false,
         })).unwrap();
         saver.poll(&controller, screen, Phase::Home, false, true);
         assert!(!saver.decode_in_flight);
@@ -1342,7 +1449,7 @@ mod tests {
         saver.decode_in_flight = true;
         saver.tx.send(ScreensaverWorkerMsg::SlideReady(DecodedSlide {
             key: SlideKey::from_presentation(&presentation), manual: true,
-            presentation: presentation.clone(), primary: None, secondary: None,
+            presentation: presentation.clone(), primary: None, secondary: None, cache_hit: false,
         })).unwrap();
         saver.poll(&controller, screen, Phase::Home, false, true);
         assert!(!saver.decode_in_flight);
@@ -1550,12 +1657,12 @@ mod tests {
                 presentation: first.clone(),
                 primary: Some(px1),
                 secondary: None,
+                cache_hit: false,
             },
-            false,
         );
         assert!(saver.active);
         assert_eq!(saver.started_active_app.as_deref(), Some("clock"));
-        assert_eq!(saver.decoded_cache.len(), 1);
+        assert_eq!(lock_cache(&saver.decoded_cache).len(), 1);
 
         // Switching `active_app` to `"photos"` while screensaver is already active must NOT stop it.
         controller
@@ -1586,8 +1693,8 @@ mod tests {
                 presentation: second.clone(),
                 primary: Some(px2),
                 secondary: None,
+                cache_hit: false,
             },
-            false,
         );
         let gen_before_prev = screen.get_quack_screensaver_slide_gen();
         let back = svc.prev_slide().expect("prev returns first slide");
@@ -1606,9 +1713,102 @@ mod tests {
 
         saver.deactivate(screen);
         assert!(
-            saver.decoded_cache.is_empty(),
+            lock_cache(&saver.decoded_cache).len() == 0,
             "deactivate must release decoded slide LRU buffers"
         );
+    }
+
+    #[test]
+    fn revisited_slide_hits_decoded_lru_despite_new_preset_and_hydrated_focal() {
+        use quack_agent::screensaver::{KenBurnsMotion, SlidePhoto};
+
+        let temp = tempfile::tempdir().unwrap();
+        let mk = |guid: &str, preset: usize, focal_y: f32| SlidePhoto {
+            album_id: "office".into(),
+            album_label: "Office".into(),
+            guid: guid.into(),
+            caption: String::new(),
+            taken_at_epoch: 0,
+            width: 16,
+            height: 10,
+            focal_x: 0.5,
+            focal_y,
+            focal_source: "default".into(),
+            asset_path: temp.path().join(format!("{guid}.png")),
+            motion: KenBurnsMotion {
+                start_scale: 1.01,
+                end_scale: 1.08,
+                start_x: 0.5,
+                end_x: 0.5,
+                start_y: 0.5,
+                end_y: 0.5,
+                preset_index: preset,
+            },
+            memory_badge: String::new(),
+            location_label: String::new(),
+            people: Vec::new(),
+        };
+        let single = |photo: SlidePhoto| SlidePresentation {
+            layout: "single".into(),
+            primary: photo,
+            secondary: None,
+        };
+        for guid in ["g1", "g2", "g3", "g4", "g5"] {
+            image::RgbImage::from_pixel(16, 10, image::Rgb([40, 80, 120]))
+                .save(temp.path().join(format!("{guid}.png")))
+                .unwrap();
+        }
+
+        let saver = ScreensaverUiState::new();
+        let first = single(mk("g1", 0, 0.38));
+        let (primary, secondary, hit) = decode_or_reuse(&saver.decoded_cache, &first);
+        assert!(!hit, "first visit decodes");
+        let primary = primary.expect("fixture decodes");
+        saver.cache_decoded_slide(&DecodedSlide {
+            key: SlideKey::from_presentation(&first),
+            manual: false,
+            presentation: first.clone(),
+            primary: Some(primary.clone()),
+            secondary,
+            cache_hit: false,
+        });
+
+        // Same photo again: rotated Ken Burns preset + focal refined by hydration/vision.
+        let revisit = single(mk("g1", 3, 0.81));
+        assert_ne!(SlideKey::from_presentation(&first), SlideKey::from_presentation(&revisit));
+        std::fs::remove_file(temp.path().join("g1.png")).unwrap(); // a decode now would fail
+        for _ in 0..3 {
+            let (p, _, hit) = decode_or_reuse(&saver.decoded_cache, &revisit);
+            assert!(hit, "repeated lookups of a published photo must hit the LRU");
+            assert_eq!(p.unwrap().as_slice(), primary.as_slice());
+        }
+        let sync = saver
+            .lookup_cached_slide(&revisit)
+            .expect("UI-thread scrub path hits the same LRU");
+        assert!(sync.cache_hit);
+        assert_eq!(sync.key, SlideKey::from_presentation(&revisit));
+        assert_eq!(sync.presentation.primary.motion.preset_index, 3);
+
+        // A different layout decodes at another max edge: never reuse those pixels.
+        let mut diptych = revisit.clone();
+        diptych.layout = "diptych".into();
+        assert!(!decode_or_reuse(&saver.decoded_cache, &diptych).2);
+
+        // Bounded: four newer photos evict the oldest.
+        for guid in ["g2", "g3", "g4", "g5"] {
+            let pres = single(mk(guid, 0, 0.38));
+            let (p, s, _) = decode_or_reuse(&saver.decoded_cache, &pres);
+            saver.cache_decoded_slide(&DecodedSlide {
+                key: SlideKey::from_presentation(&pres),
+                manual: false,
+                presentation: pres,
+                primary: p,
+                secondary: s,
+                cache_hit: false,
+            });
+        }
+        assert_eq!(lock_cache(&saver.decoded_cache).len(), DECODED_SLIDE_CACHE_CAPACITY);
+        assert!(saver.lookup_cached_slide(&revisit).is_none(), "LRU evicts beyond capacity");
     }
 
     #[test]

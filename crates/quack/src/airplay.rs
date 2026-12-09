@@ -2423,24 +2423,163 @@ fn for_each_lossy_line<R: std::io::BufRead>(mut reader: R, mut on_line: impl FnM
     }
 }
 
-/// UxPlay's and GStreamer's own lines: all of them in the RAM debug log, the errors in our log too.
+/// UxPlay's and GStreamer's own lines: all of them in the RAM debug log, the problems (redacted,
+/// rate-limited) in the journal as `airplay_uxplay_stderr` so HLS/RAOP/GStreamer failures are
+/// never silent.
 fn log_uxplay(line: &str) {
+    static LIMITER: Mutex<LogLineLimiter> = Mutex::new(LogLineLimiter::new(
+        SUBPROCESS_LOG_LINES_PER_WINDOW,
+        SUBPROCESS_LOG_WINDOW,
+    ));
     let line = line.trim();
     if line.is_empty() {
         return;
     }
     debug_log_line(line);
     if is_problem(line) {
-        log::warn!(target: "uxplay", "{line}");
+        warn_subprocess_line(&LIMITER, "airplay_uxplay_stderr", "uxplay", line);
     }
 }
 
-/// A line worth the journal: UxPlay's "*** ERROR" lines, GStreamer's ERROR and CRITICAL ones.
+/// A line worth the journal: UxPlay's `*** ERROR`/`*** WARNING` lines, GStreamer's ERROR, WARN
+/// and CRITICAL ones (`GST_DEBUG=2`), and failure words from the HLS/RAOP code paths.
 pub fn is_problem(line: &str) -> bool {
-    line.starts_with("*** ERROR")
-        || [" ERROR ", "CRITICAL", "not-negotiated"]
-            .iter()
-            .any(|w| line.contains(w))
+    if line.starts_with("*** ERROR") || line.starts_with("*** WARNING") {
+        return true;
+    }
+    if [" ERROR ", " WARN ", "CRITICAL", "not-negotiated"]
+        .iter()
+        .any(|w| line.contains(w))
+    {
+        return true;
+    }
+    let lower = line.to_ascii_lowercase();
+    ["error", "failed", "failure", "cannot ", "unable to"]
+        .iter()
+        .any(|w| lower.contains(w))
+}
+
+/// Journal budget for one subprocess's stderr: lines per window before suppression.
+pub(crate) const SUBPROCESS_LOG_LINES_PER_WINDOW: u32 = 20;
+/// Journal budget window for subprocess stderr lines.
+pub(crate) const SUBPROCESS_LOG_WINDOW: Duration = Duration::from_secs(60);
+/// Longest redacted subprocess line written to the journal.
+pub(crate) const SUBPROCESS_LOG_MAX_CHARS: usize = 240;
+
+/// Fixed-window journal budget for chatty subprocess stderr (UxPlay, the WPE canvas helper).
+#[derive(Debug)]
+pub(crate) struct LogLineLimiter {
+    max_per_window: u32,
+    window: Duration,
+    window_start: Option<Instant>,
+    logged: u32,
+    suppressed: u32,
+}
+
+impl LogLineLimiter {
+    pub(crate) const fn new(max_per_window: u32, window: Duration) -> Self {
+        Self {
+            max_per_window,
+            window,
+            window_start: None,
+            logged: 0,
+            suppressed: 0,
+        }
+    }
+
+    /// `Some(n)` when a line may be logged now, `n` being the lines suppressed since the last
+    /// admitted one; `None` while this window's budget is spent.
+    pub(crate) fn admit(&mut self, now: Instant) -> Option<u32> {
+        if self
+            .window_start
+            .is_none_or(|start| now.saturating_duration_since(start) >= self.window)
+        {
+            self.window_start = Some(now);
+            self.logged = 0;
+        }
+        if self.logged >= self.max_per_window {
+            self.suppressed = self.suppressed.saturating_add(1);
+            return None;
+        }
+        self.logged += 1;
+        Some(std::mem::take(&mut self.suppressed))
+    }
+}
+
+/// Masks IP addresses (with or without a port) and MAC addresses in a subprocess log line.
+fn mask_network_identifiers(line: &str) -> String {
+    fn is_candidate(c: char) -> bool {
+        c.is_ascii_hexdigit() || matches!(c, ':' | '.' | '[' | ']' | '%')
+    }
+    fn is_mac(s: &str) -> bool {
+        let parts: Vec<&str> = s.split(':').collect();
+        parts.len() == 6
+            && parts
+                .iter()
+                .all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_hexdigit()))
+    }
+    fn is_network_identifier(run: &str) -> bool {
+        let looks_like = |s: &str| {
+            s.parse::<std::net::IpAddr>().is_ok()
+                || s.parse::<std::net::SocketAddr>().is_ok()
+                || is_mac(s)
+                || s.trim_start_matches('[')
+                    .split(['%', ']'])
+                    .next()
+                    .is_some_and(|ip| ip.contains(':') && ip.parse::<std::net::Ipv6Addr>().is_ok())
+        };
+        let trimmed = run.trim_end_matches(['.', ':']);
+        !trimmed.is_empty()
+            && (looks_like(trimmed) || looks_like(trimmed.trim_start_matches(['.', ':'])))
+    }
+    let mut out = String::with_capacity(line.len());
+    let mut run = String::new();
+    let flush = |run: &mut String, out: &mut String| {
+        if is_network_identifier(run) {
+            out.push_str("[addr]");
+        } else {
+            out.push_str(run);
+        }
+        run.clear();
+    };
+    for c in line.chars() {
+        if is_candidate(c) {
+            run.push(c);
+        } else {
+            flush(&mut run, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut run, &mut out);
+    out
+}
+
+/// Zero-PII form of one subprocess log line: network identifiers masked, then URLs, paths,
+/// emails, and secrets dropped by the shared policy redactor, truncated for the journal.
+pub(crate) fn redact_subprocess_line(line: &str) -> String {
+    let masked = mask_network_identifiers(line.trim());
+    quack_agent::policy::redact_live_context_text(&masked, SUBPROCESS_LOG_MAX_CHARS)
+}
+
+/// Journals one redacted subprocess line as `event`, within `limiter`'s budget.
+pub(crate) fn warn_subprocess_line(
+    limiter: &Mutex<LogLineLimiter>,
+    event: &'static str,
+    source: &'static str,
+    line: &str,
+) {
+    let Some(suppressed) = lock(limiter).admit(Instant::now()) else {
+        return;
+    };
+    let safe = redact_subprocess_line(line);
+    if safe.is_empty() {
+        return;
+    }
+    if suppressed > 0 {
+        log::warn!(event = event, source = source, suppressed = suppressed; "{source}: {safe} ({suppressed} earlier lines suppressed)");
+    } else {
+        log::warn!(event = event, source = source; "{source}: {safe}");
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -3112,6 +3251,57 @@ mod tests {
             "*** ERROR: Failed to initialize GStreamer video renderer 1"
         ));
         assert!(!is_problem("Accepted IPv4 client on socket 22"));
+    }
+
+    #[test]
+    fn hls_and_gstreamer_warnings_reach_the_log() {
+        assert!(is_problem(
+            "0:00:09.1 77 0xffff WARN   hlsdemux gsthlsdemux.c:1120: Could not fetch the playlist"
+        ));
+        assert!(is_problem("*** WARNING: no video for 5 seconds"));
+        assert!(is_problem("hls: failed to open media playlist (HTTP 403)"));
+        assert!(!is_problem("Accepted IPv6 client on socket 23"));
+    }
+
+    #[test]
+    fn subprocess_lines_are_redacted_before_the_journal() {
+        // Built at runtime so the fixture itself never trips tools/check-private.sh.
+        let mac = ["aa", "bb", "cc", "dd", "ee", "ff"].join(":");
+        let safe = redact_subprocess_line(&format!(
+            "raop: connection from 192.0.2.17:52044 [fe80::1c2d:3e4f:5a6b:7c8d]:7000 \
+             device {mac} mapped ::ffff:192.0.2.18 url https://cdn.example/x.m3u8"
+        ));
+        for leaked in [
+            "192.0.2.17",
+            "fe80::1c2d",
+            mac.as_str(),
+            "192.0.2.18",
+            "cdn.example",
+        ] {
+            assert!(!safe.contains(leaked), "{leaked} leaked: {safe}");
+        }
+        assert!(safe.contains("[addr]"), "{safe}");
+        // GStreamer timestamps and element names are not network identifiers.
+        let gst = redact_subprocess_line("0:00:01.234567890 1 0x1 ERROR v4l2h264dec0 failed");
+        assert!(gst.contains("0:00:01.234567890"), "{gst}");
+        assert!(gst.contains("v4l2h264dec0"), "{gst}");
+        // `sanitize_text` appends one ellipsis after the cap.
+        assert!(
+            redact_subprocess_line(&"x".repeat(4096)).chars().count()
+                <= SUBPROCESS_LOG_MAX_CHARS + 1
+        );
+    }
+
+    #[test]
+    fn subprocess_log_limiter_caps_each_window_and_reports_suppressed_lines() {
+        let mut limiter = LogLineLimiter::new(2, Duration::from_secs(60));
+        let t0 = Instant::now();
+        assert_eq!(limiter.admit(t0), Some(0));
+        assert_eq!(limiter.admit(t0), Some(0));
+        assert_eq!(limiter.admit(t0), None);
+        assert_eq!(limiter.admit(t0 + Duration::from_secs(59)), None);
+        assert_eq!(limiter.admit(t0 + Duration::from_secs(60)), Some(2));
+        assert_eq!(limiter.admit(t0 + Duration::from_secs(61)), Some(0));
     }
 
     #[test]

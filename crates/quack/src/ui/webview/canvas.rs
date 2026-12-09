@@ -1191,14 +1191,18 @@ impl CanvasWebController {
             .arg(&self.config.roots.canvas_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            // WHY: a null stderr hid bwrap/WPE sandbox crashes (10/10 socket resets, 0 frames).
+            .stderr(Stdio::piped());
         if memory_limit_mb > 0 {
             cmd.arg("--memory-limit").arg(memory_limit_mb.to_string());
         }
 
-        let child = cmd
+        let mut child = cmd
             .spawn()
             .map_err(|e| format!("failed to spawn WPE canvas helper {}: {e}", binary.display()))?;
+        if let Some(stderr) = child.stderr.take() {
+            spawn_canvas_stderr_drain(stderr);
+        }
         self.child = Some(child);
 
         // Wait up to 3 s for the helper to bind its SEQPACKET socket.
@@ -1244,6 +1248,60 @@ impl CanvasWebController {
         }
         self.sock = Some(sock);
         Ok(())
+    }
+}
+
+/// Longest canvas helper stderr chunk read as one line (longer lines are split).
+const MAX_CANVAS_STDERR_LINE_BYTES: u64 = 1024;
+
+/// Reads non-empty `\n`-terminated lines of at most `MAX_CANVAS_STDERR_LINE_BYTES` until EOF.
+fn for_each_canvas_stderr_line<R: Read>(reader: R, mut on_line: impl FnMut(&str)) {
+    use std::io::BufRead;
+    let mut reader = std::io::BufReader::new(reader);
+    let mut buf = Vec::with_capacity(256);
+    loop {
+        buf.clear();
+        match reader
+            .by_ref()
+            .take(MAX_CANVAS_STDERR_LINE_BYTES)
+            .read_until(b'\n', &mut buf)
+        {
+            Ok(0) => break,
+            Ok(_) => {
+                let line = String::from_utf8_lossy(&buf);
+                let line = line.trim();
+                if !line.is_empty() {
+                    on_line(line);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+}
+
+/// Journals the canvas helper's stderr as `canvas_web_stderr` (redacted, rate-limited) so
+/// bwrap/WPE crashes are visible; the thread ends when the helper closes stderr.
+fn spawn_canvas_stderr_drain(stderr: std::process::ChildStderr) {
+    static LIMITER: std::sync::Mutex<crate::airplay::LogLineLimiter> =
+        std::sync::Mutex::new(crate::airplay::LogLineLimiter::new(
+            crate::airplay::SUBPROCESS_LOG_LINES_PER_WINDOW,
+            crate::airplay::SUBPROCESS_LOG_WINDOW,
+        ));
+    let spawned = std::thread::Builder::new()
+        .name("canvas-web-stderr".into())
+        .spawn(move || {
+            for_each_canvas_stderr_line(stderr, |line| {
+                crate::airplay::warn_subprocess_line(
+                    &LIMITER,
+                    "canvas_web_stderr",
+                    "quack-web --canvas",
+                    line,
+                );
+            });
+        });
+    if let Err(e) = spawned {
+        log::warn!(event = "canvas_web_stderr"; "canvas helper stderr drain unavailable: {e}");
     }
 }
 
@@ -1327,6 +1385,25 @@ fn import_linear_shm_frame(f: &proto::Frame, fd: &OwnedFd) -> Result<Image, Stri
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn canvas_stderr_lines_are_bounded_split_and_drained_to_eof() {
+        let long = "b".repeat(3000);
+        let input = format!(
+            "bwrap: setting up uid map: Permission denied\n\n{long}\ntail-without-newline"
+        );
+        let mut lines = Vec::new();
+        for_each_canvas_stderr_line(input.as_bytes(), |l| lines.push(l.to_string()));
+        assert_eq!(lines[0], "bwrap: setting up uid map: Permission denied");
+        assert!(
+            lines
+                .iter()
+                .all(|l| l.len() <= MAX_CANVAS_STDERR_LINE_BYTES as usize)
+        );
+        let long_bytes: usize = lines[1..lines.len() - 1].iter().map(String::len).sum();
+        assert_eq!(long_bytes, 3000, "long line split without loss: {lines:?}");
+        assert_eq!(lines.last().map(String::as_str), Some("tail-without-newline"));
+    }
 
     fn make_roots() -> (tempfile::TempDir, CanvasAssetRoots) {
         let dir = tempfile::tempdir().unwrap();

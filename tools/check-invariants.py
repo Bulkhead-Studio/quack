@@ -603,6 +603,14 @@ def check_systemd_hardening(root: pathlib.Path) -> list[str]:
                 errs.append(f"packaging/{name}: missing hardening directive `{req}`")
         if name == "quack.service" and "UMask=0077" not in lines:
             errs.append("packaging/quack.service: missing `UMask=0077`")
+        if name == "quack.service":
+            # WHY: the body spawns `quack-web --canvas`; WPE WebKit's bubblewrap sandbox needs namespaces.
+            for ln in lines:
+                if ln.startswith("RestrictNamespaces=") and ln.split("=", 1)[1].strip().lower() not in ("", "no", "false"):
+                    errs.append(
+                        "packaging/quack.service: `RestrictNamespaces=` kills the bubblewrap sandbox of "
+                        "`quack-web --canvas` (omit it, as in quack-web.service)"
+                    )
 
     web_unit = pkg / "quack-web.service"
     if web_unit.is_file():
@@ -610,6 +618,19 @@ def check_systemd_hardening(root: pathlib.Path) -> list[str]:
         for req in ("NoNewPrivileges=yes", "ProtectSystem=strict", "ProtectHome=yes", "PrivateTmp=yes"):
             if req not in lines:
                 errs.append(f"packaging/quack-web.service: missing hardening directive `{req}`")
+    return errs
+
+
+def check_airplay_firewall_ports(root: pathlib.Path) -> list[str]:
+    """UxPlay `-p 6010 -hls 2` uses TCP 6010-6012 (6012 = HLS video); the LAN rules must open all three."""
+    nft = root / "packaging" / "quack.nft"
+    if not nft.is_file():
+        return []
+    text = nft.read_text(encoding="utf-8", errors="replace")
+    errs: list[str] = []
+    for family, lan in (("ip", "$LAN_V4"), ("ip6", "$LAN_V6")):
+        if not re.search(rf"^\s*{family} saddr {re.escape(lan)} tcp dport 6010-6012 accept\b", text, re.M):
+            errs.append(f"packaging/quack.nft: missing `{family} saddr {lan} tcp dport 6010-6012 accept` (AirPlay HLS on TCP 6012)")
     return errs
 
 
@@ -1537,6 +1558,7 @@ CHECKS: list[tuple[str, Callable[[pathlib.Path], list[str]]]] = [
     ("no_banned_ui_patterns", check_no_banned_ui_patterns),
     ("no_refcell_borrow_in_scrutinee", check_no_refcell_borrow_in_scrutinee),
     ("systemd_hardening", check_systemd_hardening),
+    ("airplay_firewall_ports", check_airplay_firewall_ports),
     ("camera_run_dir_0755_root", check_camera_run_dir_0755_root),
     ("no_tailscale_funnel", check_no_tailscale_funnel),
     ("systemd_kill_who_main", check_systemd_kill_who_main),
@@ -1691,6 +1713,22 @@ def run_self_test() -> int:
             check_systemd_hardening,
             lambda r: _write_file(r / "packaging/quack.service", "[Service]\nNoNewPrivileges=yes\n"),
             "missing hardening directive",
+        ),
+        (
+            "systemd_quack_service_restrict_namespaces",
+            check_systemd_hardening,
+            lambda r: _write_file(r / "packaging/quack.service", "[Service]\nRestrictNamespaces=yes\n"),
+            "kills the bubblewrap sandbox",
+        ),
+        (
+            "airplay_firewall_ports_tcp_6012",
+            check_airplay_firewall_ports,
+            lambda r: _write_file(
+                r / "packaging/quack.nft",
+                'ip saddr $LAN_V4 tcp dport 6010-6011 accept comment "quack: AirPlay"\n'
+                'ip6 saddr $LAN_V6 tcp dport 6010-6012 accept comment "quack: AirPlay (IPv6)"\n',
+            ),
+            "missing `ip saddr $LAN_V4 tcp dport 6010-6012 accept`",
         ),
         (
             "camera_run_dir_0755_root",

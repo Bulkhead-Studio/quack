@@ -68,7 +68,9 @@ ProtectKernelLogs=yes
 ProtectControlGroups=yes
 LockPersonality=yes
 RestrictSUIDSGID=yes
-RestrictNamespaces=yes
+# WHY: no RestrictNamespaces= here (as in quack-web.service): the body spawns `quack-web --canvas`,
+# whose WPE WebKit 2.54 sandbox is bubblewrap and needs user/mount/pid/ipc/uts/net namespaces;
+# RestrictNamespaces=yes killed every Canvas helper (10/10 socket resets, 0 frames).
 SystemCallArchitectures=native
 
 [Install]

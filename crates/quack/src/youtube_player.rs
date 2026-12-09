@@ -3577,12 +3577,22 @@ fn drain_helper_stderr<R: Read>(stderr: R, mut emit: impl FnMut(&str)) -> usize 
     logged
 }
 
+/// Expected `quack-video-player` stderr on the reference hardware: FFmpeg's NVIDIA loader probes
+/// `libcuda.so.1`/`libnvcuvid.so.1` on every launch and the ARM64 ThinkSmart has no NVIDIA stack.
+pub(crate) fn is_expected_helper_stderr_noise(line: &str) -> bool {
+    line.contains("Cannot load libcuda.so") || line.contains("Cannot load libnvcuvid.so")
+}
+
 fn read_stderr(stderr: std::process::ChildStderr) {
     let _ = drain_helper_stderr(stderr, |cleaned| {
-        log::warn!(
-            event = "yt_player_stderr";
-            "quack-video-player: {cleaned}"
-        );
+        if is_expected_helper_stderr_noise(cleaned) {
+            log::debug!(event = "yt_player_stderr", expected = true; "quack-video-player: {cleaned}");
+        } else {
+            log::warn!(
+                event = "yt_player_stderr";
+                "quack-video-player: {cleaned}"
+            );
+        }
     });
 }
 
@@ -6134,6 +6144,21 @@ mod tests {
                 .all(|line| !line.contains("192.0.2.55") && !line.contains("secret")),
             "all emitted stderr lines must remain free of IPs and secrets"
         );
+    }
+
+    #[test]
+    fn libcuda_probe_noise_survives_scrubbing_and_is_classified_expected() {
+        for raw in ["[ffmpeg] Cannot load libcuda.so.1", "Cannot load libnvcuvid.so.1"] {
+            let cleaned = scrub_helper_stderr(raw);
+            assert!(is_expected_helper_stderr_noise(&cleaned), "{raw:?} -> {cleaned:?}");
+        }
+        for real in [
+            "[ffmpeg] tls: Error in the pull function.",
+            "Failed to open https://rr1---sn.googlevideo.com/videoplayback",
+            "libcuda probe failed with unexpected status",
+        ] {
+            assert!(!is_expected_helper_stderr_noise(&scrub_helper_stderr(real)), "{real}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

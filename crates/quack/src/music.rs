@@ -695,6 +695,62 @@ const DEFAULT_NATIVE_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const MIXBUS_TAIL_DRAIN_TIMEOUT: Duration = Duration::from_millis(2_500);
 const PCM_EOS_DRAIN_TIMEOUT: Duration = Duration::from_millis(2_500);
 const LIBMPV_SEEK_FENCE: Duration = Duration::from_millis(80);
+/// Poll slice for decoder PCM so cancel, `eos`/`error`, and stalls are seen while the helper is silent.
+const DECODER_PCM_POLL: Duration = Duration::from_millis(100);
+/// After `eos`/`error` (and `quit`), the helper must close its PCM pipe within this or be killed.
+const DECODER_QUIT_GRACE: Duration = Duration::from_secs(2);
+/// No PCM for this long while playing (not paused, MixBus not full): the helper is wedged
+/// (e.g. on a dead `:443` stream) and is killed + reaped instead of lingering for hours.
+const DEFAULT_DECODER_PCM_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// What the PCM loop should do with a subprocess decoder that has nothing to read right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DecoderVerdict {
+    Alive,
+    /// `eos`/`error` arrived but the PCM pipe stayed open past `DECODER_QUIT_GRACE`.
+    IgnoredQuit,
+    /// No PCM for this long while the loop wanted to read.
+    Stalled(Duration),
+}
+
+/// Liveness clock of one subprocess decoder (pure: driven by explicit `Instant`s).
+#[derive(Debug)]
+struct DecoderLiveness {
+    last_progress: Instant,
+    terminal_since: Option<Instant>,
+    stall_timeout: Duration,
+}
+
+impl DecoderLiveness {
+    fn new(now: Instant, stall_timeout: Duration) -> Self {
+        Self {
+            last_progress: now,
+            terminal_since: None,
+            stall_timeout,
+        }
+    }
+
+    /// PCM arrived, or the loop chose not to read (paused, MixBus lookahead full): not a stall.
+    fn progress(&mut self, now: Instant) {
+        self.last_progress = now;
+    }
+
+    fn verdict(&mut self, now: Instant, terminal_seen: bool) -> DecoderVerdict {
+        if terminal_seen {
+            let since = *self.terminal_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= DECODER_QUIT_GRACE {
+                return DecoderVerdict::IgnoredQuit;
+            }
+            return DecoderVerdict::Alive;
+        }
+        let idle = now.saturating_duration_since(self.last_progress);
+        if idle >= self.stall_timeout {
+            DecoderVerdict::Stalled(idle)
+        } else {
+            DecoderVerdict::Alive
+        }
+    }
+}
 const MAX_STDERR_LOG_LINES: usize = 20;
 const MAX_STDERR_LINE_BYTES: usize = 512;
 const MAX_STDOUT_LINE_BYTES: usize = 4_096;
@@ -958,7 +1014,13 @@ fn drain_scrubbed_stderr(stderr: ChildStderr) {
         if !line_buf.is_empty() {
             let raw = String::from_utf8_lossy(&line_buf);
             let cleaned = scrub_audio_worker_stderr(raw.trim());
-            if !cleaned.is_empty() {
+            if crate::youtube_player::is_expected_helper_stderr_noise(&cleaned) {
+                log::debug!(
+                    event = "native_audio_worker_stderr",
+                    expected = true;
+                    "native audio worker: {cleaned}"
+                );
+            } else if !cleaned.is_empty() {
                 log::warn!(
                     event = "native_audio_worker_stderr";
                     "native audio worker: {cleaned}"
@@ -1056,6 +1118,33 @@ impl Read for DecoderPcmReader {
     }
 }
 
+impl DecoderPcmReader {
+    /// Waits up to `timeout` for PCM: `Ok(true)` when a read will not block (data, EOF, or error).
+    fn wait_readable(&self, timeout: Duration) -> io::Result<bool> {
+        let fd = match self {
+            Self::Fd(f) => f.as_raw_fd(),
+            Self::Stdout(s) => s.as_raw_fd(),
+        };
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ms = libc::c_int::try_from(timeout.as_millis()).unwrap_or(libc::c_int::MAX);
+        // SAFETY: `pfd` is a valid, exclusively borrowed pollfd for the duration of the call.
+        let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            return if err.kind() == io::ErrorKind::Interrupted {
+                Ok(false)
+            } else {
+                Err(err)
+            };
+        }
+        Ok(rc > 0)
+    }
+}
+
 struct InteractiveLibmpvHandles {
     pcm_drain: Arc<PcmDrain>,
     terminal_event: Arc<Mutex<Option<WorkerTerminalEvent>>>,
@@ -1081,6 +1170,8 @@ struct WorkerPlayParams {
     /// Verified local pinned `.ogg` bytes decoded exclusively in-process via Symphonia
     /// (never passed as a filesystem path to any subprocess decoder).
     local_ogg_bytes: Option<Vec<u8>>,
+    /// No-PCM window after which a playing subprocess decoder is killed and reaped.
+    pcm_stall_timeout: Duration,
 }
 
 struct NativePlaybackSlot {
@@ -1134,6 +1225,7 @@ pub struct NativeAudioPlayer {
     player: Player,
     allow_loopback: bool,
     startup_timeout: Duration,
+    pcm_stall_timeout: Duration,
     bin_override: Option<PathBuf>,
     pinned_root: Option<PathBuf>,
     event_cb: Arc<Mutex<Option<LocalEventCallback>>>,
@@ -1153,6 +1245,7 @@ impl NativeAudioPlayer {
             player,
             allow_loopback,
             startup_timeout: DEFAULT_NATIVE_STARTUP_TIMEOUT,
+            pcm_stall_timeout: DEFAULT_DECODER_PCM_STALL_TIMEOUT,
             bin_override: None,
             pinned_root: None,
             event_cb: Arc::new(Mutex::new(None)),
@@ -1182,12 +1275,19 @@ impl NativeAudioPlayer {
             player,
             allow_loopback,
             startup_timeout,
+            pcm_stall_timeout: DEFAULT_DECODER_PCM_STALL_TIMEOUT,
             bin_override: None,
             pinned_root: None,
             event_cb: Arc::new(Mutex::new(None)),
             active: Mutex::new(None),
             before_startup_ack_hook: Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    fn with_pcm_stall_timeout(mut self, timeout: Duration) -> Self {
+        self.pcm_stall_timeout = timeout;
+        self
     }
 
     #[cfg(test)]
@@ -1362,6 +1462,7 @@ impl NativeAudioPlayer {
             allow_loopback: self.allow_loopback,
             bin_override: self.bin_override.clone(),
             local_ogg_bytes,
+            pcm_stall_timeout: self.pcm_stall_timeout,
         };
         let stop_t = Arc::clone(&stop);
         let cancel_t = Arc::clone(&cancel);
@@ -1796,6 +1897,12 @@ impl NativeAudioPlayer {
             }
         };
 
+        let terminal_handle = spawned
+            .interactive
+            .as_ref()
+            .map(|i| Arc::clone(&i.terminal_event));
+        let mut liveness = DecoderLiveness::new(Instant::now(), params.pcm_stall_timeout);
+        let mut stalled: Option<String> = None;
         while !cancel.load(Ordering::Acquire) {
             let fenced = is_fenced(&seek_fence_until);
             if !fenced {
@@ -1807,13 +1914,52 @@ impl NativeAudioPlayer {
                     .as_ref()
                     .is_some_and(|stream| stream.queued() >= Duration::from_millis(500));
                 if paused.load(Ordering::Acquire) || full {
+                    liveness.progress(Instant::now());
                     thread::sleep(Duration::from_millis(20));
                     continue;
                 }
             }
+            // INVARIANT: never block on PCM indefinitely: a helper that ignores `quit` or wedges on a
+            // dead stream must still reach `cleanup_spawned_decoder` (SIGKILL + wait).
+            match spawned.pcm.wait_readable(DECODER_PCM_POLL) {
+                Ok(true) => {}
+                Ok(false) => {
+                    let terminal_seen = terminal_handle
+                        .as_ref()
+                        .is_some_and(|t| t.lock().unwrap().is_some());
+                    match liveness.verdict(Instant::now(), terminal_seen) {
+                        DecoderVerdict::Alive => continue,
+                        DecoderVerdict::IgnoredQuit => {
+                            log::warn!(
+                                event = "native_audio_decoder_reaped",
+                                reason = "ignored_quit",
+                                epoch = params.local_playback_epoch;
+                                "native audio helper kept its PCM pipe open after eos/error; killing it"
+                            );
+                            break;
+                        }
+                        DecoderVerdict::Stalled(idle) => {
+                            log::warn!(
+                                event = "native_audio_decoder_reaped",
+                                reason = "pcm_stall",
+                                idle_ms = idle.as_millis() as u64,
+                                epoch = params.local_playback_epoch;
+                                "native audio helper produced no PCM while playing; killing it"
+                            );
+                            stalled = Some(format!(
+                                "audio worker stalled without pcm for {} s",
+                                idle.as_secs()
+                            ));
+                            break;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
             match spawned.pcm.read(&mut pcm) {
                 Ok(0) => break,
                 Ok(n) => {
+                    liveness.progress(Instant::now());
                     if let Some(ref drain) = pcm_drain {
                         drain.consumed(n);
                     }
@@ -1842,8 +1988,9 @@ impl NativeAudioPlayer {
             return;
         }
 
-        let outcome: Result<(), String> = match decoder {
-            NativeAudioDecoder::Libmpv => match terminal_event {
+        let outcome: Result<(), String> = match (decoder, stalled) {
+            (_, Some(reason)) => Err(reason),
+            (NativeAudioDecoder::Libmpv, None) => match terminal_event {
                 Some(WorkerTerminalEvent::Eos) => Ok(()),
                 Some(WorkerTerminalEvent::Error(reason)) => Err(reason),
                 None => Err(match exit_status {
@@ -1851,7 +1998,7 @@ impl NativeAudioPlayer {
                     None => "audio worker exited before eos".into(),
                 }),
             },
-            NativeAudioDecoder::GStreamer | NativeAudioDecoder::Ffmpeg => match exit_status {
+            (NativeAudioDecoder::GStreamer | NativeAudioDecoder::Ffmpeg, None) => match exit_status {
                 Some(st) if st.success() => Ok(()),
                 Some(st) => Err(format!("fallback audio decoder failed ({st})")),
                 None => Err("fallback audio decoder exited unexpectedly".into()),
@@ -1972,7 +2119,24 @@ impl NativeAudioPlayer {
             }
 
             let mut len = 0usize;
+            // Startup silence is bounded by `play_request`'s timeout (it sets `cancel`); a helper
+            // that reported `error` but keeps the pipe open is abandoned after `DECODER_QUIT_GRACE`.
+            let mut liveness = DecoderLiveness::new(Instant::now(), Duration::MAX);
             while len < 4 && !cancel.load(Ordering::Acquire) {
+                match spawned.pcm.wait_readable(DECODER_PCM_POLL) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let terminal_seen = spawned
+                            .interactive
+                            .as_ref()
+                            .is_some_and(|i| i.terminal_event.lock().unwrap().is_some());
+                        if liveness.verdict(Instant::now(), terminal_seen) == DecoderVerdict::Alive {
+                            continue;
+                        }
+                        break;
+                    }
+                    Err(_) => break,
+                }
                 match spawned.pcm.read(&mut pcm[len..]) {
                     Ok(0) => break,
                     Ok(n) => {
@@ -2643,6 +2807,138 @@ mod tests {
         assert!(cmds_text.contains("\nresume\n"));
         assert!(cmds_text.contains("\nseek 30.000\n"));
         assert!(cmds_text.contains("\nquit\n"));
+    }
+
+    #[test]
+    fn decoder_liveness_flags_ignored_quit_and_pcm_stalls_but_not_chosen_idle() {
+        let t0 = Instant::now();
+        let mut l = DecoderLiveness::new(t0, Duration::from_secs(30));
+        assert_eq!(l.verdict(t0 + Duration::from_secs(29), false), DecoderVerdict::Alive);
+        l.progress(t0 + Duration::from_secs(29)); // paused / MixBus full is not a stall
+        assert_eq!(l.verdict(t0 + Duration::from_secs(58), false), DecoderVerdict::Alive);
+        assert_eq!(
+            l.verdict(t0 + Duration::from_secs(59), false),
+            DecoderVerdict::Stalled(Duration::from_secs(30))
+        );
+        let mut q = DecoderLiveness::new(t0, Duration::MAX);
+        assert_eq!(q.verdict(t0 + Duration::from_secs(5), true), DecoderVerdict::Alive);
+        assert_eq!(
+            q.verdict(t0 + Duration::from_secs(5) + DECODER_QUIT_GRACE, true),
+            DecoderVerdict::IgnoredQuit
+        );
+    }
+
+    /// `quack-video-player --audio-only` that ignores `quit` and SIGTERM (the live wedge: a
+    /// helper kept alive in `CLOSE-WAIT` hours after EOF) must still be killed and reaped on the
+    /// EOF, stop, and PCM-stall paths.
+    #[test]
+    fn native_audio_reaps_helper_that_ignores_quit_and_sigterm() {
+        use std::os::unix::fs::PermissionsExt;
+
+        fn pid_alive(pid: libc::pid_t) -> bool {
+            // A zombie still answers signal 0: only a reaped child returns ESRCH.
+            unsafe { libc::kill(pid, 0) == 0 }
+        }
+        fn read_pid(path: &Path) -> libc::pid_t {
+            std::fs::read_to_string(path).unwrap().trim().parse().unwrap()
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let pcm_path = dir.path().join("pcm.raw");
+        std::fs::write(&pcm_path, 8_000i16.to_le_bytes().repeat(2_048)).unwrap(); // 4,096 bytes
+        let write_bin = |name: &str, pid_file: &Path, after_load: &str| -> PathBuf {
+            let bin = dir.path().join(name);
+            std::fs::write(
+                &bin,
+                format!(
+                    "#!/bin/sh\ntrap '' TERM\necho $$ > '{}'\nIFS= read -r _\ncat '{}' >&3\n{after_load}\nexec sleep 30\n",
+                    pid_file.display(),
+                    pcm_path.display(),
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            bin
+        };
+        let request = |epoch: u64| LocalPlayRequest {
+            url: "https://audio.example/wedge.m4a".into(),
+            user_agent: None,
+            start_pos_secs: 0,
+            loudness_gain_milli: 1000,
+            local_playback_epoch: epoch,
+            local_ogg_path: None,
+        };
+
+        // A: `eos`, then `quit` is ignored and the PCM pipe stays open -> Eof + reaped helper.
+        let pid_a = dir.path().join("a.pid");
+        let bin_a = write_bin(
+            "eos-ignores-quit.sh",
+            &pid_a,
+            "printf '@yt {\"event\":\"eos\",\"pcm_bytes\":4096}\\n'\nwhile IFS= read -r line; do [ \"$line\" = quit ] && break; done",
+        );
+        let player = Player::headless(48_000);
+        player.set_silent_tap(true, 48_000 * 2);
+        let native = NativeAudioPlayer::with_allow_loopback(player.clone(), true).with_bin_override(bin_a);
+        let (ev_tx, ev_rx) = mpsc::channel::<LocalPlaybackEvent>();
+        native.set_event_callback(Arc::new(move |ev| {
+            let _ = ev_tx.send(ev);
+        }));
+        native.play_request(&request(21)).expect("fake helper must start");
+        let pid = read_pid(&pid_a);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let got = loop {
+            let _ = player.render_frames(960, 1);
+            if let Ok(ev) = ev_rx.try_recv() {
+                break Some(ev);
+            }
+            if Instant::now() >= deadline {
+                break None;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert!(
+            matches!(got, Some(LocalPlaybackEvent::Eof { local_playback_epoch: 21 })),
+            "EOF must be delivered although the helper ignored quit, got {got:?}"
+        );
+        assert!(!pid_alive(pid), "helper {pid} must be killed and reaped after EOF");
+
+        // B: stop() with a helper ignoring quit + SIGTERM returns promptly and reaps it.
+        let pid_b = dir.path().join("b.pid");
+        let bin_b = write_bin("hold-ignores-term.sh", &pid_b, ":");
+        let native_b = Arc::new(
+            NativeAudioPlayer::with_allow_loopback(player.clone(), true).with_bin_override(bin_b),
+        );
+        native_b.play_request(&request(22)).expect("fake helper must start");
+        let pid = read_pid(&pid_b);
+        let (done_tx, done_rx) = mpsc::channel();
+        let stopper = Arc::clone(&native_b);
+        thread::spawn(move || {
+            stopper.stop();
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("stop() must not hang on a helper that ignores SIGTERM");
+        assert!(!pid_alive(pid), "helper {pid} must be killed and reaped on stop");
+
+        // C: a playing helper that stops producing PCM is killed, reaped, and reported.
+        let pid_c = dir.path().join("c.pid");
+        let bin_c = write_bin("silent-stall.sh", &pid_c, "while IFS= read -r _; do :; done");
+        let native_c = NativeAudioPlayer::with_allow_loopback(player.clone(), true)
+            .with_bin_override(bin_c)
+            .with_pcm_stall_timeout(Duration::from_millis(300));
+        let (ev_tx, ev_rx) = mpsc::channel::<LocalPlaybackEvent>();
+        native_c.set_event_callback(Arc::new(move |ev| {
+            let _ = ev_tx.send(ev);
+        }));
+        native_c.play_request(&request(23)).expect("fake helper must start");
+        let pid = read_pid(&pid_c);
+        match ev_rx.recv_timeout(Duration::from_secs(4)) {
+            Ok(LocalPlaybackEvent::Error { local_playback_epoch: 23, reason }) => {
+                assert!(reason.contains("stalled"), "{reason}");
+            }
+            other => panic!("expected stall Error for epoch 23, got {other:?}"),
+        }
+        assert!(!pid_alive(pid), "stalled helper {pid} must be killed and reaped");
     }
 
     #[test]

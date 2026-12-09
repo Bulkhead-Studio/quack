@@ -184,7 +184,9 @@ run_in_builder() {
     if [[ "${QUACK_CARGO_MOUNT_SECRETS:-0}" == "1" && -f "$HOME/.config/quack/secrets.env" ]]; then
         rt_args+=(-v "$HOME/.config/quack/secrets.env:/root/.config/quack/secrets.env:ro")
     fi
-    for _var in QUACK_0DB_QA QUACK_VOICE_LIVE_EVAL QUACK_VOICE_V2_MANIFEST QUACK_VOICE_V2_OUT QUACK_VOICE_V2_CONCURRENCY QUACK_VOICE_MODEL QUACK_VOICE_NAME QUACK_UI_QA_DIR QUACK_UI_QA_OUT QUACK_PORTRAIT_QA_DIR QUACK_VIDEO_PLAYER_BIN QUACK_MEDIA_UI_QA_DIR; do
+    # The container cannot resolve a worktree's `.git` file: stamp the host commit (crates/quack-agent/build.rs).
+    QUACK_GIT_SHA="${QUACK_GIT_SHA:-$(git -C "$REPO_ROOT" rev-parse --short=12 HEAD 2>/dev/null || true)}"
+    for _var in QUACK_GIT_SHA QUACK_0DB_QA QUACK_VOICE_LIVE_EVAL QUACK_VOICE_V2_MANIFEST QUACK_VOICE_V2_OUT QUACK_VOICE_V2_CONCURRENCY QUACK_VOICE_MODEL QUACK_VOICE_NAME QUACK_UI_QA_DIR QUACK_UI_QA_OUT QUACK_PORTRAIT_QA_DIR QUACK_VIDEO_PLAYER_BIN QUACK_MEDIA_UI_QA_DIR; do
         if [[ -n "${!_var:-}" ]]; then
             extra_env+=(-e "${_var}=${!_var}")
         fi
