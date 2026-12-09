@@ -40,15 +40,21 @@ public enum QuackSharedContainer {
     /// Resolves the configured Keychain Access Group (`<TeamID>.<prefix>.companion.shared`),
     /// returning `nil` when unconfigured or unexpanded (unsigned/host builds).
     public static func resolveKeychainAccessGroup(bundle: Bundle = .main) -> String? {
-        guard let raw = bundle.object(forInfoDictionaryKey: keychainAccessGroupInfoKey) as? String else {
+        parseKeychainAccessGroup(bundle.object(forInfoDictionaryKey: keychainAccessGroupInfoKey) as? String)
+    }
+
+    /// Validates a raw Info.plist `QuackKeychainAccessGroup` value (`<10-char-TeamID>.<suffix>`).
+    /// Signed Apple builds expand `$(DEVELOPMENT_TEAM).$(QUACK_KEYCHAIN_ACCESS_GROUP_SUFFIX)`
+    /// during `ProcessInfoPlistFile`; unsigned/Simulator builds leave `DEVELOPMENT_TEAM` empty
+    /// (producing `".<suffix>"`) and cleanly return `nil`.
+    public static func parseKeychainAccessGroup(_ raw: String?) -> String? {
+        guard let raw else {
             return nil
         }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !trimmed.contains("$(") else {
             return nil
         }
-        // Signed Apple builds expand $(AppIdentifierPrefix) to "<10-char-TeamID>.".
-        // Reject unprefixed values so unsigned Simulator builds fall back cleanly without IPC noise.
         guard let dotIndex = trimmed.firstIndex(of: ".") else {
             return nil
         }

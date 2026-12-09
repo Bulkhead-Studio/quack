@@ -524,23 +524,31 @@ impl TurnReplyLanguage {
         locale: &quack_agent::state::LocaleConfig,
         session_language: Option<&str>,
     ) -> Option<String> {
-        // Current-turn script evidence wins immediately; an ambiguous or out-of-household
-        // fragment keeps the session's last confirmed household language instead of the
-        // model's (often English) `lang` guess.
+        let arg_lang = args["lang"].as_str().and_then(|tag| {
+            let tag = tag.trim();
+            locale
+                .spoken_languages
+                .iter()
+                .find(|lang| lang.as_str() == tag)
+                .cloned()
+        });
+        let session_lang = session_language
+            .filter(|lang| locale.spoken_languages.iter().any(|known| known.as_str() == *lang))
+            .map(str::to_owned);
+        // Current-turn script evidence wins immediately. Otherwise, an explicit non-English
+        // `args["lang"]` overrides an English prior session tag (so switching English -> Hebrew
+        // before `InputTranscript` arrives keeps Hebrew), while a prior non-English household
+        // session tag still beats the model's default `"en"` guess.
         self.resolve(heard, locale)
             .map(str::to_owned)
             .or_else(|| {
-                session_language
-                    .filter(|lang| locale.spoken_languages.iter().any(|known| known.as_str() == *lang))
-                    .map(str::to_owned)
-            })
-            .or_else(|| {
-                let tag = args["lang"].as_str()?.trim();
-                locale
-                    .spoken_languages
-                    .iter()
-                    .find(|lang| lang.as_str() == tag)
-                    .cloned()
+                if session_lang.as_deref() == Some("en")
+                    && arg_lang.as_deref().is_some_and(|lang| lang != "en")
+                {
+                    arg_lang.clone()
+                } else {
+                    session_lang.or(arg_lang)
+                }
             })
     }
 
@@ -607,14 +615,15 @@ fn launch_applied(tool: &str, ok: bool, output: &Value) -> bool {
 }
 
 /// Action launches whose clean success is itself the answer: after a pre-tool lead-in, any
-/// post-tool chatter only repeats it. Data queries (`weather.get`, `web.search`, ...) and
-/// failures are excluded so their spoken post-tool answers stay audible.
+/// post-tool chatter only repeats it. Data queries (`weather.get`, `web.search`, ...),
+/// `sounds.create`, non-playing lookup misses (`ambiguous_miss`, `cache_miss`, `creating_different`,
+/// `needs_create`), superseded calls, and failures are excluded so clarifications, creation notices,
+/// and spoken post-tool answers stay audible.
 fn is_clean_action_launch(tool: &str, ok: bool, output: &Value) -> bool {
-    launch_tool_family(tool).is_some()
-        && ok
-        && output.get("ok") != Some(&Value::Bool(false))
+    tool != "sounds.create"
+        && output.get("status").and_then(Value::as_str) != Some("superseded")
         && output.get("error").is_none_or(Value::is_null)
-        && !crate::duplex::receipt_needs_confirmation(output)
+        && launch_applied(tool, ok, output)
 }
 
 /// Per-`provider_turn` guard against rapid-fire identical or looping media/device tool calls.
@@ -655,6 +664,12 @@ impl TurnToolLoopGuard {
         {
             self.launches.remove(family);
         }
+    }
+
+    /// Release an unapplied pending launch when cancelled or superseded so a same-turn retry is
+    /// not blocked behind `already_in_progress`.
+    fn cancel_pending_launch(&mut self, tool: &str, args: &Value) {
+        self.record_launch_outcome(tool, args, false);
     }
 
     /// Return an honest receipt for an already committed, pending, failed, or excess call.
@@ -761,6 +776,14 @@ impl PostToolStrayTurnFence {
             self.lift();
         }
         self.armed
+    }
+
+    /// Remaining duration before an active post-playback stray window expires, if started.
+    fn remaining(&self, now: Instant) -> Option<Duration> {
+        if !self.armed {
+            return None;
+        }
+        self.until.map(|until| until.saturating_duration_since(now))
     }
 }
 
@@ -1675,6 +1698,7 @@ impl QuackApplianceController {
                 OpeningGuardTimeout,
                 SilentAckCloseTimeout,
                 PendingSoundReleaseTimeout,
+                ScreenSyncReady,
                 UplinkFailed(String),
                 UplinkClosed,
                 Job(Result<JobEvent, tokio::sync::broadcast::error::RecvError>),
@@ -1975,6 +1999,7 @@ impl QuackApplianceController {
             let mut suppress_post_tool_chime_audio = false;
             let mut suppress_post_tool_noise_output = false;
             let mut post_tool_output_suppressed = false;
+            let mut saw_post_tool_caption = false;
             let mut turn_had_clean_action_launch = false;
             let mut turn_had_non_launch_tool = false;
             let mut turn_tool_outcomes: Vec<crate::duplex::ToolTurnOutcome> = Vec::new();
@@ -2086,9 +2111,11 @@ impl QuackApplianceController {
             };
 
             'live: loop {
-                // Flush any ScreenChanged context/Screen-Eye updates only once tools, TTS playback,
-                // Sound Pack gating, and post-tool stray fences have fully settled so a
-                // `role: "user"` update never provokes a duplicate post-tool provider turn.
+                // Flush deferred ScreenChanged context/Screen-Eye updates once tools, TTS playback,
+                // Sound Pack lead-in drain, and any post-tool stray fence settle so a `role: "user"`
+                // update never provokes a duplicate post-tool provider turn. Sound Packs flush right
+                // after their lead-in drains (while `sound_post_turn_fence` stays armed during sound
+                // playback); non-sound tool turns wake via `ScreenSyncReady` when the stray fence ends.
                 if pending_screen_sync
                     && in_flight_tools.is_empty()
                     && pending_tool_responses.is_empty()
@@ -2099,7 +2126,6 @@ impl QuackApplianceController {
                     && pending_sound.is_none()
                     && draining_sound.is_none()
                     && !turn_complete_pending
-                    && !sound_post_turn_fence
                     && !post_tool_stray_fence.is_active(Instant::now())
                 {
                     pending_screen_sync = false;
@@ -2295,6 +2321,10 @@ impl QuackApplianceController {
                     && opening_guard.buf.is_empty();
                 let has_pending_inbox = runtime.ctx.voice_inbox.pending_count() > 0;
                 let opening_flush_deadline = opening_guard.flush_deadline();
+                let stray_fence_sync_deadline = pending_screen_sync
+                    .then(|| post_tool_stray_fence.remaining(Instant::now()))
+                    .flatten()
+                    .map(|rem| tokio::time::Instant::now() + rem);
                 let action = if local_barge_in_bg.load(Ordering::Acquire) {
                     LoopAction::LocalBargeIn
                 } else if turn_complete_pending && in_flight_tools.is_empty() {
@@ -2340,6 +2370,11 @@ impl QuackApplianceController {
                                 tokio::time::sleep_until(deadline).await;
                             }
                         }, if pending_sound_release_deadline.is_some() => LoopAction::PendingSoundReleaseTimeout,
+                        _ = async {
+                            if let Some(deadline) = stray_fence_sync_deadline {
+                                tokio::time::sleep_until(deadline).await;
+                            }
+                        }, if stray_fence_sync_deadline.is_some() => LoopAction::ScreenSyncReady,
                         _ = async {
                             if let Some(rx) = audio_drain_rx.as_mut() {
                                 let _ = rx.await;
@@ -2652,7 +2687,6 @@ impl QuackApplianceController {
                                 && pending_sound.is_none()
                                 && draining_sound.is_none()
                                 && !turn_complete_pending
-                                && !sound_post_turn_fence
                                 && !post_tool_stray_fence.is_active(Instant::now())
                             {
                                 pending_screen_sync = false;
@@ -2763,6 +2797,10 @@ impl QuackApplianceController {
                                 for (superseded_id, superseded_tool) in
                                     take_superseded_media_tools(&mut in_flight_tools)
                                 {
+                                    tool_loop_guard.cancel_pending_launch(
+                                        &superseded_tool.canonical_tool,
+                                        &superseded_tool.canonical_args,
+                                    );
                                     superseded_tool.handle.abort();
                                     send_response!(
                                         &superseded_id,
@@ -2828,7 +2866,10 @@ impl QuackApplianceController {
                                     suppress_post_tool_action_audio = true;
                                 }
                             } else {
-                                // A launch lookup miss or failure still needs a spoken answer.
+                                // A launch lookup miss, creation notice, or failure still needs a
+                                // spoken answer and prevents later clean launches in the same turn
+                                // from silencing it.
+                                turn_had_non_launch_tool = true;
                                 suppress_post_tool_action_audio = false;
                             }
                         }
@@ -3136,6 +3177,7 @@ impl QuackApplianceController {
                             voice_event = Some(Ok(Some(VoiceEvent::TurnComplete)));
                         }
                     }
+                    LoopAction::ScreenSyncReady => {}
                     LoopAction::Voice(event) => voice_event = Some(event),
                 }
                 if let Some(event) = voice_event {
@@ -3470,6 +3512,9 @@ impl QuackApplianceController {
                                 continue;
                             }
                             provider_responded_in_turn = true;
+                            if tool_completed_in_turn {
+                                saw_post_tool_caption = true;
+                            }
                             if audio_drain_rx.is_some() || turn_complete_pending {
                                 next_input_complete = true;
                                 timer.mark_end_of_speech();
@@ -4058,6 +4103,10 @@ impl QuackApplianceController {
                                 pending_not_addressed_calls.retain(|call| call.call_id != *id);
                                 pending_tool_responses.retain(|(call_id, _, _)| call_id != id);
                                 if let Some(tool) = in_flight_tools.remove(id) {
+                                    tool_loop_guard.cancel_pending_launch(
+                                        &tool.canonical_tool,
+                                        &tool.canonical_args,
+                                    );
                                     tool.handle.abort();
                                 }
                             }
@@ -4132,6 +4181,7 @@ impl QuackApplianceController {
                             sound_post_turn_fence = false;
                             post_tool_stray_fence.lift();
                             suppress_post_tool_action_audio = false;
+                            saw_post_tool_caption = false;
                             turn_had_clean_action_launch = false;
                             turn_had_non_launch_tool = false;
                             let saw_input_before_interrupt = saw_user_input_transcript;
@@ -4406,6 +4456,13 @@ impl QuackApplianceController {
                                     }
                                 } else {
                                     provider_responded_in_turn = true;
+                                    if tool_completed_in_turn {
+                                        timer.trace.audio_chunks_post_tool =
+                                            timer.trace.audio_chunks_post_tool.saturating_add(1);
+                                    } else {
+                                        timer.trace.audio_chunks_pre_tool =
+                                            timer.trace.audio_chunks_pre_tool.saturating_add(1);
+                                    }
                                     push_voice_pcm_chunk(
                                         &player,
                                         &stream_bg,
@@ -4480,6 +4537,7 @@ impl QuackApplianceController {
                                 timer.trace.scrubbed_summary = Some(summary);
                             }
                             let delivered_audio = timer.trace.first_audio_ms.is_some();
+                            let turn_post_tool_audio = timer.trace.audio_chunks_post_tool > 0;
                             let turn_confirmable = !turn_self_echo_suppressed
                                 && !meta_asr_suppressed_turn
                                 && !turn_had_noise_misfire
@@ -4552,6 +4610,8 @@ impl QuackApplianceController {
                             suppress_post_tool_action_audio = false;
                             let turn_had_action_launch =
                                 std::mem::take(&mut turn_had_clean_action_launch);
+                            let turn_post_tool_caption =
+                                std::mem::take(&mut saw_post_tool_caption);
                             turn_had_non_launch_tool = false;
                             let turn_had_chime_ack =
                                 std::mem::take(&mut suppress_post_tool_chime_audio);
@@ -4566,7 +4626,7 @@ impl QuackApplianceController {
                             } else if should_arm_post_tool_stray_fence(
                                 turn_had_succeeded_domain_tool,
                                 false,
-                                delivered_audio || !answer.trim().is_empty(),
+                                turn_post_tool_audio || turn_post_tool_caption,
                                 turn_had_action_launch,
                             ) {
                                 post_tool_stray_fence.arm();
@@ -8328,6 +8388,9 @@ mod capture_tests {
         );
         let yt_lofi = json!({"query": "lofi"});
         assert!(guard.check_and_record("youtube.play", &yt_lofi).is_none());
+        // Cancelling an in-flight launch frees the pending slot so a retry runs cleanly.
+        guard.cancel_pending_launch("youtube.play", &yt_lofi);
+        assert!(guard.check_and_record("youtube.play", &yt_lofi).is_none());
         guard.record_launch_outcome(
             "youtube.play",
             &yt_lofi,
@@ -8341,10 +8404,41 @@ mod capture_tests {
 
     #[test]
     fn post_tool_stray_fence_and_clean_action_launch_rules_block_duplicates_not_data() {
-        // Action launches trigger pre+post suppression; data queries & failures never do.
+        // Action launches trigger pre+post suppression; data queries, misses, sounds.create,
+        // superseded calls, and failures never do so disambiguation & creation notices stay audible.
         assert!(is_clean_action_launch("canvas.show", true, &json!({"ok": true})));
-        assert!(is_clean_action_launch("sounds.create", true, &json!({"ok": true})));
         assert!(is_clean_action_launch("youtube.play", true, &json!({"ok": true})));
+        assert!(is_clean_action_launch(
+            "sounds.play",
+            true,
+            &json!({"status": "playing", "presentation": {"playing": true}})
+        ));
+        assert!(!is_clean_action_launch("sounds.create", true, &json!({"ok": true})));
+        assert!(!is_clean_action_launch(
+            "sounds.play",
+            true,
+            &json!({"status": "ambiguous_miss", "candidates": ["dump truck", "fire truck"]})
+        ));
+        assert!(!is_clean_action_launch(
+            "sounds.play",
+            true,
+            &json!({"status": "cache_miss", "create_job": {"id": "j1"}})
+        ));
+        assert!(!is_clean_action_launch(
+            "sounds.different",
+            true,
+            &json!({"status": "creating_different"})
+        ));
+        assert!(!is_clean_action_launch(
+            "sounds.different",
+            true,
+            &json!({"status": "needs_create"})
+        ));
+        assert!(!is_clean_action_launch(
+            "canvas.show",
+            true,
+            &json!({"status": "superseded"})
+        ));
         assert!(!is_clean_action_launch("weather.get", true, &json!({"ok": true})));
         assert!(!is_clean_action_launch("canvas.show", false, &json!({"ok": false})));
         assert!(!is_clean_action_launch(
@@ -8363,16 +8457,56 @@ mod capture_tests {
         let mut fence = PostToolStrayTurnFence::default();
         let t0 = Instant::now();
         assert!(!fence.is_active(t0));
+        assert_eq!(fence.remaining(t0), None);
         fence.arm();
         assert!(fence.is_active(t0));
+        assert_eq!(fence.remaining(t0), None);
         fence.start_window(t0);
+        assert_eq!(
+            fence.remaining(t0 + Duration::from_millis(500)),
+            Some(POST_TOOL_STRAY_TURN_WINDOW - Duration::from_millis(500))
+        );
         assert!(fence.is_active(t0 + Duration::from_millis(862)));
+        assert_eq!(
+            fence.remaining(t0 + POST_TOOL_STRAY_TURN_WINDOW + Duration::from_millis(1)),
+            Some(Duration::ZERO)
+        );
         assert!(!fence.is_active(t0 + POST_TOOL_STRAY_TURN_WINDOW + Duration::from_millis(1)));
 
         fence.arm();
         fence.start_window(t0);
         fence.lift();
         assert!(!fence.is_active(t0));
+        assert_eq!(fence.remaining(t0), None);
+    }
+
+    #[test]
+    fn turn_reply_language_switches_english_to_hebrew_before_input_transcript() {
+        let locale = quack_agent::state::LocaleConfig {
+            ui_language: "en".into(),
+            spoken_languages: vec!["en".into(), "he".into(), "ru".into()],
+            follow_spoken_language: true,
+        };
+        let mut lang = TurnReplyLanguage::default();
+        // Prior session was English, but model explicitly sets Hebrew before ASR lands.
+        assert_eq!(
+            lang.tool_language(&json!({"lang": "he"}), "", &locale, Some("en")).as_deref(),
+            Some("he")
+        );
+        // Prior session was Hebrew; model defaults `lang` to "en" before ASR lands -> keep Hebrew.
+        let mut lang_he = TurnReplyLanguage::default();
+        assert_eq!(
+            lang_he.tool_language(&json!({"lang": "en"}), "", &locale, Some("he")).as_deref(),
+            Some("he")
+        );
+        // Current-turn Hebrew script always wins over everything.
+        let mut lang_script = TurnReplyLanguage::default();
+        assert_eq!(
+            lang_script
+                .tool_language(&json!({"lang": "en"}), "מה השעה", &locale, Some("en"))
+                .as_deref(),
+            Some("he")
+        );
     }
 
     #[test]

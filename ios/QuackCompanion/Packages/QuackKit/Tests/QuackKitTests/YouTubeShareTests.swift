@@ -484,4 +484,44 @@ struct YouTubeShareTests {
         #expect(attempts.count == 1)
         #expect(shareStore.lastUsedDisplayID == nil)
     }
+
+    @Test("YouTubeShareURLParser handles Unicode length-changing prefixes without hanging or crashing")
+    func parsesURLAfterUnicodeLengthChangingPrefixes() throws {
+        // U+1E9E (ẞ -> ß shrinks UTF-8 bytes) previously caused an infinite loop on MainActor.
+        let german = try #require(
+            YouTubeShareURLParser.parse(text: "STRAẞE https://youtu.be/dQw4w9WgXcQ")
+        )
+        #expect(german.videoID == "dQw4w9WgXcQ")
+
+        // U+0130 (İ -> i\u{0307} grows UTF-8 bytes) previously truncated or trapped OOB.
+        let turkish = try #require(
+            YouTubeShareURLParser.parse(text: "İstanbul https://youtu.be/dQw4w9WgXcQ")
+        )
+        #expect(turkish.videoID == "dQw4w9WgXcQ")
+
+        let repeatedTurkish = try #require(
+            YouTubeShareURLParser.parse(text: String(repeating: "İ", count: 31) + " https://youtu.be/dQw4w9WgXcQ")
+        )
+        #expect(repeatedTurkish.videoID == "dQw4w9WgXcQ")
+
+        let uppercaseScheme = try #require(
+            YouTubeShareURLParser.parse(text: "Watch HTTPS://YOUTU.BE/dQw4w9WgXcQ now")
+        )
+        #expect(uppercaseScheme.videoID == "dQw4w9WgXcQ")
+    }
+
+    @Test("QuackSharedContainer parses signed TeamID keychain access groups and rejects unsigned placeholders")
+    func parsesKeychainAccessGroupValidation() {
+        #expect(
+            QuackSharedContainer.parseKeychainAccessGroup("AB12CD34EF.org.projectquack.companion.shared")
+                == "AB12CD34EF.org.projectquack.companion.shared"
+        )
+        #expect(QuackSharedContainer.parseKeychainAccessGroup(".org.projectquack.companion.shared") == nil)
+        #expect(QuackSharedContainer.parseKeychainAccessGroup("org.projectquack.companion.shared") == nil)
+        #expect(
+            QuackSharedContainer.parseKeychainAccessGroup("$(DEVELOPMENT_TEAM).org.projectquack.companion.shared")
+                == nil
+        )
+        #expect(QuackSharedContainer.parseKeychainAccessGroup(nil) == nil)
+    }
 }

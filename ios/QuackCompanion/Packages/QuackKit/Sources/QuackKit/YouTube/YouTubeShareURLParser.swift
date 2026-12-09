@@ -158,12 +158,21 @@ public enum YouTubeShareURLParser {
             return direct
         }
 
-        // Scan for embedded http:// or https:// URLs.
-        let lower = bounded.lowercased()
-        var searchStart = lower.startIndex
-        while searchStart < lower.endIndex {
-            let httpsRange = lower.range(of: "https://", range: searchStart..<lower.endIndex)
-            let httpRange = lower.range(of: "http://", range: searchStart..<lower.endIndex)
+        // Scan for embedded http:// or https:// URLs directly on `bounded` with
+        // `.caseInsensitive` so Unicode case-folding byte-length changes (e.g. `ẞ` -> `ß`,
+        // `İ` -> `i\u{0307}`) can never misalign String.Index offsets or loop infinitely.
+        var searchStart = bounded.startIndex
+        while searchStart < bounded.endIndex {
+            let httpsRange = bounded.range(
+                of: "https://",
+                options: [.caseInsensitive],
+                range: searchStart..<bounded.endIndex
+            )
+            let httpRange = bounded.range(
+                of: "http://",
+                options: [.caseInsensitive],
+                range: searchStart..<bounded.endIndex
+            )
             let nextRange: Range<String.Index>?
             switch (httpsRange, httpRange) {
             case let (a?, b?):
@@ -199,7 +208,7 @@ public enum YouTubeShareURLParser {
                 }
             }
 
-            searchStart = rawEnd
+            searchStart = max(rawEnd, matchRange.upperBound)
         }
 
         // Fallback: bare schemeless YouTube host token (e.g. `youtu.be/dQw4w9WgXcQ`) when no other scheme is present.

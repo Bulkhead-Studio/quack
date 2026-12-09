@@ -62,7 +62,7 @@
 	<key>QuackAppGroupIdentifier</key>
 	<string>$(QUACK_APP_GROUP_ID)</string>
 	<key>QuackKeychainAccessGroup</key>
-	<string>$(AppIdentifierPrefix)$(QUACK_KEYCHAIN_ACCESS_GROUP_SUFFIX)</string>
+	<string>$(DEVELOPMENT_TEAM).$(QUACK_KEYCHAIN_ACCESS_GROUP_SUFFIX)</string>
 	<key>UIAppFonts</key>
 	<array>
 		<string>DMSans-Regular-subset.ttf</string>

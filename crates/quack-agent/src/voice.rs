@@ -668,6 +668,11 @@ struct PendingToolResponseBatch {
     responses: Vec<Value>,
 }
 
+/// Grace window after sending `toolResponse` during which a lagging pre-tool sub-turn
+/// `turnComplete` is still absorbed. Once elapsed, a silent post-tool `turnComplete`
+/// (0 audio chunks, e.g. `"stay silent"` receipts) is delivered instead of hanging for 25 s.
+const TOOL_CALL_SUBTURN_COMPLETE_GRACE: Duration = Duration::from_millis(300);
+
 pub struct TungsteniteGeminiLiveSession {
     sink: Mutex<futures_util::stream::SplitSink<RawWs, Message>>,
     source: Mutex<futures_util::stream::SplitStream<RawWs>>,
@@ -676,9 +681,11 @@ pub struct TungsteniteGeminiLiveSession {
     suppress_tool_call_turn_complete: bool,
     pending_tool_turn_complete: AtomicBool,
     /// Set once a `toolResponse` frame went out after the latest `toolCall`. Only provider audio
-    /// after that point proves the model skipped its sub-turn `turnComplete`; lagging pre-tool
-    /// `outputTranscription` never does.
+    /// after that point (or expiry of `TOOL_CALL_SUBTURN_COMPLETE_GRACE` for silent post-tool
+    /// completions) releases `pending_tool_turn_complete`; lagging pre-tool `outputTranscription`
+    /// never does.
     tool_response_sent_since_call: AtomicBool,
+    tool_response_sent_at: std::sync::Mutex<Option<std::time::Instant>>,
     pending_meta_asr_output: AtomicBool,
     connected: AtomicBool,
     uplink: std::sync::Mutex<PcmUplinkBatcher>,
@@ -1035,6 +1042,7 @@ impl TungsteniteGeminiLiveSession {
             suppress_tool_call_turn_complete: gemini_live_emits_tool_call_turn_complete(&cfg.model),
             pending_tool_turn_complete: AtomicBool::new(false),
             tool_response_sent_since_call: AtomicBool::new(false),
+            tool_response_sent_at: std::sync::Mutex::new(None),
             pending_meta_asr_output: AtomicBool::new(false),
             connected: AtomicBool::new(true),
             uplink: std::sync::Mutex::new(PcmUplinkBatcher::new(opts.uplink_batch_ms)),
@@ -1459,6 +1467,7 @@ impl VoiceSession for TungsteniteGeminiLiveSession {
                 }
             }))
             .await?;
+            *self.tool_response_sent_at.lock().unwrap() = Some(std::time::Instant::now());
             self.tool_response_sent_since_call.store(true, Ordering::Release);
         }
         Ok(())
@@ -1472,6 +1481,7 @@ impl VoiceSession for TungsteniteGeminiLiveSession {
                 }
             }))
             .await?;
+            *self.tool_response_sent_at.lock().unwrap() = Some(std::time::Instant::now());
             self.tool_response_sent_since_call.store(true, Ordering::Release);
         }
         Ok(())
@@ -1508,6 +1518,7 @@ impl VoiceSession for TungsteniteGeminiLiveSession {
                     VoiceEvent::ToolCall { .. } if self.suppress_tool_call_turn_complete => {
                         self.pending_tool_turn_complete.store(true, Ordering::Release);
                         self.tool_response_sent_since_call.store(false, Ordering::Release);
+                        *self.tool_response_sent_at.lock().unwrap() = None;
                     }
                     // WHY: transcription lags audio, so a pre-tool lead-in's `outputTranscription`
                     // (or its tail audio) can land after `toolCall`. Clearing on it leaked the
@@ -1520,18 +1531,34 @@ impl VoiceSession for TungsteniteGeminiLiveSession {
                     }
                     VoiceEvent::ToolCallCancelled(_) => {
                         self.pending_tool_turn_complete.store(false, Ordering::Release);
+                        self.tool_response_sent_since_call.store(false, Ordering::Release);
+                        *self.tool_response_sent_at.lock().unwrap() = None;
                     }
                     VoiceEvent::Interrupted => {
                         self.pending_tool_turn_complete.store(false, Ordering::Release);
+                        self.tool_response_sent_since_call.store(false, Ordering::Release);
+                        *self.tool_response_sent_at.lock().unwrap() = None;
                         self.pending_tool_batches.lock().unwrap().clear();
                     }
                     VoiceEvent::TurnComplete
                         if self.pending_tool_turn_complete.swap(false, Ordering::AcqRel) =>
                     {
-                        // Gemini 3.x Live emits a sub-turn `turnComplete` right after `toolCall`
-                        // before generating its post-`toolResponse` spoken reply; absorb it so
-                        // callers only observe the true end of the assistant's turn.
-                        continue;
+                        // Gemini 3.x/4.x Live emits a sub-turn `turnComplete` right after `toolCall`
+                        // before generating its post-`toolResponse` reply; absorb it while no
+                        // `toolResponse` went out yet or inside the brief post-send race window so
+                        // callers only observe the true end of the turn. After that window, a
+                        // silent post-tool `turnComplete` (e.g. `"stay silent"` receipt with 0 PCM)
+                        // must be delivered rather than swallowed into a 25 s timeout.
+                        let post_response_expired =
+                            self.tool_response_sent_since_call.load(Ordering::Acquire)
+                                && self
+                                    .tool_response_sent_at
+                                    .lock()
+                                    .unwrap()
+                                    .is_some_and(|sent| sent.elapsed() >= TOOL_CALL_SUBTURN_COMPLETE_GRACE);
+                        if !post_response_expired {
+                            continue;
+                        }
                     }
                     _ => {}
                 }
@@ -3478,6 +3505,17 @@ mod tests {
             let _ = ws.next().await; // toolResponse c3
             ws.send(Message::Text(POST_TOOL_AUDIO.into())).await.unwrap();
             ws.send(Message::Text(TURN_COMPLETE.into())).await.unwrap();
+
+            // c4: a provider that skips the sub-turn frame AND obeys "stay silent" (0 audio chunks)
+            // must deliver its final turnComplete once the brief post-response grace elapses.
+            ws.send(Message::Text(
+                r#"{"toolCall":{"functionCalls":[{"id":"c4","name":"canvas_show","args":{}}]}}"#.into(),
+            ))
+            .await
+            .unwrap();
+            let _ = ws.next().await; // toolResponse c4
+            tokio::time::sleep(TOOL_CALL_SUBTURN_COMPLETE_GRACE + Duration::from_millis(50)).await;
+            ws.send(Message::Text(TURN_COMPLETE.into())).await.unwrap();
             let _ = ws.close(None).await;
         });
 
@@ -3552,6 +3590,19 @@ mod tests {
         assert!(
             audio_before_turn_complete(&turn3),
             "post-tool audio must release the final TurnComplete: {turn3:?}"
+        );
+
+        assert!(matches!(
+            s.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::ToolCall { ref call_id, .. }) if call_id == "c4"
+        ));
+        s.send_tool_response("c4", "canvas_show", json!({"ok": true, "status": "already_applied"}))
+            .await
+            .unwrap();
+        let turn4 = s.next_event(Duration::from_secs(2)).await.unwrap();
+        assert!(
+            matches!(turn4, Some(VoiceEvent::TurnComplete)),
+            "silent post-tool TurnComplete after grace must be delivered, not swallowed: {turn4:?}"
         );
         let _ = s.close().await;
         server.await.unwrap();
