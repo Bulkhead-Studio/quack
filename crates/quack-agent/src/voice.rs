@@ -354,9 +354,50 @@ fn control_close_for(open: u8) -> Option<u8> {
     }
 }
 
+/// Matches an inline SSML/audio markup tag emitted by Gemini Live (for example
+/// `<audio src="audio://dump-truck"/>`, `</audio>`, `<break time="300ms"/>`) at byte 0 of `rest`.
+fn match_audio_markup_tag(rest: &str) -> Option<usize> {
+    let bytes = rest.as_bytes();
+    if bytes.first().copied() != Some(b'<') {
+        return None;
+    }
+    let mut end_idx = None;
+    for (i, &b) in bytes.iter().enumerate().skip(1).take(160) {
+        if !b.is_ascii() || b == b'\n' || b == b'\r' || b == b'<' {
+            return None;
+        }
+        if b == b'>' {
+            end_idx = Some(i);
+            break;
+        }
+    }
+    let end = end_idx?;
+    let inner = rest[1..end].trim();
+    let inner = inner.strip_prefix('/').unwrap_or(inner).trim_start();
+    let tag_end = inner
+        .find(|c: char| c.is_ascii_whitespace() || c == '/')
+        .unwrap_or(inner.len());
+    let tag = &inner[..tag_end];
+    if tag.eq_ignore_ascii_case("audio")
+        || tag.eq_ignore_ascii_case("sound")
+        || tag.eq_ignore_ascii_case("sfx")
+        || tag.eq_ignore_ascii_case("break")
+        || tag.eq_ignore_ascii_case("speak")
+        || tag.eq_ignore_ascii_case("prosody")
+        || tag.eq_ignore_ascii_case("emphasis")
+    {
+        Some(end + 1)
+    } else {
+        None
+    }
+}
+
 /// Matches one Gemini Live control marker at byte index 0 of `rest` (`<...>`, `{...}`, `[...]`,
 /// `(...)`) without ever byte-slicing across UTF-8 char boundaries. Returns its ASCII byte length.
 fn match_output_control_token(rest: &str) -> Option<usize> {
+    if let Some(len) = match_audio_markup_tag(rest) {
+        return Some(len);
+    }
     let bytes = rest.as_bytes();
     let close = control_close_for(*bytes.first()?)?;
     let mut end_idx = None;

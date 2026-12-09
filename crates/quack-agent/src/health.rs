@@ -362,7 +362,8 @@ fn phrase_char_len(words: &[String]) -> usize {
 /// natural idioms and playful onomatopoeia (`"Quack! Quack!"`, `"Bye bye!"`, `"No, no!"`,
 /// `"Tick tock, tick tock!"`).
 pub fn detect_duplicate_tts_phrase(output: &str) -> bool {
-    let trimmed = output.trim();
+    let sanitized = crate::voice::sanitize_transcript_text(output);
+    let trimmed = sanitized.trim();
     if trimmed.is_empty() {
         return false;
     }
@@ -2083,12 +2084,18 @@ mod tests {
             "Tick tock, tick tock!",
             "The light in the kitchen is on. The fan in the kitchen is off.",
             "הנה ברווז!",
+            "Here's a dump truck!  <audio src=\"audio://dump-truck\"/>",
+            "Here's a rainstorm! <sound src=\"audio://rainstorm\"/>",
         ] {
             assert!(
                 !detect_duplicate_tts_phrase(good),
                 "natural phrase must not trigger duplicate TTS: {good:?}"
             );
         }
+        assert_eq!(
+            crate::voice::sanitize_transcript_text("Here's a dump truck!  <audio src=\"audio://dump-truck\"/>"),
+            "Here's a dump truck!"
+        );
     }
 
     #[test]
