@@ -18,8 +18,8 @@ use serde_json::{Value, json};
 
 use crate::asr_filter::{AsrFilterOutcome, classify_input_transcript};
 use crate::trace::{
-    BargeInSource, DiagnosticsCounters, TranscriptClass, TurnTrace, WakeFeedbackKind,
-    WakeTelemetryEvent,
+    BargeInSource, DiagnosticsCounters, ToolTraceEntry, TranscriptClass, TurnTrace,
+    WakeFeedbackKind, WakeTelemetryEvent,
 };
 
 /// Schema version emitted on [`HealthScorecard`] JSON payloads.
@@ -53,6 +53,43 @@ pub const TOOL_ERROR_RATE_HARD: f64 = 0.5;
 pub const TTFA_P95_WARN_MS: u64 = 2_500;
 
 const MAX_SAMPLE_TURN_IDS: usize = 20;
+
+/// Local-VAD barge-ins landing this soon after TTS onset are counted as likely self-barge-ins
+/// (AEC3 not yet converged on the reply's own audio).
+pub const SELF_BARGE_IN_WINDOW_MS: u64 = 2_000;
+
+/// Warn once this many sub-2 s local-VAD barge-ins accumulate in one window.
+pub const SUB2S_LOCAL_VAD_BARGE_IN_WARN: u64 = 3;
+
+/// Same-turn launch family for a canonical voice tool: at most one sound, canvas, or media launch
+/// may run per provider turn. Shared by the live voice loop guard and health scorecards.
+pub fn launch_tool_family(canonical_tool: &str) -> Option<&'static str> {
+    match canonical_tool {
+        "sounds.play" | "sounds.replay" | "sounds.different" => Some("sounds.play"),
+        "sounds.create" => Some("sounds.create"),
+        "canvas.show" => Some("canvas.show"),
+        "canvas.close" => Some("canvas.close"),
+        "youtube.play" => Some("youtube.play"),
+        "music.play" => Some("music.play"),
+        _ => None,
+    }
+}
+
+/// Per-input-language (`he` / `en` / `ru` / `out_of_household` / ...) double-response rollup.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct LanguageHealthRollup {
+    pub turns: u64,
+    #[serde(default)]
+    pub ttfa_p50_ms: Option<u64>,
+    #[serde(default)]
+    pub pre_post_duplicate_audio_turns: u64,
+    #[serde(default)]
+    pub audible_empty_said_reply_count: u64,
+    #[serde(default)]
+    pub duplicate_same_turn_tool_count: u64,
+    #[serde(default)]
+    pub sub2s_local_vad_barge_in_count: u64,
+}
 
 /// Per-tool call and failure counters inside [`HealthScorecard`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -96,6 +133,16 @@ pub struct HealthShaRollup {
     pub premature_turn_complete_count: u64,
     pub barge_in_count: u64,
     pub local_barge_in_retract_count: u64,
+    #[serde(default)]
+    pub pre_post_duplicate_audio_turns: u64,
+    #[serde(default)]
+    pub audible_empty_said_reply_count: u64,
+    #[serde(default)]
+    pub duplicate_same_turn_tool_count: u64,
+    #[serde(default)]
+    pub sub2s_local_vad_barge_in_count: u64,
+    #[serde(default)]
+    pub by_input_language: BTreeMap<String, LanguageHealthRollup>,
     pub ttfa_p50_ms: Option<u64>,
     pub ttfa_p95_ms: Option<u64>,
     pub tool_error_rates: BTreeMap<String, ToolHealthRate>,
@@ -130,6 +177,16 @@ pub struct HealthScorecard {
     pub premature_turn_complete_count: u64,
     pub barge_in_count: u64,
     pub local_barge_in_retract_count: u64,
+    #[serde(default)]
+    pub pre_post_duplicate_audio_turns: u64,
+    #[serde(default)]
+    pub audible_empty_said_reply_count: u64,
+    #[serde(default)]
+    pub duplicate_same_turn_tool_count: u64,
+    #[serde(default)]
+    pub sub2s_local_vad_barge_in_count: u64,
+    #[serde(default)]
+    pub by_input_language: BTreeMap<String, LanguageHealthRollup>,
     pub ttfa_p50_ms: Option<u64>,
     pub ttfa_p95_ms: Option<u64>,
     pub tool_error_rates: BTreeMap<String, ToolHealthRate>,
@@ -910,6 +967,97 @@ fn is_empty_said_reply(trace: &TurnTrace) -> bool {
     empty_input
 }
 
+/// Like [`is_empty_said_reply`] but only when assistant PCM actually played (fenced/suppressed
+/// chunks never count, see `TurnTrace::suppressed_audio_chunks`).
+fn is_audible_empty_said_reply(trace: &TurnTrace) -> bool {
+    is_empty_said_reply(trace)
+        && (trace.first_audio_ms.is_some()
+            || trace.audio_chunks_pre_tool > 0
+            || trace.audio_chunks_post_tool > 0)
+}
+
+/// Launch family of a trace tool entry that actually applied its effect (a sounds `*-miss` /
+/// `needs-create` result is a lookup step, not a launch).
+fn applied_launch_family(tool: &ToolTraceEntry) -> Option<&'static str> {
+    let family = launch_tool_family(&tool.tool)?;
+    if !tool.ok {
+        return None;
+    }
+    if family == "sounds.play"
+        && !tool
+            .status
+            .as_deref()
+            .is_some_and(|s| s.starts_with("play") || s.starts_with("replay"))
+    {
+        return None;
+    }
+    Some(family)
+}
+
+/// Audible pre-tool lead-in AND audible post-tool speech around launch-only tool turns: the
+/// spoken confirmation was said twice in one provider turn.
+fn is_pre_post_duplicate_audio(trace: &TurnTrace) -> bool {
+    trace.audio_chunks_pre_tool > 0
+        && trace.audio_chunks_post_tool > 0
+        && !trace.tools.is_empty()
+        && trace.tools.iter().all(|t| launch_tool_family(&t.tool).is_some())
+        && trace.tools.iter().any(|t| applied_launch_family(t).is_some())
+}
+
+/// Extra applied executions of the same launch family inside one turn (e.g. 2x `sounds.play`).
+fn duplicate_launch_executions(trace: &TurnTrace) -> u64 {
+    let mut per_family: BTreeMap<&'static str, u64> = BTreeMap::new();
+    for family in trace.tools.iter().filter_map(applied_launch_family) {
+        *per_family.entry(family).or_default() += 1;
+    }
+    per_family.values().map(|n| n.saturating_sub(1)).sum()
+}
+
+fn is_sub2s_local_vad_barge_in(trace: &TurnTrace) -> bool {
+    trace.barge_in_source == BargeInSource::LocalVad
+        && matches!(
+            (trace.first_audio_ms, trace.barge_in_ms),
+            (Some(audio), Some(barge)) if barge.saturating_sub(audio) < SELF_BARGE_IN_WINDOW_MS
+        )
+}
+
+fn input_language_bucket(trace: &TurnTrace) -> &'static str {
+    match trace.input_transcript_class {
+        Some(TranscriptClass::He) => "he",
+        Some(TranscriptClass::En) => "en",
+        Some(TranscriptClass::Ru) => "ru",
+        Some(TranscriptClass::OutOfHousehold) => "out_of_household",
+        Some(TranscriptClass::Mixed) => "mixed",
+        Some(TranscriptClass::Empty) => "empty",
+        None => "unknown",
+    }
+}
+
+/// A wake opens a session once: its first `live` turn (or a legacy `wake` turn). Follow-up and
+/// barge-in turns inherit `wake_mode = "wake"` but are not new wakes.
+fn is_wake_opening_trace(trace: &TurnTrace) -> bool {
+    match trace.trigger.as_deref() {
+        Some("wake") => true,
+        Some("live") | None => trace.wake_mode.as_deref() == Some("wake"),
+        _ => false,
+    }
+}
+
+/// Unique wake sessions: opening traces deduplicated by `session_id` (unscoped traces count once each).
+fn count_wake_sessions(traces: &[&TurnTrace]) -> u64 {
+    let mut sessions = BTreeSet::new();
+    let mut unscoped = 0u64;
+    for trace in traces.iter().filter(|t| is_wake_opening_trace(t)) {
+        match trace.session_id {
+            Some(id) => {
+                sessions.insert(id);
+            }
+            None => unscoped += 1,
+        }
+    }
+    sessions.len() as u64 + unscoped
+}
+
 fn is_non_productive_feedback(feedback: Option<WakeFeedbackKind>) -> bool {
     matches!(
         feedback,
@@ -957,12 +1105,7 @@ fn compute_rollup(
         .iter()
         .filter(|e| e.kind == "wake_detected")
         .count() as u64;
-    let wake_turns = traces
-        .iter()
-        .filter(|t| {
-            t.trigger.as_deref() == Some("wake") || t.wake_mode.as_deref() == Some("wake")
-        })
-        .count() as u64;
+    let wake_turns = count_wake_sessions(traces);
     let total_wakes = wake_detected_events.max(wake_turns);
 
     let wake_event_non_prod = wake_events
@@ -977,8 +1120,7 @@ fn compute_rollup(
         .filter(|t| {
             is_non_productive_feedback(t.wake_feedback)
                 || t.error_kind.as_deref() == Some("false_wake")
-                || ((t.trigger.as_deref() == Some("wake")
-                    || t.wake_mode.as_deref() == Some("wake"))
+                || (is_wake_opening_trace(t)
                     && t.wake_feedback != Some(WakeFeedbackKind::Confirmed)
                     && matches!(t.status.as_str(), "idle_timeout" | "not_addressed"))
         })
@@ -1017,6 +1159,12 @@ fn compute_rollup(
     let mut premature_turn_complete_count: u64 = 0;
     let mut barge_in_count: u64 = 0;
     let mut local_barge_in_retract_count: u64 = 0;
+    let mut pre_post_duplicate_audio_turns: u64 = 0;
+    let mut audible_empty_said_reply_count: u64 = 0;
+    let mut duplicate_same_turn_tool_count: u64 = 0;
+    let mut sub2s_local_vad_barge_in_count: u64 = 0;
+    let mut by_language: BTreeMap<&'static str, (LanguageHealthRollup, Vec<u64>)> =
+        BTreeMap::new();
 
     let mut wedged_turns = Vec::new();
     let mut wedged_no_tx_turns = Vec::new();
@@ -1030,6 +1178,9 @@ fn compute_rollup(
     let mut mic_during_sound_turns = Vec::new();
     let mut premature_tc_turns = Vec::new();
     let mut local_retract_turns = Vec::new();
+    let mut pre_post_dup_turns = Vec::new();
+    let mut duplicate_tool_turns = Vec::new();
+    let mut sub2s_barge_turns = Vec::new();
 
     let mut ttfa_samples: Vec<u64> = Vec::new();
     let mut tool_stats: BTreeMap<String, (u64, u64, Vec<u64>)> = BTreeMap::new();
@@ -1104,6 +1255,29 @@ fn compute_rollup(
             push_sample_turn_id(&mut local_retract_turns, trace.turn_id);
         }
 
+        let (lang, lang_ttfa) = by_language.entry(input_language_bucket(trace)).or_default();
+        lang.turns += 1;
+        if is_pre_post_duplicate_audio(trace) {
+            pre_post_duplicate_audio_turns += 1;
+            lang.pre_post_duplicate_audio_turns += 1;
+            push_sample_turn_id(&mut pre_post_dup_turns, trace.turn_id);
+        }
+        if is_audible_empty_said_reply(trace) {
+            audible_empty_said_reply_count += 1;
+            lang.audible_empty_said_reply_count += 1;
+        }
+        let duplicate_launches = duplicate_launch_executions(trace);
+        if duplicate_launches > 0 {
+            duplicate_same_turn_tool_count += duplicate_launches;
+            lang.duplicate_same_turn_tool_count += duplicate_launches;
+            push_sample_turn_id(&mut duplicate_tool_turns, trace.turn_id);
+        }
+        if is_sub2s_local_vad_barge_in(trace) {
+            sub2s_local_vad_barge_in_count += 1;
+            lang.sub2s_local_vad_barge_in_count += 1;
+            push_sample_turn_id(&mut sub2s_barge_turns, trace.turn_id);
+        }
+
         if trace.status != "cancelled"
             && let Some(first_audio) = trace.first_audio_ms
         {
@@ -1112,6 +1286,7 @@ fn compute_rollup(
                 _ => first_audio,
             };
             ttfa_samples.push(ttfa);
+            lang_ttfa.push(ttfa);
         }
 
         for tool in &trace.tools {
@@ -1129,6 +1304,14 @@ fn compute_rollup(
     ttfa_samples.sort_unstable();
     let ttfa_p50_ms = percentile_u64(&ttfa_samples, 0.50);
     let ttfa_p95_ms = percentile_u64(&ttfa_samples, 0.95);
+    let by_input_language: BTreeMap<String, LanguageHealthRollup> = by_language
+        .into_iter()
+        .map(|(bucket, (mut rollup, mut samples))| {
+            samples.sort_unstable();
+            rollup.ttfa_p50_ms = percentile_u64(&samples, 0.50);
+            (bucket.to_string(), rollup)
+        })
+        .collect();
 
     let mut tool_error_rates = BTreeMap::new();
     let mut hard_violations = Vec::new();
@@ -1393,6 +1576,42 @@ fn compute_rollup(
         });
     }
 
+    if pre_post_duplicate_audio_turns > 0 {
+        hard_violations.push(HealthViolation {
+            code: "pre_post_duplicate_audio".to_string(),
+            severity: "hard".to_string(),
+            count: pre_post_duplicate_audio_turns,
+            message: format!(
+                "{pre_post_duplicate_audio_turns} launch turn(s) spoke both a pre-tool lead-in and audible post-tool chatter"
+            ),
+            sample_turn_ids: pre_post_dup_turns,
+        });
+    }
+
+    if duplicate_same_turn_tool_count > 0 {
+        hard_violations.push(HealthViolation {
+            code: "duplicate_same_turn_tool".to_string(),
+            severity: "hard".to_string(),
+            count: duplicate_same_turn_tool_count,
+            message: format!(
+                "{duplicate_same_turn_tool_count} duplicate sound/canvas/media launch(es) executed inside one turn"
+            ),
+            sample_turn_ids: duplicate_tool_turns,
+        });
+    }
+
+    if sub2s_local_vad_barge_in_count >= SUB2S_LOCAL_VAD_BARGE_IN_WARN {
+        warnings.push(HealthViolation {
+            code: "sub2s_local_vad_barge_in_high".to_string(),
+            severity: "warn".to_string(),
+            count: sub2s_local_vad_barge_in_count,
+            message: format!(
+                "{sub2s_local_vad_barge_in_count} local VAD barge-in(s) fired < {SELF_BARGE_IN_WINDOW_MS} ms after TTS onset (likely self-barge-in)"
+            ),
+            sample_turn_ids: sub2s_barge_turns,
+        });
+    }
+
     if non_productive_wakes >= 4 && faph_proxy > 2.0 {
         warnings.push(HealthViolation {
             code: "faph_proxy_high".to_string(),
@@ -1447,6 +1666,11 @@ fn compute_rollup(
         premature_turn_complete_count,
         barge_in_count,
         local_barge_in_retract_count,
+        pre_post_duplicate_audio_turns,
+        audible_empty_said_reply_count,
+        duplicate_same_turn_tool_count,
+        sub2s_local_vad_barge_in_count,
+        by_input_language,
         ttfa_p50_ms,
         ttfa_p95_ms,
         tool_error_rates,
@@ -1544,6 +1768,11 @@ pub fn evaluate_health_window(
         premature_turn_complete_count: overall.premature_turn_complete_count,
         barge_in_count: overall.barge_in_count,
         local_barge_in_retract_count: overall.local_barge_in_retract_count,
+        pre_post_duplicate_audio_turns: overall.pre_post_duplicate_audio_turns,
+        audible_empty_said_reply_count: overall.audible_empty_said_reply_count,
+        duplicate_same_turn_tool_count: overall.duplicate_same_turn_tool_count,
+        sub2s_local_vad_barge_in_count: overall.sub2s_local_vad_barge_in_count,
+        by_input_language: overall.by_input_language,
         ttfa_p50_ms: overall.ttfa_p50_ms,
         ttfa_p95_ms: overall.ttfa_p95_ms,
         tool_error_rates: overall.tool_error_rates,
@@ -1659,6 +1888,16 @@ fn invariant_spec_for_code(code: &str) -> Value {
         "mic_open_during_sound" => json!({
             "metric": "mic_open_during_sound_count",
             "assertion": "mic_open_during_sound_count == 0",
+            "max_allowed": 0,
+        }),
+        "pre_post_duplicate_audio" => json!({
+            "metric": "pre_post_duplicate_audio_turns",
+            "assertion": "pre_post_duplicate_audio_turns == 0",
+            "max_allowed": 0,
+        }),
+        "duplicate_same_turn_tool" => json!({
+            "metric": "duplicate_same_turn_tool_count",
+            "assertion": "duplicate_same_turn_tool_count == 0",
             "max_allowed": 0,
         }),
         _ => json!({
@@ -2130,5 +2369,199 @@ mod tests {
                     .is_some_and(|s| s.contains("quackctl health"))
             );
         }
+    }
+
+    fn launch_entry(tool: &str, status: &str, ok: bool) -> ToolTraceEntry {
+        ToolTraceEntry {
+            tool: tool.into(),
+            principal: "family_voice".into(),
+            action_summary: None,
+            status: Some(status.into()),
+            started_ms: 400,
+            duration_ms: 12,
+            ok,
+        }
+    }
+
+    fn classed_turn(id: u64, input: TranscriptClass) -> ActiveTurnTimer {
+        let mut timer = ActiveTurnTimer::start(id, id);
+        timer.trace.git_sha = Some("e1a9e74".into());
+        timer.trace.saw_input_transcript = input != TranscriptClass::Empty;
+        timer.trace.input_transcript_class = Some(input);
+        timer.trace.output_transcript_class = Some(TranscriptClass::He);
+        timer
+    }
+
+    #[test]
+    fn morning_double_response_patterns_trip_scorecard_metrics_per_language() {
+        let mut traces = Vec::new();
+
+        // HE `canvas.show`: pre-tool lead-in AND audible post-tool chatter in one turn.
+        let mut he_pre_post = classed_turn(1, TranscriptClass::He);
+        he_pre_post.trace.end_of_speech_ms = Some(300);
+        he_pre_post.trace.first_audio_ms = Some(600);
+        he_pre_post.trace.audio_chunks_pre_tool = 3;
+        he_pre_post.trace.audio_chunks_post_tool = 4;
+        he_pre_post.trace.tools.push(launch_entry("canvas.show", "shown", true));
+        traces.push(he_pre_post.finish("ok"));
+
+        // EN `sounds.play` ambiguous miss then a played candidate, spoken before and after.
+        let mut en_pre_post = classed_turn(2, TranscriptClass::En);
+        en_pre_post.trace.first_audio_ms = Some(500);
+        en_pre_post.trace.audio_chunks_pre_tool = 2;
+        en_pre_post.trace.audio_chunks_post_tool = 5;
+        en_pre_post.trace.tools.push(launch_entry("sounds.play", "ambiguous-miss", true));
+        en_pre_post.trace.tools.push(launch_entry("sounds.play", "playing", true));
+        traces.push(en_pre_post.finish("ok"));
+
+        // RU: two applied `sounds.play` launches 800 ms apart inside one turn.
+        let mut ru_double = classed_turn(3, TranscriptClass::Ru);
+        ru_double.trace.audio_chunks_post_tool = 2;
+        ru_double.trace.tools.push(launch_entry("sounds.play", "playing", true));
+        ru_double.trace.tools.push(launch_entry("sounds.play", "playing", true));
+        traces.push(ru_double.finish("ok"));
+
+        // Audible unprompted `empty -> he` second turn 441 ms after TurnComplete.
+        let mut stray = classed_turn(4, TranscriptClass::Empty);
+        stray.trace.first_audio_ms = Some(441);
+        stray.trace.audio_chunks_pre_tool = 3;
+        traces.push(stray.finish("ok"));
+
+        // The same stray turn after the fix: fenced chunks are counted apart and never audible.
+        let mut fenced = classed_turn(5, TranscriptClass::Empty);
+        fenced.trace.output_transcript_class = None;
+        fenced.trace.suppressed_audio_chunks = 6;
+        fenced.trace.duplicate_leadin_suppressed = true;
+        traces.push(fenced.finish("ok"));
+
+        // Out-of-household local VAD self-barge-ins at fa+474..575 ms, plus a genuine 3 s barge-in.
+        for (id, barge_ms) in [(6u64, 1_474u64), (7, 1_520), (8, 1_575)] {
+            let mut self_barge = classed_turn(id, TranscriptClass::OutOfHousehold);
+            self_barge.trace.first_audio_ms = Some(1_000);
+            self_barge.trace.barge_in_ms = Some(barge_ms);
+            self_barge.trace.barge_in_source = BargeInSource::LocalVad;
+            traces.push(self_barge.finish("interrupted"));
+        }
+        let mut genuine_barge = classed_turn(9, TranscriptClass::En);
+        genuine_barge.trace.first_audio_ms = Some(1_000);
+        genuine_barge.trace.barge_in_ms = Some(4_000);
+        genuine_barge.trace.barge_in_source = BargeInSource::LocalVad;
+        traces.push(genuine_barge.finish("interrupted"));
+
+        // Negative controls: a data query may speak before and after its tool; a failed launch
+        // retried once is not a duplicate launch.
+        let mut weather = classed_turn(10, TranscriptClass::En);
+        weather.trace.audio_chunks_pre_tool = 2;
+        weather.trace.audio_chunks_post_tool = 3;
+        weather.trace.tools.push(launch_entry("weather.get", "ok", true));
+        traces.push(weather.finish("ok"));
+        let mut retry = classed_turn(11, TranscriptClass::He);
+        retry.trace.tools.push(launch_entry("canvas.show", "error", false));
+        retry.trace.tools.push(launch_entry("canvas.show", "shown", true));
+        traces.push(retry.finish("ok"));
+
+        let scorecard = evaluate_health_window(&traces, &[], None, 24.0);
+        assert_eq!(scorecard.pre_post_duplicate_audio_turns, 2);
+        assert_eq!(scorecard.duplicate_same_turn_tool_count, 1);
+        assert_eq!(scorecard.audible_empty_said_reply_count, 1);
+        assert_eq!(scorecard.empty_said_reply_count, 1, "fenced stray turn must not count");
+        assert_eq!(scorecard.sub2s_local_vad_barge_in_count, 3);
+
+        let he = &scorecard.by_input_language["he"];
+        assert_eq!((he.turns, he.pre_post_duplicate_audio_turns), (2, 1));
+        assert_eq!(he.ttfa_p50_ms, Some(300));
+        assert_eq!(scorecard.by_input_language["en"].pre_post_duplicate_audio_turns, 1);
+        assert_eq!(scorecard.by_input_language["ru"].duplicate_same_turn_tool_count, 1);
+        assert_eq!(scorecard.by_input_language["empty"].audible_empty_said_reply_count, 1);
+        assert_eq!(scorecard.by_input_language["empty"].turns, 2);
+        assert_eq!(
+            scorecard.by_input_language["out_of_household"].sub2s_local_vad_barge_in_count,
+            3
+        );
+
+        let hard: HashSet<&str> = scorecard.hard_violations.iter().map(|v| v.code.as_str()).collect();
+        for code in ["pre_post_duplicate_audio", "duplicate_same_turn_tool", "empty_said_reply"] {
+            assert!(hard.contains(code), "missing {code}: {hard:?}");
+        }
+        assert!(
+            scorecard
+                .warnings
+                .iter()
+                .any(|w| w.code == "sub2s_local_vad_barge_in_high" && w.count == 3)
+        );
+        let fixtures = tempdir().unwrap();
+        let metrics: BTreeMap<String, String> =
+            export_failure_fixtures(&scorecard, &traces, fixtures.path())
+                .unwrap()
+                .into_iter()
+                .map(|path| {
+                    let parsed: Value =
+                        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+                    (
+                        parsed["anomaly_code"].as_str().unwrap().to_string(),
+                        parsed["expected_invariant"]["metric"].as_str().unwrap().to_string(),
+                    )
+                })
+                .collect();
+        assert_eq!(metrics["pre_post_duplicate_audio"], "pre_post_duplicate_audio_turns");
+        assert_eq!(metrics["duplicate_same_turn_tool"], "duplicate_same_turn_tool_count");
+
+        // Older scorecards and traces without the new fields keep deserializing.
+        let mut legacy_card = serde_json::to_value(&scorecard).unwrap();
+        let card = legacy_card.as_object_mut().unwrap();
+        for key in [
+            "pre_post_duplicate_audio_turns",
+            "audible_empty_said_reply_count",
+            "duplicate_same_turn_tool_count",
+            "sub2s_local_vad_barge_in_count",
+            "by_input_language",
+        ] {
+            assert!(card.remove(key).is_some(), "{key}");
+        }
+        let parsed: HealthScorecard = serde_json::from_value(legacy_card).unwrap();
+        assert_eq!(parsed.pre_post_duplicate_audio_turns, 0);
+        assert!(parsed.by_input_language.is_empty());
+        let mut legacy_trace = serde_json::to_value(&traces[4]).unwrap();
+        assert!(legacy_trace.as_object_mut().unwrap().remove("suppressed_audio_chunks").is_some());
+        let parsed: TurnTrace = serde_json::from_value(legacy_trace).unwrap();
+        assert_eq!(parsed.suppressed_audio_chunks, 0);
+    }
+
+    #[test]
+    fn total_wakes_counts_unique_wake_sessions_not_followup_turns() {
+        let session_turn = |id: u64, session: u64, trigger: &str, mode: &str, status: &str| {
+            let mut timer = ActiveTurnTimer::start(id, id);
+            timer.trace.session_id = Some(session);
+            timer.trace.trigger = Some(trigger.into());
+            timer.trace.wake_mode = Some(mode.into());
+            if status == "ok" {
+                timer.trace.wake_feedback = Some(WakeFeedbackKind::Confirmed);
+            }
+            timer.finish(status)
+        };
+        let mut traces = vec![
+            session_turn(1, 7, "live", "wake", "ok"),
+            session_turn(2, 7, "followup", "wake", "ok"),
+            session_turn(3, 7, "barge_in", "wake", "ok"),
+            session_turn(4, 7, "followup", "wake", "ok"),
+            // The session's trailing quiet follow-up window is not a non-productive wake.
+            session_turn(5, 7, "followup", "wake", "idle_timeout"),
+            session_turn(6, 9, "live", "wake", "ok"),
+            session_turn(7, 9, "followup", "wake", "ok"),
+            session_turn(8, 11, "live", "stream", "ok"),
+        ];
+        let scorecard = evaluate_health_window(&traces, &[], None, 24.0);
+        assert_eq!(scorecard.total_wakes, 2, "follow-up turns must not inflate wakes");
+        assert_eq!(scorecard.non_productive_wakes, 0);
+
+        // A wake that never produced a confirmed turn stays non-productive; legacy `wake`
+        // triggers without a session id still count once each.
+        traces.push(session_turn(9, 13, "live", "wake", "idle_timeout"));
+        let mut legacy = ActiveTurnTimer::start(10, 10);
+        legacy.trace.trigger = Some("wake".into());
+        traces.push(legacy.finish("ok"));
+        let scorecard = evaluate_health_window(&traces, &[], None, 24.0);
+        assert_eq!(scorecard.total_wakes, 4);
+        assert_eq!(scorecard.non_productive_wakes, 1);
     }
 }

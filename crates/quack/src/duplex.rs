@@ -374,7 +374,9 @@ impl Default for FollowupPolicy {
             media_base: Duration::from_secs(9),
             media_extend: Duration::from_millis(3_500),
             media_max: Duration::from_secs(14),
-            speaking_barge_in_grace: Duration::from_millis(220),
+            // WHY: 5/12 live self-barge-ins fired at fa+474..575 ms, before AEC3 converged on TTS
+            // onset; 650 ms clears that band while a deliberate "stop" still lands sub-second.
+            speaking_barge_in_grace: Duration::from_millis(650),
             media_barge_in_grace: Duration::from_millis(450),
             // After 420 ms of FIFO/reverb mute, buffer the onset of a quick "again"
             // (often 450–650 ms after playback). Sustained neural VAD confirms 260 ms
@@ -1293,22 +1295,27 @@ mod tests {
             DuplexVadAction::None
         );
 
-        // 2. Speaking with AEC enabled: blocked during 220 ms grace, fires after 220 ms.
+        // 2. Speaking with AEC enabled: blocked through the 650 ms grace (incl. the live
+        //    fa+474..575 ms self-barge-in band), fires at 650 ms.
+        assert_eq!(ctrl.policy().speaking_barge_in_grace, Duration::from_millis(650));
         assert!(ctrl.on_speaking(t0, true));
         let speak_epoch = ctrl.epoch();
-        assert!(!ctrl.can_local_barge_in(t0 + Duration::from_millis(219), true));
+        for self_echo_ms in [474, 575, 649] {
+            assert!(!ctrl.can_local_barge_in(t0 + Duration::from_millis(self_echo_ms), true));
+            assert_eq!(
+                ctrl.on_vad_frame(
+                    t0 + Duration::from_millis(self_echo_ms),
+                    vad_speech(true, false),
+                    true
+                ),
+                DuplexVadAction::None,
+                "self-barge-in at fa+{self_echo_ms} ms must stay inside the grace window"
+            );
+        }
+        assert!(ctrl.can_local_barge_in(t0 + Duration::from_millis(650), true));
         assert_eq!(
             ctrl.on_vad_frame(
-                t0 + Duration::from_millis(219),
-                vad_speech(true, false),
-                true
-            ),
-            DuplexVadAction::None
-        );
-        assert!(ctrl.can_local_barge_in(t0 + Duration::from_millis(220), true));
-        assert_eq!(
-            ctrl.on_vad_frame(
-                t0 + Duration::from_millis(230),
+                t0 + Duration::from_millis(660),
                 vad_speech(true, false),
                 true
             ),
@@ -1804,7 +1811,7 @@ mod tests {
 
         // 1. LocalBargeInSpeaking arms BARGE_IN_NO_SPEECH_TIMEOUT (6.0 s).
         assert!(ctrl.on_speaking(t0, true));
-        let t_barge = t0 + Duration::from_millis(500);
+        let t_barge = t0 + Duration::from_millis(700);
         assert!(matches!(
             ctrl.on_vad_frame(t_barge, vad_speech(true, false), true),
             DuplexVadAction::LocalBargeInSpeaking { .. }

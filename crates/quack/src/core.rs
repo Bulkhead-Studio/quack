@@ -6280,10 +6280,10 @@ mod tests {
         let voice = Arc::new(crate::quack_qa::ScriptedVoice::default());
         quack.inject_qa_voice(voice);
         core.handle(CoreEvent::Ui(UiEvent::Talk));
-        // Simulate Speaking that started 500 ms ago (past the 350 ms TTS onset grace window).
+        // Simulate Speaking that started 1 s ago (past the 650 ms TTS onset grace window).
         assert!(core
             .duplex
-            .on_speaking(Instant::now() - Duration::from_millis(500), true));
+            .on_speaking(Instant::now() - Duration::from_millis(1_000), true));
         core.set_phase(Phase::Speaking);
         assert_eq!(mic.mode(), MicMode::Stream);
 
@@ -7004,7 +7004,7 @@ mod tests {
         let before_barge = voice.pcm_bytes().len();
         assert!(core
             .duplex
-            .on_speaking(Instant::now() - Duration::from_millis(500), true));
+            .on_speaking(Instant::now() - Duration::from_millis(1_000), true));
         core.set_phase(Phase::Speaking);
         for (i, chunk) in speech_frames.iter().take(24).enumerate() {
             core.handle(CoreEvent::MicFrame {
@@ -7922,7 +7922,7 @@ mod tests {
         //    Phase::Listening WITHOUT dropping/reconnecting quack_voice, and arms 4.0 s
         //    false-interruption retract.
         core.duplex
-            .set_speaking_started_at_for_test(Instant::now() - Duration::from_millis(500));
+            .set_speaking_started_at_for_test(Instant::now() - Duration::from_millis(1_000));
         core.handle(CoreEvent::QuackWakeDetected(make_det()));
         assert_eq!(core.phase, Phase::Listening);
         assert!(core.quack_voice.is_some());
@@ -7944,7 +7944,7 @@ mod tests {
         core.handle(CoreEvent::QuackVoiceSpeaking);
         assert_eq!(core.phase, Phase::Speaking);
         core.duplex
-            .set_speaking_started_at_for_test(Instant::now() - Duration::from_millis(500));
+            .set_speaking_started_at_for_test(Instant::now() - Duration::from_millis(1_000));
 
         let wav_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("fixtures/e2e-okay-alfred-what-time.wav");

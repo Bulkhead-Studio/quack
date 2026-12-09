@@ -675,6 +675,10 @@ pub struct TungsteniteGeminiLiveSession {
     manual_vad: bool,
     suppress_tool_call_turn_complete: bool,
     pending_tool_turn_complete: AtomicBool,
+    /// Set once a `toolResponse` frame went out after the latest `toolCall`. Only provider audio
+    /// after that point proves the model skipped its sub-turn `turnComplete`; lagging pre-tool
+    /// `outputTranscription` never does.
+    tool_response_sent_since_call: AtomicBool,
     pending_meta_asr_output: AtomicBool,
     connected: AtomicBool,
     uplink: std::sync::Mutex<PcmUplinkBatcher>,
@@ -1030,6 +1034,7 @@ impl TungsteniteGeminiLiveSession {
             manual_vad: cfg.manual_vad,
             suppress_tool_call_turn_complete: gemini_live_emits_tool_call_turn_complete(&cfg.model),
             pending_tool_turn_complete: AtomicBool::new(false),
+            tool_response_sent_since_call: AtomicBool::new(false),
             pending_meta_asr_output: AtomicBool::new(false),
             connected: AtomicBool::new(true),
             uplink: std::sync::Mutex::new(PcmUplinkBatcher::new(opts.uplink_batch_ms)),
@@ -1454,6 +1459,7 @@ impl VoiceSession for TungsteniteGeminiLiveSession {
                 }
             }))
             .await?;
+            self.tool_response_sent_since_call.store(true, Ordering::Release);
         }
         Ok(())
     }
@@ -1466,6 +1472,7 @@ impl VoiceSession for TungsteniteGeminiLiveSession {
                 }
             }))
             .await?;
+            self.tool_response_sent_since_call.store(true, Ordering::Release);
         }
         Ok(())
     }
@@ -1500,10 +1507,18 @@ impl VoiceSession for TungsteniteGeminiLiveSession {
                 match &evt {
                     VoiceEvent::ToolCall { .. } if self.suppress_tool_call_turn_complete => {
                         self.pending_tool_turn_complete.store(true, Ordering::Release);
+                        self.tool_response_sent_since_call.store(false, Ordering::Release);
                     }
+                    // WHY: transcription lags audio, so a pre-tool lead-in's `outputTranscription`
+                    // (or its tail audio) can land after `toolCall`. Clearing on it leaked the
+                    // sub-turn `turnComplete`, rotated `provider_turn`, and the real post-tool
+                    // reply then played as an unprompted second turn.
                     VoiceEvent::AudioPcm24k(_)
-                    | VoiceEvent::OutputTranscript(_)
-                    | VoiceEvent::ToolCallCancelled(_) => {
+                        if self.tool_response_sent_since_call.load(Ordering::Acquire) =>
+                    {
+                        self.pending_tool_turn_complete.store(false, Ordering::Release);
+                    }
+                    VoiceEvent::ToolCallCancelled(_) => {
                         self.pending_tool_turn_complete.store(false, Ordering::Release);
                     }
                     VoiceEvent::Interrupted => {
@@ -3407,6 +3422,137 @@ mod tests {
             }
         }
         assert!(saw_tc2, "expected final post-tool TurnComplete for turn 2");
+        let _ = s.close().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn lagging_pre_tool_transcript_never_leaks_subturn_complete_as_second_turn() {
+        use tokio::net::TcpListener;
+
+        const POST_TOOL_AUDIO: &str = r#"{"serverContent":{"outputTranscription":{"text":"Here it is."},"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AAAA"}}]}}}"#;
+        const TURN_COMPLETE: &str = r#"{"serverContent":{"turnComplete":true}}"#;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws.next().await; // setup
+            ws.send(Message::Text(r#"{"setupComplete":{}}"#.into())).await.unwrap();
+
+            // c1: the pre-tool lead-in's transcription lags behind `toolCall`, then the sub-turn
+            // `turnComplete` arrives before the client answers.
+            for frame in [
+                r#"{"toolCall":{"functionCalls":[{"id":"c1","name":"canvas_show","args":{}}]}}"#,
+                r#"{"serverContent":{"outputTranscription":{"text":"Sure, opening it."}}}"#,
+                TURN_COMPLETE,
+            ] {
+                ws.send(Message::Text(frame.into())).await.unwrap();
+            }
+            let _ = ws.next().await; // toolResponse c1
+            ws.send(Message::Text(POST_TOOL_AUDIO.into())).await.unwrap();
+            ws.send(Message::Text(TURN_COMPLETE.into())).await.unwrap();
+
+            // c2: the client answers fast and the lagging lead-in transcript lands after it.
+            ws.send(Message::Text(
+                r#"{"toolCall":{"functionCalls":[{"id":"c2","name":"canvas_close","args":{}}]}}"#.into(),
+            ))
+            .await
+            .unwrap();
+            let _ = ws.next().await; // toolResponse c2
+            for frame in [
+                r#"{"serverContent":{"outputTranscription":{"text":"Closing."}}}"#,
+                TURN_COMPLETE,
+                POST_TOOL_AUDIO,
+                TURN_COMPLETE,
+            ] {
+                ws.send(Message::Text(frame.into())).await.unwrap();
+            }
+
+            // c3: a provider that skips the sub-turn frame must still deliver its final turnComplete.
+            ws.send(Message::Text(
+                r#"{"toolCall":{"functionCalls":[{"id":"c3","name":"sounds","args":{"action":"create"}}]}}"#.into(),
+            ))
+            .await
+            .unwrap();
+            let _ = ws.next().await; // toolResponse c3
+            ws.send(Message::Text(POST_TOOL_AUDIO.into())).await.unwrap();
+            ws.send(Message::Text(TURN_COMPLETE.into())).await.unwrap();
+            let _ = ws.close(None).await;
+        });
+
+        let cfg = VoiceSessionConfig {
+            model: DEFAULT_GEMINI_LIVE_MODEL.to_string(),
+            system_instruction: "be brief".into(),
+            voice: DEFAULT_GEMINI_LIVE_VOICE.to_string(),
+            tools: vec![],
+            manual_vad: false,
+        };
+        assert!(gemini_live_emits_tool_call_turn_complete(&cfg.model));
+        let url = format!("ws://{addr}");
+        let s = connect_voice_session_to_url(&url, "", cfg, VoiceConnectOptions::default())
+            .await
+            .unwrap()
+            .session;
+        assert!(matches!(
+            s.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::SessionReady)
+        ));
+
+        // Events observed up to (and including) the first TurnComplete the caller sees.
+        async fn until_turn_complete(s: &dyn VoiceSession) -> Vec<VoiceEvent> {
+            let mut seen = Vec::new();
+            for _ in 0..8 {
+                let evt = s.next_event(Duration::from_secs(2)).await.unwrap().unwrap();
+                let done = matches!(evt, VoiceEvent::TurnComplete);
+                seen.push(evt);
+                if done {
+                    break;
+                }
+            }
+            seen
+        }
+        let audio_before_turn_complete = |seen: &[VoiceEvent]| {
+            matches!(seen.last(), Some(VoiceEvent::TurnComplete))
+                && seen.iter().any(|e| matches!(e, VoiceEvent::AudioPcm24k(_)))
+        };
+
+        assert!(matches!(
+            s.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::ToolCall { ref call_id, .. }) if call_id == "c1"
+        ));
+        assert!(matches!(
+            s.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::OutputTranscript(_))
+        ));
+        s.send_tool_response("c1", "canvas_show", json!({"ok": true})).await.unwrap();
+        let turn1 = until_turn_complete(s.as_ref()).await;
+        assert!(
+            audio_before_turn_complete(&turn1),
+            "lagging pre-tool transcript leaked the sub-turn TurnComplete: {turn1:?}"
+        );
+
+        assert!(matches!(
+            s.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::ToolCall { ref call_id, .. }) if call_id == "c2"
+        ));
+        s.send_tool_response("c2", "canvas_close", json!({"ok": true})).await.unwrap();
+        let turn2 = until_turn_complete(s.as_ref()).await;
+        assert!(
+            audio_before_turn_complete(&turn2),
+            "transcript after a fast toolResponse leaked the sub-turn TurnComplete: {turn2:?}"
+        );
+
+        assert!(matches!(
+            s.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::ToolCall { ref call_id, .. }) if call_id == "c3"
+        ));
+        s.send_tool_response("c3", "sounds", json!({"ok": true})).await.unwrap();
+        let turn3 = until_turn_complete(s.as_ref()).await;
+        assert!(
+            audio_before_turn_complete(&turn3),
+            "post-tool audio must release the final TurnComplete: {turn3:?}"
+        );
         let _ = s.close().await;
         server.await.unwrap();
     }

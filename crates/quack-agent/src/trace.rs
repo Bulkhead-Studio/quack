@@ -159,6 +159,10 @@ pub struct TurnTrace {
     pub audio_chunks_pre_tool: u32,
     #[serde(default)]
     pub audio_chunks_post_tool: u32,
+    /// Provider PCM chunks dropped by duplicate lead-in / silent-ack / stray-turn fences.
+    /// INVARIANT: never counted in `audio_chunks_pre_tool` or `audio_chunks_post_tool`.
+    #[serde(default)]
+    pub suppressed_audio_chunks: u32,
     #[serde(default)]
     pub duplicate_leadin_suppressed: bool,
     #[serde(default)]
@@ -360,6 +364,7 @@ impl ActiveTurnTimer {
                 total_ms: None,
                 audio_chunks_pre_tool: 0,
                 audio_chunks_post_tool: 0,
+                suppressed_audio_chunks: 0,
                 duplicate_leadin_suppressed: false,
                 dropped_pcm_frames: 0,
                 voice_sound_overlap_ms: 0,

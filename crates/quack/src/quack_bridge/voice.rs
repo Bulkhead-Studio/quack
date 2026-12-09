@@ -6,6 +6,7 @@
 
 use quack_agent::health::{
     classify_transcript_script, compute_self_echo_ratio, detect_duplicate_tts_phrase,
+    launch_tool_family,
 };
 use quack_agent::jobs::JobEvent;
 use quack_agent::trace::{BargeInSource, TranscriptClass, TurnTrace, WakeFeedbackKind};
@@ -521,15 +522,31 @@ impl TurnReplyLanguage {
         args: &Value,
         heard: &str,
         locale: &quack_agent::state::LocaleConfig,
+        session_language: Option<&str>,
     ) -> Option<String> {
-        self.resolve(heard, locale).map(str::to_owned).or_else(|| {
-            let tag = args["lang"].as_str()?.trim();
-            locale
-                .spoken_languages
-                .iter()
-                .find(|lang| lang.as_str() == tag)
-                .cloned()
-        })
+        // Current-turn script evidence wins immediately; an ambiguous or out-of-household
+        // fragment keeps the session's last confirmed household language instead of the
+        // model's (often English) `lang` guess.
+        self.resolve(heard, locale)
+            .map(str::to_owned)
+            .or_else(|| {
+                session_language
+                    .filter(|lang| locale.spoken_languages.iter().any(|known| known.as_str() == *lang))
+                    .map(str::to_owned)
+            })
+            .or_else(|| {
+                let tag = args["lang"].as_str()?.trim();
+                locale
+                    .spoken_languages
+                    .iter()
+                    .find(|lang| lang.as_str() == tag)
+                    .cloned()
+            })
+    }
+
+    /// Language resolved by the latest [`Self::resolve`] call, if any.
+    fn resolved(&self) -> Option<&str> {
+        self.0.as_deref()
     }
 
     fn caption_languages<'a>(
@@ -556,16 +573,63 @@ fn set_tool_reply_language(output: &mut Value, language: Option<&str>) {
     }
 }
 
+/// Honest receipt for a same-turn repeat of an already applied sound/canvas/media launch.
+fn already_applied_launch_receipt() -> Value {
+    json!({
+        "ok": true,
+        "deduplicated": true,
+        "status": "already_applied",
+        "retryable": false,
+        "instruction": "Already applied in this turn; stay silent.",
+    })
+}
+
+/// Whether a finished launch-family call actually started its effect. A sounds lookup miss
+/// (`cache_miss` / `ambiguous_miss` / `needs_create`) or an error is a step, not a launch, so
+/// the model may still follow the tool's hint with another launch in the same turn.
+fn launch_applied(tool: &str, ok: bool, output: &Value) -> bool {
+    if !ok
+        || output.get("ok") == Some(&Value::Bool(false))
+        || crate::duplex::receipt_needs_confirmation(output)
+    {
+        return false;
+    }
+    match tool {
+        "sounds.play" | "sounds.replay" | "sounds.different" => {
+            output["presentation"]["playing"] == true
+                && !matches!(
+                    output["status"].as_str(),
+                    Some("creating_different" | "needs_create" | "cache_miss" | "ambiguous_miss")
+                )
+        }
+        _ => launch_tool_family(tool).is_some(),
+    }
+}
+
+/// Action launches whose clean success is itself the answer: after a pre-tool lead-in, any
+/// post-tool chatter only repeats it. Data queries (`weather.get`, `web.search`, ...) and
+/// failures are excluded so their spoken post-tool answers stay audible.
+fn is_clean_action_launch(tool: &str, ok: bool, output: &Value) -> bool {
+    launch_tool_family(tool).is_some()
+        && ok
+        && output.get("ok") != Some(&Value::Bool(false))
+        && output.get("error").is_none_or(Value::is_null)
+        && !crate::duplex::receipt_needs_confirmation(output)
+}
+
 /// Per-`provider_turn` guard against rapid-fire identical or looping media/device tool calls.
 #[derive(Default)]
 struct TurnToolLoopGuard {
     committed_ok: HashMap<(String, String), bool>,
+    /// Launch family -> (canonical args of the admitted call, applied) for this provider turn.
+    launches: HashMap<&'static str, (String, bool)>,
     media_control_count: u32,
 }
 
 impl TurnToolLoopGuard {
     fn reset(&mut self) {
         self.committed_ok.clear();
+        self.launches.clear();
         self.media_control_count = 0;
     }
 
@@ -575,8 +639,49 @@ impl TurnToolLoopGuard {
         }
     }
 
+    /// Record a finished launch: an applied launch dedupes every later same-family call in this
+    /// turn; a miss or failure frees the family so a corrected launch can still run.
+    fn record_launch_outcome(&mut self, tool: &str, args: &Value, applied: bool) {
+        let Some(family) = launch_tool_family(tool) else {
+            return;
+        };
+        let args = args.to_string();
+        if applied {
+            self.launches.insert(family, (args, true));
+        } else if self
+            .launches
+            .get(family)
+            .is_some_and(|(pending, done)| !*done && *pending == args)
+        {
+            self.launches.remove(family);
+        }
+    }
+
     /// Return an honest receipt for an already committed, pending, failed, or excess call.
     fn check_and_record(&mut self, canonical_tool: &str, canonical_args: &Value) -> Option<Value> {
+        if let Some(family) = launch_tool_family(canonical_tool) {
+            // INVARIANT: one sound/canvas/media launch per provider turn, so a duplicate call can
+            // never open a second audio stream or send a second spoken `toolResponse`.
+            let args = canonical_args.to_string();
+            let state = self
+                .launches
+                .get(family)
+                .map(|(pending, applied)| (*applied, *pending == args));
+            return match state {
+                Some((true, _)) => Some(already_applied_launch_receipt()),
+                Some((false, true)) => Some(json!({
+                    "ok": true,
+                    "deduplicated": true,
+                    "status": "already_in_progress",
+                    "retryable": false,
+                    "instruction": "Already handled in this turn; stay silent.",
+                })),
+                _ => {
+                    self.launches.insert(family, (args, false));
+                    None
+                }
+            };
+        }
         let is_guarded = matches!(
             canonical_tool,
             "youtube.control"
@@ -617,6 +722,112 @@ impl TurnToolLoopGuard {
         }
         None
     }
+}
+
+/// How long after a completed tool turn's playback an unprompted provider turn stays fenced.
+/// Live unprompted 2nd/3rd turns landed 441-862 ms after `TurnComplete`; a genuine follow-up
+/// needs speech plus model latency and lifts the fence earlier via its input transcript.
+const POST_TOOL_STRAY_TURN_WINDOW: Duration = Duration::from_millis(1_500);
+
+/// Bounded fence against unprompted Gemini Live turns right after a completed tool turn.
+///
+/// Armed at `TurnComplete`; the window starts once that turn's playback completes. Lifted by new
+/// user input, a barge-in, or a voice-inbox prompt. While active, provider output is dropped and
+/// launch-family tool calls get an `already_applied` receipt.
+#[derive(Default)]
+struct PostToolStrayTurnFence {
+    armed: bool,
+    until: Option<Instant>,
+}
+
+impl PostToolStrayTurnFence {
+    fn arm(&mut self) {
+        self.armed = true;
+        self.until = None;
+    }
+
+    fn start_window(&mut self, now: Instant) {
+        if self.armed && self.until.is_none() {
+            self.until = Some(now + POST_TOOL_STRAY_TURN_WINDOW);
+        }
+    }
+
+    fn lift(&mut self) {
+        *self = Self::default();
+    }
+
+    fn is_active(&mut self, now: Instant) -> bool {
+        if self.until.is_some_and(|until| now >= until) {
+            self.lift();
+        }
+        self.armed
+    }
+}
+
+/// Arm the stray-turn fence only after a domain tool succeeded AND its reply or action is done,
+/// so a provider that rotates the turn before speaking a data answer is never silenced. Sound
+/// turns keep the speaker-ownership `sound_post_turn_fence` instead.
+fn should_arm_post_tool_stray_fence(
+    succeeded_domain_tool: bool,
+    sound_turn: bool,
+    post_tool_output: bool,
+    action_completed: bool,
+) -> bool {
+    succeeded_domain_tool && !sound_turn && (post_tool_output || action_completed)
+}
+
+/// Localize the segments of a committed tool pill (`"Media · Stopped"`) for Hebrew/Russian turns.
+/// Unknown segments (friendly names, percentages, durations) pass through unchanged.
+fn localize_committed_pill(pill: &str, lang: Option<&str>) -> String {
+    let translate = |segment: &str| -> Option<&'static str> {
+        let (he, ru) = match segment {
+            "Playing" => ("מנגן", "Играет"),
+            "Paused" => ("מושהה", "Пауза"),
+            "Stopped" => ("נעצר", "Остановлено"),
+            "Muted" => ("מושתק", "Без звука"),
+            "Volume" => ("עוצמה", "Громкость"),
+            "Brightness" => ("בהירות", "Яркость"),
+            "Media" => ("מדיה", "Медиа"),
+            "Music" => ("מוזיקה", "Музыка"),
+            "Next" => ("הבא", "Далее"),
+            "Previous" => ("הקודם", "Назад"),
+            "Seek" => ("דילוג", "Перемотка"),
+            "Updated" => ("עודכן", "Обновлено"),
+            "Done" => ("בוצע", "Готово"),
+            "Failed" => ("נכשל", "Ошибка"),
+            "Confirm" => ("לאישור", "Подтвердите"),
+            "Active" => ("פעיל", "Активно"),
+            "On" => ("דולק", "Вкл"),
+            "Off" => ("כבוי", "Выкл"),
+            "Timer" => ("טיימר", "Таймер"),
+            "Cancelled" => ("בוטל", "Отменено"),
+            "Settings" => ("הגדרות", "Настройки"),
+            "Focus" => ("מיקוד", "Фокус"),
+            "Opened" => ("נפתח", "Открыто"),
+            "Play" => ("ניגון", "Воспроизведение"),
+            "Replay" => ("ניגון חוזר", "Повтор"),
+            "Different" => ("צליל אחר", "Другой звук"),
+            "Create" => ("יצירה", "Создание"),
+            "Show" => ("הצגה", "Показ"),
+            "Close" => ("סגירה", "Закрыто"),
+            _ => return None,
+        };
+        match lang {
+            Some("he") => Some(he),
+            Some("ru") => Some(ru),
+            _ => None,
+        }
+    };
+    if !matches!(lang, Some("he" | "ru")) {
+        return pill.to_string();
+    }
+    pill.split(" · ")
+        .map(|segment| match translate(segment) {
+            Some(localized) => localized,
+            None => segment,
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 fn append_live_caption(caption: &mut String, delta: &str) {
@@ -1760,9 +1971,12 @@ impl QuackApplianceController {
             let mut tool_completed_in_turn = false;
             let mut silent_tool_turn_complete_skipped = false;
             let mut suppress_post_tool_sound_audio = false;
+            let mut suppress_post_tool_action_audio = false;
             let mut suppress_post_tool_chime_audio = false;
             let mut suppress_post_tool_noise_output = false;
             let mut post_tool_output_suppressed = false;
+            let mut turn_had_clean_action_launch = false;
+            let mut turn_had_non_launch_tool = false;
             let mut turn_tool_outcomes: Vec<crate::duplex::ToolTurnOutcome> = Vec::new();
             let mut pending_turn_closure: Option<crate::duplex::TurnClosurePolicy> = None;
             let mut closed_for_terminal_action = false;
@@ -1784,6 +1998,7 @@ impl QuackApplianceController {
             let mut self_echo_suppressed_in_turn = false;
             let mut completed_confirmed_turns_in_session: u32 = 0;
             let mut reply_language = TurnReplyLanguage::default();
+            let mut last_session_reply_lang: Option<String> = None;
             let mut opening_guard = OpeningResponseAudioGuard::default();
             let mut consecutive_zero_pcm_bytes = 0usize;
             let mut silent_ack_close_deadline: Option<tokio::time::Instant> = None;
@@ -1857,6 +2072,7 @@ impl QuackApplianceController {
             let mut silent_ack_uttr_finalized = false;
             let mut pending_sound_release_deadline: Option<tokio::time::Instant> = None;
             let mut sound_post_turn_fence = false;
+            let mut post_tool_stray_fence = PostToolStrayTurnFence::default();
             let prefetcher = crate::quack_bridge::prefetch::SpeculativeMusicPrefetcher::new(
                 Arc::clone(&runtime.ctx.music),
                 tokio::runtime::Handle::current(),
@@ -1870,16 +2086,21 @@ impl QuackApplianceController {
             };
 
             'live: loop {
-                // Flush any ScreenChanged context/Screen-Eye updates once tools, TTS lead-in, and
-                // pending/draining Sound Pack gating have settled so a `role: "user"` visual frame
-                // never interrupts a Sound Pack lead-in while still keeping follow-up screen Q&A
-                // freshly synced.
+                // Flush any ScreenChanged context/Screen-Eye updates only once tools, TTS playback,
+                // Sound Pack gating, and post-tool stray fences have fully settled so a
+                // `role: "user"` update never provokes a duplicate post-tool provider turn.
                 if pending_screen_sync
                     && in_flight_tools.is_empty()
+                    && pending_tool_responses.is_empty()
+                    && !tool_completed_in_turn
                     && !speaking_notified
+                    && audio_drain_rx.is_none()
+                    && audio_feeder.is_none()
                     && pending_sound.is_none()
                     && draining_sound.is_none()
                     && !turn_complete_pending
+                    && !sound_post_turn_fence
+                    && !post_tool_stray_fence.is_active(Instant::now())
                 {
                     pending_screen_sync = false;
                     let delta = runtime.live_screen_context_delta();
@@ -1915,38 +2136,11 @@ impl QuackApplianceController {
                 macro_rules! finalize_tool_batch {
                     ($force:expr) => {
                         if ($force || in_flight_tools.is_empty()) && !pending_tool_responses.is_empty() {
-                            let pending_ids: Vec<&str> = pending_tool_responses
-                                .iter()
-                                .map(|(id, _, _)| id.as_str())
-                                .collect();
-                            let waiting_on_batch_siblings =
-                                session.has_pending_batch_siblings(&pending_ids);
-                            // Sync screen state & Screen Eyes BEFORE sending non-sound tool
-                            // responses, but defer while a Sound Pack lead-in or multi-call sibling
-                            // batch is still in progress so intermediate `role: "user"` updates
-                            // never split a batch or provoke duplicate post-tool TTS confirmations.
-                            if !waiting_on_batch_siblings
-                                && pending_sound.is_none()
-                                && draining_sound.is_none()
-                                && !turn_complete_pending
-                            {
-                                pending_screen_sync = false;
-                                let delta = runtime.live_screen_context_delta();
-                                if delta != last_pushed_context
-                                    && session.send_silent_context(&delta).await.is_ok()
-                                {
-                                    last_pushed_context = delta;
-                                }
-                                maybe_push_non_personal_screen_eye(
-                                    &runtime,
-                                    &packs_dir_for_eyes,
-                                    session.as_ref(),
-                                    &mut last_pushed_visual_key,
-                                )
-                                .await;
-                            } else {
-                                pending_screen_sync = true;
-                            }
+                            // Never push `send_silent_context` (`role: "user"`, `turnComplete: false`)
+                            // right before `toolResponse`: Gemini Live can treat the injected user
+                            // context as a second turn and emit duplicate post-tool speech. Defer
+                            // screen/Screen-Eye sync until the post-tool turn and fence settle.
+                            pending_screen_sync = true;
                             let batch = std::mem::take(&mut pending_tool_responses);
                             if let Err(err) = session.send_tool_response_batch(batch).await {
                                 log::warn!(event = "quack_voice_tool_response_error", turn_id = turn_id;
@@ -2219,46 +2413,62 @@ impl QuackApplianceController {
                     LoopAction::OpeningGuardTimeout => {
                         let transport_meta = session.take_suppressed_meta_asr_output();
                         let sound_fenced = sound_post_turn_fence && !saw_user_input_transcript;
-                        if let Some(flushed) = opening_guard.flush_if_ready(transport_meta)
-                            && !suppress_post_tool_sound_audio
-                            && !suppress_post_tool_chime_audio
-                            && !suppress_post_tool_noise_output
-                            && !self_echo_suppressed_in_turn
-                            && !sound_fenced
-                        {
-                            provider_responded_in_turn = true;
-                            if tool_completed_in_turn {
-                                timer.trace.audio_chunks_post_tool =
-                                    timer.trace.audio_chunks_post_tool.saturating_add(1);
+                        let stray_fenced =
+                            !saw_user_input_transcript && post_tool_stray_fence.is_active(Instant::now());
+                        if let Some(flushed) = opening_guard.flush_if_ready(transport_meta) {
+                            if suppress_post_tool_sound_audio
+                                || suppress_post_tool_action_audio
+                                || suppress_post_tool_chime_audio
+                                || suppress_post_tool_noise_output
+                                || self_echo_suppressed_in_turn
+                                || sound_fenced
+                                || stray_fenced
+                            {
+                                post_tool_output_suppressed = true;
+                                timer.trace.suppressed_audio_chunks =
+                                    timer.trace.suppressed_audio_chunks.saturating_add(1);
+                                if suppress_post_tool_sound_audio
+                                    || suppress_post_tool_action_audio
+                                    || sound_fenced
+                                    || stray_fenced
+                                {
+                                    timer.trace.duplicate_leadin_suppressed = true;
+                                }
                             } else {
-                                timer.trace.audio_chunks_pre_tool =
-                                    timer.trace.audio_chunks_pre_tool.saturating_add(1);
-                            }
-                            if let Some(handle) = audio_drain_task.take() {
-                                handle.abort();
-                            }
-                            let was_draining = audio_drain_rx.take().is_some();
-                            let was_waiting_for_tools = std::mem::take(&mut turn_complete_pending);
-                            if was_draining || was_waiting_for_tools {
-                                dialogue(DialogueUpdate::PlaybackSettled);
-                                next_input_complete = false;
-                                if let Some(stream) = stream_bg.lock().unwrap().take() {
-                                    stream.abort();
+                                provider_responded_in_turn = true;
+                                if tool_completed_in_turn {
+                                    timer.trace.audio_chunks_post_tool =
+                                        timer.trace.audio_chunks_post_tool.saturating_add(1);
+                                } else {
+                                    timer.trace.audio_chunks_pre_tool =
+                                        timer.trace.audio_chunks_pre_tool.saturating_add(1);
                                 }
-                                if let Some(id) = draining_sound.take() {
-                                    runtime.ctx.sounds.stop_audio_for_presentation(id);
-                                    ui_dirty.mark();
+                                if let Some(handle) = audio_drain_task.take() {
+                                    handle.abort();
                                 }
+                                let was_draining = audio_drain_rx.take().is_some();
+                                let was_waiting_for_tools = std::mem::take(&mut turn_complete_pending);
+                                if was_draining || was_waiting_for_tools {
+                                    dialogue(DialogueUpdate::PlaybackSettled);
+                                    next_input_complete = false;
+                                    if let Some(stream) = stream_bg.lock().unwrap().take() {
+                                        stream.abort();
+                                    }
+                                    if let Some(id) = draining_sound.take() {
+                                        runtime.ctx.sounds.stop_audio_for_presentation(id);
+                                        ui_dirty.mark();
+                                    }
+                                }
+                                push_voice_pcm_chunk(
+                                    &player,
+                                    &stream_bg,
+                                    &mut audio_feeder,
+                                    &core_tx,
+                                    &mut speaking_notified,
+                                    &mut timer,
+                                    flushed,
+                                );
                             }
-                            push_voice_pcm_chunk(
-                                &player,
-                                &stream_bg,
-                                &mut audio_feeder,
-                                &core_tx,
-                                &mut speaking_notified,
-                                &mut timer,
-                                flushed,
-                            );
                         }
                     }
                     LoopAction::SilentAckCloseTimeout => {
@@ -2356,6 +2566,7 @@ impl QuackApplianceController {
                         silent_ack_close_deadline = None;
                         prefetch_deadline = None;
                         prefetcher.reset();
+                        post_tool_stray_fence.start_window(Instant::now());
                         capture_bg.lock().unwrap().arm_after_playback();
                         let had_assistant_playback = speaking_notified;
                         speaking_notified = false;
@@ -2433,10 +2644,16 @@ impl QuackApplianceController {
                             ) =>
                         {
                             if in_flight_tools.is_empty()
+                                && pending_tool_responses.is_empty()
+                                && !tool_completed_in_turn
                                 && !speaking_notified
+                                && audio_drain_rx.is_none()
+                                && audio_feeder.is_none()
                                 && pending_sound.is_none()
                                 && draining_sound.is_none()
                                 && !turn_complete_pending
+                                && !sound_post_turn_fence
+                                && !post_tool_stray_fence.is_active(Instant::now())
                             {
                                 pending_screen_sync = false;
                                 let delta = runtime.live_screen_context_delta();
@@ -2468,6 +2685,7 @@ impl QuackApplianceController {
                             if let Some(msg) = runtime.ctx.voice_inbox.drain_when_idle_scoped(
                                 runtime.ctx.settings.get().focus_mode, Some(turn_id), active_canvas,
                             ) {
+                                post_tool_stray_fence.lift();
                                 let _ = session.send_text(&msg).await;
                             }
                         }
@@ -2525,6 +2743,13 @@ impl QuackApplianceController {
                         {
                             continue;
                         }
+                        if !late {
+                            tool_loop_guard.record_launch_outcome(
+                                &completed.res.tool,
+                                completed.res.ok,
+                                &completed.res.output,
+                            );
+                        }
                         if !late && completed.res.ok && completed.res.output["ok"] != false
                             && !crate::duplex::receipt_needs_confirmation(&completed.res.output)
                         {
@@ -2579,6 +2804,30 @@ impl QuackApplianceController {
                             // A non-sound tool completed (e.g. compound request): allow confirmation/error speech.
                             suppress_post_tool_sound_audio = false;
                         }
+                        if !late {
+                            if launch_tool_family(&completed.res.tool).is_none() {
+                                turn_had_non_launch_tool = true;
+                                suppress_post_tool_action_audio = false;
+                            } else if is_clean_action_launch(
+                                &completed.res.tool,
+                                completed.res.ok,
+                                &completed.res.output,
+                            ) {
+                                turn_had_clean_action_launch = true;
+                                // If the model already spoke a pre-tool lead-in before launching
+                                // a clean action tool (and no data-query tool ran in this turn),
+                                // silence duplicate post-tool chatter.
+                                if in_flight_tools.is_empty()
+                                    && !turn_had_non_launch_tool
+                                    && timer.trace.audio_chunks_pre_tool > 0
+                                {
+                                    suppress_post_tool_action_audio = true;
+                                }
+                            } else {
+                                // A launch lookup miss or failure still needs a spoken answer.
+                                suppress_post_tool_action_audio = false;
+                            }
+                        }
                         let preserve_resume_on_end =
                             conversation_end_preserves_resume(&completed.res.output)
                                 || runtime.ctx.conversation_ended_preserves_resume(turn_id);
@@ -2620,13 +2869,22 @@ impl QuackApplianceController {
                             } else {
                                 Vec::new()
                             };
-                            let (pill_text, pill_ok, undo_action) = build_committed_tool_pill(
+                            let (raw_pill_text, pill_ok, undo_action) = build_committed_tool_pill(
                                 &completed.res,
                                 &completed.canonical_args,
                                 completed.previous_home.as_ref(),
                                 &home_snapshot,
                                 &runtime,
                             );
+                            let pill_locale = runtime.ctx.locale();
+                            if let Some(resolved) = reply_language.resolve(&heard, &pill_locale) {
+                                last_session_reply_lang = Some(resolved.to_string());
+                            }
+                            let pill_lang = reply_language
+                                .resolved()
+                                .or(completed.reply_lang.as_deref())
+                                .or(last_session_reply_lang.as_deref());
+                            let pill_text = localize_committed_pill(&raw_pill_text, pill_lang);
                             let media_playing = {
                                 let np = runtime.ctx.music.now_playing();
                                 (np.playing && !np.paused)
@@ -2728,11 +2986,19 @@ impl QuackApplianceController {
                                 restart_confirmation_requested = true;
                                 let _ = ui_tx.send(UiCommand::QuackRestartRequested);
                             }
+                            let locale = runtime.ctx.locale();
+                            if !late
+                                && let Some(resolved) = reply_language.resolve(&heard, &locale)
+                            {
+                                last_session_reply_lang = Some(resolved.to_string());
+                            }
                             let lang = if late {
                                 completed.reply_lang.as_deref()
                             } else {
-                                reply_language.resolve(&heard, &runtime.ctx.locale())
+                                reply_language
+                                    .resolved()
                                     .or(completed.reply_lang.as_deref())
+                                    .or(last_session_reply_lang.as_deref())
                             };
                             set_tool_reply_language(&mut completed.res.output, lang);
                             let flush_immediately = completed.res.tool == "media.stop";
@@ -2978,6 +3244,7 @@ impl QuackApplianceController {
                                     } else {
                                         silent_ack_request_end = Some(heard.len());
                                     }
+                                    post_tool_stray_fence.lift();
                                     if !voice_sound_owning_speaker(
                                         &runtime,
                                         pending_sound,
@@ -3077,6 +3344,7 @@ impl QuackApplianceController {
                                         silent_ack_close_deadline = None;
                                         silent_ack_request_end = None;
                                     }
+                                    post_tool_stray_fence.lift();
                                     if !voice_sound_owning_speaker(
                                         &runtime,
                                         pending_sound,
@@ -3123,15 +3391,23 @@ impl QuackApplianceController {
                                 continue;
                             }
                             let sound_fenced = sound_post_turn_fence && !saw_user_input_transcript;
+                            let stray_fenced =
+                                !saw_user_input_transcript && post_tool_stray_fence.is_active(Instant::now());
                             if suppress_post_tool_sound_audio
+                                || suppress_post_tool_action_audio
                                 || suppress_post_tool_chime_audio
                                 || suppress_post_tool_noise_output
                                 || self_echo_suppressed_in_turn
                                 || sound_fenced
+                                || stray_fenced
                             {
                                 opening_guard.suppress_as_meta_asr();
                                 post_tool_output_suppressed = true;
-                                if suppress_post_tool_sound_audio || sound_fenced {
+                                if suppress_post_tool_sound_audio
+                                    || suppress_post_tool_action_audio
+                                    || sound_fenced
+                                    || stray_fenced
+                                {
                                     timer.trace.duplicate_leadin_suppressed = true;
                                 }
                                 if suppress_post_tool_chime_audio
@@ -3161,7 +3437,9 @@ impl QuackApplianceController {
                             }
                             let delta = event.spoken_caption_delta().unwrap();
                             let locale = runtime.ctx.locale();
-                            reply_language.resolve(&heard, &locale);
+                            if let Some(resolved) = reply_language.resolve(&heard, &locale) {
+                                last_session_reply_lang = Some(resolved.to_string());
+                            }
                             let caption_languages = reply_language.caption_languages(&locale);
                             let flushed_opening_pcm = opening_guard.on_output_transcript(
                                 delta,
@@ -3249,17 +3527,25 @@ impl QuackApplianceController {
                                 continue;
                             }
                             let sound_fenced = sound_post_turn_fence && !saw_user_input_transcript;
+                            let stray_fenced =
+                                !saw_user_input_transcript && post_tool_stray_fence.is_active(Instant::now());
                             if suppress_post_tool_sound_audio
+                                || suppress_post_tool_action_audio
                                 || suppress_post_tool_chime_audio
                                 || suppress_post_tool_noise_output
                                 || self_echo_suppressed_in_turn
                                 || sound_fenced
+                                || stray_fenced
                             {
                                 opening_guard.suppress_as_meta_asr();
                                 post_tool_output_suppressed = true;
-                                timer.trace.audio_chunks_post_tool =
-                                    timer.trace.audio_chunks_post_tool.saturating_add(1);
-                                if suppress_post_tool_sound_audio || sound_fenced {
+                                timer.trace.suppressed_audio_chunks =
+                                    timer.trace.suppressed_audio_chunks.saturating_add(1);
+                                if suppress_post_tool_sound_audio
+                                    || suppress_post_tool_action_audio
+                                    || sound_fenced
+                                    || stray_fenced
+                                {
                                     timer.trace.duplicate_leadin_suppressed = true;
                                 }
                                 continue;
@@ -3604,6 +3890,26 @@ impl QuackApplianceController {
                                 settle_pending_not_addressed_if_ready!();
                                 continue;
                             }
+                            if !saw_user_input_transcript
+                                && post_tool_stray_fence.is_active(Instant::now())
+                                && launch_tool_family(&canonical_tool).is_some()
+                            {
+                                log::warn!(
+                                    event = "quack_voice_stray_launch_fenced",
+                                    turn_id = turn_id,
+                                    provider_turn = provider_turn,
+                                    tool = canonical_tool.as_str(),
+                                    call_id = call_id.as_str();
+                                    "Blocked unprompted post-tool launch {canonical_tool} inside stray-turn fence"
+                                );
+                                send_response!(
+                                    &call_id,
+                                    &name,
+                                    already_applied_launch_receipt(),
+                                );
+                                settle_pending_not_addressed_if_ready!();
+                                continue;
+                            }
                             if let Some(receipt) = tool_loop_guard.check_and_record(&canonical_tool, &canonical_args) {
                                 log::warn!(
                                     event = "quack_voice_tool_loop_blocked",
@@ -3658,6 +3964,7 @@ impl QuackApplianceController {
                             timer.mark_tool_call();
                             // Any subsequent tool call in a compound turn re-enables spoken responses.
                             suppress_post_tool_sound_audio = false;
+                            suppress_post_tool_action_audio = false;
                             suppress_post_tool_chime_audio = false;
                             let previous_home = if canonical_tool == "home.set"
                                 && runtime.ctx.has_home_snapshot()
@@ -3680,7 +3987,15 @@ impl QuackApplianceController {
                                     canonical_args: canonical_args.clone(),
                                 });
                             }
-                            let reply_lang = reply_language.tool_language(&arguments, &heard, &runtime.ctx.locale());
+                            let reply_lang = reply_language.tool_language(
+                                &arguments,
+                                &heard,
+                                &runtime.ctx.locale(),
+                                last_session_reply_lang.as_deref(),
+                            );
+                            if let Some(resolved) = reply_language.resolved() {
+                                last_session_reply_lang = Some(resolved.to_string());
+                            }
                             if matches!(
                                 canonical_tool.as_str(),
                                 "sounds.play"
@@ -3811,6 +4126,10 @@ impl QuackApplianceController {
                             silent_ack_close_deadline = None;
                             pending_sound_release_deadline = None;
                             sound_post_turn_fence = false;
+                            post_tool_stray_fence.lift();
+                            suppress_post_tool_action_audio = false;
+                            turn_had_clean_action_launch = false;
+                            turn_had_non_launch_tool = false;
                             let saw_input_before_interrupt = saw_user_input_transcript;
                             if is_local_barge_in {
                                 saw_user_input_transcript = false;
@@ -4059,22 +4378,40 @@ impl QuackApplianceController {
                             if transport_meta_suppressed && !opening_guard.released {
                                 opening_guard.suppress_as_meta_asr();
                             }
-                            if let Some(flushed) = opening_guard.flush_if_ready(transport_meta_suppressed)
-                                && !suppress_post_tool_sound_audio
-                                && !suppress_post_tool_chime_audio
-                                && !suppress_post_tool_noise_output
-                                && !self_echo_suppressed_in_turn
-                            {
-                                provider_responded_in_turn = true;
-                                push_voice_pcm_chunk(
-                                    &player,
-                                    &stream_bg,
-                                    &mut audio_feeder,
-                                    &core_tx,
-                                    &mut speaking_notified,
-                                    &mut timer,
-                                    flushed,
-                                );
+                            let sound_fenced = sound_post_turn_fence && !saw_user_input_transcript;
+                            let stray_fenced =
+                                !saw_user_input_transcript && post_tool_stray_fence.is_active(Instant::now());
+                            if let Some(flushed) = opening_guard.flush_if_ready(transport_meta_suppressed) {
+                                if suppress_post_tool_sound_audio
+                                    || suppress_post_tool_action_audio
+                                    || suppress_post_tool_chime_audio
+                                    || suppress_post_tool_noise_output
+                                    || self_echo_suppressed_in_turn
+                                    || sound_fenced
+                                    || stray_fenced
+                                {
+                                    post_tool_output_suppressed = true;
+                                    timer.trace.suppressed_audio_chunks =
+                                        timer.trace.suppressed_audio_chunks.saturating_add(1);
+                                    if suppress_post_tool_sound_audio
+                                        || suppress_post_tool_action_audio
+                                        || sound_fenced
+                                        || stray_fenced
+                                    {
+                                        timer.trace.duplicate_leadin_suppressed = true;
+                                    }
+                                } else {
+                                    provider_responded_in_turn = true;
+                                    push_voice_pcm_chunk(
+                                        &player,
+                                        &stream_bg,
+                                        &mut audio_feeder,
+                                        &core_tx,
+                                        &mut speaking_notified,
+                                        &mut timer,
+                                        flushed,
+                                    );
+                                }
                             }
                             let meta_asr_suppressed_turn = opening_guard.suppressed && !speaking_notified;
                             opening_guard.reset();
@@ -4208,6 +4545,10 @@ impl QuackApplianceController {
                             tool_completed_in_turn = false;
                             silent_tool_turn_complete_skipped = false;
                             suppress_post_tool_sound_audio = false;
+                            suppress_post_tool_action_audio = false;
+                            let turn_had_action_launch =
+                                std::mem::take(&mut turn_had_clean_action_launch);
+                            turn_had_non_launch_tool = false;
                             let turn_had_chime_ack =
                                 std::mem::take(&mut suppress_post_tool_chime_audio);
                             let turn_output_suppressed =
@@ -4217,6 +4558,14 @@ impl QuackApplianceController {
                                 pending_sound.is_some() || draining_sound.is_some();
                             if turn_had_sound {
                                 sound_post_turn_fence = true;
+                                post_tool_stray_fence.lift();
+                            } else if should_arm_post_tool_stray_fence(
+                                turn_had_succeeded_domain_tool,
+                                false,
+                                delivered_audio || !answer.trim().is_empty(),
+                                turn_had_action_launch,
+                            ) {
+                                post_tool_stray_fence.arm();
                             }
                             if std::mem::take(&mut defer_end_until_reply) {
                                 pending_turn_closure = Some(crate::duplex::TurnClosurePolicy::CloseMicPreserveSession);
@@ -4250,7 +4599,9 @@ impl QuackApplianceController {
                                 CaptureWindow::WaitingForPlayback,
                             );
                             let locale = runtime.ctx.locale();
-                            reply_language.resolve(&heard, &locale);
+                            if let Some(resolved) = reply_language.resolve(&heard, &locale) {
+                                last_session_reply_lang = Some(resolved.to_string());
+                            }
                             let committed_pill = std::mem::take(&mut last_turn_pill_text);
                             if youtube_play_recheck_at(youtube_play_hold_deadline).is_none() {
                                 youtube_play_hold_deadline = None;
@@ -4332,6 +4683,7 @@ impl QuackApplianceController {
                                 if draining_sound.is_some() {
                                     let _ = core_tx.send(CoreEvent::QuackVoicePauseMic);
                                 }
+                                post_tool_stray_fence.start_window(Instant::now());
                                 turn_complete_pending = true;
                             }
                         }
@@ -6005,14 +6357,35 @@ mod capture_tests {
             ("Esos celos se mató a", "fr", None),
         ] {
             let mut output = json!({"reply_lang":"fr"});
-            let lang = TurnReplyLanguage::default().tool_language(&json!({"lang": hint}), heard, &locale);
+            let lang =
+                TurnReplyLanguage::default().tool_language(&json!({"lang": hint}), heard, &locale, None);
             set_tool_reply_language(&mut output, lang.as_deref());
             assert_eq!(output["reply_lang"].as_str(), expected, "{heard}");
         }
+        // Out-of-household or empty follow-up retains prior session language ("he") instead of
+        // drifting to the model's English `lang` guess, while explicit English switches cleanly.
+        assert_eq!(
+            TurnReplyLanguage::default()
+                .tool_language(&json!({"lang": "en"}), "مرحبا", &locale, Some("he"))
+                .as_deref(),
+            Some("he")
+        );
+        assert_eq!(
+            TurnReplyLanguage::default()
+                .tool_language(&json!({"lang": "en"}), "", &locale, Some("he"))
+                .as_deref(),
+            Some("he")
+        );
+        assert_eq!(
+            TurnReplyLanguage::default()
+                .tool_language(&json!({"lang": "he"}), "Play jazz", &locale, Some("he"))
+                .as_deref(),
+            Some("en")
+        );
         locale.follow_spoken_language = false;
         locale.ui_language = "he".into();
         let mut lock = TurnReplyLanguage::default();
-        let lang = lock.tool_language(&json!({"lang":"ru"}), "Set a timer", &locale);
+        let lang = lock.tool_language(&json!({"lang":"ru"}), "Set a timer", &locale, None);
         let mut result = json!({"reply_lang":"ru"});
         set_tool_reply_language(&mut result, lang.as_deref());
         assert_eq!(result["reply_lang"], "he");
@@ -6030,7 +6403,9 @@ mod capture_tests {
         // Streaming wake prefix `"Hey Quack"` must not prematurely latch English.
         assert_eq!(turn_lang.resolve("Hey Quack", &locale), None);
         assert_eq!(
-            turn_lang.tool_language(&json!({"lang": "he"}), "Hey Quack", &locale).as_deref(),
+            turn_lang
+                .tool_language(&json!({"lang": "he"}), "Hey Quack", &locale, None)
+                .as_deref(),
             Some("he")
         );
         // Even if an early Latin word latched English, arriving Hebrew supersedes it cleanly.
@@ -7906,6 +8281,108 @@ mod capture_tests {
         guard.reset();
         assert!(guard.check_and_record("youtube.control", &json!({ "action": "pause" })).is_none());
         assert!(guard.check_and_record("clock.now", &json!({})).is_none());
+    }
+
+    #[test]
+    fn launch_family_loop_guard_dedupes_applied_launches_and_allows_retry_after_miss() {
+        let mut guard = TurnToolLoopGuard::default();
+        // First sounds.play miss does NOT lock out a corrected sounds.play in the same turn.
+        assert!(guard.check_and_record("sounds.play", &json!({"query": "fox"})).is_none());
+        guard.record_launch_outcome(
+            "sounds.play",
+            true,
+            &json!({"ok": true, "status": "ambiguous_miss", "presentation": {"playing": false}}),
+        );
+        assert!(guard.check_and_record("sounds.play", &json!({"query": "red fox"})).is_none());
+        // Once a sound actually plays, every subsequent sounds.play / sounds.replay is deduped.
+        guard.record_launch_outcome(
+            "sounds.play",
+            true,
+            &json!({"ok": true, "status": "playing", "presentation": {"playing": true}}),
+        );
+        let dup = guard
+            .check_and_record("sounds.play", &json!({"query": "duck"}))
+            .expect("second applied sounds.play in same turn must be deduped");
+        assert_eq!(dup["status"], "already_applied");
+        assert_eq!(dup["deduplicated"], true);
+        let replay = guard
+            .check_and_record("sounds.replay", &json!({}))
+            .expect("same-family sounds.replay after playing must be deduped");
+        assert_eq!(replay["status"], "already_applied");
+
+        // Independent launch families (canvas.show, youtube.play, music.play) each cap at 1.
+        assert!(guard.check_and_record("canvas.show", &json!({"title": "a"})).is_none());
+        guard.record_launch_outcome("canvas.show", true, &json!({"ok": true}));
+        assert_eq!(
+            guard.check_and_record("canvas.show", &json!({"title": "b"})).unwrap()["status"],
+            "already_applied"
+        );
+        assert!(guard.check_and_record("youtube.play", &json!({"query": "lofi"})).is_none());
+        guard.record_launch_outcome("youtube.play", true, &json!({"ok": true}));
+        assert_eq!(
+            guard.check_and_record("youtube.play", &json!({"query": "jazz"})).unwrap()["status"],
+            "already_applied"
+        );
+    }
+
+    #[test]
+    fn post_tool_stray_fence_and_clean_action_launch_rules_block_duplicates_not_data() {
+        // Action launches trigger pre+post suppression; data queries & failures never do.
+        assert!(is_clean_action_launch("canvas.show", true, &json!({"ok": true})));
+        assert!(is_clean_action_launch("sounds.create", true, &json!({"ok": true})));
+        assert!(is_clean_action_launch("youtube.play", true, &json!({"ok": true})));
+        assert!(!is_clean_action_launch("weather.get", true, &json!({"ok": true})));
+        assert!(!is_clean_action_launch("canvas.show", false, &json!({"ok": false})));
+        assert!(!is_clean_action_launch(
+            "canvas.show",
+            true,
+            &json!({"ok": true, "error": "failed"})
+        ));
+
+        // Unvoiced data-query rotation must NOT arm the stray fence; completed action/voiced
+        // tool turns DO arm it; sound turns keep sound_post_turn_fence instead.
+        assert!(!should_arm_post_tool_stray_fence(true, false, false, false));
+        assert!(should_arm_post_tool_stray_fence(true, false, true, false));
+        assert!(should_arm_post_tool_stray_fence(true, false, false, true));
+        assert!(!should_arm_post_tool_stray_fence(true, true, true, true));
+
+        let mut fence = PostToolStrayTurnFence::default();
+        let t0 = Instant::now();
+        assert!(!fence.is_active(t0));
+        fence.arm();
+        assert!(fence.is_active(t0));
+        fence.start_window(t0);
+        assert!(fence.is_active(t0 + Duration::from_millis(862)));
+        assert!(!fence.is_active(t0 + POST_TOOL_STRAY_TURN_WINDOW + Duration::from_millis(1)));
+
+        fence.arm();
+        fence.start_window(t0);
+        fence.lift();
+        assert!(!fence.is_active(t0));
+    }
+
+    #[test]
+    fn localize_committed_pill_translates_hebrew_and_russian_and_preserves_names() {
+        assert_eq!(
+            localize_committed_pill("Media · Stopped", Some("he")),
+            "מדיה · נעצר"
+        );
+        assert_eq!(
+            localize_committed_pill("Volume · 60%", Some("he")),
+            "עוצמה · 60%"
+        );
+        assert_eq!(
+            localize_committed_pill("Music · Playing · Kitchen", Some("ru")),
+            "Музыка · Играет · Kitchen"
+        );
+        assert_eq!(
+            localize_committed_pill("Media · Stopped", Some("en")),
+            "Media · Stopped"
+        );
+        assert_eq!(
+            localize_committed_pill("Media · Stopped", None),
+            "Media · Stopped"
+        );
     }
 
     #[cfg(feature = "qa")]
