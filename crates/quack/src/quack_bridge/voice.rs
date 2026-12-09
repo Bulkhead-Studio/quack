@@ -778,12 +778,14 @@ impl PostToolStrayTurnFence {
         self.armed
     }
 
-    /// Remaining duration before an active post-playback stray window expires, if started.
+    /// Remaining positive duration before an active post-playback stray window expires, if started.
+    /// Returns `None` once expired so callers never arm a zero-duration `select!` wakeup.
     fn remaining(&self, now: Instant) -> Option<Duration> {
         if !self.armed {
             return None;
         }
-        self.until.map(|until| until.saturating_duration_since(now))
+        self.until
+            .and_then(|until| until.checked_duration_since(now).filter(|d| !d.is_zero()))
     }
 }
 
@@ -2111,6 +2113,9 @@ impl QuackApplianceController {
             };
 
             'live: loop {
+                // Always lift an expired stray-turn fence before short-circuiting so non-launch
+                // follow-up tools never leave an expired fence armed across iterations.
+                let stray_fence_active = post_tool_stray_fence.is_active(Instant::now());
                 // Flush deferred ScreenChanged context/Screen-Eye updates once tools, TTS playback,
                 // Sound Pack lead-in drain, and any post-tool stray fence settle so a `role: "user"`
                 // update never provokes a duplicate post-tool provider turn. Sound Packs flush right
@@ -2126,7 +2131,7 @@ impl QuackApplianceController {
                     && pending_sound.is_none()
                     && draining_sound.is_none()
                     && !turn_complete_pending
-                    && !post_tool_stray_fence.is_active(Instant::now())
+                    && !stray_fence_active
                 {
                     pending_screen_sync = false;
                     let delta = runtime.live_screen_context_delta();
@@ -2321,8 +2326,20 @@ impl QuackApplianceController {
                     && opening_guard.buf.is_empty();
                 let has_pending_inbox = runtime.ctx.voice_inbox.pending_count() > 0;
                 let opening_flush_deadline = opening_guard.flush_deadline();
-                let stray_fence_sync_deadline = pending_screen_sync
-                    .then(|| post_tool_stray_fence.remaining(Instant::now()))
+                let screen_sync_ready_except_fence = pending_screen_sync
+                    && in_flight_tools.is_empty()
+                    && pending_tool_responses.is_empty()
+                    && !tool_completed_in_turn
+                    && !speaking_notified
+                    && audio_drain_rx.is_none()
+                    && audio_feeder.is_none()
+                    && pending_sound.is_none()
+                    && draining_sound.is_none()
+                    && !turn_complete_pending;
+                let select_now = Instant::now();
+                let stray_fence_still_active = post_tool_stray_fence.is_active(select_now);
+                let stray_fence_sync_deadline = screen_sync_ready_except_fence
+                    .then(|| post_tool_stray_fence.remaining(select_now))
                     .flatten()
                     .map(|rem| tokio::time::Instant::now() + rem);
                 let action = if local_barge_in_bg.load(Ordering::Acquire) {
@@ -2330,6 +2347,8 @@ impl QuackApplianceController {
                 } else if turn_complete_pending && in_flight_tools.is_empty() {
                     turn_complete_pending = false;
                     LoopAction::PlaybackComplete
+                } else if screen_sync_ready_except_fence && !stray_fence_still_active {
+                    LoopAction::ScreenSyncReady
                 } else {
                     tokio::select! {
                         biased;
@@ -3177,7 +3196,9 @@ impl QuackApplianceController {
                             voice_event = Some(Ok(Some(VoiceEvent::TurnComplete)));
                         }
                     }
-                    LoopAction::ScreenSyncReady => {}
+                    LoopAction::ScreenSyncReady => {
+                        let _ = post_tool_stray_fence.is_active(Instant::now());
+                    }
                     LoopAction::Voice(event) => voice_event = Some(event),
                 }
                 if let Some(event) = voice_event {
@@ -8468,8 +8489,12 @@ mod capture_tests {
         );
         assert!(fence.is_active(t0 + Duration::from_millis(862)));
         assert_eq!(
+            fence.remaining(t0 + POST_TOOL_STRAY_TURN_WINDOW),
+            None
+        );
+        assert_eq!(
             fence.remaining(t0 + POST_TOOL_STRAY_TURN_WINDOW + Duration::from_millis(1)),
-            Some(Duration::ZERO)
+            None
         );
         assert!(!fence.is_active(t0 + POST_TOOL_STRAY_TURN_WINDOW + Duration::from_millis(1)));
 
