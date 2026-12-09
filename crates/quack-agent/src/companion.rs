@@ -96,6 +96,9 @@ const MAX_OAUTH_PENDING: usize = 16;
 const INDEX_HTML: &str = include_str!("companion_web/index.html");
 const APP_CSS: &str = include_str!("companion_web/app.css");
 const APP_JS: &str = include_str!("companion_web/app.js");
+const DISPLAY_HTML: &str = include_str!("companion_web/display.html");
+const DISPLAY_CSS: &str = include_str!("companion_web/display.css");
+const DISPLAY_JS: &str = include_str!("companion_web/display.js");
 const MANIFEST_JSON: &str = include_str!("companion_web/manifest.json");
 const ICON_SVG: &str = include_str!("companion_web/icon.svg");
 const FAVICON_ICO: &[u8] = include_bytes!("companion_web/favicon.ico");
@@ -1722,7 +1725,7 @@ async fn write_http_response<W: AsyncWriteExt + Unpin>(
          X-Frame-Options: DENY\r\n\
          Referrer-Policy: no-referrer\r\n",
     );
-    if is_api {
+    if is_api || set_cookie.is_some() {
         head.push_str("Cache-Control: no-store\r\n");
     }
     if is_html {
@@ -1796,6 +1799,29 @@ async fn dispatch_request(
             "/app.js" => Some(HttpResponse::static_asset(
                 "application/javascript; charset=utf-8",
                 APP_JS.as_bytes(),
+                false,
+            )),
+            "/display" | "/display.html" => {
+                let mut resp = HttpResponse::static_asset(
+                    "text/html; charset=utf-8",
+                    DISPLAY_HTML.as_bytes(),
+                    true,
+                );
+                if let Some(bearer) = extract_bearer_token(&req.headers)
+                    && state.authenticate_token(&bearer).is_some()
+                {
+                    resp.set_cookie = Some(build_session_cookie(&bearer, is_loopback_https_proxy(req, peer)));
+                }
+                Some(resp)
+            }
+            "/display.css" => Some(HttpResponse::static_asset(
+                "text/css; charset=utf-8",
+                DISPLAY_CSS.as_bytes(),
+                false,
+            )),
+            "/display.js" => Some(HttpResponse::static_asset(
+                "application/javascript; charset=utf-8",
+                DISPLAY_JS.as_bytes(),
                 false,
             )),
             "/manifest.json" => Some(HttpResponse::static_asset(
@@ -12520,6 +12546,62 @@ mod tests {
         assert_eq!(clear_resp.status().as_u16(), 200);
         assert_eq!(rt.ctx.api_usage.budget_config(), (None, 1));
         assert!(rt.ctx.api_usage.summary().remaining_budget_usd.is_none());
+
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn satellite_display_routes_serve_1024x600_bento_assets_with_strict_csp() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = Arc::new(
+            QuackRuntime::new(QuackRuntimeConfig::new(dir.path().join("runtime"))).unwrap(),
+        );
+        let handle = start_companion_server(
+            Arc::clone(&rt),
+            CompanionConfig {
+                bind_addr: "127.0.0.1:0".into(),
+                friendly_name: "Kitchen".into(),
+                mdns_hostname: "kitchen".into(),
+                state_dir: dir.path().join("state"),
+                ui_dirty: None,
+            },
+        )
+        .await
+        .unwrap();
+        let base = format!("http://{}", handle.local_addr());
+        let client = reqwest::Client::new();
+
+        let html_resp = client.get(format!("{base}/display")).send().await.unwrap();
+        assert_eq!(html_resp.status().as_u16(), 200);
+        assert_eq!(
+            html_resp
+                .headers()
+                .get("x-frame-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("DENY")
+        );
+        let csp = html_resp
+            .headers()
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(csp.contains("script-src 'self'"), "CSP must keep script-src 'self': {csp}");
+        let html_body = html_resp.text().await.unwrap();
+        assert!(html_body.contains("Quack Satellite Display"));
+        assert!(html_body.contains("/display.css"));
+        assert!(html_body.contains("/display.js"));
+
+        let css_resp = client.get(format!("{base}/display.css")).send().await.unwrap();
+        assert_eq!(css_resp.status().as_u16(), 200);
+        let css_body = css_resp.text().await.unwrap();
+        assert!(css_body.contains("DM Sans"));
+        assert!(css_body.contains(r#"html[data-palette="night"]"#));
+
+        let js_resp = client.get(format!("{base}/display.js")).send().await.unwrap();
+        assert_eq!(js_resp.status().as_u16(), 200);
+        let js_body = js_resp.text().await.unwrap();
+        assert!(js_body.contains("pointerdown"));
+        assert!(js_body.contains("/api/pair/request"));
 
         handle.shutdown();
     }
