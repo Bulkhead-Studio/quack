@@ -17,6 +17,8 @@ services:
     read_only: true
     tmpfs:
       - /tmp:size=32m,noexec,nosuid,nodev
+    # On Linux homelab hosts using CastKeeper's IP-bound bootstrap nonce, prefer
+    # `network_mode: host` (removing `ports:`) so Docker proxy preserves the Cast device's LAN IP.
     ports:
       - "${QUACK_BIND_HOST:-127.0.0.1}:${QUACK_PORT:-8088}:8088"
     environment:
