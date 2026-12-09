@@ -4922,6 +4922,14 @@ impl ScreensaverService {
     }
 
     pub async fn sync_album(&self, album_id: &str) -> Result<AlbumSummary, ScreensaverError> {
+        self.sync_album_inner(album_id, true).await
+    }
+
+    async fn sync_album_inner(
+        &self,
+        album_id: &str,
+        rebuild_scheduler: bool,
+    ) -> Result<AlbumSummary, ScreensaverError> {
         let src = self
             .all_sources()
             .into_iter()
@@ -5092,7 +5100,9 @@ impl ScreensaverService {
 
         self.commit_manifest_and_assets(&manifest, processed_assets)?;
         self.enforce_cache_budget()?;
-        self.rebuild_scheduler(&self.config.album_mix)?;
+        if rebuild_scheduler {
+            self.rebuild_scheduler(&self.config.album_mix)?;
+        }
 
         self.list_albums()?
             .into_iter()
@@ -5107,8 +5117,14 @@ impl ScreensaverService {
             .filter(|s| s.enabled())
             .map(|s| s.id().to_string())
             .collect();
+        let mut any_synced = false;
         for id in sources {
-            let _ = self.sync_album(&id).await;
+            if self.sync_album_inner(&id, false).await.is_ok() {
+                any_synced = true;
+            }
+        }
+        if any_synced {
+            self.rebuild_scheduler(&self.config.album_mix)?;
         }
         self.list_albums()
     }

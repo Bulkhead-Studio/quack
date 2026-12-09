@@ -916,6 +916,7 @@ impl QuackUiDriver {
                 .music
                 .reconcile_stale_local_playback(native.is_active())
         {
+            native.stop();
             self.controller.mark_ui_dirty();
         }
 
