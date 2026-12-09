@@ -134,11 +134,139 @@ pub(crate) fn default_unity_loudness_gain_milli() -> u16 {
     DEFAULT_UNITY_LOUDNESS_GAIN_MILLI
 }
 
-pub(crate) fn is_valid_youtube_video_id(id: &str) -> bool {
+pub fn is_valid_youtube_video_id(id: &str) -> bool {
     id.len() == 11
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+const MAX_YOUTUBE_URL_TIMESTAMP_SECS: u64 = 7 * 24 * 3600;
+
+fn parse_youtube_timestamp_secs(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Ok(secs) = lower.parse::<u64>() {
+        return Some(secs.min(MAX_YOUTUBE_URL_TIMESTAMP_SECS));
+    }
+    if let Some(num) = lower.strip_suffix('s')
+        && num.bytes().all(|b| b.is_ascii_digit())
+        && !num.is_empty()
+    {
+        return num
+            .parse::<u64>()
+            .ok()
+            .map(|s| s.min(MAX_YOUTUBE_URL_TIMESTAMP_SECS));
+    }
+    let mut total: u64 = 0;
+    let mut current: u64 = 0;
+    let mut has_digits = false;
+    let mut saw_h = false;
+    let mut saw_m = false;
+    let mut saw_s = false;
+    for ch in lower.chars() {
+        if let Some(d) = ch.to_digit(10) {
+            current = current.saturating_mul(10).saturating_add(d as u64);
+            has_digits = true;
+            continue;
+        }
+        if !has_digits {
+            return None;
+        }
+        match ch {
+            'h' if !saw_h && !saw_m && !saw_s => {
+                saw_h = true;
+                total = total.saturating_add(current.saturating_mul(3600));
+            }
+            'm' if !saw_m && !saw_s => {
+                saw_m = true;
+                total = total.saturating_add(current.saturating_mul(60));
+            }
+            's' if !saw_s => {
+                saw_s = true;
+                total = total.saturating_add(current);
+            }
+            _ => return None,
+        }
+        current = 0;
+        has_digits = false;
+    }
+    if has_digits {
+        if saw_s {
+            return None;
+        }
+        total = total.saturating_add(current);
+    }
+    if saw_h || saw_m || saw_s {
+        Some(total.min(MAX_YOUTUBE_URL_TIMESTAMP_SECS))
+    } else {
+        None
+    }
+}
+
+/// Extract `(video_id, optional_position_secs)` from a valid YouTube HTTP/HTTPS URL.
+/// Accepts `youtube.com/watch`, `m.youtube.com/watch`, `music.youtube.com/watch`,
+/// `youtu.be/<id>`, `youtube.com/shorts/<id>`, `youtube.com/live/<id>`, and
+/// `youtube.com/embed/<id>` (plus `youtube-nocookie.com/embed/<id>`), rejecting all other hosts.
+pub fn parse_youtube_url(raw: &str) -> Option<(String, Option<u64>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let is_short_host = matches!(host.as_str(), "youtu.be" | "www.youtu.be");
+    let is_youtube_host = matches!(
+        host.as_str(),
+        "youtube.com"
+            | "www.youtube.com"
+            | "m.youtube.com"
+            | "music.youtube.com"
+            | "youtube-nocookie.com"
+            | "www.youtube-nocookie.com"
+    );
+    if !is_short_host && !is_youtube_host {
+        return None;
+    }
+    let segs: Vec<&str> = parsed
+        .path_segments()
+        .map(|s| s.filter(|p| !p.is_empty()).collect())
+        .unwrap_or_default();
+    let video_id: String = if is_short_host {
+        segs.first().copied()?.trim().to_string()
+    } else if segs.first().copied() == Some("watch") || segs.is_empty() {
+        parsed
+            .query_pairs()
+            .find_map(|(k, v)| (k == "v").then(|| v.trim().to_string()))?
+    } else if matches!(
+        segs.first().copied(),
+        Some("shorts" | "live" | "embed" | "v")
+    ) {
+        segs.get(1).copied()?.trim().to_string()
+    } else {
+        return None;
+    };
+    if !is_valid_youtube_video_id(&video_id) {
+        return None;
+    }
+    let mut timestamp: Option<u64> = None;
+    for (k, v) in parsed.query_pairs() {
+        if k == "t" {
+            if let Some(secs) = parse_youtube_timestamp_secs(&v) {
+                timestamp = Some(secs);
+                break;
+            }
+        } else if k == "start" && timestamp.is_none() {
+            timestamp = parse_youtube_timestamp_secs(&v);
+        }
+    }
+    Some((video_id, timestamp))
 }
 
 fn sanitize_youtube_thumb_url(raw: &str) -> Option<String> {
@@ -1599,6 +1727,7 @@ pub struct YouTubeService {
     policy_store: std::sync::RwLock<Option<Arc<crate::youtube_policy::YouTubePolicyStore>>>,
     history_store: std::sync::RwLock<Option<Arc<crate::youtube_policy::YouTubeHistoryStore>>>,
     last_history_saved: Mutex<Option<(String, u64)>>,
+    lounge_status: Mutex<YouTubeLoungePublicStatus>,
     http: reqwest::Client,
     #[cfg(test)]
     before_stop_lock_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -1676,6 +1805,7 @@ impl YouTubeService {
             policy_store: std::sync::RwLock::new(None),
             history_store: std::sync::RwLock::new(None),
             last_history_saved: Mutex::new(None),
+            lounge_status: Mutex::new(YouTubeLoungePublicStatus::default()),
             http,
             #[cfg(test)]
             before_stop_lock_hook: Mutex::new(None),
@@ -5363,6 +5493,78 @@ impl YouTubeService {
         Ok((token, expiration))
     }
 
+    /// Snapshot of non-secret YouTube Lounge receiver metadata (never includes `lounge_token`).
+    pub fn lounge_public_status(&self) -> YouTubeLoungePublicStatus {
+        self.lounge_status.lock().unwrap().clone()
+    }
+
+    /// Update non-secret YouTube Lounge receiver metadata published to UI and Companion API.
+    pub fn set_lounge_public_status(&self, mut status: YouTubeLoungePublicStatus) {
+        status.dial_name = status
+            .dial_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        status.screen_id = status
+            .screen_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| is_valid_lounge_token(s));
+        status.pairing_code = status
+            .pairing_code
+            .as_deref()
+            .and_then(format_lounge_pairing_code);
+        *self.lounge_status.lock().unwrap() = status;
+    }
+
+    /// Request a 12-digit `"Link with TV code"` (`XXX XXX XXX XXX`) for this Lounge screen
+    /// via `POST /api/lounge/pairing/get_pairing_code?ctx=pair`.
+    pub async fn lounge_get_pairing_code(
+        &self,
+        screen_id: &str,
+        lounge_token: &str,
+        screen_name: &str,
+    ) -> Result<String, String> {
+        let sid = screen_id.trim();
+        let tok = lounge_token.trim();
+        if !is_valid_lounge_token(sid) || !is_valid_lounge_token(tok) {
+            return Err("invalid lounge screen_id or lounge_token".into());
+        }
+        let clean_name = {
+            let s = sanitize_text(screen_name.trim(), 64);
+            if s.is_empty() {
+                "Quack".to_string()
+            } else {
+                s
+            }
+        };
+        let clean_base = self.innertube_base_url.trim_end_matches('/');
+        let url = format!("{clean_base}/api/lounge/pairing/get_pairing_code?ctx=pair");
+        let body = form_encode(&[
+            ("access_type", "permanent"),
+            ("app", "lb-v4"),
+            ("lounge_token", tok),
+            ("screen_id", sid),
+            ("screen_name", &clean_name),
+        ]);
+        let resp = self
+            .http
+            .post(&url)
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .header(reqwest::header::USER_AGENT, "Mozilla/5.0")
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| format!("lounge get_pairing_code error: {}", e.without_url()))?;
+        if !resp.status().is_success() {
+            return Err(format!("lounge get_pairing_code HTTP {}", resp.status()));
+        }
+        let text = read_bounded_text(resp, 4096, "lounge get_pairing_code").await?;
+        format_lounge_pairing_code(&text)
+            .ok_or_else(|| "invalid lounge pairing_code returned".to_string())
+    }
+
     /// Resolve a mobile DIAL `pairingCode` via `/api/lounge/pairing/get_screen`.
     pub async fn lounge_get_screen_by_pairing_code(
         &self,
@@ -7159,6 +7361,47 @@ pub struct YouTubeLoungeScreenCredentials {
     pub lounge_token: String,
     pub pairing_code: Option<String>,
     pub expiration_unix_ms: Option<u64>,
+    #[serde(default)]
+    pub pairing_code_fetched_unix_ms: Option<u64>,
+}
+
+/// Public, non-secret YouTube Lounge screen status exposed to UI & Companion API.
+/// By design, this struct never contains `lounge_token`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct YouTubeLoungePublicStatus {
+    pub dial_name: Option<String>,
+    pub screen_id: Option<String>,
+    pub pairing_code: Option<String>,
+    pub connected: bool,
+}
+
+/// Normalize a raw 12-digit (or 9-digit) YouTube Lounge TV pairing code into `XXX XXX XXX XXX`.
+pub fn format_lounge_pairing_code(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_digit() || c.is_ascii_whitespace() || c == '-')
+    {
+        return None;
+    }
+    let digits: String = trimmed.chars().filter(char::is_ascii_digit).collect();
+    match digits.len() {
+        12 => Some(format!(
+            "{} {} {} {}",
+            &digits[0..3],
+            &digits[3..6],
+            &digits[6..9],
+            &digits[9..12]
+        )),
+        9 => Some(format!(
+            "{} {} {}",
+            &digits[0..3],
+            &digits[3..6],
+            &digits[6..9]
+        )),
+        _ => None,
+    }
 }
 
 /// Active BrowserChannel session state for YouTube Lounge long-polling.
@@ -10314,5 +10557,102 @@ mod tests {
             .unwrap();
         assert!(yt2.enforce_active_policy().is_some());
         assert_eq!(yt2.playback_state().status, YouTubeStatus::Idle);
+    }
+
+    #[test]
+    fn parse_youtube_url_extracts_video_id_and_timestamps_and_rejects_non_youtube_hosts() {
+        assert_eq!(
+            parse_youtube_url("https://youtu.be/dQw4w9WgXcQ"),
+            Some(("dQw4w9WgXcQ".into(), None))
+        );
+        assert_eq!(
+            parse_youtube_url("https://youtu.be/dQw4w9WgXcQ?t=90"),
+            Some(("dQw4w9WgXcQ".into(), Some(90)))
+        );
+        assert_eq!(
+            parse_youtube_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=1m30s"),
+            Some(("dQw4w9WgXcQ".into(), Some(90)))
+        );
+        assert_eq!(
+            parse_youtube_url("https://m.youtube.com/watch?v=qkDuckSng01&start=42"),
+            Some(("qkDuckSng01".into(), Some(42)))
+        );
+        assert_eq!(
+            parse_youtube_url("https://music.youtube.com/watch?v=qkLullaby02&list=RD123"),
+            Some(("qkLullaby02".into(), None))
+        );
+        assert_eq!(
+            parse_youtube_url("https://youtube.com/shorts/qkPasta0003?feature=share"),
+            Some(("qkPasta0003".into(), None))
+        );
+        assert_eq!(
+            parse_youtube_url("https://www.youtube.com/live/qkHeKids004?t=1h2m3s"),
+            Some(("qkHeKids004".into(), Some(3723)))
+        );
+
+        // Negative controls: non-YouTube hosts, spoofed subdomains, bad schemes, invalid IDs.
+        assert_eq!(parse_youtube_url("https://example.com/watch?v=dQw4w9WgXcQ"), None);
+        assert_eq!(parse_youtube_url("https://youtube.com.evil.example/watch?v=dQw4w9WgXcQ"), None);
+        assert_eq!(parse_youtube_url("https://notyoutube.com/watch?v=dQw4w9WgXcQ"), None);
+        assert_eq!(parse_youtube_url("javascript:alert(1)"), None);
+        assert_eq!(parse_youtube_url("https://youtu.be/short"), None);
+        assert_eq!(parse_youtube_url("https://www.youtube.com/channel/UC1234567890"), None);
+    }
+
+    #[test]
+    fn format_lounge_pairing_code_normalizes_digits_and_rejects_noise() {
+        assert_eq!(
+            format_lounge_pairing_code("123456789012\n"),
+            Some("123 456 789 012".into())
+        );
+        assert_eq!(
+            format_lounge_pairing_code("123-456-789-012"),
+            Some("123 456 789 012".into())
+        );
+        assert_eq!(
+            format_lounge_pairing_code("123 456 789"),
+            Some("123 456 789".into())
+        );
+        assert_eq!(format_lounge_pairing_code("<html>123456789012</html>"), None);
+        assert_eq!(format_lounge_pairing_code("12345"), None);
+        assert_eq!(format_lounge_pairing_code(""), None);
+    }
+
+    #[tokio::test]
+    async fn lounge_get_pairing_code_fetches_and_formats_12_digit_code() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let ok = req.starts_with("POST /api/lounge/pairing/get_pairing_code?ctx=pair")
+                    && req.contains("screen_id=scr-42")
+                    && req.contains("lounge_token=tok-99")
+                    && req.contains("access_type=permanent");
+                let (status, body) = if ok {
+                    ("200 OK", "987654321012")
+                } else {
+                    ("400 Bad Request", "bad")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let yt = YouTubeService::with_fixture()
+            .with_innertube_base_url(format!("http://{addr}"))
+            .unwrap();
+        let code = yt
+            .lounge_get_pairing_code("scr-42", "tok-99", "QuackKitchen")
+            .await
+            .unwrap();
+        assert_eq!(code, "987 654 321 012");
+        let _ = srv.await;
     }
 }

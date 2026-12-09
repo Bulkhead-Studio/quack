@@ -16,7 +16,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use quack_agent::youtube::{
-    YouTubeLoungeBindSession, YouTubeLoungeCommand, YouTubeLoungeScreenCredentials, YouTubeService,
+    YouTubeLoungeBindSession, YouTubeLoungeCommand, YouTubeLoungePublicStatus,
+    YouTubeLoungeScreenCredentials, YouTubeService, format_lounge_pairing_code,
 };
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -26,12 +27,23 @@ use crate::youtube_player::YouTubePlayer;
 
 const LOUNGE_CREDS_FILE: &str = "youtube-lounge.json";
 const TOKEN_REFRESH_MARGIN_MS: u64 = 5 * 60 * 1000;
+const PAIRING_CODE_TTL_MS: u64 = 4 * 60 * 1000;
 const BIND_POLL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Load persisted Lounge credentials if still fresh, or register/refresh via YouTube Lounge endpoints.
 pub async fn load_or_register_credentials(
     state_dir: &Path,
     youtube: &YouTubeService,
+) -> Result<YouTubeLoungeScreenCredentials, String> {
+    load_or_register_credentials_for_screen(state_dir, youtube, "Quack").await
+}
+
+/// Load persisted Lounge credentials for `screen_name`, refreshing `lounge_token` and best-effort
+/// fetching/refreshing the 12-digit `"Link with TV code"` (`pairing_code`).
+pub async fn load_or_register_credentials_for_screen(
+    state_dir: &Path,
+    youtube: &YouTubeService,
+    screen_name: &str,
 ) -> Result<YouTubeLoungeScreenCredentials, String> {
     let path = state_dir.join(LOUNGE_CREDS_FILE);
     let now_ms = now_unix_ms();
@@ -40,13 +52,30 @@ pub async fn load_or_register_credentials(
         .ok()
         .and_then(|raw| serde_json::from_str::<YouTubeLoungeScreenCredentials>(&raw).ok());
 
-    if let Some(ref creds) = existing {
+    if let Some(mut creds) = existing.clone() {
         let token_fresh = creds
             .expiration_unix_ms
             .map(|exp| exp > now_ms.saturating_add(TOKEN_REFRESH_MARGIN_MS))
             .unwrap_or(false);
         if !creds.screen_id.is_empty() && !creds.lounge_token.is_empty() && token_fresh {
-            return Ok(creds.clone());
+            creds.pairing_code = creds
+                .pairing_code
+                .as_deref()
+                .and_then(format_lounge_pairing_code);
+            let pairing_fresh = creds.pairing_code.is_some()
+                && creds
+                    .pairing_code_fetched_unix_ms
+                    .is_some_and(|fetched| now_ms.saturating_sub(fetched) < PAIRING_CODE_TTL_MS);
+            if !pairing_fresh
+                && let Ok(code) = youtube
+                    .lounge_get_pairing_code(&creds.screen_id, &creds.lounge_token, screen_name)
+                    .await
+            {
+                creds.pairing_code = Some(code);
+                creds.pairing_code_fetched_unix_ms = Some(now_ms);
+                let _ = persist_credentials(&path, &creds);
+            }
+            return Ok(creds);
         }
     }
 
@@ -55,11 +84,25 @@ pub async fn load_or_register_credentials(
         None => youtube.lounge_generate_screen_id().await?,
     };
     let (lounge_token, expiration_unix_ms) = youtube.lounge_get_lounge_token(&screen_id).await?;
+    let (pairing_code, pairing_code_fetched_unix_ms) = match youtube
+        .lounge_get_pairing_code(&screen_id, &lounge_token, screen_name)
+        .await
+    {
+        Ok(code) => (Some(code), Some(now_ms)),
+        Err(_) => (
+            existing
+                .as_ref()
+                .and_then(|c| c.pairing_code.as_deref())
+                .and_then(format_lounge_pairing_code),
+            existing.as_ref().and_then(|c| c.pairing_code_fetched_unix_ms),
+        ),
+    };
     let creds = YouTubeLoungeScreenCredentials {
         screen_id,
         lounge_token,
-        pairing_code: existing.and_then(|c| c.pairing_code),
+        pairing_code,
         expiration_unix_ms: expiration_unix_ms.or_else(|| Some(now_ms + 3_600_000)),
+        pairing_code_fetched_unix_ms,
     };
     persist_credentials(&path, &creds)?;
     Ok(creds)
@@ -321,9 +364,31 @@ pub async fn apply_lounge_command_with_blocker(
     }
 }
 
+#[derive(Clone, Default)]
+struct LoungeRuntimeState {
+    device_id: String,
+    screen_name: String,
+    screen_id: Option<String>,
+    lounge_token: Option<String>,
+    pairing_code: Option<String>,
+    connected: bool,
+}
+
+impl LoungeRuntimeState {
+    fn public_status(&self) -> YouTubeLoungePublicStatus {
+        YouTubeLoungePublicStatus {
+            dial_name: Some(self.screen_name.clone()).filter(|s| !s.trim().is_empty()),
+            screen_id: self.screen_id.clone(),
+            pairing_code: self.pairing_code.clone(),
+            connected: self.connected,
+        }
+    }
+}
+
 /// Active background YouTube Lounge receiver handle.
 pub struct YouTubeLounge {
-    screen_id: Arc<Mutex<Option<String>>>,
+    runtime_state: Arc<Mutex<LoungeRuntimeState>>,
+    youtube: Arc<YouTubeService>,
     stop: Arc<Notify>,
     task: Mutex<Option<JoinHandle<()>>>,
 }
@@ -342,25 +407,41 @@ impl YouTubeLounge {
         ui_wake: Arc<dyn Fn() + Send + Sync>,
         kids_mode_blocker: Option<ExternalReceiverBlocker>,
     ) -> Arc<Self> {
-        let screen_id = Arc::new(Mutex::new(
-            fs::read_to_string(state_dir.join(LOUNGE_CREDS_FILE))
-                .ok()
-                .and_then(|raw| {
-                    serde_json::from_str::<YouTubeLoungeScreenCredentials>(&raw).ok()
-                })
-                .map(|c| c.screen_id)
+        let cached = fs::read_to_string(state_dir.join(LOUNGE_CREDS_FILE))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<YouTubeLoungeScreenCredentials>(&raw).ok());
+        let initial_state = LoungeRuntimeState {
+            device_id: device_id.clone(),
+            screen_name: screen_name.clone(),
+            screen_id: cached
+                .as_ref()
+                .map(|c| c.screen_id.clone())
                 .filter(|s| !s.is_empty()),
-        ));
+            lounge_token: cached
+                .as_ref()
+                .map(|c| c.lounge_token.clone())
+                .filter(|s| !s.is_empty()),
+            pairing_code: cached
+                .as_ref()
+                .and_then(|c| c.pairing_code.as_deref())
+                .and_then(format_lounge_pairing_code),
+            connected: false,
+        };
 
-        if let Some(ref sid) = *screen_id.lock().unwrap()
-            && let Some(ref srv) = *dial.lock().unwrap()
-        {
-            srv.set_lounge_screen_id(Some(sid.clone()));
+        if let Some(ref srv) = *dial.lock().unwrap() {
+            srv.set_lounge_info(
+                initial_state.screen_id.clone(),
+                initial_state.lounge_token.clone(),
+                Some(initial_state.device_id.clone()),
+            );
         }
+        youtube.set_lounge_public_status(initial_state.public_status());
 
+        let runtime_state = Arc::new(Mutex::new(initial_state));
         let stop = Arc::new(Notify::new());
         let handle = Arc::new(Self {
-            screen_id: Arc::clone(&screen_id),
+            runtime_state: Arc::clone(&runtime_state),
+            youtube: Arc::clone(&youtube),
             stop: Arc::clone(&stop),
             task: Mutex::new(None),
         });
@@ -372,7 +453,7 @@ impl YouTubeLounge {
             youtube,
             player,
             dial,
-            screen_id,
+            runtime_state,
             stop_competing,
             ui_wake,
             kids_mode_blocker,
@@ -383,7 +464,21 @@ impl YouTubeLounge {
     }
 
     pub fn screen_id(&self) -> Option<String> {
-        self.screen_id.lock().unwrap().clone()
+        self.runtime_state.lock().unwrap().screen_id.clone()
+    }
+
+    pub fn pairing_code(&self) -> Option<String> {
+        self.runtime_state.lock().unwrap().pairing_code.clone()
+    }
+
+    /// Push current Lounge metadata (`screenId`, `loungeToken`, `deviceId`) onto a `DialServer`.
+    pub fn sync_to_dial(&self, server: &DialServer) {
+        let st = self.runtime_state.lock().unwrap();
+        server.set_lounge_info(
+            st.screen_id.clone(),
+            st.lounge_token.clone(),
+            Some(st.device_id.clone()).filter(|s| !s.trim().is_empty()),
+        );
     }
 
     /// Dispatch a mobile DIAL `POST /apps/YouTube` request directly onto `youtube_player`.
@@ -542,6 +637,12 @@ impl YouTubeLounge {
         if let Some(task) = self.task.lock().unwrap().take() {
             task.abort();
         }
+        let pub_status = {
+            let mut st = self.runtime_state.lock().unwrap();
+            st.connected = false;
+            st.public_status()
+        };
+        self.youtube.set_lounge_public_status(pub_status);
     }
 }
 
@@ -559,7 +660,7 @@ async fn run_lounge_loop(
     youtube: Arc<YouTubeService>,
     player: YouTubePlayer,
     dial: Arc<Mutex<Option<DialServer>>>,
-    screen_id_slot: Arc<Mutex<Option<String>>>,
+    runtime_state: Arc<Mutex<LoungeRuntimeState>>,
     stop_competing: Arc<dyn Fn() + Send + Sync>,
     ui_wake: Arc<dyn Fn() + Send + Sync>,
     kids_mode_blocker: Option<ExternalReceiverBlocker>,
@@ -569,9 +670,9 @@ async fn run_lounge_loop(
     loop {
         let creds = tokio::select! {
             _ = stop.notified() => return,
-            res = load_or_register_credentials(&state_dir, &youtube) => res,
+            res = load_or_register_credentials_for_screen(&state_dir, &youtube, &screen_name) => res,
         };
-        let creds = match creds {
+        let mut creds = match creds {
             Ok(c) => {
                 backoff = Duration::from_secs(5);
                 c
@@ -587,10 +688,24 @@ async fn run_lounge_loop(
             }
         };
 
-        *screen_id_slot.lock().unwrap() = Some(creds.screen_id.clone());
-        if let Some(ref srv) = *dial.lock().unwrap() {
-            srv.set_lounge_screen_id(Some(creds.screen_id.clone()));
+        {
+            let pub_status = {
+                let mut st = runtime_state.lock().unwrap();
+                st.screen_id = Some(creds.screen_id.clone());
+                st.lounge_token = Some(creds.lounge_token.clone());
+                st.pairing_code = creds.pairing_code.clone();
+                st.public_status()
+            };
+            youtube.set_lounge_public_status(pub_status);
         }
+        if let Some(ref srv) = *dial.lock().unwrap() {
+            srv.set_lounge_info(
+                Some(creds.screen_id.clone()),
+                Some(creds.lounge_token.clone()),
+                Some(device_id.clone()),
+            );
+        }
+        ui_wake();
 
         let open_res = tokio::select! {
             _ = stop.notified() => return,
@@ -600,6 +715,12 @@ async fn run_lounge_loop(
             Ok(pair) => pair,
             Err(err) => {
                 log::debug!(event = "yt_lounge_bind_open_retry"; "YouTube Lounge bind open failed: {err}");
+                let pub_status = {
+                    let mut st = runtime_state.lock().unwrap();
+                    st.connected = false;
+                    st.public_status()
+                };
+                youtube.set_lounge_public_status(pub_status);
                 tokio::select! {
                     _ = stop.notified() => return,
                     _ = tokio::time::sleep(backoff) => {}
@@ -608,6 +729,16 @@ async fn run_lounge_loop(
                 continue;
             }
         };
+
+        {
+            let pub_status = {
+                let mut st = runtime_state.lock().unwrap();
+                st.connected = true;
+                st.public_status()
+            };
+            youtube.set_lounge_public_status(pub_status);
+        }
+        ui_wake();
 
         process_lounge_cmds(
             init_cmds,
@@ -625,6 +756,34 @@ async fn run_lounge_loop(
         .await;
 
         loop {
+            let now_ms = now_unix_ms();
+            if creds
+                .expiration_unix_ms
+                .is_some_and(|exp| exp <= now_ms.saturating_add(TOKEN_REFRESH_MARGIN_MS))
+            {
+                break;
+            }
+            let pairing_stale = creds.pairing_code.is_none()
+                || creds
+                    .pairing_code_fetched_unix_ms
+                    .is_none_or(|fetched| now_ms.saturating_sub(fetched) >= PAIRING_CODE_TTL_MS);
+            if pairing_stale
+                && let Ok(code) = youtube
+                    .lounge_get_pairing_code(&creds.screen_id, &creds.lounge_token, &screen_name)
+                    .await
+            {
+                creds.pairing_code = Some(code.clone());
+                creds.pairing_code_fetched_unix_ms = Some(now_ms);
+                let _ = persist_credentials(&state_dir.join(LOUNGE_CREDS_FILE), &creds);
+                let pub_status = {
+                    let mut st = runtime_state.lock().unwrap();
+                    st.pairing_code = Some(code);
+                    st.public_status()
+                };
+                youtube.set_lounge_public_status(pub_status);
+                ui_wake();
+            }
+
             let poll_res = tokio::select! {
                 _ = stop.notified() => return,
                 res = youtube.lounge_bind_poll(
@@ -655,6 +814,12 @@ async fn run_lounge_loop(
                 }
                 Err(err) => {
                     log::debug!(event = "yt_lounge_poll_reconnect"; "YouTube Lounge bind poll ended: {err}");
+                    let pub_status = {
+                        let mut st = runtime_state.lock().unwrap();
+                        st.connected = false;
+                        st.public_status()
+                    };
+                    youtube.set_lounge_public_status(pub_status);
                     break;
                 }
             }
@@ -1650,6 +1815,156 @@ mod tests {
         assert_eq!(allowed, Some(true));
         assert_eq!(yt.playback_state().video_id.as_deref(), Some("dQw4w9WgXcQ"));
 
+        player.shutdown();
+    }
+
+    #[tokio::test]
+    async fn lounge_fetches_tv_code_and_syncs_dial_v22_metadata_and_public_status() {
+        use std::net::Ipv4Addr;
+        use tokio::net::TcpStream;
+
+        let _yt_lock = crate::youtube_player::NATIVE_YT_TEST_LOCK.lock().await;
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+
+        let mock_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = server.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let (status, ctype, body) = if first
+                        .starts_with("GET /api/lounge/pairing/generate_screen_id")
+                    {
+                        ("200 OK", "text/plain", "screen-quack-tv".to_string())
+                    } else if first.starts_with("POST /api/lounge/pairing/get_lounge_token_batch") {
+                        (
+                            "200 OK",
+                            "application/json",
+                            serde_json::json!({
+                                "screens": [{
+                                    "screenId": "screen-quack-tv",
+                                    "loungeToken": "lounge-tok-v22",
+                                    "expiration": 9_999_999_999_000u64
+                                }]
+                            })
+                            .to_string(),
+                        )
+                    } else if first.starts_with("POST /api/lounge/pairing/get_pairing_code") {
+                        ("200 OK", "text/plain", "123456789012".to_string())
+                    } else if first.starts_with("POST /api/lounge/bc/bind") && req.contains("count=0")
+                    {
+                        let frame = "[[0,[\"c\",\"sid-tv\",\"\",8]],[1,[\"S\",\"gsess-tv\"]]]";
+                        ("200 OK", "text/plain", format!("{}\n{}", frame.len(), frame))
+                    } else {
+                        // Hold poll open briefly so connected=true stays observed cleanly.
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        ("200 OK", "text/plain", String::new())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let yt = Arc::new(
+            YouTubeService::with_backend(
+                Arc::new(FixtureYouTubeProvider::default()),
+                YouTubeViewerBackend::NativeGStreamer,
+                None,
+            )
+            .unwrap()
+            .with_innertube_base_url(&base_url)
+            .unwrap(),
+        );
+
+        let dir = TempDir::new().unwrap();
+        let creds = load_or_register_credentials_for_screen(dir.path(), &yt, "QuackKitchen")
+            .await
+            .unwrap();
+        assert_eq!(creds.screen_id, "screen-quack-tv");
+        assert_eq!(creds.lounge_token, "lounge-tok-v22");
+        assert_eq!(creds.pairing_code.as_deref(), Some("123 456 789 012"));
+
+        let (dial_srv, _events) = DialServer::start(
+            crate::dial::DialConfig {
+                friendly_name: "QuackKitchen".into(),
+                uuid: "44444444-4444-4444-8444-444444444444".into(),
+                lan_ip: Ipv4Addr::LOCALHOST,
+                port: 0,
+            },
+            tokio::sync::watch::channel(true).1,
+        )
+        .await
+        .unwrap();
+        let dial_addr = dial_srv.local_addr();
+        let dial = Arc::new(Mutex::new(Some(dial_srv)));
+
+        let player = YouTubePlayer::new(
+            dir.path().to_path_buf(),
+            Arc::clone(&yt),
+            None,
+            tokio::runtime::Handle::current(),
+            0.35,
+            Arc::new(|| {}),
+        );
+
+        let lounge = YouTubeLounge::start(
+            dir.path().to_path_buf(),
+            "dev-kitchen-01".into(),
+            "QuackKitchen".into(),
+            &tokio::runtime::Handle::current(),
+            Arc::clone(&yt),
+            player.clone(),
+            Arc::clone(&dial),
+            Arc::new(|| {}),
+            Arc::new(|| {}),
+            None,
+        );
+
+        assert_eq!(lounge.pairing_code().as_deref(), Some("123 456 789 012"));
+
+        // Wait briefly for run_lounge_loop to open bind session and mark connected=true.
+        for _ in 0..40 {
+            if yt.lounge_public_status().connected {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let pub_st = yt.lounge_public_status();
+        assert!(pub_st.connected);
+        assert_eq!(pub_st.dial_name.as_deref(), Some("QuackKitchen"));
+        assert_eq!(pub_st.screen_id.as_deref(), Some("screen-quack-tv"));
+        assert_eq!(pub_st.pairing_code.as_deref(), Some("123 456 789 012"));
+
+        // Verify DIAL GET /apps/YouTube advertises full v2.2.1 Lounge XML.
+        let mut client = TcpStream::connect(dial_addr).await.unwrap();
+        client
+            .write_all(
+                format!(
+                    "GET /apps/YouTube HTTP/1.1\r\nHost: {dial_addr}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut xml_bytes = Vec::new();
+        let _ = client.read_to_end(&mut xml_bytes).await.unwrap();
+        let xml = String::from_utf8(xml_bytes).unwrap();
+        assert!(xml.contains(r#"dialVer="2.2.1""#));
+        assert!(xml.contains("<screenId>screen-quack-tv</screenId>"));
+        assert!(xml.contains("<theme>cl</theme>"));
+        assert!(xml.contains("<deviceId>dev-kitchen-01</deviceId>"));
+        assert!(xml.contains("<loungeToken>lounge-tok-v22</loungeToken>"));
+        assert!(xml.contains("<loungeTokenRefreshIntervalMs>1500000</loungeTokenRefreshIntervalMs>"));
+
+        lounge.shutdown();
+        mock_task.abort();
         player.shutdown();
     }
 }

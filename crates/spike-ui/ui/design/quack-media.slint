@@ -485,6 +485,7 @@ component YouTubeUpNextRow inherits Rectangle {
 
 export component QuackYouTubeApp inherits Rectangle {
     in property <string> dial-name: "Quack";
+    in property <string> tv-code: "";
     in property <[YouTubeVideoRow]> videos: [];
     in-out property <string> category: "All";
     in property <bool> receiver-available;
@@ -548,7 +549,8 @@ export component QuackYouTubeApp inherits Rectangle {
     private property <length> card-gap: 16px;
     private property <length> card-w: (root.grid-w - root.card-gap) / 2;
     private property <length> browse-y: 144px;
-    private property <length> browse-height: max(0px, root.height - root.browse-y - 24px);
+    private property <length> tv-footer-h: root.tv-code != "" ? 34px : 0px;
+    private property <length> browse-height: max(0px, root.height - root.browse-y - 24px - root.tv-footer-h);
     private property <length> card-h: root.portrait
         ? round(root.card-w * 9 / 16 / 1px) * 1px + 92px
         : (root.browse-height - root.card-gap) / 2;
@@ -910,25 +912,63 @@ export component QuackYouTubeApp inherits Rectangle {
                 opened(id) => { root.video-clicked(id); }
             }
         }
+        if root.tv-code != "": HorizontalLayout {
+            x: root.grid-x;
+            y: root.height - 38px;
+            width: root.grid-w;
+            height: 26px;
+            alignment: center;
+            spacing: 8px;
+
+            Text {
+                text: @tr("Link with TV code:");
+                font-size: 16px;
+                font-weight: 500;
+                color: Theme.idle-ink;
+                vertical-alignment: center;
+            }
+            Text {
+                text: root.tv-code;
+                font-family: "DM Sans Tnum";
+                font-size: 16px;
+                font-weight: 700;
+                letter-spacing: 0.8px;
+                color: Theme.ink-white;
+                vertical-alignment: center;
+            }
+        }
         if root.cast-help && root.discoverable: TouchArea {
             clicked => { root.cast-help = false; }
         }
         if root.cast-help && root.discoverable: QuackBentoCard {
             x: root.rtl ? 28px : parent.width - self.width - 28px;
             y: 78px;
-            width: min(420px, parent.width - 56px);
-            height: 104px;
+            width: min(440px, parent.width - 56px);
+            height: root.tv-code != "" ? 136px : 104px;
             role: "raised";
             still: root.still || Theme.is-night;
             TouchArea {}
-            Text {
-                x: 18px; width: parent.width - 36px;
-                text: "Tap Cast in the YouTube app on your phone, then choose " + root.dial-name + ".";
-                font-size: 19px;
-                font-weight: 500;
-                color: Theme.ink-white;
-                vertical-alignment: center;
-                wrap: word-wrap;
+            VerticalLayout {
+                x: 18px;
+                width: parent.width - 36px;
+                height: parent.height;
+                alignment: center;
+                spacing: 8px;
+                Text {
+                    text: "Tap Cast in the YouTube app on your phone, then choose " + root.dial-name + ".";
+                    font-size: 18px;
+                    font-weight: 500;
+                    color: Theme.ink-white;
+                    wrap: word-wrap;
+                }
+                if root.tv-code != "": Text {
+                    text: "Link with TV code: " + root.tv-code;
+                    font-family: "DM Sans Tnum";
+                    font-size: 17px;
+                    font-weight: 700;
+                    color: Theme.panel-accent;
+                    overflow: elide;
+                }
             }
         }
     }

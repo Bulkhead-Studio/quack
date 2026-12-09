@@ -2128,6 +2128,8 @@ async fn dispatch_request(
         ("POST", "/api/music/link/finish") => handle_music_link_finish(state, req, &device.id).await,
         ("GET", "/api/youtube/policy") => handle_youtube_policy_get(state),
         ("POST", "/api/youtube/policy") => handle_youtube_policy_post(state, req).await,
+        ("GET", "/api/youtube/lounge") => handle_youtube_lounge_get(state),
+        ("POST", "/api/youtube/play") => handle_youtube_play_post(state, req, &device).await,
         ("GET", "/api/music/pinned") => handle_music_pinned_list(state),
         ("POST", "/api/music/pinned") => handle_music_pinned_add(state, req).await,
         ("DELETE", "/api/music/pinned") => handle_music_pinned_delete(state, req),
@@ -4160,6 +4162,221 @@ async fn handle_youtube_policy_post(
         }
         Err(err) => HttpResponse::json("400 Bad Request", json!({ "error": err })),
     }
+}
+
+const MAX_YOUTUBE_PLAY_BODY: usize = 8 * 1024;
+const MAX_LOUNGE_CREDS_FILE_BYTES: u64 = 16 * 1024;
+
+#[derive(Debug, Deserialize)]
+struct CompanionYouTubePlayRequest {
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    video_id: Option<String>,
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default)]
+    position_secs: Option<u64>,
+}
+
+fn handle_youtube_lounge_get(state: &Arc<CompanionState>) -> HttpResponse {
+    let mut status = state.runtime.ctx.youtube.lounge_public_status();
+    if status.screen_id.is_none() || status.pairing_code.is_none() {
+        let path = state.config.state_dir.join("youtube-lounge.json");
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() <= MAX_LOUNGE_CREDS_FILE_BYTES)
+            && let Ok(raw) = std::fs::read_to_string(&path)
+            && let Ok(creds) =
+                serde_json::from_str::<crate::youtube::YouTubeLoungeScreenCredentials>(&raw)
+        {
+            // Never copy or expose `creds.lounge_token`!
+            if status.screen_id.is_none() && !creds.screen_id.trim().is_empty() {
+                status.screen_id = Some(creds.screen_id.trim().to_string());
+            }
+            if status.pairing_code.is_none() {
+                status.pairing_code = creds
+                    .pairing_code
+                    .as_deref()
+                    .and_then(crate::youtube::format_lounge_pairing_code);
+            }
+        }
+    }
+    let dial_name = status
+        .dial_name
+        .unwrap_or_else(|| state.config.friendly_name.clone());
+    HttpResponse::json(
+        "200 OK",
+        json!({
+            "ok": true,
+            "dial_name": dial_name,
+            "screen_id": status.screen_id,
+            "pairing_code": status.pairing_code,
+            "connected": status.connected,
+        }),
+    )
+}
+
+async fn handle_youtube_play_post(
+    state: &Arc<CompanionState>,
+    req: &ParsedRequest,
+    device: &AuthenticatedDevice,
+) -> HttpResponse {
+    if device.role != DeviceRole::Owner
+        && state
+            .runtime
+            .ctx
+            .youtube_policy
+            .should_block_external_receivers()
+    {
+        tracing::info!(
+            event = "kids_external_receiver_blocked",
+            receiver = "companion_youtube_play",
+            "blocked Member POST /api/youtube/play due to Kids Mode external receiver policy"
+        );
+        return HttpResponse::json(
+            "403 Forbidden",
+            json!({ "ok": false, "error": "YouTube casting is disabled during Kids Mode" }),
+        );
+    }
+    if req.body.len() > MAX_YOUTUBE_PLAY_BODY {
+        return HttpResponse::json(
+            "413 Payload Too Large",
+            json!({ "ok": false, "error": "request body too large" }),
+        );
+    }
+    let Ok(payload) = serde_json::from_slice::<CompanionYouTubePlayRequest>(&req.body) else {
+        return HttpResponse::json(
+            "400 Bad Request",
+            json!({ "ok": false, "error": "invalid YouTube play payload" }),
+        );
+    };
+
+    let raw_url = payload.url.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let raw_vid = payload
+        .video_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let raw_query = payload
+        .query
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (resolved_video_id, resolved_query, url_pos) = if let Some(url) = raw_url {
+        let Some((vid, ts)) = crate::youtube::parse_youtube_url(url) else {
+            return HttpResponse::json(
+                "400 Bad Request",
+                json!({ "ok": false, "error": "invalid or unsupported YouTube URL" }),
+            );
+        };
+        (Some(vid), None, ts)
+    } else if let Some(vid) = raw_vid {
+        if !crate::youtube::is_valid_youtube_video_id(vid) {
+            return HttpResponse::json(
+                "400 Bad Request",
+                json!({ "ok": false, "error": "invalid YouTube video_id" }),
+            );
+        }
+        (Some(vid.to_string()), None, None)
+    } else if let Some(q) = raw_query {
+        if q.len() > 256 || q.chars().any(char::is_control) {
+            return HttpResponse::json(
+                "400 Bad Request",
+                json!({ "ok": false, "error": "invalid YouTube query" }),
+            );
+        }
+        (None, Some(q.to_string()), None)
+    } else {
+        return HttpResponse::json(
+            "400 Bad Request",
+            json!({ "ok": false, "error": "missing url, video_id, or query" }),
+        );
+    };
+
+    let effective_pos = match payload.position_secs {
+        Some(pos) if pos > 0 => pos,
+        _ => url_pos.unwrap_or(0),
+    }
+    .min(7 * 24 * 3600);
+
+    let play_args = if let Some(ref vid) = resolved_video_id {
+        json!({ "video_id": vid })
+    } else {
+        json!({ "query": resolved_query.as_deref().unwrap_or("") })
+    };
+
+    let res = state
+        .runtime
+        .invoke(CallerPrincipal::TouchUi, "youtube.play", play_args)
+        .await;
+    if !res.ok {
+        let err_msg = res
+            .output
+            .get("error")
+            .and_then(Value::as_str)
+            .or_else(|| res.output.as_str())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| res.output.to_string());
+        let kids_active = state.runtime.ctx.youtube_policy.is_kids_mode_active();
+        let lower = err_msg.to_ascii_lowercase();
+        let status = if is_kids_mode_refusal(&res.output, kids_active) {
+            "403 Forbidden"
+        } else if lower.contains("offline") || lower.contains("unavailable") {
+            "503 Service Unavailable"
+        } else {
+            "400 Bad Request"
+        };
+        return HttpResponse::json(status, json!({ "ok": false, "error": err_msg }));
+    }
+    if res.output.get("status").and_then(Value::as_str) == Some("superseded") {
+        return HttpResponse::json(
+            "503 Service Unavailable",
+            json!({ "ok": false, "error": "playback superseded by concurrent stop" }),
+        );
+    }
+    if effective_pos > 0 {
+        let _ = state
+            .runtime
+            .invoke(
+                CallerPrincipal::TouchUi,
+                "youtube.control",
+                json!({ "action": "seek", "position_secs": effective_pos as i64 }),
+            )
+            .await;
+    }
+    state.mark_ui_dirty();
+
+    let pb = state.runtime.ctx.youtube.playback_state();
+    let final_video_id = res
+        .output
+        .pointer("/playback/video_id")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .or(pb.video_id)
+        .unwrap_or_default();
+    let final_title = res
+        .output
+        .pointer("/playback/title")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .or(pb.title)
+        .unwrap_or_default();
+    tracing::info!(
+        event = "companion_youtube_play",
+        has_url = raw_url.is_some(),
+        position_secs = effective_pos,
+        role = ?device.role,
+        "started YouTube playback via Companion API"
+    );
+    HttpResponse::json(
+        "200 OK",
+        json!({
+            "ok": true,
+            "video_id": final_video_id,
+            "title": final_title,
+            "status": "playing",
+        }),
+    )
 }
 
 fn handle_link_youtube_policy(
@@ -12520,6 +12737,361 @@ mod tests {
         assert_eq!(clear_resp.status().as_u16(), 200);
         assert_eq!(rt.ctx.api_usage.budget_config(), (None, 1));
         assert!(rt.ctx.api_usage.summary().remaining_budget_usd.is_none());
+
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn youtube_lounge_endpoint_exposes_tv_code_and_never_leaks_lounge_token() {
+        let dir = tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let rt = QuackRuntime::new(QuackRuntimeConfig::new(&state_dir)).unwrap();
+
+        let fixture_lt = "lounge-tok-99";
+        let creds = crate::youtube::YouTubeLoungeScreenCredentials {
+            screen_id: "screen-kitchen-01".into(),
+            lounge_token: fixture_lt.into(),
+            pairing_code: Some("123456789012".into()),
+            expiration_unix_ms: Some(9_999_999_999_000),
+            pairing_code_fetched_unix_ms: Some(1_760_000_000_000),
+        };
+        std::fs::write(
+            state_dir.join("youtube-lounge.json"),
+            serde_json::to_vec_pretty(&creds).unwrap(),
+        )
+        .unwrap();
+
+        let handle = start_companion_server(
+            rt.clone(),
+            CompanionConfig {
+                bind_addr: "127.0.0.1:0".into(),
+                friendly_name: "Kitchen".into(),
+                mdns_hostname: "quack-lounge-test".into(),
+                state_dir: state_dir.clone(),
+                ui_dirty: None,
+            },
+        )
+        .await
+        .unwrap();
+        let base = format!("http://127.0.0.1:{}", handle.local_addr().port());
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        // 1. Unauthenticated caller receives 401.
+        let unauth = client
+            .get(format!("{base}/api/youtube/lounge"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status().as_u16(), 401);
+
+        // Pair Owner & Member devices.
+        let owner_code = handle
+            .start_qr_pairing("127.0.0.1")
+            .qr_pair_url
+            .unwrap()
+            .split("pair=")
+            .nth(1)
+            .unwrap()
+            .to_string();
+        let owner_claim: Value = client
+            .post(format!("{base}/api/pair/claim"))
+            .header("X-Quack-Client", "ios-native")
+            .json(&json!({ "code": owner_code, "device_name": "Owner iPhone" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let owner_tok = owner_claim["token"].as_str().unwrap().to_string();
+
+        let member_code = handle
+            .start_qr_pairing("127.0.0.1")
+            .qr_pair_url
+            .unwrap()
+            .split("pair=")
+            .nth(1)
+            .unwrap()
+            .to_string();
+        let member_claim: Value = client
+            .post(format!("{base}/api/pair/claim"))
+            .header("X-Quack-Client", "ios-native")
+            .json(&json!({ "code": member_code, "device_name": "Member iPad" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let member_tok = member_claim["token"].as_str().unwrap().to_string();
+
+        // 2. Member reads persisted fallback cleanly; lounge_token is NEVER leaked.
+        let member_resp = client
+            .get(format!("{base}/api/youtube/lounge"))
+            .bearer_auth(&member_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(member_resp.status().as_u16(), 200);
+        let raw_member = member_resp.text().await.unwrap();
+        assert!(
+            !raw_member.contains("lounge_token") && !raw_member.contains(fixture_lt),
+            "GET /api/youtube/lounge must NEVER leak lounge_token: {raw_member}"
+        );
+        let member_json: Value = serde_json::from_str(&raw_member).unwrap();
+        assert_eq!(member_json["ok"], true);
+        assert_eq!(member_json["dial_name"], "Kitchen");
+        assert_eq!(member_json["screen_id"], "screen-kitchen-01");
+        assert_eq!(member_json["pairing_code"], "123 456 789 012");
+        assert_eq!(member_json["connected"], false);
+
+        // 3. Live Lounge status update reflects dial_name, formatted code, and connected=true.
+        rt.ctx
+            .youtube
+            .set_lounge_public_status(crate::youtube::YouTubeLoungePublicStatus {
+                dial_name: Some("QuackKitchen".into()),
+                screen_id: Some("screen-kitchen-01".into()),
+                pairing_code: Some("987654321012".into()),
+                connected: true,
+            });
+        let owner_resp = client
+            .get(format!("{base}/api/youtube/lounge"))
+            .bearer_auth(&owner_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(owner_resp.status().as_u16(), 200);
+        let raw_owner = owner_resp.text().await.unwrap();
+        assert!(!raw_owner.contains("lounge_token"));
+        let owner_json: Value = serde_json::from_str(&raw_owner).unwrap();
+        assert_eq!(owner_json["ok"], true);
+        assert_eq!(owner_json["dial_name"], "QuackKitchen");
+        assert_eq!(owner_json["screen_id"], "screen-kitchen-01");
+        assert_eq!(owner_json["pairing_code"], "987 654 321 012");
+        assert_eq!(owner_json["connected"], true);
+
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn youtube_play_endpoint_auth_url_parsing_kids_mode_and_owner_override() {
+        let dir = tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let rt = QuackRuntime::new(QuackRuntimeConfig::new(&state_dir)).unwrap();
+
+        let handle = start_companion_server(
+            rt.clone(),
+            CompanionConfig {
+                bind_addr: "127.0.0.1:0".into(),
+                friendly_name: "Kitchen".into(),
+                mdns_hostname: "quack-yt-play-test".into(),
+                state_dir: state_dir.clone(),
+                ui_dirty: None,
+            },
+        )
+        .await
+        .unwrap();
+        let base = format!("http://127.0.0.1:{}", handle.local_addr().port());
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        // 1. Unauthenticated caller receives 401.
+        let unauth = client
+            .post(format!("{base}/api/youtube/play"))
+            .json(&json!({ "url": "https://youtu.be/dQw4w9WgXcQ" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status().as_u16(), 401);
+
+        // Pair Owner & Member devices.
+        let owner_code = handle
+            .start_qr_pairing("127.0.0.1")
+            .qr_pair_url
+            .unwrap()
+            .split("pair=")
+            .nth(1)
+            .unwrap()
+            .to_string();
+        let owner_claim: Value = client
+            .post(format!("{base}/api/pair/claim"))
+            .header("X-Quack-Client", "ios-native")
+            .json(&json!({ "code": owner_code, "device_name": "Owner iPhone" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let owner_tok = owner_claim["token"].as_str().unwrap().to_string();
+
+        let member_code = handle
+            .start_qr_pairing("127.0.0.1")
+            .qr_pair_url
+            .unwrap()
+            .split("pair=")
+            .nth(1)
+            .unwrap()
+            .to_string();
+        let member_claim: Value = client
+            .post(format!("{base}/api/pair/claim"))
+            .header("X-Quack-Client", "ios-native")
+            .json(&json!({ "code": member_code, "device_name": "Member iPad" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let member_tok = member_claim["token"].as_str().unwrap().to_string();
+
+        // 2. Member plays across youtu.be, watch?v=, shorts/, m.youtube.com, music.youtube.com, live/, timestamps.
+        for (url, expected_id, expected_pos) in [
+            ("https://youtu.be/dQw4w9WgXcQ?t=90", "dQw4w9WgXcQ", 90u64),
+            ("https://www.youtube.com/watch?v=qkDuckSng01", "qkDuckSng01", 0u64),
+            ("https://youtube.com/shorts/qkPasta0003", "qkPasta0003", 0u64),
+            ("https://m.youtube.com/watch?v=qkHeKids004&start=42", "qkHeKids004", 42u64),
+            ("https://music.youtube.com/watch?v=qkLullaby02", "qkLullaby02", 0u64),
+            ("https://www.youtube.com/live/qkDuckSng01?t=1m15s", "qkDuckSng01", 75u64),
+        ] {
+            let resp = client
+                .post(format!("{base}/api/youtube/play"))
+                .bearer_auth(&member_tok)
+                .json(&json!({ "url": url, "position_secs": 0 }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status().as_u16(), 200, "URL should play cleanly: {url}");
+            let body: Value = resp.json().await.unwrap();
+            assert_eq!(body["ok"], true);
+            assert_eq!(body["video_id"], expected_id);
+            assert_eq!(body["status"], "playing");
+            assert!(!body["title"].as_str().unwrap_or("").is_empty());
+            let pb = rt.ctx.youtube.playback_state();
+            assert_eq!(pb.video_id.as_deref(), Some(expected_id));
+            assert_eq!(pb.position_secs, expected_pos);
+        }
+
+        // Direct video_id + explicit position_secs, and search query.
+        let by_id = client
+            .post(format!("{base}/api/youtube/play"))
+            .bearer_auth(&member_tok)
+            .json(&json!({ "video_id": "dQw4w9WgXcQ", "position_secs": 120 }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(by_id.status().as_u16(), 200);
+        assert_eq!(rt.ctx.youtube.playback_state().position_secs, 120);
+
+        let by_query = client
+            .post(format!("{base}/api/youtube/play"))
+            .bearer_auth(&member_tok)
+            .json(&json!({ "query": "Five Little Ducks" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(by_query.status().as_u16(), 200);
+        let by_query_json: Value = by_query.json().await.unwrap();
+        assert_eq!(by_query_json["video_id"], "qkDuckSng01");
+
+        // 3. Reject invalid/non-YouTube URLs and empty payloads with 400.
+        for bad_payload in [
+            json!({ "url": "https://example.com/watch?v=dQw4w9WgXcQ" }),
+            json!({ "url": "https://notyoutube.com/watch?v=dQw4w9WgXcQ" }),
+            json!({ "url": "https://youtu.be/bad" }),
+            json!({ "video_id": "../evil" }),
+            json!({}),
+        ] {
+            let bad = client
+                .post(format!("{base}/api/youtube/play"))
+                .bearer_auth(&member_tok)
+                .json(&bad_payload)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(bad.status().as_u16(), 400, "expected 400 for {bad_payload}");
+            let bad_json: Value = bad.json().await.unwrap();
+            assert_eq!(bad_json["ok"], false);
+        }
+
+        // 4. Offline native viewer returns 503.
+        rt.ctx.youtube.set_viewer_ready(false);
+        let offline = client
+            .post(format!("{base}/api/youtube/play"))
+            .bearer_auth(&member_tok)
+            .json(&json!({ "url": "https://youtu.be/dQw4w9WgXcQ" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(offline.status().as_u16(), 503);
+        rt.ctx.youtube.set_viewer_ready(true);
+
+        // 5. Kids Mode external-receiver block: Member is blocked (403) even for allowlisted video;
+        //    Owner can override external-receiver block for allowlisted video (200).
+        let enable_kids = client
+            .post(format!("{base}/api/youtube/policy"))
+            .bearer_auth(&owner_tok)
+            .json(&json!({
+                "household_allowlist": [{
+                    "channel_id": "UCQuackFixture0000000002",
+                    "name": "Little Pond Music"
+                }],
+                "room": {
+                    "calm_browse": true,
+                    "kids_mode_enabled": true,
+                    "daily_limit_mins": 30,
+                    "bedtime_start_hour": 0,
+                    "bedtime_end_hour": 0,
+                    "count_audio_only_towards_limit": false,
+                    "allow_music_during_bedtime": false,
+                    "block_external_receivers_in_kids_mode": true
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(enable_kids.status().as_u16(), 200);
+        assert!(rt.ctx.youtube_policy.should_block_external_receivers());
+
+        let member_blocked = client
+            .post(format!("{base}/api/youtube/play"))
+            .bearer_auth(&member_tok)
+            .json(&json!({ "url": "https://youtu.be/qkDuckSng01" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(member_blocked.status().as_u16(), 403);
+        let member_blocked_json: Value = member_blocked.json().await.unwrap();
+        assert_eq!(member_blocked_json["ok"], false);
+
+        let owner_allowed = client
+            .post(format!("{base}/api/youtube/play"))
+            .bearer_auth(&owner_tok)
+            .json(&json!({ "url": "https://youtu.be/qkDuckSng01" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(owner_allowed.status().as_u16(), 200);
+        let owner_allowed_json: Value = owner_allowed.json().await.unwrap();
+        assert_eq!(owner_allowed_json["ok"], true);
+        assert_eq!(owner_allowed_json["video_id"], "qkDuckSng01");
+
+        // Unallowlisted channel still respects Kids Mode allowlist even for Owner.
+        let owner_unallowlisted = client
+            .post(format!("{base}/api/youtube/play"))
+            .bearer_auth(&owner_tok)
+            .json(&json!({ "url": "https://youtu.be/dQw4w9WgXcQ" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(owner_unallowlisted.status().as_u16(), 403);
 
         handle.shutdown();
     }

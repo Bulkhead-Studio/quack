@@ -761,6 +761,7 @@ export component CompanionWindow inherits Window {
     callback camera-allow-changed(bool);
     callback youtube-viewer-clicked();
     in property <string> youtube-dial-name: "Quack";
+    in property <string> youtube-tv-code: "";
     private property <string> pack-ready-message: "";
     public function show-pack-ready(message: string) {
         root.pack-ready-message = message;
@@ -2713,6 +2714,7 @@ export component CompanionWindow inherits Window {
             rtl: root.ui-rtl;
             video-categories: root.youtube-video-categories;
             dial-name: root.youtube-dial-name;
+            tv-code: root.youtube-tv-code;
             videos: root.youtube-videos;
             category <=> root.youtube-category;
             receiver-available: root.youtube-receiver-available;

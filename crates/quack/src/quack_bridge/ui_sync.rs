@@ -182,6 +182,18 @@ impl QuackApplianceController {
         });
         screen.set_airplay_meta(&self.airplay_device_name, self.airplay_hls_enabled);
         screen.set_dial_name(&self.airplay_device_name);
+        let yt_tv_code = if ctx.youtube_policy.should_block_external_receivers() {
+            String::new()
+        } else {
+            let from_lounge = {
+                let guard = self.youtube_lounge.lock().unwrap();
+                guard.as_ref().and_then(|l| l.pairing_code())
+            };
+            from_lounge
+                .or_else(|| ctx.youtube.lounge_public_status().pairing_code)
+                .unwrap_or_default()
+        };
+        screen.set_youtube_tv_code(&yt_tv_code);
 
         screen.set_character_visible(false);
 

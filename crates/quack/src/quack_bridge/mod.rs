@@ -1080,7 +1080,7 @@ impl QuackApplianceController {
                     return;
                 }
             };
-            server.set_lounge_screen_id(lounge.screen_id());
+            lounge.sync_to_dial(&server);
             if let Some(owner) = dial.upgrade() {
                 *owner.lock().unwrap() = Some(server);
             } else {

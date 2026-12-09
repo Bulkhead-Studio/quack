@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -17,11 +17,19 @@ use tokio::task::{JoinHandle, JoinSet};
 const GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 255, 250);
 const SSDP: SocketAddrV4 = SocketAddrV4::new(GROUP, 1900);
 const TARGET: &str = "urn:dial-multiscreen-org:service:dial:1";
-const SERVER: &str = "Linux/1.0 UPnP/1.1 DIAL/2.1 Quack/1.0";
+const SERVER: &str = "Linux/1.0 UPnP/1.1 DIAL/2.2.1 Quack/1.0";
 const APP: &str = "/apps/YouTube";
 const RUN: &str = "/apps/YouTube/run";
 const DATA: &str = "/apps/YouTube/dial_data";
 const YOUTUBE_ORIGIN: &str = "https://www.youtube.com";
+const LOUNGE_TOKEN_REFRESH_INTERVAL_MS: u64 = 1_500_000;
+const SSDP_ALIVE_REFRESH: Duration = Duration::from_secs(120);
+const SSDP_BURST_OFFSETS: [Duration; 3] = [
+    Duration::from_secs(0),
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+];
+const DIAL_LOG_MIN_INTERVAL: Duration = Duration::from_secs(15);
 const MAX_HEADER: usize = 8192;
 const MAX_BODY: usize = 4096;
 const MAX_CONNECTIONS: usize = 16;
@@ -148,11 +156,24 @@ pub struct DialServer {
     on_clear_if_hook: Mutex<Option<Box<dyn FnOnce(bool) + Send>>>,
 }
 
+#[derive(Clone, Default)]
+struct DialLoungeInfo {
+    screen_id: Option<String>,
+    lounge_token: Option<String>,
+    device_id: Option<String>,
+}
+
+impl DialLoungeInfo {
+    fn is_present(&self) -> bool {
+        self.screen_id.is_some() || self.lounge_token.is_some() || self.device_id.is_some()
+    }
+}
+
 #[derive(Default)]
 struct AppState {
     launch: Option<YouTubeLaunchUrl>,
     additional_data: BTreeMap<String, String>,
-    lounge_screen_id: Option<String>,
+    lounge_info: DialLoungeInfo,
     seq: u64,
     pending_stop_seq: Option<u64>,
     pending_stop_revs: Option<(u64, u64)>,
@@ -170,6 +191,7 @@ struct HttpApp {
     state: Arc<Mutex<AppState>>,
     available: watch::Receiver<bool>,
     revisions_source: Option<DialRevisionSource>,
+    http_log_times: Mutex<BTreeMap<(&'static str, &'static str), Instant>>,
 }
 
 impl DialServer {
@@ -214,6 +236,7 @@ impl DialServer {
             state: state.clone(),
             available: available.clone(),
             revisions_source,
+            http_log_times: Mutex::new(BTreeMap::new()),
         });
 
         let ssdp = if config.lan_ip.is_loopback() {
@@ -362,7 +385,23 @@ impl DialServer {
     /// Update persistent YouTube Lounge `screenId` advertised inside `GET /apps/YouTube` `<additionalData>`.
     pub fn set_lounge_screen_id(&self, screen_id: Option<String>) {
         let mut state = self.state.lock().unwrap();
-        state.lounge_screen_id = screen_id.filter(|s| !s.trim().is_empty());
+        state.lounge_info.screen_id = screen_id.filter(|s| !s.trim().is_empty());
+    }
+
+    /// Update persistent YouTube Lounge metadata (`screenId`, `loungeToken`, `deviceId`)
+    /// advertised inside `GET /apps/YouTube` `<additionalData>` for DIAL v2.2 discovery.
+    pub fn set_lounge_info(
+        &self,
+        screen_id: Option<String>,
+        lounge_token: Option<String>,
+        device_id: Option<String>,
+    ) {
+        let mut state = self.state.lock().unwrap();
+        state.lounge_info = DialLoungeInfo {
+            screen_id: screen_id.filter(|s| !s.trim().is_empty()),
+            lounge_token: lounge_token.filter(|s| !s.trim().is_empty()),
+            device_id: device_id.filter(|s| !s.trim().is_empty()),
+        };
     }
 
     /// Mark YouTube as running when playback starts outside DIAL (e.g., via Lounge or voice).
@@ -427,11 +466,11 @@ impl DialServer {
         } else {
             state.seq
         };
-        let screen_id = state.lounge_screen_id.clone();
+        let lounge_info = state.lounge_info.clone();
         *state = AppState {
             launch: None,
             additional_data: BTreeMap::new(),
-            lounge_screen_id: screen_id,
+            lounge_info,
             seq,
             ..AppState::default()
         };
@@ -546,10 +585,10 @@ impl DialServer {
         if !Self::event_matches_state(&state, event) {
             return false;
         }
-        let screen_id = state.lounge_screen_id.clone();
+        let lounge_info = state.lounge_info.clone();
         let next_seq = state.seq.wrapping_add(1);
         *state = AppState {
-            lounge_screen_id: screen_id,
+            lounge_info,
             seq: next_seq,
             ..AppState::default()
         };
@@ -714,6 +753,13 @@ fn ssdp_alive(location: &str, uuid: &str, boot_id: u64) -> Vec<u8> {
     .into_bytes()
 }
 
+fn ssdp_burst_gap(step: usize) -> Option<Duration> {
+    let next = step.checked_add(1)?;
+    let cur = *SSDP_BURST_OFFSETS.get(step)?;
+    let upcoming = *SSDP_BURST_OFFSETS.get(next)?;
+    Some(upcoming.saturating_sub(cur))
+}
+
 async fn discover(
     receiver: UdpSocket,
     sender: UdpSocket,
@@ -723,24 +769,101 @@ async fn discover(
 ) {
     let boot_id = upnp_boot_id();
     let alive = ssdp_alive(&location, &uuid, boot_id);
-    let mut advertise = tokio::time::interval(Duration::from_secs(600));
+    let mut advertise = tokio::time::interval_at(
+        tokio::time::Instant::now() + SSDP_ALIVE_REFRESH,
+        SSDP_ALIVE_REFRESH,
+    );
+    advertise.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut packet = [0; 2048];
+    let mut last_msearch_info: Option<Instant> = None;
+    let mut burst_step: usize = 0;
+    let mut next_burst: Option<tokio::time::Instant> = if *available.borrow() {
+        Some(tokio::time::Instant::now())
+    } else {
+        None
+    };
     loop {
         let outgoing: (Vec<u8>, std::net::SocketAddr) = tokio::select! {
-            _ = advertise.tick() => (alive.clone(), SSDP.into()),
+            _ = async {
+                if let Some(deadline) = next_burst {
+                    tokio::time::sleep_until(deadline).await;
+                }
+            }, if next_burst.is_some() => {
+                let gap = ssdp_burst_gap(burst_step);
+                burst_step = burst_step.saturating_add(1);
+                next_burst = gap.map(|d| tokio::time::Instant::now() + d);
+                log::debug!(
+                    event = "dial_ssdp_alive",
+                    burst_index = burst_step as u64;
+                    "DIAL SSDP startup/availability alive announcement"
+                );
+                (alive.clone(), SSDP.into())
+            }
+            _ = advertise.tick() => {
+                log::debug!(
+                    event = "dial_ssdp_alive",
+                    periodic = true;
+                    "DIAL SSDP periodic alive announcement"
+                );
+                (alive.clone(), SSDP.into())
+            }
             result = available.changed() => {
                 if result.is_err() {
                     return;
                 }
-                advertise.reset_after(Duration::from_secs(600));
-                (alive.clone(), SSDP.into())
+                if *available.borrow() {
+                    advertise.reset_after(SSDP_ALIVE_REFRESH);
+                    burst_step = 1;
+                    next_burst = ssdp_burst_gap(0).map(|d| tokio::time::Instant::now() + d);
+                    log::debug!(
+                        event = "dial_ssdp_alive",
+                        burst_index = 1u64;
+                        "DIAL SSDP availability alive announcement"
+                    );
+                    (alive.clone(), SSDP.into())
+                } else {
+                    next_burst = None;
+                    continue;
+                }
             }
             result = receiver.recv_from(&mut packet) => {
                 match result {
                     Ok((n, from)) => {
-                        if let Some(st) = std::str::from_utf8(&packet[..n]).ok().and_then(search_target) {
+                        let avail = *available.borrow();
+                        let raw = std::str::from_utf8(&packet[..n]).ok();
+                        if let Some(st) = raw.and_then(search_target) {
+                            let now = Instant::now();
+                            let emit_info = last_msearch_info
+                                .is_none_or(|prev| now.duration_since(prev) >= DIAL_LOG_MIN_INTERVAL);
+                            if emit_info {
+                                last_msearch_info = Some(now);
+                                log::info!(
+                                    event = "dial_ssdp_msearch",
+                                    st = st,
+                                    matched = true,
+                                    responded = avail;
+                                    "DIAL SSDP M-SEARCH received"
+                                );
+                            } else {
+                                log::debug!(
+                                    event = "dial_ssdp_msearch",
+                                    st = st,
+                                    matched = true,
+                                    responded = avail;
+                                    "DIAL SSDP M-SEARCH received"
+                                );
+                            }
                             (ssdp_response(&location, &uuid, st, boot_id), from)
                         } else {
+                            if raw.is_some_and(|s| s.starts_with("M-SEARCH ")) {
+                                log::debug!(
+                                    event = "dial_ssdp_msearch",
+                                    st = "other",
+                                    matched = false,
+                                    responded = false;
+                                    "DIAL SSDP M-SEARCH ignored"
+                                );
+                            }
                             continue;
                         }
                     }
@@ -842,6 +965,7 @@ async fn handle(stream: &mut TcpStream, app: &HttpApp) -> io::Result<()> {
         return reply(stream, "400 Bad Request", &[], "").await;
     };
     let (status, mut headers, body) = app.dispatch(&request, body);
+    app.log_http_request(&request.method, &request.path, status, request.origin.is_some());
     if request.origin.is_some() {
         headers.push(("Access-Control-Allow-Origin", YOUTUBE_ORIGIN.into()));
         headers.push(("Vary", "Origin".into()));
@@ -893,15 +1017,65 @@ fn parse_request(header: &[u8]) -> Option<Request> {
 type Response = (&'static str, Vec<(&'static str, String)>, String);
 
 impl HttpApp {
+    fn log_http_request(&self, method: &str, path: &str, status: &str, has_origin: bool) {
+        let method_tag: &'static str = match method {
+            "GET" => "GET",
+            "POST" => "POST",
+            "DELETE" => "DELETE",
+            "OPTIONS" => "OPTIONS",
+            _ => "other",
+        };
+        let path_tag: &'static str = match path {
+            "/dd.xml" => "/dd.xml",
+            APP => APP,
+            RUN => RUN,
+            DATA => DATA,
+            _ => "other",
+        };
+        let always_info = matches!(method_tag, "POST" | "DELETE") && path_tag != "other";
+        let emit_info = if always_info {
+            true
+        } else {
+            let now = Instant::now();
+            let mut times = self.http_log_times.lock().unwrap();
+            let should_log = times
+                .get(&(method_tag, path_tag))
+                .is_none_or(|prev| now.duration_since(*prev) >= DIAL_LOG_MIN_INTERVAL);
+            if should_log {
+                times.insert((method_tag, path_tag), now);
+            }
+            should_log
+        };
+        if emit_info {
+            log::info!(
+                event = "dial_http_request",
+                method = method_tag,
+                path = path_tag,
+                status = status,
+                has_origin = has_origin;
+                "DIAL HTTP request handled"
+            );
+        } else {
+            log::debug!(
+                event = "dial_http_request",
+                method = method_tag,
+                path = path_tag,
+                status = status,
+                has_origin = has_origin;
+                "DIAL HTTP request handled"
+            );
+        }
+    }
+
     fn dispatch(&self, request: &Request, body: &str) -> Response {
         let empty = |status| (status, Vec::new(), String::new());
         let xml = || ("Content-Type", "text/xml; charset=utf-8".into());
         if !*self.available.borrow() {
             let mut state = self.state.lock().unwrap();
-            let screen_id = state.lounge_screen_id.clone();
+            let lounge_info = state.lounge_info.clone();
             let next_seq = state.seq.wrapping_add(1);
             *state = AppState {
-                lounge_screen_id: screen_id,
+                lounge_info,
                 seq: next_seq,
                 ..AppState::default()
             };
@@ -1005,9 +1179,9 @@ impl HttpApp {
                 {
                     return empty("503 Service Unavailable");
                 }
-                let screen_id = state.lounge_screen_id.clone();
+                let lounge_info = state.lounge_info.clone();
                 *state = AppState {
-                    lounge_screen_id: screen_id,
+                    lounge_info,
                     seq: next_seq,
                     pending_stop_seq: Some(next_seq),
                     pending_stop_revs: expected_revs,
@@ -1055,19 +1229,43 @@ fn application(app: &AppState) -> String {
     use std::fmt::Write as _;
     let state = if app.launch.is_some() { "running" } else { "stopped" };
     let mut xml = format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?><service xmlns="urn:dial-multiscreen-org:schemas:dial" dialVer="2.1"><name>YouTube</name><options allowStop="true"/><state>{state}</state>"#
+        r#"<?xml version="1.0" encoding="UTF-8"?><service xmlns="urn:dial-multiscreen-org:schemas:dial" dialVer="2.2.1"><name>YouTube</name><options allowStop="true"/><state>{state}</state>"#
     );
     if app.launch.is_some() {
         xml.push_str(r#"<link rel="run" href="run"/>"#);
     }
-    let has_lounge_screen = app.lounge_screen_id.is_some() && !app.additional_data.contains_key("screenId");
-    if !app.additional_data.is_empty() || has_lounge_screen {
+    let has_lounge = app.lounge_info.is_present();
+    if !app.additional_data.is_empty() || has_lounge {
         xml.push_str("<additionalData>");
         for (key, value) in &app.additional_data {
             write!(xml, "<{key}>{}</{key}>", xml_escape(value)).unwrap();
         }
-        if has_lounge_screen && let Some(ref sid) = app.lounge_screen_id {
-            write!(xml, "<screenId>{}</screenId>", xml_escape(sid)).unwrap();
+        if has_lounge {
+            if let Some(ref sid) = app.lounge_info.screen_id
+                && !app.additional_data.contains_key("screenId")
+            {
+                write!(xml, "<screenId>{}</screenId>", xml_escape(sid)).unwrap();
+            }
+            if !app.additional_data.contains_key("theme") {
+                xml.push_str("<theme>cl</theme>");
+            }
+            if let Some(ref did) = app.lounge_info.device_id
+                && !app.additional_data.contains_key("deviceId")
+            {
+                write!(xml, "<deviceId>{}</deviceId>", xml_escape(did)).unwrap();
+            }
+            if let Some(ref tok) = app.lounge_info.lounge_token
+                && !app.additional_data.contains_key("loungeToken")
+            {
+                write!(xml, "<loungeToken>{}</loungeToken>", xml_escape(tok)).unwrap();
+            }
+            if !app.additional_data.contains_key("loungeTokenRefreshIntervalMs") {
+                write!(
+                    xml,
+                    "<loungeTokenRefreshIntervalMs>{LOUNGE_TOKEN_REFRESH_INTERVAL_MS}</loungeTokenRefreshIntervalMs>"
+                )
+                .unwrap();
+            }
         }
         xml.push_str("</additionalData>");
     }
@@ -1348,8 +1546,11 @@ mod tests {
 
         let res = request(&server, "GET", "/apps/YouTube?clientDialVer=2.1", "", "").await;
         assert!(res.starts_with("HTTP/1.1 200 OK\r\n"), "unexpected response: {res}");
+        assert!(res.contains(r#"dialVer="2.2.1""#));
         assert!(res.contains("<state>stopped</state>"));
-        assert!(res.contains("<additionalData><screenId>lounge-screen-42</screenId></additionalData>"));
+        assert!(res.contains(
+            "<additionalData><screenId>lounge-screen-42</screenId><theme>cl</theme><loungeTokenRefreshIntervalMs>1500000</loungeTokenRefreshIntervalMs></additionalData>"
+        ));
 
         let post_res = request(
             &server,
@@ -1372,6 +1573,50 @@ mod tests {
         let after_stop = request(&server, "GET", "/apps/YouTube?clientDialVer=2.1", "", "").await;
         assert!(after_stop.contains("<state>stopped</state>"));
         assert!(after_stop.contains("<screenId>lounge-screen-42</screenId>"));
+        assert!(after_stop.contains("<theme>cl</theme>"));
+        assert!(after_stop.contains("<loungeTokenRefreshIntervalMs>1500000</loungeTokenRefreshIntervalMs>"));
+    }
+
+    #[tokio::test]
+    async fn dial_v221_xml_advertises_full_lounge_metadata_and_ssdp_burst_schedule() {
+        let (server, _events) = DialServer::start(config(), watch::channel(true).1).await.unwrap();
+        server.set_lounge_info(
+            Some("screen-quack-99".into()),
+            Some("tok-secret-xyz".into()),
+            Some("dev-uuid-123".into()),
+        );
+
+        let xml = request(&server, "GET", "/apps/YouTube?clientDialVer=2.2.1", "", "").await;
+        assert!(xml.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(xml.contains(r#"dialVer="2.2.1""#));
+        assert!(xml.contains("<screenId>screen-quack-99</screenId>"));
+        assert!(xml.contains("<theme>cl</theme>"));
+        assert!(xml.contains("<deviceId>dev-uuid-123</deviceId>"));
+        assert!(xml.contains("<loungeToken>tok-secret-xyz</loungeToken>"));
+        assert!(xml.contains("<loungeTokenRefreshIntervalMs>1500000</loungeTokenRefreshIntervalMs>"));
+
+        // Verify metadata survives stop & DELETE resets.
+        assert!(
+            request(&server, "POST", APP, "", "v=dQw4w9WgXcQ")
+                .await
+                .starts_with("HTTP/1.1 201")
+        );
+        assert!(
+            request(&server, "DELETE", RUN, "", "")
+                .await
+                .starts_with("HTTP/1.1 200")
+        );
+        let after_delete = request(&server, "GET", APP, "", "").await;
+        assert!(after_delete.contains("<state>stopped</state>"));
+        assert!(after_delete.contains("<screenId>screen-quack-99</screenId>"));
+        assert!(after_delete.contains("<deviceId>dev-uuid-123</deviceId>"));
+        assert!(after_delete.contains("<loungeToken>tok-secret-xyz</loungeToken>"));
+
+        // Verify startup SSDP burst gaps (0s -> +2s -> +3s = 0s/2s/5s) and 120s refresh interval.
+        assert_eq!(ssdp_burst_gap(0), Some(Duration::from_secs(2)));
+        assert_eq!(ssdp_burst_gap(1), Some(Duration::from_secs(3)));
+        assert_eq!(ssdp_burst_gap(2), None);
+        assert_eq!(SSDP_ALIVE_REFRESH, Duration::from_secs(120));
     }
 
     #[tokio::test]

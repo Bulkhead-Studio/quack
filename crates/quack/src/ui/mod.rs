@@ -665,6 +665,7 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn set_sounds_pinned(&self, pinned: bool);
     fn on_sounds_active_pin_toggled(&self, f: impl Fn() + 'static);
     fn set_dial_name(&self, name: &str);
+    fn set_youtube_tv_code(&self, code: &str);
     fn show_pack_ready(&self, announcement: &str);
     fn set_cameras_available(&self, available: bool);
     fn on_camera_action(&self, f: impl Fn(String, i32, String) + 'static);
@@ -896,6 +897,7 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn set_youtube_receiver_active(&self, active: bool);
     fn get_youtube_receiver_active(&self) -> bool;
     fn get_youtube_dial_name(&self) -> String;
+    fn get_youtube_tv_code(&self) -> String;
     fn get_youtube_current_title(&self) -> String;
     fn youtube_card_detail(&self) -> String {
         let title = self.get_youtube_current_title();
@@ -2203,6 +2205,9 @@ macro_rules! impl_screen {
             fn set_dial_name(&self, name: &str) {
                 $m::CompanionWindow::set_youtube_dial_name(self, name.into());
             }
+            fn set_youtube_tv_code(&self, code: &str) {
+                $m::CompanionWindow::set_youtube_tv_code(self, code.into());
+            }
             fn on_control_opened(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_control_opened(self, f)
             }
@@ -2978,6 +2983,9 @@ macro_rules! impl_screen {
             }
             fn get_youtube_dial_name(&self) -> String {
                 $m::CompanionWindow::get_youtube_dial_name(self).into()
+            }
+            fn get_youtube_tv_code(&self) -> String {
+                $m::CompanionWindow::get_youtube_tv_code(self).into()
             }
             fn home_room(&self) -> String {
                 $m::CompanionWindow::get_home_room(self).into()
@@ -4379,6 +4387,12 @@ mod tests {
 
         Screen::set_youtube_audio_only(screen, true);
         assert!(screen.get_youtube_audio_only());
+
+        assert_eq!(Screen::get_youtube_tv_code(screen), "");
+        Screen::set_youtube_tv_code(screen, "123 456 789 012");
+        assert_eq!(Screen::get_youtube_tv_code(screen), "123 456 789 012");
+        Screen::set_youtube_tv_code(screen, "");
+        assert_eq!(Screen::get_youtube_tv_code(screen), "");
 
         Screen::set_youtube_kids_blocked(screen, true, "daily_limit");
         assert!(screen.get_youtube_kids_blocked());
