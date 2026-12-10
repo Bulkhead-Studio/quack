@@ -14,7 +14,7 @@ use crate::{
     AudioEvent, CaptureFrame, ChannelPick, EventSink, FRAME_SAMPLES, Level, Recorder,
     WakeCaptureFrame, lock,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,12 +23,14 @@ const SPATIAL_LOG_ACTIVE_INTERVAL: Duration = Duration::from_secs(5);
 const SPATIAL_LOG_IDLE_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Rate-limits zero-PII `spatial_telemetry` logs to every 5 s when active, 60 s when idle,
-/// plus immediate emission on `MicArrayHealth` failover/recovery, `aec_active`, or polarity latch.
+/// plus immediate emission on `MicArrayHealth` failover/recovery, `aec_active`, first finite
+/// `aec_erle_db` in an active playback burst, or polarity latch.
 struct SpatialLogGate {
     last_emit: Option<Instant>,
     last_health: Option<MicArrayHealth>,
     last_aec_active: Option<bool>,
     last_polarity_inverted: Option<bool>,
+    emitted_erle_in_burst: bool,
 }
 
 impl SpatialLogGate {
@@ -38,6 +40,7 @@ impl SpatialLogGate {
             last_health: None,
             last_aec_active: None,
             last_polarity_inverted: None,
+            emitted_erle_in_burst: false,
         }
     }
 
@@ -47,6 +50,10 @@ impl SpatialLogGate {
         telem: &SpatialTelemetry,
         ext_speech: bool,
     ) -> Option<&'static str> {
+        if !telem.aec_active {
+            self.emitted_erle_in_burst = false;
+        }
+        let has_finite_erle = telem.aec_erle_db.is_some_and(|v| v.is_finite());
         let active = telem.aec_active
             || ext_speech
             || telem.mvdr_suppression_db >= 2.0
@@ -68,6 +75,8 @@ impl SpatialLogGate {
             } else {
                 "aec_end"
             })
+        } else if telem.aec_active && has_finite_erle && !self.emitted_erle_in_burst {
+            Some("aec_erle_ready")
         } else {
             let interval = if active {
                 SPATIAL_LOG_ACTIVE_INTERVAL
@@ -86,11 +95,79 @@ impl SpatialLogGate {
 
         if reason.is_some() {
             self.last_emit = Some(now);
+            if telem.aec_active && has_finite_erle {
+                self.emitted_erle_in_burst = true;
+            }
         }
         self.last_health = Some(telem.health);
         self.last_aec_active = Some(telem.aec_active);
         self.last_polarity_inverted = Some(telem.polarity_inverted);
         reason
+    }
+}
+
+fn log_spatial_telemetry(reason: &str, telem: &SpatialTelemetry) {
+    let tdoa = (telem.tdoa_samples * 100.0).round() / 100.0;
+    let coh = (telem.coherence * 1000.0).round() / 1000.0;
+    let mvdr = (telem.mvdr_suppression_db * 100.0).round() / 100.0;
+    let cdr = (telem.cdr_avg_gain * 1000.0).round() / 1000.0;
+    if let Some(erle) = telem.aec_erle_db.filter(|v| v.is_finite()) {
+        let erle_rounded = (f64::from(erle) * 100.0).round() / 100.0;
+        log::info!(
+            event = "spatial_telemetry",
+            reason = reason,
+            health = telem.health.as_str(),
+            tdoa_samples = tdoa,
+            coherence = coh,
+            mvdr_suppression_db = mvdr,
+            cdr_avg_gain = cdr,
+            noise_frozen = telem.noise_frozen,
+            aec_active = telem.aec_active,
+            aec_erle_db = erle_rounded,
+            polarity_inverted = telem.polarity_inverted,
+            noise_hops = telem.noise_hops,
+            rollbacks = telem.rollbacks;
+            "spatial: reason={} health={} tdoa={:+.2} coh={:.3} mvdr={:.2} dB cdr={:.3} frozen={} aec={} aec_erle_db={:.2} dB pol_inv={} hops={} rollbacks={}",
+            reason,
+            telem.health.as_str(),
+            telem.tdoa_samples,
+            telem.coherence,
+            telem.mvdr_suppression_db,
+            telem.cdr_avg_gain,
+            telem.noise_frozen,
+            telem.aec_active,
+            erle,
+            telem.polarity_inverted,
+            telem.noise_hops,
+            telem.rollbacks
+        );
+    } else {
+        log::info!(
+            event = "spatial_telemetry",
+            reason = reason,
+            health = telem.health.as_str(),
+            tdoa_samples = tdoa,
+            coherence = coh,
+            mvdr_suppression_db = mvdr,
+            cdr_avg_gain = cdr,
+            noise_frozen = telem.noise_frozen,
+            aec_active = telem.aec_active,
+            polarity_inverted = telem.polarity_inverted,
+            noise_hops = telem.noise_hops,
+            rollbacks = telem.rollbacks;
+            "spatial: reason={} health={} tdoa={:+.2} coh={:.3} mvdr={:.2} dB cdr={:.3} frozen={} aec={} aec_erle_db=none pol_inv={} hops={} rollbacks={}",
+            reason,
+            telem.health.as_str(),
+            telem.tdoa_samples,
+            telem.coherence,
+            telem.mvdr_suppression_db,
+            telem.cdr_avg_gain,
+            telem.noise_frozen,
+            telem.aec_active,
+            telem.polarity_inverted,
+            telem.noise_hops,
+            telem.rollbacks
+        );
     }
 }
 
@@ -109,6 +186,8 @@ pub(crate) struct CaptureShared {
     wake_speech_active: Arc<AtomicBool>,
     /// Latest spatial telemetry + bounded per-turn rollup window (stereo Beamform only).
     spatial_state: Mutex<SpatialCaptureState>,
+    /// Lock-free latest finite WebRTC AEC3 ERLE in dB (`NaN` bits when AEC3 is idle or unconverged).
+    latest_aec_erle_db_bits: AtomicU32,
     /// File backend in non-real-time mode: wait (up to 1 s) for room instead of dropping.
     patient: bool,
 }
@@ -120,8 +199,21 @@ impl CaptureShared {
             wake_subscribers: Mutex::new(Vec::new()),
             wake_speech_active: Arc::new(AtomicBool::new(false)),
             spatial_state: Mutex::new(SpatialCaptureState::default()),
+            latest_aec_erle_db_bits: AtomicU32::new(f32::NAN.to_bits()),
             patient,
         }
+    }
+
+    pub fn set_latest_aec_erle_db(&self, erle_db: Option<f32>) {
+        let bits = erle_db
+            .filter(|v| v.is_finite())
+            .map_or(f32::NAN.to_bits(), f32::to_bits);
+        self.latest_aec_erle_db_bits.store(bits, Ordering::Release);
+    }
+
+    pub fn latest_aec_erle_db(&self) -> Option<f32> {
+        let v = f32::from_bits(self.latest_aec_erle_db_bits.load(Ordering::Acquire));
+        v.is_finite().then_some(v)
     }
 
     pub fn record_spatial(&self, telem: SpatialTelemetry) {
@@ -551,21 +643,30 @@ fn capture_loop(
                 acc_r.drain(..FRAME_SAMPLES);
 
                 // 2. Per-mic 16 kHz playback-gated AEC3 sharing one AecRefBus (0% CPU when idle).
-                let aec_active = if let Some((aec_l, aec_r_opt, bus)) = cfg.aec.as_mut() {
+                let (aec_active, aec_erle_db) = if let Some((aec_l, aec_r_opt, bus)) = cfg.aec.as_mut() {
                     if let Some(aec_r) = aec_r_opt.as_mut() {
-                        Aec3::process_stereo_if_active(
+                        let active = Aec3::process_stereo_if_active(
                             aec_l,
                             aec_r,
                             &mut frame_l,
                             &mut frame_r,
                             bus,
-                        )?
+                        )?;
+                        let erle = if active {
+                            Aec3::combine_erle_db(aec_l.erle_db(), aec_r.erle_db())
+                        } else {
+                            None
+                        };
+                        (active, erle)
                     } else {
-                        aec_l.process_if_active(&mut frame_l, bus)?
+                        let active = aec_l.process_if_active(&mut frame_l, bus)?;
+                        let erle = if active { aec_l.erle_db() } else { None };
+                        (active, erle)
                     }
                 } else {
-                    false
+                    (false, None)
                 };
+                shared.set_latest_aec_erle_db(aec_erle_db);
 
                 // 3. Unified 16 kHz STFT spatial front-end (GCC-PHAT + VAD-frozen MVDR + CDR).
                 if dec_l.is_some() {
@@ -581,35 +682,11 @@ fn capture_loop(
                 if let Some(i) = inject.as_mut() {
                     i.replace(&mut out_frame);
                 }
-                let telem = bf.telemetry();
+                let mut telem = bf.telemetry();
+                telem.aec_erle_db = aec_erle_db;
                 shared.record_spatial(telem);
                 if let Some(reason) = spatial_log.poll(Instant::now(), &telem, ext_speech) {
-                    log::info!(
-                        event = "spatial_telemetry",
-                        reason = reason,
-                        health = telem.health.as_str(),
-                        tdoa_samples = (telem.tdoa_samples * 100.0).round() / 100.0,
-                        coherence = (telem.coherence * 1000.0).round() / 1000.0,
-                        mvdr_suppression_db = (telem.mvdr_suppression_db * 100.0).round() / 100.0,
-                        cdr_avg_gain = (telem.cdr_avg_gain * 1000.0).round() / 1000.0,
-                        noise_frozen = telem.noise_frozen,
-                        aec_active = telem.aec_active,
-                        polarity_inverted = telem.polarity_inverted,
-                        noise_hops = telem.noise_hops,
-                        rollbacks = telem.rollbacks;
-                        "spatial: reason={} health={} tdoa={:+.2} coh={:.3} mvdr={:.2} dB cdr={:.3} frozen={} aec={} pol_inv={} hops={} rollbacks={}",
-                        reason,
-                        telem.health.as_str(),
-                        telem.tdoa_samples,
-                        telem.coherence,
-                        telem.mvdr_suppression_db,
-                        telem.cdr_avg_gain,
-                        telem.noise_frozen,
-                        telem.aec_active,
-                        telem.polarity_inverted,
-                        telem.noise_hops,
-                        telem.rollbacks
-                    );
+                    log_spatial_telemetry(reason, &telem);
                 }
                 emit_frame(
                     &mut out_frame,
@@ -639,9 +716,16 @@ fn capture_loop(
                 if let Some(i) = inject.as_mut() {
                     i.replace(&mut samples);
                 }
-                if let Some((aec_l, _, bus)) = cfg.aec.as_mut() {
-                    aec_l.process_if_active(&mut samples, bus)?;
-                }
+                let aec_erle_db = if let Some((aec_l, _, bus)) = cfg.aec.as_mut() {
+                    if aec_l.process_if_active(&mut samples, bus)? {
+                        aec_l.erle_db()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                shared.set_latest_aec_erle_db(aec_erle_db);
                 if let Some(dc) = mono_dc.as_mut() {
                     for s in &mut samples {
                         let y = dc.step(*s as f32 / 32768.0);
@@ -770,6 +854,7 @@ mod tests {
             noise_hops: 50,
             rollbacks: 0,
             aec_active: false,
+            aec_erle_db: None,
             polarity_inverted: false,
         };
 
@@ -785,30 +870,39 @@ mod tests {
         let mut aec_on = idle;
         aec_on.aec_active = true;
         assert_eq!(gate.poll(t1, &aec_on, false), Some("aec_start"));
-        assert_eq!(gate.poll(t1 + Duration::from_secs(4), &aec_on, false), None);
+        // First finite ERLE during active playback triggers a one-shot `aec_erle_ready` emit.
+        let mut aec_erle = aec_on;
+        aec_erle.aec_erle_db = Some(14.25);
         assert_eq!(
-            gate.poll(t1 + Duration::from_secs(5), &aec_on, false),
+            gate.poll(t1 + Duration::from_secs(1), &aec_erle, false),
+            Some("aec_erle_ready")
+        );
+        // Subsequent finite ERLE frames within the same burst obey the 5 s active heartbeat.
+        assert_eq!(gate.poll(t1 + Duration::from_secs(4), &aec_erle, false), None);
+        assert_eq!(
+            gate.poll(t1 + Duration::from_secs(6), &aec_erle, false),
             Some("active_heartbeat")
         );
 
-        let mut health_flip = aec_on;
+        let mut health_flip = aec_erle;
         health_flip.health = MicArrayHealth::RightFallback;
         assert_eq!(
-            gate.poll(t1 + Duration::from_secs(6), &health_flip, false),
+            gate.poll(t1 + Duration::from_secs(7), &health_flip, false),
             Some("health_change")
         );
 
         let mut aec_off = health_flip;
         aec_off.aec_active = false;
+        aec_off.aec_erle_db = None;
         assert_eq!(
-            gate.poll(t1 + Duration::from_secs(7), &aec_off, false),
+            gate.poll(t1 + Duration::from_secs(8), &aec_off, false),
             Some("aec_end")
         );
 
         let mut pol_inv = aec_off;
         pol_inv.polarity_inverted = true;
         assert_eq!(
-            gate.poll(t1 + Duration::from_secs(8), &pol_inv, false),
+            gate.poll(t1 + Duration::from_secs(9), &pol_inv, false),
             Some("polarity_corrected")
         );
     }
@@ -828,6 +922,7 @@ mod tests {
             noise_hops: 40,
             rollbacks: 2,
             aec_active: false,
+            aec_erle_db: None,
             polarity_inverted: false,
         };
         shared.record_spatial(base);
@@ -841,6 +936,7 @@ mod tests {
         peak_speech.noise_frozen = true;
         peak_speech.rollbacks = 4;
         peak_speech.aec_active = true;
+        peak_speech.aec_erle_db = Some(13.75);
         shared.record_spatial(peak_speech);
 
         let mut failover = base;
@@ -861,6 +957,10 @@ mod tests {
         assert!((w1.tdoa_at_peak_coherence + 4.25).abs() < 1e-5);
         assert!((w1.min_cdr_gain - 0.36).abs() < 1e-5);
         assert!(w1.aec_active_any);
+        assert!(
+            w1.aec_erle_db.is_some_and(|v| (v - 13.75).abs() < 1e-5),
+            "turn window must retain finite aec_erle_db even after settling to quiet idle"
+        );
         assert!(w1.failover_any);
         assert_eq!(w1.start_rollbacks, 2);
         assert_eq!(w1.rollbacks_delta(), 2);
@@ -917,5 +1017,121 @@ mod tests {
         q.push_interleaved(&burst, 2);
         assert_eq!(q.bits.capacity(), init_cap, "reallocated on oversized burst");
         assert_eq!(q.bits.len(), 15_360);
+    }
+
+    #[test]
+    fn capture_shared_latest_aec_erle_filters_non_finite_and_clears_on_idle() {
+        let shared = CaptureShared::new(false);
+        assert_eq!(shared.latest_aec_erle_db(), None);
+
+        shared.set_latest_aec_erle_db(Some(f32::NAN));
+        assert_eq!(shared.latest_aec_erle_db(), None);
+
+        shared.set_latest_aec_erle_db(Some(f32::INFINITY));
+        assert_eq!(shared.latest_aec_erle_db(), None);
+
+        shared.set_latest_aec_erle_db(Some(15.25));
+        assert_eq!(shared.latest_aec_erle_db(), Some(15.25));
+
+        shared.set_latest_aec_erle_db(None);
+        assert_eq!(shared.latest_aec_erle_db(), None);
+    }
+
+    #[test]
+    fn spatial_telemetry_log_emits_aec_erle_db_only_when_finite() {
+        use std::sync::{Mutex as StdMutex, OnceLock};
+
+        #[derive(Debug, Clone)]
+        struct Entry {
+            msg: String,
+            kvs: Vec<(String, String)>,
+        }
+
+        struct KvCollect(Vec<(String, String)>);
+        impl<'kvs> log::kv::VisitSource<'kvs> for KvCollect {
+            fn visit_pair(
+                &mut self,
+                key: log::kv::Key<'kvs>,
+                value: log::kv::Value<'kvs>,
+            ) -> Result<(), log::kv::Error> {
+                self.0.push((key.as_str().to_string(), value.to_string()));
+                Ok(())
+            }
+        }
+
+        struct SpatialLogger;
+        static LOGS: OnceLock<StdMutex<Vec<Entry>>> = OnceLock::new();
+        static LOGGER: SpatialLogger = SpatialLogger;
+
+        impl log::Log for SpatialLogger {
+            fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+                metadata.level() <= log::Level::Info
+            }
+            fn log(&self, record: &log::Record<'_>) {
+                if !self.enabled(record.metadata()) {
+                    return;
+                }
+                let mut c = KvCollect(Vec::new());
+                let _ = record.key_values().visit(&mut c);
+                let store = LOGS.get_or_init(|| StdMutex::new(Vec::new()));
+                if let Ok(mut g) = store.lock() {
+                    g.push(Entry {
+                        msg: record.args().to_string(),
+                        kvs: c.0,
+                    });
+                }
+            }
+            fn flush(&self) {}
+        }
+
+        let _ = log::set_logger(&LOGGER);
+        log::set_max_level(log::LevelFilter::Info);
+        let store = LOGS.get_or_init(|| StdMutex::new(Vec::new()));
+        store.lock().unwrap().clear();
+
+        let active = SpatialTelemetry {
+            aec_active: true,
+            aec_erle_db: Some(14.37),
+            ..SpatialTelemetry::default()
+        };
+        let idle = SpatialTelemetry {
+            aec_active: false,
+            aec_erle_db: None,
+            ..SpatialTelemetry::default()
+        };
+        log_spatial_telemetry("aec_erle_ready", &active);
+        log_spatial_telemetry("idle_heartbeat", &idle);
+
+        let entries: Vec<Entry> = store
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.kvs.iter().any(|(k, v)| k == "event" && v == "spatial_telemetry"))
+            .cloned()
+            .collect();
+        assert_eq!(entries.len(), 2, "expected 2 spatial_telemetry logs: {entries:?}");
+        assert!(
+            entries[0]
+                .kvs
+                .iter()
+                .any(|(k, v)| k == "aec_erle_db" && v == "14.37"),
+            "active spatial log must carry structured aec_erle_db=14.37, got {:?}",
+            entries[0].kvs
+        );
+        assert!(
+            entries[0].msg.contains("aec_erle_db=14.37 dB"),
+            "active spatial message must contain aec_erle_db=14.37 dB: {}",
+            entries[0].msg
+        );
+        assert!(
+            !entries[1].kvs.iter().any(|(k, _)| k == "aec_erle_db"),
+            "idle spatial log must not emit a bogus numeric aec_erle_db kv, got {:?}",
+            entries[1].kvs
+        );
+        assert!(
+            entries[1].msg.contains("aec_erle_db=none"),
+            "idle spatial message must report aec_erle_db=none: {}",
+            entries[1].msg
+        );
     }
 }

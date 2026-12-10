@@ -235,6 +235,9 @@ pub struct SpatialTelemetry {
     pub rollbacks: u64,
     /// True when per-mic playback-gated AEC3 was active for this frame.
     pub aec_active: bool,
+    /// Live WebRTC AEC3 Echo Return Loss Enhancement in dB when AEC3 is active and produced a
+    /// finite measurement (`None` while idle or unconverged).
+    pub aec_erle_db: Option<f32>,
     /// True when sustained inverted inter-channel polarity was confirmed and ch1 inversion latched.
     pub polarity_inverted: bool,
 }
@@ -250,6 +253,7 @@ pub struct SpatialTurnWindow {
     pub tdoa_at_peak_coherence: f32,
     pub min_cdr_gain: f32,
     pub aec_active_any: bool,
+    pub aec_erle_db: Option<f32>,
     pub failover_any: bool,
     pub start_rollbacks: u64,
     pub frames: u64,
@@ -265,6 +269,7 @@ impl SpatialTurnWindow {
             tdoa_at_peak_coherence: t.tdoa_samples,
             min_cdr_gain: t.cdr_avg_gain,
             aec_active_any: t.aec_active,
+            aec_erle_db: t.aec_erle_db.filter(|v| v.is_finite()),
             failover_any: t.health != MicArrayHealth::DualSteered,
             start_rollbacks: t.rollbacks,
             frames: 1,
@@ -285,6 +290,9 @@ impl SpatialTurnWindow {
             self.min_cdr_gain = t.cdr_avg_gain;
         }
         self.aec_active_any |= t.aec_active;
+        if let Some(erle) = t.aec_erle_db.filter(|v| v.is_finite()) {
+            self.aec_erle_db = Some(erle);
+        }
         self.failover_any |= t.health != MicArrayHealth::DualSteered;
         self.frames = self.frames.saturating_add(1);
     }
@@ -665,6 +673,7 @@ impl DualMicSpatialProcessor {
             noise_hops: self.noise_hops_learned,
             rollbacks: self.rollback_count,
             aec_active: self.last_playback_active,
+            aec_erle_db: None,
             polarity_inverted: self.invert_ch1,
         }
     }

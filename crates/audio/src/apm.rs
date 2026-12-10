@@ -472,6 +472,7 @@ mod imp {
         cold_far_hist: Vec<f32>,
         cold_cap_prev: [f32; AEC_FRAME_SAMPLES],
         cold_leak_hold_10ms: u8,
+        has_active_render: bool,
     }
 
     impl Aec3 {
@@ -516,6 +517,7 @@ mod imp {
                 cold_far_hist: vec![0.0; COLD_FAR_HIST_SAMPLES],
                 cold_cap_prev: [0.0; AEC_FRAME_SAMPLES],
                 cold_leak_hold_10ms: 0,
+                has_active_render: false,
             })
         }
 
@@ -529,6 +531,7 @@ mod imp {
             self.cold_far_hist.fill(0.0);
             self.cold_cap_prev.fill(0.0);
             self.cold_leak_hold_10ms = 0;
+            self.has_active_render = false;
             Ok(())
         }
 
@@ -727,6 +730,9 @@ mod imp {
             self.p
                 .analyze_render_frame([self.ref_frame.as_slice()])
                 .map_err(|e| Error::Device(format!("webrtc aec3 render: {e}")))?;
+            if self.ref_frame.iter().any(|&s| s != 0.0) {
+                self.has_active_render = true;
+            }
             for (f, &s) in self.cap_frame.iter_mut().zip(cap_chunk.iter()) {
                 *f = s as f32 / 32768.0;
             }
@@ -852,6 +858,9 @@ mod imp {
                 self.p
                     .analyze_render_frame([self.ref_frame.as_slice()])
                     .map_err(|e| Error::Device(format!("webrtc aec3 render: {e}")))?;
+                if self.ref_frame.iter().any(|&s| s != 0.0) {
+                    self.has_active_render = true;
+                }
                 for (f, &s) in self.cap_frame.iter_mut().zip(cap_chunk.iter()) {
                     *f = s as f32 / 32768.0;
                 }
@@ -880,6 +889,32 @@ mod imp {
                 residual_echo_likelihood: st.residual_echo_likelihood,
                 residual_echo_likelihood_recent_max: st.residual_echo_likelihood_recent_max,
                 delay_ms: st.delay_ms,
+            }
+        }
+
+        /// Returns the finite WebRTC AEC3 Echo Return Loss Enhancement (ERLE) in dB, or `None`
+        /// when AEC3 has not yet processed active playback render or returned no finite ERLE.
+        pub fn erle_db(&self) -> Option<f32> {
+            if !self.has_active_render {
+                return None;
+            }
+            self.aec_stats()
+                .echo_return_loss_enhancement_db
+                .filter(|v| v.is_finite())
+                .map(|v| v as f32)
+        }
+
+        /// Combines left/right stereo AEC3 ERLE readings into one finite dB value (mean when both
+        /// channels are finite, single finite channel otherwise, `None` when neither is finite).
+        pub fn combine_erle_db(left: Option<f32>, right: Option<f32>) -> Option<f32> {
+            match (
+                left.filter(|v| v.is_finite()),
+                right.filter(|v| v.is_finite()),
+            ) {
+                (Some(l), Some(r)) => Some((l + r) * 0.5),
+                (Some(l), None) => Some(l),
+                (None, Some(r)) => Some(r),
+                (None, None) => None,
             }
         }
 
@@ -948,6 +983,49 @@ mod imp {
             aec.cold_leak_hold_10ms > 0,
             "warm echo guard must suppress when an amplitude-qualified echo lag matches even if a sub-threshold lag has higher correlation"
         );
+    }
+
+    #[test]
+    fn aec3_erle_db_is_none_before_playback_and_finite_with_echo_reference() {
+        use crate::virtual_room::{VirtualAcousticRoom, VirtualRoomProfile, synth_speech_band_16k};
+
+        let mut aec = Aec3::new(CAPTURE_RATE).expect("init WebRTC AEC3");
+        // Fresh/unprocessed AEC3 must never emit a bogus ERLE reading.
+        assert_eq!(aec.erle_db(), None);
+
+        // Silent frames (zero render) must keep ERLE at None.
+        let silence = [0i16; AEC_FRAME_SAMPLES];
+        let mut cap_silent = silence;
+        aec.process_frame(&silence, &mut cap_silent, Some(40))
+            .expect("process silent frame");
+        assert_eq!(aec.erle_db(), None);
+
+        // Active playback with acoustic room echo reference must produce a finite ERLE reading.
+        let total = CAPTURE_RATE as usize * 4;
+        let far = synth_speech_band_16k(total, 0xA201, 0.75);
+        let mut room = VirtualAcousticRoom::new(VirtualRoomProfile::linear_clean());
+        let mut last_erle: Option<f32> = None;
+        let mut peak_erle = f32::NEG_INFINITY;
+        for far_chunk in far.chunks_exact(AEC_FRAME_SAMPLES) {
+            let mut mic = room.process_frame(far_chunk, &[]);
+            aec.process_frame(far_chunk, &mut mic, Some(40))
+                .expect("process active playback frame");
+            if let Some(erle) = aec.erle_db() {
+                assert!(erle.is_finite(), "ERLE must be finite, got {erle}");
+                last_erle = Some(erle);
+                peak_erle = peak_erle.max(erle);
+            }
+        }
+        let erle = last_erle.expect("expected finite AEC3 ERLE during active playback with echo");
+        assert!(
+            erle > 0.0 && peak_erle >= 5.0,
+            "expected positive converged AEC3 ERLE (peak >= 5.0 dB) during active playback, got last={erle:.2} dB peak={peak_erle:.2} dB"
+        );
+
+        assert_eq!(Aec3::combine_erle_db(Some(12.0), Some(16.0)), Some(14.0));
+        assert_eq!(Aec3::combine_erle_db(Some(11.5), None), Some(11.5));
+        assert_eq!(Aec3::combine_erle_db(Some(f32::NAN), Some(9.0)), Some(9.0));
+        assert_eq!(Aec3::combine_erle_db(Some(f32::INFINITY), None), None);
     }
 
 }
@@ -1023,6 +1101,14 @@ mod imp {
 
         pub fn aec_stats(&self) -> AecStats {
             match self.0 {}
+        }
+
+        pub fn erle_db(&self) -> Option<f32> {
+            match self.0 {}
+        }
+
+        pub fn combine_erle_db(_left: Option<f32>, _right: Option<f32>) -> Option<f32> {
+            None
         }
     }
 }

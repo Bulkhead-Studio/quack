@@ -3204,7 +3204,28 @@ impl Core {
         }
     }
 
+    fn latest_aec_erle_db(&self) -> Option<f32> {
+        self.d
+            .audio
+            .as_ref()
+            .and_then(|audio| {
+                audio
+                    .try_lock()
+                    .ok()
+                    .and_then(|guard| guard.as_ref().and_then(audio::Audio::latest_aec_erle_db))
+            })
+            .filter(|v| v.is_finite())
+    }
+
+    fn sync_voice_aec_erle_db(&self) {
+        if let (Some(handle), Some(erle_db)) = (self.quack_voice.as_ref(), self.latest_aec_erle_db())
+        {
+            handle.record_aec_erle_db(erle_db);
+        }
+    }
+
     fn on_mic(&mut self, f: CaptureFrame, wake_preroll: bool) {
+        self.sync_voice_aec_erle_db();
         let now = Instant::now();
         if self.quack_voice.is_none()
             || !self.duplex.can_stream_mic_at(now, self.cfg.aec_enabled)
@@ -4594,6 +4615,7 @@ impl Core {
     }
 
     fn tick_at(&mut self, now: Instant) {
+        self.sync_voice_aec_erle_db();
         self.ring_due();
         self.refresh_rows(false);
         self.refresh_external_media_grace();
@@ -4616,14 +4638,33 @@ impl Core {
                 let delta_evals = snap.evals_total.saturating_sub(self.last_wake_rollup_evals);
                 self.last_wake_rollup_at = Some(now);
                 self.last_wake_rollup_evals = snap.evals_total;
+                let evals_per_min =
+                    (elapsed_mins > 0.0).then_some(delta_evals as f32 / elapsed_mins);
                 let mut ev = quack_agent::trace::WakeTelemetryEvent::new("wake_rollup");
                 ev.wake_engine = Some("whisper_wake".to_string());
-                ev.evals_per_min = (elapsed_mins > 0.0).then_some(delta_evals as f32 / elapsed_mins);
+                ev.evals_per_min = evals_per_min;
                 ev.eval_duty_pct = Some(snap.eval_duty_pct);
                 ev.adapt_pos = Some(snap.adapt_pos);
                 ev.adapt_fp = Some(snap.adapt_fp);
                 ev.adapt_max_neg_margin = snap.adapt_max_neg_margin;
                 self.quack.runtime().ctx.wake_telemetry.push(ev);
+                log::info!(
+                    target: "quack::wake",
+                    event = "wake_rollup",
+                    evals_delta = delta_evals,
+                    evals_per_min = evals_per_min.unwrap_or(0.0) as f64,
+                    eval_duty_pct = snap.eval_duty_pct as f64,
+                    eval_total_cpu_pct = snap.eval_total_cpu_pct as f64,
+                    adapt_pos = snap.adapt_pos as u64,
+                    adapt_fp = snap.adapt_fp as u64;
+                    "wake rollup: evals={} ({:.1}/min) eval_duty_pct={:.2} eval_total_cpu_pct={:.2} adapt_pos={} adapt_fp={}",
+                    delta_evals,
+                    evals_per_min.unwrap_or(0.0),
+                    snap.eval_duty_pct,
+                    snap.eval_total_cpu_pct,
+                    snap.adapt_pos,
+                    snap.adapt_fp
+                );
             }
             _ => {}
         }
@@ -4940,27 +4981,59 @@ impl Core {
             .ok()
             .and_then(|g| *g)
             .unwrap_or_default();
-        log::info!(
-            target: "quack::stats",
-            event = "stats",
-            phase = self.phase.name(),
-            cpu_pct = (cpu_pct * 100.0).round() / 100.0,
-            rss_mb = rss_mb(),
-            underruns = a.underruns,
-            overruns = a.overruns,
-            recoveries = a.recoveries,
-            capture_dropped = a.capture_dropped,
-            playback_cpu_s = a.playback_cpu_s,
-            capture_cpu_s = a.capture_cpu_s,
-            queued_ms = a.queued_ms.unwrap_or(-1.0),
-            pcm_open = a.pcm_open,
-            wake_invocations = w.invocations,
-            wake_detections = w.detections,
-            wake_cpu_s = w.cpu_s,
-            wake_audio_s = w.samples as f64 / 16000.0,
-            timers = self.d.timers.len() as u64;
-            "stats"
-        );
+        let wake_snap = crate::wake_thread::wake_telemetry_snapshot();
+        let aec_erle_db = self.latest_aec_erle_db();
+        if let Some(erle_db) = aec_erle_db {
+            let erle_rounded = (f64::from(erle_db) * 100.0).round() / 100.0;
+            log::info!(
+                target: "quack::stats",
+                event = "stats",
+                phase = self.phase.name(),
+                cpu_pct = (cpu_pct * 100.0).round() / 100.0,
+                rss_mb = rss_mb(),
+                underruns = a.underruns,
+                overruns = a.overruns,
+                recoveries = a.recoveries,
+                capture_dropped = a.capture_dropped,
+                playback_cpu_s = a.playback_cpu_s,
+                capture_cpu_s = a.capture_cpu_s,
+                queued_ms = a.queued_ms.unwrap_or(-1.0),
+                pcm_open = a.pcm_open,
+                wake_invocations = w.invocations,
+                wake_detections = w.detections,
+                wake_cpu_s = w.cpu_s,
+                wake_audio_s = w.samples as f64 / 16000.0,
+                eval_duty_pct = wake_snap.eval_duty_pct as f64,
+                eval_total_cpu_pct = wake_snap.eval_total_cpu_pct as f64,
+                aec_erle_db = erle_rounded,
+                timers = self.d.timers.len() as u64;
+                "stats"
+            );
+        } else {
+            log::info!(
+                target: "quack::stats",
+                event = "stats",
+                phase = self.phase.name(),
+                cpu_pct = (cpu_pct * 100.0).round() / 100.0,
+                rss_mb = rss_mb(),
+                underruns = a.underruns,
+                overruns = a.overruns,
+                recoveries = a.recoveries,
+                capture_dropped = a.capture_dropped,
+                playback_cpu_s = a.playback_cpu_s,
+                capture_cpu_s = a.capture_cpu_s,
+                queued_ms = a.queued_ms.unwrap_or(-1.0),
+                pcm_open = a.pcm_open,
+                wake_invocations = w.invocations,
+                wake_detections = w.detections,
+                wake_cpu_s = w.cpu_s,
+                wake_audio_s = w.samples as f64 / 16000.0,
+                eval_duty_pct = wake_snap.eval_duty_pct as f64,
+                eval_total_cpu_pct = wake_snap.eval_total_cpu_pct as f64,
+                timers = self.d.timers.len() as u64;
+                "stats"
+            );
+        }
     }
 
     fn shutdown(&mut self) {
@@ -10453,5 +10526,150 @@ mod tests {
             }],
             "zero-turn explicit FalseWake must emit RejectedFalseWake"
         );
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn voice_turn_records_finite_aec_erle_db_and_leaves_none_when_inactive() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.paths.state_dir = dir.path().display().to_string();
+        let runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
+            &config,
+            Some(runtime),
+        )
+        .unwrap();
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui, _commands) = std::sync::mpsc::channel();
+        let mic = Arc::new(MicControl::default());
+
+        // Start a real Null-backend Audio instance with AEC3 enabled (idle -> ERLE must be None).
+        let audio_cfg = audio::AudioConfig {
+            backend: audio::Backend::Null,
+            capture_channels: 1,
+            capture_channel: audio::ChannelPick::Left,
+            aec: audio::Aec3::is_available(),
+            agc: false,
+            realtime: false,
+            ..audio::AudioConfig::default()
+        };
+        let audio_inst = audio::Audio::start(&audio_cfg, Box::new(|_| {})).unwrap();
+        let player = audio_inst.player();
+        assert_eq!(
+            audio_inst.latest_aec_erle_db(),
+            None,
+            "idle Audio with no playback must report latest_aec_erle_db() == None"
+        );
+        let shared_audio = Arc::new(Mutex::new(Some(audio_inst)));
+
+        let mut core = Core::new(
+            CoreConfig {
+                aec_enabled: true,
+                ..Default::default()
+            },
+            Deps {
+                player,
+                ui,
+                mic: Arc::clone(&mic),
+                audio: Some(Arc::clone(&shared_audio)),
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: None,
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            Arc::clone(&quack),
+            core_tx,
+        );
+
+        let wake_event = || {
+            CoreEvent::QuackWakeDetected(wakeword::WakeDetection {
+                id: "hey_quack".into(),
+                phrase: "Hey Quack".into(),
+                score: 1.50,
+                threshold: 0.543,
+                language_hint: None,
+                engine: wakeword::WakeEngineKind::WhisperWake,
+                at_samples: 0,
+                at: Duration::ZERO,
+            })
+        };
+
+        // 1. Turn with idle AEC (no finite ERLE) -> TurnTrace.aec_erle_db must stay None.
+        let voice = Arc::new(crate::quack_qa::ScriptedVoice::default());
+        voice.push(quack_agent::voice::VoiceEvent::SessionReady);
+        voice.push(quack_agent::voice::VoiceEvent::InputTranscriptComplete(Some(
+            "Hello".into(),
+        )));
+        voice.push(quack_agent::voice::VoiceEvent::OutputTranscript("Hi".into()));
+        voice.push(quack_agent::voice::VoiceEvent::TurnComplete);
+        quack.inject_qa_voice(voice.clone());
+        core.handle(wake_event());
+        core.sync_voice_aec_erle_db();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && quack.runtime().ctx.traces.recent(1).is_empty() {
+            while let Ok(ev) = core_rx.try_recv() {
+                core.handle(ev);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let traces = quack.runtime().ctx.traces.recent(5);
+        assert_eq!(traces.len(), 1, "expected 1 persisted TurnTrace for idle turn");
+        assert_eq!(
+            traces[0].aec_erle_db, None,
+            "idle turn without active AEC3 ERLE must record aec_erle_db = None"
+        );
+
+        // 2. Next turn on the active handle after recording finite ERLE (and ignoring NaN) ->
+        //    persisted TurnTrace.aec_erle_db must carry Some(16.25).
+        let handle = core
+            .quack_voice
+            .as_ref()
+            .expect("live voice handle must remain active for follow-up turn");
+        handle.record_aec_erle_db(16.25);
+        handle.record_aec_erle_db(f32::NAN);
+        voice.push(quack_agent::voice::VoiceEvent::InputTranscriptComplete(Some(
+            "Stop music".into(),
+        )));
+        voice.push(quack_agent::voice::VoiceEvent::OutputTranscript(
+            "Stopped".into(),
+        ));
+        voice.push(quack_agent::voice::VoiceEvent::TurnComplete);
+        let deadline2 = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline2 && quack.runtime().ctx.traces.recent(5).len() < 2 {
+            while let Ok(ev) = core_rx.try_recv() {
+                core.handle(ev);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let traces2 = quack.runtime().ctx.traces.recent(5);
+        assert!(
+            traces2.len() >= 2,
+            "expected second persisted TurnTrace, got {}",
+            traces2.len()
+        );
+        // `TraceStore::recent()` returns newest-first: index 0 is the active ERLE turn, index 1 is idle.
+        let latest = &traces2[0];
+        assert!(
+            latest
+                .aec_erle_db
+                .is_some_and(|v| (v - 16.25).abs() < 1e-4),
+            "expected newest persisted TurnTrace.aec_erle_db = Some(16.25), got {:?}",
+            latest.aec_erle_db
+        );
+        assert_eq!(
+            traces2[1].aec_erle_db, None,
+            "older idle TurnTrace must remain aec_erle_db = None"
+        );
+
+        // Clean shutdown of Null Audio thread.
+        if let Ok(mut guard) = shared_audio.lock()
+            && let Some(a) = guard.take()
+        {
+            a.stop();
+        }
     }
 }

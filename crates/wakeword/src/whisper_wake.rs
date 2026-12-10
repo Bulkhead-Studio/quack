@@ -70,7 +70,8 @@ const EVAL_HOP_SAMPLES: usize = 3_200;
 const POST_SPEECH_TAIL_SAMPLES: usize = 1_920;
 /// Per-slot refractory after emitting a detection (`1.8 s` = `28,800` samples).
 const WHISPER_REFRACTORY_SAMPLES: u64 = 28_800;
-/// Default ORT intra-op threads on 8-core Cortex-A53 (`4` threads -> ~63 ms per window).
+/// Default ORT intra-op threads on 8-core Cortex-A53 (`4` threads with `allow_spinning=0` ->
+/// Pareto-optimal latency vs total multi-thread CPU across 1/2/4-thread ARM64 benchmarks).
 const DEFAULT_ORT_THREADS: usize = 4;
 /// Fallback RMS gate (`-42 dBFS`) when an external caller never calls `set_speech_active`.
 const FALLBACK_ACTIVE_RMS: f32 = 0.008;
@@ -1383,7 +1384,8 @@ struct WorkerJob {
 struct WorkerResult {
     generation: u64,
     detection: Option<(WakeDetection, Vec<f32>)>,
-    cpu_s: f64,
+    worker_cpu_s: f64,
+    pool_cpu_s: f64,
     eval_ms: f64,
 }
 
@@ -1413,6 +1415,27 @@ struct SharedWhisperWakeState {
     adapt_pos: AtomicU32,
     adapt_fp: AtomicU32,
     adapt_max_neg_margin_bits: AtomicU32,
+    pool_cpu: Mutex<crate::cpu::PoolCpuMeter>,
+}
+
+fn log_whisper_wake_near_miss(phrase_id: &str, score: f32, thr: f32, media_playing: bool) {
+    let safe_id = crate::redacted_wake_id(phrase_id);
+    let margin = score - thr;
+    log::info!(
+        event = "whisper_wake_near_miss",
+        id = safe_id,
+        engine = "whisper_wake",
+        score = score as f64,
+        threshold = thr as f64,
+        margin = margin as f64,
+        media = media_playing;
+        "wake word {} (whisper_wake): near miss score={:.3} thr={:.3} (margin={:+.3}) media={}",
+        safe_id,
+        score,
+        thr,
+        margin,
+        media_playing
+    );
 }
 
 fn sync_adapt_telemetry(shared: &SharedWhisperWakeState, slots: &[ProbeSlotState]) {
@@ -1789,8 +1812,6 @@ impl WhisperWakeGroup {
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(DEFAULT_ORT_THREADS)
             .clamp(1, 8);
-        let session = OrtSession::open(&encoder_path, None, threads)
-            .map_err(|e| Error::Model(encoder_path.clone(), e))?;
 
         let shared = Arc::new(SharedWhisperWakeState {
             slots: RwLock::new(loaded_slots),
@@ -1803,15 +1824,37 @@ impl WhisperWakeGroup {
             adapt_pos: AtomicU32::new(0),
             adapt_fp: AtomicU32::new(0),
             adapt_max_neg_margin_bits: AtomicU32::new(f32::NAN.to_bits()),
+            pool_cpu: Mutex::new(crate::cpu::PoolCpuMeter::new("wake-whisper")),
         });
         let worker_shared = Arc::clone(&shared);
+        let worker_enc_path = encoder_path.clone();
         let (work_tx, work_rx) = mpsc::sync_channel::<WorkerJob>(1);
         let (result_tx, result_rx) = mpsc::channel::<WorkerResult>();
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), String>>(1);
 
+        // Open `OrtSession` inside the named `"wake-whisper"` thread so all ONNX Runtime
+        // intra-op pool threads inherit `comm="wake-whisper"` on Linux and are cleanly metered
+        // by `PoolCpuMeter` without misattributing unrelated app threads.
         let worker = std::thread::Builder::new()
             .name("wake-whisper".into())
             .spawn(move || {
-                let mut session = session;
+                if let Ok(mut meter) = worker_shared.pool_cpu.lock() {
+                    meter.bind_worker_thread();
+                }
+                let mut session = match OrtSession::open(&worker_enc_path, None, threads) {
+                    Ok(s) => {
+                        let _ = init_tx.send(Ok(()));
+                        s
+                    }
+                    Err(e) => {
+                        let _ = init_tx.send(Err(e));
+                        return;
+                    }
+                };
+                // Baseline any one-time session-creation CPU before eval metering starts.
+                if let Ok(mut meter) = worker_shared.pool_cpu.lock() {
+                    let _ = meter.sample_from_worker();
+                }
                 let mel_ext = WhisperMelExtractor::new();
                 let mut hidden_buf: Vec<f32> = Vec::with_capacity(128 * WHISPER_HIDDEN_DIMS);
 
@@ -1821,7 +1864,6 @@ impl WhisperWakeGroup {
                         continue;
                     }
                     let t0 = Instant::now();
-                    let cpu0 = crate::cpu::thread_cpu_seconds();
                     let mut best_det: Option<(WakeDetection, Vec<f32>)> = None;
 
                     let (t_even, mel) = mel_ext.extract_pcm(&job.pcm);
@@ -1902,12 +1944,11 @@ impl WhisperWakeGroup {
                                             }
                                         }
                                         if should_log {
-                                            log::info!(
-                                                "wake word {} (whisper_wake): near miss score={:.3} thr={:.3} (margin={:+.3})",
-                                                crate::redacted_wake_id(&p.id),
+                                            log_whisper_wake_near_miss(
+                                                &p.id,
                                                 best_score,
                                                 thr,
-                                                best_score - thr
+                                                job.media_playing,
                                             );
                                         }
                                     }
@@ -1920,14 +1961,19 @@ impl WhisperWakeGroup {
                         }
                     }
 
-                    let cpu_s = crate::cpu::thread_cpu_seconds() - cpu0;
+                    let (worker_cpu_s, pool_cpu_s) = worker_shared
+                        .pool_cpu
+                        .lock()
+                        .map(|mut meter| meter.sample_from_worker())
+                        .unwrap_or((0.0, 0.0));
                     let eval_ms = t0.elapsed().as_secs_f64() * 1000.0;
                     worker_shared.in_flight.store(false, Ordering::Release);
                     if result_tx
                         .send(WorkerResult {
                             generation: job.generation,
                             detection: best_det,
-                            cpu_s,
+                            worker_cpu_s,
+                            pool_cpu_s,
                             eval_ms,
                         })
                         .is_err()
@@ -1937,6 +1983,21 @@ impl WhisperWakeGroup {
                 }
             })
             .map_err(Error::Io)?;
+
+        match init_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                let _ = worker.join();
+                return Err(Error::Model(encoder_path, e));
+            }
+            Err(_) => {
+                let _ = worker.join();
+                return Err(Error::Model(
+                    encoder_path,
+                    "wake-whisper worker exited during ORT initialization".into(),
+                ));
+            }
+        }
 
         Ok(Self {
             encoder_path,
@@ -2120,7 +2181,7 @@ impl WakeDetectorGroup for WhisperWakeGroup {
         let mut winner: Option<WakeDetection> = None;
         while let Ok(res) = self.result_rx.try_recv() {
             self.stats.invocations += 1;
-            self.stats.cpu_s += res.cpu_s;
+            self.stats.cpu_s += res.worker_cpu_s + res.pool_cpu_s;
             if res.generation != cur_gen {
                 continue;
             }
@@ -2139,12 +2200,23 @@ impl WakeDetectorGroup for WhisperWakeGroup {
                             captured_at: Instant::now(),
                         });
                     }
+                    let total_cpu_ms = (res.worker_cpu_s + res.pool_cpu_s) * 1000.0;
+                    let safe_id = crate::redacted_wake_id(&det.id);
                     log::info!(
-                        "wake word {} (whisper_wake 12MB): score={:.3} thr={:.3} eval={:.0}ms",
-                        crate::redacted_wake_id(&det.id),
+                        event = "whisper_wake_detected",
+                        id = safe_id,
+                        score = det.score as f64,
+                        threshold = det.threshold as f64,
+                        eval_ms = res.eval_ms,
+                        worker_cpu_ms = res.worker_cpu_s * 1000.0,
+                        pool_cpu_ms = res.pool_cpu_s * 1000.0,
+                        eval_total_cpu_ms = total_cpu_ms;
+                        "wake word {} (whisper_wake 12MB): score={:.3} thr={:.3} eval={:.0}ms total_cpu={:.1}ms",
+                        safe_id,
                         det.score,
                         det.threshold,
-                        res.eval_ms
+                        res.eval_ms,
+                        total_cpu_ms
                     );
                     if winner
                         .as_ref()
@@ -2262,7 +2334,11 @@ impl WakeDetectorGroup for WhisperWakeGroup {
     }
 
     fn stats(&self) -> Stats {
-        self.stats
+        let mut s = self.stats;
+        if let Ok(mut meter) = self.shared.pool_cpu.lock() {
+            s.cpu_s = s.cpu_s.max(meter.sample_external_total_s());
+        }
+        s
     }
 
     fn slot_count(&self) -> usize {
@@ -2796,6 +2872,7 @@ mod tests {
             adapt_pos: AtomicU32::new(0),
             adapt_fp: AtomicU32::new(0),
             adapt_max_neg_margin_bits: AtomicU32::new(f32::NAN.to_bits()),
+            pool_cpu: Mutex::new(crate::cpu::PoolCpuMeter::new("wake-whisper")),
         };
 
         // Feed a real canonical wake embedding misattributed as a false wake:
@@ -3022,6 +3099,198 @@ mod tests {
         assert!(he.starts_with("phrase_"));
         assert!(ru.starts_with("phrase_"));
         assert_ne!(he, ru);
+    }
+
+    #[test]
+    fn near_miss_log_includes_media_flag_in_kv_and_message() {
+        use std::sync::{Mutex as StdMutex, OnceLock};
+
+        #[derive(Debug, Clone)]
+        struct CapturedLog {
+            msg: String,
+            kvs: Vec<(String, String)>,
+        }
+
+        struct CaptureLogger;
+        static CAPTURED: OnceLock<StdMutex<Vec<CapturedLog>>> = OnceLock::new();
+        static LOGGER: CaptureLogger = CaptureLogger;
+
+        struct KvCollect(Vec<(String, String)>);
+        impl<'kvs> log::kv::VisitSource<'kvs> for KvCollect {
+            fn visit_pair(
+                &mut self,
+                key: log::kv::Key<'kvs>,
+                value: log::kv::Value<'kvs>,
+            ) -> Result<(), log::kv::Error> {
+                self.0.push((key.as_str().to_string(), value.to_string()));
+                Ok(())
+            }
+        }
+
+        impl log::Log for CaptureLogger {
+            fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+                metadata.level() <= log::Level::Info
+            }
+            fn log(&self, record: &log::Record<'_>) {
+                if !self.enabled(record.metadata()) {
+                    return;
+                }
+                let mut collector = KvCollect(Vec::new());
+                let _ = record.key_values().visit(&mut collector);
+                let store = CAPTURED.get_or_init(|| StdMutex::new(Vec::new()));
+                if let Ok(mut g) = store.lock() {
+                    g.push(CapturedLog {
+                        msg: record.args().to_string(),
+                        kvs: collector.0,
+                    });
+                }
+            }
+            fn flush(&self) {}
+        }
+
+        let _ = log::set_logger(&LOGGER);
+        log::set_max_level(log::LevelFilter::Info);
+        let store = CAPTURED.get_or_init(|| StdMutex::new(Vec::new()));
+        store.lock().unwrap().clear();
+
+        log_whisper_wake_near_miss("hey_quack", 0.512, 0.543, true);
+        log_whisper_wake_near_miss("my_private_phrase", 0.490, 0.520, false);
+
+        let logs: Vec<CapturedLog> = store
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.msg.contains("(whisper_wake): near miss"))
+            .cloned()
+            .collect();
+        assert_eq!(logs.len(), 2, "expected 2 near-miss logs, got {logs:?}");
+
+        assert!(
+            logs[0].msg.contains("media=true"),
+            "expected media=true in text log: {}",
+            logs[0].msg
+        );
+        assert!(
+            logs[0]
+                .kvs
+                .iter()
+                .any(|(k, v)| k == "media" && v == "true"),
+            "expected structured kv media=true, got {:?}",
+            logs[0].kvs
+        );
+        assert!(
+            logs[0]
+                .kvs
+                .iter()
+                .any(|(k, v)| k == "event" && v == "whisper_wake_near_miss"),
+            "expected structured kv event=whisper_wake_near_miss, got {:?}",
+            logs[0].kvs
+        );
+
+        assert!(
+            logs[1].msg.contains("media=false"),
+            "expected media=false in text log: {}",
+            logs[1].msg
+        );
+        assert!(
+            logs[1].msg.contains("custom_phrase") && !logs[1].msg.contains("my_private_phrase"),
+            "custom phrase must stay redacted in near-miss log: {}",
+            logs[1].msg
+        );
+        assert!(
+            logs[1]
+                .kvs
+                .iter()
+                .any(|(k, v)| k == "media" && v == "false"),
+            "expected structured kv media=false, got {:?}",
+            logs[1].kvs
+        );
+    }
+
+    #[test]
+    fn ort_session_disables_spinning_and_meters_pool_cpu() {
+        let enc_path = std::env::var("QUACK_WHISPER_WAKE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("/wake-pack"))
+            .join("tiny-encoder.int8.onnx");
+        let ort_lib = std::env::var("QUACK_ORT_LIB")
+            .ok()
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                let p = PathBuf::from("/ort-lib/libonnxruntime.so");
+                p.is_file().then_some(p)
+            });
+        if !enc_path.is_file() || ort_lib.is_none() {
+            eprintln!(
+                "skipping live ORT spin/pool test (encoder={} ort={:?})",
+                enc_path.display(),
+                ort_lib
+            );
+            return;
+        }
+        let ort_lib = ort_lib.unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::Builder::new()
+            .name("wake-ort-test".into())
+            .spawn(move || {
+                let mut meter = crate::cpu::PoolCpuMeter::new("wake-ort-test");
+                meter.bind_worker_thread();
+                let mut session = OrtSession::open(&enc_path, Some(&ort_lib), 4)
+                    .expect("open ORT session with allow_spinning=0");
+                let mut mel = vec![0.0f32; 80 * 120];
+                for (i, v) in mel.iter_mut().enumerate() {
+                    *v = ((i % 97) as f32 - 48.0) * 0.02;
+                }
+                let mut hidden = Vec::with_capacity(64 * WHISPER_HIDDEN_DIMS);
+                // Warmup + baseline.
+                let _ = session
+                    .run_whisper_enc(&mel, 120, &mut hidden)
+                    .expect("warmup ORT run");
+                std::thread::sleep(Duration::from_millis(100));
+                let _ = meter.sample_from_worker();
+                let base_w = meter.worker_cpu_s();
+                let base_p = meter.pool_cpu_s();
+
+                for i in 0..8usize {
+                    mel[0] = i as f32 * 0.01;
+                    let (te, dims) = session
+                        .run_whisper_enc(&mel, 120, &mut hidden)
+                        .expect("ORT run");
+                    assert_eq!(te, 60);
+                    assert_eq!(dims, WHISPER_HIDDEN_DIMS);
+                    std::thread::sleep(Duration::from_millis(120));
+                }
+                std::thread::sleep(Duration::from_millis(250));
+                let _ = meter.sample_from_worker();
+                let worker_s = (meter.worker_cpu_s() - base_w).max(0.0);
+                let pool_s = (meter.pool_cpu_s() - base_p).max(0.0);
+                tx.send((worker_s, pool_s)).unwrap();
+            })
+            .unwrap();
+        handle.join().unwrap();
+        let (worker_s, pool_s) = rx.recv().unwrap();
+        let ratio = if worker_s > 1e-4 {
+            pool_s / worker_s
+        } else {
+            0.0
+        };
+        eprintln!(
+            "ORT allow_spinning=0 regression: worker={:.2}ms pool={:.2}ms total={:.2}ms pool/worker={:.2}x",
+            worker_s * 1000.0,
+            pool_s * 1000.0,
+            (worker_s + pool_s) * 1000.0,
+            ratio
+        );
+        assert!(worker_s > 0.0, "worker CPU must be > 0");
+        // Without allow_spinning=0, pool/worker ratio is ~8x-10x on ARM64 Linux.
+        assert!(
+            ratio < 3.5,
+            "ORT pool/worker CPU ratio must collapse well below spinning baseline (~8-10x), got {ratio:.2}x (worker={:.2}ms, pool={:.2}ms)",
+            worker_s * 1000.0,
+            pool_s * 1000.0
+        );
     }
 
     #[test]

@@ -2,8 +2,9 @@
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 //
 // Minimal POSIX `dlopen` shim for ONNX Runtime C API (`OrtGetApiBase()->GetApi(17)`), verified
-// against `onnxruntime_c_api.h` v1.28.2 via `offsetof(OrtApi, ...)`. All 22 function slots used
-// lie in ORT API v1 indices 0..=100 (ABI-frozen across ORT 1.1..1.28.2+).
+// against `onnxruntime_c_api.h` v1.28.2 via `offsetof(OrtApi, ...)`. All 22 required function
+// slots lie in ORT API v1 indices 0..=100 (ABI-frozen across ORT 1.1..1.28.2+), plus optional
+// slot 130 (`AddSessionConfigEntry`, ORT API v4+) used to disable idle thread-pool spinning.
 
 #define _POSIX_C_SOURCE 200809L
 
@@ -57,6 +58,8 @@ enum {
   SLOT_RELEASE_VALUE = 96,
   SLOT_RELEASE_TENSOR_TYPE_AND_SHAPE_INFO = 99,
   SLOT_RELEASE_SESSION_OPTIONS = 100,
+  // ORT API v4+ optional slot (verified via offsetof(OrtApi, AddSessionConfigEntry) / sizeof(void*)).
+  SLOT_ADD_SESSION_CONFIG_ENTRY = 130,
 };
 
 enum {
@@ -92,6 +95,7 @@ typedef void (*FnReleaseSession)(OrtSession*);
 typedef void (*FnReleaseValue)(OrtValue*);
 typedef void (*FnReleaseTensorTypeAndShapeInfo)(OrtTensorTypeAndShapeInfo*);
 typedef void (*FnReleaseSessionOptions)(OrtSessionOptions*);
+typedef OrtStatus* (*FnAddSessionConfigEntry)(OrtSessionOptions*, const char*, const char*);
 
 typedef struct OrtVtable {
   FnGetErrorMessage GetErrorMessage;
@@ -116,6 +120,7 @@ typedef struct OrtVtable {
   FnReleaseValue ReleaseValue;
   FnReleaseTensorTypeAndShapeInfo ReleaseTensorTypeAndShapeInfo;
   FnReleaseSessionOptions ReleaseSessionOptions;
+  FnAddSessionConfigEntry AddSessionConfigEntry;  // NULL on ORT API < v4
 } OrtVtable;
 
 static _Thread_local char g_err[512];
@@ -135,7 +140,7 @@ static int check_status(const OrtVtable* api, OrtStatus* st, const char* ctx) {
   return -1;
 }
 
-static int populate_vtable(const void* raw_api, OrtVtable* dst) {
+static int populate_vtable(const void* raw_api, uint32_t api_ver, OrtVtable* dst) {
   const void* const* slots = (const void* const*)raw_api;
 #define LOAD_SLOT(field, idx)                                        \
   do {                                                               \
@@ -170,6 +175,12 @@ static int populate_vtable(const void* raw_api, OrtVtable* dst) {
   LOAD_SLOT(ReleaseTensorTypeAndShapeInfo, SLOT_RELEASE_TENSOR_TYPE_AND_SHAPE_INFO);
   LOAD_SLOT(ReleaseSessionOptions, SLOT_RELEASE_SESSION_OPTIONS);
 #undef LOAD_SLOT
+  if (api_ver >= 4) {
+    const void* p = slots[SLOT_ADD_SESSION_CONFIG_ENTRY];
+    if (p != NULL) {
+      memcpy(&dst->AddSessionConfigEntry, &p, sizeof(void*));
+    }
+  }
   return 0;
 }
 
@@ -223,17 +234,25 @@ static int load_ort_locked(const char* explicit_lib) {
       dlclose(handle);
       continue;
     }
+    uint32_t api_ver = 17;
     const void* raw_api = base->GetApi(17);
-    if (raw_api == NULL) raw_api = base->GetApi(1);
     if (raw_api == NULL) {
-      snprintf(last_err, sizeof(last_err), "%s GetApi(17/1) returned NULL", candidates[i]);
+      api_ver = 4;
+      raw_api = base->GetApi(4);
+    }
+    if (raw_api == NULL) {
+      api_ver = 1;
+      raw_api = base->GetApi(1);
+    }
+    if (raw_api == NULL) {
+      snprintf(last_err, sizeof(last_err), "%s GetApi(17/4/1) returned NULL", candidates[i]);
       dlclose(handle);
       continue;
     }
 
     OrtVtable cand_api;
     memset(&cand_api, 0, sizeof(cand_api));
-    if (populate_vtable(raw_api, &cand_api) != 0) {
+    if (populate_vtable(raw_api, api_ver, &cand_api) != 0) {
       snprintf(last_err, sizeof(last_err), "%.200s: %.280s", candidates[i], g_err);
       dlclose(handle);
       continue;
@@ -290,6 +309,20 @@ QuackOrtSession* ort_session_new(const char* model_path, const char* ort_lib_pat
                    "SetGraphOptLevel") != 0) {
     g_api.ReleaseSessionOptions(opts);
     return NULL;
+  }
+
+  // Disable ORT intra/inter-op worker spin-waiting between periodic wake evaluations so idle
+  // pool threads sleep in the kernel instead of burning ~8x worker CPU on Cortex-A53.
+  if (g_api.AddSessionConfigEntry != NULL) {
+    if (check_status(&g_api,
+                     g_api.AddSessionConfigEntry(opts, "session.intra_op.allow_spinning", "0"),
+                     "AddSessionConfigEntry(intra_op.allow_spinning)") != 0 ||
+        check_status(&g_api,
+                     g_api.AddSessionConfigEntry(opts, "session.inter_op.allow_spinning", "0"),
+                     "AddSessionConfigEntry(inter_op.allow_spinning)") != 0) {
+      g_api.ReleaseSessionOptions(opts);
+      return NULL;
+    }
   }
 
   OrtSession* session = NULL;

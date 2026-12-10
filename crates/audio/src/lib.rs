@@ -546,6 +546,12 @@ impl Audio {
         self.capture.latest_spatial()
     }
 
+    /// Latest finite WebRTC AEC3 Echo Return Loss Enhancement in dB (`None` when AEC3 is idle or
+    /// has not produced a finite ERLE measurement).
+    pub fn latest_aec_erle_db(&self) -> Option<f32> {
+        self.capture.latest_aec_erle_db()
+    }
+
     /// Resets the bounded per-turn spatial rollup window at voice turn onset.
     pub fn reset_spatial_turn_window(&self) {
         self.capture.reset_spatial_turn_window();

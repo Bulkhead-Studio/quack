@@ -204,6 +204,9 @@ pub struct WakeTelemetrySnapshot {
     pub wake_frames_total: u64,
     /// Percentage of `MicMode::Wake` frames with active neural wake dispatch (`0.0..=100.0`).
     pub eval_duty_pct: f32,
+    /// Multi-thread wake CPU utilization as `%` of 1 core over `MicMode::Wake` audio duration
+    /// (sum of `wake-whisper` coordinator + ONNX Runtime intra-op worker pool threads).
+    pub eval_total_cpu_pct: f32,
     /// Confirmed positive-turn embeddings retained across active `WhisperWake` slots.
     pub adapt_pos: u32,
     /// Rejected false-wake embeddings retained across active `WhisperWake` slots.
@@ -217,6 +220,7 @@ pub struct WakeTelemetry {
     evals_total: AtomicU64,
     eval_frames_total: AtomicU64,
     wake_frames_total: AtomicU64,
+    eval_total_cpu_us: AtomicU64,
     adapt_pos: AtomicU32,
     adapt_fp: AtomicU32,
     adapt_max_neg_margin_bits: AtomicU32,
@@ -234,6 +238,7 @@ impl WakeTelemetry {
             evals_total: AtomicU64::new(0),
             eval_frames_total: AtomicU64::new(0),
             wake_frames_total: AtomicU64::new(0),
+            eval_total_cpu_us: AtomicU64::new(0),
             adapt_pos: AtomicU32::new(0),
             adapt_fp: AtomicU32::new(0),
             adapt_max_neg_margin_bits: AtomicU32::new(NO_MARGIN_BITS),
@@ -249,12 +254,20 @@ impl WakeTelemetry {
         } else {
             ((eval_frames_total as f64 / wake_frames_total as f64) * 100.0) as f32
         };
+        let eval_total_cpu_pct = if wake_frames_total == 0 {
+            0.0
+        } else {
+            let wake_audio_s = wake_frames_total as f64 * (audio::FRAME_MS as f64 / 1000.0);
+            let cpu_s = self.eval_total_cpu_us.load(Ordering::Acquire) as f64 / 1_000_000.0;
+            ((cpu_s / wake_audio_s) * 100.0) as f32
+        };
         let margin = f32::from_bits(self.adapt_max_neg_margin_bits.load(Ordering::Acquire));
         WakeTelemetrySnapshot {
             evals_total,
             eval_frames_total,
             wake_frames_total,
             eval_duty_pct,
+            eval_total_cpu_pct,
             adapt_pos: self.adapt_pos.load(Ordering::Acquire),
             adapt_fp: self.adapt_fp.load(Ordering::Acquire),
             adapt_max_neg_margin: margin.is_finite().then_some(margin),
@@ -265,6 +278,7 @@ impl WakeTelemetry {
         self.evals_total.store(0, Ordering::Release);
         self.eval_frames_total.store(0, Ordering::Release);
         self.wake_frames_total.store(0, Ordering::Release);
+        self.eval_total_cpu_us.store(0, Ordering::Release);
         self.adapt_pos.store(0, Ordering::Release);
         self.adapt_fp.store(0, Ordering::Release);
         self.adapt_max_neg_margin_bits
@@ -281,6 +295,16 @@ impl WakeTelemetry {
     pub(crate) fn add_evals(&self, delta: u64) {
         if delta > 0 {
             self.evals_total.fetch_add(delta, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn add_eval_cpu_s(&self, delta_s: f64) {
+        if delta_s.is_finite() && delta_s > 0.0 {
+            let delta_us = (delta_s * 1_000_000.0).round() as u64;
+            if delta_us > 0 {
+                self.eval_total_cpu_us
+                    .fetch_add(delta_us, Ordering::Relaxed);
+            }
         }
     }
 
@@ -575,10 +599,23 @@ fn high_confidence_mww_bypass(score: f32, threshold: f32, rms_dbfs: f32) -> bool
 /// Calibrated to `+3.0 dB` (still rejecting `-0.3 dB` media bleed cleanly while preserving genuine
 /// `"stop"` commands when playback elevates `noise_floor_dbfs`).
 pub const STOP_WORD_MEDIA_MIN_SNR_DB: f32 = 3.0;
-/// High-confidence score margin above the active media cutoff (`score >= cutoff + 0.06`) that
-/// bypasses the `+3.0 dB` single-frame SNR floor when pre-AGC energy is still non-silent and at
-/// or above the ambient noise floor (protecting post-vowel `/p/` closure dips in `"Stop!"`).
+/// High-confidence score margin cap (`+0.06`) above the active media cutoff that bypasses the
+/// `+3.0 dB` single-frame SNR floor when pre-AGC energy is non-silent and strictly above the
+/// ambient noise floor (protecting post-vowel `/p/` closure dips and room-distance `"Stop!"`).
 pub const STOP_WORD_MEDIA_HIGH_CONF_MARGIN: f32 = 0.06;
+/// Minimum positive SNR (dB above ambient noise floor) required for the high-confidence media
+/// stop-word bypass, rejecting below-floor (`-0.3 dB`) and steady-floor (`0.0 dB`) music bleed
+/// while accepting room-distance speech (`+0.93 dB` and up).
+pub const STOP_WORD_MEDIA_HIGH_CONF_MIN_SNR_DB: f32 = 0.5;
+/// Minimum pre-AGC RMS (dBFS) required for the high-confidence media stop-word bypass: accepts
+/// far-field room speech post-AEC3 (`-57..-60 dBFS`) while rejecting near/digital silence (`-80 dBFS`).
+pub const STOP_WORD_MEDIA_MIN_PRE_AGC_DBFS: f32 = -62.0;
+/// Fraction of remaining probability headroom `(1.0 - threshold)` required when elevated media
+/// thresholds (`0.92..=0.96`) compress the flat `+0.06` margin toward `1.0`.
+const STOP_WORD_MEDIA_HIGH_CONF_HEADROOM_FRAC: f32 = 0.30;
+/// Absolute floor on the high-confidence score margin so hair-trigger hits (`+0.005`) never pass
+/// even near the `1.0` probability ceiling.
+const STOP_WORD_MEDIA_MIN_ABS_MARGIN: f32 = 0.015;
 
 /// Returns `true` when a local stop-word hit clears the media-playback pre-AGC SNR floor.
 ///
@@ -601,8 +638,9 @@ pub fn stop_word_passes_media_snr_gate(
 
 /// Full media-playback gate for offline stop words: passes when the pre-AGC frame clears
 /// [`STOP_WORD_MEDIA_MIN_SNR_DB`] (`+3.0 dB`) OR when the stop model achieved high-confidence
-/// separation (`score >= threshold + STOP_WORD_MEDIA_HIGH_CONF_MARGIN` on a real `>= 0.50`
-/// cutoff) with non-silent energy (`>= -48.0 dBFS`) at or above the ambient noise floor.
+/// separation above a real `>= 0.50` cutoff (scaled cleanly by remaining probability headroom
+/// `1.0 - threshold` so `0.92..=0.96` cutoffs aren't compressed past `1.0`) with non-silent
+/// room-distance energy (`>= -62.0 dBFS`) strictly above the ambient floor (`>= +0.5 dB` SNR).
 pub fn stop_word_passes_media_gate(
     media_playing: bool,
     pre_agc_rms_dbfs: f32,
@@ -620,10 +658,19 @@ pub fn stop_word_passes_media_gate(
     {
         return false;
     }
+    let required_margin = if threshold >= 1.0 {
+        STOP_WORD_MEDIA_HIGH_CONF_MARGIN
+    } else {
+        STOP_WORD_MEDIA_HIGH_CONF_MARGIN.min(
+            ((1.0 - threshold) * STOP_WORD_MEDIA_HIGH_CONF_HEADROOM_FRAC)
+                .max(STOP_WORD_MEDIA_MIN_ABS_MARGIN),
+        )
+    };
+    let snr_db = pre_agc_rms_dbfs - noise_floor_dbfs;
     threshold >= 0.50
-        && score >= threshold + STOP_WORD_MEDIA_HIGH_CONF_MARGIN
-        && pre_agc_rms_dbfs >= -48.0
-        && (pre_agc_rms_dbfs - noise_floor_dbfs) >= 0.0
+        && score >= threshold + required_margin
+        && pre_agc_rms_dbfs >= STOP_WORD_MEDIA_MIN_PRE_AGC_DBFS
+        && snr_db >= STOP_WORD_MEDIA_HIGH_CONF_MIN_SNR_DB
 }
 
 struct MediaBargeInGuard {
@@ -1137,6 +1184,7 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
             let mut last_mgr_invocations: u64 = manager
                 .as_ref()
                 .map_or(0, |m| m.stats().invocations);
+            let mut last_mgr_cpu_s: f64 = manager.as_ref().map_or(0.0, |m| m.stats().cpu_s);
             if let Some(m) = &manager {
                 active_telemetry.sync_adaptation(m.adaptation_stats());
             }
@@ -1212,7 +1260,9 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                                     .map(|m| redacted_wake_id(&m.id))
                                     .collect();
                                 pre_roll_limit = new_mgr.recommended_pre_roll_frames();
-                                last_mgr_invocations = new_mgr.stats().invocations;
+                                let new_stats = new_mgr.stats();
+                                last_mgr_invocations = new_stats.invocations;
+                                last_mgr_cpu_s = new_stats.cpu_s;
                                 active_telemetry.sync_adaptation(new_mgr.adaptation_stats());
                                 log::info!(
                                     event = "wake_slots_switched",
@@ -1256,7 +1306,9 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                         match wakeword::WakeManager::from_slots(&[spec], refractory) {
                             Ok(new_mgr) => {
                                 pre_roll_limit = new_mgr.recommended_pre_roll_frames();
-                                last_mgr_invocations = new_mgr.stats().invocations;
+                                let new_stats = new_mgr.stats();
+                                last_mgr_invocations = new_stats.invocations;
+                                last_mgr_cpu_s = new_stats.cpu_s;
                                 active_telemetry.sync_adaptation(new_mgr.adaptation_stats());
                                 manager = Some(new_mgr);
                                 wake_vad.reset();
@@ -1622,11 +1674,15 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                             m.set_media_playing(external_media_playing);
                             m.set_speech_active(neural_speech_active);
                             let result = m.feed_with_taps(&frame.samples, &wake_samples);
-                            let cur_inv = m.stats().invocations;
-                            if cur_inv >= last_mgr_invocations {
-                                active_telemetry.add_evals(cur_inv - last_mgr_invocations);
+                            let cur_stats = m.stats();
+                            if cur_stats.invocations >= last_mgr_invocations {
+                                active_telemetry.add_evals(cur_stats.invocations - last_mgr_invocations);
                             }
-                            last_mgr_invocations = cur_inv;
+                            last_mgr_invocations = cur_stats.invocations;
+                            if cur_stats.cpu_s > last_mgr_cpu_s {
+                                active_telemetry.add_eval_cpu_s(cur_stats.cpu_s - last_mgr_cpu_s);
+                                last_mgr_cpu_s = cur_stats.cpu_s;
+                            }
                             recent.push_back(frame);
                             while recent.len() > pre_roll_limit {
                                 recent.pop_front();
@@ -1800,14 +1856,18 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                 if last_stats.elapsed() >= Duration::from_secs(1) {
                     last_stats = Instant::now();
                     if let Some(m) = &manager {
+                        let cur_stats = m.stats();
                         if let Ok(mut s) = stats.lock() {
-                            *s = Some(m.stats());
+                            *s = Some(cur_stats);
                         }
-                        let cur_inv = m.stats().invocations;
-                        if cur_inv >= last_mgr_invocations {
-                            active_telemetry.add_evals(cur_inv - last_mgr_invocations);
+                        if cur_stats.invocations >= last_mgr_invocations {
+                            active_telemetry.add_evals(cur_stats.invocations - last_mgr_invocations);
                         }
-                        last_mgr_invocations = cur_inv;
+                        last_mgr_invocations = cur_stats.invocations;
+                        if cur_stats.cpu_s > last_mgr_cpu_s {
+                            active_telemetry.add_eval_cpu_s(cur_stats.cpu_s - last_mgr_cpu_s);
+                            last_mgr_cpu_s = cur_stats.cpu_s;
+                        }
                         active_telemetry.sync_adaptation(m.adaptation_stats());
                     }
                 }
@@ -1816,16 +1876,28 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                 gate.store(false, std::sync::atomic::Ordering::Release);
             }
             if let Some(m) = &manager {
+                let cur_stats = m.stats();
                 if let Ok(mut s) = stats.lock() {
-                    *s = Some(m.stats());
+                    *s = Some(cur_stats);
                 }
-                let cur_inv = m.stats().invocations;
-                if cur_inv >= last_mgr_invocations {
-                    active_telemetry.add_evals(cur_inv - last_mgr_invocations);
+                if cur_stats.invocations >= last_mgr_invocations {
+                    active_telemetry.add_evals(cur_stats.invocations - last_mgr_invocations);
+                }
+                if cur_stats.cpu_s > last_mgr_cpu_s {
+                    active_telemetry.add_eval_cpu_s(cur_stats.cpu_s - last_mgr_cpu_s);
                 }
                 active_telemetry.sync_adaptation(m.adaptation_stats());
             }
-            log::debug!("wake word manager thread stopped");
+            let final_snap = active_telemetry.snapshot();
+            log::debug!(
+                event = "wake_thread_stopped",
+                evals_total = final_snap.evals_total,
+                eval_duty_pct = final_snap.eval_duty_pct as f64,
+                eval_total_cpu_pct = final_snap.eval_total_cpu_pct as f64;
+                "wake word manager thread stopped (eval_duty_pct={:.2}, eval_total_cpu_pct={:.2})",
+                final_snap.eval_duty_pct,
+                final_snap.eval_total_cpu_pct
+            );
         })
 }
 
@@ -3260,6 +3332,27 @@ mod tests {
     }
 
     #[test]
+    fn wake_telemetry_computes_eval_total_cpu_pct_and_resets_cleanly() {
+        let tel = WakeTelemetry::new();
+        assert_eq!(tel.snapshot().eval_total_cpu_pct, 0.0);
+        // 500 frames * 20 ms = 10.0 s of wake audio; 0.25 s total CPU = 2.5% of 1 core.
+        for _ in 0..500 {
+            tel.record_wake_frame(false);
+        }
+        tel.add_eval_cpu_s(0.25);
+        tel.add_eval_cpu_s(f64::NAN);
+        tel.add_eval_cpu_s(-1.0);
+        let snap = tel.snapshot();
+        assert!(
+            (snap.eval_total_cpu_pct - 2.5).abs() < 1e-3,
+            "expected 2.5% total CPU, got {}",
+            snap.eval_total_cpu_pct
+        );
+        tel.reset();
+        assert_eq!(tel.snapshot().eval_total_cpu_pct, 0.0);
+    }
+
+    #[test]
     fn stop_word_media_snr_gate_rejects_low_snr_bleed_and_passes_double_talk() {
         // 2026-12-08 Kitchen incident: -50.4 dBFS pre-AGC vs -50.1 dBFS ambient floor (-0.3 dB SNR).
         assert!(!stop_word_passes_media_snr_gate(true, -50.4, -50.1));
@@ -3291,6 +3384,41 @@ mod tests {
         assert!(!stop_word_passes_media_gate(true, -50.4, -50.1, 0.96, 0.84));
         // - Still rejects synthetic/debug ultra-low cutoffs (< 0.50).
         assert!(!stop_word_passes_media_gate(true, -34.0, -35.0, 0.25, 0.05));
+    }
+
+    #[test]
+    fn stop_word_media_gate_room_distance_stop_and_pure_music_negatives() {
+        // Live Kitchen 2026-12-10 06:11:46 UTC failure signature:
+        // room-distance "stop" during music (score=0.947 > thr=0.920, pre_agc=-57.3, floor=-58.3, snr=+1.0 dB).
+        assert!(
+            stop_word_passes_media_gate(true, -57.3, -58.3, 0.947, 0.920),
+            "room-distance high-confidence stop during music must pass media gate"
+        );
+        // Exact logged floats from Kitchen incident (snr=+0.930 dB).
+        assert!(
+            stop_word_passes_media_gate(true, -57.328, -58.258, 0.947, 0.920),
+            "exact Kitchen 2026-12-10 stop signature must pass media gate"
+        );
+        // Far-field room stop at -60 dBFS (+1.2 dB over -61.2 dBFS floor) with clear confidence.
+        assert!(stop_word_passes_media_gate(true, -60.0, -61.2, 0.950, 0.920));
+        // High media cutoff cap (thr=0.960) where flat +0.06 would exceed 1.0: score=0.980 passes.
+        assert!(stop_word_passes_media_gate(true, -56.0, -57.5, 0.980, 0.960));
+
+        // Pure-music negative controls MUST still be rejected:
+        // 1. Below-floor music bleed (`pre_agc < floor`).
+        assert!(!stop_word_passes_media_gate(true, -58.6, -58.3, 0.970, 0.920));
+        // 2. Steady-floor music bleed (`snr_db == 0.0`).
+        assert!(!stop_word_passes_media_gate(true, -58.3, -58.3, 0.970, 0.920));
+        // 3. Tiny/zero score margin above high threshold (`+0.005`, `+0.000`).
+        assert!(!stop_word_passes_media_gate(true, -57.3, -58.3, 0.925, 0.920));
+        assert!(!stop_word_passes_media_gate(true, -57.3, -58.3, 0.920, 0.920));
+        // 4. Extreme silence (`-80 dBFS`), even with positive relative delta and high score.
+        assert!(!stop_word_passes_media_gate(true, -80.0, -82.0, 0.990, 0.920));
+        // 5. Non-finite inputs fail closed.
+        assert!(!stop_word_passes_media_gate(true, f32::NAN, -58.3, 0.960, 0.920));
+        assert!(!stop_word_passes_media_gate(true, -57.3, f32::INFINITY, 0.960, 0.920));
+        assert!(!stop_word_passes_media_gate(true, -57.3, -58.3, f32::NAN, 0.920));
+        assert!(!stop_word_passes_media_gate(true, -57.3, -58.3, 0.960, f32::NEG_INFINITY));
     }
 
     #[test]
