@@ -1042,6 +1042,8 @@ EOF
     run systemctl daemon-reload
     run systemctl enable --now quack-camera-privacy-stop.path
     run systemctl start quack-camera-privacy-stop.service
+    # Apply the unit environment on upgrades, including retries after writing the drop-in.
+    run systemctl try-restart mediamtx.service
     run systemctl enable --now quack-camera-gate.service mediamtx.service
 fi
 

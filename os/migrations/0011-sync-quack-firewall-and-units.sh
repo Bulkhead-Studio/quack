@@ -191,7 +191,8 @@ if [ -f "$SHARE_OS/quack-camera-publisher" ] && [ -f "${TARGET_ROOT}/usr/local/b
         CAMERA_PUB_CHANGED=1
     fi
 fi
-if [ -f "$SHARE_OS/quack-camera-demand" ] && [ -f "${TARGET_ROOT}/usr/local/bin/quack-camera-demand" ]; then
+if [ -f "$UNITS_DIR/mediamtx.service" ] && [ -f "$SHARE_OS/quack-camera-demand" ] \
+    && [ -f "${TARGET_ROOT}/usr/local/bin/quack-camera-demand" ]; then
     write_if_changed "$SHARE_OS/quack-camera-demand" "${TARGET_ROOT}/usr/local/bin/quack-camera-demand" 0755 || true
 fi
 if [ -f "$SHARE_OS/quack-camera-publisher.service" ] && [ -f "$UNITS_DIR/quack-camera-publisher.service" ]; then

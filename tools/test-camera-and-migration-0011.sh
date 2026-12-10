@@ -120,6 +120,7 @@ EOF
 echo "#!/bin/bash" > "$ROOT/usr/local/bin/quack-camera-publisher"
 echo "#!/bin/bash" > "$ROOT/usr/local/bin/quack-camera-demand"
 echo "[Service]" > "$ROOT/etc/systemd/system/quack-camera-publisher.service"
+cp "$REPO_ROOT/packaging/mediamtx.service" "$ROOT/etc/systemd/system/mediamtx.service"
 cp "$REPO_ROOT/packaging/quack.nft" "$ROOT/usr/share/quack/os/quack.nft"
 cp "$REPO_ROOT/packaging/quack-camera-publisher" "$ROOT/usr/share/quack/os/quack-camera-publisher"
 cp "$REPO_ROOT/packaging/quack-camera-demand" "$ROOT/usr/share/quack/os/quack-camera-demand"
@@ -183,6 +184,14 @@ QUACK_TARGET_ROOT="$ROOT" bash -euo pipefail "$REPO_ROOT/os/migrations/0011-sync
   || fail "0011 rewrote 20-quack-camera-orientation.conf on 2nd run"
 [ "$(file_inode "$ROOT/etc/systemd/system/user@.service.d/10-quack-shutdown.conf")" = "$ino_shutdown" ] \
   || fail "0011 rewrote 10-quack-shutdown.conf on 2nd run"
+
+# A remaining helper on a camera-free unit does not indicate an installed camera service.
+rm "$ROOT/etc/systemd/system/mediamtx.service"
+printf '%s\n' '#!/bin/bash' '# leftover camera helper' > "$TMP_DIR/leftover-camera-demand"
+cp "$TMP_DIR/leftover-camera-demand" "$ROOT/usr/local/bin/quack-camera-demand"
+QUACK_TARGET_ROOT="$ROOT" bash -euo pipefail "$REPO_ROOT/os/migrations/0011-sync-quack-firewall-and-units.sh"
+cmp -s "$TMP_DIR/leftover-camera-demand" "$ROOT/usr/local/bin/quack-camera-demand" \
+  || fail "0011 refreshed a leftover helper without MediaMTX installed"
 
 echo "PASS: migration 0011 offline replay + idempotency"
 
@@ -538,6 +547,29 @@ assert_contains "$log_out" "start quack-camera-publisher.service" "opening shutt
 assert_contains "$log_out" "stop --no-block quack-camera-publisher.service" "SIGTERM after mid-backoff resume must stop publisher"
 
 echo "PASS: quack-camera-demand privacy-shutter rate-limiting, backoff, SIGTERM & mid-backoff resume"
+
+# Replay the public installer's camera service commands with a read-only systemctl stand-in.
+installer_camera_commands=$(sed -n \
+  '/^    run systemctl enable --now quack-camera-privacy-stop.path$/,/^    run systemctl enable --now quack-camera-gate.service mediamtx.service$/p' \
+  "$REPO_ROOT/packaging/install.sh")
+replay_camera_services() {
+  printf '%s\n' "$installer_camera_commands" | /bin/sh -eu -c '
+    active=$1
+    run() {
+      case "$*" in
+        "systemctl try-restart mediamtx.service")
+          if [ "$active" = yes ]; then printf "%s\n" restart; fi
+          ;;
+        "systemctl enable --now quack-camera-gate.service mediamtx.service")
+          if [ "$active" = no ]; then printf "%s\n" start; active=yes; fi
+          ;;
+      esac
+    }
+    . /dev/stdin
+  ' camera-service-fixture "$1"
+}
+[ "$(replay_camera_services yes)" = restart ] || fail "installer did not reload the running MediaMTX process once"
+[ "$(replay_camera_services no)" = start ] || fail "installer did not start a fresh MediaMTX process once"
 
 # ---- 4. Migration 0012 offline replay & idempotency ----------------------------
 ROOT12="$TMP_DIR/root-0012"
