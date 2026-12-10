@@ -49,6 +49,20 @@ int32_t quack_mobile_push_mic_pcm16(
     size_t sample_count
 );
 
+/** Stream a compact user-initiated camera JPEG (`<= 192 KB`) over the active Gemini Live session.
+ *  Returns 0 on success, non-zero if no active turn or invalid frame. */
+int32_t quack_mobile_push_video_jpeg(
+    QuackMobileHandle *handle,
+    const uint8_t *jpeg_bytes,
+    size_t byte_len
+);
+
+/** Flush pending uplink audio and signal end-of-speech immediately (used on Walkie-Talkie PTT release). */
+void quack_mobile_commit_audio(QuackMobileHandle *handle);
+
+/** Switch mobile device class (`"mobile"` priority 10, `"tablet_display"` 60, or `"fixed_display"` 100 for iPad Wall Hub Mode). */
+char *quack_mobile_set_device_class(QuackMobileHandle *handle, const char *device_class_utf8);
+
 /** Send a text turn into an active live voice session (or open a session if needed). */
 char *quack_mobile_send_text_turn(QuackMobileHandle *handle, const char *text_utf8);
 

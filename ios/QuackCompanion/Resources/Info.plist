@@ -54,7 +54,7 @@
 	<key>NSCalendarsFullAccessUsageDescription</key>
 	<string>Quack reads upcoming events and birthdays from your chosen iPhone calendars to display them on your home screen.</string>
 	<key>NSCameraUsageDescription</key>
-	<string>Quack optionally uses the camera if you choose QR pairing instead of automatic Wi-Fi discovery.</string>
+	<string>Quack optionally uses the camera for QR pairing or when you tap Live Vision during a voice conversation.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Quack discovers your home displays and Home Assistant on Wi-Fi automatically for zero-QR pairing and local control.</string>
 	<key>NSMicrophoneUsageDescription</key>
@@ -75,8 +75,13 @@
 		<string>Heebo-Regular.ttf</string>
 		<string>Heebo-Bold.ttf</string>
 	</array>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
+	<key>NSSupportsLiveActivitiesFrequentUpdates</key>
+	<true/>
 	<key>UIBackgroundModes</key>
 	<array>
+		<string>audio</string>
 		<string>processing</string>
 	</array>
 	<key>UILaunchScreen</key>

@@ -127,6 +127,8 @@ pub struct ArbitrationPeerInput {
 
 enum VoiceControlMsg {
     MicPcm16(Vec<u8>),
+    VideoJpeg(Vec<u8>),
+    CommitAudio,
     SendText(String),
     Interrupt,
     Stop,
@@ -143,6 +145,7 @@ pub struct QuackMobileHandle {
     runtime: Arc<QuackRuntime>,
     duplex: Arc<Mutex<DuplexTurnController<MediaSourceId>>>,
     proximity: Arc<Mutex<MobileProximityContext>>,
+    device_class: Arc<Mutex<DeviceClass>>,
     home_peer: Arc<Mutex<Option<HomePeerEndpoint>>>,
     active_turn: Arc<Mutex<Option<ActiveTurnChannel>>>,
     http: reqwest::Client,
@@ -230,6 +233,7 @@ impl QuackMobileHandle {
                 prefer_nearby_display_for_sound: true,
                 ..MobileProximityContext::default()
             })),
+            device_class: Arc::new(Mutex::new(DeviceClass::Mobile)),
             home_peer: Arc::new(Mutex::new(None)),
             active_turn: Arc::new(Mutex::new(None)),
             http,
@@ -243,6 +247,10 @@ impl QuackMobileHandle {
 
     pub fn set_proximity(&self, ctx: MobileProximityContext) {
         *self.proximity.lock().unwrap() = ctx;
+    }
+
+    pub fn set_device_class(&self, class: DeviceClass) {
+        *self.device_class.lock().unwrap() = class;
     }
 
     pub fn set_home_peer(&self, peer: Option<HomePeerEndpoint>) -> Result<(), String> {
@@ -356,11 +364,12 @@ impl QuackMobileHandle {
             return MobileWakeDecision::ProceedLocal;
         }
         let (uid, name, _, _, _, _) = self.runtime.ctx.wake_arbitration.snapshot();
+        let dev_class = *self.device_class.lock().unwrap();
         let claim = WakeClaimRequest {
             unit_id: uid,
             friendly_name: name,
-            device_class: DeviceClass::Mobile,
-            priority: DeviceClass::Mobile.default_priority(),
+            device_class: dev_class,
+            priority: dev_class.default_priority(),
             wake_unix_ms: now_unix_ms(),
             acoustic_rms_dbfs,
         };
@@ -565,6 +574,20 @@ impl QuackMobileHandle {
                                     sink.emit_event(&json!({ "type": "error", "turn_id": turn_id, "message": e }));
                                     final_status = "uplink_error";
                                     break;
+                                }
+                            }
+                            Some(VoiceControlMsg::VideoJpeg(jpeg)) => {
+                                if let Err(e) = session.send_video_jpeg(&jpeg).await {
+                                    sink.emit_event(&json!({ "type": "error", "turn_id": turn_id, "message": e }));
+                                }
+                            }
+                            Some(VoiceControlMsg::CommitAudio) => {
+                                if let Err(e) = session.commit_audio().await {
+                                    sink.emit_event(&json!({ "type": "error", "turn_id": turn_id, "message": e }));
+                                } else {
+                                    let _ = duplex.lock().unwrap().on_thinking();
+                                    runtime.ctx.wake_arbitration.set_phase(WakePhaseSnapshot::Thinking);
+                                    sink.emit_event(&json!({ "type": "state", "state": "thinking", "turn_id": turn_id }));
                                 }
                             }
                             Some(VoiceControlMsg::SendText(text)) => {
@@ -784,6 +807,33 @@ impl QuackMobileHandle {
         }
     }
 
+    pub fn push_video_jpeg(&self, jpeg_bytes: &[u8]) -> i32 {
+        if jpeg_bytes.len() < 4
+            || jpeg_bytes.len() > 192 * 1024
+            || jpeg_bytes[0] != 0xFF
+            || jpeg_bytes[1] != 0xD8
+        {
+            return -3;
+        }
+        let tx = {
+            let guard = self.active_turn.lock().unwrap();
+            guard.as_ref().map(|a| a.tx.clone())
+        };
+        let Some(tx) = tx else {
+            return -1;
+        };
+        match tx.try_send(VoiceControlMsg::VideoJpeg(jpeg_bytes.to_vec())) {
+            Ok(()) => 0,
+            Err(_) => -2,
+        }
+    }
+
+    pub fn commit_audio(&self) {
+        if let Some(tx) = self.active_turn.lock().unwrap().as_ref().map(|a| a.tx.clone()) {
+            let _ = tx.try_send(VoiceControlMsg::CommitAudio);
+        }
+    }
+
     pub fn send_text_turn(&self, text: &str) -> Result<(), String> {
         let tx = {
             let guard = self.active_turn.lock().unwrap();
@@ -960,6 +1010,59 @@ pub unsafe extern "C" fn quack_mobile_push_mic_pcm16(
     let h = unsafe { &*handle };
     let buf = unsafe { slice::from_raw_parts(samples, sample_count) };
     h.push_mic_pcm16(buf)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quack_mobile_push_video_jpeg(
+    handle: *mut QuackMobileHandle,
+    jpeg_bytes: *const u8,
+    byte_len: usize,
+) -> i32 {
+    if handle.is_null() || jpeg_bytes.is_null() || byte_len == 0 {
+        return -1;
+    }
+    let h = unsafe { &*handle };
+    let buf = unsafe { slice::from_raw_parts(jpeg_bytes, byte_len) };
+    h.push_video_jpeg(buf)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quack_mobile_commit_audio(handle: *mut QuackMobileHandle) {
+    if !handle.is_null() {
+        unsafe { &*handle }.commit_audio();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quack_mobile_set_device_class(
+    handle: *mut QuackMobileHandle,
+    device_class_utf8: *const c_char,
+) -> *mut c_char {
+    if handle.is_null() {
+        return into_c_string(json!({ "ok": false, "error": "null handle" }));
+    }
+    let h = unsafe { &*handle };
+    let raw = match unsafe { read_c_str(device_class_utf8) } {
+        Ok(s) => s,
+        Err(e) => return into_c_string(json!({ "ok": false, "error": e })),
+    };
+    let parsed = match raw.trim() {
+        "fixed_display" => DeviceClass::FixedDisplay,
+        "tablet_display" => DeviceClass::TabletDisplay,
+        "mobile" => DeviceClass::Mobile,
+        other => {
+            return into_c_string(json!({
+                "ok": false,
+                "error": format!("unknown device_class '{other}'"),
+            }));
+        }
+    };
+    h.set_device_class(parsed);
+    into_c_string(json!({
+        "ok": true,
+        "device_class": parsed,
+        "priority": parsed.default_priority(),
+    }))
 }
 
 #[unsafe(no_mangle)]
@@ -1182,5 +1285,13 @@ mod tests {
             prefer_nearby_display_for_sound: true,
             explicit_local_override: false,
         });
+
+        // Video JPEG rejects non-JPEG bytes cleanly and fails closed when no turn is active.
+        assert_eq!(engine.push_video_jpeg(b"not-a-jpeg"), -3);
+        assert_eq!(engine.push_video_jpeg(&[0xFF, 0xD8, 0xFF, 0xD9]), -1);
+
+        // Wall Hub mode promotes device class to FixedDisplay (priority 100).
+        engine.set_device_class(DeviceClass::FixedDisplay);
+        assert_eq!(*engine.device_class.lock().unwrap(), DeviceClass::FixedDisplay);
     }
 }

@@ -7,31 +7,42 @@ import QuackKit
 import UIKit
 
 /// Single-owner iOS voice controller uniting the local Rust `quack-mobile-ffi` harness,
-/// hardware-AEC `.voiceChat` audio I/O, Keychain Gemini API key, `SameHome` peer sync,
-/// and Siri-style nearby-display wake/sound priority.
+/// hardware-AEC `.voiceChat` audio I/O, live 24 kHz output metering, `CoreHaptics`,
+/// opt-in 1 fps Gemini Live camera vision, `ActivityKit` Dynamic Island sync,
+/// `SameHome` peer sync, and Siri-style nearby-display priority.
 @MainActor
 @Observable
 final class QuackVoiceController {
+    private static let wallHubDefaultsKey = "org.projectquack.ipad.wall_hub_mode"
+
     private(set) var phase: QuackVoicePhase = .idle
     private(set) var inputCaption: String = ""
     private(set) var outputCaption: String = ""
     private(set) var toolBadges: [VoiceToolBadge] = []
     private(set) var micLevel: Double = 0
+    private(set) var outputLevel: Double = 0
     private(set) var yieldedByDisplayName: String?
     private(set) var lastSyncSnapshot: MobileSyncSnapshot?
     private(set) var lastSyncedAt: Date?
     private(set) var isSyncingHome = false
+    private(set) var isCameraStreaming = false
+    private(set) var isHoldToTalkActive = false
+    private(set) var isWallHubMode: Bool
     private(set) var errorMessage: String?
 
     var proximity: MobileProximityState = MobileProximityState() {
         didSet {
             Task { await backend?.setProximity(proximity) }
+            syncLiveActivity()
         }
     }
 
     let isDemoMode: Bool
+    let visionCapture = QuackVisionCapture()
     private let keyStore: QuackVoiceKeyStore
     private let audioIO: AVAudioVoiceIO
+    private let haptics = QuackVoiceHaptics()
+    private let activityManager = QuackVoiceActivityManager()
     private var backend: (any QuackVoiceBackendProtocol)?
     private var connectedPeers: [HomePeerConnection] = []
     private var demoTask: Task<Void, Never>?
@@ -44,6 +55,10 @@ final class QuackVoiceController {
         backend != nil || isDemoMode
     }
 
+    var isIPad: Bool {
+        UIDevice.current.userInterfaceIdiom == .pad
+    }
+
     init(
         isDemoMode: Bool = false,
         keyStore: QuackVoiceKeyStore = QuackVoiceKeyStore(),
@@ -52,6 +67,8 @@ final class QuackVoiceController {
         self.isDemoMode = isDemoMode
         self.keyStore = keyStore
         self.audioIO = AVAudioVoiceIO()
+        self.isWallHubMode = UIDevice.current.userInterfaceIdiom == .pad
+            && UserDefaults.standard.bool(forKey: Self.wallHubDefaultsKey)
         self.proximity.audioRoute = AVAudioVoiceIO.currentAudioRoute()
 
         if isDemoMode {
@@ -98,6 +115,7 @@ final class QuackVoiceController {
                 wireBackendAndAudio(rust)
             }
         }
+        applyWallHubRole()
     }
 
     // MARK: - Keychain API Key
@@ -111,7 +129,7 @@ final class QuackVoiceController {
         keyStore.clearGeminiAPIKey()
     }
 
-    // MARK: - Flock & Proximity Binding
+    // MARK: - Flock, Proximity & Wall Hub Mode
 
     func updateFlockContext(from coordinator: FlockCoordinator) {
         guard !isDemoMode else { return }
@@ -174,13 +192,37 @@ final class QuackVoiceController {
         }
     }
 
-    // MARK: - Voice Turns, Wake Arbitration & Barge-In
+    func togglePreferNearbyDisplayForSound() {
+        proximity.preferNearbyDisplayForSound.toggle()
+        proximity.explicitLocalOverride = false
+    }
+
+    func toggleWallHubMode() {
+        isWallHubMode.toggle()
+        UserDefaults.standard.set(isWallHubMode, forKey: Self.wallHubDefaultsKey)
+        if isWallHubMode {
+            proximity.explicitLocalOverride = true
+        } else {
+            proximity.explicitLocalOverride = false
+        }
+        applyWallHubRole()
+        haptics.playToolDone(succeeded: true)
+    }
+
+    private func applyWallHubRole() {
+        UIApplication.shared.isIdleTimerDisabled = isWallHubMode
+        let targetClass: MobileDeviceClass = isWallHubMode ? .fixedDisplay : (isIPad ? .tabletDisplay : .mobile)
+        Task { await backend?.setDeviceClass(targetClass) }
+    }
+
+    // MARK: - Voice Turns, Walkie-Talkie PTT, Camera Vision & Undo
 
     func startTurn(trigger: String = "tap", initialText: String? = nil) async {
         errorMessage = nil
         yieldedByDisplayName = nil
 
         if isDemoMode {
+            haptics.playWake()
             startDemoTurn(initialText: initialText)
             return
         }
@@ -198,14 +240,16 @@ final class QuackVoiceController {
         }
 
         // For hands-free/ambient wakes on home LAN, yield to any nearby fixed Quack display
-        // within 180 ms (Siri-style priority) before opening Gemini Live.
-        if trigger == "wake" {
+        // within 180 ms (Siri-style priority) before opening Gemini Live unless in Wall Hub mode.
+        if trigger == "wake" && !isWallHubMode {
             let lanPeers = connectedPeers.filter(\.isLAN)
             if !lanPeers.isEmpty {
                 let outcome = await backend.arbitrateWake(peers: lanPeers, acousticRMSdBFS: nil)
                 if case .yieldToDisplay(_, let displayName, _) = outcome {
                     yieldedByDisplayName = displayName
                     phase = .yielded
+                    haptics.playYielded()
+                    syncLiveActivity()
                     return
                 }
             }
@@ -229,8 +273,11 @@ final class QuackVoiceController {
 
         inputCaption = initialText ?? ""
         outputCaption = ""
+        outputLevel = 0
         toolBadges = []
         phase = .connecting
+        haptics.playWake()
+        syncLiveActivity()
 
         do {
             let request = VoiceTurnStartRequest(
@@ -242,9 +289,89 @@ final class QuackVoiceController {
             _ = try await backend.startVoiceTurn(request)
         } catch {
             audioIO.stop()
+            stopCameraVision()
             errorMessage = error.localizedDescription
             phase = .error
+            syncLiveActivity()
         }
+    }
+
+    func beginWalkieTalkieHold() {
+        guard !isHoldToTalkActive else { return }
+        isHoldToTalkActive = true
+        haptics.playHoldStart()
+        if !phase.isActive {
+            Task { await startTurn(trigger: "ptt") }
+        }
+    }
+
+    func commitWalkieTalkieRelease() {
+        guard isHoldToTalkActive else { return }
+        isHoldToTalkActive = false
+        haptics.playToolDone(succeeded: true)
+        if !isDemoMode {
+            backend?.commitAudio()
+        }
+    }
+
+    func lockWalkieTalkieToHandsFree() {
+        guard isHoldToTalkActive else { return }
+        isHoldToTalkActive = false
+        haptics.playHoldLock()
+    }
+
+    func cancelWalkieTalkie() {
+        isHoldToTalkActive = false
+        haptics.playCancel()
+        stop()
+    }
+
+    func toggleCameraVision() async {
+        if isCameraStreaming {
+            stopCameraVision()
+            return
+        }
+        if isDemoMode {
+            isCameraStreaming = true
+            haptics.playToolDone(succeeded: true)
+            return
+        }
+        let granted = await QuackVisionCapture.requestCameraPermission()
+        guard granted else {
+            errorMessage = "Camera access is required for Live Vision."
+            return
+        }
+        if !phase.isActive {
+            await startTurn(trigger: "vision")
+            guard phase.isActive else { return }
+        }
+        isCameraStreaming = true
+        haptics.playToolDone(succeeded: true)
+        let activeBackend = backend
+        visionCapture.start { jpegData in
+            _ = activeBackend?.pushVideoJPEG(jpegData)
+        }
+    }
+
+    func stopCameraVision() {
+        guard isCameraStreaming else { return }
+        isCameraStreaming = false
+        visionCapture.stop()
+    }
+
+    func undoToolBadge(_ badge: VoiceToolBadge) async {
+        guard let undoPrompt = badge.undoPrompt, !badge.isUndone else { return }
+        if let idx = toolBadges.firstIndex(where: { $0.id == badge.id }) {
+            toolBadges[idx].isUndone = true
+            toolBadges[idx].timerEndDate = nil
+        }
+        haptics.playCancel()
+        syncLiveActivity()
+        if isDemoMode {
+            outputCaption = "Undone: \(badge.displayLabel)."
+            return
+        }
+        await sendText(undoPrompt)
     }
 
     func sendText(_ text: String) async {
@@ -269,8 +396,11 @@ final class QuackVoiceController {
 
     func interrupt() {
         audioIO.flushPlayback()
+        outputLevel = 0
+        haptics.playBargeIn()
         if isDemoMode {
             phase = .listening
+            syncLiveActivity()
             return
         }
         backend?.interrupt()
@@ -279,15 +409,14 @@ final class QuackVoiceController {
     func stop() {
         demoTask?.cancel()
         demoTask = nil
+        isHoldToTalkActive = false
+        stopCameraVision()
         audioIO.stop()
         backend?.stopVoiceTurn()
         phase = .idle
         micLevel = 0
-    }
-
-    func togglePreferNearbyDisplayForSound() {
-        proximity.preferNearbyDisplayForSound.toggle()
-        proximity.explicitLocalOverride = false
+        outputLevel = 0
+        activityManager.end()
     }
 
     // MARK: - Wiring & Demo
@@ -310,6 +439,12 @@ final class QuackVoiceController {
                     self?.micLevel = normalized
                 }
             },
+            onOutputLevel: { [weak self] rmsDbfs in
+                let normalized = max(0.0, min(1.0, Double((rmsDbfs + 52.0) / 42.0)))
+                Task { @MainActor [weak self] in
+                    self?.outputLevel = normalized
+                }
+            },
             onRouteChanged: { [weak self] newRoute in
                 Task { @MainActor [weak self] in
                     self?.proximity.audioRoute = newRoute
@@ -327,60 +462,120 @@ final class QuackVoiceController {
         switch event {
         case .state(let newPhase, _):
             phase = newPhase
+            if newPhase != .speaking {
+                outputLevel = 0
+            }
             if newPhase == .idle {
                 audioIO.stop()
+                stopCameraVision()
                 micLevel = 0
+                outputLevel = 0
+                isHoldToTalkActive = false
             }
+            syncLiveActivity()
         case .inputCaption(let text):
             inputCaption = text
+            syncLiveActivity()
         case .outputCaption(let delta):
             outputCaption += delta
+            syncLiveActivity()
         case .toolCall(let callId, let tool, let delegated):
             toolBadges.append(VoiceToolBadge(id: callId, tool: tool, delegatedDisplayName: delegated))
-        case .toolResult(let callId, _, let ok):
+            syncLiveActivity()
+        case .toolResult(let callId, let tool, let ok, let timerSecs, let timerLabel):
             if let idx = toolBadges.firstIndex(where: { $0.id == callId }) {
                 toolBadges[idx].isCompleted = true
                 toolBadges[idx].succeeded = ok
+                toolBadges[idx].timerLabel = timerLabel
+                if let timerSecs, timerSecs > 0 {
+                    toolBadges[idx].timerEndDate = Date().addingTimeInterval(timerSecs)
+                }
+                if ok {
+                    toolBadges[idx].undoPrompt = VoiceToolBadge.defaultUndoPrompt(for: tool, timerLabel: timerLabel)
+                }
             }
+            haptics.playToolDone(succeeded: ok)
+            syncLiveActivity()
         case .bargeIn:
             audioIO.flushPlayback()
             outputCaption = ""
+            outputLevel = 0
+            haptics.playBargeIn()
+            syncLiveActivity()
         case .turnComplete(let closure):
+            outputLevel = 0
             if closure == "close_mic" {
                 audioIO.stop()
+                stopCameraVision()
             }
+            syncLiveActivity()
         case .yielded(_, let name, _):
             yieldedByDisplayName = name
             phase = .yielded
             audioIO.stop()
+            stopCameraVision()
+            haptics.playYielded()
+            syncLiveActivity()
         case .error(let message):
             errorMessage = message
             phase = .error
             audioIO.stop()
+            stopCameraVision()
+            haptics.playToolDone(succeeded: false)
+            syncLiveActivity()
         }
+    }
+
+    private func syncLiveActivity() {
+        let activeTimer = toolBadges.last { $0.timerEndDate != nil && !$0.isUndone }
+        let delegated = toolBadges.last { $0.delegatedDisplayName != nil && !$0.isUndone }?.delegatedDisplayName
+        let routeText = proximity.audioRoute.isPersonalRoute
+            ? proximity.audioRoute.shortLabel
+            : (proximity.willYieldSoundToNearbyDisplay ? "Nearby Display" : "iPhone")
+        activityManager.sync(
+            phase: phase,
+            caption: outputCaption.isEmpty ? inputCaption : outputCaption,
+            routeLabel: routeText,
+            delegatedDisplayName: delegated ?? yieldedByDisplayName,
+            activeTimer: activeTimer
+        )
     }
 
     private func startDemoTurn(initialText: String?) {
         demoTask?.cancel()
-        inputCaption = initialText ?? "Play gentle rain sounds"
+        inputCaption = initialText ?? "Set a 5-minute pasta timer and play rain sounds"
         outputCaption = ""
         toolBadges = []
         phase = .listening
+        micLevel = 0.55
+        outputLevel = 0
         demoTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(350))
             guard !Task.isCancelled else { return }
+            micLevel = 0
             phase = .thinking
             let delegated = proximity.delegatedDisplayName(for: "sounds.play")
-            toolBadges = [VoiceToolBadge(id: "demo-1", tool: "sounds.play", delegatedDisplayName: delegated)]
+            toolBadges = [
+                VoiceToolBadge(id: "demo-timer", tool: "timer.set"),
+                VoiceToolBadge(id: "demo-sound", tool: "sounds.play", delegatedDisplayName: delegated),
+            ]
             try? await Task.sleep(for: .milliseconds(450))
             guard !Task.isCancelled else { return }
             toolBadges[0].isCompleted = true
             toolBadges[0].succeeded = true
+            toolBadges[0].timerLabel = "Pasta"
+            toolBadges[0].timerEndDate = Date().addingTimeInterval(300)
+            toolBadges[0].undoPrompt = VoiceToolBadge.defaultUndoPrompt(for: "timer.set", timerLabel: "Pasta")
+            toolBadges[1].isCompleted = true
+            toolBadges[1].succeeded = true
+            toolBadges[1].undoPrompt = VoiceToolBadge.defaultUndoPrompt(for: "sounds.play", timerLabel: nil)
+            haptics.playToolDone(succeeded: true)
             phase = .speaking
+            outputLevel = 0.72
             if let delegated {
-                outputCaption = "Playing rain sounds on \(delegated)."
+                outputCaption = "5-minute pasta timer set, and playing rain sounds on \(delegated)."
             } else {
-                outputCaption = "Playing gentle rain sounds on iPhone."
+                outputCaption = "5-minute pasta timer set, and playing gentle rain sounds on iPhone."
             }
         }
     }

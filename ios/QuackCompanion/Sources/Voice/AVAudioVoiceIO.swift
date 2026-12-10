@@ -14,6 +14,7 @@ final class AVAudioVoiceIO: @unchecked Sendable {
     private var playbackFormat: AVAudioFormat?
     private var isRunning = false
     private var onMicFrame: (@Sendable ([Int16], Float) -> Void)?
+    private var onOutputLevel: (@Sendable (Float) -> Void)?
     private var onRouteChanged: (@Sendable (MobileAudioRouteKind) -> Void)?
     private var onInterrupted: (@Sendable () -> Void)?
     private var routeObserver: NSObjectProtocol?
@@ -35,11 +36,13 @@ final class AVAudioVoiceIO: @unchecked Sendable {
 
     func setCallbacks(
         onMicFrame: @escaping @Sendable ([Int16], Float) -> Void,
+        onOutputLevel: (@Sendable (Float) -> Void)? = nil,
         onRouteChanged: @escaping @Sendable (MobileAudioRouteKind) -> Void,
         onInterrupted: @escaping @Sendable () -> Void
     ) {
         lock.lock()
         self.onMicFrame = onMicFrame
+        self.onOutputLevel = onOutputLevel
         self.onRouteChanged = onRouteChanged
         self.onInterrupted = onInterrupted
         lock.unlock()
@@ -186,6 +189,7 @@ final class AVAudioVoiceIO: @unchecked Sendable {
         let node = playerNode
         let format = playbackFormat
         let running = isRunning
+        let outLevelCb = onOutputLevel
         lock.unlock()
 
         guard running, let node, let format else { return }
@@ -196,8 +200,16 @@ final class AVAudioVoiceIO: @unchecked Sendable {
             return
         }
         buffer.frameLength = AVAudioFrameCount(samples.count)
+        var sumSq: Double = 0
         for i in 0..<samples.count {
-            dst[i] = Float(samples[i]) / 32768.0
+            let f = Float(samples[i]) / 32768.0
+            dst[i] = f
+            sumSq += Double(f * f)
+        }
+        if let outLevelCb {
+            let rms = sqrt(sumSq / Double(max(samples.count, 1)))
+            let dbfs = Float(rms > 1e-6 ? 20.0 * log10(rms) : -96.0)
+            outLevelCb(dbfs)
         }
         if !node.isPlaying {
             node.play()

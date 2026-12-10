@@ -137,7 +137,12 @@ struct QuackCompanionApp: App {
                     await voiceController.syncFromHomeIfPaired()
                 }
             case .background:
-                voiceController.stop()
+                // Keep active user-started voice turns alive for AirPods / Dynamic Island continuity;
+                // stop camera vision (iOS pauses capture in background) and drop to 0% idle if not active.
+                voiceController.stopCameraVision()
+                if !voiceController.phase.isActive {
+                    voiceController.stop()
+                }
                 coordinator.stopConnectivity()
                 if coordinator.unitStore.savedUnits.contains(where: { !$0.linkedAlbums.isEmpty }) {
                     PhotoKitSyncBridge.scheduleBackgroundSync()
@@ -184,7 +189,11 @@ struct QuackCompanionApp: App {
             let prompt = comps?.queryItems?.first(where: { $0.name == "q" || $0.name == "prompt" })?.value
             voiceController.updateFlockContext(from: coordinator)
             showVoiceSheet = true
-            Task { await voiceController.startTurn(trigger: trigger, initialText: prompt) }
+            if !voiceController.phase.isActive || prompt != nil {
+                Task { await voiceController.startTurn(trigger: trigger, initialText: prompt) }
+            }
+        case "voice-stop":
+            voiceController.stop()
         case "licenses":
             showLicensesSheet = true
         case "switch-unit":

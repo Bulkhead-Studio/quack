@@ -295,6 +295,13 @@ public struct SyncedTimerItem: Codable, Hashable, Sendable, Identifiable {
     }
 }
 
+/// Device priority role mirrored to Rust `quack_agent::mobile_priority::DeviceClass`.
+public enum MobileDeviceClass: String, Codable, Hashable, Sendable {
+    case mobile = "mobile"
+    case tabletDisplay = "tablet_display"
+    case fixedDisplay = "fixed_display"
+}
+
 /// Live tool execution badge shown in the voice UI during and after a voice turn.
 public struct VoiceToolBadge: Hashable, Sendable, Identifiable {
     public let id: String
@@ -302,27 +309,61 @@ public struct VoiceToolBadge: Hashable, Sendable, Identifiable {
     public var delegatedDisplayName: String?
     public var isCompleted: Bool
     public var succeeded: Bool
+    public var timerEndDate: Date?
+    public var timerLabel: String?
+    public var undoPrompt: String?
+    public var isUndone: Bool
 
     public init(
         id: String,
         tool: String,
         delegatedDisplayName: String? = nil,
         isCompleted: Bool = false,
-        succeeded: Bool = true
+        succeeded: Bool = true,
+        timerEndDate: Date? = nil,
+        timerLabel: String? = nil,
+        undoPrompt: String? = nil,
+        isUndone: Bool = false
     ) {
         self.id = id
         self.tool = tool
         self.delegatedDisplayName = delegatedDisplayName
         self.isCompleted = isCompleted
         self.succeeded = succeeded
+        self.timerEndDate = timerEndDate
+        self.timerLabel = timerLabel
+        self.undoPrompt = undoPrompt
+        self.isUndone = isUndone
     }
 
     public var displayLabel: String {
+        if let timerLabel, !timerLabel.isEmpty {
+            return timerLabel
+        }
         let base = tool.replacingOccurrences(of: ".", with: " ").capitalized
         if let delegatedDisplayName {
             return "\(base) · \(delegatedDisplayName)"
         }
         return base
+    }
+
+    /// Deterministic 1-tap undo instruction for reversible home, sound, media, and timer actions.
+    public static func defaultUndoPrompt(for tool: String, timerLabel: String?) -> String? {
+        switch tool {
+        case "timer.set":
+            if let timerLabel, !timerLabel.isEmpty {
+                return "Cancel the \(timerLabel) timer."
+            }
+            return "Cancel the timer I just set."
+        case "sounds.play", "ambient.start":
+            return "Stop playing sounds."
+        case "music.play", "youtube.play":
+            return "Stop playback."
+        case let t where t.hasPrefix("home."):
+            return "Undo the last smart home change you just made."
+        default:
+            return nil
+        }
     }
 }
 
@@ -332,7 +373,7 @@ public enum QuackVoiceEngineEvent: Equatable, Sendable {
     case inputCaption(String)
     case outputCaption(String)
     case toolCall(callId: String, tool: String, delegatedDisplayName: String?)
-    case toolResult(callId: String, tool: String, ok: Bool)
+    case toolResult(callId: String, tool: String, ok: Bool, timerSeconds: TimeInterval? = nil, timerLabel: String? = nil)
     case bargeIn
     case turnComplete(closure: String)
     case yielded(unitId: String, friendlyName: String, reason: String)
@@ -368,7 +409,21 @@ public enum QuackVoiceEngineEvent: Equatable, Sendable {
             let callId = (obj["call_id"] as? String) ?? ""
             let tool = (obj["tool"] as? String) ?? "tool"
             let ok = (obj["ok"] as? Bool) ?? false
-            return .toolResult(callId: callId, tool: tool, ok: ok)
+            var timerSecs: TimeInterval?
+            var timerLabel: String?
+            if tool == "timer.set", ok, let output = obj["output"] as? [String: Any] {
+                let timerObj = (output["timer"] as? [String: Any]) ?? output
+                if let secs = (timerObj["remaining_secs"] as? NSNumber)?.doubleValue
+                    ?? (timerObj["duration_secs"] as? NSNumber)?.doubleValue
+                    ?? (timerObj["seconds"] as? NSNumber)?.doubleValue,
+                   secs > 0 {
+                    timerSecs = secs
+                }
+                if let lbl = timerObj["label"] as? String, !lbl.isEmpty {
+                    timerLabel = lbl
+                }
+            }
+            return .toolResult(callId: callId, tool: tool, ok: ok, timerSeconds: timerSecs, timerLabel: timerLabel)
         case "barge_in":
             return .bargeIn
         case "turn_complete":
@@ -416,14 +471,23 @@ public protocol QuackVoiceBackendProtocol: Sendable {
     func setAudioOutputHandler(_ handler: @escaping @Sendable ([Int16]) -> Void)
     func startVoiceTurn(_ request: VoiceTurnStartRequest) async throws -> UInt64
     func pushMicPCM16(_ samples: [Int16])
+    func pushVideoJPEG(_ jpegData: Data) -> Bool
+    func commitAudio()
     func sendTextTurn(_ text: String) async throws
     func interrupt()
     func stopVoiceTurn()
     func setProximity(_ proximity: MobileProximityState) async
+    func setDeviceClass(_ deviceClass: MobileDeviceClass) async
     func setHomePeer(_ peer: HomePeerConnection?) async
     func arbitrateWake(peers: [HomePeerConnection], acousticRMSdBFS: Float?) async -> WakeArbitrationOutcome
     func syncFromHome() async throws -> MobileSyncSnapshot
     func recentTracesJSON(limit: Int) async -> String
+}
+
+public extension QuackVoiceBackendProtocol {
+    func pushVideoJPEG(_ jpegData: Data) -> Bool { false }
+    func commitAudio() {}
+    func setDeviceClass(_ deviceClass: MobileDeviceClass) async {}
 }
 
 /// Secure Keychain accessor for the user's standalone/direct Gemini API key on iOS.

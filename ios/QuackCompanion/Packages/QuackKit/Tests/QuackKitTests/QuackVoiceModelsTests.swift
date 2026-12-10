@@ -62,6 +62,15 @@ struct QuackVoiceModelsTests {
         let outcomeData = Data(#"{"decision":"yield_to_display","unit_id":"u1","friendly_name":"Kitchen","reason":"higher_priority_simultaneous_wake"}"#.utf8)
         let outcome = try JSONDecoder().decode(WakeArbitrationOutcome.self, from: outcomeData)
         #expect(outcome == .yieldToDisplay(unitId: "u1", friendlyName: "Kitchen", reason: "higher_priority_simultaneous_wake"))
+
+        let timerResult = QuackVoiceEngineEvent.decode(
+            fromJSONString: #"{"type":"tool_result","call_id":"t1","tool":"timer.set","ok":true,"output":{"timer":{"id":"tm-1","label":"Pasta","duration_secs":300}}}"#
+        )
+        #expect(timerResult == .toolResult(callId: "t1", tool: "timer.set", ok: true, timerSeconds: 300, timerLabel: "Pasta"))
+        #expect(VoiceToolBadge.defaultUndoPrompt(for: "timer.set", timerLabel: "Pasta") == "Cancel the Pasta timer.")
+        #expect(VoiceToolBadge.defaultUndoPrompt(for: "sounds.play", timerLabel: nil) == "Stop playing sounds.")
+        #expect(VoiceToolBadge.defaultUndoPrompt(for: "home.control", timerLabel: nil) != nil)
+        #expect(VoiceToolBadge.defaultUndoPrompt(for: "weather.get", timerLabel: nil) == nil)
     }
 
     @Test("Keychain Gemini API key store trims and clears safely")

@@ -176,6 +176,24 @@ final class RustMobileVoiceBackend: QuackVoiceBackendProtocol, @unchecked Sendab
         #endif
     }
 
+    func pushVideoJPEG(_ jpegData: Data) -> Bool {
+        #if canImport(QuackAgentFFI)
+        guard !jpegData.isEmpty else { return false }
+        return jpegData.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return false }
+            return quack_mobile_push_video_jpeg(handle.raw, base, rawBuf.count) == 0
+        }
+        #else
+        return false
+        #endif
+    }
+
+    func commitAudio() {
+        #if canImport(QuackAgentFFI)
+        quack_mobile_commit_audio(handle.raw)
+        #endif
+    }
+
     func sendTextTurn(_ text: String) async throws {
         #if canImport(QuackAgentFFI)
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
@@ -215,6 +233,19 @@ final class RustMobileVoiceBackend: QuackVoiceBackendProtocol, @unchecked Sendab
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             queue.async { [handle] in
                 let rawOut = jsonStr.withCString { quack_mobile_set_proximity(handle.raw, $0) }
+                _ = Self.consumeString(rawOut)
+                continuation.resume()
+            }
+        }
+        #endif
+    }
+
+    func setDeviceClass(_ deviceClass: MobileDeviceClass) async {
+        #if canImport(QuackAgentFFI)
+        let rawValue = deviceClass.rawValue
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            queue.async { [handle] in
+                let rawOut = rawValue.withCString { quack_mobile_set_device_class(handle.raw, $0) }
                 _ = Self.consumeString(rawOut)
                 continuation.resume()
             }

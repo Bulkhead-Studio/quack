@@ -666,6 +666,10 @@ pub trait VoiceSession: Send + Sync {
         Ok(false)
     }
     async fn send_text(&self, text: &str) -> Result<(), String>;
+    /// Stream a compact user-initiated camera JPEG frame (`<= 192 KB`) over `realtimeInput.video`.
+    async fn send_video_jpeg(&self, _jpeg_bytes: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
     /// Inject a silent mid-session context update (`turnComplete: false`) without triggering a spoken reply.
     async fn send_silent_context(&self, _text: &str) -> Result<(), String> {
         Ok(())
@@ -1332,6 +1336,27 @@ impl TungsteniteGeminiLiveSession {
         }
     }
 
+    async fn send_video_jpeg_now(&self, jpeg_bytes: &[u8]) -> Result<(), String> {
+        const MAX_VIDEO_JPEG_BYTES: usize = 192 * 1024;
+        if jpeg_bytes.len() < 4 || jpeg_bytes[0] != 0xFF || jpeg_bytes[1] != 0xD8 {
+            return Err("invalid JPEG camera frame".to_string());
+        }
+        if jpeg_bytes.len() > MAX_VIDEO_JPEG_BYTES {
+            return Err(format!(
+                "camera JPEG exceeds {MAX_VIDEO_JPEG_BYTES} byte cap ({} bytes)",
+                jpeg_bytes.len()
+            ));
+        }
+        const PREFIX: &str = r#"{"realtimeInput":{"video":{"mimeType":"image/jpeg","data":""#;
+        const SUFFIX: &str = r#""}}}"#;
+        let b64_len = jpeg_bytes.len().div_ceil(3) * 4;
+        let mut payload = String::with_capacity(PREFIX.len() + b64_len + SUFFIX.len());
+        payload.push_str(PREFIX);
+        base64::engine::general_purpose::STANDARD.encode_string(jpeg_bytes, &mut payload);
+        payload.push_str(SUFFIX);
+        self.send_text_frame(payload).await
+    }
+
     async fn send_text_frame(&self, text: String) -> Result<(), String> {
         let mut sink = self.sink.lock().await;
         sink.send(Message::Text(text.into()).into())
@@ -1686,6 +1711,10 @@ impl VoiceSession for TungsteniteGeminiLiveSession {
             }
         }))
         .await
+    }
+
+    async fn send_video_jpeg(&self, jpeg_bytes: &[u8]) -> Result<(), String> {
+        self.send_video_jpeg_now(jpeg_bytes).await
     }
 
     async fn send_silent_context(&self, text: &str) -> Result<(), String> {
