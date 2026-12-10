@@ -156,6 +156,8 @@ pub struct HealthShaRollup {
     pub aec_erle_p50_db: Option<f32>,
     #[serde(default)]
     pub aec_erle_sample_count: u64,
+    #[serde(default)]
+    pub aec_active_turns: u64,
     pub adapt_min_neg_margin: Option<f32>,
     pub wedged_resume_count: u64,
     pub wedged_resume_without_transcript_count: u64,
@@ -208,6 +210,8 @@ pub struct HealthScorecard {
     pub aec_erle_p50_db: Option<f32>,
     #[serde(default)]
     pub aec_erle_sample_count: u64,
+    #[serde(default)]
+    pub aec_active_turns: u64,
     pub adapt_min_neg_margin: Option<f32>,
     pub wedged_resume_count: u64,
     pub wedged_resume_without_transcript_count: u64,
@@ -1204,12 +1208,20 @@ fn compute_rollup(
     total_cpu_samples.sort_by(|a, b| a.total_cmp(b));
     let wake_total_cpu_p95_pct = percentile_f32(&total_cpu_samples, 0.95);
 
-    let aec_erle_sample_count = traces.iter().filter(|t| t.aec_erle_db.is_some()).count() as u64;
     let mut aec_erle_samples: Vec<f32> = traces
         .iter()
         .filter_map(|t| t.aec_erle_db)
         .filter(|v| v.is_finite())
         .collect();
+    let aec_erle_sample_count = aec_erle_samples.len() as u64;
+    let aec_active_turns = traces
+        .iter()
+        .filter(|t| {
+            t.spatial
+                .as_ref()
+                .is_some_and(|s| s.aec_active || s.aec_active_any)
+        })
+        .count() as u64;
     aec_erle_samples.sort_by(|a, b| a.total_cmp(b));
     let aec_erle_p50_db = percentile_f32(&aec_erle_samples, 0.50);
 
@@ -1754,6 +1766,7 @@ fn compute_rollup(
         wake_total_cpu_p95_pct,
         aec_erle_p50_db,
         aec_erle_sample_count,
+        aec_active_turns,
         adapt_min_neg_margin,
         wedged_resume_count,
         wedged_resume_without_transcript_count,
@@ -1860,6 +1873,7 @@ pub fn evaluate_health_window(
         wake_total_cpu_p95_pct: overall.wake_total_cpu_p95_pct,
         aec_erle_p50_db: overall.aec_erle_p50_db,
         aec_erle_sample_count: overall.aec_erle_sample_count,
+        aec_active_turns: overall.aec_active_turns,
         adapt_min_neg_margin: overall.adapt_min_neg_margin,
         wedged_resume_count: overall.wedged_resume_count,
         wedged_resume_without_transcript_count: overall.wedged_resume_without_transcript_count,
@@ -2689,6 +2703,24 @@ mod tests {
         he_clock.trace.audio_chunks_pre_tool = 12;
         he_clock.trace.audio_chunks_post_tool = 7;
         he_clock.trace.aec_erle_db = Some(14.0);
+        he_clock.trace.spatial = Some(crate::trace::SpatialTurnSnapshot {
+            tdoa_samples: 0.0,
+            coherence: 0.8,
+            mvdr_suppression_db: 4.0,
+            cdr_avg_gain: 0.9,
+            noise_frozen: false,
+            noise_hops: 10,
+            rollbacks: 0,
+            health: "ok".into(),
+            aec_active: true,
+            peak_mvdr_suppression_db: 4.0,
+            peak_coherence: 0.8,
+            tdoa_at_peak_coherence: 0.0,
+            min_cdr_gain: 0.9,
+            aec_active_any: true,
+            failover_any: false,
+            rollbacks_delta: 0,
+        });
         he_clock.trace.tools.push(launch_entry("clock.now", "ok", true));
         traces.push(he_clock.finish("ok"));
 
@@ -2728,6 +2760,7 @@ mod tests {
         assert_eq!(card.query_pre_post_speech_turns, 2);
         assert_eq!(card.wake_total_cpu_p95_pct, Some(22.0));
         assert_eq!(card.aec_erle_sample_count, 3);
+        assert_eq!(card.aec_active_turns, 1);
         assert_eq!(card.aec_erle_p50_db, Some(16.0));
 
         let he = &card.by_input_language["he"];
@@ -2758,6 +2791,7 @@ mod tests {
         assert_eq!(sha_rollup.query_pre_post_speech_turns, 2);
         assert_eq!(sha_rollup.wake_total_cpu_p95_pct, Some(22.0));
         assert_eq!(sha_rollup.aec_erle_sample_count, 3);
+        assert_eq!(sha_rollup.aec_active_turns, 1);
         assert_eq!(sha_rollup.aec_erle_p50_db, Some(16.0));
 
         // Backward-compatibility with older serialized HealthScorecard JSON lacking new fields.
@@ -2768,6 +2802,7 @@ mod tests {
             "wake_total_cpu_p95_pct",
             "aec_erle_p50_db",
             "aec_erle_sample_count",
+            "aec_active_turns",
         ] {
             assert!(obj.remove(key).is_some(), "missing {key}");
         }
@@ -2776,5 +2811,6 @@ mod tests {
         assert_eq!(parsed.wake_total_cpu_p95_pct, None);
         assert_eq!(parsed.aec_erle_p50_db, None);
         assert_eq!(parsed.aec_erle_sample_count, 0);
+        assert_eq!(parsed.aec_active_turns, 0);
     }
 }

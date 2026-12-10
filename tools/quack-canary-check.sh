@@ -221,7 +221,12 @@ if systemctl is-active --quiet mediamtx.service 2>/dev/null \
   mediamtx_present=1
 fi
 if [ "$mediamtx_present" = "1" ]; then
-  mtx_lines="$(journalctl -q -u mediamtx.service --since "1 hour ago" -o cat --no-pager 2>/dev/null | wc -l | tr -d '[:space:]')"
+  mtx_inv_id="$(systemctl show -p InvocationID --value mediamtx.service 2>/dev/null || true)"
+  if [ -n "$mtx_inv_id" ]; then
+    mtx_lines="$(journalctl -q -u mediamtx.service _SYSTEMD_INVOCATION_ID="$mtx_inv_id" --since "1 hour ago" -o cat --no-pager 2>/dev/null | wc -l | tr -d '[:space:]')"
+  else
+    mtx_lines="$(journalctl -q -u mediamtx.service --since "1 hour ago" -o cat --no-pager 2>/dev/null | wc -l | tr -d '[:space:]')"
+  fi
   mtx_lines="${mtx_lines:-0}"
   echo "  mediamtx.service 1h journal lines: $mtx_lines (limit <= 120)"
   if [ "$mtx_lines" -gt 120 ]; then

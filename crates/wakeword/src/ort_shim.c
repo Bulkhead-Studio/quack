@@ -4,7 +4,7 @@
 // Minimal POSIX `dlopen` shim for ONNX Runtime C API (`OrtGetApiBase()->GetApi(17)`), verified
 // against `onnxruntime_c_api.h` v1.28.2 via `offsetof(OrtApi, ...)`. All 22 required function
 // slots lie in ORT API v1 indices 0..=100 (ABI-frozen across ORT 1.1..1.28.2+), plus optional
-// slot 130 (`AddSessionConfigEntry`, ORT API v4+) used to disable idle thread-pool spinning.
+// slot 130 (`AddSessionConfigEntry`, ORT API v17+) used to disable idle thread-pool spinning.
 
 #define _POSIX_C_SOURCE 200809L
 
@@ -58,7 +58,7 @@ enum {
   SLOT_RELEASE_VALUE = 96,
   SLOT_RELEASE_TENSOR_TYPE_AND_SHAPE_INFO = 99,
   SLOT_RELEASE_SESSION_OPTIONS = 100,
-  // ORT API v4+ optional slot (verified via offsetof(OrtApi, AddSessionConfigEntry) / sizeof(void*)).
+  // ORT API v17+ optional slot (verified via offsetof(OrtApi, AddSessionConfigEntry) / sizeof(void*)).
   SLOT_ADD_SESSION_CONFIG_ENTRY = 130,
 };
 
@@ -120,7 +120,7 @@ typedef struct OrtVtable {
   FnReleaseValue ReleaseValue;
   FnReleaseTensorTypeAndShapeInfo ReleaseTensorTypeAndShapeInfo;
   FnReleaseSessionOptions ReleaseSessionOptions;
-  FnAddSessionConfigEntry AddSessionConfigEntry;  // NULL on ORT API < v4
+  FnAddSessionConfigEntry AddSessionConfigEntry;  // NULL on ORT API < v17
 } OrtVtable;
 
 static _Thread_local char g_err[512];
@@ -175,7 +175,7 @@ static int populate_vtable(const void* raw_api, uint32_t api_ver, OrtVtable* dst
   LOAD_SLOT(ReleaseTensorTypeAndShapeInfo, SLOT_RELEASE_TENSOR_TYPE_AND_SHAPE_INFO);
   LOAD_SLOT(ReleaseSessionOptions, SLOT_RELEASE_SESSION_OPTIONS);
 #undef LOAD_SLOT
-  if (api_ver >= 4) {
+  if (api_ver >= 17) {
     const void* p = slots[SLOT_ADD_SESSION_CONFIG_ENTRY];
     if (p != NULL) {
       memcpy(&dst->AddSessionConfigEntry, &p, sizeof(void*));
@@ -237,15 +237,11 @@ static int load_ort_locked(const char* explicit_lib) {
     uint32_t api_ver = 17;
     const void* raw_api = base->GetApi(17);
     if (raw_api == NULL) {
-      api_ver = 4;
-      raw_api = base->GetApi(4);
-    }
-    if (raw_api == NULL) {
       api_ver = 1;
       raw_api = base->GetApi(1);
     }
     if (raw_api == NULL) {
-      snprintf(last_err, sizeof(last_err), "%s GetApi(17/4/1) returned NULL", candidates[i]);
+      snprintf(last_err, sizeof(last_err), "%s GetApi(17/1) returned NULL", candidates[i]);
       dlclose(handle);
       continue;
     }

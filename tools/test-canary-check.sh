@@ -193,13 +193,18 @@ cat > "$STUB_BIN/journalctl" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 unit=""
+inv_match=""
 while [ "\$#" -gt 0 ]; do
   case "\$1" in
     -u) unit="\$2"; shift 2 ;;
+    _SYSTEMD_INVOCATION_ID=*) inv_match="\${1#_SYSTEMD_INVOCATION_ID=}"; shift ;;
     *) shift ;;
   esac
 done
 if [ "\$unit" = "mediamtx.service" ]; then
+  if [ -n "\$inv_match" ] && [ "\$inv_match" != "inv-canary-test-001" ]; then
+    exit 0
+  fi
   n="\$(cat "$STATE_DIR/mediamtx_lines" 2>/dev/null || echo 10)"
   if [ "\$n" -gt 0 ]; then
     seq 1 "\$n" | sed 's/^/mediamtx line /'

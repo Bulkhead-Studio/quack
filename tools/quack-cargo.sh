@@ -30,6 +30,9 @@ BIN_CACHE=${QUACK_BIN_CACHE:-"$HOME/.cache/quack-bin"}
 WAKE_BENCH_CACHE=${QUACK_WAKE_BENCH_DIR:-"$HOME/.cache/quack-wake-bench"}
 WAKE_PACK_DIR=${QUACK_WAKE_PACK_DIR:-"$HOME/.cache/quack-wake-pack"}
 ORT_LIB_DIR=${QUACK_ORT_LIB_DIR:-"$WAKE_BENCH_CACHE/ort-1.28.2/onnxruntime-linux-aarch64-glibc2_17-Release-1.28.2/lib"}
+if [[ -z "${QUACK_ORT_LIB_DIR:-}" && ! -f "$ORT_LIB_DIR/libonnxruntime.so" && -f "$HOME/.cache/quack-speaker/lib/libonnxruntime.so" ]]; then
+    ORT_LIB_DIR="$HOME/.cache/quack-speaker/lib"
+fi
 if [[ "$CONTAINER_RT" == "container" ]]; then
     BUILD_JOBS=${CARGO_BUILD_JOBS:-1}
     NO_SCCACHE=${QUACK_NO_SCCACHE:-1}
