@@ -80,7 +80,7 @@ import sys
 import time
 
 with open(sys.argv[1], "a+", encoding="ascii") as stamp:
-    fcntl.flock(stamp, fcntl.LOCK_EX)
+    fcntl.flock(stamp, fcntl.LOCK_EX | fcntl.LOCK_NB)
     stamp.seek(0)
     try:
         elapsed = time.monotonic() - float(stamp.read())

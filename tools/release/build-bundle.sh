@@ -205,6 +205,13 @@ cp packaging/quack.service packaging/quack-web.service packaging/quack-sound-pac
     packaging/quack.nft packaging/btproxy.nft packaging/btproxy-limits.conf \
     packaging/99-quack-backlight.rules packaging/quack-audio-reboot.sh \
     packaging/quack-companion-tailscale.sh packaging/quack.toml.in "$STAGE/packaging/"
+cp packaging/70-camera-dma-heap.rules packaging/60-quack-camera.nft \
+    packaging/quack-camera-gate packaging/quack-camera-gate.service \
+    packaging/quack-camera-demand packaging/quack-camera-publisher \
+    packaging/quack-camera-publisher.service packaging/mediamtx.service "$STAGE/packaging/"
+mkdir -p "$STAGE/packaging/mediamtx.service.d"
+install -m 0644 packaging/mediamtx.service.d/20-quack-log-level.conf \
+    "$STAGE/packaging/mediamtx.service.d/20-quack-log-level.conf"
 install -m 0755 packaging/install.sh "$STAGE/install.sh"
 cp packaging/INSTALL.md "$STAGE/INSTALL.md"
 cp LICENSE "$STAGE/LICENSE"

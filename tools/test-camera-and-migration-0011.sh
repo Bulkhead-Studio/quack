@@ -424,6 +424,7 @@ err_lines="$(wc -l < "$ERR_LOG" | tr -d '[:space:]')"
 
 # Main and sub share the closed-shutter cooldown even when MediaMTX starts both at once.
 python3 - "$REPO_ROOT/packaging/quack-camera-demand" "$DEM" "$DISABLED_MISSING" "$STUB_CTL" <<'PY'
+import fcntl
 import os
 import subprocess
 import sys
@@ -457,6 +458,16 @@ with ThreadPoolExecutor(max_workers=2) as executor:
         runs = [executor.submit(invoke, stream, ready) for stream in ("main", "sub")]
         logged = sum(run.result() for run in runs)
         assert logged == 1, f"simultaneous closed-shutter requests logged {logged} warnings"
+
+with stamp.open("r+") as held_stamp:
+    fcntl.flock(held_stamp, fcntl.LOCK_EX)
+    result = subprocess.run(
+        [helper, "main"],
+        env=dict(env, QUACK_CAMERA_DEMAND_ONCE="0", QUACK_CAMERA_SHUTTER_BACKOFF_SECS="1"),
+        capture_output=True, text=True, timeout=3,
+    )
+    assert result.returncode == 1, result
+    assert not result.stderr, result.stderr
 PY
 
 # Scenario D: closed-shutter backoff sleeps cleanly (no tight-loop exit) and exits 0 immediately on SIGTERM
