@@ -22,11 +22,14 @@ from __future__ import annotations
 
 import argparse
 import base64
+import cmath
+import collections
 import hashlib
 import io
 import json
 import math
 import os
+import random
 import re
 import struct
 import subprocess
@@ -40,10 +43,171 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageDraw, ImageOps
+try:
+    from PIL import Image, ImageDraw, ImageOps
+except ImportError:  # pragma: no cover - optional for audio-only & --self-test runs
+    Image = None  # type: ignore[assignment]
+    ImageDraw = None  # type: ignore[assignment]
+    ImageOps = None  # type: ignore[assignment]
 
 DEFAULT_GEMINI_MODEL = os.environ.get("QUACK_MEDIA_QA_MODEL", "gemini-3.8-flash")
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+
+AMBIENT_NOISE_EXEMPT_IDS = frozenset(
+    {
+        "white_noise",
+        "pink_noise",
+        "brown_noise",
+        "rain",
+        "heavy_rain",
+        "ocean_waves",
+        "waterfall",
+        "wind",
+        "blizzard",
+        "river",
+        "babbling_brook",
+        "crackling_fire",
+        "oscillating_fan",
+        "baby_shusher",
+        "vacuum_cleaner",
+        "dishwasher",
+        "washing_machine",
+        "kettle",
+        "coffee_maker",
+        "blender",
+        "forest",
+        "country_night",
+        "volcano",
+        "thunder",
+        "jet",
+        "rocket",
+        "airplane",
+        "helicopter",
+        "chainsaw",
+        "lawnmower",
+        "drill",
+        "saw",
+        "fireworks",
+    }
+)
+SUB_BASS_EXEMPT_IDS = frozenset(
+    {
+        "thunder",
+        "volcano",
+        "heartbeat",
+        "brown_noise",
+        "whale",
+        "humpback_whale",
+        "submarine",
+        "rocket",
+        "bass_guitar",
+        "double_bass",
+        "tuba",
+        "cello",
+        "drums",
+        "gong",
+        "ship",
+        "foghorn",
+    }
+)
+HUMAN_VOCAL_EXEMPT_IDS = frozenset(
+    {
+        "crying",
+        "laughter",
+        "applause",
+        "sneeze",
+        "yawn",
+        "snoring",
+        "baby_shusher",
+        "lullaby",
+        "whistle",
+        "ghost",
+        "witch",
+        "zombie",
+        "pirate",
+        "cheering",
+    }
+)
+MUSIC_TONAL_EXEMPT_IDS = frozenset(
+    {
+        "lullaby",
+        "music_box",
+        "doorbell",
+        "alarm_clock",
+        "cuckoo_clock",
+        "church_bell",
+        "sleigh_bells",
+        "bell",
+        "party_horn",
+        "ice_cream_truck",
+        "telephone",
+        "whistle",
+        "wind_chimes",
+    }
+)
+# Sci-fi / mythical packs whose authentic sound design legitimately uses synthesized beams/whooshes/tones.
+SYNTH_SFX_EXEMPT_IDS = frozenset(
+    {
+        "spaceship",
+        "alien",
+        "robot",
+        "unicorn",
+        "ghost",
+        "wizard",
+        "fairy",
+        "magic",
+    }
+)
+CATEGORY_CONFUSERS: dict[str, tuple[str, ...]] = {
+    "animals": (
+        "African Elephant trumpeting",
+        "Squawking tropical bird",
+        "Lion or big cat roaring",
+        "Dog barking",
+        "Frog or toad croaking",
+        "Pig or wild boar grunting",
+    ),
+    "vehicles": (
+        "Rocket launch thruster roar",
+        "Car engine accelerating",
+        "Diesel train horn",
+        "Helicopter rotor blades",
+        "Jet airplane flyby",
+        "Boat foghorn",
+    ),
+    "instruments": (
+        "Acoustic guitar strumming",
+        "Grand piano chords",
+        "Brass trumpet fanfare",
+        "Violin bowed melody",
+        "Drum kit percussion beat",
+        "Synthesizer organ drone",
+    ),
+    "fantasy": (
+        "Lion or bear growling",
+        "Storm wind howling",
+        "Explosion or static burst",
+        "Eerie horror synthesizer drone",
+        "Cartoon retro sci-fi blip",
+        "Human yelling or distorted speech",
+    ),
+    "nature": (
+        "Heavy rain falling",
+        "Ocean waves crashing",
+        "Thunderclap rumble",
+        "Wind howling",
+        "Crackling campfire",
+        "Flowing river stream",
+    ),
+    "everyday": (
+        "Kitchen blender motor",
+        "Running faucet water",
+        "Doorbell chime",
+        "Alarm clock ringing",
+        "Vacuum cleaner hum",
+        "Hammer hitting wood",
+    ),
+}
 
 VISION_RESPONSE_SCHEMA: dict[str, Any] = {
     "type": "OBJECT",
@@ -112,6 +276,75 @@ AUDIO_RESPONSE_SCHEMA: dict[str, Any] = {
                     "subject_match",
                     "cleanliness",
                     "distinct",
+                    "variation_note",
+                    "issues",
+                ],
+            },
+        },
+    },
+    "required": ["best_take_index", "takes"],
+}
+
+BLIND_AUDIO_RESPONSE_SCHEMA: dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "clips": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "index": {"type": "INTEGER"},
+                    "literal_description": {"type": "STRING"},
+                    "unprimed_guesses": {"type": "ARRAY", "items": {"type": "STRING"}},
+                    "cleanliness": {"type": "INTEGER"},
+                    "distinct": {"type": "BOOLEAN"},
+                    "has_human_speech": {"type": "BOOLEAN"},
+                    "has_music_or_synth": {"type": "BOOLEAN"},
+                    "has_white_noise_static": {"type": "BOOLEAN"},
+                    "is_ambiguous_drone": {"type": "BOOLEAN"},
+                    "has_harsh_distortion": {"type": "BOOLEAN"},
+                    "defects": {"type": "ARRAY", "items": {"type": "STRING"}},
+                },
+                "required": [
+                    "index",
+                    "literal_description",
+                    "unprimed_guesses",
+                    "cleanliness",
+                    "distinct",
+                    "has_human_speech",
+                    "has_music_or_synth",
+                    "has_white_noise_static",
+                    "is_ambiguous_drone",
+                    "has_harsh_distortion",
+                    "defects",
+                ],
+            },
+        },
+    },
+    "required": ["clips"],
+}
+
+CHOICE_AUDIO_RESPONSE_SCHEMA: dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "best_take_index": {"type": "INTEGER"},
+        "takes": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "index": {"type": "INTEGER"},
+                    "selected_option": {"type": "INTEGER"},
+                    "subject_match": {"type": "INTEGER"},
+                    "verdict": {"type": "STRING", "enum": ["pass", "warn", "reject"]},
+                    "variation_note": {"type": "STRING"},
+                    "issues": {"type": "ARRAY", "items": {"type": "STRING"}},
+                },
+                "required": [
+                    "index",
+                    "selected_option",
+                    "subject_match",
+                    "verdict",
                     "variation_note",
                     "issues",
                 ],
@@ -309,14 +542,133 @@ def compute_dhash(img: Image.Image) -> int:
     return bits
 
 
-def analyze_audio_dsp(path: Path) -> dict[str, Any]:
-    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
-        wav_tmp = Path(tf.name)
-    try:
-        subprocess.run(
+def _radix2_fft(x: list[complex]) -> list[complex]:
+    n = len(x)
+    if n <= 1:
+        return x
+    even = _radix2_fft(x[0::2])
+    odd = _radix2_fft(x[1::2])
+    half = n // 2
+    out = [0j] * n
+    for k in range(half):
+        t = cmath.exp(-2j * math.pi * k / n) * odd[k]
+        out[k] = even[k] + t
+        out[k + half] = even[k] - t
+    return out
+
+
+def _compute_spectral_dsp(samples: tuple[int, ...] | list[int], sr: int) -> dict[str, float]:
+    """Compute spectral flatness (SFM), centroid, and 220-8000 Hz 2-inch speaker audibility ratio."""
+    # Keep full 48 kHz bandwidth up to 16 kHz (small 2" speakers roll off below ~220 Hz, not above 8 kHz).
+    if sr == 48000:
+        s_eff = samples[::2]
+        eff_sr = 24000
+    else:
+        s_eff = samples
+        eff_sr = sr
+    n = len(s_eff)
+    win = 512
+    if n < win:
+        return {
+            "spectral_flatness_med": 0.0,
+            "spectral_flatness_p90": 0.0,
+            "spectral_centroid_hz": 0.0,
+            "speaker_band_ratio": 0.0,
+        }
+    hann = [0.5 * (1.0 - math.cos(2.0 * math.pi * i / (win - 1))) for i in range(win)]
+    step = max(win // 2, (n - win) // 20)
+    bin_hz = eff_sr / float(win)
+    sfms: list[float] = []
+    cents: list[float] = []
+    spk_e = 0.0
+    tot_e = 0.0
+    for start in range(0, max(1, n - win + 1), step):
+        frame = [(s_eff[start + i] / 32768.0) * hann[i] for i in range(win)]
+        rms = math.sqrt(sum(v * v for v in frame) / win)
+        if rms < 0.008:
+            continue
+        spec = _radix2_fft([complex(v, 0.0) for v in frame])[: (win // 2) + 1]
+        mags2 = [abs(z) ** 2 for z in spec]
+        pv = [mags2[k] + 1e-18 for k in range(1, len(mags2)) if k * bin_hz >= 20.0]
+        fv = [k * bin_hz for k in range(1, len(mags2)) if k * bin_hz >= 20.0]
+        if not pv:
+            continue
+        gm = math.exp(sum(math.log(v) for v in pv) / len(pv))
+        am = sum(pv) / len(pv)
+        sfms.append(gm / am)
+        cents.append(sum(f * v for f, v in zip(fv, pv)) / sum(pv))
+        for k in range(1, len(mags2)):
+            fk = k * bin_hz
+            if fk >= 20.0:
+                tot_e += mags2[k]
+            if 220.0 <= fk <= 16000.0:
+                spk_e += mags2[k]
+    if not sfms:
+        return {
+            "spectral_flatness_med": 0.0,
+            "spectral_flatness_p90": 0.0,
+            "spectral_centroid_hz": 0.0,
+            "speaker_band_ratio": 0.0,
+        }
+    sfms.sort()
+    cents.sort()
+    return {
+        "spectral_flatness_med": round(sfms[len(sfms) // 2], 4),
+        "spectral_flatness_p90": round(sfms[min(len(sfms) - 1, int(len(sfms) * 0.9))], 4),
+        "spectral_centroid_hz": round(cents[len(cents) // 2], 1),
+        "speaker_band_ratio": round(spk_e / max(tot_e, 1e-12), 4),
+    }
+
+
+def analyze_audio_dsp(path: Path, pack_id: str = "") -> dict[str, Any]:
+    sr = 48000
+    pcm = b""
+    pcm16_16k = b""
+    used_direct_wav = False
+    if path.suffix.lower() == ".wav":
+        try:
+            with wave.open(str(path), "rb") as wf:
+                if wf.getnchannels() == 1 and wf.getsampwidth() == 2 and wf.getframerate() in (16000, 48000):
+                    sr = wf.getframerate()
+                    pcm = wf.readframes(wf.getnframes())
+                    pcm16_16k = pcm if sr == 16000 else pcm[::6]  # approximate only if ffmpeg absent
+                    used_direct_wav = True
+        except Exception:
+            used_direct_wav = False
+
+    if not used_direct_wav:
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+            wav_tmp = Path(tf.name)
+        try:
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-v",
+                    "error",
+                    "-i",
+                    str(path),
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "48000",
+                    "-c:a",
+                    "pcm_s16le",
+                    str(wav_tmp),
+                ],
+                capture_output=True,
+                check=True,
+            )
+            with wave.open(str(wav_tmp), "rb") as wf:
+                sr = 48000
+                pcm = wf.readframes(wf.getnframes())
+        finally:
+            if wav_tmp.exists():
+                wav_tmp.unlink()
+
+        pcm16_res = subprocess.run(
             [
                 "ffmpeg",
-                "-y",
                 "-v",
                 "error",
                 "-i",
@@ -324,28 +676,35 @@ def analyze_audio_dsp(path: Path) -> dict[str, Any]:
                 "-ac",
                 "1",
                 "-ar",
-                "48000",
-                "-c:a",
-                "pcm_s16le",
-                str(wav_tmp),
+                "16000",
+                "-f",
+                "s16le",
+                "-",
             ],
             capture_output=True,
             check=True,
         )
-        with wave.open(str(wav_tmp), "rb") as wf:
-            n = wf.getnframes()
-            pcm = wf.readframes(n)
-    finally:
-        if wav_tmp.exists():
-            wav_tmp.unlink()
+        pcm16_16k = pcm16_res.stdout
+    elif sr == 48000:
+        # Exact 3:1 integer decimation for mono PCM16 WAV when ffmpeg is bypassed
+        s48 = struct.unpack(f"<{len(pcm) // 2}h", pcm)
+        pcm16_16k = struct.pack(f"<{len(s48[::3])}h", *s48[::3])
 
-    sr = 48000
+    n = len(pcm) // 2
+    pcm16_sha256 = hashlib.sha256(pcm16_16k).hexdigest()
     if n == 0:
         return {
+            "pcm16_sha256": pcm16_sha256,
             "duration_ms": 0,
             "first_2ms_peak": 0,
             "peak": 0,
             "rms_dbfs": -120.0,
+            "active_ratio": 0.0,
+            "env_cv": 0.0,
+            "spectral_flatness_med": 0.0,
+            "spectral_flatness_p90": 0.0,
+            "spectral_centroid_hz": 0.0,
+            "speaker_band_ratio": 0.0,
             "dsp_ok": False,
             "dsp_issues": ["empty audio"],
         }
@@ -358,14 +717,24 @@ def analyze_audio_dsp(path: Path) -> dict[str, Any]:
     hop = max(1, sr // 20)
     active_frames = 0
     total_frames = 0
+    frame_rms: list[float] = []
     for i in range(0, n, hop):
         chunk = samples[i : i + hop]
         if len(chunk) < hop // 2:
             continue
         total_frames += 1
-        if math.sqrt(sum(s * s for s in chunk) / len(chunk)) >= 412.0:
+        fr = math.sqrt(sum(s * s for s in chunk) / len(chunk))
+        frame_rms.append(fr)
+        if fr >= 412.0:
             active_frames += 1
     active_ratio = round(active_frames / total_frames, 3) if total_frames > 0 else 0.0
+    if frame_rms:
+        mr = sum(frame_rms) / len(frame_rms)
+        env_cv = round(math.sqrt(sum((x - mr) ** 2 for x in frame_rms) / len(frame_rms)) / max(mr, 1e-9), 3)
+    else:
+        env_cv = 0.0
+    spec = _compute_spectral_dsp(samples, sr)
+
     issues: list[str] = []
     if first_2ms_peak >= 300:
         issues.append(f"start click ({first_2ms_peak} counts >= 300)")
@@ -377,12 +746,28 @@ def analyze_audio_dsp(path: Path) -> dict[str, Any]:
         issues.append(f"too quiet (peak={peak}, rms={rms_dbfs} dBFS)")
     if peak > 31800:
         issues.append(f"hard peak clipping (peak={peak} > 31800)")
+    cid = pack_id.strip().lower()
+    if cid and cid not in SUB_BASS_EXEMPT_IDS and spec["speaker_band_ratio"] < 0.20:
+        issues.append(
+            f"sub_bass_inaudible_on_small_speaker (220-8000Hz ratio={spec['speaker_band_ratio']:.2f}, "
+            f"centroid={spec['spectral_centroid_hz']:.0f}Hz)"
+        )
+    if cid and cid not in AMBIENT_NOISE_EXEMPT_IDS:
+        sfm_m = spec["spectral_flatness_med"]
+        sfm_p = spec["spectral_flatness_p90"]
+        if sfm_m >= 0.14 or (sfm_m >= 0.08 and env_cv < 0.25) or (sfm_p >= 0.28 and sfm_m >= 0.06):
+            issues.append(
+                f"broadband_noise_hiss (sfm_med={sfm_m:.3f}, sfm_p90={sfm_p:.3f}, env_cv={env_cv:.3f})"
+            )
     return {
+        "pcm16_sha256": pcm16_sha256,
         "duration_ms": duration_ms,
         "first_2ms_peak": first_2ms_peak,
         "peak": peak,
         "rms_dbfs": rms_dbfs,
         "active_ratio": active_ratio,
+        "env_cv": env_cv,
+        **spec,
         "dsp_ok": not issues,
         "dsp_issues": issues,
     }
@@ -481,6 +866,151 @@ def judge_pack_photos(
     return res
 
 
+def _build_blind_audio_prompt(num_clips: int) -> str:
+    """Pass A prompt: 100% blind — contains ZERO subject, category, or filename hints."""
+    return (
+        f"You are an objective, unprimed acoustic analyst listening to {num_clips} short unlabeled audio clips "
+        f"numbered Clip 1..Clip {num_clips}.\n"
+        "You are NOT told what these clips are supposed to be. Do NOT guess generously or invent context.\n"
+        "For EACH clip, report strictly what is physically audible in the waveform:\n"
+        "- index (1-based)\n"
+        "- literal_description: concise literal description of the exact sound waves heard (e.g. 'short rhythmic percussive taps', "
+        "'rapid high-pitched tonal chirps', 'broadband static hiss', 'dissonant sustained synthetic chord')\n"
+        "- unprimed_guesses: top 3 most likely real-world sources of this sound\n"
+        "- cleanliness (1..5): 5 = crisp isolated recording; 1 = harsh static, clipping, blown-out noise, or garbled artifacts\n"
+        "- distinct (bool): true if meaningfully distinct from earlier clips in this batch\n"
+        "- has_human_speech (bool): true if any human talking, narration, or words are audible\n"
+        "- has_music_or_synth (bool): true if musical instruments, drums, singing, or synth chords/blips are audible\n"
+        "- has_white_noise_static (bool): true if clip is predominantly broadband hiss, static, or harsh white/pink noise\n"
+        "- is_ambiguous_drone (bool): true if clip is an indistinct low rumble/hum/drone with no clear recognizable event\n"
+        "- has_harsh_distortion (bool): true if distorted, clipped, metallic, or poorly synthesized\n"
+        "- defects: list of concrete audible defects (empty array if clean)"
+    )
+
+
+def _confuser_overlaps_subject(subject_low: str, confuser_low: str) -> bool:
+    if subject_low in confuser_low or confuser_low in subject_low:
+        return True
+    # Avoid near-synonym distractors that create impossible forced-choice ties.
+    overlap_groups = (
+        ("spaceship", "spacecraft", "ufo", "rocket", "jet"),
+        ("yeti", "monster", "dragon", "dinosaur", "t rex", "bear", "lion", "tiger", "growl", "roar"),
+        ("hippopotamus", "hippo", "rhinoceros", "rhino", "pig", "boar", "warthog", "walrus"),
+        ("wind", "blizzard", "storm", "yeti", "ghost"),
+        ("train", "steam train", "subway", "tram"),
+        ("ship", "boat", "ferry", "tugboat", "foghorn"),
+    )
+    for grp in overlap_groups:
+        if any(k in subject_low for k in grp) and any(k in confuser_low for k in grp):
+            return True
+    return False
+
+
+def _build_forced_choice_options(
+    subject_en: str, category: str, seed_key: str
+) -> tuple[list[str], int]:
+    """Build deterministic shuffled 6-option forced-choice list to block label-priming sycophancy."""
+    cat_key = category.strip().lower()
+    pool = list(CATEGORY_CONFUSERS.get(cat_key, CATEGORY_CONFUSERS["everyday"]))
+    subj_low = subject_en.strip().lower()
+    confusers = [c for c in pool if not _confuser_overlaps_subject(subj_low, c.lower())]
+    if len(confusers) < 3:
+        fallback = [
+            "Acoustic guitar strumming",
+            "Church bell ringing",
+            "Running faucet water",
+            "Dog barking",
+            "Hammer hitting wood",
+        ]
+        confusers.extend(c for c in fallback if not _confuser_overlaps_subject(subj_low, c.lower()) and c not in confusers)
+    rng = random.Random(hashlib.sha256(seed_key.encode("utf-8")).hexdigest())
+    rng.shuffle(confusers)
+    options = [
+        subject_en.strip(),
+        *confusers[:3],
+        "White noise, static hiss, or indistinct low ambient rumble",
+        "None of the above / unrelated or distorted sound",
+    ]
+    rng.shuffle(options)
+    target_option_1based = options.index(subject_en.strip()) + 1
+    return options, target_option_1based
+
+
+def _apply_blind_audio_post_gates(
+    subject_en: str,
+    category: str,
+    pack_id: str,
+    blind_clips: list[dict[str, Any]],
+    choice_takes: list[dict[str, Any]],
+    target_option: int,
+    options: list[str],
+) -> dict[str, Any]:
+    """Deterministically combine blind Pass A + forced-choice Pass B and force-reject sycophancy."""
+    cid = (pack_id or subject_en).strip().lower().replace(" ", "_")
+    is_ambient = cid in AMBIENT_NOISE_EXEMPT_IDS
+    is_human_vocal = cid in HUMAN_VOCAL_EXEMPT_IDS
+    is_music = category.strip().lower() == "instruments" or cid in MUSIC_TONAL_EXEMPT_IDS or cid in SYNTH_SFX_EXEMPT_IDS
+
+    blind_by_idx, _ = _index_audit_verdicts(blind_clips)
+    choice_by_idx, _ = _index_audit_verdicts(choice_takes)
+    merged: list[dict[str, Any]] = []
+    all_idxs = sorted(set(blind_by_idx.keys()) | set(choice_by_idx.keys()))
+    for idx in all_idxs:
+        b = blind_by_idx.get(idx) or {}
+        c = choice_by_idx.get(idx) or {}
+        issues = list(b.get("defects") or []) + list(c.get("issues") or [])
+        verdict = str(c.get("verdict") or "reject").strip().lower()
+        if verdict not in ("pass", "warn", "reject"):
+            verdict = "reject"
+        sel_opt = _parse_strict_qa_index(c.get("selected_option"))
+        subject_match = int(c.get("subject_match") or 0)
+        cleanliness = int(b.get("cleanliness") or 0)
+
+        if sel_opt != target_option:
+            picked = options[sel_opt - 1] if (sel_opt and 1 <= sel_opt <= len(options)) else "unknown"
+            verdict = "reject"
+            issues.append(f"blind_forced_choice_mismatch (picked={picked!r}, expected={subject_en!r})")
+        if (not is_human_vocal) and bool(b.get("has_human_speech")):
+            verdict = "reject"
+            issues.append("blind_detected_human_speech")
+        if (not is_music) and bool(b.get("has_music_or_synth")):
+            verdict = "reject"
+            issues.append("blind_detected_music_or_synth")
+        if (not is_ambient) and bool(b.get("has_white_noise_static")):
+            verdict = "reject"
+            issues.append("blind_detected_white_noise_static")
+        if (not is_ambient) and bool(b.get("is_ambiguous_drone")):
+            verdict = "reject"
+            issues.append("blind_detected_ambiguous_drone")
+        if bool(b.get("has_harsh_distortion")):
+            verdict = "reject"
+            issues.append("blind_detected_harsh_distortion")
+        if subject_match < 4 or cleanliness < 3:
+            verdict = "reject"
+
+        merged.append(
+            {
+                "index": idx,
+                "verdict": verdict,
+                "subject_match": subject_match,
+                "cleanliness": cleanliness,
+                "distinct": bool(b.get("distinct", True)),
+                "variation_note": str(b.get("literal_description") or c.get("variation_note") or "").strip(),
+                "blind_guesses": list(b.get("unprimed_guesses") or []),
+                "selected_option": sel_opt,
+                "expected_option": target_option,
+                "issues": list(dict.fromkeys(issues)),
+            }
+        )
+
+    passing = [t for t in merged if t["verdict"] == "pass"]
+    best_idx = 0
+    if passing:
+        passing.sort(key=lambda t: (t["subject_match"] + t["cleanliness"], t["distinct"]), reverse=True)
+        best_idx = passing[0]["index"]
+    return {"best_take_index": best_idx, "takes": merged}
+
+
 def judge_pack_audio(
     subject_en: str,
     category: str,
@@ -488,46 +1018,80 @@ def judge_pack_audio(
     api_key: str,
     model: str = DEFAULT_GEMINI_MODEL,
     cache_dir: Path | None = None,
+    pack_id: str = "",
 ) -> dict[str, Any]:
+    """Two-pass anti-sycophancy audio QA: Pass A is 100% blind, Pass B is shuffled forced-choice."""
     if not audio_paths:
         return {"best_take_index": 0, "takes": []}
 
-    prompt = (
-        f"You are a strict audio quality judge for a family countertop smart display.\n"
-        f"Subject: '{subject_en}' (category: '{category}').\n"
-        f"Below are {len(audio_paths)} short audio clips numbered 1..{len(audio_paths)}.\n"
-        "Listen carefully to EACH clip and return:\n"
-        "- index (1-based)\n"
-        "- verdict: 'pass' (clear, authentic, unmistakable subject), 'warn' (recognizable but noisy/weak), "
-        "or 'reject' (wrong subject, human talking/narration, ANY drums/percussion/background music/singing on non-instrument packs, harsh static/clipping, or mostly silence)\n"
-        "- subject_match (1..5): 5 = unmistakable, classic sound of the subject\n"
-        "- cleanliness (1..5): 5 = clean isolated recording, zero music/drums/human narration/distortion\n"
-        "- distinct (bool): true if this take sounds meaningfully distinct from earlier takes in this pack\n"
-        "- variation_note: short 3-6 word description of what the clip actually sounds like\n"
-        "- issues: list of concrete defects (empty array if clean)\n"
-        "Also set best_take_index (1-based) to the single best take (or 0 if all are rejected)."
-    )
-
-    parts: list[dict[str, Any]] = [{"text": prompt}]
-    hashes: list[str] = [subject_en, category]
-    for idx, p in enumerate(audio_paths, start=1):
+    # Encode audio once; NEVER leak filenames into blind Pass A!
+    encoded: list[tuple[str, str, str]] = []
+    hashes: list[str] = []
+    for p in audio_paths:
         mime, b64 = _encode_inline_audio(p)
-        hashes.append(hashlib.sha256(p.read_bytes()).hexdigest()[:16])
-        parts.append({"text": f"Take {idx} ({p.name}):"})
-        parts.append({"inline_data": {"mime_type": mime, "data": b64}})
+        h = hashlib.sha256(p.read_bytes()).hexdigest()[:16]
+        encoded.append((mime, b64, h))
+        hashes.append(h)
 
-    res = _gemini_generate_json(
+    # Pass A: 100% BLIND (zero subject, zero category, zero filenames)
+    blind_parts: list[dict[str, Any]] = [{"text": _build_blind_audio_prompt(len(audio_paths))}]
+    for idx, (mime, b64, _) in enumerate(encoded, start=1):
+        blind_parts.append({"text": f"Clip {idx}:"})
+        blind_parts.append({"inline_data": {"mime_type": mime, "data": b64}})
+
+    blind_res = _gemini_generate_json(
         api_key=api_key,
         model=model,
-        parts=parts,
-        schema=AUDIO_RESPONSE_SCHEMA,
+        parts=blind_parts,
+        schema=BLIND_AUDIO_RESPONSE_SCHEMA,
         cache_dir=cache_dir,
-        cache_key="audio:" + "|".join(hashes),
+        cache_key="audio_blind_v2_passA:" + "|".join(hashes),
     )
-    for item in res.get("takes", []):
-        if int(item.get("subject_match", 0)) < 4 or int(item.get("cleanliness", 0)) < 3:
-            item["verdict"] = "reject"
-    return res
+
+    # Pass B: Shuffled 6-option forced choice anchored to Pass A's blind descriptions
+    seed_key = f"{subject_en}|{category}|{'|'.join(hashes)}"
+    options, target_option = _build_forced_choice_options(subject_en, category, seed_key)
+    opt_lines = "\n".join(f"  {i}. {opt}" for i, opt in enumerate(options, start=1))
+    blind_summary = json.dumps(blind_res.get("clips") or [], ensure_ascii=False)
+    choice_prompt = (
+        f"You previously listened blindly to {len(audio_paths)} unlabeled audio clips and noted:\n"
+        f"{blind_summary}\n\n"
+        "Now listen again to each clip and pick the SINGLE BEST matching option (1-based `selected_option`) "
+        "from this shuffled list. Do NOT rationalize a weak match—if a clip sounds like noise, a different animal, "
+        "a bird, a cartoon synth, or music, pick the matching distractor or 'None of the above':\n"
+        f"{opt_lines}\n\n"
+        "For EACH clip return:\n"
+        "- index (1-based)\n"
+        "- selected_option (1..6)\n"
+        "- subject_match (1..5): 5 = unmistakable, classic example of the selected option\n"
+        "- verdict: 'pass' ONLY if unmistakable & clean, 'warn' if weak/ambiguous, 'reject' if wrong/noisy/distorted\n"
+        "- variation_note: concise 3-6 word factual acoustic note\n"
+        "- issues: list of defects\n"
+        "Also set best_take_index (1-based, or 0 if all rejected)."
+    )
+    choice_parts: list[dict[str, Any]] = [{"text": choice_prompt}]
+    for idx, (mime, b64, _) in enumerate(encoded, start=1):
+        choice_parts.append({"text": f"Clip {idx}:"})
+        choice_parts.append({"inline_data": {"mime_type": mime, "data": b64}})
+
+    choice_res = _gemini_generate_json(
+        api_key=api_key,
+        model=model,
+        parts=choice_parts,
+        schema=CHOICE_AUDIO_RESPONSE_SCHEMA,
+        cache_dir=cache_dir,
+        cache_key="audio_blind_v2_passB:" + seed_key,
+    )
+
+    return _apply_blind_audio_post_gates(
+        subject_en=subject_en,
+        category=category,
+        pack_id=pack_id,
+        blind_clips=blind_res.get("clips") or [],
+        choice_takes=choice_res.get("takes") or [],
+        target_option=target_option,
+        options=options,
+    )
 
 
 def focal_coordinates(value: Any, fallback: tuple[float, float]) -> tuple[float, float]:
@@ -657,8 +1221,9 @@ def audit_pack_dir(
             )
             continue
         audio_paths.append(p)
-        dsp = analyze_audio_dsp(p)
+        dsp = analyze_audio_dsp(p, pack_id=cid)
         dsp["file"] = rel
+        dsp["source_url"] = str(tk.get("source_url") or "")
         dsp["bytes"] = p.stat().st_size
         audio_det.append(dsp)
 
@@ -682,6 +1247,7 @@ def audit_pack_dir(
             api_key=api_key,
             model=model,
             cache_dir=cache_dir,
+            pack_id=cid,
         )
 
     merged_photos: list[dict[str, Any]] = []
@@ -939,10 +1505,233 @@ def build_flagged_contact_sheet(
     return len(rows)
 
 
+def _apply_cross_pack_duplicate_gate(reports: list[dict[str, Any]]) -> int:
+    """Reject any audio take duplicated across multiple packs by decoded PCM hash or source_url."""
+    by_pcm: dict[str, list[tuple[str, dict[str, Any]]]] = collections.defaultdict(list)
+    by_url: dict[str, list[tuple[str, dict[str, Any]]]] = collections.defaultdict(list)
+    for rep in reports:
+        cid = str(rep.get("canonical_id") or "")
+        for tk in rep.get("takes") or []:
+            sha = str(tk.get("pcm16_sha256") or "").strip()
+            if sha:
+                by_pcm[sha].append((cid, tk))
+            url = str(tk.get("source_url") or "").strip()
+            if url and not url.startswith("generated:"):
+                by_url[url].append((cid, tk))
+
+    flagged = 0
+    for kind, index in (("pcm", by_pcm), ("url", by_url)):
+        for entries in index.values():
+            pack_ids = sorted({cid for cid, _ in entries})
+            if len(pack_ids) <= 1:
+                continue
+            for cid, tk in entries:
+                peers = [f"{ocid}/{otk.get('file', '')}" for ocid, otk in entries if ocid != cid]
+                msg = f"cross_pack_duplicate_{kind}:{peers[:3]}"
+                issues = tk.setdefault("issues", [])
+                if msg not in issues:
+                    issues.append(msg)
+                if tk.get("verdict") != "reject":
+                    tk["verdict"] = "reject"
+                    flagged += 1
+    return flagged
+
+
+def _merge_local_judge_report(reports: list[dict[str, Any]], local_judge_path: Path) -> int:
+    """Merge local `tools/quack-audio-judge.py packs` verdicts so `build_packs.py --repair-from-audit` can act on them."""
+    doc = json.loads(local_judge_path.read_text(encoding="utf-8"))
+    by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    for p in doc.get("packs") or []:
+        cid = str(p.get("canonical_id") or "")
+        for tk in p.get("takes") or []:
+            by_key[(cid, str(tk.get("file") or ""))] = tk
+
+    rank = {"pass": 0, "warn": 1, "reject": 2}
+    merged_count = 0
+    for rep in reports:
+        cid = str(rep.get("canonical_id") or "")
+        for tk in rep.get("takes") or []:
+            lt = by_key.get((cid, str(tk.get("file") or "")))
+            if lt is None:
+                continue
+            merged_count += 1
+            lv = str(lt.get("verdict") or "pass")
+            cur = str(tk.get("verdict") or "pass")
+            if rank.get(lv, 0) > rank.get(cur, 0):
+                tk["verdict"] = lv
+            for iss in lt.get("issues") or []:
+                if iss not in tk.setdefault("issues", []):
+                    tk["issues"].append(iss)
+            tk["local_judge"] = {
+                "verdict": lv,
+                "aesthetics": lt.get("aesthetics"),
+                "audioset_top5": lt.get("audioset_top5"),
+                "clap": lt.get("clap"),
+            }
+    return merged_count
+
+
+def run_self_test() -> int:
+    """Offline negative-control self-test proving blind QA, DSP physics, and cross-pack dedup catch violations."""
+    checks: list[tuple[str, bool, str]] = []
+
+    # 1. Blind prompt MUST leak zero subject/category/filename strings
+    blind_prompt = _build_blind_audio_prompt(4)
+    leaks = [s for s in ("Rhinoceros", "Elephant", "animals", "take_1.ogg") if s.lower() in blind_prompt.lower()]
+    checks.append(("blind_prompt_zero_label_leakage", not leaks, f"leaks={leaks}"))
+
+    # 2. Forced-choice post-gate MUST reject when Pass B picks a distractor or Pass A flags bird/speech/noise
+    options, target_opt = _build_forced_choice_options("Rhinoceros", "animals", "seed-rhino")
+    wrong_opt = 1 if target_opt != 1 else 2
+    gated = _apply_blind_audio_post_gates(
+        subject_en="Rhinoceros",
+        category="animals",
+        pack_id="rhinoceros",
+        blind_clips=[
+            {
+                "index": 1,
+                "literal_description": "squawking tropical bird",
+                "unprimed_guesses": ["hornbill", "parrot", "crow"],
+                "cleanliness": 5,
+                "distinct": True,
+                "has_human_speech": False,
+                "has_music_or_synth": False,
+                "has_white_noise_static": False,
+                "is_ambiguous_drone": False,
+                "has_harsh_distortion": False,
+                "defects": [],
+            },
+            {
+                "index": 2,
+                "literal_description": "harsh static white noise hiss",
+                "unprimed_guesses": ["white noise"],
+                "cleanliness": 4,
+                "distinct": True,
+                "has_human_speech": False,
+                "has_music_or_synth": False,
+                "has_white_noise_static": True,
+                "is_ambiguous_drone": False,
+                "has_harsh_distortion": False,
+                "defects": [],
+            },
+        ],
+        choice_takes=[
+            {"index": 1, "selected_option": wrong_opt, "subject_match": 5, "verdict": "pass", "variation_note": "ok", "issues": []},
+            {"index": 2, "selected_option": target_opt, "subject_match": 5, "verdict": "pass", "variation_note": "ok", "issues": []},
+        ],
+        target_option=target_opt,
+        options=options,
+    )
+    t1, t2 = gated["takes"][0], gated["takes"][1]
+    checks.append(
+        (
+            "blind_post_gate_rejects_sycophancy_and_white_noise",
+            t1["verdict"] == "reject"
+            and t2["verdict"] == "reject"
+            and gated["best_take_index"] == 0,
+            f"t1={t1['verdict']} ({t1['issues']}), t2={t2['verdict']} ({t2['issues']})",
+        )
+    )
+
+    # 3. Cross-pack duplicate gate catches shared PCM across elephant & rhinoceros
+    fake_reports = [
+        {"canonical_id": "elephant", "takes": [{"file": "takes/take_3.ogg", "pcm16_sha256": "deadbeef", "source_url": "https://example.com/1", "verdict": "pass", "issues": []}]},
+        {"canonical_id": "rhinoceros", "takes": [{"file": "takes/take_2.ogg", "pcm16_sha256": "deadbeef", "source_url": "https://example.com/1", "verdict": "pass", "issues": []}]},
+    ]
+    n_flagged = _apply_cross_pack_duplicate_gate(fake_reports)
+    checks.append(
+        (
+            "cross_pack_duplicate_gate_rejects_shared_pcm",
+            n_flagged == 2
+            and fake_reports[0]["takes"][0]["verdict"] == "reject"
+            and fake_reports[1]["takes"][0]["verdict"] == "reject",
+            f"flagged={n_flagged}",
+        )
+    )
+
+    # 4. DSP spectral flatness & 55 Hz sub-bass rejection on real temp WAVs
+    sr = 16000
+    n = int(sr * 1.5)
+    rng = random.Random(7)
+    def _write_wav(p: Path, vals: list[float]) -> None:
+        fi = int(sr * 0.03)
+        for i in range(fi):
+            vals[i] *= (i / fi) ** 3
+        ints = [max(-32767, min(32767, int(round(x * 32767.0)))) for x in vals]
+        with wave.open(str(p), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(struct.pack(f"<{len(ints)}h", *ints))
+
+    with tempfile.TemporaryDirectory(prefix="quack-audit-selftest-") as td:
+        w_noise = Path(td) / "white.wav"
+        w_sub = Path(td) / "sub55.wav"
+        _write_wav(w_noise, [rng.uniform(-0.35, 0.35) for _ in range(n)])
+        _write_wav(w_sub, [0.35 * math.sin(2.0 * math.pi * 55.0 * i / sr) for i in range(n)])
+        st_noise = analyze_audio_dsp(w_noise, pack_id="spaceship")
+        st_sub = analyze_audio_dsp(w_sub, pack_id="spaceship")
+        checks.append(
+            (
+                "dsp_rejects_white_noise_and_subbass",
+                (not st_noise["dsp_ok"]) and (not st_sub["dsp_ok"]),
+                f"noise={st_noise['dsp_issues']}, sub={st_sub['dsp_issues']}",
+            )
+        )
+
+    # 5. Confuser overlap guard blocks impossible ties (Rocket vs Spaceship, Lion/bear vs Yeti)
+    #    and SYNTH_SFX_EXEMPT_IDS permits sci-fi synthesized tones on spaceship.
+    sp_opts, sp_target = _build_forced_choice_options("Spaceship", "vehicles", "seed-ship")
+    yt_opts, _yt_target = _build_forced_choice_options("Yeti", "fantasy", "seed-yeti")
+    sp_gated = _apply_blind_audio_post_gates(
+        subject_en="Spaceship",
+        category="vehicles",
+        pack_id="spaceship",
+        blind_clips=[
+            {
+                "index": 1,
+                "literal_description": "rising sci-fi turbine swoosh and oscillating beam",
+                "unprimed_guesses": ["spaceship takeoff"],
+                "cleanliness": 5,
+                "distinct": True,
+                "has_human_speech": False,
+                "has_music_or_synth": True,
+                "has_white_noise_static": False,
+                "is_ambiguous_drone": False,
+                "has_harsh_distortion": False,
+                "defects": [],
+            }
+        ],
+        choice_takes=[
+            {"index": 1, "selected_option": sp_target, "subject_match": 5, "verdict": "pass", "variation_note": "ok", "issues": []}
+        ],
+        target_option=sp_target,
+        options=sp_opts,
+    )
+    checks.append(
+        (
+            "confuser_overlap_and_synth_sfx_exemption",
+            (not any("rocket" in o.lower() for o in sp_opts))
+            and (not any("lion" in o.lower() or "bear" in o.lower() for o in yt_opts))
+            and sp_gated["takes"][0]["verdict"] == "pass",
+            f"sp_opts={sp_opts}, yt_opts={yt_opts}, verdict={sp_gated['takes'][0]['verdict']}",
+        )
+    )
+
+    failed = 0
+    for name, ok, det in checks:
+        print(f"[{'PASS' if ok else 'FAIL'}] {name}: {det}")
+        if not ok:
+            failed += 1
+    print(f"\naudit_packs self-test: {len(checks) - failed}/{len(checks)} passed")
+    return 0 if failed == 0 else 1
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="0 dB multimodal Sound Pack QA auditor")
-    ap.add_argument("--packs-dir", type=Path, required=True, help="Directory containing <id>/pack.toml")
-    ap.add_argument("--out", type=Path, required=True, help="Output JSON report path")
+    ap.add_argument("--self-test", action="store_true", help="Run offline anti-sycophancy & DSP self-test")
+    ap.add_argument("--packs-dir", type=Path, default=None, help="Directory containing <id>/pack.toml")
+    ap.add_argument("--out", type=Path, default=None, help="Output JSON report path")
     ap.add_argument("--contact-sheet", type=Path, default=None, help="Optional PNG sheet of flagged photos")
     ap.add_argument("--include-all", action="store_true", help="Include passing photos in contact sheet too")
     ap.add_argument("--cache-dir", type=Path, default=Path("/tmp/quack-sounds-audit/cache"))
@@ -951,7 +1740,19 @@ def main() -> int:
     ap.add_argument("--only", nargs="*", default=None, help="Audit only specific canonical IDs")
     ap.add_argument("--skip-vision", action="store_true")
     ap.add_argument("--skip-audio", action="store_true")
+    ap.add_argument(
+        "--local-judge",
+        type=Path,
+        default=None,
+        help="Optional JSON report from tools/quack-audio-judge.py packs to merge into take verdicts",
+    )
     args = ap.parse_args()
+
+    if args.self_test:
+        return run_self_test()
+    if args.packs_dir is None or args.out is None:
+        print("ERROR: --packs-dir and --out are required unless --self-test is set", file=sys.stderr)
+        return 2
 
     api_key = os.environ.get("GEMINI_API_KEY", "").strip() or None
     if not api_key and not (args.skip_vision and args.skip_audio):
@@ -995,6 +1796,8 @@ def main() -> int:
                     }
                 )
     reports.sort(key=lambda r: r["canonical_id"])
+    cross_dup_flagged = _apply_cross_pack_duplicate_gate(reports)
+    local_merged = _merge_local_judge_report(reports, args.local_judge) if args.local_judge else 0
 
     photo_counts = {"pass": 0, "warn": 0, "reject": 0}
     audio_counts = {"pass": 0, "warn": 0, "reject": 0}
@@ -1015,6 +1818,8 @@ def main() -> int:
         "model": args.model,
         "packs_audited": len(reports),
         "errors": error_count,
+        "cross_pack_duplicates_rejected": cross_dup_flagged,
+        "local_judge_takes_merged": local_merged,
         "photos": photo_counts,
         "takes": audio_counts,
         "portrait_modes": {"cover": portrait_cover, "matte": portrait_matte},

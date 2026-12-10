@@ -397,13 +397,23 @@ pub struct AudioCfg {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct RecordCfg {
+    /// Dev-only local wake-sample capture (off by default, never uploaded to any server).
     pub enabled: bool,
+    /// Local storage directory (`0700`); defaults to `/run/quack/dev-wake` (tmpfs RAM, zero eMMC wear).
     pub dir: String,
     pub keep: usize,
     pub pre_roll_ms: u32,
-    /// The audio before the wake word, in `<name>-wake.wav` next to each recording (0 = none):
-    /// to see what woke the character when nobody called him.
+    /// Pre-wake audio buffered in RAM before a wake trigger (`ms`, default `3000`).
     pub wake_context_ms: u32,
+    /// When `true` (default), confirmed conversations are dropped in RAM without writing to disk;
+    /// only false/aborted wakes (`rejected_fp`, `dead_air`, `stopped`) are saved.
+    pub false_wake_only: bool,
+    /// Hard cap on post-wake audio buffered per clip (`ms`, default `2500`).
+    pub max_post_wake_ms: u32,
+    /// Hard total byte budget across `dir` (default `4 MiB`; `0` = unlimited).
+    pub max_total_bytes: u64,
+    /// Optional Unix epoch seconds expiry TTL; capture auto-disables once passed.
+    pub enabled_until_unix: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -581,10 +591,14 @@ impl Default for RecordCfg {
     fn default() -> Self {
         RecordCfg {
             enabled: false,
-            dir: "/var/lib/quack/utterances".into(),
+            dir: "/run/quack/dev-wake".into(),
             keep: 20,
             pre_roll_ms: 0,
-            wake_context_ms: 3500,
+            wake_context_ms: 3000,
+            false_wake_only: true,
+            max_post_wake_ms: 2500,
+            max_total_bytes: audio::DEFAULT_RECORDER_MAX_TOTAL_BYTES,
+            enabled_until_unix: None,
         }
     }
 }
@@ -848,7 +862,7 @@ impl Config {
         }
         if self.audio.record.dir.is_empty() {
             self.audio.record.dir = Path::new(&self.paths.state_dir)
-                .join("utterances")
+                .join("dev-wake")
                 .to_string_lossy()
                 .into_owned();
         }
@@ -1235,6 +1249,10 @@ impl Config {
                 keep: a.record.keep,
                 pre_roll_ms: a.record.pre_roll_ms,
                 wake_context_ms: a.record.wake_context_ms,
+                false_wake_only: a.record.false_wake_only,
+                max_post_wake_ms: a.record.max_post_wake_ms,
+                max_total_bytes: a.record.max_total_bytes,
+                enabled_until_unix: a.record.enabled_until_unix,
             }),
         }
     }
@@ -1702,5 +1720,43 @@ priority = 20
         assert!(!cfg.quack.web_search.enabled);
         assert_eq!(cfg.quack.web_search.model, "gemini-3.8-flash");
         assert_eq!(cfg.quack.web_search.timeout_secs, 6);
+    }
+
+    #[test]
+    fn dev_wake_record_defaults_and_parses_from_toml() {
+        let def = Config::default();
+        assert!(!def.audio.record.enabled);
+        assert_eq!(def.audio.record.dir, "/run/quack/dev-wake");
+        assert_eq!(def.audio.record.keep, 20);
+        assert_eq!(def.audio.record.wake_context_ms, 3000);
+        assert!(def.audio.record.false_wake_only);
+        assert_eq!(def.audio.record.max_post_wake_ms, 2500);
+        assert_eq!(
+            def.audio.record.max_total_bytes,
+            audio::DEFAULT_RECORDER_MAX_TOTAL_BYTES
+        );
+        assert!(def.audio.record.enabled_until_unix.is_none());
+        assert!(def.audio_config().recorder.is_none());
+
+        let d = tmp("dev-wake-record");
+        let p = write(
+            &d,
+            r#"
+version = 1
+[audio.record]
+enabled = true
+false_wake_only = true
+max_post_wake_ms = 2000
+max_total_bytes = 2097152
+enabled_until_unix = 1800000000
+"#,
+        );
+        let (cfg, _) = load(Some(&p), false).unwrap();
+        let rec = cfg.audio_config().recorder.expect("recorder enabled");
+        assert_eq!(rec.dir, Path::new("/run/quack/dev-wake"));
+        assert!(rec.false_wake_only);
+        assert_eq!(rec.max_post_wake_ms, 2000);
+        assert_eq!(rec.max_total_bytes, 2_097_152);
+        assert_eq!(rec.enabled_until_unix, Some(1_800_000_000));
     }
 }

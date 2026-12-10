@@ -1292,6 +1292,45 @@ def check_eval_harnesses_selftest(root: pathlib.Path) -> list[str]:
                     errs.append(f"tools/quack-qa.py --self-test reported failed={sc.get('failed') if isinstance(sc, dict) else 'invalid'}")
             except json.JSONDecodeError as exc:
                 errs.append(f"tools/quack-qa.py --self-test returned invalid JSON: {exc}")
+    judge_py = root / "tools" / "quack-audio-judge.py"
+    if judge_py.is_file():
+        res = subprocess.run(
+            [sys.executable, str(judge_py), "--self-test", "--json"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        if res.returncode != 0:
+            tail = ((res.stderr or "") + "\n" + (res.stdout or "")).strip().splitlines()
+            errs.append(
+                f"tools/quack-audio-judge.py --self-test failed (rc={res.returncode}): {tail[-1] if tail else 'no output'}"
+            )
+        else:
+            try:
+                sc = json.loads(res.stdout)
+                if not isinstance(sc, dict) or int(sc.get("failed", 1)) != 0:
+                    errs.append(
+                        f"tools/quack-audio-judge.py --self-test reported failed={sc.get('failed') if isinstance(sc, dict) else 'invalid'}"
+                    )
+            except json.JSONDecodeError as exc:
+                errs.append(f"tools/quack-audio-judge.py --self-test returned invalid JSON: {exc}")
+    audit_py = root / "tools" / "quack-pack-builder" / "audit_packs.py"
+    if audit_py.is_file():
+        res = subprocess.run(
+            [sys.executable, str(audit_py), "--self-test"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        if res.returncode != 0:
+            tail = ((res.stderr or "") + "\n" + (res.stdout or "")).strip().splitlines()
+            errs.append(
+                f"tools/quack-pack-builder/audit_packs.py --self-test failed (rc={res.returncode}): {tail[-1] if tail else 'no output'}"
+            )
     return errs
 
 
@@ -2069,6 +2108,24 @@ def run_self_test() -> int:
                 "import sys\nsys.exit(1)\n",
             ),
             "tools/quack-eval.py --self-test failed",
+        ),
+        (
+            "eval_harnesses_selftest_catches_broken_audio_judge",
+            check_eval_harnesses_selftest,
+            lambda r: _write_file(
+                r / "tools/quack-audio-judge.py",
+                "import sys\nsys.exit(1)\n",
+            ),
+            "tools/quack-audio-judge.py --self-test failed",
+        ),
+        (
+            "eval_harnesses_selftest_catches_broken_pack_auditor",
+            check_eval_harnesses_selftest,
+            lambda r: _write_file(
+                r / "tools/quack-pack-builder/audit_packs.py",
+                "import sys\nsys.exit(1)\n",
+            ),
+            "tools/quack-pack-builder/audit_packs.py --self-test failed",
         ),
         (
             "voice_facade_schema_cap_exceeded",

@@ -38,6 +38,9 @@ fn recording_with_pre_roll_and_rotation() {
         keep: 2,
         pre_roll_ms: 200,
         wake_context_ms: 300,
+        false_wake_only: false,
+        max_total_bytes: 0,
+        ..RecorderConfig::default()
     });
     let (audio, _ev) = start(&cfg);
     let frames = audio.subscribe(500);
@@ -125,4 +128,89 @@ fn no_recorder_unless_configured() {
     assert!(audio.recorder().is_none());
     audio.stop();
     let _ = ChannelPick::Left;
+}
+
+#[test]
+fn dev_wake_capture_respects_false_wake_only_post_cap_and_byte_budget() {
+    let dir = tmpdir("dev-wake");
+    let rec_dir = dir.join("dev-wake");
+    let mut cfg = file_cfg(Some(ramp_wav(&dir)), None, false);
+    cfg.capture_channels = 1;
+    // Pre-wake 200 ms (3200 samples) + max_post_wake 200 ms (3200 samples) = 6400 samples (~12.8 KB WAV).
+    // Byte budget of 16 KB forces only 1 clip retained even though keep=10.
+    cfg.recorder = Some(RecorderConfig {
+        dir: rec_dir.clone(),
+        keep: 10,
+        pre_roll_ms: 0,
+        wake_context_ms: 200,
+        false_wake_only: true,
+        max_post_wake_ms: 200,
+        max_total_bytes: 16 * 1024,
+        enabled_until_unix: None,
+    });
+    let (audio, _ev) = start(&cfg);
+    let frames = audio.subscribe(500);
+    let rec = audio.recorder().expect("configured");
+
+    for _ in 0..15 {
+        frames.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+    // 1. Confirmed conversation MUST drop in RAM with zero disk writes.
+    rec.begin_wake_capture("hey_quack", Some(r#"{"engine":"whisper_wake"}"#.into()));
+    for _ in 0..15 {
+        frames.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+    assert!(rec.commit_wake_capture(false, "confirmed").is_none());
+    assert!(!rec_dir.exists(), "confirmed turn must never touch disk");
+
+    // 2. False wake writes bounded WAV (<= 400 ms = 6400 samples) + zero-PII JSON sidecar.
+    rec.begin_wake_capture("hey_quack", Some(r#"{"engine":"whisper_wake","score":0.61}"#.into()));
+    for _ in 0..30 {
+        frames.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+    let saved1 = rec.commit_wake_capture(true, "dead_air").expect("false wake saved");
+    let r = hound::WavReader::open(&saved1).unwrap();
+    let samples: Vec<i16> = r.into_samples::<i16>().map(Result::unwrap).collect();
+    assert_eq!(samples.len(), 6400, "strictly capped at 200ms pre + 200ms post");
+    let meta = std::fs::read_to_string(saved1.with_extension("json")).unwrap();
+    assert!(meta.contains("\"outcome\":\"dead_air\""), "{meta}");
+    assert!(meta.contains("\"is_false_wake\":true"), "{meta}");
+
+    // 3. Second false wake triggers max_total_bytes pruning (16 KB cap keeps only newest 1 clip).
+    rec.begin_wake_capture("hey_quack", Some(r#"{"engine":"whisper_wake","score":0.59}"#.into()));
+    for _ in 0..15 {
+        frames.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+    let saved2 = rec.commit_wake_capture(true, "rejected_fp").expect("second false wake saved");
+    assert!(saved2.exists());
+    assert!(!saved1.exists(), "byte budget must evict older clip even when keep=10");
+    assert_eq!(wavs(&rec_dir).len(), 1);
+    audio.stop();
+}
+
+#[test]
+fn dev_wake_capture_expired_ttl_blocks_writes() {
+    let dir = tmpdir("dev-wake-ttl");
+    let rec_dir = dir.join("dev-wake");
+    let mut cfg = file_cfg(Some(ramp_wav(&dir)), None, false);
+    cfg.capture_channels = 1;
+    cfg.recorder = Some(RecorderConfig {
+        dir: rec_dir.clone(),
+        false_wake_only: false,
+        enabled_until_unix: Some(1), // already expired in 1970
+        ..RecorderConfig::default()
+    });
+    let (audio, _ev) = start(&cfg);
+    let frames = audio.subscribe(500);
+    let rec = audio.recorder().expect("configured");
+    for _ in 0..5 {
+        frames.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+    rec.begin_wake_capture("hey_quack", None);
+    for _ in 0..5 {
+        frames.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+    assert!(rec.commit_wake_capture(true, "dead_air").is_none());
+    assert!(!rec_dir.exists(), "expired TTL must never create dir or write files");
+    audio.stop();
 }

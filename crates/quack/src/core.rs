@@ -2221,6 +2221,31 @@ impl Core {
         }
     }
 
+    fn with_dev_recorder<R>(&self, f: impl FnOnce(&audio::Recorder) -> R) -> Option<R> {
+        let holder = self.d.audio.as_ref()?;
+        let guard = holder.lock().ok()?;
+        let rec = guard.as_ref()?.recorder()?;
+        Some(f(&rec))
+    }
+
+    fn begin_dev_wake_capture(&self, safe_id: &str, engine: &str, score: f32, threshold: f32) {
+        let meta = format!(
+            "{{\"engine\":\"{}\",\"phrase_id\":\"{}\",\"score\":{:.4},\"threshold\":{:.4}}}",
+            engine, safe_id, score, threshold
+        );
+        self.with_dev_recorder(|rec| rec.begin_wake_capture(safe_id, Some(meta)));
+    }
+
+    fn commit_dev_wake_capture(&self, is_false_wake: bool, outcome: &str) {
+        self.with_dev_recorder(|rec| {
+            let _ = rec.commit_wake_capture(is_false_wake, outcome);
+        });
+    }
+
+    fn discard_dev_wake_capture(&self) {
+        self.with_dev_recorder(|rec| rec.discard_wake_capture());
+    }
+
     fn emit_wake_feedback_for_session(
         &mut self,
         handle: Option<&crate::quack_bridge::LiveVoiceTurnHandle>,
@@ -2229,16 +2254,32 @@ impl Core {
         stopped_by_user: bool,
         now: Instant,
     ) {
-        let Some(phrase_id) = self.active_wake_phrase_id.take() else {
-            self.active_wake_started_at = None;
-            return;
-        };
-        let wake_started = self.active_wake_started_at.take();
         let completed_turns = handle.map_or(
             0,
             crate::quack_bridge::LiveVoiceTurnHandle::completed_confirmed_turns,
         );
         let outcome = handle.map_or(0, crate::quack_bridge::LiveVoiceTurnHandle::wake_outcome);
+        let wake_started = self.active_wake_started_at.take();
+        let immediate_stop = stopped_by_user
+            && wake_started
+                .is_some_and(|t| now.saturating_duration_since(t) < IMMEDIATE_STOP_REJECT_WINDOW);
+
+        // Settle dev-mode RAM-buffered wake capture (if enabled) across all wake engines.
+        if completed_turns > 0 || outcome == 1 {
+            self.commit_dev_wake_capture(false, "confirmed");
+        } else if explicit_false_wake || outcome == 2 {
+            self.commit_dev_wake_capture(true, "rejected_fp");
+        } else if dead_air_retract {
+            self.commit_dev_wake_capture(true, "dead_air");
+        } else if immediate_stop {
+            self.commit_dev_wake_capture(true, "stopped");
+        } else {
+            self.discard_dev_wake_capture();
+        }
+
+        let Some(phrase_id) = self.active_wake_phrase_id.take() else {
+            return;
+        };
         let snap = crate::wake_thread::wake_telemetry_snapshot();
         let record_feedback = |this: &Self,
                                pid: &str,
@@ -2283,10 +2324,7 @@ impl Core {
                 .push_wake_feedback(wakeword::WakeFeedback::RejectedFalseWake { phrase_id });
             return;
         }
-        if stopped_by_user
-            && wake_started
-                .is_some_and(|t| now.saturating_duration_since(t) < IMMEDIATE_STOP_REJECT_WINDOW)
-        {
+        if immediate_stop {
             if let Some(h) = handle {
                 h.mark_wake_stopped();
             }
@@ -2332,6 +2370,7 @@ impl Core {
         if confirmed {
             self.emit_wake_feedback_for_session(handle, false, false, false, now);
         } else {
+            self.discard_dev_wake_capture();
             self.active_wake_phrase_id = None;
             self.active_wake_started_at = None;
         }
@@ -2932,10 +2971,14 @@ impl Core {
         }
         match self.phase {
             Phase::Home | Phase::Offline | Phase::Error => {
+                self.active_wake_started_at = Some(Instant::now());
+                self.begin_dev_wake_capture(safe_name, "mww", d.probability, 0.85);
                 self.start_conversation(VoiceTrigger::Wake, None)
             }
             Phase::Ringing => {
                 self.stop_bell();
+                self.active_wake_started_at = Some(Instant::now());
+                self.begin_dev_wake_capture(safe_name, "mww", d.probability, 0.85);
                 self.start_conversation(VoiceTrigger::Wake, None);
             }
             _ => log::debug!("wake word ignored in {}", self.phase.name()),
@@ -3030,6 +3073,7 @@ impl Core {
                 self.active_wake_started_at = Some(Instant::now());
                 self.last_wake_detection = Some(d.clone());
                 self.last_wake_mode = Some("wake");
+                self.begin_dev_wake_capture(safe_id, d.engine.as_str(), d.score, d.threshold);
                 self.start_conversation(VoiceTrigger::Wake, wake_language_hint);
             }
             Phase::Ringing => {
@@ -3039,6 +3083,7 @@ impl Core {
                 self.active_wake_started_at = Some(Instant::now());
                 self.last_wake_detection = Some(d.clone());
                 self.last_wake_mode = Some("wake");
+                self.begin_dev_wake_capture(safe_id, d.engine.as_str(), d.score, d.threshold);
                 self.start_conversation(VoiceTrigger::Wake, wake_language_hint);
             }
             Phase::Listening => {

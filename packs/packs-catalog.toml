@@ -78,7 +78,7 @@ wikidata_qid = "Q9394"
 titles = { en = "Rabbit", he = "ארנב", ru = "Кролик" }
 aliases = { en = ["rabbit", "bunny", "bunny rabbit"], he = ["ארנב", "ארנבון", "ארנבת"], ru = ["кролик", "крольчонок", "крольчиха"] }
 photo_queries = ["european rabbit grass", "domestic rabbit outdoor"]
-audio_queries = ["rabbit sound", "bunny squeak"]
+audio_queries = ["rabbit squeak", "bunny squeak", "rabbit thump"]
 preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
@@ -603,7 +603,7 @@ wikidata_qid = "Q34505"
 titles = { en = "Hippopotamus", he = "היפופוטם", ru = "Бегемот" }
 aliases = { en = ["hippopotamus", "hippo"], he = ["היפופוטם", "היפו", "סוס יאור"], ru = ["бегемот", "бегемотик", "гиппопотам"] }
 photo_queries = ["hippopotamus river africa", "Hippopotamus amphibius"]
-audio_queries = ["hippo grunt", "hippopotamus honk"]
+audio_queries = ["hippopotamus", "hippo grunt", "hippopotamus call"]
 preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
@@ -617,7 +617,7 @@ wikidata_qid = "Q34718"
 titles = { en = "Rhinoceros", he = "קרנף", ru = "Носорог" }
 aliases = { en = ["rhinoceros", "rhino"], he = ["קרנף", "קרנפית"], ru = ["носорог", "носорожек"] }
 photo_queries = ["white rhinoceros savanna", "Ceratotherium simum"]
-audio_queries = ["rhinoceros snort", "rhino sound"]
+audio_queries = ["rhinoceros snort", "rhino grunt", "rhinoceros call"]
 preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
@@ -1549,7 +1549,7 @@ wikidata_qid = "Q131283"
 titles = { en = "Elk", he = "אייל קנדי", ru = "Вапити" }
 aliases = { en = ["elk", "wapiti"], he = ["אייל קנדי", "וואפיטי"], ru = ["вапити", "благородный олень", "марал"] }
 photo_queries = ["bull elk antlers yellowstone", "Cervus canadensis"]
-audio_queries = ["elk bugle", "bull elk bugling"]
+audio_queries = ["elk bugle", "bull elk bugling", "wapiti call"]
 preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
@@ -2360,7 +2360,7 @@ starter = false
 titles = { en = "Spaceship", he = "חללית", ru = "Космический корабль" }
 aliases = { en = ["spaceship", "spacecraft", "starship", "ufo", "flying saucer"], he = ["חללית", "עב\"ם", "צלחת מעופפת"], ru = ["космический корабль", "звездолёт", "нло", "летающая тарелка"] }
 photo_queries = ["spacecraft orbit earth nasa", "apollo spacecraft capsule", "space station module orbit", "deep space probe spacecraft"]
-audio_queries = ["spaceship sci fi hum", "ufo flying saucer sound", "spacecraft engine drone"]
+audio_queries = ["spaceship takeoff", "ufo flying saucer", "sci fi spaceship", "spacecraft flyby"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
@@ -3048,7 +3048,7 @@ starter = false
 titles = { en = "Oscillating Fan", he = "מאוורר", ru = "Вентилятор" }
 aliases = { en = ["oscillating fan", "fan", "electric fan", "box fan", "desk fan"], he = ["מאוורר", "מאוורר מסתובב", "רעש מאוורר"], ru = ["вентилятор", "шум вентилятора"] }
 photo_queries = ["metal desk electric fan", "standing oscillating fan room", "vintage table electric fan", "white electric fan blades"]
-audio_queries = ["oscillating fan sleep sound", "box fan humming noise", "electric desk fan whirring"]
+audio_queries = ["electric desk fan", "box fan", "oscillating fan"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
@@ -3503,7 +3503,7 @@ starter = false
 titles = { en = "Yeti", he = "יטי", ru = "Йети" }
 aliases = { en = ["yeti", "abominable snowman", "bigfoot", "sasquatch"], he = ["יטי", "איש השלג", "ביגפוט"], ru = ["йети", "снежный человек", "бигфут"] }
 photo_queries = ["friendly fluffy white snow yeti smiling gently in a sunlit snowy alpine valley", "gentle giant snowy yeti waving playfully in a bright winter pine forest", "cheerful fluffy mountain yeti standing in warm golden sunset snow"]
-audio_queries = ["yeti monster snow roar", "abominable snowman growl", "deep creature howl winter"]
+audio_queries = ["yeti roar", "abominable snowman growl", "monster creature roar"]
 preferred_photo_sources = ["gemini"]
 
 [[packs]]

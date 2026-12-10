@@ -428,8 +428,9 @@ def verify_http_and_mcp(rec: CheckRecorder, bundle_dir: Path) -> None:
         rec.check("mcp_http_tools_list", st == 200 and tool_names == expected_tools, repr(tool_names))
 
         disk_skills = sorted((REPO_ROOT / ".agents" / "skills").glob("*/SKILL.md"))
+        first_skill = disk_skills[0].parent.name if disk_skills else "quack-setup"
         skill_validator = (
-            (lambda t: "quack-setup" in t)
+            (lambda t, expected=first_skill: expected in t)
             if disk_skills
             else (lambda t: "No markdown skills are installed" in t)
         )
@@ -437,7 +438,7 @@ def verify_http_and_mcp(rec: CheckRecorder, bundle_dir: Path) -> None:
             ("quack_docs_overview", {}, lambda t: "# Project Quack" in t),
             ("quack_docs_search", {"query": "Camera Plugin Protocol", "limit": 3}, lambda t: "cameras_providers.rs" in t and "v1/cameras" in t),
             ("quack_docs_read", {"path": "AGENTS.md"}, lambda t: "check-invariants.py" in t),
-            ("quack_docs_skill", {"name": "quack-setup"}, skill_validator),
+            ("quack_docs_skill", {"name": first_skill}, skill_validator),
             ("quack_docs_architecture", {"format": "mermaid"}, lambda t: "graph" in t.lower() or "flowchart" in t.lower()),
         ]
         for idx, (t_name, t_args, validator) in enumerate(tool_calls, start=10):

@@ -652,6 +652,8 @@ def fetch_wikimedia_photo_candidates(
         pages = (data.get("query") or {}).get("pages") or {}
         for page in pages.values():
             title = str(page.get("title") or "")
+            if _PRONUNCIATION_TITLE_RE.match(title.strip()):
+                continue
             infos = page.get("imageinfo") or []
             if not infos:
                 continue
@@ -930,13 +932,28 @@ def smart_crop_16_10(img: Image.Image, target_w: int = 1280, target_h: int = 800
 # ---------------------------------------------------------------------------
 
 
+_PRONUNCIATION_TITLE_RE = re.compile(
+    r"^(?:File:)?(?:[A-Za-z]{2}(?:-[A-Za-z]{2,4})?-|LL-Q\d+\b)",
+    re.IGNORECASE,
+)
+
+
 def fetch_openverse_audio_candidates(
     pack: dict[str, Any], cache_dir: Path | None
 ) -> list[MediaCandidate]:
     out: list[MediaCandidate] = []
     seen: set[str] = set()
     category = pack.get("category", "")
-    for q_idx, query in enumerate(pack.get("audio_queries") or []):
+    queries = list(pack.get("audio_queries") or [])
+    title_en = str((pack.get("titles") or {}).get("en") or "").strip()
+    if title_en and title_en.lower() not in {q.lower() for q in queries}:
+        queries.append(title_en)
+    if pack.get("canonical_id") == "spaceship" and "ufo" not in {q.lower() for q in queries}:
+        queries.append("ufo")
+    sci_name = str(pack.get("scientific_name") or "").strip()
+    if sci_name and sci_name not in queries:
+        queries.append(sci_name)
+    for q_idx, query in enumerate(queries):
         params = urllib.parse.urlencode(
             {
                 "q": query,
@@ -979,6 +996,8 @@ def fetch_openverse_audio_candidates(
             if not is_open_license(lic):
                 continue
             title = str(item.get("title") or "")
+            if _PRONUNCIATION_TITLE_RE.match(title.strip()):
+                continue
             genres = " ".join(str(g) for g in (item.get("genres") or []))
             tags = " ".join(str(t.get("name", "")) for t in (item.get("tags") or []) if isinstance(t, dict))
             combined = f"{title} {genres} {tags}"
@@ -991,8 +1010,9 @@ def fetch_openverse_audio_candidates(
             source_name = str(item.get("source") or "openverse")
             author = str(item.get("creator") or f"{source_name} contributor")[:120]
             page_url = str(item.get("foreign_landing_url") or url)
-            # Prefer concise SFX clips (1.5-15s).
+            # Prefer concise Freesound SFX clips (1.5-15s) over Wikimedia spoken-word tracks.
             dur_bonus = 0.6 if (1.5 <= dur_s <= 15.0) else (0.2 if dur_s <= 45.0 else -0.3)
+            src_bonus = 1.2 if source_name == "freesound" else 0.0
             out.append(
                 MediaCandidate(
                     url=url,
@@ -1002,7 +1022,7 @@ def fetch_openverse_audio_candidates(
                     author=author,
                     license=normalize_license(lic),
                     duration_s=dur_s,
-                    score=2.0 + dur_bonus - q_idx * 0.2,
+                    score=2.0 + dur_bonus + src_bonus - q_idx * 0.15,
                 )
             )
     return out
@@ -1013,7 +1033,11 @@ def fetch_wikimedia_audio_candidates(
 ) -> list[MediaCandidate]:
     out: list[MediaCandidate] = []
     seen: set[str] = set()
-    for q_idx, query in enumerate(pack.get("audio_queries") or []):
+    queries = list(pack.get("audio_queries") or [])
+    sci_name = str(pack.get("scientific_name") or "").strip()
+    if sci_name and sci_name not in queries:
+        queries.append(sci_name)
+    for q_idx, query in enumerate(queries):
         params = urllib.parse.urlencode(
             {
                 "action": "query",
@@ -1035,6 +1059,8 @@ def fetch_wikimedia_audio_candidates(
         pages = (data.get("query") or {}).get("pages") or {}
         for page in pages.values():
             title = str(page.get("title") or "")
+            if _PRONUNCIATION_TITLE_RE.match(title.strip()):
+                continue
             infos = page.get("imageinfo") or []
             if not infos:
                 continue
@@ -1447,6 +1473,19 @@ def toml_str_list(items: list[str]) -> str:
     return "[" + ", ".join(f'"{toml_escape(x)}"' for x in items) + "]"
 
 
+def _load_local_audio_judge(catalog_path: Path):
+    import importlib.util
+
+    judge_path = Path(__file__).resolve().parents[1] / "quack-audio-judge.py"
+    spec = importlib.util.spec_from_file_location("quack_audio_judge", judge_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load quack-audio-judge.py from {judge_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["quack_audio_judge"] = mod
+    spec.loader.exec_module(mod)
+    return mod.LocalPackAudioJudge(catalog_path=catalog_path)
+
+
 def _load_audit_module():
     import importlib.util
 
@@ -1623,6 +1662,7 @@ def _audio_candidate_matches_subject(cand: MediaCandidate, pack: dict[str, Any])
 
 
 DEFAULT_FAL_SFX_ENDPOINT = "https://fal.run/fal-ai/elevenlabs/sound-effects/v3"
+_FAL_QUOTA_EXHAUSTED = False
 
 
 def _url_origin(url: str) -> tuple[str, str, int]:
@@ -1669,23 +1709,33 @@ def _generate_fal_sfx_audio(
     fal_key: str,
     cache_dir: Path | None = None,
 ) -> bytes:
-    """Synthesize a clean isolated sound effect via fal-ai/elevenlabs/sound-effects/v3."""
+    """Synthesize a clean isolated sound effect via fal-ai/elevenlabs/sound-effects/v3.
+
+    Uses concise positive descriptions matching ElevenLabs SFX v3 guidance
+    (over-stuffed prompts or negated 'NO music/drums' tokens cause diffusion drift).
+    """
     norm_cat = normalize_pack_category(category)
     cue = query_hint.strip() if query_hint.strip() else subject_en
+    variations = (
+        "clear close-up",
+        "natural outdoor",
+        "loud distinct",
+        "short crisp",
+    )
+    var = variations[slot_idx % len(variations)]
     if norm_cat == "instruments":
-        prompt = (
-            f"Clean isolated acoustic recording of {cue} ({subject_en}), "
-            f"natural realistic timbre, variation {slot_idx + 1}, zero human speech or narration."
-        )
+        prompt = f"Solo {subject_en} playing {cue}, {var} acoustic recording"
+    elif norm_cat == "animals":
+        prompt = f"Real wild {subject_en} {cue} animal call, {var} wildlife recording"
+    elif norm_cat == "vehicles":
+        prompt = f"{subject_en} {cue} sound effect, {var}"
+    elif norm_cat == "fantasy":
+        prompt = f"Fantasy {subject_en} {cue} sound effect, {var}"
     else:
-        prompt = (
-            f"Clean authentic isolated real-world sound effect of {cue} ({subject_en}), "
-            f"variation {slot_idx + 1}. Strictly NO music, NO drums, NO percussion, "
-            f"NO rhythm loop, NO singing, NO human narration."
-        )
+        prompt = f"{subject_en} {cue} sound effect, {var}"
     cache_path = None
     if cache_dir is not None:
-        h = hashlib.sha256(f"fal-sfx-v3:{prompt}".encode("utf-8")).hexdigest()
+        h = hashlib.sha256(f"fal-sfx-v5:{prompt}".encode("utf-8")).hexdigest()
         cache_path = cache_dir / "fal-sfx" / h[:2] / f"{h}.bin"
         if cache_path.is_file():
             return cache_path.read_bytes()
@@ -1694,10 +1744,13 @@ def _generate_fal_sfx_audio(
         {
             "text": prompt,
             "duration_seconds": 3.5,
-            "prompt_influence": 0.45,
+            "prompt_influence": 0.40,
             "output_format": "pcm_24000",
         }
     ).encode("utf-8")
+    global _FAL_QUOTA_EXHAUSTED
+    if _FAL_QUOTA_EXHAUSTED:
+        raise RuntimeError("fal-ai SFX balance exhausted (circuit breaker open)")
     last_err: Exception | None = None
     for attempt in range(3):
         req = urllib.request.Request(
@@ -1736,6 +1789,15 @@ def _generate_fal_sfx_audio(
                 tmp.replace(cache_path)
             return raw
         except urllib.error.HTTPError as e:
+            if e.code in (402, 403):
+                if not _FAL_QUOTA_EXHAUSTED:
+                    _FAL_QUOTA_EXHAUSTED = True
+                    print(
+                        f"WARNING: fal-ai SFX disabled (HTTP {e.code} balance/auth error); continuing with open audio only.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                raise RuntimeError(f"fal-ai SFX HTTP {e.code}") from e
             last_err = RuntimeError(f"fal-ai SFX HTTP {e.code}")
             if e.code in (429, 500, 502, 503, 504) and attempt < 2:
                 time.sleep(2.0 * (attempt + 1))
@@ -1871,6 +1933,8 @@ def build_single_pack(
     repair_entry: dict[str, Any] | None = None,
     source_packs_dir: Path | None = None,
     gen_fallback: bool = False,
+    audio_only_repair: bool = False,
+    local_audio_judge: Any = None,
 ) -> dict[str, Any]:
     cid = pack["canonical_id"]
     pack_dir = out_root / cid
@@ -1903,7 +1967,7 @@ def build_single_pack(
                     takes_ok = False
                     break
                 # Decode actual audio file on disk to verify manifest DSP fields aren't stale/forged.
-                dsp_check = _load_audit_module().analyze_audio_dsp(tp)
+                dsp_check = _load_audit_module().analyze_audio_dsp(tp, pack_id=cid)
                 if not dsp_check.get("dsp_ok"):
                     takes_ok = False
                     break
@@ -1942,6 +2006,19 @@ def build_single_pack(
     blocked_photo_dhashes: list[int] = []
     seen_photo_urls: set[str] = set()
     seen_audio_urls: set[str] = set()
+    # Cross-pack dedup: seed seen_audio_urls from already-built sibling packs so no URL is reused across subjects.
+    for sibling_root in {p for p in (out_root, source_packs_dir) if p is not None and p.is_dir()}:
+        for sib_manifest in sibling_root.glob("*/pack.toml"):
+            if sib_manifest.parent.name == cid:
+                continue
+            try:
+                sib_doc = tomllib.loads(sib_manifest.read_text(encoding="utf-8"))
+                for stk in sib_doc.get("takes") or []:
+                    surl = str(stk.get("source_url") or "").strip()
+                    if surl and not surl.startswith("generated:"):
+                        seen_audio_urls.add(surl)
+            except Exception:
+                continue
 
     # 0. Repair mode: carry forward already-passing photos & takes (stamping focal/portrait QA),
     #    and record rejected/warned URLs + dHashes so replacements never re-select them.
@@ -1968,7 +2045,7 @@ def build_single_pack(
                 except ValueError:
                     with Image.open(src_file) as im:
                         dh_val = compute_dhash(im.convert("RGB"))
-                if ap.get("verdict") == "pass":
+                if audio_only_repair or ap.get("verdict") == "pass":
                     tmp_name = f"photos/kept_{len(kept_photos) + 1}.webp"
                     shutil.copy2(src_file, stage_dir / tmp_name)
                     accepted_dhashes.append(dh_val)
@@ -1985,11 +2062,11 @@ def build_single_pack(
                             "author": str(ph.get("author", "")),
                             "license": str(ph.get("license", "")),
                             "title": str(ph.get("title", "")),
-                            "focal_x": round(float(ap.get("focal_x", 0.5)), 3),
-                            "focal_y": round(float(ap.get("focal_y", 0.5)), 3),
-                            "portrait_mode": str(ap.get("portrait_mode", "cover")),
+                            "focal_x": round(float(ap.get("focal_x", ph.get("focal_x", 0.5))), 3),
+                            "focal_y": round(float(ap.get("focal_y", ph.get("focal_y", 0.5))), 3),
+                            "portrait_mode": str(ap.get("portrait_mode", ph.get("portrait_mode", "cover"))),
                             "variant_label": str(ap.get("variant_label", ph.get("variant_label", ""))).strip(),
-                            "caption": str(ap.get("caption", "")),
+                            "caption": str(ap.get("caption", ph.get("caption", ""))),
                             "qa_score": int(ap.get("subject_match") or 4)
                             + int(ap.get("cleanliness") or 4)
                             + int(ap.get("aesthetic_quality") or 4),
@@ -2041,7 +2118,8 @@ def build_single_pack(
                     )
 
     audit_mod = _load_audit_module() if (ai_qa and qa_api_key) else None
-    need_photos = max(0, target_photos - len(kept_photos))
+    audio_qa_mod = local_audio_judge if local_audio_judge is not None else audit_mod
+    need_photos = 0 if (audio_only_repair and kept_photos) else max(0, target_photos - len(kept_photos))
     need_takes = max(0, target_takes - len(kept_takes))
 
     # 1. Gather photo candidates according to preferred source order (respecting source priority!).
@@ -2290,7 +2368,7 @@ def build_single_pack(
         audio_candidates.sort(key=lambda c: c.score, reverse=True)
 
         accepted_envs: list[list[float]] = []
-        pool_limit = max(need_takes * 3, 10) if audit_mod is not None else need_takes
+        pool_limit = max(need_takes * 3, 10) if audio_qa_mod is not None else need_takes
 
         with tempfile.TemporaryDirectory(prefix=f"quack-audio-{cid}-") as td:
             tmp_path = Path(td)
@@ -2303,7 +2381,7 @@ def build_single_pack(
                 if cand.source_page:
                     seen_audio_urls.add(cand.source_page)
                 try:
-                    raw = http_get_bytes(cand.url, cache_dir=cache_dir, timeout=25, max_bytes=20 * 1024 * 1024)
+                    raw = http_get_bytes(cand.url, cache_dir=cache_dir, timeout=10, max_bytes=20 * 1024 * 1024)
                     cidx = len(new_take_pool) + 1
                     out_base = stage_dir / "takes" / f"cand_{cidx}"
                     ok, stats, _reason = master_audio_take(raw, out_base, audio_format, tmp_path)
@@ -2324,6 +2402,13 @@ def build_single_pack(
                                 p.unlink()
                         continue
                     primary_path: Path = stats["primary_path"]
+                    if audio_qa_mod is not None:
+                        cand_dsp = audio_qa_mod.analyze_audio_dsp(primary_path, pack_id=cid)
+                        if not cand_dsp.get("dsp_ok", True):
+                            for p in stats.get("all_paths", []):
+                                if p.exists():
+                                    p.unlink()
+                            continue
                     file_bytes = primary_path.read_bytes()
                     accepted_envs.append(env)
                     new_take_pool.append(
@@ -2353,15 +2438,16 @@ def build_single_pack(
                 except Exception:
                     continue
 
-        if audit_mod is not None and new_take_pool:
+        if audio_qa_mod is not None and new_take_pool:
             cand_paths = [stage_dir / t["tmp_file"] for t in new_take_pool]
-            ares = audit_mod.judge_pack_audio(
+            ares = audio_qa_mod.judge_pack_audio(
                 subject_en=pack["titles"]["en"],
                 category=pack.get("category", "general"),
                 audio_paths=cand_paths,
                 api_key=qa_api_key,
                 model=qa_model,
                 cache_dir=cache_dir,
+                pack_id=cid,
             )
             best_idx = _parse_strict_qa_index(ares.get("best_take_index")) or 0
             a_by_idx = _index_qa_verdicts(ares.get("takes", []))
@@ -2389,7 +2475,7 @@ def build_single_pack(
         # Require semantic QA (`audit_mod`) so unreviewed synthetic takes are never admitted.
         still_need_takes = max(0, need_takes - len(new_take_pool))
         fal_key = os.environ.get("FAL_KEY", "").strip()
-        if gen_fallback and fal_key and audit_mod is not None and still_need_takes > 0:
+        if gen_fallback and fal_key and audio_qa_mod is not None and still_need_takes > 0:
             fal_pool: list[dict[str, Any]] = []
             seen_take_shas: set[str] = set()
             for t in kept_takes + new_take_pool:
@@ -2401,7 +2487,7 @@ def build_single_pack(
                 if sha:
                     seen_take_shas.add(sha)
             audio_hints = list(pack.get("audio_queries") or [])
-            fal_attempts = min(still_need_takes + 1, target_takes + 1)
+            fal_attempts = min(still_need_takes + 2, target_takes + 2)
             with tempfile.TemporaryDirectory(prefix=f"quack-falsfx-{cid}-") as ftd:
                 ftmp = Path(ftd)
                 for fi in range(fal_attempts):
@@ -2425,6 +2511,13 @@ def build_single_pack(
                                     p.unlink()
                             continue
                         primary_path: Path = stats["primary_path"]
+                        if audio_qa_mod is not None:
+                            fal_dsp = audio_qa_mod.analyze_audio_dsp(primary_path, pack_id=cid)
+                            if not fal_dsp.get("dsp_ok", True):
+                                for p in stats.get("all_paths", []):
+                                    if p.exists():
+                                        p.unlink()
+                                continue
                         file_bytes = primary_path.read_bytes()
                         file_sha = hashlib.sha256(file_bytes).hexdigest()
                         env = stats.get("envelope", [])
@@ -2467,14 +2560,15 @@ def build_single_pack(
                         )
                     except Exception:
                         continue
-            if audit_mod is not None and fal_pool:
-                fres = audit_mod.judge_pack_audio(
+            if audio_qa_mod is not None and fal_pool:
+                fres = audio_qa_mod.judge_pack_audio(
                     subject_en=pack["titles"]["en"],
                     category=pack.get("category", "general"),
                     audio_paths=[stage_dir / t["tmp_file"] for t in fal_pool],
                     api_key=qa_api_key,
                     model=qa_model,
                     cache_dir=cache_dir,
+                    pack_id=cid,
                 )
                 f_by_idx = _index_qa_verdicts(fres.get("takes", []))
                 f_passed: list[dict[str, Any]] = []
@@ -2483,7 +2577,8 @@ def build_single_pack(
                     if not a or a.get("verdict") != "pass":
                         continue
                     is_distinct = bool(a.get("distinct", True))
-                    if not is_distinct and (kept_takes or new_take_pool or f_passed):
+                    have_so_far = len(kept_takes) + len(new_take_pool) + len(f_passed)
+                    if not is_distinct and have_so_far >= min_takes:
                         continue
                     item["variation_note"] = str(a.get("variation_note", ""))
                     item["qa_distinct"] = is_distinct
@@ -2855,6 +2950,16 @@ def main() -> int:
         help="Source packs directory when using --repair-from-audit (defaults to --out)",
     )
     parser.add_argument(
+        "--local-audio-qa",
+        action="store_true",
+        help="Use calibrated local 0 dB acoustic judge (tools/quack-audio-judge.py: DSP+AST+CLAP+Aesthetics) instead of Gemini for audio candidate QA",
+    )
+    parser.add_argument(
+        "--audio-only-repair",
+        action="store_true",
+        help="With --repair-from-audit, preserve all existing photos/thumb untouched and only repair audio takes",
+    )
+    parser.add_argument(
         "--gen-fallback",
         action="store_true",
         help="Generate photorealistic dual-orientation fallback photos via gemini-nano-banana-2.1 (or QUACK_GEMINI_IMAGE_MODEL) when stock photos fail --ai-qa",
@@ -2903,6 +3008,7 @@ def main() -> int:
     if args.ai_qa and not qa_api_key:
         print("ERROR: --ai-qa requires GEMINI_API_KEY in environment", file=sys.stderr)
         return 2
+    local_audio_judge = _load_local_audio_judge(args.catalog) if args.local_audio_qa else None
 
     selected = []
     if args.ids:
@@ -2918,9 +3024,9 @@ def main() -> int:
         for cid_rep, rep in sorted(repair_by_id.items()):
             if cid_rep not in by_id:
                 continue
-            bad_p = any(p.get("verdict") != "pass" for p in rep.get("photos", []))
+            bad_p = False if args.audio_only_repair else any(p.get("verdict") != "pass" for p in rep.get("photos", []))
             bad_t = any(t.get("verdict") != "pass" for t in rep.get("takes", []))
-            short_p = len(rep.get("photos", [])) < target_photos
+            short_p = False if args.audio_only_repair else (len(rep.get("photos", [])) < target_photos)
             short_t = len(rep.get("takes", [])) < target_takes
             if bad_p or bad_t or short_p or short_t or args.force:
                 selected.append(by_id[cid_rep])
@@ -2968,6 +3074,8 @@ def main() -> int:
                     repair_by_id.get(p["canonical_id"]),
                     args.source_packs,
                     args.gen_fallback,
+                    args.audio_only_repair,
+                    local_audio_judge,
                 ): p["canonical_id"]
                 for p in selected
             }

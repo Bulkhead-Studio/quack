@@ -198,6 +198,9 @@ fn config(a: &Args) -> Result<AudioConfig, String> {
             keep: 20,
             pre_roll_ms: 0,
             wake_context_ms: 0,
+            false_wake_only: false,
+            max_total_bytes: 0,
+            ..RecorderConfig::default()
         }),
     })
 }

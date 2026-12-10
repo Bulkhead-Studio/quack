@@ -121,7 +121,10 @@ pub enum ChannelPick {
     Beamform,
 }
 
-/// The debug utterance recorder: what the brain heard, for a speech-to-text bench.
+/// Default maximum total bytes retained on disk/tmpfs by the dev wake recorder (`4 MiB`).
+pub const DEFAULT_RECORDER_MAX_TOTAL_BYTES: u64 = 4 * 1024 * 1024;
+
+/// The dev-only debug utterance & wake-sample recorder (off by default, local-only, never uploaded).
 #[derive(Debug, Clone)]
 pub struct RecorderConfig {
     pub dir: PathBuf,
@@ -129,9 +132,34 @@ pub struct RecorderConfig {
     pub keep: usize,
     /// Audio from before [`Recorder::start`] included at the start of each file.
     pub pre_roll_ms: u32,
-    /// The last this many ms before [`Recorder::start`] also go to `<name>-wake.wav` next to
-    /// the recording (0 = none): what made the wake word fire, the false ones above all.
+    /// The last this many ms before [`Recorder::start`] / [`Recorder::begin_wake_capture`]
+    /// retained in RAM (`0` = none): captures what triggered the wake word.
     pub wake_context_ms: u32,
+    /// Dev wake capture: when `true` (default), confirmed conversations are dropped in RAM
+    /// without ever touching disk; only false/aborted wakes (`rejected_fp`, `dead_air`, `stopped`)
+    /// are written.
+    pub false_wake_only: bool,
+    /// Hard cap on post-wake audio buffered per wake clip in milliseconds (default `2500` ms).
+    pub max_post_wake_ms: u32,
+    /// Hard total byte ceiling across all files in `dir` (default `4 MiB`; `0` = unlimited).
+    pub max_total_bytes: u64,
+    /// Optional Unix epoch seconds expiry TTL; once passed, capture auto-disables and clears RAM buffers.
+    pub enabled_until_unix: Option<u64>,
+}
+
+impl Default for RecorderConfig {
+    fn default() -> Self {
+        Self {
+            dir: PathBuf::from("/run/quack/dev-wake"),
+            keep: 20,
+            pre_roll_ms: 0,
+            wake_context_ms: 3000,
+            false_wake_only: true,
+            max_post_wake_ms: 2500,
+            max_total_bytes: DEFAULT_RECORDER_MAX_TOTAL_BYTES,
+            enabled_until_unix: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
