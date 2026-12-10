@@ -780,6 +780,10 @@ impl ListeningAudioGate {
         !matches!(self, Self::PreSpeechBuffering { .. })
     }
 
+    fn is_post_speech_gated(&self) -> bool {
+        matches!(self, Self::PostSpeechGated { .. })
+    }
+
     fn mark_speech_seen(&mut self) -> Vec<CaptureFrame> {
         match self {
             Self::PreSpeechBuffering { preroll, .. } => {
@@ -2289,6 +2293,7 @@ impl Core {
             ev.wake_phrase_id = Some(crate::wake_thread::redacted_wake_id(pid).to_string());
             ev.feedback = Some(fb);
             ev.eval_duty_pct = Some(snap.eval_duty_pct);
+            ev.eval_total_cpu_pct = Some(snap.eval_total_cpu_pct);
             ev.adapt_pos = Some(snap.adapt_pos);
             ev.adapt_fp = Some(snap.adapt_fp);
             ev.adapt_max_neg_margin = snap.adapt_max_neg_margin;
@@ -3061,6 +3066,7 @@ impl Core {
             ev.score = Some(d.score);
             ev.threshold = Some(d.threshold);
             ev.eval_duty_pct = Some(snap.eval_duty_pct);
+            ev.eval_total_cpu_pct = Some(snap.eval_total_cpu_pct);
             ev.adapt_pos = Some(snap.adapt_pos);
             ev.adapt_fp = Some(snap.adapt_fp);
             ev.adapt_max_neg_margin = snap.adapt_max_neg_margin;
@@ -3391,7 +3397,14 @@ impl Core {
                         (f.level.rms_dbfs - self.vad.noise_floor_dbfs()).max(0.0),
                     );
                 }
+                let was_post_speech_gated = self.listening_gate.is_post_speech_gated();
                 let gate_out = self.listening_gate.process(&f, update);
+                if !was_post_speech_gated
+                    && self.listening_gate.is_post_speech_gated()
+                    && let Some(handle) = self.quack_voice.as_ref()
+                {
+                    handle.mark_local_vad_eos();
+                }
                 match gate_out {
                     ListeningGateOutput::Raw => {
                         if let Some(handle) = self.quack_voice.as_ref() {
@@ -4644,6 +4657,7 @@ impl Core {
                 ev.wake_engine = Some("whisper_wake".to_string());
                 ev.evals_per_min = evals_per_min;
                 ev.eval_duty_pct = Some(snap.eval_duty_pct);
+                ev.eval_total_cpu_pct = Some(snap.eval_total_cpu_pct);
                 ev.adapt_pos = Some(snap.adapt_pos);
                 ev.adapt_fp = Some(snap.adapt_fp);
                 ev.adapt_max_neg_margin = snap.adapt_max_neg_margin;
