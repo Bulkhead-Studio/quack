@@ -1347,6 +1347,7 @@ impl LiveVoiceTurnHandle {
     }
 
     pub fn clear_local_vad_eos(&self) {
+        let _fence = self.outbound_fence.lock().unwrap();
         self.local_vad_eos_ms_since_session.store(0, Ordering::Release);
     }
 
@@ -1557,6 +1558,7 @@ impl LiveVoiceTurnHandle {
             .store(BARGE_IN_PREROLL_PACE_BUDGET_BYTES, Ordering::Release);
         {
             let _fence = self.outbound_fence.lock().unwrap();
+            self.local_vad_eos_ms_since_session.store(0, Ordering::Release);
             self.local_barge_in.store(true, Ordering::Release);
         }
         self.barge_in_wake.notify_one();
@@ -1853,7 +1855,12 @@ impl QuackApplianceController {
                     }
                 };
             let server_input_ended = Arc::new(AtomicBool::new(false));
+            let note_server_input_ended = || {
+                let _fence = outbound_fence_bg.lock().unwrap();
+                server_input_ended.store(true, Ordering::Release);
+            };
             let reset_local_vad_eos_for_next_turn = || -> u64 {
+                let _fence = outbound_fence_bg.lock().unwrap();
                 server_input_ended.store(false, Ordering::Release);
                 local_vad_eos_ms_bg.store(0, Ordering::Release);
                 local_vad_eos_explicit_bg.store(false, Ordering::Release);
@@ -2086,6 +2093,8 @@ impl QuackApplianceController {
             let uplink_user_pcm_admitted = Arc::clone(&user_pcm_admitted_bg);
             let uplink_local_eos = Arc::clone(&local_vad_eos_ms_bg);
             let uplink_server_ended = Arc::clone(&server_input_ended);
+            let uplink_outbound_fence = Arc::clone(&outbound_fence_bg);
+            let uplink_capture = Arc::clone(&capture_bg);
             let (uplink_err_tx, uplink_err_rx) = tokio::sync::oneshot::channel::<String>();
             let mut uplink_err_rx_opt = Some(uplink_err_rx);
             let uplink_task = tokio::spawn(async move {
@@ -2120,14 +2129,29 @@ impl QuackApplianceController {
                             {
                                 continue;
                             }
-                            let result = uplink_session.commit_audio().await;
-                            if result.is_ok() {
+                            let authorize = |enqueue: &mut (dyn FnMut() -> Result<(), String> + '_)| {
+                                // Recheck after the socket is writable. The fence makes speech
+                                // resumption, server EOS, and cancellation atomic with enqueue.
+                                let _fence = uplink_outbound_fence.lock().unwrap();
+                                let _capture = uplink_capture.lock().unwrap();
+                                if uplink_cancel.load(Ordering::Acquire)
+                                    || uplink_memory_blocked.load(Ordering::Acquire)
+                                    || uplink_local_eos.load(Ordering::Acquire) != marker
+                                    || uplink_server_ended.load(Ordering::Acquire)
+                                {
+                                    return Ok(false);
+                                }
+                                enqueue()?;
+                                Ok(true)
+                            };
+                            let result = uplink_session.commit_audio_guarded(&authorize).await;
+                            if matches!(result, Ok(true)) {
                                 log::info!(
                                     event = "quack_live_local_eos_fallback";
                                     "Sent the local voice endpoint after confirmed speech"
                                 );
                             }
-                            (result, false)
+                            (result.map(|_| ()), false)
                         }
                         VoiceUplink::Pcm(mut chunk) => {
                             let pace_rem = uplink_barge_in_pace.load(Ordering::Acquire);
@@ -3621,14 +3645,14 @@ impl QuackApplianceController {
                                 && audio_drain_rx.is_none()
                                 && !turn_complete_pending
                             {
-                                server_input_ended.store(true, Ordering::Release);
+                                note_server_input_ended();
                                 stamp_local_vad_eos(&mut timer, turn_origin_ms_since_session);
                                 timer.mark_server_vad_eos();
                             }
                         }
                         Ok(Some(VoiceEvent::InputTranscriptComplete(transcript))) => {
                             if audio_drain_rx.is_none() && !turn_complete_pending {
-                                server_input_ended.store(true, Ordering::Release);
+                                note_server_input_ended();
                             }
                             local_barge_in_suppress_output = false;
                             if memory_socket_used && finalized_input {
@@ -3847,7 +3871,7 @@ impl QuackApplianceController {
                                 timer.mark_end_of_speech();
                             } else if !thinking_notified && !speaking_notified {
                                 thinking_notified = true;
-                                server_input_ended.store(true, Ordering::Release);
+                                note_server_input_ended();
                                 stamp_local_vad_eos(&mut timer, turn_origin_ms_since_session);
                                 timer.mark_end_of_speech();
                                 let _ = core_tx.send(CoreEvent::QuackVoiceThinking);
@@ -4335,7 +4359,7 @@ impl QuackApplianceController {
                                 } else if !thinking_notified && !speaking_notified {
                                     sound_job = None;
                                     thinking_notified = true;
-                                    server_input_ended.store(true, Ordering::Release);
+                                    note_server_input_ended();
                                     stamp_local_vad_eos(&mut timer, turn_origin_ms_since_session);
                                     timer.mark_end_of_speech();
                                     let _ = core_tx.send(CoreEvent::QuackVoiceThinking);

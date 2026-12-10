@@ -814,27 +814,34 @@ impl ListeningAudioGate {
         )
     }
 
-    fn mark_speech_seen(&mut self) -> Vec<CaptureFrame> {
+    fn mark_speech_seen(&mut self, locally_confirmed: bool) -> Vec<CaptureFrame> {
         match self {
             Self::PreSpeechBuffering { preroll, .. } => {
                 let flushed = preroll.drain(..).collect();
                 *self = Self::SpeechConfirmed {
                     trailing_nonspeech: 0,
-                    locally_confirmed: false,
+                    locally_confirmed,
                 };
                 flushed
             }
             Self::UnconfirmedTransient { .. } => {
                 *self = Self::SpeechConfirmed {
                     trailing_nonspeech: 0,
-                    locally_confirmed: false,
+                    locally_confirmed,
                 };
+                Vec::new()
+            }
+            Self::SpeechConfirmed {
+                locally_confirmed: confirmed,
+                ..
+            } => {
+                *confirmed |= locally_confirmed;
                 Vec::new()
             }
             // Once speech has ended and `PostSpeechGated` is streaming low comfort noise, a late
             // server-side `InputTranscript` chunk belongs to the completed utterance — never yank
             // the gate back open and flush raw kitchen noise into Gemini's end-of-speech window.
-            Self::SpeechConfirmed { .. } | Self::PostSpeechGated { .. } => Vec::new(),
+            Self::PostSpeechGated { .. } => Vec::new(),
         }
     }
 
@@ -1935,9 +1942,9 @@ impl Core {
                         self.duplex.is_followup() && !self.duplex.is_followup_speech_confirmed();
                     self.duplex.on_user_activity(Instant::now());
                     if was_unconfirmed && self.duplex.is_followup_speech_confirmed() {
-                        self.flush_followup_preroll();
+                        self.flush_followup_preroll(false);
                     } else if self.phase == Phase::Listening {
-                        let pre_frames = self.listening_gate.mark_speech_seen();
+                        let pre_frames = self.listening_gate.mark_speech_seen(false);
                         if !pre_frames.is_empty()
                             && let Some(handle) = self.quack_voice.as_ref()
                         {
@@ -2032,7 +2039,7 @@ impl Core {
                     self.set_mic_stream();
                     self.wave.clear();
                     self.set_phase(Phase::Listening);
-                    let _ = self.listening_gate.mark_speech_seen();
+                    let _ = self.listening_gate.mark_speech_seen(false);
                 }
             }
             CoreEvent::QuackSoundStarted(source_id) => {
@@ -2488,7 +2495,7 @@ impl Core {
                 self.reset_vad_for_listening();
                 self.listening_gate.reset();
                 if replayed > 0 {
-                    let _ = self.listening_gate.mark_speech_seen();
+                    let _ = self.listening_gate.mark_speech_seen(false);
                 }
                 self.followup_preroll.clear();
                 self.set_mic_stream();
@@ -2674,7 +2681,7 @@ impl Core {
         }
     }
 
-    fn flush_followup_preroll(&mut self) {
+    fn flush_followup_preroll(&mut self, locally_confirmed: bool) {
         let frames: Vec<CaptureFrame> = self.followup_preroll.drain(..).collect();
         if let Some(handle) = self.quack_voice.as_ref() {
             for pre in &frames {
@@ -2683,7 +2690,7 @@ impl Core {
             for pre in &frames {
                 self.record_wedged_retry_frame(pre);
             }
-            let _ = self.listening_gate.mark_speech_seen();
+            let _ = self.listening_gate.mark_speech_seen(locally_confirmed);
         }
     }
 
@@ -2991,7 +2998,7 @@ impl Core {
         self.set_mic_stream();
         self.wave.clear();
         self.set_phase(Phase::Listening);
-        let _ = self.listening_gate.mark_speech_seen();
+        let _ = self.listening_gate.mark_speech_seen(true);
     }
 
     fn on_wake(&mut self, d: wakeword::Detection) {
@@ -3402,11 +3409,12 @@ impl Core {
                         self.speaking_barge_in_preroll.clear();
                     }
                     self.vad.reset();
+                    self.listening_gate.reset();
                     self.followup_preroll.clear();
                     self.wave.clear();
                     self.set_mic_stream();
                     self.set_phase(Phase::Listening);
-                    let _ = self.listening_gate.mark_speech_seen();
+                    let _ = self.listening_gate.mark_speech_seen(true);
                     return;
                 }
             }
@@ -3437,7 +3445,7 @@ impl Core {
                         update.sustained_speech_ms,
                         flushed
                     );
-                    self.flush_followup_preroll();
+                    self.flush_followup_preroll(true);
                 }
             }
         } else if self.phase == Phase::Listening {
@@ -8408,7 +8416,7 @@ mod tests {
         // 4. mark_speech_seen() immediately transitions PreSpeechBuffering past 60 ms warmup,
         //    but never re-opens PostSpeechGated on late server InputTranscript arrivals.
         gate.reset();
-        let pre = gate.mark_speech_seen();
+        let pre = gate.mark_speech_seen(false);
         assert!(pre.is_empty());
         assert!(gate.is_speech_seen());
         assert!(matches!(
@@ -8420,7 +8428,7 @@ mod tests {
         }
         assert!(matches!(gate, ListeningAudioGate::PostSpeechGated { .. }));
         assert!(
-            gate.mark_speech_seen().is_empty(),
+            gate.mark_speech_seen(false).is_empty(),
             "late InputTranscript must not flush raw noise out of PostSpeechGated"
         );
         assert!(
@@ -10251,7 +10259,7 @@ mod tests {
         // Inject fresh replacement transport for transparent recovery.
         let recovered_voice = Arc::new(crate::quack_qa::ScriptedVoice::default());
         quack.inject_qa_voice(recovered_voice);
-        let _ = core.listening_gate.mark_speech_seen();
+        let _ = core.listening_gate.mark_speech_seen(false);
         let sample_frame = CaptureFrame {
             level: audio::Level::of(&[1200i16; 320]),
             samples: vec![1200i16; 320].into(),
@@ -10789,10 +10797,21 @@ mod tests {
         };
 
         // A server transcript can open the gate, but unvoiced capture cannot force an endpoint.
-        let _ = gate.mark_speech_seen();
+        let _ = gate.mark_speech_seen(false);
         for _ in 0..=LOCAL_VAD_COMMIT_UNVOICED_FRAMES {
             let _ = gate.process(&quiet_frame, unvoiced);
             assert!(!gate.reached_local_commit_boundary());
+        }
+        gate.reset();
+
+        // Barge-in has already met the neural speech threshold before the handoff reset.
+        let _ = gate.mark_speech_seen(true);
+        for i in 1..=LOCAL_VAD_COMMIT_UNVOICED_FRAMES + 1 {
+            let _ = gate.process(&quiet_frame, unvoiced);
+            assert_eq!(
+                gate.reached_local_commit_boundary(),
+                i == LOCAL_VAD_COMMIT_UNVOICED_FRAMES
+            );
         }
         gate.reset();
 

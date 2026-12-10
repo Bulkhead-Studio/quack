@@ -628,6 +628,14 @@ pub struct VoiceSessionConfig {
     pub manual_vad: bool,
 }
 
+/// Synchronously authorizes a realtime frame at the point it enters the sink.
+pub type VoiceFrameAuthorizer<'guard> = dyn for<'a> Fn(
+        &'a mut (dyn FnMut() -> Result<(), String> + 'a),
+    ) -> Result<bool, String>
+    + Send
+    + Sync
+    + 'guard;
+
 /// Provider-agnostic bidirectional voice session trait.
 ///
 /// Implemented by `TungsteniteGeminiLiveSession` (pure-Rust primary) and optionally
@@ -648,6 +656,13 @@ pub trait VoiceSession: Send + Sync {
     }
     async fn send_pcm16_16k(&self, pcm_bytes: &[u8]) -> Result<(), String>;
     async fn commit_audio(&self) -> Result<(), String>;
+    /// Enqueue a conditional endpoint while the authorization guard holds the transport sink.
+    async fn commit_audio_guarded(
+        &self,
+        _authorize_and_enqueue: &VoiceFrameAuthorizer<'_>,
+    ) -> Result<bool, String> {
+        Ok(false)
+    }
     async fn send_text(&self, text: &str) -> Result<(), String>;
     /// Inject a silent mid-session context update (`turnComplete: false`) without triggering a spoken reply.
     async fn send_silent_context(&self, _text: &str) -> Result<(), String> {
@@ -1150,7 +1165,7 @@ impl TungsteniteGeminiLiveSession {
         })
     }
 
-    async fn send_audio_now(&self, pcm_bytes: &[u8]) -> Result<(), String> {
+    fn audio_payload(pcm_bytes: &[u8]) -> String {
         const PREFIX: &str =
             r#"{"realtimeInput":{"audio":{"mimeType":"audio/pcm;rate=16000","data":""#;
         const SUFFIX: &str = r#""}}}"#;
@@ -1159,7 +1174,19 @@ impl TungsteniteGeminiLiveSession {
         payload.push_str(PREFIX);
         base64::engine::general_purpose::STANDARD.encode_string(pcm_bytes, &mut payload);
         payload.push_str(SUFFIX);
-        self.send_text_frame(payload).await
+        payload
+    }
+
+    async fn send_audio_now(&self, pcm_bytes: &[u8]) -> Result<(), String> {
+        self.send_text_frame(Self::audio_payload(pcm_bytes)).await
+    }
+
+    fn audio_end_payload(&self) -> Value {
+        if self.manual_vad {
+            json!({ "realtimeInput": { "activityEnd": {} } })
+        } else {
+            json!({ "realtimeInput": { "audioStreamEnd": true } })
+        }
     }
 
     async fn send_text_frame(&self, text: String) -> Result<(), String> {
@@ -1167,6 +1194,40 @@ impl TungsteniteGeminiLiveSession {
         sink.send(Message::Text(text.into()))
             .await
             .map_err(|e| format!("tungstenite send: {e}"))
+    }
+
+    async fn send_text_frame_guarded(
+        &self,
+        payload: impl FnOnce() -> Option<String> + Send,
+        authorize_and_enqueue: &VoiceFrameAuthorizer<'_>,
+    ) -> Result<bool, String> {
+        let mut sink = self.sink.lock().await;
+        std::future::poll_fn(|cx| std::pin::Pin::new(&mut *sink).poll_ready(cx))
+            .await
+            .map_err(|e| format!("tungstenite ready: {e}"))?;
+        let mut payload = Some(payload);
+        let enqueued = {
+            let sink_ref = &mut *sink;
+            let mut enqueue = || {
+                let build = payload
+                    .take()
+                    .ok_or_else(|| "guarded voice payload already taken".to_string())?;
+                if let Some(text) = build() {
+                    std::pin::Pin::new(&mut *sink_ref)
+                        .start_send(Message::Text(text.into()))
+                        .map_err(|e| format!("tungstenite start_send: {e}"))?;
+                }
+                Ok(())
+            };
+            authorize_and_enqueue(&mut enqueue)?
+        };
+        if !enqueued {
+            return Ok(false);
+        }
+        std::future::poll_fn(|cx| std::pin::Pin::new(&mut *sink).poll_flush(cx))
+            .await
+            .map_err(|e| format!("tungstenite flush: {e}"))?;
+        Ok(true)
     }
 
     async fn send_json(&self, val: &Value) -> Result<(), String> {
@@ -1432,13 +1493,29 @@ impl VoiceSession for TungsteniteGeminiLiveSession {
         if let Some(b) = rest {
             self.send_audio_now(&b).await?;
         }
-        if self.manual_vad {
-            self.send_json(&json!({ "realtimeInput": { "activityEnd": {} } }))
-                .await
-        } else {
-            self.send_json(&json!({ "realtimeInput": { "audioStreamEnd": true } }))
-                .await
+        self.send_json(&self.audio_end_payload()).await
+    }
+
+    async fn commit_audio_guarded(
+        &self,
+        authorize_and_enqueue: &VoiceFrameAuthorizer<'_>,
+    ) -> Result<bool, String> {
+        let has_audio = self.uplink.lock().unwrap().buf.len() >= 2;
+        if has_audio
+            && !self
+                .send_text_frame_guarded(
+                    || self.uplink.lock().unwrap().flush().map(|pcm| Self::audio_payload(&pcm)),
+                    authorize_and_enqueue,
+                )
+                .await?
+        {
+            return Ok(false);
         }
+        self.send_text_frame_guarded(
+            || Some(self.audio_end_payload().to_string()),
+            authorize_and_enqueue,
+        )
+        .await
     }
 
     async fn send_text(&self, text: &str) -> Result<(), String> {
@@ -1490,30 +1567,8 @@ impl VoiceSession for TungsteniteGeminiLiveSession {
             }
         })
         .to_string();
-        let mut sink = self.sink.lock().await;
-        std::future::poll_fn(|cx| std::pin::Pin::new(&mut *sink).poll_ready(cx))
+        self.send_text_frame_guarded(|| Some(payload), authorize_and_enqueue)
             .await
-            .map_err(|e| format!("tungstenite ready: {e}"))?;
-        let mut payload_opt = Some(Message::Text(payload.into()));
-        let enqueued = {
-            let sink_ref = &mut *sink;
-            let mut enqueue = || {
-                let msg = payload_opt
-                    .take()
-                    .ok_or_else(|| "silent context payload already taken".to_string())?;
-                std::pin::Pin::new(&mut *sink_ref)
-                    .start_send(msg)
-                    .map_err(|e| format!("tungstenite start_send: {e}"))
-            };
-            authorize_and_enqueue(&mut enqueue)?
-        };
-        if !enqueued {
-            return Ok(false);
-        }
-        std::future::poll_fn(|cx| std::pin::Pin::new(&mut *sink).poll_flush(cx))
-            .await
-            .map_err(|e| format!("tungstenite flush: {e}"))?;
-        Ok(true)
     }
 
     async fn send_non_personal_screen_frame(
@@ -4385,6 +4440,60 @@ mod tests {
             .unwrap();
 
         s.close().await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn guarded_endpoint_is_rejected_after_the_sink_unblocks() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _setup = ws.next().await.unwrap().unwrap();
+            ws.send(Message::Text(r#"{"setupComplete":{}}"#.into())).await.unwrap();
+            let read = |message: Message| {
+                serde_json::from_str::<Value>(message.to_text().unwrap()).unwrap()
+            };
+            let sentinel = read(ws.next().await.unwrap().unwrap());
+            assert_eq!(sentinel.pointer("/clientContent/turns/0/parts/0/text"), Some(&json!("sentinel")));
+            let pending_audio = read(ws.next().await.unwrap().unwrap());
+            assert_eq!(pending_audio.pointer("/realtimeInput/audio/data"), Some(&json!("AQA=")));
+            let endpoint = read(ws.next().await.unwrap().unwrap());
+            assert_eq!(endpoint.pointer("/realtimeInput/audioStreamEnd"), Some(&json!(true)));
+        });
+        let session = TungsteniteGeminiLiveSession::connect_to_url_with_options(
+            &format!("ws://{addr}"),
+            "",
+            VoiceSessionConfig {
+                model: DEFAULT_GEMINI_LIVE_MODEL.to_string(),
+                system_instruction: "be brief".into(),
+                voice: DEFAULT_GEMINI_LIVE_VOICE.to_string(),
+                tools: vec![],
+                manual_vad: false,
+            },
+            VoiceConnectOptions::default(),
+        ).await.unwrap();
+
+        let allowed = AtomicBool::new(true);
+        let authorize = |enqueue: &mut (dyn FnMut() -> Result<(), String> + '_)| {
+            if !allowed.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+            enqueue()?;
+            Ok(true)
+        };
+        session.send_pcm16_16k(&[1, 0]).await.unwrap();
+        let sink_hold = session.sink.lock().await;
+        let mut pending = std::pin::pin!(session.commit_audio_guarded(&authorize));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        allowed.store(false, Ordering::Release);
+        drop(sink_hold);
+        assert!(!pending.await.unwrap(), "the invalidated endpoint must never reach the wire");
+
+        session.send_text("sentinel").await.unwrap();
+        allowed.store(true, Ordering::Release);
+        assert!(session.commit_audio_guarded(&authorize).await.unwrap());
         server.await.unwrap();
     }
 

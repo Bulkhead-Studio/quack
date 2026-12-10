@@ -56,7 +56,8 @@ use quack_agent::state::{HomeAdapter, MockHomeAdapter, SoundPackEntry};
 use quack_agent::tools::QuackRuntimeConfig;
 use quack_agent::voice::{
     ConnectedVoiceSession, DEFAULT_GEMINI_LIVE_MODEL, DEFAULT_GEMINI_LIVE_VOICE,
-    VoiceConnectOptions, VoiceEvent, VoiceSession, VoiceSessionConfig, VoiceVadConfig,
+    VoiceConnectOptions, VoiceEvent, VoiceFrameAuthorizer, VoiceSession, VoiceSessionConfig,
+    VoiceVadConfig,
     connect_voice_session, sanitize_output_transcript_delta, sanitize_transcript_text,
     voice_tool_definitions,
 };
@@ -1236,11 +1237,21 @@ impl SessionMonitor {
         if barge_in && !endpoint.after_interrupt {
             return None;
         }
-        endpoint
-            .activity_ended_at
-            .or(endpoint.input_finished_at)
-            .or(endpoint.first_response_at)
-            .map(|at| at.saturating_duration_since(speech_end_at).as_millis() as u64)
+        [
+            endpoint.activity_ended_at,
+            endpoint.input_finished_at,
+            endpoint.first_response_at,
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(|at| at.checked_duration_since(speech_end_at))
+        .map(|lag| lag.as_millis() as u64)
+    }
+
+    fn discard_markers_before_fixture_end(&self, speech_end: Instant) {
+        let mut endpoint = self.server_endpoint.lock().unwrap();
+        endpoint.input_finished_at = endpoint.input_finished_at.filter(|at| *at >= speech_end);
+        endpoint.first_response_at = endpoint.first_response_at.filter(|at| *at >= speech_end);
     }
 
     fn set_record_uplink_pcm(&self, enabled: bool) {
@@ -1640,9 +1651,18 @@ impl VoiceSession for ObservingLiveVoice {
     }
 
     async fn commit_audio(&self) -> Result<(), String> {
-        self.inner.commit_audio().await?;
-        self.monitor.record_timeline("input_stream_end", json!({}));
-        Ok(())
+        self.inner.commit_audio().await
+    }
+
+    async fn commit_audio_guarded(
+        &self,
+        authorize_and_enqueue: &VoiceFrameAuthorizer<'_>,
+    ) -> Result<bool, String> {
+        let sent = self.inner.commit_audio_guarded(authorize_and_enqueue).await?;
+        if sent {
+            self.monitor.record_timeline("input_stream_end", json!({}));
+        }
+        Ok(sent)
     }
 
     async fn send_text(&self, text: &str) -> Result<(), String> {
@@ -8404,6 +8424,26 @@ fn v2_endpoint_reference_uses_last_active_frame_before_fixture_padding() {
 }
 
 #[test]
+fn v2_server_endpoint_rejects_markers_from_earlier_speech_segments() {
+    let monitor = SessionMonitor::default();
+    let speech_end = Instant::now();
+    {
+        let mut endpoint = monitor.server_endpoint.lock().unwrap();
+        endpoint.activity_ended_at = Some(speech_end - Duration::from_millis(780));
+        endpoint.input_finished_at = Some(speech_end - Duration::from_millis(500));
+    }
+    assert_eq!(monitor.server_end_of_speech_ms(speech_end, false), None);
+    monitor.note_server_response(speech_end + Duration::from_millis(3_000));
+    assert_eq!(monitor.server_end_of_speech_ms(speech_end, false), Some(3_000));
+
+    monitor.reset_turn();
+    monitor.note_server_response(speech_end - Duration::from_millis(500));
+    monitor.discard_markers_before_fixture_end(speech_end);
+    monitor.note_server_response(speech_end + Duration::from_millis(3_000));
+    assert_eq!(monitor.server_end_of_speech_ms(speech_end, false), Some(3_000));
+}
+
+#[test]
 fn v2_server_endpoint_ignores_client_markers_and_interrupted_reply() {
     let monitor = SessionMonitor::default();
     let speech_end = Instant::now() - Duration::from_millis(200);
@@ -9155,7 +9195,9 @@ fn run_v2_session_job(
             }
             tick_20ms_realtime(&mut app, chunk, Some(&monitor), None, noise.as_mut());
             if last_speech_chunk == Some(index) {
-                fixture_speech_end_at = Some(Instant::now());
+                let at = Instant::now();
+                monitor.discard_markers_before_fixture_end(at);
+                fixture_speech_end_at = Some(at);
             }
             app.core.tick_timers();
             if turn.expect_barge_in {
