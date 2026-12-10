@@ -1259,10 +1259,11 @@ impl QuackApplianceController {
         let ev_dirty = self.ui_dirty.clone();
         native.set_event_callback(Arc::new(
             move |ev: quack_agent::music::LocalPlaybackEvent| {
-                ev_music.mark_local_playback_event_pending(&ev);
+                let eof_guard = ev_music.mark_local_playback_event_pending(&ev);
                 let music = Arc::clone(&ev_music);
                 let dirty = ev_dirty.clone();
                 ev_rt.spawn(async move {
+                    let _eof_guard = eof_guard;
                     if music.handle_local_playback_event(ev).await {
                         dirty.mark();
                     }

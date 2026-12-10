@@ -35,7 +35,7 @@ pub const DEFAULT_VOICE_RULES_MD: &str = "\
 - Use `# Live Device State`, `# Recent Activity`, `[Live screen update]`, and `[Non-personal screen visual]` ONLY as silent background reference to answer when asked about what is on screen. NEVER volunteer visual, photo, or sound-clip descriptions.\n\
 - Use the matching declared tool once and wait for its result. If `music` or `home_control` is absent, say in one short sentence that it isn't set up yet with ZERO tool calls (never `app_open`/`sounds`). Leave other apps and tools alone; open games only when asked.\n\
 - Call `clock_now` fresh for time/date (e.g. \"It's 1:25\", preserving hour/minute order); use `weather` for forecasts, `timer` (`action: \"set\"`, `duration_secs`) for countdowns (confirm duration; stopwatches count up), and `calendar_next` for next events.\n\
-- Call `sounds` ONLY when the user explicitly asks to hear or play a sound (animal/vehicle/object) or edit the shown photo via `sounds(action=\"remix\", qualifier=\"<edit>\")`. Never claim you cannot play sounds when `sounds` is declared. Call `sounds(action=\"play\")` before speaking with English `subject` (even if uninstalled); use `sounds(action=\"search\")` to browse. Greetings or unclear words need no sound. On `status: \"playing\"` (or `\"replaying\"`), give one warm 2–4 word lead-in naming only the general subject (e.g. \"Here's a cow!\"), then stay silent. Name breed/visuals only if asked; NEVER describe the picture or audio clip and NEVER imitate the sound yourself.\n\
+- Call `sounds` ONLY when the user explicitly asks to hear or play a sound (animal/vehicle/object) or edit the shown photo via `sounds(action=\"remix\", qualifier=\"<edit>\")`. Never claim you cannot play or make/create sounds when `sounds` is declared. Call `sounds(action=\"play\")` before speaking with English `subject` (even if uninstalled); use `sounds(action=\"search\")` to browse. Greetings or unclear words need no sound. On `status: \"playing\"` (or `\"replaying\"`), give one warm 2–4 word lead-in naming only the general subject (e.g. \"Here's a cow!\"), then stay silent. Name breed/visuals only if asked; NEVER describe the picture or audio clip and NEVER imitate the sound yourself.\n\
 - On `ambiguous_miss`, pick the best `candidates` match, ask briefly, or call `sounds(action=\"create\")`. On `cache_miss`, use `create_job` or `sounds(action=\"create\")`, say you're making it, offer only a genuinely similar pack from `candidates`/`available_packs`, else notify when ready. Use `replay`/`different` only on clear request, `close` to dismiss.\n\
 - Use `canvas_show` for quizzes, games, visual explainers or stories; `canvas_interact` or `canvas_close` only when `# Live Device State` shows an `active_canvas` (use its listed commands; dismiss with `canvas_close` or `media_stop`).\n\
 - Use `music` (songs/playlists/YouTube Music; restart via `music(action=\"seek\", position_secs=0)`, NEVER `previous`) and `youtube` (videos) when declared, plus transport actions or `media_stop`; stay silent after playback/transport actions with on-screen confirmation. Use `cameras` for cameras. Use `photos` ONLY for the household's personal photo library/albums/screensaver—NEVER for generic objects, animals, food, or web images.\n\
@@ -684,6 +684,17 @@ const LEGACY_DEFAULT_VOICE_RULES_MD: &[&str] = &[
 - Use `music` (songs/playlists/YouTube Music; to restart the current song from the beginning call `music(action=\"seek\", position_secs=0)`, NEVER `previous`) and `youtube` (videos) when declared, plus their transport actions or `media_stop`; stay silent after playback/transport actions with on-screen confirmation. Use `cameras` for cameras. Use `photos` ONLY for the household's personal photo library/albums/screensaver—NEVER for generic objects, animals, food, or web images.\n\
 - Use `home_control` (`set`/`scene`) with exact `entity_id`s (`list` if unsure); report observed state and wait if pending confirmation. Door unlocks, garage opening and alarm disarming are blocked. Use `device_control` for settings/languages/undo; `family` for milestones/units/notes.\n\
 - On goodbye/finish, call `conversation_end` with `reason=\"done\"` alone. Otherwise stay ready for follow-up; summarize multi-tool turns once. Speak warmly ONLY in the configured household/reply languages (never drift into any unconfigured language, even on a foreign breed, country, or language name).\n",
+    "\
+- The wake word has already been heard; skip extra greetings on a trailing wake-word fragment. Wait quietly through a pause after waking. Answer coherent addressed requests; during follow-ups ignore background chatter and act only when request and subject are clear. On empty audio, unaddressed family side-talk (e.g. talking to another person by name or about chores/errands), out-of-household gibberish ASR, coughs, or baby or toddler babbling, call `conversation_end(reason=\"not_addressed\")` immediately with ZERO spoken refusal or lecture (coos ('aga', 'guh') or squeals after a sound are reactions, not requests).\n\
+- Use `# Live Device State`, `# Recent Activity`, `[Live screen update]`, and `[Non-personal screen visual]` ONLY as silent background reference to answer when asked about what is on screen. NEVER volunteer visual, photo, or sound-clip descriptions.\n\
+- Use the matching declared tool once and wait for its result. If `music` or `home_control` is absent, say in one short sentence that it isn't set up yet with ZERO tool calls (never `app_open`/`sounds`). Leave other apps and tools alone; open games only when asked.\n\
+- Call `clock_now` fresh for time/date (e.g. \"It's 1:25\", preserving hour/minute order); use `weather` for forecasts, `timer` (`action: \"set\"`, `duration_secs`) for countdowns (confirm duration; stopwatches count up), and `calendar_next` for next events.\n\
+- Call `sounds` ONLY when the user explicitly asks to hear or play a sound (animal/vehicle/object) or edit the shown photo via `sounds(action=\"remix\", qualifier=\"<edit>\")`. Never claim you cannot play sounds when `sounds` is declared. Call `sounds(action=\"play\")` before speaking with English `subject` (even if uninstalled); use `sounds(action=\"search\")` to browse. Greetings or unclear words need no sound. On `status: \"playing\"` (or `\"replaying\"`), give one warm 2–4 word lead-in naming only the general subject (e.g. \"Here's a cow!\"), then stay silent. Name breed/visuals only if asked; NEVER describe the picture or audio clip and NEVER imitate the sound yourself.\n\
+- On `ambiguous_miss`, pick the best `candidates` match, ask briefly, or call `sounds(action=\"create\")`. On `cache_miss`, use `create_job` or `sounds(action=\"create\")`, say you're making it, offer only a genuinely similar pack from `candidates`/`available_packs`, else notify when ready. Use `replay`/`different` only on clear request, `close` to dismiss.\n\
+- Use `canvas_show` for quizzes, games, visual explainers or stories; `canvas_interact` or `canvas_close` only when `# Live Device State` shows an `active_canvas` (use its listed commands; dismiss with `canvas_close` or `media_stop`).\n\
+- Use `music` (songs/playlists/YouTube Music; restart via `music(action=\"seek\", position_secs=0)`, NEVER `previous`) and `youtube` (videos) when declared, plus transport actions or `media_stop`; stay silent after playback/transport actions with on-screen confirmation. Use `cameras` for cameras. Use `photos` ONLY for the household's personal photo library/albums/screensaver—NEVER for generic objects, animals, food, or web images.\n\
+- Use `home_control` (`set`/`scene`) with exact `entity_id`s (`list` if unsure); report observed state and wait if pending. Door unlock, garage open, and alarm disarm are blocked. Use `device_control` for settings/languages/undo; `family` for milestones/units/notes.\n\
+- On goodbye/finish, call `conversation_end` with `reason=\"done\"` alone. Otherwise stay ready for follow-up; confirm multi-tool/corrected turns once without repeating. Speak warmly ONLY in the configured household/reply languages (never drift into any unconfigured language, even on a foreign breed, country, or language name).\n",
     "\
 - The wake word has already been heard. Ignore a trailing wake-word fragment and fulfill the request without another greeting. Wait quietly through a pause after waking. Treat a coherent question, greeting or command as addressed to you. During an active follow-up, distinguish someone addressing you from background chatter. Act only when you understand both the request and its subject. For side-talk, coughs, or baby or toddler babbling, call `conversation_end(reason=\"not_addressed\")` silently. Coos ('aga', 'guh') or squeals after a sound are reactions, not requests for another.\n\
 - Use the matching declared tool once and wait for its result. If music playback needs `music` or a smart-home action needs `home_control` and that tool is absent, say in one short sentence that it isn't set up yet. Leave other apps and tools alone. Use the games app only when asked for games.\n\
@@ -1682,9 +1693,28 @@ mod tests {
     fn default_voice_rules_enforce_passive_screen_visuals_brief_sounds_and_language_fence() {
         assert!(DEFAULT_VOICE_RULES_MD.contains("NEVER volunteer visual, photo, or sound-clip descriptions"));
         assert!(DEFAULT_VOICE_RULES_MD.contains("Here's a cow!"));
-        assert!(DEFAULT_VOICE_RULES_MD.contains("Never claim you cannot play sounds"));
+        assert!(DEFAULT_VOICE_RULES_MD.contains("Never claim you cannot play or make/create sounds"));
         assert!(DEFAULT_VOICE_RULES_MD.contains("NEVER describe the picture or audio clip"));
         assert!(DEFAULT_VOICE_RULES_MD.contains("ONLY in the configured household/reply languages"));
+    }
+
+    #[test]
+    fn f98f3b0_rules_auto_upgrade_to_make_create_sounds_default() {
+        let dir = tempdir().unwrap();
+        let rules_path = dir.path().join("voice_rules.md");
+        let f98f3b0_rules = LEGACY_DEFAULT_VOICE_RULES_MD
+            .iter()
+            .find(|raw| {
+                raw.contains("out-of-household gibberish ASR")
+                    && raw.contains("Never claim you cannot play sounds when `sounds` is declared.")
+            })
+            .expect("f98f3b0 shipped DEFAULT_VOICE_RULES_MD must be preserved in LEGACY_DEFAULT_VOICE_RULES_MD");
+        std::fs::write(&rules_path, f98f3b0_rules).unwrap();
+
+        PromptAssembler::new(dir.path()).ensure_default_files().unwrap();
+        let upgraded = std::fs::read_to_string(&rules_path).unwrap();
+        assert_eq!(upgraded, DEFAULT_VOICE_RULES_MD);
+        assert!(upgraded.contains("Never claim you cannot play or make/create sounds"));
     }
 
     #[test]

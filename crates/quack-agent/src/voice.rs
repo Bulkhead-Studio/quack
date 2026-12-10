@@ -622,6 +622,33 @@ pub trait VoiceSession: Send + Sync {
     async fn send_silent_context(&self, _text: &str) -> Result<(), String> {
         Ok(())
     }
+    /// Atomically verify authorization right before enqueueing a silent context frame
+    /// (`turnComplete: false`) onto the transport sink (on live sessions, after `poll_ready`
+    /// and before `poll_flush`, holding the WebSocket sink lock) so Sleep mode, cancellation,
+    /// or barge-in cannot interleave between authorization and frame enqueueing.
+    async fn send_silent_context_guarded(
+        &self,
+        text: &str,
+        authorize_and_enqueue: &(dyn for<'a> Fn(
+            &'a mut (dyn FnMut() -> Result<(), String> + 'a),
+        ) -> Result<bool, String>
+              + Send
+              + Sync),
+    ) -> Result<bool, String> {
+        let mut allowed = false;
+        let ok = {
+            let mut enqueue = || {
+                allowed = true;
+                Ok(())
+            };
+            authorize_and_enqueue(&mut enqueue)?
+        };
+        if !ok || !allowed {
+            return Ok(false);
+        }
+        self.send_silent_context(text).await?;
+        Ok(true)
+    }
     /// Inject a compact non-personal screen JPEG (`<= 64 KB`, `turnComplete: false`) for Sound Pack / Canvas awareness.
     async fn send_non_personal_screen_frame(
         &self,
@@ -1390,11 +1417,32 @@ impl VoiceSession for TungsteniteGeminiLiveSession {
     }
 
     async fn send_silent_context(&self, text: &str) -> Result<(), String> {
+        let _ = self
+            .send_silent_context_guarded(
+                text,
+                &|enqueue: &mut (dyn FnMut() -> Result<(), String> + '_)| {
+                    enqueue()?;
+                    Ok(true)
+                },
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn send_silent_context_guarded(
+        &self,
+        text: &str,
+        authorize_and_enqueue: &(dyn for<'a> Fn(
+            &'a mut (dyn FnMut() -> Result<(), String> + 'a),
+        ) -> Result<bool, String>
+              + Send
+              + Sync),
+    ) -> Result<bool, String> {
         let clean = crate::policy::sanitize_text(text.trim(), 1024);
         if clean.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
-        self.send_json(&json!({
+        let payload = json!({
             "clientContent": {
                 "turns": [{
                     "role": "user",
@@ -1402,8 +1450,32 @@ impl VoiceSession for TungsteniteGeminiLiveSession {
                 }],
                 "turnComplete": false
             }
-        }))
-        .await
+        })
+        .to_string();
+        let mut sink = self.sink.lock().await;
+        std::future::poll_fn(|cx| std::pin::Pin::new(&mut *sink).poll_ready(cx))
+            .await
+            .map_err(|e| format!("tungstenite ready: {e}"))?;
+        let mut payload_opt = Some(Message::Text(payload.into()));
+        let enqueued = {
+            let sink_ref = &mut *sink;
+            let mut enqueue = || {
+                let msg = payload_opt
+                    .take()
+                    .ok_or_else(|| "silent context payload already taken".to_string())?;
+                std::pin::Pin::new(&mut *sink_ref)
+                    .start_send(msg)
+                    .map_err(|e| format!("tungstenite start_send: {e}"))
+            };
+            authorize_and_enqueue(&mut enqueue)?
+        };
+        if !enqueued {
+            return Ok(false);
+        }
+        std::future::poll_fn(|cx| std::pin::Pin::new(&mut *sink).poll_flush(cx))
+            .await
+            .map_err(|e| format!("tungstenite flush: {e}"))?;
+        Ok(true)
     }
 
     async fn send_non_personal_screen_frame(
@@ -4252,6 +4324,219 @@ mod tests {
             .await
             .unwrap();
 
+        s.close().await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn send_silent_context_guarded_rechecks_authorization_after_sink_lock_wait() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _setup = ws.next().await.unwrap().unwrap();
+            ws.send(Message::Text(r#"{"setupComplete":{}}"#.into()))
+                .await
+                .unwrap();
+
+            // Must receive ONLY the Case-2b authorized silent frame + final sentinel text frame,
+            // NEVER either revoked `sounds_create_failed` frame (Case 1 or Case 2a).
+            let m_auth = ws.next().await.unwrap().unwrap();
+            let t_auth = m_auth.to_text().unwrap().to_string();
+            assert!(
+                t_auth.contains("authorized-before-revocation"),
+                "expected Case 2b authorized silent frame first; revoked frame leaked onto wire: {t_auth}"
+            );
+            assert!(
+                !t_auth.contains("sounds_create_failed"),
+                "revoked silent context must never hit the WebSocket wire: {t_auth}"
+            );
+            let msg = ws.next().await.unwrap().unwrap();
+            let text = msg.to_text().unwrap().to_string();
+            assert!(
+                text.contains("sentinel-after-revoked-silent"),
+                "expected sentinel frame second; unexpected wire frame: {text}"
+            );
+            assert!(
+                !text.contains("sounds_create_failed"),
+                "revoked silent context must never hit the WebSocket wire: {text}"
+            );
+        });
+
+        let cfg = VoiceSessionConfig {
+            model: DEFAULT_GEMINI_LIVE_MODEL.to_string(),
+            system_instruction: "be brief".into(),
+            voice: DEFAULT_GEMINI_LIVE_VOICE.to_string(),
+            tools: vec![],
+            manual_vad: false,
+        };
+        let url = format!("ws://{addr}");
+        let s = Arc::new(
+            TungsteniteGeminiLiveSession::connect_to_url_with_options(
+                &url,
+                "",
+                cfg,
+                VoiceConnectOptions::default(),
+            )
+            .await
+            .unwrap(),
+        );
+        let _ = s.next_event(Duration::from_secs(2)).await.unwrap();
+
+        let allowed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let sink_hold = s.sink.lock().await;
+        let s_task = Arc::clone(&s);
+        let allowed_task = Arc::clone(&allowed);
+        let send_task = tokio::spawn(async move {
+            s_task
+                .send_silent_context_guarded(
+                    "sounds_create_failed (timed out)",
+                    &|enqueue: &mut (dyn FnMut() -> Result<(), String> + '_)| {
+                        if !allowed_task.load(std::sync::atomic::Ordering::Acquire) {
+                            return Ok(false);
+                        }
+                        enqueue()?;
+                        Ok(true)
+                    },
+                )
+                .await
+        });
+        // Give the spawned task a moment to block awaiting `self.sink.lock().await`.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        // Revoke authorization (e.g. Sleep / local barge-in / cancel) BEFORE releasing sink lock.
+        allowed.store(false, std::sync::atomic::Ordering::Release);
+        drop(sink_hold);
+
+        let sent = send_task.await.unwrap().unwrap();
+        assert!(
+            !sent,
+            "send_silent_context_guarded must abort when authorization flips during sink wait"
+        );
+
+        // Case 2a: revocation attempted AFTER `sink.lock()` + `poll_ready` have completed, racing
+        // right before `authorize_and_enqueue` acquires the shared fence: revoker wins the fence
+        // and prevents the revoked silent note from entering the sink.
+        let fence = Arc::new(std::sync::Mutex::new(()));
+        let fence_revoked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let entered_auth = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let fence_holder = Arc::clone(&fence);
+        let revoked_holder = Arc::clone(&fence_revoked);
+        let holder_thread = std::thread::spawn(move || {
+            let _g = fence_holder.lock().unwrap();
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+            revoked_holder.store(true, std::sync::atomic::Ordering::Release);
+        });
+        locked_rx.recv().unwrap();
+        let s_task2 = Arc::clone(&s);
+        let fence_task = Arc::clone(&fence);
+        let revoked_task = Arc::clone(&fence_revoked);
+        let entered_task = Arc::clone(&entered_auth);
+        let send_task2 = tokio::spawn(async move {
+            s_task2
+                .send_silent_context_guarded(
+                    "sounds_create_failed (network error)",
+                    &|enqueue: &mut (dyn FnMut() -> Result<(), String> + '_)| {
+                        entered_task.store(true, std::sync::atomic::Ordering::Release);
+                        let _g = fence_task.lock().unwrap();
+                        if revoked_task.load(std::sync::atomic::Ordering::Acquire) {
+                            return Ok(false);
+                        }
+                        enqueue()?;
+                        Ok(true)
+                    },
+                )
+                .await
+        });
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while !entered_auth.load(std::sync::atomic::Ordering::Acquire)
+            && Instant::now() < wait_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            entered_auth.load(std::sync::atomic::Ordering::Acquire),
+            "send_silent_context_guarded should have acquired sink + poll_ready and entered authorize_and_enqueue"
+        );
+        // Revoke while holding the shared fence before releasing it to `authorize_and_enqueue`.
+        release_tx.send(()).unwrap();
+        holder_thread.join().unwrap();
+        let sent2 = send_task2.await.unwrap().unwrap();
+        assert!(
+            !sent2,
+            "revocation serialized on the shared fence before enqueue must abort start_send"
+        );
+
+        // Case 2b: revocation attempted AFTER authorization succeeds and BEFORE `enqueue()` runs
+        // must be serialized out by the held shared fence (cannot interleave before `start_send`).
+        let settings_dir = tempfile::tempdir().unwrap();
+        let settings = Arc::new(crate::state::SettingsStore::open(settings_dir.path()).unwrap());
+        let sessions = Arc::new(crate::session::SessionManager::new(
+            crate::session::SessionLifecycleConfig::default(),
+        ));
+        let t_active = sessions.begin_turn();
+        let fence2 = Arc::new(std::sync::Mutex::new(()));
+        let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let revoker_blocked_until_enqueue = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let settings_t = Arc::clone(&settings);
+        let sessions_t = Arc::clone(&sessions);
+        let fence2_t = Arc::clone(&fence2);
+        let cancel_t = Arc::clone(&cancel_flag);
+        let blocked_t = Arc::clone(&revoker_blocked_until_enqueue);
+        let sent3 = s
+            .send_silent_context_guarded(
+                "authorized-before-revocation",
+                &|enqueue: &mut (dyn FnMut() -> Result<(), String> + '_)| {
+                    let Some(res) = settings_t.with_awake_lock(|| {
+                        let _fg = fence2_t.lock().unwrap();
+                        if cancel_t.load(std::sync::atomic::Ordering::Acquire) {
+                            return Ok(false);
+                        }
+                        sessions_t
+                            .with_current_turn_lock(t_active, || {
+                                // Authorization just passed, `enqueue()` has not run yet:
+                                // concurrent cancel / barge-in / Sleep MUST block on the held locks
+                                // rather than interleaving before `start_send`.
+                                assert!(
+                                    fence2_t.try_lock().is_err(),
+                                    "outbound_fence must stay locked across enqueue()"
+                                );
+                                let cancel_spawn = Arc::clone(&cancel_t);
+                                let fence_spawn = Arc::clone(&fence2_t);
+                                let sessions_spawn = Arc::clone(&sessions_t);
+                                let revoker_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                                let revoker_done_t = Arc::clone(&revoker_done);
+                                std::thread::spawn(move || {
+                                    let _g = fence_spawn.lock().unwrap();
+                                    cancel_spawn.store(true, std::sync::atomic::Ordering::Release);
+                                    sessions_spawn.barge_in();
+                                    revoker_done_t.store(true, std::sync::atomic::Ordering::Release);
+                                });
+                                std::thread::sleep(Duration::from_millis(20));
+                                assert!(
+                                    !revoker_done.load(std::sync::atomic::Ordering::Acquire),
+                                    "cancel/barge-in revoker must NOT complete between authorization and enqueue()"
+                                );
+                                blocked_t.store(true, std::sync::atomic::Ordering::Release);
+                                enqueue()?;
+                                Ok(true)
+                            })
+                            .unwrap_or(Ok(false))
+                    }) else {
+                        return Ok(false);
+                    };
+                    res
+                },
+            )
+            .await
+            .unwrap();
+        assert!(sent3);
+        assert!(revoker_blocked_until_enqueue.load(std::sync::atomic::Ordering::Acquire));
+
+        s.send_text("sentinel-after-revoked-silent").await.unwrap();
         s.close().await.unwrap();
         server.await.unwrap();
     }

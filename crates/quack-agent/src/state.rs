@@ -1103,6 +1103,17 @@ impl SettingsStore {
         self.inner.lock().unwrap().current.clone()
     }
 
+    /// Synchronously executes `f` while holding the settings mutex only when Focus Mode is not
+    /// `Sleep`, preventing a concurrent transition into Sleep mode from interleaving between
+    /// authorization and outbound transport enqueueing.
+    pub fn with_awake_lock<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
+        let guard = self.inner.lock().unwrap();
+        if guard.current.focus_mode.is_sleep() {
+            return None;
+        }
+        Some(f())
+    }
+
     pub fn undo_depth(&self) -> usize {
         self.inner.lock().unwrap().undo_stack.len()
     }

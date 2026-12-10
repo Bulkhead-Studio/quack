@@ -113,7 +113,8 @@ impl SessionManager {
     /// Start a new turn and return its monotonic `turn_id`.
     /// Any in-flight work fenced with an older `turn_id` becomes stale immediately.
     pub fn begin_turn(&self) -> u64 {
-        self.touch_activity();
+        let mut g = self.inner.lock().unwrap();
+        g.last_activity_at = Some(Instant::now());
         self.turn_id.fetch_add(1, Ordering::SeqCst) + 1
     }
 
@@ -125,6 +126,17 @@ impl SessionManager {
     /// Check whether `turn_id` is still the current turn.
     pub fn is_turn_current(&self, turn_id: u64) -> bool {
         turn_id != 0 && self.turn_id.load(Ordering::SeqCst) == turn_id
+    }
+
+    /// Synchronously executes `f` while holding the session mutex only if `turn_id` is still the
+    /// current active turn, serializing outbound transport enqueueing against concurrent
+    /// `begin_turn()` / `barge_in()` transitions.
+    pub fn with_current_turn_lock<R>(&self, turn_id: u64, f: impl FnOnce() -> R) -> Option<R> {
+        let _g = self.inner.lock().unwrap();
+        if turn_id == 0 || self.turn_id.load(Ordering::SeqCst) != turn_id {
+            return None;
+        }
+        Some(f())
     }
 
     /// Allocate a new monotonic `presentation_id` (e.g., when opening/changing Sounds).

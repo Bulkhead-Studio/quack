@@ -1153,6 +1153,9 @@ pub struct LiveVoiceTurnHandle {
     memory_input_blocked: Arc<AtomicBool>,
     dialogue_tx: std::sync::mpsc::Sender<UiCommand>,
     pub(super) cancel: Arc<AtomicBool>,
+    /// Serializes `cancel` / `finish_idle` / `local_barge_in` flag publication against guarded
+    /// outbound transport enqueueing (`sink -> settings -> outbound_fence -> sessions`).
+    pub(super) outbound_fence: Arc<Mutex<()>>,
     pub(super) preserve_resume: Arc<AtomicBool>,
     pub(super) speech_seen_before_idle: Arc<AtomicBool>,
     pub(super) cancel_wake: Arc<tokio::sync::Notify>,
@@ -1393,11 +1396,14 @@ impl LiveVoiceTurnHandle {
     /// flushes/aborts speaker audio.
     pub fn cancel(&self, controller: &QuackApplianceController) {
         self.preserve_resume.store(false, Ordering::Release);
-        self.cancel.store(true, Ordering::Release);
+        {
+            let _fence = self.outbound_fence.lock().unwrap();
+            self.cancel.store(true, Ordering::Release);
+            controller.runtime().ctx.sessions.barge_in();
+        }
         self.cancel_memory_capture();
         self.cancel_wake.notify_one();
         controller.voice_sound_boundary.store(0, Ordering::Release);
-        controller.runtime().ctx.sessions.barge_in();
         controller.runtime().ctx.clear_resume_token();
         if let Some(stream) = self.voice_stream.lock().unwrap().take() {
             stream.abort();
@@ -1429,7 +1435,10 @@ impl LiveVoiceTurnHandle {
         self.speech_seen_before_idle
             .store(speech_seen, Ordering::Release);
         self.preserve_resume.store(true, Ordering::Release);
-        self.cancel.store(true, Ordering::Release);
+        {
+            let _fence = self.outbound_fence.lock().unwrap();
+            self.cancel.store(true, Ordering::Release);
+        }
         self.cancel_memory_capture();
         self.cancel_wake.notify_one();
         controller.voice_sound_boundary.store(0, Ordering::Release);
@@ -1452,7 +1461,10 @@ impl LiveVoiceTurnHandle {
     pub fn local_barge_in(&self, controller: &QuackApplianceController) {
         self.barge_in_pace_bytes
             .store(BARGE_IN_PREROLL_PACE_BUDGET_BYTES, Ordering::Release);
-        self.local_barge_in.store(true, Ordering::Release);
+        {
+            let _fence = self.outbound_fence.lock().unwrap();
+            self.local_barge_in.store(true, Ordering::Release);
+        }
         self.barge_in_wake.notify_one();
         controller.voice_sound_boundary.store(0, Ordering::Release);
         if let Some(stream) = self.voice_stream.lock().unwrap().take() {
@@ -1670,6 +1682,8 @@ impl QuackApplianceController {
         let ui_dirty = self.ui_dirty.clone();
         let sound_boundary = Arc::clone(&self.voice_sound_boundary);
         let cancel_bg = Arc::clone(&cancel);
+        let outbound_fence = Arc::new(Mutex::new(()));
+        let outbound_fence_bg = Arc::clone(&outbound_fence);
         let preserve_resume_bg = Arc::clone(&preserve_resume);
         let speech_seen_before_idle_bg = Arc::clone(&speech_seen_before_idle);
         let stream_bg = Arc::clone(&voice_stream);
@@ -2113,7 +2127,7 @@ impl QuackApplianceController {
             let mut pending_sound_release_deadline: Option<tokio::time::Instant> = None;
             let mut sound_post_turn_fence = false;
             let mut post_tool_stray_fence = PostToolStrayTurnFence::default();
-            let mut pending_silent_job_notes: Vec<String> = Vec::new();
+            let mut pending_silent_job_notes: Vec<PendingSilentJobNote> = Vec::new();
             let prefetcher = crate::quack_bridge::prefetch::SpeculativeMusicPrefetcher::new(
                 Arc::clone(&runtime.ctx.music),
                 tokio::runtime::Handle::current(),
@@ -2130,12 +2144,15 @@ impl QuackApplianceController {
                 // Always lift an expired stray-turn fence before short-circuiting so non-launch
                 // follow-up tools never leave an expired fence armed across iterations.
                 let stray_fence_active = post_tool_stray_fence.is_active(Instant::now());
+                pending_silent_job_notes.retain(|item| item.origin_turn_id == turn_id);
                 // Flush deferred ScreenChanged context/Screen-Eye updates once tools, TTS playback,
                 // Sound Pack lead-in drain, and any post-tool stray fence settle so a `role: "user"`
                 // update never provokes a duplicate post-tool provider turn. Sound Packs flush right
                 // after their lead-in drains (while `sound_post_turn_fence` stays armed during sound
                 // playback); non-sound tool turns wake via `ScreenSyncReady` when the stray fence ends.
                 if (pending_screen_sync || !pending_silent_job_notes.is_empty())
+                    && !cancel_bg.load(Ordering::Acquire)
+                    && !local_barge_in_bg.load(Ordering::Acquire)
                     && in_flight_tools.is_empty()
                     && pending_tool_responses.is_empty()
                     && !tool_completed_in_turn
@@ -2164,9 +2181,40 @@ impl QuackApplianceController {
                         )
                         .await;
                     }
-                    if !runtime.ctx.settings.get().focus_mode.is_sleep() {
-                        for note in job_notes {
-                            let _ = session.send_silent_context(&note).await;
+                    for item in job_notes {
+                        let authorize_and_enqueue =
+                            |enqueue: &mut (dyn FnMut() -> Result<(), String> + '_)| -> Result<bool, String> {
+                                // Strict lock order: sink -> settings -> outbound_fence -> sessions -> start_send.
+                                // Holds all four guards across `enqueue()` so Sleep, cancel, local
+                                // barge-in, or turn advancement can never interleave before `start_send`.
+                                let Some(res) = runtime.ctx.settings.with_awake_lock(|| {
+                                    let _fence = outbound_fence_bg.lock().unwrap();
+                                    if item.origin_turn_id != turn_id
+                                        || cancel_bg.load(Ordering::Acquire)
+                                        || local_barge_in_bg.load(Ordering::Acquire)
+                                    {
+                                        return Ok(false);
+                                    }
+                                    runtime
+                                        .ctx
+                                        .sessions
+                                        .with_current_turn_lock(turn_id, || {
+                                            enqueue()?;
+                                            Ok(true)
+                                        })
+                                        .unwrap_or(Ok(false))
+                                }) else {
+                                    return Ok(false);
+                                };
+                                res
+                            };
+                        match session
+                            .send_silent_context_guarded(&item.note, &authorize_and_enqueue)
+                            .await
+                        {
+                            Ok(true) => {}
+                            Ok(false) => break,
+                            Err(_) => {}
                         }
                     }
                 }
@@ -2348,6 +2396,7 @@ impl QuackApplianceController {
                     && opening_guard.buf.is_empty();
                 let has_pending_inbox = runtime.ctx.voice_inbox.pending_count() > 0;
                 let opening_flush_deadline = opening_guard.flush_deadline();
+                pending_silent_job_notes.retain(|item| item.origin_turn_id == turn_id);
                 let screen_sync_ready_except_fence =
                     (pending_screen_sync || !pending_silent_job_notes.is_empty())
                         && in_flight_tools.is_empty()
@@ -2718,8 +2767,13 @@ impl QuackApplianceController {
                         // collisions when a turn settles. Deliver it as silent context once the
                         // post-tool stray fence clears so the model answers honestly if asked.
                         Ok(JobEvent::Failed(job)) if job.kind == "sounds.create" => {
-                            if let Some(note) = format_silent_sound_create_failure(&job) {
-                                pending_silent_job_notes.push(note);
+                            // Consume pre-voice (`turn_id == 0`) and cross-turn failures silently
+                            // without re-attributing them to the active voice turn.
+                            if job.turn_id == turn_id {
+                                pending_silent_job_notes.push(PendingSilentJobNote {
+                                    origin_turn_id: job.turn_id,
+                                    note: format_silent_sound_create_failure(&job),
+                                });
                             }
                         }
                         Ok(event) => runtime.ctx.voice_inbox.push_job_event(event),
@@ -4315,6 +4369,7 @@ impl QuackApplianceController {
                             runtime.ctx.traces.push(timer.finish("interrupted"));
                             let _ = runtime.ctx.traces.reset_spatial_turn_if_epoch(spatial_epoch);
                             turn_id = runtime.ctx.sessions.barge_in();
+                            pending_silent_job_notes.clear();
                             timer = ActiveTurnTimer::start(
                                 turn_id,
                                 runtime.ctx.sessions.current_presentation_id(),
@@ -5103,6 +5158,7 @@ impl QuackApplianceController {
             memory_input_blocked,
             dialogue_tx,
             cancel,
+            outbound_fence,
             preserve_resume,
             speech_seen_before_idle,
             cancel_wake,
@@ -5518,25 +5574,51 @@ fn effective_turn_language_key(
     }
 }
 
-/// Formats a family-safe silent context update for a failed background `sounds.create` job so
-/// Gemini Live knows creation failed without provoking an unsolicited spoken turn or retry loop.
-fn format_silent_sound_create_failure(job: &quack_agent::jobs::JobRecord) -> Option<String> {
-    let label = quack_agent::policy::sanitize_text(job.label.trim(), 96);
-    if label.is_empty() || quack_agent::policy::check_family_safe(&label).is_err() {
-        return None;
-    }
-    let err = quack_agent::policy::sanitize_text(
-        job.error.as_deref().unwrap_or("audio creation failed").trim(),
-        160,
-    );
-    let safe_err = if err.is_empty() || quack_agent::policy::check_family_safe(&err).is_err() {
-        "audio creation failed".to_string()
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingSilentJobNote {
+    origin_turn_id: u64,
+    note: String,
+}
+
+/// Maps raw provider/pipeline error strings to a fixed allowlisted reason so arbitrary HTTP error
+/// bodies, URLs, credentials, or PII never reach Gemini Live `clientContent`.
+fn classify_silent_sound_create_failure_reason(raw: Option<&str>) -> &'static str {
+    let lower = raw.unwrap_or_default().to_ascii_lowercase();
+    if lower.contains("timeout") || lower.contains("timed out") {
+        "timed out"
+    } else if lower.contains("checksum") || lower.contains("sha-256") || lower.contains("sha256") {
+        "checksum mismatch"
+    } else if lower.contains("rate limit") || lower.contains("429") || lower.contains("quota") {
+        "rate limited"
+    } else if lower.contains("not found") || lower.contains("no results") || lower.contains("404") {
+        "no matching audio found"
+    } else if lower.contains("family") || lower.contains("policy") || lower.contains("blocked") {
+        "blocked by safety policy"
+    } else if lower.contains("decode")
+        || lower.contains("ffmpeg")
+        || lower.contains("mp3")
+        || lower.contains("ogg")
+    {
+        "audio decode failed"
+    } else if lower.contains("connect")
+        || lower.contains("dns")
+        || lower.contains("network")
+        || lower.contains("http")
+    {
+        "network error"
     } else {
-        err
-    };
-    Some(format!(
-        "sounds_create_failed={label} ({safe_err}); do not retry or play a substitute unless asked — if asked to play it, state honestly that creating it failed."
-    ))
+        "audio creation failed"
+    }
+}
+
+/// Formats a fixed, zero-PII silent context update for a failed background `sounds.create` job
+/// using only an allowlisted reason (never interpolating free-form job labels or raw error text)
+/// so Gemini Live knows creation failed without provoking an unsolicited spoken turn or retry loop.
+fn format_silent_sound_create_failure(job: &quack_agent::jobs::JobRecord) -> String {
+    let reason = classify_silent_sound_create_failure_reason(job.error.as_deref());
+    format!(
+        "sounds_create_failed ({reason}); do not retry or play a substitute unless asked — if asked to play it, state honestly that creating it failed."
+    )
 }
 
 fn push_voice_pcm_chunk(
@@ -10043,7 +10125,7 @@ mod capture_tests {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|c| c.contains("sounds_create_failed=Rainstorm")))
+                .any(|c| c.contains("sounds_create_failed (audio decode failed)")))
             && Instant::now() < flush_deadline
         {
             std::thread::sleep(Duration::from_millis(25));
@@ -10060,10 +10142,369 @@ mod capture_tests {
         assert!(
             silents
                 .iter()
-                .any(|c| c.contains("sounds_create_failed=Rainstorm") && c.contains("mp3 decode error")),
-            "sounds.create failure must be delivered via send_silent_context: {silents:?}"
+                .any(|c| c.contains("sounds_create_failed (audio decode failed)")),
+            "sounds.create failure must be delivered via send_silent_context with allowlisted reason: {silents:?}"
+        );
+        assert!(
+            !silents
+                .iter()
+                .any(|c| c.contains("mp3 decode error") || c.contains("Rainstorm")),
+            "raw provider error text and free-form job label must never be forwarded verbatim: {silents:?}"
         );
         handle.cancel(&controller);
+    }
+
+    #[test]
+    fn format_silent_sound_create_failure_omits_free_form_label_and_raw_error_pii() {
+        let job = quack_agent::jobs::JobRecord {
+            job_id: "job-pii".into(),
+            kind: "sounds.create".into(),
+            label: "Creating \"Dog at 123 Main Street\" qa@example.invalid https://secret.example/x?tok=1".into(),
+            status: quack_agent::jobs::JobStatus::Failed,
+            stage: "failed".into(),
+            progress: 1.0,
+            turn_id: 7,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            result_ref: None,
+            error: Some("HTTP 502: contact qa@example.invalid token=abc123 at 192.0.2.9".into()),
+        };
+        let note = format_silent_sound_create_failure(&job);
+        assert!(note.starts_with("sounds_create_failed (network error);"));
+        for forbidden in [
+            "123 Main Street",
+            "Dog",
+            "qa@example.invalid",
+            "secret.example",
+            "tok=1",
+            "abc123",
+            "192.0.2.9",
+            "502",
+        ] {
+            assert!(
+                !note.contains(forbidden),
+                "formatted silent note leaked free-form label or raw error token `{forbidden}`: {note}"
+            );
+        }
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn queued_silent_sound_failure_drops_across_barge_in_and_respects_sleep_mid_batch() {
+        use std::sync::atomic::AtomicBool;
+
+        // Part 1: queued failure note from turn A must NOT cross barge-in into turn B.
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(ScriptedResultVoiceSession::new());
+        session.push_ok(VoiceEvent::SessionReady);
+        controller.inject_qa_voice(session.clone());
+
+        let handle = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+        let turn_a = controller.runtime().ctx.sessions.current_turn_id();
+
+        let ready_deadline = Instant::now() + Duration::from_secs(2);
+        while session.sent_silent_contexts.lock().unwrap().is_empty()
+            && Instant::now() < ready_deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Arm `post_tool_stray_fence` in turn A via a quick tool turn.
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "call-clock-barge".into(),
+            name: "clock_now".into(),
+            arguments: json!({}),
+        });
+        let tool_deadline = Instant::now() + Duration::from_secs(2);
+        while session.tool_response_count.load(Ordering::Acquire) == 0
+            && Instant::now() < tool_deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        session.push_ok(VoiceEvent::OutputTranscript("It is 9 AM.".into()));
+        session.push_ok(VoiceEvent::TurnComplete);
+        std::thread::sleep(Duration::from_millis(80));
+
+        // Also emit a pre-voice (`turn_id == 0`) sounds.create failure right before turn A fails:
+        // zero-origin failures must be consumed silently and NEVER attributed to turn A.
+        let _c0 = controller.runtime().ctx.jobs.register(
+            "job-pre-voice-fail",
+            "sounds.create",
+            "PreVoiceSound",
+            "generating",
+            0.5,
+            0,
+        );
+        controller
+            .runtime()
+            .ctx
+            .jobs
+            .mark_failed("job-pre-voice-fail", "not found");
+
+        // Queue a turn-A `sounds.create` failure while the stray fence holds it back.
+        let _c1 = controller.runtime().ctx.jobs.register(
+            "job-barge-fail",
+            "sounds.create",
+            "Waterfall",
+            "generating",
+            0.5,
+            turn_a,
+        );
+        controller
+            .runtime()
+            .ctx
+            .jobs
+            .mark_failed("job-barge-fail", "timeout");
+        std::thread::sleep(Duration::from_millis(80));
+
+        // Barge-in advances from turn A to turn B and lifts the fence: turn A's queued note must
+        // be discarded instead of delivered inside turn B.
+        session.push_ok(VoiceEvent::Interrupted);
+        let barge_deadline = Instant::now() + Duration::from_secs(2);
+        while controller.runtime().ctx.sessions.current_turn_id() == turn_a
+            && Instant::now() < barge_deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_ne!(
+            controller.runtime().ctx.sessions.current_turn_id(),
+            turn_a,
+            "barge-in must advance turn_id"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            !session
+                .sent_silent_contexts
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c.contains("sounds_create_failed")),
+            "turn-A and pre-voice (turn_id=0) queued sound failure notes must never leak across barge-in into turn B: {:?}",
+            session.sent_silent_contexts.lock().unwrap()
+        );
+        handle.cancel(&controller);
+
+        // Part 2: switching to Sleep while awaiting the first silent note stops later notes in
+        // the same batch from being sent.
+        struct SleepMidBatchSession {
+            inner: ScriptedResultVoiceSession,
+            runtime: Arc<quack_agent::tools::QuackRuntime>,
+            flipped_sleep: AtomicBool,
+        }
+
+        #[async_trait::async_trait]
+        impl VoiceSession for SleepMidBatchSession {
+            fn backend_name(&self) -> &'static str {
+                "sleep-mid-batch"
+            }
+            async fn send_pcm16_16k(&self, pcm: &[u8]) -> Result<(), String> {
+                self.inner.send_pcm16_16k(pcm).await
+            }
+            async fn commit_audio(&self) -> Result<(), String> {
+                self.inner.commit_audio().await
+            }
+            async fn send_text(&self, text: &str) -> Result<(), String> {
+                self.inner.send_text(text).await
+            }
+            async fn send_silent_context(&self, text: &str) -> Result<(), String> {
+                self.inner.send_silent_context(text).await?;
+                if text.contains("sounds_create_failed")
+                    && !self.flipped_sleep.swap(true, Ordering::AcqRel)
+                {
+                    let _ = self.runtime.ctx.settings.patch(
+                        quack_agent::state::SettingsPatch {
+                            focus_mode: Some(quack_agent::state::FocusMode::Sleep),
+                            ..Default::default()
+                        },
+                    );
+                }
+                Ok(())
+            }
+            async fn interrupt(&self) -> Result<(), String> {
+                self.inner.interrupt().await
+            }
+            async fn send_tool_response(
+                &self,
+                call_id: &str,
+                name: &str,
+                output: Value,
+            ) -> Result<(), String> {
+                self.inner.send_tool_response(call_id, name, output).await
+            }
+            async fn send_tool_response_batch(
+                &self,
+                responses: Vec<(String, String, Value)>,
+            ) -> Result<(), String> {
+                self.inner.send_tool_response_batch(responses).await
+            }
+            async fn next_event(
+                &self,
+                timeout: Duration,
+            ) -> Result<Option<VoiceEvent>, String> {
+                self.inner.next_event(timeout).await
+            }
+            async fn close(&self) -> Result<(), String> {
+                self.inner.close().await
+            }
+        }
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut cfg2 = crate::config::Config::default();
+        cfg2.paths.state_dir = dir2.path().display().to_string();
+        let rt_cfg2 = quack_agent::tools::QuackRuntimeConfig::new(dir2.path().join("runtime"));
+        let controller2 =
+            QuackApplianceController::from_config_with_override(&cfg2, Some(rt_cfg2)).unwrap();
+        let (core_tx2, _core_rx2) = std::sync::mpsc::channel();
+        let (ui_tx2, _ui_rx2) = std::sync::mpsc::channel();
+        let sleep_session = Arc::new(SleepMidBatchSession {
+            inner: ScriptedResultVoiceSession::new(),
+            runtime: Arc::clone(controller2.runtime()),
+            flipped_sleep: AtomicBool::new(false),
+        });
+        sleep_session.inner.push_ok(VoiceEvent::SessionReady);
+        controller2.inject_qa_voice(sleep_session.clone());
+
+        let handle2 = controller2
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx2, ui_tx2, None)
+            .unwrap();
+        let turn2 = controller2.runtime().ctx.sessions.current_turn_id();
+
+        let ready2 = Instant::now() + Duration::from_secs(2);
+        while sleep_session.inner.sent_silent_contexts.lock().unwrap().is_empty()
+            && Instant::now() < ready2
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Arm stray fence so BOTH failure notes accumulate into one pending batch.
+        sleep_session.inner.push_ok(VoiceEvent::ToolCall {
+            call_id: "call-clock-sleep".into(),
+            name: "clock_now".into(),
+            arguments: json!({}),
+        });
+        let tool2 = Instant::now() + Duration::from_secs(2);
+        while sleep_session.inner.tool_response_count.load(Ordering::Acquire) == 0
+            && Instant::now() < tool2
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        sleep_session
+            .inner
+            .push_ok(VoiceEvent::OutputTranscript("It is 10 AM.".into()));
+        sleep_session.inner.push_ok(VoiceEvent::TurnComplete);
+        std::thread::sleep(Duration::from_millis(80));
+
+        let _j1 = controller2.runtime().ctx.jobs.register(
+            "job-sleep-1",
+            "sounds.create",
+            "Cricket",
+            "generating",
+            0.5,
+            turn2,
+        );
+        let _j2 = controller2.runtime().ctx.jobs.register(
+            "job-sleep-2",
+            "sounds.create",
+            "Frog",
+            "generating",
+            0.5,
+            turn2,
+        );
+        controller2
+            .runtime()
+            .ctx
+            .jobs
+            .mark_failed("job-sleep-1", "timeout");
+        controller2
+            .runtime()
+            .ctx
+            .jobs
+            .mark_failed("job-sleep-2", "timeout");
+
+        // Wait until fence clears and the first note flips Sleep mode mid-batch.
+        let flush2 = Instant::now() + Duration::from_secs(3);
+        while !sleep_session.flipped_sleep.load(Ordering::Acquire) && Instant::now() < flush2 {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            sleep_session.flipped_sleep.load(Ordering::Acquire),
+            "first note in batch should have been delivered and flipped Sleep mode"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        let sent_fail_notes: Vec<String> = sleep_session
+            .inner
+            .sent_silent_contexts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.contains("sounds_create_failed"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            sent_fail_notes.len(),
+            1,
+            "switching to Sleep mid-batch must block remaining silent job notes: {sent_fail_notes:?}"
+        );
+        handle2.cancel(&controller2);
+
+        // Part 3: pre-voice (`turn_id == 0`) sounds.create failure must be consumed silently on
+        // turn 1 without queueing a silent note OR forwarding to voice_inbox.
+        let dir3 = tempfile::tempdir().unwrap();
+        let mut cfg3 = crate::config::Config::default();
+        cfg3.paths.state_dir = dir3.path().display().to_string();
+        let rt_cfg3 = quack_agent::tools::QuackRuntimeConfig::new(dir3.path().join("runtime"));
+        let controller3 =
+            QuackApplianceController::from_config_with_override(&cfg3, Some(rt_cfg3)).unwrap();
+        let (core_tx3, _core_rx3) = std::sync::mpsc::channel();
+        let (ui_tx3, _ui_rx3) = std::sync::mpsc::channel();
+        let session3 = Arc::new(ScriptedResultVoiceSession::new());
+        session3.push_ok(VoiceEvent::SessionReady);
+        controller3.inject_qa_voice(session3.clone());
+        let handle3 = controller3
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx3, ui_tx3, None)
+            .unwrap();
+        let ready3 = Instant::now() + Duration::from_secs(2);
+        while session3.sent_silent_contexts.lock().unwrap().is_empty() && Instant::now() < ready3 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _j0 = controller3.runtime().ctx.jobs.register(
+            "job-zero-origin",
+            "sounds.create",
+            "TouchCreatedSound",
+            "generating",
+            0.5,
+            0,
+        );
+        controller3
+            .runtime()
+            .ctx
+            .jobs
+            .mark_failed("job-zero-origin", "timeout");
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(
+            !session3
+                .sent_silent_contexts
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c.contains("sounds_create_failed")),
+            "pre-voice turn_id=0 sounds.create failure must not be attributed to active voice turn"
+        );
+        assert!(
+            session3.sent_texts.lock().unwrap().is_empty(),
+            "pre-voice turn_id=0 sounds.create failure must not spill into voice_inbox"
+        );
+        handle3.cancel(&controller3);
     }
 
     #[test]
