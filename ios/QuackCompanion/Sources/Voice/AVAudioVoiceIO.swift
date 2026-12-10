@@ -13,6 +13,7 @@ final class AVAudioVoiceIO: @unchecked Sendable {
     private var playerNode: AVAudioPlayerNode?
     private var playbackFormat: AVAudioFormat?
     private var isRunning = false
+    private var hasMicTap = false
     private var onMicFrame: (@Sendable ([Int16], Float) -> Void)?
     private var onOutputLevel: (@Sendable (Float) -> Void)?
     private var onRouteChanged: (@Sendable (MobileAudioRouteKind) -> Void)?
@@ -75,7 +76,7 @@ final class AVAudioVoiceIO: @unchecked Sendable {
         }
     }
 
-    func start() throws {
+    func start(enableMic: Bool = true) throws {
         lock.lock()
         if isRunning {
             lock.unlock()
@@ -84,19 +85,24 @@ final class AVAudioVoiceIO: @unchecked Sendable {
         lock.unlock()
 
         let session = AVAudioSession.sharedInstance()
-        try session.setCategory(
-            .playAndRecord,
-            mode: .voiceChat,
-            options: [.defaultToSpeaker, .allowBluetoothHFP, .allowBluetoothA2DP]
-        )
+        if enableMic {
+            try session.setCategory(
+                .playAndRecord,
+                mode: .voiceChat,
+                options: [.defaultToSpeaker, .allowBluetoothHFP, .allowBluetoothA2DP]
+            )
+        } else {
+            try session.setCategory(
+                .playback,
+                mode: .spokenAudio,
+                options: [.allowBluetoothA2DP]
+            )
+        }
         try session.setPreferredSampleRate(24_000)
         try session.setPreferredIOBufferDuration(0.020)
         try session.setActive(true, options: [])
 
         let engine = AVAudioEngine()
-        let inputNode = engine.inputNode
-        try? inputNode.setVoiceProcessingEnabled(true)
-
         let playerNode = AVAudioPlayerNode()
         engine.attach(playerNode)
 
@@ -118,55 +124,59 @@ final class AVAudioVoiceIO: @unchecked Sendable {
             )
         }
 
-        engine.connect(playerNode, to: engine.mainMixerNode, format: outFormat)
+        if enableMic {
+            let inputNode = engine.inputNode
+            try? inputNode.setVoiceProcessingEnabled(true)
+            let hwInputFormat = inputNode.outputFormat(forBus: 0)
+            let converter = AVAudioConverter(from: hwInputFormat, to: targetMicFormat)
+            let micHandler: (@Sendable ([Int16], Float) -> Void)? = {
+                lock.lock()
+                defer { lock.unlock() }
+                return onMicFrame
+            }()
 
-        let hwInputFormat = inputNode.outputFormat(forBus: 0)
-        let converter = AVAudioConverter(from: hwInputFormat, to: targetMicFormat)
-        let micHandler: (@Sendable ([Int16], Float) -> Void)? = {
-            lock.lock()
-            defer { lock.unlock() }
-            return onMicFrame
-        }()
-
-        let tapBufferFrames = AVAudioFrameCount(max(320, Int(hwInputFormat.sampleRate * 0.020)))
-        inputNode.installTap(onBus: 0, bufferSize: tapBufferFrames, format: hwInputFormat) { buffer, _ in
-            guard let converter else { return }
-            let ratio = targetMicFormat.sampleRate / max(hwInputFormat.sampleRate, 1)
-            let outCapacity = AVAudioFrameCount(max(160, Int(Double(buffer.frameLength) * ratio) + 32))
-            guard let converted = AVAudioPCMBuffer(pcmFormat: targetMicFormat, frameCapacity: outCapacity) else {
-                return
-            }
-
-            nonisolated(unsafe) var provided = false
-            var convErr: NSError?
-            let status = converter.convert(to: converted, error: &convErr) { _, outStatus in
-                if provided {
-                    outStatus.pointee = .noDataNow
-                    return nil
+            let tapBufferFrames = AVAudioFrameCount(max(320, Int(hwInputFormat.sampleRate * 0.020)))
+            inputNode.installTap(onBus: 0, bufferSize: tapBufferFrames, format: hwInputFormat) { buffer, _ in
+                guard let converter else { return }
+                let ratio = targetMicFormat.sampleRate / max(hwInputFormat.sampleRate, 1)
+                let outCapacity = AVAudioFrameCount(max(160, Int(Double(buffer.frameLength) * ratio) + 32))
+                guard let converted = AVAudioPCMBuffer(pcmFormat: targetMicFormat, frameCapacity: outCapacity) else {
+                    return
                 }
-                provided = true
-                outStatus.pointee = .haveData
-                return buffer
-            }
 
-            guard status != .error, convErr == nil,
-                  converted.frameLength > 0,
-                  let chData = converted.int16ChannelData?[0] else {
-                return
+                nonisolated(unsafe) var provided = false
+                var convErr: NSError?
+                let status = converter.convert(to: converted, error: &convErr) { _, outStatus in
+                    if provided {
+                        outStatus.pointee = .noDataNow
+                        return nil
+                    }
+                    provided = true
+                    outStatus.pointee = .haveData
+                    return buffer
+                }
+
+                guard status != .error, convErr == nil,
+                      converted.frameLength > 0,
+                      let chData = converted.int16ChannelData?[0] else {
+                    return
+                }
+                let count = Int(converted.frameLength)
+                var samples = [Int16](repeating: 0, count: count)
+                var sumSq: Double = 0
+                for i in 0..<count {
+                    let s = chData[i]
+                    samples[i] = s
+                    let norm = Double(s) / 32768.0
+                    sumSq += norm * norm
+                }
+                let rms = sqrt(sumSq / Double(max(count, 1)))
+                let rmsDbfs = Float(rms > 1e-6 ? 20.0 * log10(rms) : -96.0)
+                micHandler?(samples, rmsDbfs)
             }
-            let count = Int(converted.frameLength)
-            var samples = [Int16](repeating: 0, count: count)
-            var sumSq: Double = 0
-            for i in 0..<count {
-                let s = chData[i]
-                samples[i] = s
-                let norm = Double(s) / 32768.0
-                sumSq += norm * norm
-            }
-            let rms = sqrt(sumSq / Double(max(count, 1)))
-            let rmsDbfs = Float(rms > 1e-6 ? 20.0 * log10(rms) : -96.0)
-            micHandler?(samples, rmsDbfs)
         }
+
+        engine.connect(playerNode, to: engine.mainMixerNode, format: outFormat)
 
         engine.prepare()
         try engine.start()
@@ -177,6 +187,7 @@ final class AVAudioVoiceIO: @unchecked Sendable {
         self.playerNode = playerNode
         self.playbackFormat = outFormat
         self.isRunning = true
+        self.hasMicTap = enableMic
         let routeCb = self.onRouteChanged
         lock.unlock()
 
@@ -233,14 +244,18 @@ final class AVAudioVoiceIO: @unchecked Sendable {
         lock.lock()
         let eng = engine
         let node = playerNode
+        let hadTap = hasMicTap
         engine = nil
         playerNode = nil
         playbackFormat = nil
         isRunning = false
+        hasMicTap = false
         lock.unlock()
 
         node?.stop()
-        eng?.inputNode.removeTap(onBus: 0)
+        if hadTap {
+            eng?.inputNode.removeTap(onBus: 0)
+        }
         eng?.stop()
         try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
     }

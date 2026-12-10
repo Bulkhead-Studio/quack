@@ -46,6 +46,7 @@ final class QuackVoiceController {
     private var backend: (any QuackVoiceBackendProtocol)?
     private var connectedPeers: [HomePeerConnection] = []
     private var demoTask: Task<Void, Never>?
+    private var resetOutputCaptionOnNextDelta = false
 
     var hasAPIKey: Bool {
         isDemoMode || keyStore.hasGeminiAPIKey
@@ -158,7 +159,10 @@ final class QuackVoiceController {
             peers.append(peer)
 
             if isLAN, bestNearby == nil {
-                let ageMs = UInt64(max(0, Date().timeIntervalSince(route?.lastSuccessAt ?? Date()) * 1000))
+                let isLiveOnLAN = coordinator.statesByUnitId[unit.id] != nil
+                let ageMs: UInt64 = isLiveOnLAN
+                    ? 0
+                    : UInt64(max(0, Date().timeIntervalSince(route?.lastSuccessAt ?? Date()) * 1000))
                 bestNearby = NearbyDisplayInfo(
                     unitId: unit.id,
                     friendlyName: unit.friendlyName,
@@ -255,24 +259,30 @@ final class QuackVoiceController {
             }
         }
 
-        if initialText == nil {
-            let granted = await AVAudioVoiceIO.requestMicrophonePermission()
-            guard granted else {
+        let wantMic = initialText == nil
+        let micGranted: Bool
+        if wantMic {
+            micGranted = await AVAudioVoiceIO.requestMicrophonePermission()
+            guard micGranted else {
                 errorMessage = "Microphone access is required for live voice conversations."
                 phase = .error
                 return
             }
-            do {
-                try audioIO.start()
-            } catch {
-                errorMessage = "Audio session failed: \(error.localizedDescription)"
-                phase = .error
-                return
-            }
+        } else {
+            micGranted = false
+        }
+        do {
+            // Always start audio output so Gemini Live's 24 kHz spoken response plays on text turns too.
+            try audioIO.start(enableMic: micGranted)
+        } catch {
+            errorMessage = "Audio session failed: \(error.localizedDescription)"
+            phase = .error
+            return
         }
 
         inputCaption = initialText ?? ""
         outputCaption = ""
+        resetOutputCaptionOnNextDelta = false
         outputLevel = 0
         toolBadges = []
         phase = .connecting
@@ -475,8 +485,13 @@ final class QuackVoiceController {
             syncLiveActivity()
         case .inputCaption(let text):
             inputCaption = text
+            resetOutputCaptionOnNextDelta = true
             syncLiveActivity()
         case .outputCaption(let delta):
+            if resetOutputCaptionOnNextDelta {
+                outputCaption = ""
+                resetOutputCaptionOnNextDelta = false
+            }
             outputCaption += delta
             syncLiveActivity()
         case .toolCall(let callId, let tool, let delegated):
@@ -504,6 +519,7 @@ final class QuackVoiceController {
             syncLiveActivity()
         case .turnComplete(let closure):
             outputLevel = 0
+            resetOutputCaptionOnNextDelta = true
             if closure == "close_mic" {
                 audioIO.stop()
                 stopCameraVision()

@@ -35,7 +35,7 @@ use quack_agent::voice_facade::{resolve_voice_facade_call, voice_facade_tool_def
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 pub type QuackMobileEventCallback = Option<unsafe extern "C" fn(*const c_char, *mut c_void)>;
 pub type QuackMobileAudioCallback = Option<unsafe extern "C" fn(*const i16, usize, *mut c_void)>;
@@ -138,6 +138,12 @@ struct ActiveTurnChannel {
     turn_id: u64,
     tx: mpsc::Sender<VoiceControlMsg>,
     stopped: Arc<AtomicBool>,
+    stop_notify: Arc<Notify>,
+}
+
+fn is_next_event_timeout(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("timed out") || lower.contains("timeout")
 }
 
 pub struct QuackMobileHandle {
@@ -465,12 +471,14 @@ impl QuackMobileHandle {
             .wake_arbitration
             .set_phase(WakePhaseSnapshot::Listening);
 
-        let (tx, mut rx) = mpsc::channel::<VoiceControlMsg>(64);
+        let (tx, rx) = mpsc::channel::<VoiceControlMsg>(128);
         let stopped = Arc::new(AtomicBool::new(false));
+        let stop_notify = Arc::new(Notify::new());
         *self.active_turn.lock().unwrap() = Some(ActiveTurnChannel {
             turn_id,
             tx,
             stopped: Arc::clone(&stopped),
+            stop_notify: Arc::clone(&stop_notify),
         });
 
         let runtime = Arc::clone(&self.runtime);
@@ -499,7 +507,7 @@ impl QuackMobileHandle {
                 "trigger": trigger,
             }));
 
-            let mut trace = ActiveTurnTimer::start(turn_id, presentation_id);
+            let trace = ActiveTurnTimer::start(turn_id, presentation_id);
             let prompt = runtime.prompt_preview_cached(initial_text.as_deref());
             let tools = voice_facade_tool_definitions(&runtime);
             let resume_handle = runtime.ctx.sessions.resume_token();
@@ -520,7 +528,7 @@ impl QuackMobileHandle {
             )
             .await
             {
-                Ok(s) => s,
+                Ok(s) => Arc::new(s),
                 Err(e) => {
                     sink.emit_event(&json!({
                         "type": "error",
@@ -532,6 +540,12 @@ impl QuackMobileHandle {
                         .ctx
                         .wake_arbitration
                         .set_phase(WakePhaseSnapshot::Idle);
+                    {
+                        let mut slot = active_turn_slot.lock().unwrap();
+                        if slot.as_ref().is_some_and(|a| a.turn_id == turn_id) {
+                            *slot = None;
+                        }
+                    }
                     sink.emit_event(&json!({
                         "type": "state",
                         "state": "idle",
@@ -541,249 +555,23 @@ impl QuackMobileHandle {
                 }
             };
 
-            trace.mark_ws_ready();
-            runtime.ctx.sessions.mark_connected();
-            sink.emit_event(&json!({
-                "type": "state",
-                "state": "listening",
-                "turn_id": turn_id,
-            }));
-
-            if let Some(prompt_text) = initial_text {
-                let _ = session.send_text(&prompt_text).await;
-                sink.emit_event(&json!({
-                    "type": "state",
-                    "state": "thinking",
-                    "turn_id": turn_id,
-                }));
-            }
-
-            let mut turn_outcomes: Vec<ToolTurnOutcome> = Vec::new();
-            let mut final_status = "ok";
-
-            while !stopped.load(Ordering::Acquire) {
-                tokio::select! {
-                    maybe_ctrl = rx.recv() => {
-                        match maybe_ctrl {
-                            Some(VoiceControlMsg::MicPcm16(bytes)) => {
-                                let allow = {
-                                    let d = duplex.lock().unwrap();
-                                    d.can_stream_mic_at(Instant::now(), true)
-                                };
-                                if allow && let Err(e) = session.send_pcm16_16k(&bytes).await {
-                                    sink.emit_event(&json!({ "type": "error", "turn_id": turn_id, "message": e }));
-                                    final_status = "uplink_error";
-                                    break;
-                                }
-                            }
-                            Some(VoiceControlMsg::VideoJpeg(jpeg)) => {
-                                if let Err(e) = session.send_video_jpeg(&jpeg).await {
-                                    sink.emit_event(&json!({ "type": "error", "turn_id": turn_id, "message": e }));
-                                }
-                            }
-                            Some(VoiceControlMsg::CommitAudio) => {
-                                if let Err(e) = session.commit_audio().await {
-                                    sink.emit_event(&json!({ "type": "error", "turn_id": turn_id, "message": e }));
-                                } else {
-                                    let _ = duplex.lock().unwrap().on_thinking();
-                                    runtime.ctx.wake_arbitration.set_phase(WakePhaseSnapshot::Thinking);
-                                    sink.emit_event(&json!({ "type": "state", "state": "thinking", "turn_id": turn_id }));
-                                }
-                            }
-                            Some(VoiceControlMsg::SendText(text)) => {
-                                if let Err(e) = session.send_text(&text).await {
-                                    sink.emit_event(&json!({ "type": "error", "turn_id": turn_id, "message": e }));
-                                } else {
-                                    sink.emit_event(&json!({ "type": "state", "state": "thinking", "turn_id": turn_id }));
-                                }
-                            }
-                            Some(VoiceControlMsg::Interrupt) => {
-                                trace.mark_barge_in();
-                                let _ = duplex.lock().unwrap().on_interrupted(Instant::now());
-                                let _ = session.interrupt().await;
-                                sink.emit_event(&json!({ "type": "barge_in", "turn_id": turn_id }));
-                                sink.emit_event(&json!({ "type": "state", "state": "listening", "turn_id": turn_id }));
-                            }
-                            Some(VoiceControlMsg::Stop) | None => {
-                                final_status = "stopped";
-                                break;
-                            }
-                        }
-                    }
-                    ev_res = session.next_event(Duration::from_millis(250)) => {
-                        match ev_res {
-                            Ok(Some(VoiceEvent::AudioPcm24k(bytes))) => {
-                                trace.mark_first_audio();
-                                {
-                                    let mut d = duplex.lock().unwrap();
-                                    if !matches!(d.state(), quack_agent::duplex::DuplexState::Speaking { .. }) {
-                                        let _ = d.on_speaking(Instant::now(), true);
-                                        runtime.ctx.wake_arbitration.set_phase(WakePhaseSnapshot::Speaking);
-                                        sink.emit_event(&json!({ "type": "state", "state": "speaking", "turn_id": turn_id }));
-                                    }
-                                }
-                                sink.emit_pcm24k_bytes(&bytes);
-                            }
-                            Ok(Some(VoiceEvent::InputTranscript(raw))) => {
-                                let locale = runtime.ctx.locale();
-                                if let Some(clean) = quack_agent::asr_filter::sanitize_input_transcript(
-                                    &raw,
-                                    &locale.spoken_languages,
-                                ) {
-                                    let _ = duplex.lock().unwrap().on_user_activity(Instant::now());
-                                    sink.emit_event(&json!({
-                                        "type": "input_caption",
-                                        "turn_id": turn_id,
-                                        "text": clean,
-                                    }));
-                                }
-                            }
-                            Ok(Some(VoiceEvent::OutputTranscript(delta))) => {
-                                if !delta.is_empty() {
-                                    sink.emit_event(&json!({
-                                        "type": "output_caption",
-                                        "turn_id": turn_id,
-                                        "text": delta,
-                                    }));
-                                }
-                            }
-                            Ok(Some(VoiceEvent::ToolCall { call_id, name, arguments })) => {
-                                trace.mark_tool_call();
-                                let _ = duplex.lock().unwrap().on_thinking();
-                                runtime.ctx.wake_arbitration.set_phase(WakePhaseSnapshot::Thinking);
-                                sink.emit_event(&json!({ "type": "state", "state": "thinking", "turn_id": turn_id }));
-
-                                let (canonical, canonical_args) =
-                                    match resolve_voice_facade_call(&name, arguments.clone()) {
-                                        Ok(pair) => pair,
-                                        Err(_) => (name.clone(), arguments.clone()),
-                                    };
-                                let prox_snap = proximity.lock().unwrap().clone();
-                                let peer_snap = home_peer.lock().unwrap().clone();
-                                let routing = route_mobile_tool_call(&canonical, &prox_snap);
-                                sink.emit_event(&json!({
-                                    "type": "tool_call",
-                                    "turn_id": turn_id,
-                                    "call_id": call_id,
-                                    "tool": canonical,
-                                    "routing": routing,
-                                }));
-
-                                let exec_res = execute_mobile_tool(
-                                    &runtime,
-                                    &http,
-                                    &prox_snap,
-                                    peer_snap.as_ref(),
-                                    &canonical,
-                                    canonical_args.clone(),
-                                )
-                                .await;
-                                trace.mark_tool_done();
-
-                                let (ok, payload) = match exec_res {
-                                    Ok(v) => (true, v),
-                                    Err(e) => (false, json!({ "status": "error", "retryable": false, "error": e })),
-                                };
-                                turn_outcomes.push(ToolTurnOutcome::from_invocation(
-                                    &canonical,
-                                    &canonical_args,
-                                    ok,
-                                    &payload,
-                                    canonical == "sounds.play" && ok,
-                                ));
-                                sink.emit_event(&json!({
-                                    "type": "tool_result",
-                                    "turn_id": turn_id,
-                                    "call_id": call_id,
-                                    "tool": canonical,
-                                    "ok": ok,
-                                    "output": payload,
-                                }));
-
-                                let _ = session
-                                    .send_tool_response_batch(vec![(call_id, name, payload)])
-                                    .await;
-                            }
-                            Ok(Some(VoiceEvent::ToolCallCancelled(ids))) => {
-                                let _ = session.settle_tool_call_batch(&ids).await;
-                            }
-                            Ok(Some(VoiceEvent::Interrupted)) => {
-                                trace.mark_barge_in();
-                                let _ = duplex.lock().unwrap().on_interrupted(Instant::now());
-                                runtime.ctx.wake_arbitration.set_phase(WakePhaseSnapshot::Listening);
-                                sink.emit_event(&json!({ "type": "barge_in", "turn_id": turn_id }));
-                                sink.emit_event(&json!({ "type": "state", "state": "listening", "turn_id": turn_id }));
-                            }
-                            Ok(Some(VoiceEvent::ResumeToken(tok))) => {
-                                runtime.ctx.sessions.set_resume_token(tok);
-                            }
-                            Ok(Some(VoiceEvent::ResumeUnavailable)) => {
-                                runtime.ctx.sessions.clear_resume_token();
-                            }
-                            Ok(Some(VoiceEvent::UsageMetadata(usage))) => {
-                                trace.record_token_usage(&usage, 0.0);
-                            }
-                            Ok(Some(VoiceEvent::TurnComplete)) => {
-                                let closure = classify_turn_closure(&turn_outcomes);
-                                turn_outcomes.clear();
-                                sink.emit_event(&json!({
-                                    "type": "turn_complete",
-                                    "turn_id": turn_id,
-                                    "closure": match closure {
-                                        TurnClosurePolicy::CloseMicPreserveSession => "close_mic",
-                                        TurnClosurePolicy::KeepBoundedFollowUp => "follow_up",
-                                    },
-                                }));
-                                if closure == TurnClosurePolicy::CloseMicPreserveSession {
-                                    break;
-                                }
-                                duplex.lock().unwrap().resume_followup(Instant::now(), false);
-                                runtime.ctx.wake_arbitration.set_phase(WakePhaseSnapshot::Listening);
-                                sink.emit_event(&json!({ "type": "state", "state": "listening", "turn_id": turn_id }));
-                            }
-                            Ok(Some(VoiceEvent::Error(e))) => {
-                                sink.emit_event(&json!({ "type": "error", "turn_id": turn_id, "message": e }));
-                                final_status = "provider_error";
-                                break;
-                            }
-                            Ok(Some(_)) => {}
-                            Ok(None) => {
-                                // Check bounded duplex follow-up / listen deadline expiry.
-                                let expired = duplex.lock().unwrap().is_listen_expired(Instant::now());
-                                if expired {
-                                    break;
-                                }
-                            }
-                            Err(e) => {
-                                sink.emit_event(&json!({ "type": "error", "turn_id": turn_id, "message": e }));
-                                final_status = "transport_error";
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-
-            let _ = session.close().await;
-            runtime.ctx.sessions.mark_closed();
-            duplex.lock().unwrap().reset_idle();
-            runtime
-                .ctx
-                .wake_arbitration
-                .set_phase(WakePhaseSnapshot::Idle);
-            runtime.ctx.traces.push(trace.finish(final_status));
-
-            {
-                let mut slot = active_turn_slot.lock().unwrap();
-                if slot.as_ref().is_some_and(|a| a.turn_id == turn_id) {
-                    *slot = None;
-                }
-            }
-            sink.emit_event(&json!({
-                "type": "state",
-                "state": "idle",
-                "turn_id": turn_id,
-            }));
+            run_voice_session_loop(
+                session,
+                turn_id,
+                trace,
+                initial_text,
+                rx,
+                stopped,
+                stop_notify,
+                runtime,
+                duplex,
+                proximity,
+                home_peer,
+                active_turn_slot,
+                http,
+                sink,
+            )
+            .await;
         });
 
         Ok(turn_id)
@@ -856,6 +644,7 @@ impl QuackMobileHandle {
         if let Some(active) = self.active_turn.lock().unwrap().take() {
             active.stopped.store(true, Ordering::Release);
             let _ = active.tx.try_send(VoiceControlMsg::Stop);
+            active.stop_notify.notify_waiters();
         }
     }
 
@@ -863,6 +652,308 @@ impl QuackMobileHandle {
         let traces = self.runtime.ctx.traces.recent(limit.clamp(1, 50));
         serde_json::to_value(traces).unwrap_or_else(|_| json!([]))
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_voice_session_loop<S: VoiceSession + 'static>(
+    session: Arc<S>,
+    turn_id: u64,
+    mut trace: ActiveTurnTimer,
+    initial_text: Option<String>,
+    mut rx: mpsc::Receiver<VoiceControlMsg>,
+    stopped: Arc<AtomicBool>,
+    stop_notify: Arc<Notify>,
+    runtime: Arc<QuackRuntime>,
+    duplex: Arc<Mutex<DuplexTurnController<MediaSourceId>>>,
+    proximity: Arc<Mutex<MobileProximityContext>>,
+    home_peer: Arc<Mutex<Option<HomePeerEndpoint>>>,
+    active_turn_slot: Arc<Mutex<Option<ActiveTurnChannel>>>,
+    http: reqwest::Client,
+    sink: CallbackSink,
+) {
+    trace.mark_ws_ready();
+    runtime.ctx.sessions.mark_connected();
+    sink.emit_event(&json!({
+        "type": "state",
+        "state": "listening",
+        "turn_id": turn_id,
+    }));
+
+    if let Some(prompt_text) = initial_text {
+        let _ = session.send_text(&prompt_text).await;
+        let _ = duplex.lock().unwrap().on_thinking();
+        sink.emit_event(&json!({
+            "type": "state",
+            "state": "thinking",
+            "turn_id": turn_id,
+        }));
+    }
+
+    // Run uplink (mic PCM16, camera JPEGs, PTT commits, text turns, interrupts) on its own task
+    // so 20 ms capture frames never cancel or starve `session.next_event(...)` on the receive path.
+    let uplink_session = Arc::clone(&session);
+    let uplink_stopped = Arc::clone(&stopped);
+    let uplink_notify = Arc::clone(&stop_notify);
+    let uplink_duplex = Arc::clone(&duplex);
+    let uplink_runtime = Arc::clone(&runtime);
+    let uplink_task = tokio::spawn(async move {
+        while !uplink_stopped.load(Ordering::Acquire) {
+            let Some(msg) = rx.recv().await else {
+                break;
+            };
+            match msg {
+                VoiceControlMsg::MicPcm16(bytes) => {
+                    let allow = {
+                        let d = uplink_duplex.lock().unwrap();
+                        d.can_stream_mic_at(Instant::now(), true)
+                    };
+                    if allow && let Err(e) = uplink_session.send_pcm16_16k(&bytes).await {
+                        sink.emit_event(&json!({ "type": "error", "turn_id": turn_id, "message": e }));
+                        uplink_stopped.store(true, Ordering::Release);
+                        uplink_notify.notify_waiters();
+                        break;
+                    }
+                }
+                VoiceControlMsg::VideoJpeg(jpeg) => {
+                    if let Err(e) = uplink_session.send_video_jpeg(&jpeg).await {
+                        sink.emit_event(&json!({ "type": "error", "turn_id": turn_id, "message": e }));
+                    }
+                }
+                VoiceControlMsg::CommitAudio => {
+                    if let Err(e) = uplink_session.commit_audio().await {
+                        sink.emit_event(&json!({ "type": "error", "turn_id": turn_id, "message": e }));
+                    } else {
+                        let _ = uplink_duplex.lock().unwrap().on_thinking();
+                        uplink_runtime
+                            .ctx
+                            .wake_arbitration
+                            .set_phase(WakePhaseSnapshot::Thinking);
+                        sink.emit_event(&json!({ "type": "state", "state": "thinking", "turn_id": turn_id }));
+                    }
+                }
+                VoiceControlMsg::SendText(text) => {
+                    if let Err(e) = uplink_session.send_text(&text).await {
+                        sink.emit_event(&json!({ "type": "error", "turn_id": turn_id, "message": e }));
+                    } else {
+                        let _ = uplink_duplex.lock().unwrap().on_thinking();
+                        sink.emit_event(&json!({ "type": "state", "state": "thinking", "turn_id": turn_id }));
+                    }
+                }
+                VoiceControlMsg::Interrupt => {
+                    let _ = uplink_duplex.lock().unwrap().on_interrupted(Instant::now());
+                    let _ = uplink_session.interrupt().await;
+                    sink.emit_event(&json!({ "type": "barge_in", "turn_id": turn_id }));
+                    sink.emit_event(&json!({ "type": "state", "state": "listening", "turn_id": turn_id }));
+                }
+                VoiceControlMsg::Stop => {
+                    uplink_stopped.store(true, Ordering::Release);
+                    uplink_notify.notify_waiters();
+                    break;
+                }
+            }
+        }
+    });
+
+    let mut turn_outcomes: Vec<ToolTurnOutcome> = Vec::new();
+    let mut final_status = "ok";
+    let mut deadline_tick = tokio::time::interval(Duration::from_millis(250));
+    deadline_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    while !stopped.load(Ordering::Acquire) {
+        tokio::select! {
+            biased;
+            _ = stop_notify.notified() => {
+                final_status = "stopped";
+                break;
+            }
+            ev_res = session.next_event(Duration::from_secs(25)) => {
+                match ev_res {
+                    Ok(Some(VoiceEvent::AudioPcm24k(bytes))) => {
+                        trace.mark_first_audio();
+                        {
+                            let mut d = duplex.lock().unwrap();
+                            if !matches!(d.state(), quack_agent::duplex::DuplexState::Speaking { .. }) {
+                                let _ = d.on_speaking(Instant::now(), true);
+                                runtime.ctx.wake_arbitration.set_phase(WakePhaseSnapshot::Speaking);
+                                sink.emit_event(&json!({ "type": "state", "state": "speaking", "turn_id": turn_id }));
+                            }
+                        }
+                        sink.emit_pcm24k_bytes(&bytes);
+                    }
+                    Ok(Some(VoiceEvent::InputTranscript(raw))) => {
+                        let locale = runtime.ctx.locale();
+                        if let Some(clean) = quack_agent::asr_filter::sanitize_input_transcript(
+                            &raw,
+                            &locale.spoken_languages,
+                        ) {
+                            let _ = duplex.lock().unwrap().on_user_activity(Instant::now());
+                            sink.emit_event(&json!({
+                                "type": "input_caption",
+                                "turn_id": turn_id,
+                                "text": clean,
+                            }));
+                        }
+                    }
+                    Ok(Some(VoiceEvent::OutputTranscript(delta))) => {
+                        if !delta.is_empty() {
+                            sink.emit_event(&json!({
+                                "type": "output_caption",
+                                "turn_id": turn_id,
+                                "text": delta,
+                            }));
+                        }
+                    }
+                    Ok(Some(VoiceEvent::ToolCall { call_id, name, arguments })) => {
+                        trace.mark_tool_call();
+                        let _ = duplex.lock().unwrap().on_thinking();
+                        runtime.ctx.wake_arbitration.set_phase(WakePhaseSnapshot::Thinking);
+                        sink.emit_event(&json!({ "type": "state", "state": "thinking", "turn_id": turn_id }));
+
+                        let (canonical, canonical_args) =
+                            match resolve_voice_facade_call(&name, arguments.clone()) {
+                                Ok(pair) => pair,
+                                Err(_) => (name.clone(), arguments.clone()),
+                            };
+                        let prox_snap = proximity.lock().unwrap().clone();
+                        let peer_snap = home_peer.lock().unwrap().clone();
+                        let routing = route_mobile_tool_call(&canonical, &prox_snap);
+                        sink.emit_event(&json!({
+                            "type": "tool_call",
+                            "turn_id": turn_id,
+                            "call_id": call_id,
+                            "tool": canonical,
+                            "routing": routing,
+                        }));
+
+                        let exec_res = execute_mobile_tool(
+                            &runtime,
+                            &http,
+                            &prox_snap,
+                            peer_snap.as_ref(),
+                            &canonical,
+                            canonical_args.clone(),
+                        )
+                        .await;
+                        trace.mark_tool_done();
+
+                        let (ok, payload) = match exec_res {
+                            Ok(v) => (true, v),
+                            Err(e) => (false, json!({ "status": "error", "retryable": false, "error": e })),
+                        };
+                        turn_outcomes.push(ToolTurnOutcome::from_invocation(
+                            &canonical,
+                            &canonical_args,
+                            ok,
+                            &payload,
+                            canonical == "sounds.play" && ok,
+                        ));
+                        sink.emit_event(&json!({
+                            "type": "tool_result",
+                            "turn_id": turn_id,
+                            "call_id": call_id,
+                            "tool": canonical,
+                            "ok": ok,
+                            "output": payload,
+                        }));
+
+                        let _ = session
+                            .send_tool_response_batch(vec![(call_id, name, payload)])
+                            .await;
+                    }
+                    Ok(Some(VoiceEvent::ToolCallCancelled(ids))) => {
+                        let _ = session.settle_tool_call_batch(&ids).await;
+                    }
+                    Ok(Some(VoiceEvent::Interrupted)) => {
+                        trace.mark_barge_in();
+                        let _ = duplex.lock().unwrap().on_interrupted(Instant::now());
+                        runtime.ctx.wake_arbitration.set_phase(WakePhaseSnapshot::Listening);
+                        sink.emit_event(&json!({ "type": "barge_in", "turn_id": turn_id }));
+                        sink.emit_event(&json!({ "type": "state", "state": "listening", "turn_id": turn_id }));
+                    }
+                    Ok(Some(VoiceEvent::ResumeToken(tok))) => {
+                        runtime.ctx.sessions.set_resume_token(tok);
+                    }
+                    Ok(Some(VoiceEvent::ResumeUnavailable)) => {
+                        runtime.ctx.sessions.clear_resume_token();
+                    }
+                    Ok(Some(VoiceEvent::UsageMetadata(usage))) => {
+                        trace.record_token_usage(&usage, 0.0);
+                    }
+                    Ok(Some(VoiceEvent::TurnComplete)) => {
+                        let closure = classify_turn_closure(&turn_outcomes);
+                        turn_outcomes.clear();
+                        sink.emit_event(&json!({
+                            "type": "turn_complete",
+                            "turn_id": turn_id,
+                            "closure": match closure {
+                                TurnClosurePolicy::CloseMicPreserveSession => "close_mic",
+                                TurnClosurePolicy::KeepBoundedFollowUp => "follow_up",
+                            },
+                        }));
+                        if closure == TurnClosurePolicy::CloseMicPreserveSession {
+                            break;
+                        }
+                        duplex.lock().unwrap().resume_followup(Instant::now(), false);
+                        runtime.ctx.wake_arbitration.set_phase(WakePhaseSnapshot::Listening);
+                        sink.emit_event(&json!({ "type": "state", "state": "listening", "turn_id": turn_id }));
+                    }
+                    Ok(Some(VoiceEvent::Error(e))) => {
+                        sink.emit_event(&json!({ "type": "error", "turn_id": turn_id, "message": e }));
+                        final_status = "provider_error";
+                        break;
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        // Clean WebSocket EOF from provider.
+                        final_status = "eof";
+                        break;
+                    }
+                    Err(e) if is_next_event_timeout(&e) => {
+                        // Normal idle read timeout on `TungsteniteGeminiLiveSession::next_event` —
+                        // never surface as a transport error; close quietly only if listen deadline expired.
+                        if duplex.lock().unwrap().is_listen_expired(Instant::now()) {
+                            final_status = "idle_timeout";
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        sink.emit_event(&json!({ "type": "error", "turn_id": turn_id, "message": e }));
+                        final_status = "transport_error";
+                        break;
+                    }
+                }
+            }
+            _ = deadline_tick.tick() => {
+                if duplex.lock().unwrap().is_listen_expired(Instant::now()) {
+                    final_status = "idle_timeout";
+                    break;
+                }
+            }
+        }
+    }
+
+    stopped.store(true, Ordering::Release);
+    uplink_task.abort();
+    let _ = session.close().await;
+    runtime.ctx.sessions.mark_closed();
+    duplex.lock().unwrap().reset_idle();
+    runtime
+        .ctx
+        .wake_arbitration
+        .set_phase(WakePhaseSnapshot::Idle);
+    runtime.ctx.traces.push(trace.finish(final_status));
+
+    {
+        let mut slot = active_turn_slot.lock().unwrap();
+        if slot.as_ref().is_some_and(|a| a.turn_id == turn_id) {
+            *slot = None;
+        }
+    }
+    sink.emit_event(&json!({
+        "type": "state",
+        "state": "idle",
+        "turn_id": turn_id,
+    }));
 }
 
 async fn execute_mobile_tool(
@@ -1293,5 +1384,256 @@ mod tests {
         // Wall Hub mode promotes device class to FixedDisplay (priority 100).
         engine.set_device_class(DeviceClass::FixedDisplay);
         assert_eq!(*engine.device_class.lock().unwrap(), DeviceClass::FixedDisplay);
+    }
+
+    struct MockTimeoutVoiceSession {
+        script: Mutex<std::collections::VecDeque<Result<Option<VoiceEvent>, String>>>,
+        mic_chunks: Mutex<usize>,
+    }
+
+    #[async_trait::async_trait]
+    impl VoiceSession for MockTimeoutVoiceSession {
+        fn backend_name(&self) -> &'static str {
+            "mock-timeout"
+        }
+
+        async fn send_pcm16_16k(&self, _pcm_bytes: &[u8]) -> Result<(), String> {
+            *self.mic_chunks.lock().unwrap() += 1;
+            Ok(())
+        }
+
+        async fn commit_audio(&self) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn send_text(&self, _text: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn send_tool_response(&self, _: &str, _: &str, _: Value) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn interrupt(&self) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn next_event(&self, _timeout: Duration) -> Result<Option<VoiceEvent>, String> {
+            if let Some(item) = self.script.lock().unwrap().pop_front() {
+                return item;
+            }
+            Ok(None)
+        }
+
+        async fn close(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct CaptureState {
+        events: Mutex<Vec<Value>>,
+        audio_samples: Mutex<usize>,
+    }
+
+    unsafe extern "C" fn capture_event_cb(json_ptr: *const c_char, user_data: *mut c_void) {
+        let state = unsafe { &*(user_data as *const CaptureState) };
+        if let Ok(raw) = unsafe { CStr::from_ptr(json_ptr) }.to_str()
+            && let Ok(val) = serde_json::from_str::<Value>(raw)
+        {
+            state.events.lock().unwrap().push(val);
+        }
+    }
+
+    unsafe extern "C" fn capture_audio_cb(
+        _samples: *const i16,
+        sample_count: usize,
+        user_data: *mut c_void,
+    ) {
+        let state = unsafe { &*(user_data as *const CaptureState) };
+        *state.audio_samples.lock().unwrap() += sample_count;
+    }
+
+    #[test]
+    fn session_loop_survives_next_event_timeouts_and_delivers_audio_and_captions() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt_cfg = QuackRuntimeConfig::new(dir.path().to_path_buf());
+        let runtime = QuackRuntime::new(rt_cfg).unwrap();
+        let duplex = Arc::new(Mutex::new(DuplexTurnController::new(FollowupPolicy::default())));
+        duplex.lock().unwrap().start_listening_for(Instant::now(), false);
+        let proximity = Arc::new(Mutex::new(MobileProximityContext::default()));
+        let home_peer = Arc::new(Mutex::new(None));
+        let active_slot = Arc::new(Mutex::new(None));
+        let http = build_http_client().unwrap();
+
+        let cap = Box::new(CaptureState {
+            events: Mutex::new(Vec::new()),
+            audio_samples: Mutex::new(0),
+        });
+        let cap_ptr = (&*cap as *const CaptureState) as *mut c_void;
+        let sink = CallbackSink {
+            event_cb: Some(capture_event_cb),
+            audio_cb: Some(capture_audio_cb),
+            user_data: cap_ptr as usize,
+        };
+
+        let mock = Arc::new(MockTimeoutVoiceSession {
+            script: Mutex::new(std::collections::VecDeque::from([
+                Err("tungstenite next_event timed out".to_string()),
+                Err("tungstenite next_event timed out".to_string()),
+                Ok(Some(VoiceEvent::AudioPcm24k(vec![0u8; 480]))),
+                Ok(Some(VoiceEvent::OutputTranscript("Hello from Quack!".into()))),
+                Ok(Some(VoiceEvent::TurnComplete)),
+                Ok(None),
+            ])),
+            mic_chunks: Mutex::new(0),
+        });
+
+        let tokio_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_tx, rx) = mpsc::channel(16);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop_notify = Arc::new(Notify::new());
+        let trace = ActiveTurnTimer::start(1, 1);
+
+        tokio_rt.block_on(run_voice_session_loop(
+            Arc::clone(&mock),
+            1,
+            trace,
+            None,
+            rx,
+            stopped,
+            stop_notify,
+            runtime,
+            duplex,
+            proximity,
+            home_peer,
+            active_slot,
+            http,
+            sink,
+        ));
+
+        let events = cap.events.lock().unwrap();
+        let errors: Vec<_> = events.iter().filter(|e| e["type"] == "error").collect();
+        assert!(errors.is_empty(), "idle next_event timeouts must never emit errors: {errors:?}");
+        assert!(
+            events
+                .iter()
+                .any(|e| e["type"] == "output_caption" && e["text"] == "Hello from Quack!"),
+            "expected output caption after surviving timeouts; got: {events:?}"
+        );
+        assert_eq!(*cap.audio_samples.lock().unwrap(), 240);
+    }
+
+    #[test]
+    #[ignore = "Live 0 dB E2E test requiring GEMINI_API_KEY in env or ~/.config/quack/secrets.env"]
+    fn live_e2e_gemini_voice_turn_0db() {
+        let mut api_key = std::env::var("GEMINI_API_KEY")
+            .or_else(|_| std::env::var("GOOGLE_API_KEY"))
+            .unwrap_or_default();
+        if api_key.trim().is_empty()
+            && let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+            && let Ok(raw) = std::fs::read_to_string(home.join(".config/quack/secrets.env"))
+        {
+            for line in raw.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                if let Some((k, v)) = trimmed.split_once('=') {
+                    let k = k.trim();
+                    let v = v.trim().trim_matches('"').trim_matches('\'');
+                    if matches!(k, "GEMINI_API_KEY" | "GOOGLE_API_KEY") && !v.is_empty() {
+                        api_key = v.to_string();
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(!api_key.trim().is_empty(), "GEMINI_API_KEY required for live 0 dB E2E test");
+        let dir = tempfile::tempdir().unwrap();
+        let cap = Box::new(CaptureState {
+            events: Mutex::new(Vec::new()),
+            audio_samples: Mutex::new(0),
+        });
+        let cap_ptr = (&*cap as *const CaptureState) as *mut c_void;
+
+        let engine = QuackMobileHandle::new(
+            MobileEngineConfig {
+                data_dir: dir.path().to_string_lossy().into_owned(),
+                unit_id: Some("ios-live-e2e".into()),
+                friendly_name: Some("iPhone E2E".into()),
+                ui_language: Some("en".into()),
+                spoken_languages: Some(vec!["en".into(), "he".into()]),
+            },
+            Some(capture_event_cb),
+            Some(capture_audio_cb),
+            cap_ptr,
+        )
+        .unwrap();
+
+        let _tid = engine
+            .start_voice_turn(StartVoiceTurnOptions {
+                api_key,
+                model: None,
+                voice: None,
+                trigger: Some("tap".into()),
+                initial_text: None,
+            })
+            .unwrap();
+
+        // Wait until listening, then stream 1.2s of silent 16 kHz PCM frames (must survive well past 250ms!).
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(10) {
+            let events = cap.events.lock().unwrap();
+            if events.iter().any(|e| e["type"] == "error") {
+                panic!("live connect error: {:?}", *events);
+            }
+            if events.iter().any(|e| e["type"] == "state" && e["state"] == "listening") {
+                break;
+            }
+            drop(events);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let silent_20ms = [0i16; 320];
+        for _ in 0..60 {
+            assert_eq!(engine.push_mic_pcm16(&silent_20ms), 0);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // Now send a live text prompt over the open session and verify real 24 kHz audio + caption!
+        engine
+            .send_text_turn("Reply with exactly three words: Quack is ready.")
+            .unwrap();
+
+        let reply_start = Instant::now();
+        while reply_start.elapsed() < Duration::from_secs(20) {
+            let events = cap.events.lock().unwrap();
+            if events.iter().any(|e| e["type"] == "error") {
+                panic!("live session error: {:?}", *events);
+            }
+            if events.iter().any(|e| e["type"] == "turn_complete") {
+                break;
+            }
+            drop(events);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        engine.stop_voice_turn();
+        std::thread::sleep(Duration::from_millis(150));
+
+        let events = cap.events.lock().unwrap();
+        let errors: Vec<_> = events.iter().filter(|e| e["type"] == "error").collect();
+        let captions: String = events
+            .iter()
+            .filter(|e| e["type"] == "output_caption")
+            .filter_map(|e| e["text"].as_str())
+            .collect();
+        let audio_samples = *cap.audio_samples.lock().unwrap();
+        assert!(errors.is_empty(), "unexpected live errors: {errors:?}");
+        assert!(audio_samples > 0, "expected real 24 kHz PCM audio from Gemini Live; events={events:?}");
+        assert!(!captions.trim().is_empty(), "expected non-empty output caption; events={events:?}");
+        eprintln!("LIVE 0 dB E2E PASS: {audio_samples} PCM24k samples ({:.2}s), caption={captions:?}", audio_samples as f64 / 24000.0);
     }
 }

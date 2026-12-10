@@ -3921,6 +3921,7 @@ dependencies = [
 name = "quack-mobile-ffi"
 version = "0.3.1"
 dependencies = [
+ "async-trait",
  "quack-agent",
  "reqwest",
  "rustls",

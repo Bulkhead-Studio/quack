@@ -222,10 +222,10 @@ struct QuackVoiceView: View {
         if voice.proximity.audioRoute.isPersonalRoute {
             return "\(voice.proximity.audioRoute.shortLabel) · iPhone"
         }
+        if voice.proximity.willYieldSoundToNearbyDisplay, let nearby = voice.proximity.nearbyDisplay {
+            return "Sounds → \(nearby.friendlyName)"
+        }
         if let nearby = voice.proximity.nearbyDisplay, nearby.isLAN {
-            if voice.proximity.preferNearbyDisplayForSound {
-                return "Sounds → \(nearby.friendlyName)"
-            }
             return "Sounds · iPhone"
         }
         return "Standalone · Gemini Live"
