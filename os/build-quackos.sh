@@ -186,6 +186,8 @@ install -D -m 0644 "$OS_DIR/common/systemd/defer-boot.conf" \
     "$ROOTFS/etc/systemd/system/btproxy.service.d/10-quack-defer.conf"
 install -D -m 0644 "$OS_DIR/common/systemd/defer-boot.conf" \
     "$ROOTFS/etc/systemd/system/mediamtx.service.d/10-quack-defer.conf"
+install -D -m 0644 "$REPO_ROOT/packaging/mediamtx.service.d/20-quack-log-level.conf" \
+    "$ROOTFS/etc/systemd/system/mediamtx.service.d/20-quack-log-level.conf"
 install -D -m 0644 "$OS_DIR/common/systemd/defer-boot.conf" \
     "$ROOTFS/etc/systemd/system/quack-camera-gate.service.d/10-quack-defer.conf"
 install -D -m 0644 "$OS_DIR/common/network/iwd-main.conf" \
@@ -354,6 +356,7 @@ required_files=(
     "$ROOTFS/etc/systemd/system/quack.service.d/10-quack-turbo.conf"
     "$ROOTFS/etc/systemd/system/btproxy.service.d/10-quack-defer.conf"
     "$ROOTFS/etc/systemd/system/mediamtx.service.d/10-quack-defer.conf"
+    "$ROOTFS/etc/systemd/system/mediamtx.service.d/20-quack-log-level.conf"
     "$ROOTFS/etc/systemd/system/quack-camera-gate.service.d/10-quack-defer.conf"
     "$ROOTFS/usr/share/quack/os/defer-boot.conf"
     "$ROOTFS/usr/share/quack/os/network/iwd-main.conf"

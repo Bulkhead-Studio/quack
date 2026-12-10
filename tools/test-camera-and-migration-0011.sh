@@ -404,7 +404,7 @@ err_lines="$(wc -l < "$ERR_LOG" | tr -d '[:space:]')"
 python3 - "$DEM/shutter-closed-logged-at" <<'PY'
 import sys, time
 from pathlib import Path
-Path(sys.argv[1]).write_text(f"{int(time.time()) - 65}\n", encoding="utf-8")
+Path(sys.argv[1]).write_text(f"{time.monotonic() - 65}\n", encoding="utf-8")
 PY
 rc=0
 QUACK_CAMERA_REF_DIR="$DEM/refs" \
@@ -422,6 +422,43 @@ err_lines="$(wc -l < "$ERR_LOG" | tr -d '[:space:]')"
 [ "$err_lines" = "2" ] \
   || fail "closed shutter must emit a 2nd log line after cooldown expires, got $err_lines"
 
+# Main and sub share the closed-shutter cooldown even when MediaMTX starts both at once.
+python3 - "$REPO_ROOT/packaging/quack-camera-demand" "$DEM" "$DISABLED_MISSING" "$STUB_CTL" <<'PY'
+import os
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Barrier
+
+helper, directory, disabled, systemctl = sys.argv[1:]
+directory = Path(directory)
+stamp = directory / "shutter-closed-logged-at"
+env = dict(os.environ,
+    QUACK_CAMERA_REF_DIR=str(directory / "refs"),
+    QUACK_CAMERA_SHUTTER_FILE=str(directory / "shutter"),
+    QUACK_CAMERA_ACTIVE_STREAMS_FILE=str(directory / "active-streams"),
+    QUACK_CAMERA_DISABLED_FILE=disabled,
+    QUACK_CAMERA_LEGACY_DISABLED_FILE=disabled,
+    QUACK_CAMERA_SYSTEMCTL=systemctl,
+    QUACK_CAMERA_DEMAND_ONCE="1",
+)
+
+def invoke(stream, ready):
+    ready.wait(timeout=5)
+    result = subprocess.run([helper, stream], env=env, capture_output=True, text=True, timeout=5)
+    assert result.returncode == 1, result
+    return result.stderr.count("privacy shutter is not confirmed open")
+
+with ThreadPoolExecutor(max_workers=2) as executor:
+    for _ in range(5):
+        stamp.unlink(missing_ok=True)
+        ready = Barrier(2)
+        runs = [executor.submit(invoke, stream, ready) for stream in ("main", "sub")]
+        logged = sum(run.result() for run in runs)
+        assert logged == 1, f"simultaneous closed-shutter requests logged {logged} warnings"
+PY
+
 # Scenario D: closed-shutter backoff sleeps cleanly (no tight-loop exit) and exits 0 immediately on SIGTERM
 rm -f "$DEM/refs"/* "$STUB_STATE" "$DEM/shutter-closed-logged-at"
 : > "$STUB_LOG"
@@ -436,11 +473,12 @@ QUACK_CAMERA_DEMAND_ONCE=0 \
 QUACK_CAMERA_SHUTTER_BACKOFF_SECS=15 \
 QUACK_CAMERA_SHUTTER_POLL_SECS=1 \
 QUACK_CAMERA_SHUTTER_LOG_INTERVAL_SECS=60 \
+QUACK_CAMERA_SHUTTER_LOG_STAMP_FILE="$DEM/refs" \
   "$REPO_ROOT/packaging/quack-camera-demand" main 2>/dev/null &
 dem_pid=$!
 sleep 0.3
 kill -0 "$dem_pid" 2>/dev/null \
-  || fail "closed-shutter demand exited immediately instead of backing off cleanly"
+  || fail "closed-shutter demand exited instead of backing off with an unwritable stamp"
 term_t0="$(python3 -c 'import time; print(time.monotonic())')"
 kill -TERM "$dem_pid"
 term_rc=0

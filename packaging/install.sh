@@ -881,6 +881,9 @@ if [ "$CAMERA" = yes ]; then
     put "$HERE/packaging/quack-camera-gate.service" "$UNITS/quack-camera-gate.service" 0644
     put "$HERE/packaging/quack-camera-publisher.service" "$UNITS/quack-camera-publisher.service" 0644
     put "$HERE/packaging/mediamtx.service" "$UNITS/mediamtx.service" 0644
+    run install -d -m 0755 "$UNITS/mediamtx.service.d"
+    put "$HERE/packaging/mediamtx.service.d/20-quack-log-level.conf" \
+        "$UNITS/mediamtx.service.d/20-quack-log-level.conf" 0644
     # Create /run/quack-camera at boot via tmpfiles.d and use optional ReadWritePaths=-/run/quack-camera/handoff
     # so quack.service never hits 226/NAMESPACE on cold boot and cannot alter shutter/refs.
     if [ -n "$DRY" ]; then
