@@ -370,7 +370,24 @@ if [ "$RUN_SOAK" = "1" ]; then
   fi
   if ! printf '%s\n' "$soak_json" | python3 -c '
 import json, math, sys
-data = json.load(sys.stdin)
+from decimal import Decimal, DecimalException
+
+def unique_object(pairs):
+    data = {}
+    for key, value in pairs:
+        if key in data:
+            raise ValueError("duplicate JSON key")
+        data[key] = value
+    return data
+
+def invalid_constant(_):
+    raise ValueError("nonfinite JSON number")
+
+try:
+    data = json.load(sys.stdin, object_pairs_hook=unique_object, parse_float=Decimal, parse_constant=invalid_constant)
+except (ValueError, DecimalException, RecursionError):
+    print("FAIL: invalid soak health JSON", file=sys.stderr)
+    sys.exit(1)
 if not isinstance(data, dict):
     print("FAIL: soak health JSON is not an object", file=sys.stderr)
     sys.exit(1)
@@ -380,7 +397,7 @@ def opt_num(*keys):
     for k in keys:
         for src in (data, counters, metrics):
             v = src.get(k)
-            if isinstance(v, (int, float)) and not isinstance(v, bool):
+            if isinstance(v, (int, Decimal)) and not isinstance(v, bool):
                 return float(v)
     return None
 def num(*keys):
@@ -390,7 +407,7 @@ violations = []
 def required_count(*keys):
     values = [source[key] for source in (data, counters, metrics) for key in keys if key in source]
     if not values or any(
-        type(value) not in (int, float) or not 0 <= value < 2**64 or int(value) != value
+        type(value) not in (int, Decimal) or not 0 <= value < 2**64 or int(value) != value
         for value in values
     ) or any(value != values[0] for value in values):
         violations.append(f"{keys[0]} missing, invalid, or conflicting count")
@@ -460,7 +477,7 @@ for seq_k in ("turns", "traces"):
                 or sp.get("aec_active_any") is True
             )
             ev = t.get("aec_erle_db")
-            has_finite_erle = isinstance(ev, (int, float)) and not isinstance(ev, bool) and math.isfinite(float(ev))
+            has_finite_erle = isinstance(ev, (int, Decimal)) and not isinstance(ev, bool) and math.isfinite(float(ev))
             if has_finite_erle:
                 raw_erle_samples += 1
             if is_aec_active:

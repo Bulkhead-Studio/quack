@@ -326,6 +326,30 @@ out="$(run_canary --soak 2>&1)" || rc=$?
 assert_contains "$out" "audible_empty_said_reply_count" "strict soak should name malformed channel"
 echo "PASS: all four health channels require consistent unsigned counts"
 
+for mutation in duplicate oversized_wire fractional_wire; do
+  reset_clean_state
+  python3 - "$STATE_DIR/health.json" "$mutation" <<'PY'
+import sys
+from pathlib import Path
+path = Path(sys.argv[1])
+token = {
+    "duplicate": '1, "audible_empty_said_reply_count": 0',
+    "oversized_wire": "9" * 4401,
+    "fractional_wire": "1e-400",
+}[sys.argv[2]]
+path.write_text(path.read_text().replace('"audible_empty_said_reply_count": 0', f'"audible_empty_said_reply_count": {token}'))
+PY
+  rc=0
+  out="$(run_canary --soak 2>&1)" || rc=$?
+  [ "$rc" -ne 0 ] || fail "strict soak accepted $mutation health JSON"
+  if [ "$mutation" = "fractional_wire" ]; then
+    assert_contains "$out" "audible_empty_said_reply_count" "fractional count should name the invalid channel"
+  else
+    assert_contains "$out" "invalid soak health JSON" "bad JSON should produce a gate failure"
+  fi
+done
+echo "PASS: duplicate keys, oversized JSON integers, and subnormal fractional counts rejected"
+
 # ---- 1b. Fresh-boot 0-turn soak pass + mediamtx absent + packs.db-wal absent ----
 reset_clean_state
 echo "0" > "$STATE_DIR/mediamtx_installed"

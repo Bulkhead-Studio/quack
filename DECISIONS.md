@@ -80,6 +80,8 @@
 
 ## Security, Release, QA & Docs
 
+- **Validate voice-health counts at the JSON boundary.** Decoded floats rounded `1e-400` to zero, and duplicate JSON keys let a later zero hide a violation. Preserve exact count values through decoding and use the same unsigned count invariant for release trials, soak totals, and per-build comparisons. [Evaluator](tools/quack-eval.py) · [Canary](tools/quack-canary-check.sh) *(2026-12-11)*
+
 - **Two-layer `0 dB` silent visual agitation (`quack-sim.sh` + `evdev` `quack-e2e.py`) over `trycua/cua-linux` X11 / strict pixel hashing:** Rejected multi-GB Xvfb/XFCE desktops (incompatible with DRM/KMS, no `AudioTap`/`evdev`), standalone `slint/mcp`, and brittle pixel-hash assertions (breaks on clock/font hinting). *(2026-11-25)*
 - **Size-optimized ARM64 (`opt-level = "s"`, `lto = "thin"`, `ring`-only TLS) + `rsync` delta OTA over speed-opt + SCP:** Rejected 40+ MiB dual-TLS binaries and full SCP deploys. *(2026-11-25)*
 - **Zero prose `docs/` — constitutional root files + progressive-disclosure `.agents/skills/` + generated/on-demand charts:** Rejected hand-maintained technical manuals and static diagrams (drift every PR, inflate agent token cost >20% per arXiv:2602.11988). *(2026-11-29)*

@@ -83,6 +83,7 @@ VOICE_HEALTH_COUNTERS: dict[str, tuple[str, ...]] = {
     "sub2s_local_vad_barge_in_count": ("sub2s_local_vad_barge_in_count", "sub2s_local_vad_barge_in"),
 }
 REQUIRED_RELEASE_COUNTERS = ("hw_nonzero_samples", *VOICE_HEALTH_COUNTERS)
+HEALTH_COUNT_FIELDS = frozenset({"hw_nonzero_samples"}.union(*VOICE_HEALTH_COUNTERS.values()))
 
 HARD_INVARIANT_ALIASES: dict[str, tuple[str, ...]] = {
     "hw_nonzero_samples": ("hw_nonzero_samples",),
@@ -2164,7 +2165,7 @@ def _loads_strict_json(text: str) -> Any:
                 raise ValueError(f"expected ',' or '}}' in JSON object at index {pos}")
 
 
-def _materialize_json_tree(root: Any) -> Any:
+def _materialize_json_tree(root: Any, *, exact_counts: frozenset[str] = frozenset()) -> Any:
     if isinstance(root, _ExactJsonNumber):
         return root.value
     stack: list[Any] = [root]
@@ -2179,10 +2180,27 @@ def _materialize_json_tree(root: Any) -> Any:
         elif isinstance(node, dict):
             for key, item in node.items():
                 if isinstance(item, _ExactJsonNumber):
-                    node[key] = item.value
+                    if key in exact_counts:
+                        sign, digits, exponent = item.canonical
+                        if sign == 0:
+                            node[key] = 0
+                        elif sign > 0 and isinstance(exponent, int) and 0 <= exponent <= 20 - len(digits):
+                            count = int(digits) * 10**exponent
+                            node[key] = count if count < 2**64 else None
+                        else:
+                            node[key] = None
+                    else:
+                        node[key] = item.value
                 elif isinstance(item, (list, dict)):
                     stack.append(item)
     return root
+
+
+def _load_health_json(text: str) -> dict[str, Any]:
+    data = _materialize_json_tree(_loads_strict_json(text), exact_counts=HEALTH_COUNT_FIELDS)
+    if not isinstance(data, dict):
+        raise ValueError("expected a health or trial JSON object")
+    return data
 
 
 def _format_json_scalar(val: Any) -> str:
@@ -3583,20 +3601,19 @@ def run_release_live_v2_trials(
         res = subprocess.run(cmd, cwd=REPO_ROOT, env=env, capture_output=True, text=True, check=False)
         trial_ms = (time.perf_counter() - t_trial) * 1000.0
         trial_rep: dict[str, Any] | None = None
+        invalid_trial_report = False
         if report_path.is_file():
             try:
-                loaded_rep = json.loads(report_path.read_text(encoding="utf-8"))
-                if isinstance(loaded_rep, dict):
-                    trial_rep = loaded_rep
-                    trial_reports.append(loaded_rep)
-            except (OSError, json.JSONDecodeError):
-                pass
+                trial_rep = _load_health_json(report_path.read_text(encoding="utf-8"))
+                trial_reports.append(trial_rep)
+            except (OSError, ValueError):
+                invalid_trial_report = True
         # A trial gate fails directly only on harness crash / missing report / hard-invariant
         # breach; per-scenario stochastic outcomes are aggregated across k trials by
         # `voice-release-v2-trials` (pass^k >= 0.85 and pass@k == 1.0 per scenario).
         trial_hard_bad: list[str] = []
         if trial_rep is None:
-            trial_hard_bad.append("missing v2-report.json")
+            trial_hard_bad.append("invalid v2-report.json" if invalid_trial_report else "missing v2-report.json")
         else:
             for inv_name in HARD_INVARIANT_ALIASES:
                 val = _extract_hard_metric(trial_rep, inv_name)
@@ -3605,7 +3622,7 @@ def run_release_live_v2_trials(
         qa_failed_hard_gates: list[str] = []
         qa_sc: dict[str, Any] = {}
         try:
-            qa_sc = json.loads(res.stdout) if (res.stdout or "").strip().startswith("{") else {}
+            qa_sc = _load_health_json(res.stdout) if (res.stdout or "").strip().startswith("{") else {}
             for qg in qa_sc.get("gates") or []:
                 if (
                     isinstance(qg, dict)
@@ -3622,9 +3639,8 @@ def run_release_live_v2_trials(
                     )
                 ):
                     qa_failed_hard_gates.append(f"{qg['id']}: {qg.get('details', 'fail')}")
-        except json.JSONDecodeError:
-            if trial_rep is None:
-                qa_failed_hard_gates.append("invalid voice-bench JSON")
+        except ValueError:
+            qa_failed_hard_gates.append("invalid voice-bench JSON")
         if trial_rep is not None:
             consumed = [path for path in manifest_paths if path.is_file()]
             try:
@@ -3991,6 +4007,10 @@ def evaluate_soak_health_report(
         if isinstance(raw_list, list):
             sha_entries = [e for e in raw_list if isinstance(e, dict)]
             sha_order_resolved = len(sha_entries) >= 2
+    for entry in sha_entries:
+        for name, aliases in VOICE_HEALTH_COUNTERS.items():
+            if any(key in entry for key in aliases) and _required_counter((entry,), aliases) is None:
+                hard_failures.append({"invariant": f"sha_health_count:{name}", "observed": None, "expected": "consistent unsigned 64-bit count"})
     if len(sha_entries) >= 2:
         prev_sha = sha_entries[-2]
         cand_sha = sha_entries[-1]
@@ -4013,14 +4033,12 @@ def evaluate_soak_health_report(
             ("sub2s_local_vad_barge_in_count", ("sub2s_local_vad_barge_in_count", "sub2s_local_vad_barge_in")),
             ("query_pre_post_speech_turns", ("query_pre_post_speech_turns", "query_pre_post_speech")),
         ):
-            pv = next(
-                (float(prev_sha[a]) for a in aliases if isinstance(prev_sha.get(a), (int, float)) and not isinstance(prev_sha.get(a), bool)),
-                None,
-            )
-            cv = next(
-                (float(cand_sha[a]) for a in aliases if isinstance(cand_sha.get(a), (int, float)) and not isinstance(cand_sha.get(a), bool)),
-                None,
-            )
+            if canonical_k in VOICE_HEALTH_COUNTERS:
+                pv = _required_counter((prev_sha,), aliases)
+                cv = _required_counter((cand_sha,), aliases)
+            else:
+                pv = _get_opt_num(prev_sha, *aliases)
+                cv = _get_opt_num(cand_sha, *aliases)
             if pv is not None and cv is not None:
                 d = round(cv - pv, 4)
                 tol = 1.0 if canonical_k in ("wake_eval_duty_p95_pct", "wake_total_cpu_p95_pct") else 0.0
@@ -4142,9 +4160,7 @@ def run_soak_gate(
         return gate, [{"invariant": "soak_ssh_health", "details": gate.details}], {}
 
     try:
-        health_data = _materialize_json_tree(_loads_strict_json(res.stdout))
-        if not isinstance(health_data, dict):
-            raise ValueError("expected JSON object from remote quackctl health")
+        health_data = _load_health_json(res.stdout)
     except ValueError as exc:
         gate = GateResult(
             id="soak-production-health",
@@ -4631,6 +4647,22 @@ def run_verdict_selftest(as_json: bool = False) -> int:
         if gate.status != "fail" or not any(problem["invariant"] == channel for problem in problems):
             print(f"release accepted missing {channel}", file=sys.stderr)
             return 1
+        rounded = json.dumps(_mk_trial()).replace(f'"{channel}": 0', f'"{channel}": 1e-400')
+        report = _load_health_json(rounded)
+        if _extract_hard_metric(report, channel) is not None:
+            print(f"release rounded a fractional {channel} to zero", file=sys.stderr)
+            return 1
+    for invalid_report in (
+        '{"hw_nonzero_samples":1,"hw_nonzero_samples":0}',
+        '{"hw_nonzero_samples":' + "9" * 4401 + "}",
+    ):
+        try:
+            _load_health_json(invalid_report)
+        except ValueError:
+            pass
+        else:
+            print("release accepted malformed health JSON", file=sys.stderr)
+            return 1
 
     # Soak gate evaluation + multi-SHA regression check (exact HealthScorecard wire schema)
     soak_clean = {
@@ -4724,6 +4756,21 @@ def run_verdict_selftest(as_json: bool = False) -> int:
                 or deltas[channel] is not None
             ):
                 print(f"soak accepted missing or invalid {channel}: {invalid!r}", file=sys.stderr)
+                return 1
+
+        for mutation in ({channel: 10**400}, {channel: 0, alias: 1}, {channel: False, alias: 0}):
+            payload = {
+                **soak_clean,
+                "by_git_sha": {
+                    **soak_clean["by_git_sha"],
+                    "bbbb222": {**soak_clean["by_git_sha"]["bbbb222"], **mutation},
+                },
+            }
+            gate, problems, _ = evaluate_soak_health_report(
+                payload, baseline=baseline, unit="quack@192.0.2.10", since="24h", repro_cmd="test"
+            )
+            if gate.status != "fail" or not any(problem["invariant"] == f"sha_health_count:{channel}" for problem in problems):
+                print(f"soak accepted invalid per-SHA {channel}", file=sys.stderr)
                 return 1
 
     # A long utterance can have a short, healthy local-to-server EOS delay.
