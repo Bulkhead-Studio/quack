@@ -364,7 +364,23 @@ assert_contains "$out" "2097152" "check (d) error message"
 python3 -c 'import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(b"\0" * 2097151)' \
   "$ROOT/var/lib/quack/packs.db-wal"
 out="$(run_canary 2>&1)" || fail "check (d) rejected 2097151-byte packs.db-wal:\n$out"
-echo "PASS: negctrl (d) packs.db-wal 2 MiB ceiling at /var/lib/quack/packs.db-wal (2097152 rejected, 2097151 passed)"
+
+# Custom TOML test: single-quoted relative `state_dir` + trailing comment on `[paths]` must be parsed via tomllib.
+cp "$ROOT/etc/quack/quack.toml" "$STATE_DIR/quack.toml.bak"
+mkdir -p "$ROOT/etc/quack/custom-state"
+cat > "$ROOT/etc/quack/quack.toml" <<'TOML'
+[paths] # trailing comment
+state_dir = 'custom-state' # single-quoted relative path
+TOML
+python3 -c 'import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(b"\0" * 2097152)' \
+  "$ROOT/etc/quack/custom-state/packs.db-wal"
+rc=0
+out="$(run_canary 2>&1)" || rc=$?
+mv -f "$STATE_DIR/quack.toml.bak" "$ROOT/etc/quack/quack.toml"
+rm -rf "$ROOT/etc/quack/custom-state"
+[ "$rc" -ne 0 ] || fail "check (d) failed to parse single-quoted relative state_dir with trailing TOML comment"
+assert_contains "$out" "2097152" "check (d) custom TOML error message"
+echo "PASS: negctrl (d) packs.db-wal 2 MiB ceiling at /var/lib/quack/packs.db-wal + custom TOML (2097152 rejected, 2097151 passed)"
 
 # ---- 6. Negative controls (e): 4+1 double-response counters, wake_total_cpu_p95_pct, aec_erle_db ----
 inject_health_and_expect_fail() {
@@ -400,8 +416,18 @@ inject_health_and_expect_fail "duplicate_same_turn_tool_count=1" \
   '{"duplicate_same_turn_tool_count": 1}' "duplicate_same_turn_tool_count"
 inject_health_and_expect_fail "sub2s_local_vad_barge_in_count=3" \
   '{"sub2s_local_vad_barge_in_count": 3}' "sub2s_local_vad_barge_in_count"
-inject_health_and_expect_fail "query_pre_post_speech_turns=1" \
-  '{"query_pre_post_speech_turns": 1}' "query_pre_post_speech_turns"
+# `query_pre_post_speech_turns` aligns with `health.rs` as warning/telemetry (must surface cleanly without false hard-fail).
+reset_clean_state
+python3 - "$STATE_DIR/health.json" <<'PY'
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+d = json.loads(p.read_text(encoding="utf-8"))
+d["query_pre_post_speech_turns"] = 1
+p.write_text(json.dumps(d, indent=2) + "\n", encoding="utf-8")
+PY
+out="$(run_canary --soak 2>&1)" || fail "check (e) query_pre_post_speech_turns=1 should warn/report cleanly, not hard-fail:\n$out"
+assert_contains "$out" "query_pre_post=1" "check (e) query_pre_post_speech_turns surfaced"
 inject_health_and_expect_fail "wake_total_cpu_p95_pct=25.5" \
   '{"wake_total_cpu_p95_pct": 25.5}' "wake_total_cpu_p95_pct"
 inject_health_and_expect_fail "aec_erle_sample_count=0 with active playback turns" \

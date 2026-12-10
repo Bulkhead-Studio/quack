@@ -89,8 +89,13 @@ static PROX_RAW: AtomicU32 = AtomicU32::new(u32::MAX);
 static PROX_WAKE_ANCHOR: AtomicU32 = AtomicU32::new(u32::MAX);
 /// Proximity readings so far (the UI feeds each one once).
 static PROX_SEQ: AtomicU32 = AtomicU32::new(0);
+/// Bounded ring of recent `(seq, counts)` proximity readings so an idle 1 Hz UI loop replays
+/// every 250 ms sensor sample in chronological order into `AutoPresenceController` without losing
+/// confirming samples during gradual approaches.
+static PROX_HISTORY: Mutex<VecDeque<(u32, u16)>> = Mutex::new(VecDeque::new());
 
 const PROX_WAKE_DRIFT_COUNTS: u16 = 20;
+const PROX_HISTORY_CAP: usize = 16;
 
 fn should_wake_for_proximity(anchor: &AtomicU32, counts: u16) -> bool {
     let cur_u32 = u32::from(counts);
@@ -119,7 +124,14 @@ fn should_wake_for_proximity(anchor: &AtomicU32, counts: u16) -> bool {
 
 pub fn set_proximity_raw(counts: u16) {
     PROX_RAW.store(u32::from(counts), Ordering::Relaxed);
-    PROX_SEQ.fetch_add(1, Ordering::Release);
+    {
+        let mut hist = PROX_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+        let seq = PROX_SEQ.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        if hist.len() >= PROX_HISTORY_CAP {
+            hist.pop_front();
+        }
+        hist.push_back((seq, counts));
+    }
     if should_wake_for_proximity(&PROX_WAKE_ANCHOR, counts) {
         super::renderer::wake_ui_loop();
     }
@@ -132,6 +144,15 @@ pub fn proximity_raw() -> Option<(u32, u16)> {
         u32::MAX => None,
         v => Some((seq, v as u16)),
     }
+}
+
+/// Returns all buffered proximity samples published after `after_seq` in chronological order.
+pub fn proximity_samples_since(after_seq: u32) -> Vec<(u32, u16)> {
+    let hist = PROX_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+    hist.iter()
+        .copied()
+        .filter(|(seq, _)| seq.wrapping_sub(after_seq) != 0 && seq.wrapping_sub(after_seq) < 0x8000_0000)
+        .collect()
 }
 
 /// Sequence number incremented whenever accelerometer handling or rotation is observed.
@@ -884,6 +905,22 @@ mod tests {
         assert!(
             woke_at.contains(&100),
             "gradual departure must also wake UI cleanly, got {woke_at:?}"
+        );
+
+        // Buffered sample replay must preserve every confirming sample (including both `148`s)
+        // even when the UI drains on a 1 Hz idle cadence.
+        let before_seq = PROX_SEQ.load(Ordering::Acquire);
+        for counts in [100u16, 116, 132, 148, 148, 132, 116, 100] {
+            set_proximity_raw(counts);
+        }
+        let replayed: Vec<u16> = proximity_samples_since(before_seq)
+            .into_iter()
+            .map(|(_, c)| c)
+            .collect();
+        assert_eq!(
+            replayed,
+            vec![100, 116, 132, 148, 148, 132, 116, 100],
+            "all 250ms proximity samples must replay losslessly across idle drains"
         );
     }
 

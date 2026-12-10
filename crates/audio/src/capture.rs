@@ -188,6 +188,9 @@ pub(crate) struct CaptureShared {
     spatial_state: Mutex<SpatialCaptureState>,
     /// Lock-free latest finite WebRTC AEC3 ERLE in dB (`NaN` bits when AEC3 is idle or unconverged).
     latest_aec_erle_db_bits: AtomicU32,
+    /// Monotonic publication sequence incremented whenever a finite ERLE sample is stored, so
+    /// consumers forward each capture sample at most once and never reload stale ERLE across turns.
+    latest_aec_erle_seq: std::sync::atomic::AtomicU64,
     /// File backend in non-real-time mode: wait (up to 1 s) for room instead of dropping.
     patient: bool,
 }
@@ -200,20 +203,29 @@ impl CaptureShared {
             wake_speech_active: Arc::new(AtomicBool::new(false)),
             spatial_state: Mutex::new(SpatialCaptureState::default()),
             latest_aec_erle_db_bits: AtomicU32::new(f32::NAN.to_bits()),
+            latest_aec_erle_seq: std::sync::atomic::AtomicU64::new(0),
             patient,
         }
     }
 
     pub fn set_latest_aec_erle_db(&self, erle_db: Option<f32>) {
-        let bits = erle_db
-            .filter(|v| v.is_finite())
-            .map_or(f32::NAN.to_bits(), f32::to_bits);
+        let finite = erle_db.filter(|v| v.is_finite());
+        let bits = finite.map_or(f32::NAN.to_bits(), f32::to_bits);
         self.latest_aec_erle_db_bits.store(bits, Ordering::Release);
+        if finite.is_some() {
+            self.latest_aec_erle_seq.fetch_add(1, Ordering::Release);
+        }
     }
 
     pub fn latest_aec_erle_db(&self) -> Option<f32> {
         let v = f32::from_bits(self.latest_aec_erle_db_bits.load(Ordering::Acquire));
         v.is_finite().then_some(v)
+    }
+
+    pub fn latest_aec_erle_db_with_seq(&self) -> (u64, Option<f32>) {
+        let seq = self.latest_aec_erle_seq.load(Ordering::Acquire);
+        let v = f32::from_bits(self.latest_aec_erle_db_bits.load(Ordering::Acquire));
+        (seq, v.is_finite().then_some(v))
     }
 
     pub fn record_spatial(&self, telem: SpatialTelemetry) {
@@ -1032,9 +1044,20 @@ mod tests {
 
         shared.set_latest_aec_erle_db(Some(15.25));
         assert_eq!(shared.latest_aec_erle_db(), Some(15.25));
+        let (seq1, val1) = shared.latest_aec_erle_db_with_seq();
+        assert_eq!(val1, Some(15.25));
+        assert!(seq1 >= 1);
 
         shared.set_latest_aec_erle_db(None);
         assert_eq!(shared.latest_aec_erle_db(), None);
+        let (seq2, val2) = shared.latest_aec_erle_db_with_seq();
+        assert_eq!(seq2, seq1);
+        assert_eq!(val2, None);
+
+        shared.set_latest_aec_erle_db(Some(16.0));
+        let (seq3, val3) = shared.latest_aec_erle_db_with_seq();
+        assert_eq!(val3, Some(16.0));
+        assert_eq!(seq3, seq1 + 1);
     }
 
     #[test]

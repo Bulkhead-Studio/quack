@@ -312,20 +312,22 @@ echo "  stock Sound Packs: synced v3.0"
 state_dir="/var/lib/quack"
 if [ -r "${ROOT}/etc/quack/quack.toml" ]; then
   cfg_state_dir="$(python3 - "${ROOT}/etc/quack/quack.toml" <<'PY'
-import re, sys
+import os, sys, tomllib
 from pathlib import Path
-text = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
-in_paths = False
-for line in text.splitlines():
-    s = line.strip()
-    if s.startswith("["):
-        in_paths = (s == "[paths]")
-        continue
-    if in_paths:
-        m = re.match(r'^state_dir\s*=\s*"([^"]+)"', s)
-        if m:
-            print(m.group(1).rstrip("/"))
-            break
+cfg_path = Path(sys.argv[1])
+try:
+    data = tomllib.loads(cfg_path.read_text(encoding="utf-8", errors="replace"))
+except Exception:
+    data = {}
+paths = data.get("paths")
+raw = paths.get("state_dir") if isinstance(paths, dict) else None
+if isinstance(raw, str) and raw.strip():
+    val = raw.strip()
+    if os.path.isabs(val):
+        print(os.path.normpath(val).rstrip("/") or "/")
+    else:
+        # Resolve relative state_dir against `/etc/quack` just like `Config::from_file`.
+        print(os.path.normpath(os.path.join("/etc/quack", val)).rstrip("/") or "/")
 PY
 )"
   if [ -n "$cfg_state_dir" ]; then
@@ -414,8 +416,9 @@ if dt > 0:
     violations.append(f"duplicate_same_turn_tool_count={dt}")
 if sb >= 3:
     violations.append(f"sub2s_local_vad_barge_in_count={sb}>=3")
-if qp > 0:
-    violations.append(f"query_pre_post_speech_turns={qp}")
+# Note: `query_pre_post_speech_turns` is surfaced as a warning/telemetry counter (aligned with
+# `health.rs`), not a hard violation, because compound query turns can legitimately speak both
+# before and after a read-only lookup tool.
 
 total_turns = num("total_turns")
 aec_active_turns = opt_num("aec_active_turns", "aec_active_turn_count", "playback_active_turns", "active_playback_turns")

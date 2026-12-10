@@ -88,7 +88,6 @@ HARD_INVARIANT_ALIASES: dict[str, tuple[str, ...]] = {
     "pre_post_duplicate_audio_turns": ("pre_post_duplicate_audio_turns", "pre_post_duplicate_audio"),
     "duplicate_same_turn_tool_count": ("duplicate_same_turn_tool_count", "duplicate_same_turn_tool"),
     "sub2s_local_vad_barge_in_count": ("sub2s_local_vad_barge_in_count", "sub2s_local_vad_barge_in"),
-    "query_pre_post_speech_turns": ("query_pre_post_speech_turns", "query_pre_post_speech"),
 }
 
 TRACKED_EOS_LANGUAGES: tuple[str, ...] = ("en", "he", "ru")
@@ -3605,10 +3604,8 @@ def evaluate_soak_health_report(
                 "expected": f"<{max_soak_sub2s}",
             }
         )
-    if query_pre_post > 0:
-        hard_failures.append(
-            {"invariant": "query_pre_post_speech_turns", "observed": query_pre_post, "expected": 0}
-        )
+    # `query_pre_post_speech_turns` is tracked as telemetry/warning (aligned with `health.rs`) so
+    # substantive compound query turns do not false-fail hard release gates.
     aec_active_turns = _get_opt_num(health_data, "aec_active_turns")
     aec_active_missing_erle = _get_opt_num(health_data, "aec_active_missing_erle_turns")
     aec_erle_samples = _get_opt_num(health_data, "aec_erle_sample_count")
@@ -4279,7 +4276,6 @@ def run_verdict_selftest(as_json: bool = False) -> int:
         {"pre_post_duplicate_audio_turns": 1},
         {"duplicate_same_turn_tool_count": 1},
         {"sub2s_local_vad_barge_in_count": 3},
-        {"query_pre_post_speech_turns": 1},
         {
             "by_input_language": {
                 "en": {"turns": 10, "end_of_speech_p50_ms": 500, "end_of_speech_p95_ms": 800},

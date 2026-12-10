@@ -552,6 +552,12 @@ impl Audio {
         self.capture.latest_aec_erle_db()
     }
 
+    /// Latest finite WebRTC AEC3 ERLE together with its monotonic publication sequence so callers
+    /// can consume each published capture sample at most once.
+    pub fn latest_aec_erle_db_with_seq(&self) -> (u64, Option<f32>) {
+        self.capture.latest_aec_erle_db_with_seq()
+    }
+
     /// Resets the bounded per-turn spatial rollup window at voice turn onset.
     pub fn reset_spatial_turn_window(&self) {
         self.capture.reset_spatial_turn_window();

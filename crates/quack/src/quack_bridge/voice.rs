@@ -4267,17 +4267,18 @@ impl QuackApplianceController {
                                     timer.mark_end_of_speech();
                                     let _ = core_tx.send(CoreEvent::QuackVoiceThinking);
                                 }
-                                // Discard ONLY positively identified pre-tool filler ("Let me
-                                // check...", "רגע...") still buffered inside `opening_guard` when
-                                // a read-only query tool (`clock.now`, `sounds.search`, ...)
-                                // fires; never drop un-transcribed or substantive opening PCM.
+                                // Discard ONLY a complete standalone pre-tool filler ("Let me
+                                // check...", "רגע, בודק...") still buffered inside `opening_guard`
+                                // when a read-only query tool (`clock.now`, `sounds.search`, ...)
+                                // fires; never drop un-transcribed or substantive opening PCM
+                                // (e.g. "One second ago, it was red.").
                                 let opening_cleaned = quack_agent::voice::sanitize_transcript_text(
                                     &opening_guard.raw_transcript,
                                 );
                                 if !tool_completed_in_turn
                                     && quack_agent::health::is_query_tool(&canonical_tool)
                                     && !opening_guard.released
-                                    && is_pre_tool_query_filler_prefix(&opening_cleaned)
+                                    && is_pre_tool_query_filler_exact(&opening_cleaned)
                                 {
                                     if !opening_guard.buf.is_empty() {
                                         timer.trace.suppressed_audio_chunks =
@@ -5617,51 +5618,90 @@ pub(super) async fn drain_voice_audio(
 /// "רגע...", "אני בודק...", "Секунду...") so [`OpeningResponseAudioGuard`] holds their audio
 /// inside its existing `280 ms` buffer; if a query tool call arrives within that window, the
 /// filler is discarded cleanly so only the actual post-tool answer plays.
-fn is_pre_tool_query_filler_prefix(text: &str) -> bool {
+const PRE_TOOL_QUERY_FILLERS: &[&str] = &[
+    "let me check",
+    "i'll check",
+    "i will check",
+    "one moment",
+    "one second",
+    "just a second",
+    "just a moment",
+    "hold on",
+    "sure, let me check",
+    "sure, one moment",
+    "sure, one second",
+    "sure",
+    "רגע",
+    "שנייה",
+    "שניה",
+    "בודק",
+    "בודקת",
+    "אני בודק",
+    "אני בודקת",
+    "בוא נבדוק",
+    "בטח",
+    "בטח, רגע",
+    "בטח, שנייה",
+    "בטח, שניה",
+    "בטח, בודק",
+    "בטח, אני בודק",
+    "רגע, בודק",
+    "רגע, בודקת",
+    "רגע, אני בודק",
+    "רגע, אני בודקת",
+    "שנייה, בודק",
+    "שניה, בודק",
+    "секунду",
+    "секундочку",
+    "минутку",
+    "сейчас проверю",
+    "проверяю",
+    "посмотрю",
+];
+
+fn normalize_query_filler_text(text: &str) -> Option<String> {
     let trimmed = text
         .trim()
         .trim_start_matches(|c: char| matches!(c, '"' | '\'' | '“' | '‘' | '!' | '?' | '.' | ',' | '…' | '-'))
         .trim_end_matches(|c: char| matches!(c, '.' | '!' | '?' | ',' | '…' | ':' | ';'));
     if trimmed.is_empty() || trimmed.chars().count() > 36 {
-        return false;
+        return None;
     }
-    let lower = trimmed.to_lowercase();
-    const FILLERS: &[&str] = &[
-        "let me check",
-        "i'll check",
-        "i will check",
-        "one moment",
-        "one second",
-        "just a second",
-        "just a moment",
-        "hold on",
-        "sure, let me",
-        "sure, one",
-        "רגע",
-        "שנייה",
-        "שניה",
-        "בודק",
-        "בודקת",
-        "אני בודק",
-        "אני בודקת",
-        "בוא נבדוק",
-        "בטח, רגע",
-        "בטח, שנייה",
-        "בטח, שניה",
-        "בטח, בודק",
-        "בטח, אני בודק",
-        "секунду",
-        "секундочку",
-        "минутку",
-        "сейчас проверю",
-        "проверяю",
-        "посмотрю",
-    ];
-    FILLERS.iter().any(|f| {
-        lower == *f
-            || lower.starts_with(f)
-            || (lower.chars().count() >= 3 && f.starts_with(lower.as_str()))
-    })
+    Some(trimmed.to_lowercase())
+}
+
+/// Prefix match used ONLY to decide whether `OpeningResponseAudioGuard` should keep buffering a
+/// streaming opening caption briefly while waiting to see if a query tool call arrives.
+fn is_pre_tool_query_filler_prefix(text: &str) -> bool {
+    let Some(lower) = normalize_query_filler_text(text) else {
+        return false;
+    };
+    if is_pre_tool_query_filler_exact(&lower) {
+        return true;
+    }
+    PRE_TOOL_QUERY_FILLERS
+        .iter()
+        .any(|f| lower.chars().count() >= 3 && f.starts_with(lower.as_str()))
+}
+
+/// Strict complete-caption match required before discarding buffered pre-tool opening PCM on a
+/// query tool call. Rejects substantive sentences that merely start with a filler prefix
+/// (e.g. `"One second ago, it was red."`).
+fn is_pre_tool_query_filler_exact(text: &str) -> bool {
+    let Some(lower) = normalize_query_filler_text(text) else {
+        return false;
+    };
+    if PRE_TOOL_QUERY_FILLERS.contains(&lower.as_str()) {
+        return true;
+    }
+    // Allow 2 short standalone fillers chained by comma/ellipsis (e.g. "one second, let me check").
+    let parts: Vec<&str> = lower
+        .split([',', '…'])
+        .map(|p| p.trim().trim_matches(|c: char| matches!(c, '.' | '!' | '?')))
+        .filter(|p| !p.is_empty())
+        .collect();
+    (1..=2).contains(&parts.len())
+        && parts.iter().all(|p| PRE_TOOL_QUERY_FILLERS.contains(p))
 }
 
 const OPENING_AUDIO_GUARD_BYTES: usize = 24_000 * 2 * 280 / 1_000;
@@ -11567,6 +11607,12 @@ mod capture_tests {
             "post-tool audio must remain audible: {trace:?}"
         );
         handle.cancel(&controller);
+
+        // Substantive captions that happen to start with a filler phrase must never match exact discard.
+        assert!(is_pre_tool_query_filler_exact("רגע, בודק..."));
+        assert!(is_pre_tool_query_filler_exact("One second, let me check."));
+        assert!(!is_pre_tool_query_filler_exact("One second ago, it was red."));
+        assert!(!is_pre_tool_query_filler_prefix("One second ago, it was red."));
     }
 
     #[cfg(feature = "qa")]

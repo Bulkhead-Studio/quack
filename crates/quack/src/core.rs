@@ -1338,6 +1338,8 @@ pub struct Core {
     last_wake_rollup_at: Option<Instant>,
     /// Cumulative wake evaluations observed at `last_wake_rollup_at` (for `evals_per_min` delta).
     last_wake_rollup_evals: u64,
+    /// Last capture ERLE publication sequence forwarded to the active voice turn handle.
+    last_forwarded_aec_erle_seq: u64,
     /// Single-owner duplex turn & media state machine (replaces split follow-up / mic / sound flags).
     duplex: DuplexTurnController,
     /// Streaming pure-Rust neural VAD (`earshot`) for post-AEC3 Speaking barge-in, wake dead-air
@@ -1619,6 +1621,7 @@ impl Core {
             last_wake_mode: None,
             last_wake_rollup_at: None,
             last_wake_rollup_evals: 0,
+            last_forwarded_aec_erle_seq: 0,
             duplex: DuplexTurnController::default(),
             vad: audio::NeuralVad::new(audio::VadConfig::for_speaking_barge_in()),
             speaking_barge_in_preroll: VecDeque::with_capacity(50),
@@ -3235,9 +3238,27 @@ impl Core {
             .filter(|v| v.is_finite())
     }
 
-    fn sync_voice_aec_erle_db(&self) {
-        if let (Some(handle), Some(erle_db)) = (self.quack_voice.as_ref(), self.latest_aec_erle_db())
+    fn latest_aec_erle_db_with_seq(&self) -> (u64, Option<f32>) {
+        self.d
+            .audio
+            .as_ref()
+            .and_then(|audio| {
+                audio.try_lock().ok().and_then(|guard| {
+                    guard
+                        .as_ref()
+                        .map(audio::Audio::latest_aec_erle_db_with_seq)
+                })
+            })
+            .map(|(seq, v)| (seq, v.filter(|x| x.is_finite())))
+            .unwrap_or((0, None))
+    }
+
+    fn sync_voice_aec_erle_db(&mut self) {
+        let (seq, erle_opt) = self.latest_aec_erle_db_with_seq();
+        if let (Some(handle), Some(erle_db)) = (self.quack_voice.as_ref(), erle_opt)
+            && seq != self.last_forwarded_aec_erle_seq
         {
+            self.last_forwarded_aec_erle_seq = seq;
             handle.record_aec_erle_db(erle_db);
         }
     }
@@ -3410,7 +3431,6 @@ impl Core {
                     );
                 }
                 let prev_trailing = self.listening_gate.trailing_nonspeech_after_speech();
-                let was_post_speech_gated = self.listening_gate.is_post_speech_gated();
                 let gate_out = self.listening_gate.process(&f, update);
                 let crossed_local_vad_eos = prev_trailing
                     .is_none_or(|n| n < LOCAL_VAD_EOS_UNVOICED_FRAMES)
@@ -3418,8 +3438,7 @@ impl Core {
                         .listening_gate
                         .trailing_nonspeech_after_speech()
                         .is_some_and(|n| n >= LOCAL_VAD_EOS_UNVOICED_FRAMES);
-                if (crossed_local_vad_eos
-                    || (!was_post_speech_gated && self.listening_gate.is_post_speech_gated()))
+                if crossed_local_vad_eos
                     && let Some(handle) = self.quack_voice.as_ref()
                 {
                     handle.mark_local_vad_eos();
