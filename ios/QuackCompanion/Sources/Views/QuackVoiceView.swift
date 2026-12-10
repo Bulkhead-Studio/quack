@@ -34,7 +34,9 @@ struct QuackVoiceView: View {
                     .ignoresSafeArea()
 
                 VStack(spacing: 16) {
-                    topStatusStrip
+                    if voice.hasHomePeer || voice.isIPad {
+                        homeControls
+                    }
 
                     if voice.isCameraStreaming {
                         liveVisionStrip
@@ -50,11 +52,6 @@ struct QuackVoiceView: View {
                     if !voice.toolBadges.isEmpty {
                         toolBadgesRow
                             .transition(.move(edge: .bottom).combined(with: .opacity))
-                    }
-
-                    if let yielded = voice.yieldedByDisplayName {
-                        yieldedBanner(displayName: yielded)
-                            .transition(.scale(scale: 0.92).combined(with: .opacity))
                     }
 
                     if let error = voice.errorMessage {
@@ -117,35 +114,12 @@ struct QuackVoiceView: View {
         }
     }
 
-    // MARK: - Top Liquid Glass Proximity, Sync & iPad Wall Hub Strip
+    // MARK: - Home Sync & iPad Wall Hub
 
-    private var topStatusStrip: some View {
+    private var homeControls: some View {
         QuackGlassCluster(spacing: 8) {
             HStack(spacing: 8) {
-                Button {
-                    voice.togglePreferNearbyDisplayForSound()
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: proximityIcon)
-                            .font(.system(size: 12, weight: .semibold))
-                        Text(proximityLabel)
-                            .font(QuackFont.caption())
-                            .lineLimit(1)
-                    }
-                    .foregroundStyle(palette.inkWhite.color)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
-                    .modifier(QuackGlassPillModifier(
-                        tint: proximityTint,
-                        fallbackBg: palette.raisedBg.color,
-                        border: palette.plateBorder.color,
-                        effectID: "proximity",
-                        namespace: topGlassNS
-                    ))
-                }
-                .buttonStyle(.plain)
-
-                if voice.lastSyncSnapshot != nil || voice.proximity.nearbyDisplay != nil {
+                if voice.hasHomePeer {
                     Button(action: onSyncHome) {
                         HStack(spacing: 5) {
                             if voice.isSyncingHome {
@@ -155,7 +129,7 @@ struct QuackVoiceView: View {
                                 Image(systemName: "arrow.triangle.2.circlepath")
                                     .font(.system(size: 11, weight: .semibold))
                             }
-                            Text(syncChipLabel)
+                            Text("Sync")
                                 .font(QuackFont.caption())
                                 .lineLimit(1)
                         }
@@ -171,6 +145,8 @@ struct QuackVoiceView: View {
                         ))
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("Sync with home")
+                    .disabled(voice.isSyncingHome)
                 }
 
                 if voice.isIPad {
@@ -200,46 +176,6 @@ struct QuackVoiceView: View {
             }
         }
         .padding(.horizontal, 18)
-    }
-
-    private var proximityIcon: String {
-        if voice.isWallHubMode {
-            return "hifispeaker.2.fill"
-        }
-        if voice.proximity.audioRoute.isPersonalRoute {
-            return voice.proximity.audioRoute == .bluetoothCar ? "car.fill" : "airpodspro"
-        }
-        if voice.proximity.willYieldSoundToNearbyDisplay {
-            return "hifispeaker.fill"
-        }
-        return "iphone"
-    }
-
-    private var proximityLabel: String {
-        if voice.isWallHubMode {
-            return "Wall Hub · Priority 100"
-        }
-        if voice.proximity.audioRoute.isPersonalRoute {
-            return "\(voice.proximity.audioRoute.shortLabel) · iPhone"
-        }
-        if voice.proximity.willYieldSoundToNearbyDisplay, let nearby = voice.proximity.nearbyDisplay {
-            return "Sounds → \(nearby.friendlyName)"
-        }
-        if let nearby = voice.proximity.nearbyDisplay, nearby.isLAN {
-            return "Sounds · iPhone"
-        }
-        return "Standalone · Gemini Live"
-    }
-
-    private var proximityTint: Color? {
-        voice.proximity.willYieldSoundToNearbyDisplay ? palette.sky.color.opacity(0.28) : nil
-    }
-
-    private var syncChipLabel: String {
-        if let snap = voice.lastSyncSnapshot {
-            return snap.spokenLanguages.map { $0.uppercased() }.joined(separator: "/")
-        }
-        return "Sync"
     }
 
     // MARK: - Opt-In Live Camera Vision Strip
@@ -322,7 +258,6 @@ struct QuackVoiceView: View {
         case .listening: palette.butter.color
         case .thinking, .connecting: palette.sky.color
         case .speaking: palette.limeCream.color
-        case .yielded: palette.sky.color
         case .error: palette.orange.color
         case .idle: palette.butter.color
         }
@@ -334,7 +269,7 @@ struct QuackVoiceView: View {
         }
         switch voice.phase {
         case .idle:
-            return voice.hasAPIKey ? "Tap or hold to talk" : "Set Gemini API key"
+            return voice.hasAPIKey ? "Tap to talk" : "Set Gemini API key"
         case .connecting:
             return "Connecting…"
         case .listening:
@@ -343,8 +278,6 @@ struct QuackVoiceView: View {
             return "Thinking"
         case .speaking:
             return "Speaking · Tap to interrupt"
-        case .yielded:
-            return "Handled nearby"
         case .error:
             return "Try again"
         }
@@ -433,20 +366,6 @@ struct QuackVoiceView: View {
             }
             .padding(.horizontal, 18)
         }
-    }
-
-    private func yieldedBanner(displayName: String) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: "hifispeaker.2.fill")
-                .foregroundStyle(palette.sky.color)
-            Text("Yielded to \(displayName) display nearby")
-                .font(QuackFont.caption())
-                .foregroundStyle(palette.inkWhite.color)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(palette.raisedBg.color, in: Capsule())
-        .overlay(Capsule().strokeBorder(palette.sky.color.opacity(0.5), lineWidth: 1))
     }
 
     private var pttHintStrip: some View {
@@ -676,7 +595,7 @@ struct QuackVoiceView: View {
             voice.interrupt()
         case .listening, .thinking, .connecting:
             voice.stop()
-        case .idle, .yielded, .error:
+        case .idle, .error:
             Task { await voice.startTurn(trigger: "tap") }
         }
     }

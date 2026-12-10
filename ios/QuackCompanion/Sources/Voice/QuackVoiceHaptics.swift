@@ -25,13 +25,6 @@ final class QuackVoiceHaptics {
         play([event(time: 0.0, intensity: 0.90, sharpness: 0.85)])
     }
 
-    func playYielded() {
-        play([
-            event(time: 0.0, intensity: 0.55, sharpness: 0.45),
-            event(time: 0.09, intensity: 0.25, sharpness: 0.20),
-        ])
-    }
-
     func playToolDone(succeeded: Bool) {
         if succeeded {
             play([event(time: 0.0, intensity: 0.55, sharpness: 0.70)])

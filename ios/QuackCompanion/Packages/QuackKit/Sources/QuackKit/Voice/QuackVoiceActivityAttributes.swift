@@ -10,24 +10,18 @@ import Foundation
 public struct QuackVoiceActivityAttributes: ActivityAttributes, Sendable {
     public struct ContentState: Codable, Hashable, Sendable {
         public var phase: String
-        public var subtitle: String
-        public var routeLabel: String
-        public var delegatedDisplayName: String?
+        public var caption: String?
         public var activeTimerLabel: String?
         public var activeTimerEndDate: Date?
 
         public init(
             phase: String,
-            subtitle: String,
-            routeLabel: String,
-            delegatedDisplayName: String? = nil,
+            caption: String? = nil,
             activeTimerLabel: String? = nil,
             activeTimerEndDate: Date? = nil
         ) {
             self.phase = phase
-            self.subtitle = subtitle
-            self.routeLabel = routeLabel
-            self.delegatedDisplayName = delegatedDisplayName
+            self.caption = caption
             self.activeTimerLabel = activeTimerLabel
             self.activeTimerEndDate = activeTimerEndDate
         }

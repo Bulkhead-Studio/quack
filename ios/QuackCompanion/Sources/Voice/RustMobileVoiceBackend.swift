@@ -31,15 +31,15 @@ private struct SendableFFIHandle: @unchecked Sendable {
 
 private final class CallbackBox: @unchecked Sendable {
     private let lock = NSLock()
-    var eventHandler: (@Sendable (QuackVoiceEngineEvent) -> Void)?
+    var eventHandler: (@Sendable (UInt64, QuackVoiceEngineEvent) -> Void)?
     var audioHandler: (@Sendable ([Int16]) -> Void)?
 
     func emitEventJSON(_ raw: String) {
         lock.lock()
         let handler = eventHandler
         lock.unlock()
-        if let event = QuackVoiceEngineEvent.decode(fromJSONString: raw) {
-            handler?(event)
+        if let received = QuackVoiceEngineEvent.decode(fromJSONString: raw) {
+            handler?(received.turnID, received.event)
         }
     }
 
@@ -71,6 +71,7 @@ private func rustAudioTrampoline(
 
 /// Live Swift 6 adapter owning the local MIT Rust `quack-mobile-ffi` harness on iPhone.
 final class RustMobileVoiceBackend: QuackVoiceBackendProtocol, @unchecked Sendable {
+    private let syncQueue = DispatchQueue(label: "org.projectquack.mobile-sync", qos: .utility)
     private let queue = DispatchQueue(label: "org.projectquack.mobile-ffi", qos: .userInitiated)
     #if canImport(QuackAgentFFI)
     private let handle: SendableFFIHandle
@@ -120,7 +121,7 @@ final class RustMobileVoiceBackend: QuackVoiceBackendProtocol, @unchecked Sendab
         #endif
     }
 
-    func setEventHandler(_ handler: @escaping @Sendable (QuackVoiceEngineEvent) -> Void) {
+    func setEventHandler(_ handler: @escaping @Sendable (UInt64, QuackVoiceEngineEvent) -> Void) {
         #if canImport(QuackAgentFFI)
         callbackBox.eventHandler = handler
         #endif
@@ -132,11 +133,13 @@ final class RustMobileVoiceBackend: QuackVoiceBackendProtocol, @unchecked Sendab
         #endif
     }
 
-    func startVoiceTurn(_ request: VoiceTurnStartRequest) async throws -> UInt64 {
+    func startVoiceTurn(_ request: VoiceTurnStartRequest) async throws -> UInt64? {
         #if canImport(QuackAgentFFI)
         var payload: [String: Any] = [
             "api_key": request.apiKey,
             "trigger": request.trigger,
+            "claim_id": request.claimID.uuidString,
+            "peers": try JSONSerialization.jsonObject(with: JSONEncoder().encode(request.peers)),
         ]
         if let model = request.model { payload["model"] = model }
         if let voice = request.voice { payload["voice"] = voice }
@@ -155,6 +158,8 @@ final class RustMobileVoiceBackend: QuackVoiceBackendProtocol, @unchecked Sendab
                 }
                 if (obj["ok"] as? Bool) == true, let tid = (obj["turn_id"] as? NSNumber)?.uint64Value {
                     continuation.resume(returning: tid)
+                } else if (obj["ok"] as? Bool) == true, obj["turn_id"] is NSNull {
+                    continuation.resume(returning: nil)
                 } else {
                     let msg = (obj["error"] as? String) ?? "Failed to start voice turn."
                     continuation.resume(throwing: RustVoiceBackendError.engineError(msg))
@@ -220,40 +225,23 @@ final class RustMobileVoiceBackend: QuackVoiceBackendProtocol, @unchecked Sendab
         #endif
     }
 
-    func stopVoiceTurn() {
+    func activateVoiceTurn(_ turnID: UInt64) throws {
         #if canImport(QuackAgentFFI)
-        quack_mobile_stop_voice_turn(handle.raw)
-        #endif
-    }
-
-    func setProximity(_ proximity: MobileProximityState) async {
-        #if canImport(QuackAgentFFI)
-        guard let data = try? JSONEncoder().encode(proximity) else { return }
-        let jsonStr = String(decoding: data, as: UTF8.self)
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            queue.async { [handle] in
-                let rawOut = jsonStr.withCString { quack_mobile_set_proximity(handle.raw, $0) }
-                _ = Self.consumeString(rawOut)
-                continuation.resume()
-            }
+        guard quack_mobile_activate_voice_turn(handle.raw, turnID) == 0 else {
+            throw RustVoiceBackendError.engineError("The voice turn ended before the microphone was ready.")
         }
+        #else
+        throw RustVoiceBackendError.ffiUnavailable
         #endif
     }
 
-    func setDeviceClass(_ deviceClass: MobileDeviceClass) async {
+    func stopVoiceTurn(_ turnID: UInt64) {
         #if canImport(QuackAgentFFI)
-        let rawValue = deviceClass.rawValue
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            queue.async { [handle] in
-                let rawOut = rawValue.withCString { quack_mobile_set_device_class(handle.raw, $0) }
-                _ = Self.consumeString(rawOut)
-                continuation.resume()
-            }
-        }
+        quack_mobile_stop_voice_turn(handle.raw, turnID)
         #endif
     }
 
-    func setHomePeer(_ peer: HomePeerConnection?) async {
+    func setHomePeer(_ peer: HomePeerConnection?) {
         #if canImport(QuackAgentFFI)
         let jsonStr: String?
         if let peer, let data = try? JSONEncoder().encode(peer) {
@@ -261,58 +249,20 @@ final class RustMobileVoiceBackend: QuackVoiceBackendProtocol, @unchecked Sendab
         } else {
             jsonStr = nil
         }
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            queue.async { [handle] in
-                let rawOut: UnsafeMutablePointer<CChar>?
-                if let jsonStr {
-                    rawOut = jsonStr.withCString { quack_mobile_set_home_peer(handle.raw, $0) }
-                } else {
-                    rawOut = quack_mobile_set_home_peer(handle.raw, nil)
-                }
-                _ = Self.consumeString(rawOut)
-                continuation.resume()
-            }
+        let result: UnsafeMutablePointer<CChar>?
+        if let jsonStr {
+            result = jsonStr.withCString { quack_mobile_set_home_peer(handle.raw, $0) }
+        } else {
+            result = quack_mobile_set_home_peer(handle.raw, nil)
         }
-        #endif
-    }
-
-    func arbitrateWake(
-        peers: [HomePeerConnection],
-        acousticRMSdBFS: Float?
-    ) async -> WakeArbitrationOutcome {
-        #if canImport(QuackAgentFFI)
-        guard !peers.isEmpty, let data = try? JSONEncoder().encode(peers) else {
-            return .proceedLocal
-        }
-        let jsonStr = String(decoding: data, as: UTF8.self)
-        return await withCheckedContinuation { continuation in
-            queue.async { [handle] in
-                let rawOut = jsonStr.withCString { ptr in
-                    quack_mobile_arbitrate_wake(
-                        handle.raw,
-                        ptr,
-                        acousticRMSdBFS ?? -96.0,
-                        acousticRMSdBFS == nil ? 0 : 1
-                    )
-                }
-                let text = Self.consumeString(rawOut)
-                if let outData = text.data(using: .utf8),
-                   let parsed = try? JSONDecoder().decode(WakeArbitrationOutcome.self, from: outData) {
-                    continuation.resume(returning: parsed)
-                } else {
-                    continuation.resume(returning: .proceedLocal)
-                }
-            }
-        }
-        #else
-        return .proceedLocal
+        _ = Self.consumeString(result)
         #endif
     }
 
     func syncFromHome() async throws -> MobileSyncSnapshot {
         #if canImport(QuackAgentFFI)
         return try await withCheckedThrowingContinuation { continuation in
-            queue.async { [handle] in
+            syncQueue.async { [handle] in
                 let rawOut = quack_mobile_sync_from_home(handle.raw)
                 let text = Self.consumeString(rawOut)
                 guard let data = text.data(using: .utf8),

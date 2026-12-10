@@ -18,8 +18,6 @@ final class QuackVoiceActivityManager {
     func sync(
         phase: QuackVoicePhase,
         caption: String,
-        routeLabel: String,
-        delegatedDisplayName: String?,
         activeTimer: VoiceToolBadge?
     ) {
         #if canImport(ActivityKit) && os(iOS)
@@ -31,29 +29,10 @@ final class QuackVoiceActivityManager {
             return
         }
 
-        let cleanSubtitle: String = {
-            let trimmed = caption.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                return String(trimmed.prefix(96))
-            }
-            if let delegated = delegatedDisplayName {
-                return "Sounds → \(delegated)"
-            }
-            switch phase {
-            case .connecting: return "Connecting to Gemini Live…"
-            case .listening: return "Listening"
-            case .thinking: return "Thinking"
-            case .speaking: return "Speaking"
-            case .yielded: return "Handled nearby"
-            default: return routeLabel
-            }
-        }()
-
+        let transcript = caption.trimmingCharacters(in: .whitespacesAndNewlines)
         let state = QuackVoiceActivityAttributes.ContentState(
             phase: phase.rawValue,
-            subtitle: cleanSubtitle,
-            routeLabel: routeLabel,
-            delegatedDisplayName: delegatedDisplayName,
+            caption: transcript.isEmpty ? nil : String(transcript.prefix(96)),
             activeTimerLabel: activeTimer?.displayLabel,
             activeTimerEndDate: activeTimer?.timerEndDate
         )
@@ -82,11 +61,7 @@ final class QuackVoiceActivityManager {
         guard let existing = currentActivity else { return }
         currentActivity = nil
         nonisolated(unsafe) let activity = existing
-        let finalState = QuackVoiceActivityAttributes.ContentState(
-            phase: QuackVoicePhase.idle.rawValue,
-            subtitle: "Done",
-            routeLabel: ""
-        )
+        let finalState = QuackVoiceActivityAttributes.ContentState(phase: QuackVoicePhase.idle.rawValue)
         Task { @MainActor in
             await activity.end(
                 ActivityContent(state: finalState, staleDate: nil),

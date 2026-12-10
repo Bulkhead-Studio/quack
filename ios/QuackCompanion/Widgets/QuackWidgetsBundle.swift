@@ -40,40 +40,26 @@ struct QuackVoiceLiveActivity: Widget {
                 }
 
                 DynamicIslandExpandedRegion(.trailing) {
-                    if let endDate = context.state.activeTimerEndDate, endDate > Date() {
-                        Text(timerInterval: Date()...endDate, countsDown: true)
-                            .font(.caption.monospacedDigit().weight(.bold))
-                            .foregroundStyle(Color(red: 0.96, green: 0.84, blue: 0.36))
-                            .padding(.trailing, 4)
-                    } else {
-                        Text(context.state.delegatedDisplayName.map { "→ \($0)" } ?? context.state.routeLabel)
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .padding(.trailing, 4)
+                    HStack(spacing: 8) {
+                        if let endDate = context.state.activeTimerEndDate, endDate > Date() {
+                            Text(timerInterval: Date()...endDate, countsDown: true)
+                                .font(.caption.monospacedDigit().weight(.bold))
+                                .foregroundStyle(Color(red: 0.96, green: 0.84, blue: 0.36))
+                        }
+                        stopButton(for: context.state.phase, diameter: 30)
                     }
+                    .padding(.trailing, 4)
                 }
 
                 DynamicIslandExpandedRegion(.bottom) {
-                    HStack(spacing: 10) {
-                        Text(context.state.subtitle)
+                    if let caption = context.state.caption {
+                        Text(caption)
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(.white)
                             .lineLimit(2)
                             .frame(maxWidth: .infinity, alignment: .leading)
-
-                        if let stopURL = URL(string: "quack://voice-stop") {
-                            Link(destination: stopURL) {
-                                Image(systemName: "stop.fill")
-                                    .font(.system(size: 12, weight: .bold))
-                                    .foregroundStyle(.black)
-                                    .frame(width: 30, height: 30)
-                                    .background(Color(red: 0.97, green: 0.48, blue: 0.25), in: Circle())
-                            }
-                        }
+                            .padding(.horizontal, 6)
                     }
-                    .padding(.horizontal, 6)
-                    .padding(.top, 2)
                 }
             } compactLeading: {
                 Image(systemName: phaseSymbol(for: context.state.phase))
@@ -85,10 +71,6 @@ struct QuackVoiceLiveActivity: Widget {
                         .font(.caption2.monospacedDigit().weight(.bold))
                         .foregroundStyle(Color(red: 0.96, green: 0.84, blue: 0.36))
                         .frame(maxWidth: 44)
-                } else {
-                    Image(systemName: routeSymbol(for: context.state))
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.secondary)
                 }
             } minimal: {
                 Image(systemName: phaseSymbol(for: context.state.phase))
@@ -121,25 +103,33 @@ struct QuackVoiceLiveActivity: Widget {
                             .foregroundStyle(Color(red: 0.96, green: 0.84, blue: 0.36))
                     }
                 }
-                Text(state.subtitle)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.white)
-                    .lineLimit(2)
+                if let caption = state.caption {
+                    Text(caption)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.white)
+                        .lineLimit(2)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            if let stopURL = URL(string: "quack://voice-stop") {
-                Link(destination: stopURL) {
-                    Image(systemName: "stop.fill")
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundStyle(.black)
-                        .frame(width: 32, height: 32)
-                        .background(Color(red: 0.97, green: 0.48, blue: 0.25), in: Circle())
-                }
-            }
+            stopButton(for: state.phase, diameter: 32)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
+    }
+
+    @ViewBuilder
+    private func stopButton(for phase: String, diameter: CGFloat) -> some View {
+        if QuackVoicePhase(rawValue: phase)?.isActive == true, let url = URL(string: "quack://voice-stop") {
+            Link(destination: url) {
+                Image(systemName: "stop.fill")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(.black)
+                    .frame(width: diameter, height: diameter)
+                    .background(Color(red: 0.97, green: 0.48, blue: 0.25), in: Circle())
+            }
+            .accessibilityLabel("Stop voice session")
+        }
     }
 
     private func phaseSymbol(for phase: String) -> String {
@@ -147,7 +137,7 @@ struct QuackVoiceLiveActivity: Widget {
         case "listening": "waveform"
         case "thinking", "connecting": "sparkles"
         case "speaking": "speaker.wave.2.fill"
-        case "yielded": "hifispeaker.2.fill"
+        case "idle": "timer"
         default: "waveform.circle.fill"
         }
     }
@@ -158,7 +148,7 @@ struct QuackVoiceLiveActivity: Widget {
         case "thinking": "Thinking"
         case "connecting": "Connecting"
         case "speaking": "Speaking"
-        case "yielded": "Nearby"
+        case "idle": "Timer"
         default: "Active"
         }
     }
@@ -166,18 +156,12 @@ struct QuackVoiceLiveActivity: Widget {
     private func phaseTint(for phase: String) -> Color {
         switch phase {
         case "listening": Color(red: 0.96, green: 0.84, blue: 0.36)
-        case "thinking", "connecting", "yielded": Color(red: 0.45, green: 0.78, blue: 0.98)
+        case "thinking", "connecting": Color(red: 0.45, green: 0.78, blue: 0.98)
         case "speaking": Color(red: 0.76, green: 0.94, blue: 0.56)
         default: Color(red: 0.97, green: 0.48, blue: 0.25)
         }
     }
 
-    private func routeSymbol(for state: QuackVoiceActivityAttributes.ContentState) -> String {
-        if state.delegatedDisplayName != nil { return "hifispeaker.fill" }
-        if state.routeLabel == "Headphones" { return "airpodspro" }
-        if state.routeLabel == "Car" { return "car.fill" }
-        return "iphone"
-    }
 }
 
 // MARK: - Control Center, Lock Screen Corner & Action Button ControlWidget (iOS 18+)

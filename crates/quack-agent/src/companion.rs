@@ -1316,6 +1316,13 @@ async fn handle_connection(
         }
     }
 
+    if head.method == "POST" && head.path == "/api/voice/claim"
+        && !is_direct_voice_lan(peer.ip(), reader.get_ref().local_addr()?.ip(), &head.headers)
+    {
+        let mut stream = reader.into_inner();
+        return write_json_error(&mut stream, "403 Forbidden", "local display connection required", true).await;
+    }
+
     let body = match read_http_body(&mut reader, &head).await {
         Ok(b) => b,
         Err(err) => {
@@ -1986,7 +1993,7 @@ async fn dispatch_request(
     // 4. Authenticated API routes
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/state") => handle_get_state(state, &device).await,
-        ("POST", "/api/wake/arbitrate") => handle_wake_arbitrate(state, req),
+        ("POST", "/api/voice/claim") => handle_voice_claim(state, req, &device),
         ("GET", "/api/mobile/sync-bundle") => handle_mobile_sync_bundle(state),
         ("POST", "/api/tool") => handle_post_tool(state, req, &device).await,
         ("GET", "/api/family/events") => handle_family_events_list(state),
@@ -2573,37 +2580,41 @@ async fn handle_pair_status(
     }
 }
 
-fn handle_wake_arbitrate(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpResponse {
-    let claim: crate::mobile_priority::WakeClaimRequest = match serde_json::from_slice(&req.body) {
-        Ok(c) => c,
-        Err(e) => {
-            return HttpResponse::json(
-                "400 Bad Request",
-                json!({ "error": format!("invalid wake claim: {e}") }),
-            );
+/// Only a direct connection to the room can participate in voice arbitration.
+fn is_direct_voice_lan(peer: IpAddr, local: IpAddr, headers: &[(String, String)]) -> bool {
+    if headers.iter().any(|(k, _)| k == "forwarded" || k.starts_with("x-forwarded-")) {
+        return false;
+    }
+    match peer.to_canonical() {
+        IpAddr::V4(ip) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
+        IpAddr::V6(ip) => {
+            let segments = ip.segments();
+            // Tailscale peers use a ULA prefix; it is not an on-link home address.
+            if segments[..3] == [0xfd7a, 0x115c, 0xa1e0] {
+                return false;
+            }
+            ip.is_loopback() || ip.is_unicast_link_local() || ip.is_unique_local()
+                || matches!(local, IpAddr::V6(addr) if ip.segments()[..4] == addr.segments()[..4])
         }
+    }
+}
+
+fn handle_voice_claim(state: &CompanionState, req: &ParsedRequest, device: &AuthenticatedDevice) -> HttpResponse {
+    let Ok(claim) = serde_json::from_slice::<crate::VoiceClaimRequest>(&req.body) else {
+        return HttpResponse::json("400 Bad Request", json!({ "error": "invalid voice claim" }));
     };
-    state
-        .runtime
-        .ctx
-        .wake_arbitration
-        .update_identity(state.runtime.ctx.family_link.unit_id(), &state.config.friendly_name);
-    let now_unix_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    let reply = state
-        .runtime
-        .ctx
-        .wake_arbitration
-        .evaluate_peer_claim(&claim, now_unix_ms);
-    HttpResponse::json("200 OK", serde_json::to_value(reply).unwrap_or_default())
+    let Ok(id) = uuid::Uuid::parse_str(&claim.turn_id) else {
+        return HttpResponse::json("400 Bad Request", json!({ "error": "invalid turn ID" }));
+    };
+    let granted = state.runtime.ctx.wake_arbitration.apply_claim(&device.id, id, claim.action);
+    if claim.action == crate::VoiceClaimAction::Acquire {
+        log::info!(event = "voice_claim", granted; "paired voice turn admission");
+    }
+    HttpResponse::json("200 OK", json!(crate::VoiceClaimReply { granted }))
 }
 
 fn handle_mobile_sync_bundle(state: &Arc<CompanionState>) -> HttpResponse {
     let ctx = &state.runtime.ctx;
-    ctx.wake_arbitration
-        .update_identity(ctx.family_link.unit_id(), &state.config.friendly_name);
     let locale = ctx.locale();
     let voice_name = crate::voice::DEFAULT_GEMINI_LIVE_VOICE.to_string();
     let home_entities = ctx
@@ -2641,7 +2652,7 @@ fn handle_mobile_sync_bundle(state: &Arc<CompanionState>) -> HttpResponse {
             label: t.label,
         })
         .collect();
-    let (_, _, _, _, wake_phase, _) = ctx.wake_arbitration.snapshot();
+    let wake_phase = ctx.wake_arbitration.phase();
     let synced_at_unix_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -13194,8 +13205,80 @@ mod tests {
         handle.shutdown();
     }
 
+    #[test]
+    fn voice_claim_admits_direct_lan_and_excludes_tailnet_and_forwarded_routes() {
+        let local = "2001:db8:1::1".parse().unwrap();
+        for (source, direct) in [
+            ("fe80::2", true),
+            ("fd00::2", true),
+            ("2001:db8:1::2", true),
+            ("100.64.0.2", false),
+            ("fd7a:115c:a1e0::2", false),
+            ("2001:db8:2::2", false),
+            ("192.0.2.8", false),
+        ] {
+            assert_eq!(is_direct_voice_lan(source.parse().unwrap(), local, &[]), direct, "{source}");
+        }
+        let private = Ipv4Addr::new(10, 0, 0, 2);
+        for ip in [IpAddr::V4(private), IpAddr::V6(private.to_ipv6_mapped())] {
+            assert!(is_direct_voice_lan(ip, local, &[]));
+        }
+        let proxy = [("forwarded".to_string(), "proto=https".to_string())];
+        assert!(!is_direct_voice_lan("127.0.0.1".parse().unwrap(), local, &proxy));
+    }
+
     #[tokio::test]
-    async fn wake_arbitration_and_mobile_sync_bundle_require_auth_and_enforce_priority() {
+    async fn voice_claim_uses_the_paired_session_and_fences_old_turns() {
+        let dir = tempdir().unwrap();
+        let (runtime, handle, _) = spawn_test_server(dir.path()).await;
+        let client = reqwest::Client::new();
+        let url = format!("http://{}/api/voice/claim", handle.local_addr());
+        let first = uuid::Uuid::new_v4().to_string();
+        let next = uuid::Uuid::new_v4().to_string();
+        let claim = |token: &str, action: &str, turn: &str| {
+            client.post(&url).bearer_auth(token).json(&json!({"action": action, "turn_id": turn}))
+        };
+
+        assert_eq!(claim("unpaired", "acquire", &first).send().await.unwrap().status(), 401);
+        let phone = pair_via_qr(&handle, &client).await;
+        let other = pair_via_qr(&handle, &client).await;
+        let first_response = claim(&phone, "acquire", &first).send().await.unwrap();
+        assert_eq!(first_response.status(), 200);
+        assert_eq!(first_response.json::<Value>().await.unwrap()["granted"], true);
+        assert_eq!(claim(&phone, "acquire", "bad-id").send().await.unwrap().status(), 400);
+        assert_eq!(claim(&phone, "acquire", &first).header("X-Forwarded-Proto", "https")
+            .send().await.unwrap().status(), 403);
+
+        for (token, action, turn, granted) in [
+            (&phone, "acquire", &first, true),
+            (&phone, "renew",   &first, true),
+            (&other, "release", &first, false),
+            (&other, "acquire", &first, false),
+            (&phone, "acquire", &next,  false),
+            (&phone, "release", &first, true),
+            (&phone, "acquire", &next,  true),
+            (&phone, "release", &first, false),
+            (&phone, "renew",   &first, false),
+            (&phone, "renew",   &next,  true),
+            (&phone, "release", &next,  true),
+        ] {
+            let reply = claim(token, action, turn).send().await.unwrap();
+            assert_eq!(reply.status(), 200);
+            assert_eq!(reply.json::<Value>().await.unwrap()["granted"], granted, "{action}");
+        }
+
+        let screen_turn = uuid::Uuid::new_v4().to_string();
+        runtime.ctx.wake_arbitration.set_phase(crate::WakePhaseSnapshot::Speaking);
+        let busy = claim(&phone, "acquire", &screen_turn).send().await.unwrap();
+        assert_eq!(busy.json::<Value>().await.unwrap()["granted"], false);
+        runtime.ctx.wake_arbitration.set_phase(crate::WakePhaseSnapshot::Idle);
+        let idle = claim(&phone, "acquire", &screen_turn).send().await.unwrap();
+        assert_eq!(idle.json::<Value>().await.unwrap()["granted"], true);
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn mobile_sync_bundle_requires_pairing_and_returns_household_state() {
         let dir = tempfile::tempdir().unwrap();
         let state_dir = dir.path().join("state");
         std::fs::create_dir_all(&state_dir).unwrap();
@@ -13225,14 +13308,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(unauth_sync.status().as_u16(), 401);
-        let unauth_arb = client
-            .post(format!("{base}/api/wake/arbitrate"))
-            .json(&json!({}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(unauth_arb.status().as_u16(), 401);
-
         // 2. Pair a mobile device via single-use QR claim.
         let snap = handle.start_qr_pairing("127.0.0.1");
         let qr_url = snap.qr_pair_url.expect("qr_pair_url");
@@ -13266,32 +13341,6 @@ mod tests {
             .household_memory_facts
             .iter()
             .any(|f| f.contains("metric units")));
-
-        // 4. Active Kitchen display beats mobile wake claim via POST /api/wake/arbitrate.
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
-        rt.ctx.wake_arbitration.record_wake(now_ms, Some(-24.0));
-        let arb_reply: crate::mobile_priority::WakeArbitrationReply = client
-            .post(format!("{base}/api/wake/arbitrate"))
-            .bearer_auth(bearer)
-            .json(&crate::mobile_priority::WakeClaimRequest {
-                unit_id: "ios-iphone-9".into(),
-                friendly_name: "iPhone".into(),
-                device_class: crate::mobile_priority::DeviceClass::Mobile,
-                priority: crate::mobile_priority::DeviceClass::Mobile.default_priority(),
-                wake_unix_ms: now_ms + 90,
-                acoustic_rms_dbfs: Some(-20.0),
-            })
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert!(arb_reply.yield_to_responder);
-        assert_eq!(arb_reply.responder_name, "Kitchen");
 
         handle.shutdown();
     }

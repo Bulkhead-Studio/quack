@@ -71,10 +71,9 @@ struct QuackCompanionApp: App {
         WindowGroup {
             RootAppView(
                 coordinator: coordinator,
-                voiceController: voiceController,
                 demoConfig: demoConfig,
                 workspaceTabOverride: workspaceTabOverride,
-                onOpenVoice: { showVoiceSheet = true },
+                onOpenVoice: { openVoice(trigger: "tap") },
                 onOpenLicenses: { showLicensesSheet = true },
                 onToggleDemoMode: toggleDemoMode
             )
@@ -85,12 +84,9 @@ struct QuackCompanionApp: App {
             .onOpenURL { url in
                 handleIncomingURL(url)
             }
-            .onReceive(NotificationCenter.default.publisher(for: QuackVoiceLaunchBridge.launchNotification)) { note in
-                let trigger = (note.userInfo?[QuackVoiceLaunchBridge.triggerUserInfoKey] as? String) ?? "action_button"
-                let prompt = note.userInfo?[QuackVoiceLaunchBridge.promptUserInfoKey] as? String
-                voiceController.updateFlockContext(from: coordinator)
-                showVoiceSheet = true
-                Task { await voiceController.startTurn(trigger: trigger, initialText: prompt) }
+            .onChange(of: QuackVoiceLaunchBridge.shared.pending?.id, initial: true) {
+                guard let request = QuackVoiceLaunchBridge.shared.take() else { return }
+                openVoice(trigger: request.trigger, prompt: request.prompt)
             }
             .sheet(isPresented: $showVoiceSheet) {
                 QuackVoiceView(
@@ -180,6 +176,17 @@ struct QuackCompanionApp: App {
         }
     }
 
+    private func openVoice(trigger: String, prompt: String? = nil) {
+        voiceController.updateFlockContext(from: coordinator)
+        showVoiceSheet = true
+        guard voiceController.hasAPIKey else { return }
+        if voiceController.phase.isActive {
+            if let prompt { Task { await voiceController.sendText(prompt) } }
+        } else {
+            Task { await voiceController.startTurn(trigger: trigger, initialText: prompt) }
+        }
+    }
+
     private func handleIncomingURL(_ url: URL) {
         guard url.scheme?.lowercased() == "quack" else { return }
         switch url.host?.lowercased() {
@@ -187,11 +194,7 @@ struct QuackCompanionApp: App {
             let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
             let trigger = comps?.queryItems?.first(where: { $0.name == "trigger" })?.value ?? "deeplink"
             let prompt = comps?.queryItems?.first(where: { $0.name == "q" || $0.name == "prompt" })?.value
-            voiceController.updateFlockContext(from: coordinator)
-            showVoiceSheet = true
-            if !voiceController.phase.isActive || prompt != nil {
-                Task { await voiceController.startTurn(trigger: trigger, initialText: prompt) }
-            }
+            openVoice(trigger: trigger, prompt: prompt)
         case "voice-stop":
             voiceController.stop()
         case "licenses":
@@ -244,7 +247,6 @@ struct QuackCompanionApp: App {
 
 private struct RootAppView: View {
     @Bindable var coordinator: FlockCoordinator
-    @Bindable var voiceController: QuackVoiceController
     let demoConfig: DemoLaunchConfig
     let workspaceTabOverride: DisplayWorkspaceTab?
     let onOpenVoice: () -> Void
@@ -263,7 +265,6 @@ private struct RootAppView: View {
             } else {
                 FlockHomeView(
                     coordinator: coordinator,
-                    voiceController: voiceController,
                     autoPresentDemoPairing: demoConfig.enabled && demoConfig.screen == "pairing",
                     onOpenVoice: onOpenVoice,
                     onOpenLicenses: onOpenLicenses,

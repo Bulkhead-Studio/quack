@@ -10,124 +10,15 @@ public enum QuackVoicePhase: String, Codable, Hashable, Sendable {
     case listening
     case thinking
     case speaking
-    case yielded
     case error
 
     public var isActive: Bool {
         switch self {
         case .connecting, .listening, .thinking, .speaking:
             return true
-        case .idle, .yielded, .error:
+        case .idle, .error:
             return false
         }
-    }
-}
-
-/// Active iOS audio output route mirrored into `quack-agent::mobile_priority::MobileAudioRoute`.
-public enum MobileAudioRouteKind: String, Codable, Hashable, Sendable {
-    case builtInSpeaker = "built_in_speaker"
-    case headphones = "headphones"
-    case bluetoothCar = "bluetooth_car"
-    case airPlay = "air_play"
-
-    public var isPersonalRoute: Bool {
-        self == .headphones || self == .bluetoothCar
-    }
-
-    public var shortLabel: String {
-        switch self {
-        case .builtInSpeaker: "Speaker"
-        case .headphones: "Headphones"
-        case .bluetoothCar: "Car"
-        case .airPlay: "AirPlay"
-        }
-    }
-}
-
-/// Reachable paired home display used for LAN wake arbitration and sound-command priority.
-public struct NearbyDisplayInfo: Codable, Hashable, Sendable, Identifiable {
-    public let unitId: String
-    public let friendlyName: String
-    public let isLAN: Bool
-    public let seenAgeMs: UInt64
-
-    public var id: String { unitId }
-
-    enum CodingKeys: String, CodingKey {
-        case unitId = "unit_id"
-        case friendlyName = "friendly_name"
-        case isLAN = "is_lan"
-        case seenAgeMs = "seen_age_ms"
-    }
-
-    public init(unitId: String, friendlyName: String, isLAN: Bool, seenAgeMs: UInt64 = 0) {
-        self.unitId = unitId
-        self.friendlyName = friendlyName
-        self.isLAN = isLAN
-        self.seenAgeMs = seenAgeMs
-    }
-}
-
-/// Proximity and routing preferences mirrored 1:1 to Rust `MobileProximityContext`.
-public struct MobileProximityState: Codable, Hashable, Sendable {
-    public var nearbyDisplay: NearbyDisplayInfo?
-    public var audioRoute: MobileAudioRouteKind
-    public var preferNearbyDisplayForSound: Bool
-    public var explicitLocalOverride: Bool
-
-    enum CodingKeys: String, CodingKey {
-        case nearbyDisplay = "nearby_display"
-        case audioRoute = "audio_route"
-        case preferNearbyDisplayForSound = "prefer_nearby_display_for_sound"
-        case explicitLocalOverride = "explicit_local_override"
-    }
-
-    public init(
-        nearbyDisplay: NearbyDisplayInfo? = nil,
-        audioRoute: MobileAudioRouteKind = .builtInSpeaker,
-        preferNearbyDisplayForSound: Bool = true,
-        explicitLocalOverride: Bool = false
-    ) {
-        self.nearbyDisplay = nearbyDisplay
-        self.audioRoute = audioRoute
-        self.preferNearbyDisplayForSound = preferNearbyDisplayForSound
-        self.explicitLocalOverride = explicitLocalOverride
-    }
-
-    /// Mirrors `quack_agent::mobile_priority::NEARBY_DISPLAY_MAX_AGE_MS`.
-    public static let maxSightingAgeMs: UInt64 = 120_000
-
-    /// Deterministic local preview of whether room sound/media commands will yield to the nearby display.
-    public var willYieldSoundToNearbyDisplay: Bool {
-        guard preferNearbyDisplayForSound,
-              !explicitLocalOverride,
-              !audioRoute.isPersonalRoute,
-              let display = nearbyDisplay,
-              display.isLAN,
-              display.seenAgeMs <= Self.maxSightingAgeMs else {
-            return false
-        }
-        return true
-    }
-
-    public static func isRoomSoundTool(_ canonicalTool: String) -> Bool {
-        switch canonicalTool {
-        case "sounds.play", "sounds.close",
-             "music.play", "music.control", "music.sleep_timer",
-             "youtube.play", "youtube.control",
-             "media.stop", "ambient.start", "ambient.stop", "speaker.volume":
-            return true
-        default:
-            return false
-        }
-    }
-
-    /// Returns the display name if `canonicalTool` should delegate to a nearby home Quack display.
-    public func delegatedDisplayName(for canonicalTool: String) -> String? {
-        guard Self.isRoomSoundTool(canonicalTool), willYieldSoundToNearbyDisplay else {
-            return nil
-        }
-        return nearbyDisplay?.friendlyName
     }
 }
 
@@ -159,34 +50,6 @@ public struct HomePeerConnection: Codable, Hashable, Sendable {
         self.baseURL = baseURL
         self.bearerToken = bearerToken
         self.isLAN = isLAN
-    }
-}
-
-/// Verdict returned by LAN wake arbitration (`quack_mobile_arbitrate_wake`).
-public enum WakeArbitrationOutcome: Hashable, Sendable {
-    case proceedLocal
-    case yieldToDisplay(unitId: String, friendlyName: String, reason: String)
-}
-
-extension WakeArbitrationOutcome: Decodable {
-    private enum CodingKeys: String, CodingKey {
-        case decision
-        case unitId = "unit_id"
-        case friendlyName = "friendly_name"
-        case reason
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        let decision = try c.decode(String.self, forKey: .decision)
-        if decision == "yield_to_display" {
-            let uid = try c.decode(String.self, forKey: .unitId)
-            let name = try c.decode(String.self, forKey: .friendlyName)
-            let reason = try c.decodeIfPresent(String.self, forKey: .reason) ?? "nearby_display"
-            self = .yieldToDisplay(unitId: uid, friendlyName: name, reason: reason)
-        } else {
-            self = .proceedLocal
-        }
     }
 }
 
@@ -295,18 +158,10 @@ public struct SyncedTimerItem: Codable, Hashable, Sendable, Identifiable {
     }
 }
 
-/// Device priority role mirrored to Rust `quack_agent::mobile_priority::DeviceClass`.
-public enum MobileDeviceClass: String, Codable, Hashable, Sendable {
-    case mobile = "mobile"
-    case tabletDisplay = "tablet_display"
-    case fixedDisplay = "fixed_display"
-}
-
 /// Live tool execution badge shown in the voice UI during and after a voice turn.
 public struct VoiceToolBadge: Hashable, Sendable, Identifiable {
     public let id: String
     public let tool: String
-    public var delegatedDisplayName: String?
     public var isCompleted: Bool
     public var succeeded: Bool
     public var timerEndDate: Date?
@@ -317,7 +172,6 @@ public struct VoiceToolBadge: Hashable, Sendable, Identifiable {
     public init(
         id: String,
         tool: String,
-        delegatedDisplayName: String? = nil,
         isCompleted: Bool = false,
         succeeded: Bool = true,
         timerEndDate: Date? = nil,
@@ -327,7 +181,6 @@ public struct VoiceToolBadge: Hashable, Sendable, Identifiable {
     ) {
         self.id = id
         self.tool = tool
-        self.delegatedDisplayName = delegatedDisplayName
         self.isCompleted = isCompleted
         self.succeeded = succeeded
         self.timerEndDate = timerEndDate
@@ -340,11 +193,7 @@ public struct VoiceToolBadge: Hashable, Sendable, Identifiable {
         if let timerLabel, !timerLabel.isEmpty {
             return timerLabel
         }
-        let base = tool.replacingOccurrences(of: ".", with: " ").capitalized
-        if let delegatedDisplayName {
-            return "\(base) · \(delegatedDisplayName)"
-        }
-        return base
+        return tool.replacingOccurrences(of: ".", with: " ").capitalized
     }
 
     /// Deterministic 1-tap undo instruction for reversible home, sound, media, and timer actions.
@@ -369,28 +218,31 @@ public struct VoiceToolBadge: Hashable, Sendable, Identifiable {
 
 /// Decoded lifecycle event emitted by the local Rust `quack-mobile-ffi` harness.
 public enum QuackVoiceEngineEvent: Equatable, Sendable {
-    case state(QuackVoicePhase, turnId: UInt64)
+    case state(QuackVoicePhase)
     case inputCaption(String)
     case outputCaption(String)
-    case toolCall(callId: String, tool: String, delegatedDisplayName: String?)
+    case toolCall(callId: String, tool: String)
     case toolResult(callId: String, tool: String, ok: Bool, timerSeconds: TimeInterval? = nil, timerLabel: String? = nil)
     case bargeIn
     case turnComplete(closure: String)
-    case yielded(unitId: String, friendlyName: String, reason: String)
     case error(String)
 
-    public static func decode(fromJSONString raw: String) -> QuackVoiceEngineEvent? {
+    public static func decode(fromJSONString raw: String) -> (turnID: UInt64, event: Self)? {
         guard let data = raw.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let kind = obj["type"] as? String else {
+              let turnID = obj["turn_id"] as? UInt64, turnID != 0,
+              let kind = obj["type"] as? String,
+              let event = Self.decode(kind, fields: obj) else {
             return nil
         }
+        return (turnID, event)
+    }
+
+    private static func decode(_ kind: String, fields obj: [String: Any]) -> Self? {
         switch kind {
         case "state":
-            let rawState = (obj["state"] as? String) ?? "idle"
-            let phase = QuackVoicePhase(rawValue: rawState) ?? .idle
-            let turnId = (obj["turn_id"] as? NSNumber)?.uint64Value ?? 0
-            return .state(phase, turnId: turnId)
+            guard let raw = obj["state"] as? String, let phase = QuackVoicePhase(rawValue: raw) else { return nil }
+            return .state(phase)
         case "input_caption":
             guard let text = obj["text"] as? String, !text.isEmpty else { return nil }
             return .inputCaption(text)
@@ -400,11 +252,7 @@ public enum QuackVoiceEngineEvent: Equatable, Sendable {
         case "tool_call":
             let callId = (obj["call_id"] as? String) ?? UUID().uuidString
             let tool = (obj["tool"] as? String) ?? "tool"
-            let routing = obj["routing"] as? [String: Any]
-            let delegated = (routing?["route"] as? String == "delegate_to_nearby_display")
-                ? (routing?["friendly_name"] as? String)
-                : nil
-            return .toolCall(callId: callId, tool: tool, delegatedDisplayName: delegated)
+            return .toolCall(callId: callId, tool: tool)
         case "tool_result":
             let callId = (obj["call_id"] as? String) ?? ""
             let tool = (obj["tool"] as? String) ?? "tool"
@@ -428,12 +276,6 @@ public enum QuackVoiceEngineEvent: Equatable, Sendable {
             return .bargeIn
         case "turn_complete":
             return .turnComplete(closure: (obj["closure"] as? String) ?? "follow_up")
-        case "yielded":
-            return .yielded(
-                unitId: (obj["unit_id"] as? String) ?? "",
-                friendlyName: (obj["friendly_name"] as? String) ?? "Home Quack",
-                reason: (obj["reason"] as? String) ?? "nearby_display"
-            )
         case "error":
             return .error((obj["message"] as? String) ?? "Voice session error.")
         default:
@@ -445,6 +287,8 @@ public enum QuackVoiceEngineEvent: Equatable, Sendable {
 /// Start parameters for a local Gemini Live voice turn.
 public struct VoiceTurnStartRequest: Sendable, Hashable {
     public let apiKey: String
+    public let claimID: UUID
+    public let peers: [HomePeerConnection]
     public let model: String?
     public let voice: String?
     public let trigger: String
@@ -452,12 +296,16 @@ public struct VoiceTurnStartRequest: Sendable, Hashable {
 
     public init(
         apiKey: String,
+        claimID: UUID,
+        peers: [HomePeerConnection],
         model: String? = nil,
         voice: String? = nil,
         trigger: String = "tap",
         initialText: String? = nil
     ) {
         self.apiKey = apiKey
+        self.claimID = claimID
+        self.peers = peers.filter(\.isLAN)
         self.model = model
         self.voice = voice
         self.trigger = trigger
@@ -467,19 +315,17 @@ public struct VoiceTurnStartRequest: Sendable, Hashable {
 
 /// Protocol abstracting the local Rust `QuackMobileHandle` for deterministic SwiftPM testing.
 public protocol QuackVoiceBackendProtocol: Sendable {
-    func setEventHandler(_ handler: @escaping @Sendable (QuackVoiceEngineEvent) -> Void)
+    func setEventHandler(_ handler: @escaping @Sendable (UInt64, QuackVoiceEngineEvent) -> Void)
     func setAudioOutputHandler(_ handler: @escaping @Sendable ([Int16]) -> Void)
-    func startVoiceTurn(_ request: VoiceTurnStartRequest) async throws -> UInt64
+    func startVoiceTurn(_ request: VoiceTurnStartRequest) async throws -> UInt64?
+    func activateVoiceTurn(_ turnID: UInt64) throws
     func pushMicPCM16(_ samples: [Int16])
     func pushVideoJPEG(_ jpegData: Data) -> Bool
     func commitAudio()
     func sendTextTurn(_ text: String) async throws
     func interrupt()
-    func stopVoiceTurn()
-    func setProximity(_ proximity: MobileProximityState) async
-    func setDeviceClass(_ deviceClass: MobileDeviceClass) async
-    func setHomePeer(_ peer: HomePeerConnection?) async
-    func arbitrateWake(peers: [HomePeerConnection], acousticRMSdBFS: Float?) async -> WakeArbitrationOutcome
+    func stopVoiceTurn(_ turnID: UInt64)
+    func setHomePeer(_ peer: HomePeerConnection?)
     func syncFromHome() async throws -> MobileSyncSnapshot
     func recentTracesJSON(limit: Int) async -> String
 }
@@ -487,7 +333,6 @@ public protocol QuackVoiceBackendProtocol: Sendable {
 public extension QuackVoiceBackendProtocol {
     func pushVideoJPEG(_ jpegData: Data) -> Bool { false }
     func commitAudio() {}
-    func setDeviceClass(_ deviceClass: MobileDeviceClass) async {}
 }
 
 /// Secure Keychain accessor for the user's standalone/direct Gemini API key on iOS.

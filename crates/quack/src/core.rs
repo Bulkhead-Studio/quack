@@ -34,6 +34,11 @@ enum VoiceTrigger {
     ScriptedQa,
 }
 
+enum DetectedWake<'a> {
+    Legacy(&'a wakeword::Detection),
+    Model(&'a wakeword::WakeDetection),
+}
+
 impl VoiceTrigger {
     fn name(self) -> &'static str {
         match self {
@@ -2207,6 +2212,8 @@ impl Core {
             Phase::Listening => quack_agent::WakePhaseSnapshot::Listening,
             Phase::Thinking => quack_agent::WakePhaseSnapshot::Thinking,
             Phase::Speaking => quack_agent::WakePhaseSnapshot::Speaking,
+            // A timer can briefly cover the UI while the local conversation is still live.
+            _ if self.quack_voice.is_some() => quack_agent::WakePhaseSnapshot::Listening,
             _ if self.duplex.is_media_playing() => quack_agent::WakePhaseSnapshot::MediaPlaying,
             _ => quack_agent::WakePhaseSnapshot::Idle,
         };
@@ -2726,6 +2733,8 @@ impl Core {
         if self.phase.in_conversation() || self.quack_voice.is_some() || self.quack.is_voice_speaking() {
             return Err("voice session already active".into());
         }
+        let tracker = Arc::clone(&self.quack.runtime().ctx.wake_arbitration);
+        let admission = tracker.try_begin_local().ok_or("paired device owns this voice turn")?;
         if self.phase == Phase::Ringing {
             self.stop_bell();
         }
@@ -2736,7 +2745,7 @@ impl Core {
         // Admit the scripted transport and start its turn in one core event. The physical
         // microphone stays subject to set_mic_stream's hardware switch guard.
         self.quack.inject_qa_voice(session);
-        self.start_conversation(VoiceTrigger::ScriptedQa, None);
+        self.start_admitted_conversation(admission, VoiceTrigger::ScriptedQa, None, None);
         self.quack_voice
             .as_ref()
             .map(|_| ())
@@ -2769,7 +2778,73 @@ impl Core {
     }
 
     /// Starts a live voice turn, optionally using a language hint from the wake word.
-    fn start_conversation(&mut self, trigger: VoiceTrigger, wake_language_hint: Option<String>) {
+    fn start_conversation(
+        &mut self,
+        trigger: VoiceTrigger,
+        wake_language_hint: Option<String>,
+        detection: Option<DetectedWake<'_>>,
+    ) {
+        let tracker = Arc::clone(&self.quack.runtime().ctx.wake_arbitration);
+        let Some(admission) = tracker.try_begin_local() else {
+            log::info!(event = "voice_claim_suppressed", trigger = trigger.name(); "paired device owns this voice turn");
+            let mut event = quack_agent::trace::WakeTelemetryEvent::new("voice_claim_suppressed");
+            event.wake_mode = Some(trigger.name().to_owned());
+            self.quack.runtime().ctx.wake_telemetry.push(event);
+            return;
+        };
+        self.start_admitted_conversation(admission, trigger, wake_language_hint, detection);
+    }
+
+    fn start_admitted_conversation(
+        &mut self,
+        _admission: quack_agent::mobile_priority::LocalVoiceAdmission<'_>,
+        trigger: VoiceTrigger,
+        wake_language_hint: Option<String>,
+        detection: Option<DetectedWake<'_>>,
+    ) {
+        let cold_wake = !self.phase.in_conversation();
+        let wake_mode = if cold_wake { "wake" } else { "stream" };
+        if self.phase == Phase::Ringing {
+            self.stop_bell();
+        }
+        match detection {
+            Some(DetectedWake::Model(wake)) => {
+                self.active_wake_phrase_id = (wake.engine == wakeword::WakeEngineKind::WhisperWake)
+                    .then(|| wake.id.clone());
+                self.active_wake_started_at = Some(Instant::now());
+                self.last_wake_detection = Some(wake.clone());
+                self.last_wake_mode = Some(wake_mode);
+                if cold_wake {
+                    self.begin_dev_wake_capture(
+                        crate::wake_thread::redacted_wake_id(&wake.id),
+                        wake.engine.as_str(),
+                        wake.score,
+                        wake.threshold,
+                    );
+                }
+            }
+            Some(DetectedWake::Legacy(wake)) => {
+                self.active_wake_phrase_id = None;
+                self.active_wake_started_at = Some(Instant::now());
+                self.last_wake_detection = None;
+                self.last_wake_mode = Some(wake_mode);
+                self.begin_dev_wake_capture(
+                    crate::wake_thread::redacted_wake_id(&wake.name),
+                    "mww",
+                    wake.probability,
+                    0.85,
+                );
+            }
+            None if trigger != VoiceTrigger::Wake => {
+                self.active_wake_phrase_id = None;
+                self.active_wake_started_at = None;
+                self.last_wake_detection = None;
+                self.last_wake_mode = Some(trigger.name());
+            }
+            None => {
+                self.last_wake_mode.get_or_insert("wake");
+            }
+        }
         let tr = self
             .idle_sm
             .on_activity(Instant::now(), IdleWakeSource::Voice);
@@ -2787,14 +2862,6 @@ impl Core {
         // Start a fresh conversation history session on every distinct wake-word or Talk
         // activation instead of coalescing separate wakes within 10 minutes.
         crate::history::notify_wake_activation();
-        if trigger != VoiceTrigger::Wake {
-            self.active_wake_phrase_id = None;
-            self.active_wake_started_at = None;
-            self.last_wake_detection = None;
-            self.last_wake_mode = Some(trigger.name());
-        } else if self.last_wake_mode.is_none() {
-            self.last_wake_mode = Some("wake");
-        }
         self.last_wake_language_hint = wake_language_hint.clone();
         self.wedged_resume_retried = false;
         self.pcm24k_dropout_retried = false;
@@ -3038,16 +3105,8 @@ impl Core {
             return;
         }
         match self.phase {
-            Phase::Home | Phase::Offline | Phase::Error => {
-                self.active_wake_started_at = Some(Instant::now());
-                self.begin_dev_wake_capture(safe_name, "mww", d.probability, 0.85);
-                self.start_conversation(VoiceTrigger::Wake, None)
-            }
-            Phase::Ringing => {
-                self.stop_bell();
-                self.active_wake_started_at = Some(Instant::now());
-                self.begin_dev_wake_capture(safe_name, "mww", d.probability, 0.85);
-                self.start_conversation(VoiceTrigger::Wake, None);
+            Phase::Home | Phase::Offline | Phase::Error | Phase::Ringing => {
+                self.start_conversation(VoiceTrigger::Wake, None, Some(DetectedWake::Legacy(&d)));
             }
             _ => log::debug!("wake word ignored in {}", self.phase.name()),
         }
@@ -3134,35 +3193,14 @@ impl Core {
             ev.adapt_fp = Some(snap.adapt_fp);
             ev.adapt_max_neg_margin = snap.adapt_max_neg_margin;
             self.quack.runtime().ctx.wake_telemetry.push(ev);
-            let wake_unix_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|dur| dur.as_millis() as u64)
-                .unwrap_or(0);
-            self.quack
-                .runtime()
-                .ctx
-                .wake_arbitration
-                .record_wake(wake_unix_ms, None);
         }
         match self.phase {
-            Phase::Home | Phase::Offline | Phase::Error => {
-                self.active_wake_phrase_id = (d.engine == wakeword::WakeEngineKind::WhisperWake)
-                    .then(|| d.id.clone());
-                self.active_wake_started_at = Some(Instant::now());
-                self.last_wake_detection = Some(d.clone());
-                self.last_wake_mode = Some("wake");
-                self.begin_dev_wake_capture(safe_id, d.engine.as_str(), d.score, d.threshold);
-                self.start_conversation(VoiceTrigger::Wake, wake_language_hint);
-            }
-            Phase::Ringing => {
-                self.stop_bell();
-                self.active_wake_phrase_id = (d.engine == wakeword::WakeEngineKind::WhisperWake)
-                    .then(|| d.id.clone());
-                self.active_wake_started_at = Some(Instant::now());
-                self.last_wake_detection = Some(d.clone());
-                self.last_wake_mode = Some("wake");
-                self.begin_dev_wake_capture(safe_id, d.engine.as_str(), d.score, d.threshold);
-                self.start_conversation(VoiceTrigger::Wake, wake_language_hint);
+            Phase::Home | Phase::Offline | Phase::Error | Phase::Ringing => {
+                self.start_conversation(
+                    VoiceTrigger::Wake,
+                    wake_language_hint,
+                    Some(DetectedWake::Model(&d)),
+                );
             }
             Phase::Listening => {
                 if self.quack_voice.is_some() {
@@ -3185,12 +3223,11 @@ impl Core {
                         self.cue("wake");
                     }
                 } else {
-                    self.active_wake_phrase_id = (d.engine == wakeword::WakeEngineKind::WhisperWake)
-                        .then(|| d.id.clone());
-                    self.active_wake_started_at = Some(Instant::now());
-                    self.last_wake_detection = Some(d.clone());
-                    self.last_wake_mode = Some("stream");
-                    self.start_conversation(VoiceTrigger::Wake, wake_language_hint);
+                    self.start_conversation(
+                        VoiceTrigger::Wake,
+                        wake_language_hint,
+                        Some(DetectedWake::Model(&d)),
+                    );
                 }
             }
             Phase::Thinking if self.quack_voice.is_some() => {
@@ -3266,7 +3303,11 @@ impl Core {
                         self.cue("wake");
                     }
                 } else {
-                    self.start_conversation(VoiceTrigger::Wake, wake_language_hint);
+                    self.start_conversation(
+                        VoiceTrigger::Wake,
+                        wake_language_hint,
+                        Some(DetectedWake::Model(&d)),
+                    );
                 }
             }
             _ => log::debug!("wake word {} ignored in {}", d.id, self.phase.name()),
@@ -3780,12 +3821,8 @@ impl Core {
                 self.ui(UiCommand::MicSwitch(false));
             }
             UiEvent::Talk => match self.phase {
-                Phase::Home | Phase::Offline | Phase::Error => {
-                    self.start_conversation(VoiceTrigger::Talk, None)
-                }
-                Phase::Ringing => {
-                    self.stop_bell();
-                    self.start_conversation(VoiceTrigger::Talk, None);
+                Phase::Home | Phase::Offline | Phase::Error | Phase::Ringing => {
+                    self.start_conversation(VoiceTrigger::Talk, None, None);
                 }
                 _ => {}
             },
@@ -8719,6 +8756,71 @@ mod tests {
 
     #[cfg(feature = "qa")]
     #[test]
+    fn voice_claim_keeps_phone_and_screen_turns_exclusive_before_cues_and_capture() {
+        use quack_agent::mobile_priority::VoiceClaimAction::{Acquire, Release};
+
+        let (_dir, mut core, _) = spawn_plain_test_core();
+        let tracker = Arc::clone(&core.quack.runtime().ctx.wake_arbitration);
+        let turn = "b55d7802-2d01-4ab9-b822-125e61df66b0".parse().unwrap();
+        let next = "52609af4-f58d-4d76-9eb9-98428d699576".parse().unwrap();
+        let wake = wakeword::WakeDetection {
+            id: "hey_quack".into(),
+            phrase: "Hey Quack".into(),
+            engine: wakeword::WakeEngineKind::MicroWakeWord,
+            score: 0.96,
+            threshold: 0.5,
+            language_hint: Some("en".into()),
+            at: Duration::from_secs(1),
+            at_samples: 16_000,
+        };
+        core.cfg.wake_chime = true;
+        core.quack.inject_qa_voice(Arc::new(PcmTapVoice::new()));
+        assert!(tracker.apply_claim("phone", turn, Acquire));
+        core.d.player.set_silent_tap(true, 48_000);
+        let scripted = Arc::new(crate::quack_qa::ScriptedVoice::default());
+        let declined_transport = Arc::downgrade(&scripted);
+        assert_eq!(
+            core.start_scripted_qa_voice(scripted, true).unwrap_err(),
+            "paired device owns this voice turn"
+        );
+        assert!(declined_transport.upgrade().is_none(), "declined QA must not replace the next display transport");
+        core.handle(CoreEvent::QuackWakeDetected(wake.clone()));
+        core.handle(CoreEvent::WakeWord(wakeword::Detection {
+            name: "hey_quack".into(),
+            probability: 0.96,
+            at: Duration::from_secs(1),
+            at_samples: 16_000,
+        }));
+        core.handle(CoreEvent::Ui(UiEvent::Talk));
+        assert_eq!(core.phase, Phase::Home);
+        assert!(core.quack_voice.is_none());
+        assert!(core.summary.cues.is_empty());
+        assert_eq!(core.d.mic.mode(), MicMode::Wake);
+
+        assert!(core.active_wake_started_at.is_none());
+        assert!(core.last_wake_detection.is_none());
+
+        core.set_phase(Phase::Ringing);
+        core.bell = Some(SourceId(42));
+        core.handle(CoreEvent::QuackWakeDetected(wake.clone()));
+        assert_eq!(core.phase, Phase::Ringing);
+        assert_eq!(core.bell, Some(SourceId(42)));
+
+        assert!(tracker.apply_claim("phone", turn, Release));
+        core.handle(CoreEvent::QuackWakeDetected(wake.clone()));
+        assert_eq!(core.phase, Phase::Listening);
+        assert!(core.bell.is_none());
+        assert!(core.active_wake_started_at.is_some());
+        assert_eq!(core.last_wake_detection.as_ref().map(|d| &d.id), Some(&wake.id));
+        assert!(core.quack_voice.is_some());
+        assert_eq!(core.summary.cues, vec!["wake"]);
+        assert!(!tracker.apply_claim("phone", next, Acquire));
+        core.handle(CoreEvent::Ui(UiEvent::Stop));
+        assert!(tracker.apply_claim("phone", next, Acquire));
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
     fn core_adversarial_bell_stopped_mute_wake_orphaned_stop_enroll_and_airplay() {
         let (_dir, mut core, ui_rx) = spawn_plain_test_core();
 
@@ -8939,7 +9041,7 @@ mod tests {
         let voice2 = Arc::new(PcmTapVoice::new());
         core.quack.inject_qa_voice(voice2.clone());
         let _ = voice2.tx.send(quack_agent::voice::VoiceEvent::SessionReady);
-        core.start_conversation(VoiceTrigger::Talk, None);
+        core.start_conversation(VoiceTrigger::Talk, None, None);
         assert_eq!(core.phase, Phase::Listening);
         let turn2_id = core.quack_voice.as_ref().unwrap().turn_id();
         assert!(turn2_id > turn1_id);
@@ -8973,7 +9075,7 @@ mod tests {
         let voice3 = Arc::new(PcmTapVoice::new());
         core.quack.inject_qa_voice(voice3.clone());
         let _ = voice3.tx.send(quack_agent::voice::VoiceEvent::SessionReady);
-        core.start_conversation(VoiceTrigger::Wake, Some("en".into()));
+        core.start_conversation(VoiceTrigger::Wake, Some("en".into()), None);
         core.handle(CoreEvent::QuackVoiceThinking);
         assert_eq!(core.phase, Phase::Thinking);
 

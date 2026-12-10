@@ -3,21 +3,28 @@
 
 import AppIntents
 import Foundation
+import Observation
 
-/// Notification bridge delivering Action Button / Siri / Control Center launch intents
-/// directly to the active `QuackCompanionApp` SwiftUI scene.
-enum QuackVoiceLaunchBridge {
-    static let launchNotification = Notification.Name("org.projectquack.voice.launch")
-    static let triggerUserInfoKey = "trigger"
-    static let promptUserInfoKey = "prompt"
+/// Keeps an invocation until the foreground scene can claim it, including a cold Siri launch.
+@MainActor
+@Observable
+final class QuackVoiceLaunchBridge {
+    struct Request {
+        let id = UUID()
+        let trigger: String
+        let prompt: String?
+    }
 
-    @MainActor
-    static func requestVoiceLaunch(trigger: String, prompt: String? = nil) {
-        var info: [String: String] = [triggerUserInfoKey: trigger]
-        if let prompt, !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            info[promptUserInfoKey] = prompt
-        }
-        NotificationCenter.default.post(name: launchNotification, object: nil, userInfo: info)
+    static let shared = QuackVoiceLaunchBridge()
+    private(set) var pending: Request?
+
+    func request(_ trigger: String, prompt: String? = nil) {
+        pending = Request(trigger: trigger, prompt: prompt)
+    }
+
+    func take() -> Request? {
+        defer { pending = nil }
+        return pending
     }
 }
 
@@ -32,7 +39,7 @@ struct TalkToQuackIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult {
-        QuackVoiceLaunchBridge.requestVoiceLaunch(trigger: "action_button")
+        QuackVoiceLaunchBridge.shared.request("action_button")
         return .result()
     }
 }
@@ -50,7 +57,7 @@ struct AskQuackIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult {
-        QuackVoiceLaunchBridge.requestVoiceLaunch(trigger: "siri", prompt: question)
+        QuackVoiceLaunchBridge.shared.request("siri", prompt: question)
         return .result()
     }
 }

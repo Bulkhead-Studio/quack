@@ -5,68 +5,85 @@ import Foundation
 import Testing
 @testable import QuackKit
 
-@Suite("Quack Voice Priority, Sync & Attribution")
+@Suite("Quack voice ownership, sync and attribution")
 struct QuackVoiceModelsTests {
-    @Test("Sound commands yield to nearby LAN display on built-in speaker, stay local on AirPods/remote")
-    func soundCommandPriorityRouting() {
-        let kitchen = NearbyDisplayInfo(unitId: "unit-k", friendlyName: "Kitchen", isLAN: true, seenAgeMs: 1_200)
-        var state = MobileProximityState(
-            nearbyDisplay: kitchen,
-            audioRoute: .builtInSpeaker,
-            preferNearbyDisplayForSound: true,
-            explicitLocalOverride: false
+    @MainActor
+    @Test("An occupied display leaves phone audio, capture and feedback unopened")
+    func occupiedDisplayStaysSilent() async throws {
+        let admission = VoiceTurnAdmission()
+        var opened = false
+        let started = try await admission.start(
+            authorize: {},
+            claim: { _ in nil },
+            open: { _ in opened = true },
+            release: { _ in Issue.record("Released a turn the phone never owned") }
         )
-
-        #expect(state.willYieldSoundToNearbyDisplay)
-        #expect(state.delegatedDisplayName(for: "sounds.play") == "Kitchen")
-        #expect(state.delegatedDisplayName(for: "music.play") == "Kitchen")
-        #expect(state.delegatedDisplayName(for: "weather.get") == nil)
-
-        // Headphones keep audio in the user's ears.
-        state.audioRoute = .headphones
-        #expect(!state.willYieldSoundToNearbyDisplay)
-        #expect(state.delegatedDisplayName(for: "music.play") == nil)
-
-        // CarPlay keeps audio in the car.
-        state.audioRoute = .bluetoothCar
-        #expect(state.delegatedDisplayName(for: "sounds.play") == nil)
-
-        // Remote (Tailscale only, not home LAN) stays local.
-        state.audioRoute = .builtInSpeaker
-        state.nearbyDisplay = NearbyDisplayInfo(unitId: "unit-k", friendlyName: "Kitchen", isLAN: false, seenAgeMs: 500)
-        #expect(state.delegatedDisplayName(for: "sounds.play") == nil)
-
-        // Explicit local override ("on my phone") stays local even next to Kitchen display.
-        state.nearbyDisplay = kitchen
-        state.explicitLocalOverride = true
-        #expect(state.delegatedDisplayName(for: "sounds.play") == nil)
+        #expect(!started)
+        #expect(!opened)
+        #expect(!admission.isBusy)
     }
 
-    @Test("Decodes Rust FFI lifecycle, delegation, and wake-yield events cleanly")
+    @MainActor
+    @Test("A stopped request cannot activate audio or release its successor")
+    func staleAdmissionIsReleased() async throws {
+        let admission = VoiceTurnAdmission()
+        var opened: [UInt64] = []
+        var released: [UInt64] = []
+        let started = try await admission.start(
+            authorize: {},
+            claim: { _ in
+                _ = admission.cancel()
+                let next = try await admission.start(
+                    authorize: {}, claim: { _ in 12 },
+                    open: { opened.append($0) }, release: { released.append($0) }
+                )
+                #expect(next)
+                return 11
+            },
+            open: { opened.append($0) },
+            release: { released.append($0) }
+        )
+        #expect(!started)
+        #expect(opened == [12])
+        #expect(released == [11])
+        #expect(admission.owns(12))
+        #expect(!admission.owns(11))
+    }
+
+    @MainActor
+    @Test("An audio startup failure releases the claim and permits another turn")
+    func failedAudioReleases() async throws {
+        let admission = VoiceTurnAdmission()
+        enum AudioFailure: Error { case unavailable }
+        var released: [UInt64] = []
+        await #expect(throws: AudioFailure.self) {
+            _ = try await admission.start(
+                authorize: {}, claim: { _ in 31 }, open: { _ in throw AudioFailure.unavailable },
+                release: { released.append($0) }
+            )
+        }
+        #expect(released == [31])
+        #expect(!admission.isBusy)
+    }
+
+    @Test("Rust events belong to one turn and tool cards never label a different speaker")
     func decodeEngineEvents() throws {
-        let stateEv = QuackVoiceEngineEvent.decode(
+        let state = try #require(QuackVoiceEngineEvent.decode(
             fromJSONString: #"{"type":"state","state":"listening","turn_id":7}"#
-        )
-        #expect(stateEv == .state(.listening, turnId: 7))
+        ))
+        #expect(state.turnID == 7)
+        #expect(state.event == .state(.listening))
+        #expect(QuackVoiceEngineEvent.decode(fromJSONString: #"{"type":"state","state":"idle"}"#) == nil)
 
-        let delegatedTool = QuackVoiceEngineEvent.decode(
-            fromJSONString: #"{"type":"tool_call","call_id":"c1","tool":"sounds.play","routing":{"route":"delegate_to_nearby_display","unit_id":"u1","friendly_name":"Kitchen","reason":"nearby_display_sound_priority"}}"#
-        )
-        #expect(delegatedTool == .toolCall(callId: "c1", tool: "sounds.play", delegatedDisplayName: "Kitchen"))
+        let call = try #require(QuackVoiceEngineEvent.decode(
+            fromJSONString: #"{"type":"tool_call","call_id":"c1","turn_id":7,"tool":"sounds.play"}"#
+        ))
+        #expect(call.event == .toolCall(callId: "c1", tool: "sounds.play"))
 
-        let yieldEv = QuackVoiceEngineEvent.decode(
-            fromJSONString: #"{"type":"yielded","unit_id":"u1","friendly_name":"Kitchen","reason":"active_session"}"#
-        )
-        #expect(yieldEv == .yielded(unitId: "u1", friendlyName: "Kitchen", reason: "active_session"))
-
-        let outcomeData = Data(#"{"decision":"yield_to_display","unit_id":"u1","friendly_name":"Kitchen","reason":"higher_priority_simultaneous_wake"}"#.utf8)
-        let outcome = try JSONDecoder().decode(WakeArbitrationOutcome.self, from: outcomeData)
-        #expect(outcome == .yieldToDisplay(unitId: "u1", friendlyName: "Kitchen", reason: "higher_priority_simultaneous_wake"))
-
-        let timerResult = QuackVoiceEngineEvent.decode(
-            fromJSONString: #"{"type":"tool_result","call_id":"t1","tool":"timer.set","ok":true,"output":{"timer":{"id":"tm-1","label":"Pasta","duration_secs":300}}}"#
-        )
-        #expect(timerResult == .toolResult(callId: "t1", tool: "timer.set", ok: true, timerSeconds: 300, timerLabel: "Pasta"))
+        let timer = try #require(QuackVoiceEngineEvent.decode(
+            fromJSONString: #"{"type":"tool_result","call_id":"t1","turn_id":7,"tool":"timer.set","ok":true,"output":{"timer":{"label":"Pasta","duration_secs":300}}}"#
+        ))
+        #expect(timer.event == .toolResult(callId: "t1", tool: "timer.set", ok: true, timerSeconds: 300, timerLabel: "Pasta"))
         #expect(VoiceToolBadge.defaultUndoPrompt(for: "timer.set", timerLabel: "Pasta") == "Cancel the Pasta timer.")
         #expect(VoiceToolBadge.defaultUndoPrompt(for: "sounds.play", timerLabel: nil) == "Stop playing sounds.")
         #expect(VoiceToolBadge.defaultUndoPrompt(for: "home.control", timerLabel: nil) != nil)

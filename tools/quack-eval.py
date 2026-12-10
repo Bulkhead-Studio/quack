@@ -2877,6 +2877,25 @@ def run_wake_bench_selftest_gate() -> GateResult:
     )
 
 
+def run_voice_ownership_gate() -> GateResult:
+    """Exercise the paired HTTP receiver and handset C entry point at zero speaker output."""
+    start = time.perf_counter()
+    cmd = ["cargo", "test", "--locked", "--lib", "-p", "quack-agent", "-p", "quack-mobile-ffi", "voice_claim"]
+    run, unavailable = _run_quack_cargo_test(cmd)
+    counts = [] if run is None else [
+        int(n) for n in re.findall(r"^test result: ok\. (\d+) passed;", run.stdout, re.MULTILINE)
+    ]
+    passed = run is not None and run.returncode == 0 and len(counts) == 2 and all(counts)
+    if passed:
+        detail = f"{sum(counts)} ownership tests passed across the display and phone libraries"
+    elif run is None:
+        detail = unavailable or "Cargo unavailable"
+    else:
+        detail = _tail_line(run.stderr or run.stdout, "both ownership test suites must execute")
+    return GateResult("voice-turn-ownership", "pass" if passed else "fail",
+                      (time.perf_counter() - start) * 1000, detail, shlex.join(cmd))
+
+
 def run_fast_voice_closed_loop_gate(require_runnable: bool = True) -> GateResult:
     """Run fast virtual-clock `fast_` tests in `quack_voice_closed_loop_eval` strictly at 0 dB."""
     t0 = time.perf_counter()
@@ -5247,7 +5266,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--scope",
-        choices=["hygiene", "docs", "os", "gpu", "spatial", "voice", "voice-live", "voice-v2", "media", "ui", "qa-v2", "all"],
+        choices=["hygiene", "docs", "os", "gpu", "spatial", "voice", "voice-ownership", "voice-live", "voice-v2", "media", "ui", "qa-v2", "all"],
         default=None,
         help="Legacy scope selector (mapped cleanly onto gates; default: os when --gate is omitted)",
     )
@@ -5421,6 +5440,9 @@ def main() -> int:
                     out_dir_override=args.out,
                 )
             )
+
+        if effective_scope in ("voice-ownership", "voice", "all"):
+            gates.append(run_voice_ownership_gate())
 
         if effective_scope in ("voice", "all"):
             gates.append(run_voice_bakeoff_selftest_gate())

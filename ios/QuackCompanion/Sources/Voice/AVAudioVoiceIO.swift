@@ -3,10 +3,9 @@
 
 @preconcurrency import AVFAudio
 import Foundation
-import QuackKit
 
 /// Full-duplex iOS hardware-AEC voice audio engine (16 kHz mono PCM16 uplink,
-/// 24 kHz mono PCM16 Gemini Live downlink with 0 ms barge-in flush, and live route detection).
+/// 24 kHz mono PCM16 Gemini Live downlink with barge-in flush).
 final class AVAudioVoiceIO: @unchecked Sendable {
     private let lock = NSLock()
     private var engine: AVAudioEngine?
@@ -16,9 +15,7 @@ final class AVAudioVoiceIO: @unchecked Sendable {
     private var hasMicTap = false
     private var onMicFrame: (@Sendable ([Int16], Float) -> Void)?
     private var onOutputLevel: (@Sendable (Float) -> Void)?
-    private var onRouteChanged: (@Sendable (MobileAudioRouteKind) -> Void)?
     private var onInterrupted: (@Sendable () -> Void)?
-    private var routeObserver: NSObjectProtocol?
     private var interruptionObserver: NSObjectProtocol?
 
     init() {
@@ -27,9 +24,6 @@ final class AVAudioVoiceIO: @unchecked Sendable {
 
     deinit {
         stop()
-        if let routeObserver {
-            NotificationCenter.default.removeObserver(routeObserver)
-        }
         if let interruptionObserver {
             NotificationCenter.default.removeObserver(interruptionObserver)
         }
@@ -38,34 +32,13 @@ final class AVAudioVoiceIO: @unchecked Sendable {
     func setCallbacks(
         onMicFrame: @escaping @Sendable ([Int16], Float) -> Void,
         onOutputLevel: (@Sendable (Float) -> Void)? = nil,
-        onRouteChanged: @escaping @Sendable (MobileAudioRouteKind) -> Void,
         onInterrupted: @escaping @Sendable () -> Void
     ) {
         lock.lock()
         self.onMicFrame = onMicFrame
         self.onOutputLevel = onOutputLevel
-        self.onRouteChanged = onRouteChanged
         self.onInterrupted = onInterrupted
         lock.unlock()
-    }
-
-    /// Inspects `AVAudioSession.currentRoute` to determine whether audio is personal (AirPods/CarPlay)
-    /// or room-facing (built-in speaker / AirPlay).
-    static func currentAudioRoute() -> MobileAudioRouteKind {
-        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
-        for port in outputs {
-            switch port.portType {
-            case .carAudio:
-                return .bluetoothCar
-            case .headphones, .bluetoothA2DP, .bluetoothHFP, .bluetoothLE, .usbAudio:
-                return .headphones
-            case .airPlay:
-                return .airPlay
-            default:
-                continue
-            }
-        }
-        return .builtInSpeaker
     }
 
     static func requestMicrophonePermission() async -> Bool {
@@ -101,6 +74,10 @@ final class AVAudioVoiceIO: @unchecked Sendable {
         try session.setPreferredSampleRate(24_000)
         try session.setPreferredIOBufferDuration(0.020)
         try session.setActive(true, options: [])
+        var started = false
+        defer {
+            if !started { try? session.setActive(false, options: [.notifyOthersOnDeactivation]) }
+        }
 
         let engine = AVAudioEngine()
         let playerNode = AVAudioPlayerNode()
@@ -188,10 +165,9 @@ final class AVAudioVoiceIO: @unchecked Sendable {
         self.playbackFormat = outFormat
         self.isRunning = true
         self.hasMicTap = enableMic
-        let routeCb = self.onRouteChanged
+        started = true
         lock.unlock()
 
-        routeCb?(Self.currentAudioRoute())
     }
 
     func enqueuePCM24k(_ samples: [Int16]) {
@@ -242,6 +218,10 @@ final class AVAudioVoiceIO: @unchecked Sendable {
 
     func stop() {
         lock.lock()
+        guard isRunning else {
+            lock.unlock()
+            return
+        }
         let eng = engine
         let node = playerNode
         let hadTap = hasMicTap
@@ -262,17 +242,6 @@ final class AVAudioVoiceIO: @unchecked Sendable {
 
     private func installNotifications() {
         let nc = NotificationCenter.default
-        routeObserver = nc.addObserver(
-            forName: AVAudioSession.routeChangeNotification,
-            object: nil,
-            queue: nil
-        ) { [weak self] _ in
-            guard let self else { return }
-            self.lock.lock()
-            let cb = self.onRouteChanged
-            self.lock.unlock()
-            cb?(Self.currentAudioRoute())
-        }
         interruptionObserver = nc.addObserver(
             forName: AVAudioSession.interruptionNotification,
             object: nil,

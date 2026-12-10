@@ -5,24 +5,22 @@
 //!
 //! Runs the exact same `QuackRuntime`, `PromptAssembler`, `VoiceFacade` (`<= 6.8 KB`),
 //! `TungsteniteGeminiLiveSession`, `SessionManager`, `DuplexTurnController`, `HouseholdMemory`,
-//! `TraceStore`, `WakeArbitrationTracker`, and `SoundRoutingDecision` locally on iPhone.
+//! and `TraceStore` locally on iPhone. Paired LAN displays admit one voice owner at a time.
+
+mod voice_claim;
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::PathBuf;
 use std::slice;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use quack_agent::duplex::{
     DuplexTurnController, FollowupPolicy, MediaSourceId, ToolTurnOutcome, TurnClosurePolicy,
     classify_turn_closure,
 };
-use quack_agent::mobile_priority::{
-    DeviceClass, MOBILE_ARBITRATION_TIMEOUT_MS, MobileProximityContext, MobileSyncBundle,
-    MobileWakeDecision, SoundRoutingDecision, WakeArbitrationReply, WakeClaimRequest,
-    WakePhaseSnapshot, decide_mobile_wake, route_mobile_tool_call,
-};
+use quack_agent::mobile_priority::{MobileSyncBundle, VOICE_CLAIM_TTL};
 use quack_agent::policy::CallerPrincipal;
 use quack_agent::state::{HomeEntity, LocaleConfig};
 use quack_agent::tools::{QuackRuntime, QuackRuntimeConfig};
@@ -35,20 +33,29 @@ use quack_agent::voice_facade::{resolve_voice_facade_call, voice_facade_tool_def
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{mpsc, oneshot};
+use voice_claim::DisplayClaims;
 
 pub type QuackMobileEventCallback = Option<unsafe extern "C" fn(*const c_char, *mut c_void)>;
 pub type QuackMobileAudioCallback = Option<unsafe extern "C" fn(*const i16, usize, *mut c_void)>;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct CallbackSink {
     event_cb: QuackMobileEventCallback,
     audio_cb: QuackMobileAudioCallback,
     user_data: usize,
+    turn_open: Option<Arc<AtomicBool>>,
 }
 
 impl CallbackSink {
     fn emit_event(&self, payload: &Value) {
+        if self
+            .turn_open
+            .as_ref()
+            .is_some_and(|open| !open.load(Ordering::Acquire))
+        {
+            return;
+        }
         let Some(cb) = self.event_cb else {
             return;
         };
@@ -61,6 +68,13 @@ impl CallbackSink {
     }
 
     fn emit_pcm24k_bytes(&self, pcm_bytes: &[u8]) {
+        if self
+            .turn_open
+            .as_ref()
+            .is_some_and(|open| !open.load(Ordering::Acquire))
+        {
+            return;
+        }
         let Some(cb) = self.audio_cb else {
             return;
         };
@@ -73,7 +87,13 @@ impl CallbackSink {
             samples.push(i16::from_le_bytes([chunk[0], chunk[1]]));
         }
         // SAFETY: `samples` buffer is live across the synchronous callback invocation.
-        unsafe { cb(samples.as_ptr(), samples.len(), self.user_data as *mut c_void) };
+        unsafe {
+            cb(
+                samples.as_ptr(),
+                samples.len(),
+                self.user_data as *mut c_void,
+            )
+        };
     }
 }
 
@@ -90,7 +110,7 @@ pub struct MobileEngineConfig {
     pub spoken_languages: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct StartVoiceTurnOptions {
     pub api_key: String,
     #[serde(default)]
@@ -101,28 +121,20 @@ pub struct StartVoiceTurnOptions {
     pub trigger: Option<String>,
     #[serde(default)]
     pub initial_text: Option<String>,
+    #[serde(default)]
+    pub claim_id: String,
+    #[serde(default)]
+    pub peers: Vec<HomePeerEndpoint>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct HomePeerEndpoint {
     pub unit_id: String,
     pub friendly_name: String,
     pub base_url: String,
     pub bearer_token: String,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub is_lan: bool,
-}
-
-fn default_true() -> bool {
-    true
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct ArbitrationPeerInput {
-    pub unit_id: String,
-    pub friendly_name: String,
-    pub base_url: String,
-    pub bearer_token: String,
 }
 
 enum VoiceControlMsg {
@@ -131,14 +143,21 @@ enum VoiceControlMsg {
     CommitAudio,
     SendText(String),
     Interrupt,
-    Stop,
 }
 
 struct ActiveTurnChannel {
     turn_id: u64,
-    tx: mpsc::Sender<VoiceControlMsg>,
-    stopped: Arc<AtomicBool>,
-    stop_notify: Arc<Notify>,
+    tx: Option<mpsc::Sender<VoiceControlMsg>>,
+    activate: Option<oneshot::Sender<()>>,
+    // Dropping the slot cancels negotiation, activation, connection or streaming.
+    _cancel: oneshot::Sender<()>,
+    open: Arc<AtomicBool>,
+}
+
+impl Drop for ActiveTurnChannel {
+    fn drop(&mut self) {
+        self.open.store(false, Ordering::Release);
+    }
 }
 
 fn is_next_event_timeout(err: &str) -> bool {
@@ -149,9 +168,8 @@ fn is_next_event_timeout(err: &str) -> bool {
 pub struct QuackMobileHandle {
     tokio_rt: Runtime,
     runtime: Arc<QuackRuntime>,
-    duplex: Arc<Mutex<DuplexTurnController<MediaSourceId>>>,
-    proximity: Arc<Mutex<MobileProximityContext>>,
-    device_class: Arc<Mutex<DeviceClass>>,
+    // Replacing a turn waits for any older peer releases and callbacks to finish.
+    claim_serial: Arc<tokio::sync::Mutex<()>>,
     home_peer: Arc<Mutex<Option<HomePeerEndpoint>>>,
     active_turn: Arc<Mutex<Option<ActiveTurnChannel>>>,
     http: reqwest::Client,
@@ -171,13 +189,6 @@ fn build_http_client() -> Result<reqwest::Client, String> {
         .timeout(Duration::from_secs(8))
         .build()
         .map_err(|e| format!("http client build failed: {e}"))
-}
-
-fn now_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 fn sanitize_peer_base_url(raw: &str) -> Result<String, String> {
@@ -217,29 +228,11 @@ impl QuackMobileHandle {
         rt_cfg.strict_disk_packs = false;
 
         let runtime = QuackRuntime::new(rt_cfg)?;
-        let mobile_uid = cfg
-            .unit_id
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| format!("ios-{}", runtime.ctx.family_link.unit_id()));
-        let mobile_name = cfg
-            .friendly_name
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "iPhone".to_string());
-        runtime
-            .ctx
-            .wake_arbitration
-            .update_identity(&mobile_uid, &mobile_name);
-
         let http = build_http_client()?;
         Ok(Self {
             tokio_rt,
             runtime,
-            duplex: Arc::new(Mutex::new(DuplexTurnController::new(FollowupPolicy::default()))),
-            proximity: Arc::new(Mutex::new(MobileProximityContext {
-                prefer_nearby_display_for_sound: true,
-                ..MobileProximityContext::default()
-            })),
-            device_class: Arc::new(Mutex::new(DeviceClass::Mobile)),
+            claim_serial: Arc::new(tokio::sync::Mutex::new(())),
             home_peer: Arc::new(Mutex::new(None)),
             active_turn: Arc::new(Mutex::new(None)),
             http,
@@ -247,16 +240,9 @@ impl QuackMobileHandle {
                 event_cb,
                 audio_cb,
                 user_data: user_data as usize,
+                turn_open: None,
             },
         })
-    }
-
-    pub fn set_proximity(&self, ctx: MobileProximityContext) {
-        *self.proximity.lock().unwrap() = ctx;
-    }
-
-    pub fn set_device_class(&self, class: DeviceClass) {
-        *self.device_class.lock().unwrap() = class;
     }
 
     pub fn set_home_peer(&self, peer: Option<HomePeerEndpoint>) -> Result<(), String> {
@@ -361,226 +347,147 @@ impl QuackMobileHandle {
         }))
     }
 
-    pub fn arbitrate_wake(
-        &self,
-        peers: Vec<ArbitrationPeerInput>,
-        acoustic_rms_dbfs: Option<f32>,
-    ) -> MobileWakeDecision {
-        if peers.is_empty() {
-            return MobileWakeDecision::ProceedLocal;
-        }
-        let (uid, name, _, _, _, _) = self.runtime.ctx.wake_arbitration.snapshot();
-        let dev_class = *self.device_class.lock().unwrap();
-        let claim = WakeClaimRequest {
-            unit_id: uid,
-            friendly_name: name,
-            device_class: dev_class,
-            priority: dev_class.default_priority(),
-            wake_unix_ms: now_unix_ms(),
-            acoustic_rms_dbfs,
-        };
-        let http = self.http.clone();
-        let claim_clone = claim.clone();
-        let replies: Vec<WakeArbitrationReply> = self.tokio_rt.block_on(async move {
-            let mut set = tokio::task::JoinSet::new();
-            for peer in peers {
-                let Ok(base) = sanitize_peer_base_url(&peer.base_url) else {
-                    continue;
-                };
-                let client = http.clone();
-                let req_body = claim_clone.clone();
-                set.spawn(async move {
-                    let url = format!("{base}/api/wake/arbitrate");
-                    let fut = client
-                        .post(&url)
-                        .bearer_auth(&peer.bearer_token)
-                        .json(&req_body)
-                        .timeout(Duration::from_millis(MOBILE_ARBITRATION_TIMEOUT_MS))
-                        .send();
-                    let resp = tokio::time::timeout(
-                        Duration::from_millis(MOBILE_ARBITRATION_TIMEOUT_MS),
-                        fut,
-                    )
-                    .await
-                    .ok()?
-                    .ok()?;
-                    if !resp.status().is_success() {
-                        return None;
-                    }
-                    resp.json::<WakeArbitrationReply>().await.ok()
-                });
-            }
-            let mut collected = Vec::new();
-            while let Some(res) = set.join_next().await {
-                if let Ok(Some(reply)) = res {
-                    collected.push(reply);
-                }
-            }
-            collected
-        });
-
-        let decision = decide_mobile_wake(&claim, &replies);
-        if let MobileWakeDecision::YieldToDisplay {
-            ref unit_id,
-            ref friendly_name,
-            ref reason,
-        } = decision
-        {
-            self.sink.emit_event(&json!({
-                "type": "yielded",
-                "unit_id": unit_id,
-                "friendly_name": friendly_name,
-                "reason": reason,
-            }));
-        }
-        decision
-    }
-
-    pub fn invoke_tool_routed(&self, tool_name: &str, args: Value) -> Result<Value, String> {
-        let rt = Arc::clone(&self.runtime);
-        let prox = self.proximity.lock().unwrap().clone();
+    pub fn invoke_tool(&self, tool: &str, args: Value) -> Result<Value, String> {
+        let (tool, args) = resolve_voice_facade_call(tool, args)?;
         let peer = self.home_peer.lock().unwrap().clone();
-        let http = self.http.clone();
-        let tool_owned = tool_name.to_string();
-        self.tokio_rt.block_on(async move {
-            execute_mobile_tool(&rt, &http, &prox, peer.as_ref(), &tool_owned, args).await
-        })
+        self.tokio_rt.block_on(execute_mobile_tool(
+            &self.runtime,
+            &self.http,
+            peer.as_ref(),
+            &tool,
+            args,
+        ))
     }
 
-    pub fn start_voice_turn(&self, opts: StartVoiceTurnOptions) -> Result<u64, String> {
-        let api_key = opts.api_key.trim().to_string();
-        if api_key.is_empty() {
+    /// Reserve the turn, holding the claim until Swift has either started audio or cancelled.
+    pub fn start_voice_turn(&self, opts: StartVoiceTurnOptions) -> Result<Option<u64>, String> {
+        if opts.api_key.trim().is_empty() {
             return Err("missing Gemini API key".to_string());
         }
-        self.stop_voice_turn();
+        let mut claims = DisplayClaims::new(self.http.clone(), opts.claim_id, opts.peers)?;
+        let (cancel, mut cancelled) = oneshot::channel::<()>();
+        let open = Arc::new(AtomicBool::new(true));
+        let turn_id = {
+            let mut slot = self.active_turn.lock().unwrap();
+            let id = self.runtime.ctx.sessions.begin_turn();
+            *slot = Some(ActiveTurnChannel {
+                turn_id: id,
+                tx: None,
+                activate: None,
+                _cancel: cancel,
+                open: open.clone(),
+            });
+            id
+        };
 
-        let turn_id = self.runtime.ctx.sessions.begin_turn();
-        let presentation_id = self.runtime.ctx.sessions.current_presentation_id();
-        let trigger = opts
-            .trigger
-            .as_deref()
-            .unwrap_or("tap")
-            .to_string();
-        let is_wake = trigger == "wake";
-        {
-            let mut d = self.duplex.lock().unwrap();
-            d.start_listening_for(Instant::now(), is_wake);
+        let serial = self
+            .tokio_rt
+            .block_on(self.claim_serial.clone().lock_owned());
+        if !open.load(Ordering::Acquire) {
+            return Ok(None);
         }
-        self.runtime
-            .ctx
-            .wake_arbitration
-            .set_phase(WakePhaseSnapshot::Listening);
+        let presentation_id = self.runtime.ctx.sessions.current_presentation_id();
+        let mut trace = ActiveTurnTimer::start(turn_id, presentation_id);
+        if !self.tokio_rt.block_on(claims.acquire()) {
+            tracing::info!(
+                event = "voice_claim_declined",
+                "A reachable display declined voice admission"
+            );
+            self.runtime
+                .ctx
+                .traces
+                .push(trace.finish("voice_claim_declined"));
+            self.stop_voice_turn(turn_id);
+            return Ok(None);
+        }
 
-        let (tx, rx) = mpsc::channel::<VoiceControlMsg>(128);
-        let stopped = Arc::new(AtomicBool::new(false));
-        let stop_notify = Arc::new(Notify::new());
-        *self.active_turn.lock().unwrap() = Some(ActiveTurnChannel {
-            turn_id,
-            tx,
-            stopped: Arc::clone(&stopped),
-            stop_notify: Arc::clone(&stop_notify),
-        });
+        let (tx, rx) = mpsc::channel(128);
+        let (activate, activated) = oneshot::channel();
+        let admitted = {
+            let mut slot = self.active_turn.lock().unwrap();
+            if let Some(owner) = slot.as_mut().filter(|a| a.turn_id == turn_id) {
+                owner.tx = Some(tx);
+                owner.activate = Some(activate);
+                true
+            } else {
+                false
+            }
+        };
+        if !admitted {
+            self.tokio_rt.block_on(claims.release());
+            return Ok(None);
+        }
 
-        let runtime = Arc::clone(&self.runtime);
-        let duplex = Arc::clone(&self.duplex);
-        let proximity = Arc::clone(&self.proximity);
-        let home_peer = Arc::clone(&self.home_peer);
-        let active_turn_slot = Arc::clone(&self.active_turn);
+        let runtime = self.runtime.clone();
+        let home_peer = self.home_peer.clone();
+        let active_slot = self.active_turn.clone();
         let http = self.http.clone();
-        let sink = self.sink;
-
-        let model = opts
-            .model
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_GEMINI_LIVE_MODEL.to_string());
-        let voice = opts
-            .voice
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_GEMINI_LIVE_VOICE.to_string());
-        let initial_text = opts.initial_text.filter(|s| !s.trim().is_empty());
-
+        let sink = CallbackSink {
+            turn_open: Some(open),
+            ..self.sink.clone()
+        };
         self.tokio_rt.spawn(async move {
-            sink.emit_event(&json!({
-                "type": "state",
-                "state": "connecting",
-                "turn_id": turn_id,
-                "trigger": trigger,
-            }));
-
-            let trace = ActiveTurnTimer::start(turn_id, presentation_id);
-            let prompt = runtime.prompt_preview_cached(initial_text.as_deref());
-            let tools = voice_facade_tool_definitions(&runtime);
-            let resume_handle = runtime.ctx.sessions.resume_token();
-
-            let cfg = VoiceSessionConfig {
-                model,
-                system_instruction: prompt,
-                voice,
-                tools,
-                manual_vad: false,
-            };
-            let connect_opts = VoiceConnectOptions::default().with_resume_handle(resume_handle);
-
-            let session = match TungsteniteGeminiLiveSession::connect_with_options(
-                &api_key,
-                cfg,
-                connect_opts,
-            )
-            .await
-            {
-                Ok(s) => Arc::new(s),
-                Err(e) => {
-                    sink.emit_event(&json!({
-                        "type": "error",
-                        "turn_id": turn_id,
-                        "message": e,
-                    }));
-                    runtime.ctx.traces.push(trace.finish("connect_error"));
-                    runtime
-                        .ctx
-                        .wake_arbitration
-                        .set_phase(WakePhaseSnapshot::Idle);
-                    {
-                        let mut slot = active_turn_slot.lock().unwrap();
-                        if slot.as_ref().is_some_and(|a| a.turn_id == turn_id) {
-                            *slot = None;
+            let _serial = serial;
+            let mut did_activate = false;
+            let status = tokio::select! {
+                biased;
+                _ = &mut cancelled => "stopped",
+                _ = claims.lost() => "voice_claim_lost",
+                status = async {
+                    // A phone that never activates its local audio cannot hold the room indefinitely.
+                    if !matches!(tokio::time::timeout(VOICE_CLAIM_TTL, activated).await, Ok(Ok(()))) {
+                        return "activation_cancelled";
+                    }
+                    did_activate = true;
+                    let trigger = opts.trigger.as_deref().unwrap_or("tap");
+                    sink.emit_event(&json!({ "type": "state", "state": "connecting", "turn_id": turn_id, "trigger": trigger }));
+                    let initial_text = opts.initial_text.filter(|s| !s.trim().is_empty());
+                    let cfg = VoiceSessionConfig {
+                        model: opts.model.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| DEFAULT_GEMINI_LIVE_MODEL.into()),
+                        system_instruction: runtime.prompt_preview_cached(initial_text.as_deref()),
+                        voice: opts.voice.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| DEFAULT_GEMINI_LIVE_VOICE.into()),
+                        tools: voice_facade_tool_definitions(&runtime),
+                        manual_vad: false,
+                    };
+                    let connect = VoiceConnectOptions::default().with_resume_handle(runtime.ctx.sessions.resume_token());
+                    match TungsteniteGeminiLiveSession::connect_with_options(opts.api_key.trim(), cfg, connect).await {
+                        Ok(session) => run_voice_session_loop(
+                            Arc::new(session), turn_id, &mut trace, initial_text, rx, trigger == "wake",
+                            &runtime, &home_peer, &http, &sink,
+                        ).await,
+                        Err(e) => {
+                            sink.emit_event(&json!({ "type": "error", "turn_id": turn_id, "message": e }));
+                            "connect_error"
                         }
                     }
-                    sink.emit_event(&json!({
-                        "type": "state",
-                        "state": "idle",
-                        "turn_id": turn_id,
-                    }));
-                    return;
-                }
+                } => status,
             };
-
-            run_voice_session_loop(
-                session,
-                turn_id,
-                trace,
-                initial_text,
-                rx,
-                stopped,
-                stop_notify,
-                runtime,
-                duplex,
-                proximity,
-                home_peer,
-                active_turn_slot,
-                http,
-                sink,
-            )
-            .await;
+            runtime.ctx.sessions.mark_closed();
+            runtime.ctx.traces.push(trace.finish(status));
+            if did_activate {
+                sink.emit_event(&json!({ "type": "state", "state": "idle", "turn_id": turn_id }));
+            }
+            claims.release().await;
+            let mut slot = active_slot.lock().unwrap();
+            if slot.as_ref().is_some_and(|a| a.turn_id == turn_id) { *slot = None; }
         });
+        Ok(Some(turn_id))
+    }
 
-        Ok(turn_id)
+    pub fn activate_voice_turn(&self, turn_id: u64) -> bool {
+        self.active_turn
+            .lock()
+            .unwrap()
+            .as_mut()
+            .filter(|a| a.turn_id == turn_id)
+            .and_then(|a| a.activate.take())
+            .is_some_and(|activate| activate.send(()).is_ok())
     }
 
     pub fn push_mic_pcm16(&self, samples: &[i16]) -> i32 {
         let tx = {
             let guard = self.active_turn.lock().unwrap();
-            guard.as_ref().map(|a| a.tx.clone())
+            guard.as_ref().and_then(|a| a.tx.clone())
         };
         let Some(tx) = tx else {
             return -1;
@@ -605,7 +512,7 @@ impl QuackMobileHandle {
         }
         let tx = {
             let guard = self.active_turn.lock().unwrap();
-            guard.as_ref().map(|a| a.tx.clone())
+            guard.as_ref().and_then(|a| a.tx.clone())
         };
         let Some(tx) = tx else {
             return -1;
@@ -617,7 +524,13 @@ impl QuackMobileHandle {
     }
 
     pub fn commit_audio(&self) {
-        if let Some(tx) = self.active_turn.lock().unwrap().as_ref().map(|a| a.tx.clone()) {
+        if let Some(tx) = self
+            .active_turn
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|a| a.tx.clone())
+        {
             let _ = tx.try_send(VoiceControlMsg::CommitAudio);
         }
     }
@@ -625,7 +538,7 @@ impl QuackMobileHandle {
     pub fn send_text_turn(&self, text: &str) -> Result<(), String> {
         let tx = {
             let guard = self.active_turn.lock().unwrap();
-            guard.as_ref().map(|a| a.tx.clone())
+            guard.as_ref().and_then(|a| a.tx.clone())
         };
         let Some(tx) = tx else {
             return Err("no active voice turn".to_string());
@@ -635,16 +548,21 @@ impl QuackMobileHandle {
     }
 
     pub fn interrupt(&self) {
-        if let Some(tx) = self.active_turn.lock().unwrap().as_ref().map(|a| a.tx.clone()) {
+        if let Some(tx) = self
+            .active_turn
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|a| a.tx.clone())
+        {
             let _ = tx.try_send(VoiceControlMsg::Interrupt);
         }
     }
 
-    pub fn stop_voice_turn(&self) {
-        if let Some(active) = self.active_turn.lock().unwrap().take() {
-            active.stopped.store(true, Ordering::Release);
-            let _ = active.tx.try_send(VoiceControlMsg::Stop);
-            active.stop_notify.notify_waiters();
+    pub fn stop_voice_turn(&self, turn_id: u64) {
+        let mut slot = self.active_turn.lock().unwrap();
+        if turn_id == 0 || slot.as_ref().is_some_and(|a| a.turn_id == turn_id) {
+            *slot = None;
         }
     }
 
@@ -654,23 +572,34 @@ impl QuackMobileHandle {
     }
 }
 
+impl Drop for QuackMobileHandle {
+    fn drop(&mut self) {
+        self.stop_voice_turn(0);
+        // Finish callbacks and release ownership while the Tokio runtime and C callback box are live.
+        drop(self.tokio_rt.block_on(self.claim_serial.lock()));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_voice_session_loop<S: VoiceSession + 'static>(
     session: Arc<S>,
     turn_id: u64,
-    mut trace: ActiveTurnTimer,
+    trace: &mut ActiveTurnTimer,
     initial_text: Option<String>,
     mut rx: mpsc::Receiver<VoiceControlMsg>,
-    stopped: Arc<AtomicBool>,
-    stop_notify: Arc<Notify>,
-    runtime: Arc<QuackRuntime>,
-    duplex: Arc<Mutex<DuplexTurnController<MediaSourceId>>>,
-    proximity: Arc<Mutex<MobileProximityContext>>,
-    home_peer: Arc<Mutex<Option<HomePeerEndpoint>>>,
-    active_turn_slot: Arc<Mutex<Option<ActiveTurnChannel>>>,
-    http: reqwest::Client,
-    sink: CallbackSink,
-) {
+    is_wake: bool,
+    runtime: &Arc<QuackRuntime>,
+    home_peer: &Mutex<Option<HomePeerEndpoint>>,
+    http: &reqwest::Client,
+    sink: &CallbackSink,
+) -> &'static str {
+    let duplex = Mutex::new(DuplexTurnController::<MediaSourceId>::new(
+        FollowupPolicy::default(),
+    ));
+    duplex
+        .lock()
+        .unwrap()
+        .start_listening_for(Instant::now(), is_wake);
     trace.mark_ws_ready();
     runtime.ctx.sessions.mark_connected();
     sink.emit_event(&json!({
@@ -689,294 +618,278 @@ async fn run_voice_session_loop<S: VoiceSession + 'static>(
         }));
     }
 
-    // Run uplink (mic PCM16, camera JPEGs, PTT commits, text turns, interrupts) on its own task
-    // so 20 ms capture frames never cancel or starve `session.next_event(...)` on the receive path.
-    let uplink_session = Arc::clone(&session);
-    let uplink_stopped = Arc::clone(&stopped);
-    let uplink_notify = Arc::clone(&stop_notify);
-    let uplink_duplex = Arc::clone(&duplex);
-    let uplink_runtime = Arc::clone(&runtime);
-    let uplink_task = tokio::spawn(async move {
-        while !uplink_stopped.load(Ordering::Acquire) {
-            let Some(msg) = rx.recv().await else {
-                break;
-            };
+    // Poll independent uplink and downlink futures. Cancelling the turn drops both.
+    let uplink = async {
+        while let Some(msg) = rx.recv().await {
             match msg {
                 VoiceControlMsg::MicPcm16(bytes) => {
                     let allow = {
-                        let d = uplink_duplex.lock().unwrap();
+                        let d = duplex.lock().unwrap();
                         d.can_stream_mic_at(Instant::now(), true)
                     };
-                    if allow && let Err(e) = uplink_session.send_pcm16_16k(&bytes).await {
-                        sink.emit_event(&json!({ "type": "error", "turn_id": turn_id, "message": e }));
-                        uplink_stopped.store(true, Ordering::Release);
-                        uplink_notify.notify_waiters();
+                    if allow && let Err(e) = session.send_pcm16_16k(&bytes).await {
+                        sink.emit_event(
+                            &json!({ "type": "error", "turn_id": turn_id, "message": e }),
+                        );
                         break;
                     }
                 }
                 VoiceControlMsg::VideoJpeg(jpeg) => {
-                    if let Err(e) = uplink_session.send_video_jpeg(&jpeg).await {
-                        sink.emit_event(&json!({ "type": "error", "turn_id": turn_id, "message": e }));
+                    if let Err(e) = session.send_video_jpeg(&jpeg).await {
+                        sink.emit_event(
+                            &json!({ "type": "error", "turn_id": turn_id, "message": e }),
+                        );
                     }
                 }
                 VoiceControlMsg::CommitAudio => {
-                    if let Err(e) = uplink_session.commit_audio().await {
-                        sink.emit_event(&json!({ "type": "error", "turn_id": turn_id, "message": e }));
+                    if let Err(e) = session.commit_audio().await {
+                        sink.emit_event(
+                            &json!({ "type": "error", "turn_id": turn_id, "message": e }),
+                        );
                     } else {
-                        let _ = uplink_duplex.lock().unwrap().on_thinking();
-                        uplink_runtime
-                            .ctx
-                            .wake_arbitration
-                            .set_phase(WakePhaseSnapshot::Thinking);
-                        sink.emit_event(&json!({ "type": "state", "state": "thinking", "turn_id": turn_id }));
+                        let _ = duplex.lock().unwrap().on_thinking();
+                        sink.emit_event(
+                            &json!({ "type": "state", "state": "thinking", "turn_id": turn_id }),
+                        );
                     }
                 }
                 VoiceControlMsg::SendText(text) => {
-                    if let Err(e) = uplink_session.send_text(&text).await {
-                        sink.emit_event(&json!({ "type": "error", "turn_id": turn_id, "message": e }));
+                    if let Err(e) = session.send_text(&text).await {
+                        sink.emit_event(
+                            &json!({ "type": "error", "turn_id": turn_id, "message": e }),
+                        );
                     } else {
-                        let _ = uplink_duplex.lock().unwrap().on_thinking();
-                        sink.emit_event(&json!({ "type": "state", "state": "thinking", "turn_id": turn_id }));
+                        let _ = duplex.lock().unwrap().on_thinking();
+                        sink.emit_event(
+                            &json!({ "type": "state", "state": "thinking", "turn_id": turn_id }),
+                        );
                     }
                 }
                 VoiceControlMsg::Interrupt => {
-                    let _ = uplink_duplex.lock().unwrap().on_interrupted(Instant::now());
-                    let _ = uplink_session.interrupt().await;
+                    let _ = duplex.lock().unwrap().on_interrupted(Instant::now());
+                    let _ = session.interrupt().await;
                     sink.emit_event(&json!({ "type": "barge_in", "turn_id": turn_id }));
-                    sink.emit_event(&json!({ "type": "state", "state": "listening", "turn_id": turn_id }));
-                }
-                VoiceControlMsg::Stop => {
-                    uplink_stopped.store(true, Ordering::Release);
-                    uplink_notify.notify_waiters();
-                    break;
+                    sink.emit_event(
+                        &json!({ "type": "state", "state": "listening", "turn_id": turn_id }),
+                    );
                 }
             }
         }
-    });
+    };
 
-    let mut turn_outcomes: Vec<ToolTurnOutcome> = Vec::new();
-    let mut final_status = "ok";
-    let mut deadline_tick = tokio::time::interval(Duration::from_millis(250));
-    deadline_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let downlink = async {
+        let mut turn_outcomes: Vec<ToolTurnOutcome> = Vec::new();
+        let mut final_status = "ok";
+        let mut deadline_tick = tokio::time::interval(Duration::from_millis(250));
+        deadline_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    while !stopped.load(Ordering::Acquire) {
-        tokio::select! {
-            biased;
-            _ = stop_notify.notified() => {
-                final_status = "stopped";
-                break;
-            }
-            ev_res = session.next_event(Duration::from_secs(25)) => {
-                match ev_res {
-                    Ok(Some(VoiceEvent::AudioPcm24k(bytes))) => {
-                        trace.mark_first_audio();
-                        {
-                            let mut d = duplex.lock().unwrap();
-                            if !matches!(d.state(), quack_agent::duplex::DuplexState::Speaking { .. }) {
-                                let _ = d.on_speaking(Instant::now(), true);
-                                runtime.ctx.wake_arbitration.set_phase(WakePhaseSnapshot::Speaking);
-                                sink.emit_event(&json!({ "type": "state", "state": "speaking", "turn_id": turn_id }));
+        loop {
+            tokio::select! {
+                ev_res = session.next_event(Duration::from_secs(25)) => {
+                    match ev_res {
+                        Ok(Some(VoiceEvent::AudioPcm24k(bytes))) => {
+                            trace.mark_first_audio();
+                            {
+                                let mut d = duplex.lock().unwrap();
+                                if !matches!(d.state(), quack_agent::duplex::DuplexState::Speaking { .. }) {
+                                    let _ = d.on_speaking(Instant::now(), true);
+                                    sink.emit_event(&json!({ "type": "state", "state": "speaking", "turn_id": turn_id }));
+                                }
+                            }
+                            sink.emit_pcm24k_bytes(&bytes);
+                        }
+                        Ok(Some(VoiceEvent::InputTranscript(raw))) => {
+                            let locale = runtime.ctx.locale();
+                            if let Some(clean) = quack_agent::asr_filter::sanitize_input_transcript(
+                                &raw,
+                                &locale.spoken_languages,
+                            ) {
+                                let _ = duplex.lock().unwrap().on_user_activity(Instant::now());
+                                sink.emit_event(&json!({
+                                    "type": "input_caption",
+                                    "turn_id": turn_id,
+                                    "text": clean,
+                                }));
                             }
                         }
-                        sink.emit_pcm24k_bytes(&bytes);
-                    }
-                    Ok(Some(VoiceEvent::InputTranscript(raw))) => {
-                        let locale = runtime.ctx.locale();
-                        if let Some(clean) = quack_agent::asr_filter::sanitize_input_transcript(
-                            &raw,
-                            &locale.spoken_languages,
-                        ) {
-                            let _ = duplex.lock().unwrap().on_user_activity(Instant::now());
-                            sink.emit_event(&json!({
-                                "type": "input_caption",
-                                "turn_id": turn_id,
-                                "text": clean,
-                            }));
+                        Ok(Some(VoiceEvent::OutputTranscript(delta))) => {
+                            if !delta.is_empty() {
+                                sink.emit_event(&json!({
+                                    "type": "output_caption",
+                                    "turn_id": turn_id,
+                                    "text": delta,
+                                }));
+                            }
                         }
-                    }
-                    Ok(Some(VoiceEvent::OutputTranscript(delta))) => {
-                        if !delta.is_empty() {
+                        Ok(Some(VoiceEvent::ToolCall { call_id, name, arguments })) => {
+                            trace.mark_tool_call();
+                            let _ = duplex.lock().unwrap().on_thinking();
+                            sink.emit_event(&json!({ "type": "state", "state": "thinking", "turn_id": turn_id }));
+
+                            let (canonical, canonical_args) =
+                                match resolve_voice_facade_call(&name, arguments.clone()) {
+                                    Ok(pair) => pair,
+                                    Err(_) => (name.clone(), arguments.clone()),
+                                };
+                            let peer_snap = home_peer.lock().unwrap().clone();
                             sink.emit_event(&json!({
-                                "type": "output_caption",
+                                "type": "tool_call",
                                 "turn_id": turn_id,
-                                "text": delta,
+                                "call_id": call_id,
+                                "tool": canonical,
                             }));
-                        }
-                    }
-                    Ok(Some(VoiceEvent::ToolCall { call_id, name, arguments })) => {
-                        trace.mark_tool_call();
-                        let _ = duplex.lock().unwrap().on_thinking();
-                        runtime.ctx.wake_arbitration.set_phase(WakePhaseSnapshot::Thinking);
-                        sink.emit_event(&json!({ "type": "state", "state": "thinking", "turn_id": turn_id }));
 
-                        let (canonical, canonical_args) =
-                            match resolve_voice_facade_call(&name, arguments.clone()) {
-                                Ok(pair) => pair,
-                                Err(_) => (name.clone(), arguments.clone()),
-                            };
-                        let prox_snap = proximity.lock().unwrap().clone();
-                        let peer_snap = home_peer.lock().unwrap().clone();
-                        let routing = route_mobile_tool_call(&canonical, &prox_snap);
-                        sink.emit_event(&json!({
-                            "type": "tool_call",
-                            "turn_id": turn_id,
-                            "call_id": call_id,
-                            "tool": canonical,
-                            "routing": routing,
-                        }));
-
-                        let exec_res = execute_mobile_tool(
-                            &runtime,
-                            &http,
-                            &prox_snap,
-                            peer_snap.as_ref(),
-                            &canonical,
-                            canonical_args.clone(),
-                        )
-                        .await;
-                        trace.mark_tool_done();
-
-                        let (ok, payload) = match exec_res {
-                            Ok(v) => (true, v),
-                            Err(e) => (false, json!({ "status": "error", "retryable": false, "error": e })),
-                        };
-                        turn_outcomes.push(ToolTurnOutcome::from_invocation(
-                            &canonical,
-                            &canonical_args,
-                            ok,
-                            &payload,
-                            canonical == "sounds.play" && ok,
-                        ));
-                        sink.emit_event(&json!({
-                            "type": "tool_result",
-                            "turn_id": turn_id,
-                            "call_id": call_id,
-                            "tool": canonical,
-                            "ok": ok,
-                            "output": payload,
-                        }));
-
-                        let _ = session
-                            .send_tool_response_batch(vec![(call_id, name, payload)])
+                            let exec_res = execute_mobile_tool(
+                                runtime,
+                                http,
+                                peer_snap.as_ref(),
+                                &canonical,
+                                canonical_args.clone(),
+                            )
                             .await;
-                    }
-                    Ok(Some(VoiceEvent::ToolCallCancelled(ids))) => {
-                        let _ = session.settle_tool_call_batch(&ids).await;
-                    }
-                    Ok(Some(VoiceEvent::Interrupted)) => {
-                        trace.mark_barge_in();
-                        let _ = duplex.lock().unwrap().on_interrupted(Instant::now());
-                        runtime.ctx.wake_arbitration.set_phase(WakePhaseSnapshot::Listening);
-                        sink.emit_event(&json!({ "type": "barge_in", "turn_id": turn_id }));
-                        sink.emit_event(&json!({ "type": "state", "state": "listening", "turn_id": turn_id }));
-                    }
-                    Ok(Some(VoiceEvent::ResumeToken(tok))) => {
-                        runtime.ctx.sessions.set_resume_token(tok);
-                    }
-                    Ok(Some(VoiceEvent::ResumeUnavailable)) => {
-                        runtime.ctx.sessions.clear_resume_token();
-                    }
-                    Ok(Some(VoiceEvent::UsageMetadata(usage))) => {
-                        trace.record_token_usage(&usage, 0.0);
-                    }
-                    Ok(Some(VoiceEvent::TurnComplete)) => {
-                        let closure = classify_turn_closure(&turn_outcomes);
-                        turn_outcomes.clear();
-                        sink.emit_event(&json!({
-                            "type": "turn_complete",
-                            "turn_id": turn_id,
-                            "closure": match closure {
-                                TurnClosurePolicy::CloseMicPreserveSession => "close_mic",
-                                TurnClosurePolicy::KeepBoundedFollowUp => "follow_up",
-                            },
-                        }));
-                        if closure == TurnClosurePolicy::CloseMicPreserveSession {
+                            trace.mark_tool_done();
+
+                            let (ok, payload) = match exec_res {
+                                Ok(v) => (true, v),
+                                Err(e) => (false, json!({ "status": "error", "retryable": false, "error": e })),
+                            };
+                            turn_outcomes.push(ToolTurnOutcome::from_invocation(
+                                &canonical,
+                                &canonical_args,
+                                ok,
+                                &payload,
+                                false, // The iOS voice bridge has no Sound Pack player.
+                            ));
+                            sink.emit_event(&json!({
+                                "type": "tool_result",
+                                "turn_id": turn_id,
+                                "call_id": call_id,
+                                "tool": canonical,
+                                "ok": ok,
+                                "output": payload,
+                            }));
+
+                            let _ = session
+                                .send_tool_response_batch(vec![(call_id, name, payload)])
+                                .await;
+                        }
+                        Ok(Some(VoiceEvent::ToolCallCancelled(ids))) => {
+                            let _ = session.settle_tool_call_batch(&ids).await;
+                        }
+                        Ok(Some(VoiceEvent::Interrupted)) => {
+                            trace.mark_barge_in();
+                            let _ = duplex.lock().unwrap().on_interrupted(Instant::now());
+                            sink.emit_event(&json!({ "type": "barge_in", "turn_id": turn_id }));
+                            sink.emit_event(&json!({ "type": "state", "state": "listening", "turn_id": turn_id }));
+                        }
+                        Ok(Some(VoiceEvent::ResumeToken(tok))) => {
+                            runtime.ctx.sessions.set_resume_token(tok);
+                        }
+                        Ok(Some(VoiceEvent::ResumeUnavailable)) => {
+                            runtime.ctx.sessions.clear_resume_token();
+                        }
+                        Ok(Some(VoiceEvent::UsageMetadata(usage))) => {
+                            trace.record_token_usage(&usage, 0.0);
+                        }
+                        Ok(Some(VoiceEvent::TurnComplete)) => {
+                            let closure = classify_turn_closure(&turn_outcomes);
+                            turn_outcomes.clear();
+                            sink.emit_event(&json!({
+                                "type": "turn_complete",
+                                "turn_id": turn_id,
+                                "closure": match closure {
+                                    TurnClosurePolicy::CloseMicPreserveSession => "close_mic",
+                                    TurnClosurePolicy::KeepBoundedFollowUp => "follow_up",
+                                },
+                            }));
+                            if closure == TurnClosurePolicy::CloseMicPreserveSession {
+                                break;
+                            }
+                            duplex.lock().unwrap().resume_followup(Instant::now(), false);
+                            sink.emit_event(&json!({ "type": "state", "state": "listening", "turn_id": turn_id }));
+                        }
+                        Ok(Some(VoiceEvent::Error(e))) => {
+                            sink.emit_event(&json!({ "type": "error", "turn_id": turn_id, "message": e }));
+                            final_status = "provider_error";
                             break;
                         }
-                        duplex.lock().unwrap().resume_followup(Instant::now(), false);
-                        runtime.ctx.wake_arbitration.set_phase(WakePhaseSnapshot::Listening);
-                        sink.emit_event(&json!({ "type": "state", "state": "listening", "turn_id": turn_id }));
-                    }
-                    Ok(Some(VoiceEvent::Error(e))) => {
-                        sink.emit_event(&json!({ "type": "error", "turn_id": turn_id, "message": e }));
-                        final_status = "provider_error";
-                        break;
-                    }
-                    Ok(Some(_)) => {}
-                    Ok(None) => {
-                        // Clean WebSocket EOF from provider.
-                        final_status = "eof";
-                        break;
-                    }
-                    Err(e) if is_next_event_timeout(&e) => {
-                        // Normal idle read timeout on `TungsteniteGeminiLiveSession::next_event` —
-                        // never surface as a transport error; close quietly only if listen deadline expired.
-                        if duplex.lock().unwrap().is_listen_expired(Instant::now()) {
-                            final_status = "idle_timeout";
+                        Ok(Some(_)) => {}
+                        Ok(None) => {
+                            // Clean WebSocket EOF from provider.
+                            final_status = "eof";
                             break;
                         }
-                    }
-                    Err(e) => {
-                        sink.emit_event(&json!({ "type": "error", "turn_id": turn_id, "message": e }));
-                        final_status = "transport_error";
-                        break;
+                        Err(e) if is_next_event_timeout(&e) => {
+                            // Normal idle read timeout on `TungsteniteGeminiLiveSession::next_event` —
+                            // never surface as a transport error; close quietly only if listen deadline expired.
+                            if duplex.lock().unwrap().is_listen_expired(Instant::now()) {
+                                final_status = "idle_timeout";
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            sink.emit_event(&json!({ "type": "error", "turn_id": turn_id, "message": e }));
+                            final_status = "transport_error";
+                            break;
+                        }
                     }
                 }
-            }
-            _ = deadline_tick.tick() => {
-                if duplex.lock().unwrap().is_listen_expired(Instant::now()) {
-                    final_status = "idle_timeout";
-                    break;
+                _ = deadline_tick.tick() => {
+                    if duplex.lock().unwrap().is_listen_expired(Instant::now()) {
+                        final_status = "idle_timeout";
+                        break;
+                    }
                 }
             }
         }
-    }
 
-    stopped.store(true, Ordering::Release);
-    uplink_task.abort();
+        final_status
+    };
+    let status = tokio::select! {
+        status = downlink => status,
+        _ = uplink => "uplink_closed",
+    };
     let _ = session.close().await;
-    runtime.ctx.sessions.mark_closed();
-    duplex.lock().unwrap().reset_idle();
-    runtime
-        .ctx
-        .wake_arbitration
-        .set_phase(WakePhaseSnapshot::Idle);
-    runtime.ctx.traces.push(trace.finish(final_status));
-
-    {
-        let mut slot = active_turn_slot.lock().unwrap();
-        if slot.as_ref().is_some_and(|a| a.turn_id == turn_id) {
-            *slot = None;
-        }
-    }
-    sink.emit_event(&json!({
-        "type": "state",
-        "state": "idle",
-        "turn_id": turn_id,
-    }));
+    status
 }
 
 async fn execute_mobile_tool(
     runtime: &Arc<QuackRuntime>,
     http: &reqwest::Client,
-    proximity: &MobileProximityContext,
     home_peer: Option<&HomePeerEndpoint>,
     canonical_tool: &str,
     args: Value,
 ) -> Result<Value, String> {
-    let sound_route = route_mobile_tool_call(canonical_tool, proximity);
-    let delegate_to_home = match &sound_route {
-        SoundRoutingDecision::DelegateToNearbyDisplay { unit_id, .. } => {
-            home_peer.is_some_and(|p| p.unit_id == *unit_id && p.is_lan)
-        }
-        SoundRoutingDecision::ExecuteLocal { .. } => {
-            canonical_tool.starts_with("home.")
-                && !runtime.ctx.has_home_adapter()
-                && home_peer.is_some()
-        }
-    };
-
-    if delegate_to_home && let Some(peer) = home_peer {
+    let registered = runtime.resolve_tool(canonical_tool);
+    let canonical_tool = registered
+        .as_ref()
+        .map_or(canonical_tool, |tool| tool.name());
+    // The iOS audio bridge renders Gemini PCM. Appliance media has no iOS playback adapter.
+    if matches!(
+        canonical_tool,
+        "sounds.play"
+            | "sounds.close"
+            | "sounds.replay"
+            | "sounds.remix"
+            | "sounds.different"
+            | "sounds.ambient"
+            | "music.play"
+            | "music.control"
+            | "music.lyrics"
+            | "music.sleep_timer"
+            | "youtube.play"
+            | "youtube.control"
+            | "media.stop"
+            | "ambient.start"
+            | "ambient.stop"
+            | "speaker.volume"
+    ) {
+        return Err("Media playback controls are unavailable on this device".into());
+    }
+    if canonical_tool.starts_with("home.")
+        && !runtime.ctx.has_home_adapter()
+        && let Some(peer) = home_peer
+    {
         let url = format!("{}/api/tool", peer.base_url);
         let resp = http
             .post(&url)
@@ -994,12 +907,10 @@ async fn execute_mobile_tool(
         if !status.is_success() {
             return Err(format!("home peer rejected tool {canonical_tool}: {body}"));
         }
-        return Ok(json!({
-            "status": "delegated",
-            "handled_by": peer.friendly_name,
-            "unit_id": peer.unit_id,
-            "result": body,
-        }));
+        return body
+            .get("result")
+            .cloned()
+            .ok_or_else(|| "invalid home tool response".into());
     }
 
     let inv = runtime
@@ -1064,8 +975,7 @@ pub unsafe extern "C" fn quack_mobile_destroy(handle: *mut QuackMobileHandle) {
         return;
     }
     // SAFETY: Ownership transfers back from C caller; drop stops any live turn cleanly.
-    let boxed = unsafe { Box::from_raw(handle) };
-    boxed.stop_voice_turn();
+    drop(unsafe { Box::from_raw(handle) });
 }
 
 #[unsafe(no_mangle)]
@@ -1125,35 +1035,14 @@ pub unsafe extern "C" fn quack_mobile_commit_audio(handle: *mut QuackMobileHandl
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn quack_mobile_set_device_class(
+pub unsafe extern "C" fn quack_mobile_activate_voice_turn(
     handle: *mut QuackMobileHandle,
-    device_class_utf8: *const c_char,
-) -> *mut c_char {
-    if handle.is_null() {
-        return into_c_string(json!({ "ok": false, "error": "null handle" }));
+    turn_id: u64,
+) -> i32 {
+    if handle.is_null() || !unsafe { &*handle }.activate_voice_turn(turn_id) {
+        return -1;
     }
-    let h = unsafe { &*handle };
-    let raw = match unsafe { read_c_str(device_class_utf8) } {
-        Ok(s) => s,
-        Err(e) => return into_c_string(json!({ "ok": false, "error": e })),
-    };
-    let parsed = match raw.trim() {
-        "fixed_display" => DeviceClass::FixedDisplay,
-        "tablet_display" => DeviceClass::TabletDisplay,
-        "mobile" => DeviceClass::Mobile,
-        other => {
-            return into_c_string(json!({
-                "ok": false,
-                "error": format!("unknown device_class '{other}'"),
-            }));
-        }
-    };
-    h.set_device_class(parsed);
-    into_c_string(json!({
-        "ok": true,
-        "device_class": parsed,
-        "priority": parsed.default_priority(),
-    }))
+    0
 }
 
 #[unsafe(no_mangle)]
@@ -1179,29 +1068,12 @@ pub unsafe extern "C" fn quack_mobile_interrupt(handle: *mut QuackMobileHandle) 
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn quack_mobile_stop_voice_turn(handle: *mut QuackMobileHandle) {
-    if !handle.is_null() {
-        unsafe { &*handle }.stop_voice_turn();
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn quack_mobile_set_proximity(
+pub unsafe extern "C" fn quack_mobile_stop_voice_turn(
     handle: *mut QuackMobileHandle,
-    proximity_json: *const c_char,
-) -> *mut c_char {
-    if handle.is_null() {
-        return into_c_string(json!({ "ok": false, "error": "null handle" }));
-    }
-    let h = unsafe { &*handle };
-    match unsafe { read_c_str(proximity_json) }
-        .and_then(|s| serde_json::from_str::<MobileProximityContext>(s).map_err(|e| e.to_string()))
-    {
-        Ok(ctx) => {
-            h.set_proximity(ctx);
-            into_c_string(json!({ "ok": true }))
-        }
-        Err(e) => into_c_string(json!({ "ok": false, "error": e })),
+    turn_id: u64,
+) {
+    if !handle.is_null() {
+        unsafe { &*handle }.stop_voice_turn(turn_id);
     }
 }
 
@@ -1227,27 +1099,9 @@ pub unsafe extern "C" fn quack_mobile_set_home_peer(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn quack_mobile_arbitrate_wake(
+pub unsafe extern "C" fn quack_mobile_sync_from_home(
     handle: *mut QuackMobileHandle,
-    peers_json: *const c_char,
-    acoustic_rms_dbfs: f32,
-    has_rms: u8,
 ) -> *mut c_char {
-    if handle.is_null() {
-        return into_c_string(json!({ "decision": "proceed_local" }));
-    }
-    let h = unsafe { &*handle };
-    let peers: Vec<ArbitrationPeerInput> = unsafe { read_c_str(peers_json) }
-        .ok()
-        .and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or_default();
-    let rms = (has_rms != 0).then_some(acoustic_rms_dbfs);
-    let decision = h.arbitrate_wake(peers, rms);
-    into_c_string(serde_json::to_value(decision).unwrap_or_else(|_| json!({ "decision": "proceed_local" })))
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn quack_mobile_sync_from_home(handle: *mut QuackMobileHandle) -> *mut c_char {
     if handle.is_null() {
         return into_c_string(json!({ "ok": false, "error": "null handle" }));
     }
@@ -1276,7 +1130,7 @@ pub unsafe extern "C" fn quack_mobile_invoke_tool(
         .ok()
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or_else(|| json!({}));
-    match h.invoke_tool_routed(name, args) {
+    match h.invoke_tool(name, args) {
         Ok(output) => into_c_string(json!({ "ok": true, "output": output })),
         Err(e) => into_c_string(json!({ "ok": false, "error": e })),
     }
@@ -1305,9 +1159,7 @@ pub unsafe extern "C" fn quack_mobile_string_free(ptr: *mut c_char) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use quack_agent::mobile_priority::{
-        MobileAudioRoute, NearbyDisplayTarget, SyncedHomeEntity, WakePhaseSnapshot,
-    };
+    use quack_agent::mobile_priority::{SyncedHomeEntity, WakePhaseSnapshot};
 
     #[test]
     fn mobile_engine_applies_sync_bundle_and_executes_local_tools_standalone() {
@@ -1344,46 +1196,26 @@ mod tests {
             household_memory_facts: vec!["Family prefers Celsius temperatures".into()],
             active_timers: vec![],
             wake_phase: WakePhaseSnapshot::Idle,
-            synced_at_unix_ms: now_unix_ms(),
+            synced_at_unix_ms: 42,
         };
 
         let merged = engine.apply_sync_bundle(&bundle).unwrap();
         assert_eq!(merged, 1);
         assert_eq!(engine.runtime.ctx.cached_home_entities().len(), 1);
-        assert_eq!(engine.runtime.ctx.locale().spoken_languages, vec!["en", "he", "ru"]);
+        assert_eq!(
+            engine.runtime.ctx.locale().spoken_languages,
+            vec!["en", "he", "ru"]
+        );
 
         // Standalone local timer works with zero home display paired.
         let res = engine
-            .invoke_tool_routed("timer.set", json!({ "seconds": 90, "label": "Pasta" }))
+            .invoke_tool("timer.set", json!({ "seconds": 90, "label": "Pasta" }))
             .unwrap();
         assert!(res.get("timer").is_some() || res.get("id").is_some());
-
-        // Wake arbitration fails open to ProceedLocal when no LAN peers are passed.
-        assert_eq!(
-            engine.arbitrate_wake(vec![], Some(-24.0)),
-            MobileWakeDecision::ProceedLocal
-        );
-
-        // Proximity setting accepts nearby display + speaker route.
-        engine.set_proximity(MobileProximityContext {
-            nearby_display: Some(NearbyDisplayTarget {
-                unit_id: "unit-kitchen".into(),
-                friendly_name: "Kitchen".into(),
-                is_lan: true,
-                seen_age_ms: 500,
-            }),
-            audio_route: MobileAudioRoute::BuiltInSpeaker,
-            prefer_nearby_display_for_sound: true,
-            explicit_local_override: false,
-        });
 
         // Video JPEG rejects non-JPEG bytes cleanly and fails closed when no turn is active.
         assert_eq!(engine.push_video_jpeg(b"not-a-jpeg"), -3);
         assert_eq!(engine.push_video_jpeg(&[0xFF, 0xD8, 0xFF, 0xD9]), -1);
-
-        // Wall Hub mode promotes device class to FixedDisplay (priority 100).
-        engine.set_device_class(DeviceClass::FixedDisplay);
-        assert_eq!(*engine.device_class.lock().unwrap(), DeviceClass::FixedDisplay);
     }
 
     struct MockTimeoutVoiceSession {
@@ -1430,12 +1262,16 @@ mod tests {
         }
     }
 
-    struct CaptureState {
-        events: Mutex<Vec<Value>>,
-        audio_samples: Mutex<usize>,
+    #[derive(Default)]
+    pub(super) struct CaptureState {
+        pub(super) events: Mutex<Vec<Value>>,
+        pub(super) audio_samples: Mutex<usize>,
     }
 
-    unsafe extern "C" fn capture_event_cb(json_ptr: *const c_char, user_data: *mut c_void) {
+    pub(super) unsafe extern "C" fn capture_event_cb(
+        json_ptr: *const c_char,
+        user_data: *mut c_void,
+    ) {
         let state = unsafe { &*(user_data as *const CaptureState) };
         if let Ok(raw) = unsafe { CStr::from_ptr(json_ptr) }.to_str()
             && let Ok(val) = serde_json::from_str::<Value>(raw)
@@ -1444,7 +1280,7 @@ mod tests {
         }
     }
 
-    unsafe extern "C" fn capture_audio_cb(
+    pub(super) unsafe extern "C" fn capture_audio_cb(
         _samples: *const i16,
         sample_count: usize,
         user_data: *mut c_void,
@@ -1458,11 +1294,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let rt_cfg = QuackRuntimeConfig::new(dir.path().to_path_buf());
         let runtime = QuackRuntime::new(rt_cfg).unwrap();
-        let duplex = Arc::new(Mutex::new(DuplexTurnController::new(FollowupPolicy::default())));
-        duplex.lock().unwrap().start_listening_for(Instant::now(), false);
-        let proximity = Arc::new(Mutex::new(MobileProximityContext::default()));
-        let home_peer = Arc::new(Mutex::new(None));
-        let active_slot = Arc::new(Mutex::new(None));
+        let home_peer = Mutex::new(None);
         let http = build_http_client().unwrap();
 
         let cap = Box::new(CaptureState {
@@ -1474,6 +1306,7 @@ mod tests {
             event_cb: Some(capture_event_cb),
             audio_cb: Some(capture_audio_cb),
             user_data: cap_ptr as usize,
+            turn_open: None,
         };
 
         let mock = Arc::new(MockTimeoutVoiceSession {
@@ -1481,7 +1314,9 @@ mod tests {
                 Err("tungstenite next_event timed out".to_string()),
                 Err("tungstenite next_event timed out".to_string()),
                 Ok(Some(VoiceEvent::AudioPcm24k(vec![0u8; 480]))),
-                Ok(Some(VoiceEvent::OutputTranscript("Hello from Quack!".into()))),
+                Ok(Some(VoiceEvent::OutputTranscript(
+                    "Hello from Quack!".into(),
+                ))),
                 Ok(Some(VoiceEvent::TurnComplete)),
                 Ok(None),
             ])),
@@ -1493,30 +1328,27 @@ mod tests {
             .build()
             .unwrap();
         let (_tx, rx) = mpsc::channel(16);
-        let stopped = Arc::new(AtomicBool::new(false));
-        let stop_notify = Arc::new(Notify::new());
-        let trace = ActiveTurnTimer::start(1, 1);
+        let mut trace = ActiveTurnTimer::start(1, 1);
 
         tokio_rt.block_on(run_voice_session_loop(
             Arc::clone(&mock),
             1,
-            trace,
+            &mut trace,
             None,
             rx,
-            stopped,
-            stop_notify,
-            runtime,
-            duplex,
-            proximity,
-            home_peer,
-            active_slot,
-            http,
-            sink,
+            false,
+            &runtime,
+            &home_peer,
+            &http,
+            &sink,
         ));
 
         let events = cap.events.lock().unwrap();
         let errors: Vec<_> = events.iter().filter(|e| e["type"] == "error").collect();
-        assert!(errors.is_empty(), "idle next_event timeouts must never emit errors: {errors:?}");
+        assert!(
+            errors.is_empty(),
+            "idle next_event timeouts must never emit errors: {errors:?}"
+        );
         assert!(
             events
                 .iter()
@@ -1551,7 +1383,10 @@ mod tests {
                 }
             }
         }
-        assert!(!api_key.trim().is_empty(), "GEMINI_API_KEY required for live 0 dB E2E test");
+        assert!(
+            !api_key.trim().is_empty(),
+            "GEMINI_API_KEY required for live 0 dB E2E test"
+        );
         let dir = tempfile::tempdir().unwrap();
         let cap = Box::new(CaptureState {
             events: Mutex::new(Vec::new()),
@@ -1573,15 +1408,28 @@ mod tests {
         )
         .unwrap();
 
-        let _tid = engine
+        let display = super::ownership_tests::Display::pair(&engine, "Kitchen");
+        let tid = engine
             .start_voice_turn(StartVoiceTurnOptions {
                 api_key,
                 model: None,
                 voice: None,
                 trigger: Some("tap".into()),
                 initial_text: None,
+                peers: vec![display.peer.clone()],
+                claim_id: "1c271d18-8034-4714-b928-b01d7958c74a".into(),
             })
-            .unwrap();
+            .unwrap()
+            .expect("phone admitted");
+        assert!(
+            display
+                .runtime
+                .ctx
+                .wake_arbitration
+                .try_begin_local()
+                .is_none()
+        );
+        assert!(engine.activate_voice_turn(tid));
 
         // Wait until listening, then stream 1.2s of silent 16 kHz PCM frames (must survive well past 250ms!).
         let start = Instant::now();
@@ -1590,7 +1438,10 @@ mod tests {
             if events.iter().any(|e| e["type"] == "error") {
                 panic!("live connect error: {:?}", *events);
             }
-            if events.iter().any(|e| e["type"] == "state" && e["state"] == "listening") {
+            if events
+                .iter()
+                .any(|e| e["type"] == "state" && e["state"] == "listening")
+            {
                 break;
             }
             drop(events);
@@ -1620,8 +1471,15 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
         }
 
-        engine.stop_voice_turn();
-        std::thread::sleep(Duration::from_millis(150));
+        engine.stop_voice_turn(tid);
+        super::ownership_tests::wait_for(|| {
+            display
+                .runtime
+                .ctx
+                .wake_arbitration
+                .try_begin_local()
+                .is_some()
+        });
 
         let events = cap.events.lock().unwrap();
         let errors: Vec<_> = events.iter().filter(|e| e["type"] == "error").collect();
@@ -1632,8 +1490,20 @@ mod tests {
             .collect();
         let audio_samples = *cap.audio_samples.lock().unwrap();
         assert!(errors.is_empty(), "unexpected live errors: {errors:?}");
-        assert!(audio_samples > 0, "expected real 24 kHz PCM audio from Gemini Live; events={events:?}");
-        assert!(!captions.trim().is_empty(), "expected non-empty output caption; events={events:?}");
-        eprintln!("LIVE 0 dB E2E PASS: {audio_samples} PCM24k samples ({:.2}s), caption={captions:?}", audio_samples as f64 / 24000.0);
+        assert!(
+            audio_samples > 0,
+            "expected real 24 kHz PCM audio from Gemini Live; events={events:?}"
+        );
+        assert!(
+            !captions.trim().is_empty(),
+            "expected non-empty output caption; events={events:?}"
+        );
+        eprintln!(
+            "LIVE 0 dB E2E PASS: {audio_samples} PCM24k samples ({:.2}s), caption={captions:?}",
+            audio_samples as f64 / 24000.0
+        );
     }
 }
+
+#[cfg(test)]
+mod ownership_tests;

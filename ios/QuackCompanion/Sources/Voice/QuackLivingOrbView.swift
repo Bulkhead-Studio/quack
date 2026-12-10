@@ -21,13 +21,12 @@ struct QuackLivingOrbView: View {
         case .listening: micLevel
         case .speaking: outputLevel
         case .thinking, .connecting: 0.35
-        case .yielded: 0.45
         default: 0.0
         }
     }
 
     private var shouldAnimate: Bool {
-        !isStill && (phase.isActive || phase == .yielded)
+        !isStill && phase.isActive
     }
 
     var body: some View {
@@ -65,7 +64,6 @@ struct QuackLivingOrbView: View {
                         .fill(phase.isActive ? palette.inkWhite.color : accentColor)
                         .frame(width: 48, height: 48)
                         .shadow(color: accentColor.opacity(phase.isActive ? 0.55 : 0.0), radius: 10)
-                        .offset(y: phase == .yielded ? -6 : 0)
 
                     if phase.isActive {
                         QuackSpectrumBars(
@@ -87,13 +85,12 @@ struct QuackLivingOrbView: View {
         if #available(iOS 18.0, *) {
             let driftX = Float(0.5 + (shouldAnimate ? 0.18 * sin(t * 1.4) : 0.0))
             let driftY = Float(0.5 + (shouldAnimate ? 0.18 * cos(t * 1.1) : 0.0))
-            let yieldShift = Float(phase == .yielded ? -0.18 : 0.0)
             MeshGradient(
                 width: 3,
                 height: 3,
                 points: [
                     [0.0, 0.0], [0.5, 0.0], [1.0, 0.0],
-                    [0.0, 0.5], [driftX, max(0.15, min(0.85, driftY + yieldShift))], [1.0, 0.5],
+                    [0.0, 0.5], [driftX, driftY], [1.0, 0.5],
                     [0.0, 1.0], [0.5, 1.0], [1.0, 1.0],
                 ],
                 colors: colors
@@ -115,7 +112,6 @@ struct QuackLivingOrbView: View {
         case .listening: palette.orange.color.opacity(0.82)
         case .thinking, .connecting: palette.sky.color.opacity(0.90)
         case .speaking: palette.butter.color.opacity(0.85)
-        case .yielded: palette.sky.color
         case .error: palette.orange.color
         case .idle: palette.butter.color.opacity(0.55)
         }
