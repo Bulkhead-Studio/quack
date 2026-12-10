@@ -674,6 +674,19 @@ impl TurnToolLoopGuard {
 
     /// Return an honest receipt for an already committed, pending, failed, or excess call.
     fn check_and_record(&mut self, canonical_tool: &str, canonical_args: &Value) -> Option<Value> {
+        // Guard against a model hallucinating `sounds.close` or `canvas.close` milliseconds after
+        // launching `sounds.play` or `canvas.show` in the exact same provider turn, which would
+        // destroy the presentation it just started and provoke a duplicate spoken intro.
+        let conflicting_launch_family = match canonical_tool {
+            "sounds.close" => launch_tool_family("sounds.play"),
+            "canvas.close" => launch_tool_family("canvas.show"),
+            _ => None,
+        };
+        if let Some(family) = conflicting_launch_family
+            && self.launches.contains_key(family)
+        {
+            return Some(already_applied_launch_receipt());
+        }
         if let Some(family) = launch_tool_family(canonical_tool) {
             // INVARIANT: one sound/canvas/media launch per provider turn, so a duplicate call can
             // never open a second audio stream or send a second spoken `toolResponse`.
@@ -696,15 +709,6 @@ impl TurnToolLoopGuard {
                     None
                 }
             };
-        }
-        // Guard against a model hallucinating `sounds.close` or `canvas.close` milliseconds after
-        // launching `sounds.play` or `canvas.show` in the exact same provider turn, which would
-        // destroy the presentation it just started and provoke a duplicate spoken intro.
-        if matches!(canonical_tool, "sounds.close" | "canvas.close") {
-            let family = if canonical_tool == "sounds.close" { "sounds" } else { "canvas" };
-            if self.launches.contains_key(family) {
-                return Some(already_applied_launch_receipt());
-            }
         }
         let is_guarded = matches!(
             canonical_tool,
