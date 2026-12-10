@@ -24,7 +24,7 @@ import tempfile
 import time
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -3681,41 +3681,146 @@ def evaluate_soak_health_report(
             sha_entries = [raw_map[exp_prev], raw_map[exp_cand]]
             sha_order_resolved = True
         elif len(raw_map) >= 2:
-            def _sha_ts(item: dict[str, Any]) -> str | None:
+            _rfc3339_re = re.compile(
+                r"^(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(?:([Zz])|([+-])(\d{2}):(\d{2}))$"
+            )
+            _utc_epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+            def _parse_rfc3339_ns(raw_ts: str | None) -> int | None:
+                if not raw_ts:
+                    return None
+                m = _rfc3339_re.match(raw_ts)
+                if not m:
+                    return None
+                year, month, day, hour, minute, second = (int(m.group(i)) for i in range(1, 7))
+                frac = m.group(7)
+                z_flag = m.group(8)
+                if z_flag is not None:
+                    tz = timezone.utc
+                else:
+                    sign = 1 if m.group(9) == "+" else -1
+                    off_h, off_m = int(m.group(10)), int(m.group(11))
+                    if off_h > 23 or off_m > 59:
+                        return None
+                    tz = timezone(timedelta(minutes=sign * (off_h * 60 + off_m)))
+                try:
+                    dt_utc = datetime(year, month, day, hour, minute, second, tzinfo=tz).astimezone(timezone.utc)
+                except ValueError:
+                    return None
+                frac_ns = int(frac[:9].ljust(9, "0")) if frac else 0
+                delta = dt_utc - _utc_epoch
+                whole_secs = delta.days * 86400 + delta.seconds
+                return whole_secs * 1_000_000_000 + frac_ns
+
+            def _sha_ts_ns(item: dict[str, Any]) -> int | None:
                 for k in ("latest_recorded_at", "last_seen_at", "generated_at", "updated_at"):
                     v = item.get(k)
                     if isinstance(v, str) and v.strip():
-                        return v.strip()
+                        parsed = _parse_rfc3339_ns(v.strip())
+                        if parsed is not None:
+                            return parsed
                 return None
 
-            items = list(raw_map.values())
-            if all(_sha_ts(it) is not None for it in items):
-                items.sort(key=lambda it: str(_sha_ts(it)))
-                sha_entries = items
-                sha_order_resolved = True
-            else:
-                def _is_ancestor(anc: str, desc: str) -> bool:
-                    if not re.fullmatch(r"[0-9a-fA-F]{7,40}", anc) or not re.fullmatch(r"[0-9a-fA-F]{7,40}", desc):
-                        return False
+            def _resolve_git_commits(pool: list[dict[str, Any]]) -> list[tuple[str, dict[str, Any]]] | None:
+                resolved: list[tuple[str, dict[str, Any]]] = []
+                seen_commits: set[str] = set()
+                for it in pool:
+                    sha = str(it.get("git_sha") or "")
+                    if not re.fullmatch(r"[0-9a-fA-F]{7,40}", sha):
+                        return None
                     r = subprocess.run(
-                        ["git", "merge-base", "--is-ancestor", anc, desc],
+                        ["git", "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}"],
                         cwd=REPO_ROOT,
                         capture_output=True,
+                        text=True,
                         check=False,
                     )
-                    return r.returncode == 0
+                    commit = r.stdout.strip()
+                    if r.returncode != 0 or not commit or commit in seen_commits:
+                        return None
+                    seen_commits.add(commit)
+                    resolved.append((commit, it))
+                return resolved
 
-                if len(items) == 2:
-                    a, b = items[0], items[1]
-                    if _is_ancestor(str(a["git_sha"]), str(b["git_sha"])):
-                        sha_entries = [a, b]
-                        sha_order_resolved = True
-                    elif _is_ancestor(str(b["git_sha"]), str(a["git_sha"])):
-                        sha_entries = [b, a]
+            def _is_strict_ancestor(anc_commit: str, desc_commit: str) -> bool:
+                if anc_commit == desc_commit:
+                    return False
+                r = subprocess.run(
+                    ["git", "merge-base", "--is-ancestor", anc_commit, desc_commit],
+                    cwd=REPO_ROOT,
+                    capture_output=True,
+                    check=False,
+                )
+                return r.returncode == 0
+
+            def _unique_newest_commit(group: list[tuple[str, dict[str, Any]]]) -> tuple[str, dict[str, Any]] | None:
+                best = group[0]
+                for cand in group[1:]:
+                    if _is_strict_ancestor(best[0], cand[0]):
+                        best = cand
+                for other in group:
+                    if other[0] != best[0] and not _is_strict_ancestor(other[0], best[0]):
+                        return None
+                return best
+
+            def _resolve_newest_one_by_ancestry(pool: list[dict[str, Any]]) -> dict[str, Any] | None:
+                resolved = _resolve_git_commits(pool)
+                if not resolved:
+                    return None
+                newest = _unique_newest_commit(resolved)
+                return newest[1] if newest is not None else None
+
+            def _resolve_newest_two_by_ancestry(pool: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
+                resolved = _resolve_git_commits(pool)
+                if not resolved or len(resolved) < 2:
+                    return None
+                newest = _unique_newest_commit(resolved)
+                if newest is None:
+                    return None
+                rest = [pair for pair in resolved if pair[0] != newest[0]]
+                prev = _unique_newest_commit(rest)
+                if prev is None:
+                    return None
+                return [prev[1], newest[1]]
+
+            items = list(raw_map.values())
+            ts_pairs = [(it, _sha_ts_ns(it)) for it in items]
+            if all(ts is not None for _, ts in ts_pairs):
+                ts_pairs.sort(key=lambda pair: (int(pair[1]), str(pair[0]["git_sha"])))  # type: ignore[arg-type]
+                buckets: list[tuple[int, list[dict[str, Any]]]] = []
+                for it, ts_val in ts_pairs:
+                    ts_int = int(ts_val)  # type: ignore[arg-type]
+                    if buckets and buckets[-1][0] == ts_int:
+                        buckets[-1][1].append(it)
+                    else:
+                        buckets.append((ts_int, [it]))
+                top_bucket = buckets[-1][1]
+                if len(top_bucket) == 1:
+                    prev_bucket = buckets[-2][1]
+                    if len(prev_bucket) == 1:
+                        sha_entries = [prev_bucket[0], top_bucket[0]]
                         sha_order_resolved = True
                     else:
-                        sha_entries = sorted(items, key=lambda it: str(it["git_sha"]))
+                        prev_resolved = _resolve_newest_one_by_ancestry(prev_bucket)
+                        if prev_resolved is not None:
+                            sha_entries = [prev_resolved, top_bucket[0]]
+                            sha_order_resolved = True
+                        else:
+                            sha_entries = [pair[0] for pair in ts_pairs]
+                            sha_order_resolved = False
+                else:
+                    anc_pair = _resolve_newest_two_by_ancestry(top_bucket)
+                    if anc_pair is not None:
+                        sha_entries = anc_pair
+                        sha_order_resolved = True
+                    else:
+                        sha_entries = [pair[0] for pair in ts_pairs]
                         sha_order_resolved = False
+            else:
+                anc_pair = _resolve_newest_two_by_ancestry(items)
+                if anc_pair is not None:
+                    sha_entries = anc_pair
+                    sha_order_resolved = True
                 else:
                     sha_entries = sorted(items, key=lambda it: str(it["git_sha"]))
                     sha_order_resolved = False
@@ -4373,6 +4478,106 @@ def run_verdict_selftest(as_json: bool = False) -> int:
     if gs_reg.status != "fail" or not hfs_reg:
         print(f"lexically smaller newer SHA regression was not caught: {gs_reg} {hfs_reg}", file=sys.stderr)
         return 1
+
+    # Mixed RFC 3339 fractional precision test: `11:00:00.123456Z` is strictly AFTER `11:00:00Z`
+    # even though `.` sorts before `Z` lexically. Verify regression fails and improvement passes.
+    soak_frac_reg = {
+        **soak_clean,
+        "by_git_sha": {
+            "aaaa111": {
+                "latest_recorded_at": "2026-12-10T11:00:00Z",
+                "by_input_language": {"he": {"turns": 5, "end_of_speech_p50_ms": 600, "end_of_speech_p95_ms": 800}},
+            },
+            "bbbb222": {
+                "latest_recorded_at": "2026-12-10T11:00:00.123456Z",
+                "by_input_language": {"he": {"turns": 5, "end_of_speech_p50_ms": 650, "end_of_speech_p95_ms": 1000}},
+            },
+        },
+    }
+    gs_fr, hfs_fr, d_fr = evaluate_soak_health_report(
+        soak_frac_reg, baseline=baseline, unit="quack@192.0.2.10", since="24h", repro_cmd="test"
+    )
+    if gs_fr.status != "fail" or not hfs_fr or d_fr["sha_diff"]["candidate_sha"] != "bbbb222":
+        print(f"mixed fractional RFC 3339 regression was missed: {gs_fr} {hfs_fr} {d_fr}", file=sys.stderr)
+        return 1
+    soak_frac_imp = {
+        **soak_clean,
+        "by_git_sha": {
+            "aaaa111": {
+                "latest_recorded_at": "2026-12-10T11:00:00Z",
+                "by_input_language": {"he": {"turns": 5, "end_of_speech_p50_ms": 650, "end_of_speech_p95_ms": 1000}},
+            },
+            "bbbb222": {
+                "latest_recorded_at": "2026-12-10T11:00:00.123456Z",
+                "by_input_language": {"he": {"turns": 5, "end_of_speech_p50_ms": 600, "end_of_speech_p95_ms": 800}},
+            },
+        },
+    }
+    gs_fi, hfs_fi, d_fi = evaluate_soak_health_report(
+        soak_frac_imp, baseline=baseline, unit="quack@192.0.2.10", since="24h", repro_cmd="test"
+    )
+    if gs_fi.status != "pass" or hfs_fi or d_fi["sha_diff"]["candidate_sha"] != "bbbb222":
+        print(f"mixed fractional RFC 3339 improvement falsely failed: {gs_fi} {hfs_fi} {d_fi}", file=sys.stderr)
+        return 1
+
+    # Equal timestamps on synthetic SHAs must NOT claim order_resolved=True.
+    soak_tied_ts = {
+        **soak_clean,
+        "by_git_sha": {
+            "aaaa111": {
+                "latest_recorded_at": "2026-12-10T11:00:00Z",
+                "by_input_language": {"he": {"turns": 5, "end_of_speech_p50_ms": 600, "end_of_speech_p95_ms": 800}},
+            },
+            "bbbb222": {
+                "latest_recorded_at": "2026-12-10T11:00:00.000000Z",
+                "by_input_language": {"he": {"turns": 5, "end_of_speech_p50_ms": 650, "end_of_speech_p95_ms": 1000}},
+            },
+        },
+    }
+    gs_tie, hfs_tie, d_tie = evaluate_soak_health_report(
+        soak_tied_ts, baseline=baseline, unit="quack@192.0.2.10", since="24h", repro_cmd="test"
+    )
+    if gs_tie.status != "pass" or hfs_tie or d_tie["sha_diff"]["order_resolved"] is not False:
+        print(f"tied timestamps falsely resolved order: {gs_tie} {hfs_tie} {d_tie}", file=sys.stderr)
+        return 1
+
+    # 3-SHA timestamp-free ancestry resolution: derive a real 3-commit linear chain from HEAD~2 -> HEAD~1 -> HEAD.
+    rev_chain = subprocess.run(
+        ["git", "rev-list", "--max-count=3", "--first-parent", "HEAD"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    chain_shas = [line.strip()[:8] for line in rev_chain.stdout.splitlines() if line.strip()]
+    if len(chain_shas) == 3 and len(set(chain_shas)) == 3:
+        head_sha, prev_sha_git, old_sha_git = chain_shas[0], chain_shas[1], chain_shas[2]
+        soak_3sha_reg = {
+            **soak_clean,
+            "by_git_sha": {
+                old_sha_git: {
+                    "by_input_language": {"he": {"turns": 5, "end_of_speech_p50_ms": 600, "end_of_speech_p95_ms": 900}},
+                },
+                prev_sha_git: {
+                    "by_input_language": {"he": {"turns": 5, "end_of_speech_p50_ms": 600, "end_of_speech_p95_ms": 800}},
+                },
+                head_sha: {
+                    "by_input_language": {"he": {"turns": 5, "end_of_speech_p50_ms": 650, "end_of_speech_p95_ms": 1000}},
+                },
+            },
+        }
+        gs_3r, hfs_3r, d_3r = evaluate_soak_health_report(
+            soak_3sha_reg, baseline=baseline, unit="quack@192.0.2.10", since="24h", repro_cmd="test"
+        )
+        if (
+            gs_3r.status != "fail"
+            or not hfs_3r
+            or d_3r["sha_diff"]["order_resolved"] is not True
+            or d_3r["sha_diff"]["previous_sha"] != prev_sha_git
+            or d_3r["sha_diff"]["candidate_sha"] != head_sha
+        ):
+            print(f"3-SHA ancestry regression was missed: {gs_3r} {hfs_3r} {d_3r}", file=sys.stderr)
+            return 1
 
     for bad_soak in (
         {"self_echo_count": 1},

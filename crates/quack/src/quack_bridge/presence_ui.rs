@@ -241,24 +241,16 @@ impl QuackUiDriver {
                     .feed(PresenceSignal::UserActivity, &policy, ctx),
             );
         }
-        let prox_samples = crate::ui::light::proximity_samples_since(self.last_prox_seq);
-        if !prox_samples.is_empty() {
-            for (seq, raw, sample_at) in prox_samples {
-                self.last_prox_seq = seq;
-                let mut sample_ctx = ctx;
-                sample_ctx.now = sample_at;
-                actions.extend(
-                    self.auto_presence
-                        .feed(PresenceSignal::Vcnl4200Raw(raw), &policy, sample_ctx),
-                );
-            }
-        } else if let Some((seq, raw)) = crate::ui::light::proximity_raw()
-            && seq != self.last_prox_seq
-        {
+        // Consume VCNL4200 proximity solely from the timestamped history ring so every sample is
+        // fed with its real acquisition Instant (a concurrent write that lands after this poll is
+        // preserved with its own timestamp for the next poll instead of using `ctx.now`).
+        for (seq, raw, sample_at) in crate::ui::light::proximity_samples_since(self.last_prox_seq) {
             self.last_prox_seq = seq;
+            let mut sample_ctx = ctx;
+            sample_ctx.now = sample_at;
             actions.extend(
                 self.auto_presence
-                    .feed(PresenceSignal::Vcnl4200Raw(raw), &policy, ctx),
+                    .feed(PresenceSignal::Vcnl4200Raw(raw), &policy, sample_ctx),
             );
         }
         if let Some(obs) = self.presence_ultrasonic_obs.as_ref().and_then(|f| f())
