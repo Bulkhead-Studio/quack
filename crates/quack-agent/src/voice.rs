@@ -23,8 +23,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tokio_tungstenite::{
-    Connector, MaybeTlsStream, connect_async_tls_with_config,
-    tungstenite::{Error as WebSocketError, Message},
+    MaybeTlsStream, client_async,
+    tungstenite::{Error as WebSocketError, Message, client::IntoClientRequest},
 };
 
 use crate::policy::CallerPrincipal;
@@ -779,8 +779,40 @@ pub(crate) fn ensure_rustls_crypto_provider() {
 // inside `toolResponse.functionResponses[]` alongside `id` & `response`, and explicitly
 // parses `serverContent.interrupted == true` into `VoiceEvent::Interrupted`.
 
-type RawWs =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+mod endpoint_io;
+use endpoint_io::{EndpointIo, PendingAudio};
+
+type VoiceTransport = MaybeTlsStream<tokio::net::TcpStream>;
+type RawWs = tokio_tungstenite::WebSocketStream<EndpointIo<VoiceTransport>>;
+
+async fn connect_voice_websocket(url: &str) -> Result<RawWs, String> {
+    let request = url.into_client_request().map_err(|err| err.to_string())?;
+    let uri = request.uri();
+    let host = uri.host().ok_or("voice WebSocket URL has no host")?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let tls = match uri.scheme_str() {
+        Some("ws") => false,
+        Some("wss") => true,
+        _ => return Err("unsupported voice WebSocket URL scheme".into()),
+    };
+    let port = uri.port_u16().unwrap_or(if tls { 443 } else { 80 });
+    let tcp = tokio::net::TcpStream::connect((host, port))
+        .await
+        .map_err(|err| err.to_string())?;
+    tcp.set_nodelay(true).map_err(|err| err.to_string())?;
+    let stream = if tls {
+        let name = rustls::pki_types::ServerName::try_from(host.to_owned())
+            .map_err(|err| err.to_string())?;
+        let connector = tokio_rustls::TlsConnector::from(shared_tls_config());
+        MaybeTlsStream::Rustls(connector.connect(name, tcp).await.map_err(|err| err.to_string())?)
+    } else {
+        MaybeTlsStream::Plain(tcp)
+    };
+    client_async(request, EndpointIo::new(stream))
+        .await
+        .map(|(socket, _)| socket)
+        .map_err(|err| err.to_string())
+}
 
 enum VoiceWireFrame {
     Plain(Message),
@@ -793,8 +825,13 @@ impl From<Message> for VoiceWireFrame {
     }
 }
 
+enum EndpointPayload {
+    Audio(Arc<std::sync::Mutex<PcmUplinkBatcher>>),
+    End(String),
+}
+
 struct EndpointFrame {
-    payload: Box<dyn FnOnce() -> Option<String> + Send>,
+    payload: EndpointPayload,
     authorize: Arc<VoiceFrameAuthorizer<'static>>,
     accepted: tokio::sync::oneshot::Sender<Result<bool, String>>,
 }
@@ -816,35 +853,33 @@ impl VoiceWebSocket {
             return Poll::Ready(Ok(()));
         }
 
-        // Finish prior traffic and wait for the actual transport before checking the marker.
+        // Start with a clean frame boundary, then let the transport retain authorization
+        // through encode, buffer, and every pending write before the first byte is accepted.
         ready!(Pin::new(&mut self.socket).poll_flush(cx))?;
-        let tcp = match self.socket.get_ref() {
-            MaybeTlsStream::Plain(tcp) => tcp,
-            MaybeTlsStream::Rustls(tls) => tls.get_ref().0,
-            _ => {
-                return Poll::Ready(Err(WebSocketError::Io(std::io::Error::other(
-                    "unsupported voice WebSocket transport",
-                ))));
-            }
-        };
-        ready!(tcp.poll_write_ready(cx)).map_err(WebSocketError::Io)?;
-
         let frame = self.endpoint.take().expect("endpoint is pending");
-        let mut payload = Some(frame.payload);
-        let result = (frame.authorize)(&mut || {
-            if frame.accepted.is_closed() {
-                return Err("voice endpoint sender closed".into());
+        let (text, audio) = match frame.payload {
+            EndpointPayload::Audio(uplink) => {
+                let pcm = uplink.lock().unwrap().flush();
+                let Some(pcm) = pcm else {
+                    let _ = frame.accepted.send(Ok(true));
+                    return Poll::Ready(Ok(()));
+                };
+                let audio = PendingAudio::new(pcm, uplink);
+                (TungsteniteGeminiLiveSession::audio_payload(audio.samples()), Some(audio))
             }
-            let build = payload.take().ok_or("voice endpoint already admitted")?;
-            if let Some(text) = build() {
-                Pin::new(&mut self.socket)
-                    .start_send(Message::Text(text.into()))
-                    .map_err(|err| format!("tungstenite start_send: {err}"))?;
-            }
-            Ok(())
-        });
-        let _ = frame.accepted.send(result);
-        Poll::Ready(Ok(()))
+            EndpointPayload::End(text) => (text, None),
+        };
+        self.socket.get_mut().guard_text_frame(
+            text.len(),
+            frame.authorize,
+            frame.accepted,
+            audio,
+        );
+        let sent = Pin::new(&mut self.socket).start_send(Message::Text(text.into()));
+        if sent.is_err() {
+            self.socket.get_mut().abort_frame();
+        }
+        Poll::Ready(sent)
     }
 }
 
@@ -1161,13 +1196,7 @@ impl TungsteniteGeminiLiveSession {
         cfg: VoiceSessionConfig,
         opts: VoiceConnectOptions,
     ) -> Result<Self, String> {
-        let connector = if url.starts_with("wss://") {
-            Connector::Rustls(shared_tls_config())
-        } else {
-            Connector::Plain
-        };
-        let (ws, _) = connect_async_tls_with_config(url, None, true, Some(connector))
-            .await
+        let ws = connect_voice_websocket(url).await
             .map_err(|e| {
                 format!(
                     "tungstenite connect error: {}",
@@ -1346,7 +1375,7 @@ impl TungsteniteGeminiLiveSession {
 
     async fn send_endpoint_frame(
         &self,
-        payload: impl FnOnce() -> Option<String> + Send + 'static,
+        payload: EndpointPayload,
         authorize: Arc<VoiceFrameAuthorizer<'static>>,
     ) -> Result<bool, String> {
         let (accepted, result) = tokio::sync::oneshot::channel();
@@ -1354,7 +1383,7 @@ impl TungsteniteGeminiLiveSession {
             .lock()
             .await
             .send(VoiceWireFrame::Endpoint(EndpointFrame {
-                payload: Box::new(payload),
+                payload,
                 authorize,
                 accepted,
             }))
@@ -1635,10 +1664,9 @@ impl VoiceSession for TungsteniteGeminiLiveSession {
     ) -> Result<bool, String> {
         let has_audio = self.uplink.lock().unwrap().buf.len() >= 2;
         if has_audio {
-            let uplink = self.uplink.clone();
             if !self
                 .send_endpoint_frame(
-                    move || uplink.lock().unwrap().flush().map(|pcm| Self::audio_payload(&pcm)),
+                    EndpointPayload::Audio(self.uplink.clone()),
                     authorize.clone(),
                 )
                 .await?
@@ -1647,7 +1675,7 @@ impl VoiceSession for TungsteniteGeminiLiveSession {
             }
         }
         let endpoint = self.audio_end_payload().to_string();
-        self.send_endpoint_frame(move || Some(endpoint), authorize).await
+        self.send_endpoint_frame(EndpointPayload::End(endpoint), authorize).await
     }
 
     async fn send_text(&self, text: &str) -> Result<(), String> {
