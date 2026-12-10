@@ -350,6 +350,20 @@ PY
 done
 echo "PASS: duplicate keys, oversized JSON integers, and subnormal fractional counts rejected"
 
+for token in 1e-400 "$(printf '%0401d' 1 | tr 0 9)"; do
+  reset_clean_state
+  python3 - "$STATE_DIR/health.json" "$token" <<'PY'
+import sys
+from pathlib import Path
+path = Path(sys.argv[1])
+path.write_text(path.read_text().replace('"self_echo_count": 0', f'"self_echo_count": {sys.argv[2]}'))
+PY
+  rc=0
+  out="$(run_canary --soak 2>&1)" || rc=$?
+  [ "$rc" -ne 0 ] || fail "strict soak accepted invalid self_echo_count"
+  assert_contains "$out" "self_echo_count missing, invalid, or conflicting count" "strict soak should name invalid echo count"
+done
+
 # ---- 1b. Fresh-boot 0-turn soak pass + mediamtx absent + packs.db-wal absent ----
 reset_clean_state
 echo "0" > "$STATE_DIR/mediamtx_installed"

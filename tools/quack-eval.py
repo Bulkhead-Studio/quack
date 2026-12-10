@@ -83,7 +83,6 @@ VOICE_HEALTH_COUNTERS: dict[str, tuple[str, ...]] = {
     "sub2s_local_vad_barge_in_count": ("sub2s_local_vad_barge_in_count", "sub2s_local_vad_barge_in"),
 }
 REQUIRED_RELEASE_COUNTERS = ("hw_nonzero_samples", *VOICE_HEALTH_COUNTERS)
-HEALTH_COUNT_FIELDS = frozenset({"hw_nonzero_samples"}.union(*VOICE_HEALTH_COUNTERS.values()))
 
 HARD_INVARIANT_ALIASES: dict[str, tuple[str, ...]] = {
     "hw_nonzero_samples": ("hw_nonzero_samples",),
@@ -95,6 +94,17 @@ HARD_INVARIANT_ALIASES: dict[str, tuple[str, ...]] = {
     "ws_error": ("ws_error", "ws_error_count", "ws_errors"),
     **VOICE_HEALTH_COUNTERS,
 }
+SOAK_COUNTER_ALIASES = {
+    "self_echo": ("self_echo_count", "self_echo"),
+    "pcm24k_zero_dropout": ("pcm24k_zero_dropout_count", "pcm24k_zero_dropout"),
+    "wedged_resume_without_transcript": ("wedged_resume_without_transcript_count", "wedged_resume_without_transcript"),
+    "query_pre_post_speech_turns": ("query_pre_post_speech_turns", "query_pre_post_speech"),
+    **VOICE_HEALTH_COUNTERS,
+}
+RELEASE_COUNT_METRICS = frozenset(HARD_INVARIANT_ALIASES) - {"voice_sound_overlap_ms"}
+HEALTH_COUNT_FIELDS = frozenset(
+    field for name in RELEASE_COUNT_METRICS for field in HARD_INVARIANT_ALIASES[name]
+).union(*SOAK_COUNTER_ALIASES.values())
 
 TRACKED_EOS_LANGUAGES: tuple[str, ...] = ("en", "he", "ru")
 DEFAULT_MAX_EVAL_TOTAL_CPU_PCT = 25.0
@@ -3079,8 +3089,21 @@ def _extract_hard_metric(report: dict[str, Any], canonical: str) -> float | None
     health = report.get("health") if isinstance(report.get("health"), dict) else {}
     sources = (report, metrics, counters, health)
     aliases = HARD_INVARIANT_ALIASES.get(canonical, (canonical,))
-    if canonical in REQUIRED_RELEASE_COUNTERS:
-        return _required_counter(sources, aliases)
+    if canonical in RELEASE_COUNT_METRICS:
+        if canonical == "self_echo_count":
+            groups = (SOAK_COUNTER_ALIASES["self_echo"], ("self_barge_in_count",))
+        else:
+            groups = (aliases,)
+        counts = [
+            _required_counter(sources, group)
+            for group in groups
+            if any(key in source for source in sources for key in group)
+        ]
+        if any(count is None for count in counts):
+            return None
+        if not counts:
+            return None if canonical in REQUIRED_RELEASE_COUNTERS else 0
+        return max(count for count in counts if count is not None)
     observed: list[float] = []
     for alias in aliases:
         for src in sources:
@@ -3714,21 +3737,26 @@ def evaluate_soak_health_report(
         found = _get_opt_num(src_obj, *keys)
         return found if found is not None else 0.0
 
-    self_echo = _get_num(health_data, "self_echo_count", "self_echo")
-    pcm_drop = _get_num(health_data, "pcm24k_zero_dropout_count", "pcm24k_zero_dropout")
+    count_sources = (health_data, counters, metrics_blk)
+    hard_failures: list[dict[str, Any]] = []
+
+    def _get_count(name: str, *, required: bool = False) -> int | None:
+        aliases = SOAK_COUNTER_ALIASES[name]
+        value = _required_counter(count_sources, aliases)
+        if value is None and (required or any(key in src for src in count_sources for key in aliases)):
+            hard_failures.append({"invariant": name, "observed": None, "expected": "consistent unsigned 64-bit count"})
+        return value
+
+    self_echo = _get_count("self_echo")
+    pcm_drop = _get_count("pcm24k_zero_dropout")
     wake_duty_p95 = _get_num(health_data, "wake_eval_duty_p95_pct")
     wake_total_cpu_p95 = _get_opt_num(health_data, "wake_total_cpu_p95_pct", "eval_total_cpu_pct")
-    wedged_resume = _get_num(
-        health_data,
-        "wedged_resume_without_transcript_count",
-        "wedged_resume_without_transcript",
-    )
-    query_pre_post = _get_num(health_data, "query_pre_post_speech_turns", "query_pre_post_speech")
+    wedged_resume = _get_count("wedged_resume_without_transcript")
+    query_pre_post = _get_count("query_pre_post_speech_turns")
 
-    hard_failures: list[dict[str, Any]] = []
-    if self_echo > 0:
+    if self_echo:
         hard_failures.append({"invariant": "self_echo", "observed": self_echo, "expected": 0})
-    if pcm_drop > 0:
+    if pcm_drop:
         hard_failures.append({"invariant": "pcm24k_zero_dropout", "observed": pcm_drop, "expected": 0})
     if wake_duty_p95 > max_soak_duty:
         hard_failures.append(
@@ -3742,7 +3770,7 @@ def evaluate_soak_health_report(
                 "expected": f"<={max_soak_total_cpu}",
             }
         )
-    if wedged_resume > 0:
+    if wedged_resume:
         hard_failures.append(
             {"invariant": "wedged_resume_without_transcript", "observed": wedged_resume, "expected": 0}
         )
@@ -3754,14 +3782,10 @@ def evaluate_soak_health_report(
     }
     channel_counts: dict[str, int | None] = {}
     for name, limit in channel_limits.items():
-        value = _required_counter((health_data, counters, metrics_blk), VOICE_HEALTH_COUNTERS[name])
-        if value is None:
-            channel_counts[name] = None
-            hard_failures.append({"invariant": name, "observed": None, "expected": "consistent unsigned 64-bit count"})
-        else:
-            channel_counts[name] = value
-            if value >= limit:
-                hard_failures.append({"invariant": name, "observed": value, "expected": 0 if limit == 1 else f"<{limit}"})
+        value = _get_count(name, required=True)
+        channel_counts[name] = value
+        if value is not None and value >= limit:
+            hard_failures.append({"invariant": name, "observed": value, "expected": 0 if limit == 1 else f"<{limit}"})
     # `query_pre_post_speech_turns` is tracked as telemetry/warning (aligned with `health.rs`) so
     # substantive compound query turns do not false-fail hard release gates.
     aec_active_turns = _get_opt_num(health_data, "aec_active_turns")
@@ -3822,12 +3846,14 @@ def evaluate_soak_health_report(
     # without hard-failing inverted diffs.
     sha_diff: dict[str, Any] = {}
     sha_entries: list[dict[str, Any]] = []
+    sha_rollups: list[dict[str, Any]] = []
     sha_order_resolved = False
     by_git_sha = health_data.get("by_git_sha")
     if isinstance(by_git_sha, dict):
         raw_map: dict[str, dict[str, Any]] = {}
         for sha_key, entry in by_git_sha.items():
             if isinstance(entry, dict):
+                sha_rollups.append(entry)
                 sid = str(entry.get("git_sha") or sha_key)
                 raw_map[sid] = {"git_sha": sid, **entry}
         exp_prev = health_data.get("previous_sha")
@@ -4006,9 +4032,10 @@ def evaluate_soak_health_report(
         raw_list = health_data.get("by_sha") or health_data.get("shas") or health_data.get("versions")
         if isinstance(raw_list, list):
             sha_entries = [e for e in raw_list if isinstance(e, dict)]
+            sha_rollups = sha_entries
             sha_order_resolved = len(sha_entries) >= 2
-    for entry in sha_entries:
-        for name, aliases in VOICE_HEALTH_COUNTERS.items():
+    for entry in sha_rollups:
+        for name, aliases in SOAK_COUNTER_ALIASES.items():
             if any(key in entry for key in aliases) and _required_counter((entry,), aliases) is None:
                 hard_failures.append({"invariant": f"sha_health_count:{name}", "observed": None, "expected": "consistent unsigned 64-bit count"})
     if len(sha_entries) >= 2:
@@ -4033,7 +4060,7 @@ def evaluate_soak_health_report(
             ("sub2s_local_vad_barge_in_count", ("sub2s_local_vad_barge_in_count", "sub2s_local_vad_barge_in")),
             ("query_pre_post_speech_turns", ("query_pre_post_speech_turns", "query_pre_post_speech")),
         ):
-            if canonical_k in VOICE_HEALTH_COUNTERS:
+            if canonical_k in SOAK_COUNTER_ALIASES:
                 pv = _required_counter((prev_sha,), aliases)
                 cv = _required_counter((cand_sha,), aliases)
             else:
@@ -4042,7 +4069,7 @@ def evaluate_soak_health_report(
             if pv is not None and cv is not None:
                 d = round(cv - pv, 4)
                 tol = 1.0 if canonical_k in ("wake_eval_duty_p95_pct", "wake_total_cpu_p95_pct") else 0.0
-                regressed = cv > pv + tol
+                regressed = cv - pv > tol
                 metric_diffs[canonical_k] = {"previous": pv, "candidate": cv, "delta": d, "regressed": regressed}
                 if regressed and sha_order_resolved and canonical_k not in warning_only_sha_metrics:
                     hard_failures.append(
@@ -4638,20 +4665,21 @@ def run_verdict_selftest(as_json: bool = False) -> int:
             print(f"hard invariant violation {h_key}=1 was not rejected", file=sys.stderr)
             return 1
 
-    for channel in REQUIRED_RELEASE_COUNTERS:
+    for channel in (*REQUIRED_RELEASE_COUNTERS, "self_echo_count"):
         missing = _mk_trial()
         del missing[channel]
-        gate, problems, _, _ = aggregate_stochastic_v2_trials(
-            [_mk_trial(), missing, _mk_trial()], baseline=baseline, trials=3, repro_cmd="test"
-        )
-        if gate.status != "fail" or not any(problem["invariant"] == channel for problem in problems):
-            print(f"release accepted missing {channel}", file=sys.stderr)
-            return 1
-        rounded = json.dumps(_mk_trial()).replace(f'"{channel}": 0', f'"{channel}": 1e-400')
-        report = _load_health_json(rounded)
-        if _extract_hard_metric(report, channel) is not None:
-            print(f"release rounded a fractional {channel} to zero", file=sys.stderr)
-            return 1
+        if channel in REQUIRED_RELEASE_COUNTERS:
+            gate, problems, _, _ = aggregate_stochastic_v2_trials(
+                [_mk_trial(), missing, _mk_trial()], baseline=baseline, trials=3, repro_cmd="test"
+            )
+            if gate.status != "fail" or not any(problem["invariant"] == channel for problem in problems):
+                print(f"release accepted missing {channel}", file=sys.stderr)
+                return 1
+        for token in ("1e-400", "9" * 401):
+            wire = json.dumps(_mk_trial()).replace(f'"{channel}": 0', f'"{channel}": {token}')
+            if _extract_hard_metric(_load_health_json(wire), channel) is not None:
+                print(f"release accepted invalid {channel}", file=sys.stderr)
+                return 1
     for invalid_report in (
         '{"hw_nonzero_samples":1,"hw_nonzero_samples":0}',
         '{"hw_nonzero_samples":' + "9" * 4401 + "}",
@@ -4772,6 +4800,36 @@ def run_verdict_selftest(as_json: bool = False) -> int:
             if gate.status != "fail" or not any(problem["invariant"] == f"sha_health_count:{channel}" for problem in problems):
                 print(f"soak accepted invalid per-SHA {channel}", file=sys.stderr)
                 return 1
+
+    channel = "audible_empty_said_reply_count"
+    sample_rollups = soak_clean["by_git_sha"]
+    malformed = {channel: 0, "audible_empty_said_reply": 1, "latest_recorded_at": "2026-12-10T09:00:00Z"}
+    for rollups in ({"dddd444": malformed}, {**sample_rollups, "dddd444": malformed}):
+        gate, problems, _ = evaluate_soak_health_report(
+            {**soak_clean, "by_git_sha": rollups}, baseline=baseline, unit="fixture", since="24h", repro_cmd="test"
+        )
+        if gate.status != "fail" or not any(problem["invariant"] == f"sha_health_count:{channel}" for problem in problems):
+            print("soak ignored a malformed rollup outside the comparison pair", file=sys.stderr)
+            return 1
+    for previous, current, expected in ((2**53 + 1, 2**53 + 1, "pass"), (2**53 + 3, 2**53 + 4, "fail")):
+        rollups = {
+            "aaaa111": {**sample_rollups["aaaa111"], channel: previous},
+            "bbbb222": {**sample_rollups["bbbb222"], channel: current},
+        }
+        gate, _, deltas = evaluate_soak_health_report(
+            {**soak_clean, "by_git_sha": rollups}, baseline=baseline, unit="fixture", since="24h", repro_cmd="test"
+        )
+        if gate.status != expected or deltas["sha_diff"]["metrics"][channel]["delta"] != current - previous:
+            print("soak rounded an unsigned per-SHA counter comparison", file=sys.stderr)
+            return 1
+    for token in ("1e-400", "9" * 401):
+        wire = json.dumps(soak_clean).replace('"self_echo_count": 0', f'"self_echo_count": {token}')
+        gate, problems, _ = evaluate_soak_health_report(
+            _load_health_json(wire), baseline=baseline, unit="fixture", since="24h", repro_cmd="test"
+        )
+        if gate.status != "fail" or not any(problem["invariant"] == "self_echo" for problem in problems):
+            print("soak accepted an invalid self-echo count", file=sys.stderr)
+            return 1
 
     # A long utterance can have a short, healthy local-to-server EOS delay.
     soak_long_utterance = {

@@ -404,8 +404,10 @@ def num(*keys):
     v = opt_num(*keys)
     return v if v is not None else 0.0
 violations = []
-def required_count(*keys):
+def count(*keys, required=False):
     values = [source[key] for source in (data, counters, metrics) for key in keys if key in source]
+    if not values and not required:
+        return 0
     if not values or any(
         type(value) not in (int, Decimal) or not 0 <= value < 2**64 or int(value) != value
         for value in values
@@ -423,16 +425,16 @@ for hv in data.get("hard_violations") or []:
         hv_code = hv.get("code", "unknown")
         hv_count = hv.get("count", 1)
         violations.append(f"hard_violation={hv_code}:{hv_count}")
-se = num("self_echo_count", "self_echo")
-pd = num("pcm24k_zero_dropout_count", "pcm24k_zero_dropout")
+se = count("self_echo_count", "self_echo")
+pd = count("pcm24k_zero_dropout_count", "pcm24k_zero_dropout")
 wd = num("wake_eval_duty_p95_pct")
 wtc = opt_num("wake_total_cpu_p95_pct", "eval_total_cpu_pct")
-wr = num("wedged_resume_without_transcript_count", "wedged_resume_without_transcript")
-ae = required_count("audible_empty_said_reply_count", "audible_empty_said_reply")
-pp = required_count("pre_post_duplicate_audio_turns", "pre_post_duplicate_audio")
-dt = required_count("duplicate_same_turn_tool_count", "duplicate_same_turn_tool")
-sb = required_count("sub2s_local_vad_barge_in_count", "sub2s_local_vad_barge_in")
-qp = num("query_pre_post_speech_turns", "query_pre_post_speech")
+wr = count("wedged_resume_without_transcript_count", "wedged_resume_without_transcript")
+ae = count("audible_empty_said_reply_count", "audible_empty_said_reply", required=True)
+pp = count("pre_post_duplicate_audio_turns", "pre_post_duplicate_audio", required=True)
+dt = count("duplicate_same_turn_tool_count", "duplicate_same_turn_tool", required=True)
+sb = count("sub2s_local_vad_barge_in_count", "sub2s_local_vad_barge_in", required=True)
+qp = count("query_pre_post_speech_turns", "query_pre_post_speech")
 if se > 0:
     violations.append(f"self_echo={se}")
 if pd > 0:
