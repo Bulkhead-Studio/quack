@@ -11,13 +11,18 @@
 //! - `headless`: the same platform with no framebuffer (CI, screenshots).
 //! - `window`: winit + the software renderer (the simulator).
 //!
-//! On every backend a 20 ms `slint::Timer` drains the core's commands and the touch events.
+//! Demand-driven UI loop: wakes immediately via `invoke_from_event_loop` on touch, commands,
+//! sensors, and Quack state updates, runs at 60 Hz (`16 ms`) only while active, and settles to
+//! a `1000 ms` idle safety-net cadence when quiet.
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use slint::platform::software_renderer::MinimalSoftwareWindow;
@@ -29,14 +34,202 @@ use super::orientation::{
     BoardOrientationProfile, CAMERA_ORIENTATION_FILE, SETTLED_ORIENTATION_FILE, SharedOrientation,
     write_camera_orientation_file, write_settled_orientation_file,
 };
-use super::platform_fb::{self, Framebuffer, Output, VtGuard};
+use super::platform_fb::{self, FbEventQueue, Framebuffer, Output, VtGuard};
 use super::screen::{Ui, UiOptions, save_png};
 use super::touch::{TouchEvent, TouchKind, TouchWakeHandle};
-use crate::core::{CoreEvent, UiCommand};
+use crate::core::{CoreEvent, Phase, UiCommand};
+
+/// Idle safety-net drain cadence when the UI is completely settled.
+pub(crate) const IDLE_DRAIN_INTERVAL: Duration = Duration::from_millis(1000);
+/// Grace window keeping fast cadence after any discrete event (command, touch, wake, dirty).
+pub(crate) const ACTIVE_HOLD_DURATION: Duration = Duration::from_millis(500);
 
 thread_local! {
     static TOUCH_DRAIN_CB: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
-    static QUACK_POLL_CB: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
+    static UI_DRAIN_CB: RefCell<Option<Rc<dyn Fn(bool)>>> = const { RefCell::new(None) };
+}
+
+static GLOBAL_UI_WAKE: Mutex<Option<UiLoopWake>> = Mutex::new(None);
+
+#[cfg(test)]
+static TEST_DRAIN_TICKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Coalesced cross-thread wakeup handle for the active Slint UI event loop.
+#[derive(Clone)]
+struct UiLoopWake {
+    pending: Arc<AtomicBool>,
+    fb_queue: Option<Arc<FbEventQueue>>,
+}
+
+impl UiLoopWake {
+    fn new(fb_queue: Option<Arc<FbEventQueue>>) -> Self {
+        Self {
+            pending: Arc::new(AtomicBool::new(false)),
+            fb_queue,
+        }
+    }
+
+    fn wake(&self) {
+        if self.pending.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let pending = Arc::clone(&self.pending);
+        let invoke = move || {
+            pending.store(false, Ordering::Release);
+            UI_DRAIN_CB.with(|cell| {
+                let cb = cell.borrow().as_ref().cloned();
+                if let Some(cb) = cb {
+                    cb(true);
+                }
+            });
+        };
+        if let Some(fb_queue) = &self.fb_queue {
+            fb_queue.push(Box::new(invoke));
+        } else if let Err(err) = slint::invoke_from_event_loop(invoke) {
+            self.pending.store(false, Ordering::Release);
+            log::debug!("ui wake invoke_from_event_loop skipped: {err}");
+        }
+    }
+}
+
+/// Wake the Slint UI drain loop promptly from any background sensor/backlight thread.
+pub(crate) fn wake_ui_loop() {
+    let wake = GLOBAL_UI_WAKE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(wake) = wake {
+        wake.wake();
+    }
+}
+
+/// Snapshot of continuous UI workloads requiring fast (`16–20 ms`) drain cadence.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DrainActivity {
+    pub in_active_phase: bool,
+    pub mirror_active: bool,
+    pub loading: bool,
+    pub pending_background_ui: bool,
+    pub cameras_open: bool,
+    pub youtube_playing: bool,
+    pub music_playing: bool,
+    pub wake_enroll_open: bool,
+    pub canvas_active: bool,
+    pub startup_welcome_active: bool,
+    pub sounds_overlay_active: bool,
+    pub sounds_bench_active: bool,
+    pub qa_lease_active: bool,
+}
+
+impl DrainActivity {
+    fn is_active(self) -> bool {
+        self.in_active_phase
+            || self.mirror_active
+            || self.loading
+            || self.pending_background_ui
+            || self.cameras_open
+            || self.youtube_playing
+            || self.music_playing
+            || self.wake_enroll_open
+            || self.canvas_active
+            || self.startup_welcome_active
+            || self.sounds_overlay_active
+            || self.sounds_bench_active
+            || self.qa_lease_active
+    }
+}
+
+/// Adaptive UI drain cadence: fast (`16/20 ms`) during active workloads or right after an
+/// external event, settling to [`IDLE_DRAIN_INTERVAL`] (`1000 ms`) when quiet.
+#[derive(Debug, Clone)]
+pub(crate) struct DrainCadence {
+    fast_interval: Duration,
+    idle_interval: Duration,
+    active_hold: Duration,
+    active_until: Instant,
+}
+
+impl DrainCadence {
+    pub(crate) fn new(fast_interval: Duration, now: Instant) -> Self {
+        Self {
+            fast_interval,
+            idle_interval: IDLE_DRAIN_INTERVAL,
+            active_hold: ACTIVE_HOLD_DURATION,
+            active_until: now + ACTIVE_HOLD_DURATION,
+        }
+    }
+
+    pub(crate) fn note_activity(&mut self, now: Instant) {
+        let target = now + self.active_hold;
+        if target > self.active_until {
+            self.active_until = target;
+        }
+    }
+
+    pub(crate) fn next_interval(
+        &self,
+        now: Instant,
+        activity: DrainActivity,
+        exit_remaining: Option<Duration>,
+    ) -> Duration {
+        let base = if activity.is_active() || now < self.active_until {
+            self.fast_interval
+        } else {
+            self.idle_interval
+        };
+        match exit_remaining {
+            Some(rem) if rem.is_zero() => Duration::from_millis(1),
+            Some(rem) => base.min(rem),
+            None => base,
+        }
+    }
+}
+
+/// Blocking relay from `Receiver<UiCommand>` into a mutex queue + coalesced UI wakeup.
+/// Sleeps at 0% CPU on `recv()` while idle and wakes the UI loop in sub-millisecond time
+/// whenever `core` sends a command or closes the channel.
+struct CommandRelay {
+    queue: Mutex<VecDeque<UiCommand>>,
+    disconnected: AtomicBool,
+}
+
+impl CommandRelay {
+    fn spawn(commands: Receiver<UiCommand>, wake: UiLoopWake) -> Arc<Self> {
+        let relay = Arc::new(Self {
+            queue: Mutex::new(VecDeque::new()),
+            disconnected: AtomicBool::new(false),
+        });
+        let bg = Arc::clone(&relay);
+        let _ = std::thread::Builder::new()
+            .name("ui-cmd-wake".into())
+            .spawn(move || {
+                while let Ok(cmd) = commands.recv() {
+                    {
+                        let mut q = bg.queue.lock().unwrap_or_else(|e| e.into_inner());
+                        q.push_back(cmd);
+                    }
+                    wake.wake();
+                }
+                bg.disconnected.store(true, Ordering::Release);
+                wake.wake();
+            });
+        relay
+    }
+
+    /// Drains all queued commands, returning `(core_running, drained_any)`.
+    fn drain(&self, mut apply: impl FnMut(UiCommand)) -> (bool, bool) {
+        let batch: VecDeque<UiCommand> = {
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *q)
+        };
+        let drained_any = !batch.is_empty();
+        for cmd in batch {
+            apply(cmd);
+        }
+        let still_running = !self.disconnected.load(Ordering::Acquire)
+            || !self.queue.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        (still_running, drained_any)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -332,12 +525,13 @@ pub fn prepare_gpu(rotation: u32) -> Result<Prepared<super::gpu::CompanionWindow
 }
 
 /// Applies all pending commands and reports whether a command sender is still alive.
+#[cfg(test)]
 fn drain_commands(commands: &Receiver<UiCommand>, mut apply: impl FnMut(UiCommand)) -> bool {
     loop {
         match commands.try_recv() {
             Ok(cmd) => apply(cmd),
-            Err(TryRecvError::Empty) => return true,
-            Err(TryRecvError::Disconnected) => return false,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return true,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => return false,
         }
     }
 }
@@ -463,7 +657,7 @@ pub fn run<S: Screen>(p: Prepared<S>, ctx: UiContext) -> Result<(), String> {
     crate::preload::spawn_self_preload();
 
     let pressed = Rc::new(Cell::new(false));
-    let drain_touch: Rc<dyn Fn()> = {
+    let drain_touch_core: Rc<dyn Fn() -> bool> = {
         let ui = ui.clone();
         let casa = casa.clone();
         let touch = ctx.touch;
@@ -474,12 +668,14 @@ pub fn run<S: Screen>(p: Prepared<S>, ctx: UiContext) -> Result<(), String> {
             if let Some(w) = &touch_wake {
                 w.clear_pending();
             }
+            let mut had_touch = false;
             if let Some(t) = &touch {
                 let mut raw = Vec::new();
                 while let Ok(ev) = t.try_recv() {
                     raw.push(ev);
                 }
                 for ev in super::touch::coalesce_events(raw) {
+                    had_touch = true;
                     super::auto_presence::set_touch_held(ev.kind != TouchKind::Up);
                     match ev.kind {
                         TouchKind::Down => {
@@ -519,8 +715,24 @@ pub fn run<S: Screen>(p: Prepared<S>, ctx: UiContext) -> Result<(), String> {
                     ui.screen.window().dispatch_event(e);
                 }
             }
+            had_touch
         })
     };
+
+    let fb_queue = fb.as_ref().and_then(|_| platform_fb::current_event_queue());
+    let ui_wake = UiLoopWake::new(fb_queue.clone());
+    struct GlobalWakeGuard;
+    impl Drop for GlobalWakeGuard {
+        fn drop(&mut self) {
+            *GLOBAL_UI_WAKE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            UI_DRAIN_CB.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+        }
+    }
+    *GLOBAL_UI_WAKE.lock().unwrap_or_else(|e| e.into_inner()) = Some(ui_wake.clone());
+    let _global_wake_guard = GlobalWakeGuard;
+
     struct TouchDrainGuard;
     impl Drop for TouchDrainGuard {
         fn drop(&mut self) {
@@ -530,71 +742,88 @@ pub fn run<S: Screen>(p: Prepared<S>, ctx: UiContext) -> Result<(), String> {
             });
         }
     }
+    let drain_touch_wake_cb: Rc<dyn Fn()> = {
+        let drain_touch_core = Rc::clone(&drain_touch_core);
+        Rc::new(move || {
+            if drain_touch_core() {
+                UI_DRAIN_CB.with(|cell| {
+                    let cb = cell.borrow().as_ref().cloned();
+                    if let Some(cb) = cb {
+                        cb(true);
+                    }
+                });
+            }
+        })
+    };
     TOUCH_DRAIN_CB.with(|cell| {
-        *cell.borrow_mut() = Some(Rc::clone(&drain_touch));
+        *cell.borrow_mut() = Some(drain_touch_wake_cb);
     });
     let _touch_cb_guard = TouchDrainGuard;
     if let Some(wake_handle) = &ctx.touch_wake {
-        wake_handle.set_callback(Box::new(|| {
-            if let Err(err) = slint::invoke_from_event_loop(|| {
+        let fb_queue = fb_queue.clone();
+        wake_handle.set_callback(Box::new(move || {
+            let invoke = || {
                 TOUCH_DRAIN_CB.with(|cell| {
-                    if let Some(cb) = cell.borrow().as_ref() {
+                    let cb = cell.borrow().as_ref().cloned();
+                    if let Some(cb) = cb {
                         cb();
                     }
                 });
-            }) {
+            };
+            if let Some(q) = &fb_queue {
+                q.push(Box::new(invoke));
+            } else if let Err(err) = slint::invoke_from_event_loop(invoke) {
                 log::debug!("touch wake invoke_from_event_loop skipped: {err}");
             }
         }));
     }
 
-    struct QuackPollGuard;
-    impl Drop for QuackPollGuard {
-        fn drop(&mut self) {
-            QUACK_POLL_CB.with(|cell| {
-                *cell.borrow_mut() = None;
-            });
-        }
-    }
-    let _quack_poll_guard = if let Some(driver_rc) = quack_driver.as_ref() {
-        let poll_quack: Rc<dyn Fn()> = {
-            let driver_rc = Rc::clone(driver_rc);
-            let ui = ui.clone();
-            Rc::new(move || {
-                if let Ok(mut driver) = driver_rc.try_borrow_mut() {
-                    driver.poll(&ui.screen, ui.phase());
-                }
-            })
-        };
-        QUACK_POLL_CB.with(|cell| {
-            *cell.borrow_mut() = Some(poll_quack);
-        });
+    if let Some(driver_rc) = quack_driver.as_ref() {
+        let wake = ui_wake.clone();
         driver_rc
             .borrow()
             .controller()
-            .set_ui_wake_callback(Box::new(|| {
-                if let Err(err) = slint::invoke_from_event_loop(|| {
-                    QUACK_POLL_CB.with(|cell| {
-                        if let Some(cb) = cell.borrow().as_ref() {
-                            cb();
-                        }
-                    });
-                }) {
-                    log::debug!("quack ui wake invoke_from_event_loop skipped: {err}");
-                }
+            .set_ui_wake_callback(Box::new(move || {
+                wake.wake();
             }));
-        Some(QuackPollGuard)
-    } else {
-        None
-    };
+    }
 
-    let drain = Timer::default();
+    let command_relay = CommandRelay::spawn(ctx.commands, ui_wake.clone());
+    let drain_timer = Rc::new(Timer::default());
+    let drain_step_slot: Rc<RefCell<Option<Rc<dyn Fn(bool)>>>> = Rc::new(RefCell::new(None));
+    struct DrainSlotGuard(Rc<RefCell<Option<Rc<dyn Fn(bool)>>>>);
+    impl Drop for DrainSlotGuard {
+        fn drop(&mut self) {
+            *self.0.borrow_mut() = None;
+        }
+    }
+    let _drain_slot_guard = DrainSlotGuard(Rc::clone(&drain_step_slot));
     {
-        let (ui, quit) = (ui.clone(), quit.clone());
-        let (commands, wake) = (ctx.commands, ctx.wake);
-        let drain_touch = Rc::clone(&drain_touch);
-        let booster = booster.clone();
-        let weather = ctx.weather;
+        struct DrainState<S: Screen> {
+            ui: Rc<Ui<S>>,
+            quit: Rc<Cell<bool>>,
+            command_relay: Arc<CommandRelay>,
+            wake: Option<Receiver<WakeSource>>,
+            drain_touch_core: Rc<dyn Fn() -> bool>,
+            booster: crate::boost::InteractiveBooster,
+            weather: Option<Receiver<Option<crate::ha::weather::Weather>>>,
+            hub: Option<Receiver<crate::ha::hub::HubMsg>>,
+            exit_after: Option<f64>,
+            screenshot: Option<PathBuf>,
+            stop: fn() -> bool,
+            sounds_bench: Option<super::sounds_bench::Bench>,
+            orientation_rx: Option<Receiver<u16>>,
+            orientation_profile: BoardOrientationProfile,
+            orientation_sensor_available: bool,
+            install_rotation_fixed: bool,
+            initial_rotation: u16,
+            shared_orientation: SharedOrientation,
+            last_sensor_deg: u16,
+            applied_deg: u16,
+            quack_driver: Option<Rc<RefCell<crate::quack_bridge::QuackUiDriver>>>,
+            cadence: DrainCadence,
+        }
+
         let hub = ctx.hub.map(|(rx, tx)| {
             ui.set_hub(tx);
             rx
@@ -602,156 +831,261 @@ pub fn run<S: Screen>(p: Prepared<S>, ctx: UiContext) -> Result<(), String> {
         if let Some(s) = ctx.ha_setup {
             ui.set_ha_setup(s);
         }
-        let (exit_after, screenshot, stop) =
-            (ctx.exit_after, ctx.screenshot.clone(), ctx.stop_requested);
-        let mut sounds_bench = ctx.sounds_bench;
-        let orientation_rx = ctx.orientation_rx;
-        let orientation_profile = ctx.orientation_profile;
-        let orientation_sensor_available = ctx.orientation_sensor_available;
-        let install_rotation_fixed = ctx.install_rotation_fixed;
         let initial_rotation = orientation.rotation_deg();
-        let shared_orientation = orientation.clone();
-        let mut last_sensor_deg = shared_orientation.rotation_deg();
-        let mut applied_deg = shared_orientation.rotation_deg();
-        let drain_interval = if quack_driver.is_some() { 16 } else { 20 };
-        drain.start(TimerMode::Repeated, Duration::from_millis(drain_interval), move || {
-            let core_running = drain_commands(&commands, |cmd| {
-                if matches!(
-                    &cmd,
-                    UiCommand::MirrorVideo(Some(_)) | UiCommand::Music(Some(_))
-                ) {
+        let fast_interval = Duration::from_millis(if quack_driver.is_some() { 16 } else { 20 });
+        let state = Rc::new(RefCell::new(DrainState {
+            ui: ui.clone(),
+            quit: quit.clone(),
+            command_relay,
+            wake: ctx.wake,
+            drain_touch_core: Rc::clone(&drain_touch_core),
+            booster: booster.clone(),
+            weather: ctx.weather,
+            hub,
+            exit_after: ctx.exit_after,
+            screenshot: ctx.screenshot.clone(),
+            stop: ctx.stop_requested,
+            sounds_bench: ctx.sounds_bench,
+            orientation_rx: ctx.orientation_rx,
+            orientation_profile: ctx.orientation_profile,
+            orientation_sensor_available: ctx.orientation_sensor_available,
+            install_rotation_fixed: ctx.install_rotation_fixed,
+            initial_rotation,
+            shared_orientation: orientation.clone(),
+            last_sensor_deg: initial_rotation,
+            applied_deg: initial_rotation,
+            quack_driver,
+            cadence: DrainCadence::new(fast_interval, start),
+        }));
+
+        let drain_step: Rc<dyn Fn(bool)> = {
+            let state = Rc::clone(&state);
+            let drain_timer = Rc::clone(&drain_timer);
+            let drain_step_weak = Rc::downgrade(&drain_step_slot);
+            let fb_queue_quit = fb_queue.clone();
+            Rc::new(move |external_wake: bool| {
+                let Ok(mut s) = state.try_borrow_mut() else {
+                    return;
+                };
+                if s.quit.get() {
+                    return;
+                }
+                #[cfg(test)]
+                TEST_DRAIN_TICKS.fetch_add(1, Ordering::Relaxed);
+
+                let now = Instant::now();
+                let mut had_activity = external_wake;
+                let ui = Rc::clone(&s.ui);
+                let booster = s.booster.clone();
+                let (core_running, drained_cmds) = s.command_relay.drain(|cmd| {
+                    if matches!(
+                        &cmd,
+                        UiCommand::MirrorVideo(Some(_)) | UiCommand::Music(Some(_))
+                    ) {
+                        booster.pulse(Duration::from_millis(2500));
+                    }
+                    ui.apply(cmd);
+                });
+                had_activity |= drained_cmds;
+                ui.poll_mirror();
+                had_activity |= (s.drain_touch_core)();
+                if let Some(w) = &s.wake {
+                    while let Ok(why) = w.try_recv() {
+                        had_activity = true;
+                        booster.pulse(Duration::from_millis(2500));
+                        ui.wake(why);
+                    }
+                }
+                // After the wake events: the pair's own key presses never wake what it put to sleep.
+                if super::backlight::take_sleep_request() {
+                    had_activity = true;
+                    booster.release_for_sleep();
+                    ui.sleep();
+                }
+                if let Some(w) = &s.weather {
+                    // Only the latest matters.
+                    if let Some(last) = w.try_iter().last() {
+                        had_activity = true;
+                        ui.set_weather(last);
+                    }
+                }
+                if let Some(h) = &s.hub {
+                    while let Ok(m) = h.try_recv() {
+                        had_activity = true;
+                        ui.apply_hub(m);
+                    }
+                }
+                if crate::signals::take_wake() {
+                    had_activity = true;
+                    log::info!("SIGUSR1: waking the screen");
                     booster.pulse(Duration::from_millis(2500));
+                    ui.wake(WakeSource::Signal);
                 }
-                ui.apply(cmd);
-            });
-            ui.poll_mirror();
-            drain_touch();
-            if let Some(w) = &wake {
-                while let Ok(why) = w.try_recv() {
-                    booster.pulse(Duration::from_millis(2500));
-                    ui.wake(why);
+                if crate::signals::take_shot() {
+                    had_activity = true;
+                    log::info!("SIGUSR2: a screenshot");
+                    ui.request_screenshot();
                 }
-            }
-            // After the wake events: the pair's own key presses never wake what it put to sleep.
-            if super::backlight::take_sleep_request() {
-                booster.release_for_sleep();
-                ui.sleep();
-            }
-            if let Some(w) = &weather {
-                // Only the latest matters.
-                if let Some(last) = w.try_iter().last() {
-                    ui.set_weather(last);
+                ui.poll();
+                let mut next_sensor_deg = None;
+                if let Some(orx) = &s.orientation_rx {
+                    while let Ok(sensor_deg) = orx.try_recv() {
+                        next_sensor_deg = Some(sensor_deg);
+                    }
                 }
-            }
-            if let Some(h) = &hub {
-                while let Ok(m) = h.try_recv() {
-                    ui.apply_hub(m);
+                if let Some(sensor_deg) = next_sensor_deg {
+                    had_activity = true;
+                    s.last_sensor_deg = sensor_deg;
                 }
-            }
-            if crate::signals::take_wake() {
-                log::info!("SIGUSR1: waking the screen");
-                booster.pulse(Duration::from_millis(2500));
-                ui.wake(WakeSource::Signal);
-            }
-            if crate::signals::take_shot() {
-                log::info!("SIGUSR2: a screenshot");
-                ui.request_screenshot();
-            }
-            ui.poll();
-            if let Some(orx) = &orientation_rx {
-                while let Ok(sensor_deg) = orx.try_recv() {
-                    last_sensor_deg = sensor_deg;
-                }
-            }
-            if let Some(driver_rc) = &quack_driver
-                && let Ok(mut driver) = driver_rc.try_borrow_mut()
-            {
-                // Persisted household preferences from older builds are safe to leave on disk.
-                // Only the simulator (or an active `qa` lease) honors these controls; unleased
-                // appliances remain strictly accelerometer-only or install-fixed.
-                let desired_deg = appliance_rotation(
-                    kind,
-                    install_rotation_fixed,
-                    driver.qa_orientation_override_active(),
-                    || orientation_profile.resolve_rotation(driver.orientation_mode(), last_sensor_deg),
-                    last_sensor_deg,
-                    initial_rotation,
-                );
-                if desired_deg != applied_deg {
-                    booster.pulse(Duration::from_millis(2500));
-                    let delta_deg = super::orientation::signed_rotation_delta_deg(applied_deg, desired_deg);
-                    applied_deg = desired_deg;
-                    ui.screen.set_orient_delta_deg(delta_deg);
-                    shared_orientation.set_rotation_deg(desired_deg);
-                    let (lw, lh) = shared_orientation.logical_size();
-                    match kind {
-                        #[cfg(feature = "gpu")]
-                        Kind::Gpu => {
-                            if let Err(err) = i_slint_backend_linuxkms::set_runtime_rotation(desired_deg) {
-                                log::warn!("runtime KMS rotation {desired_deg}° failed: {err}");
-                            } else {
-                                let _ = slint::invoke_from_event_loop(|| {});
+                let mut qa_lease_active = false;
+                if let Some(driver_rc) = s.quack_driver.clone()
+                    && let Ok(mut driver) = driver_rc.try_borrow_mut()
+                {
+                    qa_lease_active = driver.qa_orientation_override_active();
+                    // Persisted household preferences from older builds are safe to leave on disk.
+                    // Only the simulator (or an active `qa` lease) honors these controls; unleased
+                    // appliances remain strictly accelerometer-only or install-fixed.
+                    let desired_deg = appliance_rotation(
+                        kind,
+                        s.install_rotation_fixed,
+                        qa_lease_active,
+                        || s.orientation_profile.resolve_rotation(driver.orientation_mode(), s.last_sensor_deg),
+                        s.last_sensor_deg,
+                        s.initial_rotation,
+                    );
+                    if desired_deg != s.applied_deg {
+                        had_activity = true;
+                        booster.pulse(Duration::from_millis(2500));
+                        let delta_deg =
+                            super::orientation::signed_rotation_delta_deg(s.applied_deg, desired_deg);
+                        s.applied_deg = desired_deg;
+                        ui.screen.set_orient_delta_deg(delta_deg);
+                        s.shared_orientation.set_rotation_deg(desired_deg);
+                        let (lw, lh) = s.shared_orientation.logical_size();
+                        match kind {
+                            #[cfg(feature = "gpu")]
+                            Kind::Gpu => {
+                                if let Err(err) = i_slint_backend_linuxkms::set_runtime_rotation(desired_deg) {
+                                    log::warn!("runtime KMS rotation {desired_deg}° failed: {err}");
+                                } else {
+                                    let _ = slint::invoke_from_event_loop(|| {});
+                                }
+                            }
+                            #[cfg(not(feature = "gpu"))]
+                            Kind::Gpu => {}
+                            Kind::Window => {
+                                ui.screen
+                                    .window()
+                                    .set_size(slint::PhysicalSize::new(lw, lh));
+                            }
+                            Kind::Software | Kind::Headless => {
+                                // `platform_fb::run` picks up `shared_orientation` on the next frame.
                             }
                         }
-                        #[cfg(not(feature = "gpu"))]
-                        Kind::Gpu => {}
-                        Kind::Window => {
-                            ui.screen
-                                .window()
-                                .set_size(slint::PhysicalSize::new(lw, lh));
-                        }
-                        Kind::Software | Kind::Headless => {
-                            // `platform_fb::run` picks up `shared_orientation` on the next frame.
+                        let stance = s.shared_orientation.stance_name();
+                        driver.set_orientation_snapshot(
+                            quack_agent::state::DisplayOrientationSnapshot {
+                                active_stance: stance.to_string(),
+                                rotation_deg: desired_deg,
+                                viewport: [lw, lh],
+                                sensor_available: s.orientation_sensor_available,
+                            },
+                        );
+                        // Skip settled disk persistence when driven by a QA orientation override so
+                        // sync_all() does not contend with SettingsStore ext4 journal writes during QA.
+                        let persist_settled = !qa_lease_active;
+                        std::thread::spawn(move || {
+                            write_camera_orientation_file(Path::new(CAMERA_ORIENTATION_FILE), stance);
+                            if persist_settled {
+                                write_settled_orientation_file(
+                                    Path::new(SETTLED_ORIENTATION_FILE),
+                                    stance,
+                                );
+                            }
+                        });
+                        log::info!(
+                            event = "orientation_applied",
+                            rotation = desired_deg,
+                            stance = stance,
+                            width = lw,
+                            height = lh;
+                            "display rotated to {} ({}°, {}×{})",
+                            stance,
+                            desired_deg,
+                            lw,
+                            lh
+                        );
+                    }
+                    driver.poll(&ui.screen, ui.phase());
+                }
+                if let Some(bench) = &mut s.sounds_bench {
+                    bench.poll(&ui.screen);
+                }
+                if had_activity {
+                    s.cadence.note_activity(now);
+                }
+                let elapsed = start.elapsed();
+                let exit_remaining = s.exit_after.map(|secs| {
+                    Duration::from_secs_f64(secs.max(0.0)).saturating_sub(elapsed)
+                });
+                let expired = exit_remaining.is_some_and(|rem| rem.is_zero());
+                if (expired || (s.stop)() || !core_running) && !s.quit.get() {
+                    if !core_running {
+                        log::warn!(event = "core_gone"; "core command channel closed, closing the screen");
+                    }
+                    if let Some(path) = &s.screenshot {
+                        if let Err(e) = save_png(&ui.screen, path) {
+                            log::error!("screenshot {}: {e}", path.display());
                         }
                     }
-                    let stance = shared_orientation.stance_name();
-                    driver.set_orientation_snapshot(
-                        quack_agent::state::DisplayOrientationSnapshot {
-                            active_stance: stance.to_string(),
-                            rotation_deg: desired_deg,
-                            viewport: [lw, lh],
-                            sensor_available: orientation_sensor_available,
-                        },
-                    );
-                    // Skip settled disk persistence when driven by a QA orientation override so
-                    // sync_all() does not contend with SettingsStore ext4 journal writes during QA.
-                    let persist_settled = !driver.qa_orientation_override_active();
-                    std::thread::spawn(move || {
-                        write_camera_orientation_file(Path::new(CAMERA_ORIENTATION_FILE), stance);
-                        if persist_settled {
-                            write_settled_orientation_file(Path::new(SETTLED_ORIENTATION_FILE), stance);
-                        }
-                    });
-                    log::info!(
-                        event = "orientation_applied",
-                        rotation = desired_deg,
-                        stance = stance,
-                        width = lw,
-                        height = lh;
-                        "display rotated to {} ({}°, {}×{})",
-                        stance,
-                        desired_deg,
-                        lw,
-                        lh
-                    );
-                }
-                driver.poll(&ui.screen, ui.phase());
-            }
-            if let Some(bench) = &mut sounds_bench {
-                bench.poll(&ui.screen);
-            }
-            let expired = exit_after.is_some_and(|s| start.elapsed().as_secs_f64() >= s);
-            if (expired || stop() || !core_running) && !quit.get() {
-                if !core_running {
-                    log::warn!(event = "core_gone"; "core command channel closed, closing the screen");
-                }
-                if let Some(path) = &screenshot {
-                    if let Err(e) = save_png(&ui.screen, path) {
-                        log::error!("screenshot {}: {e}", path.display());
+                    s.quit.set(true);
+                    drain_timer.stop();
+                    if let Some(q) = &fb_queue_quit {
+                        q.request_quit();
                     }
+                    let _ = slint::quit_event_loop();
+                    return;
                 }
-                quit.set(true);
-                let _ = slint::quit_event_loop();
+                let phase = ui.phase();
+                let page = ui.screen.get_page();
+                let activity = DrainActivity {
+                    in_active_phase: !matches!(phase, Phase::Home | Phase::Offline),
+                    mirror_active: ui.has_active_mirror(),
+                    loading: ui.is_loading(),
+                    pending_background_ui: ui.has_pending_background_ui(),
+                    cameras_open: page == "cameras",
+                    youtube_playing: ui.screen.is_youtube_actively_playing(),
+                    music_playing: ui.screen.get_music_active() && !ui.screen.get_music_paused(),
+                    wake_enroll_open: ui.screen.is_wake_enroll_open(),
+                    canvas_active: ui.screen.is_canvas_active() || page == "play",
+                    startup_welcome_active: ui.screen.is_startup_welcome_active(),
+                    sounds_overlay_active: ui.screen.is_sounds_overlay_active(),
+                    sounds_bench_active: s.sounds_bench.is_some(),
+                    qa_lease_active,
+                };
+                let next_interval = s.cadence.next_interval(now, activity, exit_remaining);
+                let step_weak = drain_step_weak.clone();
+                drain_timer.start(TimerMode::SingleShot, next_interval, move || {
+                    if let Some(slot) = step_weak.upgrade() {
+                        let cb = slot.borrow().as_ref().cloned();
+                        if let Some(cb) = cb {
+                            cb(false);
+                        }
+                    }
+                });
+            })
+        };
+        *drain_step_slot.borrow_mut() = Some(Rc::clone(&drain_step));
+        UI_DRAIN_CB.with(|cell| {
+            *cell.borrow_mut() = Some(Rc::clone(&drain_step));
+        });
+        let step_weak = Rc::downgrade(&drain_step_slot);
+        drain_timer.start(TimerMode::SingleShot, Duration::from_millis(1), move || {
+            if let Some(slot) = step_weak.upgrade() {
+                let cb = slot.borrow().as_ref().cloned();
+                if let Some(cb) = cb {
+                    cb(false);
+                }
             }
         });
     }
@@ -855,5 +1189,166 @@ mod tests {
         assert_eq!(appliance_rotation(Kind::Gpu, false, true, || 0, 270, 180), 0);
         assert_eq!(appliance_rotation(Kind::Gpu, true, true, || 0, 270, 180), 0);
         assert_eq!(appliance_rotation(Kind::Software, true, true, || 0, 270, 180), 0);
+    }
+
+    #[test]
+    fn drain_cadence_settles_to_idle_and_wakes_immediately_on_activity() {
+        let fast = Duration::from_millis(16);
+        let t0 = Instant::now();
+        let mut cadence = DrainCadence::new(fast, t0);
+        let idle = DrainActivity::default();
+
+        // Within initial active hold, cadence stays fast.
+        assert_eq!(cadence.next_interval(t0 + Duration::from_millis(100), idle, None), fast);
+
+        // Once active hold elapses and no continuous workload is active, cadence settles to idle.
+        let settled = t0 + ACTIVE_HOLD_DURATION + Duration::from_millis(10);
+        assert_eq!(cadence.next_interval(settled, idle, None), IDLE_DRAIN_INTERVAL);
+        assert!(IDLE_DRAIN_INTERVAL >= Duration::from_millis(500));
+
+        // Discrete activity immediately restores fast cadence for ACTIVE_HOLD_DURATION.
+        cadence.note_activity(settled);
+        assert_eq!(cadence.next_interval(settled, idle, None), fast);
+        assert_eq!(
+            cadence.next_interval(settled + ACTIVE_HOLD_DURATION + Duration::from_millis(1), idle, None),
+            IDLE_DRAIN_INTERVAL
+        );
+
+        // Continuous active states keep fast cadence even past active_until.
+        let later = settled + Duration::from_secs(10);
+        assert_eq!(
+            cadence.next_interval(later, DrainActivity { in_active_phase: true, ..idle }, None),
+            fast
+        );
+        assert_eq!(
+            cadence.next_interval(later, DrainActivity { mirror_active: true, ..idle }, None),
+            fast
+        );
+        assert_eq!(
+            cadence.next_interval(later, DrainActivity { qa_lease_active: true, ..idle }, None),
+            fast
+        );
+        assert_eq!(
+            cadence.next_interval(later, DrainActivity { youtube_playing: true, ..idle }, None),
+            fast
+        );
+        assert_eq!(
+            cadence.next_interval(later, DrainActivity { cameras_open: true, ..idle }, None),
+            fast
+        );
+
+        // Short `exit_after` clamps idle cadence so CLI runs never overshoot.
+        assert_eq!(
+            cadence.next_interval(later, idle, Some(Duration::from_millis(120))),
+            Duration::from_millis(120)
+        );
+    }
+
+    #[cfg(feature = "fbdev")]
+    #[test]
+    fn idle_ui_loop_stays_bounded_and_wakes_promptly_on_command() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, mpsc};
+
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let (core_tx, _core_rx) = mpsc::channel();
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        cmd_tx.send(UiCommand::View(crate::core::Phase::Home)).unwrap();
+
+        let idle_ticks_sample = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let wake_latency_ms = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+        let observed_volume_55 = Arc::new(AtomicBool::new(false));
+        let idle_ticks_bg = Arc::clone(&idle_ticks_sample);
+        let wake_latency_bg = Arc::clone(&wake_latency_ms);
+        let observed_bg = Arc::clone(&observed_volume_55);
+
+        let driver_thread = std::thread::spawn(move || {
+            // Let initial startup + active hold window settle.
+            std::thread::sleep(Duration::from_millis(750));
+            let t0 = TEST_DRAIN_TICKS.load(Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(800));
+            let t1 = TEST_DRAIN_TICKS.load(Ordering::Relaxed);
+            idle_ticks_bg.store(t1.saturating_sub(t0), Ordering::Release);
+
+            // Send a command while idle and verify demand-driven wakeup happens promptly.
+            let sent = Instant::now();
+            let before_wake = TEST_DRAIN_TICKS.load(Ordering::Relaxed);
+            let _ = cmd_tx.send(UiCommand::Volume {
+                percent: 55,
+                muted: false,
+                reveal: false,
+            });
+            while sent.elapsed() < Duration::from_millis(500) {
+                if TEST_DRAIN_TICKS.load(Ordering::Relaxed) > before_wake {
+                    wake_latency_bg.store(sent.elapsed().as_millis() as u64, Ordering::Release);
+                    observed_bg.store(true, Ordering::Release);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Drop cmd_tx so the UI loop shuts down cleanly.
+            drop(cmd_tx);
+        });
+
+        let opts = UiOptions {
+            locales: locale::repo_locales(),
+            language: "en".into(),
+            sample_weather: false,
+            demo: None,
+            screen: super::super::screen::ScreenOptions {
+                animations: false,
+                ..Default::default()
+            },
+            state_dir: None,
+            ha_linked: false,
+            ha_host: None,
+            setup_at_start: false,
+            first_start: crate::settings::FirstStart {
+                language: false,
+                home_assistant: false,
+            },
+            link: None,
+            quack_managed_character: true,
+        };
+        let ctx = UiContext {
+            character: None,
+            opts,
+            core: core_tx,
+            commands: cmd_rx,
+            touch: None,
+            touch_wake: None,
+            wake: None,
+            weather: None,
+            hub: None,
+            ha_setup: None,
+            fps: 60,
+            exit_after: Some(3.0),
+            screenshot: None,
+            stop_requested: || false,
+            sounds_bench: None,
+            web: None,
+            quack: None,
+            orientation_rx: None,
+            orientation_profile: BoardOrientationProfile::default(),
+            orientation_sensor_available: false,
+            install_rotation_fixed: true,
+        };
+        run(prepared, ctx).unwrap();
+        driver_thread.join().unwrap();
+
+        let idle_ticks = idle_ticks_sample.load(Ordering::Acquire);
+        assert!(
+            idle_ticks <= 3,
+            "idle UI drain must settle instead of spinning at 50-62.5 Hz (observed {idle_ticks} ticks in 800 ms)"
+        );
+        assert!(
+            observed_volume_55.load(Ordering::Acquire),
+            "command sent during idle must wake the UI loop"
+        );
+        let latency = wake_latency_ms.load(Ordering::Acquire);
+        assert!(
+            latency < 200,
+            "demand-driven command wake must be prompt (< 200 ms), got {latency} ms"
+        );
     }
 }

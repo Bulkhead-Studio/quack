@@ -39,6 +39,7 @@ pub fn screen_off() -> bool {
 /// Screen to sleep now (from any thread: Vol+ and Vol− together, keycombo.rs).
 pub fn request_sleep() {
     SLEEP_REQUESTED.store(true, Ordering::Relaxed);
+    super::renderer::wake_ui_loop();
 }
 
 /// A sleep was requested since the last call (the UI loop, after the wake events).

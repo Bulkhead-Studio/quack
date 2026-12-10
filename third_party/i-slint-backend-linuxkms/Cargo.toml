@@ -194,6 +194,7 @@ version = "0.31.0"
 features = [
     "fs",
     "ioctl",
+    "time",
 ]
 
 [target.'cfg(target_os = "linux")'.dependencies.raw-window-handle]

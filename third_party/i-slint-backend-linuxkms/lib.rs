@@ -11,6 +11,68 @@ mod fullscreenwindowadapter;
 #[cfg(all(target_os = "linux", feature = "quack-qa-frame-cpu"))]
 pub mod quack_qa_frame_cpu;
 
+/// PATCH (quack): lightweight always-on atomic counters for presented KMS GPU frames and
+/// render-thread CPU time (`CLOCK_THREAD_CPUTIME_ID`), active in both `qa` and release builds.
+/// Avoids attaching Slint's `set_rendering_notifier` (which breaks 270° KMS rotation in FemtoVG).
+pub mod frame_stats {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    static PRESENTED_FRAMES: AtomicU64 = AtomicU64::new(0);
+    static PRESENTED_CPU_NS: AtomicU64 = AtomicU64::new(0);
+
+    #[cfg(target_os = "linux")]
+    fn thread_cpu_ns() -> Option<u64> {
+        let ts = nix::time::clock_gettime(nix::time::ClockId::CLOCK_THREAD_CPUTIME_ID).ok()?;
+        Some((ts.tv_sec() as u64).saturating_mul(1_000_000_000).saturating_add(ts.tv_nsec() as u64))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn thread_cpu_ns() -> Option<u64> {
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn begin_frame() -> Option<u64> {
+        thread_cpu_ns()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn record_presented(start_cpu_ns: Option<u64>) {
+        let cpu_ns = start_cpu_ns
+            .zip(thread_cpu_ns())
+            .map_or(0, |(start, end)| end.saturating_sub(start));
+        record_presented_cpu_ns(cpu_ns);
+    }
+
+    /// Record one presented frame with its measured render-thread CPU duration in nanoseconds.
+    pub fn record_presented_cpu_ns(cpu_ns: u64) {
+        PRESENTED_FRAMES.fetch_add(1, Ordering::Relaxed);
+        PRESENTED_CPU_NS.fetch_add(cpu_ns, Ordering::Relaxed);
+    }
+
+    /// Atomically take and reset `(presented_frames, render_thread_cpu_duration)` since the last call.
+    pub fn take_presented_stats() -> (u64, Duration) {
+        let frames = PRESENTED_FRAMES.swap(0, Ordering::AcqRel);
+        let cpu_ns = PRESENTED_CPU_NS.swap(0, Ordering::AcqRel);
+        (frames, Duration::from_nanos(cpu_ns))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn take_presented_stats_accumulates_and_resets_atomically() {
+            let _ = take_presented_stats();
+            record_presented_cpu_ns(1_250_000);
+            record_presented_cpu_ns(2_750_000);
+            assert_eq!(take_presented_stats(), (2, Duration::from_nanos(4_000_000)));
+            assert_eq!(take_presented_stats(), (0, Duration::ZERO));
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 use std::os::fd::OwnedFd;
 

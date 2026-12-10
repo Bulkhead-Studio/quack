@@ -86,8 +86,11 @@ static PROX_RAW: AtomicU32 = AtomicU32::new(u32::MAX);
 static PROX_SEQ: AtomicU32 = AtomicU32::new(0);
 
 pub fn set_proximity_raw(counts: u16) {
-    PROX_RAW.store(u32::from(counts), Ordering::Relaxed);
+    let prev = PROX_RAW.swap(u32::from(counts), Ordering::Relaxed);
     PROX_SEQ.fetch_add(1, Ordering::Release);
+    if prev != u32::MAX && counts.abs_diff(prev as u16) >= 20 {
+        super::renderer::wake_ui_loop();
+    }
 }
 
 /// The newest 16-bit proximity counts and sequence number.

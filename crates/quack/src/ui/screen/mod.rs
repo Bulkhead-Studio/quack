@@ -1032,18 +1032,26 @@ impl<S: Screen> Ui<S> {
         self.poll_link();
         self.poll_ha();
         self.poll_house();
-        let media_key = (
-            self.screen.get_music_active(),
-            self.screen.get_music_paused(),
-            self.screen.get_music_title(),
-            self.screen.get_music_artist(),
-            self.screen.get_music_source(),
-            self.screen.get_youtube_receiver_active(),
-            self.screen.get_youtube_dial_name(),
-        );
-        if *self.home_media_key.borrow() != media_key {
-            *self.home_media_key.borrow_mut() = media_key;
-            self.refresh_home();
+        let music_active = self.screen.get_music_active();
+        let yt_receiver = self.screen.get_youtube_receiver_active();
+        if music_active
+            || yt_receiver
+            || self.home_media_key.borrow().0
+            || self.home_media_key.borrow().5
+        {
+            let media_key = (
+                music_active,
+                self.screen.get_music_paused(),
+                self.screen.get_music_title(),
+                self.screen.get_music_artist(),
+                self.screen.get_music_source(),
+                yt_receiver,
+                self.screen.get_youtube_dial_name(),
+            );
+            if *self.home_media_key.borrow() != media_key {
+                *self.home_media_key.borrow_mut() = media_key;
+                self.refresh_home();
+            }
         }
         let mut added = false;
         {
@@ -1327,13 +1335,44 @@ impl<S: Screen> Ui<S> {
         m.present_time += t.elapsed();
     }
 
+    /// True while an AirPlay mirroring video socket is active and needs frame polling.
+    pub fn has_active_mirror(&self) -> bool {
+        self.mirror.borrow().is_some()
+    }
+
+    /// True while startup animation loading or background clip decoding is still in progress.
+    pub fn is_loading(&self) -> bool {
+        let m = self.motion.borrow();
+        m.loading_until.is_some() || m.incoming.is_some()
+    }
+
+    /// True while an HA QR link, HA setup step, or house confirmation/undo popup is active.
+    pub fn has_pending_background_ui(&self) -> bool {
+        self.link.borrow().is_some()
+            || self.link_done.get().is_some()
+            || self.ha_page.borrow().busy
+            || {
+                let h = self.house.borrow();
+                h.popup() || h.ask.is_some()
+            }
+    }
+
     /// Frames presented and their CPU time since the last call (for the stats line).
     pub fn take_frame_stats(&self) -> (u64, Duration) {
         let mut m = self.motion.borrow_mut();
-        let r = (m.presented, m.present_time);
+        let sw_frames = m.presented;
+        let sw_cpu = m.present_time;
         m.presented = 0;
         m.present_time = Duration::ZERO;
-        r
+        #[cfg(feature = "gpu")]
+        {
+            let (gpu_frames, gpu_cpu) =
+                i_slint_backend_linuxkms::frame_stats::take_presented_stats();
+            if gpu_frames > 0 {
+                return (gpu_frames, gpu_cpu);
+            }
+        }
+        (sw_frames, sw_cpu)
     }
 
     /// At exit: full brightness, so whatever uses the screen next is visible.
@@ -2030,5 +2069,95 @@ mod wake_backlight_tests {
 
         drop(ui);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn take_frame_stats_tracks_gpu_presented_frames_and_resets_delta() {
+        let prepared = super::super::renderer::prepare_fb(
+            super::super::renderer::Kind::Headless,
+            Path::new(""),
+            0,
+        )
+        .unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let opts = UiOptions {
+            locales: locale::repo_locales(),
+            language: "en".into(),
+            sample_weather: false,
+            demo: None,
+            screen: ScreenOptions {
+                animations: false,
+                ..Default::default()
+            },
+            state_dir: None,
+            ha_linked: false,
+            ha_host: None,
+            setup_at_start: false,
+            first_start: crate::settings::FirstStart {
+                language: false,
+                home_assistant: false,
+            },
+            link: None,
+            quack_managed_character: true,
+        };
+        let ui = Ui::new(prepared.screen, None, opts, tx).unwrap();
+        // Drain any residual counters from earlier tests.
+        let _ = ui.take_frame_stats();
+
+        i_slint_backend_linuxkms::frame_stats::record_presented_cpu_ns(3_500_000);
+        i_slint_backend_linuxkms::frame_stats::record_presented_cpu_ns(2_500_000);
+        let (frames, cpu) = ui.take_frame_stats();
+        assert_eq!(frames, 2, "GPU presented frames must be reported by take_frame_stats");
+        assert_eq!(
+            cpu,
+            Duration::from_nanos(6_000_000),
+            "GPU render thread CPU duration must be reported by take_frame_stats"
+        );
+        assert_eq!(
+            ui.take_frame_stats(),
+            (0, Duration::ZERO),
+            "second take_frame_stats call must reset delta to zero"
+        );
+    }
+
+    #[test]
+    fn take_frame_stats_preserves_legacy_software_frame_counts() {
+        let prepared = super::super::renderer::prepare_fb(
+            super::super::renderer::Kind::Headless,
+            Path::new(""),
+            0,
+        )
+        .unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let opts = UiOptions {
+            locales: locale::repo_locales(),
+            language: "en".into(),
+            sample_weather: false,
+            demo: None,
+            screen: ScreenOptions {
+                animations: false,
+                ..Default::default()
+            },
+            state_dir: None,
+            ha_linked: false,
+            ha_host: None,
+            setup_at_start: false,
+            first_start: crate::settings::FirstStart {
+                language: false,
+                home_assistant: false,
+            },
+            link: None,
+            quack_managed_character: true,
+        };
+        let ui = Ui::new(prepared.screen, None, opts, tx).unwrap();
+        let _ = ui.take_frame_stats();
+        {
+            let mut m = ui.motion.borrow_mut();
+            m.presented = 3;
+            m.present_time = Duration::from_millis(12);
+        }
+        assert_eq!(ui.take_frame_stats(), (3, Duration::from_millis(12)));
+        assert_eq!(ui.take_frame_stats(), (0, Duration::ZERO));
     }
 }

@@ -132,6 +132,7 @@ impl FullscreenWindowAdapter {
         mouse_position: Pin<&Property<Option<LogicalPosition>>>,
     ) -> Result<(), PlatformError> {
         if self.redraw_requested.replace(false) {
+            let frame_cpu_start = crate::frame_stats::begin_frame();
             #[cfg(feature = "quack-qa-frame-cpu")]
             crate::quack_qa_frame_cpu::start_frame();
             let result = self.renderer.render_and_present(self.rotation.get(), &|item_renderer| {
@@ -177,6 +178,9 @@ impl FullscreenWindowAdapter {
             let outcome = result?;
             if !matches!(outcome, DrawOutcome::Success) {
                 self.redraw_requested.set(true);
+            }
+            if matches!(outcome, DrawOutcome::Success) {
+                crate::frame_stats::record_presented(frame_cpu_start);
             }
             #[cfg(feature = "quack-qa-frame-cpu")]
             if matches!(outcome, DrawOutcome::Success) {

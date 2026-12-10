@@ -160,6 +160,7 @@ pub fn spawn_keys(devices: &[PathBuf], tx: &Sender<WakeSource>, volume: Option<S
                     if tx.send(WakeSource::Key(code)).is_err() {
                         return false;
                     }
+                    super::renderer::wake_ui_loop();
                     volume.as_ref().is_none_or(|v| {
                         v.send(CoreEvent::Volume(VolumeRequest::Step {
                             dir,
@@ -204,8 +205,11 @@ pub fn spawn_keys(devices: &[PathBuf], tx: &Sender<WakeSource>, volume: Option<S
                             // may put the screen to sleep (keycombo::pair_action).
                             let out = keycombo::feed_shared(code == KEY_VOLUMEUP, value);
                             let pair = out.contains(&Output::Home);
-                            if value == 1 && !pair && tx.send(WakeSource::Key(code)).is_err() {
-                                return;
+                            if value == 1 && !pair {
+                                if tx.send(WakeSource::Key(code)).is_err() {
+                                    return;
+                                }
+                                super::renderer::wake_ui_loop();
                             }
                             if !act(out) {
                                 return;
@@ -371,6 +375,7 @@ pub fn spawn_motion_with_presence(
                         if tx.send(WakeSource::Motion).is_err() {
                             return;
                         }
+                        super::renderer::wake_ui_loop();
                     }
                     if let Some((clf, otx, _, _, _)) = &mut orient {
                         if let Some(new_rot) = clf.feed(g, sample_now) {
@@ -390,6 +395,7 @@ pub fn spawn_motion_with_presence(
                             if otx.send(new_rot).is_err() {
                                 return;
                             }
+                            super::renderer::wake_ui_loop();
                         }
                         has_pending_orient = clf.has_pending_candidate();
                     }

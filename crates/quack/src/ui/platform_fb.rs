@@ -9,11 +9,14 @@
 //! fbdev ioctls, BGRX pixel, console guard and event loop, plus the rotation of the landscape
 //! screen onto the portrait panel.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use memmap2::{MmapMut, MmapOptions};
@@ -330,6 +333,66 @@ pub fn reset_console() -> Result<(), String> {
 
 // ---- platform -------------------------------------------------------------------------------
 
+/// Thread-safe event queue + condvar waking [`run`] immediately on `invoke_from_event_loop`
+/// and `quit_event_loop` without spinning at 60 Hz when idle.
+#[derive(Default)]
+pub(crate) struct FbEventQueue {
+    callbacks: Mutex<VecDeque<Box<dyn FnOnce() + Send>>>,
+    cvar: Condvar,
+    quit: AtomicBool,
+}
+
+impl FbEventQueue {
+    pub(crate) fn push(&self, event: Box<dyn FnOnce() + Send>) {
+        let mut q = self.callbacks.lock().unwrap_or_else(|e| e.into_inner());
+        q.push_back(event);
+        self.cvar.notify_one();
+    }
+
+    pub(crate) fn request_quit(&self) {
+        self.quit.store(true, Ordering::Release);
+        let _guard = self.callbacks.lock().unwrap_or_else(|e| e.into_inner());
+        self.cvar.notify_one();
+    }
+
+    fn reset_quit(&self) {
+        self.quit.store(false, Ordering::Release);
+    }
+
+    fn quit_requested(&self) -> bool {
+        self.quit.load(Ordering::Acquire)
+    }
+
+    fn drain(&self) {
+        let pending: VecDeque<_> = {
+            let mut q = self.callbacks.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *q)
+        };
+        for cb in pending {
+            cb();
+        }
+    }
+
+    fn wait_timeout(&self, timeout: Duration) {
+        if timeout.is_zero() || self.quit_requested() {
+            return;
+        }
+        let guard = self.callbacks.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.is_empty() || self.quit_requested() {
+            return;
+        }
+        let _ = self.cvar.wait_timeout(guard, timeout);
+    }
+}
+
+thread_local! {
+    static FB_EVENT_QUEUE: RefCell<Option<Arc<FbEventQueue>>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn current_event_queue() -> Option<Arc<FbEventQueue>> {
+    FB_EVENT_QUEUE.with(|cell| cell.borrow().clone())
+}
+
 struct FbPlatform {
     window: Rc<MinimalSoftwareWindow>,
     start: Instant,
@@ -347,11 +410,15 @@ impl Platform for FbPlatform {
 /// Installs the platform; must run before the first component is created.
 pub fn install() -> Result<Rc<MinimalSoftwareWindow>, String> {
     let window = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
+    let queue = Arc::new(FbEventQueue::default());
     slint::platform::set_platform(Box::new(FbPlatform {
         window: window.clone(),
         start: Instant::now(),
     }))
     .map_err(|e| format!("cannot install the fbdev platform: {e}"))?;
+    FB_EVENT_QUEUE.with(|cell| {
+        *cell.borrow_mut() = Some(queue);
+    });
     Ok(window)
 }
 
@@ -461,6 +528,11 @@ pub fn run(
     fps: u32,
 ) {
     let tick = Duration::from_secs_f64(1.0 / fps.max(1) as f64);
+    let idle_cap = Duration::from_millis(250);
+    let queue = current_event_queue();
+    if let Some(q) = &queue {
+        q.reset_quit();
+    }
     let mut applied_rotation = u32::MAX;
     if out.fb.is_none() {
         let (lw, lh) = orientation.logical_size();
@@ -489,24 +561,31 @@ pub fn run(
         }
         let rotation = out.rendering_rotation();
         slint::platform::update_timers_and_animations();
+        if let Some(q) = &queue {
+            q.drain();
+        }
         window.draw_if_needed(|renderer| {
             renderer.set_rendering_rotation(rotation);
             let stride = out.width as usize;
             let region = renderer.render(&mut out.back, stride);
             out.present(&region);
         });
-        if quit.get() {
+        if quit.get() || queue.as_ref().is_some_and(|q| q.quit_requested()) {
             break;
         }
         let wait = if window.has_active_animations() {
             tick
         } else {
             slint::platform::duration_until_next_timer_update()
-                .unwrap_or(tick)
-                .min(tick)
+                .unwrap_or(idle_cap)
+                .min(idle_cap)
         };
         if !wait.is_zero() {
-            std::thread::sleep(wait);
+            if let Some(q) = &queue {
+                q.wait_timeout(wait);
+            } else {
+                std::thread::sleep(wait);
+            }
         }
     }
 }

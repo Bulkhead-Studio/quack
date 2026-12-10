@@ -863,6 +863,21 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn is_transitions_settled(&self) -> bool {
         self.is_voice_bar_settled()
     }
+    fn is_startup_welcome_active(&self) -> bool {
+        false
+    }
+    fn is_youtube_actively_playing(&self) -> bool {
+        false
+    }
+    fn is_wake_enroll_open(&self) -> bool {
+        false
+    }
+    fn is_canvas_active(&self) -> bool {
+        false
+    }
+    fn is_sounds_overlay_active(&self) -> bool {
+        false
+    }
     fn set_sounds_fullbleed(
         &self,
         title: &str,
@@ -1145,7 +1160,7 @@ macro_rules! set_keyed_rows {
                     model.set_row_data(index, row);
                 }
             }
-        } else {
+        } else if !(rows.is_empty() && current.row_count() == 0) {
             $m::CompanionWindow::$set($screen, model!(rows));
         }
     }};
@@ -1939,6 +1954,22 @@ macro_rules! impl_screen {
             fn is_transitions_settled(&self) -> bool {
                 $m::CompanionWindow::get_qa_transitions_settled(self)
             }
+            fn is_startup_welcome_active(&self) -> bool {
+                $m::CompanionWindow::get_startup_t(self) >= 0.0
+            }
+            fn is_youtube_actively_playing(&self) -> bool {
+                $m::CompanionWindow::get_youtube_playing(self)
+                    && !$m::CompanionWindow::get_youtube_paused(self)
+            }
+            fn is_wake_enroll_open(&self) -> bool {
+                $m::CompanionWindow::get_wake_enroll_open(self)
+            }
+            fn is_canvas_active(&self) -> bool {
+                $m::CompanionWindow::get_quack_canvas_active(self)
+            }
+            fn is_sounds_overlay_active(&self) -> bool {
+                $m::CompanionWindow::get_sounds_fullbleed(self)
+            }
             fn set_timer_rows(&self, rows: &[TimerLineView]) {
                 set_timer_model!($m, self, rows, get_timer_rows, set_timer_rows);
                 let quack_rows = self.get_quack_timer_rows_vec();
@@ -1991,7 +2022,7 @@ macro_rules! impl_screen {
                         on: r.on,
                     })
                     .collect();
-                $m::CompanionWindow::set_alarm_rows(self, model!(v))
+                set_keyed_rows!($m, self, AlarmRow, v, get_alarm_rows, set_alarm_rows);
             }
             fn set_undo(&self, text: &str) {
                 $m::CompanionWindow::set_undo_text(self, text.into())
@@ -2736,7 +2767,7 @@ macro_rules! impl_screen {
                         error: j.error.as_str().into(),
                     })
                     .collect();
-                $m::CompanionWindow::set_jobs(self, model!(rows));
+                set_keyed_rows!($m, self, JobCardRow, rows, get_jobs, set_jobs);
                 $m::CompanionWindow::set_jobs_badge_count(self, badge_count);
                 $m::CompanionWindow::set_jobs_any_running(self, any_running);
                 $m::CompanionWindow::set_jobs_any_ready(self, any_ready);
@@ -3416,7 +3447,14 @@ macro_rules! impl_screen {
                         read_only: item.read_only,
                     })
                     .collect();
-                $m::CompanionWindow::set_wake_words_list(self, model!(rows));
+                set_keyed_rows!(
+                    $m,
+                    self,
+                    WakeWordRow,
+                    rows,
+                    get_wake_words_list,
+                    set_wake_words_list
+                );
                 $m::CompanionWindow::set_wake_words_active_count(self, v.active_count);
                 $m::CompanionWindow::set_wake_words_max_active(self, v.max_active);
                 $m::CompanionWindow::set_wake_words_sensitivity(self, v.sensitivity.as_str().into());
@@ -3454,7 +3492,15 @@ macro_rules! impl_screen {
                         phrase: bidi::wrap_rtl_isolate(&p.phrase).into(),
                     })
                     .collect();
-                $m::CompanionWindow::set_wake_enroll_presets(self, model!(presets));
+                let current_presets = $m::CompanionWindow::get_wake_enroll_presets(self);
+                let presets_unchanged = current_presets.row_count() == presets.len()
+                    && current_presets
+                        .iter()
+                        .zip(&presets)
+                        .all(|(old, new)| old == *new);
+                if !presets_unchanged {
+                    $m::CompanionWindow::set_wake_enroll_presets(self, model!(presets));
+                }
                 let safe_wave: Vec<f32> = v
                     .wave
                     .iter()
@@ -4450,5 +4496,121 @@ mod tests {
             assert_eq!(snap["youtube_chapter_count"], serde_json::json!(2));
             assert_eq!(snap["youtube_sponsor_band_count"], serde_json::json!(1));
         }
+    }
+
+    #[test]
+    fn idle_projection_setters_do_not_dirty_window_redraw() {
+        use super::{QuackSettingsView, WakeEnrollView, WakeWordItemView, WakeWordsPageView};
+
+        let prepared = renderer::prepare_fb(
+            renderer::Kind::Headless,
+            std::path::Path::new(""),
+            0,
+        )
+        .unwrap();
+        let fb_window = prepared.fb_window().expect("headless fb window");
+        let screen = &prepared.screen;
+        Screen::set_state(screen, "home");
+        Screen::set_page(screen, "home");
+        Screen::set_still(screen, false);
+
+        let wake_page = WakeWordsPageView {
+            items: vec![WakeWordItemView {
+                id: "hey_quack".into(),
+                phrase: "Hey Quack".into(),
+                subtitle: "Built-in".into(),
+                active: true,
+                user_recorded: false,
+                can_add_voice: false,
+                read_only: true,
+            }],
+            active_count: 1,
+            max_active: 4,
+            sensitivity: "normal".into(),
+            toast: String::new(),
+        };
+        let settings = QuackSettingsView {
+            clock_face: "minimal".into(),
+            apps_layout: "grid".into(),
+            speech_pace: "Normal".into(),
+            volume: 45,
+            brightness: 60,
+            focus_mode: quack_agent::state::FocusMode::Off,
+            focus_subtitle: String::new(),
+            wake_word_label: "Hey Quack".into(),
+            wake_word_subtitle: "1 of 4 active".into(),
+            wake_word_switchable: true,
+            orientation_mode: quack_agent::state::OrientationMode::Auto,
+            orientation_sensor_available: true,
+            ha_status: "Connected".into(),
+            calendar_status: "Linked".into(),
+            airplay_status: "HLS ready".into(),
+            api_usage_summary: "$0.00".into(),
+            api_usage_has_budget: false,
+            api_usage_budget_progress: 0.0,
+            api_usage_over_budget: false,
+            revision: 1,
+            can_undo: false,
+        };
+        let privacy = crate::camera_ui::CameraUiState {
+            hardware_present: true,
+            shutter_closed: false,
+            allow_camera: false,
+            streaming_active: false,
+            status_label: "Off".into(),
+            toast_message: None,
+        };
+        let project_idle = || {
+            Screen::set_wake_words_page(screen, &wake_page);
+            Screen::set_wake_enroll(screen, &WakeEnrollView::default());
+            Screen::set_quack_settings(screen, &settings);
+            Screen::set_jobs(screen, &[]);
+            Screen::set_cards(screen, &[]);
+            Screen::set_quack_timer_rows(screen, &[]);
+            Screen::set_youtube_playback(
+                screen,
+                false,
+                slint::Image::default(),
+                "",
+                "",
+                "0:00",
+                "",
+                0.0,
+                false,
+            );
+            Screen::clear_sounds_fullbleed(screen);
+            Screen::set_calendar_glance_typed(screen, false, "calendar", "", "");
+            Screen::set_camera_privacy(screen, &privacy);
+            Screen::set_music_lyrics_available(screen, false);
+            Screen::set_music_lyrics_plain(screen, false, "");
+            Screen::set_music_lyrics(screen, "", "", "", "");
+        };
+
+        // First projection establishes idle state and consumes initial redraw.
+        project_idle();
+        slint::platform::update_timers_and_animations();
+        let _ = fb_window.draw_if_needed(|_| {});
+        let _ = fb_window.draw_if_needed(|_| {});
+        let jobs_model = screen.get_jobs();
+        let wake_model = screen.get_wake_words_list();
+
+        // Second identical idle projection must NOT replace models or request a redraw.
+        project_idle();
+        assert!(
+            jobs_model == screen.get_jobs(),
+            "set_jobs must keep existing ModelRc mounted when rows are unchanged"
+        );
+        assert!(
+            wake_model == screen.get_wake_words_list(),
+            "set_wake_words_page must keep existing ModelRc mounted when items are unchanged"
+        );
+        assert!(
+            !fb_window.draw_if_needed(|_| {}),
+            "identical idle projection must not dirty window or trigger GPU redraw"
+        );
+        assert!(
+            !screen.window().has_active_animations(),
+            "idle home screen must not keep Slint animations running continuously"
+        );
     }
 }
