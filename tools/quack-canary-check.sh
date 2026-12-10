@@ -387,6 +387,13 @@ def num(*keys):
     v = opt_num(*keys)
     return v if v is not None else 0.0
 violations = []
+def required_count(*keys):
+    v = opt_num(*keys)
+    if v is None or not math.isfinite(v) or v < 0 or not v.is_integer():
+        violations.append(f"{keys[0]} missing or invalid count")
+        return 0.0
+    return v
+
 st = data.get("status")
 ok_flag = data.get("ok")
 if ok_flag is False or str(st or "").lower() == "fail":
@@ -401,10 +408,10 @@ pd = num("pcm24k_zero_dropout_count", "pcm24k_zero_dropout")
 wd = num("wake_eval_duty_p95_pct")
 wtc = opt_num("wake_total_cpu_p95_pct", "eval_total_cpu_pct")
 wr = num("wedged_resume_without_transcript_count", "wedged_resume_without_transcript")
-ae = num("audible_empty_said_reply_count", "audible_empty_said_reply")
-pp = num("pre_post_duplicate_audio_turns", "pre_post_duplicate_audio")
-dt = num("duplicate_same_turn_tool_count", "duplicate_same_turn_tool")
-sb = num("sub2s_local_vad_barge_in_count", "sub2s_local_vad_barge_in")
+ae = required_count("audible_empty_said_reply_count", "audible_empty_said_reply")
+pp = required_count("pre_post_duplicate_audio_turns", "pre_post_duplicate_audio")
+dt = required_count("duplicate_same_turn_tool_count", "duplicate_same_turn_tool")
+sb = required_count("sub2s_local_vad_barge_in_count", "sub2s_local_vad_barge_in")
 qp = num("query_pre_post_speech_turns", "query_pre_post_speech")
 if se > 0:
     violations.append(f"self_echo={se}")

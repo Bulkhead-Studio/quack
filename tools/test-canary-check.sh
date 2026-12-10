@@ -287,6 +287,29 @@ assert_contains "$out" "aec_erle_p50_db=14.6dB" "baseline should surface aec_erl
 assert_contains "$out" "aec_erle_sample_count=4" "baseline should surface aec_erle_sample_count"
 echo "PASS: clean baseline canary (all 5 checks + active-playback ERLE)"
 
+for channel in audible_empty_said_reply_count pre_post_duplicate_audio_turns duplicate_same_turn_tool_count sub2s_local_vad_barge_in_count; do
+  for mutation in missing negative fractional boolean; do
+    reset_clean_state
+    python3 - "$STATE_DIR/health.json" "$channel" "$mutation" <<'PY'
+import json, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+data = json.loads(path.read_text())
+key, mutation = sys.argv[2:]
+if mutation == "missing":
+    del data[key]
+else:
+    data[key] = {"negative": -1, "fractional": 0.5, "boolean": False}[mutation]
+path.write_text(json.dumps(data))
+PY
+    rc=0
+    out="$(run_canary --soak 2>&1)" || rc=$?
+    [ "$rc" -ne 0 ] || fail "strict soak accepted $mutation $channel"
+    assert_contains "$out" "$channel" "strict soak should name invalid channel"
+  done
+done
+echo "PASS: all four health channels require nonnegative integral counts"
+
 # ---- 1b. Fresh-boot 0-turn soak pass + mediamtx absent + packs.db-wal absent ----
 reset_clean_state
 echo "0" > "$STATE_DIR/mediamtx_installed"

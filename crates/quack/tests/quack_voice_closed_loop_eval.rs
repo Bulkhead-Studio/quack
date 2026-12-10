@@ -1254,6 +1254,13 @@ impl SessionMonitor {
         self.uplink_pcm.lock().unwrap().len()
     }
 
+    fn first_response_audio_at(&self, barge_in: bool) -> Option<Instant> {
+        if barge_in && self.uplink_sample_count() == 0 {
+            return None;
+        }
+        *self.first_audio_at.lock().unwrap()
+    }
+
     fn set_sound_active(&self, active: bool) {
         self.sound_active.store(active, Ordering::Release);
     }
@@ -1272,15 +1279,29 @@ impl SessionMonitor {
         }
     }
 
+    fn record_input_transcript_language(&self, finished: bool) {
+        let languages = ["en".into(), "he".into(), "ru".into()];
+        let language = quack_agent::asr_filter::transcript_reply_language(
+            &self.input_transcript.lock().unwrap(),
+            &languages,
+        );
+        self.record_timeline(
+            "input_transcript_language",
+            json!({"language": language, "finished": finished}),
+        );
+    }
+
     fn note_event(&self, evt: &VoiceEvent) {
         match evt {
             VoiceEvent::InputTranscript(delta) => {
                 self.input_transcript.lock().unwrap().push_str(delta);
+                self.record_input_transcript_language(false);
             }
             VoiceEvent::InputTranscriptComplete(opt_text) => {
                 if let Some(text) = opt_text {
                     *self.input_transcript.lock().unwrap() = text.clone();
                 }
+                self.record_input_transcript_language(true);
                 self.server_endpoint.lock().unwrap().input_finished_at = Some(Instant::now());
                 self.note_input_eos();
             }
@@ -1605,6 +1626,15 @@ fn observing_live_voice_finishes_absorbed_subturn_without_audio() {
 }
 
 /// Transparent observer around a real `TungsteniteGeminiLiveSession` for Part B live eval.
+fn recorded_reply_language(response: &Value) -> Option<&'static str> {
+    match response.get("reply_lang").and_then(Value::as_str) {
+        Some("en") => Some("en"),
+        Some("he") => Some("he"),
+        Some("ru") => Some("ru"),
+        _ => None,
+    }
+}
+
 struct ObservingLiveVoice {
     inner: Arc<dyn VoiceSession>,
     monitor: Arc<SessionMonitor>,
@@ -1701,6 +1731,7 @@ impl VoiceSession for ObservingLiveVoice {
     ) -> Result<(), String> {
         let status = response.get("status").cloned();
         let ok = response.get("error").is_none();
+        let reply_lang = recorded_reply_language(&response);
         self.inner.send_tool_response(call_id, name, response).await?;
         self.monitor.reply.lock().unwrap().pending_tools.remove(call_id);
         self.monitor.record_timeline(
@@ -1710,6 +1741,7 @@ impl VoiceSession for ObservingLiveVoice {
                 "name": name,
                 "ok": ok,
                 "status": status,
+                "reply_lang": reply_lang,
             }),
         );
         Ok(())
@@ -1719,7 +1751,7 @@ impl VoiceSession for ObservingLiveVoice {
         &self,
         responses: Vec<(String, String, Value)>,
     ) -> Result<(), String> {
-        let meta: Vec<(String, String, bool, Option<Value>)> = responses
+        let meta: Vec<_> = responses
             .iter()
             .map(|(call_id, name, response)| {
                 (
@@ -1727,17 +1759,18 @@ impl VoiceSession for ObservingLiveVoice {
                     name.clone(),
                     response.get("error").is_none(),
                     response.get("status").cloned(),
+                    recorded_reply_language(response),
                 )
             })
             .collect();
         self.inner.send_tool_response_batch(responses).await?;
         {
             let mut reply = self.monitor.reply.lock().unwrap();
-            for (call_id, _, _, _) in &meta {
+            for (call_id, _, _, _, _) in &meta {
                 reply.pending_tools.remove(call_id);
             }
         }
-        for (call_id, name, ok, status) in meta {
+        for (call_id, name, ok, status, reply_lang) in meta {
             self.monitor.record_timeline(
                 "tool_result",
                 json!({
@@ -1745,6 +1778,7 @@ impl VoiceSession for ObservingLiveVoice {
                     "name": name,
                     "ok": ok,
                     "status": status,
+                    "reply_lang": reply_lang,
                 }),
             );
         }
@@ -7694,6 +7728,38 @@ struct V2TurnReport {
     passed: bool,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct V2VoiceHealth {
+    audible_empty_said_reply_count: u64,
+    pre_post_duplicate_audio_turns: u64,
+    duplicate_same_turn_tool_count: u64,
+    sub2s_local_vad_barge_in_count: u64,
+    query_pre_post_speech_turns: u64,
+}
+
+impl V2VoiceHealth {
+    fn from_traces(
+        mut traces: Vec<quack_agent::TurnTrace>,
+        scripted_interrupts: &HashSet<(u64, i64)>,
+    ) -> Self {
+        for trace in &mut traces {
+            // The release gate checks for unintended local interruptions. Keep all other
+            // health measures from the same trace when the fixture proved its intended cutoff.
+            if scripted_interrupts.contains(&(trace.turn_id, trace.started_at.timestamp_micros())) {
+                trace.barge_in_source = quack_agent::trace::BargeInSource::None;
+            }
+        }
+        let health = quack_agent::health::evaluate_health_window(&traces, &[], None, 1.0);
+        Self {
+            audible_empty_said_reply_count: health.audible_empty_said_reply_count,
+            pre_post_duplicate_audio_turns: health.pre_post_duplicate_audio_turns,
+            duplicate_same_turn_tool_count: health.duplicate_same_turn_tool_count,
+            sub2s_local_vad_barge_in_count: health.sub2s_local_vad_barge_in_count,
+            query_pre_post_speech_turns: health.query_pre_post_speech_turns,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct V2SessionReport {
     fault_invocations: usize,
@@ -7708,6 +7774,8 @@ struct V2SessionReport {
     wake_detected: bool,
     false_wake_count: usize,
     hw_nonzero_samples: u64,
+    #[serde(default)]
+    health: V2VoiceHealth,
     passed: bool,
 }
 
@@ -7719,6 +7787,8 @@ struct V2SummaryReport {
     voice: String,
     aec3_available: bool,
     hw_nonzero_samples: u64,
+    #[serde(default)]
+    health: V2VoiceHealth,
     wedged_resume_count: usize,
     dead_silence_count: usize,
     thinking_stall_count: usize,
@@ -7930,6 +8000,76 @@ fn v2_disfluent_correction_requires_one_final_tool_call() {
         Some(false)
     );
     assert_eq!(turn.expectations(&[corrected], "").0, Some(true));
+}
+
+#[test]
+fn v2_release_barge_in_scores_only_audio_after_delivered_input() {
+    let monitor = SessionMonitor::default();
+    monitor.set_record_uplink_pcm(true);
+    monitor.note_event(&VoiceEvent::AudioPcm24k(vec![0; 960]));
+    assert!(monitor.first_response_audio_at(false).is_some());
+    assert_eq!(monitor.first_response_audio_at(true), None);
+
+    monitor.set_user_speaking(true);
+    monitor.note_event(&VoiceEvent::Interrupted);
+    monitor.note_pcm_sent(&[1, 0]);
+    assert_eq!(monitor.first_response_audio_at(true), None);
+    monitor.note_event(&VoiceEvent::AudioPcm24k(vec![0; 960]));
+    assert!(monitor.first_response_audio_at(true).is_some());
+}
+
+#[test]
+fn v2_release_health_exempts_only_the_scripted_interruption() {
+    use quack_agent::trace::{ActiveTurnTimer, BargeInSource};
+
+    let mut timer = ActiveTurnTimer::start(1, 1);
+    timer.trace.barge_in_source = BargeInSource::LocalVad;
+    timer.trace.first_audio_ms = Some(400);
+    timer.trace.barge_in_ms = Some(900);
+    let scripted = timer.finish("interrupted");
+    let key = (scripted.turn_id, scripted.started_at.timestamp_micros());
+    let mut unexpected = scripted.clone();
+    unexpected.started_at = std::time::SystemTime::UNIX_EPOCH.into();
+
+    let all = vec![scripted, unexpected];
+    assert_eq!(V2VoiceHealth::from_traces(all.clone(), &HashSet::new()).sub2s_local_vad_barge_in_count, 2);
+    let health = V2VoiceHealth::from_traces(all, &HashSet::from([key]));
+    assert_eq!(health.sub2s_local_vad_barge_in_count, 1);
+}
+
+#[tokio::test]
+async fn v2_release_records_language_order_without_caption_content() {
+    let monitor = Arc::new(SessionMonitor::default());
+    let recorder = Arc::new(Mutex::new(ContinuousSessionRecorder::new()));
+    monitor.attach_recorder(Arc::clone(&recorder));
+    let voice = ObservingLiveVoice {
+        inner: Arc::new(ScriptedClosedLoopVoice::new(Arc::default())),
+        monitor: Arc::clone(&monitor),
+    };
+    voice
+        .send_tool_response("one", "timer", json!({"reply_lang": "ru"}))
+        .await
+        .unwrap();
+    monitor.note_event(&VoiceEvent::InputTranscript("תשים בבקשה timer".into()));
+    monitor.note_event(&VoiceEvent::InputTranscriptComplete(None));
+    voice
+        .send_tool_response_batch(vec![(
+            "two".into(),
+            "timer".into(),
+            json!({"reply_lang": "unexpected_value"}),
+        )])
+        .await
+        .unwrap();
+
+    let recording = recorder.lock().unwrap();
+    let events = &recording.events;
+    assert_eq!(events.len(), 5);
+    assert_eq!(events[0].detail["reply_lang"], "ru");
+    assert_eq!(events[1].kind, "input_transcript_language");
+    assert_eq!(events[1].detail, json!({"language": "he", "finished": false}));
+    assert_eq!(events[2].detail, json!({"language": "he", "finished": true}));
+    assert_eq!(events[4].kind, "tool_result");
+    assert!(events[4].detail["reply_lang"].is_null());
 }
 
 #[test]
@@ -8240,6 +8380,14 @@ fn compute_v2_summary(
     let hw_nonzero_samples = sessions
         .iter()
         .fold(0u64, |acc, s| acc.saturating_add(s.hw_nonzero_samples));
+    let mut health = V2VoiceHealth::default();
+    for session in &sessions {
+        health.audible_empty_said_reply_count += session.health.audible_empty_said_reply_count;
+        health.pre_post_duplicate_audio_turns += session.health.pre_post_duplicate_audio_turns;
+        health.duplicate_same_turn_tool_count += session.health.duplicate_same_turn_tool_count;
+        health.sub2s_local_vad_barge_in_count += session.health.sub2s_local_vad_barge_in_count;
+        health.query_pre_post_speech_turns += session.health.query_pre_post_speech_turns;
+    }
     let wedged_resume_count = turns.iter().filter(|t| t.wedged_resume).count();
     let dead_silence_count = turns.iter().filter(|t| t.dead_silence).count();
     let thinking_stall_count = turns.iter().filter(|t| t.thinking_stall).count();
@@ -8383,6 +8531,7 @@ fn compute_v2_summary(
         voice: voice.to_string(),
         aec3_available: Aec3::is_available(),
         hw_nonzero_samples,
+        health,
         wedged_resume_count,
         dead_silence_count,
         thinking_stall_count,
@@ -8565,6 +8714,7 @@ fn v2_summary_metrics_and_liveness_gates_work_deterministically() {
         wake_detected: true,
         false_wake_count: 0,
         hw_nonzero_samples: 0,
+        health: V2VoiceHealth::default(),
         passed: true,
     };
     let ok = compute_v2_summary(
@@ -9030,6 +9180,7 @@ fn run_v2_session_job(
     }
 
     let mut turn_reports = Vec::with_capacity(session_spec.turns.len());
+    let mut scripted_interrupts = HashSet::new();
     let mut last_resumed_requested = false;
     let mut prev_assistant_output = String::new();
 
@@ -9349,11 +9500,18 @@ fn run_v2_session_job(
         let traces = &app.controller.runtime().ctx.traces;
         let new_traces =
             traces.recent(traces.counters().total_turns.saturating_sub(traces_before) as usize);
+        if turn.expect_barge_in && barge_tracker.passed()
+            && let Some(interrupted) = new_traces.iter().find(|trace| {
+                trace.turn_id == barge_tracker.prior_turn_id
+                    && trace.status == "interrupted"
+                    && trace.barge_in_source == quack_agent::trace::BargeInSource::LocalVad
+            })
+        {
+            scripted_interrupts.insert((interrupted.turn_id, interrupted.started_at.timestamp_micros()));
+        }
         let latest_trace = new_traces.first();
-        let ttfa_ms = monitor
-            .first_audio_at
-            .lock()
-            .unwrap()
+        let first_response_audio = monitor.first_response_audio_at(turn.expect_barge_in);
+        let ttfa_ms = first_response_audio
             .map(|t| t.saturating_duration_since(turn_start).as_millis() as u64);
         let end_of_speech_ms = if is_non_speech {
             None
@@ -9369,10 +9527,7 @@ fn run_v2_session_job(
         let eos_to_first_audio_ms = if is_non_speech {
             None
         } else {
-            monitor
-                .first_audio_at
-                .lock()
-                .unwrap()
+            first_response_audio
                 .map(|t| t.saturating_duration_since(eos_ref).as_secs_f64() * 1000.0)
         };
         let provider_pcm_ms = monitor.reply.lock().unwrap().provider_pcm_ms();
@@ -9572,6 +9727,8 @@ fn run_v2_session_job(
         .map_err(LiveJobError::Fatal)?;
 
     let hw_nonzero_samples = app.hw_nonzero_samples;
+    let traces = app.controller.runtime().ctx.traces.recent(usize::MAX);
+    let health = V2VoiceHealth::from_traces(traces, &scripted_interrupts);
     let fault_invocations = calls.load(Ordering::Acquire);
     let provider_exercised = !matches!(fault, Some("music_http_403" | "sounds_create_mp3_decode_error")) || fault_invocations > 0;
     let ducked = !(session_spec.expected_wake && session_spec.background_media)
@@ -9598,6 +9755,7 @@ fn run_v2_session_job(
         wake_detected,
         false_wake_count,
         hw_nonzero_samples,
+        health,
         passed: session_passed,
     };
 

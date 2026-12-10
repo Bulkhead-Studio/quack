@@ -76,6 +76,14 @@ VOICE_LIVE_REPRO = (
     "QUACK_VOICE_LIVE_EVAL=1 python3 tools/quack-eval.py --gate release --json"
 )
 
+VOICE_HEALTH_COUNTERS: dict[str, tuple[str, ...]] = {
+    "audible_empty_said_reply_count": ("audible_empty_said_reply_count", "audible_empty_said_reply"),
+    "pre_post_duplicate_audio_turns": ("pre_post_duplicate_audio_turns", "pre_post_duplicate_audio"),
+    "duplicate_same_turn_tool_count": ("duplicate_same_turn_tool_count", "duplicate_same_turn_tool"),
+    "sub2s_local_vad_barge_in_count": ("sub2s_local_vad_barge_in_count", "sub2s_local_vad_barge_in"),
+}
+REQUIRED_RELEASE_COUNTERS = ("hw_nonzero_samples", *VOICE_HEALTH_COUNTERS)
+
 HARD_INVARIANT_ALIASES: dict[str, tuple[str, ...]] = {
     "hw_nonzero_samples": ("hw_nonzero_samples",),
     "voice_sound_overlap_ms": ("voice_sound_overlap_ms", "overlap_ms_max", "overlap_ms"),
@@ -84,10 +92,7 @@ HARD_INVARIANT_ALIASES: dict[str, tuple[str, ...]] = {
     "self_echo_count": ("self_echo_count", "self_echo", "self_barge_in_count"),
     "duplicate_tts_count": ("duplicate_tts_count", "duplicate_tts"),
     "ws_error": ("ws_error", "ws_error_count", "ws_errors"),
-    "audible_empty_said_reply_count": ("audible_empty_said_reply_count", "audible_empty_said_reply"),
-    "pre_post_duplicate_audio_turns": ("pre_post_duplicate_audio_turns", "pre_post_duplicate_audio"),
-    "duplicate_same_turn_tool_count": ("duplicate_same_turn_tool_count", "duplicate_same_turn_tool"),
-    "sub2s_local_vad_barge_in_count": ("sub2s_local_vad_barge_in_count", "sub2s_local_vad_barge_in"),
+    **VOICE_HEALTH_COUNTERS,
 }
 
 TRACKED_EOS_LANGUAGES: tuple[str, ...] = ("en", "he", "ru")
@@ -3038,7 +3043,7 @@ def run_stop_tflite_recall_gate(require_runnable: bool = True) -> GateResult:
     )
 
 
-def _extract_hard_metric(report: dict[str, Any], canonical: str) -> float:
+def _extract_hard_metric(report: dict[str, Any], canonical: str) -> float | None:
     metrics = report.get("metrics") if isinstance(report.get("metrics"), dict) else {}
     counters = report.get("counters") if isinstance(report.get("counters"), dict) else {}
     health = report.get("health") if isinstance(report.get("health"), dict) else {}
@@ -3046,12 +3051,22 @@ def _extract_hard_metric(report: dict[str, Any], canonical: str) -> float:
     for alias in HARD_INVARIANT_ALIASES.get(canonical, (canonical,)):
         for src in (report, metrics, counters, health):
             val = src.get(alias)
-            if isinstance(val, dict) and isinstance(val.get("max_ms"), (int, float)):
+            if canonical in REQUIRED_RELEASE_COUNTERS and alias in src:
+                if not isinstance(val, (int, float)) or isinstance(val, bool):
+                    return None
+                try:
+                    count = float(val)
+                except OverflowError:
+                    return None
+                if not math.isfinite(count) or count < 0 or not count.is_integer():
+                    return None
+                observed.append(count)
+            elif isinstance(val, dict) and isinstance(val.get("max_ms"), (int, float)):
                 observed.append(float(val["max_ms"]))
             elif isinstance(val, (int, float)) and not isinstance(val, bool):
                 observed.append(float(val))
     if not observed:
-        return 0.0
+        return None if canonical in REQUIRED_RELEASE_COUNTERS else 0.0
     if any(not math.isfinite(v) for v in observed):
         return float("nan")
     return max(observed)
@@ -3339,7 +3354,7 @@ def aggregate_stochastic_v2_trials(
         # 1. Hard Invariants (pass^k = 100%: zero violations across every trial)
         for inv_name in HARD_INVARIANT_ALIASES:
             val = _extract_hard_metric(rep, inv_name)
-            if not math.isfinite(val) or val != 0.0:
+            if val is None or not math.isfinite(val) or val != 0.0:
                 hard_failures.append(
                     {
                         "trial": t_idx,
@@ -3579,7 +3594,7 @@ def run_release_live_v2_trials(
         else:
             for inv_name in HARD_INVARIANT_ALIASES:
                 val = _extract_hard_metric(trial_rep, inv_name)
-                if not math.isfinite(val) or val != 0.0:
+                if val is None or not math.isfinite(val) or val != 0.0:
                     trial_hard_bad.append(f"{inv_name}={val}")
         qa_failed_hard_gates: list[str] = []
         qa_sc: dict[str, Any] = {}
@@ -3686,10 +3701,6 @@ def evaluate_soak_health_report(
         "wedged_resume_without_transcript_count",
         "wedged_resume_without_transcript",
     )
-    audible_empty = _get_num(health_data, "audible_empty_said_reply_count", "audible_empty_said_reply")
-    pre_post_dup = _get_num(health_data, "pre_post_duplicate_audio_turns", "pre_post_duplicate_audio")
-    dup_tool = _get_num(health_data, "duplicate_same_turn_tool_count", "duplicate_same_turn_tool")
-    sub2s_barge = _get_num(health_data, "sub2s_local_vad_barge_in_count", "sub2s_local_vad_barge_in")
     query_pre_post = _get_num(health_data, "query_pre_post_speech_turns", "query_pre_post_speech")
 
     hard_failures: list[dict[str, Any]] = []
@@ -3713,26 +3724,22 @@ def evaluate_soak_health_report(
         hard_failures.append(
             {"invariant": "wedged_resume_without_transcript", "observed": wedged_resume, "expected": 0}
         )
-    if audible_empty > 0:
-        hard_failures.append(
-            {"invariant": "audible_empty_said_reply_count", "observed": audible_empty, "expected": 0}
-        )
-    if pre_post_dup > 0:
-        hard_failures.append(
-            {"invariant": "pre_post_duplicate_audio_turns", "observed": pre_post_dup, "expected": 0}
-        )
-    if dup_tool > 0:
-        hard_failures.append(
-            {"invariant": "duplicate_same_turn_tool_count", "observed": dup_tool, "expected": 0}
-        )
-    if sub2s_barge >= max_soak_sub2s:
-        hard_failures.append(
-            {
-                "invariant": "sub2s_local_vad_barge_in_count",
-                "observed": sub2s_barge,
-                "expected": f"<{max_soak_sub2s}",
-            }
-        )
+    channel_limits = {
+        "audible_empty_said_reply_count": 1,
+        "pre_post_duplicate_audio_turns": 1,
+        "duplicate_same_turn_tool_count": 1,
+        "sub2s_local_vad_barge_in_count": max_soak_sub2s,
+    }
+    channel_counts: dict[str, float | None] = {}
+    for name, limit in channel_limits.items():
+        value = _get_opt_num(health_data, *VOICE_HEALTH_COUNTERS[name])
+        if value is None or not math.isfinite(value) or value < 0 or not value.is_integer():
+            channel_counts[name] = None
+            hard_failures.append({"invariant": name, "observed": None, "expected": "nonnegative integer count"})
+        else:
+            channel_counts[name] = value
+            if value >= limit:
+                hard_failures.append({"invariant": name, "observed": value, "expected": 0 if limit == 1 else f"<{limit}"})
     # `query_pre_post_speech_turns` is tracked as telemetry/warning (aligned with `health.rs`) so
     # substantive compound query turns do not false-fail hard release gates.
     aec_active_turns = _get_opt_num(health_data, "aec_active_turns")
@@ -4058,10 +4065,7 @@ def evaluate_soak_health_report(
         "wake_eval_duty_p95_pct": wake_duty_p95,
         "wake_total_cpu_p95_pct": wake_total_cpu_p95,
         "wedged_resume_without_transcript": wedged_resume,
-        "audible_empty_said_reply_count": audible_empty,
-        "pre_post_duplicate_audio_turns": pre_post_dup,
-        "duplicate_same_turn_tool_count": dup_tool,
-        "sub2s_local_vad_barge_in_count": sub2s_barge,
+        **channel_counts,
         "query_pre_post_speech_turns": query_pre_post,
         "end_of_speech_by_language": {
             "by_language": eos_stats["by_language"],
@@ -4089,8 +4093,10 @@ def evaluate_soak_health_report(
             f"unit={unit}, since={since}, self_echo={self_echo}, pcm24k_zero_dropout={pcm_drop}, "
             f"wake_eval_duty_p95_pct={wake_duty_p95}%{total_cpu_part}, "
             f"wedged_resume_without_transcript={wedged_resume}, "
-            f"audible_empty={audible_empty}, pre_post_dup={pre_post_dup}, dup_tool={dup_tool}, "
-            f"sub2s_barge={sub2s_barge}, query_pre_post={query_pre_post}, "
+            f"audible_empty={channel_counts['audible_empty_said_reply_count']}, "
+            f"pre_post_dup={channel_counts['pre_post_duplicate_audio_turns']}, "
+            f"dup_tool={channel_counts['duplicate_same_turn_tool_count']}, "
+            f"sub2s_barge={channel_counts['sub2s_local_vad_barge_in_count']}, query_pre_post={query_pre_post}, "
             f"hard_failures={len(hard_failures)}"
         ),
         repro_cmd=repro_cmd,
@@ -4610,6 +4616,16 @@ def run_verdict_selftest(as_json: bool = False) -> int:
             print(f"hard invariant violation {h_key}=1 was not rejected", file=sys.stderr)
             return 1
 
+    for channel in REQUIRED_RELEASE_COUNTERS:
+        missing = _mk_trial()
+        del missing[channel]
+        gate, problems, _, _ = aggregate_stochastic_v2_trials(
+            [_mk_trial(), missing, _mk_trial()], baseline=baseline, trials=3, repro_cmd="test"
+        )
+        if gate.status != "fail" or not any(problem["invariant"] == channel for problem in problems):
+            print(f"release accepted missing {channel}", file=sys.stderr)
+            return 1
+
     # Soak gate evaluation + multi-SHA regression check (exact HealthScorecard wire schema)
     soak_clean = {
         "schema_version": 1,
@@ -4680,6 +4696,24 @@ def run_verdict_selftest(as_json: bool = False) -> int:
     ):
         print(f"clean soak failed: {gs_ok} {hfs_ok} {soak_d_ok}", file=sys.stderr)
         return 1
+
+    for channel in VOICE_HEALTH_COUNTERS:
+        for invalid in (None, -1, 0.5, False):
+            payload = dict(soak_clean)
+            if invalid is None:
+                del payload[channel]
+            else:
+                payload[channel] = invalid
+            gate, problems, deltas = evaluate_soak_health_report(
+                payload, baseline=baseline, unit="quack@192.0.2.10", since="24h", repro_cmd="test"
+            )
+            if (
+                gate.status != "fail"
+                or not any(problem["invariant"] == channel for problem in problems)
+                or deltas[channel] is not None
+            ):
+                print(f"soak accepted missing or invalid {channel}: {invalid!r}", file=sys.stderr)
+                return 1
 
     # A long utterance can have a short, healthy local-to-server EOS delay.
     soak_long_utterance = {
