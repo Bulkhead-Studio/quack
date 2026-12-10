@@ -111,6 +111,12 @@ pub struct LanguageHealthRollup {
     #[serde(default)]
     pub end_of_speech_p95_ms: Option<u64>,
     #[serde(default)]
+    pub eos_drag_p50_ms: Option<u64>,
+    #[serde(default)]
+    pub eos_drag_p95_ms: Option<u64>,
+    #[serde(default)]
+    pub eos_drag_sample_count: usize,
+    #[serde(default)]
     pub pre_post_duplicate_audio_turns: u64,
     #[serde(default)]
     pub query_pre_post_speech_turns: u64,
@@ -1266,7 +1272,7 @@ fn compute_rollup(
     let mut audible_empty_said_reply_count: u64 = 0;
     let mut duplicate_same_turn_tool_count: u64 = 0;
     let mut sub2s_local_vad_barge_in_count: u64 = 0;
-    let mut by_language: BTreeMap<&'static str, (LanguageHealthRollup, Vec<u64>, Vec<u64>)> =
+    let mut by_language: BTreeMap<&'static str, (LanguageHealthRollup, Vec<u64>, Vec<u64>, Vec<u64>)> =
         BTreeMap::new();
 
     let mut wedged_turns = Vec::new();
@@ -1359,7 +1365,8 @@ fn compute_rollup(
             push_sample_turn_id(&mut local_retract_turns, trace.turn_id);
         }
 
-        let (lang, lang_ttfa, lang_eos) = by_language.entry(input_language_bucket(trace)).or_default();
+        let (lang, lang_ttfa, lang_eos, lang_eos_drag) =
+            by_language.entry(input_language_bucket(trace)).or_default();
         lang.turns += 1;
         if is_pre_post_duplicate_audio(trace) {
             pre_post_duplicate_audio_turns += 1;
@@ -1390,6 +1397,9 @@ fn compute_rollup(
             if let Some(eos) = trace.end_of_speech_ms {
                 lang_eos.push(eos);
             }
+            if let Some(drag) = trace.eos_drag_ms {
+                lang_eos_drag.push(drag);
+            }
             if let Some(first_audio) = trace.first_audio_ms {
                 let ttfa = match trace.end_of_speech_ms {
                     Some(eos) if first_audio >= eos => first_audio - eos,
@@ -1417,12 +1427,16 @@ fn compute_rollup(
     let ttfa_p95_ms = percentile_u64(&ttfa_samples, 0.95);
     let by_input_language: BTreeMap<String, LanguageHealthRollup> = by_language
         .into_iter()
-        .map(|(bucket, (mut rollup, mut samples, mut eos_samples))| {
+        .map(|(bucket, (mut rollup, mut samples, mut eos_samples, mut eos_drag_samples))| {
             samples.sort_unstable();
             eos_samples.sort_unstable();
+            eos_drag_samples.sort_unstable();
             rollup.ttfa_p50_ms = percentile_u64(&samples, 0.50);
             rollup.end_of_speech_p50_ms = percentile_u64(&eos_samples, 0.50);
             rollup.end_of_speech_p95_ms = percentile_u64(&eos_samples, 0.95);
+            rollup.eos_drag_p50_ms = percentile_u64(&eos_drag_samples, 0.50);
+            rollup.eos_drag_p95_ms = percentile_u64(&eos_drag_samples, 0.95);
+            rollup.eos_drag_sample_count = eos_drag_samples.len();
             (bucket.to_string(), rollup)
         })
         .collect();
@@ -2723,6 +2737,7 @@ mod tests {
         // Hebrew `clock.now` with pre-tool filler AND post-tool answer (tid 74 signature).
         let mut he_clock = classed_turn(74, TranscriptClass::He);
         he_clock.trace.end_of_speech_ms = Some(5_440);
+        he_clock.mark_local_vad_eos_ms(5_000);
         he_clock.trace.first_audio_ms = Some(6_300);
         he_clock.trace.audio_chunks_pre_tool = 12;
         he_clock.trace.audio_chunks_post_tool = 7;
@@ -2751,6 +2766,7 @@ mod tests {
         // Hebrew `sounds.search` with pre-tool filler AND post-tool answer (tid 60 signature).
         let mut he_search = classed_turn(60, TranscriptClass::He);
         he_search.trace.end_of_speech_ms = Some(8_650);
+        he_search.mark_local_vad_eos_ms(8_000);
         he_search.trace.first_audio_ms = Some(9_500);
         he_search.trace.audio_chunks_pre_tool = 5;
         he_search.trace.audio_chunks_post_tool = 6;
@@ -2792,11 +2808,16 @@ mod tests {
         assert_eq!(he.query_pre_post_speech_turns, 2);
         assert_eq!(he.end_of_speech_p50_ms, Some(5_440));
         assert_eq!(he.end_of_speech_p95_ms, Some(8_650));
+        assert_eq!(he.eos_drag_p50_ms, Some(440));
+        assert_eq!(he.eos_drag_p95_ms, Some(650));
+        assert_eq!(he.eos_drag_sample_count, 2);
 
         let en = &card.by_input_language["en"];
         assert_eq!(en.query_pre_post_speech_turns, 0);
         assert_eq!(en.end_of_speech_p50_ms, Some(3_570));
         assert_eq!(en.end_of_speech_p95_ms, Some(3_570));
+        assert_eq!(en.eos_drag_p95_ms, None);
+        assert_eq!(en.eos_drag_sample_count, 0);
 
         assert!(
             card.warnings

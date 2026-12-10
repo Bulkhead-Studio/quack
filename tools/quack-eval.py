@@ -3067,13 +3067,17 @@ def _percentile_nearest_rank(values: list[float], pct: float) -> float | None:
     return float(s[idx])
 
 
-def extract_language_eos_stats(payloads: dict[str, Any] | list[dict[str, Any]]) -> dict[str, Any]:
-    """Extract per-language `end_of_speech_ms` p50/p95 and `he` vs `en` drag ratios.
+def extract_language_eos_stats(
+    payloads: dict[str, Any] | list[dict[str, Any]], *, field: str = "end_of_speech",
+) -> dict[str, Any]:
+    """Extract per-language EOS timing percentiles and Hebrew-to-English ratios.
 
-    Reads both pre-aggregated `by_input_language.<lang>.end_of_speech_p50_ms` / `end_of_speech_p95_ms`
-    rollups and raw turn traces (`turns`, `traces`, or `sessions[*].turns`) grouped by
-    `input_transcript_class` / `language_hint`.
+    Reads rollups in `by_input_language` and raw turns grouped by transcript class,
+    language hint, or the language of a scripted fixture.
     """
+    p50_key = f"{field}_p50_ms"
+    p95_key = f"{field}_p95_ms"
+    ratio_key = "he_vs_en_eos" if field == "end_of_speech" else "he_vs_en_eos_drag"
     items = [payloads] if isinstance(payloads, dict) else [p for p in payloads if isinstance(p, dict)]
     raw_samples: dict[str, list[float]] = {}
     preagg_p50: dict[str, list[float]] = {}
@@ -3083,13 +3087,14 @@ def extract_language_eos_stats(payloads: dict[str, Any] | list[dict[str, Any]]) 
     def _collect_turn(turn: Any) -> None:
         if not isinstance(turn, dict):
             return
-        eos = turn.get("end_of_speech_ms")
+        eos = turn.get(f"{field}_ms")
         if not isinstance(eos, (int, float)) or isinstance(eos, bool) or not math.isfinite(float(eos)) or float(eos) < 0:
             return
         lang_raw = (
             turn.get("input_transcript_class")
             or turn.get("language_hint")
             or turn.get("language")
+            or turn.get("expected_lang")
         )
         if not isinstance(lang_raw, str):
             return
@@ -3124,13 +3129,13 @@ def extract_language_eos_stats(payloads: dict[str, Any] | list[dict[str, Any]]) 
                 lang = lang_k.strip().lower()
                 if not lang:
                     continue
-                p50 = entry.get("end_of_speech_p50_ms")
-                p95 = entry.get("end_of_speech_p95_ms")
+                p50 = entry.get(p50_key)
+                p95 = entry.get(p95_key)
                 if isinstance(p50, (int, float)) and not isinstance(p50, bool) and math.isfinite(float(p50)):
                     preagg_p50.setdefault(lang, []).append(float(p50))
                 if isinstance(p95, (int, float)) and not isinstance(p95, bool) and math.isfinite(float(p95)):
                     preagg_p95.setdefault(lang, []).append(float(p95))
-                tcnt = entry.get("turns")
+                tcnt = entry.get("turns" if field == "end_of_speech" else "eos_drag_sample_count")
                 if isinstance(tcnt, int) and not isinstance(tcnt, bool) and tcnt >= 0:
                     preagg_turns[lang] = preagg_turns.get(lang, 0) + tcnt
 
@@ -3149,34 +3154,30 @@ def extract_language_eos_stats(payloads: dict[str, Any] | list[dict[str, Any]]) 
             count = preagg_turns.get(lang, 0)
         entry_out: dict[str, Any] = {"count": count}
         if p50_val is not None:
-            entry_out["end_of_speech_p50_ms"] = round(p50_val, 2)
+            entry_out[p50_key] = round(p50_val, 2)
         if p95_val is not None:
-            entry_out["end_of_speech_p95_ms"] = round(p95_val, 2)
+            entry_out[p95_key] = round(p95_val, 2)
         by_language[lang] = entry_out
         if lang in TRACKED_EOS_LANGUAGES:
             if p50_val is not None:
-                flat_metrics[f"end_of_speech_p50_ms_{lang}"] = round(p50_val, 2)
+                flat_metrics[f"{p50_key}_{lang}"] = round(p50_val, 2)
             if p95_val is not None:
-                flat_metrics[f"end_of_speech_p95_ms_{lang}"] = round(p95_val, 2)
+                flat_metrics[f"{p95_key}_{lang}"] = round(p95_val, 2)
 
     he_entry = by_language.get("he") or {}
     en_entry = by_language.get("en") or {}
     he_vs_en_p50: float | None = None
     he_vs_en_p95: float | None = None
     if (
-        isinstance(he_entry.get("end_of_speech_p50_ms"), (int, float))
-        and isinstance(en_entry.get("end_of_speech_p50_ms"), (int, float))
-        and float(en_entry["end_of_speech_p50_ms"]) > 0.0
+        p50_key in he_entry and p50_key in en_entry and en_entry[p50_key] > 0.0
     ):
-        he_vs_en_p50 = round(float(he_entry["end_of_speech_p50_ms"]) / float(en_entry["end_of_speech_p50_ms"]), 4)
-        flat_metrics["he_vs_en_eos_p50_ratio"] = he_vs_en_p50
+        he_vs_en_p50 = round(he_entry[p50_key] / en_entry[p50_key], 4)
+        flat_metrics[f"{ratio_key}_p50_ratio"] = he_vs_en_p50
     if (
-        isinstance(he_entry.get("end_of_speech_p95_ms"), (int, float))
-        and isinstance(en_entry.get("end_of_speech_p95_ms"), (int, float))
-        and float(en_entry["end_of_speech_p95_ms"]) > 0.0
+        p95_key in he_entry and p95_key in en_entry and en_entry[p95_key] > 0.0
     ):
-        he_vs_en_p95 = round(float(he_entry["end_of_speech_p95_ms"]) / float(en_entry["end_of_speech_p95_ms"]), 4)
-        flat_metrics["he_vs_en_eos_p95_ratio"] = he_vs_en_p95
+        he_vs_en_p95 = round(he_entry[p95_key] / en_entry[p95_key], 4)
+        flat_metrics[f"{ratio_key}_p95_ratio"] = he_vs_en_p95
 
     return {
         "by_language": by_language,
@@ -3189,8 +3190,10 @@ def extract_language_eos_stats(payloads: dict[str, Any] | list[dict[str, Any]]) 
 def check_language_eos_budgets(
     eos_stats: dict[str, Any],
     baseline: dict[str, Any],
+    *,
+    field: str = "end_of_speech",
 ) -> list[dict[str, Any]]:
-    """Return hard failures when per-language end_of_speech_ms or Hebrew-vs-English drag exceeds budget."""
+    """Gate per-language endpoint delay and Hebrew-to-English delay ratios."""
     audio_cfg = baseline.get("audio_thresholds") or {}
     max_eos_p95 = float(audio_cfg.get("max_end_of_speech_p95_ms", DEFAULT_MAX_EOS_P95_MS))
     max_he_en_drag = float(audio_cfg.get("max_he_vs_en_eos_drag_ratio", DEFAULT_MAX_HE_VS_EN_EOS_DRAG_RATIO))
@@ -3200,21 +3203,22 @@ def check_language_eos_budgets(
         entry = by_lang.get(lang)
         if not isinstance(entry, dict):
             continue
-        p95 = entry.get("end_of_speech_p95_ms")
+        p95_key = f"{field}_p95_ms"
+        p95 = entry.get(p95_key)
         if isinstance(p95, (int, float)) and not isinstance(p95, bool):
             if not math.isfinite(float(p95)) or float(p95) > max_eos_p95:
                 failures.append(
                     {
-                        "invariant": f"end_of_speech_p95_ms_{lang}",
+                        "invariant": f"{p95_key}_{lang}",
                         "observed": float(p95),
                         "expected": f"<={max_eos_p95}",
-                        "details": f"{lang} end_of_speech_p95_ms={p95} exceeds {max_eos_p95}ms budget",
+                        "details": f"{lang} {p95_key}={p95} exceeds {max_eos_p95}ms budget",
                     }
                 )
-    for ratio_key, metric_name in (
-        ("he_vs_en_p50_ratio", "he_vs_en_eos_p50_ratio"),
-        ("he_vs_en_p95_ratio", "he_vs_en_eos_p95_ratio"),
-    ):
+    ratio_namespace = "he_vs_en_eos" if field == "end_of_speech" else "he_vs_en_eos_drag"
+    for percentile in ("p50", "p95"):
+        ratio_key = f"he_vs_en_{percentile}_ratio"
+        metric_name = f"{ratio_namespace}_{percentile}_ratio"
         ratio = eos_stats.get(ratio_key)
         if isinstance(ratio, (int, float)) and not isinstance(ratio, bool):
             if not math.isfinite(float(ratio)) or float(ratio) > max_he_en_drag:
@@ -3266,6 +3270,24 @@ def aggregate_stochastic_v2_trials(
                         "details": f"trial {t_idx}: {inv_name}={val} (must be 0)",
                     }
                 )
+        turns = rep["turns"] if isinstance(rep.get("turns"), list) else []
+        expected_eos_langs = {
+            lang
+            for t in turns
+            if isinstance(t, dict) and t.get("kind") == "speech"
+            if (lang := t.get("expected_lang")) in TRACKED_EOS_LANGUAGES
+        }
+        measured_eos_langs = extract_language_eos_stats(rep)["by_language"]
+        for lang in sorted(expected_eos_langs - measured_eos_langs.keys()):
+            hard_failures.append(
+                {
+                    "trial": t_idx,
+                    "invariant": f"end_of_speech_samples_{lang}",
+                    "expected": ">=1",
+                    "observed": 0,
+                    "details": f"trial {t_idx} has {lang} speech but no EOS timing samples",
+                }
+            )
         m = rep.get("metrics") if isinstance(rep.get("metrics"), dict) else rep
         if isinstance(m.get("ttfa_p95_ms"), (int, float)) and not isinstance(m.get("ttfa_p95_ms"), bool):
             ttfa_vals.append(float(m["ttfa_p95_ms"]))
@@ -3632,7 +3654,10 @@ def evaluate_soak_health_report(
         )
 
     eos_stats = extract_language_eos_stats(health_data)
-    hard_failures.extend(check_language_eos_budgets(eos_stats, baseline))
+    # Trace EOS timestamps include the utterance. The latency budget applies to
+    # the delay from local VAD's endpoint to the server endpoint.
+    eos_drag_stats = extract_language_eos_stats(health_data, field="eos_drag")
+    hard_failures.extend(check_language_eos_budgets(eos_drag_stats, baseline, field="eos_drag"))
 
     raw_hard_viols = health_data.get("hard_violations")
     if isinstance(raw_hard_viols, list):
@@ -3891,10 +3916,10 @@ def evaluate_soak_health_report(
                             "previous": pv,
                         }
                     )
-        prev_eos = extract_language_eos_stats(prev_sha)["flat_metrics"]
-        cand_eos = extract_language_eos_stats(cand_sha)["flat_metrics"]
+        prev_eos = extract_language_eos_stats(prev_sha, field="eos_drag")["flat_metrics"]
+        cand_eos = extract_language_eos_stats(cand_sha, field="eos_drag")["flat_metrics"]
         for lang in TRACKED_EOS_LANGUAGES:
-            ek = f"end_of_speech_p95_ms_{lang}"
+            ek = f"eos_drag_p95_ms_{lang}"
             pv = prev_eos.get(ek)
             cv = cand_eos.get(ek)
             if pv is not None and cv is not None:
@@ -3935,6 +3960,11 @@ def evaluate_soak_health_report(
             "by_language": eos_stats["by_language"],
             "he_vs_en_p50_ratio": eos_stats["he_vs_en_p50_ratio"],
             "he_vs_en_p95_ratio": eos_stats["he_vs_en_p95_ratio"],
+        },
+        "eos_drag_by_language": {
+            "by_language": eos_drag_stats["by_language"],
+            "he_vs_en_p50_ratio": eos_drag_stats["he_vs_en_p50_ratio"],
+            "he_vs_en_p95_ratio": eos_drag_stats["he_vs_en_p95_ratio"],
         },
         "sha_diff": sha_diff,
     }
@@ -4271,11 +4301,11 @@ def run_verdict_selftest(as_json: bool = False) -> int:
             "sub2s_local_vad_barge_in_count": 0,
             "query_pre_post_speech_turns": 0,
             "turns": [
-                {"input_transcript_class": "en", "end_of_speech_ms": 500},
-                {"input_transcript_class": "en", "end_of_speech_ms": 600},
-                {"input_transcript_class": "he", "end_of_speech_ms": 620},
-                {"language_hint": "he", "end_of_speech_ms": 740},
-                {"input_transcript_class": "ru", "end_of_speech_ms": 580},
+                {"kind": "speech", "expected_lang": "en", "end_of_speech_ms": 500},
+                {"kind": "speech", "expected_lang": "en", "end_of_speech_ms": 600},
+                {"kind": "speech", "expected_lang": "he", "end_of_speech_ms": 620},
+                {"kind": "speech", "expected_lang": "he", "end_of_speech_ms": 740},
+                {"kind": "speech", "expected_lang": "ru", "end_of_speech_ms": 580},
             ],
             "metrics": {"ttfa_p95_ms": 1350.0, "tool_accuracy_rate": 0.96},
             "sessions": [{"session_id": f"s{i:02d}", "passed": f"s{i:02d}" not in flaky_fail} for i in range(1, 16)],
@@ -4302,6 +4332,23 @@ def run_verdict_selftest(as_json: bool = False) -> int:
         or abs(cm_pass.get("he_vs_en_eos_p50_ratio", 0.0) - 1.24) > 1e-4
     ):
         print(f"clean 3-trial stochastic aggregation failed: {g_pass} {hf_pass} {sr_pass} {cm_pass}", file=sys.stderr)
+        return 1
+
+    missing_eos = _mk_trial()
+    for turn in missing_eos["turns"]:
+        if turn["expected_lang"] == "he":
+            turn["end_of_speech_ms"] = None
+    g_eos_missing, hf_eos_missing, _, _ = aggregate_stochastic_v2_trials(
+        [_mk_trial(), missing_eos, _mk_trial()],
+        baseline=baseline,
+        trials=3,
+        repro_cmd="test",
+    )
+    if g_eos_missing.status != "fail" or not any(
+        f.get("invariant") == "end_of_speech_samples_he" and f.get("trial") == 2
+        for f in hf_eos_missing
+    ):
+        print("release trial with missing Hebrew EOS samples passed", file=sys.stderr)
         return 1
 
     # Per-language end_of_speech_ms ceiling & Hebrew-vs-English drag ratio negative controls
@@ -4419,8 +4466,8 @@ def run_verdict_selftest(as_json: bool = False) -> int:
                 "sub2s_local_vad_barge_in_count": 1,
                 "query_pre_post_speech_turns": 0,
                 "by_input_language": {
-                    "en": {"turns": 5, "end_of_speech_p50_ms": 500, "end_of_speech_p95_ms": 800},
-                    "he": {"turns": 5, "end_of_speech_p50_ms": 650, "end_of_speech_p95_ms": 1100},
+                    "en": {"turns": 5, "eos_drag_p50_ms": 500, "eos_drag_p95_ms": 800},
+                    "he": {"turns": 5, "eos_drag_p50_ms": 650, "eos_drag_p95_ms": 1100},
                 },
             },
             "bbbb222": {
@@ -4437,8 +4484,8 @@ def run_verdict_selftest(as_json: bool = False) -> int:
                 "sub2s_local_vad_barge_in_count": 1,
                 "query_pre_post_speech_turns": 1,
                 "by_input_language": {
-                    "en": {"turns": 5, "end_of_speech_p50_ms": 500, "end_of_speech_p95_ms": 800},
-                    "he": {"turns": 5, "end_of_speech_p50_ms": 650, "end_of_speech_p95_ms": 1120},
+                    "en": {"turns": 5, "eos_drag_p50_ms": 500, "eos_drag_p95_ms": 800},
+                    "he": {"turns": 5, "eos_drag_p50_ms": 650, "eos_drag_p95_ms": 1120},
                 },
             },
         },
@@ -4455,6 +4502,44 @@ def run_verdict_selftest(as_json: bool = False) -> int:
         print(f"clean soak failed: {gs_ok} {hfs_ok} {soak_d_ok}", file=sys.stderr)
         return 1
 
+    # A long utterance can have a short, healthy local-to-server EOS delay.
+    soak_long_utterance = {
+        **soak_clean,
+        "by_input_language": {
+            "en": {
+                "turns": 10,
+                "end_of_speech_p50_ms": 5000,
+                "end_of_speech_p95_ms": 6000,
+                "eos_drag_p50_ms": 500,
+                "eos_drag_p95_ms": 800,
+            },
+            "he": {
+                "turns": 10,
+                "end_of_speech_p50_ms": 8000,
+                "end_of_speech_p95_ms": 9100,
+                "eos_drag_p50_ms": 600,
+                "eos_drag_p95_ms": 900,
+            },
+        },
+    }
+    gs_long, _, d_long = evaluate_soak_health_report(
+        soak_long_utterance, baseline=baseline, unit="quack@192.0.2.10", since="24h", repro_cmd="test"
+    )
+    if (
+        gs_long.status != "pass"
+        or d_long["end_of_speech_by_language"]["by_language"]["he"]["end_of_speech_p95_ms"] != 9100
+        or d_long["eos_drag_by_language"]["by_language"]["he"]["eos_drag_p95_ms"] != 900
+    ):
+        print("healthy endpoints failed soak because the utterance was long", file=sys.stderr)
+        return 1
+    soak_long_utterance["by_input_language"]["he"]["eos_drag_p95_ms"] = 3000
+    gs_late, hfs_late, _ = evaluate_soak_health_report(
+        soak_long_utterance, baseline=baseline, unit="quack@192.0.2.10", since="24h", repro_cmd="test"
+    )
+    if gs_late.status != "fail" or not any(f.get("invariant") == "eos_drag_p95_ms_he" for f in hfs_late):
+        print("late local-to-server endpoint passed the soak gate", file=sys.stderr)
+        return 1
+
     # Chronological SHA ordering test: lexically smaller candidate SHA (`1111aaa`) deployed AFTER
     # `ffff999` with an EOS p95 improvement (1000 -> 800 ms) must PASS, and reverse (800 -> 1000 ms) must FAIL.
     soak_improved_lex_rev = {
@@ -4462,11 +4547,11 @@ def run_verdict_selftest(as_json: bool = False) -> int:
         "by_git_sha": {
             "1111aaa": {
                 "latest_recorded_at": "2026-12-10T12:00:00Z",
-                "by_input_language": {"he": {"turns": 5, "end_of_speech_p50_ms": 600, "end_of_speech_p95_ms": 800}},
+                "by_input_language": {"he": {"turns": 5, "eos_drag_p50_ms": 600, "eos_drag_p95_ms": 800}},
             },
             "ffff999": {
                 "latest_recorded_at": "2026-12-10T11:00:00Z",
-                "by_input_language": {"he": {"turns": 5, "end_of_speech_p50_ms": 650, "end_of_speech_p95_ms": 1000}},
+                "by_input_language": {"he": {"turns": 5, "eos_drag_p50_ms": 650, "eos_drag_p95_ms": 1000}},
             },
         },
     }
@@ -4481,11 +4566,11 @@ def run_verdict_selftest(as_json: bool = False) -> int:
         "by_git_sha": {
             "1111aaa": {
                 "latest_recorded_at": "2026-12-10T12:00:00Z",
-                "by_input_language": {"he": {"turns": 5, "end_of_speech_p50_ms": 650, "end_of_speech_p95_ms": 1000}},
+                "by_input_language": {"he": {"turns": 5, "eos_drag_p50_ms": 650, "eos_drag_p95_ms": 1000}},
             },
             "ffff999": {
                 "latest_recorded_at": "2026-12-10T11:00:00Z",
-                "by_input_language": {"he": {"turns": 5, "end_of_speech_p50_ms": 600, "end_of_speech_p95_ms": 800}},
+                "by_input_language": {"he": {"turns": 5, "eos_drag_p50_ms": 600, "eos_drag_p95_ms": 800}},
             },
         },
     }
@@ -4503,11 +4588,11 @@ def run_verdict_selftest(as_json: bool = False) -> int:
         "by_git_sha": {
             "aaaa111": {
                 "latest_recorded_at": "2026-12-10T11:00:00Z",
-                "by_input_language": {"he": {"turns": 5, "end_of_speech_p50_ms": 600, "end_of_speech_p95_ms": 800}},
+                "by_input_language": {"he": {"turns": 5, "eos_drag_p50_ms": 600, "eos_drag_p95_ms": 800}},
             },
             "bbbb222": {
                 "latest_recorded_at": "2026-12-10T11:00:00.123456Z",
-                "by_input_language": {"he": {"turns": 5, "end_of_speech_p50_ms": 650, "end_of_speech_p95_ms": 1000}},
+                "by_input_language": {"he": {"turns": 5, "eos_drag_p50_ms": 650, "eos_drag_p95_ms": 1000}},
             },
         },
     }
@@ -4522,11 +4607,11 @@ def run_verdict_selftest(as_json: bool = False) -> int:
         "by_git_sha": {
             "aaaa111": {
                 "latest_recorded_at": "2026-12-10T11:00:00Z",
-                "by_input_language": {"he": {"turns": 5, "end_of_speech_p50_ms": 650, "end_of_speech_p95_ms": 1000}},
+                "by_input_language": {"he": {"turns": 5, "eos_drag_p50_ms": 650, "eos_drag_p95_ms": 1000}},
             },
             "bbbb222": {
                 "latest_recorded_at": "2026-12-10T11:00:00.123456Z",
-                "by_input_language": {"he": {"turns": 5, "end_of_speech_p50_ms": 600, "end_of_speech_p95_ms": 800}},
+                "by_input_language": {"he": {"turns": 5, "eos_drag_p50_ms": 600, "eos_drag_p95_ms": 800}},
             },
         },
     }
@@ -4543,11 +4628,11 @@ def run_verdict_selftest(as_json: bool = False) -> int:
         "by_git_sha": {
             "aaaa111": {
                 "latest_recorded_at": "2026-12-10T11:00:00Z",
-                "by_input_language": {"he": {"turns": 5, "end_of_speech_p50_ms": 600, "end_of_speech_p95_ms": 800}},
+                "by_input_language": {"he": {"turns": 5, "eos_drag_p50_ms": 600, "eos_drag_p95_ms": 800}},
             },
             "bbbb222": {
                 "latest_recorded_at": "2026-12-10T11:00:00.000000Z",
-                "by_input_language": {"he": {"turns": 5, "end_of_speech_p50_ms": 650, "end_of_speech_p95_ms": 1000}},
+                "by_input_language": {"he": {"turns": 5, "eos_drag_p50_ms": 650, "eos_drag_p95_ms": 1000}},
             },
         },
     }
@@ -4573,13 +4658,13 @@ def run_verdict_selftest(as_json: bool = False) -> int:
             **soak_clean,
             "by_git_sha": {
                 old_sha_git: {
-                    "by_input_language": {"he": {"turns": 5, "end_of_speech_p50_ms": 600, "end_of_speech_p95_ms": 900}},
+                    "by_input_language": {"he": {"turns": 5, "eos_drag_p50_ms": 600, "eos_drag_p95_ms": 900}},
                 },
                 prev_sha_git: {
-                    "by_input_language": {"he": {"turns": 5, "end_of_speech_p50_ms": 600, "end_of_speech_p95_ms": 800}},
+                    "by_input_language": {"he": {"turns": 5, "eos_drag_p50_ms": 600, "eos_drag_p95_ms": 800}},
                 },
                 head_sha: {
-                    "by_input_language": {"he": {"turns": 5, "end_of_speech_p50_ms": 650, "end_of_speech_p95_ms": 1000}},
+                    "by_input_language": {"he": {"turns": 5, "eos_drag_p50_ms": 650, "eos_drag_p95_ms": 1000}},
                 },
             },
         }
@@ -4603,15 +4688,15 @@ def run_verdict_selftest(as_json: bool = False) -> int:
             **soak_clean,
             "by_git_sha": {
                 old_sha_git: {
-                    "by_input_language": {"he": {"turns": 5, "end_of_speech_p50_ms": 600, "end_of_speech_p95_ms": 900}},
+                    "by_input_language": {"he": {"turns": 5, "eos_drag_p50_ms": 600, "eos_drag_p95_ms": 900}},
                 },
                 head_sha: {
                     "latest_recorded_at": "2026-12-10T11:00:00Z",
-                    "by_input_language": {"he": {"turns": 5, "end_of_speech_p50_ms": 600, "end_of_speech_p95_ms": 800}},
+                    "by_input_language": {"he": {"turns": 5, "eos_drag_p50_ms": 600, "eos_drag_p95_ms": 800}},
                 },
                 prev_sha_git: {
                     "latest_recorded_at": "2026-12-10T12:00:00Z",
-                    "by_input_language": {"he": {"turns": 5, "end_of_speech_p50_ms": 650, "end_of_speech_p95_ms": 1000}},
+                    "by_input_language": {"he": {"turns": 5, "eos_drag_p50_ms": 650, "eos_drag_p95_ms": 1000}},
                 },
             },
         }
@@ -4632,11 +4717,11 @@ def run_verdict_selftest(as_json: bool = False) -> int:
         "by_git_sha": {
             "aaaa111": {
                 "latest_recorded_at": "0001-01-01T00:00:00+00:01",
-                "by_input_language": {"he": {"turns": 5, "end_of_speech_p50_ms": 600, "end_of_speech_p95_ms": 800}},
+                "by_input_language": {"he": {"turns": 5, "eos_drag_p50_ms": 600, "eos_drag_p95_ms": 800}},
             },
             "bbbb222": {
                 "latest_recorded_at": "9999-12-31T23:59:59-00:01",
-                "by_input_language": {"he": {"turns": 5, "end_of_speech_p50_ms": 650, "end_of_speech_p95_ms": 1000}},
+                "by_input_language": {"he": {"turns": 5, "eos_drag_p50_ms": 650, "eos_drag_p95_ms": 1000}},
             },
         },
     }
@@ -4669,11 +4754,11 @@ def run_verdict_selftest(as_json: bool = False) -> int:
         "by_git_sha": {
             "aaaa111": {
                 "latest_recorded_at": "2026-12-10T11:00:00.9Z",
-                "by_input_language": {"he": {"turns": 5, "end_of_speech_p50_ms": 600, "end_of_speech_p95_ms": 800}},
+                "by_input_language": {"he": {"turns": 5, "eos_drag_p50_ms": 600, "eos_drag_p95_ms": 800}},
             },
             "bbbb222": {
                 "latest_recorded_at": "2026-12-10T11:00:00.\u0661Z",
-                "by_input_language": {"he": {"turns": 5, "end_of_speech_p50_ms": 650, "end_of_speech_p95_ms": 1000}},
+                "by_input_language": {"he": {"turns": 5, "eos_drag_p50_ms": 650, "eos_drag_p95_ms": 1000}},
             },
         },
     }
@@ -4696,14 +4781,14 @@ def run_verdict_selftest(as_json: bool = False) -> int:
         {"sub2s_local_vad_barge_in_count": 3},
         {
             "by_input_language": {
-                "en": {"turns": 10, "end_of_speech_p50_ms": 500, "end_of_speech_p95_ms": 800},
-                "he": {"turns": 10, "end_of_speech_p50_ms": 1200, "end_of_speech_p95_ms": 1600},
+                "en": {"eos_drag_sample_count": 10, "eos_drag_p50_ms": 500, "eos_drag_p95_ms": 800},
+                "he": {"eos_drag_sample_count": 10, "eos_drag_p50_ms": 1200, "eos_drag_p95_ms": 1600},
             }
         },
         {
             "by_input_language": {
-                "en": {"turns": 10, "end_of_speech_p50_ms": 500, "end_of_speech_p95_ms": 800},
-                "he": {"turns": 10, "end_of_speech_p50_ms": 900, "end_of_speech_p95_ms": 2700},
+                "en": {"eos_drag_sample_count": 10, "eos_drag_p50_ms": 500, "eos_drag_p95_ms": 800},
+                "he": {"eos_drag_sample_count": 10, "eos_drag_p50_ms": 900, "eos_drag_p95_ms": 2700},
             }
         },
         {
@@ -4721,8 +4806,8 @@ def run_verdict_selftest(as_json: bool = False) -> int:
                 "bbbb222": {
                     **soak_clean["by_git_sha"]["bbbb222"],
                     "by_input_language": {
-                        "en": {"turns": 5, "end_of_speech_p50_ms": 500, "end_of_speech_p95_ms": 800},
-                        "he": {"turns": 5, "end_of_speech_p50_ms": 700, "end_of_speech_p95_ms": 1400},
+                        "en": {"turns": 5, "eos_drag_p50_ms": 500, "eos_drag_p95_ms": 800},
+                        "he": {"turns": 5, "eos_drag_p50_ms": 700, "eos_drag_p95_ms": 1400},
                     },
                 },
             }

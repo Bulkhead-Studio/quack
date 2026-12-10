@@ -7615,6 +7615,9 @@ struct V2TurnReport {
     input_transcript: String,
     output_transcript: String,
     ttfa_ms: Option<u64>,
+    /// From the end of the input fixture to the first server EOS signal or response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    end_of_speech_ms: Option<u64>,
     eos_to_first_audio_ms: Option<f64>,
     provider_pcm_ms: u64,
     thinking_duration_ms: u64,
@@ -8390,6 +8393,7 @@ fn v2_summary_metrics_and_liveness_gates_work_deterministically() {
         input_transcript: "What time is it?".into(),
         output_transcript: "It is 3 PM.".into(),
         ttfa_ms: Some(420),
+        end_of_speech_ms: Some(280),
         eos_to_first_audio_ms: Some(380.0),
         provider_pcm_ms: 900,
         thinking_duration_ms: 350,
@@ -9201,6 +9205,16 @@ fn run_v2_session_job(
             .lock()
             .unwrap()
             .map(|t| t.saturating_duration_since(turn_start).as_millis() as u64);
+        let end_of_speech_ms = if is_non_speech || turn.expect_barge_in {
+            // The interrupted reply may still be emitting audio for the preceding turn.
+            None
+        } else {
+            monitor
+                .first_eos_at
+                .lock()
+                .unwrap()
+                .map(|t| t.saturating_duration_since(speech_end_at).as_millis() as u64)
+        };
         let eos_ref = monitor
             .input_eos_at
             .lock()
@@ -9371,6 +9385,7 @@ fn run_v2_session_job(
             input_transcript,
             output_transcript,
             ttfa_ms,
+            end_of_speech_ms,
             eos_to_first_audio_ms,
             provider_pcm_ms,
             thinking_duration_ms,
