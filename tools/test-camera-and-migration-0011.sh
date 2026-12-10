@@ -14,6 +14,38 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/quack-lane-e-test.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
+# Portable inode helper (GNU stat on Linux, BSD stat on macOS)
+file_inode() {
+  stat -c '%i' "$1" 2>/dev/null || stat -f '%i' "$1"
+}
+
+# On non-GNU hosts (e.g. macOS), BSD `install` does not support GNU `install -D <src> <dst>`.
+# Provide a minimal shim in TMP_DIR/bin so offline migration 0011 replay runs identically on macOS & Linux.
+if ! install --version 2>/dev/null | grep -qi 'gnu'; then
+  mkdir -p "$TMP_DIR/bin"
+  REAL_INSTALL="$(command -v install)"
+  cat > "$TMP_DIR/bin/install" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+has_D=0
+args=()
+for arg in "\$@"; do
+  if [ "\$arg" = "-D" ]; then
+    has_D=1
+  else
+    args+=("\$arg")
+  fi
+done
+if [ "\$has_D" -eq 1 ] && [ "\${#args[@]}" -ge 2 ]; then
+  dst="\${args[\${#args[@]}-1]}"
+  mkdir -p "\$(dirname "\$dst")"
+fi
+exec "$REAL_INSTALL" "\${args[@]}"
+EOF
+  chmod +x "$TMP_DIR/bin/install"
+  export PATH="$TMP_DIR/bin:$PATH"
+fi
+
 fail() {
   echo "FAIL: $*" >&2
   exit 1
@@ -142,14 +174,14 @@ cmp -s "$REPO_ROOT/packaging/quack-camera-publisher.service" "$ROOT/etc/systemd/
   || fail "0011 did not refresh quack-camera-publisher.service"
 
 # Second run must be 100% idempotent (inodes unchanged)
-ino_nft="$(stat -c '%i' "$ROOT/etc/nftables.d/quack.nft")"
-ino_dropin="$(stat -c '%i' "$ROOT/etc/systemd/system/quack.service.d/20-quack-camera-orientation.conf")"
-ino_shutdown="$(stat -c '%i' "$ROOT/etc/systemd/system/user@.service.d/10-quack-shutdown.conf")"
+ino_nft="$(file_inode "$ROOT/etc/nftables.d/quack.nft")"
+ino_dropin="$(file_inode "$ROOT/etc/systemd/system/quack.service.d/20-quack-camera-orientation.conf")"
+ino_shutdown="$(file_inode "$ROOT/etc/systemd/system/user@.service.d/10-quack-shutdown.conf")"
 QUACK_TARGET_ROOT="$ROOT" bash -euo pipefail "$REPO_ROOT/os/migrations/0011-sync-quack-firewall-and-units.sh"
-[ "$(stat -c '%i' "$ROOT/etc/nftables.d/quack.nft")" = "$ino_nft" ] || fail "0011 rewrote quack.nft on 2nd run"
-[ "$(stat -c '%i' "$ROOT/etc/systemd/system/quack.service.d/20-quack-camera-orientation.conf")" = "$ino_dropin" ] \
+[ "$(file_inode "$ROOT/etc/nftables.d/quack.nft")" = "$ino_nft" ] || fail "0011 rewrote quack.nft on 2nd run"
+[ "$(file_inode "$ROOT/etc/systemd/system/quack.service.d/20-quack-camera-orientation.conf")" = "$ino_dropin" ] \
   || fail "0011 rewrote 20-quack-camera-orientation.conf on 2nd run"
-[ "$(stat -c '%i' "$ROOT/etc/systemd/system/user@.service.d/10-quack-shutdown.conf")" = "$ino_shutdown" ] \
+[ "$(file_inode "$ROOT/etc/systemd/system/user@.service.d/10-quack-shutdown.conf")" = "$ino_shutdown" ] \
   || fail "0011 rewrote 10-quack-shutdown.conf on 2nd run"
 
 echo "PASS: migration 0011 offline replay + idempotency"
@@ -343,6 +375,121 @@ assert_contains "$log_out" "stop --no-block quack-camera-publisher.service" "las
 
 echo "PASS: quack-camera-demand start/restart/stop transitions"
 
+# Scenario C: closed privacy shutter rate-limits stderr logging to <= 1 line per cooldown interval
+rm -f "$DEM/refs"/* "$STUB_STATE" "$DEM/active-streams" "$DEM/shutter-closed-logged-at"
+echo "closed" > "$DEM/shutter"
+: > "$STUB_LOG"
+ERR_LOG="$DEM/shutter-closed.err"
+: > "$ERR_LOG"
+for _i in 1 2 3 4 5; do
+  rc=0
+  QUACK_CAMERA_REF_DIR="$DEM/refs" \
+  QUACK_CAMERA_SHUTTER_FILE="$DEM/shutter" \
+  QUACK_CAMERA_ACTIVE_STREAMS_FILE="$DEM/active-streams" \
+  QUACK_CAMERA_DISABLED_FILE="$DISABLED_MISSING" \
+  QUACK_CAMERA_LEGACY_DISABLED_FILE="$DISABLED_MISSING" \
+  QUACK_CAMERA_SYSTEMCTL="$STUB_CTL" \
+  QUACK_CAMERA_SKIP_PID_CHECK=1 \
+  QUACK_CAMERA_DEMAND_ONCE=1 \
+  QUACK_CAMERA_SHUTTER_LOG_INTERVAL_SECS=60 \
+    "$REPO_ROOT/packaging/quack-camera-demand" main 2>>"$ERR_LOG" || rc=$?
+  [ "$rc" -ne 0 ] || fail "closed shutter must fail closed (got exit 0)"
+done
+[ ! -s "$STUB_LOG" ] || fail "closed shutter must never invoke systemctl, got: $(cat "$STUB_LOG")"
+err_lines="$(wc -l < "$ERR_LOG" | tr -d '[:space:]')"
+[ "$err_lines" = "1" ] \
+  || fail "closed shutter must rate-limit stderr to 1 line per interval across 5 rapid calls, got $err_lines:\n$(cat "$ERR_LOG")"
+
+# Backdate the stamp past the 60s window and verify a fresh log line IS emitted once cooldown expires
+python3 - "$DEM/shutter-closed-logged-at" <<'PY'
+import sys, time
+from pathlib import Path
+Path(sys.argv[1]).write_text(f"{int(time.time()) - 65}\n", encoding="utf-8")
+PY
+rc=0
+QUACK_CAMERA_REF_DIR="$DEM/refs" \
+QUACK_CAMERA_SHUTTER_FILE="$DEM/shutter" \
+QUACK_CAMERA_ACTIVE_STREAMS_FILE="$DEM/active-streams" \
+QUACK_CAMERA_DISABLED_FILE="$DISABLED_MISSING" \
+QUACK_CAMERA_LEGACY_DISABLED_FILE="$DISABLED_MISSING" \
+QUACK_CAMERA_SYSTEMCTL="$STUB_CTL" \
+QUACK_CAMERA_SKIP_PID_CHECK=1 \
+QUACK_CAMERA_DEMAND_ONCE=1 \
+QUACK_CAMERA_SHUTTER_LOG_INTERVAL_SECS=60 \
+  "$REPO_ROOT/packaging/quack-camera-demand" main 2>>"$ERR_LOG" || rc=$?
+[ "$rc" -ne 0 ] || fail "closed shutter after cooldown must still fail closed"
+err_lines="$(wc -l < "$ERR_LOG" | tr -d '[:space:]')"
+[ "$err_lines" = "2" ] \
+  || fail "closed shutter must emit a 2nd log line after cooldown expires, got $err_lines"
+
+# Scenario D: closed-shutter backoff sleeps cleanly (no tight-loop exit) and exits 0 immediately on SIGTERM
+rm -f "$DEM/refs"/* "$STUB_STATE" "$DEM/shutter-closed-logged-at"
+: > "$STUB_LOG"
+QUACK_CAMERA_REF_DIR="$DEM/refs" \
+QUACK_CAMERA_SHUTTER_FILE="$DEM/shutter" \
+QUACK_CAMERA_ACTIVE_STREAMS_FILE="$DEM/active-streams" \
+QUACK_CAMERA_DISABLED_FILE="$DISABLED_MISSING" \
+QUACK_CAMERA_LEGACY_DISABLED_FILE="$DISABLED_MISSING" \
+QUACK_CAMERA_SYSTEMCTL="$STUB_CTL" \
+QUACK_CAMERA_SKIP_PID_CHECK=1 \
+QUACK_CAMERA_DEMAND_ONCE=0 \
+QUACK_CAMERA_SHUTTER_BACKOFF_SECS=15 \
+QUACK_CAMERA_SHUTTER_POLL_SECS=1 \
+QUACK_CAMERA_SHUTTER_LOG_INTERVAL_SECS=60 \
+  "$REPO_ROOT/packaging/quack-camera-demand" main 2>/dev/null &
+dem_pid=$!
+sleep 0.3
+kill -0 "$dem_pid" 2>/dev/null \
+  || fail "closed-shutter demand exited immediately instead of backing off cleanly"
+term_t0="$(python3 -c 'import time; print(time.monotonic())')"
+kill -TERM "$dem_pid"
+term_rc=0
+wait "$dem_pid" || term_rc=$?
+term_elapsed="$(python3 -c "import time; print(f'{time.monotonic() - float(${term_t0}):.3f}')")"
+[ "$term_rc" -eq 0 ] || fail "closed-shutter demand must exit 0 cleanly on SIGTERM (got $term_rc)"
+python3 - "$term_elapsed" <<'PY' || fail "closed-shutter demand took too long to handle SIGTERM (${term_elapsed}s >= 1.5s)"
+import sys
+sys.exit(0 if float(sys.argv[1]) < 1.5 else 1)
+PY
+[ ! -s "$STUB_LOG" ] || fail "closed-shutter backoff must not invoke systemctl, got: $(cat "$STUB_LOG")"
+
+# Scenario E: shutter opens mid-backoff -> resumes streaming promptly without needing a restart
+rm -f "$DEM/refs"/* "$STUB_STATE" "$DEM/shutter-closed-logged-at"
+echo "closed" > "$DEM/shutter"
+: > "$STUB_LOG"
+QUACK_CAMERA_REF_DIR="$DEM/refs" \
+QUACK_CAMERA_SHUTTER_FILE="$DEM/shutter" \
+QUACK_CAMERA_ACTIVE_STREAMS_FILE="$DEM/active-streams" \
+QUACK_CAMERA_DISABLED_FILE="$DISABLED_MISSING" \
+QUACK_CAMERA_LEGACY_DISABLED_FILE="$DISABLED_MISSING" \
+QUACK_CAMERA_SYSTEMCTL="$STUB_CTL" \
+QUACK_CAMERA_SKIP_PID_CHECK=1 \
+QUACK_CAMERA_DEMAND_ONCE=0 \
+QUACK_CAMERA_SHUTTER_BACKOFF_SECS=10 \
+QUACK_CAMERA_SHUTTER_POLL_SECS=0.1 \
+QUACK_CAMERA_SHUTTER_LOG_INTERVAL_SECS=60 \
+  "$REPO_ROOT/packaging/quack-camera-demand" main 2>/dev/null &
+dem_pid=$!
+sleep 0.25
+[ ! -f "$STUB_STATE" ] || fail "publisher started before shutter opened"
+echo "open" > "$DEM/shutter"
+resumed=0
+for _tick in $(seq 1 25); do
+  if [ -f "$STUB_STATE" ]; then
+    resumed=1
+    break
+  fi
+  sleep 0.1
+done
+[ "$resumed" = "1" ] || { kill -TERM "$dem_pid" 2>/dev/null || true; wait "$dem_pid" 2>/dev/null || true; fail "publisher did not resume promptly after shutter opened mid-backoff"; }
+kill -TERM "$dem_pid"
+wait "$dem_pid" || true
+log_out="$(cat "$STUB_LOG")"
+assert_contains "$log_out" "start quack-camera-publisher.service" "opening shutter mid-backoff must start publisher"
+assert_contains "$log_out" "stop --no-block quack-camera-publisher.service" "SIGTERM after mid-backoff resume must stop publisher"
+
+echo "PASS: quack-camera-demand privacy-shutter rate-limiting, backoff, SIGTERM & mid-backoff resume"
+
 # ---- 4. Migration 0012 offline replay & idempotency ----------------------------
 ROOT12="$TMP_DIR/root-0012"
 mkdir -p "$ROOT12/etc/systemd/system" "$ROOT12/etc/quack" "$ROOT12/opt/quack"
@@ -361,9 +508,9 @@ WANTS12="$ROOT12/etc/systemd/system/quack.service.wants/quack-web.service"
 [ "$(readlink "$WANTS12")" = "/etc/systemd/system/quack-web.service" ] \
   || fail "0012 symlink target mismatch: $(readlink "$WANTS12")"
 
-ino_wants12="$(stat -c '%i' "$WANTS12")"
+ino_wants12="$(file_inode "$WANTS12")"
 QUACK_TARGET_ROOT="$ROOT12" bash -euo pipefail "$REPO_ROOT/os/migrations/0012-ensure-quack-web-wants.sh"
-[ "$(stat -c '%i' "$WANTS12")" = "$ino_wants12" ] || fail "0012 rewrote wants symlink on 2nd run"
+[ "$(file_inode "$WANTS12")" = "$ino_wants12" ] || fail "0012 rewrote wants symlink on 2nd run"
 
 # Disabled web config must not create wants link when absent
 ROOT12_OFF="$TMP_DIR/root-0012-off"

@@ -22,6 +22,10 @@ LEGACY_DISABLED_FILE="/var/lib/home-companion/camera-disabled"
 SYSTEMCTL_BIN="systemctl"
 SKIP_PID_CHECK=0
 ONCE_MODE=0
+SHUTTER_LOG_INTERVAL_SECS=60
+SHUTTER_BACKOFF_SECS=15
+SHUTTER_POLL_SECS=1
+SHUTTER_LOG_STAMP_FILE=""
 
 if [ "${EUID:-$(id -u)}" -ne 0 ]; then
   REFDIR="${QUACK_CAMERA_REF_DIR:-$REFDIR}"
@@ -32,6 +36,14 @@ if [ "${EUID:-$(id -u)}" -ne 0 ]; then
   SYSTEMCTL_BIN="${QUACK_CAMERA_SYSTEMCTL:-$SYSTEMCTL_BIN}"
   SKIP_PID_CHECK="${QUACK_CAMERA_SKIP_PID_CHECK:-0}"
   ONCE_MODE="${QUACK_CAMERA_DEMAND_ONCE:-0}"
+  SHUTTER_LOG_INTERVAL_SECS="${QUACK_CAMERA_SHUTTER_LOG_INTERVAL_SECS:-$SHUTTER_LOG_INTERVAL_SECS}"
+  SHUTTER_BACKOFF_SECS="${QUACK_CAMERA_SHUTTER_BACKOFF_SECS:-$SHUTTER_BACKOFF_SECS}"
+  SHUTTER_POLL_SECS="${QUACK_CAMERA_SHUTTER_POLL_SECS:-$SHUTTER_POLL_SECS}"
+  SHUTTER_LOG_STAMP_FILE="${QUACK_CAMERA_SHUTTER_LOG_STAMP_FILE:-}"
+fi
+
+if [ -z "$SHUTTER_LOG_STAMP_FILE" ]; then
+  SHUTTER_LOG_STAMP_FILE="$(dirname "$REFDIR")/shutter-closed-logged-at"
 fi
 
 if [ -e "$DISABLED_FILE" ] || [ -e "$LEGACY_DISABLED_FILE" ]; then
@@ -40,10 +52,63 @@ fi
 
 install -d -m 0755 "$REFDIR"
 
-if [ ! -r "$SHUTTER_FILE" ] || [ "$(tr -d '[:space:]' < "$SHUTTER_FILE" 2>/dev/null || true)" != "open" ]; then
-  echo "quack-camera-demand: privacy shutter is not confirmed open" >&2
-  exit 1
+SLEEP_PID=""
+on_signal() {
+  if [ -n "$SLEEP_PID" ]; then
+    kill "$SLEEP_PID" 2>/dev/null || true
+  fi
+  exit 0
+}
+trap on_signal INT TERM
+
+interruptible_sleep() {
+  sleep "$1" &
+  SLEEP_PID=$!
+  wait "$SLEEP_PID" 2>/dev/null || true
+  SLEEP_PID=""
+}
+
+shutter_is_open() {
+  [ -r "$SHUTTER_FILE" ] && [ "$(tr -d '[:space:]' < "$SHUTTER_FILE" 2>/dev/null || true)" = "open" ]
+}
+
+log_shutter_closed_rate_limited() {
+  local now last tmp stamp_dir
+  now="$(date +%s)"
+  last=0
+  if [ -r "$SHUTTER_LOG_STAMP_FILE" ]; then
+    last="$(tr -dc '0-9' < "$SHUTTER_LOG_STAMP_FILE" 2>/dev/null || true)"
+    [ -n "$last" ] || last=0
+  fi
+  if [ "$SHUTTER_LOG_INTERVAL_SECS" -le 0 ] || [ "$last" -gt "$now" ] || [ $((now - last)) -ge "$SHUTTER_LOG_INTERVAL_SECS" ]; then
+    stamp_dir="$(dirname "$SHUTTER_LOG_STAMP_FILE")"
+    install -d -m 0755 "$stamp_dir" 2>/dev/null || true
+    tmp="${SHUTTER_LOG_STAMP_FILE}.tmp.$$"
+    if printf '%s\n' "$now" > "$tmp" 2>/dev/null; then
+      mv -f "$tmp" "$SHUTTER_LOG_STAMP_FILE" 2>/dev/null || rm -f "$tmp" 2>/dev/null || true
+    fi
+    echo "quack-camera-demand: privacy shutter is not confirmed open" >&2
+  fi
+}
+
+if ! shutter_is_open; then
+  log_shutter_closed_rate_limited
+  if [ "$ONCE_MODE" = "1" ] || [ "$SHUTTER_BACKOFF_SECS" -le 0 ]; then
+    exit 1
+  fi
+  SECONDS=0
+  while ! shutter_is_open; do
+    if [ -e "$DISABLED_FILE" ] || [ -e "$LEGACY_DISABLED_FILE" ]; then
+      exit 0
+    fi
+    if [ "$SECONDS" -ge "$SHUTTER_BACKOFF_SECS" ]; then
+      exit 1
+    fi
+    interruptible_sleep "$SHUTTER_POLL_SECS"
+  done
 fi
+
+rm -f "$SHUTTER_LOG_STAMP_FILE" 2>/dev/null || true
 
 has_live_ref() {
   local prefix="$1"
@@ -104,7 +169,7 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
-trap 'exit 0' INT TERM
+trap on_signal INT TERM
 
 DESIRED="$(desired_mode)"
 ACTIVE="$(active_mode)"
@@ -123,8 +188,8 @@ while true; do
   if [ -e "$DISABLED_FILE" ] || [ -e "$LEGACY_DISABLED_FILE" ]; then
     exit 0
   fi
-  if [ ! -r "$SHUTTER_FILE" ] || [ "$(tr -d '[:space:]' < "$SHUTTER_FILE" 2>/dev/null || true)" != "open" ]; then
+  if ! shutter_is_open; then
     exit 0
   fi
-  sleep 1
+  interruptible_sleep 1
 done

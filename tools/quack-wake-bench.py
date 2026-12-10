@@ -20,7 +20,8 @@ Enforces:
   - faph <= 0.50 (false alarms per hour over FLEURS EN/HE/RU + LibriSpeech + optional DiPCo/MUSAN/AudioSet
     + MIT RIRs + synthetic kitchen/TV noise + phonetic confusers)
   - frr <= 0.05 (false reject rate over real + far-field reverberant + noisy positives)
-  - eval_duty_pct <= 15.0 (streaming VAD-gated encoder wall/CPU duty cycle %)
+  - eval_duty_pct <= 15.0 (streaming VAD-gated encoder wall duty cycle %)
+  - eval_total_cpu_pct <= 25.0 (total multi-thread process CPU ru_utime+ru_stime / audio duration %)
   - adapt_max_neg_margin >= 0.35 (minimum threshold margin above neg_bank.qnb1 across 50 online MAP steps)
 """
 
@@ -35,6 +36,7 @@ import math
 import os
 from pathlib import Path
 import random
+import resource
 import shlex
 import shutil
 import struct
@@ -68,8 +70,24 @@ VAD_RMS_THRESHOLD = 0.008
 MAX_FAPH = 0.5
 MAX_FRR = 0.05
 MAX_EVAL_DUTY_PCT = 15.0
+MAX_EVAL_TOTAL_CPU_PCT = 25.0
 MIN_ADAPT_MAX_NEG_MARGIN = 0.35
 MAX_ADAPT_DRIFT = 4.0
+
+
+def process_cpu_secs() -> float:
+    """Return total multi-thread process CPU seconds (ru_utime + ru_stime)."""
+    ru = resource.getrusage(resource.RUSAGE_SELF)
+    return float(ru.ru_utime) + float(ru.ru_stime)
+
+
+def build_ort_session_options(ort_module: Any, *, threads: int) -> Any:
+    """Create ONNX Runtime SessionOptions with intra-op worker spin-waiting disabled."""
+    so = ort_module.SessionOptions()
+    so.intra_op_num_threads = threads
+    so.inter_op_num_threads = 1
+    so.add_session_config_entry("session.intra_op.allow_spinning", "0")
+    return so
 
 REQUIRED_DATA_PARQUETS = (
     "fleurs_en_val.parquet",
@@ -509,12 +527,19 @@ def evaluate_wake_bench_metrics(metrics: dict[str, Any], *, repro_cmd: str) -> t
     faph = float(metrics.get("faph", 999.0))
     frr = float(metrics.get("frr", 1.0))
     duty = float(metrics.get("eval_duty_pct", 100.0))
+    total_cpu_raw = metrics.get("eval_total_cpu_pct")
+    total_cpu = (
+        float(total_cpu_raw)
+        if isinstance(total_cpu_raw, (int, float)) and not isinstance(total_cpu_raw, bool)
+        else float("nan")
+    )
     margin = float(metrics.get("adapt_max_neg_margin", -999.0))
     adapt_steps = int(metrics.get("adapt_steps", 0))
 
     faph_ok = math.isfinite(faph) and faph <= MAX_FAPH
     frr_ok = math.isfinite(frr) and frr <= MAX_FRR
     duty_ok = math.isfinite(duty) and duty <= MAX_EVAL_DUTY_PCT
+    total_cpu_ok = math.isfinite(total_cpu) and total_cpu <= MAX_EVAL_TOTAL_CPU_PCT
     margin_ok = math.isfinite(margin) and margin >= MIN_ADAPT_MAX_NEG_MARGIN and adapt_steps >= 50
 
     gates = [
@@ -539,6 +564,14 @@ def evaluate_wake_bench_metrics(metrics: dict[str, Any], *, repro_cmd: str) -> t
             "status": "pass" if duty_ok else "fail",
             "duration_ms": 0.0,
             "details": f"eval_duty_pct={duty:.2f}% (threshold <= {MAX_EVAL_DUTY_PCT:.1f}%)",
+            "repro_cmd": repro_cmd,
+            "artifacts": [],
+        },
+        {
+            "id": "whisper-wake-eval-total-cpu",
+            "status": "pass" if total_cpu_ok else "fail",
+            "duration_ms": 0.0,
+            "details": f"eval_total_cpu_pct={total_cpu:.2f}% (threshold <= {MAX_EVAL_TOTAL_CPU_PCT:.1f}%)",
             "repro_cmd": repro_cmd,
             "artifacts": [],
         },
@@ -709,9 +742,7 @@ def run_real_audio_benchmark(
     probe = read_qwake(probe_path)
     neg_bank = read_qnb1(neg_bank_path) if neg_bank_path.is_file() else None
 
-    so = ort.SessionOptions()
-    so.intra_op_num_threads = threads
-    so.inter_op_num_threads = 1
+    so = build_ort_session_options(ort, threads=threads)
     enc = ort.InferenceSession(str(encoder_path), sess_options=so, providers=["CPUExecutionProvider"])
 
     mel_fb = _build_whisper_mel_fb()
@@ -852,8 +883,10 @@ def run_real_audio_benchmark(
         noisy = _mix_snr(rev, kitchen_noise, [10.0, 5.0, 0.0][i % 3])
         neg_clips.append((f"{src_name}_rir_noisy", noisy))
 
-    # 2. Stream negative audio with realistic ambient quiet intervals + VAD gating to measure FAPH + eval_duty_pct.
+    # 2. Stream negative audio with realistic ambient quiet intervals + VAD gating to measure
+    # FAPH, single-thread eval_duty_pct, and multi-thread total process CPU (eval_total_cpu_pct).
     t_neg0 = time.perf_counter()
+    cpu_neg0 = process_cpu_secs()
     false_alarms = 0
     total_neg_samples = 0
     ort_eval_secs = 0.0
@@ -890,10 +923,12 @@ def run_real_audio_benchmark(
         total_neg_samples += n_seg
 
     neg_eval_ms = (time.perf_counter() - t_neg0) * 1000.0
+    neg_cpu_secs = max(0.0, process_cpu_secs() - cpu_neg0)
     total_neg_secs = total_neg_samples / float(SAMPLE_RATE)
     neg_hours_measured = max(total_neg_secs / 3600.0, 1e-6)
     faph = false_alarms / neg_hours_measured
     eval_duty_pct = (ort_eval_secs / max(total_neg_secs, 1e-6)) * 100.0
+    eval_total_cpu_pct = (neg_cpu_secs / max(total_neg_secs, 1e-6)) * 100.0
 
     # 3. Positive recall / FRR over real positive recordings + reverberant & noisy kitchen augmentations.
     t_pos0 = time.perf_counter()
@@ -959,6 +994,8 @@ def run_real_audio_benchmark(
         "pos_missed": pos_missed,
         "frr": round(frr, 4),
         "eval_duty_pct": round(eval_duty_pct, 3),
+        "eval_total_cpu_pct": round(eval_total_cpu_pct, 3),
+        "ort_allow_spinning": False,
         "vad_active_ratio_pct": round((vad_active_windows / max(1, total_stream_windows)) * 100.0, 2),
         "adapt_steps": adapt_res["steps"],
         "adapt_accepted_steps": adapt_res["accepted_steps"],
@@ -1101,12 +1138,13 @@ def run_self_test() -> dict[str, Any]:
             }
         )
 
-        # 3. Threshold enforcement + negative controls for FAPH, FRR, eval_duty_pct, and margin.
+        # 3. Threshold enforcement + negative controls for FAPH, FRR, eval_duty_pct, eval_total_cpu_pct, and margin.
         t0 = time.perf_counter()
         clean_m = {
             "faph": 0.25,
             "frr": 0.02,
             "eval_duty_pct": 8.4,
+            "eval_total_cpu_pct": 14.2,
             "adapt_max_neg_margin": 0.42,
             "adapt_steps": 50,
             "false_alarms": 0,
@@ -1115,11 +1153,14 @@ def run_self_test() -> dict[str, Any]:
             "pos_total": 50,
             "adapt_max_drift_l2": 0.4,
         }
-        _, clean_pass = evaluate_wake_bench_metrics(clean_m, repro_cmd=repro)
+        clean_gates, clean_pass = evaluate_wake_bench_metrics(clean_m, repro_cmd=repro)
+        has_total_cpu_gate = any(g.get("id") == "whisper-wake-eval-total-cpu" for g in clean_gates)
         neg_muts = [
             {"faph": 0.51},
             {"frr": 0.06},
             {"eval_duty_pct": 15.1},
+            {"eval_total_cpu_pct": 25.1},
+            {"eval_total_cpu_pct": float("nan")},
             {"adapt_max_neg_margin": 0.34},
             {"adapt_steps": 10},
         ]
@@ -1127,12 +1168,70 @@ def run_self_test() -> dict[str, Any]:
             not evaluate_wake_bench_metrics({**clean_m, **mut}, repro_cmd=repro)[1]
             for mut in neg_muts
         )
+        missing_total_cpu = dict(clean_m)
+        missing_total_cpu.pop("eval_total_cpu_pct")
+        missing_total_cpu_rejected = not evaluate_wake_bench_metrics(missing_total_cpu, repro_cmd=repro)[1]
         gates.append(
             {
                 "id": "selftest-threshold-negctrl",
-                "status": "pass" if (clean_pass and neg_rejected) else "fail",
+                "status": "pass" if (clean_pass and has_total_cpu_gate and neg_rejected and missing_total_cpu_rejected) else "fail",
                 "duration_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-                "details": f"clean_pass={clean_pass}, all_5_regressions_rejected={neg_rejected}",
+                "details": (
+                    f"clean_pass={clean_pass}, has_total_cpu_gate={has_total_cpu_gate}, "
+                    f"all_7_regressions_rejected={neg_rejected}, missing_total_cpu_rejected={missing_total_cpu_rejected}"
+                ),
+                "repro_cmd": repro,
+                "artifacts": [],
+            }
+        )
+
+        # 4. ORT intra_op.allow_spinning="0" config & multi-thread rusage CPU metering check.
+        t0 = time.perf_counter()
+
+        class _FakeSessionOptions:
+            def __init__(self) -> None:
+                self.intra_op_num_threads = 0
+                self.inter_op_num_threads = 0
+                self.entries: dict[str, str] = {}
+
+            def add_session_config_entry(self, key: str, value: str) -> None:
+                self.entries[key] = value
+
+        class _FakeOrt:
+            SessionOptions = _FakeSessionOptions
+
+        fake_so = build_ort_session_options(_FakeOrt, threads=2)
+        real_ort_verified = False
+        try:
+            import onnxruntime as _real_ort  # type: ignore[import-not-found]
+        except ImportError:
+            _real_ort = None
+        if _real_ort is not None:
+            real_so = build_ort_session_options(_real_ort, threads=2)
+            real_ort_verified = real_so.get_session_config_entry("session.intra_op.allow_spinning") == "0"
+        cpu_before = process_cpu_secs()
+        _burn = sum(i * i for i in range(20000))
+        cpu_after = process_cpu_secs()
+        ort_cfg_ok = (
+            fake_so.intra_op_num_threads == 2
+            and fake_so.inter_op_num_threads == 1
+            and fake_so.entries.get("session.intra_op.allow_spinning") == "0"
+            and (_real_ort is None or real_ort_verified)
+            and math.isfinite(cpu_before)
+            and math.isfinite(cpu_after)
+            and cpu_after >= cpu_before
+            and _burn > 0
+        )
+        gates.append(
+            {
+                "id": "selftest-ort-no-spin-and-rusage",
+                "status": "pass" if ort_cfg_ok else "fail",
+                "duration_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "details": (
+                    f"allow_spinning={fake_so.entries.get('session.intra_op.allow_spinning')!r}, "
+                    f"real_ort_verified={real_ort_verified}, "
+                    f"rusage_delta_s={cpu_after - cpu_before:.6f}"
+                ),
                 "repro_cmd": repro,
                 "artifacts": [],
             }

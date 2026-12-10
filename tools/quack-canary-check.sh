@@ -4,16 +4,22 @@
 #
 # Strictly 0 dB silent post-deploy health & parity check for a ThinkSmart host.
 set -euo pipefail
-cd "$(dirname "$0")/.."
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR/.."
 
 TARGET=""
 EXPECT_WEB=0
 RUN_SOAK=0
+LOCAL_MODE=0
+SELF_TEST=0
 SINCE="24h"
 SSH_KEY="${HOME}/.ssh/id_ed25519"
+UI_SAMPLE_SECS="${QUACK_CANARY_UI_SAMPLE_SECS:-5}"
 
 usage() {
   echo "Usage: $0 <user@host> [--expect-web] [--soak] [--since 24h] [--ssh-key path]"
+  echo "       $0 --local [--expect-web] [--soak] [--since 24h]"
+  echo "       $0 --self-test"
 }
 
 while [ "$#" -gt 0 ]; do
@@ -24,6 +30,14 @@ while [ "$#" -gt 0 ]; do
       ;;
     --soak)
       RUN_SOAK=1
+      shift
+      ;;
+    --local)
+      LOCAL_MODE=1
+      shift
+      ;;
+    --self-test)
+      SELF_TEST=1
       shift
       ;;
     --since)
@@ -52,13 +66,25 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-[ -n "$TARGET" ] || { usage >&2; exit 2; }
+if [ "$SELF_TEST" = "1" ]; then
+  exec bash "$SCRIPT_DIR/test-canary-check.sh"
+fi
+
+if [ "$LOCAL_MODE" = "0" ]; then
+  [ -n "$TARGET" ] || { usage >&2; exit 2; }
+fi
+
 case "$SINCE" in
   ''|*[!0-9a-zA-Z]*)
     echo "Invalid --since window: $SINCE (expected e.g. 24h, 6h, 7d)" >&2
     exit 2
     ;;
 esac
+
+if ! [[ "$UI_SAMPLE_SECS" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+  echo "Invalid QUACK_CANARY_UI_SAMPLE_SECS: $UI_SAMPLE_SECS" >&2
+  exit 2
+fi
 
 EXPECTED_SHA=$(python3 - <<'PY'
 import ast, hashlib, re
@@ -74,8 +100,8 @@ print(hashlib.sha256(text.encode("utf-8")).hexdigest())
 PY
 )
 
-ssh -o BatchMode=yes -o ConnectTimeout=10 -i "$SSH_KEY" "$TARGET" \
-  "EXPECTED_SHA='$EXPECTED_SHA' EXPECT_WEB='$EXPECT_WEB' RUN_SOAK='$RUN_SOAK' SINCE='$SINCE' bash -s" <<'REMOTE'
+emit_check_script() {
+  cat <<'REMOTE'
 set -euo pipefail
 
 check_unit() {
@@ -88,13 +114,13 @@ check_unit() {
   [ "$restarts" = "0" ] || { echo "FAIL: $unit restarted (NRestarts=$restarts)" >&2; return 1; }
 }
 
-echo "=== Canary Check ($HOSTNAME) ==="
+echo "=== Canary Check (${HOSTNAME:-$(hostname)}) ==="
 check_unit quack.service
 if [ "$EXPECT_WEB" = "1" ]; then
   check_unit quack-web.service
 fi
 
-for bin in /opt/quack/quack /opt/quack/quackctl /opt/quack/quack-video-player; do
+for bin in "${ROOT}/opt/quack/quack" "${ROOT}/opt/quack/quackctl" "${ROOT}/opt/quack/quack-video-player"; do
   [ -x "$bin" ] || { echo "FAIL: missing or non-executable $bin" >&2; exit 1; }
   if ! ldd_out="$(ldd "$bin" 2>&1)" || [[ "$ldd_out" == *"not found"* ]]; then
     echo "FAIL: dynamic link check failed for $bin: $ldd_out" >&2
@@ -103,10 +129,25 @@ for bin in /opt/quack/quack /opt/quack/quackctl /opt/quack/quack-video-player; d
 done
 echo "  ldd: clean"
 
+# (a) quackctl binary parity between /opt/quack/quackctl and /usr/local/bin/quackctl
+if [ -e "${ROOT}/usr/local/bin/quackctl" ] || [ -L "${ROOT}/usr/local/bin/quackctl" ]; then
+  if [ ! -r "${ROOT}/usr/local/bin/quackctl" ]; then
+    echo "FAIL: /usr/local/bin/quackctl exists (or is a broken symlink) but is not readable" >&2
+    exit 1
+  fi
+  opt_qc_sha="$(sha256sum "${ROOT}/opt/quack/quackctl" | awk '{print $1}')"
+  usr_qc_sha="$(sha256sum "${ROOT}/usr/local/bin/quackctl" | awk '{print $1}')"
+  if [ "$opt_qc_sha" != "$usr_qc_sha" ]; then
+    echo "FAIL: quackctl sha256 mismatch (/opt/quack/quackctl=$opt_qc_sha vs /usr/local/bin/quackctl=$usr_qc_sha)" >&2
+    exit 1
+  fi
+  echo "  quackctl parity: sha256=$opt_qc_sha (matches /usr/local/bin/quackctl)"
+fi
+
 # Operators run `quackctl` from PATH (/usr/local/bin) first; check the same binary they use.
-QUACKCTL=/opt/quack/quackctl
-if [ -x /usr/local/bin/quackctl ]; then
-  QUACKCTL=/usr/local/bin/quackctl
+QUACKCTL="${ROOT}/opt/quack/quackctl"
+if [ -x "${ROOT}/usr/local/bin/quackctl" ]; then
+  QUACKCTL="${ROOT}/usr/local/bin/quackctl"
 fi
 qc_rc=0
 qc_probe="$("$QUACKCTL" health --since 1h --json 2>&1)" || qc_rc=$?
@@ -116,21 +157,96 @@ if [ "$qc_rc" -ne 0 ] && grep -Fq "unknown subcommand" <<<"$qc_probe"; then
 fi
 echo "  quackctl: $QUACKCTL (health available)"
 
-actual_sha="$(sha256sum /var/lib/quack/prompts/voice_rules.md | awk '{print $1}')"
+# (b) Idle main-UI thread 5s CPU ceiling (<= 15%)
+main_pid="$(systemctl show -p MainPID --value quack.service)"
+if ! [[ "$main_pid" =~ ^[0-9]+$ ]] || [ "$main_pid" -le 0 ]; then
+  echo "FAIL: invalid MainPID for quack.service: '$main_pid'" >&2
+  exit 1
+fi
+clk_tck="$(getconf CLK_TCK)"
+stat_path="${ROOT}/proc/${main_pid}/task/${main_pid}/stat"
+python3 - "$stat_path" "$clk_tck" "$UI_SAMPLE_SECS" "$main_pid" <<'PY'
+import sys, time
+from pathlib import Path
+
+stat_path = Path(sys.argv[1])
+clk_tck = float(sys.argv[2])
+sample_secs = float(sys.argv[3])
+main_pid = sys.argv[4]
+
+if clk_tck <= 0 or sample_secs <= 0:
+    print(f"FAIL: invalid CLK_TCK={clk_tck} or sample_secs={sample_secs}", file=sys.stderr)
+    sys.exit(1)
+
+def read_ticks() -> int:
+    raw = stat_path.read_text(encoding="utf-8")
+    # Field 2 (comm) can contain spaces/parentheses; split strictly after the last ')'.
+    rparen = raw.rfind(")")
+    if rparen < 0:
+        raise ValueError(f"malformed stat line in {stat_path}")
+    fields = raw[rparen + 1 :].split()
+    if len(fields) < 13:
+        raise ValueError(f"too few stat fields ({len(fields)}) in {stat_path}")
+    # fields[0] = field 3 (state); fields[11] = field 14 (utime); fields[12] = field 15 (stime).
+    return int(fields[11]) + int(fields[12])
+
+try:
+    t0 = time.monotonic()
+    ticks0 = read_ticks()
+    time.sleep(sample_secs)
+    t1 = time.monotonic()
+    ticks1 = read_ticks()
+except (OSError, ValueError) as exc:
+    print(f"FAIL: unable to sample main-UI thread CPU from {stat_path}: {exc}", file=sys.stderr)
+    sys.exit(1)
+
+dt = max(t1 - t0, 1e-6)
+d_ticks = max(0, ticks1 - ticks0)
+cpu_pct = (d_ticks / clk_tck) / dt * 100.0
+if cpu_pct > 15.0:
+    print(
+        f"FAIL: idle main-UI thread CPU={cpu_pct:.1f}% exceeds 15.0% ceiling "
+        f"(pid={main_pid}, d_ticks={d_ticks}, clk_tck={clk_tck:.0f}, dt={dt:.2f}s)",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+print(f"  main-UI thread CPU: {cpu_pct:.1f}% (pid={main_pid}, limit <= 15.0% over {dt:.2f}s)")
+PY
+
+# (c) mediamtx.service 1h journal rate ceiling (<= 120 lines)
+mediamtx_present=0
+if systemctl is-active --quiet mediamtx.service 2>/dev/null \
+    || systemctl is-enabled --quiet mediamtx.service 2>/dev/null \
+    || systemctl list-unit-files mediamtx.service 2>/dev/null | grep -qw 'mediamtx\.service'; then
+  mediamtx_present=1
+fi
+if [ "$mediamtx_present" = "1" ]; then
+  mtx_lines="$(journalctl -q -u mediamtx.service --since "1 hour ago" -o cat --no-pager 2>/dev/null | wc -l | tr -d '[:space:]')"
+  mtx_lines="${mtx_lines:-0}"
+  echo "  mediamtx.service 1h journal lines: $mtx_lines (limit <= 120)"
+  if [ "$mtx_lines" -gt 120 ]; then
+    echo "FAIL: mediamtx.service logged $mtx_lines lines in the last hour (limit <= 120; check privacy-shutter storm)" >&2
+    exit 1
+  fi
+else
+  echo "  mediamtx.service: not installed (skipped)"
+fi
+
+actual_sha="$(sha256sum "${ROOT}/var/lib/quack/prompts/voice_rules.md" | awk '{print $1}')"
 echo "  voice_rules.md sha256: $actual_sha"
 [ "$actual_sha" = "$EXPECTED_SHA" ] || {
   echo "FAIL: voice_rules.md sha256=$actual_sha expected=$EXPECTED_SHA" >&2
   exit 1
 }
 
-if grep -nE '^\s*(dir|state_dir|locales_dir|characters_dir|packs_dir)\s*=\s*"/(var/lib|opt)/home-companion' /etc/quack/quack.toml >/dev/null 2>&1; then
+if grep -nE '^\s*(dir|state_dir|locales_dir|characters_dir|packs_dir)\s*=\s*"/(var/lib|opt)/home-companion' "${ROOT}/etc/quack/quack.toml" >/dev/null 2>&1; then
   echo "FAIL: legacy home-companion path remains in /etc/quack/quack.toml" >&2
   exit 1
 fi
 echo "  config paths: canonical"
 
-if [ -e /var/lib/quack/ha-auth.lock ]; then
-  owner_mode="$(stat -c '%U:%G:%a' /var/lib/quack/ha-auth.lock)"
+if [ -e "${ROOT}/var/lib/quack/ha-auth.lock" ]; then
+  owner_mode="$(stat -c '%U:%G:%a' "${ROOT}/var/lib/quack/ha-auth.lock")"
   echo "  ha-auth.lock: $owner_mode"
   [ "$owner_mode" = "quack:quack:600" ] || {
     echo "FAIL: ha-auth.lock ownership/mode expected quack:quack:600, got $owner_mode" >&2
@@ -151,7 +267,7 @@ if grep -Fq "ha-auth.json: Permission denied (os error 13)" <<<"$logs"; then
 fi
 echo "  journal audio_started + HA permissions: clean"
 
-pack_dir="/usr/share/quack/wakewords/whisper-wake"
+pack_dir="${ROOT}/usr/share/quack/wakewords/whisper-wake"
 if [ ! -f "$pack_dir/tiny-encoder.int8.onnx" ] || [ ! -s "$pack_dir/presets/hey_quack.qwake" ] || [ ! -s "$pack_dir/neg_bank.qnb1" ]; then
   echo "FAIL: WhisperWake pack missing or incomplete under $pack_dir" >&2
   exit 1
@@ -177,7 +293,7 @@ if ! grep -Eq ' level=info .*wake slot hey_quack \(whisper_wake ' <<<"$logs" ||
 fi
 echo "  wake engine: WhisperWake active (pack SHA256SUMS ok, zero MWW primary-wake or OpenVocab fallback)"
 
-packs=/var/lib/quack/packs
+packs="${ROOT}/var/lib/quack/packs"
 if ! python3 -c 'import json, sys; sys.exit(json.load(open(sys.argv[1]))["version"] != "v3.0")' \
     "$packs/.stock-packs-sync.json"; then
   echo "FAIL: missing or invalid v3.0 stock Sound Packs stamp under $packs" >&2
@@ -190,6 +306,20 @@ if ! "$QUACKCTL" packs status --packs-dir "$packs" --json |
 fi
 echo "  stock Sound Packs: synced v3.0"
 
+# (d) packs.db-wal size ceiling (< 2 MiB = 2097152 bytes)
+packs_wal="$packs/packs.db-wal"
+if [ -e "$packs_wal" ]; then
+  wal_bytes="$(stat -c '%s' "$packs_wal" 2>/dev/null || stat -f '%z' "$packs_wal")"
+  echo "  packs.db-wal: ${wal_bytes} bytes (limit < 2097152)"
+  if [ "$wal_bytes" -ge 2097152 ]; then
+    echo "FAIL: $packs_wal size=${wal_bytes} bytes >= 2097152 (2 MiB ceiling)" >&2
+    exit 1
+  fi
+else
+  echo "  packs.db-wal: absent (clean)"
+fi
+
+# (e) Strict 4-channel health, wake_total_cpu_p95_pct, and aec_erle_db telemetry check
 if [ "$RUN_SOAK" = "1" ]; then
   echo "=== Soak Health Check (since=$SINCE) ==="
   soak_rc=0
@@ -200,20 +330,23 @@ if [ "$RUN_SOAK" = "1" ]; then
     exit 1
   fi
   if ! printf '%s\n' "$soak_json" | python3 -c '
-import json, sys
+import json, math, sys
 data = json.load(sys.stdin)
 if not isinstance(data, dict):
     print("FAIL: soak health JSON is not an object", file=sys.stderr)
     sys.exit(1)
-counters = data.get("counters") if isinstance(data.get("counters"), dict) else data
+counters = data.get("counters") if isinstance(data.get("counters"), dict) else {}
 metrics = data.get("metrics") if isinstance(data.get("metrics"), dict) else {}
-def num(*keys):
+def opt_num(*keys):
     for k in keys:
         for src in (data, counters, metrics):
             v = src.get(k)
             if isinstance(v, (int, float)) and not isinstance(v, bool):
                 return float(v)
-    return 0.0
+    return None
+def num(*keys):
+    v = opt_num(*keys)
+    return v if v is not None else 0.0
 violations = []
 st = data.get("status")
 ok_flag = data.get("ok")
@@ -221,30 +354,113 @@ if ok_flag is False or str(st or "").lower() == "fail":
     violations.append(f"status={st!r} ok={ok_flag!r}")
 for hv in data.get("hard_violations") or []:
     if isinstance(hv, dict):
-        violations.append(f"hard_violation={hv.get('code', 'unknown')}:{hv.get('count', 1)}")
+        hv_code = hv.get("code", "unknown")
+        hv_count = hv.get("count", 1)
+        violations.append(f"hard_violation={hv_code}:{hv_count}")
 se = num("self_echo_count", "self_echo")
 pd = num("pcm24k_zero_dropout_count", "pcm24k_zero_dropout")
 wd = num("wake_eval_duty_p95_pct")
+wtc = opt_num("wake_total_cpu_p95_pct", "eval_total_cpu_pct")
 wr = num("wedged_resume_without_transcript_count", "wedged_resume_without_transcript")
+ae = num("audible_empty_said_reply_count", "audible_empty_said_reply")
+pp = num("pre_post_duplicate_audio_turns", "pre_post_duplicate_audio")
+dt = num("duplicate_same_turn_tool_count", "duplicate_same_turn_tool")
+sb = num("sub2s_local_vad_barge_in_count", "sub2s_local_vad_barge_in")
+qp = num("query_pre_post_speech_turns", "query_pre_post_speech")
 if se > 0:
     violations.append(f"self_echo={se}")
 if pd > 0:
     violations.append(f"pcm24k_zero_dropout={pd}")
 if wd > 25.0:
     violations.append(f"wake_eval_duty_p95_pct={wd}>25.0")
+if wtc is not None and (not math.isfinite(wtc) or wtc > 25.0):
+    violations.append(f"wake_total_cpu_p95_pct={wtc}>25.0")
 if wr > 0:
     violations.append(f"wedged_resume_without_transcript={wr}")
+if ae > 0:
+    violations.append(f"audible_empty_said_reply_count={ae}")
+if pp > 0:
+    violations.append(f"pre_post_duplicate_audio_turns={pp}")
+if dt > 0:
+    violations.append(f"duplicate_same_turn_tool_count={dt}")
+if sb >= 3:
+    violations.append(f"sub2s_local_vad_barge_in_count={sb}>=3")
+if qp > 0:
+    violations.append(f"query_pre_post_speech_turns={qp}")
+
+total_turns = num("total_turns")
+aec_active_turns = opt_num("aec_active_turns", "aec_active_turn_count", "playback_active_turns", "active_playback_turns")
+aec_erle_p50 = opt_num("aec_erle_p50_db", "aec_erle_db_p50", "aec_erle_db")
+aec_erle_samples = opt_num("aec_erle_sample_count", "aec_erle_samples")
+raw_aec_active = 0
+raw_erle_samples = 0
+for seq_k in ("turns", "traces"):
+    seq = data.get(seq_k)
+    if isinstance(seq, list):
+        for t in seq:
+            if not isinstance(t, dict):
+                continue
+            if t.get("aec_active") is True or t.get("playback_active") is True:
+                raw_aec_active += 1
+            ev = t.get("aec_erle_db")
+            if isinstance(ev, (int, float)) and not isinstance(ev, bool) and math.isfinite(float(ev)):
+                raw_erle_samples += 1
+
+aec_flag_active = bool(
+    counters.get("aec_active") is True
+    or counters.get("aec_active_any") is True
+    or data.get("aec_active") is True
+)
+has_active_playback_turns = (
+    (aec_active_turns is not None and aec_active_turns > 0)
+    or (total_turns > 0 and aec_flag_active)
+    or raw_aec_active > 0
+)
+if aec_erle_samples is not None:
+    erle_count = int(aec_erle_samples)
+elif aec_erle_p50 is not None:
+    erle_count = max(1, raw_erle_samples)
+else:
+    erle_count = raw_erle_samples
+
+if has_active_playback_turns and erle_count == 0:
+    violations.append("aec_erle_sample_count=0 (active-playback voice turns missing AEC ERLE telemetry)")
+
 if violations:
     print("FAIL: soak hard violation(s): " + ", ".join(violations), file=sys.stderr)
     sys.exit(1)
+wtc_str = f", wake_total_cpu_p95_pct={wtc:.1f}%" if wtc is not None else ""
+erle_str = f"{aec_erle_p50:.1f}dB" if aec_erle_p50 is not None else "n/a"
 print(
     f"  soak health: clean (self_echo={se:.0f}, "
     f"pcm24k_zero_dropout={pd:.0f}, "
-    f"wake_eval_duty_p95_pct={wd:.1f}%, "
-    f"wedged_resume_without_transcript={wr:.0f})"
+    f"wake_eval_duty_p95_pct={wd:.1f}%{wtc_str}, "
+    f"wedged_resume_without_transcript={wr:.0f}, "
+    f"audible_empty={ae:.0f}, pre_post_dup={pp:.0f}, dup_tool={dt:.0f}, "
+    f"sub2s_barge={sb:.0f}, query_pre_post={qp:.0f}, "
+    f"aec_erle_p50_db={erle_str}, aec_erle_sample_count={erle_count})"
 )
 '; then
     exit 1
   fi
 fi
 REMOTE
+}
+
+if [ "$LOCAL_MODE" = "1" ]; then
+  LOCAL_ROOT=""
+  if [ "${EUID:-$(id -u)}" -ne 0 ] && [ -n "${QUACK_CANARY_ROOT:-}" ]; then
+    LOCAL_ROOT="$QUACK_CANARY_ROOT"
+  fi
+  emit_check_script | \
+    ROOT="$LOCAL_ROOT" \
+    EXPECTED_SHA="$EXPECTED_SHA" \
+    EXPECT_WEB="$EXPECT_WEB" \
+    RUN_SOAK="$RUN_SOAK" \
+    SINCE="$SINCE" \
+    UI_SAMPLE_SECS="$UI_SAMPLE_SECS" \
+    bash -s
+else
+  emit_check_script | ssh -o BatchMode=yes -o ConnectTimeout=10 -i "$SSH_KEY" "$TARGET" \
+    "ROOT='' EXPECTED_SHA='$EXPECTED_SHA' EXPECT_WEB='$EXPECT_WEB' RUN_SOAK='$RUN_SOAK' SINCE='$SINCE' UI_SAMPLE_SECS='$UI_SAMPLE_SECS' bash -s"
+fi

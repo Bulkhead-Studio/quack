@@ -84,15 +84,37 @@ HARD_INVARIANT_ALIASES: dict[str, tuple[str, ...]] = {
     "self_echo_count": ("self_echo_count", "self_echo", "self_barge_in_count"),
     "duplicate_tts_count": ("duplicate_tts_count", "duplicate_tts"),
     "ws_error": ("ws_error", "ws_error_count", "ws_errors"),
+    "audible_empty_said_reply_count": ("audible_empty_said_reply_count", "audible_empty_said_reply"),
+    "pre_post_duplicate_audio_turns": ("pre_post_duplicate_audio_turns", "pre_post_duplicate_audio"),
+    "duplicate_same_turn_tool_count": ("duplicate_same_turn_tool_count", "duplicate_same_turn_tool"),
+    "sub2s_local_vad_barge_in_count": ("sub2s_local_vad_barge_in_count", "sub2s_local_vad_barge_in"),
+    "query_pre_post_speech_turns": ("query_pre_post_speech_turns", "query_pre_post_speech"),
 }
+
+TRACKED_EOS_LANGUAGES: tuple[str, ...] = ("en", "he", "ru")
+DEFAULT_MAX_EVAL_TOTAL_CPU_PCT = 25.0
+DEFAULT_MAX_SOAK_WAKE_TOTAL_CPU_P95_PCT = 25.0
+DEFAULT_MAX_SOAK_SUB2S_BARGE_IN = 3
+DEFAULT_MAX_EOS_P95_MS = 2500.0
+DEFAULT_MAX_HE_VS_EN_EOS_DRAG_RATIO = 2.0
 
 LOWER_IS_BETTER_METRICS: frozenset[str] = frozenset({
     "faph",
     "frr",
     "eval_duty_pct",
+    "eval_total_cpu_pct",
+    "wake_total_cpu_p95_pct",
     "ttfa_p95_ms",
     "barge_in_cutoff_p95_ms",
     "false_interrupt_retract_p95_ms",
+    "end_of_speech_p50_ms_en",
+    "end_of_speech_p95_ms_en",
+    "end_of_speech_p50_ms_he",
+    "end_of_speech_p95_ms_he",
+    "end_of_speech_p50_ms_ru",
+    "end_of_speech_p95_ms_ru",
+    "he_vs_en_eos_p50_ratio",
+    "he_vs_en_eos_p95_ratio",
 })
 HIGHER_IS_BETTER_METRICS: frozenset[str] = frozenset({
     "adapt_max_neg_margin",
@@ -2904,12 +2926,15 @@ def run_quackctl_health_selfcheck_gate(require_runnable: bool = True) -> GateRes
 
 def run_whisper_wake_bench_gate(
     out_dir_override: str | None = None,
+    baseline: dict[str, Any] | None = None,
 ) -> tuple[GateResult, dict[str, float]]:
-    """Run real WhisperWake streaming FAPH/FRR/CPU-duty + 50-step MAP drift benchmark ($0, 0 dB)."""
+    """Run real WhisperWake streaming FAPH/FRR/CPU-duty/total-CPU + 50-step MAP drift benchmark ($0, 0 dB)."""
     t0 = time.perf_counter()
     out_dir = Path(out_dir_override or DEFAULT_VOICE_OFFLINE_OUT).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     out_json = out_dir / "whisper-wake-bench.json"
+    audio_cfg = (baseline or {}).get("audio_thresholds") or {}
+    max_total_cpu_pct = float(audio_cfg.get("max_eval_total_cpu_pct", DEFAULT_MAX_EVAL_TOTAL_CPU_PCT))
     cmd = [
         *_python_script_cmd("tools/quack-wake-bench.py"),
         "--neg-hours",
@@ -2927,15 +2952,22 @@ def run_whisper_wake_bench_gate(
         if not isinstance(sc, dict):
             raise ValueError("expected JSON object from quack-wake-bench.py")
         m = sc.get("metrics") if isinstance(sc.get("metrics"), dict) else {}
-        for k in ("faph", "frr", "eval_duty_pct", "adapt_max_neg_margin"):
+        for k in ("faph", "frr", "eval_duty_pct", "eval_total_cpu_pct", "adapt_max_neg_margin"):
             if isinstance(m.get(k), (int, float)) and not isinstance(m.get(k), bool):
                 metrics_out[k] = float(m[k])
         subchecks = sc.get("gates") if isinstance(sc.get("gates"), list) else []
         failed_cnt = int(sc.get("failed", 1))
-        ok = res.returncode == 0 and failed_cnt == 0 and bool(metrics_out)
+        total_cpu = metrics_out.get("eval_total_cpu_pct")
+        total_cpu_ok = (
+            total_cpu is not None
+            and math.isfinite(total_cpu)
+            and total_cpu <= max_total_cpu_pct
+        )
+        ok = res.returncode == 0 and failed_cnt == 0 and bool(metrics_out) and total_cpu_ok
         details = (
             f"faph={metrics_out.get('faph')}, frr={metrics_out.get('frr')}, "
             f"eval_duty_pct={metrics_out.get('eval_duty_pct')}%, "
+            f"eval_total_cpu_pct={total_cpu}% (<={max_total_cpu_pct:.1f}%), "
             f"adapt_max_neg_margin={metrics_out.get('adapt_max_neg_margin')}"
         )
         return (
@@ -3009,9 +3041,11 @@ def run_stop_tflite_recall_gate(require_runnable: bool = True) -> GateResult:
 
 def _extract_hard_metric(report: dict[str, Any], canonical: str) -> float:
     metrics = report.get("metrics") if isinstance(report.get("metrics"), dict) else {}
+    counters = report.get("counters") if isinstance(report.get("counters"), dict) else {}
+    health = report.get("health") if isinstance(report.get("health"), dict) else {}
     observed: list[float] = []
     for alias in HARD_INVARIANT_ALIASES.get(canonical, (canonical,)):
-        for src in (report, metrics):
+        for src in (report, metrics, counters, health):
             val = src.get(alias)
             if isinstance(val, dict) and isinstance(val.get("max_ms"), (int, float)):
                 observed.append(float(val["max_ms"]))
@@ -3022,6 +3056,178 @@ def _extract_hard_metric(report: dict[str, Any], canonical: str) -> float:
     if any(not math.isfinite(v) for v in observed):
         return float("nan")
     return max(observed)
+
+
+def _percentile_nearest_rank(values: list[float], pct: float) -> float | None:
+    """Nearest-rank percentile matching `crates/quack-agent/src/health.rs::percentile_u64`."""
+    if not values:
+        return None
+    s = sorted(values)
+    rank = math.ceil(pct * len(s))
+    idx = min(len(s) - 1, max(0, rank - 1))
+    return float(s[idx])
+
+
+def extract_language_eos_stats(payloads: dict[str, Any] | list[dict[str, Any]]) -> dict[str, Any]:
+    """Extract per-language `end_of_speech_ms` p50/p95 and `he` vs `en` drag ratios.
+
+    Reads both pre-aggregated `by_input_language.<lang>.end_of_speech_p50_ms` / `end_of_speech_p95_ms`
+    rollups and raw turn traces (`turns`, `traces`, or `sessions[*].turns`) grouped by
+    `input_transcript_class` / `language_hint`.
+    """
+    items = [payloads] if isinstance(payloads, dict) else [p for p in payloads if isinstance(p, dict)]
+    raw_samples: dict[str, list[float]] = {}
+    preagg_p50: dict[str, list[float]] = {}
+    preagg_p95: dict[str, list[float]] = {}
+    preagg_turns: dict[str, int] = {}
+
+    def _collect_turn(turn: Any) -> None:
+        if not isinstance(turn, dict):
+            return
+        eos = turn.get("end_of_speech_ms")
+        if not isinstance(eos, (int, float)) or isinstance(eos, bool) or not math.isfinite(float(eos)) or float(eos) < 0:
+            return
+        lang_raw = (
+            turn.get("input_transcript_class")
+            or turn.get("language_hint")
+            or turn.get("language")
+        )
+        if not isinstance(lang_raw, str):
+            return
+        lang = lang_raw.strip().lower()
+        if not lang:
+            return
+        raw_samples.setdefault(lang, []).append(float(eos))
+
+    for payload in items:
+        for list_key in ("turns", "traces"):
+            seq = payload.get(list_key)
+            if isinstance(seq, list):
+                for t in seq:
+                    _collect_turn(t)
+        sessions = payload.get("sessions")
+        if isinstance(sessions, list):
+            for sess in sessions:
+                if isinstance(sess, dict) and isinstance(sess.get("turns"), list):
+                    for t in sess["turns"]:
+                        _collect_turn(t)
+        for container in (
+            payload,
+            payload.get("metrics") if isinstance(payload.get("metrics"), dict) else {},
+            payload.get("health") if isinstance(payload.get("health"), dict) else {},
+        ):
+            by_lang = container.get("by_input_language")
+            if not isinstance(by_lang, dict):
+                continue
+            for lang_k, entry in by_lang.items():
+                if not isinstance(lang_k, str) or not isinstance(entry, dict):
+                    continue
+                lang = lang_k.strip().lower()
+                if not lang:
+                    continue
+                p50 = entry.get("end_of_speech_p50_ms")
+                p95 = entry.get("end_of_speech_p95_ms")
+                if isinstance(p50, (int, float)) and not isinstance(p50, bool) and math.isfinite(float(p50)):
+                    preagg_p50.setdefault(lang, []).append(float(p50))
+                if isinstance(p95, (int, float)) and not isinstance(p95, bool) and math.isfinite(float(p95)):
+                    preagg_p95.setdefault(lang, []).append(float(p95))
+                tcnt = entry.get("turns")
+                if isinstance(tcnt, int) and not isinstance(tcnt, bool) and tcnt >= 0:
+                    preagg_turns[lang] = preagg_turns.get(lang, 0) + tcnt
+
+    all_langs = sorted(set(raw_samples) | set(preagg_p50) | set(preagg_p95))
+    by_language: dict[str, dict[str, Any]] = {}
+    flat_metrics: dict[str, float] = {}
+    for lang in all_langs:
+        samples = raw_samples.get(lang) or []
+        if samples:
+            p50_val = _percentile_nearest_rank(samples, 0.50)
+            p95_val = _percentile_nearest_rank(samples, 0.95)
+            count = len(samples)
+        else:
+            p50_val = max(preagg_p50[lang]) if preagg_p50.get(lang) else None
+            p95_val = max(preagg_p95[lang]) if preagg_p95.get(lang) else None
+            count = preagg_turns.get(lang, 0)
+        entry_out: dict[str, Any] = {"count": count}
+        if p50_val is not None:
+            entry_out["end_of_speech_p50_ms"] = round(p50_val, 2)
+        if p95_val is not None:
+            entry_out["end_of_speech_p95_ms"] = round(p95_val, 2)
+        by_language[lang] = entry_out
+        if lang in TRACKED_EOS_LANGUAGES:
+            if p50_val is not None:
+                flat_metrics[f"end_of_speech_p50_ms_{lang}"] = round(p50_val, 2)
+            if p95_val is not None:
+                flat_metrics[f"end_of_speech_p95_ms_{lang}"] = round(p95_val, 2)
+
+    he_entry = by_language.get("he") or {}
+    en_entry = by_language.get("en") or {}
+    he_vs_en_p50: float | None = None
+    he_vs_en_p95: float | None = None
+    if (
+        isinstance(he_entry.get("end_of_speech_p50_ms"), (int, float))
+        and isinstance(en_entry.get("end_of_speech_p50_ms"), (int, float))
+        and float(en_entry["end_of_speech_p50_ms"]) > 0.0
+    ):
+        he_vs_en_p50 = round(float(he_entry["end_of_speech_p50_ms"]) / float(en_entry["end_of_speech_p50_ms"]), 4)
+        flat_metrics["he_vs_en_eos_p50_ratio"] = he_vs_en_p50
+    if (
+        isinstance(he_entry.get("end_of_speech_p95_ms"), (int, float))
+        and isinstance(en_entry.get("end_of_speech_p95_ms"), (int, float))
+        and float(en_entry["end_of_speech_p95_ms"]) > 0.0
+    ):
+        he_vs_en_p95 = round(float(he_entry["end_of_speech_p95_ms"]) / float(en_entry["end_of_speech_p95_ms"]), 4)
+        flat_metrics["he_vs_en_eos_p95_ratio"] = he_vs_en_p95
+
+    return {
+        "by_language": by_language,
+        "he_vs_en_p50_ratio": he_vs_en_p50,
+        "he_vs_en_p95_ratio": he_vs_en_p95,
+        "flat_metrics": flat_metrics,
+    }
+
+
+def check_language_eos_budgets(
+    eos_stats: dict[str, Any],
+    baseline: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Return hard failures when per-language end_of_speech_ms or Hebrew-vs-English drag exceeds budget."""
+    audio_cfg = baseline.get("audio_thresholds") or {}
+    max_eos_p95 = float(audio_cfg.get("max_end_of_speech_p95_ms", DEFAULT_MAX_EOS_P95_MS))
+    max_he_en_drag = float(audio_cfg.get("max_he_vs_en_eos_drag_ratio", DEFAULT_MAX_HE_VS_EN_EOS_DRAG_RATIO))
+    failures: list[dict[str, Any]] = []
+    by_lang = eos_stats.get("by_language") if isinstance(eos_stats.get("by_language"), dict) else {}
+    for lang in TRACKED_EOS_LANGUAGES:
+        entry = by_lang.get(lang)
+        if not isinstance(entry, dict):
+            continue
+        p95 = entry.get("end_of_speech_p95_ms")
+        if isinstance(p95, (int, float)) and not isinstance(p95, bool):
+            if not math.isfinite(float(p95)) or float(p95) > max_eos_p95:
+                failures.append(
+                    {
+                        "invariant": f"end_of_speech_p95_ms_{lang}",
+                        "observed": float(p95),
+                        "expected": f"<={max_eos_p95}",
+                        "details": f"{lang} end_of_speech_p95_ms={p95} exceeds {max_eos_p95}ms budget",
+                    }
+                )
+    for ratio_key, metric_name in (
+        ("he_vs_en_p50_ratio", "he_vs_en_eos_p50_ratio"),
+        ("he_vs_en_p95_ratio", "he_vs_en_eos_p95_ratio"),
+    ):
+        ratio = eos_stats.get(ratio_key)
+        if isinstance(ratio, (int, float)) and not isinstance(ratio, bool):
+            if not math.isfinite(float(ratio)) or float(ratio) > max_he_en_drag:
+                failures.append(
+                    {
+                        "invariant": metric_name,
+                        "observed": float(ratio),
+                        "expected": f"<={max_he_en_drag}",
+                        "details": f"{metric_name}={ratio}x exceeds {max_he_en_drag}x drag ceiling",
+                    }
+                )
+    return failures
 
 
 def aggregate_stochastic_v2_trials(
@@ -3111,6 +3317,10 @@ def aggregate_stochastic_v2_trials(
         min_scen_pass_at_k = 0.0
         failed_pass_at_k = ["<no-scenarios>"]
 
+    eos_stats = extract_language_eos_stats(trial_reports)
+    eos_failures = check_language_eos_budgets(eos_stats, baseline)
+    hard_failures.extend(eos_failures)
+
     stochastic_rates = {
         "trials": trials,
         "scenario_count": len(per_scenario),
@@ -3121,12 +3331,18 @@ def aggregate_stochastic_v2_trials(
         "min_pass_at_k_threshold": min_pass_at_k,
         "scenarios_failing_pass_at_k": failed_pass_at_k,
         "per_scenario": per_scenario,
+        "end_of_speech_by_language": {
+            "by_language": eos_stats["by_language"],
+            "he_vs_en_p50_ratio": eos_stats["he_vs_en_p50_ratio"],
+            "he_vs_en_p95_ratio": eos_stats["he_vs_en_p95_ratio"],
+        },
     }
 
     cand_metrics: dict[str, float] = {
         "pass_pow_3": overall_pass_pow_k,
         "min_scenario_pass_at_3": min_scen_pass_at_k,
     }
+    cand_metrics.update(eos_stats["flat_metrics"])
     if ttfa_vals:
         cand_metrics["ttfa_p95_ms"] = round(max(ttfa_vals), 2)
     if tool_acc_vals:
@@ -3155,6 +3371,18 @@ def aggregate_stochastic_v2_trials(
             "details": f"min_pass@{trials}={min_scen_pass_at_k:.2f}, failing={failed_pass_at_k}",
         },
     ]
+    if eos_stats["by_language"]:
+        subchecks.append(
+            {
+                "id": "language-end-of-speech-latency",
+                "status": "pass" if not eos_failures else "fail",
+                "details": (
+                    f"langs={sorted(eos_stats['by_language'].keys())}, "
+                    f"he_vs_en_p50={eos_stats['he_vs_en_p50_ratio']}, "
+                    f"he_vs_en_p95={eos_stats['he_vs_en_p95_ratio']}"
+                ),
+            }
+        )
     gate = GateResult(
         id="voice-release-v2-trials",
         status="pass" if ok else "fail",
@@ -3297,10 +3525,16 @@ def evaluate_soak_health_report(
     """Evaluate production `quackctl health --since <window> --json` output for hard violations and SHA regressions."""
     audio_cfg = baseline.get("audio_thresholds") or {}
     max_soak_duty = float(audio_cfg.get("max_soak_wake_eval_duty_p95_pct", 25.0))
+    max_soak_total_cpu = float(
+        audio_cfg.get("max_soak_wake_total_cpu_p95_pct", DEFAULT_MAX_SOAK_WAKE_TOTAL_CPU_P95_PCT)
+    )
+    max_soak_sub2s = int(
+        audio_cfg.get("max_soak_sub2s_local_vad_barge_in_count", DEFAULT_MAX_SOAK_SUB2S_BARGE_IN)
+    )
     counters = health_data.get("counters") if isinstance(health_data.get("counters"), dict) else health_data
     metrics_blk = health_data.get("metrics") if isinstance(health_data.get("metrics"), dict) else {}
 
-    def _get_num(src_obj: dict[str, Any], *keys: str) -> float:
+    def _get_opt_num(src_obj: dict[str, Any], *keys: str) -> float | None:
         sources = (src_obj,)
         if src_obj is health_data:
             sources = (health_data, counters, metrics_blk)
@@ -3309,16 +3543,26 @@ def evaluate_soak_health_report(
                 val = src.get(key)
                 if isinstance(val, (int, float)) and not isinstance(val, bool):
                     return float(val)
-        return 0.0
+        return None
+
+    def _get_num(src_obj: dict[str, Any], *keys: str) -> float:
+        found = _get_opt_num(src_obj, *keys)
+        return found if found is not None else 0.0
 
     self_echo = _get_num(health_data, "self_echo_count", "self_echo")
     pcm_drop = _get_num(health_data, "pcm24k_zero_dropout_count", "pcm24k_zero_dropout")
     wake_duty_p95 = _get_num(health_data, "wake_eval_duty_p95_pct")
+    wake_total_cpu_p95 = _get_opt_num(health_data, "wake_total_cpu_p95_pct", "eval_total_cpu_pct")
     wedged_resume = _get_num(
         health_data,
         "wedged_resume_without_transcript_count",
         "wedged_resume_without_transcript",
     )
+    audible_empty = _get_num(health_data, "audible_empty_said_reply_count", "audible_empty_said_reply")
+    pre_post_dup = _get_num(health_data, "pre_post_duplicate_audio_turns", "pre_post_duplicate_audio")
+    dup_tool = _get_num(health_data, "duplicate_same_turn_tool_count", "duplicate_same_turn_tool")
+    sub2s_barge = _get_num(health_data, "sub2s_local_vad_barge_in_count", "sub2s_local_vad_barge_in")
+    query_pre_post = _get_num(health_data, "query_pre_post_speech_turns", "query_pre_post_speech")
 
     hard_failures: list[dict[str, Any]] = []
     if self_echo > 0:
@@ -3329,10 +3573,46 @@ def evaluate_soak_health_report(
         hard_failures.append(
             {"invariant": "wake_eval_duty_p95_pct", "observed": wake_duty_p95, "expected": f"<={max_soak_duty}"}
         )
+    if wake_total_cpu_p95 is not None and (not math.isfinite(wake_total_cpu_p95) or wake_total_cpu_p95 > max_soak_total_cpu):
+        hard_failures.append(
+            {
+                "invariant": "wake_total_cpu_p95_pct",
+                "observed": wake_total_cpu_p95,
+                "expected": f"<={max_soak_total_cpu}",
+            }
+        )
     if wedged_resume > 0:
         hard_failures.append(
             {"invariant": "wedged_resume_without_transcript", "observed": wedged_resume, "expected": 0}
         )
+    if audible_empty > 0:
+        hard_failures.append(
+            {"invariant": "audible_empty_said_reply_count", "observed": audible_empty, "expected": 0}
+        )
+    if pre_post_dup > 0:
+        hard_failures.append(
+            {"invariant": "pre_post_duplicate_audio_turns", "observed": pre_post_dup, "expected": 0}
+        )
+    if dup_tool > 0:
+        hard_failures.append(
+            {"invariant": "duplicate_same_turn_tool_count", "observed": dup_tool, "expected": 0}
+        )
+    if sub2s_barge >= max_soak_sub2s:
+        hard_failures.append(
+            {
+                "invariant": "sub2s_local_vad_barge_in_count",
+                "observed": sub2s_barge,
+                "expected": f"<{max_soak_sub2s}",
+            }
+        )
+    if query_pre_post > 0:
+        hard_failures.append(
+            {"invariant": "query_pre_post_speech_turns", "observed": query_pre_post, "expected": 0}
+        )
+
+    eos_stats = extract_language_eos_stats(health_data)
+    hard_failures.extend(check_language_eos_budgets(eos_stats, baseline))
+
     raw_hard_viols = health_data.get("hard_violations")
     if isinstance(raw_hard_viols, list):
         seen_invs = {f.get("invariant") for f in hard_failures}
@@ -3374,10 +3654,16 @@ def evaluate_soak_health_report(
             ("self_echo", ("self_echo_count", "self_echo")),
             ("pcm24k_zero_dropout", ("pcm24k_zero_dropout_count", "pcm24k_zero_dropout")),
             ("wake_eval_duty_p95_pct", ("wake_eval_duty_p95_pct",)),
+            ("wake_total_cpu_p95_pct", ("wake_total_cpu_p95_pct", "eval_total_cpu_pct")),
             (
                 "wedged_resume_without_transcript",
                 ("wedged_resume_without_transcript_count", "wedged_resume_without_transcript"),
             ),
+            ("audible_empty_said_reply_count", ("audible_empty_said_reply_count", "audible_empty_said_reply")),
+            ("pre_post_duplicate_audio_turns", ("pre_post_duplicate_audio_turns", "pre_post_duplicate_audio")),
+            ("duplicate_same_turn_tool_count", ("duplicate_same_turn_tool_count", "duplicate_same_turn_tool")),
+            ("sub2s_local_vad_barge_in_count", ("sub2s_local_vad_barge_in_count", "sub2s_local_vad_barge_in")),
+            ("query_pre_post_speech_turns", ("query_pre_post_speech_turns", "query_pre_post_speech")),
         ):
             pv = next(
                 (float(prev_sha[a]) for a in aliases if isinstance(prev_sha.get(a), (int, float)) and not isinstance(prev_sha.get(a), bool)),
@@ -3389,12 +3675,33 @@ def evaluate_soak_health_report(
             )
             if pv is not None and cv is not None:
                 d = round(cv - pv, 4)
-                regressed = cv > pv + (1.0 if canonical_k == "wake_eval_duty_p95_pct" else 0.0)
+                tol = 1.0 if canonical_k in ("wake_eval_duty_p95_pct", "wake_total_cpu_p95_pct") else 0.0
+                regressed = cv > pv + tol
                 metric_diffs[canonical_k] = {"previous": pv, "candidate": cv, "delta": d, "regressed": regressed}
                 if regressed:
                     hard_failures.append(
                         {
                             "invariant": f"sha_regression:{canonical_k}",
+                            "previous_sha": prev_id,
+                            "candidate_sha": cand_id,
+                            "observed": cv,
+                            "previous": pv,
+                        }
+                    )
+        prev_eos = extract_language_eos_stats(prev_sha)["flat_metrics"]
+        cand_eos = extract_language_eos_stats(cand_sha)["flat_metrics"]
+        for lang in TRACKED_EOS_LANGUAGES:
+            ek = f"end_of_speech_p95_ms_{lang}"
+            pv = prev_eos.get(ek)
+            cv = cand_eos.get(ek)
+            if pv is not None and cv is not None:
+                d = round(cv - pv, 4)
+                regressed = cv > pv + 150.0
+                metric_diffs[ek] = {"previous": pv, "candidate": cv, "delta": d, "regressed": regressed}
+                if regressed:
+                    hard_failures.append(
+                        {
+                            "invariant": f"sha_regression:{ek}",
                             "previous_sha": prev_id,
                             "candidate_sha": cand_id,
                             "observed": cv,
@@ -3409,17 +3716,36 @@ def evaluate_soak_health_report(
         "self_echo": self_echo,
         "pcm24k_zero_dropout": pcm_drop,
         "wake_eval_duty_p95_pct": wake_duty_p95,
+        "wake_total_cpu_p95_pct": wake_total_cpu_p95,
         "wedged_resume_without_transcript": wedged_resume,
+        "audible_empty_said_reply_count": audible_empty,
+        "pre_post_duplicate_audio_turns": pre_post_dup,
+        "duplicate_same_turn_tool_count": dup_tool,
+        "sub2s_local_vad_barge_in_count": sub2s_barge,
+        "query_pre_post_speech_turns": query_pre_post,
+        "end_of_speech_by_language": {
+            "by_language": eos_stats["by_language"],
+            "he_vs_en_p50_ratio": eos_stats["he_vs_en_p50_ratio"],
+            "he_vs_en_p95_ratio": eos_stats["he_vs_en_p95_ratio"],
+        },
         "sha_diff": sha_diff,
     }
     ok = not hard_failures
+    total_cpu_part = (
+        f", wake_total_cpu_p95_pct={wake_total_cpu_p95}%"
+        if wake_total_cpu_p95 is not None
+        else ""
+    )
     gate = GateResult(
         id="soak-production-health",
         status="pass" if ok else "fail",
         duration_ms=0.0,
         details=(
             f"unit={unit}, since={since}, self_echo={self_echo}, pcm24k_zero_dropout={pcm_drop}, "
-            f"wake_eval_duty_p95_pct={wake_duty_p95}%, wedged_resume_without_transcript={wedged_resume}, "
+            f"wake_eval_duty_p95_pct={wake_duty_p95}%{total_cpu_part}, "
+            f"wedged_resume_without_transcript={wedged_resume}, "
+            f"audible_empty={audible_empty}, pre_post_dup={pre_post_dup}, dup_tool={dup_tool}, "
+            f"sub2s_barge={sub2s_barge}, query_pre_post={query_pre_post}, "
             f"hard_failures={len(hard_failures)}"
         ),
         repro_cmd=repro_cmd,
@@ -3552,8 +3878,9 @@ def build_eval_scorecard_v2(
     }
 
 
-def run_verdict_selftest() -> int:
+def run_verdict_selftest(as_json: bool = False) -> int:
     from unittest.mock import patch
+    t_st = time.perf_counter()
 
     os_pass = {"passed": 1, "skipped": 0, "failed": 0, "checks": [{"status": "pass"}]}
     voice_pass = {"total": 1, "passed": 1, "failed": 0}
@@ -3628,30 +3955,95 @@ def run_verdict_selftest() -> int:
     if (required.status, optional.status) != ("fail", "skip"):
         return 1
 
-    # Baseline loading & monotonic regression detection
+    # Baseline loading & monotonic regression detection (including multi-thread wake CPU & per-language EOS)
     baseline = load_baseline(DEFAULT_BASELINE_PATH)
+    extended_baseline = {
+        **baseline,
+        "measured_metrics": {
+            **(baseline.get("measured_metrics") or {}),
+            "eval_total_cpu_pct": 25.0,
+            "wake_total_cpu_p95_pct": 25.0,
+            "end_of_speech_p50_ms_he": 900.0,
+            "end_of_speech_p95_ms_he": 1500.0,
+            "he_vs_en_eos_p50_ratio": 1.4,
+        },
+    }
     clean_cand = {
         "faph": 0.25,
         "frr": 0.02,
         "eval_duty_pct": 11.0,
+        "eval_total_cpu_pct": 16.5,
+        "wake_total_cpu_p95_pct": 18.0,
+        "end_of_speech_p50_ms_he": 720.0,
+        "end_of_speech_p95_ms_he": 1200.0,
+        "he_vs_en_eos_p50_ratio": 1.15,
         "adapt_max_neg_margin": 0.45,
         "pass_pow_3": 0.9333,
         "min_scenario_pass_at_3": 1.0,
     }
-    deltas_ok, regs_ok = compare_metrics_against_baseline(clean_cand, baseline)
-    if regs_ok or deltas_ok["faph"]["regressed"]:
+    deltas_ok, regs_ok = compare_metrics_against_baseline(clean_cand, extended_baseline)
+    if regs_ok or deltas_ok["faph"]["regressed"] or deltas_ok["eval_total_cpu_pct"]["regressed"]:
         print(f"clean baseline comparison unexpectedly regressed: {regs_ok}", file=sys.stderr)
         return 1
     for bad_key, bad_val in (
         ("faph", 0.55),
         ("frr", 0.08),
         ("eval_duty_pct", 18.0),
+        ("eval_total_cpu_pct", 26.0),
+        ("wake_total_cpu_p95_pct", 26.5),
+        ("end_of_speech_p95_ms_he", 1650.0),
+        ("he_vs_en_eos_p50_ratio", 1.65),
         ("adapt_max_neg_margin", 0.30),
         ("pass_pow_3", 0.80),
     ):
-        _, regs_bad = compare_metrics_against_baseline({**clean_cand, bad_key: bad_val}, baseline)
+        _, regs_bad = compare_metrics_against_baseline({**clean_cand, bad_key: bad_val}, extended_baseline)
         if not regs_bad:
             print(f"baseline regression not caught for {bad_key}={bad_val}", file=sys.stderr)
+            return 1
+
+    # WhisperWake bench gate total-CPU extraction & ceiling enforcement
+    wb_clean_json = json.dumps(
+        {
+            "schema_version": 1,
+            "status": "pass",
+            "passed": 5,
+            "failed": 0,
+            "metrics": {
+                "faph": 0.2,
+                "frr": 0.01,
+                "eval_duty_pct": 9.5,
+                "eval_total_cpu_pct": 17.8,
+                "adapt_max_neg_margin": 0.42,
+            },
+            "gates": [],
+        }
+    )
+    wb_bad_cpu_json = json.dumps(
+        {
+            "schema_version": 1,
+            "status": "pass",
+            "passed": 5,
+            "failed": 0,
+            "metrics": {
+                "faph": 0.2,
+                "frr": 0.01,
+                "eval_duty_pct": 9.5,
+                "eval_total_cpu_pct": 28.4,
+                "adapt_max_neg_margin": 0.42,
+            },
+            "gates": [],
+        }
+    )
+    with tempfile.TemporaryDirectory(prefix="quack-wb-selftest-") as wtd:
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, wb_clean_json, "")):
+            wb_g_ok, wb_m_ok = run_whisper_wake_bench_gate(out_dir_override=wtd, baseline=baseline)
+        if wb_g_ok.status != "pass" or abs(wb_m_ok.get("eval_total_cpu_pct", 0.0) - 17.8) > 1e-6:
+            print(f"clean whisper-wake-bench total CPU check failed: {wb_g_ok} {wb_m_ok}", file=sys.stderr)
+            return 1
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, wb_bad_cpu_json, "")):
+            wb_g_bad, _ = run_whisper_wake_bench_gate(out_dir_override=wtd, baseline=baseline)
+        if wb_g_bad.status != "fail":
+            print(f"whisper-wake-bench high eval_total_cpu_pct was not rejected: {wb_g_bad}", file=sys.stderr)
             return 1
 
     # Hard invariants (pass^3=100%) vs stochastic behavioral pass^3 / pass@3
@@ -3665,6 +4057,18 @@ def run_verdict_selftest() -> int:
             "self_echo_count": 0,
             "duplicate_tts_count": 0,
             "ws_error": 0,
+            "audible_empty_said_reply_count": 0,
+            "pre_post_duplicate_audio_turns": 0,
+            "duplicate_same_turn_tool_count": 0,
+            "sub2s_local_vad_barge_in_count": 0,
+            "query_pre_post_speech_turns": 0,
+            "turns": [
+                {"input_transcript_class": "en", "end_of_speech_ms": 500},
+                {"input_transcript_class": "en", "end_of_speech_ms": 600},
+                {"input_transcript_class": "he", "end_of_speech_ms": 620},
+                {"language_hint": "he", "end_of_speech_ms": 740},
+                {"input_transcript_class": "ru", "end_of_speech_ms": 580},
+            ],
             "metrics": {"ttfa_p95_ms": 1350.0, "tool_accuracy_rate": 0.96},
             "sessions": [{"session_id": f"s{i:02d}", "passed": f"s{i:02d}" not in flaky_fail} for i in range(1, 16)],
         }
@@ -3673,14 +4077,69 @@ def run_verdict_selftest() -> int:
         return rep
 
     # 14/15 pass 3/3, 1 passes 2/3 -> pass^3 = 14/15 = 0.9333 >= 0.85, all pass@3 == 1.0 -> PASS
-    g_pass, hf_pass, sr_pass, _ = aggregate_stochastic_v2_trials(
+    g_pass, hf_pass, sr_pass, cm_pass = aggregate_stochastic_v2_trials(
         [_mk_trial(), _mk_trial(), _mk_trial(flaky_fail={"s09"})],
         baseline=baseline,
         trials=3,
         repro_cmd="test",
     )
-    if g_pass.status != "pass" or hf_pass or sr_pass["pass_pow_3"] < 0.85 or sr_pass["min_scenario_pass_at_k"] != 1.0:
-        print(f"clean 3-trial stochastic aggregation failed: {g_pass} {hf_pass} {sr_pass}", file=sys.stderr)
+    if (
+        g_pass.status != "pass"
+        or hf_pass
+        or sr_pass["pass_pow_3"] < 0.85
+        or sr_pass["min_scenario_pass_at_k"] != 1.0
+        or cm_pass.get("end_of_speech_p50_ms_en") != 500.0
+        or cm_pass.get("end_of_speech_p95_ms_he") != 740.0
+        or cm_pass.get("end_of_speech_p50_ms_ru") != 580.0
+        or abs(cm_pass.get("he_vs_en_eos_p50_ratio", 0.0) - 1.24) > 1e-4
+    ):
+        print(f"clean 3-trial stochastic aggregation failed: {g_pass} {hf_pass} {sr_pass} {cm_pass}", file=sys.stderr)
+        return 1
+
+    # Per-language end_of_speech_ms ceiling & Hebrew-vs-English drag ratio negative controls
+    g_eos_slow, hf_eos_slow, _, _ = aggregate_stochastic_v2_trials(
+        [
+            _mk_trial(),
+            _mk_trial(
+                hard_override={
+                    "turns": [
+                        {"input_transcript_class": "en", "end_of_speech_ms": 500},
+                        {"input_transcript_class": "he", "end_of_speech_ms": 2800},
+                    ]
+                }
+            ),
+            _mk_trial(),
+        ],
+        baseline=baseline,
+        trials=3,
+        repro_cmd="test",
+    )
+    if g_eos_slow.status != "fail" or not any(
+        f.get("invariant") == "end_of_speech_p95_ms_he" for f in hf_eos_slow
+    ):
+        print(f"high Hebrew end_of_speech_p95_ms was not rejected: {g_eos_slow} {hf_eos_slow}", file=sys.stderr)
+        return 1
+
+    g_eos_drag, hf_eos_drag, _, _ = aggregate_stochastic_v2_trials(
+        [
+            _mk_trial(
+                hard_override={
+                    "turns": [
+                        {"input_transcript_class": "en", "end_of_speech_ms": 400},
+                        {"input_transcript_class": "he", "end_of_speech_ms": 1100},
+                    ]
+                }
+            )
+            for _ in range(3)
+        ],
+        baseline=baseline,
+        trials=3,
+        repro_cmd="test",
+    )
+    if g_eos_drag.status != "fail" or not any(
+        f.get("invariant") == "he_vs_en_eos_p50_ratio" for f in hf_eos_drag
+    ):
+        print(f"high Hebrew-vs-English EOS drag ratio was not rejected: {g_eos_drag} {hf_eos_drag}", file=sys.stderr)
         return 1
 
     # 3/15 scenarios fail 1 trial -> pass^3 = 12/15 = 0.80 < 0.85 -> FAIL
@@ -3724,7 +4183,18 @@ def run_verdict_selftest() -> int:
         "self_echo_count": 0,
         "pcm24k_zero_dropout_count": 0,
         "wake_eval_duty_p95_pct": 12.5,
+        "wake_total_cpu_p95_pct": 18.0,
         "wedged_resume_without_transcript_count": 0,
+        "audible_empty_said_reply_count": 0,
+        "pre_post_duplicate_audio_turns": 0,
+        "duplicate_same_turn_tool_count": 0,
+        "sub2s_local_vad_barge_in_count": 2,
+        "query_pre_post_speech_turns": 0,
+        "by_input_language": {
+            "en": {"turns": 10, "end_of_speech_p50_ms": 500, "end_of_speech_p95_ms": 800},
+            "he": {"turns": 10, "end_of_speech_p50_ms": 650, "end_of_speech_p95_ms": 1100},
+            "ru": {"turns": 4, "end_of_speech_p50_ms": 550, "end_of_speech_p95_ms": 900},
+        },
         "hard_violations": [],
         "by_git_sha": {
             "aaaa111": {
@@ -3732,29 +4202,93 @@ def run_verdict_selftest() -> int:
                 "self_echo_count": 0,
                 "pcm24k_zero_dropout_count": 0,
                 "wake_eval_duty_p95_pct": 13.0,
+                "wake_total_cpu_p95_pct": 19.0,
                 "wedged_resume_without_transcript_count": 0,
+                "audible_empty_said_reply_count": 0,
+                "pre_post_duplicate_audio_turns": 0,
+                "duplicate_same_turn_tool_count": 0,
+                "sub2s_local_vad_barge_in_count": 1,
+                "query_pre_post_speech_turns": 0,
+                "by_input_language": {
+                    "en": {"turns": 5, "end_of_speech_p50_ms": 500, "end_of_speech_p95_ms": 800},
+                    "he": {"turns": 5, "end_of_speech_p50_ms": 650, "end_of_speech_p95_ms": 1100},
+                },
             },
             "bbbb222": {
                 "git_sha": "bbbb222",
                 "self_echo_count": 0,
                 "pcm24k_zero_dropout_count": 0,
                 "wake_eval_duty_p95_pct": 12.5,
+                "wake_total_cpu_p95_pct": 18.0,
                 "wedged_resume_without_transcript_count": 0,
+                "audible_empty_said_reply_count": 0,
+                "pre_post_duplicate_audio_turns": 0,
+                "duplicate_same_turn_tool_count": 0,
+                "sub2s_local_vad_barge_in_count": 1,
+                "query_pre_post_speech_turns": 0,
+                "by_input_language": {
+                    "en": {"turns": 5, "end_of_speech_p50_ms": 500, "end_of_speech_p95_ms": 800},
+                    "he": {"turns": 5, "end_of_speech_p50_ms": 650, "end_of_speech_p95_ms": 1120},
+                },
             },
         },
     }
-    gs_ok, hfs_ok, _ = evaluate_soak_health_report(
+    gs_ok, hfs_ok, soak_d_ok = evaluate_soak_health_report(
         soak_clean, baseline=baseline, unit="quack@192.0.2.10", since="24h", repro_cmd="test"
     )
-    if gs_ok.status != "pass" or hfs_ok:
-        print(f"clean soak failed: {gs_ok} {hfs_ok}", file=sys.stderr)
+    if (
+        gs_ok.status != "pass"
+        or hfs_ok
+        or soak_d_ok.get("wake_total_cpu_p95_pct") != 18.0
+        or soak_d_ok["end_of_speech_by_language"]["he_vs_en_p50_ratio"] != 1.3
+    ):
+        print(f"clean soak failed: {gs_ok} {hfs_ok} {soak_d_ok}", file=sys.stderr)
         return 1
 
     for bad_soak in (
         {"self_echo_count": 1},
         {"pcm24k_zero_dropout_count": 2},
         {"wake_eval_duty_p95_pct": 25.5},
+        {"wake_total_cpu_p95_pct": 25.5},
         {"wedged_resume_without_transcript_count": 1},
+        {"audible_empty_said_reply_count": 1},
+        {"pre_post_duplicate_audio_turns": 1},
+        {"duplicate_same_turn_tool_count": 1},
+        {"sub2s_local_vad_barge_in_count": 3},
+        {"query_pre_post_speech_turns": 1},
+        {
+            "by_input_language": {
+                "en": {"turns": 10, "end_of_speech_p50_ms": 500, "end_of_speech_p95_ms": 800},
+                "he": {"turns": 10, "end_of_speech_p50_ms": 1200, "end_of_speech_p95_ms": 1600},
+            }
+        },
+        {
+            "by_input_language": {
+                "en": {"turns": 10, "end_of_speech_p50_ms": 500, "end_of_speech_p95_ms": 800},
+                "he": {"turns": 10, "end_of_speech_p50_ms": 900, "end_of_speech_p95_ms": 2700},
+            }
+        },
+        {
+            "by_git_sha": {
+                "aaaa111": {**soak_clean["by_git_sha"]["aaaa111"]},
+                "bbbb222": {
+                    **soak_clean["by_git_sha"]["bbbb222"],
+                    "wake_total_cpu_p95_pct": 22.5,
+                },
+            }
+        },
+        {
+            "by_git_sha": {
+                "aaaa111": {**soak_clean["by_git_sha"]["aaaa111"]},
+                "bbbb222": {
+                    **soak_clean["by_git_sha"]["bbbb222"],
+                    "by_input_language": {
+                        "en": {"turns": 5, "end_of_speech_p50_ms": 500, "end_of_speech_p95_ms": 800},
+                        "he": {"turns": 5, "end_of_speech_p50_ms": 700, "end_of_speech_p95_ms": 1400},
+                    },
+                },
+            }
+        },
         {"hard_violations": [{"code": "voice_sound_overlap", "severity": "hard", "count": 1, "message": "overlap"}]},
     ):
         bad_payload = {**soak_clean, **bad_soak}
@@ -3800,10 +4334,31 @@ def run_verdict_selftest() -> int:
             print(f"receipt roundtrip failed: {rcpt}", file=sys.stderr)
             return 1
 
-    print(
+    msg = (
         "quack-eval self-test: OS, voice, media, baseline monotonicity, 3-trial pass^3/pass@3, "
-        "hard-invariant separation, soak violations, schema v2, and receipt roundtrip passed"
+        "hard-invariant separation (incl. 5 double-response/barge-in counters), per-language end_of_speech_ms, "
+        "multi-thread wake CPU, soak violations, schema v2, and receipt roundtrip passed"
     )
+    if as_json:
+        print(
+            _dumps_strict_json(
+                {
+                    "schema_version": 2,
+                    "suite": "quack-eval",
+                    "mode": "self-test",
+                    "status": "pass",
+                    "passed": 1,
+                    "skipped": 0,
+                    "failed": 0,
+                    "total_ms": round((time.perf_counter() - t_st) * 1000.0, 2),
+                    "details": msg,
+                    "hard_invariant_count": len(HARD_INVARIANT_ALIASES),
+                },
+                indent=2,
+            )
+        )
+    else:
+        print(msg)
     return 0
 
 
@@ -3876,7 +4431,7 @@ def main() -> int:
     )
     args = parser.parse_args()
     if args.self_test:
-        return run_verdict_selftest()
+        return run_verdict_selftest(as_json=args.json)
 
     if args.gate == "soak" and not args.unit:
         print("Error: --gate soak requires --unit <user@host>", file=sys.stderr)
@@ -3923,7 +4478,7 @@ def main() -> int:
         gates.append(run_quackctl_health_selfcheck_gate(require_runnable=True))
 
     def _run_gate_audio() -> None:
-        wb_gate, wb_metrics = run_whisper_wake_bench_gate(out_dir_override=args.out)
+        wb_gate, wb_metrics = run_whisper_wake_bench_gate(out_dir_override=args.out, baseline=baseline)
         gates.append(wb_gate)
         candidate_metrics.update(wb_metrics)
         gates.append(run_spatial_scorecard_gate(require_runnable=True, out_dir_override=args.out))
