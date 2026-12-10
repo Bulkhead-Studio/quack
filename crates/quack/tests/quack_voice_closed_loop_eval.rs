@@ -1633,6 +1633,42 @@ impl VoiceSession for ObservingLiveVoice {
         Ok(())
     }
 
+    async fn send_tool_response_batch(
+        &self,
+        responses: Vec<(String, String, Value)>,
+    ) -> Result<(), String> {
+        let meta: Vec<(String, String, bool, Option<Value>)> = responses
+            .iter()
+            .map(|(call_id, name, response)| {
+                (
+                    call_id.clone(),
+                    name.clone(),
+                    response.get("error").is_none(),
+                    response.get("status").cloned(),
+                )
+            })
+            .collect();
+        self.inner.send_tool_response_batch(responses).await?;
+        {
+            let mut reply = self.monitor.reply.lock().unwrap();
+            for (call_id, _, _, _) in &meta {
+                reply.pending_tools.remove(call_id);
+            }
+        }
+        for (call_id, name, ok, status) in meta {
+            self.monitor.record_timeline(
+                "tool_result",
+                json!({
+                    "call_id": call_id,
+                    "name": name,
+                    "ok": ok,
+                    "status": status,
+                }),
+            );
+        }
+        Ok(())
+    }
+
     async fn settle_tool_call_batch(&self, call_ids: &[String]) -> Result<(), String> {
         self.inner.settle_tool_call_batch(call_ids).await
     }
@@ -9536,6 +9572,89 @@ fn synth_whisper_wake_detection(id: &str, phrase: &str) -> wakeword::WakeDetecti
         at: Duration::from_secs(1),
         at_samples: 16_000,
     }
+}
+
+#[test]
+fn fast_observing_live_voice_forwards_tool_response_batch_atomically() {
+    struct BatchSpy {
+        batch_calls: std::sync::Mutex<Vec<usize>>,
+        single_calls: std::sync::atomic::AtomicUsize,
+    }
+    #[async_trait]
+    impl VoiceSession for BatchSpy {
+        fn backend_name(&self) -> &'static str {
+            "batch-spy"
+        }
+        async fn send_pcm16_16k(&self, _pcm_bytes: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+        async fn commit_audio(&self) -> Result<(), String> {
+            Ok(())
+        }
+        async fn send_text(&self, _text: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn send_tool_response(
+            &self,
+            _call_id: &str,
+            _name: &str,
+            _response: Value,
+        ) -> Result<(), String> {
+            self.single_calls.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+        async fn send_tool_response_batch(
+            &self,
+            responses: Vec<(String, String, Value)>,
+        ) -> Result<(), String> {
+            self.batch_calls.lock().unwrap().push(responses.len());
+            Ok(())
+        }
+        async fn interrupt(&self) -> Result<(), String> {
+            Ok(())
+        }
+        async fn next_event(&self, _timeout: Duration) -> Result<Option<VoiceEvent>, String> {
+            Ok(None)
+        }
+        async fn close(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let spy = Arc::new(BatchSpy {
+        batch_calls: std::sync::Mutex::new(Vec::new()),
+        single_calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let monitor = Arc::new(SessionMonitor::default());
+    {
+        let mut reply = monitor.reply.lock().unwrap();
+        reply.pending_tools.insert("c-cancel".into());
+        reply.pending_tools.insert("c-set".into());
+    }
+    let wrapped = ObservingLiveVoice {
+        inner: spy.clone(),
+        monitor: Arc::clone(&monitor),
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        wrapped
+            .send_tool_response_batch(vec![
+                ("c-cancel".into(), "timer".into(), json!({"ok": true})),
+                ("c-set".into(), "timer".into(), json!({"ok": true})),
+            ])
+            .await
+            .unwrap();
+    });
+    assert_eq!(
+        *spy.batch_calls.lock().unwrap(),
+        vec![2],
+        "ObservingLiveVoice must forward multi-call tool batches in one call, not split into two frames"
+    );
+    assert_eq!(spy.single_calls.load(Ordering::Acquire), 0);
+    assert!(monitor.reply.lock().unwrap().pending_tools.is_empty());
 }
 
 #[test]
