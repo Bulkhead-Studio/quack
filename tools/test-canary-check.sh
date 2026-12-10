@@ -288,7 +288,7 @@ assert_contains "$out" "aec_erle_sample_count=4" "baseline should surface aec_er
 echo "PASS: clean baseline canary (all 5 checks + active-playback ERLE)"
 
 for channel in audible_empty_said_reply_count pre_post_duplicate_audio_turns duplicate_same_turn_tool_count sub2s_local_vad_barge_in_count; do
-  for mutation in missing negative fractional boolean; do
+  for mutation in missing negative fractional boolean conflicting oversized; do
     reset_clean_state
     python3 - "$STATE_DIR/health.json" "$channel" "$mutation" <<'PY'
 import json, sys
@@ -298,8 +298,10 @@ data = json.loads(path.read_text())
 key, mutation = sys.argv[2:]
 if mutation == "missing":
     del data[key]
+elif mutation == "conflicting":
+    data["counters"] = {key: data[key] + 1}
 else:
-    data[key] = {"negative": -1, "fractional": 0.5, "boolean": False}[mutation]
+    data[key] = {"negative": -1, "fractional": 0.5, "boolean": False, "oversized": 10**400}[mutation]
 path.write_text(json.dumps(data))
 PY
     rc=0
@@ -308,7 +310,21 @@ PY
     assert_contains "$out" "$channel" "strict soak should name invalid channel"
   done
 done
-echo "PASS: all four health channels require nonnegative integral counts"
+reset_clean_state
+python3 - "$STATE_DIR/health.json" <<'PY'
+import json, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+data = json.loads(path.read_text())
+data["audible_empty_said_reply_count"] = False
+data["audible_empty_said_reply"] = 0
+path.write_text(json.dumps(data))
+PY
+rc=0
+out="$(run_canary --soak 2>&1)" || rc=$?
+[ "$rc" -ne 0 ] || fail "strict soak let a valid alias hide a malformed count"
+assert_contains "$out" "audible_empty_said_reply_count" "strict soak should name malformed channel"
+echo "PASS: all four health channels require consistent unsigned counts"
 
 # ---- 1b. Fresh-boot 0-turn soak pass + mediamtx absent + packs.db-wal absent ----
 reset_clean_state

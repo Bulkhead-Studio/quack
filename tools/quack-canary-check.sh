@@ -388,11 +388,14 @@ def num(*keys):
     return v if v is not None else 0.0
 violations = []
 def required_count(*keys):
-    v = opt_num(*keys)
-    if v is None or not math.isfinite(v) or v < 0 or not v.is_integer():
-        violations.append(f"{keys[0]} missing or invalid count")
-        return 0.0
-    return v
+    values = [source[key] for source in (data, counters, metrics) for key in keys if key in source]
+    if not values or any(
+        type(value) not in (int, float) or not 0 <= value < 2**64 or int(value) != value
+        for value in values
+    ) or any(value != values[0] for value in values):
+        violations.append(f"{keys[0]} missing, invalid, or conflicting count")
+        return 0
+    return int(values[0])
 
 st = data.get("status")
 ok_flag = data.get("ok")

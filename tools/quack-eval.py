@@ -3043,30 +3043,36 @@ def run_stop_tflite_recall_gate(require_runnable: bool = True) -> GateResult:
     )
 
 
+def _required_counter(sources: tuple[dict[str, Any], ...], aliases: tuple[str, ...]) -> int | None:
+    values = [source[key] for source in sources for key in aliases if key in source]
+    if not values or any(
+        type(value) not in (int, float) or not 0 <= value < 2**64 or int(value) != value
+        for value in values
+    ):
+        return None
+    if any(value != values[0] for value in values):
+        return None
+    return int(values[0])
+
+
 def _extract_hard_metric(report: dict[str, Any], canonical: str) -> float | None:
     metrics = report.get("metrics") if isinstance(report.get("metrics"), dict) else {}
     counters = report.get("counters") if isinstance(report.get("counters"), dict) else {}
     health = report.get("health") if isinstance(report.get("health"), dict) else {}
+    sources = (report, metrics, counters, health)
+    aliases = HARD_INVARIANT_ALIASES.get(canonical, (canonical,))
+    if canonical in REQUIRED_RELEASE_COUNTERS:
+        return _required_counter(sources, aliases)
     observed: list[float] = []
-    for alias in HARD_INVARIANT_ALIASES.get(canonical, (canonical,)):
-        for src in (report, metrics, counters, health):
+    for alias in aliases:
+        for src in sources:
             val = src.get(alias)
-            if canonical in REQUIRED_RELEASE_COUNTERS and alias in src:
-                if not isinstance(val, (int, float)) or isinstance(val, bool):
-                    return None
-                try:
-                    count = float(val)
-                except OverflowError:
-                    return None
-                if not math.isfinite(count) or count < 0 or not count.is_integer():
-                    return None
-                observed.append(count)
-            elif isinstance(val, dict) and isinstance(val.get("max_ms"), (int, float)):
+            if isinstance(val, dict) and isinstance(val.get("max_ms"), (int, float)):
                 observed.append(float(val["max_ms"]))
             elif isinstance(val, (int, float)) and not isinstance(val, bool):
                 observed.append(float(val))
     if not observed:
-        return None if canonical in REQUIRED_RELEASE_COUNTERS else 0.0
+        return 0.0
     if any(not math.isfinite(v) for v in observed):
         return float("nan")
     return max(observed)
@@ -3730,12 +3736,12 @@ def evaluate_soak_health_report(
         "duplicate_same_turn_tool_count": 1,
         "sub2s_local_vad_barge_in_count": max_soak_sub2s,
     }
-    channel_counts: dict[str, float | None] = {}
+    channel_counts: dict[str, int | None] = {}
     for name, limit in channel_limits.items():
-        value = _get_opt_num(health_data, *VOICE_HEALTH_COUNTERS[name])
-        if value is None or not math.isfinite(value) or value < 0 or not value.is_integer():
+        value = _required_counter((health_data, counters, metrics_blk), VOICE_HEALTH_COUNTERS[name])
+        if value is None:
             channel_counts[name] = None
-            hard_failures.append({"invariant": name, "observed": None, "expected": "nonnegative integer count"})
+            hard_failures.append({"invariant": name, "observed": None, "expected": "consistent unsigned 64-bit count"})
         else:
             channel_counts[name] = value
             if value >= limit:
@@ -4697,11 +4703,16 @@ def run_verdict_selftest(as_json: bool = False) -> int:
         print(f"clean soak failed: {gs_ok} {hfs_ok} {soak_d_ok}", file=sys.stderr)
         return 1
 
-    for channel in VOICE_HEALTH_COUNTERS:
-        for invalid in (None, -1, 0.5, False):
+    for channel, (_, alias) in VOICE_HEALTH_COUNTERS.items():
+        for invalid in (None, -1, 0.5, False, "conflicting", "malformed_alias", 10**400):
             payload = dict(soak_clean)
             if invalid is None:
                 del payload[channel]
+            elif invalid == "conflicting":
+                payload["counters"] = {channel: payload[channel] + 1}
+            elif invalid == "malformed_alias":
+                payload[channel] = False
+                payload[alias] = 0
             else:
                 payload[channel] = invalid
             gate, problems, deltas = evaluate_soak_health_report(
