@@ -88,7 +88,11 @@ const MAX_ADAPT_DRIFT: f32 = 3.0;
 pub const ADAPT_MIN_BASE_COSINE: f32 = 0.90;
 /// Maximum allowed drop in logit score along the canonical base wake direction (`u_base`).
 /// Guarantees online adaptation can never deafen the appliance to real wake-word utterances.
-pub const ADAPT_MAX_BASE_SCORE_DROP: f32 = 0.35;
+pub const ADAPT_MAX_BASE_SCORE_DROP: f32 = 0.20;
+/// Maximum allowed downward shift in scalar probe bias (`base.bias - cand.bias`).
+/// Depressing the global intercept uniformly penalizes every real wake utterance across the room;
+/// false-wake suppression must tilt the 3,840-dim hyperplane direction instead.
+pub const ADAPT_MAX_BIAS_DROP: f32 = 0.12;
 /// Strict minimum headroom below `base.threshold` required for every row in `neg_bank`.
 pub const ADAPT_NEG_BANK_MIN_MARGIN: f32 = 0.55;
 /// Maximum upward rise in `neg_bank` max score allowed relative to the unadapted base probe.
@@ -966,9 +970,12 @@ fn solve_map_logreg_with_bank_cap(
     let mut prev_gb = 0.0f64;
 
     let eval_obj_and_grad = |w_cur: &[f64], b_cur: f64, gw: &mut [f64]| -> (f64, f64) {
+        // Regularize bias 4x tighter than weights so false-wake suppression rotates the 3,840-dim
+        // hyperplane direction rather than dragging the global intercept down across all real wakes.
+        let lam_b = lam * 4.0;
         let b_diff = b_cur - b_prior as f64;
-        let mut obj = 0.5 * lam * b_diff * b_diff;
-        let mut gb = lam * b_diff;
+        let mut obj = 0.5 * lam_b * b_diff * b_diff;
+        let mut gb = lam_b * b_diff;
         for d in 0..dims {
             let diff = w_cur[d] - w_prior[d] as f64;
             obj += 0.5 * lam * diff * diff;
@@ -1142,6 +1149,12 @@ fn check_adapted_probe_recall_guard(
     if !cosine.is_finite() || cosine < ADAPT_MIN_BASE_COSINE {
         return Err(format!(
             "base cosine {cosine:.3} fell below recall guard {ADAPT_MIN_BASE_COSINE:.2}"
+        ));
+    }
+    let bias_drop = base_probe.bias - cand_b;
+    if !bias_drop.is_finite() || bias_drop > ADAPT_MAX_BIAS_DROP {
+        return Err(format!(
+            "probe bias dropped by {bias_drop:.3} > recall guard {ADAPT_MAX_BIAS_DROP:.2}"
         ));
     }
     let base_canon_score = base_norm + (base_probe.bias as f64);
@@ -2938,6 +2951,61 @@ mod tests {
             "re-derived probe must retain positive adaptation gain"
         );
         assert!(adapted_path.is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recall_guard_and_startup_self_heal_purge_bias_depressed_probe() {
+        // Reproduces live reference-unit degradation where bias dropped by -0.253 and canonical
+        // score dropped by 0.3495 (just under legacy 0.35), causing repeated wake near-misses while
+        // escaping the old startup self-heal check.
+        let dims = 64;
+        let mut w_base = vec![0.0f32; dims];
+        w_base[0] = 8.0;
+        w_base[1] = 7.5;
+        let base = WhisperPhraseProbe {
+            id: "hey_quack".into(),
+            phrase: "Hey Quack".into(),
+            language_hint: None,
+            dims,
+            n_bins: 5,
+            win_mel_frames: 100,
+            threshold: 0.5429,
+            media_delta: 0.10,
+            sens_delta: 0.25,
+            bias: -2.8835,
+            weights: w_base,
+        };
+        let mut bias_depressed = base.clone();
+        bias_depressed.bias = base.bias - 0.2531;
+        bias_depressed.weights[0] -= 0.06;
+        bias_depressed.weights[1] -= 0.06;
+        let err = check_adapted_probe_recall_guard(
+            &base,
+            &bias_depressed.weights,
+            bias_depressed.bias,
+        )
+        .expect_err("bias drop of 0.253 must fail recall guard");
+        assert!(
+            err.contains("bias dropped"),
+            "expected bias recall guard error, got: {err}"
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "quack-ww-bias-guard-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let persisted = dir.join("hey_quack.qwake");
+        bias_depressed.save_atomic(&persisted).unwrap();
+
+        let (loaded, is_adapted) = load_validated_adapted_probe(&base, Some(&persisted), None);
+        assert!(!is_adapted);
+        assert!(!persisted.exists(), "startup self-heal must delete bias-depressed adapted probe");
+        assert_eq!(loaded.bias, base.bias);
+        assert_eq!(loaded.weights, base.weights);
         let _ = fs::remove_dir_all(&dir);
     }
 

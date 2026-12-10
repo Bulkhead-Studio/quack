@@ -2985,6 +2985,7 @@ const LOCAL_DESIRED_PLAYING: u8 = 1;
 const LOCAL_DESIRED_PAUSED: u8 = 2;
 const MAX_MUSIC_HISTORY: usize = 50;
 const STALE_LOCAL_PLAYBACK_GRACE_MS: u64 = 2_000;
+const STALE_LOCAL_INACTIVE_OBSERVATION_MS: u64 = 5_000;
 const STALE_LOCAL_CLOCK_OVERRUN_MS: u64 = 8_000;
 
 type LocalPlayRequestHook = Arc<dyn Fn(&LocalPlayRequest) -> Result<(), String> + Send + Sync>;
@@ -3110,6 +3111,13 @@ pub struct MusicService {
     autoplay_radio: AtomicBool,
     created_at: Instant,
     local_play_started_ms: AtomicU64,
+    /// `local_playback_epoch` currently in-flight inside `handle_local_playback_event` (or marked
+    /// pending right before spawning it) so `reconcile_stale_local_playback` never kills autoplay
+    /// while resolving the next track over the network.
+    eof_handling_epoch: AtomicU64,
+    /// First instant `reconcile_stale_local_playback(false)` continuously observed the decoder
+    /// inactive for a given `local_playback_epoch` (leaf lock: never lock `now_playing` inside).
+    local_inactive_since: Mutex<Option<(u64, Instant)>>,
 }
 
 fn is_youtube_provider(kind: MusicProviderKind) -> bool {
@@ -3223,6 +3231,8 @@ impl MusicService {
             autoplay_radio: AtomicBool::new(true),
             created_at: Instant::now(),
             local_play_started_ms: AtomicU64::new(0),
+            eof_handling_epoch: AtomicU64::new(0),
+            local_inactive_since: Mutex::new(None),
         })
     }
 
@@ -3299,6 +3309,8 @@ impl MusicService {
             autoplay_radio: AtomicBool::new(true),
             created_at: Instant::now(),
             local_play_started_ms: AtomicU64::new(0),
+            eof_handling_epoch: AtomicU64::new(0),
+            local_inactive_since: Mutex::new(None),
         }
     }
 
@@ -4139,9 +4151,44 @@ impl MusicService {
         DirectLaunchResult::Started(self.now_playing())
     }
 
+    /// Synchronously fences `reconcile_stale_local_playback` before spawning async EOF handling,
+    /// closing the microsecond gap between MixBus tail drain (`native.is_active() == false`) and
+    /// Tokio scheduling `handle_local_playback_event`.
+    pub fn mark_local_playback_event_pending(&self, event: &LocalPlaybackEvent) {
+        let event_epoch = match event {
+            LocalPlaybackEvent::Eof {
+                local_playback_epoch,
+            }
+            | LocalPlaybackEvent::Error {
+                local_playback_epoch,
+                ..
+            } => *local_playback_epoch,
+        };
+        if event_epoch != 0
+            && self.local_playback_epoch.load(Ordering::Acquire) == event_epoch
+            && self.local_desired_state.load(Ordering::Acquire) == LOCAL_DESIRED_PLAYING
+        {
+            self.eof_handling_epoch.store(event_epoch, Ordering::Release);
+        }
+    }
+
     /// Process an asynchronous EOF or decoder error pushed from `NativeAudioPlayer`.
     /// Returns `true` when playback state mutated (autoplay advanced or transitioned to idle).
     pub async fn handle_local_playback_event(&self, event: LocalPlaybackEvent) -> bool {
+        struct EofHandlingGuard<'a> {
+            slot: &'a AtomicU64,
+            epoch: u64,
+        }
+        impl Drop for EofHandlingGuard<'_> {
+            fn drop(&mut self) {
+                let _ = self.slot.compare_exchange(
+                    self.epoch,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
+        }
         let (event_epoch, is_eof) = match &event {
             LocalPlaybackEvent::Eof {
                 local_playback_epoch,
@@ -4165,14 +4212,25 @@ impl MusicService {
                 || !state.playing
                 || state.paused
             {
+                let _ = self.eof_handling_epoch.compare_exchange(
+                    event_epoch,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
                 return false;
             }
+            self.eof_handling_epoch.store(event_epoch, Ordering::Release);
             (
                 self.stop_fence_epoch.load(Ordering::Acquire),
                 state.active_provider_id.clone(),
                 state.provider_kind,
                 state.track_id.clone(),
             )
+        };
+        let _eof_guard = EofHandlingGuard {
+            slot: &self.eof_handling_epoch,
+            epoch: event_epoch,
         };
 
         {
@@ -4224,6 +4282,11 @@ impl MusicService {
                         return true;
                     }
                     DirectLaunchResult::Superseded => {
+                        tracing::info!(
+                            event = "music_autoplay_superseded",
+                            local_playback_epoch = event_epoch,
+                            "music autoplay superseded before commit"
+                        );
                         return false;
                     }
                     DirectLaunchResult::FailedAfterCommit(_) => {
@@ -4298,6 +4361,7 @@ impl MusicService {
     /// abnormally without delivering an EOF callback.
     pub fn reconcile_stale_local_playback(&self, native_is_active: bool) -> bool {
         if native_is_active {
+            *self.local_inactive_since.lock().unwrap() = None;
             return false;
         }
         let mut state = self.now_playing.lock().unwrap();
@@ -4307,11 +4371,13 @@ impl MusicService {
             || state.paused
             || cur_session == 0
             || cur_local_epoch == 0
+            || self.eof_handling_epoch.load(Ordering::Acquire) == cur_local_epoch
             || self.native_session_epoch.load(Ordering::Acquire) != cur_session
             || self.pending_handoff_session_epoch.load(Ordering::Acquire) == cur_session
             || self.local_decoder_installed_epoch.load(Ordering::Acquire) != cur_local_epoch
             || self.local_desired_state.load(Ordering::Acquire) != LOCAL_DESIRED_PLAYING
         {
+            *self.local_inactive_since.lock().unwrap() = None;
             return false;
         }
         let now = Instant::now();
@@ -4320,9 +4386,27 @@ impl MusicService {
             self.clock.lock().unwrap().unclamped_pos_ms(now)
                 > dur.saturating_add(STALE_LOCAL_CLOCK_OVERRUN_MS)
         });
-        if !past_grace && !clock_overrun {
+        // WHY: On natural EOF, `native.is_active()` drops to `false` the instant MixBus drains
+        // while the spawned EOF autoplay handler is still awaiting YouTube stream resolution.
+        // Without requiring sustained continuous inactivity (in addition to `eof_handling_epoch`),
+        // any song longer than `STALE_LOCAL_PLAYBACK_GRACE_MS` (2 s) gets killed on the first UI
+        // tick after EOF and silently supersedes autoplay.
+        let sustained_inactive = {
+            let mut inactive = self.local_inactive_since.lock().unwrap();
+            let first = match *inactive {
+                Some((ep, at)) if ep == cur_local_epoch => at,
+                _ => {
+                    *inactive = Some((cur_local_epoch, now));
+                    now
+                }
+            };
+            now.saturating_duration_since(first)
+                >= Duration::from_millis(STALE_LOCAL_INACTIVE_OBSERVATION_MS)
+        };
+        if !clock_overrun && !(past_grace && sustained_inactive) {
             return false;
         }
+        *self.local_inactive_since.lock().unwrap() = None;
         let pos = {
             let mut clock = self.clock.lock().unwrap();
             let pos = clock.current_pos_ms(now);
@@ -11375,6 +11459,143 @@ mod tests {
             clock.anchor_pos_ms = 130_000;
         }
         assert!(svc.reconcile_stale_local_playback(false));
+        assert!(!svc.now_playing().playing && !svc.now_playing().paused);
+    }
+
+    #[tokio::test]
+    async fn autoplay_survives_watchdog_polls_during_async_stream_resolve() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = Arc::new(MusicAccountStore::open(dir.path()).unwrap());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let mut svc = MusicService::with_providers(
+            vec![Arc::new(GateableMockMusicProvider {
+                id: "mock_music",
+                gate: Some((Arc::clone(&entered), Arc::clone(&release))),
+                control_gate: None,
+            })],
+            accounts,
+            Some("mock_music".into()),
+            None,
+        );
+        svc.created_at = Instant::now() - Duration::from_secs(60);
+        let svc = Arc::new(svc);
+        let seen_reqs: Arc<Mutex<Vec<LocalPlayRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_c = Arc::clone(&seen_reqs);
+        svc.attach_local_play_request_hook(Arc::new(move |req| {
+            seen_c.lock().unwrap().push(req.clone());
+            Ok(())
+        }));
+
+        // Start Track A and release its provider gate immediately.
+        let svc_play = Arc::clone(&svc);
+        let play_task = tokio::spawn(async move {
+            svc_play.play("A", Some("mock_music"), None).await.unwrap()
+        });
+        entered.notified().await;
+        release.notify_one();
+        let (_, d_a, np_a) = play_task.await.unwrap();
+        assert!(d_a.started && np_a.playing);
+        let ep1 = seen_reqs.lock().unwrap().last().unwrap().local_playback_epoch;
+
+        svc.enqueue_up_next(vec![MusicTrack {
+            track_id: "track-B".into(),
+            provider_id: "mock_music".into(),
+            provider_kind: MusicProviderKind::Spotify,
+            title: "Title B".into(),
+            artist: "Mock Artist".into(),
+            channel_id: None,
+            album: None,
+            duration_ms: Some(120_000),
+            cover_url: None,
+            play_uri: "mock://track-B".into(),
+        }]);
+
+        // Simulate a 60s+ track (well past 2s startup grace and even past clock overrun).
+        svc.local_play_started_ms.store(1, Ordering::Release);
+        assert!(svc.elapsed_since_local_play_start_ms() >= STALE_LOCAL_PLAYBACK_GRACE_MS);
+        {
+            let mut clock = svc.clock.lock().unwrap();
+            clock.anchor_pos_ms = 135_000;
+        }
+
+        // Pre-spawn synchronous mark + spawn async EOF autoplay (simulating NativeAudioPlayer).
+        let ev = LocalPlaybackEvent::Eof {
+            local_playback_epoch: ep1,
+        };
+        svc.mark_local_playback_event_pending(&ev);
+        // Even before Tokio polls the spawned task, watchdog must not kill the pending EOF epoch.
+        assert!(
+            !svc.reconcile_stale_local_playback(false),
+            "watchdog must not kill local playback while EOF event is pending dispatch"
+        );
+        let svc_eof = Arc::clone(&svc);
+        let eof_task = tokio::spawn(async move { svc_eof.handle_local_playback_event(ev).await });
+
+        // Wait until autoplay is suspended inside provider.play() (network stream resolve).
+        entered.notified().await;
+
+        // Hammer the watchdog as UI ticks do (~100 ms) while yt_stream_resolve is in flight.
+        for _ in 0..5 {
+            assert!(
+                !svc.reconcile_stale_local_playback(false),
+                "watchdog must never clear playing state while EOF autoplay is resolving next track"
+            );
+        }
+
+        // Release provider.play(): Track B must commit and start cleanly instead of Superseded.
+        release.notify_one();
+        assert!(
+            eof_task.await.unwrap(),
+            "handle_local_playback_event must advance to Track B cleanly"
+        );
+        let np_b = svc.now_playing();
+        assert!(np_b.playing && !np_b.paused);
+        assert_eq!(np_b.title, "Title B");
+        assert_eq!(
+            seen_reqs.lock().unwrap().last().unwrap().local_playback_epoch,
+            ep1 + 1
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_stale_local_playback_requires_sustained_inactivity_without_overrun() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = Arc::new(MusicAccountStore::open(dir.path()).unwrap());
+        let mut svc = MusicService::with_providers(
+            vec![Arc::new(GateableMockMusicProvider {
+                id: "mock_music",
+                gate: None,
+                control_gate: None,
+            })],
+            accounts,
+            Some("mock_music".into()),
+            None,
+        );
+        svc.created_at = Instant::now() - Duration::from_secs(60);
+        let svc = Arc::new(svc);
+        svc.attach_local_play_request_hook(Arc::new(|_| Ok(())));
+        svc.play("LongSong", Some("mock_music"), None).await.unwrap();
+        let ep = svc.local_playback_epoch.load(Ordering::Acquire);
+
+        // Simulate track started 60s ago (past 2s startup grace) with normal position (no clock overrun).
+        svc.local_play_started_ms.store(1, Ordering::Release);
+        assert!(svc.elapsed_since_local_play_start_ms() >= STALE_LOCAL_PLAYBACK_GRACE_MS);
+        assert!(
+            !svc.reconcile_stale_local_playback(false),
+            "first inactive tick after a >2s song must not prematurely nuke playback"
+        );
+        assert!(svc.now_playing().playing);
+
+        // Backdate first observed inactivity past STALE_LOCAL_INACTIVE_OBSERVATION_MS -> now clears.
+        *svc.local_inactive_since.lock().unwrap() = Some((
+            ep,
+            Instant::now() - Duration::from_millis(STALE_LOCAL_INACTIVE_OBSERVATION_MS + 100),
+        ));
+        assert!(
+            svc.reconcile_stale_local_playback(false),
+            "sustained inactivity past observation window must still recover crashed decoder"
+        );
         assert!(!svc.now_playing().playing && !svc.now_playing().paused);
     }
 

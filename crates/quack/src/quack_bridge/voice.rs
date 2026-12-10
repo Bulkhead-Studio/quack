@@ -2113,6 +2113,7 @@ impl QuackApplianceController {
             let mut pending_sound_release_deadline: Option<tokio::time::Instant> = None;
             let mut sound_post_turn_fence = false;
             let mut post_tool_stray_fence = PostToolStrayTurnFence::default();
+            let mut pending_silent_job_notes: Vec<String> = Vec::new();
             let prefetcher = crate::quack_bridge::prefetch::SpeculativeMusicPrefetcher::new(
                 Arc::clone(&runtime.ctx.music),
                 tokio::runtime::Handle::current(),
@@ -2134,7 +2135,7 @@ impl QuackApplianceController {
                 // update never provokes a duplicate post-tool provider turn. Sound Packs flush right
                 // after their lead-in drains (while `sound_post_turn_fence` stays armed during sound
                 // playback); non-sound tool turns wake via `ScreenSyncReady` when the stray fence ends.
-                if pending_screen_sync
+                if (pending_screen_sync || !pending_silent_job_notes.is_empty())
                     && in_flight_tools.is_empty()
                     && pending_tool_responses.is_empty()
                     && !tool_completed_in_turn
@@ -2146,20 +2147,28 @@ impl QuackApplianceController {
                     && !turn_complete_pending
                     && !stray_fence_active
                 {
-                    pending_screen_sync = false;
-                    let delta = runtime.live_screen_context_delta();
-                    if delta != last_pushed_context {
-                        if session.send_silent_context(&delta).await.is_ok() {
-                            last_pushed_context = delta;
+                    let sync_screen = std::mem::take(&mut pending_screen_sync);
+                    let job_notes = std::mem::take(&mut pending_silent_job_notes);
+                    if sync_screen {
+                        let delta = runtime.live_screen_context_delta();
+                        if delta != last_pushed_context {
+                            if session.send_silent_context(&delta).await.is_ok() {
+                                last_pushed_context = delta;
+                            }
+                        }
+                        maybe_push_non_personal_screen_eye(
+                            &runtime,
+                            &packs_dir_for_eyes,
+                            session.as_ref(),
+                            &mut last_pushed_visual_key,
+                        )
+                        .await;
+                    }
+                    if !runtime.ctx.settings.get().focus_mode.is_sleep() {
+                        for note in job_notes {
+                            let _ = session.send_silent_context(&note).await;
                         }
                     }
-                    maybe_push_non_personal_screen_eye(
-                        &runtime,
-                        &packs_dir_for_eyes,
-                        session.as_ref(),
-                        &mut last_pushed_visual_key,
-                    )
-                    .await;
                 }
                 // Every tool response uses the same transport failure path, including replies
                 // emitted from nested cancellation and deferred-call loops.
@@ -2339,19 +2348,23 @@ impl QuackApplianceController {
                     && opening_guard.buf.is_empty();
                 let has_pending_inbox = runtime.ctx.voice_inbox.pending_count() > 0;
                 let opening_flush_deadline = opening_guard.flush_deadline();
-                let screen_sync_ready_except_fence = pending_screen_sync
-                    && in_flight_tools.is_empty()
-                    && pending_tool_responses.is_empty()
-                    && !tool_completed_in_turn
-                    && !speaking_notified
-                    && audio_drain_rx.is_none()
-                    && audio_feeder.is_none()
-                    && pending_sound.is_none()
-                    && draining_sound.is_none()
-                    && !turn_complete_pending;
+                let screen_sync_ready_except_fence =
+                    (pending_screen_sync || !pending_silent_job_notes.is_empty())
+                        && in_flight_tools.is_empty()
+                        && pending_tool_responses.is_empty()
+                        && !tool_completed_in_turn
+                        && !speaking_notified
+                        && audio_drain_rx.is_none()
+                        && audio_feeder.is_none()
+                        && pending_sound.is_none()
+                        && draining_sound.is_none()
+                        && !turn_complete_pending;
                 let select_now = Instant::now();
                 let stray_fence_still_active = post_tool_stray_fence.is_active(select_now);
-                let stray_fence_sync_deadline = screen_sync_ready_except_fence
+                let inbox_ready = turn_idle && !stray_fence_still_active;
+                let waiting_on_stray_fence =
+                    screen_sync_ready_except_fence || (has_pending_inbox && turn_idle);
+                let stray_fence_sync_deadline = waiting_on_stray_fence
                     .then(|| post_tool_stray_fence.remaining(select_now))
                     .flatten()
                     .map(|rem| tokio::time::Instant::now() + rem);
@@ -2412,8 +2425,8 @@ impl QuackApplianceController {
                                 let _ = rx.await;
                             }
                         }, if audio_drain_rx.is_some() => LoopAction::AudioDrained,
-                        _ = inbox_notify.notified(), if turn_idle => LoopAction::InboxWake,
-                        _ = tokio::time::sleep(Duration::from_millis(80)), if turn_idle && has_pending_inbox => LoopAction::InboxWake,
+                        _ = inbox_notify.notified(), if inbox_ready => LoopAction::InboxWake,
+                        _ = tokio::time::sleep(Duration::from_millis(80)), if inbox_ready && has_pending_inbox => LoopAction::InboxWake,
                         _ = async {
                             if let Some(at) = prefetch_deadline {
                                 tokio::time::sleep_until(at).await;
@@ -2699,6 +2712,16 @@ impl QuackApplianceController {
                         // second provider prompt can elicit a second spoken introduction.
                         Ok(JobEvent::Ready(job)) if job.kind == "sounds.create" => {}
                         Ok(JobEvent::Failed(job)) if job.turn_id != 0 && job.turn_id != turn_id => {}
+                        // WHY: Sending `JobEvent::Failed(sounds.create)` via `voice_inbox` /
+                        // `session.send_text(turnComplete: true)` provokes unsolicited second
+                        // spoken turns, self-triggered retry loops, and server_interrupted
+                        // collisions when a turn settles. Deliver it as silent context once the
+                        // post-tool stray fence clears so the model answers honestly if asked.
+                        Ok(JobEvent::Failed(job)) if job.kind == "sounds.create" => {
+                            if let Some(note) = format_silent_sound_create_failure(&job) {
+                                pending_silent_job_notes.push(note);
+                            }
+                        }
                         Ok(event) => runtime.ctx.voice_inbox.push_job_event(event),
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -2744,14 +2767,13 @@ impl QuackApplianceController {
                         | Err(tokio::sync::broadcast::error::RecvError::Closed) => {}
                     },
                     LoopAction::InboxWake => {
-                        if turn_idle {
+                        if inbox_ready {
                             let canvas = runtime.ctx.canvas.snapshot();
                             let session_id = canvas.session_id.to_string();
                             let active_canvas = canvas.active.then_some((session_id.as_str(), canvas.round_id));
                             if let Some(msg) = runtime.ctx.voice_inbox.drain_when_idle_scoped(
                                 runtime.ctx.settings.get().focus_mode, Some(turn_id), active_canvas,
                             ) {
-                                post_tool_stray_fence.lift();
                                 let _ = session.send_text(&msg).await;
                             }
                         }
@@ -5496,6 +5518,27 @@ fn effective_turn_language_key(
     }
 }
 
+/// Formats a family-safe silent context update for a failed background `sounds.create` job so
+/// Gemini Live knows creation failed without provoking an unsolicited spoken turn or retry loop.
+fn format_silent_sound_create_failure(job: &quack_agent::jobs::JobRecord) -> Option<String> {
+    let label = quack_agent::policy::sanitize_text(job.label.trim(), 96);
+    if label.is_empty() || quack_agent::policy::check_family_safe(&label).is_err() {
+        return None;
+    }
+    let err = quack_agent::policy::sanitize_text(
+        job.error.as_deref().unwrap_or("audio creation failed").trim(),
+        160,
+    );
+    let safe_err = if err.is_empty() || quack_agent::policy::check_family_safe(&err).is_err() {
+        "audio creation failed".to_string()
+    } else {
+        err
+    };
+    Some(format!(
+        "sounds_create_failed={label} ({safe_err}); do not retry or play a substitute unless asked — if asked to play it, state honestly that creating it failed."
+    ))
+}
+
 fn push_voice_pcm_chunk(
     player: &audio::Player,
     stream_bg: &Arc<std::sync::Mutex<Option<Arc<audio::Stream>>>>,
@@ -7004,6 +7047,7 @@ mod capture_tests {
         tool_response_count: std::sync::atomic::AtomicUsize,
         tool_responses: std::sync::Mutex<Vec<(String, String, Value)>>,
         sent_texts: std::sync::Mutex<Vec<String>>,
+        sent_silent_contexts: std::sync::Mutex<Vec<String>>,
         pending_batch_ids: std::sync::Mutex<Vec<String>>,
     }
 
@@ -7022,6 +7066,7 @@ mod capture_tests {
                 tool_response_count: std::sync::atomic::AtomicUsize::new(0),
                 tool_responses: std::sync::Mutex::new(Vec::new()),
                 sent_texts: std::sync::Mutex::new(Vec::new()),
+                sent_silent_contexts: std::sync::Mutex::new(Vec::new()),
                 pending_batch_ids: std::sync::Mutex::new(Vec::new()),
             }
         }
@@ -7080,6 +7125,13 @@ mod capture_tests {
         }
         async fn send_text(&self, text: &str) -> Result<(), String> {
             self.sent_texts.lock().unwrap().push(text.to_string());
+            Ok(())
+        }
+        async fn send_silent_context(&self, text: &str) -> Result<(), String> {
+            self.sent_silent_contexts
+                .lock()
+                .unwrap()
+                .push(text.to_string());
             Ok(())
         }
         async fn send_tool_response(
@@ -9882,6 +9934,134 @@ mod capture_tests {
             session.sent_texts.lock().unwrap().len(),
             2,
             "ToolCallCancelled leaving turn empty must reset turn_idle so VoiceInbox drains cleanly"
+        );
+        handle.cancel(&controller);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn sounds_create_job_failure_uses_silent_context_and_inbox_waits_for_stray_fence() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(ScriptedResultVoiceSession::new());
+        session.push_ok(VoiceEvent::SessionReady);
+        controller.inject_qa_voice(session.clone());
+
+        let handle = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+        let turn_id = controller.runtime().ctx.sessions.current_turn_id();
+
+        // Wait until initial silent context has flushed so the loop is actively subscribed to jobs.
+        let ready_deadline = Instant::now() + Duration::from_secs(2);
+        while session.sent_silent_contexts.lock().unwrap().is_empty()
+            && Instant::now() < ready_deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Complete a tool turn so `post_tool_stray_fence` arms and starts its 1.5 s window.
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "call-clock".into(),
+            name: "clock_now".into(),
+            arguments: json!({}),
+        });
+        let tool_deadline = Instant::now() + Duration::from_secs(2);
+        while session.tool_response_count.load(Ordering::Acquire) == 0
+            && Instant::now() < tool_deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            session.tool_responses.lock().unwrap()[0].2["ok"] != false,
+            "clock_now tool call must succeed so post_tool_stray_fence arms"
+        );
+        session.push_ok(VoiceEvent::OutputTranscript("It is 8 AM.".into()));
+        session.push_ok(VoiceEvent::TurnComplete);
+        std::thread::sleep(Duration::from_millis(80));
+
+        // Emit BOTH a failed `sounds.create` job (must use silent context, NEVER send_text) and
+        // a `canvas.generate` ready job (must wait until `post_tool_stray_fence` clears).
+        let _c1 = controller.runtime().ctx.jobs.register(
+            "job-sound-fail",
+            "sounds.create",
+            "Rainstorm",
+            "generating",
+            0.5,
+            turn_id,
+        );
+        controller
+            .runtime()
+            .ctx
+            .jobs
+            .mark_failed("job-sound-fail", "mp3 decode error");
+        let _c2 = controller.runtime().ctx.jobs.register(
+            "job-canvas-ok",
+            "canvas.generate",
+            "Quiz",
+            "building",
+            0.5,
+            turn_id,
+        );
+        controller
+            .runtime()
+            .ctx
+            .jobs
+            .mark_ready("job-canvas-ok", "Quiz");
+
+        // During the 1.5 s post-tool stray fence, NEITHER `send_text` nor the silent failure note
+        // should fire prematurely right on top of `PlaybackComplete`.
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(
+            session.sent_texts.lock().unwrap().is_empty(),
+            "InboxWake must wait for post_tool_stray_fence instead of colliding at t+0ms: {:?}",
+            session.sent_texts.lock().unwrap()
+        );
+        assert!(
+            !session
+                .sent_silent_contexts
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c.contains("sounds_create_failed")),
+            "silent failure context must wait for post_tool_stray_fence to clear"
+        );
+
+        // Once the 1.5 s fence expires, `sounds.create` failure arrives via `send_silent_context`
+        // (never `send_text`) while `canvas.generate` arrives cleanly via `send_text`.
+        let flush_deadline = Instant::now() + Duration::from_secs(3);
+        while (session.sent_texts.lock().unwrap().is_empty()
+            || !session
+                .sent_silent_contexts
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c.contains("sounds_create_failed=Rainstorm")))
+            && Instant::now() < flush_deadline
+        {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        let texts = session.sent_texts.lock().unwrap().clone();
+        assert_eq!(texts.len(), 1, "expected only canvas.generate via send_text: {texts:?}");
+        assert!(texts[0].contains("Quiz"), "expected canvas.generate payload: {texts:?}");
+        assert!(
+            !texts[0].contains("Rainstorm"),
+            "sounds.create failure must NOT use send_text (causes unsolicited turn / self-barge-in): {texts:?}"
+        );
+        let silents = session.sent_silent_contexts.lock().unwrap().clone();
+        assert!(
+            silents
+                .iter()
+                .any(|c| c.contains("sounds_create_failed=Rainstorm") && c.contains("mp3 decode error")),
+            "sounds.create failure must be delivered via send_silent_context: {silents:?}"
         );
         handle.cancel(&controller);
     }
