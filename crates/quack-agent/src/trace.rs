@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 
 //! Monotonic per-turn tracing, `0600` bounded local JSONL ring persistence with 7-day daily

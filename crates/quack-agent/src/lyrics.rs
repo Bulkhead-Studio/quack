@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 
 //! Free, keyless synced & static plain lyrics lookup for Apple Music / Spotify / YouTube / AirPlay via LRCLIB.

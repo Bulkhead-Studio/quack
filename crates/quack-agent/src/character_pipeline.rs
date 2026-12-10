@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 
 //! Pure-Rust bounded async `character.create` Pack pipeline + zero-restart hot-add.

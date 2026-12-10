@@ -78,7 +78,8 @@ Compile live `/llms.txt`, crate SVG, and launch the read-only Docs MCP / grounde
 
 Project Quack originally forked Andrea Mattera's [**`m0s4ik/home-companion`**](https://github.com/m0s4ik/home-companion) (at `v0.3.1`, built for [**`thinksmart-view-debian`**](https://github.com/m0s4ik/thinksmart-view-debian)). Since then, Project Quack has detached and diverged onto its own independent path—replacing the voice/AI stack, UX, companion layer, and OS tooling while remaining deeply grateful for the original appliance foundation.
 
-- **Project Quack & inherited `home-companion` code:** [**GPL-3.0-or-later**](LICENSE).
+- **Quack Core Agent & Native iOS App (`crates/quack-agent/`, `crates/quack-mobile-ffi/`, `ios/`):** [**MIT**](crates/quack-agent/LICENSE-MIT) (100% post-fork clean-boundary code, zero GPL dependencies, App Store compatible; enforced by [`tools/check-spdx.sh`](tools/check-spdx.sh) and [`tools/check-license-firewall.py`](tools/check-license-firewall.py)).
+- **Linux Touchscreen Appliance & inherited `home-companion` code (`crates/quack/`, `audio/`, `spike-ui/`, `wakeword/`, etc.):** [**GPL-3.0-or-later**](LICENSE) (honoring upstream `m0s4ik/home-companion` and Slint GPLv3 on embedded Linux; links MIT `quack-agent`).
 - **Wake / Stop / Quick-Phrase Models:** `wakewords/hey_quack.tflite` and `wakewords/quickphrases/snooze.tflite` are CC0-1.0; `wakewords/en/stop.tflite` is Apache-2.0; see [`wakewords/stopwords/README.md`](wakewords/stopwords/README.md) for the upstream non-commercial Piper dataset note on `basta`/`stop_alfred`.
 - **Core OSS Components:** Slint (GPL-3.0), femtovg (MIT/Apache-2.0), libmpv (YouTube native playback), WPE WebKit, UxPlay (GPL-3.0), WhisperWake v2 (`whisper-tiny` INT8 ONNX, MIT) + TensorFlow Lite Micro (Apache-2.0, stopwords/fallback) + Rustpotter (pluggable wakeword), WebRTC Audio Processing 2 (AEC3/AGC2), `btproxy`, MediaMTX, and modular `adk-rust` + `tokio-tungstenite`/`rustls` voice crates.
 

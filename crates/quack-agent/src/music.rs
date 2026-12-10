@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 
 //! Declarative, abstract, pluggable music provider architecture (`ARCHITECTURE.md` / `DECISIONS.md`).

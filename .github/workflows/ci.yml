@@ -27,6 +27,8 @@ jobs:
           ./tools/check-invariants.py
           ./tools/check-invariants.py --self-test
           ./tools/check-spdx.sh
+          ./tools/check-license-firewall.py
+          ./tools/check-license-firewall.py --self-test
           ./tools/check-private.sh
           ./tools/sync-brand-assets.py --check
           ./tools/test-knowledge-stack.py

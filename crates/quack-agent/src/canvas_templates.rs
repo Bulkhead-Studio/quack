@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 
 //! Built-in Tier 0/1 Mint HTML/JS mini-game templates, `sounds_bridge`, and Creative HTML sanitizer.

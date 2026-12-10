@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
-// SPDX-FileCopyrightText: 2026 Andrea Mattera
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Guy Dahan
 
 //! Declarative multi-source camera providers, aggregator/deduplication, and SQLite preset store
 //! (`ARCHITECTURE.md`).

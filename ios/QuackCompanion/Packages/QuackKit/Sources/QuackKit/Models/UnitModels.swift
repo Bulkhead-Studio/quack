@@ -1,6 +1,5 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Guy Dahan
-// SPDX-FileCopyrightText: 2026 Andrea Mattera
 
 import Foundation
 

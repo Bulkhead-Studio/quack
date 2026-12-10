@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 
 //! Linked Units, Multi-Home Family Link, Shared Family Events & Calm Notes (`DECISIONS.md`).

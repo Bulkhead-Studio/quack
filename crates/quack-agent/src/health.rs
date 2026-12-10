@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 
 //! Unified zero-PII voice/wake quality detectors, single prod/eval [`HealthScorecard`] evaluator,

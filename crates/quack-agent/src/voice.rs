@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 
 //! Voice transport abstraction (`VoiceSession`), pure-Rust `tokio-tungstenite` Gemini Live
