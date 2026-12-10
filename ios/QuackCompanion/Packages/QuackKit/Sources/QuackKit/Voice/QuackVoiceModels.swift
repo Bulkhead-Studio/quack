@@ -492,7 +492,7 @@ public enum OpenSourceAttributionCatalog {
             name: "Project Quack — Core Agent & iOS",
             license: "MIT",
             authors: "Guy Dahan",
-            role: "Local Rust voice harness (`quack-agent`, `quack-mobile-ffi`) and native SwiftUI iOS app.",
+            role: "Local Rust voice harness (quack-agent, quack-mobile-ffi) and native SwiftUI iOS app.",
             url: "https://github.com/Bulkhead-Studio/quack"
         ),
         OpenSourceAttributionItem(
@@ -524,7 +524,7 @@ public enum OpenSourceAttributionCatalog {
             name: "Symphonia",
             license: "MPL-2.0",
             authors: "Project Symphonia Developers",
-            role: "Pure-Rust Ogg/Vorbis/Opus audio decoding inside `quack-agent`.",
+            role: "Pure-Rust Ogg/Vorbis/Opus audio decoding inside quack-agent.",
             url: "https://github.com/pdeljanov/Symphonia"
         ),
         OpenSourceAttributionItem(

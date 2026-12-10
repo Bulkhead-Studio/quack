@@ -14,7 +14,7 @@ use crate::state::HomeEntity;
 /// Portable media source identifier (mirrors `audio::SourceId` on Linux appliances and
 /// `AVAudioPlayerNode` stream IDs on iOS).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct MediaMediaSourceId(pub u64);
+pub struct MediaSourceId(pub u64);
 
 /// Portable per-frame neural-VAD signal fed into [`DuplexTurnController::on_vad_frame`].
 #[derive(Debug, Clone, Copy, PartialEq)]

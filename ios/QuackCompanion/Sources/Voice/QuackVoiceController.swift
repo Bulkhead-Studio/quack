@@ -123,11 +123,16 @@ final class QuackVoiceController {
             guard let token = tokenStore.loadToken(for: unit.id) else { continue }
             let route = coordinator.unitStore.activeRoute(for: unit.id)
                 ?? coordinator.unitStore.orderedCandidateRoutes(for: unit).first
+            guard let baseURLString = route?.url?.absoluteString
+                ?? unit.lastKnownEndpointURLString
+                ?? unit.remoteURLString,
+                !baseURLString.isEmpty else {
+                continue
+            }
             let isLAN = route?.kind == .lan
-            let baseURLString = (route?.url ?? unit.baseURL).absoluteString
             let peer = HomePeerConnection(
                 unitId: unit.id,
-                friendlyName: unit.name,
+                friendlyName: unit.friendlyName,
                 baseURL: baseURLString,
                 bearerToken: token,
                 isLAN: isLAN
@@ -138,7 +143,7 @@ final class QuackVoiceController {
                 let ageMs = UInt64(max(0, Date().timeIntervalSince(route?.lastSuccessAt ?? Date()) * 1000))
                 bestNearby = NearbyDisplayInfo(
                     unitId: unit.id,
-                    friendlyName: unit.name,
+                    friendlyName: unit.friendlyName,
                     isLAN: true,
                     seenAgeMs: ageMs
                 )

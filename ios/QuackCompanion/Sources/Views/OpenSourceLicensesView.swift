@@ -46,7 +46,7 @@ struct OpenSourceLicensesView: View {
                 } header: {
                     Text("Open Source Acknowledgements")
                 } footer: {
-                    Text("Quack iOS and `quack-agent` are MIT-licensed with zero GPL dependencies. The separate Linux ThinkSmart View display firmware honors `m0s4ik/home-companion` and Slint under GPL-3.0-or-later.")
+                    Text("Quack iOS and quack-agent are MIT-licensed with zero GPL dependencies. The separate Linux ThinkSmart View display firmware honors m0s4ik/home-companion and Slint under GPL-3.0-or-later.")
                 }
             }
             .scrollContentBackground(.hidden)

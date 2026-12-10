@@ -276,10 +276,16 @@ impl QuackMobileHandle {
                     attrs.insert("area_name".into(), json!(area));
                 }
                 HomeEntity {
+                    domain: e
+                        .entity_id
+                        .split('.')
+                        .next()
+                        .unwrap_or_default()
+                        .to_string(),
                     entity_id: e.entity_id.clone(),
                     friendly_name: e.friendly_name.clone(),
                     state: e.state.clone(),
-                    device_class: None,
+                    device_class: String::new(),
                     attributes: Value::Object(attrs),
                 }
             })
@@ -692,7 +698,7 @@ impl QuackMobileHandle {
                                 runtime.ctx.sessions.clear_resume_token();
                             }
                             Ok(Some(VoiceEvent::UsageMetadata(usage))) => {
-                                trace.record_token_usage(&usage);
+                                trace.record_token_usage(&usage, 0.0);
                             }
                             Ok(Some(VoiceEvent::TurnComplete)) => {
                                 let closure = classify_turn_closure(&turn_outcomes);
@@ -856,14 +862,18 @@ async fn execute_mobile_tool(
     }
 
     let inv = runtime
-        .invoke(CallerPrincipal::VoiceAgent, canonical_tool, args)
+        .invoke(CallerPrincipal::FamilyVoice, canonical_tool, args)
         .await;
     if inv.ok {
         Ok(inv.output)
     } else {
-        Err(inv
-            .error
-            .unwrap_or_else(|| format!("tool {canonical_tool} failed")))
+        let msg = inv
+            .output
+            .get("error")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("tool {canonical_tool} failed"));
+        Err(msg)
     }
 }
 

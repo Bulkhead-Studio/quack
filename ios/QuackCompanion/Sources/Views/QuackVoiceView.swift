@@ -153,15 +153,15 @@ struct QuackVoiceView: View {
 
     private var proximityLabel: String {
         if voice.proximity.audioRoute.isPersonalRoute {
-            return "\(voice.proximity.audioRoute.shortLabel) · On iPhone"
+            return "\(voice.proximity.audioRoute.shortLabel) · iPhone"
         }
         if let nearby = voice.proximity.nearbyDisplay, nearby.isLAN {
             if voice.proximity.preferNearbyDisplayForSound {
-                return "Near \(nearby.friendlyName) · Sounds → \(nearby.friendlyName)"
+                return "Sounds → \(nearby.friendlyName)"
             }
-            return "Near \(nearby.friendlyName) · Sounds on iPhone"
+            return "Sounds · iPhone"
         }
-        return "Standalone · Direct Gemini Live"
+        return "Standalone · Gemini Live"
     }
 
     private var proximityTint: Color? {
@@ -170,9 +170,9 @@ struct QuackVoiceView: View {
 
     private var syncChipLabel: String {
         if let snap = voice.lastSyncSnapshot {
-            return "\(snap.friendlyName) · \(snap.spokenLanguages.map { $0.uppercased() }.joined(separator: "/"))"
+            return snap.spokenLanguages.map { $0.uppercased() }.joined(separator: "/")
         }
-        return "Sync Home"
+        return "Sync"
     }
 
     // MARK: - Reactive Duck / Voice Orb
@@ -350,6 +350,7 @@ struct QuackVoiceView: View {
                     } label: {
                         Image(systemName: actionButtonSymbol)
                             .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(voice.phase.isActive ? palette.orangeInk.color : palette.butterInk.color)
                             .frame(width: 44, height: 44)
                     }
                     .modifier(QuackProminentButtonModifier(

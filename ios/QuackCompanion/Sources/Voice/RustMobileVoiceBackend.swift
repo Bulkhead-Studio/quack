@@ -25,6 +25,10 @@ public enum RustVoiceBackendError: Error, LocalizedError, Sendable {
 }
 
 #if canImport(QuackAgentFFI)
+private struct SendableFFIHandle: @unchecked Sendable {
+    let raw: OpaquePointer
+}
+
 private final class CallbackBox: @unchecked Sendable {
     private let lock = NSLock()
     var eventHandler: (@Sendable (QuackVoiceEngineEvent) -> Void)?
@@ -69,7 +73,7 @@ private func rustAudioTrampoline(
 final class RustMobileVoiceBackend: QuackVoiceBackendProtocol, @unchecked Sendable {
     private let queue = DispatchQueue(label: "org.projectquack.mobile-ffi", qos: .userInitiated)
     #if canImport(QuackAgentFFI)
-    private let handle: OpaquePointer
+    private let handle: SendableFFIHandle
     private let callbackBox: CallbackBox
     private let retainedUserData: UnsafeMutableRawPointer
     #endif
@@ -101,7 +105,7 @@ final class RustMobileVoiceBackend: QuackVoiceBackendProtocol, @unchecked Sendab
             Unmanaged<CallbackBox>.fromOpaque(retained).release()
             throw RustVoiceBackendError.initializationFailed
         }
-        self.handle = rawHandle
+        self.handle = SendableFFIHandle(raw: rawHandle)
         self.callbackBox = box
         self.retainedUserData = retained
         #else
@@ -111,7 +115,7 @@ final class RustMobileVoiceBackend: QuackVoiceBackendProtocol, @unchecked Sendab
 
     deinit {
         #if canImport(QuackAgentFFI)
-        quack_mobile_destroy(handle)
+        quack_mobile_destroy(handle.raw)
         Unmanaged<CallbackBox>.fromOpaque(retainedUserData).release()
         #endif
     }
@@ -142,7 +146,7 @@ final class RustMobileVoiceBackend: QuackVoiceBackendProtocol, @unchecked Sendab
 
         return try await withCheckedThrowingContinuation { continuation in
             queue.async { [handle] in
-                let rawOut = jsonStr.withCString { quack_mobile_start_voice_turn(handle, $0) }
+                let rawOut = jsonStr.withCString { quack_mobile_start_voice_turn(handle.raw, $0) }
                 let resp = Self.consumeString(rawOut)
                 guard let data = resp.data(using: .utf8),
                       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -167,7 +171,7 @@ final class RustMobileVoiceBackend: QuackVoiceBackendProtocol, @unchecked Sendab
         guard !samples.isEmpty else { return }
         samples.withUnsafeBufferPointer { buf in
             guard let base = buf.baseAddress else { return }
-            _ = quack_mobile_push_mic_pcm16(handle, base, buf.count)
+            _ = quack_mobile_push_mic_pcm16(handle.raw, base, buf.count)
         }
         #endif
     }
@@ -176,7 +180,7 @@ final class RustMobileVoiceBackend: QuackVoiceBackendProtocol, @unchecked Sendab
         #if canImport(QuackAgentFFI)
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             queue.async { [handle] in
-                let rawOut = text.withCString { quack_mobile_send_text_turn(handle, $0) }
+                let rawOut = text.withCString { quack_mobile_send_text_turn(handle.raw, $0) }
                 let resp = Self.consumeString(rawOut)
                 if let data = resp.data(using: .utf8),
                    let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -194,13 +198,13 @@ final class RustMobileVoiceBackend: QuackVoiceBackendProtocol, @unchecked Sendab
 
     func interrupt() {
         #if canImport(QuackAgentFFI)
-        quack_mobile_interrupt(handle)
+        quack_mobile_interrupt(handle.raw)
         #endif
     }
 
     func stopVoiceTurn() {
         #if canImport(QuackAgentFFI)
-        quack_mobile_stop_voice_turn(handle)
+        quack_mobile_stop_voice_turn(handle.raw)
         #endif
     }
 
@@ -210,7 +214,7 @@ final class RustMobileVoiceBackend: QuackVoiceBackendProtocol, @unchecked Sendab
         let jsonStr = String(decoding: data, as: UTF8.self)
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             queue.async { [handle] in
-                let rawOut = jsonStr.withCString { quack_mobile_set_proximity(handle, $0) }
+                let rawOut = jsonStr.withCString { quack_mobile_set_proximity(handle.raw, $0) }
                 _ = Self.consumeString(rawOut)
                 continuation.resume()
             }
@@ -230,9 +234,9 @@ final class RustMobileVoiceBackend: QuackVoiceBackendProtocol, @unchecked Sendab
             queue.async { [handle] in
                 let rawOut: UnsafeMutablePointer<CChar>?
                 if let jsonStr {
-                    rawOut = jsonStr.withCString { quack_mobile_set_home_peer(handle, $0) }
+                    rawOut = jsonStr.withCString { quack_mobile_set_home_peer(handle.raw, $0) }
                 } else {
-                    rawOut = quack_mobile_set_home_peer(handle, nil)
+                    rawOut = quack_mobile_set_home_peer(handle.raw, nil)
                 }
                 _ = Self.consumeString(rawOut)
                 continuation.resume()
@@ -254,7 +258,7 @@ final class RustMobileVoiceBackend: QuackVoiceBackendProtocol, @unchecked Sendab
             queue.async { [handle] in
                 let rawOut = jsonStr.withCString { ptr in
                     quack_mobile_arbitrate_wake(
-                        handle,
+                        handle.raw,
                         ptr,
                         acousticRMSdBFS ?? -96.0,
                         acousticRMSdBFS == nil ? 0 : 1
@@ -278,7 +282,7 @@ final class RustMobileVoiceBackend: QuackVoiceBackendProtocol, @unchecked Sendab
         #if canImport(QuackAgentFFI)
         return try await withCheckedThrowingContinuation { continuation in
             queue.async { [handle] in
-                let rawOut = quack_mobile_sync_from_home(handle)
+                let rawOut = quack_mobile_sync_from_home(handle.raw)
                 let text = Self.consumeString(rawOut)
                 guard let data = text.data(using: .utf8),
                       let envelope = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -305,7 +309,7 @@ final class RustMobileVoiceBackend: QuackVoiceBackendProtocol, @unchecked Sendab
         #if canImport(QuackAgentFFI)
         return await withCheckedContinuation { continuation in
             queue.async { [handle] in
-                let rawOut = quack_mobile_recent_traces(handle, UInt32(max(1, min(limit, 50))))
+                let rawOut = quack_mobile_recent_traces(handle.raw, UInt32(max(1, min(limit, 50))))
                 continuation.resume(returning: Self.consumeString(rawOut))
             }
         }

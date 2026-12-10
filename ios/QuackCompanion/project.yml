@@ -43,6 +43,7 @@ targets:
     dependencies:
       - package: QuackKit
         product: QuackKit
+      - sdk: AppIntents.framework
       - framework: Frameworks/QuackAgentFFI.xcframework
         embed: false
       - target: QuackShareExtension

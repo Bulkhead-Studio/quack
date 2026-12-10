@@ -2573,7 +2573,7 @@ async fn handle_pair_status(
     }
 }
 
-fn handle_wake_arbitrate(state: &Arc<CompanionState>, req: &HttpRequest) -> HttpResponse {
+fn handle_wake_arbitrate(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpResponse {
     let claim: crate::mobile_priority::WakeClaimRequest = match serde_json::from_slice(&req.body) {
         Ok(c) => c,
         Err(e) => {
@@ -13190,6 +13190,108 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(owner_unallowlisted.status().as_u16(), 403);
+
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn wake_arbitration_and_mobile_sync_bundle_require_auth_and_enforce_priority() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let mut cfg = crate::tools::QuackRuntimeConfig::new(dir.path().to_path_buf());
+        cfg.room = Some("Kitchen".into());
+        let rt = QuackRuntime::new(cfg).unwrap();
+        rt.ctx.memory.remember("Household prefers metric units", "pref", 2).unwrap();
+        let handle = start_companion_server(
+            Arc::clone(&rt),
+            CompanionConfig {
+                bind_addr: "127.0.0.1:0".into(),
+                friendly_name: "Kitchen".into(),
+                mdns_hostname: "quack-kitchen".into(),
+                state_dir,
+                ui_dirty: None,
+            },
+        )
+        .await
+        .unwrap();
+        let base = format!("http://{}", handle.local_addr());
+        let client = reqwest::Client::new();
+
+        // 1. Unauthenticated requests fail closed with 401.
+        let unauth_sync = client
+            .get(format!("{base}/api/mobile/sync-bundle"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_sync.status().as_u16(), 401);
+        let unauth_arb = client
+            .post(format!("{base}/api/wake/arbitrate"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_arb.status().as_u16(), 401);
+
+        // 2. Pair a mobile device via single-use QR claim.
+        let snap = handle.start_qr_pairing("127.0.0.1");
+        let qr_url = snap.qr_pair_url.expect("qr_pair_url");
+        let code = qr_url.split("pair=").nth(1).expect("pair code in qr_pair_url");
+        let claimed: Value = client
+            .post(format!("{base}/api/pair/claim"))
+            .header("X-Quack-Client", "ios-native")
+            .json(&json!({ "code": code, "device_name": "iPhone" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let bearer = claimed["token"].as_str().expect("bearer token");
+
+        // 3. Authenticated sync bundle returns HouseholdShared state with zero secrets.
+        let bundle_resp = client
+            .get(format!("{base}/api/mobile/sync-bundle"))
+            .bearer_auth(bearer)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bundle_resp.status().as_u16(), 200);
+        let bundle_text = bundle_resp.text().await.unwrap();
+        assert!(!bundle_text.contains(bearer), "sync bundle must never leak bearer tokens");
+        let bundle: crate::mobile_priority::MobileSyncBundle =
+            serde_json::from_str(&bundle_text).unwrap();
+        assert_eq!(bundle.friendly_name, "Kitchen");
+        assert!(bundle
+            .household_memory_facts
+            .iter()
+            .any(|f| f.contains("metric units")));
+
+        // 4. Active Kitchen display beats mobile wake claim via POST /api/wake/arbitrate.
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        rt.ctx.wake_arbitration.record_wake(now_ms, Some(-24.0));
+        let arb_reply: crate::mobile_priority::WakeArbitrationReply = client
+            .post(format!("{base}/api/wake/arbitrate"))
+            .bearer_auth(bearer)
+            .json(&crate::mobile_priority::WakeClaimRequest {
+                unit_id: "ios-iphone-9".into(),
+                friendly_name: "iPhone".into(),
+                device_class: crate::mobile_priority::DeviceClass::Mobile,
+                priority: crate::mobile_priority::DeviceClass::Mobile.default_priority(),
+                wake_unix_ms: now_ms + 90,
+                acoustic_rms_dbfs: Some(-20.0),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(arb_reply.yield_to_responder);
+        assert_eq!(arb_reply.responder_name, "Kitchen");
 
         handle.shutdown();
     }

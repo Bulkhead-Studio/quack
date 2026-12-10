@@ -51,6 +51,8 @@ if [[ -z "$CARGO_BIN" ]]; then
     exit 1
 fi
 export PATH="$(dirname "$CARGO_BIN"):$PATH"
+# Match project.yml IPHONEOS_DEPLOYMENT_TARGET so bundled C objects (ring, sqlite3) link with 0 warnings.
+export IPHONEOS_DEPLOYMENT_TARGET="17.0"
 
 # Verify MIT license firewall before emitting any App Store binary artifact!
 python3 "$ROOT_DIR/tools/check-license-firewall.py" --root "$ROOT_DIR" --require-cargo-metadata

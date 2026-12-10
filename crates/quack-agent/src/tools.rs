@@ -1765,6 +1765,7 @@ impl QuackRuntime {
             canvas.set_focus_reader(Arc::new(move || settings_reader.get().focus_mode));
         }
 
+        let initial_unit_id = family_link.unit_id().to_string();
         let runtime_ctx = Arc::new(RuntimeContext {
             speaker_volume: Default::default(),
             voice_memory: match cfg.voice_memory_helper {
@@ -1814,7 +1815,7 @@ impl QuackRuntime {
             traces,
             wake_telemetry,
             wake_arbitration: Arc::new(crate::mobile_priority::WakeArbitrationTracker::new(
-                family_link.unit_id(),
+                initial_unit_id,
                 cfg.room
                     .as_deref()
                     .map(str::trim)
