@@ -3083,12 +3083,14 @@ def extract_language_eos_stats(
     preagg_p50: dict[str, list[float]] = {}
     preagg_p95: dict[str, list[float]] = {}
     preagg_turns: dict[str, int] = {}
+    sample_key = f"{field}_ms"
 
     def _collect_turn(turn: Any) -> None:
         if not isinstance(turn, dict):
             return
-        eos = turn.get(f"{field}_ms")
-        if not isinstance(eos, (int, float)) or isinstance(eos, bool) or not math.isfinite(float(eos)) or float(eos) < 0:
+        try:
+            eos = _strict_nonneg_finite_num(turn.get(sample_key), sample_key)
+        except (ValueError, OverflowError):
             return
         lang_raw = (
             turn.get("input_transcript_class")
@@ -3101,7 +3103,7 @@ def extract_language_eos_stats(
         lang = lang_raw.strip().lower()
         if not lang:
             return
-        raw_samples.setdefault(lang, []).append(float(eos))
+        raw_samples.setdefault(lang, []).append(eos)
 
     for payload in items:
         for list_key in ("turns", "traces"):
@@ -3131,9 +3133,9 @@ def extract_language_eos_stats(
                     continue
                 p50 = entry.get(p50_key)
                 p95 = entry.get(p95_key)
-                if isinstance(p50, (int, float)) and not isinstance(p50, bool) and math.isfinite(float(p50)):
+                if isinstance(p50, (int, float)) and not isinstance(p50, bool) and p50 >= 0 and math.isfinite(float(p50)):
                     preagg_p50.setdefault(lang, []).append(float(p50))
-                if isinstance(p95, (int, float)) and not isinstance(p95, bool) and math.isfinite(float(p95)):
+                if isinstance(p95, (int, float)) and not isinstance(p95, bool) and p95 >= 0 and math.isfinite(float(p95)):
                     preagg_p95.setdefault(lang, []).append(float(p95))
                 tcnt = entry.get("turns" if field == "end_of_speech" else "eos_drag_sample_count")
                 if isinstance(tcnt, int) and not isinstance(tcnt, bool) and tcnt >= 0:
@@ -3217,20 +3219,67 @@ def check_language_eos_budgets(
                 )
     ratio_namespace = "he_vs_en_eos" if field == "end_of_speech" else "he_vs_en_eos_drag"
     for percentile in ("p50", "p95"):
-        ratio_key = f"he_vs_en_{percentile}_ratio"
+        sample_key = f"{field}_{percentile}_ms"
+        he_delay = (by_lang.get("he") or {}).get(sample_key)
+        en_delay = (by_lang.get("en") or {}).get(sample_key)
+        if he_delay is None or en_delay is None or he_delay <= en_delay * max_he_en_drag:
+            continue
         metric_name = f"{ratio_namespace}_{percentile}_ratio"
-        ratio = eos_stats.get(ratio_key)
-        if isinstance(ratio, (int, float)) and not isinstance(ratio, bool):
-            if not math.isfinite(float(ratio)) or float(ratio) > max_he_en_drag:
-                failures.append(
-                    {
-                        "invariant": metric_name,
-                        "observed": float(ratio),
-                        "expected": f"<={max_he_en_drag}",
-                        "details": f"{metric_name}={ratio}x exceeds {max_he_en_drag}x drag ceiling",
-                    }
-                )
+        failures.append(
+            {
+                "invariant": metric_name,
+                "observed": {"he_ms": he_delay, "en_ms": en_delay},
+                "expected": f"<={max_he_en_drag}",
+                "details": f"Hebrew {he_delay}ms exceeds {max_he_en_drag}× English {en_delay}ms",
+            }
+        )
     return failures
+
+
+def release_eos_coverage(
+    report: dict[str, Any], manifest: dict[str, Any], trial: int,
+) -> list[dict[str, Any]]:
+    expected: dict[tuple[str, str], str] = {}
+    sessions = manifest["sessions"] if isinstance(manifest.get("sessions"), list) else []
+    for session in sessions:
+        if not isinstance(session, dict) or not isinstance(session.get("id"), str):
+            continue
+        turns = session["turns"] if isinstance(session.get("turns"), list) else []
+        for turn in turns:
+            if not isinstance(turn, dict) or not isinstance(turn.get("id"), str):
+                continue
+            lang = turn.get("expected_lang")
+            if turn.get("kind", "speech") == "speech" and lang in TRACKED_EOS_LANGUAGES:
+                expected[session["id"], turn["id"]] = lang
+    if not expected:
+        return [{"trial": trial, "invariant": "eos_trial_manifest", "details": "no scripted speech fixtures"}]
+
+    turns = report["turns"] if isinstance(report.get("turns"), list) else []
+    measured = set()
+    for turn in turns:
+        if not isinstance(turn, dict):
+            continue
+        session_id, turn_id = turn.get("session_id"), turn.get("turn_id")
+        if not isinstance(session_id, str) or not isinstance(turn_id, str):
+            continue
+        lang = expected.get((session_id, turn_id))
+        if lang is None or lang != turn.get("expected_lang"):
+            continue
+        try:
+            _strict_nonneg_finite_num(turn.get("end_of_speech_ms"), "end_of_speech_ms")
+        except (ValueError, OverflowError):
+            continue
+        measured.add(lang)
+    return [
+        {
+            "trial": trial,
+            "invariant": f"end_of_speech_samples_{lang}",
+            "expected": ">=1",
+            "observed": 0,
+            "details": f"trial {trial} has {lang} speech but no EOS timing samples",
+        }
+        for lang in sorted(set(expected.values()) - measured)
+    ]
 
 
 def aggregate_stochastic_v2_trials(
@@ -3239,6 +3288,7 @@ def aggregate_stochastic_v2_trials(
     baseline: dict[str, Any],
     trials: int,
     repro_cmd: str,
+    trial_manifests: list[dict[str, Any]] | None = None,
 ) -> tuple[GateResult, list[dict[str, Any]], dict[str, Any], dict[str, float]]:
     """Aggregate k live V2 trials separating hard invariants (pass^k = 100%) from stochastic behavioral scenarios."""
     hard_failures: list[dict[str, Any]] = []
@@ -3270,24 +3320,9 @@ def aggregate_stochastic_v2_trials(
                         "details": f"trial {t_idx}: {inv_name}={val} (must be 0)",
                     }
                 )
-        turns = rep["turns"] if isinstance(rep.get("turns"), list) else []
-        expected_eos_langs = {
-            lang
-            for t in turns
-            if isinstance(t, dict) and t.get("kind") == "speech"
-            if (lang := t.get("expected_lang")) in TRACKED_EOS_LANGUAGES
-        }
-        measured_eos_langs = extract_language_eos_stats(rep)["by_language"]
-        for lang in sorted(expected_eos_langs - measured_eos_langs.keys()):
-            hard_failures.append(
-                {
-                    "trial": t_idx,
-                    "invariant": f"end_of_speech_samples_{lang}",
-                    "expected": ">=1",
-                    "observed": 0,
-                    "details": f"trial {t_idx} has {lang} speech but no EOS timing samples",
-                }
-            )
+        if trial_manifests is not None:
+            manifest = trial_manifests[t_idx - 1] if t_idx <= len(trial_manifests) else {}
+            hard_failures.extend(release_eos_coverage(rep, manifest, t_idx))
         m = rep.get("metrics") if isinstance(rep.get("metrics"), dict) else rep
         if isinstance(m.get("ttfa_p95_ms"), (int, float)) and not isinstance(m.get("ttfa_p95_ms"), bool):
             ttfa_vals.append(float(m["ttfa_p95_ms"]))
@@ -3440,11 +3475,16 @@ def run_release_live_v2_trials(
     out_root = Path(out_dir_override or DEFAULT_VOICE_LIVE_OUT).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
     trial_reports: list[dict[str, Any]] = []
+    trial_manifests: list[dict[str, Any]] = []
     trial_gates: list[GateResult] = []
 
     for trial_idx in range(1, max(1, trials) + 1):
         trial_dir = out_root / f"trial-{trial_idx:02d}"
         trial_dir.mkdir(parents=True, exist_ok=True)
+        report_path = trial_dir / "v2-report.json"
+        manifest_path = trial_dir / "manifest.container.json"
+        report_path.unlink(missing_ok=True)
+        manifest_path.unlink(missing_ok=True)
         cmd = [
             sys.executable,
             "tools/quack-qa.py",
@@ -3462,7 +3502,6 @@ def run_release_live_v2_trials(
         t_trial = time.perf_counter()
         res = subprocess.run(cmd, cwd=REPO_ROOT, env=env, capture_output=True, text=True, check=False)
         trial_ms = (time.perf_counter() - t_trial) * 1000.0
-        report_path = trial_dir / "v2-report.json"
         trial_rep: dict[str, Any] | None = None
         if report_path.is_file():
             try:
@@ -3484,6 +3523,7 @@ def run_release_live_v2_trials(
                 if not math.isfinite(val) or val != 0.0:
                     trial_hard_bad.append(f"{inv_name}={val}")
         qa_failed_hard_gates: list[str] = []
+        qa_sc: dict[str, Any] = {}
         try:
             qa_sc = json.loads(res.stdout) if (res.stdout or "").strip().startswith("{") else {}
             for qg in qa_sc.get("gates") or []:
@@ -3505,6 +3545,14 @@ def run_release_live_v2_trials(
         except json.JSONDecodeError:
             if trial_rep is None:
                 qa_failed_hard_gates.append("invalid voice-bench JSON")
+        if trial_rep is not None:
+            try:
+                if not manifest_path.is_file():
+                    manifest_path = Path(qa_sc["summary"]["manifest"])
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (KeyError, OSError, TypeError, ValueError):
+                manifest = None
+            trial_manifests.append(manifest if isinstance(manifest, dict) else {})
         trial_ok = (trial_rep is not None) and (not trial_hard_bad) and (not qa_failed_hard_gates)
         trial_sess = (trial_rep or {}).get("sessions") or []
         sess_passed = sum(1 for s in trial_sess if isinstance(s, dict) and s.get("passed"))
@@ -3530,6 +3578,7 @@ def run_release_live_v2_trials(
         baseline=baseline,
         trials=trials,
         repro_cmd=repro,
+        trial_manifests=trial_manifests,
     )
     agg_gate.duration_ms = (time.perf_counter() - t0) * 1000.0
     return [*trial_gates, agg_gate], hard_failures, stochastic_rates, cand_metrics
@@ -4334,15 +4383,31 @@ def run_verdict_selftest(as_json: bool = False) -> int:
         print(f"clean 3-trial stochastic aggregation failed: {g_pass} {hf_pass} {sr_pass} {cm_pass}", file=sys.stderr)
         return 1
 
-    missing_eos = _mk_trial()
-    for turn in missing_eos["turns"]:
-        if turn["expected_lang"] == "he":
-            turn["end_of_speech_ms"] = None
+    fixture_runs = [_mk_trial() for _ in range(3)]
+    speech_fixture = {
+        "sessions": [{
+            "id": "scripted",
+            "turns": [
+                {"id": str(i), "kind": "speech", "expected_lang": turn["expected_lang"]}
+                for i, turn in enumerate(fixture_runs[0]["turns"])
+            ],
+        }],
+    }
+    for run in fixture_runs:
+        for i, turn in enumerate(run["turns"]):
+            turn.update(session_id="scripted", turn_id=str(i))
+    fixture_runs[1]["turns"] = [
+        turn for turn in fixture_runs[1]["turns"] if turn["expected_lang"] != "he"
+    ]
+    fixture_runs[1]["turns"].append(
+        {"session_id": "unknown", "turn_id": "2", "expected_lang": "he", "end_of_speech_ms": 620}
+    )
     g_eos_missing, hf_eos_missing, _, _ = aggregate_stochastic_v2_trials(
-        [_mk_trial(), missing_eos, _mk_trial()],
+        fixture_runs,
         baseline=baseline,
         trials=3,
         repro_cmd="test",
+        trial_manifests=[speech_fixture] * 3,
     )
     if g_eos_missing.status != "fail" or not any(
         f.get("invariant") == "end_of_speech_samples_he" and f.get("trial") == 2
@@ -4538,6 +4603,14 @@ def run_verdict_selftest(as_json: bool = False) -> int:
     )
     if gs_late.status != "fail" or not any(f.get("invariant") == "eos_drag_p95_ms_he" for f in hfs_late):
         print("late local-to-server endpoint passed the soak gate", file=sys.stderr)
+        return 1
+    soak_long_utterance["by_input_language"]["en"]["eos_drag_p50_ms"] = 0
+    soak_long_utterance["by_input_language"]["he"]["eos_drag_p95_ms"] = 900
+    gs_zero, hfs_zero, _ = evaluate_soak_health_report(
+        soak_long_utterance, baseline=baseline, unit="quack@192.0.2.10", since="24h", repro_cmd="test"
+    )
+    if gs_zero.status != "fail" or not any(f.get("invariant") == "he_vs_en_eos_drag_p50_ratio" for f in hfs_zero):
+        print("measured zero English delay bypassed the Hebrew ratio gate", file=sys.stderr)
         return 1
 
     # Chronological SHA ordering test: lexically smaller candidate SHA (`1111aaa`) deployed AFTER

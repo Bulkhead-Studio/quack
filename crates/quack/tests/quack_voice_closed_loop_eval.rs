@@ -1130,6 +1130,13 @@ impl ReplyProgress {
 }
 
 #[derive(Debug, Default)]
+struct ServerSpeechEndpoint {
+    input_finished_at: Option<Instant>,
+    first_response_at: Option<Instant>,
+    after_interrupt: bool,
+}
+
+#[derive(Debug, Default)]
 struct SessionMonitor {
     sound_active: AtomicBool,
     pcm_bytes_total: AtomicUsize,
@@ -1145,6 +1152,7 @@ struct SessionMonitor {
     last_audio_at: Mutex<Option<Instant>>,
     first_eos_at: Mutex<Option<Instant>>,
     input_eos_at: Mutex<Option<Instant>>,
+    server_endpoint: Mutex<ServerSpeechEndpoint>,
     first_tool_at: Mutex<Option<Instant>>,
     first_interrupt_at: Mutex<Option<Instant>>,
     input_transcript: Mutex<String>,
@@ -1185,6 +1193,7 @@ impl SessionMonitor {
         *self.last_audio_at.lock().unwrap() = None;
         *self.first_eos_at.lock().unwrap() = None;
         *self.input_eos_at.lock().unwrap() = None;
+        *self.server_endpoint.lock().unwrap() = ServerSpeechEndpoint::default();
         *self.first_tool_at.lock().unwrap() = None;
         *self.first_interrupt_at.lock().unwrap() = None;
         self.input_transcript.lock().unwrap().clear();
@@ -1210,6 +1219,26 @@ impl SessionMonitor {
         if first_eos {
             self.record_timeline("eos", json!({"source": "input"}));
         }
+    }
+
+    fn note_server_response(&self, at: Instant) {
+        self.first_eos_at.lock().unwrap().get_or_insert(at);
+        self.server_endpoint
+            .lock()
+            .unwrap()
+            .first_response_at
+            .get_or_insert(at);
+    }
+
+    fn server_end_of_speech_ms(&self, speech_end_at: Instant, barge_in: bool) -> Option<u64> {
+        let endpoint = self.server_endpoint.lock().unwrap();
+        if barge_in && !endpoint.after_interrupt {
+            return None;
+        }
+        endpoint
+            .input_finished_at
+            .or(endpoint.first_response_at)
+            .map(|at| at.saturating_duration_since(speech_end_at).as_millis() as u64)
     }
 
     fn set_record_uplink_pcm(&self, enabled: bool) {
@@ -1255,13 +1284,15 @@ impl SessionMonitor {
                 if let Some(text) = opt_text {
                     *self.input_transcript.lock().unwrap() = text.clone();
                 }
+                self.server_endpoint
+                    .lock()
+                    .unwrap()
+                    .input_finished_at
+                    .get_or_insert_with(Instant::now);
                 self.note_input_eos();
             }
             VoiceEvent::OutputTranscript(delta) => {
-                let mut eos = self.first_eos_at.lock().unwrap();
-                if eos.is_none() {
-                    *eos = Some(Instant::now());
-                }
+                self.note_server_response(Instant::now());
                 self.output_transcript.lock().unwrap().push_str(delta);
             }
             VoiceEvent::AudioPcm24k(bytes) if !bytes.is_empty() => {
@@ -1276,10 +1307,7 @@ impl SessionMonitor {
                 reply.pcm_bytes += bytes.len();
                 reply.completed = false;
                 let now = Instant::now();
-                let mut eos = self.first_eos_at.lock().unwrap();
-                if eos.is_none() {
-                    *eos = Some(now);
-                }
+                self.note_server_response(now);
                 let mut first = self.first_audio_at.lock().unwrap();
                 if first.is_none() {
                     *first = Some(now);
@@ -1296,10 +1324,7 @@ impl SessionMonitor {
                 arguments,
             } => {
                 let now = Instant::now();
-                let mut eos = self.first_eos_at.lock().unwrap();
-                if eos.is_none() {
-                    *eos = Some(now);
-                }
+                self.note_server_response(now);
                 let mut first_tool = self.first_tool_at.lock().unwrap();
                 if first_tool.is_none() {
                     *first_tool = Some(now);
@@ -1345,6 +1370,10 @@ impl SessionMonitor {
                     *self.first_audio_at.lock().unwrap() = None;
                     *self.first_eos_at.lock().unwrap() = None;
                     *self.input_eos_at.lock().unwrap() = None;
+                    *self.server_endpoint.lock().unwrap() = ServerSpeechEndpoint {
+                        after_interrupt: true,
+                        ..Default::default()
+                    };
                     self.first_audio_recorded.store(false, Ordering::Release);
                     if let Some(rec) = self.recorder.lock().unwrap().as_ref() {
                         let mut rec = rec.lock().unwrap();
@@ -8346,6 +8375,29 @@ fn compute_v2_summary(
 }
 
 #[test]
+fn v2_server_endpoint_ignores_client_markers_and_interrupted_reply() {
+    let monitor = SessionMonitor::default();
+    let speech_end = Instant::now() - Duration::from_millis(200);
+    monitor.note_input_eos();
+    assert_eq!(monitor.server_end_of_speech_ms(speech_end, false), None);
+
+    monitor.note_server_response(speech_end + Duration::from_millis(50));
+    assert_eq!(monitor.server_end_of_speech_ms(speech_end, false), Some(50));
+    assert_eq!(monitor.server_end_of_speech_ms(speech_end, true), None);
+
+    monitor.set_user_speaking(true);
+    monitor.note_event(&VoiceEvent::Interrupted);
+    assert_eq!(monitor.server_end_of_speech_ms(speech_end, true), None);
+    monitor.note_server_response(speech_end + Duration::from_millis(100));
+    assert_eq!(monitor.server_end_of_speech_ms(speech_end, true), Some(100));
+    monitor.note_event(&VoiceEvent::InputTranscriptComplete(None));
+    assert!(monitor.server_end_of_speech_ms(speech_end, true).is_some_and(|ms| ms >= 200));
+
+    monitor.reset_turn();
+    assert_eq!(monitor.server_end_of_speech_ms(speech_end, true), None);
+}
+
+#[test]
 fn v2_summary_metrics_and_liveness_gates_work_deterministically() {
     assert_eq!(
         resolve_v2_tool_matched(
@@ -9205,15 +9257,10 @@ fn run_v2_session_job(
             .lock()
             .unwrap()
             .map(|t| t.saturating_duration_since(turn_start).as_millis() as u64);
-        let end_of_speech_ms = if is_non_speech || turn.expect_barge_in {
-            // The interrupted reply may still be emitting audio for the preceding turn.
+        let end_of_speech_ms = if is_non_speech {
             None
         } else {
-            monitor
-                .first_eos_at
-                .lock()
-                .unwrap()
-                .map(|t| t.saturating_duration_since(speech_end_at).as_millis() as u64)
+            monitor.server_end_of_speech_ms(speech_end_at, turn.expect_barge_in)
         };
         let eos_ref = monitor
             .input_eos_at
