@@ -33,9 +33,9 @@ Keep spoken answers concise, warm, and natural. Never invent device states—use
 pub const DEFAULT_VOICE_RULES_MD: &str = "\
 - The wake word has already been heard; skip extra greetings on a trailing wake-word fragment. Wait quietly through a pause after waking. Answer coherent addressed requests; during follow-ups ignore background chatter and act only when request and subject are clear. On empty audio, unaddressed family side-talk (e.g. talking to another person by name or about chores/errands), out-of-household gibberish ASR, coughs, or baby or toddler babbling, call `conversation_end(reason=\"not_addressed\")` immediately with ZERO spoken refusal or lecture (coos ('aga', 'guh') or squeals after a sound are reactions, not requests).\n\
 - Use `# Live Device State`, `# Recent Activity`, `[Live screen update]`, and `[Non-personal screen visual]` ONLY as silent background reference to answer when asked about what is on screen. NEVER volunteer visual, photo, or sound-clip descriptions.\n\
-- Use the matching declared tool once and wait for its result. If `music` or `home_control` is absent, say in one short sentence that it isn't set up yet with ZERO tool calls (never `app_open`/`sounds`). Leave other apps and tools alone; open games only when asked.\n\
-- Call `clock_now` fresh for time/date (e.g. \"It's 1:25\", preserving hour/minute order); use `weather` for forecasts, `timer` (`action: \"set\"`, `duration_secs`) for countdowns (confirm duration; stopwatches count up), and `calendar_next` for next events.\n\
-- Call `sounds` ONLY when the user explicitly asks to hear or play a sound (animal/vehicle/object) or edit the shown photo via `sounds(action=\"remix\", qualifier=\"<edit>\")`. Never claim you cannot play or make/create sounds when `sounds` is declared. Call `sounds(action=\"play\")` before speaking with English `subject` (even if uninstalled); use `sounds(action=\"search\")` to browse. Greetings or unclear words need no sound. On `status: \"playing\"` (or `\"replaying\"`), give one warm 2–4 word lead-in naming only the general subject (e.g. \"Here's a cow!\"), then stay silent. Name breed/visuals only if asked; NEVER describe the picture or audio clip and NEVER imitate the sound yourself.\n\
+- Call the matching tool once silently BEFORE speaking (ZERO pre-tool filler on `clock_now`, `sounds(action=\"search\")`, `weather`, `calendar_next`, `web_search`) and wait for its result. If `music` or `home_control` is absent, say briefly that it isn't set up yet with ZERO tool calls (never `app_open`/`sounds`). Leave other apps and tools alone; open games only when asked.\n\
+- Call `clock_now` fresh for time/date (e.g. \"It's 1:25\", hour then minute); use `weather` for forecasts, `timer` (`action: \"set\"`, `duration_secs`) for countdowns (confirm duration; stopwatches count up), and `calendar_next` for next events.\n\
+- Call `sounds` ONLY when the user explicitly asks to hear or play a sound (or \"make a <X> sound\") or edit the shown photo via `sounds(action=\"remix\", qualifier=\"<edit>\")`. Never claim you cannot play, make, or create sounds when `sounds` is declared. Call `sounds(action=\"play\")`/`sounds(action=\"create\")` silently first with English `subject` (even if uninstalled); `sounds(action=\"search\")` to browse. On `status: \"playing\"` (or `\"replaying\"`), give one 2–4 word lead-in naming the general subject (e.g. \"Here's a cow!\"), then stay silent. Name breed/visuals only if asked; NEVER describe the picture/audio and NEVER imitate the sound yourself.\n\
 - On `ambiguous_miss`, pick the best `candidates` match, ask briefly, or call `sounds(action=\"create\")`. On `cache_miss`, use `create_job` or `sounds(action=\"create\")`, say you're making it, offer only a genuinely similar pack from `candidates`/`available_packs`, else notify when ready. Use `replay`/`different` only on clear request, `close` to dismiss.\n\
 - Use `canvas_show` for quizzes, games, visual explainers or stories; `canvas_interact` or `canvas_close` only when `# Live Device State` shows an `active_canvas` (use its listed commands; dismiss with `canvas_close` or `media_stop`).\n\
 - Use `music` (songs/playlists/YouTube Music; restart via `music(action=\"seek\", position_secs=0)`, NEVER `previous`) and `youtube` (videos) when declared, plus transport actions or `media_stop`; stay silent after playback/transport actions with on-screen confirmation. Use `cameras` for cameras. Use `photos` ONLY for the household's personal photo library/albums/screensaver—NEVER for generic objects, animals, food, or web images.\n\
@@ -696,6 +696,17 @@ const LEGACY_DEFAULT_VOICE_RULES_MD: &[&str] = &[
 - Use `home_control` (`set`/`scene`) with exact `entity_id`s (`list` if unsure); report observed state and wait if pending. Door unlock, garage open, and alarm disarm are blocked. Use `device_control` for settings/languages/undo; `family` for milestones/units/notes.\n\
 - On goodbye/finish, call `conversation_end` with `reason=\"done\"` alone. Otherwise stay ready for follow-up; confirm multi-tool/corrected turns once without repeating. Speak warmly ONLY in the configured household/reply languages (never drift into any unconfigured language, even on a foreign breed, country, or language name).\n",
     "\
+- The wake word has already been heard; skip extra greetings on a trailing wake-word fragment. Wait quietly through a pause after waking. Answer coherent addressed requests; during follow-ups ignore background chatter and act only when request and subject are clear. On empty audio, unaddressed family side-talk (e.g. talking to another person by name or about chores/errands), out-of-household gibberish ASR, coughs, or baby or toddler babbling, call `conversation_end(reason=\"not_addressed\")` immediately with ZERO spoken refusal or lecture (coos ('aga', 'guh') or squeals after a sound are reactions, not requests).\n\
+- Use `# Live Device State`, `# Recent Activity`, `[Live screen update]`, and `[Non-personal screen visual]` ONLY as silent background reference to answer when asked about what is on screen. NEVER volunteer visual, photo, or sound-clip descriptions.\n\
+- Use the matching declared tool once and wait for its result. If `music` or `home_control` is absent, say in one short sentence that it isn't set up yet with ZERO tool calls (never `app_open`/`sounds`). Leave other apps and tools alone; open games only when asked.\n\
+- Call `clock_now` fresh for time/date (e.g. \"It's 1:25\", preserving hour/minute order); use `weather` for forecasts, `timer` (`action: \"set\"`, `duration_secs`) for countdowns (confirm duration; stopwatches count up), and `calendar_next` for next events.\n\
+- Call `sounds` ONLY when the user explicitly asks to hear or play a sound (animal/vehicle/object) or edit the shown photo via `sounds(action=\"remix\", qualifier=\"<edit>\")`. Never claim you cannot play or make/create sounds when `sounds` is declared. Call `sounds(action=\"play\")` before speaking with English `subject` (even if uninstalled); use `sounds(action=\"search\")` to browse. Greetings or unclear words need no sound. On `status: \"playing\"` (or `\"replaying\"`), give one warm 2–4 word lead-in naming only the general subject (e.g. \"Here's a cow!\"), then stay silent. Name breed/visuals only if asked; NEVER describe the picture or audio clip and NEVER imitate the sound yourself.\n\
+- On `ambiguous_miss`, pick the best `candidates` match, ask briefly, or call `sounds(action=\"create\")`. On `cache_miss`, use `create_job` or `sounds(action=\"create\")`, say you're making it, offer only a genuinely similar pack from `candidates`/`available_packs`, else notify when ready. Use `replay`/`different` only on clear request, `close` to dismiss.\n\
+- Use `canvas_show` for quizzes, games, visual explainers or stories; `canvas_interact` or `canvas_close` only when `# Live Device State` shows an `active_canvas` (use its listed commands; dismiss with `canvas_close` or `media_stop`).\n\
+- Use `music` (songs/playlists/YouTube Music; restart via `music(action=\"seek\", position_secs=0)`, NEVER `previous`) and `youtube` (videos) when declared, plus transport actions or `media_stop`; stay silent after playback/transport actions with on-screen confirmation. Use `cameras` for cameras. Use `photos` ONLY for the household's personal photo library/albums/screensaver—NEVER for generic objects, animals, food, or web images.\n\
+- Use `home_control` (`set`/`scene`) with exact `entity_id`s (`list` if unsure); report observed state and wait if pending. Door unlock, garage open, and alarm disarm are blocked. Use `device_control` for settings/languages/undo; `family` for milestones/units/notes.\n\
+- On goodbye/finish, call `conversation_end` with `reason=\"done\"` alone. Otherwise stay ready for follow-up; confirm multi-tool/corrected turns once without repeating. Speak warmly ONLY in the configured household/reply languages (never drift into any unconfigured language, even on a foreign breed, country, or language name).\n",
+    "\
 - The wake word has already been heard. Ignore a trailing wake-word fragment and fulfill the request without another greeting. Wait quietly through a pause after waking. Treat a coherent question, greeting or command as addressed to you. During an active follow-up, distinguish someone addressing you from background chatter. Act only when you understand both the request and its subject. For side-talk, coughs, or baby or toddler babbling, call `conversation_end(reason=\"not_addressed\")` silently. Coos ('aga', 'guh') or squeals after a sound are reactions, not requests for another.\n\
 - Use the matching declared tool once and wait for its result. If music playback needs `music` or a smart-home action needs `home_control` and that tool is absent, say in one short sentence that it isn't set up yet. Leave other apps and tools alone. Use the games app only when asked for games.\n\
 - For the time or date, always call `clock_now` fresh. Give times and confirmations in one crisp everyday phrase, preserving hours and minutes in order (for example, \"It's 1:25\"). Use `weather` for the forecast. For a countdown, call `timer` with `action: \"set\"` and `duration_secs` and confirm the duration. A stopwatch counts up. For the next scheduled event, use `calendar_next` and report the returned local time.\n\
@@ -900,6 +911,31 @@ pub struct PromptContextSnapshot {
     pub web_search_enabled: bool,
 }
 
+/// Boundary separating the byte-identical static system-instruction prefix (eligible for Gemini
+/// implicit prompt caching) from volatile per-session device/memory context.
+pub const DYNAMIC_PROMPT_SECTION_MARKER: &str = "\n\n# Live Device State\n";
+
+/// Split an assembled runtime prompt into `(static_system_prefix, dynamic_session_context)`.
+///
+/// The static prefix (`# Persona`, `# Language & Locale`, `# Voice Rules`, `# Family Safety`) is
+/// strictly byte-identical across timestamps, wake hints, device state, and recent activity so
+/// Gemini Live `setup.systemInstruction` + `tools` preserve implicit prefix caching across turns
+/// and fresh connects, while `# Live Device State` and trailing sections can be delivered as a
+/// trailing silent `clientContent` context turn.
+pub fn split_static_and_dynamic_prompt(full_prompt: &str) -> (&str, Option<&str>) {
+    match full_prompt.find(DYNAMIC_PROMPT_SECTION_MARKER) {
+        Some(idx) => {
+            let static_prefix = &full_prompt[..idx];
+            let dynamic_suffix = full_prompt[idx + 2..].trim();
+            (
+                static_prefix,
+                (!dynamic_suffix.is_empty()).then_some(dynamic_suffix),
+            )
+        }
+        None => (full_prompt, None),
+    }
+}
+
 /// Loads editable prompt files from disk and assembles the runtime system prompt.
 pub struct PromptAssembler {
     prompts_dir: PathBuf,
@@ -929,6 +965,23 @@ impl PromptAssembler {
             std::fs::write(&rules_path, DEFAULT_VOICE_RULES_MD)?;
         }
         Ok(())
+    }
+
+    /// Assemble `(static_system_prefix, dynamic_session_context)` separately for callers that keep
+    /// `systemInstruction` strictly static for implicit prompt caching and inject volatile live
+    /// state in a trailing context turn.
+    pub fn assemble_split(
+        &self,
+        snapshot: &PromptContextSnapshot,
+        memory: &HouseholdMemory,
+        query_hint: Option<&str>,
+    ) -> (String, String) {
+        let full = self.assemble(snapshot, memory, query_hint);
+        let (static_prefix, dynamic_suffix) = split_static_and_dynamic_prompt(&full);
+        (
+            static_prefix.to_string(),
+            dynamic_suffix.unwrap_or_default().to_string(),
+        )
     }
 
     pub fn assemble(
@@ -998,23 +1051,6 @@ impl PromptAssembler {
         out.push_str(&format!(
             "- Keep one consistent adult voice with authentic native pronunciation. Listen to the raw audio across [{spoken_names}], even when short, accented or child speech looks odd in text; never force-fit non-speech or baby vocalizations into words. If an addressed request is unclear, ask in 2–4 natural words in {unclear_fallback}.\n- Pass the utterance's ISO-639-1 code in `lang` on `sounds`, `canvas_show` and `web_search`. Localize created packs for [{spoken_codes}]. Honor `reply_lang` only for that tool call's confirmation, never for later turns.\n"
         ));
-        if let Some(hint) = snapshot
-            .wake_language_hint
-            .as_deref()
-            .map(crate::state::normalize_lang_tag)
-            .filter(|h| !h.is_empty())
-        {
-            // A generic English wake word ("Hey Quack") is shared across multilingual households;
-            // do not inject an English bias line when multiple spoken languages are configured.
-            let suppress_generic_en_bias =
-                locale.follow_spoken_language && locale.spoken_languages.len() > 1 && hint == "en";
-            if !suppress_generic_en_bias {
-                let display = crate::state::language_display_name(&hint);
-                out.push_str(&format!(
-                    "- wake_language_hint: {display} ({hint}). The user woke you with a localized {display} wake phrase, which may help speech recognition, but always reply in the language actually spoken in the utterance.\n"
-                ));
-            }
-        }
         out.push_str("\n# Voice Rules\n");
         out.push_str(rules.trim());
         out.push_str("\n- Use device_control(action=volume) for this speaker in any language or mixed-language request. Bare levels 1..10 are tenths; use mode=percent for explicit percentages. For up/down use count only for a specified number of steps. If the target or change is unclear, ask before acting. Report the returned state.");
@@ -1036,7 +1072,26 @@ impl PromptAssembler {
             _ => {}
         }
         out.push_str("\n\n# Family Safety\n- This is a shared family countertop display used around children. Keep all spoken replies, stories, searches, and generated visuals/audio strictly family-safe (G/PG): never generate, describe, depict, or search for nudity, sexually explicit content, graphic violence or gore, self-harm, hate speech, or dangerous/illegal instructions. If asked, decline calmly in one brief sentence.");
-        out.push_str("\n\n# Live Device State\n");
+        // INVARIANT: Everything above `# Live Device State` is strictly static per household
+        // config so Gemini implicit prompt caching matches byte-identically across wakes and turns.
+        out.push_str(DYNAMIC_PROMPT_SECTION_MARKER);
+        if let Some(hint) = snapshot
+            .wake_language_hint
+            .as_deref()
+            .map(crate::state::normalize_lang_tag)
+            .filter(|h| !h.is_empty())
+        {
+            // A generic English wake word ("Hey Quack") is shared across multilingual households;
+            // do not inject an English bias line when multiple spoken languages are configured.
+            let suppress_generic_en_bias =
+                locale.follow_spoken_language && locale.spoken_languages.len() > 1 && hint == "en";
+            if !suppress_generic_en_bias {
+                let display = crate::state::language_display_name(&hint);
+                out.push_str(&format!(
+                    "- wake_language_hint: {display} ({hint}). The user woke you with a localized {display} wake phrase, which may help speech recognition, but always reply in the language actually spoken in the utterance.\n"
+                ));
+            }
+        }
         if let Some(room) = snapshot
             .room
             .as_deref()
@@ -1693,8 +1748,10 @@ mod tests {
     fn default_voice_rules_enforce_passive_screen_visuals_brief_sounds_and_language_fence() {
         assert!(DEFAULT_VOICE_RULES_MD.contains("NEVER volunteer visual, photo, or sound-clip descriptions"));
         assert!(DEFAULT_VOICE_RULES_MD.contains("Here's a cow!"));
-        assert!(DEFAULT_VOICE_RULES_MD.contains("Never claim you cannot play or make/create sounds"));
-        assert!(DEFAULT_VOICE_RULES_MD.contains("NEVER describe the picture or audio clip"));
+        assert!(DEFAULT_VOICE_RULES_MD.contains("Never claim you cannot play, make, or create sounds"));
+        assert!(DEFAULT_VOICE_RULES_MD.contains("make a <X> sound"));
+        assert!(DEFAULT_VOICE_RULES_MD.contains("ZERO pre-tool filler"));
+        assert!(DEFAULT_VOICE_RULES_MD.contains("NEVER describe the picture/audio"));
         assert!(DEFAULT_VOICE_RULES_MD.contains("ONLY in the configured household/reply languages"));
     }
 
@@ -1714,7 +1771,104 @@ mod tests {
         PromptAssembler::new(dir.path()).ensure_default_files().unwrap();
         let upgraded = std::fs::read_to_string(&rules_path).unwrap();
         assert_eq!(upgraded, DEFAULT_VOICE_RULES_MD);
-        assert!(upgraded.contains("Never claim you cannot play or make/create sounds"));
+        assert!(upgraded.contains("Never claim you cannot play, make, or create sounds"));
+    }
+
+    #[test]
+    fn sound_make_refusal_and_query_filler_upgrade_from_previous_default() {
+        let dir = tempdir().unwrap();
+        let rules_path = dir.path().join("voice_rules.md");
+        // The immediately preceding shipped default sits right before the pinned `last()` entry.
+        let prev = LEGACY_DEFAULT_VOICE_RULES_MD[LEGACY_DEFAULT_VOICE_RULES_MD.len() - 2];
+        assert!(prev.contains("Never claim you cannot play or make/create sounds when `sounds` is declared."));
+        assert!(!prev.contains("play, make, or create sounds"));
+        std::fs::write(&rules_path, prev).unwrap();
+
+        let assembler = PromptAssembler::new(dir.path());
+        assembler.ensure_default_files().unwrap();
+        let upgraded = std::fs::read_to_string(&rules_path).unwrap();
+        assert_eq!(upgraded, DEFAULT_VOICE_RULES_MD);
+        assert!(upgraded.contains("Never claim you cannot play, make, or create sounds"));
+        assert!(upgraded.contains("make a <X> sound"));
+        assert!(upgraded.contains("ZERO pre-tool filler"));
+    }
+
+    #[test]
+    fn static_prompt_prefix_is_byte_identical_across_volatile_state_and_wake_hints() {
+        let dir = tempdir().unwrap();
+        let assembler = PromptAssembler::new(dir.path());
+        assembler.ensure_default_files().unwrap();
+        let mem = HouseholdMemory::open_in_memory().unwrap();
+        mem.remember("Kids love duck sounds", "household", 8).unwrap();
+
+        let locale = LocaleConfig {
+            ui_language: "en".into(),
+            spoken_languages: vec!["en".into(), "he".into(), "ru".into()],
+            follow_spoken_language: true,
+        };
+        let snap_a = PromptContextSnapshot {
+            room: Some("Kitchen".into()),
+            local_time: "2026-12-10T08:00:01Z".into(),
+            active_app: "clock".into(),
+            clock_face: "minimal".into(),
+            focus_mode: FocusMode::Off,
+            muted: false,
+            active_sound: None,
+            active_timers: vec![],
+            background_jobs: vec![],
+            calendar_next: None,
+            sounds_packs: vec!["duck".into()],
+            home_entities: vec!["light.kitchen (Kitchen Light: off)".into()],
+            recent_timeline: vec!["1m ago: clock".into()],
+            locale: locale.clone(),
+            wake_language_hint: None,
+            voice_memory_mode: None,
+            web_search_enabled: true,
+            ..Default::default()
+        };
+        let snap_b = PromptContextSnapshot {
+            room: Some("Living Room".into()),
+            local_time: "2026-12-10T19:45:59Z".into(),
+            active_app: "sounds".into(),
+            clock_face: "flip".into(),
+            focus_mode: FocusMode::DoNotDisturb,
+            muted: true,
+            active_sound: Some("Duck (playing=true)".into()),
+            active_timers: vec!["pasta (120s left)".into()],
+            background_jobs: vec!["creating whale".into()],
+            calendar_next: Some("Dinner at 20:00".into()),
+            sounds_packs: vec!["duck".into(), "whale".into()],
+            home_entities: vec!["light.kitchen (Kitchen Light: on)".into()],
+            recent_timeline: vec!["just now: duck".into(), "4m ago: timer".into()],
+            locale,
+            wake_language_hint: Some("he".into()),
+            voice_memory_mode: None,
+            web_search_enabled: true,
+            ..Default::default()
+        };
+
+        let (static_a, dyn_a) = assembler.assemble_split(&snap_a, &mem, None);
+        let (static_b, dyn_b) = assembler.assemble_split(&snap_b, &mem, Some("duck"));
+
+        assert_eq!(
+            static_a, static_b,
+            "static system prompt prefix must be 100% byte-identical across volatile snapshots"
+        );
+        assert!(!static_a.contains("session_started_at"));
+        assert!(!static_a.contains("wake_language_hint"));
+        assert!(!static_a.contains("\n# Live Device State\n"));
+        assert!(!static_a.contains("active_app:"));
+        assert!(dyn_a.starts_with("# Live Device State\n"));
+        assert!(dyn_b.starts_with("# Live Device State\n"));
+        assert!(dyn_b.contains("wake_language_hint: Hebrew (עברית) (he)"));
+        assert!(dyn_b.contains("# Household Memory"));
+        assert_ne!(dyn_a, dyn_b);
+
+        // Full `assemble()` stays lossless and round-trips through `split_static_and_dynamic_prompt`.
+        let full_b = assembler.assemble(&snap_b, &mem, Some("duck"));
+        let (split_static, split_dyn) = split_static_and_dynamic_prompt(&full_b);
+        assert_eq!(split_static, static_b);
+        assert_eq!(split_dyn, Some(dyn_b.as_str()));
     }
 
     #[test]

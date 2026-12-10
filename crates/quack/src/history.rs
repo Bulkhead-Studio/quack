@@ -336,6 +336,59 @@ pub fn clean_transcript_local(said: &str, answer: &str) -> CleanedExchange {
     }
 }
 
+fn contains_hebrew(text: &str) -> bool {
+    text.chars().any(|c| matches!(c, '\u{0590}'..='\u{05FF}'))
+}
+
+fn contains_cyrillic(text: &str) -> bool {
+    text.chars().any(|c| matches!(c, '\u{0400}'..='\u{04FF}'))
+}
+
+/// Ensures System-2's cleaned `summary` preserves the non-Latin script (Hebrew/Cyrillic) present
+/// in the exchange so Latin-only English translations never overwrite Hebrew or Russian summaries.
+fn summary_preserves_exchange_script(
+    local_said: &str,
+    local_answer: &str,
+    candidate_summary: &str,
+) -> bool {
+    let has_he = contains_hebrew(local_said) || contains_hebrew(local_answer);
+    let has_cy = contains_cyrillic(local_said) || contains_cyrillic(local_answer);
+    match (has_he, has_cy) {
+        (true, false) => contains_hebrew(candidate_summary),
+        (false, true) => contains_cyrillic(candidate_summary),
+        (true, true) => contains_hebrew(candidate_summary) || contains_cyrillic(candidate_summary),
+        (false, false) => true,
+    }
+}
+
+fn apply_system2_cleanup_json(local: CleanedExchange, val: &serde_json::Value) -> CleanedExchange {
+    let next_said = val
+        .get("said")
+        .and_then(serde_json::Value::as_str)
+        .map(|s| collapse_whitespace_and_stutters(&strip_stt_noise_tokens(s), false))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| local.said.clone());
+    let next_answer = val
+        .get("answer")
+        .and_then(serde_json::Value::as_str)
+        .map(clean_tts_markdown)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| local.answer.clone());
+    let next_summary = val
+        .get("summary")
+        .and_then(serde_json::Value::as_str)
+        .map(|s| collapse_whitespace_and_stutters(&strip_stt_noise_tokens(s), false))
+        .and_then(|s| truncate_summary(&s, 96))
+        .filter(|s| summary_preserves_exchange_script(&local.said, &local.answer, s))
+        .or(local.summary);
+
+    CleanedExchange {
+        said: next_said,
+        answer: next_answer,
+        summary: next_summary,
+    }
+}
+
 /// Async, non-blocking System-2 post-turn transcript cleanup and summarizer hook.
 /// Corrects minor STT/TTS noise while strictly preserving the original language(s), falling
 /// back deterministically to [`clean_transcript_local`] when offline, unconfigured, or timed out.
@@ -358,11 +411,16 @@ async fn clean_exchange_with_system2(
     } else {
         spoken_languages.join(", ")
     };
-    let prompt = format!(
-        "Clean minor speech-to-text / text-to-speech artifacts from one household voice exchange.\n\
-         Household languages: [{langs}]. Preserve the exact original language(s); NEVER translate or invent facts.\n\
+    // Keep static rules inside `system_prompt` for implicit prefix caching across turns, and
+    // explicitly mandate writing `summary` in the exact same language and script as the exchange.
+    let system_prompt = format!(
+        "You clean minor speech-to-text / text-to-speech artifacts from one household voice exchange for local history.\n\
+         Household languages: [{langs}]. Keep edits minimal and faithful; NEVER invent facts.\n\
          Return strict JSON with keys `said`, `answer`, and `summary` (3-8 words).\n\
-         User said: {}\n\
+         CRITICAL: Write `said`, `answer`, AND `summary` in the EXACT same language and script as `User said` / `Assistant answered` (e.g., Hebrew in Hebrew script, Russian in Cyrillic script). NEVER translate `summary` into English."
+    );
+    let prompt = format!(
+        "User said: {}\n\
          Assistant answered: {}",
         local.said, local.answer
     );
@@ -376,9 +434,7 @@ async fn clean_exchange_with_system2(
         "required": ["said", "answer", "summary"]
     });
     let req = System2Request::new(System2Role::FastTemplate, prompt)
-        .with_system_prompt(
-            "You clean household voice transcripts for local history. Keep edits minimal and faithful.",
-        )
+        .with_system_prompt(system_prompt)
         .with_json_schema(schema)
         .with_max_output_bytes(4096);
 
@@ -395,30 +451,7 @@ async fn clean_exchange_with_system2(
     let Some(val) = parsed else {
         return local;
     };
-    let next_said = val
-        .get("said")
-        .and_then(serde_json::Value::as_str)
-        .map(|s| collapse_whitespace_and_stutters(&strip_stt_noise_tokens(s), false))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| local.said.clone());
-    let next_answer = val
-        .get("answer")
-        .and_then(serde_json::Value::as_str)
-        .map(clean_tts_markdown)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| local.answer.clone());
-    let next_summary = val
-        .get("summary")
-        .and_then(serde_json::Value::as_str)
-        .map(|s| collapse_whitespace_and_stutters(&strip_stt_noise_tokens(s), false))
-        .and_then(|s| truncate_summary(&s, 96))
-        .or(local.summary);
-
-    CleanedExchange {
-        said: next_said,
-        answer: next_answer,
-        summary: next_summary,
-    }
+    apply_system2_cleanup_json(local, &val)
 }
 
 /// Spawn an async, non-blocking System-2 post-turn cleanup job that updates the saved
@@ -1935,5 +1968,132 @@ mod tests {
         assert_eq!(reloaded.exchanges()[0].turn_id, None);
         assert_eq!(reloaded.exchanges()[1].turn_id, Some(42));
         assert_eq!(reloaded.exchanges()[2].turn_id, Some(43));
+    }
+
+    #[test]
+    fn system2_summary_script_guard_rejects_english_translation_for_hebrew_and_cyrillic() {
+        use quack_agent::system2::{System2Error, System2Provider, System2Response};
+
+        struct FixedSummaryProvider {
+            summary: String,
+        }
+
+        #[async_trait::async_trait]
+        impl System2Provider for FixedSummaryProvider {
+            fn id(&self) -> &str {
+                "fixed-summary"
+            }
+
+            fn roles(&self) -> &[System2Role] {
+                &[System2Role::FastTemplate]
+            }
+
+            async fn generate(
+                &self,
+                req: &System2Request,
+            ) -> Result<System2Response, System2Error> {
+                let sys = req.system_prompt.as_deref().unwrap_or("");
+                assert!(
+                    sys.contains("NEVER translate `summary` into English"),
+                    "system prompt must forbid translating summary to English: {sys}"
+                );
+                Ok(System2Response {
+                    provider_id: "fixed-summary".into(),
+                    model: "fixed-summary".into(),
+                    text: String::new(),
+                    json: Some(serde_json::json!({
+                        "said": "",
+                        "answer": "",
+                        "summary": self.summary,
+                    })),
+                    latency_ms: 1,
+                })
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let langs = vec!["en".into(), "he".into(), "ru".into()];
+
+        // 1. Hebrew exchange + Latin-only English summary -> rejected, falls back to Hebrew local.summary.
+        let he_bad_router = System2Router::with_providers(
+            vec![Arc::new(FixedSummaryProvider {
+                summary: "Asked for the current time".into(),
+            })],
+            1,
+            5,
+        );
+        let he_rejected = rt.block_on(clean_exchange_with_system2(
+            Some(&he_bad_router),
+            "מה השעה עכשיו?",
+            "השעה עשר וחצי.",
+            &langs,
+            &|| true,
+        ));
+        assert_eq!(
+            he_rejected.summary.as_deref(),
+            Some("מה השעה עכשיו?"),
+            "Hebrew exchange must fall back to local Hebrew summary when System-2 returns Latin-only summary"
+        );
+
+        // 2. Cyrillic exchange + Latin-only English summary -> rejected, falls back to Cyrillic local.summary.
+        let ru_bad_router = System2Router::with_providers(
+            vec![Arc::new(FixedSummaryProvider {
+                summary: "Asked for a duck sound".into(),
+            })],
+            1,
+            5,
+        );
+        let ru_rejected = rt.block_on(clean_exchange_with_system2(
+            Some(&ru_bad_router),
+            "Включи звук утки",
+            "Вот утка!",
+            &langs,
+            &|| true,
+        ));
+        assert_eq!(
+            ru_rejected.summary.as_deref(),
+            Some("Включи звук утки"),
+            "Cyrillic exchange must fall back to local Cyrillic summary when System-2 returns Latin-only summary"
+        );
+
+        // 3. Hebrew exchange + valid Hebrew summary -> accepted.
+        let he_ok_router = System2Router::with_providers(
+            vec![Arc::new(FixedSummaryProvider {
+                summary: "שאלה על השעה".into(),
+            })],
+            1,
+            5,
+        );
+        let he_accepted = rt.block_on(clean_exchange_with_system2(
+            Some(&he_ok_router),
+            "מה השעה עכשיו?",
+            "השעה עשר וחצי.",
+            &langs,
+            &|| true,
+        ));
+        assert_eq!(he_accepted.summary.as_deref(), Some("שאלה על השעה"));
+
+        // 4. English exchange + valid English summary -> accepted.
+        let en_ok_router = System2Router::with_providers(
+            vec![Arc::new(FixedSummaryProvider {
+                summary: "Checked the current time".into(),
+            })],
+            1,
+            5,
+        );
+        let en_accepted = rt.block_on(clean_exchange_with_system2(
+            Some(&en_ok_router),
+            "What time is it right now?",
+            "It is 10:30.",
+            &langs,
+            &|| true,
+        ));
+        assert_eq!(
+            en_accepted.summary.as_deref(),
+            Some("Checked the current time")
+        );
     }
 }

@@ -75,6 +75,31 @@ pub fn launch_tool_family(canonical_tool: &str) -> Option<&'static str> {
     }
 }
 
+/// Fast read-only query tools whose spoken answer comes strictly from the post-tool result.
+/// Shared by the live voice loop pre-tool filler fence and health scorecards so query-tool
+/// pre+post double speech is caught cleanly without ever suppressing the post-tool answer.
+pub fn is_query_tool(canonical_tool: &str) -> bool {
+    matches!(
+        canonical_tool,
+        "clock.now"
+            | "sounds.search"
+            | "weather.get"
+            | "calendar.next"
+            | "web.search"
+            | "home.list"
+            | "music.search"
+            | "youtube.search"
+            | "jobs.list"
+            | "timer.list"
+            | "device.status"
+            | "memory.search"
+            | "memory.list"
+            | "memory.plays"
+            | "memory.favorites"
+            | "memory.variety"
+    )
+}
+
 /// Per-input-language (`he` / `en` / `ru` / `out_of_household` / ...) double-response rollup.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct LanguageHealthRollup {
@@ -82,7 +107,13 @@ pub struct LanguageHealthRollup {
     #[serde(default)]
     pub ttfa_p50_ms: Option<u64>,
     #[serde(default)]
+    pub end_of_speech_p50_ms: Option<u64>,
+    #[serde(default)]
+    pub end_of_speech_p95_ms: Option<u64>,
+    #[serde(default)]
     pub pre_post_duplicate_audio_turns: u64,
+    #[serde(default)]
+    pub query_pre_post_speech_turns: u64,
     #[serde(default)]
     pub audible_empty_said_reply_count: u64,
     #[serde(default)]
@@ -119,6 +150,12 @@ pub struct HealthShaRollup {
     pub non_productive_wakes: u64,
     pub faph_proxy: f64,
     pub wake_eval_duty_p95_pct: Option<f32>,
+    #[serde(default)]
+    pub wake_total_cpu_p95_pct: Option<f32>,
+    #[serde(default)]
+    pub aec_erle_p50_db: Option<f32>,
+    #[serde(default)]
+    pub aec_erle_sample_count: u64,
     pub adapt_min_neg_margin: Option<f32>,
     pub wedged_resume_count: u64,
     pub wedged_resume_without_transcript_count: u64,
@@ -135,6 +172,8 @@ pub struct HealthShaRollup {
     pub local_barge_in_retract_count: u64,
     #[serde(default)]
     pub pre_post_duplicate_audio_turns: u64,
+    #[serde(default)]
+    pub query_pre_post_speech_turns: u64,
     #[serde(default)]
     pub audible_empty_said_reply_count: u64,
     #[serde(default)]
@@ -163,6 +202,12 @@ pub struct HealthScorecard {
     pub non_productive_wakes: u64,
     pub faph_proxy: f64,
     pub wake_eval_duty_p95_pct: Option<f32>,
+    #[serde(default)]
+    pub wake_total_cpu_p95_pct: Option<f32>,
+    #[serde(default)]
+    pub aec_erle_p50_db: Option<f32>,
+    #[serde(default)]
+    pub aec_erle_sample_count: u64,
     pub adapt_min_neg_margin: Option<f32>,
     pub wedged_resume_count: u64,
     pub wedged_resume_without_transcript_count: u64,
@@ -179,6 +224,8 @@ pub struct HealthScorecard {
     pub local_barge_in_retract_count: u64,
     #[serde(default)]
     pub pre_post_duplicate_audio_turns: u64,
+    #[serde(default)]
+    pub query_pre_post_speech_turns: u64,
     #[serde(default)]
     pub audible_empty_said_reply_count: u64,
     #[serde(default)]
@@ -1005,6 +1052,16 @@ fn is_pre_post_duplicate_audio(trace: &TurnTrace) -> bool {
         && trace.tools.iter().any(|t| applied_launch_family(t).is_some())
 }
 
+/// Audible pre-tool filler ("Let me check...") AND audible post-tool answer around a read-only
+/// query tool (`clock.now`, `sounds.search`, `weather.get`, `calendar.next`, ...). Disjoint from
+/// [`is_pre_post_duplicate_audio`] so turns are never double-counted.
+fn is_query_pre_post_speech(trace: &TurnTrace) -> bool {
+    trace.audio_chunks_pre_tool > 0
+        && trace.audio_chunks_post_tool > 0
+        && !is_pre_post_duplicate_audio(trace)
+        && trace.tools.iter().any(|t| is_query_tool(&t.tool))
+}
+
 /// Extra applied executions of the same launch family inside one turn (e.g. 2x `sounds.play`).
 fn duplicate_launch_executions(trace: &TurnTrace) -> u64 {
     let mut per_family: BTreeMap<&'static str, u64> = BTreeMap::new();
@@ -1139,6 +1196,23 @@ fn compute_rollup(
     duty_samples.sort_by(|a, b| a.total_cmp(b));
     let wake_eval_duty_p95_pct = percentile_f32(&duty_samples, 0.95);
 
+    let mut total_cpu_samples: Vec<f32> = wake_events
+        .iter()
+        .filter_map(|e| e.eval_total_cpu_pct)
+        .filter(|v| v.is_finite())
+        .collect();
+    total_cpu_samples.sort_by(|a, b| a.total_cmp(b));
+    let wake_total_cpu_p95_pct = percentile_f32(&total_cpu_samples, 0.95);
+
+    let aec_erle_sample_count = traces.iter().filter(|t| t.aec_erle_db.is_some()).count() as u64;
+    let mut aec_erle_samples: Vec<f32> = traces
+        .iter()
+        .filter_map(|t| t.aec_erle_db)
+        .filter(|v| v.is_finite())
+        .collect();
+    aec_erle_samples.sort_by(|a, b| a.total_cmp(b));
+    let aec_erle_p50_db = percentile_f32(&aec_erle_samples, 0.50);
+
     let adapt_min_neg_margin = wake_events
         .iter()
         .filter_map(|e| e.adapt_max_neg_margin)
@@ -1161,10 +1235,11 @@ fn compute_rollup(
     let mut barge_in_count: u64 = 0;
     let mut local_barge_in_retract_count: u64 = 0;
     let mut pre_post_duplicate_audio_turns: u64 = 0;
+    let mut query_pre_post_speech_turns: u64 = 0;
     let mut audible_empty_said_reply_count: u64 = 0;
     let mut duplicate_same_turn_tool_count: u64 = 0;
     let mut sub2s_local_vad_barge_in_count: u64 = 0;
-    let mut by_language: BTreeMap<&'static str, (LanguageHealthRollup, Vec<u64>)> =
+    let mut by_language: BTreeMap<&'static str, (LanguageHealthRollup, Vec<u64>, Vec<u64>)> =
         BTreeMap::new();
 
     let mut wedged_turns = Vec::new();
@@ -1180,6 +1255,7 @@ fn compute_rollup(
     let mut premature_tc_turns = Vec::new();
     let mut local_retract_turns = Vec::new();
     let mut pre_post_dup_turns = Vec::new();
+    let mut query_pre_post_turns = Vec::new();
     let mut duplicate_tool_turns = Vec::new();
     let mut sub2s_barge_turns = Vec::new();
 
@@ -1256,12 +1332,16 @@ fn compute_rollup(
             push_sample_turn_id(&mut local_retract_turns, trace.turn_id);
         }
 
-        let (lang, lang_ttfa) = by_language.entry(input_language_bucket(trace)).or_default();
+        let (lang, lang_ttfa, lang_eos) = by_language.entry(input_language_bucket(trace)).or_default();
         lang.turns += 1;
         if is_pre_post_duplicate_audio(trace) {
             pre_post_duplicate_audio_turns += 1;
             lang.pre_post_duplicate_audio_turns += 1;
             push_sample_turn_id(&mut pre_post_dup_turns, trace.turn_id);
+        } else if is_query_pre_post_speech(trace) {
+            query_pre_post_speech_turns += 1;
+            lang.query_pre_post_speech_turns += 1;
+            push_sample_turn_id(&mut query_pre_post_turns, trace.turn_id);
         }
         if is_audible_empty_said_reply(trace) {
             audible_empty_said_reply_count += 1;
@@ -1279,15 +1359,18 @@ fn compute_rollup(
             push_sample_turn_id(&mut sub2s_barge_turns, trace.turn_id);
         }
 
-        if trace.status != "cancelled"
-            && let Some(first_audio) = trace.first_audio_ms
-        {
-            let ttfa = match trace.end_of_speech_ms {
-                Some(eos) if first_audio >= eos => first_audio - eos,
-                _ => first_audio,
-            };
-            ttfa_samples.push(ttfa);
-            lang_ttfa.push(ttfa);
+        if trace.status != "cancelled" {
+            if let Some(eos) = trace.end_of_speech_ms {
+                lang_eos.push(eos);
+            }
+            if let Some(first_audio) = trace.first_audio_ms {
+                let ttfa = match trace.end_of_speech_ms {
+                    Some(eos) if first_audio >= eos => first_audio - eos,
+                    _ => first_audio,
+                };
+                ttfa_samples.push(ttfa);
+                lang_ttfa.push(ttfa);
+            }
         }
 
         for tool in &trace.tools {
@@ -1307,9 +1390,12 @@ fn compute_rollup(
     let ttfa_p95_ms = percentile_u64(&ttfa_samples, 0.95);
     let by_input_language: BTreeMap<String, LanguageHealthRollup> = by_language
         .into_iter()
-        .map(|(bucket, (mut rollup, mut samples))| {
+        .map(|(bucket, (mut rollup, mut samples, mut eos_samples))| {
             samples.sort_unstable();
+            eos_samples.sort_unstable();
             rollup.ttfa_p50_ms = percentile_u64(&samples, 0.50);
+            rollup.end_of_speech_p50_ms = percentile_u64(&eos_samples, 0.50);
+            rollup.end_of_speech_p95_ms = percentile_u64(&eos_samples, 0.95);
             (bucket.to_string(), rollup)
         })
         .collect();
@@ -1589,6 +1675,18 @@ fn compute_rollup(
         });
     }
 
+    if query_pre_post_speech_turns > 0 {
+        warnings.push(HealthViolation {
+            code: "query_pre_post_speech".to_string(),
+            severity: "warn".to_string(),
+            count: query_pre_post_speech_turns,
+            message: format!(
+                "{query_pre_post_speech_turns} query-tool turn(s) spoke pre-tool filler before the post-tool answer"
+            ),
+            sample_turn_ids: query_pre_post_turns,
+        });
+    }
+
     if duplicate_same_turn_tool_count > 0 {
         hard_violations.push(HealthViolation {
             code: "duplicate_same_turn_tool".to_string(),
@@ -1653,6 +1751,9 @@ fn compute_rollup(
         non_productive_wakes,
         faph_proxy,
         wake_eval_duty_p95_pct,
+        wake_total_cpu_p95_pct,
+        aec_erle_p50_db,
+        aec_erle_sample_count,
         adapt_min_neg_margin,
         wedged_resume_count,
         wedged_resume_without_transcript_count,
@@ -1668,6 +1769,7 @@ fn compute_rollup(
         barge_in_count,
         local_barge_in_retract_count,
         pre_post_duplicate_audio_turns,
+        query_pre_post_speech_turns,
         audible_empty_said_reply_count,
         duplicate_same_turn_tool_count,
         sub2s_local_vad_barge_in_count,
@@ -1755,6 +1857,9 @@ pub fn evaluate_health_window(
         non_productive_wakes: overall.non_productive_wakes,
         faph_proxy: overall.faph_proxy,
         wake_eval_duty_p95_pct: overall.wake_eval_duty_p95_pct,
+        wake_total_cpu_p95_pct: overall.wake_total_cpu_p95_pct,
+        aec_erle_p50_db: overall.aec_erle_p50_db,
+        aec_erle_sample_count: overall.aec_erle_sample_count,
         adapt_min_neg_margin: overall.adapt_min_neg_margin,
         wedged_resume_count: overall.wedged_resume_count,
         wedged_resume_without_transcript_count: overall.wedged_resume_without_transcript_count,
@@ -1770,6 +1875,7 @@ pub fn evaluate_health_window(
         barge_in_count: overall.barge_in_count,
         local_barge_in_retract_count: overall.local_barge_in_retract_count,
         pre_post_duplicate_audio_turns: overall.pre_post_duplicate_audio_turns,
+        query_pre_post_speech_turns: overall.query_pre_post_speech_turns,
         audible_empty_said_reply_count: overall.audible_empty_said_reply_count,
         duplicate_same_turn_tool_count: overall.duplicate_same_turn_tool_count,
         sub2s_local_vad_barge_in_count: overall.sub2s_local_vad_barge_in_count,
@@ -2570,5 +2676,105 @@ mod tests {
         let scorecard = evaluate_health_window(&traces, &[], None, 24.0);
         assert_eq!(scorecard.total_wakes, 4);
         assert_eq!(scorecard.non_productive_wakes, 1);
+    }
+
+    #[test]
+    fn query_pre_post_speech_eos_percentiles_wake_cpu_and_aec_erle_rollup_cleanly() {
+        let mut traces = Vec::new();
+
+        // Hebrew `clock.now` with pre-tool filler AND post-tool answer (tid 74 signature).
+        let mut he_clock = classed_turn(74, TranscriptClass::He);
+        he_clock.trace.end_of_speech_ms = Some(5_440);
+        he_clock.trace.first_audio_ms = Some(6_300);
+        he_clock.trace.audio_chunks_pre_tool = 12;
+        he_clock.trace.audio_chunks_post_tool = 7;
+        he_clock.trace.aec_erle_db = Some(14.0);
+        he_clock.trace.tools.push(launch_entry("clock.now", "ok", true));
+        traces.push(he_clock.finish("ok"));
+
+        // Hebrew `sounds.search` with pre-tool filler AND post-tool answer (tid 60 signature).
+        let mut he_search = classed_turn(60, TranscriptClass::He);
+        he_search.trace.end_of_speech_ms = Some(8_650);
+        he_search.trace.first_audio_ms = Some(9_500);
+        he_search.trace.audio_chunks_pre_tool = 5;
+        he_search.trace.audio_chunks_post_tool = 6;
+        he_search.trace.aec_erle_db = Some(18.0);
+        he_search.trace.tools.push(launch_entry("sounds.search", "ok", true));
+        traces.push(he_search.finish("ok"));
+
+        // Clean English `clock.now` with zero pre-tool speech (post-tool answer only).
+        let mut en_clock = classed_turn(75, TranscriptClass::En);
+        en_clock.trace.end_of_speech_ms = Some(3_570);
+        en_clock.trace.first_audio_ms = Some(4_200);
+        en_clock.trace.audio_chunks_pre_tool = 0;
+        en_clock.trace.audio_chunks_post_tool = 5;
+        en_clock.trace.aec_erle_db = Some(16.0);
+        en_clock.trace.tools.push(launch_entry("clock.now", "ok", true));
+        traces.push(en_clock.finish("ok"));
+
+        // Wake events with `eval_total_cpu_pct` sharing the same `git_sha` as `classed_turn`.
+        let mut w1 = WakeTelemetryEvent::new("wake_rollup");
+        w1.git_sha = Some("e1a9e74".into());
+        w1.eval_duty_pct = Some(10.0);
+        w1.eval_total_cpu_pct = Some(14.5);
+        let mut w2 = WakeTelemetryEvent::new("wake_rollup");
+        w2.git_sha = Some("e1a9e74".into());
+        w2.eval_duty_pct = Some(12.0);
+        w2.eval_total_cpu_pct = Some(22.0);
+        let wakes = vec![w1, w2];
+
+        let card = evaluate_health_window(&traces, &wakes, None, 24.0);
+        assert_eq!(card.pre_post_duplicate_audio_turns, 0);
+        assert_eq!(card.query_pre_post_speech_turns, 2);
+        assert_eq!(card.wake_total_cpu_p95_pct, Some(22.0));
+        assert_eq!(card.aec_erle_sample_count, 3);
+        assert_eq!(card.aec_erle_p50_db, Some(16.0));
+
+        let he = &card.by_input_language["he"];
+        assert_eq!(he.query_pre_post_speech_turns, 2);
+        assert_eq!(he.end_of_speech_p50_ms, Some(5_440));
+        assert_eq!(he.end_of_speech_p95_ms, Some(8_650));
+
+        let en = &card.by_input_language["en"];
+        assert_eq!(en.query_pre_post_speech_turns, 0);
+        assert_eq!(en.end_of_speech_p50_ms, Some(3_570));
+        assert_eq!(en.end_of_speech_p95_ms, Some(3_570));
+
+        assert!(
+            card.warnings
+                .iter()
+                .any(|w| w.code == "query_pre_post_speech" && w.count == 2),
+            "expected query_pre_post_speech warning: {:?}",
+            card.warnings
+        );
+        assert!(
+            card.hard_violations.is_empty(),
+            "query pre+post speech should warn, not hard-fail: {:?}",
+            card.hard_violations
+        );
+
+        // Per-SHA rollup mirrors overall metrics identically.
+        let sha_rollup = card.by_git_sha.values().next().expect("sha rollup");
+        assert_eq!(sha_rollup.query_pre_post_speech_turns, 2);
+        assert_eq!(sha_rollup.wake_total_cpu_p95_pct, Some(22.0));
+        assert_eq!(sha_rollup.aec_erle_sample_count, 3);
+        assert_eq!(sha_rollup.aec_erle_p50_db, Some(16.0));
+
+        // Backward-compatibility with older serialized HealthScorecard JSON lacking new fields.
+        let mut legacy = serde_json::to_value(&card).unwrap();
+        let obj = legacy.as_object_mut().unwrap();
+        for key in [
+            "query_pre_post_speech_turns",
+            "wake_total_cpu_p95_pct",
+            "aec_erle_p50_db",
+            "aec_erle_sample_count",
+        ] {
+            assert!(obj.remove(key).is_some(), "missing {key}");
+        }
+        let parsed: HealthScorecard = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.query_pre_post_speech_turns, 0);
+        assert_eq!(parsed.wake_total_cpu_p95_pct, None);
+        assert_eq!(parsed.aec_erle_p50_db, None);
+        assert_eq!(parsed.aec_erle_sample_count, 0);
     }
 }

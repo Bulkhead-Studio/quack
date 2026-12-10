@@ -146,6 +146,35 @@ impl VoiceVadConfig {
         }
     }
 
+    /// Responsive preset for multilingual / Hebrew households paired with `ListeningAudioGate`:
+    /// keeps the full `300 ms` prefix padding so soft Hebrew prefixes (`ת־/ש־/ל־/ב־`) are never
+    /// clipped, while trimming server-side trailing silence from `500 ms` to `350 ms` so
+    /// `ListeningAudioGate`'s `560 ms` local raw hold + server VAD don't stack >1 s of EOS drag
+    /// on Hebrew/multilingual utterances.
+    pub const fn multilingual_responsive() -> Self {
+        Self {
+            start_of_speech_sensitivity: "START_SENSITIVITY_HIGH",
+            end_of_speech_sensitivity: "END_SENSITIVITY_HIGH",
+            prefix_padding_ms: 300,
+            silence_duration_ms: 350,
+            activity_handling: "START_OF_ACTIVITY_INTERRUPTS",
+        }
+    }
+
+    /// Select the server-side VAD preset for the configured household spoken languages.
+    /// Multilingual or Hebrew households use [`Self::multilingual_responsive`] to cut Hebrew EOS
+    /// drag without clipping natural pauses; monolingual English keeps [`Self::balanced`].
+    pub fn for_spoken_languages(spoken_languages: &[String]) -> Self {
+        let has_hebrew = spoken_languages
+            .iter()
+            .any(|l| crate::state::normalize_lang_tag(l) == "he");
+        if has_hebrew || spoken_languages.len() > 1 {
+            Self::multilingual_responsive()
+        } else {
+            Self::balanced()
+        }
+    }
+
     /// Aggressive low-latency preset (intended for quiet close-mic or headphone environments).
     pub const fn snappy() -> Self {
         Self {
@@ -648,6 +677,13 @@ pub trait VoiceSession: Send + Sync {
         }
         self.send_silent_context(text).await?;
         Ok(true)
+    }
+    /// Inject initial dynamic session context (`# Live Device State`, `# Recent Activity`,
+    /// `# Home Integration`, etc.) as a silent `clientContent` (`turnComplete: false`) turn right
+    /// after `setupComplete` so `setup.systemInstruction` + `tools` stay a byte-identical static
+    /// prefix eligible for Gemini implicit prompt caching.
+    async fn send_session_context(&self, _text: &str) -> Result<(), String> {
+        Ok(())
     }
     /// Inject a compact non-personal screen JPEG (`<= 64 KB`, `turnComplete: false`) for Sound Pack / Canvas awareness.
     async fn send_non_personal_screen_frame(
@@ -1476,6 +1512,23 @@ impl VoiceSession for TungsteniteGeminiLiveSession {
             .await
             .map_err(|e| format!("tungstenite flush: {e}"))?;
         Ok(true)
+    }
+
+    async fn send_session_context(&self, text: &str) -> Result<(), String> {
+        let clean = crate::policy::sanitize_text(text.trim(), 8192);
+        if clean.is_empty() {
+            return Ok(());
+        }
+        self.send_json(&json!({
+            "clientContent": {
+                "turns": [{
+                    "role": "user",
+                    "parts": [{ "text": clean }]
+                }],
+                "turnComplete": false
+            }
+        }))
+        .await
     }
 
     async fn send_non_personal_screen_frame(
@@ -4630,6 +4683,41 @@ mod tests {
         assert!(
             low.contains("tractor") && low.contains("duck"),
             "Gemini Live must recall both silent context sound pack and prior moment: {transcript}"
+        );
+    }
+
+    #[test]
+    fn multilingual_vad_preset_trims_hebrew_eos_drag_while_preserving_prefix_padding() {
+        assert_eq!(VoiceVadConfig::default(), VoiceVadConfig::balanced());
+        assert_eq!(VoiceVadConfig::balanced().silence_duration_ms, 500);
+
+        let en_only = VoiceVadConfig::for_spoken_languages(&["en".into()]);
+        assert_eq!(en_only, VoiceVadConfig::balanced());
+
+        let he_only = VoiceVadConfig::for_spoken_languages(&["he".into()]);
+        assert_eq!(he_only, VoiceVadConfig::multilingual_responsive());
+        assert_eq!(he_only.prefix_padding_ms, 300);
+        assert_eq!(he_only.silence_duration_ms, 350);
+        assert_eq!(he_only.end_of_speech_sensitivity, "END_SENSITIVITY_HIGH");
+
+        let multi = VoiceVadConfig::for_spoken_languages(&["en".into(), "he".into(), "ru".into()]);
+        assert_eq!(multi, VoiceVadConfig::multilingual_responsive());
+
+        let cfg = VoiceSessionConfig {
+            model: DEFAULT_GEMINI_LIVE_MODEL.into(),
+            system_instruction: "static prefix".into(),
+            voice: DEFAULT_GEMINI_LIVE_VOICE.into(),
+            tools: vec![],
+            manual_vad: false,
+        };
+        let setup = build_gemini_live_setup(&cfg, &VoiceConnectOptions::default().with_vad(Some(multi)));
+        assert_eq!(
+            setup["realtimeInputConfig"]["automaticActivityDetection"]["silenceDurationMs"],
+            json!(350)
+        );
+        assert_eq!(
+            setup["realtimeInputConfig"]["automaticActivityDetection"]["prefixPaddingMs"],
+            json!(300)
         );
     }
 }

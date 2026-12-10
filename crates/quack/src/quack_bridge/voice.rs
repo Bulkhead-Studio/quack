@@ -1145,6 +1145,51 @@ impl VoiceCapture {
     }
 }
 
+/// Fallback local-VAD speech-end detector used on `LiveVoiceTurnHandle::push_capture_frame`
+/// whenever `Core` has not explicitly called [`LiveVoiceTurnHandle::mark_local_vad_eos`].
+/// Detects confirmed speech (`>= 6` frames = `120 ms` above `SPEAKER_LEAD_IN_DBFS`) transitioning
+/// into `ListeningAudioGate`'s `PostSpeechGated` comfort-noise/zero floor (`<= -65 dBFS` for
+/// `>= 5` consecutive frames = `100 ms`), backdating the local EOS timestamp to the gate edge.
+#[derive(Default)]
+struct LocalVadEosFallback {
+    speech_frames: u32,
+    gated_silence_frames: u32,
+}
+
+impl LocalVadEosFallback {
+    const SPEECH_CONFIRM_FRAMES: u32 = 6;
+    const GATED_SILENCE_DBFS: f32 = -65.0;
+    const GATED_CONFIRM_FRAMES: u32 = 5;
+    const GATED_BACKDATE_MS: u64 = 100;
+
+    fn reset(&mut self) {
+        self.speech_frames = 0;
+        self.gated_silence_frames = 0;
+    }
+
+    /// Observe one 20 ms capture frame; returns `Some(backdate_ms)` on the exact transition into
+    /// confirmed post-speech gated silence.
+    fn observe(&mut self, rms_dbfs: f32) -> Option<u64> {
+        if rms_dbfs >= SPEAKER_LEAD_IN_DBFS {
+            self.speech_frames = self.speech_frames.saturating_add(1);
+            self.gated_silence_frames = 0;
+            None
+        } else if self.speech_frames >= Self::SPEECH_CONFIRM_FRAMES
+            && rms_dbfs <= Self::GATED_SILENCE_DBFS
+        {
+            self.gated_silence_frames = self.gated_silence_frames.saturating_add(1);
+            if self.gated_silence_frames == Self::GATED_CONFIRM_FRAMES {
+                Some(Self::GATED_BACKDATE_MS)
+            } else {
+                None
+            }
+        } else {
+            self.gated_silence_frames = 0;
+            None
+        }
+    }
+}
+
 /// Active live direct-voice turn handle held by `Core` for streaming 16 kHz mic PCM16
 /// and instant (<1 ms) local Stop / barge-in cancellation.
 pub struct LiveVoiceTurnHandle {
@@ -1194,6 +1239,12 @@ pub struct LiveVoiceTurnHandle {
     pub(super) mic_snr_db_bits: Arc<std::sync::atomic::AtomicU32>,
     /// Latest observed AEC ERLE in dB (`f32::NAN.to_bits()` when unset).
     pub(super) aec_erle_db_bits: Arc<std::sync::atomic::AtomicU32>,
+    /// Monotonic session start used to align lock-free `local_vad_eos_ms` timestamps with the
+    /// active turn timer (`0` = unset, `ms + 1` = ms elapsed since `session_origin`).
+    session_origin: Instant,
+    local_vad_eos_ms_since_session: Arc<AtomicU64>,
+    local_vad_eos_explicit: Arc<AtomicBool>,
+    local_vad_eos_fallback: Arc<Mutex<LocalVadEosFallback>>,
     pub(super) turn_id: u64,
 }
 
@@ -1281,6 +1332,15 @@ impl LiveVoiceTurnHandle {
         }
     }
 
+    /// Records when local neural VAD / `ListeningAudioGate` detects speech end for the active
+    /// turn so `TurnTrace` can compute `eos_drag_ms = end_of_speech_ms - local_vad_eos_ms`.
+    pub fn mark_local_vad_eos(&self) {
+        let ms = self.session_origin.elapsed().as_millis() as u64;
+        self.local_vad_eos_explicit.store(true, Ordering::Release);
+        self.local_vad_eos_ms_since_session
+            .store(ms.saturating_add(1), Ordering::Release);
+    }
+
     /// Bounded, paced replay of buffered capture frames when recovering a wedged resumed session.
     /// Reserves half of [`LIVE_VOICE_PCM_CHANNEL_CAPACITY`] for live capture frames during cold
     /// reconnect so `dropped_pcm_frames` stays strictly `0`.
@@ -1322,6 +1382,19 @@ impl LiveVoiceTurnHandle {
     }
 
     pub fn push_capture_frame(&self, frame: &audio::CaptureFrame, eligible: bool) {
+        if eligible && !self.local_vad_eos_explicit.load(Ordering::Acquire) {
+            if let Some(backdate_ms) = self
+                .local_vad_eos_fallback
+                .lock()
+                .unwrap()
+                .observe(frame.level.rms_dbfs)
+            {
+                let ms = (self.session_origin.elapsed().as_millis() as u64)
+                    .saturating_sub(backdate_ms);
+                self.local_vad_eos_ms_since_session
+                    .store(ms.saturating_add(1), Ordering::Release);
+            }
+        }
         self.queue_pcm(&frame.samples, Some((frame, eligible)));
     }
 
@@ -1647,6 +1720,13 @@ impl QuackApplianceController {
         let mic_snr_db_bits_bg = Arc::clone(&mic_snr_db_bits);
         let aec_erle_db_bits = Arc::new(std::sync::atomic::AtomicU32::new(f32::NAN.to_bits()));
         let aec_erle_db_bits_bg = Arc::clone(&aec_erle_db_bits);
+        let session_origin = Instant::now();
+        let local_vad_eos_ms_since_session = Arc::new(AtomicU64::new(0));
+        let local_vad_eos_ms_bg = Arc::clone(&local_vad_eos_ms_since_session);
+        let local_vad_eos_explicit = Arc::new(AtomicBool::new(false));
+        let local_vad_eos_explicit_bg = Arc::clone(&local_vad_eos_explicit);
+        let local_vad_eos_fallback = Arc::new(Mutex::new(LocalVadEosFallback::default()));
+        let local_vad_eos_fallback_bg = Arc::clone(&local_vad_eos_fallback);
         let wake_mode_owned = wake_mode.map(str::to_owned);
         let wake_pack_sha256 =
             compute_wake_pack_sha256(self.whisper_wake_pack.lock().unwrap().as_ref());
@@ -1740,6 +1820,23 @@ impl QuackApplianceController {
 
             let mut turn_id = initial_turn_id;
             let mut timer = ActiveTurnTimer::start(turn_id, presentation_id);
+            let mut turn_origin_ms_since_session: u64 = 0;
+            let stamp_local_vad_eos =
+                |timer: &mut ActiveTurnTimer, turn_origin_ms: u64| {
+                    let raw = local_vad_eos_ms_bg.load(Ordering::Acquire);
+                    if raw > 0 {
+                        let abs_ms = raw - 1;
+                        if abs_ms >= turn_origin_ms {
+                            timer.mark_local_vad_eos_ms(abs_ms - turn_origin_ms);
+                        }
+                    }
+                };
+            let reset_local_vad_eos_for_next_turn = || -> u64 {
+                local_vad_eos_ms_bg.store(0, Ordering::Release);
+                local_vad_eos_explicit_bg.store(false, Ordering::Release);
+                local_vad_eos_fallback_bg.lock().unwrap().reset();
+                session_origin.elapsed().as_millis() as u64
+            };
             let mut turn_usage = quack_agent::api_usage::TurnTokenUsage::default();
             let mut step_usage = quack_agent::api_usage::TurnTokenUsage::default();
             let mut turn_dropped_pcm_base: u64 = 0;
@@ -1754,8 +1851,17 @@ impl QuackApplianceController {
             timer.trace.language_hint = wake_language_hint.clone();
             let turn_lang_key =
                 effective_turn_language_key(&runtime, wake_language_hint.as_deref());
-            let system_instruction =
+            let full_prompt =
                 runtime.prompt_preview_cached_with_wake_hint(None, wake_language_hint.as_deref());
+            // Split the static system prompt from volatile per-session device/memory state so
+            // `setup.systemInstruction` + `tools` stay byte-identical across sessions for Gemini
+            // implicit prompt caching, while `# Live Device State` is delivered immediately after
+            // `setupComplete` as a silent `clientContent` (`turnComplete: false`) context turn.
+            let (static_system_prompt, dynamic_session_context) = {
+                let (s, d) = quack_agent::prompt::split_static_and_dynamic_prompt(&full_prompt);
+                (s.to_string(), d.map(str::to_string))
+            };
+            let system_instruction = static_system_prompt;
             let prompt_sha256 =
                 quack_agent::security::sha256_hex(system_instruction.as_bytes());
             let voice_model_id = model.clone();
@@ -1824,7 +1930,12 @@ impl QuackApplianceController {
             };
             let prior_resume_handle = resume_handle.clone();
             timer.trace.resumed = resume_handle.is_some();
-            let opts = VoiceConnectOptions::default().with_resume_handle(resume_handle);
+            let vad_cfg = quack_agent::voice::VoiceVadConfig::for_spoken_languages(
+                &runtime.ctx.locale().spoken_languages,
+            );
+            let opts = VoiceConnectOptions::default()
+                .with_resume_handle(resume_handle)
+                .with_vad(Some(vad_cfg));
             let connection = if let Some(session) = injected {
                 Ok(session)
             } else {
@@ -1892,6 +2003,16 @@ impl QuackApplianceController {
                     String::new()
                 }
             } else {
+                if let Some(dynamic_ctx) = dynamic_session_context.as_deref()
+                    && !dynamic_ctx.is_empty()
+                    && let Err(err) = session.send_session_context(dynamic_ctx).await
+                {
+                    log::debug!(
+                        event = "quack_voice_session_context_error",
+                        turn_id = turn_id;
+                        "initial session_context push failed: {err}"
+                    );
+                }
                 initial_context
             };
             let mut last_pushed_visual_key: Option<(String, usize, String)> = None;
@@ -3523,6 +3644,7 @@ impl QuackApplianceController {
                             memory_request.set_final_input(&heard);
                             if audio_drain_rx.is_some() || turn_complete_pending {
                                 next_input_complete = true;
+                                stamp_local_vad_eos(&mut timer, turn_origin_ms_since_session);
                                 timer.mark_end_of_speech();
                             } else if !thinking_notified
                                 && !speaking_notified
@@ -3530,6 +3652,7 @@ impl QuackApplianceController {
                                 && !post_tool_output_suppressed
                             {
                                 thinking_notified = true;
+                                stamp_local_vad_eos(&mut timer, turn_origin_ms_since_session);
                                 timer.mark_end_of_speech();
                                 let _ = core_tx.send(CoreEvent::QuackVoiceThinking);
                             }
@@ -3627,9 +3750,11 @@ impl QuackApplianceController {
                             }
                             if audio_drain_rx.is_some() || turn_complete_pending {
                                 next_input_complete = true;
+                                stamp_local_vad_eos(&mut timer, turn_origin_ms_since_session);
                                 timer.mark_end_of_speech();
                             } else if !thinking_notified && !speaking_notified {
                                 thinking_notified = true;
+                                stamp_local_vad_eos(&mut timer, turn_origin_ms_since_session);
                                 timer.mark_end_of_speech();
                                 let _ = core_tx.send(CoreEvent::QuackVoiceThinking);
                             }
@@ -4116,8 +4241,29 @@ impl QuackApplianceController {
                                 } else if !thinking_notified && !speaking_notified {
                                     sound_job = None;
                                     thinking_notified = true;
+                                    stamp_local_vad_eos(&mut timer, turn_origin_ms_since_session);
                                     timer.mark_end_of_speech();
                                     let _ = core_tx.send(CoreEvent::QuackVoiceThinking);
+                                }
+                                // Discard any unreleased pre-tool filler ("Let me check...",
+                                // "רגע...") still buffered inside `opening_guard` when a read-only
+                                // query tool (`clock.now`, `sounds.search`, `weather.get`, ...)
+                                // fires, while keeping post-tool audio 100% unsuppressed.
+                                if !tool_completed_in_turn
+                                    && quack_agent::health::is_query_tool(&canonical_tool)
+                                    && !opening_guard.released
+                                    && (!opening_guard.buf.is_empty()
+                                        || !opening_guard.raw_transcript.is_empty())
+                                {
+                                    if !opening_guard.buf.is_empty() {
+                                        timer.trace.suppressed_audio_chunks =
+                                            timer.trace.suppressed_audio_chunks.saturating_add(1);
+                                    }
+                                    opening_guard.reset();
+                                    if !speaking_notified {
+                                        answer.clear();
+                                        dialogue(DialogueUpdate::Answer(String::new()));
+                                    }
                                 }
                             }
                             timer.mark_tool_call();
@@ -4365,6 +4511,7 @@ impl QuackApplianceController {
                                 st.abort();
                             }
 
+                            stamp_local_vad_eos(&mut timer, turn_origin_ms_since_session);
                             flush_turn_usage(&mut turn_usage, &mut step_usage, &mut timer);
                             runtime.ctx.traces.push(timer.finish("interrupted"));
                             let _ = runtime.ctx.traces.reset_spatial_turn_if_epoch(spatial_epoch);
@@ -4374,6 +4521,7 @@ impl QuackApplianceController {
                                 turn_id,
                                 runtime.ctx.sessions.current_presentation_id(),
                             );
+                            turn_origin_ms_since_session = reset_local_vad_eos_for_next_turn();
                             timer.trace.spatial_epoch = Some(spatial_epoch);
                             timer.trace.trigger = Some("barge_in".to_string());
                             timer.trace.language_hint = wake_language_hint.clone();
@@ -4677,12 +4825,14 @@ impl QuackApplianceController {
                             } else {
                                 "ok"
                             };
+                            stamp_local_vad_eos(&mut timer, turn_origin_ms_since_session);
                             flush_turn_usage(&mut turn_usage, &mut step_usage, &mut timer);
                             runtime.ctx.traces.push(timer.finish(turn_status));
                             timer = ActiveTurnTimer::start(
                                 turn_id,
                                 runtime.ctx.sessions.current_presentation_id(),
                             );
+                            turn_origin_ms_since_session = reset_local_vad_eos_for_next_turn();
                             timer.trace.spatial_epoch = Some(spatial_epoch);
                             timer.trace.trigger = Some("followup".to_string());
                             timer.trace.language_hint = wake_language_hint.clone();
@@ -5138,6 +5288,7 @@ impl QuackApplianceController {
             }
             timer.trace.dropped_pcm_frames = take_turn_dropped_pcm();
             timer.trace.go_away = go_away_received;
+            stamp_local_vad_eos(&mut timer, turn_origin_ms_since_session);
             flush_turn_usage(&mut turn_usage, &mut step_usage, &mut timer);
             if !closed_for_terminal_action {
                 runtime.ctx.traces.push(timer.finish(status));
@@ -5180,6 +5331,10 @@ impl QuackApplianceController {
             stop_phrase_barge_in,
             mic_snr_db_bits,
             aec_erle_db_bits,
+            session_origin,
+            local_vad_eos_ms_since_session,
+            local_vad_eos_explicit,
+            local_vad_eos_fallback,
             turn_id: initial_turn_id,
         })
     }
@@ -5434,6 +5589,57 @@ pub(super) async fn drain_voice_audio(
     }
 }
 
+/// Recognizes short EN/HE/RU lookup filler openings ("Let me check...", "One moment...",
+/// "רגע...", "אני בודק...", "Секунду...") so [`OpeningResponseAudioGuard`] holds their audio
+/// inside its existing `280 ms` buffer; if a query tool call arrives within that window, the
+/// filler is discarded cleanly so only the actual post-tool answer plays.
+fn is_pre_tool_query_filler_prefix(text: &str) -> bool {
+    let trimmed = text
+        .trim()
+        .trim_start_matches(|c: char| matches!(c, '"' | '\'' | '“' | '‘' | '!' | '?' | '.' | ',' | '…' | '-'))
+        .trim_end_matches(|c: char| matches!(c, '.' | '!' | '?' | ',' | '…' | ':' | ';'));
+    if trimmed.is_empty() || trimmed.chars().count() > 36 {
+        return false;
+    }
+    let lower = trimmed.to_lowercase();
+    const FILLERS: &[&str] = &[
+        "let me check",
+        "i'll check",
+        "i will check",
+        "one moment",
+        "one second",
+        "just a second",
+        "just a moment",
+        "hold on",
+        "sure, let me",
+        "sure, one",
+        "רגע",
+        "שנייה",
+        "שניה",
+        "בודק",
+        "בודקת",
+        "אני בודק",
+        "אני בודקת",
+        "בוא נבדוק",
+        "בטח, רגע",
+        "בטח, שנייה",
+        "בטח, שניה",
+        "בטח, בודק",
+        "בטח, אני בודק",
+        "секунду",
+        "секундочку",
+        "минутку",
+        "сейчас проверю",
+        "проверяю",
+        "посмотрю",
+    ];
+    FILLERS.iter().any(|f| {
+        lower == *f
+            || lower.starts_with(f)
+            || (lower.chars().count() >= 3 && f.starts_with(lower.as_str()))
+    })
+}
+
 const OPENING_AUDIO_GUARD_BYTES: usize = 24_000 * 2 * 280 / 1_000;
 const OPENING_AUDIO_GUARD_HOLD: Duration = Duration::from_millis(280);
 const PCM24K_ZERO_DROPOUT_BYTES: usize = 24_000 * 2 * 1_500 / 1_000;
@@ -5483,7 +5689,9 @@ impl OpeningResponseAudioGuard {
             }
             return None;
         }
-        if quack_agent::voice::is_meta_asr_partial_prefix(&cleaned) {
+        if quack_agent::voice::is_meta_asr_partial_prefix(&cleaned)
+            || is_pre_tool_query_filler_prefix(&cleaned)
+        {
             return None;
         }
         if quack_agent::asr_filter::sanitize_output_caption_for_locale(&cleaned, languages).is_none() {
@@ -7130,6 +7338,7 @@ mod capture_tests {
         tool_responses: std::sync::Mutex<Vec<(String, String, Value)>>,
         sent_texts: std::sync::Mutex<Vec<String>>,
         sent_silent_contexts: std::sync::Mutex<Vec<String>>,
+        sent_session_contexts: std::sync::Mutex<Vec<String>>,
         pending_batch_ids: std::sync::Mutex<Vec<String>>,
     }
 
@@ -7149,6 +7358,7 @@ mod capture_tests {
                 tool_responses: std::sync::Mutex::new(Vec::new()),
                 sent_texts: std::sync::Mutex::new(Vec::new()),
                 sent_silent_contexts: std::sync::Mutex::new(Vec::new()),
+                sent_session_contexts: std::sync::Mutex::new(Vec::new()),
                 pending_batch_ids: std::sync::Mutex::new(Vec::new()),
             }
         }
@@ -7211,6 +7421,13 @@ mod capture_tests {
         }
         async fn send_silent_context(&self, text: &str) -> Result<(), String> {
             self.sent_silent_contexts
+                .lock()
+                .unwrap()
+                .push(text.to_string());
+            Ok(())
+        }
+        async fn send_session_context(&self, text: &str) -> Result<(), String> {
+            self.sent_session_contexts
                 .lock()
                 .unwrap()
                 .push(text.to_string());
@@ -11205,5 +11422,142 @@ mod capture_tests {
             Some("John Deere")
         );
         assert!(!pres_explicit.contains_key("subtitle"));
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn query_tool_discards_buffered_pre_tool_filler_without_suppressing_post_tool_answer() {
+        let (_dir, controller) = duck_sound_controller();
+        controller.runtime().ctx.set_locale(quack_agent::state::LocaleConfig {
+            ui_language: "en".into(),
+            spoken_languages: vec!["en".into(), "he".into(), "ru".into()],
+            follow_spoken_language: true,
+        });
+        let player = audio::Player::headless(48_000);
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+
+        let session = Arc::new(ScriptedResultVoiceSession::new());
+        session.push_ok(VoiceEvent::SessionReady);
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some("מה השעה?".into())));
+        // Pre-tool Hebrew lookup filler arrives before `clock_now`, buffered inside OpeningGuard.
+        session.push_ok(VoiceEvent::OutputTranscript("רגע, בודק...".into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![17u8; 2_400]));
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "clock-1".into(),
+            name: "clock_now".into(),
+            arguments: json!({}),
+        });
+        controller.inject_qa_voice(session.clone());
+
+        let handle = controller
+            .start_live_voice_turn(player, core_tx, ui_tx, Some("he".into()))
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && session.tool_response_count.load(Ordering::Acquire) < 1 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(session.tool_response_count.load(Ordering::Acquire), 1);
+
+        // Fresh session must also have delivered dynamic `# Live Device State` via session_context.
+        let session_ctxs = session.sent_session_contexts.lock().unwrap().clone();
+        assert_eq!(session_ctxs.len(), 1, "expected initial dynamic session context push");
+        assert!(session_ctxs[0].starts_with("# Live Device State\n"));
+
+        // Now deliver the real post-tool spoken time answer; it must play unsuppressed!
+        session.push_ok(VoiceEvent::OutputTranscript("השעה עשר וחצי.".into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![33u8; 4_800]));
+        session.push_ok(VoiceEvent::TurnComplete);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && controller.runtime().ctx.traces.recent(4).is_empty() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let traces = controller.runtime().ctx.traces.recent(4);
+        assert!(!traces.is_empty(), "expected completed TurnTrace");
+        let trace = &traces[0];
+        assert_eq!(
+            trace.audio_chunks_pre_tool, 0,
+            "buffered pre-tool query filler must be discarded: {trace:?}"
+        );
+        assert!(
+            trace.suppressed_audio_chunks >= 1,
+            "discarded pre-tool filler chunk must be counted in suppressed_audio_chunks: {trace:?}"
+        );
+        assert!(
+            trace.audio_chunks_post_tool > 0,
+            "post-tool clock answer must remain audible: {trace:?}"
+        );
+        handle.cancel(&controller);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn local_vad_eos_and_eos_drag_are_stamped_on_turn_trace() {
+        let (_dir, controller) = duck_sound_controller();
+        controller.runtime().ctx.set_locale(quack_agent::state::LocaleConfig {
+            ui_language: "en".into(),
+            spoken_languages: vec!["en".into(), "he".into(), "ru".into()],
+            follow_spoken_language: true,
+        });
+        let player = audio::Player::headless(48_000);
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+
+        let session = Arc::new(ScriptedResultVoiceSession::new());
+        session.push_ok(VoiceEvent::SessionReady);
+        controller.inject_qa_voice(session.clone());
+
+        let handle = controller
+            .start_live_voice_turn(player, core_tx, ui_tx, Some("he".into()))
+            .unwrap();
+
+        // Explicit local VAD EOS signal from Core, followed 60 ms later by server EOS.
+        std::thread::sleep(Duration::from_millis(25));
+        handle.mark_local_vad_eos();
+        std::thread::sleep(Duration::from_millis(60));
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some("מה השעה?".into())));
+        session.push_ok(VoiceEvent::OutputTranscript("השעה עשר.".into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![21u8; 4_800]));
+        session.push_ok(VoiceEvent::TurnComplete);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && controller.runtime().ctx.traces.recent(4).is_empty() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let traces = controller.runtime().ctx.traces.recent(4);
+        assert!(!traces.is_empty(), "expected TurnTrace");
+        let t = &traces[0];
+        let local_eos = t.local_vad_eos_ms.expect("local_vad_eos_ms must be stamped");
+        let server_eos = t.end_of_speech_ms.expect("end_of_speech_ms must be stamped");
+        let drag = t.eos_drag_ms.expect("eos_drag_ms must be computed");
+        assert_eq!(drag, server_eos.saturating_sub(local_eos));
+        assert!(
+            drag >= 40,
+            "expected >=40ms eos_drag_ms between local VAD EOS ({local_eos}) and server EOS ({server_eos})"
+        );
+        handle.cancel(&controller);
+    }
+
+    #[test]
+    fn local_vad_eos_fallback_detects_speech_to_gated_silence_edge() {
+        let mut detector = LocalVadEosFallback::default();
+        // 5 frames of speech is below confirmation threshold (120 ms = 6 frames).
+        for _ in 0..5 {
+            assert_eq!(detector.observe(-20.0), None);
+        }
+        assert_eq!(detector.observe(-75.0), None);
+        // 6+ frames of speech followed by 5 frames of gated comfort noise (-75 dBFS) triggers once.
+        detector.reset();
+        for _ in 0..6 {
+            assert_eq!(detector.observe(-22.0), None);
+        }
+        for _ in 0..4 {
+            assert_eq!(detector.observe(-75.0), None);
+        }
+        assert_eq!(detector.observe(-75.0), Some(100));
+        // Continued gated silence does not re-trigger.
+        assert_eq!(detector.observe(-75.0), None);
     }
 }

@@ -149,10 +149,24 @@ impl TurnTokenUsage {
             ],
         );
         let thoughts = read_u64_any(obj, &["thoughtsTokenCount", "thoughts_token_count"]);
-        let cached = read_u64_any(
+        let mut cached = read_u64_any(
             obj,
             &["cachedContentTokenCount", "cached_content_token_count"],
         );
+        if cached == 0 {
+            for key in ["cacheTokensDetails", "cache_tokens_details"] {
+                if let Some(arr) = obj.get(key).and_then(Value::as_array) {
+                    for entry in arr {
+                        let count = entry
+                            .get("tokenCount")
+                            .or_else(|| entry.get("token_count"))
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        cached = cached.saturating_add(count);
+                    }
+                }
+            }
+        }
 
         let mut audio_in = 0u64;
         let mut text_in = 0u64;
@@ -1760,5 +1774,71 @@ mod tests {
         assert_eq!(summary.budget_reset_day, 5);
         assert!((summary.month_cost_usd - 1.0).abs() < 1e-6);
         assert_eq!(summary.month.image_generations, 25);
+    }
+
+    #[test]
+    fn gemini_usage_metadata_parses_cached_content_and_cache_tokens_details_and_discounts_cost() {
+        // 1. Standard camelCase `cachedContentTokenCount`.
+        let camel = serde_json::json!({
+            "promptTokenCount": 4_000,
+            "cachedContentTokenCount": 3_000,
+            "candidatesTokenCount": 100,
+            "promptTokensDetails": [
+                { "modality": "TEXT", "tokenCount": 3_500 },
+                { "modality": "AUDIO", "tokenCount": 500 }
+            ],
+            "responseTokensDetails": [
+                { "modality": "AUDIO", "tokenCount": 100 }
+            ]
+        });
+        let u_camel = TurnTokenUsage::from_gemini_usage_metadata(&camel).unwrap();
+        assert_eq!(u_camel.input_tokens, 4_000);
+        assert_eq!(u_camel.cached_tokens, 3_000);
+        assert_eq!(u_camel.audio_input_tokens, 500);
+
+        // 2. Snake_case `cached_content_token_count`.
+        let snake = serde_json::json!({
+            "prompt_token_count": 2_000,
+            "cached_content_token_count": 1_500,
+            "candidates_token_count": 50
+        });
+        let u_snake = TurnTokenUsage::from_gemini_usage_metadata(&snake).unwrap();
+        assert_eq!(u_snake.cached_tokens, 1_500);
+
+        // 3. Fallback to `cacheTokensDetails` / `cache_tokens_details` when top-level count is omitted.
+        let details_only = serde_json::json!({
+            "promptTokenCount": 4_000,
+            "candidatesTokenCount": 100,
+            "cacheTokensDetails": [
+                { "modality": "TEXT", "tokenCount": 2_200 },
+                { "modality": "AUDIO", "tokenCount": 300 }
+            ]
+        });
+        let u_details = TurnTokenUsage::from_gemini_usage_metadata(&details_only).unwrap();
+        assert_eq!(u_details.cached_tokens, 2_500);
+
+        // 4. Cached input tokens receive the discounted `cached_input_per_1m` rate vs uncached text.
+        let mut uncached = u_camel.clone();
+        uncached.cached_tokens = 0;
+        let cost_cached = estimate_event_cost_usd(&ApiUsageEvent::new(
+            "gemini",
+            "gemini-4-live",
+            UsageModality::VoiceLive,
+            u_camel,
+            1,
+            0,
+        ));
+        let cost_uncached = estimate_event_cost_usd(&ApiUsageEvent::new(
+            "gemini",
+            "gemini-4-live",
+            UsageModality::VoiceLive,
+            uncached,
+            1,
+            0,
+        ));
+        assert!(
+            cost_cached < cost_uncached,
+            "cached tokens must reduce estimated cost: cached={cost_cached}, uncached={cost_uncached}"
+        );
     }
 }

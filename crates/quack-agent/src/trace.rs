@@ -148,7 +148,11 @@ pub struct TurnTrace {
     pub resume_fallback_reason: Option<String>,
     pub wake_ms: Option<u64>,
     pub ws_ready_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_vad_eos_ms: Option<u64>,
     pub end_of_speech_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eos_drag_ms: Option<u64>,
     pub tool_call_ms: Option<u64>,
     pub tool_done_ms: Option<u64>,
     pub first_frame_ms: Option<u64>,
@@ -285,6 +289,8 @@ pub struct WakeTelemetryEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eval_duty_pct: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval_total_cpu_pct: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapt_pos: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapt_fp: Option<u32>,
@@ -307,6 +313,7 @@ impl WakeTelemetryEvent {
             feedback: None,
             evals_per_min: None,
             eval_duty_pct: None,
+            eval_total_cpu_pct: None,
             adapt_pos: None,
             adapt_fp: None,
             adapt_max_neg_margin: None,
@@ -355,7 +362,9 @@ impl ActiveTurnTimer {
                 resume_fallback_reason: None,
                 wake_ms: Some(0),
                 ws_ready_ms: None,
+                local_vad_eos_ms: None,
                 end_of_speech_ms: None,
+                eos_drag_ms: None,
                 tool_call_ms: None,
                 tool_done_ms: None,
                 first_frame_ms: None,
@@ -446,8 +455,23 @@ impl ActiveTurnTimer {
         }
     }
 
+    pub fn mark_local_vad_eos(&mut self) {
+        self.mark_local_vad_eos_ms(self.elapsed_ms());
+    }
+
+    pub fn mark_local_vad_eos_ms(&mut self, local_eos_ms: u64) {
+        self.trace.local_vad_eos_ms = Some(local_eos_ms);
+        if let Some(eos) = self.trace.end_of_speech_ms {
+            self.trace.eos_drag_ms = Some(eos.saturating_sub(local_eos_ms));
+        }
+    }
+
     pub fn mark_end_of_speech(&mut self) {
-        self.trace.end_of_speech_ms = Some(self.elapsed_ms());
+        let eos = self.elapsed_ms();
+        self.trace.end_of_speech_ms = Some(eos);
+        if let Some(local) = self.trace.local_vad_eos_ms {
+            self.trace.eos_drag_ms = Some(eos.saturating_sub(local));
+        }
     }
 
     pub fn mark_tool_call(&mut self) {
@@ -1780,5 +1804,41 @@ mod tests {
         for older in &recent[1..] {
             assert!(older.spatial.is_none());
         }
+    }
+
+    #[test]
+    fn local_vad_eos_computes_eos_drag_and_deserializes_legacy_traces_and_wake_events() {
+        let mut timer = ActiveTurnTimer::start(77, 1);
+        timer.mark_local_vad_eos_ms(1_200);
+        assert_eq!(timer.trace.local_vad_eos_ms, Some(1_200));
+        assert_eq!(timer.trace.eos_drag_ms, None);
+
+        // Simulate server EOS arriving after local VAD EOS.
+        timer.trace.end_of_speech_ms = Some(1_950);
+        timer.mark_local_vad_eos_ms(1_200);
+        assert_eq!(timer.trace.eos_drag_ms, Some(750));
+
+        // Saturation when local_vad_eos_ms > end_of_speech_ms never underflows.
+        timer.mark_local_vad_eos_ms(2_100);
+        assert_eq!(timer.trace.eos_drag_ms, Some(0));
+
+        let trace = timer.finish("ok");
+        let mut val = serde_json::to_value(&trace).unwrap();
+        assert_eq!(val["local_vad_eos_ms"], 2_100);
+        assert_eq!(val["eos_drag_ms"], 0);
+        val.as_object_mut().unwrap().remove("local_vad_eos_ms");
+        val.as_object_mut().unwrap().remove("eos_drag_ms");
+        let legacy: TurnTrace = serde_json::from_value(val).unwrap();
+        assert_eq!(legacy.local_vad_eos_ms, None);
+        assert_eq!(legacy.eos_drag_ms, None);
+
+        // WakeTelemetryEvent eval_total_cpu_pct round-trips and remains optional for legacy logs.
+        let mut wake = WakeTelemetryEvent::new("wake_rollup");
+        wake.eval_total_cpu_pct = Some(18.4);
+        let mut wake_val = serde_json::to_value(&wake).unwrap();
+        assert_eq!(wake_val["eval_total_cpu_pct"].as_f64().unwrap() as f32, 18.4);
+        wake_val.as_object_mut().unwrap().remove("eval_total_cpu_pct");
+        let legacy_wake: WakeTelemetryEvent = serde_json::from_value(wake_val).unwrap();
+        assert_eq!(legacy_wake.eval_total_cpu_pct, None);
     }
 }

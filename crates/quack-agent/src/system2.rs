@@ -318,10 +318,12 @@ fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, System2Error>
 
 fn build_user_prompt_text(req: &System2Request) -> String {
     let mut parts = Vec::new();
+    // Keep the static/shared prompt prefix first and append per-request language/error/prior-HTML
+    // suffixes so Gemini implicit prompt caching matches across languages and retries.
+    parts.push(req.prompt.clone());
     if let Some(ref lang) = req.lang.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         parts.push(format!("Language: {lang}"));
     }
-    parts.push(req.prompt.clone());
     if let Some(ref err) = req.error_context {
         parts.push(format!("Error context:\n{err}"));
     }

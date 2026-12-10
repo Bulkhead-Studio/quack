@@ -20,6 +20,7 @@ use crate::policy::sanitize_text;
 
 const PACK_INDEX_SCHEMA: &str = "
 PRAGMA journal_mode = WAL;
+PRAGMA wal_autocheckpoint = 200;
 CREATE TABLE IF NOT EXISTS packs (
     canonical_id TEXT PRIMARY KEY,
     subject TEXT NOT NULL,
@@ -316,7 +317,18 @@ impl PackIndex {
             db: Mutex::new(conn),
         };
         idx.seed_default_packs()?;
+        let _ = idx.checkpoint_wal_truncate();
         Ok(idx)
+    }
+
+    /// Checkpoint and truncate `packs.db-wal` so long-running appliances keep WAL size bounded
+    /// relative to the compact `packs.db` catalog. Returns `(busy, log_frames, checkpointed)`.
+    pub fn checkpoint_wal_truncate(&self) -> Result<(i64, i64, i64), String> {
+        let db = self.db.lock().unwrap();
+        db.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .map_err(|e| format!("checkpoint packs wal: {e}"))
     }
 
     fn seed_default_packs(&self) -> Result<(), String> {
@@ -988,6 +1000,9 @@ impl PackIndex {
                 purged.push(rec.canonical_id);
             }
         }
+        if !purged.is_empty() {
+            let _ = self.checkpoint_wal_truncate();
+        }
         Ok(purged)
     }
 
@@ -1151,6 +1166,7 @@ impl PackIndex {
             sounds.register_pack(entry);
             loaded += 1;
         }
+        let _ = self.checkpoint_wal_truncate();
         Ok(loaded)
     }
 
@@ -2026,5 +2042,63 @@ duration_ms = 4200
         let owl = migrated.get("legacy-owl").unwrap().expect("legacy row preserved");
         assert_eq!(owl.category, "everyday");
         assert_eq!(owl.play_count, 0);
+    }
+
+    #[test]
+    fn wal_autocheckpoint_and_truncate_keep_packs_wal_bounded_after_bulk_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("packs.db");
+        let wal_path = dir.path().join("packs.db-wal");
+
+        let idx = PackIndex::open(&db_path).unwrap();
+        {
+            let db = idx.db.lock().unwrap();
+            let autocheckpoint: i64 = db
+                .query_row("PRAGMA wal_autocheckpoint;", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(autocheckpoint, 200);
+        }
+
+        // Perform bulk upserts/updates that previously caused multi-MB unbounded `packs.db-wal`.
+        for i in 0..150u64 {
+            let rec = PackRecord {
+                canonical_id: format!("bulk-pack-{i:03}"),
+                subject: format!("bulk subject {i}"),
+                title: format!("Bulk Pack {i}"),
+                aliases_en: format!("bulk {i}, pack {i}, sound {i}"),
+                aliases_he: format!("צליל {i}"),
+                aliases_ru: format!("звук {i}"),
+                tags: "animal vehicle nature music everyday bulk test".into(),
+                category: "everyday".into(),
+                local_path: Some(format!("packs/bulk-pack-{i:03}")),
+                visual_format: "webp".into(),
+                audio_format: "ogg".into(),
+                ..Default::default()
+            };
+            idx.upsert(&rec).unwrap();
+            idx.mark_played(&rec.canonical_id, 1_700_000_000 + i).unwrap();
+        }
+
+        // Even before explicit TRUNCATE checkpoint, wal_autocheckpoint=200 keeps WAL < 2 MB.
+        let wal_before = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        assert!(
+            wal_before < 2 * 1024 * 1024,
+            "wal_autocheckpoint=200 must keep packs.db-wal < 2 MB, got {wal_before} bytes"
+        );
+
+        let (busy, _log, _ckpt) = idx.checkpoint_wal_truncate().unwrap();
+        assert_eq!(busy, 0, "expected unblocked WAL truncate checkpoint");
+        let wal_after = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(
+            wal_after, 0,
+            "packs.db-wal must be truncated to 0 bytes after checkpoint_wal_truncate"
+        );
+
+        // Re-opening on startup also truncates any existing WAL cleanly.
+        drop(idx);
+        let reopened = PackIndex::open(&db_path).unwrap();
+        assert!(reopened.get("bulk-pack-149").unwrap().is_some());
+        let wal_reopened = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(wal_reopened, 0);
     }
 }
