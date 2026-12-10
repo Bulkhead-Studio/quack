@@ -735,6 +735,8 @@ enum ListeningGateOutput {
 /// local neural-VAD end-of-speech (`local_vad_eos_ms`) ahead of 350 ms server VAD so
 /// `QuackVoiceThinking` cannot reset the gate before local EOS is stamped.
 const LOCAL_VAD_EOS_UNVOICED_FRAMES: usize = 5;
+/// Allow a full second of confirmed-speech silence before using the local endpoint fallback.
+const LOCAL_VAD_COMMIT_UNVOICED_FRAMES: usize = 50;
 
 #[derive(Debug)]
 enum ListeningAudioGate {
@@ -748,10 +750,13 @@ enum ListeningAudioGate {
     },
     SpeechConfirmed {
         trailing_nonspeech: usize,
+        locally_confirmed: bool,
     },
     PostSpeechGated {
         lookback: VecDeque<CaptureFrame>,
         cng_state: u64,
+        trailing_nonspeech: usize,
+        locally_confirmed: bool,
     },
 }
 
@@ -792,9 +797,21 @@ impl ListeningAudioGate {
 
     fn trailing_nonspeech_after_speech(&self) -> Option<usize> {
         match self {
-            Self::SpeechConfirmed { trailing_nonspeech } => Some(*trailing_nonspeech),
+            Self::SpeechConfirmed { trailing_nonspeech, .. }
+            | Self::PostSpeechGated { trailing_nonspeech, .. } => Some(*trailing_nonspeech),
             _ => None,
         }
+    }
+
+    fn reached_local_commit_boundary(&self) -> bool {
+        matches!(
+            self,
+            Self::PostSpeechGated {
+                trailing_nonspeech: LOCAL_VAD_COMMIT_UNVOICED_FRAMES,
+                locally_confirmed: true,
+                ..
+            }
+        )
     }
 
     fn mark_speech_seen(&mut self) -> Vec<CaptureFrame> {
@@ -803,12 +820,14 @@ impl ListeningAudioGate {
                 let flushed = preroll.drain(..).collect();
                 *self = Self::SpeechConfirmed {
                     trailing_nonspeech: 0,
+                    locally_confirmed: false,
                 };
                 flushed
             }
             Self::UnconfirmedTransient { .. } => {
                 *self = Self::SpeechConfirmed {
                     trailing_nonspeech: 0,
+                    locally_confirmed: false,
                 };
                 Vec::new()
             }
@@ -916,6 +935,7 @@ impl ListeningAudioGate {
                     let flushed: Vec<CaptureFrame> = preroll.drain(..).collect();
                     *self = Self::SpeechConfirmed {
                         trailing_nonspeech: 0,
+                        locally_confirmed: true,
                     };
                     return Self::flush_or_raw(flushed);
                 }
@@ -938,6 +958,7 @@ impl ListeningAudioGate {
                 if update.sustained_speech_ms >= POST_SPEECH_CONFIRM_MS {
                     *self = Self::SpeechConfirmed {
                         trailing_nonspeech: 0,
+                        locally_confirmed: true,
                     };
                     return ListeningGateOutput::Raw;
                 }
@@ -961,7 +982,11 @@ impl ListeningAudioGate {
                 };
                 ListeningGateOutput::Zeroed(Self::zero_frame_like(frame))
             }
-            Self::SpeechConfirmed { trailing_nonspeech } => {
+            Self::SpeechConfirmed {
+                trailing_nonspeech,
+                locally_confirmed,
+            } => {
+                *locally_confirmed |= update.sustained_speech_ms >= POST_SPEECH_CONFIRM_MS;
                 if update.sustained_speech_ms > 0 {
                     *trailing_nonspeech = 0;
                     return ListeningGateOutput::Raw;
@@ -980,21 +1005,28 @@ impl ListeningAudioGate {
                 *self = Self::PostSpeechGated {
                     lookback,
                     cng_state,
+                    trailing_nonspeech: *trailing_nonspeech,
+                    locally_confirmed: *locally_confirmed,
                 };
                 ListeningGateOutput::Zeroed(faded)
             }
             Self::PostSpeechGated {
                 lookback,
                 cng_state,
+                trailing_nonspeech,
+                locally_confirmed,
             } => {
                 if update.sustained_speech_ms > 0 {
                     let mut flushed: Vec<CaptureFrame> = lookback.drain(..).collect();
                     Self::apply_edge_fade_in(&mut flushed);
                     *self = Self::SpeechConfirmed {
                         trailing_nonspeech: 0,
+                        locally_confirmed: *locally_confirmed
+                            || update.sustained_speech_ms >= POST_SPEECH_CONFIRM_MS,
                     };
                     return Self::flush_or_raw(flushed);
                 }
+                *trailing_nonspeech = trailing_nonspeech.saturating_add(1);
                 Self::push_ring(lookback, frame, POST_SPEECH_LOOKBACK_FRAMES);
                 ListeningGateOutput::Zeroed(Self::comfort_noise_frame_like(frame, cng_state, false))
             }
@@ -3433,16 +3465,15 @@ impl Core {
                 }
                 let prev_trailing = self.listening_gate.trailing_nonspeech_after_speech();
                 let gate_out = self.listening_gate.process(&f, update);
-                let crossed_local_vad_eos = prev_trailing
-                    .is_none_or(|n| n < LOCAL_VAD_EOS_UNVOICED_FRAMES)
-                    && self
-                        .listening_gate
-                        .trailing_nonspeech_after_speech()
-                        .is_some_and(|n| n >= LOCAL_VAD_EOS_UNVOICED_FRAMES);
-                if crossed_local_vad_eos
-                    && let Some(handle) = self.quack_voice.as_ref()
-                {
-                    handle.mark_local_vad_eos();
+                let trailing = self.listening_gate.trailing_nonspeech_after_speech();
+                if let Some(handle) = self.quack_voice.as_ref() {
+                    if trailing == Some(LOCAL_VAD_EOS_UNVOICED_FRAMES) {
+                        handle.mark_local_vad_eos();
+                    } else if trailing == Some(0)
+                        && prev_trailing.is_some_and(|n| n >= LOCAL_VAD_EOS_UNVOICED_FRAMES)
+                    {
+                        handle.clear_local_vad_eos();
+                    }
                 }
                 match gate_out {
                     ListeningGateOutput::Raw => {
@@ -3468,6 +3499,11 @@ impl Core {
                         }
                         self.record_wedged_retry_frame(&f);
                     }
+                }
+                if self.listening_gate.reached_local_commit_boundary()
+                    && let Some(handle) = self.quack_voice.as_ref()
+                {
+                    handle.queue_input_end();
                 }
             }
         } else if !wake_preroll
@@ -8279,7 +8315,8 @@ mod tests {
         assert!(matches!(
             gate,
             ListeningAudioGate::SpeechConfirmed {
-                trailing_nonspeech: 0
+                trailing_nonspeech: 0,
+                ..
             }
         ));
         assert!(gate.is_speech_seen());
@@ -8363,7 +8400,8 @@ mod tests {
         assert!(matches!(
             gate,
             ListeningAudioGate::SpeechConfirmed {
-                trailing_nonspeech: 0
+                trailing_nonspeech: 0,
+                ..
             }
         ));
 
@@ -10750,6 +10788,14 @@ mod tests {
             ..Default::default()
         };
 
+        // A server transcript can open the gate, but unvoiced capture cannot force an endpoint.
+        let _ = gate.mark_speech_seen();
+        for _ in 0..=LOCAL_VAD_COMMIT_UNVOICED_FRAMES {
+            let _ = gate.process(&quiet_frame, unvoiced);
+            assert!(!gate.reached_local_commit_boundary());
+        }
+        gate.reset();
+
         // Drain warmup + confirm speech.
         for _ in 0..=PRE_SPEECH_WARMUP_FRAMES {
             let _ = gate.process(&speech_frame, voiced);
@@ -10771,8 +10817,22 @@ mod tests {
         );
         assert!(!gate.is_post_speech_gated());
 
-        // Mid-utterance speech resumes -> resets trailing count so final speech-end wins.
+        // A natural 780 ms pause spans comfort-noise gating and still does not commit.
+        for i in LOCAL_VAD_EOS_UNVOICED_FRAMES + 1..=39 {
+            let _ = gate.process(&quiet_frame, unvoiced);
+            assert_eq!(gate.trailing_nonspeech_after_speech(), Some(i));
+            assert!(!gate.reached_local_commit_boundary());
+        }
         let _ = gate.process(&speech_frame, voiced);
         assert_eq!(gate.trailing_nonspeech_after_speech(), Some(0));
+
+        let mut commit_at = Vec::new();
+        for i in 1..=LOCAL_VAD_COMMIT_UNVOICED_FRAMES + 10 {
+            let _ = gate.process(&quiet_frame, unvoiced);
+            if gate.reached_local_commit_boundary() {
+                commit_at.push(i);
+            }
+        }
+        assert_eq!(commit_at, vec![50]);
     }
 }

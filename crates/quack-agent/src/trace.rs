@@ -150,6 +150,8 @@ pub struct TurnTrace {
     pub ws_ready_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_vad_eos_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_vad_eos_ms: Option<u64>,
     pub end_of_speech_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eos_drag_ms: Option<u64>,
@@ -363,6 +365,7 @@ impl ActiveTurnTimer {
                 wake_ms: Some(0),
                 ws_ready_ms: None,
                 local_vad_eos_ms: None,
+                server_vad_eos_ms: None,
                 end_of_speech_ms: None,
                 eos_drag_ms: None,
                 tool_call_ms: None,
@@ -461,17 +464,25 @@ impl ActiveTurnTimer {
 
     pub fn mark_local_vad_eos_ms(&mut self, local_eos_ms: u64) {
         self.trace.local_vad_eos_ms = Some(local_eos_ms);
-        if let Some(eos) = self.trace.end_of_speech_ms {
-            self.trace.eos_drag_ms = Some(eos.saturating_sub(local_eos_ms));
-        }
+        self.refresh_eos_drag();
+    }
+
+    pub fn mark_server_vad_eos(&mut self) {
+        let eos = self.elapsed_ms();
+        self.trace.server_vad_eos_ms.get_or_insert(eos);
+        self.refresh_eos_drag();
     }
 
     pub fn mark_end_of_speech(&mut self) {
-        let eos = self.elapsed_ms();
-        self.trace.end_of_speech_ms = Some(eos);
-        if let Some(local) = self.trace.local_vad_eos_ms {
-            self.trace.eos_drag_ms = Some(eos.saturating_sub(local));
-        }
+        self.trace.end_of_speech_ms = Some(self.elapsed_ms());
+        self.refresh_eos_drag();
+    }
+
+    fn refresh_eos_drag(&mut self) {
+        let endpoint = self.trace.server_vad_eos_ms.or(self.trace.end_of_speech_ms);
+        self.trace.eos_drag_ms = endpoint
+            .zip(self.trace.local_vad_eos_ms)
+            .map(|(server, local)| server.saturating_sub(local));
     }
 
     pub fn mark_tool_call(&mut self) {
@@ -1818,7 +1829,12 @@ mod tests {
         timer.mark_local_vad_eos_ms(1_200);
         assert_eq!(timer.trace.eos_drag_ms, Some(750));
 
-        // Saturation when local_vad_eos_ms > end_of_speech_ms never underflows.
+        // Prefer the wire endpoint even when a later response also marks EOS.
+        timer.trace.server_vad_eos_ms = Some(1_400);
+        timer.mark_local_vad_eos_ms(1_200);
+        assert_eq!(timer.trace.eos_drag_ms, Some(200));
+
+        // Saturation when the local marker is later than the endpoint never underflows.
         timer.mark_local_vad_eos_ms(2_100);
         assert_eq!(timer.trace.eos_drag_ms, Some(0));
 
@@ -1826,10 +1842,13 @@ mod tests {
         let mut val = serde_json::to_value(&trace).unwrap();
         assert_eq!(val["local_vad_eos_ms"], 2_100);
         assert_eq!(val["eos_drag_ms"], 0);
+        assert_eq!(val["server_vad_eos_ms"], 1_400);
+        val.as_object_mut().unwrap().remove("server_vad_eos_ms");
         val.as_object_mut().unwrap().remove("local_vad_eos_ms");
         val.as_object_mut().unwrap().remove("eos_drag_ms");
         let legacy: TurnTrace = serde_json::from_value(val).unwrap();
         assert_eq!(legacy.local_vad_eos_ms, None);
+        assert_eq!(legacy.server_vad_eos_ms, None);
         assert_eq!(legacy.eos_drag_ms, None);
 
         // WakeTelemetryEvent eval_total_cpu_pct round-trips and remains optional for legacy logs.

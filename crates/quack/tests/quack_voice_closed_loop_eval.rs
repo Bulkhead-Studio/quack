@@ -1131,6 +1131,7 @@ impl ReplyProgress {
 
 #[derive(Debug, Default)]
 struct ServerSpeechEndpoint {
+    activity_ended_at: Option<Instant>,
     input_finished_at: Option<Instant>,
     first_response_at: Option<Instant>,
     after_interrupt: bool,
@@ -1236,7 +1237,8 @@ impl SessionMonitor {
             return None;
         }
         endpoint
-            .input_finished_at
+            .activity_ended_at
+            .or(endpoint.input_finished_at)
             .or(endpoint.first_response_at)
             .map(|at| at.saturating_duration_since(speech_end_at).as_millis() as u64)
     }
@@ -1290,6 +1292,12 @@ impl SessionMonitor {
                     .input_finished_at
                     .get_or_insert_with(Instant::now);
                 self.note_input_eos();
+            }
+            VoiceEvent::InputSpeechEnded => {
+                // A disfluent fixture may have more than one provider endpoint. The final
+                // speech segment is the one aligned with its reference end time.
+                self.server_endpoint.lock().unwrap().activity_ended_at = Some(Instant::now());
+                self.record_timeline("provider_voice_end", json!({}));
             }
             VoiceEvent::OutputTranscript(delta) => {
                 self.note_server_response(Instant::now());
@@ -1632,7 +1640,9 @@ impl VoiceSession for ObservingLiveVoice {
     }
 
     async fn commit_audio(&self) -> Result<(), String> {
-        self.inner.commit_audio().await
+        self.inner.commit_audio().await?;
+        self.monitor.record_timeline("input_stream_end", json!({}));
+        Ok(())
     }
 
     async fn send_text(&self, text: &str) -> Result<(), String> {
@@ -8374,6 +8384,25 @@ fn compute_v2_summary(
     }
 }
 
+fn fixture_speech_end_chunk(samples: &[i16]) -> Option<usize> {
+    samples
+        .chunks(FRAME_SAMPLES)
+        .enumerate()
+        .rev()
+        .find(|(_, chunk)| rms_dbfs_i16(chunk) > -42.0)
+        .map(|(index, _)| index)
+}
+
+#[test]
+fn v2_endpoint_reference_uses_last_active_frame_before_fixture_padding() {
+    let mut fixture = vec![0; FRAME_SAMPLES];
+    fixture.extend([1_000; FRAME_SAMPLES]);
+    assert_eq!(fixture_speech_end_chunk(&fixture), Some(1));
+    fixture.resize(FRAME_SAMPLES * 30, 0);
+    assert_eq!(fixture_speech_end_chunk(&fixture), Some(1));
+    assert_eq!(fixture_speech_end_chunk(&[0; FRAME_SAMPLES]), None);
+}
+
 #[test]
 fn v2_server_endpoint_ignores_client_markers_and_interrupted_reply() {
     let monitor = SessionMonitor::default();
@@ -8391,6 +8420,13 @@ fn v2_server_endpoint_ignores_client_markers_and_interrupted_reply() {
     monitor.note_server_response(speech_end + Duration::from_millis(100));
     assert_eq!(monitor.server_end_of_speech_ms(speech_end, true), Some(100));
     monitor.note_event(&VoiceEvent::InputTranscriptComplete(None));
+    assert!(monitor.server_end_of_speech_ms(speech_end, true).is_some_and(|ms| ms >= 200));
+
+    // The wire marker wins over both transcript completion and response arrival.
+    monitor.server_endpoint.lock().unwrap().activity_ended_at =
+        Some(speech_end + Duration::from_millis(75));
+    assert_eq!(monitor.server_end_of_speech_ms(speech_end, true), Some(75));
+    monitor.note_event(&VoiceEvent::InputSpeechEnded);
     assert!(monitor.server_end_of_speech_ms(speech_end, true).is_some_and(|ms| ms >= 200));
 
     monitor.reset_turn();
@@ -8602,7 +8638,11 @@ fn connect_live_session_v2_for_appliance(
         tools: voice_tool_definitions(runtime),
         manual_vad: false,
     };
-    let opts = VoiceConnectOptions::default().with_resume_handle(resume_handle);
+    let opts = VoiceConnectOptions::default()
+        .with_resume_handle(resume_handle)
+        .with_vad(Some(VoiceVadConfig::for_spoken_languages(
+            &runtime.ctx.locale().spoken_languages,
+        )));
     let connected: ConnectedVoiceSession = app
         .controller
         .block_on(connect_voice_session(api_key, cfg, opts))
@@ -9096,8 +9136,12 @@ fn run_v2_session_job(
         let mut barge_tracker =
             BargeInWindowTracker::new(prior_turn_id, app.snap()["state"] == "speaking");
 
+        // Score from the clean fixture's last speech frame, before trailing padding or the
+        // synthetic room noise we mix into the DUT input.
+        let last_speech_chunk = fixture_speech_end_chunk(&input_16k);
+        let mut fixture_speech_end_at = None;
         monitor.set_user_speaking(true);
-        for chunk in input_16k.chunks(FRAME_SAMPLES) {
+        for (index, chunk) in input_16k.chunks(FRAME_SAMPLES).enumerate() {
             if turn.expect_barge_in && barge_tracker.onset_at.is_none() && rms_dbfs_i16(chunk) > -42.0 {
                 let traces_at_onset = recent_turn_traces(&app);
                 let snap = app.snap();
@@ -9110,6 +9154,9 @@ fn run_v2_session_job(
                 );
             }
             tick_20ms_realtime(&mut app, chunk, Some(&monitor), None, noise.as_mut());
+            if last_speech_chunk == Some(index) {
+                fixture_speech_end_at = Some(Instant::now());
+            }
             app.core.tick_timers();
             if turn.expect_barge_in {
                 let snap = app.snap();
@@ -9260,7 +9307,8 @@ fn run_v2_session_job(
         let end_of_speech_ms = if is_non_speech {
             None
         } else {
-            monitor.server_end_of_speech_ms(speech_end_at, turn.expect_barge_in)
+            fixture_speech_end_at
+                .and_then(|at| monitor.server_end_of_speech_ms(at, turn.expect_barge_in))
         };
         let eos_ref = monitor
             .input_eos_at

@@ -1190,10 +1190,15 @@ impl LocalVadEosFallback {
     }
 }
 
+enum VoiceUplink {
+    Pcm(Vec<u8>),
+    EndOfSpeech(u64),
+}
+
 /// Active live direct-voice turn handle held by `Core` for streaming 16 kHz mic PCM16
 /// and instant (<1 ms) local Stop / barge-in cancellation.
 pub struct LiveVoiceTurnHandle {
-    pub(super) pcm_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    pcm_tx: tokio::sync::mpsc::Sender<VoiceUplink>,
     memory_capture: Arc<Mutex<VoiceCapture>>,
     memory_input_blocked: Arc<AtomicBool>,
     dialogue_tx: std::sync::mpsc::Sender<UiCommand>,
@@ -1341,6 +1346,22 @@ impl LiveVoiceTurnHandle {
             .store(ms.saturating_add(1), Ordering::Release);
     }
 
+    pub fn clear_local_vad_eos(&self) {
+        self.local_vad_eos_ms_since_session.store(0, Ordering::Release);
+    }
+
+    /// Enqueue the fallback behind the PCM it ends. A full queue leaves automatic VAD in charge.
+    pub fn queue_input_end(&self) {
+        let marker = self.local_vad_eos_ms_since_session.load(Ordering::Acquire);
+        let _capture = self.memory_capture.lock().unwrap();
+        if marker != 0
+            && !self.cancel.load(Ordering::Acquire)
+            && !self.memory_input_blocked.load(Ordering::Acquire)
+        {
+            let _ = self.pcm_tx.try_send(VoiceUplink::EndOfSpeech(marker));
+        }
+    }
+
     /// Bounded, paced replay of buffered capture frames when recovering a wedged resumed session.
     /// Reserves half of [`LIVE_VOICE_PCM_CHANNEL_CAPACITY`] for live capture frames during cold
     /// reconnect so `dropped_pcm_frames` stays strictly `0`.
@@ -1419,7 +1440,7 @@ impl LiveVoiceTurnHandle {
                     if samples.iter().any(|&s| s != 0) {
                         self.user_pcm_admitted.store(true, Ordering::Release);
                     }
-                    admitted.send(bytes);
+                    admitted.send(VoiceUplink::Pcm(bytes));
                 }
             }
             Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
@@ -1681,7 +1702,7 @@ impl QuackApplianceController {
         let device_room = self.device_room.clone();
 
         let (pcm_tx, mut pcm_rx) =
-            tokio::sync::mpsc::channel::<Vec<u8>>(LIVE_VOICE_PCM_CHANNEL_CAPACITY);
+            tokio::sync::mpsc::channel::<VoiceUplink>(LIVE_VOICE_PCM_CHANNEL_CAPACITY);
         let cancel = Arc::new(AtomicBool::new(false));
         let preserve_resume = Arc::new(AtomicBool::new(false));
         let speech_seen_before_idle = Arc::new(AtomicBool::new(false));
@@ -1831,7 +1852,9 @@ impl QuackApplianceController {
                         }
                     }
                 };
+            let server_input_ended = Arc::new(AtomicBool::new(false));
             let reset_local_vad_eos_for_next_turn = || -> u64 {
+                server_input_ended.store(false, Ordering::Release);
                 local_vad_eos_ms_bg.store(0, Ordering::Release);
                 local_vad_eos_explicit_bg.store(false, Ordering::Release);
                 local_vad_eos_fallback_bg.lock().unwrap().reset();
@@ -2061,6 +2084,8 @@ impl QuackApplianceController {
             let uplink_ready_notify = Arc::clone(&setup_ready_notify);
             let uplink_barge_in_pace = Arc::clone(&barge_in_pace_bg);
             let uplink_user_pcm_admitted = Arc::clone(&user_pcm_admitted_bg);
+            let uplink_local_eos = Arc::clone(&local_vad_eos_ms_bg);
+            let uplink_server_ended = Arc::clone(&server_input_ended);
             let (uplink_err_tx, uplink_err_rx) = tokio::sync::oneshot::channel::<String>();
             let mut uplink_err_rx_opt = Some(uplink_err_rx);
             let uplink_task = tokio::spawn(async move {
@@ -2074,41 +2099,74 @@ impl QuackApplianceController {
                         _ = uplink_cancel_wake.notified() => return,
                     }
                 }
-                while let Some(mut chunk) = pcm_rx.recv().await {
-                    if uplink_cancel.load(Ordering::Acquire) {
+                let mut pending = None;
+                loop {
+                    let packet = match pending.take() {
+                        Some(marker) => marker,
+                        None => match pcm_rx.recv().await {
+                            Some(packet) => packet,
+                            None => break,
+                        },
+                    };
+                    if uplink_cancel.load(Ordering::Acquire)
+                        || uplink_memory_blocked.load(Ordering::Acquire)
+                    {
                         break;
                     }
-                    let pace_rem = uplink_barge_in_pace.load(Ordering::Acquire);
-                    let burst_cap = if pace_rem > 0 {
-                        BARGE_IN_PREROLL_BURST_BYTES
-                    } else {
-                        LIVE_VOICE_MAX_BURST_BYTES
-                    };
-                    while chunk.len() < burst_cap {
-                        match pcm_rx.try_recv() {
-                            Ok(next) => chunk.extend_from_slice(&next),
-                            Err(_) => break,
+                    let (result, pace_after) = match packet {
+                        VoiceUplink::EndOfSpeech(marker) => {
+                            if uplink_local_eos.load(Ordering::Acquire) != marker
+                                || uplink_server_ended.load(Ordering::Acquire)
+                            {
+                                continue;
+                            }
+                            let result = uplink_session.commit_audio().await;
+                            if result.is_ok() {
+                                log::info!(
+                                    event = "quack_live_local_eos_fallback";
+                                    "Sent the local voice endpoint after confirmed speech"
+                                );
+                            }
+                            (result, false)
                         }
-                    }
-                    let pace_after = if pace_rem > 0 {
-                        let next_rem = pace_rem.saturating_sub(chunk.len());
-                        let _ = uplink_barge_in_pace.compare_exchange(
-                            pace_rem,
-                            next_rem,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        );
-                        chunk.len() >= BARGE_IN_PREROLL_BURST_BYTES
-                    } else {
-                        false
+                        VoiceUplink::Pcm(mut chunk) => {
+                            let pace_rem = uplink_barge_in_pace.load(Ordering::Acquire);
+                            let burst_cap = if pace_rem > 0 {
+                                BARGE_IN_PREROLL_BURST_BYTES
+                            } else {
+                                LIVE_VOICE_MAX_BURST_BYTES
+                            };
+                            while chunk.len() < burst_cap {
+                                match pcm_rx.try_recv() {
+                                    Ok(VoiceUplink::Pcm(next)) => chunk.extend_from_slice(&next),
+                                    Ok(marker @ VoiceUplink::EndOfSpeech(_)) => {
+                                        pending = Some(marker);
+                                        break;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            if pace_rem > 0 {
+                                let _ = uplink_barge_in_pace.compare_exchange(
+                                    pace_rem,
+                                    pace_rem.saturating_sub(chunk.len()),
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                );
+                            }
+                            if uplink_memory_blocked.load(Ordering::Acquire) {
+                                break;
+                            }
+                            if chunk.chunks_exact(2).any(|b| b != [0, 0]) {
+                                uplink_user_pcm_admitted.store(true, Ordering::Release);
+                            }
+                            (
+                                uplink_session.send_pcm16_16k(&chunk).await,
+                                pace_rem > 0 && chunk.len() >= BARGE_IN_PREROLL_BURST_BYTES,
+                            )
+                        }
                     };
-                    if uplink_memory_blocked.load(Ordering::Acquire) {
-                        break;
-                    }
-                    if chunk.chunks_exact(2).any(|b| b != [0, 0]) {
-                        uplink_user_pcm_admitted.store(true, Ordering::Release);
-                    }
-                    if let Err(err) = uplink_session.send_pcm16_16k(&chunk).await {
+                    if let Err(err) = result {
                         if !uplink_cancel.load(Ordering::Acquire)
                             && let Some(tx) = uplink_err_tx.take()
                         {
@@ -3558,7 +3616,20 @@ impl QuackApplianceController {
                             }
                             dialogue(DialogueUpdate::Heard(safe_heard));
                         }
+                        Ok(Some(VoiceEvent::InputSpeechEnded)) => {
+                            if runtime.ctx.sessions.is_turn_current(turn_id)
+                                && audio_drain_rx.is_none()
+                                && !turn_complete_pending
+                            {
+                                server_input_ended.store(true, Ordering::Release);
+                                stamp_local_vad_eos(&mut timer, turn_origin_ms_since_session);
+                                timer.mark_server_vad_eos();
+                            }
+                        }
                         Ok(Some(VoiceEvent::InputTranscriptComplete(transcript))) => {
+                            if audio_drain_rx.is_none() && !turn_complete_pending {
+                                server_input_ended.store(true, Ordering::Release);
+                            }
                             local_barge_in_suppress_output = false;
                             if memory_socket_used && finalized_input {
                                 abort_playback = true;
@@ -3776,6 +3847,7 @@ impl QuackApplianceController {
                                 timer.mark_end_of_speech();
                             } else if !thinking_notified && !speaking_notified {
                                 thinking_notified = true;
+                                server_input_ended.store(true, Ordering::Release);
                                 stamp_local_vad_eos(&mut timer, turn_origin_ms_since_session);
                                 timer.mark_end_of_speech();
                                 let _ = core_tx.send(CoreEvent::QuackVoiceThinking);
@@ -4263,6 +4335,7 @@ impl QuackApplianceController {
                                 } else if !thinking_notified && !speaking_notified {
                                     sound_job = None;
                                     thinking_notified = true;
+                                    server_input_ended.store(true, Ordering::Release);
                                     stamp_local_vad_eos(&mut timer, turn_origin_ms_since_session);
                                     timer.mark_end_of_speech();
                                     let _ = core_tx.send(CoreEvent::QuackVoiceThinking);
@@ -5439,6 +5512,7 @@ impl QuackApplianceController {
                     VoiceEvent::InputTranscript(s) => {
                         input_transcript.push_str(&s);
                     }
+                    VoiceEvent::InputSpeechEnded => timer.mark_server_vad_eos(),
                     VoiceEvent::InputTranscriptComplete(transcript) => {
                         if let Some(transcript) = transcript {
                             input_transcript = transcript;

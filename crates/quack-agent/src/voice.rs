@@ -273,6 +273,8 @@ pub enum VoiceEvent {
     OutputTranscript(String),
     InputTranscript(String),
     InputTranscriptComplete(Option<String>),
+    /// The provider's VAD marked the end of user speech.
+    InputSpeechEnded,
     ToolCall {
         call_id: String,
         name: String,
@@ -1279,6 +1281,8 @@ impl TungsteniteGeminiLiveSession {
             .get("usageMetadata")
             .or_else(|| v.get("usage_metadata"))
             .and_then(crate::api_usage::TurnTokenUsage::from_gemini_usage_metadata);
+        let speech_ended = v.pointer("/voiceActivity/type").and_then(Value::as_str)
+            == Some("ACTIVITY_END");
         if let Some(sc) = v.get("serverContent") {
             if let Some(parts) = sc
                 .get("modelTurn")
@@ -1333,12 +1337,17 @@ impl TungsteniteGeminiLiveSession {
             if sc.pointer("/inputTranscription/finished").and_then(Value::as_bool) == Some(true) {
                 events.push(VoiceEvent::InputTranscriptComplete(None));
             }
+            if speech_ended {
+                events.push(VoiceEvent::InputSpeechEnded);
+            }
             if !interrupted && sc.get("turnComplete").and_then(Value::as_bool) == Some(true) {
                 if let Some(usage) = usage_metadata.take() {
                     events.push(VoiceEvent::UsageMetadata(usage));
                 }
                 events.push(VoiceEvent::TurnComplete);
             }
+        } else if speech_ended {
+            events.push(VoiceEvent::InputSpeechEnded);
         }
         if let Some(calls) = v
             .get("toolCall")
@@ -2697,6 +2706,28 @@ mod tests {
             go_away_missing.as_slice(),
             [VoiceEvent::GoAway { time_left_ms: None }]
         ));
+    }
+
+    #[test]
+    fn parse_frame_surfaces_the_server_vad_endpoint() {
+        let frames = TungsteniteGeminiLiveSession::parse_frame(
+            r#"{"voiceActivity":{"type":"ACTIVITY_END","audioOffset":"1.6s"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(frames.as_slice(), [VoiceEvent::InputSpeechEnded]));
+        let interrupted = TungsteniteGeminiLiveSession::parse_frame(
+            r#"{"serverContent":{"interrupted":true},"voiceActivity":{"type":"ACTIVITY_END"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            interrupted.as_slice(),
+            [VoiceEvent::Interrupted, VoiceEvent::InputSpeechEnded]
+        ));
+        let start = TungsteniteGeminiLiveSession::parse_frame(
+            r#"{"voiceActivity":{"type":"ACTIVITY_START","audioOffset":"0.3s"}}"#,
+        )
+        .unwrap();
+        assert!(start.is_empty());
     }
 
     #[test]
