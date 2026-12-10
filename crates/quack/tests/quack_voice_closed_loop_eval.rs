@@ -1611,6 +1611,53 @@ impl VoiceSession for ObservingLiveVoice {
         self.inner.send_text(text).await
     }
 
+    async fn send_silent_context(&self, text: &str) -> Result<(), String> {
+        self.inner.send_silent_context(text).await
+    }
+
+    async fn send_silent_context_guarded(
+        &self,
+        text: &str,
+        authorize_and_enqueue: &(dyn for<'a> Fn(
+            &'a mut (dyn FnMut() -> Result<(), String> + 'a),
+        ) -> Result<bool, String>
+              + Send
+              + Sync),
+    ) -> Result<bool, String> {
+        self.inner
+            .send_silent_context_guarded(text, authorize_and_enqueue)
+            .await
+    }
+
+    async fn send_session_context(&self, text: &str) -> Result<(), String> {
+        self.inner.send_session_context(text).await
+    }
+
+    async fn send_non_personal_screen_frame(
+        &self,
+        jpeg_bytes: &[u8],
+        caption: &str,
+    ) -> Result<(), String> {
+        self.inner
+            .send_non_personal_screen_frame(jpeg_bytes, caption)
+            .await
+    }
+
+    async fn send_non_personal_screen_frame_guarded(
+        &self,
+        jpeg_bytes: &[u8],
+        caption: &str,
+        authorize_and_enqueue: &(dyn for<'a> Fn(
+            &'a mut (dyn FnMut() -> Result<(), String> + 'a),
+        ) -> Result<bool, String>
+              + Send
+              + Sync),
+    ) -> Result<bool, String> {
+        self.inner
+            .send_non_personal_screen_frame_guarded(jpeg_bytes, caption, authorize_and_enqueue)
+            .await
+    }
+
     async fn send_tool_response(
         &self,
         call_id: &str,
