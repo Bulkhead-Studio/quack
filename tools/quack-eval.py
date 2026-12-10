@@ -24,7 +24,7 @@ import tempfile
 import time
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -3684,9 +3684,9 @@ def evaluate_soak_health_report(
             _rfc3339_re = re.compile(
                 r"^(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(?:([Zz])|([+-])(\d{2}):(\d{2}))$"
             )
-            _utc_epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+            _utc_epoch_naive = datetime(1970, 1, 1)
 
-            def _parse_rfc3339_ns(raw_ts: str | None) -> int | None:
+            def _parse_rfc3339_instant(raw_ts: str | None) -> tuple[int, str] | None:
                 if not raw_ts:
                     return None
                 m = _rfc3339_re.match(raw_ts)
@@ -3694,29 +3694,33 @@ def evaluate_soak_health_report(
                     return None
                 year, month, day, hour, minute, second = (int(m.group(i)) for i in range(1, 7))
                 frac = m.group(7)
-                z_flag = m.group(8)
-                if z_flag is not None:
-                    tz = timezone.utc
+                if m.group(8) is not None:
+                    offset_secs = 0
                 else:
                     sign = 1 if m.group(9) == "+" else -1
                     off_h, off_m = int(m.group(10)), int(m.group(11))
                     if off_h > 23 or off_m > 59:
                         return None
-                    tz = timezone(timedelta(minutes=sign * (off_h * 60 + off_m)))
+                    offset_secs = sign * (off_h * 60 + off_m) * 60
                 try:
-                    dt_utc = datetime(year, month, day, hour, minute, second, tzinfo=tz).astimezone(timezone.utc)
+                    dt_naive = datetime(year, month, day, hour, minute, second)
                 except ValueError:
                     return None
-                frac_ns = int(frac[:9].ljust(9, "0")) if frac else 0
-                delta = dt_utc - _utc_epoch
-                whole_secs = delta.days * 86400 + delta.seconds
-                return whole_secs * 1_000_000_000 + frac_ns
+                delta = dt_naive - _utc_epoch_naive
+                whole_secs = delta.days * 86400 + delta.seconds - offset_secs
+                return (whole_secs, frac.rstrip("0") if frac else "")
 
-            def _sha_ts_ns(item: dict[str, Any]) -> int | None:
+            def _has_sha_ts_field(item: dict[str, Any]) -> bool:
+                return any(
+                    isinstance(item.get(k), str) and bool(str(item.get(k)).strip())
+                    for k in ("latest_recorded_at", "last_seen_at", "generated_at", "updated_at")
+                )
+
+            def _sha_ts_instant(item: dict[str, Any]) -> tuple[int, str] | None:
                 for k in ("latest_recorded_at", "last_seen_at", "generated_at", "updated_at"):
                     v = item.get(k)
                     if isinstance(v, str) and v.strip():
-                        parsed = _parse_rfc3339_ns(v.strip())
+                        parsed = _parse_rfc3339_instant(v.strip())
                         if parsed is not None:
                             return parsed
                 return None
@@ -3784,16 +3788,17 @@ def evaluate_soak_health_report(
                 return [prev[1], newest[1]]
 
             items = list(raw_map.values())
-            ts_pairs = [(it, _sha_ts_ns(it)) for it in items]
+            ts_pairs = [(it, _sha_ts_instant(it)) for it in items]
+            any_ts_field = any(_has_sha_ts_field(it) for it in items)
             if all(ts is not None for _, ts in ts_pairs):
-                ts_pairs.sort(key=lambda pair: (int(pair[1]), str(pair[0]["git_sha"])))  # type: ignore[arg-type]
-                buckets: list[tuple[int, list[dict[str, Any]]]] = []
+                ts_pairs.sort(key=lambda pair: (pair[1], str(pair[0]["git_sha"])))  # type: ignore[arg-type]
+                buckets: list[tuple[tuple[int, str], list[dict[str, Any]]]] = []
                 for it, ts_val in ts_pairs:
-                    ts_int = int(ts_val)  # type: ignore[arg-type]
-                    if buckets and buckets[-1][0] == ts_int:
+                    assert ts_val is not None
+                    if buckets and buckets[-1][0] == ts_val:
                         buckets[-1][1].append(it)
                     else:
-                        buckets.append((ts_int, [it]))
+                        buckets.append((ts_val, [it]))
                 top_bucket = buckets[-1][1]
                 if len(top_bucket) == 1:
                     prev_bucket = buckets[-2][1]
@@ -3816,7 +3821,7 @@ def evaluate_soak_health_report(
                     else:
                         sha_entries = [pair[0] for pair in ts_pairs]
                         sha_order_resolved = False
-            else:
+            elif not any_ts_field:
                 anc_pair = _resolve_newest_two_by_ancestry(items)
                 if anc_pair is not None:
                     sha_entries = anc_pair
@@ -3824,6 +3829,19 @@ def evaluate_soak_health_report(
                 else:
                     sha_entries = sorted(items, key=lambda it: str(it["git_sha"]))
                     sha_order_resolved = False
+            else:
+                # Partial or malformed timestamps: never discard known timestamps to run git
+                # ancestry (which could invert a recorded rollback and claim order_resolved=True).
+                untimestamped = sorted(
+                    (it for it, ts in ts_pairs if ts is None),
+                    key=lambda it: str(it["git_sha"]),
+                )
+                timestamped = sorted(
+                    ((it, ts) for it, ts in ts_pairs if ts is not None),
+                    key=lambda pair: (pair[1], str(pair[0]["git_sha"])),
+                )
+                sha_entries = untimestamped + [it for it, _ in timestamped]
+                sha_order_resolved = False
     else:
         raw_list = health_data.get("by_sha") or health_data.get("shas") or health_data.get("versions")
         if isinstance(raw_list, list):
@@ -4578,6 +4596,57 @@ def run_verdict_selftest(as_json: bool = False) -> int:
         ):
             print(f"3-SHA ancestry regression was missed: {gs_3r} {hfs_3r} {d_3r}", file=sys.stderr)
             return 1
+
+        # Partial timestamps with recorded rollback: oldest SHA lacks timestamp, while prev_sha_git
+        # has a NEWER timestamp than head_sha. Must NOT discard timestamps or claim order_resolved=True
+        # with an ancestry-inverted head_sha candidate.
+        soak_partial_rb = {
+            **soak_clean,
+            "by_git_sha": {
+                old_sha_git: {
+                    "by_input_language": {"he": {"turns": 5, "end_of_speech_p50_ms": 600, "end_of_speech_p95_ms": 900}},
+                },
+                head_sha: {
+                    "latest_recorded_at": "2026-12-10T11:00:00Z",
+                    "by_input_language": {"he": {"turns": 5, "end_of_speech_p50_ms": 600, "end_of_speech_p95_ms": 800}},
+                },
+                prev_sha_git: {
+                    "latest_recorded_at": "2026-12-10T12:00:00Z",
+                    "by_input_language": {"he": {"turns": 5, "end_of_speech_p50_ms": 650, "end_of_speech_p95_ms": 1000}},
+                },
+            },
+        }
+        gs_prb, hfs_prb, d_prb = evaluate_soak_health_report(
+            soak_partial_rb, baseline=baseline, unit="quack@192.0.2.10", since="24h", repro_cmd="test"
+        )
+        if (
+            d_prb["sha_diff"]["order_resolved"] is not False
+            or d_prb["sha_diff"]["candidate_sha"] != prev_sha_git
+            or d_prb["sha_diff"]["previous_sha"] != head_sha
+        ):
+            print(f"partial-timestamp rollback was misordered by ancestry: {gs_prb} {hfs_prb} {d_prb}", file=sys.stderr)
+            return 1
+
+    # Boundary RFC 3339 timezone offsets (0001-01-01+00:01 and 9999-12-31-00:01) must never raise OverflowError.
+    soak_extreme_tz = {
+        **soak_clean,
+        "by_git_sha": {
+            "aaaa111": {
+                "latest_recorded_at": "0001-01-01T00:00:00+00:01",
+                "by_input_language": {"he": {"turns": 5, "end_of_speech_p50_ms": 600, "end_of_speech_p95_ms": 800}},
+            },
+            "bbbb222": {
+                "latest_recorded_at": "9999-12-31T23:59:59-00:01",
+                "by_input_language": {"he": {"turns": 5, "end_of_speech_p50_ms": 650, "end_of_speech_p95_ms": 1000}},
+            },
+        },
+    }
+    gs_etz, hfs_etz, d_etz = evaluate_soak_health_report(
+        soak_extreme_tz, baseline=baseline, unit="quack@192.0.2.10", since="24h", repro_cmd="test"
+    )
+    if gs_etz.status != "fail" or not hfs_etz or d_etz["sha_diff"]["candidate_sha"] != "bbbb222":
+        print(f"extreme RFC 3339 offsets failed to evaluate cleanly: {gs_etz} {hfs_etz} {d_etz}", file=sys.stderr)
+        return 1
 
     for bad_soak in (
         {"self_echo_count": 1},

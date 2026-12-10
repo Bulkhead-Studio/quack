@@ -785,6 +785,11 @@ impl ListeningAudioGate {
         !matches!(self, Self::PreSpeechBuffering { .. })
     }
 
+    #[cfg(test)]
+    fn is_post_speech_gated(&self) -> bool {
+        matches!(self, Self::PostSpeechGated { .. })
+    }
+
     fn trailing_nonspeech_after_speech(&self) -> Option<usize> {
         match self {
             Self::SpeechConfirmed { trailing_nonspeech } => Some(*trailing_nonspeech),
