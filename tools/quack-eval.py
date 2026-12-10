@@ -3682,12 +3682,13 @@ def evaluate_soak_health_report(
             sha_order_resolved = True
         elif len(raw_map) >= 2:
             _rfc3339_re = re.compile(
-                r"^(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(?:([Zz])|([+-])(\d{2}):(\d{2}))$"
+                r"\A([0-9]{4})-([0-9]{2})-([0-9]{2})[Tt ]([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]+))?(?:([Zz])|([+-])([0-9]{2}):([0-9]{2}))\Z",
+                re.ASCII,
             )
             _utc_epoch_naive = datetime(1970, 1, 1)
 
             def _parse_rfc3339_instant(raw_ts: str | None) -> tuple[int, str] | None:
-                if not raw_ts:
+                if not isinstance(raw_ts, str) or not raw_ts:
                     return None
                 m = _rfc3339_re.match(raw_ts)
                 if not m:
@@ -3712,17 +3713,15 @@ def evaluate_soak_health_report(
 
             def _has_sha_ts_field(item: dict[str, Any]) -> bool:
                 return any(
-                    isinstance(item.get(k), str) and bool(str(item.get(k)).strip())
+                    item.get(k) is not None
                     for k in ("latest_recorded_at", "last_seen_at", "generated_at", "updated_at")
                 )
 
             def _sha_ts_instant(item: dict[str, Any]) -> tuple[int, str] | None:
                 for k in ("latest_recorded_at", "last_seen_at", "generated_at", "updated_at"):
                     v = item.get(k)
-                    if isinstance(v, str) and v.strip():
-                        parsed = _parse_rfc3339_instant(v.strip())
-                        if parsed is not None:
-                            return parsed
+                    if v is not None:
+                        return _parse_rfc3339_instant(v) if isinstance(v, str) else None
                 return None
 
             def _resolve_git_commits(pool: list[dict[str, Any]]) -> list[tuple[str, dict[str, Any]]] | None:
@@ -4646,6 +4645,43 @@ def run_verdict_selftest(as_json: bool = False) -> int:
     )
     if gs_etz.status != "fail" or not hfs_etz or d_etz["sha_diff"]["candidate_sha"] != "bbbb222":
         print(f"extreme RFC 3339 offsets failed to evaluate cleanly: {gs_etz} {hfs_etz} {d_etz}", file=sys.stderr)
+        return 1
+
+    # Blank timestamp strings ("", "   ") must NOT trigger git ancestry fallback, and non-ASCII
+    # fractional digits (e.g. Arabic-Indic U+0661) must be rejected as malformed (order_resolved=False).
+    if len(chain_shas) == 3 and len(set(chain_shas)) == 3:
+        for blank_ts in ("", "   "):
+            soak_blank_ts = {
+                **soak_clean,
+                "by_git_sha": {
+                    prev_sha_git: {"wake_total_cpu_p95_pct": 10.0},
+                    head_sha: {"latest_recorded_at": blank_ts, "wake_total_cpu_p95_pct": 15.0},
+                },
+            }
+            gs_blk, hfs_blk, d_blk = evaluate_soak_health_report(
+                soak_blank_ts, baseline=baseline, unit="quack@192.0.2.10", since="24h", repro_cmd="test"
+            )
+            if gs_blk.status != "pass" or hfs_blk or d_blk["sha_diff"]["order_resolved"] is not False:
+                print(f"blank timestamp {blank_ts!r} triggered ancestry fallback: {gs_blk} {hfs_blk} {d_blk}", file=sys.stderr)
+                return 1
+    soak_nonascii_frac = {
+        **soak_clean,
+        "by_git_sha": {
+            "aaaa111": {
+                "latest_recorded_at": "2026-12-10T11:00:00.9Z",
+                "by_input_language": {"he": {"turns": 5, "end_of_speech_p50_ms": 600, "end_of_speech_p95_ms": 800}},
+            },
+            "bbbb222": {
+                "latest_recorded_at": "2026-12-10T11:00:00.\u0661Z",
+                "by_input_language": {"he": {"turns": 5, "end_of_speech_p50_ms": 650, "end_of_speech_p95_ms": 1000}},
+            },
+        },
+    }
+    gs_na, hfs_na, d_na = evaluate_soak_health_report(
+        soak_nonascii_frac, baseline=baseline, unit="quack@192.0.2.10", since="24h", repro_cmd="test"
+    )
+    if gs_na.status != "pass" or hfs_na or d_na["sha_diff"]["order_resolved"] is not False:
+        print(f"non-ASCII fractional digit was accepted as valid RFC 3339: {gs_na} {hfs_na} {d_na}", file=sys.stderr)
         return 1
 
     for bad_soak in (
