@@ -1623,34 +1623,34 @@ mod contained_fs {
     const O_DIRECTORY: c_int = 0o40000;
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     const O_DIRECTORY: c_int = 0o200000;
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     const O_DIRECTORY: c_int = 0x100000;
 
     #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
     const O_NOFOLLOW: c_int = 0o100000;
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     const O_NOFOLLOW: c_int = 0o400000;
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     const O_NOFOLLOW: c_int = 0x0100;
 
     #[cfg(target_os = "linux")]
     const O_CLOEXEC: c_int = 0o2000000;
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     const O_CLOEXEC: c_int = 0x1000000;
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     const O_RDONLY: c_int = 0;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     const O_WRONLY: c_int = 1;
 
     #[cfg(target_os = "linux")]
     const O_CREAT: c_int = 0o100;
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     const O_CREAT: c_int = 0x0200;
 
     #[cfg(target_os = "linux")]
     const O_EXCL: c_int = 0o200;
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     const O_EXCL: c_int = 0x0800;
 
     static TMP_SEQ: AtomicU64 = AtomicU64::new(1);

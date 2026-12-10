@@ -1170,7 +1170,7 @@ pub fn lock_ha_auth_file(auth_path: &std::path::Path) -> std::io::Result<HaAuthF
         const O_NOFOLLOW: c_int = 0o100000;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         const O_NOFOLLOW: c_int = 0o400000;
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         const O_NOFOLLOW: c_int = 0x0100;
 
         unsafe extern "C" {

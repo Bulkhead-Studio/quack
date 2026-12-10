@@ -2203,6 +2203,14 @@ impl Core {
         }
         let in_conv_or_ring = p.in_conversation() || p == Phase::Ringing;
         self.quack.set_voice_in_conversation(in_conv_or_ring);
+        let arb_phase = match p {
+            Phase::Listening => quack_agent::WakePhaseSnapshot::Listening,
+            Phase::Thinking => quack_agent::WakePhaseSnapshot::Thinking,
+            Phase::Speaking => quack_agent::WakePhaseSnapshot::Speaking,
+            _ if self.duplex.is_media_playing() => quack_agent::WakePhaseSnapshot::MediaPlaying,
+            _ => quack_agent::WakePhaseSnapshot::Idle,
+        };
+        self.quack.runtime().ctx.wake_arbitration.set_phase(arb_phase);
         let duck_media = in_conv_or_ring || self.quack.is_voice_speaking();
         self.d.player.set_voice_media_duck_gain(if duck_media {
             VOICE_MEDIA_DUCK_GAIN
@@ -3126,6 +3134,15 @@ impl Core {
             ev.adapt_fp = Some(snap.adapt_fp);
             ev.adapt_max_neg_margin = snap.adapt_max_neg_margin;
             self.quack.runtime().ctx.wake_telemetry.push(ev);
+            let wake_unix_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|dur| dur.as_millis() as u64)
+                .unwrap_or(0);
+            self.quack
+                .runtime()
+                .ctx
+                .wake_arbitration
+                .record_wake(wake_unix_ms, None);
         }
         match self.phase {
             Phase::Home | Phase::Offline | Phase::Error => {

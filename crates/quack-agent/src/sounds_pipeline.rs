@@ -3353,17 +3353,17 @@ fn publish_archive(staged: &Path, destination: &Path) -> std::io::Result<()> {
         // AT_FDCWD and RENAME_EXCHANGE. Both C strings remain live across the syscall.
         unsafe { renameat2(-100, src.as_ptr(), -100, dst.as_ptr(), 2) }
     };
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     let rc = {
         unsafe extern "C" {
             fn renamex_np(old: *const c_char, new: *const c_char, flags: u32) -> c_int;
         }
-        // RENAME_SWAP is Darwin's atomic directory exchange.
+        // RENAME_SWAP is Darwin's atomic directory exchange (macOS + iOS).
         unsafe { renamex_np(src.as_ptr(), dst.as_ptr(), 2) }
     };
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
     return Err(std::io::ErrorKind::Unsupported.into());
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
 

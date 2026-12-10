@@ -1986,6 +1986,8 @@ async fn dispatch_request(
     // 4. Authenticated API routes
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/state") => handle_get_state(state, &device).await,
+        ("POST", "/api/wake/arbitrate") => handle_wake_arbitrate(state, req),
+        ("GET", "/api/mobile/sync-bundle") => handle_mobile_sync_bundle(state),
         ("POST", "/api/tool") => handle_post_tool(state, req, &device).await,
         ("GET", "/api/family/events") => handle_family_events_list(state),
         ("POST", "/api/family/events") => handle_family_events_add(state, req),
@@ -2569,6 +2571,98 @@ async fn handle_pair_status(
             resp
         }
     }
+}
+
+fn handle_wake_arbitrate(state: &Arc<CompanionState>, req: &HttpRequest) -> HttpResponse {
+    let claim: crate::mobile_priority::WakeClaimRequest = match serde_json::from_slice(&req.body) {
+        Ok(c) => c,
+        Err(e) => {
+            return HttpResponse::json(
+                "400 Bad Request",
+                json!({ "error": format!("invalid wake claim: {e}") }),
+            );
+        }
+    };
+    state
+        .runtime
+        .ctx
+        .wake_arbitration
+        .update_identity(state.runtime.ctx.family_link.unit_id(), &state.config.friendly_name);
+    let now_unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let reply = state
+        .runtime
+        .ctx
+        .wake_arbitration
+        .evaluate_peer_claim(&claim, now_unix_ms);
+    HttpResponse::json("200 OK", serde_json::to_value(reply).unwrap_or_default())
+}
+
+fn handle_mobile_sync_bundle(state: &Arc<CompanionState>) -> HttpResponse {
+    let ctx = &state.runtime.ctx;
+    ctx.wake_arbitration
+        .update_identity(ctx.family_link.unit_id(), &state.config.friendly_name);
+    let locale = ctx.locale();
+    let voice_name = crate::voice::DEFAULT_GEMINI_LIVE_VOICE.to_string();
+    let home_entities = ctx
+        .voice_visible_home_entities(ctx.cached_home_entities())
+        .into_iter()
+        .take(crate::tools::MAX_PROMPT_HOME_ENTITIES)
+        .map(|e| crate::mobile_priority::SyncedHomeEntity {
+            area_name: e
+                .attributes
+                .get("area_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            entity_id: e.entity_id,
+            friendly_name: e.friendly_name,
+            state: e.state,
+        })
+        .collect();
+    let household_memory_facts = ctx
+        .memory
+        .top_facts(32)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|f| f.text)
+        .collect();
+    let active_timers = ctx
+        .timers
+        .list()
+        .into_iter()
+        .map(|t| crate::mobile_priority::SyncedTimerSummary {
+            paused: t.paused_remaining_secs.is_some(),
+            remaining_secs: t.remaining_secs(),
+            id: t.id,
+            label: t.label,
+        })
+        .collect();
+    let (_, _, _, _, wake_phase, _) = ctx.wake_arbitration.snapshot();
+    let synced_at_unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+
+    let bundle = crate::mobile_priority::MobileSyncBundle {
+        schema_version: 1,
+        unit_id: ctx.family_link.unit_id().to_string(),
+        friendly_name: state.config.friendly_name.clone(),
+        room: ctx.room.clone(),
+        ui_language: locale.ui_language,
+        spoken_languages: locale.spoken_languages,
+        voice_name,
+        home_assistant_connected: ctx.has_home_adapter(),
+        home_entities,
+        household_memory_facts,
+        active_timers,
+        wake_phase,
+        synced_at_unix_ms,
+    };
+    HttpResponse::json("200 OK", serde_json::to_value(bundle).unwrap_or_default())
 }
 
 async fn handle_get_state(

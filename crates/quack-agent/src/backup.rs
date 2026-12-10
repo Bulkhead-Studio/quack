@@ -423,9 +423,15 @@ pub(crate) fn read_private_regular_file(path: &Path, max_bytes: usize) -> io::Re
         const O_NOFOLLOW: i32 = 0o400000;
         opts.custom_flags(O_NOFOLLOW);
     }
+    #[cfg(target_vendor = "apple")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOFOLLOW: i32 = 0x0100;
+        opts.custom_flags(O_NOFOLLOW);
+    }
 
     let file = opts.open(path).map_err(|err| {
-        if err.raw_os_error() == Some(40) {
+        if matches!(err.raw_os_error(), Some(40 | 62)) {
             io::Error::new(io::ErrorKind::PermissionDenied, "refusing to follow symlink")
         } else {
             err

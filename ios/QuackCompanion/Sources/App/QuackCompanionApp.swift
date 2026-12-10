@@ -43,7 +43,10 @@ struct QuackCompanionApp: App {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var coordinator: FlockCoordinator
+    @State private var voiceController: QuackVoiceController
     @State private var workspaceTabOverride: DisplayWorkspaceTab?
+    @State private var showVoiceSheet = false
+    @State private var showLicensesSheet = false
     private let demoConfig: DemoLaunchConfig
 
     init() {
@@ -55,8 +58,12 @@ struct QuackCompanionApp: App {
                 demo.unitStore.activeUnitId = DemoFlockData.kitchenUnitId
             }
             _coordinator = State(initialValue: demo)
+            _voiceController = State(initialValue: QuackVoiceController(isDemoMode: true))
+            _showVoiceSheet = State(initialValue: config.screen == "voice")
+            _showLicensesSheet = State(initialValue: config.screen == "licenses")
         } else {
             _coordinator = State(initialValue: FlockCoordinator())
+            _voiceController = State(initialValue: QuackVoiceController(isDemoMode: false))
         }
     }
 
@@ -64,8 +71,11 @@ struct QuackCompanionApp: App {
         WindowGroup {
             RootAppView(
                 coordinator: coordinator,
+                voiceController: voiceController,
                 demoConfig: demoConfig,
                 workspaceTabOverride: workspaceTabOverride,
+                onOpenVoice: { showVoiceSheet = true },
+                onOpenLicenses: { showLicensesSheet = true },
                 onToggleDemoMode: toggleDemoMode
             )
             .environment(\.quackPalette, activePalette)
@@ -74,6 +84,40 @@ struct QuackCompanionApp: App {
             .tint(activePalette.id.isLight ? activePalette.panelAccent.color : activePalette.butter.color)
             .onOpenURL { url in
                 handleIncomingURL(url)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: QuackVoiceLaunchBridge.launchNotification)) { note in
+                let trigger = (note.userInfo?[QuackVoiceLaunchBridge.triggerUserInfoKey] as? String) ?? "action_button"
+                let prompt = note.userInfo?[QuackVoiceLaunchBridge.promptUserInfoKey] as? String
+                voiceController.updateFlockContext(from: coordinator)
+                showVoiceSheet = true
+                Task { await voiceController.startTurn(trigger: trigger, initialText: prompt) }
+            }
+            .sheet(isPresented: $showVoiceSheet) {
+                QuackVoiceView(
+                    voice: voiceController,
+                    onSyncHome: {
+                        voiceController.updateFlockContext(from: coordinator)
+                        Task { await voiceController.syncFromHomeIfPaired() }
+                    },
+                    onOpenLicenses: {
+                        showVoiceSheet = false
+                        showLicensesSheet = true
+                    }
+                )
+                .environment(\.quackPalette, activePalette)
+                .environment(\.quackStill, activePalette.id == .night || reduceMotion)
+                .task {
+                    voiceController.updateFlockContext(from: coordinator)
+                    await voiceController.syncFromHomeIfPaired()
+                    if demoConfig.enabled && demoConfig.screen == "voice" && voiceController.phase == .idle {
+                        await voiceController.startTurn(trigger: "tap")
+                    }
+                }
+            }
+            .sheet(isPresented: $showLicensesSheet) {
+                OpenSourceLicensesView()
+                    .environment(\.quackPalette, activePalette)
+                    .environment(\.quackStill, activePalette.id == .night || reduceMotion)
             }
         }
         .onChange(of: scenePhase) { _, newPhase in
@@ -87,8 +131,13 @@ struct QuackCompanionApp: App {
                     }
                 }
                 coordinator.startConnectivity()
-                Task { await coordinator.refreshFlock() }
+                Task {
+                    await coordinator.refreshFlock()
+                    voiceController.updateFlockContext(from: coordinator)
+                    await voiceController.syncFromHomeIfPaired()
+                }
             case .background:
+                voiceController.stop()
                 coordinator.stopConnectivity()
                 if coordinator.unitStore.savedUnits.contains(where: { !$0.linkedAlbums.isEmpty }) {
                     PhotoKitSyncBridge.scheduleBackgroundSync()
@@ -111,21 +160,33 @@ struct QuackCompanionApp: App {
     }
 
     private func toggleDemoMode(_ enable: Bool) {
+        voiceController.stop()
         if enable {
             coordinator.stopConnectivity()
             workspaceTabOverride = nil
             coordinator = FlockCoordinator.makeDemo()
+            voiceController = QuackVoiceController(isDemoMode: true)
         } else {
             workspaceTabOverride = nil
             let live = FlockCoordinator()
             live.startConnectivity()
             coordinator = live
+            voiceController = QuackVoiceController(isDemoMode: false)
         }
     }
 
     private func handleIncomingURL(_ url: URL) {
         guard url.scheme?.lowercased() == "quack" else { return }
         switch url.host?.lowercased() {
+        case "voice":
+            let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            let trigger = comps?.queryItems?.first(where: { $0.name == "trigger" })?.value ?? "deeplink"
+            let prompt = comps?.queryItems?.first(where: { $0.name == "q" || $0.name == "prompt" })?.value
+            voiceController.updateFlockContext(from: coordinator)
+            showVoiceSheet = true
+            Task { await voiceController.startTurn(trigger: trigger, initialText: prompt) }
+        case "licenses":
+            showLicensesSheet = true
         case "switch-unit":
             coordinator.unitStore.clearActiveUnit()
         case "pair":
@@ -137,7 +198,16 @@ struct QuackCompanionApp: App {
             let palette = paletteParam.flatMap(QuackPaletteID.init(rawValue:))
             coordinator.stopConnectivity()
             let demo = FlockCoordinator.makeDemo(palette: palette)
+            voiceController = QuackVoiceController(isDemoMode: true)
             switch screen {
+            case "voice":
+                demo.unitStore.activeUnitId = nil
+                workspaceTabOverride = nil
+                showVoiceSheet = true
+            case "licenses":
+                demo.unitStore.activeUnitId = nil
+                workspaceTabOverride = nil
+                showLicensesSheet = true
             case "display":
                 demo.unitStore.activeUnitId = DemoFlockData.kitchenUnitId
                 workspaceTabOverride = .display
@@ -165,8 +235,11 @@ struct QuackCompanionApp: App {
 
 private struct RootAppView: View {
     @Bindable var coordinator: FlockCoordinator
+    @Bindable var voiceController: QuackVoiceController
     let demoConfig: DemoLaunchConfig
     let workspaceTabOverride: DisplayWorkspaceTab?
+    let onOpenVoice: () -> Void
+    let onOpenLicenses: () -> Void
     let onToggleDemoMode: (Bool) -> Void
 
     var body: some View {
@@ -181,7 +254,10 @@ private struct RootAppView: View {
             } else {
                 FlockHomeView(
                     coordinator: coordinator,
+                    voiceController: voiceController,
                     autoPresentDemoPairing: demoConfig.enabled && demoConfig.screen == "pairing",
+                    onOpenVoice: onOpenVoice,
+                    onOpenLicenses: onOpenLicenses,
                     onToggleDemoMode: onToggleDemoMode
                 )
             }

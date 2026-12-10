@@ -21,6 +21,13 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 IOS_DIR="$ROOT_DIR/ios/QuackCompanion"
 PROJECT_FILE="$IOS_DIR/QuackCompanion.xcodeproj"
 LOCAL_SIGNING="$IOS_DIR/Config/LocalSigning.xcconfig"
+if [[ ! -f "$LOCAL_SIGNING" ]]; then
+    COMMON_GIT_DIR="$(git -C "$ROOT_DIR" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
+    if [[ -n "$COMMON_GIT_DIR" && -f "$COMMON_GIT_DIR/../ios/QuackCompanion/Config/LocalSigning.xcconfig" ]]; then
+        LOCAL_SIGNING="$COMMON_GIT_DIR/../ios/QuackCompanion/Config/LocalSigning.xcconfig"
+    fi
+fi
+FFI_XCFRAMEWORK="$IOS_DIR/Frameworks/QuackAgentFFI.xcframework"
 SCHEME="QuackCompanion"
 SIM_NAME="${QUACK_IOS_SIMULATOR:-iPhone 17 Pro}"
 BUILD_DIR="$IOS_DIR/build"
@@ -268,8 +275,22 @@ EOF
     echo "      ./tools/ios-companion.sh testflight  # build & upload to TestFlight"
 }
 
+ensure_rust_ffi() {
+    local mode="${1:-sim}"
+    if [[ "$mode" == "full" ]]; then
+        if [[ ! -d "$FFI_XCFRAMEWORK/ios-arm64" || ! -d "$FFI_XCFRAMEWORK/ios-arm64-simulator" ]]; then
+            "$ROOT_DIR/tools/build-ios-ffi.sh"
+        fi
+    else
+        if [[ ! -d "$FFI_XCFRAMEWORK" ]]; then
+            "$ROOT_DIR/tools/build-ios-ffi.sh" --debug --sim-only
+        fi
+    fi
+}
+
 cmd_gen() {
     require_cmd xcodegen
+    ensure_rust_ffi "${1:-sim}"
     (cd "$IOS_DIR" && xcodegen generate)
 }
 
@@ -388,7 +409,7 @@ cmd_device() {
         exit 1
     fi
 
-    cmd_gen
+    cmd_gen full
     mkdir -p "$BUILD_DIR"
     local log_file="$BUILD_DIR/xcodebuild-device.log"
     echo "==> Building $SCHEME for $dev_name"
@@ -399,6 +420,7 @@ cmd_device() {
         -configuration Debug \
         -destination "platform=iOS,id=$udid" \
         -derivedDataPath "$BUILD_DIR/DerivedData-Device" \
+        -xcconfig "$LOCAL_SIGNING" \
         -allowProvisioningUpdates \
         -allowProvisioningDeviceRegistration \
         >"$log_file" 2>&1 || status=$?
@@ -487,7 +509,7 @@ cmd_archive() {
         echo "run: ./tools/ios-companion.sh setup-signing" >&2
         exit 1
     fi
-    cmd_gen
+    cmd_gen full
     mkdir -p "$BUILD_DIR"
     local archive_args=("$@")
     xcodebuild archive \
@@ -496,6 +518,7 @@ cmd_archive() {
         -configuration Release \
         -destination "generic/platform=iOS" \
         -archivePath "$BUILD_DIR/QuackCompanion.xcarchive" \
+        -xcconfig "$LOCAL_SIGNING" \
         -allowProvisioningUpdates \
         "${archive_args[@]}"
 }

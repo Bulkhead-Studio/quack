@@ -1,39 +1,25 @@
 <!-- SPDX-License-Identifier: MIT -->
 <!-- SPDX-FileCopyrightText: 2026 Guy Dahan -->
 
-# Quack Companion (Native iOS)
+# Quack iOS (Native SwiftUI + Local Rust Harness · MIT)
 
-Pure Swift 6 / SwiftUI native iOS companion for Project Quack displays—auto-detecting your Wi-Fi flock via Bonjour (`_quack._tcp`), auto-learning and racing LAN + Tailscale HTTPS routes seamlessly per display, pairing in one tap with a 6-digit split-flap code (no QR glare, no `WKWebView`, zero cloud), and styled verbatim from [`brand/tokens.json`](../../brand/tokens.json) v2 (**Citrus**, **Alabaster**, **Lagoon**, **Night**).
+MIT-licensed native Swift 6 / SwiftUI iOS app for Project Quack: runs the **same pure-Rust `quack-agent` voice harness** locally on iPhone (direct to Google Gemini Live via `QuackAgentFFI.xcframework` + `AVAudioEngine` `.voiceChat` hardware AEC + `AppIntents` for Action Button / Siri), syncs `HouseholdShared` state with home displays via Bonjour (`_quack._tcp`) + Tailscale HTTPS when paired (or works 100% standalone), and yields voice/sound priority to nearby home Quack displays.
 
 ## Structure
 
-- `Packages/QuackKit/` — Portable Swift 6 SPM core (tokens, Pure Monolith Duck mark, REST/tool client, Bonjour discovery, unified LAN + Tailscale route racer + `NWPathMonitor`, stale-while-revalidate disk cache, Keychain cache + `UnitStore`, 6-digit tap-pairing state machine, PhotoKit delta planner, demo fixtures, and Swift Testing suite).
-- `Sources/` — Native iOS SwiftUI app (`FlockHomeView`, `PairingSheetView`, `DisplayWorkspaceView`, `DisplayControlsTab`, `ScreensaverAlbumsTab`, `AccountsSyncTab`, `VersionHistoryTab`) + PhotoKit, EventKit, and `ASWebAuthenticationSession` bridges.
-- `Config/` — `Base.xcconfig`, `LocalSigning.xcconfig.example`, and `ExportOptions-TestFlight.plist` for Apple Developer signing and TestFlight distribution.
+- `Packages/QuackKit/` — Portable Swift 6 SPM core (tokens, Pure Monolith Duck mark, REST/tool client, Bonjour discovery, LAN + Tailscale route racer, Keychain token + Gemini key store, voice priority/sync models, OSS attribution catalog, and Swift Testing suite).
+- `Sources/Voice/` — `RustMobileVoiceBackend` (`QuackAgentFFI`), `AVAudioVoiceIO` (`.voiceChat` AEC), `QuackVoiceController`, and `AppIntents` (`TalkToQuackIntent`, `AskQuackIntent`).
+- `Sources/Views/` — `QuackVoiceView` (iOS 26/27 Liquid Glass), `OpenSourceLicensesView`, `FlockHomeView`, pairing, display controls, photos, accounts, and history.
+- `Config/` — `Base.xcconfig`, `LocalSigning.xcconfig.example`, and `ExportOptions-TestFlight.plist`.
 
 ## Solo-Dev Local Workflow
 
 ```sh
-./tools/ios-companion.sh doctor            # Check Xcode, xcodegen, signing, ASC key, Simulator & paired iPhone
-./tools/ios-companion.sh test              # SwiftPM host tests + iOS Simulator unit tests
-./tools/ios-companion.sh run               # Build & launch in Simulator (Demo Mode; add --live for LAN)
-./tools/ios-companion.sh setup-signing     # 30s wizard writing gitignored Config/LocalSigning.xcconfig
-./tools/ios-companion.sh device            # Build, install & launch wirelessly on your paired iPhone
+./tools/build-ios-ffi.sh --debug --sim-only # Build MIT Rust XCFramework (Simulator)
+./tools/build-ios-ffi.sh                    # Build full device + Simulator XCFramework
+./tools/ios-companion.sh doctor             # Check Xcode, xcodegen, signing, Simulator & iPhone
+./tools/ios-companion.sh test               # SwiftPM host tests + iOS Simulator unit tests
+./tools/ios-companion.sh run                # Build & launch in Simulator (Demo Mode; --live for LAN)
+./tools/ios-companion.sh device             # Build, install & launch wirelessly on your paired iPhone
+./tools/ios-companion.sh testflight         # Auto-bump build #, archive & upload to TestFlight
 ```
-
-## 1-Command Local TestFlight Upload
-
-No Fastlane, Match, or manual `.p12` distribution certificates required—uses Apple Cloud-Managed Distribution signing and automatic build-number incrementing (`tools/asc-next-build-number.py`):
-
-1. Run `./tools/ios-companion.sh setup-signing` once (writes gitignored `Config/LocalSigning.xcconfig`).
-2. Create an App Store Connect API Key (*App Manager* role) and save the `.p8` file to `~/.appstoreconnect/AuthKey_<KEY_ID>.p8`.
-3. Optionally store non-committed pointers in `~/.appstoreconnect/quack.env`:
-   ```sh
-   ASC_KEY_PATH=~/.appstoreconnect/AuthKey_XXXX.p8
-   ASC_KEY_ID=XXXX
-   ASC_ISSUER_ID=00000000-0000-0000-0000-000000000000
-   ```
-4. Ship a new build in one command:
-   ```sh
-   ./tools/ios-companion.sh testflight
-   ```

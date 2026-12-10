@@ -9,7 +9,10 @@ struct FlockHomeView: View {
     @Environment(\.quackStill) private var isStill
 
     @Bindable var coordinator: FlockCoordinator
+    var voiceController: QuackVoiceController? = nil
     var autoPresentDemoPairing: Bool = false
+    var onOpenVoice: (() -> Void)? = nil
+    var onOpenLicenses: (() -> Void)? = nil
     var onToggleDemoMode: ((Bool) -> Void)? = nil
 
     @State private var pairingTarget: DiscoveredUnit?
@@ -29,6 +32,13 @@ struct FlockHomeView: View {
                         .listRowInsets(EdgeInsets(top: 10, leading: 18, bottom: 10, trailing: 18))
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
+
+                    if let onOpenVoice {
+                        voiceHeroCard(onTap: onOpenVoice)
+                            .listRowInsets(EdgeInsets(top: 2, leading: 18, bottom: 10, trailing: 18))
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
+                    }
 
                     if let notice = coordinator.statusNotice {
                         QuackInlineNotice(message: notice) {
@@ -238,6 +248,15 @@ struct FlockHomeView: View {
                     Label("Add Tailscale / Remote", systemImage: "network")
                 }
 
+                if let onOpenLicenses {
+                    Divider()
+                    Button {
+                        onOpenLicenses()
+                    } label: {
+                        Label("Open Source Licenses", systemImage: "doc.text")
+                    }
+                }
+
                 if let onToggleDemoMode {
                     Divider()
                     Button {
@@ -274,6 +293,64 @@ struct FlockHomeView: View {
             return "\(nearbyCount) nearby"
         }
         return coordinator.discovery.isScanning ? "Scanning…" : "Flock"
+    }
+
+    private func voiceHeroCard(onTap: @escaping () -> Void) -> some View {
+        let subtitle: String = {
+            if let v = voiceController {
+                if v.proximity.willYieldSoundToNearbyDisplay, let nearby = v.proximity.nearbyDisplay {
+                    return "Local harness · Sounds → \(nearby.friendlyName)"
+                }
+                if v.proximity.audioRoute.isPersonalRoute {
+                    return "Local harness · \(v.proximity.audioRoute.shortLabel)"
+                }
+                return v.hasAPIKey ? "Direct Gemini Live · Local harness" : "Tap to add Gemini API key"
+            }
+            return "Direct Gemini Live · Local harness"
+        }()
+
+        return Button(action: onTap) {
+            HStack(spacing: 14) {
+                ZStack {
+                    Circle()
+                        .fill(palette.butter.color.opacity(0.18))
+                        .frame(width: 44, height: 44)
+                    Image(systemName: "waveform")
+                        .font(.system(size: 19, weight: .bold))
+                        .foregroundStyle(palette.butter.color)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Talk to Quack")
+                        .font(QuackFont.headline())
+                        .foregroundStyle(palette.inkWhite.color)
+                    Text(subtitle)
+                        .font(QuackFont.caption())
+                        .foregroundStyle(palette.idleInk.color)
+                        .lineLimit(1)
+                }
+
+                Spacer()
+
+                Image(systemName: "mic.fill")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(palette.butterInk.color)
+                    .frame(width: 34, height: 34)
+                    .background(palette.butter.color, in: Circle())
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .background(
+                palette.raisedBg.color,
+                in: RoundedRectangle(cornerRadius: QuackTokens.Radii.card, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: QuackTokens.Radii.card, style: .continuous)
+                    .strokeBorder(palette.butter.color.opacity(0.35), lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Talk to Quack")
     }
 
     // MARK: - Auto-Detected Unpaired Displays

@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Guy Dahan
+
+[package]
+name = "quack-mobile-ffi"
+version.workspace = true
+edition.workspace = true
+license = "MIT"
+rust-version.workspace = true
+publish = false
+description = "MIT-licensed C ABI staticlib exposing the local Quack Rust voice harness to iOS Swift"
+
+[lib]
+name = "quack_mobile_ffi"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+quack-agent = { path = "../quack-agent" }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tracing = "0.1"
+webpki-roots = "1"
+
+[dev-dependencies]
+tempfile = "3"

@@ -43,6 +43,8 @@ targets:
     dependencies:
       - package: QuackKit
         product: QuackKit
+      - framework: Frameworks/QuackAgentFFI.xcframework
+        embed: false
       - target: QuackShareExtension
         embed: true
     settings:

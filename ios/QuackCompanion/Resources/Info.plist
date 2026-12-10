@@ -57,6 +57,8 @@
 	<string>Quack optionally uses the camera if you choose QR pairing instead of automatic Wi-Fi discovery.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Quack discovers your home displays and Home Assistant on Wi-Fi automatically for zero-QR pairing and local control.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Quack listens while you speak so your iPhone can run live multilingual voice conversations directly with your configured AI provider.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Quack syncs selected iPhone photo albums to your display’s Photo Frame over local Wi-Fi with location tags stripped.</string>
 	<key>QuackAppGroupIdentifier</key>

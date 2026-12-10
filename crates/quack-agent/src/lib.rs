@@ -21,6 +21,7 @@ pub mod character_pipeline;
 pub mod cloud_media;
 pub mod companion;
 pub mod decisions;
+pub mod duplex;
 pub mod eval;
 pub mod events;
 pub mod family_link;
@@ -30,6 +31,7 @@ pub mod jobs;
 pub mod lyrics;
 pub mod mcp_server;
 pub mod memory_eval;
+pub mod mobile_priority;
 pub mod music;
 pub mod music_cache;
 pub mod music_pinned;
@@ -96,6 +98,19 @@ pub use cloud_media::{
 pub use companion::{
     CompanionConfig, CompanionServerHandle, CompanionUiSnapshot, DeviceRole, PairedDeviceSummary,
     PendingPairRequest, mdns_fqdn, resolve_provider_api_key, start_companion_server,
+};
+pub use duplex::{
+    DuplexState, DuplexTurnController, DuplexVadAction, DuplexVadUpdate, FollowupPolicy,
+    MediaSourceId, ToolTurnOutcome, TurnClosurePolicy, VoiceAckMode, classify_turn_closure,
+    classify_voice_ack, classify_voice_ack_for_media, receipt_needs_confirmation,
+    should_chime_only_ack,
+};
+pub use mobile_priority::{
+    DeviceClass, MOBILE_ARBITRATION_TIMEOUT_MS, MobileAudioRoute, MobileProximityContext,
+    MobileSyncBundle, MobileWakeDecision, NEARBY_DISPLAY_MAX_AGE_MS, NearbyDisplayTarget,
+    SoundRoutingDecision, SyncedHomeEntity, SyncedTimerSummary, WAKE_CONFLICT_WINDOW_MS,
+    WakeArbitrationReply, WakeArbitrationTracker, WakeClaimRequest, WakePhaseSnapshot,
+    decide_mobile_wake, is_room_sound_tool, route_mobile_tool_call,
 };
 pub use events::{
     AmbientMoment, AmbientMomentKind, EventBusSnapshot, EventEnvelope, MomentPolicy, QuackEvent,

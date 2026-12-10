@@ -11,6 +11,7 @@ default-members = [
     "crates/quack-ui",
     "crates/locale",
     "crates/quack-agent",
+    "crates/quack-mobile-ffi",
     "crates/quack-boot-splash",
     "crates/quack-fw-loader",
     "crates/quack-init",

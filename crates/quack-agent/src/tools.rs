@@ -133,6 +133,7 @@ pub struct RuntimeContext {
     pub sessions: Arc<SessionManager>,
     pub traces: Arc<TraceStore>,
     pub wake_telemetry: Arc<crate::trace::WakeTelemetryStore>,
+    pub wake_arbitration: Arc<crate::mobile_priority::WakeArbitrationTracker>,
     pub api_usage: Arc<crate::api_usage::ApiUsageStore>,
     pub memory: Arc<HouseholdMemory>,
     pub voice_memory: Arc<crate::voice_memory::VoiceMemory>,
@@ -1167,6 +1168,17 @@ impl RuntimeContext {
             .unwrap_or_default()
     }
 
+    /// Inject a synchronized Home Assistant entity snapshot (used by Quack iOS `SameHome` peer sync
+    /// so the local voice prompt knows household lights/scenes even without duplicating HA tokens).
+    pub fn set_home_cache_snapshot(&self, entities: Vec<HomeEntity>) {
+        *self.home_cache.lock().unwrap() = Some((Instant::now(), entities));
+    }
+
+    /// True when a local or bridged Home Assistant adapter is attached.
+    pub fn has_home_adapter(&self) -> bool {
+        self.home.read().unwrap().is_some()
+    }
+
     /// Keep only entities voice may see: the explicit allowlist, or (when it is empty) the safe
     /// household default domains minus anything never-by-voice.
     pub fn voice_visible_home_entities(&self, entities: Vec<HomeEntity>) -> Vec<HomeEntity> {
@@ -1801,6 +1813,15 @@ impl QuackRuntime {
             sessions,
             traces,
             wake_telemetry,
+            wake_arbitration: Arc::new(crate::mobile_priority::WakeArbitrationTracker::new(
+                family_link.unit_id(),
+                cfg.room
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Quack"),
+                crate::mobile_priority::DeviceClass::FixedDisplay,
+            )),
             api_usage,
             memory,
             prompts,
