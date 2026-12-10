@@ -4068,8 +4068,8 @@ def evaluate_soak_health_report(
                 cv = _get_opt_num(cand_sha, *aliases)
             if pv is not None and cv is not None:
                 d = round(cv - pv, 4)
-                tol = 1.0 if canonical_k in ("wake_eval_duty_p95_pct", "wake_total_cpu_p95_pct") else 0.0
-                regressed = cv - pv > tol
+                tol = 1.0 if canonical_k in ("wake_eval_duty_p95_pct", "wake_total_cpu_p95_pct") else 0
+                regressed = cv > pv + tol
                 metric_diffs[canonical_k] = {"previous": pv, "candidate": cv, "delta": d, "regressed": regressed}
                 if regressed and sha_order_resolved and canonical_k not in warning_only_sha_metrics:
                     hard_failures.append(
@@ -4822,6 +4822,18 @@ def run_verdict_selftest(as_json: bool = False) -> int:
         if gate.status != expected or deltas["sha_diff"]["metrics"][channel]["delta"] != current - previous:
             print("soak rounded an unsigned per-SHA counter comparison", file=sys.stderr)
             return 1
+    for cpu_metric in ("wake_eval_duty_p95_pct", "wake_total_cpu_p95_pct"):
+        for previous, current, expected in ((1.2, 2.2, "pass"), (0.36, 1.36, "fail")):
+            rollups = {
+                "aaaa111": {**sample_rollups["aaaa111"], cpu_metric: previous},
+                "bbbb222": {**sample_rollups["bbbb222"], cpu_metric: current},
+            }
+            gate, _, _ = evaluate_soak_health_report(
+                {**soak_clean, "by_git_sha": rollups}, baseline=baseline, unit="fixture", since="24h", repro_cmd="test"
+            )
+            if gate.status != expected:
+                print(f"soak changed the wake CPU tolerance for {cpu_metric}", file=sys.stderr)
+                return 1
     for token in ("1e-400", "9" * 401):
         wire = json.dumps(soak_clean).replace('"self_echo_count": 0', f'"self_echo_count": {token}')
         gate, problems, _ = evaluate_soak_health_report(
