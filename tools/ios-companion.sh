@@ -40,12 +40,21 @@ require_cmd() {
     fi
 }
 
+ASC_TMP_DIR=""
+ASC_AUTH_ARGS=()
+cleanup_asc_tmp() {
+    if [[ -n "${ASC_TMP_DIR:-}" && -d "$ASC_TMP_DIR" ]]; then
+        rm -rf "$ASC_TMP_DIR"
+    fi
+}
+trap cleanup_asc_tmp EXIT
+
 load_optional_asc_env() {
     if [[ -f "$ASC_ENV_FILE" ]]; then
         # Load only ASC_* keys safely without executing arbitrary shell code.
         while IFS='=' read -r raw_key raw_val; do
             case "$raw_key" in
-                ASC_KEY_PATH|ASC_KEY_ID|ASC_ISSUER_ID)
+                ASC_KEY_PATH|ASC_KEY_ID|ASC_ISSUER_ID|ASC_OP_VAULT|ASC_OP_ITEM)
                     if [[ -z "${!raw_key:-}" ]]; then
                         local cleaned="${raw_val%\"}"
                         cleaned="${cleaned#\"}"
@@ -56,7 +65,61 @@ load_optional_asc_env() {
                     fi
                     ;;
             esac
-        done < <(grep -E '^(ASC_KEY_PATH|ASC_KEY_ID|ASC_ISSUER_ID)=' "$ASC_ENV_FILE" || true)
+        done < <(grep -E '^(ASC_KEY_PATH|ASC_KEY_ID|ASC_ISSUER_ID|ASC_OP_VAULT|ASC_OP_ITEM)=' "$ASC_ENV_FILE" || true)
+    fi
+}
+
+prepare_asc_auth_args() {
+    load_optional_asc_env
+    ASC_AUTH_ARGS=()
+    local key_path="${ASC_KEY_PATH:-$(read_xcconfig_var "$LOCAL_SIGNING" "ASC_KEY_PATH" || true)}"
+    local key_id="${ASC_KEY_ID:-$(read_xcconfig_var "$LOCAL_SIGNING" "ASC_KEY_ID" || true)}"
+    local issuer_id="${ASC_ISSUER_ID:-$(read_xcconfig_var "$LOCAL_SIGNING" "ASC_ISSUER_ID" || true)}"
+    local op_vault="${ASC_OP_VAULT:-$(read_xcconfig_var "$LOCAL_SIGNING" "ASC_OP_VAULT" || true)}"
+    local op_item="${ASC_OP_ITEM:-$(read_xcconfig_var "$LOCAL_SIGNING" "ASC_OP_ITEM" || true)}"
+
+    if [[ -z "$key_path" && -n "$op_vault" && -n "$op_item" ]] && command -v op >/dev/null 2>&1; then
+        ASC_TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/quack-asc.XXXXXX")"
+        chmod 700 "$ASC_TMP_DIR"
+        op item get "$op_item" --vault "$op_vault" --format json >"$ASC_TMP_DIR/item.json"
+        local op_ref parsed_key_id parsed_issuer_id
+        read -r op_ref parsed_key_id parsed_issuer_id < <(python3 - "$ASC_TMP_DIR/item.json" <<'PY'
+import json, re, sys
+d = json.load(open(sys.argv[1]))
+fields = {
+    (f.get("label") or "").strip().lower().replace("_", "-").replace(" ", "-"): (f.get("value") or "").strip()
+    for f in d.get("fields", [])
+    if f.get("value")
+}
+p8 = next((f for f in d.get("files", []) if (f.get("name") or "").endswith(".p8")), None)
+if not p8:
+    raise SystemExit("error: 1Password ASC item has no .p8 attachment")
+ref = "op://{}/{}/{}".format(d["vault"]["id"], d["id"], p8["id"])
+kid = fields.get("key-id", "")
+if not kid:
+    m = re.match(r"^AuthKey_([A-Z0-9]+)\.p8$", p8["name"])
+    if m:
+        kid = m.group(1)
+iss = fields.get("issuer-id", "")
+print(ref, kid, iss)
+PY
+)
+        rm -f "$ASC_TMP_DIR/item.json"
+        if [[ -n "$op_ref" && -n "$parsed_key_id" && -n "$parsed_issuer_id" ]]; then
+            key_path="$ASC_TMP_DIR/AuthKey_${parsed_key_id}.p8"
+            op read "$op_ref" --out-file "$key_path" --force >/dev/null
+            chmod 600 "$key_path"
+            key_id="${key_id:-$parsed_key_id}"
+            issuer_id="${issuer_id:-$parsed_issuer_id}"
+        fi
+    fi
+
+    if [[ -n "$key_path" && -n "$key_id" && -n "$issuer_id" ]]; then
+        ASC_AUTH_ARGS=(
+            -authenticationKeyPath "$key_path"
+            -authenticationKeyID "$key_id"
+            -authenticationKeyIssuerID "$issuer_id"
+        )
     fi
 }
 
@@ -281,8 +344,12 @@ ensure_rust_ffi() {
         if [[ ! -d "$FFI_XCFRAMEWORK/ios-arm64" || ! -d "$FFI_XCFRAMEWORK/ios-arm64-simulator" ]]; then
             "$ROOT_DIR/tools/build-ios-ffi.sh"
         fi
+    elif [[ "$mode" == "device" ]]; then
+        if [[ ! -d "$FFI_XCFRAMEWORK/ios-arm64" ]]; then
+            "$ROOT_DIR/tools/build-ios-ffi.sh" --device-only
+        fi
     else
-        if [[ ! -d "$FFI_XCFRAMEWORK" ]]; then
+        if [[ ! -d "$FFI_XCFRAMEWORK/ios-arm64-simulator" ]]; then
             "$ROOT_DIR/tools/build-ios-ffi.sh" --debug --sim-only
         fi
     fi
@@ -376,9 +443,11 @@ cmd_run() {
 
 cmd_device() {
     local requested=""
+    local replace_duplicate=0
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --udid) shift; requested="${1:-}" ;;
+            --replace-duplicate) replace_duplicate=1 ;;
             *) requested="$1" ;;
         esac
         shift || true
@@ -409,7 +478,8 @@ cmd_device() {
         exit 1
     fi
 
-    cmd_gen full
+    cmd_gen device
+    prepare_asc_auth_args
     mkdir -p "$BUILD_DIR"
     local log_file="$BUILD_DIR/xcodebuild-device.log"
     echo "==> Building $SCHEME for $dev_name"
@@ -423,6 +493,7 @@ cmd_device() {
         -xcconfig "$LOCAL_SIGNING" \
         -allowProvisioningUpdates \
         -allowProvisioningDeviceRegistration \
+        ${ASC_AUTH_ARGS[@]+"${ASC_AUTH_ARGS[@]}"} \
         >"$log_file" 2>&1 || status=$?
     grep -E '(error:|warning:|BUILD SUCCEEDED|BUILD FAILED)' "$log_file" || true
     if [[ "$status" -ne 0 ]]; then
@@ -432,12 +503,54 @@ cmd_device() {
     fi
 
     local app_path="$BUILD_DIR/DerivedData-Device/Build/Products/Debug-iphoneos/QuackCompanion.app"
-    local bundle_id
+    local bundle_id display_name
     bundle_id="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$app_path/Info.plist")"
-    echo "==> Installing onto $dev_name"
+    display_name="$(/usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" "$app_path/Info.plist" 2>/dev/null || /usr/libexec/PlistBuddy -c "Print :CFBundleName" "$app_path/Info.plist")"
+    case "$bundle_id" in
+        studio.bulkhead.dev.*|com.example.*)
+            echo "error: refusing to install fallback bundle ID '$bundle_id' onto $dev_name" >&2
+            exit 1
+            ;;
+    esac
+
+    # Single canonical Bundle ID guard: prevent duplicate side-by-side icons on physical iPhone.
+    local apps_json
+    apps_json="$(mktemp "${TMPDIR:-/tmp}/quack-device-apps.XXXXXX.json")"
+    if xcrun devicectl device info apps --device "$ctl_id" --json-output "$apps_json" >/dev/null 2>&1; then
+        local dup_ids
+        dup_ids="$(python3 - "$apps_json" "$bundle_id" "$display_name" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+target_bid, target_name = sys.argv[2], sys.argv[3].strip().lower()
+for app in data.get("result", {}).get("apps", []):
+    bid = str(app.get("bundleIdentifier") or "")
+    name = str(app.get("name") or "").strip().lower()
+    if name == target_name and bid and bid != target_bid:
+        print(bid)
+PY
+)"
+        rm -f "$apps_json"
+        if [[ -n "$dup_ids" ]]; then
+            if [[ "$replace_duplicate" -eq 1 ]]; then
+                while IFS= read -r dup_bid; do
+                    [[ -n "$dup_bid" ]] || continue
+                    echo "==> Removing duplicate developer install '$dup_bid' from $dev_name"
+                    xcrun devicectl device uninstall app --device "$ctl_id" "$dup_bid"
+                done <<<"$dup_ids"
+            else
+                echo "error: duplicate '$display_name' already installed under different bundle ID(s): $dup_ids" >&2
+                echo "re-run with --replace-duplicate after verifying it is a stale developer build." >&2
+                exit 1
+            fi
+        fi
+    else
+        rm -f "$apps_json"
+    fi
+
+    echo "==> Installing $bundle_id onto $dev_name"
     xcrun devicectl device install app --device "$ctl_id" "$app_path"
     echo "==> Launching $bundle_id on $dev_name"
-    xcrun devicectl device process launch --device "$ctl_id" "$bundle_id" || true
+    xcrun devicectl device process launch --device "$ctl_id" --terminate-existing "$bundle_id" || true
 }
 
 cmd_sim_screenshots() {

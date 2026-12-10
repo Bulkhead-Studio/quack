@@ -6,9 +6,10 @@
 # for native iOS (`aarch64-apple-ios`) and Apple Silicon iOS Simulator (`aarch64-apple-ios-sim`).
 #
 # Usage:
-#   ./tools/build-ios-ffi.sh              # Build device + simulator XCFramework (release)
-#   ./tools/build-ios-ffi.sh --debug      # Fast debug XCFramework (device + simulator)
-#   ./tools/build-ios-ffi.sh --sim-only   # Fast simulator-only XCFramework for rapid UI iteration
+#   ./tools/build-ios-ffi.sh               # Build device + simulator XCFramework (release)
+#   ./tools/build-ios-ffi.sh --debug       # Fast debug XCFramework (device + simulator)
+#   ./tools/build-ios-ffi.sh --sim-only    # Fast simulator-only XCFramework for rapid UI iteration
+#   ./tools/build-ios-ffi.sh --device-only # Release device-only XCFramework (halves disk & build time)
 
 set -euo pipefail
 
@@ -19,6 +20,7 @@ OUT_XCFRAMEWORK="$ROOT_DIR/ios/QuackCompanion/Frameworks/QuackAgentFFI.xcframewo
 PROFILE="release"
 CARGO_PROFILE_FLAG="--release"
 SIM_ONLY=0
+DEVICE_ONLY=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -31,8 +33,12 @@ while [[ $# -gt 0 ]]; do
             SIM_ONLY=1
             shift
             ;;
+        --device-only)
+            DEVICE_ONLY=1
+            shift
+            ;;
         -h|--help)
-            sed -n '2,12p' "$0"
+            sed -n '2,13p' "$0"
             exit 0
             ;;
         *)
@@ -41,6 +47,11 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if [[ "$SIM_ONLY" -eq 1 && "$DEVICE_ONLY" -eq 1 ]]; then
+    echo "error: --sim-only and --device-only are mutually exclusive" >&2
+    exit 2
+fi
 
 CARGO_BIN="$(command -v cargo || true)"
 if [[ -z "$CARGO_BIN" ]] && command -v rustup >/dev/null 2>&1; then
@@ -57,7 +68,10 @@ export IPHONEOS_DEPLOYMENT_TARGET="17.0"
 # Verify MIT license firewall before emitting any App Store binary artifact!
 python3 "$ROOT_DIR/tools/check-license-firewall.py" --root "$ROOT_DIR" --require-cargo-metadata
 
-TARGETS=("aarch64-apple-ios-sim")
+TARGETS=()
+if [[ "$DEVICE_ONLY" -eq 0 ]]; then
+    TARGETS+=("aarch64-apple-ios-sim")
+fi
 if [[ "$SIM_ONLY" -eq 0 ]]; then
     TARGETS+=("aarch64-apple-ios")
 fi
