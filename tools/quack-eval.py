@@ -3239,7 +3239,7 @@ def check_language_eos_budgets(
 def release_eos_samples(
     report: dict[str, Any], manifest: dict[str, Any], trial: int,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    expected: dict[tuple[str, str], str] = {}
+    expected: dict[tuple[str, str], str | None] = {}
     sessions = manifest["sessions"] if isinstance(manifest.get("sessions"), list) else []
     for session in sessions:
         if not isinstance(session, dict) or not isinstance(session.get("id"), str):
@@ -3249,33 +3249,52 @@ def release_eos_samples(
             if not isinstance(turn, dict) or not isinstance(turn.get("id"), str):
                 continue
             lang = turn.get("expected_lang")
-            if turn.get("kind", "speech") == "speech" and lang in TRACKED_EOS_LANGUAGES:
-                expected[session["id"], turn["id"]] = lang
-    if not expected:
+            fixture = (session["id"], turn["id"])
+            if fixture in expected:
+                return [], [{"trial": trial, "invariant": "eos_trial_manifest", "details": "duplicate fixture turn"}]
+            expected[fixture] = lang if turn.get("kind", "speech") == "speech" and lang in TRACKED_EOS_LANGUAGES else None
+    expected_languages = {lang for lang in expected.values() if lang is not None}
+    if not expected_languages:
         return [], [{"trial": trial, "invariant": "eos_trial_manifest", "details": "no scripted speech fixtures"}]
 
     turns = report["turns"] if isinstance(report.get("turns"), list) else []
-    samples: list[dict[str, Any]] = []
-    measured: set[str] = set()
-    seen: set[tuple[str, str]] = set()
-    failures: list[dict[str, Any]] = []
+    observed: dict[tuple[str, str], dict[str, Any]] = {}
+    duplicates = 0
     for turn in turns:
         if not isinstance(turn, dict):
             continue
         session_id, turn_id = turn.get("session_id"), turn.get("turn_id")
         if not isinstance(session_id, str) or not isinstance(turn_id, str):
             continue
-        lang = expected.get((session_id, turn_id))
-        if lang is None or lang != turn.get("expected_lang"):
+        fixture = (session_id, turn_id)
+        if fixture not in expected:
+            continue
+        if fixture in observed:
+            duplicates += 1
+        observed[fixture] = turn
+    missing = len(expected.keys() - observed.keys())
+    if missing or duplicates:
+        return [], [{
+            "trial": trial,
+            "invariant": "trial_turn_coverage",
+            "expected": "one result per fixture turn",
+            "observed": {"missing": missing, "duplicates": duplicates},
+        }]
+
+    samples: list[dict[str, Any]] = []
+    measured: set[str] = set()
+    failures: list[dict[str, Any]] = []
+    for fixture, lang in expected.items():
+        if lang is None:
+            continue
+        turn = observed[fixture]
+        if lang != turn.get("expected_lang"):
+            failures.append({"trial": trial, "invariant": "trial_turn_language", "expected": lang})
             continue
         try:
             elapsed = _strict_nonneg_finite_num(turn.get("end_of_speech_ms"), "end_of_speech_ms")
         except (ValueError, OverflowError):
             continue
-        if (session_id, turn_id) in seen:
-            failures.append({"trial": trial, "invariant": "duplicate_eos_sample", "observed": 2, "expected": 1})
-            continue
-        seen.add((session_id, turn_id))
         samples.append({"expected_lang": lang, "end_of_speech_ms": elapsed})
         measured.add(lang)
     failures.extend(
@@ -3286,7 +3305,7 @@ def release_eos_samples(
             "observed": 0,
             "details": f"trial {trial} has {lang} speech but no EOS timing samples",
         }
-        for lang in sorted(set(expected.values()) - measured)
+        for lang in sorted(expected_languages - measured)
     )
     return samples, failures
 
@@ -3362,16 +3381,21 @@ def aggregate_stochastic_v2_trials(
                 continue
             seen_sessions.add(sid)
             passed_flag = sess.get("passed")
-            if passed_flag is None:
+            if expected_sessions is not None and not isinstance(passed_flag, bool):
+                unexpected_sessions += 1
+                passed_flag = False
+            elif passed_flag is None:
                 passed_flag = str(sess.get("status") or "").lower() == "pass"
             scenario_outcomes.setdefault(sid, []).append(bool(passed_flag))
         if expected_sessions is not None and (seen_sessions != expected_sessions or unexpected_sessions):
-            missing = len(expected_sessions - seen_sessions)
+            missing_sessions = expected_sessions - seen_sessions
+            for sid in missing_sessions:
+                scenario_outcomes.setdefault(sid, []).append(False)
             hard_failures.append({
                 "trial": t_idx,
                 "invariant": "trial_scenario_coverage",
                 "expected": "one result per fixture scenario",
-                "observed": {"missing": missing, "unexpected_or_duplicate": unexpected_sessions},
+                "observed": {"missing": len(missing_sessions), "invalid_or_unexpected": unexpected_sessions},
             })
 
     stoch_cfg = baseline.get("stochastic_thresholds") or {}
@@ -4436,6 +4460,31 @@ def run_verdict_selftest(as_json: bool = False) -> int:
     if g_bound.status != "pass" or hf_bound:
         print(f"complete manifest-bound release failed: {hf_bound}", file=sys.stderr)
         return 1
+    for bad_rows in (
+        fixture_runs[1]["turns"][1:],
+        [{**fixture_runs[1]["turns"][0], "end_of_speech_ms": None}, *fixture_runs[1]["turns"]],
+    ):
+        changed = {**fixture_runs[1], "turns": bad_rows}
+        g_bad_rows, hf_bad_rows, _, _ = aggregate_stochastic_v2_trials(
+            [fixture_runs[0], changed, fixture_runs[2]],
+            baseline=baseline, trials=3, repro_cmd="test", trial_manifests=[speech_fixture] * 3,
+        )
+        if g_bad_rows.status != "fail" or not any(
+            f.get("invariant") == "trial_turn_coverage" for f in hf_bad_rows
+        ):
+            print("missing or duplicate EOS fixture row passed release", file=sys.stderr)
+            return 1
+    g_bad_scenarios, _, sr_bad_scenarios, _ = aggregate_stochastic_v2_trials(
+        [{**run, "sessions": run["sessions"][:-1]} for run in fixture_runs],
+        baseline=baseline, trials=3, repro_cmd="test", trial_manifests=[speech_fixture] * 3,
+    )
+    if (
+        g_bad_scenarios.status != "fail"
+        or sr_bad_scenarios["pass_pow_3"] != 0.9333
+        or sr_bad_scenarios["min_scenario_pass_at_k"] != 0.0
+    ):
+        print("an omitted scenario inflated the release score", file=sys.stderr)
+        return 1
     fixture_runs[1]["turns"] = [
         turn for turn in fixture_runs[1]["turns"] if turn["expected_lang"] != "he"
     ]
@@ -4450,7 +4499,7 @@ def run_verdict_selftest(as_json: bool = False) -> int:
         trial_manifests=[speech_fixture] * 3,
     )
     if g_eos_missing.status != "fail" or not any(
-        f.get("invariant") == "end_of_speech_samples_he" and f.get("trial") == 2
+        f.get("invariant") == "trial_turn_coverage" and f.get("trial") == 2
         for f in hf_eos_missing
     ):
         print("release trial with missing Hebrew EOS samples passed", file=sys.stderr)
