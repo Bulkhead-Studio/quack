@@ -1629,10 +1629,6 @@ impl VoiceSession for ObservingLiveVoice {
             .await
     }
 
-    async fn send_session_context(&self, text: &str) -> Result<(), String> {
-        self.inner.send_session_context(text).await
-    }
-
     async fn send_non_personal_screen_frame(
         &self,
         jpeg_bytes: &[u8],

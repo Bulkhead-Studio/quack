@@ -1853,15 +1853,14 @@ impl QuackApplianceController {
                 effective_turn_language_key(&runtime, wake_language_hint.as_deref());
             let full_prompt =
                 runtime.prompt_preview_cached_with_wake_hint(None, wake_language_hint.as_deref());
-            // Split the static system prompt from volatile per-session device/memory state so
-            // `setup.systemInstruction` + `tools` stay byte-identical across sessions for Gemini
-            // implicit prompt caching, while `# Live Device State` is delivered immediately after
-            // `setupComplete` as a silent `clientContent` (`turnComplete: false`) context turn.
-            let (static_system_prompt, dynamic_session_context) = {
-                let (s, d) = quack_agent::prompt::split_static_and_dynamic_prompt(&full_prompt);
-                (s.to_string(), d.map(str::to_string))
-            };
-            let system_instruction = static_system_prompt;
+            // Keep the full prompt in `setup.systemInstruction` with the byte-identical static
+            // prefix (`# Persona`, `# Language & Locale`, `# Voice Rules`, `# Family Safety`)
+            // placed strictly ahead of volatile `# Live Device State` / `wake_language_hint`.
+            // Note: Gemini Live (`gemini-4-live`) does not currently support context caching and
+            // requires `historyConfig.initialHistoryInClientContent` + `turnComplete: true` for
+            // initial `clientContent` seeds on configurable Live models, so we avoid mutating the
+            // Live startup protocol while preserving full implicit prefix-cache ordering.
+            let system_instruction = full_prompt;
             let prompt_sha256 =
                 quack_agent::security::sha256_hex(system_instruction.as_bytes());
             let voice_model_id = model.clone();
@@ -1884,11 +1883,17 @@ impl QuackApplianceController {
                 }
             };
             let stamp_live_acoustics = |trace: &mut TurnTrace| {
-                let snr = f32::from_bits(mic_snr_db_bits_bg.load(Ordering::Acquire));
+                // Consume both per-turn acoustic readings atomically so a quiet follow-up or
+                // post-barge-in turn can never inherit stale ERLE/SNR from an earlier turn.
+                let snr = f32::from_bits(
+                    mic_snr_db_bits_bg.swap(f32::NAN.to_bits(), Ordering::AcqRel),
+                );
                 if snr.is_finite() {
                     trace.mic_snr_db.set_trace_f32(snr);
                 }
-                let erle = f32::from_bits(aec_erle_db_bits_bg.load(Ordering::Acquire));
+                let erle = f32::from_bits(
+                    aec_erle_db_bits_bg.swap(f32::NAN.to_bits(), Ordering::AcqRel),
+                );
                 if erle.is_finite() {
                     trace.aec_erle_db.set_trace_f32(erle);
                 }
@@ -1988,8 +1993,35 @@ impl QuackApplianceController {
             let initial_context = runtime.live_screen_context_delta();
             let mut last_pushed_context = if timer.trace.resumed {
                 if !initial_context.is_empty() {
-                    match session.send_silent_context(&initial_context).await {
-                        Ok(()) => initial_context,
+                    let authorize_and_enqueue =
+                        |enqueue: &mut (dyn FnMut() -> Result<(), String> + '_)| -> Result<bool, String> {
+                            // Strict lock order: sink -> settings -> outbound_fence -> sessions -> start_send.
+                            let Some(res) = runtime.ctx.settings.with_awake_lock(|| {
+                                let _fence = outbound_fence_bg.lock().unwrap();
+                                if cancel_bg.load(Ordering::Acquire)
+                                    || local_barge_in_bg.load(Ordering::Acquire)
+                                {
+                                    return Ok(false);
+                                }
+                                runtime
+                                    .ctx
+                                    .sessions
+                                    .with_current_turn_lock(turn_id, || {
+                                        enqueue()?;
+                                        Ok(true)
+                                    })
+                                    .unwrap_or(Ok(false))
+                            }) else {
+                                return Ok(false);
+                            };
+                            res
+                        };
+                    match session
+                        .send_silent_context_guarded(&initial_context, &authorize_and_enqueue)
+                        .await
+                    {
+                        Ok(true) => initial_context,
+                        Ok(false) => String::new(),
                         Err(err) => {
                             log::debug!(
                                 event = "quack_voice_resumed_context_error",
@@ -2003,16 +2035,6 @@ impl QuackApplianceController {
                     String::new()
                 }
             } else {
-                if let Some(dynamic_ctx) = dynamic_session_context.as_deref()
-                    && !dynamic_ctx.is_empty()
-                    && let Err(err) = session.send_session_context(dynamic_ctx).await
-                {
-                    log::debug!(
-                        event = "quack_voice_session_context_error",
-                        turn_id = turn_id;
-                        "initial session_context push failed: {err}"
-                    );
-                }
                 initial_context
             };
             let mut last_pushed_visual_key: Option<(String, usize, String)> = None;
@@ -4245,15 +4267,17 @@ impl QuackApplianceController {
                                     timer.mark_end_of_speech();
                                     let _ = core_tx.send(CoreEvent::QuackVoiceThinking);
                                 }
-                                // Discard any unreleased pre-tool filler ("Let me check...",
-                                // "רגע...") still buffered inside `opening_guard` when a read-only
-                                // query tool (`clock.now`, `sounds.search`, `weather.get`, ...)
-                                // fires, while keeping post-tool audio 100% unsuppressed.
+                                // Discard ONLY positively identified pre-tool filler ("Let me
+                                // check...", "רגע...") still buffered inside `opening_guard` when
+                                // a read-only query tool (`clock.now`, `sounds.search`, ...)
+                                // fires; never drop un-transcribed or substantive opening PCM.
+                                let opening_cleaned = quack_agent::voice::sanitize_transcript_text(
+                                    &opening_guard.raw_transcript,
+                                );
                                 if !tool_completed_in_turn
                                     && quack_agent::health::is_query_tool(&canonical_tool)
                                     && !opening_guard.released
-                                    && (!opening_guard.buf.is_empty()
-                                        || !opening_guard.raw_transcript.is_empty())
+                                    && is_pre_tool_query_filler_prefix(&opening_cleaned)
                                 {
                                     if !opening_guard.buf.is_empty() {
                                         timer.trace.suppressed_audio_chunks =
@@ -7338,7 +7362,6 @@ mod capture_tests {
         tool_responses: std::sync::Mutex<Vec<(String, String, Value)>>,
         sent_texts: std::sync::Mutex<Vec<String>>,
         sent_silent_contexts: std::sync::Mutex<Vec<String>>,
-        sent_session_contexts: std::sync::Mutex<Vec<String>>,
         pending_batch_ids: std::sync::Mutex<Vec<String>>,
     }
 
@@ -7358,7 +7381,6 @@ mod capture_tests {
                 tool_responses: std::sync::Mutex::new(Vec::new()),
                 sent_texts: std::sync::Mutex::new(Vec::new()),
                 sent_silent_contexts: std::sync::Mutex::new(Vec::new()),
-                sent_session_contexts: std::sync::Mutex::new(Vec::new()),
                 pending_batch_ids: std::sync::Mutex::new(Vec::new()),
             }
         }
@@ -7421,13 +7443,6 @@ mod capture_tests {
         }
         async fn send_silent_context(&self, text: &str) -> Result<(), String> {
             self.sent_silent_contexts
-                .lock()
-                .unwrap()
-                .push(text.to_string());
-            Ok(())
-        }
-        async fn send_session_context(&self, text: &str) -> Result<(), String> {
-            self.sent_session_contexts
                 .lock()
                 .unwrap()
                 .push(text.to_string());
@@ -11460,10 +11475,12 @@ mod capture_tests {
         }
         assert_eq!(session.tool_response_count.load(Ordering::Acquire), 1);
 
-        // Fresh session must also have delivered dynamic `# Live Device State` via session_context.
-        let session_ctxs = session.sent_session_contexts.lock().unwrap().clone();
-        assert_eq!(session_ctxs.len(), 1, "expected initial dynamic session context push");
-        assert!(session_ctxs[0].starts_with("# Live Device State\n"));
+        // Fresh Live sessions keep full prompt in `setup.systemInstruction` (static prefix first)
+        // and do NOT emit an unsolicited `clientContent` turn on connect.
+        assert!(
+            session.sent_silent_contexts.lock().unwrap().is_empty(),
+            "fresh session must not inject unsolicited clientContent turn"
+        );
 
         // Now deliver the real post-tool spoken time answer; it must play unsuppressed!
         session.push_ok(VoiceEvent::OutputTranscript("השעה עשר וחצי.".into()));
@@ -11488,6 +11505,119 @@ mod capture_tests {
         assert!(
             trace.audio_chunks_post_tool > 0,
             "post-tool clock answer must remain audible: {trace:?}"
+        );
+        handle.cancel(&controller);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn query_tool_preserves_untranscribed_or_substantive_opening_audio() {
+        let (_dir, controller) = duck_sound_controller();
+        controller.runtime().ctx.set_locale(quack_agent::state::LocaleConfig {
+            ui_language: "en".into(),
+            spoken_languages: vec!["en".into(), "he".into()],
+            follow_spoken_language: true,
+        });
+        let player = audio::Player::headless(48_000);
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+
+        let session = Arc::new(ScriptedResultVoiceSession::new());
+        session.push_ok(VoiceEvent::SessionReady);
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some(
+            "Say hi and tell me the time".into(),
+        )));
+        // Audio arrives ahead of transcript before `clock_now`: must NOT be blindly discarded.
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![29u8; 2_400]));
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "clock-substantive".into(),
+            name: "clock_now".into(),
+            arguments: json!({}),
+        });
+        controller.inject_qa_voice(session.clone());
+
+        let handle = controller
+            .start_live_voice_turn(player, core_tx, ui_tx, Some("en".into()))
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && session.tool_response_count.load(Ordering::Acquire) < 1 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(session.tool_response_count.load(Ordering::Acquire), 1);
+
+        // Substantive opening transcript arrives after PCM + tool call, releasing buffered opening.
+        session.push_ok(VoiceEvent::OutputTranscript("Hi there! It is ten thirty.".into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![31u8; 4_800]));
+        session.push_ok(VoiceEvent::TurnComplete);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && controller.runtime().ctx.traces.recent(4).is_empty() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let traces = controller.runtime().ctx.traces.recent(4);
+        assert!(!traces.is_empty(), "expected TurnTrace");
+        let trace = &traces[0];
+        assert_eq!(
+            trace.suppressed_audio_chunks, 0,
+            "untranscribed substantive opening audio must NOT be discarded by query filler guard: {trace:?}"
+        );
+        assert!(
+            trace.audio_chunks_post_tool > 0,
+            "post-tool audio must remain audible: {trace:?}"
+        );
+        handle.cancel(&controller);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn aec_erle_db_is_consumed_per_turn_and_never_leaks_to_quiet_followup() {
+        let (_dir, controller) = duck_sound_controller();
+        let player = audio::Player::headless(48_000);
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+
+        let session = Arc::new(ScriptedResultVoiceSession::new());
+        session.push_ok(VoiceEvent::SessionReady);
+        controller.inject_qa_voice(session.clone());
+
+        let handle = controller
+            .start_live_voice_turn(player, core_tx, ui_tx, Some("en".into()))
+            .unwrap();
+
+        // Turn 1: active playback records finite ERLE.
+        handle.record_aec_erle_db(17.5);
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some("hello".into())));
+        session.push_ok(VoiceEvent::OutputTranscript("Hi!".into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![19u8; 4_800]));
+        session.push_ok(VoiceEvent::TurnComplete);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && controller.runtime().ctx.traces.recent(4).is_empty() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Turn 2: quiet follow-up with NO new ERLE reading must record `None`, not stale 17.5 dB.
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some("thanks".into())));
+        session.push_ok(VoiceEvent::OutputTranscript("You're welcome!".into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![23u8; 4_800]));
+        session.push_ok(VoiceEvent::TurnComplete);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && controller.runtime().ctx.traces.recent(4).len() < 2 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let traces = controller.runtime().ctx.traces.recent(4);
+        assert_eq!(traces.len(), 2, "expected 2 TurnTrace records");
+        // `recent()` returns newest-first: traces[0] is quiet follow-up, traces[1] is turn 1.
+        assert_eq!(
+            traces[1].aec_erle_db,
+            Some(17.5),
+            "turn 1 should retain its finite ERLE reading"
+        );
+        assert_eq!(
+            traces[0].aec_erle_db, None,
+            "quiet follow-up turn 2 must NOT inherit stale ERLE from turn 1"
         );
         handle.cancel(&controller);
     }

@@ -374,15 +374,15 @@ mod tests {
 
         // A simultaneous non-volume update must still run the full projection while keeping
         // unchanged job rows mounted (no spurious ModelRc replacement at idle).
-        assert!(!screen.get_character_visible());
+        assert_ne!(screen.get_quack_brightness(), 42);
         controller.runtime.ctx.settings.patch(SettingsPatch {
             volume: Some(53),
-            character_visible: Some(true),
+            brightness: Some(42),
             ..Default::default()
         }).unwrap();
         driver.poll(screen, crate::core::Phase::Home);
         assert_eq!(screen.get_volume(), 53);
-        assert!(screen.get_character_visible(), "non-volume settings were skipped");
+        assert_eq!(screen.get_quack_brightness(), 42, "non-volume settings were skipped");
         assert!(jobs == screen.get_jobs(), "unchanged job rows must stay mounted");
     }
 

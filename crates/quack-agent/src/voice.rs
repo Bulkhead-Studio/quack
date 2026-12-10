@@ -678,13 +678,6 @@ pub trait VoiceSession: Send + Sync {
         self.send_silent_context(text).await?;
         Ok(true)
     }
-    /// Inject initial dynamic session context (`# Live Device State`, `# Recent Activity`,
-    /// `# Home Integration`, etc.) as a silent `clientContent` (`turnComplete: false`) turn right
-    /// after `setupComplete` so `setup.systemInstruction` + `tools` stay a byte-identical static
-    /// prefix eligible for Gemini implicit prompt caching.
-    async fn send_session_context(&self, _text: &str) -> Result<(), String> {
-        Ok(())
-    }
     /// Inject a compact non-personal screen JPEG (`<= 64 KB`, `turnComplete: false`) for Sound Pack / Canvas awareness.
     async fn send_non_personal_screen_frame(
         &self,
@@ -1512,23 +1505,6 @@ impl VoiceSession for TungsteniteGeminiLiveSession {
             .await
             .map_err(|e| format!("tungstenite flush: {e}"))?;
         Ok(true)
-    }
-
-    async fn send_session_context(&self, text: &str) -> Result<(), String> {
-        let clean = crate::policy::sanitize_text(text.trim(), 8192);
-        if clean.is_empty() {
-            return Ok(());
-        }
-        self.send_json(&json!({
-            "clientContent": {
-                "turns": [{
-                    "role": "user",
-                    "parts": [{ "text": clean }]
-                }],
-                "turnComplete": false
-            }
-        }))
-        .await
     }
 
     async fn send_non_personal_screen_frame(

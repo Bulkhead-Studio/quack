@@ -213,7 +213,7 @@ if cpu_pct > 15.0:
 print(f"  main-UI thread CPU: {cpu_pct:.1f}% (pid={main_pid}, limit <= 15.0% over {dt:.2f}s)")
 PY
 
-# (c) mediamtx.service 1h journal rate ceiling (<= 120 lines)
+# (c) mediamtx.service 1h journal rate ceiling (<= 120 lines across ALL invocations in window)
 mediamtx_present=0
 if systemctl is-active --quiet mediamtx.service 2>/dev/null \
     || systemctl is-enabled --quiet mediamtx.service 2>/dev/null \
@@ -221,16 +221,12 @@ if systemctl is-active --quiet mediamtx.service 2>/dev/null \
   mediamtx_present=1
 fi
 if [ "$mediamtx_present" = "1" ]; then
-  mtx_inv_id="$(systemctl show -p InvocationID --value mediamtx.service 2>/dev/null || true)"
-  if [ -n "$mtx_inv_id" ]; then
-    mtx_lines="$(journalctl -q -u mediamtx.service _SYSTEMD_INVOCATION_ID="$mtx_inv_id" --since "1 hour ago" -o cat --no-pager 2>/dev/null | wc -l | tr -d '[:space:]')"
-  else
-    mtx_lines="$(journalctl -q -u mediamtx.service --since "1 hour ago" -o cat --no-pager 2>/dev/null | wc -l | tr -d '[:space:]')"
-  fi
+  mtx_since="${QUACK_CANARY_MEDIAMTX_SINCE:-1 hour ago}"
+  mtx_lines="$(journalctl -q -u mediamtx.service --since "$mtx_since" -o cat --no-pager 2>/dev/null | wc -l | tr -d '[:space:]')"
   mtx_lines="${mtx_lines:-0}"
   echo "  mediamtx.service 1h journal lines: $mtx_lines (limit <= 120)"
   if [ "$mtx_lines" -gt 120 ]; then
-    echo "FAIL: mediamtx.service logged $mtx_lines lines in the last hour (limit <= 120; check privacy-shutter storm)" >&2
+    echo "FAIL: mediamtx.service logged $mtx_lines lines in window '$mtx_since' (limit <= 120; check privacy-shutter storm)" >&2
     exit 1
   fi
 else
@@ -312,15 +308,43 @@ fi
 echo "  stock Sound Packs: synced v3.0"
 
 # (d) packs.db-wal size ceiling (< 2 MiB = 2097152 bytes)
-packs_wal="$packs/packs.db-wal"
-if [ -e "$packs_wal" ]; then
-  wal_bytes="$(stat -c '%s' "$packs_wal" 2>/dev/null || stat -f '%z' "$packs_wal")"
-  echo "  packs.db-wal: ${wal_bytes} bytes (limit < 2097152)"
-  if [ "$wal_bytes" -ge 2097152 ]; then
-    echo "FAIL: $packs_wal size=${wal_bytes} bytes >= 2097152 (2 MiB ceiling)" >&2
-    exit 1
+# Runtime opens `packs.db` directly under `state_dir` (default `/var/lib/quack/packs.db-wal`).
+state_dir="/var/lib/quack"
+if [ -r "${ROOT}/etc/quack/quack.toml" ]; then
+  cfg_state_dir="$(python3 - "${ROOT}/etc/quack/quack.toml" <<'PY'
+import re, sys
+from pathlib import Path
+text = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+in_paths = False
+for line in text.splitlines():
+    s = line.strip()
+    if s.startswith("["):
+        in_paths = (s == "[paths]")
+        continue
+    if in_paths:
+        m = re.match(r'^state_dir\s*=\s*"([^"]+)"', s)
+        if m:
+            print(m.group(1).rstrip("/"))
+            break
+PY
+)"
+  if [ -n "$cfg_state_dir" ]; then
+    state_dir="$cfg_state_dir"
   fi
-else
+fi
+packs_wal_checked=0
+for packs_wal in "${ROOT}${state_dir}/packs.db-wal" "$packs/packs.db-wal"; do
+  if [ -e "$packs_wal" ]; then
+    packs_wal_checked=1
+    wal_bytes="$(stat -c '%s' "$packs_wal" 2>/dev/null || stat -f '%z' "$packs_wal")"
+    echo "  packs.db-wal (${packs_wal}): ${wal_bytes} bytes (limit < 2097152)"
+    if [ "$wal_bytes" -ge 2097152 ]; then
+      echo "FAIL: $packs_wal size=${wal_bytes} bytes >= 2097152 (2 MiB ceiling)" >&2
+      exit 1
+    fi
+  fi
+done
+if [ "$packs_wal_checked" = "0" ]; then
   echo "  packs.db-wal: absent (clean)"
 fi
 
@@ -395,9 +419,11 @@ if qp > 0:
 
 total_turns = num("total_turns")
 aec_active_turns = opt_num("aec_active_turns", "aec_active_turn_count", "playback_active_turns", "active_playback_turns")
+aec_active_missing_erle = opt_num("aec_active_missing_erle_turns")
 aec_erle_p50 = opt_num("aec_erle_p50_db", "aec_erle_db_p50", "aec_erle_db")
 aec_erle_samples = opt_num("aec_erle_sample_count", "aec_erle_samples")
 raw_aec_active = 0
+raw_aec_active_missing = 0
 raw_erle_samples = 0
 for seq_k in ("turns", "traces"):
     seq = data.get(seq_k)
@@ -405,11 +431,21 @@ for seq_k in ("turns", "traces"):
         for t in seq:
             if not isinstance(t, dict):
                 continue
-            if t.get("aec_active") is True or t.get("playback_active") is True:
-                raw_aec_active += 1
+            sp = t.get("spatial") if isinstance(t.get("spatial"), dict) else {}
+            is_aec_active = bool(
+                t.get("aec_active") is True
+                or t.get("playback_active") is True
+                or sp.get("aec_active") is True
+                or sp.get("aec_active_any") is True
+            )
             ev = t.get("aec_erle_db")
-            if isinstance(ev, (int, float)) and not isinstance(ev, bool) and math.isfinite(float(ev)):
+            has_finite_erle = isinstance(ev, (int, float)) and not isinstance(ev, bool) and math.isfinite(float(ev))
+            if has_finite_erle:
                 raw_erle_samples += 1
+            if is_aec_active:
+                raw_aec_active += 1
+                if not has_finite_erle:
+                    raw_aec_active_missing += 1
 
 aec_flag_active = bool(
     counters.get("aec_active") is True
@@ -428,7 +464,12 @@ elif aec_erle_p50 is not None:
 else:
     erle_count = raw_erle_samples
 
-if has_active_playback_turns and erle_count == 0:
+missing_active_erle = int(aec_active_missing_erle) if aec_active_missing_erle is not None else raw_aec_active_missing
+if missing_active_erle > 0:
+    violations.append(
+        f"aec_active_missing_erle_turns={missing_active_erle} (active-playback voice turn(s) missing AEC ERLE telemetry)"
+    )
+elif has_active_playback_turns and erle_count == 0:
     violations.append("aec_erle_sample_count=0 (active-playback voice turns missing AEC ERLE telemetry)")
 
 if violations:

@@ -732,6 +732,11 @@ enum ListeningGateOutput {
 ///   of an abrupt `0i16` cliff while keeping a `140 ms` (`7`-frame) raw lookback flushed if
 ///   speech resumes.
 #[derive(Debug)]
+/// Trailing unvoiced 20 ms frames (`5 * 20 ms = 100 ms`) after confirmed speech that mark
+/// local neural-VAD end-of-speech (`local_vad_eos_ms`) ahead of 350 ms server VAD so
+/// `QuackVoiceThinking` cannot reset the gate before local EOS is stamped.
+const LOCAL_VAD_EOS_UNVOICED_FRAMES: usize = 5;
+
 enum ListeningAudioGate {
     PreSpeechBuffering {
         warmup_remaining: usize,
@@ -782,6 +787,13 @@ impl ListeningAudioGate {
 
     fn is_post_speech_gated(&self) -> bool {
         matches!(self, Self::PostSpeechGated { .. })
+    }
+
+    fn trailing_nonspeech_after_speech(&self) -> Option<usize> {
+        match self {
+            Self::SpeechConfirmed { trailing_nonspeech } => Some(*trailing_nonspeech),
+            _ => None,
+        }
     }
 
     fn mark_speech_seen(&mut self) -> Vec<CaptureFrame> {
@@ -3397,10 +3409,17 @@ impl Core {
                         (f.level.rms_dbfs - self.vad.noise_floor_dbfs()).max(0.0),
                     );
                 }
+                let prev_trailing = self.listening_gate.trailing_nonspeech_after_speech();
                 let was_post_speech_gated = self.listening_gate.is_post_speech_gated();
                 let gate_out = self.listening_gate.process(&f, update);
-                if !was_post_speech_gated
-                    && self.listening_gate.is_post_speech_gated()
+                let crossed_local_vad_eos = prev_trailing
+                    .is_none_or(|n| n < LOCAL_VAD_EOS_UNVOICED_FRAMES)
+                    && self
+                        .listening_gate
+                        .trailing_nonspeech_after_speech()
+                        .is_some_and(|n| n >= LOCAL_VAD_EOS_UNVOICED_FRAMES);
+                if (crossed_local_vad_eos
+                    || (!was_post_speech_gated && self.listening_gate.is_post_speech_gated()))
                     && let Some(handle) = self.quack_voice.as_ref()
                 {
                     handle.mark_local_vad_eos();
@@ -10685,5 +10704,55 @@ mod tests {
         {
             a.stop();
         }
+    }
+
+    #[test]
+    fn listening_gate_marks_local_vad_eos_after_100ms_before_350ms_server_vad() {
+        let mut gate = ListeningAudioGate::new();
+        let speech_frame = CaptureFrame {
+            level: audio::Level::of(&[4000i16; 320]),
+            samples: vec![4000i16; 320].into(),
+            index: 1,
+        };
+        let quiet_frame = CaptureFrame {
+            level: audio::Level::of(&[20i16; 320]),
+            samples: vec![20i16; 320].into(),
+            index: 2,
+        };
+        let voiced = audio::VadFrameUpdate {
+            voice_active: true,
+            sustained_speech_ms: POST_SPEECH_CONFIRM_MS,
+            ..Default::default()
+        };
+        let unvoiced = audio::VadFrameUpdate {
+            voice_active: false,
+            sustained_speech_ms: 0,
+            ..Default::default()
+        };
+
+        // Drain warmup + confirm speech.
+        for _ in 0..=PRE_SPEECH_WARMUP_FRAMES {
+            let _ = gate.process(&speech_frame, voiced);
+        }
+        assert_eq!(gate.trailing_nonspeech_after_speech(), Some(0));
+
+        // 4 unvoiced frames (80 ms): still below 100 ms local EOS threshold.
+        for i in 1..LOCAL_VAD_EOS_UNVOICED_FRAMES {
+            let _ = gate.process(&quiet_frame, unvoiced);
+            assert_eq!(gate.trailing_nonspeech_after_speech(), Some(i));
+            assert!(!gate.is_post_speech_gated());
+        }
+        // 5th unvoiced frame (100 ms): crosses LOCAL_VAD_EOS_UNVOICED_FRAMES well before
+        // 350 ms server VAD and well before 560 ms PostSpeechGated.
+        let _ = gate.process(&quiet_frame, unvoiced);
+        assert_eq!(
+            gate.trailing_nonspeech_after_speech(),
+            Some(LOCAL_VAD_EOS_UNVOICED_FRAMES)
+        );
+        assert!(!gate.is_post_speech_gated());
+
+        // Mid-utterance speech resumes -> resets trailing count so final speech-end wins.
+        let _ = gate.process(&speech_frame, voiced);
+        assert_eq!(gate.trailing_nonspeech_after_speech(), Some(0));
     }
 }

@@ -82,13 +82,45 @@ pub fn lux() -> Option<(u32, f32)> {
 
 /// The newest 16-bit Active Force proximity counts (`u32::MAX`: none yet); written by the sensor thread.
 static PROX_RAW: AtomicU32 = AtomicU32::new(u32::MAX);
+/// Last proximity baseline that woke the UI (`u32::MAX`: none yet). Tracking cumulative drift from
+/// the anchor (instead of adjacent 250 ms sample delta) ensures gradual approaches (e.g.
+/// `100 -> 116 -> 132 -> 148`) still wake the idle UI loop cleanly while steady ±2-count noise
+/// produces zero idle wakeups.
+static PROX_WAKE_ANCHOR: AtomicU32 = AtomicU32::new(u32::MAX);
 /// Proximity readings so far (the UI feeds each one once).
 static PROX_SEQ: AtomicU32 = AtomicU32::new(0);
 
+const PROX_WAKE_DRIFT_COUNTS: u16 = 20;
+
+fn should_wake_for_proximity(anchor: &AtomicU32, counts: u16) -> bool {
+    let cur_u32 = u32::from(counts);
+    loop {
+        let prev = anchor.load(Ordering::Acquire);
+        if prev == u32::MAX {
+            if anchor
+                .compare_exchange(u32::MAX, cur_u32, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return false;
+            }
+            continue;
+        }
+        if counts.abs_diff(prev as u16) < PROX_WAKE_DRIFT_COUNTS {
+            return false;
+        }
+        if anchor
+            .compare_exchange(prev, cur_u32, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return true;
+        }
+    }
+}
+
 pub fn set_proximity_raw(counts: u16) {
-    let prev = PROX_RAW.swap(u32::from(counts), Ordering::Relaxed);
+    PROX_RAW.store(u32::from(counts), Ordering::Relaxed);
     PROX_SEQ.fetch_add(1, Ordering::Release);
-    if prev != u32::MAX && counts.abs_diff(prev as u16) >= 20 {
+    if should_wake_for_proximity(&PROX_WAKE_ANCHOR, counts) {
         super::renderer::wake_ui_loop();
     }
 }
@@ -824,6 +856,34 @@ mod tests {
         assert_ne!(
             dev.bus().lock().unwrap().reg(PS_CONF1_2).unwrap() & PS_HD_BIT,
             0
+        );
+    }
+
+    #[test]
+    fn proximity_wake_anchor_catches_gradual_approach_and_ignores_ambient_jitter() {
+        let anchor = AtomicU32::new(u32::MAX);
+        // Steady ambient jitter around 100 counts must produce zero wakeups.
+        for counts in [100u16, 102, 99, 101, 103, 98, 100] {
+            assert!(
+                !should_wake_for_proximity(&anchor, counts),
+                "ambient jitter {counts} must not wake idle UI"
+            );
+        }
+        // Gradual 16-count approach steps (each < 20 adjacent delta) must still wake once
+        // cumulative drift from anchor crosses >= 20 counts (`100 -> 116 -> 132`).
+        let mut woke_at = Vec::new();
+        for counts in [116u16, 132, 148, 148, 132, 116, 100] {
+            if should_wake_for_proximity(&anchor, counts) {
+                woke_at.push(counts);
+            }
+        }
+        assert!(
+            woke_at.contains(&132),
+            "gradual approach must wake UI at 132 (+32 over baseline 100), got {woke_at:?}"
+        );
+        assert!(
+            woke_at.contains(&100),
+            "gradual departure must also wake UI cleanly, got {woke_at:?}"
         );
     }
 

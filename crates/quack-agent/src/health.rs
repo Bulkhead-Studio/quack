@@ -158,6 +158,8 @@ pub struct HealthShaRollup {
     pub aec_erle_sample_count: u64,
     #[serde(default)]
     pub aec_active_turns: u64,
+    #[serde(default)]
+    pub aec_active_missing_erle_turns: u64,
     pub adapt_min_neg_margin: Option<f32>,
     pub wedged_resume_count: u64,
     pub wedged_resume_without_transcript_count: u64,
@@ -212,6 +214,8 @@ pub struct HealthScorecard {
     pub aec_erle_sample_count: u64,
     #[serde(default)]
     pub aec_active_turns: u64,
+    #[serde(default)]
+    pub aec_active_missing_erle_turns: u64,
     pub adapt_min_neg_margin: Option<f32>,
     pub wedged_resume_count: u64,
     pub wedged_resume_without_transcript_count: u64,
@@ -1222,6 +1226,15 @@ fn compute_rollup(
                 .is_some_and(|s| s.aec_active || s.aec_active_any)
         })
         .count() as u64;
+    let aec_active_missing_erle_turns = traces
+        .iter()
+        .filter(|t| {
+            t.spatial
+                .as_ref()
+                .is_some_and(|s| s.aec_active || s.aec_active_any)
+                && !t.aec_erle_db.is_some_and(f32::is_finite)
+        })
+        .count() as u64;
     aec_erle_samples.sort_by(|a, b| a.total_cmp(b));
     let aec_erle_p50_db = percentile_f32(&aec_erle_samples, 0.50);
 
@@ -1767,6 +1780,7 @@ fn compute_rollup(
         aec_erle_p50_db,
         aec_erle_sample_count,
         aec_active_turns,
+        aec_active_missing_erle_turns,
         adapt_min_neg_margin,
         wedged_resume_count,
         wedged_resume_without_transcript_count,
@@ -1874,6 +1888,7 @@ pub fn evaluate_health_window(
         aec_erle_p50_db: overall.aec_erle_p50_db,
         aec_erle_sample_count: overall.aec_erle_sample_count,
         aec_active_turns: overall.aec_active_turns,
+        aec_active_missing_erle_turns: overall.aec_active_missing_erle_turns,
         adapt_min_neg_margin: overall.adapt_min_neg_margin,
         wedged_resume_count: overall.wedged_resume_count,
         wedged_resume_without_transcript_count: overall.wedged_resume_without_transcript_count,
@@ -2761,6 +2776,7 @@ mod tests {
         assert_eq!(card.wake_total_cpu_p95_pct, Some(22.0));
         assert_eq!(card.aec_erle_sample_count, 3);
         assert_eq!(card.aec_active_turns, 1);
+        assert_eq!(card.aec_active_missing_erle_turns, 0);
         assert_eq!(card.aec_erle_p50_db, Some(16.0));
 
         let he = &card.by_input_language["he"];
@@ -2792,7 +2808,35 @@ mod tests {
         assert_eq!(sha_rollup.wake_total_cpu_p95_pct, Some(22.0));
         assert_eq!(sha_rollup.aec_erle_sample_count, 3);
         assert_eq!(sha_rollup.aec_active_turns, 1);
+        assert_eq!(sha_rollup.aec_active_missing_erle_turns, 0);
         assert_eq!(sha_rollup.aec_erle_p50_db, Some(16.0));
+
+        // Active AEC turn missing ERLE must be counted even when an inactive turn has ERLE.
+        let mut active_missing = classed_turn(76, TranscriptClass::En);
+        active_missing.trace.aec_erle_db = None;
+        active_missing.trace.spatial = Some(crate::trace::SpatialTurnSnapshot {
+            tdoa_samples: 0.0,
+            coherence: 0.8,
+            mvdr_suppression_db: 4.0,
+            cdr_avg_gain: 0.9,
+            noise_frozen: false,
+            noise_hops: 10,
+            rollbacks: 0,
+            health: "ok".into(),
+            aec_active: false,
+            peak_mvdr_suppression_db: 4.0,
+            peak_coherence: 0.8,
+            tdoa_at_peak_coherence: 0.0,
+            min_cdr_gain: 0.9,
+            aec_active_any: true,
+            failover_any: false,
+            rollbacks_delta: 0,
+        });
+        let mut traces_with_missing = traces.clone();
+        traces_with_missing.push(active_missing.finish("ok"));
+        let card_missing = evaluate_health_window(&traces_with_missing, &wakes, None, 24.0);
+        assert_eq!(card_missing.aec_active_turns, 2);
+        assert_eq!(card_missing.aec_active_missing_erle_turns, 1);
 
         // Backward-compatibility with older serialized HealthScorecard JSON lacking new fields.
         let mut legacy = serde_json::to_value(&card).unwrap();
@@ -2803,6 +2847,7 @@ mod tests {
             "aec_erle_p50_db",
             "aec_erle_sample_count",
             "aec_active_turns",
+            "aec_active_missing_erle_turns",
         ] {
             assert!(obj.remove(key).is_some(), "missing {key}");
         }
@@ -2812,5 +2857,6 @@ mod tests {
         assert_eq!(parsed.aec_erle_p50_db, None);
         assert_eq!(parsed.aec_erle_sample_count, 0);
         assert_eq!(parsed.aec_active_turns, 0);
+        assert_eq!(parsed.aec_active_missing_erle_turns, 0);
     }
 }

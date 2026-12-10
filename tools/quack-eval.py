@@ -3609,6 +3609,30 @@ def evaluate_soak_health_report(
         hard_failures.append(
             {"invariant": "query_pre_post_speech_turns", "observed": query_pre_post, "expected": 0}
         )
+    aec_active_turns = _get_opt_num(health_data, "aec_active_turns")
+    aec_active_missing_erle = _get_opt_num(health_data, "aec_active_missing_erle_turns")
+    aec_erle_samples = _get_opt_num(health_data, "aec_erle_sample_count")
+    if aec_active_missing_erle is not None and aec_active_missing_erle > 0:
+        hard_failures.append(
+            {
+                "invariant": "aec_active_missing_erle_turns",
+                "observed": aec_active_missing_erle,
+                "expected": 0,
+            }
+        )
+    elif (
+        aec_active_turns is not None
+        and aec_active_turns > 0
+        and aec_erle_samples is not None
+        and aec_erle_samples == 0
+    ):
+        hard_failures.append(
+            {
+                "invariant": "aec_erle_sample_count",
+                "observed": 0,
+                "expected": ">0 for active AEC turns",
+            }
+        )
 
     eos_stats = extract_language_eos_stats(health_data)
     hard_failures.extend(check_language_eos_budgets(eos_stats, baseline))
@@ -4289,6 +4313,8 @@ def run_verdict_selftest(as_json: bool = False) -> int:
                 },
             }
         },
+        {"aec_active_turns": 2, "aec_erle_sample_count": 0},
+        {"aec_active_turns": 2, "aec_active_missing_erle_turns": 1, "aec_erle_sample_count": 1},
         {"hard_violations": [{"code": "voice_sound_overlap", "severity": "hard", "count": 1, "message": "overlap"}]},
     ):
         bad_payload = {**soak_clean, **bad_soak}

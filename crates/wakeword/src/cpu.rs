@@ -7,6 +7,11 @@
 //! its ONNX Runtime intra-op worker pool threads).
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+/// Minimum interval between `/proc/self/task` scans from external observer threads (`stats()`).
+/// Keeps per-frame wake-manager `stats()` calls O(1) without scanning `/proc` 100×/s when idle.
+const EXTERNAL_PROC_SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
 
 /// CPU seconds used by the calling thread so far (`CLOCK_THREAD_CPUTIME_ID`, a vDSO call).
 pub fn thread_cpu_seconds() -> f64 {
@@ -112,6 +117,7 @@ pub struct PoolCpuMeter {
     seen_pool_tids: HashMap<u32, f64>,
     worker_cpu_s: f64,
     pool_cpu_s: f64,
+    last_pool_sample_at: Option<Instant>,
 }
 
 impl PoolCpuMeter {
@@ -123,6 +129,7 @@ impl PoolCpuMeter {
             seen_pool_tids: HashMap::new(),
             worker_cpu_s: 0.0,
             pool_cpu_s: 0.0,
+            last_pool_sample_at: None,
         }
     }
 
@@ -137,9 +144,11 @@ impl PoolCpuMeter {
                 self.seen_pool_tids.insert(tid, cpu_s);
             }
         }
+        self.last_pool_sample_at = Some(Instant::now());
     }
 
     fn sample_pool_delta(&mut self) -> f64 {
+        self.last_pool_sample_at = Some(Instant::now());
         let Some(live) = named_other_threads_cpu_seconds(self.target_comm, self.worker_tid) else {
             return 0.0;
         };
@@ -168,11 +177,16 @@ impl PoolCpuMeter {
         (delta_worker, delta_pool)
     }
 
-    /// Samples sibling pool threads from an external observer thread (e.g., the wake thread's
-    /// 1 s stats tick) so idle spin-wait CPU between evals is immediately accounted for, and
-    /// returns cumulative total CPU seconds (`worker_cpu_s + pool_cpu_s`).
+    /// Samples sibling pool threads from an external observer thread (rate-limited to at most once
+    /// per [`EXTERNAL_PROC_SAMPLE_INTERVAL`] so per-frame `stats()` queries never scan `/proc`
+    /// 100×/s while idle) and returns cumulative total CPU seconds (`worker_cpu_s + pool_cpu_s`).
     pub fn sample_external_total_s(&mut self) -> f64 {
-        let _ = self.sample_pool_delta();
+        let due = self
+            .last_pool_sample_at
+            .is_none_or(|t| t.elapsed() >= EXTERNAL_PROC_SAMPLE_INTERVAL);
+        if due {
+            let _ = self.sample_pool_delta();
+        }
         self.total_cpu_s()
     }
 
@@ -257,5 +271,24 @@ mod tests {
         {
             let _ = (dp, pool, total);
         }
+    }
+
+    #[test]
+    fn external_total_sample_is_rate_limited_inside_interval() {
+        let mut meter = PoolCpuMeter::new("quack-cpu-ratelimit-test");
+        meter.bind_worker_thread();
+        let first_ts = meter.last_pool_sample_at.expect("bind sets timestamp");
+        let _ = meter.sample_external_total_s();
+        assert_eq!(
+            meter.last_pool_sample_at,
+            Some(first_ts),
+            "immediate external stats poll must reuse cached timestamp without rescanning /proc"
+        );
+        meter.last_pool_sample_at = Some(first_ts - EXTERNAL_PROC_SAMPLE_INTERVAL - Duration::from_millis(10));
+        let _ = meter.sample_external_total_s();
+        assert!(
+            meter.last_pool_sample_at.unwrap() > first_ts - EXTERNAL_PROC_SAMPLE_INTERVAL,
+            "external stats poll after interval must refresh sample timestamp"
+        );
     }
 }

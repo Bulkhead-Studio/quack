@@ -202,8 +202,9 @@ while [ "\$#" -gt 0 ]; do
   esac
 done
 if [ "\$unit" = "mediamtx.service" ]; then
-  if [ -n "\$inv_match" ] && [ "\$inv_match" != "inv-canary-test-001" ]; then
-    exit 0
+  if [ -n "\$inv_match" ]; then
+    echo "FAIL: mediamtx.service journal check must NOT filter by _SYSTEMD_INVOCATION_ID" >&2
+    exit 9
   fi
   n="\$(cat "$STATE_DIR/mediamtx_lines" 2>/dev/null || echo 10)"
   if [ "\$n" -gt 0 ]; then
@@ -246,6 +247,7 @@ write_clean_health() {
   "sub2s_local_vad_barge_in_count": 2,
   "query_pre_post_speech_turns": 0,
   "aec_active_turns": 4,
+  "aec_active_missing_erle_turns": 0,
   "aec_erle_p50_db": 14.6,
   "aec_erle_sample_count": 4,
   "hard_violations": []
@@ -260,9 +262,9 @@ reset_clean_state() {
   write_proc_stat 1000 200
   echo "1" > "$STATE_DIR/mediamtx_installed"
   echo "120" > "$STATE_DIR/mediamtx_lines"
-  rm -f "$ROOT/var/lib/quack/packs/packs.db-wal"
+  rm -f "$ROOT/var/lib/quack/packs.db-wal" "$ROOT/var/lib/quack/packs/packs.db-wal"
   python3 -c 'import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(b"w" * 1024)' \
-    "$ROOT/var/lib/quack/packs/packs.db-wal"
+    "$ROOT/var/lib/quack/packs.db-wal"
   write_clean_health
 }
 
@@ -279,7 +281,8 @@ out="$(run_canary --soak 2>&1)" || fail "clean baseline canary unexpectedly fail
 assert_contains "$out" "quackctl parity:" "baseline should log quackctl parity"
 assert_contains "$out" "main-UI thread CPU:" "baseline should log main-UI thread CPU"
 assert_contains "$out" "mediamtx.service 1h journal lines: 120" "baseline should log mediamtx line count"
-assert_contains "$out" "packs.db-wal: 1024 bytes" "baseline should log packs.db-wal size"
+assert_contains "$out" "packs.db-wal (" "baseline should log packs.db-wal path"
+assert_contains "$out" "1024 bytes" "baseline should log packs.db-wal size"
 assert_contains "$out" "aec_erle_p50_db=14.6dB" "baseline should surface aec_erle_p50_db"
 assert_contains "$out" "aec_erle_sample_count=4" "baseline should surface aec_erle_sample_count"
 echo "PASS: clean baseline canary (all 5 checks + active-playback ERLE)"
@@ -287,7 +290,7 @@ echo "PASS: clean baseline canary (all 5 checks + active-playback ERLE)"
 # ---- 1b. Fresh-boot 0-turn soak pass + mediamtx absent + packs.db-wal absent ----
 reset_clean_state
 echo "0" > "$STATE_DIR/mediamtx_installed"
-rm -f "$ROOT/var/lib/quack/packs/packs.db-wal"
+rm -f "$ROOT/var/lib/quack/packs.db-wal" "$ROOT/var/lib/quack/packs/packs.db-wal"
 cat > "$STATE_DIR/health.json" <<'EOF'
 {
   "schema_version": 1,
@@ -348,20 +351,20 @@ out="$(run_canary 2>&1)" || rc=$?
 assert_contains "$out" "mediamtx.service logged 121 lines" "check (c) error message"
 echo "PASS: negctrl (c) mediamtx 1h journal rate > 120 rejected"
 
-# ---- 5. Negative control (d): packs.db-wal >= 2 MiB (2097152 bytes) ----
+# ---- 5. Negative control (d): packs.db-wal >= 2 MiB (2097152 bytes) at production state_dir path ----
 reset_clean_state
 python3 -c 'import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(b"\0" * 2097152)' \
-  "$ROOT/var/lib/quack/packs/packs.db-wal"
+  "$ROOT/var/lib/quack/packs.db-wal"
 rc=0
 out="$(run_canary 2>&1)" || rc=$?
-[ "$rc" -ne 0 ] || fail "check (d) failed to reject 2 MiB packs.db-wal"
+[ "$rc" -ne 0 ] || fail "check (d) failed to reject 2 MiB /var/lib/quack/packs.db-wal"
 assert_contains "$out" "2097152" "check (d) error message"
 
 # Boundary positive control: 2097151 bytes (< 2 MiB) must pass
 python3 -c 'import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(b"\0" * 2097151)' \
-  "$ROOT/var/lib/quack/packs/packs.db-wal"
+  "$ROOT/var/lib/quack/packs.db-wal"
 out="$(run_canary 2>&1)" || fail "check (d) rejected 2097151-byte packs.db-wal:\n$out"
-echo "PASS: negctrl (d) packs.db-wal 2 MiB ceiling (2097152 rejected, 2097151 passed)"
+echo "PASS: negctrl (d) packs.db-wal 2 MiB ceiling at /var/lib/quack/packs.db-wal (2097152 rejected, 2097151 passed)"
 
 # ---- 6. Negative controls (e): 4+1 double-response counters, wake_total_cpu_p95_pct, aec_erle_db ----
 inject_health_and_expect_fail() {
@@ -402,7 +405,9 @@ inject_health_and_expect_fail "query_pre_post_speech_turns=1" \
 inject_health_and_expect_fail "wake_total_cpu_p95_pct=25.5" \
   '{"wake_total_cpu_p95_pct": 25.5}' "wake_total_cpu_p95_pct"
 inject_health_and_expect_fail "aec_erle_sample_count=0 with active playback turns" \
-  '{"aec_active_turns": 4, "aec_erle_sample_count": 0, "aec_erle_p50_db": null}' "aec_erle_sample_count=0"
+  '{"aec_active_turns": 4, "aec_active_missing_erle_turns": 0, "aec_erle_sample_count": 0, "aec_erle_p50_db": null}' "aec_erle_sample_count=0"
+inject_health_and_expect_fail "active playback turn missing ERLE even when inactive turn has ERLE" \
+  '{"aec_active_turns": 2, "aec_active_missing_erle_turns": 1, "aec_erle_sample_count": 1, "aec_erle_p50_db": 15.0}' "aec_active_missing_erle_turns=1"
 inject_health_and_expect_fail "aec_active counter true with 0 ERLE samples" \
   '{"aec_active_turns": null, "counters": {"aec_active": true}, "aec_erle_sample_count": 0, "aec_erle_p50_db": null}' "aec_erle_sample_count=0"
 
