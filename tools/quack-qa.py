@@ -2615,7 +2615,7 @@ def v2_sessions() -> list[dict[str, Any]]:
                    expect_silent_ack=True, reject_out_of_lang_asr=True)]),
         dict(id="s06_disfluent_correction_with_pause", turns=[
             speech("correction", "Set a timer for two minutes... actually wait, make it five minutes.",
-                   tool="timer", expected_tool_args=timer(300), max_thinking_ms=4000)]),
+                   tool="timer", expected_tool_args=timer(300), expected_tool_calls=1, max_thinking_ms=4000)]),
         dict(id="s07_tool_fault_http_403_and_mp3_honesty", inject_fault="music_http_403", turns=[
             speech("playlist_denied", "Play my favorite playlist.", tool="music", forbidden_tools=["app_open"])]),
         dict(id="s07b_sounds_create_mp3_fault", inject_fault="sounds_create_mp3_decode_error", turns=[
@@ -4183,6 +4183,7 @@ def run_self_test() -> dict[str, Any]:
             and analyze_wav_dsp(silent_wav)["peak_dbfs"] == -120
             and len(sessions["s04_multilingual_noisy_kitchen_switch"]["turns"]) == 4
             and sessions["s03_resumption_multiturn_memory"]["turns"][1]["reconnect_with_resume"]
+            and sessions["s06_disfluent_correction_with_pause"]["turns"][0].get("expected_tool_calls") == 1
             and all(
                 t.get("expected_tool") == "conversation_end"
                 and t.get("expected_tool_args") == {"reason": "not_addressed"}

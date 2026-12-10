@@ -732,8 +732,8 @@ enum ListeningGateOutput {
 ///   of an abrupt `0i16` cliff while keeping a `140 ms` (`7`-frame) raw lookback flushed if
 ///   speech resumes.
 /// Trailing unvoiced 20 ms frames (`5 * 20 ms = 100 ms`) after confirmed speech that mark
-/// local neural-VAD end-of-speech (`local_vad_eos_ms`) ahead of 350 ms server VAD so
-/// `QuackVoiceThinking` cannot reset the gate before local EOS is stamped.
+/// local neural-VAD end-of-speech (`local_vad_eos_ms`) before the server VAD can end the turn
+/// and `QuackVoiceThinking` resets the gate.
 const LOCAL_VAD_EOS_UNVOICED_FRAMES: usize = 5;
 /// Allow a full second of confirmed-speech silence before using the local endpoint fallback.
 const LOCAL_VAD_COMMIT_UNVOICED_FRAMES: usize = 50;
@@ -10827,8 +10827,7 @@ mod tests {
             assert_eq!(gate.trailing_nonspeech_after_speech(), Some(i));
             assert!(!gate.is_post_speech_gated());
         }
-        // 5th unvoiced frame (100 ms): crosses LOCAL_VAD_EOS_UNVOICED_FRAMES well before
-        // 350 ms server VAD and well before 560 ms PostSpeechGated.
+        // The fifth unvoiced frame marks local EOS before the 560 ms trailing audio window ends.
         let _ = gate.process(&quiet_frame, unvoiced);
         assert_eq!(
             gate.trailing_nonspeech_after_speech(),

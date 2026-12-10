@@ -130,7 +130,7 @@ pub struct VoiceVadConfig {
     pub end_of_speech_sensitivity: &'static str,
     /// Leading audio kept before detected speech start (preserves hard initial consonants).
     pub prefix_padding_ms: u32,
-    /// Trailing silence required for end-of-speech (700 ms balances latency vs. turn completeness).
+    /// Trailing silence required for the server to end the turn.
     pub silence_duration_ms: u32,
     /// Server-side barge-in handling (`START_OF_ACTIVITY_INTERRUPTS`).
     pub activity_handling: &'static str,
@@ -151,24 +151,21 @@ impl VoiceVadConfig {
         }
     }
 
-    /// Responsive preset for multilingual / Hebrew households paired with `ListeningAudioGate`:
-    /// keeps the full `300 ms` prefix padding so soft Hebrew prefixes (`ת־/ש־/ל־/ב־`) are never
-    /// clipped, while trimming server-side trailing silence from `500 ms` to `350 ms` so
-    /// `ListeningAudioGate`'s `560 ms` local raw hold + server VAD don't stack >1 s of EOS drag
-    /// on Hebrew/multilingual utterances.
+    /// Keep a natural correction pause within one turn in multilingual and Hebrew sessions.
+    /// The 300 ms prefix protects soft onsets. `ListeningAudioGate` can still flush after a
+    /// second of locally confirmed silence when the server has not ended the turn.
     pub const fn multilingual_responsive() -> Self {
         Self {
             start_of_speech_sensitivity: "START_SENSITIVITY_HIGH",
             end_of_speech_sensitivity: "END_SENSITIVITY_HIGH",
             prefix_padding_ms: 300,
-            silence_duration_ms: 350,
+            silence_duration_ms: 900,
             activity_handling: "START_OF_ACTIVITY_INTERRUPTS",
         }
     }
 
     /// Select the server-side VAD preset for the configured household spoken languages.
-    /// Multilingual or Hebrew households use [`Self::multilingual_responsive`] to cut Hebrew EOS
-    /// drag without clipping natural pauses; monolingual English keeps [`Self::balanced`].
+    /// Multilingual or Hebrew households use the longer pause tolerance.
     pub fn for_spoken_languages(spoken_languages: &[String]) -> Self {
         let has_hebrew = spoken_languages
             .iter()
@@ -5017,7 +5014,7 @@ mod tests {
     }
 
     #[test]
-    fn multilingual_vad_preset_trims_hebrew_eos_drag_while_preserving_prefix_padding() {
+    fn multilingual_vad_keeps_a_spoken_correction_in_one_turn() {
         assert_eq!(VoiceVadConfig::default(), VoiceVadConfig::balanced());
         assert_eq!(VoiceVadConfig::balanced().silence_duration_ms, 500);
 
@@ -5027,7 +5024,7 @@ mod tests {
         let he_only = VoiceVadConfig::for_spoken_languages(&["he".into()]);
         assert_eq!(he_only, VoiceVadConfig::multilingual_responsive());
         assert_eq!(he_only.prefix_padding_ms, 300);
-        assert_eq!(he_only.silence_duration_ms, 350);
+        assert_eq!(he_only.silence_duration_ms, 900);
         assert_eq!(he_only.end_of_speech_sensitivity, "END_SENSITIVITY_HIGH");
 
         let multi = VoiceVadConfig::for_spoken_languages(&["en".into(), "he".into(), "ru".into()]);
@@ -5043,7 +5040,7 @@ mod tests {
         let setup = build_gemini_live_setup(&cfg, &VoiceConnectOptions::default().with_vad(Some(multi)));
         assert_eq!(
             setup["realtimeInputConfig"]["automaticActivityDetection"]["silenceDurationMs"],
-            json!(350)
+            json!(900)
         );
         assert_eq!(
             setup["realtimeInputConfig"]["automaticActivityDetection"]["prefixPaddingMs"],

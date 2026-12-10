@@ -7607,6 +7607,8 @@ struct V2TurnSpec {
     #[serde(default)]
     expected_tool_args: Option<Value>,
     #[serde(default)]
+    expected_tool_calls: Option<usize>,
+    #[serde(default)]
     forbidden_tools: Vec<String>,
     #[serde(default)]
     expected_output_contains_any: Vec<String>,
@@ -7894,6 +7896,10 @@ impl V2TurnSpec {
                         .is_some_and(|(_, canon_args)| json_subset(args, &canon_args))
             })).cloned().collect();
         let matched = resolve_v2_tool_matched(self.expected_tool.as_deref(), &self.accepted_tools, &matching);
+        let matched = match self.expected_tool_calls {
+            Some(count) => Some(matched.unwrap_or(true) && calls.len() == count),
+            None => matched,
+        };
         let forbidden = self.forbidden_tools.iter().any(|name| resolve_v2_tool_matched(Some(name), &[], calls) == Some(true));
         let lower = output.to_lowercase();
         let contains = |words: &[String]| {
@@ -7905,6 +7911,25 @@ impl V2TurnSpec {
             && self.expected_output_contains_all_groups.iter().all(|g| contains(g));
         (matched, forbidden, recall)
     }
+}
+
+#[test]
+fn v2_disfluent_correction_requires_one_final_tool_call() {
+    let turn: V2TurnSpec = serde_json::from_value(json!({
+        "id": "correction",
+        "wav_path": "a.wav",
+        "expected_tool": "timer",
+        "expected_tool_args": {"action": "set", "duration_secs": 300},
+        "expected_tool_calls": 1,
+    }))
+    .unwrap();
+    let premature = json!({"name": "timer", "args": {"action": "set", "duration_secs": 120}});
+    let corrected = json!({"name": "timer", "args": {"action": "set", "duration_secs": 300}});
+    assert_eq!(
+        turn.expectations(&[premature, corrected.clone()], "").0,
+        Some(false)
+    );
+    assert_eq!(turn.expectations(&[corrected], "").0, Some(true));
 }
 
 #[test]
