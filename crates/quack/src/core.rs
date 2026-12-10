@@ -731,12 +731,12 @@ enum ListeningGateOutput {
 ///   non-speech, then crossfades smoothly into a low comfort-noise floor (`~ -75 dBFS`) instead
 ///   of an abrupt `0i16` cliff while keeping a `140 ms` (`7`-frame) raw lookback flushed if
 ///   speech resumes.
-#[derive(Debug)]
 /// Trailing unvoiced 20 ms frames (`5 * 20 ms = 100 ms`) after confirmed speech that mark
 /// local neural-VAD end-of-speech (`local_vad_eos_ms`) ahead of 350 ms server VAD so
 /// `QuackVoiceThinking` cannot reset the gate before local EOS is stamped.
 const LOCAL_VAD_EOS_UNVOICED_FRAMES: usize = 5;
 
+#[derive(Debug)]
 enum ListeningAudioGate {
     PreSpeechBuffering {
         warmup_remaining: usize,
