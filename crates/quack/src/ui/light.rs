@@ -23,7 +23,7 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::backlight::Levels;
 
@@ -89,10 +89,10 @@ static PROX_RAW: AtomicU32 = AtomicU32::new(u32::MAX);
 static PROX_WAKE_ANCHOR: AtomicU32 = AtomicU32::new(u32::MAX);
 /// Proximity readings so far (the UI feeds each one once).
 static PROX_SEQ: AtomicU32 = AtomicU32::new(0);
-/// Bounded ring of recent `(seq, counts)` proximity readings so an idle 1 Hz UI loop replays
-/// every 250 ms sensor sample in chronological order into `AutoPresenceController` without losing
-/// confirming samples during gradual approaches.
-static PROX_HISTORY: Mutex<VecDeque<(u32, u16)>> = Mutex::new(VecDeque::new());
+/// Bounded ring of recent `(seq, counts, acquired_at)` proximity readings so an idle 1 Hz UI loop
+/// replays every 250 ms sensor sample in chronological order with its real acquisition timestamp
+/// (preventing batched replay from compressing a slow approach into the 700 ms wave-snooze window).
+static PROX_HISTORY: Mutex<VecDeque<(u32, u16, Instant)>> = Mutex::new(VecDeque::new());
 
 const PROX_WAKE_DRIFT_COUNTS: u16 = 20;
 const PROX_HISTORY_CAP: usize = 16;
@@ -123,6 +123,10 @@ fn should_wake_for_proximity(anchor: &AtomicU32, counts: u16) -> bool {
 }
 
 pub fn set_proximity_raw(counts: u16) {
+    set_proximity_raw_at(counts, Instant::now());
+}
+
+fn set_proximity_raw_at(counts: u16, acquired_at: Instant) {
     PROX_RAW.store(u32::from(counts), Ordering::Relaxed);
     {
         let mut hist = PROX_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
@@ -130,7 +134,7 @@ pub fn set_proximity_raw(counts: u16) {
         if hist.len() >= PROX_HISTORY_CAP {
             hist.pop_front();
         }
-        hist.push_back((seq, counts));
+        hist.push_back((seq, counts, acquired_at));
     }
     if should_wake_for_proximity(&PROX_WAKE_ANCHOR, counts) {
         super::renderer::wake_ui_loop();
@@ -146,12 +150,13 @@ pub fn proximity_raw() -> Option<(u32, u16)> {
     }
 }
 
-/// Returns all buffered proximity samples published after `after_seq` in chronological order.
-pub fn proximity_samples_since(after_seq: u32) -> Vec<(u32, u16)> {
+/// Returns all buffered proximity samples published after `after_seq` with their real acquisition
+/// timestamps in chronological order.
+pub fn proximity_samples_since(after_seq: u32) -> Vec<(u32, u16, Instant)> {
     let hist = PROX_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
     hist.iter()
         .copied()
-        .filter(|(seq, _)| seq.wrapping_sub(after_seq) != 0 && seq.wrapping_sub(after_seq) < 0x8000_0000)
+        .filter(|(seq, _, _)| seq.wrapping_sub(after_seq) != 0 && seq.wrapping_sub(after_seq) < 0x8000_0000)
         .collect()
 }
 
@@ -907,20 +912,24 @@ mod tests {
             "gradual departure must also wake UI cleanly, got {woke_at:?}"
         );
 
-        // Buffered sample replay must preserve every confirming sample (including both `148`s)
-        // even when the UI drains on a 1 Hz idle cadence.
+        // Buffered sample replay must preserve every confirming sample AND its real acquisition
+        // timestamp so a 750 ms excursion does not compress into the 700 ms wave-snooze window.
         let before_seq = PROX_SEQ.load(Ordering::Acquire);
-        for counts in [100u16, 116, 132, 148, 148, 132, 116, 100] {
-            set_proximity_raw(counts);
+        let t0 = Instant::now();
+        for (idx, counts) in [100u16, 116, 132, 148, 148, 132, 116, 100].into_iter().enumerate() {
+            set_proximity_raw_at(counts, t0 + Duration::from_millis(idx as u64 * 250));
         }
-        let replayed: Vec<u16> = proximity_samples_since(before_seq)
-            .into_iter()
-            .map(|(_, c)| c)
-            .collect();
+        let samples = proximity_samples_since(before_seq);
+        let replayed: Vec<u16> = samples.iter().map(|(_, c, _)| *c).collect();
         assert_eq!(
             replayed,
             vec![100, 116, 132, 148, 148, 132, 116, 100],
             "all 250ms proximity samples must replay losslessly across idle drains"
+        );
+        assert_eq!(
+            samples.last().unwrap().2.duration_since(samples.first().unwrap().2),
+            Duration::from_millis(7 * 250),
+            "replayed samples must retain their original sensor acquisition timestamps"
         );
     }
 

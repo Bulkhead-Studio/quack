@@ -243,11 +243,13 @@ impl QuackUiDriver {
         }
         let prox_samples = crate::ui::light::proximity_samples_since(self.last_prox_seq);
         if !prox_samples.is_empty() {
-            for (seq, raw) in prox_samples {
+            for (seq, raw, sample_at) in prox_samples {
                 self.last_prox_seq = seq;
+                let mut sample_ctx = ctx;
+                sample_ctx.now = sample_at;
                 actions.extend(
                     self.auto_presence
-                        .feed(PresenceSignal::Vcnl4200Raw(raw), &policy, ctx),
+                        .feed(PresenceSignal::Vcnl4200Raw(raw), &policy, sample_ctx),
                 );
             }
         } else if let Some((seq, raw)) = crate::ui::light::proximity_raw()

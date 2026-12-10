@@ -309,46 +309,54 @@ echo "  stock Sound Packs: synced v3.0"
 
 # (d) packs.db-wal size ceiling (< 2 MiB = 2097152 bytes)
 # Runtime opens `packs.db` directly under `state_dir` (default `/var/lib/quack/packs.db-wal`).
-state_dir="/var/lib/quack"
-if [ -r "${ROOT}/etc/quack/quack.toml" ]; then
-  cfg_state_dir="$(python3 - "${ROOT}/etc/quack/quack.toml" <<'PY'
+# Parse TOML directly and let OS path traversal resolve symlinks + `..` and preserve exact strings.
+python3 - "${ROOT}" "$packs" <<'PY'
 import os, sys, tomllib
 from pathlib import Path
-cfg_path = Path(sys.argv[1])
-try:
-    data = tomllib.loads(cfg_path.read_text(encoding="utf-8", errors="replace"))
-except Exception:
-    data = {}
-paths = data.get("paths")
-raw = paths.get("state_dir") if isinstance(paths, dict) else None
-if isinstance(raw, str) and raw.strip():
-    val = raw.strip()
-    if os.path.isabs(val):
-        print(os.path.normpath(val).rstrip("/") or "/")
-    else:
-        # Resolve relative state_dir against `/etc/quack` just like `Config::from_file`.
-        print(os.path.normpath(os.path.join("/etc/quack", val)).rstrip("/") or "/")
+
+root_arg = sys.argv[1]
+packs_dir = Path(sys.argv[2])
+cfg_path = Path(f"{root_arg}/etc/quack/quack.toml") if root_arg else Path("/etc/quack/quack.toml")
+
+raw_state_dir = None
+if cfg_path.is_file():
+    try:
+        data = tomllib.loads(cfg_path.read_text(encoding="utf-8", errors="replace"))
+        paths = data.get("paths")
+        val = paths.get("state_dir") if isinstance(paths, dict) else None
+        if isinstance(val, str) and val != "":
+            raw_state_dir = val
+    except Exception:
+        raw_state_dir = None
+
+if raw_state_dir is None:
+    state_base = Path(f"{root_arg}/var/lib/quack") if root_arg else Path("/var/lib/quack")
+elif os.path.isabs(raw_state_dir):
+    state_base = Path(f"{root_arg}{raw_state_dir}") if root_arg else Path(raw_state_dir)
+else:
+    cfg_dir = Path(f"{root_arg}/etc/quack") if root_arg else Path("/etc/quack")
+    state_base = cfg_dir / raw_state_dir
+
+candidates = [state_base / "packs.db-wal", packs_dir / "packs.db-wal"]
+seen_real: set[str] = set()
+checked = 0
+for wal in candidates:
+    if not wal.exists():
+        continue
+    real_key = os.path.realpath(str(wal))
+    if real_key in seen_real:
+        continue
+    seen_real.add(real_key)
+    checked += 1
+    wal_bytes = wal.stat().st_size
+    print(f"  packs.db-wal ({wal}): {wal_bytes} bytes (limit < 2097152)")
+    if wal_bytes >= 2097152:
+        print(f"FAIL: {wal} size={wal_bytes} bytes >= 2097152 (2 MiB ceiling)", file=sys.stderr)
+        sys.exit(1)
+
+if checked == 0:
+    print("  packs.db-wal: absent (clean)")
 PY
-)"
-  if [ -n "$cfg_state_dir" ]; then
-    state_dir="$cfg_state_dir"
-  fi
-fi
-packs_wal_checked=0
-for packs_wal in "${ROOT}${state_dir}/packs.db-wal" "$packs/packs.db-wal"; do
-  if [ -e "$packs_wal" ]; then
-    packs_wal_checked=1
-    wal_bytes="$(stat -c '%s' "$packs_wal" 2>/dev/null || stat -f '%z' "$packs_wal")"
-    echo "  packs.db-wal (${packs_wal}): ${wal_bytes} bytes (limit < 2097152)"
-    if [ "$wal_bytes" -ge 2097152 ]; then
-      echo "FAIL: $packs_wal size=${wal_bytes} bytes >= 2097152 (2 MiB ceiling)" >&2
-      exit 1
-    fi
-  fi
-done
-if [ "$packs_wal_checked" = "0" ]; then
-  echo "  packs.db-wal: absent (clean)"
-fi
 
 # (e) Strict 4-channel health, wake_total_cpu_p95_pct, and aec_erle_db telemetry check
 if [ "$RUN_SOAK" = "1" ]; then

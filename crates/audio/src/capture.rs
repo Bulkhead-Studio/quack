@@ -186,11 +186,10 @@ pub(crate) struct CaptureShared {
     wake_speech_active: Arc<AtomicBool>,
     /// Latest spatial telemetry + bounded per-turn rollup window (stereo Beamform only).
     spatial_state: Mutex<SpatialCaptureState>,
-    /// Lock-free latest finite WebRTC AEC3 ERLE in dB (`NaN` bits when AEC3 is idle or unconverged).
-    latest_aec_erle_db_bits: AtomicU32,
-    /// Monotonic publication sequence incremented whenever a finite ERLE sample is stored, so
-    /// consumers forward each capture sample at most once and never reload stale ERLE across turns.
-    latest_aec_erle_seq: std::sync::atomic::AtomicU64,
+    /// Lock-free packed `(seq: u32 << 32) | (erle_f32_bits: u32)` for WebRTC AEC3 ERLE in dB
+    /// (`NaN` bits when AEC3 is idle or unconverged). Packing sequence + value into one `AtomicU64`
+    /// guarantees readers never observe a torn `(old_seq, new_val)` pair across turn boundaries.
+    latest_aec_erle_packed: std::sync::atomic::AtomicU64,
     /// File backend in non-real-time mode: wait (up to 1 s) for room instead of dropping.
     patient: bool,
 }
@@ -202,8 +201,7 @@ impl CaptureShared {
             wake_subscribers: Mutex::new(Vec::new()),
             wake_speech_active: Arc::new(AtomicBool::new(false)),
             spatial_state: Mutex::new(SpatialCaptureState::default()),
-            latest_aec_erle_db_bits: AtomicU32::new(f32::NAN.to_bits()),
-            latest_aec_erle_seq: std::sync::atomic::AtomicU64::new(0),
+            latest_aec_erle_packed: std::sync::atomic::AtomicU64::new(u64::from(f32::NAN.to_bits())),
             patient,
         }
     }
@@ -211,20 +209,36 @@ impl CaptureShared {
     pub fn set_latest_aec_erle_db(&self, erle_db: Option<f32>) {
         let finite = erle_db.filter(|v| v.is_finite());
         let bits = finite.map_or(f32::NAN.to_bits(), f32::to_bits);
-        self.latest_aec_erle_db_bits.store(bits, Ordering::Release);
-        if finite.is_some() {
-            self.latest_aec_erle_seq.fetch_add(1, Ordering::Release);
+        let mut cur = self.latest_aec_erle_packed.load(Ordering::Acquire);
+        loop {
+            let cur_seq = (cur >> 32) as u32;
+            let next_seq = if finite.is_some() {
+                let s = cur_seq.wrapping_add(1);
+                if s == 0 { 1 } else { s }
+            } else {
+                cur_seq
+            };
+            let next = (u64::from(next_seq) << 32) | u64::from(bits);
+            match self.latest_aec_erle_packed.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
         }
     }
 
     pub fn latest_aec_erle_db(&self) -> Option<f32> {
-        let v = f32::from_bits(self.latest_aec_erle_db_bits.load(Ordering::Acquire));
-        v.is_finite().then_some(v)
+        self.latest_aec_erle_db_with_seq().1
     }
 
     pub fn latest_aec_erle_db_with_seq(&self) -> (u64, Option<f32>) {
-        let seq = self.latest_aec_erle_seq.load(Ordering::Acquire);
-        let v = f32::from_bits(self.latest_aec_erle_db_bits.load(Ordering::Acquire));
+        let packed = self.latest_aec_erle_packed.load(Ordering::Acquire);
+        let seq = u64::from((packed >> 32) as u32);
+        let v = f32::from_bits(packed as u32);
         (seq, v.is_finite().then_some(v))
     }
 

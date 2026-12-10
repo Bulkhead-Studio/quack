@@ -4267,17 +4267,22 @@ impl QuackApplianceController {
                                     timer.mark_end_of_speech();
                                     let _ = core_tx.send(CoreEvent::QuackVoiceThinking);
                                 }
-                                // Discard ONLY a complete standalone pre-tool filler ("Let me
-                                // check...", "רגע, בודק...") still buffered inside `opening_guard`
-                                // when a read-only query tool (`clock.now`, `sounds.search`, ...)
-                                // fires; never drop un-transcribed or substantive opening PCM
-                                // (e.g. "One second ago, it was red.").
+                                // Discard ONLY a complete, sentence-bounded standalone pre-tool
+                                // filler ("Let me check.", "רגע, בודק...") still buffered inside
+                                // `opening_guard` when a read-only query tool fires; never drop
+                                // un-transcribed, partial/mid-sentence, or substantive opening PCM
+                                // (e.g. `"One second"` followed by `" ago, it was red."`).
                                 let opening_cleaned = quack_agent::voice::sanitize_transcript_text(
                                     &opening_guard.raw_transcript,
                                 );
+                                let opening_has_boundary = opening_guard
+                                    .raw_transcript
+                                    .trim_end()
+                                    .ends_with(['.', '!', '?', '…', ':']);
                                 if !tool_completed_in_turn
                                     && quack_agent::health::is_query_tool(&canonical_tool)
                                     && !opening_guard.released
+                                    && opening_has_boundary
                                     && is_pre_tool_query_filler_exact(&opening_cleaned)
                                 {
                                     if !opening_guard.buf.is_empty() {
@@ -11613,6 +11618,56 @@ mod capture_tests {
         assert!(is_pre_tool_query_filler_exact("One second, let me check."));
         assert!(!is_pre_tool_query_filler_exact("One second ago, it was red."));
         assert!(!is_pre_tool_query_filler_prefix("One second ago, it was red."));
+
+        // Split-caption probe: `"One second"` (no sentence boundary) -> `ToolCall(clock_now)` ->
+        // `" ago, it was red."` must NOT discard buffered opening PCM before the rest of the
+        // caption arrives.
+        let (_dir2, controller2) = duck_sound_controller();
+        controller2.runtime().ctx.set_locale(quack_agent::state::LocaleConfig {
+            ui_language: "en".into(),
+            spoken_languages: vec!["en".into(), "he".into()],
+            follow_spoken_language: true,
+        });
+        let player2 = audio::Player::headless(48_000);
+        let (core_tx2, _core_rx2) = std::sync::mpsc::channel();
+        let (ui_tx2, _ui_rx2) = std::sync::mpsc::channel();
+        let session2 = Arc::new(ScriptedResultVoiceSession::new());
+        session2.push_ok(VoiceEvent::SessionReady);
+        session2.push_ok(VoiceEvent::InputTranscriptComplete(Some(
+            "What color was it and what time is it?".into(),
+        )));
+        session2.push_ok(VoiceEvent::AudioPcm24k(vec![41u8; 2_400]));
+        session2.push_ok(VoiceEvent::OutputTranscript("One second".into()));
+        session2.push_ok(VoiceEvent::ToolCall {
+            call_id: "clock-split".into(),
+            name: "clock_now".into(),
+            arguments: json!({}),
+        });
+        controller2.inject_qa_voice(session2.clone());
+        let handle2 = controller2
+            .start_live_voice_turn(player2, core_tx2, ui_tx2, Some("en".into()))
+            .unwrap();
+        let deadline2 = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline2 && session2.tool_response_count.load(Ordering::Acquire) < 1
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(session2.tool_response_count.load(Ordering::Acquire), 1);
+        session2.push_ok(VoiceEvent::OutputTranscript(" ago, it was red. It is ten thirty.".into()));
+        session2.push_ok(VoiceEvent::AudioPcm24k(vec![43u8; 4_800]));
+        session2.push_ok(VoiceEvent::TurnComplete);
+        let deadline2 = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline2 && controller2.runtime().ctx.traces.recent(4).is_empty() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let traces2 = controller2.runtime().ctx.traces.recent(4);
+        assert!(!traces2.is_empty(), "expected TurnTrace for split caption");
+        assert_eq!(
+            traces2[0].suppressed_audio_chunks, 0,
+            "partial 'One second' without boundary before ToolCall must NOT be discarded: {:?}",
+            traces2[0]
+        );
+        handle2.cancel(&controller2);
     }
 
     #[cfg(feature = "qa")]

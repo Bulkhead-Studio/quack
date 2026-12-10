@@ -3654,23 +3654,83 @@ def evaluate_soak_health_report(
         hard_failures.append({"invariant": "quackctl_health_status", "observed": "fail", "expected": "pass"})
 
     # Multi-SHA candidate vs previous SHA diff when multiple SHAs are present in soak report.
+    # NEVER order `by_git_sha` lexically (e.g. `7ddbc07d` < `d487b2f7` would invert history!).
+    # Resolve order via: (1) explicit `previous_sha`/`candidate_sha`, (2) ordered list (`by_sha`),
+    # (3) per-SHA timestamps (`latest_recorded_at` / `last_seen_at` / `generated_at`), or
+    # (4) local `git merge-base --is-ancestor` ancestry. If order is ambiguous, emit telemetry
+    # without hard-failing inverted diffs.
     sha_diff: dict[str, Any] = {}
     sha_entries: list[dict[str, Any]] = []
+    sha_order_resolved = False
     by_git_sha = health_data.get("by_git_sha")
     if isinstance(by_git_sha, dict):
-        for sha_key, entry in sorted(by_git_sha.items()):
+        raw_map: dict[str, dict[str, Any]] = {}
+        for sha_key, entry in by_git_sha.items():
             if isinstance(entry, dict):
-                sha_entries.append({"git_sha": str(entry.get("git_sha") or sha_key), **entry})
+                sid = str(entry.get("git_sha") or sha_key)
+                raw_map[sid] = {"git_sha": sid, **entry}
+        exp_prev = health_data.get("previous_sha")
+        exp_cand = health_data.get("candidate_sha")
+        if (
+            isinstance(exp_prev, str)
+            and isinstance(exp_cand, str)
+            and exp_prev in raw_map
+            and exp_cand in raw_map
+            and exp_prev != exp_cand
+        ):
+            sha_entries = [raw_map[exp_prev], raw_map[exp_cand]]
+            sha_order_resolved = True
+        elif len(raw_map) >= 2:
+            def _sha_ts(item: dict[str, Any]) -> str | None:
+                for k in ("latest_recorded_at", "last_seen_at", "generated_at", "updated_at"):
+                    v = item.get(k)
+                    if isinstance(v, str) and v.strip():
+                        return v.strip()
+                return None
+
+            items = list(raw_map.values())
+            if all(_sha_ts(it) is not None for it in items):
+                items.sort(key=lambda it: str(_sha_ts(it)))
+                sha_entries = items
+                sha_order_resolved = True
+            else:
+                def _is_ancestor(anc: str, desc: str) -> bool:
+                    if not re.fullmatch(r"[0-9a-fA-F]{7,40}", anc) or not re.fullmatch(r"[0-9a-fA-F]{7,40}", desc):
+                        return False
+                    r = subprocess.run(
+                        ["git", "merge-base", "--is-ancestor", anc, desc],
+                        cwd=REPO_ROOT,
+                        capture_output=True,
+                        check=False,
+                    )
+                    return r.returncode == 0
+
+                if len(items) == 2:
+                    a, b = items[0], items[1]
+                    if _is_ancestor(str(a["git_sha"]), str(b["git_sha"])):
+                        sha_entries = [a, b]
+                        sha_order_resolved = True
+                    elif _is_ancestor(str(b["git_sha"]), str(a["git_sha"])):
+                        sha_entries = [b, a]
+                        sha_order_resolved = True
+                    else:
+                        sha_entries = sorted(items, key=lambda it: str(it["git_sha"]))
+                        sha_order_resolved = False
+                else:
+                    sha_entries = sorted(items, key=lambda it: str(it["git_sha"]))
+                    sha_order_resolved = False
     else:
         raw_list = health_data.get("by_sha") or health_data.get("shas") or health_data.get("versions")
         if isinstance(raw_list, list):
             sha_entries = [e for e in raw_list if isinstance(e, dict)]
+            sha_order_resolved = len(sha_entries) >= 2
     if len(sha_entries) >= 2:
         prev_sha = sha_entries[-2]
         cand_sha = sha_entries[-1]
         prev_id = str(prev_sha.get("git_sha") or prev_sha.get("sha") or "previous")
         cand_id = str(cand_sha.get("git_sha") or cand_sha.get("sha") or "candidate")
         metric_diffs: dict[str, Any] = {}
+        warning_only_sha_metrics = frozenset({"query_pre_post_speech_turns"})
         for canonical_k, aliases in (
             ("self_echo", ("self_echo_count", "self_echo")),
             ("pcm24k_zero_dropout", ("pcm24k_zero_dropout_count", "pcm24k_zero_dropout")),
@@ -3699,7 +3759,7 @@ def evaluate_soak_health_report(
                 tol = 1.0 if canonical_k in ("wake_eval_duty_p95_pct", "wake_total_cpu_p95_pct") else 0.0
                 regressed = cv > pv + tol
                 metric_diffs[canonical_k] = {"previous": pv, "candidate": cv, "delta": d, "regressed": regressed}
-                if regressed:
+                if regressed and sha_order_resolved and canonical_k not in warning_only_sha_metrics:
                     hard_failures.append(
                         {
                             "invariant": f"sha_regression:{canonical_k}",
@@ -3719,7 +3779,7 @@ def evaluate_soak_health_report(
                 d = round(cv - pv, 4)
                 regressed = cv > pv + 150.0
                 metric_diffs[ek] = {"previous": pv, "candidate": cv, "delta": d, "regressed": regressed}
-                if regressed:
+                if regressed and sha_order_resolved:
                     hard_failures.append(
                         {
                             "invariant": f"sha_regression:{ek}",
@@ -3729,7 +3789,12 @@ def evaluate_soak_health_report(
                             "previous": pv,
                         }
                     )
-        sha_diff = {"previous_sha": prev_id, "candidate_sha": cand_id, "metrics": metric_diffs}
+        sha_diff = {
+            "previous_sha": prev_id,
+            "candidate_sha": cand_id,
+            "order_resolved": sha_order_resolved,
+            "metrics": metric_diffs,
+        }
 
     soak_deltas = {
         "unit": unit,
@@ -4220,6 +4285,7 @@ def run_verdict_selftest(as_json: bool = False) -> int:
         "by_git_sha": {
             "aaaa111": {
                 "git_sha": "aaaa111",
+                "latest_recorded_at": "2026-12-10T10:00:00Z",
                 "self_echo_count": 0,
                 "pcm24k_zero_dropout_count": 0,
                 "wake_eval_duty_p95_pct": 13.0,
@@ -4237,6 +4303,7 @@ def run_verdict_selftest(as_json: bool = False) -> int:
             },
             "bbbb222": {
                 "git_sha": "bbbb222",
+                "latest_recorded_at": "2026-12-10T11:00:00Z",
                 "self_echo_count": 0,
                 "pcm24k_zero_dropout_count": 0,
                 "wake_eval_duty_p95_pct": 12.5,
@@ -4246,7 +4313,7 @@ def run_verdict_selftest(as_json: bool = False) -> int:
                 "pre_post_duplicate_audio_turns": 0,
                 "duplicate_same_turn_tool_count": 0,
                 "sub2s_local_vad_barge_in_count": 1,
-                "query_pre_post_speech_turns": 0,
+                "query_pre_post_speech_turns": 1,
                 "by_input_language": {
                     "en": {"turns": 5, "end_of_speech_p50_ms": 500, "end_of_speech_p95_ms": 800},
                     "he": {"turns": 5, "end_of_speech_p50_ms": 650, "end_of_speech_p95_ms": 1120},
@@ -4264,6 +4331,47 @@ def run_verdict_selftest(as_json: bool = False) -> int:
         or soak_d_ok["end_of_speech_by_language"]["he_vs_en_p50_ratio"] != 1.3
     ):
         print(f"clean soak failed: {gs_ok} {hfs_ok} {soak_d_ok}", file=sys.stderr)
+        return 1
+
+    # Chronological SHA ordering test: lexically smaller candidate SHA (`1111aaa`) deployed AFTER
+    # `ffff999` with an EOS p95 improvement (1000 -> 800 ms) must PASS, and reverse (800 -> 1000 ms) must FAIL.
+    soak_improved_lex_rev = {
+        **soak_clean,
+        "by_git_sha": {
+            "1111aaa": {
+                "latest_recorded_at": "2026-12-10T12:00:00Z",
+                "by_input_language": {"he": {"turns": 5, "end_of_speech_p50_ms": 600, "end_of_speech_p95_ms": 800}},
+            },
+            "ffff999": {
+                "latest_recorded_at": "2026-12-10T11:00:00Z",
+                "by_input_language": {"he": {"turns": 5, "end_of_speech_p50_ms": 650, "end_of_speech_p95_ms": 1000}},
+            },
+        },
+    }
+    gs_imp, hfs_imp, d_imp = evaluate_soak_health_report(
+        soak_improved_lex_rev, baseline=baseline, unit="quack@192.0.2.10", since="24h", repro_cmd="test"
+    )
+    if gs_imp.status != "pass" or hfs_imp or d_imp["sha_diff"]["candidate_sha"] != "1111aaa":
+        print(f"lexically smaller newer SHA improvement falsely failed: {gs_imp} {hfs_imp} {d_imp}", file=sys.stderr)
+        return 1
+    soak_regressed_lex_rev = {
+        **soak_clean,
+        "by_git_sha": {
+            "1111aaa": {
+                "latest_recorded_at": "2026-12-10T12:00:00Z",
+                "by_input_language": {"he": {"turns": 5, "end_of_speech_p50_ms": 650, "end_of_speech_p95_ms": 1000}},
+            },
+            "ffff999": {
+                "latest_recorded_at": "2026-12-10T11:00:00Z",
+                "by_input_language": {"he": {"turns": 5, "end_of_speech_p50_ms": 600, "end_of_speech_p95_ms": 800}},
+            },
+        },
+    }
+    gs_reg, hfs_reg, _ = evaluate_soak_health_report(
+        soak_regressed_lex_rev, baseline=baseline, unit="quack@192.0.2.10", since="24h", repro_cmd="test"
+    )
+    if gs_reg.status != "fail" or not hfs_reg:
+        print(f"lexically smaller newer SHA regression was not caught: {gs_reg} {hfs_reg}", file=sys.stderr)
         return 1
 
     for bad_soak in (

@@ -145,6 +145,8 @@ pub struct HealthViolation {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct HealthShaRollup {
     pub git_sha: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_recorded_at: Option<DateTime<Utc>>,
     pub total_turns: u64,
     pub total_wakes: u64,
     pub non_productive_wakes: u64,
@@ -1769,8 +1771,15 @@ fn compute_rollup(
     }
     .to_string();
 
+    let latest_recorded_at = traces
+        .iter()
+        .map(|t| t.started_at)
+        .chain(wake_events.iter().map(|e| e.recorded_at))
+        .max();
+
     HealthShaRollup {
         git_sha,
+        latest_recorded_at,
         total_turns,
         total_wakes,
         non_productive_wakes,

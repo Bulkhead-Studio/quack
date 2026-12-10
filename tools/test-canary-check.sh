@@ -380,7 +380,35 @@ mv -f "$STATE_DIR/quack.toml.bak" "$ROOT/etc/quack/quack.toml"
 rm -rf "$ROOT/etc/quack/custom-state"
 [ "$rc" -ne 0 ] || fail "check (d) failed to parse single-quoted relative state_dir with trailing TOML comment"
 assert_contains "$out" "2097152" "check (d) custom TOML error message"
-echo "PASS: negctrl (d) packs.db-wal 2 MiB ceiling at /var/lib/quack/packs.db-wal + custom TOML (2097152 rejected, 2097151 passed)"
+
+# Trailing-space state_dir and symlink + `..` traversal must both resolve via OS filesystem, not normpath/strip.
+cp "$ROOT/etc/quack/quack.toml" "$STATE_DIR/quack.toml.bak"
+mkdir -p "$ROOT/etc/quack/spaced-dir "
+cat > "$ROOT/etc/quack/quack.toml" <<'TOML'
+[paths]
+state_dir = 'spaced-dir '
+TOML
+python3 -c 'import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(b"\0" * 2097152)' \
+  "$ROOT/etc/quack/spaced-dir /packs.db-wal"
+rc=0
+out="$(run_canary 2>&1)" || rc=$?
+rm -rf "$ROOT/etc/quack/spaced-dir "
+[ "$rc" -ne 0 ] || fail "check (d) failed to preserve trailing space in state_dir"
+
+mkdir -p "$ROOT/var/lib/alt-parent/leaf"
+ln -s "$ROOT/var/lib/alt-parent/leaf" "$ROOT/etc/quack/link-to-leaf"
+cat > "$ROOT/etc/quack/quack.toml" <<'TOML'
+[paths]
+state_dir = 'link-to-leaf/..'
+TOML
+python3 -c 'import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(b"\0" * 2097152)' \
+  "$ROOT/var/lib/alt-parent/packs.db-wal"
+rc=0
+out="$(run_canary 2>&1)" || rc=$?
+mv -f "$STATE_DIR/quack.toml.bak" "$ROOT/etc/quack/quack.toml"
+rm -rf "$ROOT/etc/quack/link-to-leaf" "$ROOT/var/lib/alt-parent"
+[ "$rc" -ne 0 ] || fail "check (d) failed to resolve symlink + .. state_dir via filesystem"
+echo "PASS: negctrl (d) packs.db-wal 2 MiB ceiling at /var/lib/quack/packs.db-wal + custom/spaced/symlink TOML"
 
 # ---- 6. Negative controls (e): 4+1 double-response counters, wake_total_cpu_p95_pct, aec_erle_db ----
 inject_health_and_expect_fail() {
