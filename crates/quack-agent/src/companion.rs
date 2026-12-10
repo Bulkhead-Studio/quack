@@ -96,9 +96,6 @@ const MAX_OAUTH_PENDING: usize = 16;
 const INDEX_HTML: &str = include_str!("companion_web/index.html");
 const APP_CSS: &str = include_str!("companion_web/app.css");
 const APP_JS: &str = include_str!("companion_web/app.js");
-const DISPLAY_HTML: &str = include_str!("companion_web/display.html");
-const DISPLAY_CSS: &str = include_str!("companion_web/display.css");
-const DISPLAY_JS: &str = include_str!("companion_web/display.js");
 const MANIFEST_JSON: &str = include_str!("companion_web/manifest.json");
 const ICON_SVG: &str = include_str!("companion_web/icon.svg");
 const FAVICON_ICO: &[u8] = include_bytes!("companion_web/favicon.ico");
@@ -107,12 +104,6 @@ const ICON_192_PNG: &[u8] = include_bytes!("companion_web/icon-192.png");
 const ICON_512_PNG: &[u8] = include_bytes!("companion_web/icon-512.png");
 
 const CSP_HTML: &str = "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'";
-/// Dedicated CSP for the Slint-WASM `/display` frontend: permits WebAssembly compilation
-/// (`'wasm-unsafe-eval'`) and `winit` canvas inline style sizing while forbidding inline scripts,
-/// eval, and framing.
-const CSP_DISPLAY_WASM: &str = "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'";
-const DISPLAY_BOOTSTRAP_TTL_SECS: u64 = 60;
-const MAX_DISPLAY_BOOTSTRAP_NONCES: usize = 8;
 
 const ALLOWED_COMPANION_TOOLS: &[&str] = &[
     "device.status",
@@ -228,7 +219,6 @@ fn is_owner_only_route(method: &str, path: &str) -> bool {
             | ("DELETE", "/api/link/peer")
             | ("POST", "/api/link/shared-albums")
             | ("POST", "/api/pair/devices/role")
-            | ("POST", "/api/display/pair-decision")
             | ("GET", "/api/youtube/policy")
             | ("POST", "/api/youtube/policy")
             | ("POST", "/api/music/pinned")
@@ -446,33 +436,12 @@ struct CachedEndpointProbe {
     probing: bool,
 }
 
-#[derive(Debug, Clone)]
-struct DisplayBootstrapNonce {
-    nonce_sha256: String,
-    device_name: String,
-    expected_peer_ip: Option<IpAddr>,
-    expires_at: u64,
-}
-
-/// Pre-loaded static Slint-WASM bundle cached once at server startup so Tokio workers never perform
-/// blocking disk I/O or allocate multi-MB copies per HTTP connection.
-#[derive(Debug, Clone)]
-struct DisplayWasmBundle {
-    index_html: Vec<u8>,
-    boot_css: Vec<u8>,
-    boot_js: Vec<u8>,
-    wasm_js: Vec<u8>,
-    wasm_raw: Vec<u8>,
-    wasm_gz: Option<Vec<u8>>,
-}
-
 struct CompanionState {
     runtime: Arc<QuackRuntime>,
     config: CompanionConfig,
     local_addr: SocketAddr,
     mdns_host: String,
     friendly_url: String,
-    display_wasm_bundle: Option<DisplayWasmBundle>,
     running: AtomicBool,
     sessions_path: PathBuf,
     ai_auth_path: PathBuf,
@@ -480,7 +449,6 @@ struct CompanionState {
     ha_disabled_path: PathBuf,
     photos_root: PathBuf,
     sessions: Mutex<Vec<StoredSessionRecord>>,
-    display_bootstrap_nonces: Mutex<Vec<DisplayBootstrapNonce>>,
     qr_pairing: Mutex<Option<QrPairingState>>,
     pending_tap: Mutex<Option<PendingTapInternal>>,
     pair_failures: Mutex<HashMap<IpAddr, Vec<u64>>>,
@@ -587,42 +555,6 @@ impl CompanionServerHandle {
         self.state.local_addr
     }
 
-    /// Mints a single-use 60-second bootstrap nonce for a Cast satellite display launched over
-    /// SHA-256-pinned Cast TLS. Delivered via URL fragment (`#bootstrap=<nonce>`) and redeemed once
-    /// via `POST /api/display/redeem` (bound to `expected_peer_ip` when provided) into an
-    /// `HttpOnly` `Member` session cookie.
-    pub fn mint_display_bootstrap_nonce(
-        &self,
-        device_name: &str,
-        expected_peer_ip: Option<IpAddr>,
-    ) -> Result<String, String> {
-        let raw_nonce = csprng_hex(32)?;
-        let nonce_sha256 = sha256_hex(raw_nonce.as_bytes());
-        let now = now_epoch_u64();
-        let clean_name = sanitize_text(device_name, 48).trim().to_string();
-        let device_name = if clean_name.is_empty() {
-            "Satellite Display".to_string()
-        } else {
-            clean_name
-        };
-        let mut guard = self
-            .state
-            .display_bootstrap_nonces
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.retain(|entry| entry.expires_at > now);
-        while guard.len() >= MAX_DISPLAY_BOOTSTRAP_NONCES {
-            guard.remove(0);
-        }
-        guard.push(DisplayBootstrapNonce {
-            nonce_sha256,
-            device_name,
-            expected_peer_ip,
-            expires_at: now + DISPLAY_BOOTSTRAP_TTL_SECS,
-        });
-        Ok(raw_nonce)
-    }
-
     pub fn shutdown(&self) {
         self.state.running.store(false, Ordering::SeqCst);
         if let Some(tx) = self.shutdown_tx.lock().unwrap().take() {
@@ -691,8 +623,6 @@ pub async fn start_companion_server(
         let _ = std::fs::set_permissions(&photos_root, std::fs::Permissions::from_mode(0o700));
     }
 
-    let display_wasm_bundle =
-        resolve_display_wasm_dir(&config.state_dir).and_then(|dir| load_display_wasm_bundle(&dir));
     let loaded_sessions = load_sessions(&sessions_path)?;
     let state = Arc::new(CompanionState {
         runtime,
@@ -700,7 +630,6 @@ pub async fn start_companion_server(
         local_addr,
         mdns_host,
         friendly_url,
-        display_wasm_bundle,
         running: AtomicBool::new(true),
         sessions_path,
         ai_auth_path,
@@ -708,7 +637,6 @@ pub async fn start_companion_server(
         ha_disabled_path,
         photos_root,
         sessions: Mutex::new(loaded_sessions),
-        display_bootstrap_nonces: Mutex::new(Vec::new()),
         qr_pairing: Mutex::new(None),
         pending_tap: Mutex::new(None),
         pair_failures: Mutex::new(HashMap::new()),
@@ -908,7 +836,7 @@ impl CompanionState {
     }
 
     fn revoke_all_devices(&self) -> Result<Vec<String>, String> {
-        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.sessions.lock().unwrap();
         let owners: Vec<String> = guard
             .iter()
             .map(|s| voice_owner_principal(&s.token_sha256))
@@ -919,7 +847,7 @@ impl CompanionState {
     }
 
     fn revoke_device(&self, device_id: &str) -> Result<(Option<String>, usize), String> {
-        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.sessions.lock().unwrap();
         let mut revoked_owner = None;
         guard.retain(|s| {
             if s.id == device_id {
@@ -940,7 +868,7 @@ impl CompanionState {
         &self,
         device_id: &str,
     ) -> Result<Result<(Option<String>, usize), &'static str>, String> {
-        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.sessions.lock().unwrap();
         let Some(pos) = guard.iter().position(|s| s.id == device_id) else {
             return Ok(Ok((None, guard.len())));
         };
@@ -966,7 +894,7 @@ impl CompanionState {
         device_id: &str,
         role: DeviceRole,
     ) -> Result<Result<Option<PairedDeviceSummary>, &'static str>, String> {
-        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.sessions.lock().unwrap();
         let Some(pos) = guard.iter().position(|s| s.id == device_id) else {
             return Ok(Ok(None));
         };
@@ -1030,7 +958,7 @@ impl CompanionState {
             "web".to_string()
         };
         let id = csprng_hex(8)?;
-        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.sessions.lock().unwrap();
         let role = if guard.iter().any(|s| s.role == DeviceRole::Owner) {
             DeviceRole::Member
         } else {
@@ -1060,64 +988,13 @@ impl CompanionState {
         ))
     }
 
-    /// Mints a `DeviceRole::Member` session strictly for a LAN Cast satellite display.
-    /// Never promotes a Cast display to `Owner` so the household's primary phone keeps ownership.
-    fn mint_display_session(
-        &self,
-        device_name: &str,
-    ) -> Result<(String, PairedDeviceSummary), String> {
-        let raw_token = csprng_hex(32)?;
-        let token_hash = sha256_hex(raw_token.as_bytes());
-        let now = now_epoch_u64();
-        let clean_name = sanitize_text(device_name, 48).trim().to_string();
-        let device_name = if clean_name.is_empty() {
-            "Satellite Display".to_string()
-        } else {
-            clean_name
-        };
-        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        let id = if let Some(existing) = guard
-            .iter_mut()
-            .find(|s| s.client_kind == "display" && s.device_name == device_name)
-        {
-            existing.token_sha256 = token_hash;
-            existing.last_seen_at = now;
-            existing.role = DeviceRole::Member;
-            existing.id.clone()
-        } else {
-            let new_id = csprng_hex(8)?;
-            guard.push(StoredSessionRecord {
-                id: new_id.clone(),
-                token_sha256: token_hash,
-                device_name: device_name.clone(),
-                client_kind: "display".to_string(),
-                role: DeviceRole::Member,
-                paired_at: now,
-                last_seen_at: now,
-            });
-            new_id
-        };
-        save_sessions(&self.sessions_path, &guard)?;
-        Ok((
-            raw_token,
-            PairedDeviceSummary {
-                id,
-                device_name,
-                client_kind: "display".to_string(),
-                role: DeviceRole::Member,
-                paired_at: now,
-                last_seen_at: now,
-            },
-        ))
-    }
-
     fn authenticate_token(&self, token: &str) -> Option<AuthenticatedDevice> {
         if token.is_empty() || token.len() > 256 || token.bytes().any(|b| b.is_ascii_control()) {
             return None;
         }
         let candidate_hash = sha256_hex(token.as_bytes());
         let now = now_epoch_u64();
-        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.sessions.lock().unwrap();
         let mut matched_idx = None;
         for (idx, sess) in guard.iter().enumerate() {
             if constant_time_eq(sess.token_sha256.as_bytes(), candidate_hash.as_bytes()) {
@@ -1329,8 +1206,6 @@ async fn handle_connection(
     let is_public_api = matches!(
         (head.method.as_str(), head.path.as_str()),
         ("GET", "/api/info")
-            | ("GET", "/api/health")
-            | ("POST", "/api/display/redeem")
             | ("POST", "/api/pair/claim")
             | ("POST", "/api/pair/request")
             | ("GET", "/api/pair/status")
@@ -1847,13 +1722,10 @@ async fn write_http_response<W: AsyncWriteExt + Unpin>(
          X-Frame-Options: DENY\r\n\
          Referrer-Policy: no-referrer\r\n",
     );
-    if is_api || set_cookie.is_some() {
+    if is_api {
         head.push_str("Cache-Control: no-store\r\n");
     }
-    let has_custom_csp = extra_headers
-        .iter()
-        .any(|(k, _)| k.eq_ignore_ascii_case("content-security-policy"));
-    if is_html && !has_custom_csp {
+    if is_html {
         head.push_str(&format!("Content-Security-Policy: {CSP_HTML}\r\n"));
     }
     if let Some(cookie) = set_cookie {
@@ -1924,52 +1796,6 @@ async fn dispatch_request(
             "/app.js" => Some(HttpResponse::static_asset(
                 "application/javascript; charset=utf-8",
                 APP_JS.as_bytes(),
-                false,
-            )),
-            "/display" | "/display/" => {
-                let mut resp = serve_display_wasm_index(state).unwrap_or_else(|| {
-                    HttpResponse::static_asset(
-                        "text/html; charset=utf-8",
-                        DISPLAY_HTML.as_bytes(),
-                        true,
-                    )
-                });
-                if let Some(bearer) = extract_bearer_token(&req.headers)
-                    && state.authenticate_token(&bearer).is_some()
-                {
-                    resp.set_cookie =
-                        Some(build_session_cookie(&bearer, is_loopback_https_proxy(req, peer)));
-                }
-                Some(resp)
-            }
-            "/display/lite" | "/display.html" => {
-                let mut resp = HttpResponse::static_asset(
-                    "text/html; charset=utf-8",
-                    DISPLAY_HTML.as_bytes(),
-                    true,
-                );
-                if let Some(bearer) = extract_bearer_token(&req.headers)
-                    && state.authenticate_token(&bearer).is_some()
-                {
-                    resp.set_cookie =
-                        Some(build_session_cookie(&bearer, is_loopback_https_proxy(req, peer)));
-                }
-                Some(resp)
-            }
-            "/display/boot.css"
-            | "/display/boot.js"
-            | "/display/quack_display_wasm.js"
-            | "/display/quack_display_wasm_bg.wasm" => {
-                serve_display_wasm_asset(state, req.path.as_str(), &req.headers)
-            }
-            "/display.css" => Some(HttpResponse::static_asset(
-                "text/css; charset=utf-8",
-                DISPLAY_CSS.as_bytes(),
-                false,
-            )),
-            "/display.js" => Some(HttpResponse::static_asset(
-                "application/javascript; charset=utf-8",
-                DISPLAY_JS.as_bytes(),
                 false,
             )),
             "/manifest.json" => Some(HttpResponse::static_asset(
@@ -2044,19 +1870,6 @@ async fn dispatch_request(
                 body["endpoints"] = json!(collect_direct_endpoints(state));
             }
             return HttpResponse::json("200 OK", body);
-        }
-        ("GET", "/api/health") => {
-            return HttpResponse::json(
-                "200 OK",
-                json!({
-                    "ok": true,
-                    "version": env!("CARGO_PKG_VERSION"),
-                    "display_wasm_ready": display_wasm_bundle_ready(state),
-                }),
-            );
-        }
-        ("POST", "/api/display/redeem") => {
-            return handle_display_redeem(state, req, peer);
         }
         ("POST", "/api/pair/claim") => {
             return handle_pair_claim(state, req, peer).await;
@@ -2173,10 +1986,6 @@ async fn dispatch_request(
     // 4. Authenticated API routes
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/state") => handle_get_state(state, &device).await,
-        ("GET", "/api/display/snapshot") => handle_display_snapshot(state, &device).await,
-        ("POST", "/api/display/pair-decision") => {
-            handle_display_pair_decision(state, req, &device)
-        }
         ("POST", "/api/tool") => handle_post_tool(state, req, &device).await,
         ("GET", "/api/family/events") => handle_family_events_list(state),
         ("POST", "/api/family/events") => handle_family_events_add(state, req),
@@ -2838,782 +2647,6 @@ async fn handle_get_state(
                 "shared_photo_albums": fl.shared_photo_albums(),
             },
         }),
-    )
-}
-
-fn resolve_display_wasm_dir(state_dir: &Path) -> Option<PathBuf> {
-    if let Some(raw) = std::env::var_os("QUACK_DISPLAY_WASM_DIR") {
-        let p = PathBuf::from(raw);
-        if p.is_dir() {
-            return Some(p);
-        }
-    }
-    let in_state = state_dir.join("display-wasm");
-    if in_state.is_dir() {
-        return Some(in_state);
-    }
-    let system_dir = PathBuf::from("/opt/quack/display-wasm");
-    if system_dir.is_dir() {
-        return Some(system_dir);
-    }
-    None
-}
-
-fn read_regular_file_capped(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    if !meta.file_type().is_file() || (meta.len() as usize) > max_bytes {
-        return None;
-    }
-    std::fs::read(path).ok()
-}
-
-fn load_display_wasm_bundle(dir: &Path) -> Option<DisplayWasmBundle> {
-    let index_html = read_regular_file_capped(&dir.join("index.html"), 256 * 1024)?;
-    let boot_css = read_regular_file_capped(&dir.join("boot.css"), 256 * 1024)?;
-    let boot_js = read_regular_file_capped(&dir.join("boot.js"), 512 * 1024)?;
-    let wasm_js = read_regular_file_capped(&dir.join("quack_display_wasm.js"), 2 * 1024 * 1024)?;
-    let wasm_raw =
-        read_regular_file_capped(&dir.join("quack_display_wasm_bg.wasm"), 32 * 1024 * 1024)?;
-    let wasm_gz =
-        read_regular_file_capped(&dir.join("quack_display_wasm_bg.wasm.gz"), 16 * 1024 * 1024);
-    Some(DisplayWasmBundle {
-        index_html,
-        boot_css,
-        boot_js,
-        wasm_js,
-        wasm_raw,
-        wasm_gz,
-    })
-}
-
-fn display_wasm_bundle_ready(state: &CompanionState) -> bool {
-    state.display_wasm_bundle.is_some()
-}
-
-fn serve_display_wasm_index(state: &CompanionState) -> Option<HttpResponse> {
-    let bundle = state.display_wasm_bundle.as_ref()?;
-    Some(HttpResponse {
-        status: "200 OK",
-        content_type: "text/html; charset=utf-8",
-        body: bundle.index_html.clone(),
-        is_api: false,
-        is_html: true,
-        set_cookie: None,
-        extra_headers: vec![
-            (
-                "Content-Security-Policy".to_string(),
-                CSP_DISPLAY_WASM.to_string(),
-            ),
-            ("Cache-Control".to_string(), "no-cache".to_string()),
-        ],
-    })
-}
-
-fn client_accepts_gzip(headers: &[(String, String)]) -> bool {
-    headers.iter().any(|(k, v)| {
-        if !k.eq_ignore_ascii_case("accept-encoding") {
-            return false;
-        }
-        v.split(',').any(|part| {
-            let mut segs = part.split(';');
-            let enc = segs.next().unwrap_or("").trim();
-            if !enc.eq_ignore_ascii_case("gzip") {
-                return false;
-            }
-            for param in segs {
-                let p = param.trim();
-                if let Some(qval) = p.strip_prefix("q=").or_else(|| p.strip_prefix("Q=")) {
-                    if qval.trim().parse::<f32>().ok().is_some_and(|q| q <= 0.0) {
-                        return false;
-                    }
-                }
-            }
-            true
-        })
-    })
-}
-
-fn serve_display_wasm_asset(
-    state: &CompanionState,
-    path: &str,
-    headers: &[(String, String)],
-) -> Option<HttpResponse> {
-    let bundle = state.display_wasm_bundle.as_ref()?;
-    match path {
-        "/display/boot.css" => Some(HttpResponse {
-            status: "200 OK",
-            content_type: "text/css; charset=utf-8",
-            body: bundle.boot_css.clone(),
-            is_api: false,
-            is_html: false,
-            set_cookie: None,
-            extra_headers: vec![("Cache-Control".to_string(), "public, max-age=300".to_string())],
-        }),
-        "/display/boot.js" => Some(HttpResponse {
-            status: "200 OK",
-            content_type: "application/javascript; charset=utf-8",
-            body: bundle.boot_js.clone(),
-            is_api: false,
-            is_html: false,
-            set_cookie: None,
-            extra_headers: vec![("Cache-Control".to_string(), "public, max-age=300".to_string())],
-        }),
-        "/display/quack_display_wasm.js" => Some(HttpResponse {
-            status: "200 OK",
-            content_type: "application/javascript; charset=utf-8",
-            body: bundle.wasm_js.clone(),
-            is_api: false,
-            is_html: false,
-            set_cookie: None,
-            extra_headers: vec![("Cache-Control".to_string(), "public, max-age=3600".to_string())],
-        }),
-        "/display/quack_display_wasm_bg.wasm" => {
-            if client_accepts_gzip(headers)
-                && let Some(gz) = bundle.wasm_gz.as_ref()
-            {
-                return Some(HttpResponse {
-                    status: "200 OK",
-                    content_type: "application/wasm",
-                    body: gz.clone(),
-                    is_api: false,
-                    is_html: false,
-                    set_cookie: None,
-                    extra_headers: vec![
-                        ("Content-Encoding".to_string(), "gzip".to_string()),
-                        ("Vary".to_string(), "Accept-Encoding".to_string()),
-                        ("Cache-Control".to_string(), "public, max-age=3600".to_string()),
-                    ],
-                });
-            }
-            Some(HttpResponse {
-                status: "200 OK",
-                content_type: "application/wasm",
-                body: bundle.wasm_raw.clone(),
-                is_api: false,
-                is_html: false,
-                set_cookie: None,
-                extra_headers: vec![("Cache-Control".to_string(), "public, max-age=3600".to_string())],
-            })
-        }
-        _ => None,
-    }
-}
-
-#[derive(Deserialize)]
-struct DisplayRedeemRequest {
-    nonce: String,
-}
-
-fn handle_display_redeem(
-    state: &Arc<CompanionState>,
-    req: &ParsedRequest,
-    peer: SocketAddr,
-) -> HttpResponse {
-    if crate::cast_satellite::validate_lan_cast_ip(peer.ip(), false).is_err() {
-        return HttpResponse::json(
-            "403 Forbidden",
-            json!({ "error": "display bootstrap requires private LAN or loopback peer" }),
-        );
-    }
-    if state.is_pair_rate_limited(peer.ip()) {
-        return HttpResponse::json(
-            "429 Too Many Requests",
-            json!({ "error": "too many invalid bootstrap attempts" }),
-        );
-    }
-    let parsed: DisplayRedeemRequest = match serde_json::from_slice(&req.body) {
-        Ok(v) => v,
-        Err(_) => {
-            state.record_pair_failure(peer.ip());
-            return HttpResponse::json("400 Bad Request", json!({ "error": "invalid JSON body" }));
-        }
-    };
-    let nonce = parsed.nonce.trim();
-    if nonce.len() < 16 || nonce.len() > 128 {
-        state.record_pair_failure(peer.ip());
-        return HttpResponse::json("401 Unauthorized", json!({ "error": "invalid bootstrap nonce" }));
-    }
-    let presented_hash = sha256_hex(nonce.as_bytes());
-    let now = now_epoch_u64();
-
-    let matched_name = {
-        let mut guard = state
-            .display_bootstrap_nonces
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.retain(|e| e.expires_at > now);
-        let pos = guard.iter().position(|e| {
-            constant_time_eq(e.nonce_sha256.as_bytes(), presented_hash.as_bytes())
-                && e.expected_peer_ip.is_none_or(|ip| ip == peer.ip())
-        });
-        pos.map(|idx| guard.remove(idx).device_name)
-    };
-
-    let Some(device_name) = matched_name else {
-        state.record_pair_failure(peer.ip());
-        tracing::warn!(
-            event = "display_bootstrap_rejected",
-            "rejected invalid, expired, or wrong-peer satellite display bootstrap nonce"
-        );
-        return HttpResponse::json(
-            "401 Unauthorized",
-            json!({ "error": "invalid or expired bootstrap nonce" }),
-        );
-    };
-
-    match state.mint_display_session(&device_name) {
-        Ok((token, summary)) => {
-            state.mark_ui_dirty();
-            tracing::info!(
-                event = "display_bootstrap_redeemed",
-                role = "member",
-                "redeemed single-use satellite display bootstrap nonce"
-            );
-            let mut resp = HttpResponse::json(
-                "200 OK",
-                json!({
-                    "ok": true,
-                    "device": summary,
-                }),
-            );
-            resp.set_cookie = Some(build_session_cookie(
-                &token,
-                is_loopback_https_proxy(req, peer),
-            ));
-            resp
-        }
-        Err(err) => HttpResponse::json("500 Internal Server Error", json!({ "error": err })),
-    }
-}
-
-#[derive(Deserialize)]
-struct DisplayPairDecisionRequest {
-    request_id: String,
-    approve: bool,
-}
-
-fn handle_display_pair_decision(
-    state: &Arc<CompanionState>,
-    req: &ParsedRequest,
-    device: &AuthenticatedDevice,
-) -> HttpResponse {
-    if device.role != DeviceRole::Owner {
-        return HttpResponse::json(
-            "403 Forbidden",
-            json!({ "error": "owner role required to approve or deny pairing" }),
-        );
-    }
-    let body: DisplayPairDecisionRequest = match serde_json::from_slice(&req.body) {
-        Ok(v) => v,
-        Err(_) => {
-            return HttpResponse::json("400 Bad Request", json!({ "error": "invalid JSON body" }));
-        }
-    };
-    let req_id = body.request_id.trim();
-    if req_id.is_empty() {
-        return HttpResponse::json("400 Bad Request", json!({ "error": "missing request_id" }));
-    }
-    let res = if body.approve {
-        state.approve_pending(req_id)
-    } else {
-        state.deny_pending(req_id)
-    };
-    match res {
-        Ok(true) => {
-            state.mark_ui_dirty();
-            HttpResponse::json("200 OK", json!({ "ok": true }))
-        }
-        Ok(false) => {
-            HttpResponse::json("404 Not Found", json!({ "error": "no matching pairing request" }))
-        }
-        Err(err) => HttpResponse::json("500 Internal Server Error", json!({ "error": err })),
-    }
-}
-
-fn format_mmss(total_secs: u64) -> String {
-    let h = total_secs / 3600;
-    let m = (total_secs % 3600) / 60;
-    let s = total_secs % 60;
-    if h > 0 {
-        format!("{h}:{m:02}:{s:02}")
-    } else {
-        format!("{m:02}:{s:02}")
-    }
-}
-
-fn weather_condition_label(kind: &str) -> String {
-    match kind {
-        "sunny" | "clear" => "Clear".into(),
-        "clear-night" => "Clear Night".into(),
-        "partlycloudy" => "Partly Cloudy".into(),
-        "cloudy" => "Cloudy".into(),
-        "fog" => "Fog".into(),
-        "drizzle" => "Drizzle".into(),
-        "rainy" | "rain" => "Rain".into(),
-        "pouring" => "Heavy Rain".into(),
-        "snowy" | "snow" => "Snow".into(),
-        "lightning" | "lightning-rainy" | "thunderstorm" => "Thunderstorm".into(),
-        other if !other.is_empty() => other.to_string(),
-        _ => "Clear".into(),
-    }
-}
-
-fn finite_f32(v: f64) -> f32 {
-    if v.is_finite() { v as f32 } else { 0.0 }
-}
-
-async fn handle_display_snapshot(
-    state: &Arc<CompanionState>,
-    device: &AuthenticatedDevice,
-) -> HttpResponse {
-    let rt = &state.runtime;
-    let (settings, focus, alarms, sounds, music, screensaver) = tokio::join!(
-        rt.invoke(CallerPrincipal::TouchUi, "settings.get", json!({})),
-        rt.invoke(CallerPrincipal::TouchUi, "focus.get", json!({})),
-        rt.invoke(CallerPrincipal::TouchUi, "alarm.list", json!({})),
-        rt.invoke(CallerPrincipal::TouchUi, "sounds.search", json!({ "query": "" })),
-        rt.invoke(CallerPrincipal::TouchUi, "music.status", json!({})),
-        rt.invoke(CallerPrincipal::TouchUi, "screensaver.status", json!({})),
-    );
-
-    let settings_obj = settings
-        .output
-        .get("settings")
-        .unwrap_or(&settings.output);
-    let palette = settings_obj
-        .get("accent")
-        .or_else(|| settings_obj.get("palette"))
-        .and_then(Value::as_str)
-        .unwrap_or("citrus");
-    let raw_clock_face = settings_obj
-        .get("clock_face")
-        .and_then(Value::as_str)
-        .unwrap_or("minimal");
-    let clock_face = match raw_clock_face {
-        "mint_light" | "minimal" => "minimal",
-        "flip" => "flip",
-        "analog" => "analog",
-        _ => "minimal",
-    };
-    let clock_24h = settings_obj
-        .get("clock_24h")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let clock_show_date = settings_obj
-        .get("clock_show_date")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let speech_pace = match settings_obj.get("speech_pace") {
-        Some(Value::Number(n)) => {
-            let v = n.as_f64().unwrap_or(1.0);
-            if v < 0.92 {
-                "slow"
-            } else if v > 1.08 {
-                "fast"
-            } else {
-                "normal"
-            }
-        }
-        Some(Value::String(s)) => match s.as_str() {
-            "slow" | "fast" => s.as_str(),
-            _ => "normal",
-        },
-        _ => "normal",
-    };
-    let volume = settings_obj
-        .get("volume")
-        .and_then(Value::as_i64)
-        .unwrap_or(0) as i32;
-    let brightness = settings_obj
-        .get("brightness")
-        .and_then(Value::as_i64)
-        .unwrap_or(80) as i32;
-
-    let focus_mode = focus
-        .output
-        .get("mode")
-        .and_then(Value::as_str)
-        .unwrap_or("off");
-    let focus_subtitle = match focus_mode {
-        "sleep" => "Sleep · 0 dB",
-        "do_not_disturb" => "Quiet mode",
-        _ => "",
-    };
-
-    let timer_rows: Vec<Value> = rt
-        .ctx
-        .timers
-        .list()
-        .into_iter()
-        .map(|t| {
-            let rem = t.remaining_secs();
-            let total = t.duration_secs.max(rem.max(1));
-            let paused = t.is_paused();
-            let name = if t.label.is_empty() {
-                "Timer"
-            } else {
-                t.label.as_str()
-            };
-            json!({
-                "id": t.id,
-                "name": name,
-                "detail": "",
-                "left": format_mmss(rem),
-                "remaining": (rem as f32 / total as f32).clamp(0.0, 1.0),
-                "paused": paused,
-            })
-        })
-        .collect();
-
-    let alarm_rows: Vec<Value> = alarms
-        .output
-        .get("alarms")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .enumerate()
-                .map(|(idx, a)| {
-                    let time = if let Some(t) = a.get("time").and_then(Value::as_str) {
-                        t.to_string()
-                    } else {
-                        let h = a.get("hour").and_then(Value::as_u64).unwrap_or(7);
-                        let m = a.get("minute").and_then(Value::as_u64).unwrap_or(0);
-                        format!("{h:02}:{m:02}")
-                    };
-                    let on = a
-                        .get("on")
-                        .or_else(|| a.get("enabled"))
-                        .and_then(Value::as_bool)
-                        .unwrap_or(true);
-                    let days = a
-                        .get("days")
-                        .or_else(|| a.get("label"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("Daily");
-                    json!({
-                        "id": a.get("id").and_then(Value::as_i64).unwrap_or(idx as i64) as i32,
-                        "time": time,
-                        "days": days,
-                        "on": on,
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let sound_rows: Vec<Value> = sounds
-        .output
-        .get("matches")
-        .or_else(|| sounds.output.get("results"))
-        .or_else(|| sounds.output.get("packs"))
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .take(24)
-                .map(|s| {
-                    let id = s
-                        .get("canonical_id")
-                        .or_else(|| s.get("id"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    json!({
-                        "id": id,
-                        "title": s.get("title").or_else(|| s.get("name")).and_then(Value::as_str).unwrap_or("Sound"),
-                        "subtitle": s.get("category").or_else(|| s.get("subtitle")).and_then(Value::as_str).unwrap_or("Ambient"),
-                        "pinned": s.get("pinned").and_then(Value::as_bool).unwrap_or(false),
-                        "generated": s.get("generated").and_then(Value::as_bool).unwrap_or(false),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let np = music.output.get("now_playing").unwrap_or(&music.output);
-    let sleep_mins = music
-        .output
-        .get("sleep_timer")
-        .and_then(|st| st.get("remaining_mins").or_else(|| st.get("minutes")))
-        .or_else(|| music.output.get("sleep_timer_mins"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0) as i32;
-    let music_payload = json!({
-        "playing": np.get("playing").and_then(Value::as_bool).unwrap_or(false),
-        "title": np.get("title").and_then(Value::as_str).unwrap_or(""),
-        "artist": np.get("artist").and_then(Value::as_str).unwrap_or(""),
-        "album": np.get("album").and_then(Value::as_str).unwrap_or(""),
-        "source": np.get("source_label")
-            .or_else(|| music.output.get("active_provider_id"))
-            .or_else(|| np.get("provider"))
-            .and_then(Value::as_str)
-            .unwrap_or(""),
-        "progress_ms": np.get("position_ms")
-            .or_else(|| np.get("progress_ms"))
-            .and_then(Value::as_i64)
-            .unwrap_or(0) as i32,
-        "duration_ms": np.get("duration_ms").and_then(Value::as_i64).unwrap_or(0) as i32,
-        "sleep_timer_mins": sleep_mins,
-    });
-
-    let weather_snap = rt.ctx.weather.snapshot();
-    let weather_payload = weather_snap.map(|w| {
-        let cur_temp = if w.temperature.is_finite() { w.temperature } else { 0.0 };
-        let high_low = w
-            .daily
-            .first()
-            .filter(|d| d.high.is_finite() && d.low.is_finite())
-            .map(|d| format!("H: {:.0}°  L: {:.0}°", d.high.round(), d.low.round()))
-            .unwrap_or_default();
-        let hourly: Vec<Value> = w
-            .hourly
-            .iter()
-            .take(12)
-            .map(|h| {
-                let t = if h.temperature.is_finite() { h.temperature } else { 0.0 };
-                json!({
-                    "detail": h.date,
-                    "time": h.time_label,
-                    "kind": h.condition,
-                    "temp": format!("{:.0}°", t.round()),
-                    "precip": h.precipitation_probability.map(|p| format!("{p}%")).unwrap_or_default(),
-                })
-            })
-            .collect();
-        let min_low = w
-            .daily
-            .iter()
-            .filter(|d| d.low.is_finite())
-            .map(|d| d.low)
-            .fold(f64::INFINITY, f64::min);
-        let max_high = w
-            .daily
-            .iter()
-            .filter(|d| d.high.is_finite())
-            .map(|d| d.high)
-            .fold(f64::NEG_INFINITY, f64::max);
-        let (base_low, span) = if min_low.is_finite() && max_high.is_finite() {
-            (min_low, (max_high - min_low).max(1.0))
-        } else {
-            (0.0, 1.0)
-        };
-        let daily: Vec<Value> = w
-            .daily
-            .iter()
-            .take(7)
-            .enumerate()
-            .map(|(idx, d)| {
-                let low_v = if d.low.is_finite() { d.low } else { base_low };
-                let high_v = if d.high.is_finite() { d.high } else { base_low + span };
-                let low_frac = finite_f32((low_v - base_low) / span).clamp(0.0, 1.0);
-                let high_frac = finite_f32((high_v - base_low) / span).clamp(low_frac, 1.0);
-                let cur_frac = finite_f32((cur_temp - base_low) / span).clamp(0.0, 1.0);
-                json!({
-                    "sunlight": d.sunrise.as_deref().unwrap_or(""),
-                    "condition": weather_condition_label(&d.condition),
-                    "rain": d.precipitation_mm.filter(|mm| mm.is_finite()).map(|mm| format!("{mm:.1} mm")).unwrap_or_default(),
-                    "date": d.date,
-                    "day": if idx == 0 { "Today".to_string() } else { d.date.clone() },
-                    "kind": d.condition,
-                    "precip": d.precipitation_probability.map(|p| format!("{p}%")).unwrap_or_default(),
-                    "low": format!("{:.0}°", low_v.round()),
-                    "high": format!("{:.0}°", high_v.round()),
-                    "low_frac": low_frac,
-                    "high_frac": high_frac,
-                    "show_current_dot": idx == 0,
-                    "current_frac": cur_frac,
-                })
-            })
-            .collect();
-        json!({
-            "ready": true,
-            "location": w.location,
-            "condition_kind": w.condition,
-            "condition_label": weather_condition_label(&w.condition),
-            "is_day": w.is_day,
-            "temperature": format!("{:.0}°", cur_temp.round()),
-            "high_low": high_low,
-            "summary": w.summary,
-            "feels_like": w.feels_like.filter(|f| f.is_finite()).map(|f| format!("{:.0}°", f.round())).unwrap_or_default(),
-            "humidity": w.humidity.map(|h| format!("{h}%")).unwrap_or_default(),
-            "wind": w.wind_speed.filter(|s| s.is_finite()).map(|s| format!("{:.0} {}", s.round(), w.wind_unit)).unwrap_or_default(),
-            "uv_sun": w.uv_index.filter(|u| u.is_finite()).map(|u| format!("UV {:.0}", u.round())).unwrap_or_default(),
-            "hourly": hourly,
-            "daily": daily,
-        })
-    });
-
-    let fl = &rt.ctx.family_link;
-    let today = Local::now().date_naive();
-    let now_unix = now_epoch_u64();
-    let notes = fl.list_notes(now_unix);
-    let upcoming = fl.upcoming_events(today, 30);
-    let (cal_shown, cal_kind, cal_title, cal_when) = if let Some(n) = notes.first() {
-        (true, "note", n.text.clone(), n.from_name.clone())
-    } else if let Some(ev) = upcoming.first() {
-        (
-            true,
-            "calendar",
-            ev.event.title.clone(),
-            ev.when_label.clone(),
-        )
-    } else {
-        (false, "calendar", String::new(), String::new())
-    };
-
-    let ha_status_val = build_ha_status_redacted(state);
-    let ha_configured = ha_status_val
-        .get("runtime_attached")
-        .or_else(|| ha_status_val.get("configured"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let ha_status = if ha_configured {
-        "Connected"
-    } else {
-        "Not linked"
-    };
-
-    let usage = rt.ctx.api_usage.summary();
-    let budget_usd = usage.monthly_budget_usd.unwrap_or(0.0);
-    let usage_has_budget = budget_usd > 0.0;
-    let usage_progress = if usage_has_budget {
-        finite_f32(usage.month_cost_usd / budget_usd).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let usage_over = usage_has_budget && usage.month_cost_usd >= budget_usd;
-    let usage_summary = if usage_has_budget {
-        format!("${:.2} / ${:.2}", usage.month_cost_usd, budget_usd)
-    } else {
-        format!("${:.2} est.", usage.month_cost_usd)
-    };
-
-    let ui_snap = state.snapshot();
-    // Never expose out-of-band 6-digit pairing verification codes to Member sessions.
-    let (pending_open, pending_device, pending_code, pending_req_id) =
-        if device.role == DeviceRole::Owner {
-            match ui_snap.pending_request {
-                Some(p) => (true, p.device_name, p.verification_code, p.request_id),
-                None => (false, String::new(), String::new(), String::new()),
-            }
-        } else {
-            (false, String::new(), String::new(), String::new())
-        };
-
-    let saver_active = screensaver
-        .output
-        .get("active")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let saver_enabled = screensaver
-        .output
-        .get("enabled")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-
-    #[derive(Serialize)]
-    struct DisplaySnapshotBody<'a> {
-        unit_name: &'a str,
-        version: &'static str,
-        palette: &'a str,
-        focus_mode: &'a str,
-        focus_subtitle: &'a str,
-        clock_face: &'a str,
-        clock_24h: bool,
-        clock_show_date: bool,
-        speech_pace: &'a str,
-        volume: i32,
-        brightness: i32,
-        ha_configured: bool,
-        ha_status: &'static str,
-        calendar_status: &'static str,
-        airplay_status: &'static str,
-        api_usage_summary: String,
-        api_usage_has_budget: bool,
-        api_usage_budget_progress: f32,
-        api_usage_over_budget: bool,
-        companion_address: &'a str,
-        companion_paired_count: i32,
-        companion_linked_count: i32,
-        companion_status: &'static str,
-        companion_pending_open: bool,
-        companion_pending_device: String,
-        companion_pending_code: String,
-        companion_pending_request_id: String,
-        screensaver_active: bool,
-        screensaver_enabled: bool,
-        screensaver_summary: &'static str,
-        calendar_glance_shown: bool,
-        calendar_glance_kind: &'static str,
-        calendar_glance_title: String,
-        calendar_glance_when: String,
-        weather: Option<Value>,
-        timers: Vec<Value>,
-        alarms: Vec<Value>,
-        sounds: Vec<Value>,
-        home_tiles: Vec<Value>,
-        home_scenes: Vec<Value>,
-        home_rooms: Vec<String>,
-        music: Value,
-        youtube: Value,
-    }
-
-    let body = DisplaySnapshotBody {
-        unit_name: &state.config.friendly_name,
-        version: env!("CARGO_PKG_VERSION"),
-        palette,
-        focus_mode,
-        focus_subtitle,
-        clock_face,
-        clock_24h,
-        clock_show_date,
-        speech_pace,
-        volume,
-        brightness,
-        ha_configured,
-        ha_status,
-        calendar_status: if upcoming.is_empty() { "Local" } else { "Linked" },
-        airplay_status: "Satellite",
-        api_usage_summary: usage_summary,
-        api_usage_has_budget: usage_has_budget,
-        api_usage_budget_progress: usage_progress,
-        api_usage_over_budget: usage_over,
-        companion_address: &state.friendly_url,
-        companion_paired_count: ui_snap.paired_count as i32,
-        companion_linked_count: fl.list_peers_redacted().len() as i32,
-        companion_status: "Open Quack Companion on your phone",
-        companion_pending_open: pending_open,
-        companion_pending_device: pending_device,
-        companion_pending_code: pending_code,
-        companion_pending_request_id: pending_req_id,
-        screensaver_active: saver_active,
-        screensaver_enabled: saver_enabled,
-        screensaver_summary: if saver_enabled { "On" } else { "Off" },
-        calendar_glance_shown: cal_shown,
-        calendar_glance_kind: cal_kind,
-        calendar_glance_title: cal_title,
-        calendar_glance_when: cal_when,
-        weather: weather_payload,
-        timers: timer_rows,
-        alarms: alarm_rows,
-        sounds: sound_rows,
-        home_tiles: Vec::new(),
-        home_scenes: Vec::new(),
-        home_rooms: Vec::new(),
-        music: music_payload,
-        youtube: json!({
-            "playing": false,
-            "paused": false,
-            "current_title": "",
-            "current_channel": "",
-            "position": "00:00",
-            "duration": "00:00",
-            "progress": 0.0,
-            "videos": []
-        }),
-    };
-
-    HttpResponse::json(
-        "200 OK",
-        serde_json::to_value(&body).unwrap_or_else(|_| json!({})),
     )
 }
 
@@ -14063,243 +13096,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(owner_unallowlisted.status().as_u16(), 403);
-
-        handle.shutdown();
-    }
-
-    #[tokio::test]
-    async fn satellite_display_routes_serve_1024x600_bento_assets_with_strict_csp() {
-        let dir = tempfile::tempdir().unwrap();
-        let rt = Arc::new(
-            QuackRuntime::new(QuackRuntimeConfig::new(dir.path().join("runtime"))).unwrap(),
-        );
-        let handle = start_companion_server(
-            Arc::clone(&rt),
-            CompanionConfig {
-                bind_addr: "127.0.0.1:0".into(),
-                friendly_name: "Kitchen".into(),
-                mdns_hostname: "kitchen".into(),
-                state_dir: dir.path().join("state"),
-                ui_dirty: None,
-            },
-        )
-        .await
-        .unwrap();
-        let base = format!("http://{}", handle.local_addr());
-        let client = reqwest::Client::new();
-
-        let html_resp = client.get(format!("{base}/display")).send().await.unwrap();
-        assert_eq!(html_resp.status().as_u16(), 200);
-        assert_eq!(
-            html_resp
-                .headers()
-                .get("x-frame-options")
-                .and_then(|v| v.to_str().ok()),
-            Some("DENY")
-        );
-        let csp = html_resp
-            .headers()
-            .get("content-security-policy")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        assert!(csp.contains("script-src 'self'"), "CSP must keep script-src 'self': {csp}");
-        let html_body = html_resp.text().await.unwrap();
-        assert!(html_body.contains("Quack Satellite Display"));
-        assert!(html_body.contains("/display.css"));
-        assert!(html_body.contains("/display.js"));
-
-        let css_resp = client.get(format!("{base}/display.css")).send().await.unwrap();
-        assert_eq!(css_resp.status().as_u16(), 200);
-        let css_body = css_resp.text().await.unwrap();
-        assert!(css_body.contains("DM Sans"));
-        assert!(css_body.contains(r#"html[data-palette="night"]"#));
-
-        let js_resp = client.get(format!("{base}/display.js")).send().await.unwrap();
-        assert_eq!(js_resp.status().as_u16(), 200);
-        let js_body = js_resp.text().await.unwrap();
-        assert!(js_body.contains("pointerdown"));
-        assert!(js_body.contains("/api/pair/request"));
-
-        // /api/health returns minimal zero-PII liveness probe.
-        let health: Value = client
-            .get(format!("{base}/api/health"))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(health["ok"], true);
-        assert_eq!(health["display_wasm_ready"], false);
-
-        // /api/display/snapshot fails closed without auth.
-        let unauth_snap = client
-            .get(format!("{base}/api/display/snapshot"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(unauth_snap.status().as_u16(), 401);
-
-        // Single-use bootstrap nonce bound to peer IP -> wrong-IP fails 401 -> right-IP redeems once
-        // as Member (never steals Owner!) -> replay fails 401 -> Member cannot call pair-decision (403).
-        let wrong_ip_nonce = handle
-            .mint_display_bootstrap_nonce(
-                "Wrong Peer",
-                Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 99))),
-            )
-            .unwrap();
-        let wrong_peer_resp = client
-            .post(format!("{base}/api/display/redeem"))
-            .json(&json!({ "nonce": wrong_ip_nonce }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(wrong_peer_resp.status().as_u16(), 401);
-
-        let nonce = handle
-            .mint_display_bootstrap_nonce(
-                "Nest Hub Kitchen",
-                Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
-            )
-            .unwrap();
-        let redeem_resp = client
-            .post(format!("{base}/api/display/redeem"))
-            .json(&json!({ "nonce": nonce }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(redeem_resp.status().as_u16(), 200);
-        let cookie_hdr = redeem_resp
-            .headers()
-            .get("set-cookie")
-            .and_then(|v| v.to_str().ok())
-            .unwrap()
-            .to_string();
-        assert!(cookie_hdr.contains("HttpOnly"), "cookie must be HttpOnly: {cookie_hdr}");
-        let redeem_json: Value = redeem_resp.json().await.unwrap();
-        assert_eq!(redeem_json["ok"], true);
-        assert_eq!(redeem_json["device"]["role"], "member");
-
-        // Replay of the exact same nonce MUST fail closed (401).
-        let replay_resp = client
-            .post(format!("{base}/api/display/redeem"))
-            .json(&json!({ "nonce": nonce }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(replay_resp.status().as_u16(), 401);
-
-        // Member display session MUST NOT approve pairing requests (403 Owner-only boundary).
-        let cookie_pair = cookie_hdr.split(';').next().unwrap();
-        let member_decision = client
-            .post(format!("{base}/api/display/pair-decision"))
-            .header("Cookie", cookie_pair)
-            .json(&json!({ "request_id": "req-1", "approve": true }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(member_decision.status().as_u16(), 403);
-
-        // Authenticated /api/display/snapshot returns full display model.
-        let snap_resp = client
-            .get(format!("{base}/api/display/snapshot"))
-            .header("Cookie", cookie_pair)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(snap_resp.status().as_u16(), 200);
-        let snap_json: Value = snap_resp.json().await.unwrap();
-        assert_eq!(snap_json["unit_name"], "Kitchen");
-        assert!(snap_json["timers"].is_array());
-        assert!(snap_json["sounds"].is_array());
-        assert_eq!(snap_json["companion_pending_code"], "");
-
-        handle.shutdown();
-    }
-
-    #[tokio::test]
-    async fn display_route_serves_slint_wasm_bundle_with_gzip_and_strict_wasm_csp() {
-        let dir = tempfile::tempdir().unwrap();
-        let state_dir = dir.path().join("state");
-        let wasm_dir = state_dir.join("display-wasm");
-        std::fs::create_dir_all(&wasm_dir).unwrap();
-        std::fs::write(
-            wasm_dir.join("index.html"),
-            "<!DOCTYPE html><canvas id=\"canvas\"></canvas><script type=\"module\" src=\"/display/boot.js\"></script>",
-        )
-        .unwrap();
-        std::fs::write(wasm_dir.join("boot.css"), "html{background:#000}").unwrap();
-        std::fs::write(wasm_dir.join("boot.js"), "console.log('boot');").unwrap();
-        std::fs::write(wasm_dir.join("quack_display_wasm.js"), "export default function(){}").unwrap();
-        std::fs::write(wasm_dir.join("quack_display_wasm_bg.wasm"), b"\0asm\x01\0\0\0").unwrap();
-        std::fs::write(wasm_dir.join("quack_display_wasm_bg.wasm.gz"), b"\x1f\x8bFAKEGZ").unwrap();
-
-        let rt = Arc::new(
-            QuackRuntime::new(QuackRuntimeConfig::new(dir.path().join("runtime"))).unwrap(),
-        );
-        let handle = start_companion_server(
-            Arc::clone(&rt),
-            CompanionConfig {
-                bind_addr: "127.0.0.1:0".into(),
-                friendly_name: "Satellite".into(),
-                mdns_hostname: "satellite".into(),
-                state_dir,
-                ui_dirty: None,
-            },
-        )
-        .await
-        .unwrap();
-        let base = format!("http://{}", handle.local_addr());
-        let client = reqwest::Client::builder().no_gzip().build().unwrap();
-
-        let resp = client.get(format!("{base}/display")).send().await.unwrap();
-        assert_eq!(resp.status().as_u16(), 200);
-        let csp = resp
-            .headers()
-            .get("content-security-policy")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        assert!(
-            csp.contains("script-src 'self' 'wasm-unsafe-eval'") && !csp.contains("script-src 'self' 'unsafe-inline'"),
-            "WASM /display must use CSP_DISPLAY_WASM: {csp}"
-        );
-        let html = resp.text().await.unwrap();
-        assert!(html.contains("/display/boot.js"));
-
-        // /display/lite still serves lightweight HTML5 Bento UI with strict CSP_HTML.
-        let lite = client.get(format!("{base}/display/lite")).send().await.unwrap();
-        assert_eq!(lite.status().as_u16(), 200);
-        let lite_csp = lite
-            .headers()
-            .get("content-security-policy")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        assert!(!lite_csp.contains("wasm-unsafe-eval"));
-
-        // Gzipped WASM served when Accept-Encoding: gzip.
-        let wasm_gz = client
-            .get(format!("{base}/display/quack_display_wasm_bg.wasm"))
-            .header("Accept-Encoding", "gzip")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(wasm_gz.status().as_u16(), 200);
-        assert_eq!(
-            wasm_gz
-                .headers()
-                .get("content-encoding")
-                .and_then(|v| v.to_str().ok()),
-            Some("gzip")
-        );
-        assert_eq!(wasm_gz.bytes().await.unwrap().as_ref(), b"\x1f\x8bFAKEGZ");
-
-        // Path traversal rejected cleanly.
-        let trav = client
-            .get(format!("{base}/display/../../etc/passwd"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(trav.status().as_u16(), 404);
 
         handle.shutdown();
     }

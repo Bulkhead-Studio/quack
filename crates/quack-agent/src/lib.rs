@@ -16,7 +16,6 @@ pub mod cameras;
 pub mod cameras_providers;
 pub mod canvas;
 pub mod canvas_templates;
-pub mod cast_satellite;
 pub mod character;
 pub mod character_pipeline;
 pub mod cloud_media;
@@ -84,13 +83,6 @@ pub use canvas_templates::{
     CANVAS_CSP, CanvasCommandSpec, CookingGuidePack, CookingStep, CreativeCanvasPayload,
     FastPackPayload, MAX_CANVAS_HTML_BYTES, TemplateKind, render_template_html,
     sanitize_and_wrap_creative_html, validate_fast_pack,
-};
-pub use cast_satellite::{
-    APP_ID_BACKDROP, APP_ID_DASHCAST, CastApplication, CastError, CastMessage,
-    CastSatelliteClient, CastSatelliteConfig, CastStatusSnapshot, DEFAULT_CAST_PORT,
-    SilentLaunchMode, WatchdogAction, evaluate_audio_safety, evaluate_watchdog_tick,
-    is_quiet_hour, redact_url_for_log, validate_display_url, validate_lan_cast_ip,
-    watchdog_retry_backoff,
 };
 pub use character::{CharacterCatalog, CharacterListItem, CharacterPack, CharacterSwitchResult};
 pub use character_pipeline::{

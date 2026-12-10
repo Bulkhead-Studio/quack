@@ -17,10 +17,9 @@ default-members = [
     "crates/wakeword",
     "crates/webview-proto",
 ]
-# crates/spike-ui holds the companion screen's Slint sources, fonts and fixtures (compiled by
-# crates/quack-ui/build.rs); crates/quack-display-wasm is an opt-in wasm32 cdylib built via
-# tools/build-display-wasm.sh so native device builds never pull wasm/WebGL2 dependencies.
-exclude = ["crates/spike-ui", "crates/quack-display-wasm", "third_party/femtovg", "third_party/i-slint-backend-linuxkms"]
+# crates/spike-ui is not a package: it only holds the companion screen's Slint sources, fonts and
+# fixtures, compiled by crates/quack-ui/build.rs.
+exclude = ["crates/spike-ui", "third_party/femtovg", "third_party/i-slint-backend-linuxkms"]
 
 [workspace.package]
 version = "0.3.1"
