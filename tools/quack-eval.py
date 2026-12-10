@@ -3236,9 +3236,9 @@ def check_language_eos_budgets(
     return failures
 
 
-def release_eos_coverage(
+def release_eos_samples(
     report: dict[str, Any], manifest: dict[str, Any], trial: int,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     expected: dict[tuple[str, str], str] = {}
     sessions = manifest["sessions"] if isinstance(manifest.get("sessions"), list) else []
     for session in sessions:
@@ -3252,10 +3252,13 @@ def release_eos_coverage(
             if turn.get("kind", "speech") == "speech" and lang in TRACKED_EOS_LANGUAGES:
                 expected[session["id"], turn["id"]] = lang
     if not expected:
-        return [{"trial": trial, "invariant": "eos_trial_manifest", "details": "no scripted speech fixtures"}]
+        return [], [{"trial": trial, "invariant": "eos_trial_manifest", "details": "no scripted speech fixtures"}]
 
     turns = report["turns"] if isinstance(report.get("turns"), list) else []
-    measured = set()
+    samples: list[dict[str, Any]] = []
+    measured: set[str] = set()
+    seen: set[tuple[str, str]] = set()
+    failures: list[dict[str, Any]] = []
     for turn in turns:
         if not isinstance(turn, dict):
             continue
@@ -3266,11 +3269,16 @@ def release_eos_coverage(
         if lang is None or lang != turn.get("expected_lang"):
             continue
         try:
-            _strict_nonneg_finite_num(turn.get("end_of_speech_ms"), "end_of_speech_ms")
+            elapsed = _strict_nonneg_finite_num(turn.get("end_of_speech_ms"), "end_of_speech_ms")
         except (ValueError, OverflowError):
             continue
+        if (session_id, turn_id) in seen:
+            failures.append({"trial": trial, "invariant": "duplicate_eos_sample", "observed": 2, "expected": 1})
+            continue
+        seen.add((session_id, turn_id))
+        samples.append({"expected_lang": lang, "end_of_speech_ms": elapsed})
         measured.add(lang)
-    return [
+    failures.extend(
         {
             "trial": trial,
             "invariant": f"end_of_speech_samples_{lang}",
@@ -3279,7 +3287,8 @@ def release_eos_coverage(
             "details": f"trial {trial} has {lang} speech but no EOS timing samples",
         }
         for lang in sorted(set(expected.values()) - measured)
-    ]
+    )
+    return samples, failures
 
 
 def aggregate_stochastic_v2_trials(
@@ -3293,6 +3302,7 @@ def aggregate_stochastic_v2_trials(
     """Aggregate k live V2 trials separating hard invariants (pass^k = 100%) from stochastic behavioral scenarios."""
     hard_failures: list[dict[str, Any]] = []
     scenario_outcomes: dict[str, list[bool]] = {}
+    fixture_eos_samples: list[dict[str, Any]] = []
     ttfa_vals: list[float] = []
     tool_acc_vals: list[float] = []
 
@@ -3320,9 +3330,17 @@ def aggregate_stochastic_v2_trials(
                         "details": f"trial {t_idx}: {inv_name}={val} (must be 0)",
                     }
                 )
+        expected_sessions = None
         if trial_manifests is not None:
             manifest = trial_manifests[t_idx - 1] if t_idx <= len(trial_manifests) else {}
-            hard_failures.extend(release_eos_coverage(rep, manifest, t_idx))
+            samples, failures = release_eos_samples(rep, manifest, t_idx)
+            fixture_eos_samples.extend(samples)
+            hard_failures.extend(failures)
+            fixtures = manifest["sessions"] if isinstance(manifest.get("sessions"), list) else []
+            expected_sessions = {
+                session["id"] for session in fixtures
+                if isinstance(session, dict) and isinstance(session.get("id"), str)
+            }
         m = rep.get("metrics") if isinstance(rep.get("metrics"), dict) else rep
         if isinstance(m.get("ttfa_p95_ms"), (int, float)) and not isinstance(m.get("ttfa_p95_ms"), bool):
             ttfa_vals.append(float(m["ttfa_p95_ms"]))
@@ -3331,16 +3349,30 @@ def aggregate_stochastic_v2_trials(
 
         # 2. Per-scenario binary pass/fail outcomes
         sessions = rep.get("sessions") if isinstance(rep.get("sessions"), list) else []
+        seen_sessions: set[str] = set()
+        unexpected_sessions = 0
         for sess in sessions:
             if not isinstance(sess, dict):
                 continue
             sid = str(sess.get("session_id") or sess.get("id") or sess.get("name") or "")
             if not sid:
                 continue
+            if expected_sessions is not None and (sid not in expected_sessions or sid in seen_sessions):
+                unexpected_sessions += 1
+                continue
+            seen_sessions.add(sid)
             passed_flag = sess.get("passed")
             if passed_flag is None:
                 passed_flag = str(sess.get("status") or "").lower() == "pass"
             scenario_outcomes.setdefault(sid, []).append(bool(passed_flag))
+        if expected_sessions is not None and (seen_sessions != expected_sessions or unexpected_sessions):
+            missing = len(expected_sessions - seen_sessions)
+            hard_failures.append({
+                "trial": t_idx,
+                "invariant": "trial_scenario_coverage",
+                "expected": "one result per fixture scenario",
+                "observed": {"missing": missing, "unexpected_or_duplicate": unexpected_sessions},
+            })
 
     stoch_cfg = baseline.get("stochastic_thresholds") or {}
     min_pass_pow_k = float(stoch_cfg.get("min_pass_pow_k", 0.85))
@@ -3373,7 +3405,9 @@ def aggregate_stochastic_v2_trials(
         min_scen_pass_at_k = 0.0
         failed_pass_at_k = ["<no-scenarios>"]
 
-    eos_stats = extract_language_eos_stats(trial_reports)
+    eos_stats = extract_language_eos_stats(
+        trial_reports if trial_manifests is None else {"turns": fixture_eos_samples}
+    )
     eos_failures = check_language_eos_budgets(eos_stats, baseline)
     hard_failures.extend(eos_failures)
 
@@ -3482,9 +3516,10 @@ def run_release_live_v2_trials(
         trial_dir = out_root / f"trial-{trial_idx:02d}"
         trial_dir.mkdir(parents=True, exist_ok=True)
         report_path = trial_dir / "v2-report.json"
-        manifest_path = trial_dir / "manifest.container.json"
+        manifest_paths = [trial_dir / name for name in ("manifest.container.json", "manifest.native.json")]
         report_path.unlink(missing_ok=True)
-        manifest_path.unlink(missing_ok=True)
+        for path in manifest_paths:
+            path.unlink(missing_ok=True)
         cmd = [
             sys.executable,
             "tools/quack-qa.py",
@@ -3546,11 +3581,10 @@ def run_release_live_v2_trials(
             if trial_rep is None:
                 qa_failed_hard_gates.append("invalid voice-bench JSON")
         if trial_rep is not None:
+            consumed = [path for path in manifest_paths if path.is_file()]
             try:
-                if not manifest_path.is_file():
-                    manifest_path = Path(qa_sc["summary"]["manifest"])
-                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            except (KeyError, OSError, TypeError, ValueError):
+                manifest = json.loads(consumed[0].read_text(encoding="utf-8")) if len(consumed) == 1 else None
+            except (OSError, ValueError):
                 manifest = None
             trial_manifests.append(manifest if isinstance(manifest, dict) else {})
         trial_ok = (trial_rep is not None) and (not trial_hard_bad) and (not qa_failed_hard_gates)
@@ -4386,16 +4420,22 @@ def run_verdict_selftest(as_json: bool = False) -> int:
     fixture_runs = [_mk_trial() for _ in range(3)]
     speech_fixture = {
         "sessions": [{
-            "id": "scripted",
+            "id": "s01",
             "turns": [
                 {"id": str(i), "kind": "speech", "expected_lang": turn["expected_lang"]}
                 for i, turn in enumerate(fixture_runs[0]["turns"])
             ],
-        }],
+        }, *({"id": f"s{i:02d}", "turns": []} for i in range(2, 16))],
     }
     for run in fixture_runs:
         for i, turn in enumerate(run["turns"]):
-            turn.update(session_id="scripted", turn_id=str(i))
+            turn.update(session_id="s01", turn_id=str(i))
+    g_bound, hf_bound, _, _ = aggregate_stochastic_v2_trials(
+        fixture_runs, baseline=baseline, trials=3, repro_cmd="test", trial_manifests=[speech_fixture] * 3,
+    )
+    if g_bound.status != "pass" or hf_bound:
+        print(f"complete manifest-bound release failed: {hf_bound}", file=sys.stderr)
+        return 1
     fixture_runs[1]["turns"] = [
         turn for turn in fixture_runs[1]["turns"] if turn["expected_lang"] != "he"
     ]
@@ -4414,6 +4454,31 @@ def run_verdict_selftest(as_json: bool = False) -> int:
         for f in hf_eos_missing
     ):
         print("release trial with missing Hebrew EOS samples passed", file=sys.stderr)
+        return 1
+
+    slow_eos_tests = [_mk_trial() for _ in range(3)]
+    for run in slow_eos_tests:
+        for i, turn in enumerate(run["turns"]):
+            turn.update(
+                session_id="s01",
+                turn_id=str(i),
+                end_of_speech_ms=201 if turn["expected_lang"] == "he" else 100,
+            )
+        run["turns"].extend([
+            {"session_id": "unknown", "turn_id": str(i), "expected_lang": "he", "end_of_speech_ms": 100}
+            for i in range(3)
+        ])
+    g_unknown_eos, hf_unknown_eos, _, _ = aggregate_stochastic_v2_trials(
+        slow_eos_tests,
+        baseline=baseline,
+        trials=3,
+        repro_cmd="test",
+        trial_manifests=[speech_fixture] * 3,
+    )
+    if g_unknown_eos.status != "fail" or not any(
+        f.get("invariant") == "he_vs_en_eos_p50_ratio" for f in hf_unknown_eos
+    ):
+        print("an unknown turn ID changed the endpoint latency verdict", file=sys.stderr)
         return 1
 
     # Per-language end_of_speech_ms ceiling & Hebrew-vs-English drag ratio negative controls
