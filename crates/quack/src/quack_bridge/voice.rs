@@ -2129,22 +2129,28 @@ impl QuackApplianceController {
                             {
                                 continue;
                             }
-                            let authorize = |enqueue: &mut (dyn FnMut() -> Result<(), String> + '_)| {
-                                // Recheck after the socket is writable. The fence makes speech
-                                // resumption, server EOS, and cancellation atomic with enqueue.
-                                let _fence = uplink_outbound_fence.lock().unwrap();
-                                let _capture = uplink_capture.lock().unwrap();
-                                if uplink_cancel.load(Ordering::Acquire)
-                                    || uplink_memory_blocked.load(Ordering::Acquire)
-                                    || uplink_local_eos.load(Ordering::Acquire) != marker
-                                    || uplink_server_ended.load(Ordering::Acquire)
-                                {
-                                    return Ok(false);
-                                }
-                                enqueue()?;
-                                Ok(true)
-                            };
-                            let result = uplink_session.commit_audio_guarded(&authorize).await;
+                            let outbound_fence = uplink_outbound_fence.clone();
+                            let capture = uplink_capture.clone();
+                            let cancel = uplink_cancel.clone();
+                            let memory_blocked = uplink_memory_blocked.clone();
+                            let local_eos = uplink_local_eos.clone();
+                            let server_ended = uplink_server_ended.clone();
+                            let result = uplink_session
+                                .commit_audio_guarded(Arc::new(move |enqueue| {
+                                    // The underlying socket takes this permit after backpressure.
+                                    let _fence = outbound_fence.lock().unwrap();
+                                    let _capture = capture.lock().unwrap();
+                                    if cancel.load(Ordering::Acquire)
+                                        || memory_blocked.load(Ordering::Acquire)
+                                        || local_eos.load(Ordering::Acquire) != marker
+                                        || server_ended.load(Ordering::Acquire)
+                                    {
+                                        return Ok(false);
+                                    }
+                                    enqueue()?;
+                                    Ok(true)
+                                }))
+                                .await;
                             if matches!(result, Ok(true)) {
                                 log::info!(
                                     event = "quack_live_local_eos_fallback";

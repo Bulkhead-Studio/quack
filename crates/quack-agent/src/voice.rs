@@ -10,17 +10,22 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use base64::Engine;
-use futures_util::{Sink, SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
-use tokio_tungstenite::{Connector, connect_async_tls_with_config, tungstenite::Message};
+use tokio_tungstenite::{
+    Connector, MaybeTlsStream, connect_async_tls_with_config,
+    tungstenite::{Error as WebSocketError, Message},
+};
 
 use crate::policy::CallerPrincipal;
 use crate::sounds_pipeline::encode_pcm16_wav;
@@ -659,7 +664,7 @@ pub trait VoiceSession: Send + Sync {
     /// Enqueue a conditional endpoint while the authorization guard holds the transport sink.
     async fn commit_audio_guarded(
         &self,
-        _authorize_and_enqueue: &VoiceFrameAuthorizer<'_>,
+        _authorize_and_enqueue: Arc<VoiceFrameAuthorizer<'static>>,
     ) -> Result<bool, String> {
         Ok(false)
     }
@@ -777,6 +782,118 @@ pub(crate) fn ensure_rustls_crypto_provider() {
 type RawWs =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
+enum VoiceWireFrame {
+    Plain(Message),
+    Endpoint(EndpointFrame),
+}
+
+impl From<Message> for VoiceWireFrame {
+    fn from(message: Message) -> Self {
+        Self::Plain(message)
+    }
+}
+
+struct EndpointFrame {
+    payload: Box<dyn FnOnce() -> Option<String> + Send>,
+    authorize: Arc<VoiceFrameAuthorizer<'static>>,
+    accepted: tokio::sync::oneshot::Sender<Result<bool, String>>,
+}
+
+/// Keeps authorization attached until the WebSocket can admit the endpoint. SplitSink itself
+/// reserves a local slot before it checks the underlying writer's readiness.
+struct VoiceWebSocket {
+    socket: RawWs,
+    endpoint: Option<EndpointFrame>,
+}
+
+impl VoiceWebSocket {
+    fn poll_endpoint(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), WebSocketError>> {
+        let Some(frame) = &self.endpoint else {
+            return Poll::Ready(Ok(()));
+        };
+        if frame.accepted.is_closed() {
+            self.endpoint = None;
+            return Poll::Ready(Ok(()));
+        }
+
+        // Finish prior traffic and wait for the actual transport before checking the marker.
+        ready!(Pin::new(&mut self.socket).poll_flush(cx))?;
+        let tcp = match self.socket.get_ref() {
+            MaybeTlsStream::Plain(tcp) => tcp,
+            MaybeTlsStream::Rustls(tls) => tls.get_ref().0,
+            _ => {
+                return Poll::Ready(Err(WebSocketError::Io(std::io::Error::other(
+                    "unsupported voice WebSocket transport",
+                ))));
+            }
+        };
+        ready!(tcp.poll_write_ready(cx)).map_err(WebSocketError::Io)?;
+
+        let frame = self.endpoint.take().expect("endpoint is pending");
+        let mut payload = Some(frame.payload);
+        let result = (frame.authorize)(&mut || {
+            if frame.accepted.is_closed() {
+                return Err("voice endpoint sender closed".into());
+            }
+            let build = payload.take().ok_or("voice endpoint already admitted")?;
+            if let Some(text) = build() {
+                Pin::new(&mut self.socket)
+                    .start_send(Message::Text(text.into()))
+                    .map_err(|err| format!("tungstenite start_send: {err}"))?;
+            }
+            Ok(())
+        });
+        let _ = frame.accepted.send(result);
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl Stream for VoiceWebSocket {
+    type Item = Result<Message, WebSocketError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.socket).poll_next(cx)
+    }
+}
+
+impl Sink<VoiceWireFrame> for VoiceWebSocket {
+    type Error = WebSocketError;
+
+    fn poll_ready(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), Self::Error>> {
+        ready!(self.poll_endpoint(cx))?;
+        Pin::new(&mut self.socket).poll_ready(cx)
+    }
+
+    fn start_send(mut self: Pin<&mut Self>, frame: VoiceWireFrame) -> Result<(), Self::Error> {
+        match frame {
+            VoiceWireFrame::Plain(message) => Pin::new(&mut self.socket).start_send(message),
+            VoiceWireFrame::Endpoint(frame) => {
+                self.endpoint = Some(frame);
+                Ok(())
+            }
+        }
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), Self::Error>> {
+        ready!(self.poll_endpoint(cx))?;
+        Pin::new(&mut self.socket).poll_flush(cx)
+    }
+
+    fn poll_close(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), Self::Error>> {
+        self.endpoint = None;
+        Pin::new(&mut self.socket).poll_close(cx)
+    }
+}
+
 struct PendingToolResponseBatch {
     pending_ids: Vec<String>,
     responses: Vec<Value>,
@@ -788,8 +905,8 @@ struct PendingToolResponseBatch {
 const TOOL_CALL_SUBTURN_COMPLETE_GRACE: Duration = Duration::from_millis(300);
 
 pub struct TungsteniteGeminiLiveSession {
-    sink: Mutex<futures_util::stream::SplitSink<RawWs, Message>>,
-    source: Mutex<futures_util::stream::SplitStream<RawWs>>,
+    sink: Mutex<futures_util::stream::SplitSink<VoiceWebSocket, VoiceWireFrame>>,
+    source: Mutex<futures_util::stream::SplitStream<VoiceWebSocket>>,
     queue: Mutex<VecDeque<VoiceEvent>>,
     manual_vad: bool,
     suppress_tool_call_turn_complete: bool,
@@ -802,7 +919,7 @@ pub struct TungsteniteGeminiLiveSession {
     tool_response_sent_at: std::sync::Mutex<Option<std::time::Instant>>,
     pending_meta_asr_output: AtomicBool,
     connected: AtomicBool,
-    uplink: std::sync::Mutex<PcmUplinkBatcher>,
+    uplink: Arc<std::sync::Mutex<PcmUplinkBatcher>>,
     /// Tracks multi-call `toolCall.functionCalls` batches so sibling tool responses flush in a
     /// single `toolResponse` WebSocket frame rather than triggering duplicate spoken replies.
     pending_tool_batches: std::sync::Mutex<Vec<PendingToolResponseBatch>>,
@@ -1057,11 +1174,11 @@ impl TungsteniteGeminiLiveSession {
                     redact_secret_from_error(&e.to_string(), secret_to_redact)
                 )
             })?;
-        let (mut sink, mut source) = ws.split();
+        let (mut sink, mut source) = VoiceWebSocket { socket: ws, endpoint: None }.split();
 
         let setup = build_gemini_live_setup(&cfg, &opts);
         let setup_msg = json!({ "setup": setup }).to_string();
-        sink.send(Message::Text(setup_msg.into()))
+        sink.send(Message::Text(setup_msg.into()).into())
             .await
             .map_err(|e| {
                 format!(
@@ -1159,7 +1276,7 @@ impl TungsteniteGeminiLiveSession {
             tool_response_sent_at: std::sync::Mutex::new(None),
             pending_meta_asr_output: AtomicBool::new(false),
             connected: AtomicBool::new(true),
-            uplink: std::sync::Mutex::new(PcmUplinkBatcher::new(opts.uplink_batch_ms)),
+            uplink: Arc::new(std::sync::Mutex::new(PcmUplinkBatcher::new(opts.uplink_batch_ms))),
             pending_tool_batches: std::sync::Mutex::new(pending_tool_batches),
             admitted_batch_ids: std::sync::Mutex::new(admitted_ids),
         })
@@ -1191,33 +1308,30 @@ impl TungsteniteGeminiLiveSession {
 
     async fn send_text_frame(&self, text: String) -> Result<(), String> {
         let mut sink = self.sink.lock().await;
-        sink.send(Message::Text(text.into()))
+        sink.send(Message::Text(text.into()).into())
             .await
             .map_err(|e| format!("tungstenite send: {e}"))
     }
 
     async fn send_text_frame_guarded(
         &self,
-        payload: impl FnOnce() -> Option<String> + Send,
+        text: String,
         authorize_and_enqueue: &VoiceFrameAuthorizer<'_>,
     ) -> Result<bool, String> {
         let mut sink = self.sink.lock().await;
         std::future::poll_fn(|cx| std::pin::Pin::new(&mut *sink).poll_ready(cx))
             .await
             .map_err(|e| format!("tungstenite ready: {e}"))?;
-        let mut payload = Some(payload);
+        let mut payload = Some(Message::Text(text.into()));
         let enqueued = {
             let sink_ref = &mut *sink;
             let mut enqueue = || {
-                let build = payload
+                let message = payload
                     .take()
                     .ok_or_else(|| "guarded voice payload already taken".to_string())?;
-                if let Some(text) = build() {
-                    std::pin::Pin::new(&mut *sink_ref)
-                        .start_send(Message::Text(text.into()))
-                        .map_err(|e| format!("tungstenite start_send: {e}"))?;
-                }
-                Ok(())
+                Pin::new(&mut *sink_ref)
+                    .start_send(message.into())
+                    .map_err(|e| format!("tungstenite start_send: {e}"))
             };
             authorize_and_enqueue(&mut enqueue)?
         };
@@ -1228,6 +1342,25 @@ impl TungsteniteGeminiLiveSession {
             .await
             .map_err(|e| format!("tungstenite flush: {e}"))?;
         Ok(true)
+    }
+
+    async fn send_endpoint_frame(
+        &self,
+        payload: impl FnOnce() -> Option<String> + Send + 'static,
+        authorize: Arc<VoiceFrameAuthorizer<'static>>,
+    ) -> Result<bool, String> {
+        let (accepted, result) = tokio::sync::oneshot::channel();
+        self.sink
+            .lock()
+            .await
+            .send(VoiceWireFrame::Endpoint(EndpointFrame {
+                payload: Box::new(payload),
+                authorize,
+                accepted,
+            }))
+            .await
+            .map_err(|e| format!("tungstenite endpoint send: {e}"))?;
+        result.await.map_err(|e| format!("voice endpoint admission: {e}"))?
     }
 
     async fn send_json(&self, val: &Value) -> Result<(), String> {
@@ -1498,24 +1631,23 @@ impl VoiceSession for TungsteniteGeminiLiveSession {
 
     async fn commit_audio_guarded(
         &self,
-        authorize_and_enqueue: &VoiceFrameAuthorizer<'_>,
+        authorize: Arc<VoiceFrameAuthorizer<'static>>,
     ) -> Result<bool, String> {
         let has_audio = self.uplink.lock().unwrap().buf.len() >= 2;
-        if has_audio
-            && !self
-                .send_text_frame_guarded(
-                    || self.uplink.lock().unwrap().flush().map(|pcm| Self::audio_payload(&pcm)),
-                    authorize_and_enqueue,
+        if has_audio {
+            let uplink = self.uplink.clone();
+            if !self
+                .send_endpoint_frame(
+                    move || uplink.lock().unwrap().flush().map(|pcm| Self::audio_payload(&pcm)),
+                    authorize.clone(),
                 )
                 .await?
-        {
-            return Ok(false);
+            {
+                return Ok(false);
+            }
         }
-        self.send_text_frame_guarded(
-            || Some(self.audio_end_payload().to_string()),
-            authorize_and_enqueue,
-        )
-        .await
+        let endpoint = self.audio_end_payload().to_string();
+        self.send_endpoint_frame(move || Some(endpoint), authorize).await
     }
 
     async fn send_text(&self, text: &str) -> Result<(), String> {
@@ -1567,7 +1699,7 @@ impl VoiceSession for TungsteniteGeminiLiveSession {
             }
         })
         .to_string();
-        self.send_text_frame_guarded(|| Some(payload), authorize_and_enqueue)
+        self.send_text_frame_guarded(payload, authorize_and_enqueue)
             .await
     }
 
@@ -1634,7 +1766,7 @@ impl VoiceSession for TungsteniteGeminiLiveSession {
                     .take()
                     .ok_or_else(|| "screen eye payload already taken".to_string())?;
                 std::pin::Pin::new(&mut *sink_ref)
-                    .start_send(msg)
+                    .start_send(msg.into())
                     .map_err(|e| format!("tungstenite start_send: {e}"))
             };
             authorize_and_enqueue(&mut enqueue)?
@@ -1823,7 +1955,7 @@ impl VoiceSession for TungsteniteGeminiLiveSession {
         self.connected.store(false, Ordering::SeqCst);
         self.pending_tool_batches.lock().unwrap().clear();
         let mut sink = self.sink.lock().await;
-        let _ = sink.send(Message::Close(None)).await;
+        let _ = sink.send(Message::Close(None).into()).await;
         Ok(())
     }
 }
@@ -4444,6 +4576,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn guarded_endpoint_is_rejected_when_websocket_backpressure_clears() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (resume_reads, wait_to_read) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let _setup = socket.next().await.unwrap().unwrap();
+            socket.send(Message::Text(r#"{"setupComplete":{}}"#.into())).await.unwrap();
+            wait_to_read.await.unwrap();
+            let _fill = socket.next().await.unwrap().unwrap();
+            let sentinel = socket.next().await.unwrap().unwrap();
+            assert!(sentinel.to_text().unwrap().contains("after-backpressure"));
+        });
+        let session = TungsteniteGeminiLiveSession::connect_to_url_with_options(
+            &format!("ws://{addr}"),
+            "",
+            VoiceSessionConfig {
+                model: DEFAULT_GEMINI_LIVE_MODEL.to_string(),
+                system_instruction: "be brief".into(),
+                voice: DEFAULT_GEMINI_LIVE_VOICE.to_string(),
+                tools: vec![],
+                manual_vad: false,
+            },
+            VoiceConnectOptions::default(),
+        ).await.unwrap();
+        // Leave earlier data blocked inside the WebSocket and release the outer sink mutex.
+        let fill = "x".repeat(8 * 1024 * 1024);
+        {
+            let mut blocked = std::pin::pin!(session.send_text(&fill));
+            assert!(futures_util::poll!(&mut blocked).is_pending());
+        }
+        let allowed = Arc::new(AtomicBool::new(true));
+        let permit = allowed.clone();
+        let authorize: Arc<VoiceFrameAuthorizer<'static>> =
+            Arc::new(move |enqueue| {
+                if !permit.load(Ordering::Acquire) {
+                    return Ok(false);
+                }
+                enqueue()?;
+                Ok(true)
+            });
+        let mut blocked = std::pin::pin!(session.commit_audio_guarded(authorize.clone()));
+        assert!(futures_util::poll!(&mut blocked).is_pending());
+        allowed.store(false, Ordering::Release);
+        resume_reads.send(()).unwrap();
+        assert!(!tokio::time::timeout(Duration::from_secs(5), blocked).await.unwrap().unwrap());
+        session.send_text("after-backpressure").await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn guarded_endpoint_is_rejected_after_the_sink_unblocks() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -4475,17 +4659,19 @@ mod tests {
             VoiceConnectOptions::default(),
         ).await.unwrap();
 
-        let allowed = AtomicBool::new(true);
-        let authorize = |enqueue: &mut (dyn FnMut() -> Result<(), String> + '_)| {
-            if !allowed.load(Ordering::Acquire) {
-                return Ok(false);
-            }
-            enqueue()?;
-            Ok(true)
-        };
+        let allowed = Arc::new(AtomicBool::new(true));
+        let permit = allowed.clone();
+        let authorize: Arc<VoiceFrameAuthorizer<'static>> =
+            Arc::new(move |enqueue| {
+                if !permit.load(Ordering::Acquire) {
+                    return Ok(false);
+                }
+                enqueue()?;
+                Ok(true)
+            });
         session.send_pcm16_16k(&[1, 0]).await.unwrap();
         let sink_hold = session.sink.lock().await;
-        let mut pending = std::pin::pin!(session.commit_audio_guarded(&authorize));
+        let mut pending = std::pin::pin!(session.commit_audio_guarded(authorize.clone()));
         assert!(futures_util::poll!(&mut pending).is_pending());
         allowed.store(false, Ordering::Release);
         drop(sink_hold);
@@ -4493,7 +4679,7 @@ mod tests {
 
         session.send_text("sentinel").await.unwrap();
         allowed.store(true, Ordering::Release);
-        assert!(session.commit_audio_guarded(&authorize).await.unwrap());
+        assert!(session.commit_audio_guarded(authorize.clone()).await.unwrap());
         server.await.unwrap();
     }
 

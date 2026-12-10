@@ -1134,7 +1134,6 @@ impl ReplyProgress {
 struct ServerSpeechEndpoint {
     activity_ended_at: Option<Instant>,
     input_finished_at: Option<Instant>,
-    first_response_at: Option<Instant>,
     after_interrupt: bool,
 }
 
@@ -1225,11 +1224,6 @@ impl SessionMonitor {
 
     fn note_server_response(&self, at: Instant) {
         self.first_eos_at.lock().unwrap().get_or_insert(at);
-        self.server_endpoint
-            .lock()
-            .unwrap()
-            .first_response_at
-            .get_or_insert(at);
     }
 
     fn server_end_of_speech_ms(&self, speech_end_at: Instant, barge_in: bool) -> Option<u64> {
@@ -1237,21 +1231,11 @@ impl SessionMonitor {
         if barge_in && !endpoint.after_interrupt {
             return None;
         }
-        [
-            endpoint.activity_ended_at,
-            endpoint.input_finished_at,
-            endpoint.first_response_at,
-        ]
+        [endpoint.activity_ended_at, endpoint.input_finished_at]
         .into_iter()
         .flatten()
         .find_map(|at| at.checked_duration_since(speech_end_at))
         .map(|lag| lag.as_millis() as u64)
-    }
-
-    fn discard_markers_before_fixture_end(&self, speech_end: Instant) {
-        let mut endpoint = self.server_endpoint.lock().unwrap();
-        endpoint.input_finished_at = endpoint.input_finished_at.filter(|at| *at >= speech_end);
-        endpoint.first_response_at = endpoint.first_response_at.filter(|at| *at >= speech_end);
     }
 
     fn set_record_uplink_pcm(&self, enabled: bool) {
@@ -1297,11 +1281,7 @@ impl SessionMonitor {
                 if let Some(text) = opt_text {
                     *self.input_transcript.lock().unwrap() = text.clone();
                 }
-                self.server_endpoint
-                    .lock()
-                    .unwrap()
-                    .input_finished_at
-                    .get_or_insert_with(Instant::now);
+                self.server_endpoint.lock().unwrap().input_finished_at = Some(Instant::now());
                 self.note_input_eos();
             }
             VoiceEvent::InputSpeechEnded => {
@@ -1656,9 +1636,9 @@ impl VoiceSession for ObservingLiveVoice {
 
     async fn commit_audio_guarded(
         &self,
-        authorize_and_enqueue: &VoiceFrameAuthorizer<'_>,
+        authorize: Arc<VoiceFrameAuthorizer<'static>>,
     ) -> Result<bool, String> {
-        let sent = self.inner.commit_audio_guarded(authorize_and_enqueue).await?;
+        let sent = self.inner.commit_audio_guarded(authorize).await?;
         if sent {
             self.monitor.record_timeline("input_stream_end", json!({}));
         }
@@ -8424,6 +8404,15 @@ fn v2_endpoint_reference_uses_last_active_frame_before_fixture_padding() {
 }
 
 #[test]
+fn v2_server_endpoint_cannot_be_inferred_from_an_in_progress_reply() {
+    let monitor = SessionMonitor::default();
+    let speech_end = Instant::now();
+    monitor.note_server_response(speech_end - Duration::from_millis(100));
+    monitor.note_event(&VoiceEvent::AudioPcm24k(vec![1, 0]));
+    assert_eq!(monitor.server_end_of_speech_ms(speech_end, false), None);
+}
+
+#[test]
 fn v2_server_endpoint_rejects_markers_from_earlier_speech_segments() {
     let monitor = SessionMonitor::default();
     let speech_end = Instant::now();
@@ -8434,12 +8423,9 @@ fn v2_server_endpoint_rejects_markers_from_earlier_speech_segments() {
     }
     assert_eq!(monitor.server_end_of_speech_ms(speech_end, false), None);
     monitor.note_server_response(speech_end + Duration::from_millis(3_000));
-    assert_eq!(monitor.server_end_of_speech_ms(speech_end, false), Some(3_000));
-
-    monitor.reset_turn();
-    monitor.note_server_response(speech_end - Duration::from_millis(500));
-    monitor.discard_markers_before_fixture_end(speech_end);
-    monitor.note_server_response(speech_end + Duration::from_millis(3_000));
+    assert_eq!(monitor.server_end_of_speech_ms(speech_end, false), None);
+    monitor.server_endpoint.lock().unwrap().activity_ended_at =
+        Some(speech_end + Duration::from_millis(3_000));
     assert_eq!(monitor.server_end_of_speech_ms(speech_end, false), Some(3_000));
 }
 
@@ -8451,18 +8437,18 @@ fn v2_server_endpoint_ignores_client_markers_and_interrupted_reply() {
     assert_eq!(monitor.server_end_of_speech_ms(speech_end, false), None);
 
     monitor.note_server_response(speech_end + Duration::from_millis(50));
-    assert_eq!(monitor.server_end_of_speech_ms(speech_end, false), Some(50));
+    assert_eq!(monitor.server_end_of_speech_ms(speech_end, false), None);
     assert_eq!(monitor.server_end_of_speech_ms(speech_end, true), None);
 
     monitor.set_user_speaking(true);
     monitor.note_event(&VoiceEvent::Interrupted);
     assert_eq!(monitor.server_end_of_speech_ms(speech_end, true), None);
     monitor.note_server_response(speech_end + Duration::from_millis(100));
-    assert_eq!(monitor.server_end_of_speech_ms(speech_end, true), Some(100));
+    assert_eq!(monitor.server_end_of_speech_ms(speech_end, true), None);
     monitor.note_event(&VoiceEvent::InputTranscriptComplete(None));
     assert!(monitor.server_end_of_speech_ms(speech_end, true).is_some_and(|ms| ms >= 200));
 
-    // The wire marker wins over both transcript completion and response arrival.
+    // The wire marker takes precedence over transcript completion.
     monitor.server_endpoint.lock().unwrap().activity_ended_at =
         Some(speech_end + Duration::from_millis(75));
     assert_eq!(monitor.server_end_of_speech_ms(speech_end, true), Some(75));
@@ -9195,9 +9181,7 @@ fn run_v2_session_job(
             }
             tick_20ms_realtime(&mut app, chunk, Some(&monitor), None, noise.as_mut());
             if last_speech_chunk == Some(index) {
-                let at = Instant::now();
-                monitor.discard_markers_before_fixture_end(at);
-                fixture_speech_end_at = Some(at);
+                fixture_speech_end_at = Some(Instant::now());
             }
             app.core.tick_timers();
             if turn.expect_barge_in {
