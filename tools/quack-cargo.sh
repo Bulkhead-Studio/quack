@@ -386,9 +386,11 @@ if [[ ! -f "$wap_lib" ]]; then
         bash /work/crates/audio/tools/build-webrtc-aarch64.sh
     # Rootless user namespaces (Podman CLI or Docker CLI over a rootless Podman socket)
     # already map container UID 0 to the invoking host user; only chown on real host root.
-    if [[ "$QUACK_CONTAINER_RT" != podman && -r /proc/self/uid_map ]] \
-        && awk 'NR==1 && $1==0 && $2==0 {ok=1} END{exit !ok}' /proc/self/uid_map; then
-        chown -R "$OWNER" /webrtc-cache || true
+    if [[ "$QUACK_CONTAINER_RT" != podman && -r /proc/self/uid_map ]]; then
+        read -r _uid_in _uid_out _ < /proc/self/uid_map || true
+        if [[ "${_uid_in:-}" == 0 && "${_uid_out:-}" == 0 ]]; then
+            chown -R "$OWNER" /webrtc-cache || true
+        fi
     fi
     export PKG_CONFIG_PATH="/webrtc-cache/prefix/lib/pkgconfig:/usr/lib/aarch64-linux-gnu/pkgconfig"
     export LD_LIBRARY_PATH="/webrtc-cache/prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
