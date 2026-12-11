@@ -4346,8 +4346,12 @@ def run_self_test() -> dict[str, Any]:
             diff_voice,
             _synthesize_tone_pcm16(1.2, [(620.0, 0.2), (2450.0, 0.4), (5100.0, 0.4)], noise_amp=0.0, seed=12),
         )
-        cons_same = compute_voice_consistency([same_a, same_b])
-        cons_diff = compute_voice_consistency([same_a, diff_voice])
+        from unittest.mock import patch
+        # Synthetic sine-wave tones are not human speech, so test the deterministic spectral
+        # similarity discriminator without invoking a host ARM64 pyannote/CAM++ binary.
+        with patch.dict(globals(), {"locate_quack_speaker_binary": lambda: None}):
+            cons_same = compute_voice_consistency([same_a, same_b])
+            cons_diff = compute_voice_consistency([same_a, diff_voice])
         quiet_voice = tmp / "quiet_voice.wav"
         write_wav_pcm16(
             quiet_voice,
