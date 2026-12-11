@@ -547,6 +547,38 @@ def _extract_campplus_embedding(speaker_bin: Path | None, wav_path: Path, allow_
     return None
 
 
+def _extract_campplus_host_with_status(
+    speaker_bin: Path, wav_path: Path
+) -> tuple[str, list[float] | None]:
+    """Run a native host ARM64 `quack-speaker` binary, distinguishing rc=2 VAD rejects from errors."""
+    raw = _prepare_campplus_pcm(wav_path)
+    if raw is None:
+        return ("error", None)
+    try:
+        res = subprocess.run(
+            [str(speaker_bin)],
+            input=raw,
+            env=_speaker_helper_env(container=False),
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ("error", None)
+    if res.returncode == 2:
+        return ("rejected", None)
+    if res.returncode != 0:
+        return ("error", None)
+    try:
+        payload = json.loads(res.stdout.decode("utf-8"))
+        emb = payload.get("embedding")
+        if isinstance(emb, list) and len(emb) == 192:
+            return ("ok", [float(x) for x in emb])
+    except Exception:
+        pass
+    return ("error", None)
+
+
 _DEFAULT_EXTRACT_CAMPPLUS = _extract_campplus_embedding
 
 
@@ -836,7 +868,21 @@ def compute_voice_consistency(
                 else:
                     failed_extractions.append(key)
         else:
+            use_host_status = (
+                _extract_campplus_embedding is _DEFAULT_EXTRACT_CAMPPLUS
+                and speaker_bin is not None
+                and not _speaker_bin_requires_container(speaker_bin)
+            )
             for key, p in camp_clips:
+                if use_host_status:
+                    status_tag, emb = _extract_campplus_host_with_status(speaker_bin, p)
+                    if status_tag == "ok" and emb is not None:
+                        embeddings.append((key, emb))
+                    elif status_tag == "rejected":
+                        rejected_by_vad.append(key)
+                    else:
+                        failed_extractions.append(key)
+                    continue
                 try:
                     emb = _extract_campplus_embedding(speaker_bin, p, allow_container)
                 except Exception:
