@@ -2828,25 +2828,6 @@ impl QuackApplianceController {
                     )
                 {
                     sound_post_turn_fence = false;
-                    let release_evidence = FollowupTurnPromptEvidence {
-                        is_followup_turn: timer.trace.trigger.as_deref() == Some("followup"),
-                        saw_user_input_transcript,
-                        local_speech_or_eos_seen: has_local_speech_or_eos(
-                            &timer,
-                            turn_origin_ms_since_session,
-                        ),
-                        server_vad_eos_seen: timer.trace.server_vad_eos_ms.is_some(),
-                        proactive_prompt_sent: proactive_prompt_sent_in_turn,
-                        awaiting_unvoiced_tool_rotation_reply,
-                        tool_activity_in_turn: !in_flight_tools.is_empty()
-                            || tool_completed_in_turn
-                            || succeeded_domain_tool_in_turn,
-                        next_input_complete,
-                    };
-                    if !release_evidence.has_prompt_or_speech_evidence() {
-                        post_tool_stray_fence.arm();
-                        post_tool_stray_fence.start_window(Instant::now());
-                    }
                 }
                 let is_local_barge_in = matches!(action, LoopAction::LocalBargeIn);
                 let mut voice_event = None;
@@ -4544,10 +4525,6 @@ impl QuackApplianceController {
                             if !launch_evidence.has_prompt_or_speech_evidence()
                                 && post_tool_stray_fence.is_active(Instant::now())
                                 && launch_tool_family(&canonical_tool).is_some()
-                                && !matches!(
-                                    canonical_tool.as_str(),
-                                    "sounds.replay" | "sounds.different"
-                                )
                             {
                                 log::warn!(
                                     event = "quack_voice_stray_launch_fenced",
@@ -12702,39 +12679,58 @@ mod capture_tests {
             .start_live_voice_turn(player, core_tx, ui_tx, Some("en".into()))
             .unwrap();
 
-        // Turn 1: play a sound so sound_post_turn_fence arms and hands off to the 2,500 ms stray window.
-        session.push_ok(VoiceEvent::InputTranscriptComplete(Some("Play duck".into())));
+        // Turn 1: completed spoken clock_now turn arms the 2,500 ms post-tool stray-turn fence.
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some("What time is it?".into())));
         session.push_ok(VoiceEvent::ToolCall {
-            call_id: "call-duck-1".into(),
-            name: "sounds".into(),
-            arguments: serde_json::json!({ "action": "play", "subject": "duck" }),
+            call_id: "call-clock-1".into(),
+            name: "clock_now".into(),
+            arguments: serde_json::json!({}),
         });
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline && session.tool_response_count.load(Ordering::Acquire) < 1 {
             std::thread::sleep(Duration::from_millis(10));
         }
+        session.push_ok(VoiceEvent::OutputTranscript("It is ten o'clock.".into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![41u8; 4_800]));
         session.push_ok(VoiceEvent::TurnComplete);
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline && controller.runtime().ctx.traces.recent(6).is_empty() {
             std::thread::sleep(Duration::from_millis(10));
         }
-        // Release the sound clip and speaker boundary so the 2,500 ms post-sound stray window arms.
-        if let Some(active) = controller.runtime().ctx.sounds.active() {
-            controller
-                .runtime()
-                .ctx
-                .sounds
-                .stop_audio_for_presentation(active.presentation_id);
-        }
-        controller.voice_sound_boundary.store(0, Ordering::Release);
-        let _ = controller
-            .runtime()
-            .ctx
-            .events
-            .record_screen_moment("sounds", "Sound clip ended");
-        std::thread::sleep(Duration::from_millis(80));
+        std::thread::sleep(Duration::from_millis(120));
 
-        // Turn 2: INSIDE the 2,500 ms stray window, server EOS arrives (transcript still pending!)
+        // Turn 2a: INSIDE the 2,500 ms stray window with ZERO speech evidence, unprompted
+        // sounds.replay and sounds.different MUST be blocked (`already_applied`), never exempt.
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "call-stray-replay".into(),
+            name: "sounds".into(),
+            arguments: serde_json::json!({ "action": "replay" }),
+        });
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "call-stray-diff".into(),
+            name: "sounds".into(),
+            arguments: serde_json::json!({ "action": "different" }),
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && session.tool_response_count.load(Ordering::Acquire) < 3 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        {
+            let responses = session.tool_responses.lock().unwrap();
+            assert_eq!(responses.len(), 3);
+            assert_eq!(
+                responses[1].2["status"], "already_applied",
+                "unprompted sounds.replay inside stray window must be fenced: {:?}",
+                responses[1]
+            );
+            assert_eq!(
+                responses[2].2["status"], "already_applied",
+                "unprompted sounds.different inside stray window must be fenced: {:?}",
+                responses[2]
+            );
+        }
+
+        // Turn 2b: Still inside the 2,500 ms stray window, server EOS arrives (transcript pending!)
         // followed by a genuine sounds.play launch and spoken reply — must NOT be fenced.
         session.push_ok(VoiceEvent::InputSpeechEnded);
         session.push_ok(VoiceEvent::ToolCall {
@@ -12743,7 +12739,7 @@ mod capture_tests {
             arguments: serde_json::json!({ "action": "play", "subject": "duck" }),
         });
         let deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < deadline && session.tool_response_count.load(Ordering::Acquire) < 2 {
+        while Instant::now() < deadline && session.tool_response_count.load(Ordering::Acquire) < 4 {
             std::thread::sleep(Duration::from_millis(10));
         }
         session.push_ok(VoiceEvent::AudioPcm24k(vec![51u8; 4_800]));
