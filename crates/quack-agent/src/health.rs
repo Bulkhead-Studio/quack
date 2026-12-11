@@ -1394,14 +1394,16 @@ fn compute_rollup(
         }
 
         if trace.status != "cancelled" {
-            if let Some(eos) = trace.end_of_speech_ms {
+            // The fallback can be stamped by first audio itself on non-tool turns.
+            let eos = trace.server_vad_eos_ms.or(trace.end_of_speech_ms);
+            if let Some(eos) = eos {
                 lang_eos.push(eos);
             }
             if let Some(drag) = trace.eos_drag_ms {
                 lang_eos_drag.push(drag);
             }
             if let Some(first_audio) = trace.first_audio_ms {
-                let ttfa = match trace.end_of_speech_ms {
+                let ttfa = match eos {
                     Some(eos) if first_audio >= eos => first_audio - eos,
                     _ => first_audio,
                 };
@@ -2555,6 +2557,43 @@ mod tests {
         timer.trace.input_transcript_class = Some(input);
         timer.trace.output_transcript_class = Some(TranscriptClass::He);
         timer
+    }
+
+    #[test]
+    fn ttfa_uses_server_vad_when_first_audio_stamps_end_of_speech() {
+        let mut turn = classed_turn(1, TranscriptClass::He);
+        turn.trace.server_vad_eos_ms = Some(2_524);
+        turn.trace.end_of_speech_ms = Some(2_839);
+        turn.trace.first_audio_ms = Some(2_839);
+        turn.mark_local_vad_eos_ms(1_519);
+
+        let card = evaluate_health_window(&[turn.finish("ok")], &[], None, 24.0);
+        let he = &card.by_input_language["he"];
+        assert_eq!(he.ttfa_p50_ms, Some(315));
+        assert_eq!(card.ttfa_p50_ms, Some(315));
+        assert_eq!(he.end_of_speech_p50_ms, Some(2_524));
+        assert_eq!(he.eos_drag_p50_ms, Some(1_005));
+    }
+
+    #[test]
+    fn ttfa_falls_back_to_legacy_eos_or_turn_start_for_late_or_missing_endpoints() {
+        for (server, legacy, expected_ttfa) in [
+            (None, Some(800), 200),
+            (Some(1_100), Some(800), 1_000),
+            (None, Some(1_100), 1_000),
+            (None, None, 1_000),
+            (Some(1_000), Some(800), 0),
+        ] {
+            let mut turn = classed_turn(1, TranscriptClass::He);
+            turn.trace.server_vad_eos_ms = server;
+            turn.trace.end_of_speech_ms = legacy;
+            turn.trace.first_audio_ms = Some(1_000);
+
+            let card = evaluate_health_window(&[turn.finish("ok")], &[], None, 24.0);
+            let he = &card.by_input_language["he"];
+            assert_eq!(he.ttfa_p50_ms, Some(expected_ttfa), "{server:?} {legacy:?}");
+            assert_eq!(he.end_of_speech_p50_ms, server.or(legacy));
+        }
     }
 
     #[test]

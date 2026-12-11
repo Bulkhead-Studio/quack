@@ -1255,7 +1255,11 @@ impl SessionMonitor {
     }
 
     fn first_response_audio_at(&self, barge_in: bool) -> Option<Instant> {
-        if barge_in && self.uplink_sample_count() == 0 {
+        // Until the provider acknowledges the interruption, audio belongs to the prior reply.
+        if barge_in
+            && (self.uplink_sample_count() == 0
+                || !self.server_endpoint.lock().unwrap().after_interrupt)
+        {
             return None;
         }
         *self.first_audio_at.lock().unwrap()
@@ -8003,7 +8007,7 @@ fn v2_disfluent_correction_requires_one_final_tool_call() {
 }
 
 #[test]
-fn v2_release_barge_in_scores_only_audio_after_delivered_input() {
+fn v2_release_barge_in_scores_only_audio_after_acknowledged_interruption() {
     let monitor = SessionMonitor::default();
     monitor.set_record_uplink_pcm(true);
     monitor.note_event(&VoiceEvent::AudioPcm24k(vec![0; 960]));
@@ -8011,11 +8015,18 @@ fn v2_release_barge_in_scores_only_audio_after_delivered_input() {
     assert_eq!(monitor.first_response_audio_at(true), None);
 
     monitor.set_user_speaking(true);
-    monitor.note_event(&VoiceEvent::Interrupted);
     monitor.note_pcm_sent(&[1, 0]);
+    assert_eq!(monitor.first_response_audio_at(true), None);
+    monitor.note_event(&VoiceEvent::Interrupted);
     assert_eq!(monitor.first_response_audio_at(true), None);
     monitor.note_event(&VoiceEvent::AudioPcm24k(vec![0; 960]));
     assert!(monitor.first_response_audio_at(true).is_some());
+
+    monitor.reset_turn();
+    monitor.set_user_speaking(true);
+    monitor.note_event(&VoiceEvent::Interrupted);
+    monitor.note_event(&VoiceEvent::AudioPcm24k(vec![0; 960]));
+    assert_eq!(monitor.first_response_audio_at(true), None);
 }
 
 #[test]
