@@ -450,14 +450,19 @@ impl QuackMobileHandle {
                         manual_vad: false,
                     };
                     let connect = VoiceConnectOptions::default().with_resume_handle(runtime.ctx.sessions.resume_token());
-                    match TungsteniteGeminiLiveSession::connect_with_options(opts.api_key.trim(), cfg, connect).await {
+                    match connect_session_bounded(
+                        TungsteniteGeminiLiveSession::connect_with_options(opts.api_key.trim(), cfg, connect),
+                        VOICE_CONNECT_TIMEOUT,
+                    )
+                    .await
+                    {
                         Ok(session) => run_voice_session_loop(
                             Arc::new(session), turn_id, &mut trace, initial_text, rx, trigger == "wake",
                             &runtime, &home_peer, &http, &sink,
                         ).await,
-                        Err(e) => {
-                            sink.emit_event(&json!({ "type": "error", "turn_id": turn_id, "message": e }));
-                            "connect_error"
+                        Err((status, msg)) => {
+                            sink.emit_event(&json!({ "type": "error", "turn_id": turn_id, "message": msg }));
+                            status
                         }
                     }
                 } => status,
@@ -580,8 +585,55 @@ impl Drop for QuackMobileHandle {
     }
 }
 
+const VOICE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const THINKING_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+
+async fn connect_session_bounded<F, S>(
+    connect_fut: F,
+    timeout: Duration,
+) -> Result<S, (&'static str, String)>
+where
+    F: std::future::Future<Output = Result<S, String>>,
+{
+    match tokio::time::timeout(timeout, connect_fut).await {
+        Ok(Ok(session)) => Ok(session),
+        Ok(Err(e)) => Err(("connect_error", e)),
+        Err(_) => Err(("connect_timeout", "voice connect timed out".to_string())),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_voice_session_loop<S: VoiceSession + 'static>(
+    session: Arc<S>,
+    turn_id: u64,
+    trace: &mut ActiveTurnTimer,
+    initial_text: Option<String>,
+    rx: mpsc::Receiver<VoiceControlMsg>,
+    is_wake: bool,
+    runtime: &Arc<QuackRuntime>,
+    home_peer: &Mutex<Option<HomePeerEndpoint>>,
+    http: &reqwest::Client,
+    sink: &CallbackSink,
+) -> &'static str {
+    run_voice_session_loop_with_timeouts(
+        session,
+        turn_id,
+        trace,
+        initial_text,
+        rx,
+        is_wake,
+        runtime,
+        home_peer,
+        http,
+        sink,
+        THINKING_RESPONSE_TIMEOUT,
+        Duration::from_millis(250),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_voice_session_loop_with_timeouts<S: VoiceSession + 'static>(
     session: Arc<S>,
     turn_id: u64,
     trace: &mut ActiveTurnTimer,
@@ -592,10 +644,15 @@ async fn run_voice_session_loop<S: VoiceSession + 'static>(
     home_peer: &Mutex<Option<HomePeerEndpoint>>,
     http: &reqwest::Client,
     sink: &CallbackSink,
+    thinking_timeout: Duration,
+    tick_interval: Duration,
 ) -> &'static str {
     let duplex = Mutex::new(DuplexTurnController::<MediaSourceId>::new(
         FollowupPolicy::default(),
     ));
+    // Rolling response-inactivity deadline across Thinking and Speaking so neither a silent
+    // provider nor a partial/stalled reply can hold a paired display's room lease forever.
+    let response_idle_since: Mutex<Option<Instant>> = Mutex::new(None);
     duplex
         .lock()
         .unwrap()
@@ -611,6 +668,7 @@ async fn run_voice_session_loop<S: VoiceSession + 'static>(
     if let Some(prompt_text) = initial_text {
         let _ = session.send_text(&prompt_text).await;
         let _ = duplex.lock().unwrap().on_thinking();
+        *response_idle_since.lock().unwrap() = Some(Instant::now());
         sink.emit_event(&json!({
             "type": "state",
             "state": "thinking",
@@ -648,6 +706,7 @@ async fn run_voice_session_loop<S: VoiceSession + 'static>(
                         );
                     } else {
                         let _ = duplex.lock().unwrap().on_thinking();
+                        *response_idle_since.lock().unwrap() = Some(Instant::now());
                         sink.emit_event(
                             &json!({ "type": "state", "state": "thinking", "turn_id": turn_id }),
                         );
@@ -660,12 +719,14 @@ async fn run_voice_session_loop<S: VoiceSession + 'static>(
                         );
                     } else {
                         let _ = duplex.lock().unwrap().on_thinking();
+                        *response_idle_since.lock().unwrap() = Some(Instant::now());
                         sink.emit_event(
                             &json!({ "type": "state", "state": "thinking", "turn_id": turn_id }),
                         );
                     }
                 }
                 VoiceControlMsg::Interrupt => {
+                    *response_idle_since.lock().unwrap() = None;
                     let _ = duplex.lock().unwrap().on_interrupted(Instant::now());
                     let _ = session.interrupt().await;
                     sink.emit_event(&json!({ "type": "barge_in", "turn_id": turn_id }));
@@ -680,7 +741,7 @@ async fn run_voice_session_loop<S: VoiceSession + 'static>(
     let downlink = async {
         let mut turn_outcomes: Vec<ToolTurnOutcome> = Vec::new();
         let mut final_status = "ok";
-        let mut deadline_tick = tokio::time::interval(Duration::from_millis(250));
+        let mut deadline_tick = tokio::time::interval(tick_interval);
         deadline_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
@@ -688,11 +749,13 @@ async fn run_voice_session_loop<S: VoiceSession + 'static>(
                 ev_res = session.next_event(Duration::from_secs(25)) => {
                     match ev_res {
                         Ok(Some(VoiceEvent::AudioPcm24k(bytes))) => {
+                            let now = Instant::now();
+                            *response_idle_since.lock().unwrap() = Some(now);
                             trace.mark_first_audio();
                             {
                                 let mut d = duplex.lock().unwrap();
                                 if !matches!(d.state(), quack_agent::duplex::DuplexState::Speaking { .. }) {
-                                    let _ = d.on_speaking(Instant::now(), true);
+                                    let _ = d.on_speaking(now, true);
                                     sink.emit_event(&json!({ "type": "state", "state": "speaking", "turn_id": turn_id }));
                                 }
                             }
@@ -714,6 +777,7 @@ async fn run_voice_session_loop<S: VoiceSession + 'static>(
                         }
                         Ok(Some(VoiceEvent::OutputTranscript(delta))) => {
                             if !delta.is_empty() {
+                                *response_idle_since.lock().unwrap() = Some(Instant::now());
                                 sink.emit_event(&json!({
                                     "type": "output_caption",
                                     "turn_id": turn_id,
@@ -722,6 +786,7 @@ async fn run_voice_session_loop<S: VoiceSession + 'static>(
                             }
                         }
                         Ok(Some(VoiceEvent::ToolCall { call_id, name, arguments })) => {
+                            *response_idle_since.lock().unwrap() = Some(Instant::now());
                             trace.mark_tool_call();
                             let _ = duplex.lock().unwrap().on_thinking();
                             sink.emit_event(&json!({ "type": "state", "state": "thinking", "turn_id": turn_id }));
@@ -739,14 +804,21 @@ async fn run_voice_session_loop<S: VoiceSession + 'static>(
                                 "tool": canonical,
                             }));
 
-                            let exec_res = execute_mobile_tool(
-                                runtime,
-                                http,
-                                peer_snap.as_ref(),
-                                &canonical,
-                                canonical_args.clone(),
+                            let exec_res = match tokio::time::timeout(
+                                thinking_timeout,
+                                execute_mobile_tool(
+                                    runtime,
+                                    http,
+                                    peer_snap.as_ref(),
+                                    &canonical,
+                                    canonical_args.clone(),
+                                ),
                             )
-                            .await;
+                            .await
+                            {
+                                Ok(res) => res,
+                                Err(_) => Err("tool execution timed out".to_string()),
+                            };
                             trace.mark_tool_done();
 
                             let (ok, payload) = match exec_res {
@@ -769,14 +841,40 @@ async fn run_voice_session_loop<S: VoiceSession + 'static>(
                                 "output": payload,
                             }));
 
-                            let _ = session
-                                .send_tool_response_batch(vec![(call_id, name, payload)])
-                                .await;
+                            match tokio::time::timeout(
+                                thinking_timeout,
+                                session.send_tool_response_batch(vec![(call_id, name, payload)]),
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) => {
+                                    *response_idle_since.lock().unwrap() = Some(Instant::now());
+                                }
+                                Ok(Err(e)) => {
+                                    sink.emit_event(&json!({ "type": "error", "turn_id": turn_id, "message": e }));
+                                    final_status = "transport_error";
+                                    break;
+                                }
+                                Err(_) => {
+                                    sink.emit_event(&json!({
+                                        "type": "error",
+                                        "turn_id": turn_id,
+                                        "message": "voice response timed out",
+                                    }));
+                                    final_status = "thinking_timeout";
+                                    break;
+                                }
+                            }
                         }
                         Ok(Some(VoiceEvent::ToolCallCancelled(ids))) => {
-                            let _ = session.settle_tool_call_batch(&ids).await;
+                            let _ = tokio::time::timeout(
+                                thinking_timeout,
+                                session.settle_tool_call_batch(&ids),
+                            )
+                            .await;
                         }
                         Ok(Some(VoiceEvent::Interrupted)) => {
+                            *response_idle_since.lock().unwrap() = None;
                             trace.mark_barge_in();
                             let _ = duplex.lock().unwrap().on_interrupted(Instant::now());
                             sink.emit_event(&json!({ "type": "barge_in", "turn_id": turn_id }));
@@ -792,6 +890,7 @@ async fn run_voice_session_loop<S: VoiceSession + 'static>(
                             trace.record_token_usage(&usage, 0.0);
                         }
                         Ok(Some(VoiceEvent::TurnComplete)) => {
+                            *response_idle_since.lock().unwrap() = None;
                             let closure = classify_turn_closure(&turn_outcomes);
                             turn_outcomes.clear();
                             sink.emit_event(&json!({
@@ -821,8 +920,23 @@ async fn run_voice_session_loop<S: VoiceSession + 'static>(
                         }
                         Err(e) if is_next_event_timeout(&e) => {
                             // Normal idle read timeout on `TungsteniteGeminiLiveSession::next_event` —
-                            // never surface as a transport error; close quietly only if listen deadline expired.
-                            if duplex.lock().unwrap().is_listen_expired(Instant::now()) {
+                            // never surface as a transport error; close quietly if listen deadline expired,
+                            // or fail cleanly if a Thinking/Speaking reply stalled without completing.
+                            let now = Instant::now();
+                            if response_idle_since
+                                .lock()
+                                .unwrap()
+                                .is_some_and(|since| now.saturating_duration_since(since) >= thinking_timeout)
+                            {
+                                sink.emit_event(&json!({
+                                    "type": "error",
+                                    "turn_id": turn_id,
+                                    "message": "voice response timed out",
+                                }));
+                                final_status = "thinking_timeout";
+                                break;
+                            }
+                            if duplex.lock().unwrap().is_listen_expired(now) {
                                 final_status = "idle_timeout";
                                 break;
                             }
@@ -835,7 +949,21 @@ async fn run_voice_session_loop<S: VoiceSession + 'static>(
                     }
                 }
                 _ = deadline_tick.tick() => {
-                    if duplex.lock().unwrap().is_listen_expired(Instant::now()) {
+                    let now = Instant::now();
+                    if response_idle_since
+                        .lock()
+                        .unwrap()
+                        .is_some_and(|since| now.saturating_duration_since(since) >= thinking_timeout)
+                    {
+                        sink.emit_event(&json!({
+                            "type": "error",
+                            "turn_id": turn_id,
+                            "message": "voice response timed out",
+                        }));
+                        final_status = "thinking_timeout";
+                        break;
+                    }
+                    if duplex.lock().unwrap().is_listen_expired(now) {
                         final_status = "idle_timeout";
                         break;
                     }
@@ -1356,6 +1484,201 @@ mod tests {
             "expected output caption after surviving timeouts; got: {events:?}"
         );
         assert_eq!(*cap.audio_samples.lock().unwrap(), 240);
+    }
+
+    struct StalledThinkingSession;
+
+    #[async_trait::async_trait]
+    impl VoiceSession for StalledThinkingSession {
+        fn backend_name(&self) -> &'static str {
+            "mock-stalled"
+        }
+        async fn send_pcm16_16k(&self, _pcm: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+        async fn commit_audio(&self) -> Result<(), String> {
+            Ok(())
+        }
+        async fn send_text(&self, _text: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn send_tool_response(&self, _: &str, _: &str, _: Value) -> Result<(), String> {
+            Ok(())
+        }
+        async fn interrupt(&self) -> Result<(), String> {
+            Ok(())
+        }
+        async fn next_event(&self, timeout: Duration) -> Result<Option<VoiceEvent>, String> {
+            tokio::time::sleep(timeout).await;
+            Err("tungstenite next_event timed out".to_string())
+        }
+        async fn close(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn stalled_thinking_turn_times_out_so_room_claim_is_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = QuackRuntime::new(QuackRuntimeConfig::new(dir.path().to_path_buf())).unwrap();
+        let home_peer = Mutex::new(None);
+        let http = build_http_client().unwrap();
+        let cap = Box::new(CaptureState::default());
+        let cap_ptr = (&*cap as *const CaptureState) as *mut c_void;
+        let sink = CallbackSink {
+            event_cb: Some(capture_event_cb),
+            audio_cb: Some(capture_audio_cb),
+            user_data: cap_ptr as usize,
+            turn_open: None,
+        };
+        let tokio_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_tx, rx) = mpsc::channel(16);
+        let mut trace = ActiveTurnTimer::start(1, 1);
+
+        let status = tokio_rt.block_on(run_voice_session_loop_with_timeouts(
+            Arc::new(StalledThinkingSession),
+            7,
+            &mut trace,
+            Some("What time is it?".into()),
+            rx,
+            false,
+            &runtime,
+            &home_peer,
+            &http,
+            &sink,
+            Duration::from_millis(80),
+            Duration::from_millis(20),
+        ));
+        assert_eq!(status, "thinking_timeout");
+        let events = cap.events.lock().unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| e["type"] == "error" && e["message"] == "voice response timed out"),
+            "expected thinking timeout error event; got: {events:?}"
+        );
+    }
+
+    struct PartialThenStallSession {
+        script: Mutex<std::collections::VecDeque<VoiceEvent>>,
+        hang_tool_response: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl VoiceSession for PartialThenStallSession {
+        fn backend_name(&self) -> &'static str {
+            "mock-partial-stall"
+        }
+        async fn send_pcm16_16k(&self, _pcm: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+        async fn commit_audio(&self) -> Result<(), String> {
+            Ok(())
+        }
+        async fn send_text(&self, _text: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn send_tool_response(&self, _: &str, _: &str, _: Value) -> Result<(), String> {
+            if self.hang_tool_response {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+            Ok(())
+        }
+        async fn interrupt(&self) -> Result<(), String> {
+            Ok(())
+        }
+        async fn next_event(&self, timeout: Duration) -> Result<Option<VoiceEvent>, String> {
+            if let Some(ev) = self.script.lock().unwrap().pop_front() {
+                return Ok(Some(ev));
+            }
+            tokio::time::sleep(timeout).await;
+            Err("tungstenite next_event timed out".to_string())
+        }
+        async fn close(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn partial_reply_and_stalled_tool_response_time_out_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = QuackRuntime::new(QuackRuntimeConfig::new(dir.path().to_path_buf())).unwrap();
+        let home_peer = Mutex::new(None);
+        let http = build_http_client().unwrap();
+        let tokio_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        for (label, events, hang_tool_response) in [
+            (
+                "partial_caption",
+                vec![VoiceEvent::OutputTranscript("Sure, ".into())],
+                false,
+            ),
+            (
+                "partial_audio_speaking",
+                vec![VoiceEvent::AudioPcm24k(vec![0u8; 480])],
+                false,
+            ),
+            (
+                "stalled_tool_write",
+                vec![VoiceEvent::ToolCall {
+                    call_id: "c1".into(),
+                    name: "clock_now".into(),
+                    arguments: json!({}),
+                }],
+                true,
+            ),
+        ] {
+            let cap = Box::new(CaptureState::default());
+            let cap_ptr = (&*cap as *const CaptureState) as *mut c_void;
+            let sink = CallbackSink {
+                event_cb: Some(capture_event_cb),
+                audio_cb: Some(capture_audio_cb),
+                user_data: cap_ptr as usize,
+                turn_open: None,
+            };
+            let (_tx, rx) = mpsc::channel(16);
+            let mut trace = ActiveTurnTimer::start(1, 1);
+            let status = tokio_rt.block_on(run_voice_session_loop_with_timeouts(
+                Arc::new(PartialThenStallSession {
+                    script: Mutex::new(events.into()),
+                    hang_tool_response,
+                }),
+                9,
+                &mut trace,
+                Some("Hello".into()),
+                rx,
+                false,
+                &runtime,
+                &home_peer,
+                &http,
+                &sink,
+                Duration::from_millis(80),
+                Duration::from_millis(20),
+            ));
+            assert_eq!(status, "thinking_timeout", "{label} must time out cleanly");
+        }
+    }
+
+    #[test]
+    fn stalled_connect_upgrade_times_out_cleanly() {
+        let tokio_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let res: Result<(), (&'static str, String)> = tokio_rt.block_on(connect_session_bounded(
+            std::future::pending::<Result<(), String>>(),
+            Duration::from_millis(40),
+        ));
+        assert_eq!(
+            res,
+            Err(("connect_timeout", "voice connect timed out".to_string()))
+        );
     }
 
     #[test]

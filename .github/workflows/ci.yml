@@ -41,6 +41,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Enforce MIT license firewall with transitive cargo metadata
+        run: ./tools/check-license-firewall.py --require-cargo-metadata
       - name: Install Linux build dependencies
         run: |
           sudo apt-get update

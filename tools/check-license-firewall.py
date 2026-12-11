@@ -56,35 +56,100 @@ PERMISSIVE_OR_WEAK_TOKENS = (
 )
 
 
+_SPDX_TOKEN_RE = re.compile(r"\(|\)|/|[^\s()/]+")
+_SPDX_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.\-+]*$")
+
+
+def _is_single_spdx_id_allowed(token: str) -> bool:
+    upper = token.upper()
+    if not upper or not _SPDX_ID_RE.match(token):
+        return False
+    if any(bad in upper for bad in (*FORBIDDEN_SPDX_TOKENS, "LGPL", "PROPRIETARY")):
+        return False
+    return any(upper == ok or upper.startswith(ok + "-") for ok in PERMISSIVE_OR_WEAK_TOKENS)
+
+
+def _is_spdx_exception_allowed(token: str) -> bool:
+    upper = token.upper()
+    if not upper or not _SPDX_ID_RE.match(token):
+        return False
+    if any(bad in upper for bad in (*FORBIDDEN_SPDX_TOKENS, "LGPL", "PROPRIETARY")):
+        return False
+    return True
+
+
 def is_license_allowed_for_mit_crate(expr: str | None) -> tuple[bool, str]:
     """Evaluate a Cargo SPDX license expression for App-Store-safe MIT crate compatibility.
 
-    Returns `(allowed, reason)`. Any `OR` branch that is completely free of GPL/AGPL/Slint/LGPL
-    and consists solely of allowlisted permissive/weak-copyleft licenses satisfies the firewall.
+    Returns `(allowed, reason)`. Evaluates the full parenthesized boolean expression (`OR`/`/`
+    lowest precedence, `AND` higher precedence, `WITH` exception suffix) so expressions like
+    `GPL-3.0-only AND (MIT OR Apache-2.0)` fail closed while `(GPL-3.0-only AND MIT) OR Apache-2.0`
+    succeeds via the permissive `Apache-2.0` branch.
     """
     if not expr or not expr.strip():
         return False, "missing license expression"
 
-    # Split top-level OR alternatives (handling simple parenthesized groups conservatively).
-    cleaned = expr.strip()
-    # Normalize `/` legacy Cargo separator into ` OR `.
-    normalized = re.sub(r"\s*/\s*", " OR ", cleaned)
-    alternatives = [alt.strip(" ()") for alt in re.split(r"\s+OR\s+", normalized, flags=re.IGNORECASE)]
-    for alt in alternatives:
-        if not alt:
-            continue
-        upper = alt.upper()
-        # Reject any branch containing GPL/AGPL/LGPL/Slint/Proprietary.
-        if any(tok in upper for tok in (*FORBIDDEN_SPDX_TOKENS, "LGPL", "PROPRIETARY")):
-            continue
-        # Every AND-combined term in this OR branch must be allowlisted.
-        conjuncts = [c.strip(" ()") for c in re.split(r"\s+AND\s+", upper)]
-        if conjuncts and all(
-            any(c == ok or c.startswith(ok + "-") for ok in PERMISSIVE_OR_WEAK_TOKENS)
-            for c in conjuncts
-        ):
-            return True, f"accepted branch: {alt}"
+    tokens = _SPDX_TOKEN_RE.findall(expr.strip())
+    if not tokens:
+        return False, "missing license expression"
+    pos = 0
 
+    def parse_or() -> bool:
+        nonlocal pos
+        val = parse_and()
+        while pos < len(tokens) and (tokens[pos] == "/" or tokens[pos].upper() == "OR"):
+            pos += 1
+            rhs = parse_and()
+            val = val or rhs
+        return val
+
+    def parse_and() -> bool:
+        nonlocal pos
+        val = parse_atom()
+        while pos < len(tokens) and tokens[pos].upper() == "AND":
+            pos += 1
+            rhs = parse_atom()
+            val = val and rhs
+        return val
+
+    def parse_atom() -> bool:
+        nonlocal pos
+        if pos >= len(tokens):
+            raise ValueError("unexpected end of SPDX expression")
+        tok = tokens[pos]
+        if tok == "(":
+            pos += 1
+            val = parse_or()
+            if pos >= len(tokens) or tokens[pos] != ")":
+                raise ValueError("unclosed parenthesis in SPDX expression")
+            pos += 1
+            return val
+        if tok in (")", "/") or tok.upper() in ("AND", "OR", "WITH"):
+            raise ValueError(f"unexpected operator {tok!r} in SPDX expression")
+        if not _SPDX_ID_RE.match(tok):
+            raise ValueError(f"invalid SPDX license identifier {tok!r}")
+        pos += 1
+        allowed = _is_single_spdx_id_allowed(tok)
+        if pos < len(tokens) and tokens[pos].upper() == "WITH":
+            pos += 1
+            if pos >= len(tokens) or tokens[pos] in ("(", ")", "/") or tokens[pos].upper() in ("AND", "OR", "WITH"):
+                raise ValueError("missing exception after WITH in SPDX expression")
+            exc = tokens[pos]
+            if not _SPDX_ID_RE.match(exc):
+                raise ValueError(f"invalid SPDX exception identifier {exc!r}")
+            pos += 1
+            allowed = allowed and _is_spdx_exception_allowed(exc)
+        return allowed
+
+    try:
+        allowed = parse_or()
+        if pos != len(tokens):
+            raise ValueError(f"unexpected trailing token {tokens[pos]!r}")
+    except ValueError as err:
+        return False, f"malformed license expression {expr!r}: {err}"
+
+    if allowed:
+        return True, f"accepted expression: {expr.strip()}"
     return False, f"incompatible license expression for MIT crate: {expr!r}"
 
 
@@ -291,19 +356,28 @@ def run_self_test() -> int:
     failures: list[str] = []
 
     # Unit checks on SPDX evaluator.
-    for expr, want in (
+    spdx_cases = (
         ("MIT", True),
         ("MIT OR Apache-2.0", True),
         ("MIT OR Apache-2.0 OR LGPL-2.1-or-later", True),
         ("MPL-2.0", True),
         ("CDLA-Permissive-2.0", True),
         ("BSD-3-Clause AND MIT", True),
+        ("(GPL-3.0-only AND MIT) OR Apache-2.0", True),
+        ("(MIT OR Apache-2.0) AND (BSD-3-Clause OR ISC)", True),
+        ("Apache-2.0 WITH LLVM-exception", True),
+        ("GPL-3.0-only AND (MIT OR Apache-2.0)", False),
+        ("(MIT OR Apache-2.0) AND GPL-3.0-or-later", False),
+        ("MIT WITH !!!", False),
+        ("MIT OR invalid#license", False),
+        ("((MIT)", False),
         ("GPL-3.0-or-later", False),
         ("GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0", False),
         ("LGPL-2.1-only", False),
         ("AGPL-3.0-only", False),
         ("", False),
-    ):
+    )
+    for expr, want in spdx_cases:
         got, _ = is_license_allowed_for_mit_crate(expr)
         if got != want:
             failures.append(f"spdx({expr!r}): expected {want}, got {got}")
@@ -362,7 +436,7 @@ def run_self_test() -> int:
         for f in failures:
             print(f"FAIL: {f}", file=sys.stderr)
         return 1
-    print("check-license-firewall: self-test ok (11 SPDX cases + 3 negative controls + clean graph)")
+    print(f"check-license-firewall: self-test ok ({len(spdx_cases)} SPDX cases + 3 negative controls + clean graph)")
     return 0
 
 

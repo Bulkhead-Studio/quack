@@ -368,3 +368,92 @@ fn voice_claim_busy_or_invalid_reachable_service_cannot_grant_the_phone() {
         phone.stop_voice_turn(0);
     }
 }
+
+#[test]
+fn voice_claim_delayed_refusal_and_hung_reachable_display_deny_while_unreachable_fails_open() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = tempfile::tempdir().unwrap();
+    let mut phone = new_phone(&dir);
+
+    // 1. Reachable display that delays its refusal by 650 ms must still deny the phone.
+    let delayed_addr = phone.tokio_rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                if socket.read(&mut buf).await.is_err() {
+                    continue;
+                }
+                tokio::time::sleep(Duration::from_millis(650)).await;
+                let body = r#"{"granted":false}"#;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+            }
+        });
+        addr
+    });
+    let delayed_peer = HomePeerEndpoint {
+        base_url: format!("http://{delayed_addr}"),
+        is_lan: true,
+        unit_id: "delayed".into(),
+        friendly_name: "Kitchen".into(),
+        bearer_token: String::new(),
+    };
+    let delayed_res = start(&mut phone, &[&delayed_peer], TURN_A);
+    assert_eq!(
+        delayed_res,
+        json!({"ok": true, "turn_id": null}),
+        "a 650 ms delayed refusal on a reachable LAN display must deny the phone"
+    );
+
+    // 2. Reachable display that accepts TCP and never responds must fail closed (deny).
+    let hung_addr = phone.tokio_rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let _hold = socket;
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                });
+            }
+        });
+        addr
+    });
+    let hung_peer = HomePeerEndpoint {
+        base_url: format!("http://{hung_addr}"),
+        is_lan: true,
+        unit_id: "hung".into(),
+        friendly_name: "Kitchen".into(),
+        bearer_token: String::new(),
+    };
+    let hung_res = start(&mut phone, &[&hung_peer], TURN_B);
+    assert_eq!(
+        hung_res,
+        json!({"ok": true, "turn_id": null}),
+        "a TCP-reachable display that hangs mid-response must not accidentally grant"
+    );
+
+    // 3. Unreachable (closed/off-LAN) display must fail open so standalone iOS voice works.
+    let closed_addr = phone.tokio_rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        listener.local_addr().unwrap()
+    });
+    let closed_peer = HomePeerEndpoint {
+        base_url: format!("http://{closed_addr}"),
+        is_lan: true,
+        unit_id: "offline".into(),
+        friendly_name: "Kitchen".into(),
+        bearer_token: String::new(),
+    };
+    let offline_res = start(&mut phone, &[&closed_peer], TURN_A);
+    assert!(
+        offline_res["turn_id"].is_u64(),
+        "an unreachable display must fail open for off-LAN standalone use: {offline_res}"
+    );
+    phone.stop_voice_turn(0);
+}

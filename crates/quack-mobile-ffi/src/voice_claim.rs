@@ -12,7 +12,18 @@ use std::time::Duration;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
-const REQUEST_TIMEOUT: Duration = Duration::from_millis(450);
+const CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
+const REQUEST_TIMEOUT: Duration = Duration::from_millis(1500);
+const RELEASE_TIMEOUT: Duration = Duration::from_millis(450);
+
+fn build_claim_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| format!("claim http client init failed: {e}"))
+}
 
 pub(super) struct DisplayClaims {
     client: reqwest::Client,
@@ -24,7 +35,7 @@ pub(super) struct DisplayClaims {
 
 impl DisplayClaims {
     pub(super) fn new(
-        client: reqwest::Client,
+        _client: reqwest::Client,
         turn_id: String,
         peers: Vec<HomePeerEndpoint>,
     ) -> Result<Self, String> {
@@ -42,7 +53,7 @@ impl DisplayClaims {
             return Err("missing voice claim ID".into());
         }
         Ok(Self {
-            client,
+            client: build_claim_client()?,
             turn_id,
             peers: lan,
             confirmed: Vec::new(),
@@ -56,21 +67,27 @@ impl DisplayClaims {
         action: VoiceClaimAction,
     ) -> Vec<(HomePeerEndpoint, Option<bool>)> {
         let mut jobs = JoinSet::new();
+        let req_timeout = match action {
+            VoiceClaimAction::Release => RELEASE_TIMEOUT,
+            VoiceClaimAction::Acquire | VoiceClaimAction::Renew => REQUEST_TIMEOUT,
+        };
         for peer in peers.iter().cloned() {
             let request = self
                 .client
                 .post(format!("{}/api/voice/claim", peer.base_url))
                 .bearer_auth(&peer.bearer_token)
-                .timeout(REQUEST_TIMEOUT)
+                .timeout(req_timeout)
                 .json(&VoiceClaimRequest {
                     action,
                     turn_id: self.turn_id.clone(),
                 });
             jobs.spawn(async move {
-                // An unpaired, remote-only or older display cannot arbitrate this LAN turn.
-                // A reachable but overloaded claim service must not accidentally grant it.
+                // An unreachable/off-LAN, unpaired, remote-only, or older display cannot
+                // arbitrate this LAN turn (fail open on TCP connect errors / 401 / 403 / 404 / 405).
+                // A TCP-reachable display that hangs or returns 5xx/invalid JSON must not grant.
                 let reply = match request.send().await {
-                    Err(_) => None,
+                    Err(err) if err.is_connect() => None,
+                    Err(_) => Some(false),
                     Ok(resp) if matches!(resp.status().as_u16(), 401 | 403 | 404 | 405) => None,
                     Ok(resp) if resp.status().is_success() => Some(
                         resp.json::<VoiceClaimReply>()
