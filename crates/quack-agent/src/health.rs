@@ -1403,10 +1403,11 @@ fn compute_rollup(
                 lang_eos_drag.push(drag);
             }
             if let Some(first_audio) = trace.first_audio_ms {
-                let ttfa = match eos {
-                    Some(eos) if first_audio >= eos => first_audio - eos,
-                    _ => first_audio,
-                };
+                let ttfa = [trace.server_vad_eos_ms, trace.end_of_speech_ms]
+                    .into_iter()
+                    .flatten()
+                    .find(|&candidate| first_audio >= candidate)
+                    .map_or(first_audio, |candidate| first_audio - candidate);
                 ttfa_samples.push(ttfa);
                 lang_ttfa.push(ttfa);
             }
@@ -2579,7 +2580,7 @@ mod tests {
     fn ttfa_falls_back_to_legacy_eos_or_turn_start_for_late_or_missing_endpoints() {
         for (server, legacy, expected_ttfa) in [
             (None, Some(800), 200),
-            (Some(1_100), Some(800), 1_000),
+            (Some(1_100), Some(800), 200),
             (None, Some(1_100), 1_000),
             (None, None, 1_000),
             (Some(1_000), Some(800), 0),

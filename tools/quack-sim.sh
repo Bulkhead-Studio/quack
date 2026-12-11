@@ -440,7 +440,7 @@ start_one_container() {
 
     stop_container "$cname"
 
-    if [[ "$CONTAINER_RT" == "docker" ]]; then
+    if [[ "$CONTAINER_RT" == "docker" || "$CONTAINER_RT" == "podman" ]]; then
         if python3 -c 'import socket,sys; s=socket.socket(); s.settimeout(1); sys.exit(s.connect_ex(("127.0.0.1", int(sys.argv[1]))))' "$cport"; then
             printf 'MCP port %s is already in use\n' "$cport" >&2
             exit 1
@@ -496,8 +496,8 @@ start_one_container() {
             -e QUACK_SIM_IPC_DIR="$cipc" \
             "$BUILDER_IMAGE" bash -c "$sim_script" >/dev/null
     else
-        # Headless simulator inside Docker: NO /dev/snd and NO X11/Wayland sockets mounted -> physically 0 dB.
-        docker run -d --name "$cname" --platform linux/arm64 \
+        # Headless simulator inside Docker/Podman: NO /dev/snd and NO X11/Wayland sockets mounted -> physically 0 dB.
+        "$CONTAINER_RT" run -d --name "$cname" --platform linux/arm64 \
             --network host \
             ${SERVICE_ENV_ARGS[@]+"${SERVICE_ENV_ARGS[@]}"} \
             -v "$PWD:/work:ro" \

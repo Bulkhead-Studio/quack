@@ -1389,7 +1389,7 @@ impl SessionMonitor {
                         reply.pcm_bytes = 0;
                     }
                 }
-                if speaking {
+                if speaking || self.uplink_sample_count() > 0 {
                     self.output_transcript.lock().unwrap().clear();
                     *self.first_audio_at.lock().unwrap() = None;
                     *self.first_eos_at.lock().unwrap() = None;
@@ -8027,6 +8027,17 @@ fn v2_release_barge_in_scores_only_audio_after_acknowledged_interruption() {
     monitor.note_event(&VoiceEvent::Interrupted);
     monitor.note_event(&VoiceEvent::AudioPcm24k(vec![0; 960]));
     assert_eq!(monitor.first_response_audio_at(true), None);
+
+    // Late provider interruption acknowledgement after the 600 ms speaking window clears
+    // must still unlock scoring once uplink audio was already delivered.
+    monitor.reset_turn();
+    monitor.set_user_speaking(true);
+    monitor.note_pcm_sent(&[1, 0]);
+    monitor.set_user_speaking(false);
+    monitor.note_event(&VoiceEvent::Interrupted);
+    assert_eq!(monitor.first_response_audio_at(true), None);
+    monitor.note_event(&VoiceEvent::AudioPcm24k(vec![0; 960]));
+    assert!(monitor.first_response_audio_at(true).is_some());
 }
 
 #[test]

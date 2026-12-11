@@ -200,6 +200,7 @@ pub struct ScreensaverUiState {
     started_active_app: Option<String>,
     last_activity_seq: u64,
     last_activity_at: Instant,
+    motion_activity_at: Instant,
     last_focus_mode: Option<FocusMode>,
     last_projected_settings: Option<ProjectedScreensaverSettings>,
     last_projected_albums: Option<Vec<ScreensaverAlbumView>>,
@@ -237,6 +238,7 @@ impl ScreensaverUiState {
             started_active_app: None,
             last_activity_seq: crate::ui::screen::user_activity_seq(),
             last_activity_at: now,
+            motion_activity_at: now,
             last_focus_mode: None,
             last_projected_settings: None,
             last_projected_albums: None,
@@ -290,6 +292,7 @@ impl ScreensaverUiState {
             self.started_active_app = None;
             self.toast_until = None;
             lock_cache(&self.decoded_cache).clear();
+            self.manual_scrub_flag.store(false, Ordering::Release);
             self.undo_toast_flag.store(false, Ordering::Release);
             screen.set_screensaver_toast("", false);
             screen.set_screensaver_active(false);
@@ -350,7 +353,9 @@ impl ScreensaverUiState {
         self.slide_gen = self.slide_gen.wrapping_add(1);
         if decoded.manual {
             screen.set_screensaver_transition_ms(320);
-            self.last_activity_at = Instant::now();
+            let now = Instant::now();
+            self.last_activity_at = now;
+            self.motion_activity_at = now;
         }
         screen.set_screensaver_active_slot(self.active_slot);
         screen.set_screensaver_slide_gen(self.slide_gen);
@@ -358,6 +363,7 @@ impl ScreensaverUiState {
         self.slide_started_at = Instant::now();
         if !self.active {
             self.active = true;
+            self.motion_activity_at = Instant::now();
             self.exited_at = None;
             self.slots_cleared = false;
             self.started_on_page = Some(screen.get_page());
@@ -439,7 +445,7 @@ impl ScreensaverUiState {
             self.last_focus_mode = Some(settings.focus_mode);
         }
 
-        let manual_scrub = self.manual_scrub_flag.load(Ordering::Acquire);
+        let manual_scrub = self.active && self.manual_scrub_flag.load(Ordering::Acquire);
         if activity_changed
             || manual_scrub
             || focus_changed
@@ -451,7 +457,9 @@ impl ScreensaverUiState {
             || sound_playing
             || canvas_active
         {
-            self.last_activity_at = Instant::now();
+            let now = Instant::now();
+            self.last_activity_at = now;
+            self.motion_activity_at = now;
         }
 
         let page_switched = self
@@ -521,6 +529,7 @@ impl ScreensaverUiState {
                     self.decode_in_flight = false;
                     if activate && !self.active && !suppressed_now {
                         self.active = true;
+                        self.motion_activity_at = Instant::now();
                         self.exited_at = None;
                         self.slots_cleared = false;
                         self.started_on_page = Some(screen.get_page());
@@ -564,12 +573,12 @@ impl ScreensaverUiState {
             );
         }
 
-        // 2b. Pause ambient Ken Burns motion once unattended (without pausing the slideshow),
-        // and resume immediately on touch, manual slide nav, voice activity, or presence approach.
+        // 2b. Pause ambient Ken Burns motion once unattended after activation (without pausing
+        // the slideshow), and resume immediately on touch, manual slide nav, voice, or presence.
         let presence_near = screen.get_quack_presence_near();
         let want_motion_paused = self.active
             && !presence_near
-            && self.last_activity_at.elapsed() >= UNATTENDED_KEN_BURNS_HOLD;
+            && self.motion_activity_at.elapsed() >= UNATTENDED_KEN_BURNS_HOLD;
         if want_motion_paused != self.motion_paused {
             self.motion_paused = want_motion_paused;
             screen.set_screensaver_motion_paused(want_motion_paused);
@@ -577,7 +586,7 @@ impl ScreensaverUiState {
                 event = "screensaver_motion_state",
                 motion_paused = want_motion_paused,
                 presence_near = presence_near,
-                idle_secs = self.last_activity_at.elapsed().as_secs();
+                idle_secs = self.motion_activity_at.elapsed().as_secs();
                 "screensaver Ken Burns motion {}",
                 if want_motion_paused {
                     "paused (unattended)"
@@ -854,9 +863,20 @@ impl ScreensaverUiState {
                             c_wake.mark_ui_dirty();
                         });
                     }
+                } else if !screen.screensaver_night()
+                    && !self.decode_in_flight
+                    && Some(&key) == self.last_requested_slide_key.as_ref()
+                    && self.manual_scrub_flag.swap(false, Ordering::AcqRel)
+                {
+                    // Boundary scrub (e.g., Previous on the first photo) returns the same slide;
+                    // clear the one-shot flag so it cannot keep last_activity_at pinned forever.
+                    let now = Instant::now();
+                    self.last_activity_at = now;
+                    self.motion_activity_at = now;
                 }
             } else if !self.active && !self.decode_in_flight {
                 self.active = true;
+                self.motion_activity_at = Instant::now();
                 self.exited_at = None;
                 self.slots_cleared = false;
                 self.started_on_page = Some(screen.get_page());
@@ -1986,7 +2006,7 @@ mod tests {
         // (b) After the unattended hold window with no presence, Ken Burns pauses while the
         // slideshow remains active/unpaused and continues scheduling slide advances.
         let stale_at = Instant::now() - UNATTENDED_KEN_BURNS_HOLD - Duration::from_secs(5);
-        saver.last_activity_at = stale_at;
+        saver.motion_activity_at = stale_at;
         saver.poll(&controller, screen, Phase::Home, false, false);
         assert!(saver.active && screen.get_quack_screensaver_active());
         assert!(
@@ -2072,7 +2092,7 @@ mod tests {
         );
 
         // (e) Manual slide navigation resumes Ken Burns immediately.
-        saver.last_activity_at = stale_at;
+        saver.motion_activity_at = stale_at;
         saver.poll(&controller, screen, Phase::Home, false, false);
         assert!(saver.motion_paused && screen.get_quack_screensaver_motion_paused());
         saver.manual_scrub_flag.store(true, Ordering::Release);
@@ -2084,7 +2104,7 @@ mod tests {
         saver.manual_scrub_flag.store(false, Ordering::Release);
 
         // (f) Voice activity (non-Home phase) resumes Ken Burns immediately.
-        saver.last_activity_at = stale_at;
+        saver.motion_activity_at = stale_at;
         saver.poll(&controller, screen, Phase::Home, false, false);
         assert!(saver.motion_paused && screen.get_quack_screensaver_motion_paused());
         saver.poll(&controller, screen, Phase::Listening, false, false);
@@ -2093,11 +2113,71 @@ mod tests {
             "voice activity must immediately resume Ken Burns motion"
         );
 
-        // (g) Deactivating clears motion_paused cleanly.
-        saver.last_activity_at = stale_at;
+        // (g) Deactivating clears motion_paused and any sticky manual_scrub_flag cleanly.
+        saver.motion_activity_at = stale_at;
         saver.poll(&controller, screen, Phase::Home, false, false);
         assert!(saver.motion_paused && screen.get_quack_screensaver_motion_paused());
+        saver.manual_scrub_flag.store(true, Ordering::Release);
         saver.deactivate(screen);
         assert!(!saver.motion_paused && !screen.get_quack_screensaver_motion_paused());
+        assert!(
+            !saver.manual_scrub_flag.load(Ordering::Acquire),
+            "deactivate must clear manual_scrub_flag so future idle auto-entry is never blocked"
+        );
+
+        // (h) Boundary scrub (Previous on the first photo returns the same SlideKey) must clear
+        // manual_scrub_flag and must NOT disable automatic screensaver entry after exit.
+        let _ = controller.runtime().ctx.settings.patch(
+            quack_agent::state::SettingsPatch {
+                screensaver_enabled: Some(true),
+                screensaver_idle_seconds: Some(60),
+                ..Default::default()
+            },
+        );
+        let first_again = svc
+            .start(None, None, false, "memories", "alternate")
+            .unwrap()
+            .expect("first slide");
+        let mut px3 = SharedPixelBuffer::<Rgba8Pixel>::new(4, 4);
+        px3.make_mut_slice()
+            .fill(Rgba8Pixel { r: 20, g: 30, b: 40, a: 255 });
+        let settings_after = controller.runtime().ctx.settings.get();
+        // Pre-activation inactivity > 120s must NOT enter already motion-paused.
+        saver.last_activity_at = Instant::now() - Duration::from_secs(300);
+        saver.motion_activity_at = Instant::now() - Duration::from_secs(300);
+        saver.publish_decoded_slide(
+            screen,
+            &settings_after,
+            DecodedSlide {
+                key: SlideKey::from_presentation(&first_again),
+                manual: false,
+                presentation: first_again,
+                primary: Some(px3),
+                secondary: None,
+                cache_hit: false,
+            },
+        );
+        saver.poll(&controller, screen, Phase::Home, false, true);
+        assert!(
+            !saver.motion_paused && !screen.get_quack_screensaver_motion_paused(),
+            "screensaver activation after long idle must start with Ken Burns moving"
+        );
+
+        // Tap Previous on the first photo (same slide returned) then exit.
+        let _ = svc.prev_slide();
+        saver.manual_scrub_flag.store(true, Ordering::Release);
+        saver.poll(&controller, screen, Phase::Home, false, true);
+        assert!(
+            !saver.manual_scrub_flag.load(Ordering::Acquire),
+            "unchanged-slide manual scrub (Prev on first photo) must clear manual_scrub_flag"
+        );
+        svc.stop();
+        saver.deactivate(screen);
+        saver.last_activity_at = Instant::now() - Duration::from_secs(65);
+        saver.poll(&controller, screen, Phase::Home, false, false);
+        assert!(
+            saver.decode_in_flight || saver.active,
+            "automatic idle screensaver entry must still fire after Prev on first photo + exit"
+        );
     }
 }

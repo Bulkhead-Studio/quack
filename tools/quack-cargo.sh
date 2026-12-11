@@ -384,8 +384,10 @@ if [[ ! -f "$wap_lib" ]]; then
     WEBRTC_WORK_DIR=/webrtc-cache/work WEBRTC_PREFIX=/webrtc-cache/prefix \
         CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}" \
         bash /work/crates/audio/tools/build-webrtc-aarch64.sh
-    # Rootless Podman already maps container root to the invoking host user.
-    if [[ "$QUACK_CONTAINER_RT" != podman ]]; then
+    # Rootless user namespaces (Podman CLI or Docker CLI over a rootless Podman socket)
+    # already map container UID 0 to the invoking host user; only chown on real host root.
+    if [[ "$QUACK_CONTAINER_RT" != podman && -r /proc/self/uid_map ]] \
+        && awk 'NR==1 && $1==0 && $2==0 {ok=1} END{exit !ok}' /proc/self/uid_map; then
         chown -R "$OWNER" /webrtc-cache || true
     fi
     export PKG_CONFIG_PATH="/webrtc-cache/prefix/lib/pkgconfig:/usr/lib/aarch64-linux-gnu/pkgconfig"
