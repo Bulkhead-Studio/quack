@@ -610,6 +610,7 @@ export component CompanionWindow inherits Window {
     // v0 Photo Screen Saver (Apple TV-caliber Ken Burns + iCloud Shared Albums).
     in property <bool> quack-screensaver-active: false;
     in property <bool> quack-screensaver-paused: false;
+    in property <bool> quack-screensaver-motion-paused: false;
     in-out property <bool> quack-screensaver-enabled: false;
     in property <string> quack-screensaver-summary: "Off";
     in-out property <bool> quack-screensaver-setup-open: false;
@@ -5142,6 +5143,7 @@ export component CompanionWindow inherits Window {
         timer-left: root.timer-count > 0 ? root.front-timer.left : "";
         timer-extra: max(0, root.timer-count - 1);
         paused: root.quack-screensaver-paused;
+        motion-paused: root.quack-screensaver-motion-paused;
         still: root.quiet-motion;
         orient-snapping: root.orient-snapping;
         clock-time: root.display-clock;

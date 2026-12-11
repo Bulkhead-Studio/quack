@@ -1030,6 +1030,8 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn get_quack_screensaver_active(&self) -> bool;
     fn set_screensaver_paused(&self, paused: bool);
     fn get_quack_screensaver_paused(&self) -> bool;
+    fn set_screensaver_motion_paused(&self, paused: bool);
+    fn get_quack_screensaver_motion_paused(&self) -> bool;
     #[allow(clippy::too_many_arguments)]
     fn set_screensaver_settings(
         &self,
@@ -1113,6 +1115,7 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
 
     // ---- Auto Presence Sensing ----
     fn set_quack_auto_presence(&self, v: &QuackAutoPresenceView);
+    fn get_quack_presence_near(&self) -> bool;
     fn set_quack_presence_setup_open(&self, open: bool);
     fn get_quack_presence_setup_open(&self) -> bool;
     fn on_quack_presence_open_setup(&self, f: impl Fn() + 'static);
@@ -1492,6 +1495,7 @@ macro_rules! impl_screen {
                     };
                     obj.insert("screensaver_active".into(), serde_json::json!(self.get_quack_screensaver_active()));
                     obj.insert("screensaver_paused".into(), serde_json::json!(self.get_quack_screensaver_paused()));
+                    obj.insert("screensaver_motion_paused".into(), serde_json::json!(self.get_quack_screensaver_motion_paused()));
                     obj.insert("screensaver_enabled".into(), serde_json::json!(self.get_quack_screensaver_enabled()));
                     obj.insert("screensaver_setup_open".into(), serde_json::json!(self.get_quack_screensaver_setup_open()));
                     obj.insert("screensaver_style".into(), serde_json::json!(self.get_quack_screensaver_style().as_str()));
@@ -3580,6 +3584,12 @@ macro_rules! impl_screen {
             fn get_quack_screensaver_paused(&self) -> bool {
                 $m::CompanionWindow::get_quack_screensaver_paused(self)
             }
+            fn set_screensaver_motion_paused(&self, paused: bool) {
+                $m::CompanionWindow::set_quack_screensaver_motion_paused(self, paused)
+            }
+            fn get_quack_screensaver_motion_paused(&self) -> bool {
+                $m::CompanionWindow::get_quack_screensaver_motion_paused(self)
+            }
             fn set_screensaver_settings(
                 &self,
                 enabled: bool,
@@ -3874,6 +3884,9 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_quack_presence_ultrasonic_pet_pause(self, v.ultrasonic_pet_pause);
                 $m::CompanionWindow::set_quack_presence_empty_sleep_secs(self, v.empty_sleep_secs);
                 $m::CompanionWindow::set_quack_presence_sensor_status(self, v.sensor_status.as_str().into());
+            }
+            fn get_quack_presence_near(&self) -> bool {
+                $m::CompanionWindow::get_quack_presence_near(self)
             }
             fn set_quack_presence_setup_open(&self, open: bool) {
                 $m::CompanionWindow::set_quack_presence_setup_open(self, open)

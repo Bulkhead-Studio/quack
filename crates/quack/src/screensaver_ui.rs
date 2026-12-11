@@ -31,6 +31,7 @@ const DIPTYCH_MAX_EDGE: u32 = 960;
 const EXIT_CLEANUP_DELAY: Duration = Duration::from_millis(450);
 const SERVICE_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const DECODED_SLIDE_CACHE_CAPACITY: usize = 4;
+const UNATTENDED_KEN_BURNS_HOLD: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlideKey {
@@ -189,6 +190,7 @@ pub struct ScreensaverUiState {
     last_requested_slide_key: Option<SlideKey>,
     active: bool,
     paused: bool,
+    motion_paused: bool,
     active_slot: i32,
     slide_gen: i32,
     slide_started_at: Instant,
@@ -225,6 +227,7 @@ impl ScreensaverUiState {
             last_requested_slide_key: None,
             active: false,
             paused: false,
+            motion_paused: false,
             active_slot: 0,
             slide_gen: 0,
             slide_started_at: now,
@@ -279,6 +282,7 @@ impl ScreensaverUiState {
         if self.active {
             self.active = false;
             self.paused = false;
+            self.motion_paused = false;
             self.exited_at = Some(Instant::now());
             self.slots_cleared = false;
             self.last_requested_slide_key = None;
@@ -290,6 +294,7 @@ impl ScreensaverUiState {
             screen.set_screensaver_toast("", false);
             screen.set_screensaver_active(false);
             screen.set_screensaver_paused(false);
+            screen.set_screensaver_motion_paused(false);
         }
     }
 
@@ -345,6 +350,7 @@ impl ScreensaverUiState {
         self.slide_gen = self.slide_gen.wrapping_add(1);
         if decoded.manual {
             screen.set_screensaver_transition_ms(320);
+            self.last_activity_at = Instant::now();
         }
         screen.set_screensaver_active_slot(self.active_slot);
         screen.set_screensaver_slide_gen(self.slide_gen);
@@ -433,7 +439,9 @@ impl ScreensaverUiState {
             self.last_focus_mode = Some(settings.focus_mode);
         }
 
+        let manual_scrub = self.manual_scrub_flag.load(Ordering::Acquire);
         if activity_changed
+            || manual_scrub
             || focus_changed
             || phase != Phase::Home
             || page != "home"
@@ -553,6 +561,29 @@ impl ScreensaverUiState {
                 portrait,
                 suppressed_now,
                 cached_status,
+            );
+        }
+
+        // 2b. Pause ambient Ken Burns motion once unattended (without pausing the slideshow),
+        // and resume immediately on touch, manual slide nav, voice activity, or presence approach.
+        let presence_near = screen.get_quack_presence_near();
+        let want_motion_paused = self.active
+            && !presence_near
+            && self.last_activity_at.elapsed() >= UNATTENDED_KEN_BURNS_HOLD;
+        if want_motion_paused != self.motion_paused {
+            self.motion_paused = want_motion_paused;
+            screen.set_screensaver_motion_paused(want_motion_paused);
+            log::info!(
+                event = "screensaver_motion_state",
+                motion_paused = want_motion_paused,
+                presence_near = presence_near,
+                idle_secs = self.last_activity_at.elapsed().as_secs();
+                "screensaver Ken Burns motion {}",
+                if want_motion_paused {
+                    "paused (unattended)"
+                } else {
+                    "resumed"
+                }
             );
         }
 
@@ -1866,5 +1897,207 @@ mod tests {
             SlideKey::from_presentation(&pres_b),
             "SlideKey must invalidate cached slide when focal coordinates update"
         );
+    }
+
+    #[test]
+    fn quack_screensaver_slint_uses_100ms_slide_ms_cadence_and_motion_paused() {
+        let slint_src = include_str!("../../spike-ui/ui/design/quack-screensaver.slint");
+        let start = slint_src
+            .find("ken-burns-timer := Timer")
+            .expect("ken-burns-timer block must exist in quack-screensaver.slint");
+        let rest = &slint_src[start..];
+        let end = rest
+            .find("hud-timer := Timer")
+            .expect("hud-timer must follow ken-burns-timer");
+        let timer_block = &rest[..end];
+
+        assert!(
+            timer_block.contains("interval: 100ms;"),
+            "ken-burns-timer must step at calm 100ms cadence, got:\n{timer_block}"
+        );
+        assert!(
+            !timer_block.contains("16ms"),
+            "ken-burns-timer must not use 16ms 60fps polling, got:\n{timer_block}"
+        );
+        assert!(
+            timer_block.contains("!root.motion-paused"),
+            "ken-burns-timer must stop when motion-paused is true, got:\n{timer_block}"
+        );
+        assert!(
+            timer_block.contains("root.slide-ms"),
+            "ken-burns-timer step must use root.slide-ms, got:\n{timer_block}"
+        );
+        assert!(
+            !timer_block.contains("18000.0"),
+            "ken-burns-timer step must not hardcode 18000.0, got:\n{timer_block}"
+        );
+    }
+
+    #[cfg(feature = "fbdev")]
+    #[test]
+    fn unattended_screensaver_pauses_ken_burns_while_advancing_slides_and_resumes_on_activity_or_presence() {
+        use crate::config::Config;
+        use crate::ui::QuackAutoPresenceView;
+        use crate::ui::renderer::{Kind, prepare_fb};
+        use quack_agent::QuackRuntimeConfig;
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.paths.state_dir = temp.path().display().to_string();
+        config.audio.backend = "null".into();
+        let mut runtime = QuackRuntimeConfig::new(temp.path());
+        runtime.screensaver_demo_fixtures = true;
+        runtime.screensaver_cache_dir = Some(temp.path().join("photos"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&config, Some(runtime)).unwrap();
+        let display = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let screen = &display.screen;
+        let mut saver = ScreensaverUiState::new();
+        let svc = &controller.runtime().ctx.screensaver;
+
+        let first = svc
+            .start(None, None, false, "memories", "alternate")
+            .unwrap()
+            .expect("first slide");
+        let mut px1 = SharedPixelBuffer::<Rgba8Pixel>::new(4, 4);
+        px1.make_mut_slice()
+            .fill(Rgba8Pixel { r: 30, g: 60, b: 90, a: 255 });
+        let settings = controller.runtime().ctx.settings.get();
+        saver.publish_decoded_slide(
+            screen,
+            &settings,
+            DecodedSlide {
+                key: SlideKey::from_presentation(&first),
+                manual: false,
+                presentation: first.clone(),
+                primary: Some(px1),
+                secondary: None,
+                cache_hit: false,
+            },
+        );
+
+        // (a) Recently active / attended screensaver keeps Ken Burns motion running.
+        saver.poll(&controller, screen, Phase::Home, false, true);
+        assert!(saver.active && screen.get_quack_screensaver_active());
+        assert!(!saver.motion_paused);
+        assert!(!screen.get_quack_screensaver_motion_paused());
+        assert!(!screen.get_quack_screensaver_paused());
+
+        // (b) After the unattended hold window with no presence, Ken Burns pauses while the
+        // slideshow remains active/unpaused and continues scheduling slide advances.
+        let stale_at = Instant::now() - UNATTENDED_KEN_BURNS_HOLD - Duration::from_secs(5);
+        saver.last_activity_at = stale_at;
+        saver.poll(&controller, screen, Phase::Home, false, false);
+        assert!(saver.active && screen.get_quack_screensaver_active());
+        assert!(
+            saver.motion_paused && screen.get_quack_screensaver_motion_paused(),
+            "unattended screensaver must pause Ken Burns motion"
+        );
+        assert!(
+            !screen.get_quack_screensaver_paused(),
+            "unattended motion pause must NOT pause the slideshow itself"
+        );
+
+        // Slide cadence still advances on schedule while motion_paused is true.
+        let slide_secs = u64::from(settings.screensaver_slide_seconds.max(5));
+        saver.slide_started_at = Instant::now() - Duration::from_secs(slide_secs + 1);
+        saver.poll(&controller, screen, Phase::Home, false, false);
+        assert!(
+            saver.decode_in_flight,
+            "automatic slide advance must still dispatch while motion_paused is true"
+        );
+        assert!(
+            saver.motion_paused && screen.get_quack_screensaver_motion_paused(),
+            "automatic slide dispatch must keep unattended motion paused"
+        );
+
+        // Publishing an automatic slide advances slide_gen without unpausing unattended motion.
+        let second = svc.next_slide(false, "memories").expect("second slide");
+        let gen_before = screen.get_quack_screensaver_slide_gen();
+        let mut px2 = SharedPixelBuffer::<Rgba8Pixel>::new(4, 4);
+        px2.make_mut_slice()
+            .fill(Rgba8Pixel { r: 80, g: 40, b: 20, a: 255 });
+        saver
+            .tx
+            .send(ScreensaverWorkerMsg::SlideReady(DecodedSlide {
+                key: SlideKey::from_presentation(&second),
+                manual: false,
+                presentation: second,
+                primary: Some(px2),
+                secondary: None,
+                cache_hit: false,
+            }))
+            .unwrap();
+        saver.poll(&controller, screen, Phase::Home, false, false);
+        assert_eq!(screen.get_quack_screensaver_slide_gen(), gen_before + 1);
+        assert!(
+            saver.motion_paused && screen.get_quack_screensaver_motion_paused(),
+            "automatic slide transition must preserve unattended motion pause"
+        );
+
+        // (c) Presence approach resumes Ken Burns immediately; departing pauses it again.
+        Screen::set_quack_auto_presence(
+            screen,
+            &QuackAutoPresenceView {
+                near: true,
+                zone: "Near".into(),
+                ..Default::default()
+            },
+        );
+        saver.poll(&controller, screen, Phase::Home, false, false);
+        assert!(
+            !saver.motion_paused && !screen.get_quack_screensaver_motion_paused(),
+            "presence approach must immediately resume Ken Burns motion"
+        );
+        Screen::set_quack_auto_presence(
+            screen,
+            &QuackAutoPresenceView {
+                near: false,
+                zone: "Empty".into(),
+                ..Default::default()
+            },
+        );
+        saver.poll(&controller, screen, Phase::Home, false, false);
+        assert!(
+            saver.motion_paused && screen.get_quack_screensaver_motion_paused(),
+            "leaving presence range while still unattended must pause Ken Burns again"
+        );
+
+        // (d) User touch activity resumes Ken Burns immediately.
+        crate::ui::screen::record_user_activity();
+        saver.poll(&controller, screen, Phase::Home, false, false);
+        assert!(
+            !saver.motion_paused && !screen.get_quack_screensaver_motion_paused(),
+            "touch activity must immediately resume Ken Burns motion"
+        );
+
+        // (e) Manual slide navigation resumes Ken Burns immediately.
+        saver.last_activity_at = stale_at;
+        saver.poll(&controller, screen, Phase::Home, false, false);
+        assert!(saver.motion_paused && screen.get_quack_screensaver_motion_paused());
+        saver.manual_scrub_flag.store(true, Ordering::Release);
+        saver.poll(&controller, screen, Phase::Home, false, false);
+        assert!(
+            !saver.motion_paused && !screen.get_quack_screensaver_motion_paused(),
+            "manual slide nav must immediately resume Ken Burns motion"
+        );
+        saver.manual_scrub_flag.store(false, Ordering::Release);
+
+        // (f) Voice activity (non-Home phase) resumes Ken Burns immediately.
+        saver.last_activity_at = stale_at;
+        saver.poll(&controller, screen, Phase::Home, false, false);
+        assert!(saver.motion_paused && screen.get_quack_screensaver_motion_paused());
+        saver.poll(&controller, screen, Phase::Listening, false, false);
+        assert!(
+            !saver.motion_paused && !screen.get_quack_screensaver_motion_paused(),
+            "voice activity must immediately resume Ken Burns motion"
+        );
+
+        // (g) Deactivating clears motion_paused cleanly.
+        saver.last_activity_at = stale_at;
+        saver.poll(&controller, screen, Phase::Home, false, false);
+        assert!(saver.motion_paused && screen.get_quack_screensaver_motion_paused());
+        saver.deactivate(screen);
+        assert!(!saver.motion_paused && !screen.get_quack_screensaver_motion_paused());
     }
 }

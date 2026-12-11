@@ -233,6 +233,7 @@ export component QuackScreensaverOverlay inherits Rectangle {
     in property <bool> active: false;
     in property <string> exit-label: "Home";
     in property <bool> paused: false;
+    in property <bool> motion-paused: false;
     in property <bool> still: Feedback.reduced-motion;
     in property <bool> night: false;
     in property <bool> orient-snapping: false;
@@ -359,17 +360,17 @@ export component QuackScreensaverOverlay inherits Rectangle {
         }
     }
 
-    // 60 fps continuous Ken Burns progress timer (frozen at 0ms in Night/Sleep/still;
-    // toggling HUD never resets slot-a-t / slot-b-t).
+    // Calm 10 fps Ken Burns progress timer (frozen in Night/Sleep/still or when unattended
+    // ambient motion is paused; toggling HUD never resets slot-a-t / slot-b-t).
     ken-burns-timer := Timer {
-        interval: 16ms;
-        running: root.active && !root.paused && !root.is-still;
+        interval: 100ms;
+        running: root.active && !root.paused && !root.motion-paused && !root.is-still;
         triggered => {
             if (root.active-slot == 0 || root.slot-b-opacity < 0.99) {
-                root.slot-a-t = min(1.0, root.slot-a-t + 16.0 / 18000.0);
+                root.slot-a-t = min(1.0, root.slot-a-t + 100.0 / max(1000.0, root.slide-ms * 1.0));
             }
             if (root.active-slot == 1 || root.slot-b-opacity > 0.01) {
-                root.slot-b-t = min(1.0, root.slot-b-t + 16.0 / 18000.0);
+                root.slot-b-t = min(1.0, root.slot-b-t + 100.0 / max(1000.0, root.slide-ms * 1.0));
             }
         }
     }
