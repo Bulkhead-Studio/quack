@@ -233,7 +233,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("app_open")
-            .with_description("App.")
+            .with_description("UI screen if asked; never music/home_control fallback")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
@@ -2240,5 +2240,55 @@ mod tests {
         assert_eq!(res.output["status"], "playing");
         assert_eq!(res.output["playback"]["video_id"], "qkPasta0003");
         assert_eq!(res.output["playback"]["position_secs"], 145);
+    }
+
+    #[test]
+    fn app_open_description_forbids_unconfigured_music_or_home_fallback_within_budget() {
+        let dir = tempdir().unwrap();
+        crate::backup::write_file_atomic_durable(
+            &dir.path().join("runtime/voice-learning-consent"),
+            b"enabled",
+            0o600,
+        )
+        .unwrap();
+        let rt = build_full_test_runtime_with_web_search(dir.path(), true);
+        rt.ctx.set_locale(crate::state::LocaleConfig {
+            ui_language: "en".into(),
+            spoken_languages: vec!["en".into(), "he".into(), "ru".into(), "ar".into()],
+            follow_spoken_language: true,
+        });
+        let defs = voice_facade_tool_definitions(&rt);
+        let app_open = defs
+            .iter()
+            .find(|d| d.name == "app_open")
+            .expect("app_open declaration must exist");
+        let desc = app_open
+            .description
+            .as_deref()
+            .expect("app_open must have a description")
+            .to_ascii_lowercase();
+        assert!(
+            desc.contains("screen") && desc.contains("asked"),
+            "app_open description must require being asked to open a UI screen: {desc}"
+        );
+        assert!(
+            desc.contains("never")
+                && desc.contains("fallback")
+                && desc.contains("music")
+                && desc.contains("home_control"),
+            "app_open description must forbid fallback when music or home_control is absent: {desc}"
+        );
+        let metrics = measure_tool_definitions(&defs);
+        assert!(
+            metrics.schema_bytes <= 6_600 && metrics.schema_bytes <= MAX_FACADE_SCHEMA_BYTES,
+            "worst-case 21-tool schema_bytes {} > 6600 headroom / {} cap",
+            metrics.schema_bytes,
+            MAX_FACADE_SCHEMA_BYTES
+        );
+        for def in &defs {
+            if let Some(params) = &def.parameters {
+                check_gemini_live_schema(&def.name, "parameters", params);
+            }
+        }
     }
 }

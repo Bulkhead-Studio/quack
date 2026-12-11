@@ -752,10 +752,11 @@ impl TurnToolLoopGuard {
     }
 }
 
-/// How long after a completed tool turn's playback an unprompted provider turn stays fenced.
-/// Live unprompted 2nd/3rd turns landed 441-862 ms after `TurnComplete`; a genuine follow-up
-/// needs speech plus model latency and lifts the fence earlier via its input transcript.
-const POST_TOOL_STRAY_TURN_WINDOW: Duration = Duration::from_millis(1_500);
+/// How long after a completed tool turn or Sound Pack clip an unprompted provider turn stays
+/// fenced. Live unprompted turns landed 441-1,619 ms after `TurnComplete`/sound end; a genuine
+/// follow-up needs speech plus model latency and lifts the fence earlier via user speech or
+/// transcript.
+const POST_TOOL_STRAY_TURN_WINDOW: Duration = Duration::from_millis(2_500);
 
 /// Bounded fence against unprompted Gemini Live turns right after a completed tool turn.
 ///
@@ -812,6 +813,58 @@ fn should_arm_post_tool_stray_fence(
     action_completed: bool,
 ) -> bool {
     succeeded_domain_tool && !sound_turn && (post_tool_output || action_completed)
+}
+
+/// Returns true when a completed turn ran a domain data-query tool whose reply has not yet been
+/// voiced (and was not intentionally suppressed), so the immediate rotated follow-up turn is
+/// expected to speak that tool result without new user speech.
+fn should_await_unvoiced_tool_rotation_reply(
+    succeeded_domain_tool: bool,
+    sound_turn: bool,
+    post_tool_output: bool,
+    action_completed: bool,
+    output_suppressed: bool,
+) -> bool {
+    succeeded_domain_tool
+        && !sound_turn
+        && !post_tool_output
+        && !action_completed
+        && !output_suppressed
+}
+
+/// Signals proving that provider output inside a live voice turn was legitimately prompted.
+#[derive(Debug, Clone, Copy, Default)]
+struct FollowupTurnPromptEvidence {
+    is_followup_turn: bool,
+    saw_user_input_transcript: bool,
+    local_speech_or_eos_seen: bool,
+    server_vad_eos_seen: bool,
+    proactive_prompt_sent: bool,
+    awaiting_unvoiced_tool_rotation_reply: bool,
+    tool_activity_in_turn: bool,
+    next_input_complete: bool,
+}
+
+/// Suppress unprompted phantom provider output on an in-session `followup` turn when ZERO user
+/// speech/transcript, ZERO local/server VAD evidence, ZERO proactive inbox prompt, and ZERO
+/// pending tool rotation/activity exist.
+fn should_suppress_unprompted_followup_output(e: FollowupTurnPromptEvidence) -> bool {
+    e.is_followup_turn
+        && !e.saw_user_input_transcript
+        && !e.local_speech_or_eos_seen
+        && !e.server_vad_eos_seen
+        && !e.proactive_prompt_sent
+        && !e.awaiting_unvoiced_tool_rotation_reply
+        && !e.tool_activity_in_turn
+        && !e.next_input_complete
+}
+
+/// Stamp `end_of_speech_ms` at most once per turn so later captions or secondary transcript
+/// completions never overwrite an earlier end-of-speech timestamp.
+fn stamp_end_of_speech_once(timer: &mut ActiveTurnTimer) {
+    if timer.trace.end_of_speech_ms.is_none() {
+        timer.mark_end_of_speech();
+    }
 }
 
 /// Localize the segments of a committed tool pill (`"Media · Stopped"`) for Hebrew/Russian turns.
@@ -1167,6 +1220,10 @@ impl LocalVadEosFallback {
         self.gated_silence_frames = 0;
     }
 
+    fn has_confirmed_speech(&self) -> bool {
+        self.speech_frames >= Self::SPEECH_CONFIRM_FRAMES
+    }
+
     /// Observe one 20 ms capture frame; returns `Some(backdate_ms)` on the exact transition into
     /// confirmed post-speech gated silence.
     fn observe(&mut self, rms_dbfs: f32) -> Option<u64> {
@@ -1249,6 +1306,7 @@ pub struct LiveVoiceTurnHandle {
     session_origin: Instant,
     local_vad_eos_ms_since_session: Arc<AtomicU64>,
     local_vad_eos_explicit: Arc<AtomicBool>,
+    local_speech_confirmed: Arc<AtomicBool>,
     local_vad_eos_fallback: Arc<Mutex<LocalVadEosFallback>>,
     pub(super) turn_id: u64,
 }
@@ -1342,6 +1400,7 @@ impl LiveVoiceTurnHandle {
     pub fn mark_local_vad_eos(&self) {
         let ms = self.session_origin.elapsed().as_millis() as u64;
         self.local_vad_eos_explicit.store(true, Ordering::Release);
+        self.local_speech_confirmed.store(true, Ordering::Release);
         self.local_vad_eos_ms_since_session
             .store(ms.saturating_add(1), Ordering::Release);
     }
@@ -1405,12 +1464,15 @@ impl LiveVoiceTurnHandle {
 
     pub fn push_capture_frame(&self, frame: &audio::CaptureFrame, eligible: bool) {
         if eligible && !self.local_vad_eos_explicit.load(Ordering::Acquire) {
-            if let Some(backdate_ms) = self
-                .local_vad_eos_fallback
-                .lock()
-                .unwrap()
-                .observe(frame.level.rms_dbfs)
-            {
+            let (confirmed_speech, backdate) = {
+                let mut detector = self.local_vad_eos_fallback.lock().unwrap();
+                let backdate = detector.observe(frame.level.rms_dbfs);
+                (detector.has_confirmed_speech(), backdate)
+            };
+            if confirmed_speech {
+                self.local_speech_confirmed.store(true, Ordering::Release);
+            }
+            if let Some(backdate_ms) = backdate {
                 let ms = (self.session_origin.elapsed().as_millis() as u64)
                     .saturating_sub(backdate_ms);
                 self.local_vad_eos_ms_since_session
@@ -1559,6 +1621,7 @@ impl LiveVoiceTurnHandle {
         {
             let _fence = self.outbound_fence.lock().unwrap();
             self.local_vad_eos_ms_since_session.store(0, Ordering::Release);
+            self.local_speech_confirmed.store(false, Ordering::Release);
             self.local_barge_in.store(true, Ordering::Release);
         }
         self.barge_in_wake.notify_one();
@@ -1748,6 +1811,8 @@ impl QuackApplianceController {
         let local_vad_eos_ms_bg = Arc::clone(&local_vad_eos_ms_since_session);
         let local_vad_eos_explicit = Arc::new(AtomicBool::new(false));
         let local_vad_eos_explicit_bg = Arc::clone(&local_vad_eos_explicit);
+        let local_speech_confirmed = Arc::new(AtomicBool::new(false));
+        let local_speech_confirmed_bg = Arc::clone(&local_speech_confirmed);
         let local_vad_eos_fallback = Arc::new(Mutex::new(LocalVadEosFallback::default()));
         let local_vad_eos_fallback_bg = Arc::clone(&local_vad_eos_fallback);
         let wake_mode_owned = wake_mode.map(str::to_owned);
@@ -1864,8 +1929,17 @@ impl QuackApplianceController {
                 server_input_ended.store(false, Ordering::Release);
                 local_vad_eos_ms_bg.store(0, Ordering::Release);
                 local_vad_eos_explicit_bg.store(false, Ordering::Release);
+                local_speech_confirmed_bg.store(false, Ordering::Release);
                 local_vad_eos_fallback_bg.lock().unwrap().reset();
                 session_origin.elapsed().as_millis() as u64
+            };
+            let has_local_speech_or_eos = |timer: &ActiveTurnTimer, turn_origin_ms: u64| -> bool {
+                local_speech_confirmed_bg.load(Ordering::Acquire)
+                    || timer.trace.local_vad_eos_ms.is_some()
+                    || {
+                        let raw = local_vad_eos_ms_bg.load(Ordering::Acquire);
+                        raw > 0 && (raw - 1) >= turn_origin_ms
+                    }
             };
             let mut turn_usage = quack_agent::api_usage::TurnTokenUsage::default();
             let mut step_usage = quack_agent::api_usage::TurnTokenUsage::default();
@@ -2358,6 +2432,9 @@ impl QuackApplianceController {
             let mut pending_sound_release_deadline: Option<tokio::time::Instant> = None;
             let mut sound_post_turn_fence = false;
             let mut post_tool_stray_fence = PostToolStrayTurnFence::default();
+            let mut proactive_prompt_sent_in_turn = false;
+            let mut awaiting_unvoiced_tool_rotation_reply = false;
+            let mut unprompted_followup_logged_in_turn = false;
             let mut pending_silent_job_notes: Vec<PendingSilentJobNote> = Vec::new();
             let prefetcher = crate::quack_bridge::prefetch::SpeculativeMusicPrefetcher::new(
                 Arc::clone(&runtime.ctx.music),
@@ -2744,6 +2821,10 @@ impl QuackApplianceController {
                     )
                 {
                     sound_post_turn_fence = false;
+                    if !saw_user_input_transcript {
+                        post_tool_stray_fence.arm();
+                        post_tool_stray_fence.start_window(Instant::now());
+                    }
                 }
                 let is_local_barge_in = matches!(action, LoopAction::LocalBargeIn);
                 let mut voice_event = None;
@@ -2772,9 +2853,26 @@ impl QuackApplianceController {
                     }
                     LoopAction::OpeningGuardTimeout => {
                         let transport_meta = session.take_suppressed_meta_asr_output();
+                        let local_speech_or_eos_seen =
+                            has_local_speech_or_eos(&timer, turn_origin_ms_since_session);
                         let sound_fenced = sound_post_turn_fence && !saw_user_input_transcript;
-                        let stray_fenced =
-                            !saw_user_input_transcript && post_tool_stray_fence.is_active(Instant::now());
+                        let stray_fenced = !saw_user_input_transcript
+                            && !local_speech_or_eos_seen
+                            && post_tool_stray_fence.is_active(Instant::now());
+                        let unprompted_followup = should_suppress_unprompted_followup_output(
+                            FollowupTurnPromptEvidence {
+                                is_followup_turn: timer.trace.trigger.as_deref() == Some("followup"),
+                                saw_user_input_transcript,
+                                local_speech_or_eos_seen,
+                                server_vad_eos_seen: timer.trace.server_vad_eos_ms.is_some(),
+                                proactive_prompt_sent: proactive_prompt_sent_in_turn,
+                                awaiting_unvoiced_tool_rotation_reply,
+                                tool_activity_in_turn: !in_flight_tools.is_empty()
+                                    || tool_completed_in_turn
+                                    || succeeded_domain_tool_in_turn,
+                                next_input_complete,
+                            },
+                        );
                         if let Some(flushed) = opening_guard.flush_if_ready(transport_meta) {
                             if suppress_post_tool_sound_audio
                                 || suppress_post_tool_action_audio
@@ -2783,7 +2881,20 @@ impl QuackApplianceController {
                                 || self_echo_suppressed_in_turn
                                 || sound_fenced
                                 || stray_fenced
+                                || unprompted_followup
                             {
+                                if unprompted_followup && !unprompted_followup_logged_in_turn {
+                                    unprompted_followup_logged_in_turn = true;
+                                    log::info!(
+                                        event = "unprompted_followup_suppressed",
+                                        turn_id = turn_id,
+                                        provider_turn = provider_turn,
+                                        elapsed_ms = timer.elapsed_ms(),
+                                        sound_fenced = sound_fenced,
+                                        stray_fenced = stray_fenced;
+                                        "Suppressed unprompted phantom audio on silent followup turn"
+                                    );
+                                }
                                 post_tool_output_suppressed = true;
                                 timer.trace.suppressed_audio_chunks =
                                     timer.trace.suppressed_audio_chunks.saturating_add(1);
@@ -2791,6 +2902,7 @@ impl QuackApplianceController {
                                     || suppress_post_tool_action_audio
                                     || sound_fenced
                                     || stray_fenced
+                                    || unprompted_followup
                                 {
                                     timer.trace.duplicate_leadin_suppressed = true;
                                 }
@@ -3059,7 +3171,9 @@ impl QuackApplianceController {
                             if let Some(msg) = runtime.ctx.voice_inbox.drain_when_idle_scoped(
                                 runtime.ctx.settings.get().focus_mode, Some(turn_id), active_canvas,
                             ) {
-                                let _ = session.send_text(&msg).await;
+                                if session.send_text(&msg).await.is_ok() {
+                                    proactive_prompt_sent_in_turn = true;
+                                }
                             }
                         }
                     }
@@ -3768,7 +3882,7 @@ impl QuackApplianceController {
                             if audio_drain_rx.is_some() || turn_complete_pending {
                                 next_input_complete = true;
                                 stamp_local_vad_eos(&mut timer, turn_origin_ms_since_session);
-                                timer.mark_end_of_speech();
+                                stamp_end_of_speech_once(&mut timer);
                             } else if !thinking_notified
                                 && !speaking_notified
                                 && silent_ack_close_deadline.is_none()
@@ -3776,7 +3890,7 @@ impl QuackApplianceController {
                             {
                                 thinking_notified = true;
                                 stamp_local_vad_eos(&mut timer, turn_origin_ms_since_session);
-                                timer.mark_end_of_speech();
+                                stamp_end_of_speech_once(&mut timer);
                                 let _ = core_tx.send(CoreEvent::QuackVoiceThinking);
                             }
                         }
@@ -3792,9 +3906,27 @@ impl QuackApplianceController {
                             {
                                 continue;
                             }
+                            let local_speech_or_eos_seen =
+                                has_local_speech_or_eos(&timer, turn_origin_ms_since_session);
                             let sound_fenced = sound_post_turn_fence && !saw_user_input_transcript;
-                            let stray_fenced =
-                                !saw_user_input_transcript && post_tool_stray_fence.is_active(Instant::now());
+                            let stray_fenced = !saw_user_input_transcript
+                                && !local_speech_or_eos_seen
+                                && post_tool_stray_fence.is_active(Instant::now());
+                            let unprompted_followup = should_suppress_unprompted_followup_output(
+                                FollowupTurnPromptEvidence {
+                                    is_followup_turn:
+                                        timer.trace.trigger.as_deref() == Some("followup"),
+                                    saw_user_input_transcript,
+                                    local_speech_or_eos_seen,
+                                    server_vad_eos_seen: timer.trace.server_vad_eos_ms.is_some(),
+                                    proactive_prompt_sent: proactive_prompt_sent_in_turn,
+                                    awaiting_unvoiced_tool_rotation_reply,
+                                    tool_activity_in_turn: !in_flight_tools.is_empty()
+                                        || tool_completed_in_turn
+                                        || succeeded_domain_tool_in_turn,
+                                    next_input_complete,
+                                },
+                            );
                             if suppress_post_tool_sound_audio
                                 || suppress_post_tool_action_audio
                                 || suppress_post_tool_chime_audio
@@ -3802,19 +3934,34 @@ impl QuackApplianceController {
                                 || self_echo_suppressed_in_turn
                                 || sound_fenced
                                 || stray_fenced
+                                || unprompted_followup
                             {
+                                if unprompted_followup && !unprompted_followup_logged_in_turn {
+                                    unprompted_followup_logged_in_turn = true;
+                                    log::info!(
+                                        event = "unprompted_followup_suppressed",
+                                        turn_id = turn_id,
+                                        provider_turn = provider_turn,
+                                        elapsed_ms = timer.elapsed_ms(),
+                                        sound_fenced = sound_fenced,
+                                        stray_fenced = stray_fenced;
+                                        "Suppressed unprompted phantom audio on silent followup turn"
+                                    );
+                                }
                                 opening_guard.suppress_as_meta_asr();
                                 post_tool_output_suppressed = true;
                                 if suppress_post_tool_sound_audio
                                     || suppress_post_tool_action_audio
                                     || sound_fenced
                                     || stray_fenced
+                                    || unprompted_followup
                                 {
                                     timer.trace.duplicate_leadin_suppressed = true;
                                 }
                                 if suppress_post_tool_chime_audio
                                     || suppress_post_tool_noise_output
                                     || self_echo_suppressed_in_turn
+                                    || unprompted_followup
                                 {
                                     answer.clear();
                                     dialogue(DialogueUpdate::Answer(String::new()));
@@ -3874,12 +4021,12 @@ impl QuackApplianceController {
                             if audio_drain_rx.is_some() || turn_complete_pending {
                                 next_input_complete = true;
                                 stamp_local_vad_eos(&mut timer, turn_origin_ms_since_session);
-                                timer.mark_end_of_speech();
+                                stamp_end_of_speech_once(&mut timer);
                             } else if !thinking_notified && !speaking_notified {
                                 thinking_notified = true;
                                 note_server_input_ended();
                                 stamp_local_vad_eos(&mut timer, turn_origin_ms_since_session);
-                                timer.mark_end_of_speech();
+                                stamp_end_of_speech_once(&mut timer);
                                 let _ = core_tx.send(CoreEvent::QuackVoiceThinking);
                             }
                             dialogue(DialogueUpdate::Answer(safe_live));
@@ -3934,9 +4081,27 @@ impl QuackApplianceController {
                                 runtime.ctx.traces.record_dropped_stale_audio(1);
                                 continue;
                             }
+                            let local_speech_or_eos_seen =
+                                has_local_speech_or_eos(&timer, turn_origin_ms_since_session);
                             let sound_fenced = sound_post_turn_fence && !saw_user_input_transcript;
-                            let stray_fenced =
-                                !saw_user_input_transcript && post_tool_stray_fence.is_active(Instant::now());
+                            let stray_fenced = !saw_user_input_transcript
+                                && !local_speech_or_eos_seen
+                                && post_tool_stray_fence.is_active(Instant::now());
+                            let unprompted_followup = should_suppress_unprompted_followup_output(
+                                FollowupTurnPromptEvidence {
+                                    is_followup_turn:
+                                        timer.trace.trigger.as_deref() == Some("followup"),
+                                    saw_user_input_transcript,
+                                    local_speech_or_eos_seen,
+                                    server_vad_eos_seen: timer.trace.server_vad_eos_ms.is_some(),
+                                    proactive_prompt_sent: proactive_prompt_sent_in_turn,
+                                    awaiting_unvoiced_tool_rotation_reply,
+                                    tool_activity_in_turn: !in_flight_tools.is_empty()
+                                        || tool_completed_in_turn
+                                        || succeeded_domain_tool_in_turn,
+                                    next_input_complete,
+                                },
+                            );
                             if suppress_post_tool_sound_audio
                                 || suppress_post_tool_action_audio
                                 || suppress_post_tool_chime_audio
@@ -3944,7 +4109,20 @@ impl QuackApplianceController {
                                 || self_echo_suppressed_in_turn
                                 || sound_fenced
                                 || stray_fenced
+                                || unprompted_followup
                             {
+                                if unprompted_followup && !unprompted_followup_logged_in_turn {
+                                    unprompted_followup_logged_in_turn = true;
+                                    log::info!(
+                                        event = "unprompted_followup_suppressed",
+                                        turn_id = turn_id,
+                                        provider_turn = provider_turn,
+                                        elapsed_ms = timer.elapsed_ms(),
+                                        sound_fenced = sound_fenced,
+                                        stray_fenced = stray_fenced;
+                                        "Suppressed unprompted phantom audio on silent followup turn"
+                                    );
+                                }
                                 opening_guard.suppress_as_meta_asr();
                                 post_tool_output_suppressed = true;
                                 timer.trace.suppressed_audio_chunks =
@@ -3953,6 +4131,7 @@ impl QuackApplianceController {
                                     || suppress_post_tool_action_audio
                                     || sound_fenced
                                     || stray_fenced
+                                    || unprompted_followup
                                 {
                                     timer.trace.duplicate_leadin_suppressed = true;
                                 }
@@ -4301,6 +4480,10 @@ impl QuackApplianceController {
                             if !saw_user_input_transcript
                                 && post_tool_stray_fence.is_active(Instant::now())
                                 && launch_tool_family(&canonical_tool).is_some()
+                                && !matches!(
+                                    canonical_tool.as_str(),
+                                    "sounds.replay" | "sounds.different"
+                                )
                             {
                                 log::warn!(
                                     event = "quack_voice_stray_launch_fenced",
@@ -4367,7 +4550,7 @@ impl QuackApplianceController {
                                     thinking_notified = true;
                                     note_server_input_ended();
                                     stamp_local_vad_eos(&mut timer, turn_origin_ms_since_session);
-                                    timer.mark_end_of_speech();
+                                    stamp_end_of_speech_once(&mut timer);
                                     let _ = core_tx.send(CoreEvent::QuackVoiceThinking);
                                 }
                                 // Discard ONLY a complete, sentence-bounded standalone pre-tool
@@ -4569,6 +4752,9 @@ impl QuackApplianceController {
                             pending_sound_release_deadline = None;
                             sound_post_turn_fence = false;
                             post_tool_stray_fence.lift();
+                            proactive_prompt_sent_in_turn = false;
+                            awaiting_unvoiced_tool_rotation_reply = false;
+                            unprompted_followup_logged_in_turn = false;
                             suppress_post_tool_action_audio = false;
                             saw_post_tool_caption = false;
                             turn_had_clean_action_launch = false;
@@ -4824,9 +5010,27 @@ impl QuackApplianceController {
                             if transport_meta_suppressed && !opening_guard.released {
                                 opening_guard.suppress_as_meta_asr();
                             }
+                            let local_speech_or_eos_seen =
+                                has_local_speech_or_eos(&timer, turn_origin_ms_since_session);
                             let sound_fenced = sound_post_turn_fence && !saw_user_input_transcript;
-                            let stray_fenced =
-                                !saw_user_input_transcript && post_tool_stray_fence.is_active(Instant::now());
+                            let stray_fenced = !saw_user_input_transcript
+                                && !local_speech_or_eos_seen
+                                && post_tool_stray_fence.is_active(Instant::now());
+                            let unprompted_followup = should_suppress_unprompted_followup_output(
+                                FollowupTurnPromptEvidence {
+                                    is_followup_turn:
+                                        timer.trace.trigger.as_deref() == Some("followup"),
+                                    saw_user_input_transcript,
+                                    local_speech_or_eos_seen,
+                                    server_vad_eos_seen: timer.trace.server_vad_eos_ms.is_some(),
+                                    proactive_prompt_sent: proactive_prompt_sent_in_turn,
+                                    awaiting_unvoiced_tool_rotation_reply,
+                                    tool_activity_in_turn: !in_flight_tools.is_empty()
+                                        || tool_completed_in_turn
+                                        || succeeded_domain_tool_in_turn,
+                                    next_input_complete,
+                                },
+                            );
                             if let Some(flushed) = opening_guard.flush_if_ready(transport_meta_suppressed) {
                                 if suppress_post_tool_sound_audio
                                     || suppress_post_tool_action_audio
@@ -4835,7 +5039,19 @@ impl QuackApplianceController {
                                     || self_echo_suppressed_in_turn
                                     || sound_fenced
                                     || stray_fenced
+                                    || unprompted_followup
                                 {
+                                    if unprompted_followup && !unprompted_followup_logged_in_turn {
+                                        log::info!(
+                                            event = "unprompted_followup_suppressed",
+                                            turn_id = turn_id,
+                                            provider_turn = provider_turn,
+                                            elapsed_ms = timer.elapsed_ms(),
+                                            sound_fenced = sound_fenced,
+                                            stray_fenced = stray_fenced;
+                                            "Suppressed unprompted phantom audio on silent followup turn"
+                                        );
+                                    }
                                     post_tool_output_suppressed = true;
                                     timer.trace.suppressed_audio_chunks =
                                         timer.trace.suppressed_audio_chunks.saturating_add(1);
@@ -4843,6 +5059,7 @@ impl QuackApplianceController {
                                         || suppress_post_tool_action_audio
                                         || sound_fenced
                                         || stray_fenced
+                                        || unprompted_followup
                                     {
                                         timer.trace.duplicate_leadin_suppressed = true;
                                     }
@@ -4987,6 +5204,8 @@ impl QuackApplianceController {
                                 && !saw_user_input_transcript
                                 && !provider_responded_in_turn;
                             provider_responded_in_turn = false;
+                            proactive_prompt_sent_in_turn = false;
+                            unprompted_followup_logged_in_turn = false;
                             saw_user_input_transcript = false;
                             saw_input_transcript_bg.store(false, Ordering::Release);
                             barge_in_fence_until_input = preserve_barge_in_fence;
@@ -5022,6 +5241,7 @@ impl QuackApplianceController {
                             if sound_still_active {
                                 sound_post_turn_fence = true;
                                 post_tool_stray_fence.lift();
+                                awaiting_unvoiced_tool_rotation_reply = false;
                             } else if should_arm_post_tool_stray_fence(
                                 turn_had_succeeded_domain_tool,
                                 false,
@@ -5029,6 +5249,16 @@ impl QuackApplianceController {
                                 turn_had_action_launch,
                             ) {
                                 post_tool_stray_fence.arm();
+                                awaiting_unvoiced_tool_rotation_reply = false;
+                            } else {
+                                awaiting_unvoiced_tool_rotation_reply =
+                                    should_await_unvoiced_tool_rotation_reply(
+                                        turn_had_succeeded_domain_tool,
+                                        false,
+                                        turn_post_tool_audio || turn_post_tool_caption,
+                                        turn_had_action_launch,
+                                        turn_output_suppressed,
+                                    );
                             }
                             if std::mem::take(&mut defer_end_until_reply) {
                                 pending_turn_closure = Some(crate::duplex::TurnClosurePolicy::CloseMicPreserveSession);
@@ -5467,6 +5697,7 @@ impl QuackApplianceController {
             session_origin,
             local_vad_eos_ms_since_session,
             local_vad_eos_explicit,
+            local_speech_confirmed,
             local_vad_eos_fallback,
             turn_id: initial_turn_id,
         })
@@ -10430,7 +10661,7 @@ mod capture_tests {
             std::thread::sleep(Duration::from_millis(10));
         }
 
-        // Complete a tool turn so `post_tool_stray_fence` arms and starts its 1.5 s window.
+        // Complete a tool turn so `post_tool_stray_fence` arms and starts its 2.5 s window.
         session.push_ok(VoiceEvent::ToolCall {
             call_id: "call-clock".into(),
             name: "clock_now".into(),
@@ -10479,7 +10710,7 @@ mod capture_tests {
             .jobs
             .mark_ready("job-canvas-ok", "Quiz");
 
-        // During the 1.5 s post-tool stray fence, NEITHER `send_text` nor the silent failure note
+        // During the 2.5 s post-tool stray fence, NEITHER `send_text` nor the silent failure note
         // should fire prematurely right on top of `PlaybackComplete`.
         std::thread::sleep(Duration::from_millis(250));
         assert!(
@@ -10497,9 +10728,9 @@ mod capture_tests {
             "silent failure context must wait for post_tool_stray_fence to clear"
         );
 
-        // Once the 1.5 s fence expires, `sounds.create` failure arrives via `send_silent_context`
+        // Once the 2.5 s fence expires, `sounds.create` failure arrives via `send_silent_context`
         // (never `send_text`) while `canvas.generate` arrives cleanly via `send_text`.
-        let flush_deadline = Instant::now() + Duration::from_secs(3);
+        let flush_deadline = Instant::now() + Duration::from_secs(5);
         while (session.sent_texts.lock().unwrap().is_empty()
             || !session
                 .sent_silent_contexts
@@ -10813,7 +11044,7 @@ mod capture_tests {
             .mark_failed("job-sleep-2", "timeout");
 
         // Wait until fence clears and the first note flips Sleep mode mid-batch.
-        let flush2 = Instant::now() + Duration::from_secs(3);
+        let flush2 = Instant::now() + Duration::from_secs(5);
         while !sleep_session.flipped_sleep.load(Ordering::Acquire) && Instant::now() < flush2 {
             std::thread::sleep(Duration::from_millis(25));
         }
@@ -11894,5 +12125,401 @@ mod capture_tests {
         assert_eq!(detector.observe(-75.0), Some(100));
         // Continued gated silence does not re-trigger.
         assert_eq!(detector.observe(-75.0), None);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn post_sound_delayed_phantom_followup_audio_tid8_is_suppressed_and_real_speech_recovers() {
+        let (_dir, controller) = duck_sound_controller();
+        controller.runtime().ctx.set_locale(quack_agent::state::LocaleConfig {
+            ui_language: "en".into(),
+            spoken_languages: vec!["en".into(), "he".into(), "ru".into()],
+            follow_spoken_language: true,
+        });
+        let player = audio::Player::headless(48_000);
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(ScriptedResultVoiceSession::new());
+        session.push_ok(VoiceEvent::SessionReady);
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some(
+            "What does a duck sound like?".into(),
+        )));
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "tid8-duck-1".into(),
+            name: "sounds".into(),
+            arguments: json!({ "action": "play", "subject": "duck", "lang": "en" }),
+        });
+        controller.inject_qa_voice(session.clone());
+
+        let handle = controller
+            .start_live_voice_turn(player, core_tx, ui_tx, Some("en".into()))
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && session.tool_response_count.load(Ordering::Acquire) < 1 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(session.tool_response_count.load(Ordering::Acquire), 1);
+
+        // Turn 1 completes silently while duck clip plays (`output_transcript_class: empty`).
+        session.push_ok(VoiceEvent::TurnComplete);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && controller.runtime().ctx.traces.recent(4).is_empty() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(controller.runtime().ctx.traces.recent(4).len(), 1);
+
+        // Sound clip finishes playing and releases speaker ownership (lifting `sound_post_turn_fence`).
+        if let Some(active) = controller.runtime().ctx.sounds.active() {
+            controller
+                .runtime()
+                .ctx
+                .sounds
+                .stop_audio_for_presentation(active.presentation_id);
+        }
+        controller.voice_sound_boundary.store(0, Ordering::Release);
+        let _ = controller
+            .runtime()
+            .ctx
+            .events
+            .record_screen_moment("sounds", "Sound clip ended");
+        std::thread::sleep(Duration::from_millis(60));
+
+        // Live Kitchen tid 8 reproduction: after sound clip ends, Gemini spontaneously emits
+        // 8 chunks of Russian audio with ZERO user speech / transcript / local VAD.
+        for _ in 0..8 {
+            session.push_ok(VoiceEvent::AudioPcm24k(vec![55u8; 2_400]));
+        }
+        session.push_ok(VoiceEvent::TurnComplete);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && controller.runtime().ctx.traces.recent(4).len() < 2 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let traces = controller.runtime().ctx.traces.recent(4);
+        assert_eq!(traces.len(), 2, "expected Turn 1 + suppressed phantom Turn 2");
+        let phantom = &traces[0];
+        assert_eq!(phantom.trigger.as_deref(), Some("followup"));
+        assert!(
+            phantom.first_audio_ms.is_none(),
+            "post-sound phantom followup must emit ZERO audible audio: {phantom:?}"
+        );
+        assert_eq!(phantom.audio_chunks_pre_tool, 0);
+        assert_eq!(phantom.audio_chunks_post_tool, 0);
+        assert!(
+            phantom.suppressed_audio_chunks >= 8,
+            "all 8 phantom chunks must be counted in suppressed_audio_chunks: {phantom:?}"
+        );
+        assert!(
+            phantom.duplicate_leadin_suppressed,
+            "post-sound phantom turn must stamp duplicate_leadin_suppressed=true: {phantom:?}"
+        );
+
+        // Positive control right after: genuine user speech lifts the stray fence immediately.
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some(
+            "What time is it?".into(),
+        )));
+        session.push_ok(VoiceEvent::OutputTranscript("It is ten o'clock.".into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![33u8; 4_800]));
+        session.push_ok(VoiceEvent::TurnComplete);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && controller.runtime().ctx.traces.recent(4).len() < 3 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let traces = controller.runtime().ctx.traces.recent(4);
+        assert_eq!(traces.len(), 3);
+        let legit = &traces[0];
+        assert!(
+            legit.first_audio_ms.is_some(),
+            "legitimate spoken followup must lift post-sound stray fence immediately: {legit:?}"
+        );
+        assert_eq!(legit.suppressed_audio_chunks, 0);
+        handle.cancel(&controller);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn silent_followup_unprompted_phantom_audio_tid21_is_suppressed_while_legit_controls_play() {
+        let (_dir, controller) = duck_sound_controller();
+        controller.runtime().ctx.set_locale(quack_agent::state::LocaleConfig {
+            ui_language: "en".into(),
+            spoken_languages: vec!["en".into(), "he".into(), "ru".into()],
+            follow_spoken_language: true,
+        });
+        let player = audio::Player::headless(48_000);
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(ScriptedResultVoiceSession::new());
+        session.push_ok(VoiceEvent::SessionReady);
+        controller.inject_qa_voice(session.clone());
+
+        let handle = controller
+            .start_live_voice_turn(player, core_tx, ui_tx, Some("ru".into()))
+            .unwrap();
+
+        // Turn 1: regular spoken turn (no tools, output=ru).
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some("Привет!".into())));
+        session.push_ok(VoiceEvent::OutputTranscript("Привет! Чем помочь?".into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![19u8; 4_800]));
+        session.push_ok(VoiceEvent::TurnComplete);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && controller.runtime().ctx.traces.recent(8).is_empty() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(80));
+
+        // Turn 2 (tid 21 reproduction): silent followup with ZERO user speech, ZERO local VAD,
+        // ZERO inbox prompt, ZERO tool rotation; Gemini spontaneously emits 8 Russian PCM chunks.
+        for _ in 0..8 {
+            session.push_ok(VoiceEvent::AudioPcm24k(vec![61u8; 2_400]));
+        }
+        session.push_ok(VoiceEvent::OutputTranscript("Чем ещё могу помочь?".into()));
+        session.push_ok(VoiceEvent::TurnComplete);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && controller.runtime().ctx.traces.recent(8).len() < 2 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let traces = controller.runtime().ctx.traces.recent(8);
+        assert_eq!(traces.len(), 2);
+        let phantom = &traces[0];
+        assert_eq!(phantom.trigger.as_deref(), Some("followup"));
+        assert!(
+            phantom.first_audio_ms.is_none(),
+            "silent zero-speech followup phantom audio must be suppressed: {phantom:?}"
+        );
+        assert_eq!(phantom.audio_chunks_pre_tool, 0);
+        assert!(
+            phantom.suppressed_audio_chunks >= 8,
+            "all 8 unprompted followup chunks must be counted: {phantom:?}"
+        );
+        assert!(
+            phantom.duplicate_leadin_suppressed,
+            "unprompted followup must stamp duplicate_leadin_suppressed=true: {phantom:?}"
+        );
+        std::thread::sleep(Duration::from_millis(80));
+
+        // Turn 3 (positive control: quiet/accented speech confirmed ONLY via local VAD EOS,
+        // zero InputTranscript from Gemini ASR): MUST NOT be suppressed!
+        handle.mark_local_vad_eos();
+        session.push_ok(VoiceEvent::OutputTranscript("Конечно!".into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![27u8; 4_800]));
+        session.push_ok(VoiceEvent::TurnComplete);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && controller.runtime().ctx.traces.recent(8).len() < 3 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let traces = controller.runtime().ctx.traces.recent(8);
+        assert_eq!(traces.len(), 3);
+        let quiet_vad = &traces[0];
+        assert!(
+            quiet_vad.first_audio_ms.is_some(),
+            "quiet speech with local_vad_eos must NOT be silenced: {quiet_vad:?}"
+        );
+        assert_eq!(quiet_vad.suppressed_audio_chunks, 0);
+        std::thread::sleep(Duration::from_millis(80));
+
+        // Turn 4 (positive control: proactive VoiceInbox prompt via send_text with ZERO user speech):
+        // MUST NOT be suppressed!
+        let turn_id = controller.runtime().ctx.sessions.current_turn_id();
+        let _c = controller.runtime().ctx.jobs.register(
+            "job-proactive-canvas",
+            "canvas.generate",
+            "Space Quiz",
+            "building",
+            0.5,
+            turn_id,
+        );
+        controller
+            .runtime()
+            .ctx
+            .jobs
+            .mark_ready("job-proactive-canvas", "Space Quiz");
+        let inbox_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < inbox_deadline && session.sent_texts.lock().unwrap().is_empty() {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(
+            session.sent_texts.lock().unwrap().len(),
+            1,
+            "VoiceInbox must send proactive canvas.generate prompt"
+        );
+        session.push_ok(VoiceEvent::OutputTranscript("Your Space Quiz is ready!".into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![35u8; 4_800]));
+        session.push_ok(VoiceEvent::TurnComplete);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && controller.runtime().ctx.traces.recent(8).len() < 4 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let traces = controller.runtime().ctx.traces.recent(8);
+        assert_eq!(traces.len(), 4);
+        let proactive = &traces[0];
+        assert!(
+            proactive.first_audio_ms.is_some(),
+            "proactive VoiceInbox prompt reply must NOT be silenced: {proactive:?}"
+        );
+        assert_eq!(proactive.suppressed_audio_chunks, 0);
+        handle.cancel(&controller);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn unvoiced_data_query_tool_rotation_speaks_unsuppressed_in_followup_turn() {
+        let (_dir, controller) = duck_sound_controller();
+        let player = audio::Player::headless(48_000);
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(
+            ScriptedResultVoiceSession::new().with_absorbs_subturn_complete(),
+        );
+        session.push_ok(VoiceEvent::SessionReady);
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some(
+            "What time is it?".into(),
+        )));
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "rot-clock-1".into(),
+            name: "clock_now".into(),
+            arguments: json!({}),
+        });
+        controller.inject_qa_voice(session.clone());
+
+        let handle = controller
+            .start_live_voice_turn(player, core_tx, ui_tx, Some("en".into()))
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && session.tool_response_count.load(Ordering::Acquire) < 1 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(session.tool_response_count.load(Ordering::Acquire), 1);
+
+        // Provider rotates Turn 1 BEFORE voicing the clock_now data answer.
+        session.push_ok(VoiceEvent::TurnComplete);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && controller.runtime().ctx.traces.recent(4).is_empty() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Turn 2 (rotated followup) voices the data answer with ZERO new user speech.
+        session.push_ok(VoiceEvent::OutputTranscript("It is 10:30 AM.".into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![45u8; 4_800]));
+        session.push_ok(VoiceEvent::TurnComplete);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && controller.runtime().ctx.traces.recent(4).len() < 2 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let traces = controller.runtime().ctx.traces.recent(4);
+        assert_eq!(traces.len(), 2);
+        let rotated = &traces[0];
+        assert_eq!(rotated.trigger.as_deref(), Some("followup"));
+        assert!(
+            rotated.first_audio_ms.is_some(),
+            "unvoiced data-query tool rotation reply must NOT be silenced: {rotated:?}"
+        );
+        assert_eq!(rotated.suppressed_audio_chunks, 0);
+        handle.cancel(&controller);
+    }
+
+    #[test]
+    fn unprompted_followup_guard_and_post_sound_stray_window_truth_table() {
+        assert_eq!(POST_TOOL_STRAY_TURN_WINDOW, Duration::from_millis(2_500));
+        let t0 = Instant::now();
+        let mut fence = PostToolStrayTurnFence::default();
+        fence.arm();
+        fence.start_window(t0);
+        // Live Kitchen tid 8 arrived at 1,619 ms after sound end: must still be fenced.
+        assert!(fence.is_active(t0 + Duration::from_millis(1_619)));
+        assert!(fence.is_active(t0 + Duration::from_millis(2_499)));
+        assert!(!fence.is_active(t0 + Duration::from_millis(2_500)));
+
+        // Unvoiced data-query tool rotation truth table.
+        assert!(should_await_unvoiced_tool_rotation_reply(
+            true, false, false, false, false
+        ));
+        assert!(!should_await_unvoiced_tool_rotation_reply(
+            false, false, false, false, false
+        ));
+        assert!(!should_await_unvoiced_tool_rotation_reply(
+            true, true, false, false, false
+        ));
+        assert!(!should_await_unvoiced_tool_rotation_reply(
+            true, false, true, false, false
+        ));
+        assert!(!should_await_unvoiced_tool_rotation_reply(
+            true, false, false, true, false
+        ));
+        assert!(!should_await_unvoiced_tool_rotation_reply(
+            true, false, false, false, true
+        ));
+
+        // Silent followup with zero evidence must suppress.
+        let silent_followup = FollowupTurnPromptEvidence {
+            is_followup_turn: true,
+            ..Default::default()
+        };
+        assert!(should_suppress_unprompted_followup_output(silent_followup));
+        // Non-followup (live wake or barge-in) must never suppress.
+        assert!(!should_suppress_unprompted_followup_output(
+            FollowupTurnPromptEvidence {
+                is_followup_turn: false,
+                ..silent_followup
+            }
+        ));
+        // Every legitimate prompt signal must disable suppression.
+        assert!(!should_suppress_unprompted_followup_output(
+            FollowupTurnPromptEvidence {
+                saw_user_input_transcript: true,
+                ..silent_followup
+            }
+        ));
+        assert!(!should_suppress_unprompted_followup_output(
+            FollowupTurnPromptEvidence {
+                local_speech_or_eos_seen: true,
+                ..silent_followup
+            }
+        ));
+        assert!(!should_suppress_unprompted_followup_output(
+            FollowupTurnPromptEvidence {
+                server_vad_eos_seen: true,
+                ..silent_followup
+            }
+        ));
+        assert!(!should_suppress_unprompted_followup_output(
+            FollowupTurnPromptEvidence {
+                proactive_prompt_sent: true,
+                ..silent_followup
+            }
+        ));
+        assert!(!should_suppress_unprompted_followup_output(
+            FollowupTurnPromptEvidence {
+                awaiting_unvoiced_tool_rotation_reply: true,
+                ..silent_followup
+            }
+        ));
+        assert!(!should_suppress_unprompted_followup_output(
+            FollowupTurnPromptEvidence {
+                tool_activity_in_turn: true,
+                ..silent_followup
+            }
+        ));
+        assert!(!should_suppress_unprompted_followup_output(
+            FollowupTurnPromptEvidence {
+                next_input_complete: true,
+                ..silent_followup
+            }
+        ));
+
+        // stamp_end_of_speech_once keeps the first EOS timestamp without overwriting.
+        let mut timer = ActiveTurnTimer::start(1, 1);
+        stamp_end_of_speech_once(&mut timer);
+        let first = timer.trace.end_of_speech_ms.expect("first EOS stamped");
+        std::thread::sleep(Duration::from_millis(15));
+        stamp_end_of_speech_once(&mut timer);
+        assert_eq!(timer.trace.end_of_speech_ms, Some(first));
     }
 }
