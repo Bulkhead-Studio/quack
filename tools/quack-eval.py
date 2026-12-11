@@ -896,11 +896,31 @@ def _redact_secret(text: str, secret: str | None) -> str:
     return text.replace(secret, "[REDACTED]")
 
 
-def _use_host_cargo() -> bool:
-    return bool(shutil.which("cargo")) and (
-        platform.system() == "Linux"
-        or os.environ.get("QUACK_FORCE_HOST_CARGO", "").strip() == "1"
+def _host_has_webrtc_system() -> bool:
+    if not shutil.which("pkg-config"):
+        return False
+    res = subprocess.run(
+        ["pkg-config", "--exists", "webrtc-audio-processing-2"],
+        capture_output=True,
+        check=False,
     )
+    return res.returncode == 0
+
+
+def _use_host_cargo() -> bool:
+    if os.environ.get("QUACK_USE_CONTAINER", "").strip() == "1":
+        return False
+    if os.environ.get("QUACK_FORCE_HOST_CARGO", "").strip() == "1":
+        return bool(shutil.which("cargo"))
+    if not shutil.which("cargo") or platform.system() != "Linux":
+        return False
+    if _host_has_webrtc_system():
+        return True
+    builder_image = os.environ.get("QUACK_BUILDER_IMAGE") or BUILDER_IMAGE_DEFAULT
+    rt = _container_runtime()
+    if rt and _container_image_present(builder_image, rt):
+        return False
+    return True
 
 
 def _run_quack_cargo_test(
