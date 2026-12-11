@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Guy Dahan
 #
-# Canonical ARM64 Docker Cargo wrapper for Project Quack.
+# Canonical ARM64 containerized Cargo wrapper for Project Quack.
 # Pins CARGO_HOME=/cargo, CARGO_TARGET_DIR=/target, SCCACHE_DIR=/sccache,
 # mold/ld.lld linking, WebRTC AEC3 sysroot, and worktree TFLM mounting so
 # scripts and agents never bust Cargo's fingerprint cache across invocations.
@@ -54,17 +54,17 @@ Usage:
   ./tools/quack-cargo.sh exec <shell-command>
 
 Environment:
-  QUACK_CONTAINER_RUNTIME Override runtime: docker or container (auto-detected)
+  QUACK_CONTAINER_RUNTIME Override runtime: docker, podman or container (auto-detected)
   QUACK_BUILDER_IMAGE     Builder image (default: quack-gate2-builder:trixie)
-  QUACK_CARGO_CACHE       Docker Cargo cache dir (default: ~/.cache/quack-cargo)
-  QUACK_TARGET_CACHE      Docker Cargo target dir (default: ~/.cache/quack-target)
-  QUACK_SCCACHE_CACHE     Docker sccache dir (default: ~/.cache/quack-sccache)
-  QUACK_WEBRTC_CACHE      Docker WebRTC AEC3 cache (default: ~/.cache/quack-webrtc-aarch64)
+  QUACK_CARGO_CACHE       Docker/Podman Cargo cache dir (default: ~/.cache/quack-cargo)
+  QUACK_TARGET_CACHE      Docker/Podman Cargo target dir (default: ~/.cache/quack-target)
+  QUACK_SCCACHE_CACHE     Docker/Podman sccache dir (default: ~/.cache/quack-sccache)
+  QUACK_WEBRTC_CACHE      Docker/Podman WebRTC AEC3 cache (default: ~/.cache/quack-webrtc-aarch64)
   QUACK_WAKE_PACK_DIR     Host WhisperWake pack dir mounted at /wake-pack:ro (default: ~/.cache/quack-wake-pack)
   QUACK_ORT_LIB_DIR       ARM64 Linux ONNX Runtime lib dir mounted at /ort-lib:ro
   QUACK_BIN_CACHE         Host binary export dir for Apple container (default: ~/.cache/quack-bin)
-  CARGO_BUILD_JOBS        Parallel rustc jobs (default: 8 on Docker, 1 on Apple container)
-  QUACK_NO_SCCACHE=1      Disable sccache wrapper (default 1 on Apple container, 0 on Docker)
+  CARGO_BUILD_JOBS        Parallel rustc jobs (default: 8 on Docker/Podman, 1 on Apple container)
+  QUACK_NO_SCCACHE=1      Disable sccache wrapper (default 1 on Apple container, 0 on Docker/Podman)
   QUACK_CARGO_WORK_RO=0   Mount /work read-write (e.g. for cargo update/lockfile)
 EOF
 }
@@ -384,7 +384,10 @@ if [[ ! -f "$wap_lib" ]]; then
     WEBRTC_WORK_DIR=/webrtc-cache/work WEBRTC_PREFIX=/webrtc-cache/prefix \
         CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}" \
         bash /work/crates/audio/tools/build-webrtc-aarch64.sh
-    chown -R "$OWNER" /webrtc-cache || true
+    # Rootless Podman already maps container root to the invoking host user.
+    if [[ "$QUACK_CONTAINER_RT" != podman ]]; then
+        chown -R "$OWNER" /webrtc-cache || true
+    fi
     export PKG_CONFIG_PATH="/webrtc-cache/prefix/lib/pkgconfig:/usr/lib/aarch64-linux-gnu/pkgconfig"
     export LD_LIBRARY_PATH="/webrtc-cache/prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
     export CXXFLAGS="-I/webrtc-cache/prefix/include"

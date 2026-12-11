@@ -3,7 +3,7 @@
 # SPDX-FileCopyrightText: 2026 Guy Dahan
 #
 # Portable host container runtime and macOS/Linux CLI compatibility helpers.
-# Supports Docker (Linux) and Apple `container` CLI (macOS ARM64) cleanly.
+# Supports Docker, rootless Podman, and the Apple `container` CLI.
 # Must remain compatible with macOS /bin/bash 3.2 as well as Linux bash 5+.
 
 if [[ "$(uname -s)" == "Darwin" ]]; then
@@ -29,7 +29,7 @@ quack_detect_container_runtime() {
     local requested=${QUACK_CONTAINER_RUNTIME:-}
     if [[ -n "$requested" ]]; then
         case "$requested" in
-            docker|container)
+            docker|podman|container)
                 command -v "$requested" >/dev/null 2>&1 || {
                     printf 'Requested QUACK_CONTAINER_RUNTIME=%s not found in PATH\n' "$requested" >&2
                     return 1
@@ -38,34 +38,43 @@ quack_detect_container_runtime() {
                 return 0
                 ;;
             *)
-                printf 'Invalid QUACK_CONTAINER_RUNTIME=%s (expected docker or container)\n' "$requested" >&2
+                printf 'Invalid QUACK_CONTAINER_RUNTIME=%s (expected docker, podman or container)\n' "$requested" >&2
                 return 2
                 ;;
         esac
     fi
 
-    if [[ "$(uname -s)" == "Darwin" ]]; then
-        if command -v container >/dev/null 2>&1; then
-            printf 'container\n'
-            return 0
-        fi
-        if command -v docker >/dev/null 2>&1; then
-            printf 'docker\n'
-            return 0
-        fi
-    else
-        if command -v docker >/dev/null 2>&1; then
-            printf 'docker\n'
-            return 0
-        fi
-        if command -v container >/dev/null 2>&1; then
-            printf 'container\n'
-            return 0
-        fi
+    if [[ "$(uname -s)" == "Darwin" ]] && command -v container >/dev/null 2>&1; then
+        printf 'container\n'
+        return 0
     fi
 
-    printf 'Neither docker nor Apple container CLI is available in PATH\n' >&2
+    # An installed Docker client may have no access to the daemon socket.
+    local rt
+    for rt in docker podman; do
+        if command -v "$rt" >/dev/null 2>&1 && quack_runtime_info "$rt" >/dev/null 2>&1; then
+            printf '%s\n' "$rt"
+            return 0
+        fi
+    done
+    # Preserve the native Docker error when no working alternative is available.
+    for rt in docker container; do
+        if command -v "$rt" >/dev/null 2>&1; then
+            printf '%s\n' "$rt"
+            return 0
+        fi
+    done
+
+    printf 'No Docker, Podman or Apple container CLI available in PATH\n' >&2
     return 1
+}
+
+quack_runtime_info() {
+    if command -v timeout >/dev/null 2>&1; then
+        timeout 3 "$1" info
+    else
+        "$1" info
+    fi
 }
 
 quack_realpath() {
@@ -168,11 +177,7 @@ quack_ensure_apple_target_headroom() {
 quack_container_image_exists() {
     local rt=$1
     local image=$2
-    if [[ "$rt" == "container" ]]; then
-        container image inspect "$image" >/dev/null 2>&1
-    else
-        docker image inspect "$image" >/dev/null 2>&1
-    fi
+    "$rt" image inspect "$image" >/dev/null 2>&1
 }
 
 quack_container_rm_force() {
@@ -181,18 +186,14 @@ quack_container_rm_force() {
     if [[ "$rt" == "container" ]]; then
         container delete --force "$name" >/dev/null 2>&1 || true
     else
-        docker rm -f "$name" >/dev/null 2>&1 || true
+        "$rt" rm -f "$name" >/dev/null 2>&1 || true
     fi
 }
 
 quack_container_logs() {
     local rt=$1
     local name=$2
-    if [[ "$rt" == "container" ]]; then
-        container logs "$name"
-    else
-        docker logs "$name"
-    fi
+    "$rt" logs "$name"
 }
 
 quack_container_ps_prefix() {
@@ -201,6 +202,6 @@ quack_container_ps_prefix() {
     if [[ "$rt" == "container" ]]; then
         container ls 2>/dev/null | awk -v p="$prefix" 'NR == 1 || index($1, p) == 1'
     else
-        docker ps --filter "name=^/${prefix}"
+        "$rt" ps --filter "name=^/${prefix}"
     fi
 }

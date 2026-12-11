@@ -66,12 +66,7 @@ SPATIAL_SCORECARD_REPRO = (
     "./tools/quack-cargo.sh cargo test --locked -p audio --features webrtc-system "
     "--test spatial_eval_scorecard -- --nocapture"
 )
-DOCKER_VOICE_REPRO = (
-    'CONTAINER_RT=$(command -v container || command -v docker); '
-    '"$CONTAINER_RT" run --rm --platform linux/arm64 -v "$PWD:/work:ro" '
-    '-v "$HOME/.cache/quack-target:/target:ro" -w /work '
-    'quack-gate2-builder:trixie /target/release/quackctl eval'
-)
+CONTAINER_VOICE_REPRO = "./tools/quack-cargo.sh exec '/target/release/quackctl eval'"
 VOICE_LIVE_REPRO = (
     "QUACK_VOICE_LIVE_EVAL=1 python3 tools/quack-eval.py --gate release --json"
 )
@@ -216,7 +211,7 @@ def _linux_host_script_cmd(
         return local_cmd, local_repro
     rt = _container_runtime()
     builder_image = os.environ.get("QUACK_BUILDER_IMAGE") or BUILDER_IMAGE_DEFAULT
-    if not (rt and _container_image_present(builder_image)):
+    if not (rt and _container_image_present(builder_image, rt)):
         return local_cmd, local_repro
     inner_cmd = shlex.join(["python3", script_rel, *script_args])
     if as_nobody:
@@ -374,18 +369,17 @@ def _container_runtime() -> str | None:
         for d in ("/opt/homebrew/bin", "/usr/local/bin"):
             if d not in os.environ.get("PATH", "").split(os.pathsep) and os.path.isdir(d):
                 os.environ["PATH"] = f"{d}{os.pathsep}{os.environ.get('PATH', '')}"
-    requested = os.environ.get("QUACK_CONTAINER_RUNTIME", "").strip()
-    if requested in ("docker", "container"):
-        return requested if shutil.which(requested) else None
-    order = ("container", "docker") if platform.system() == "Darwin" else ("docker", "container")
-    for cand in order:
-        if shutil.which(cand):
-            return cand
-    return None
+    # Share the wrapper's override handling, daemon probes and fallback order.
+    result = subprocess.run(
+        ["/bin/bash", "-c", 'source "$1" && quack_detect_container_runtime',
+         "quack-eval", str(REPO_ROOT / "tools/lib/container-runtime.sh")],
+        capture_output=True, text=True, check=False,
+    )
+    return result.stdout.strip() if result.returncode == 0 else None
 
 
-def _container_image_present(image: str) -> bool:
-    rt = _container_runtime()
+def _container_image_present(image: str, rt: str | None = None) -> bool:
+    rt = rt or _container_runtime()
     if not rt:
         return False
     res = subprocess.run(
@@ -440,7 +434,7 @@ def run_quack_init_qemu_gate() -> GateResult:
             id="quack-init-qemu",
             status="fail",
             duration_ms=(time.perf_counter() - t0) * 1000.0,
-            details=f"neither qemu-system-aarch64 nor docker image {qemu_image} is available",
+            details=f"neither qemu-system-aarch64 nor container image {qemu_image} is available",
             repro_cmd=repro_cmd,
         )
 
@@ -653,7 +647,7 @@ def _run_quackctl(
     rt = _container_runtime()
     quackctl = _locate_quackctl()
     builder_image = os.environ.get("QUACK_BUILDER_IMAGE") or BUILDER_IMAGE_DEFAULT
-    has_builder = bool(rt and _container_image_present(builder_image))
+    has_builder = bool(rt and _container_image_present(builder_image, rt))
 
     if quackctl is None and not has_builder:
         return None, fallback_repro, "quackctl not found on PATH or in release target cache"
@@ -734,7 +728,7 @@ def _run_quackctl(
 def run_voice_gate(require_runnable: bool = False) -> GateResult:
     t0 = time.perf_counter()
     unavailable_status = "fail" if require_runnable else "skip"
-    res, repro_cmd, skip_reason = _run_quackctl(["eval"], DOCKER_VOICE_REPRO)
+    res, repro_cmd, skip_reason = _run_quackctl(["eval"], CONTAINER_VOICE_REPRO)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     if res is None:
         return GateResult(
@@ -942,7 +936,7 @@ def _run_quack_cargo_test(
             return res, None
 
         rt = _container_runtime()
-        if not rt or not _container_image_present(builder_image):
+        if not rt or not _container_image_present(builder_image, rt):
             return None, f"neither Linux host cargo nor container image {builder_image} is available"
 
         if api_key:
@@ -1025,10 +1019,11 @@ def _run_quack_cargo_test(
 
             cargo_cache = Path(os.environ.get("QUACK_CARGO_CACHE") or (Path.home() / ".cache" / "quack-cargo"))
             sccache_cache = Path(os.environ.get("QUACK_SCCACHE_CACHE") or (Path.home() / ".cache" / "quack-sccache"))
+            cargo_cache.mkdir(parents=True, exist_ok=True)
             sccache_cache.mkdir(parents=True, exist_ok=True)
             webrtc_cache = Path(os.environ.get("QUACK_WEBRTC_CACHE") or (Path.home() / ".cache" / "quack-webrtc-aarch64"))
             cmd = [
-                "docker",
+                rt,
                 "run",
                 "--rm",
                 "--platform",
@@ -4301,6 +4296,32 @@ def run_verdict_selftest(as_json: bool = False) -> int:
     from unittest.mock import patch
     t_st = time.perf_counter()
 
+    # Exercise the actual shell selector without touching host daemons.
+    with tempfile.TemporaryDirectory() as bindir:
+        for name, body in {
+            "uname": 'echo "$TEST_OS"',
+            "container": "exit 0",
+            "docker": '[ "$1" = info ] && exit "$DOCKER_RC"',
+            "podman": '[ "$1" = info ] && exit "$PODMAN_RC"',
+        }.items():
+            exe = Path(bindir) / name
+            exe.write_text(f"#!/bin/sh\n{body}\n")
+            exe.chmod(0o755)
+        for system, override, docker_rc, podman_rc, expected in [
+            ("Linux", "", 0, 0, "docker"),
+            ("Linux", "", 1, 0, "podman"),
+            ("Linux", "", 1, 1, "docker"),
+            ("Linux", "podman", 0, 1, "podman"),
+            ("Darwin", "", 0, 0, "container"),
+        ]:
+            with patch.dict(os.environ, PATH=f"{bindir}:/opt/homebrew/bin:/usr/local/bin",
+                            TEST_OS=system, QUACK_CONTAINER_RUNTIME=override,
+                            DOCKER_RC=str(docker_rc), PODMAN_RC=str(podman_rc)):
+                actual = _container_runtime()
+            if actual != expected:
+                print(f"{system} runtime self-test expected {expected}, got {actual}", file=sys.stderr)
+                return 1
+
     os_pass = {"passed": 1, "skipped": 0, "failed": 0, "checks": [{"status": "pass"}]}
     voice_pass = {"total": 1, "passed": 1, "failed": 0}
     for suite, raw, expected in [
@@ -5228,7 +5249,7 @@ def run_verdict_selftest(as_json: bool = False) -> int:
             return 1
 
     msg = (
-        "quack-eval self-test: OS, voice, media, baseline monotonicity, 3-trial pass^3/pass@3, "
+        "quack-eval self-test: container runtime, OS, voice, media, baseline monotonicity, 3-trial pass^3/pass@3, "
         "hard-invariant separation (incl. 5 double-response/barge-in counters), per-language end_of_speech_ms, "
         "multi-thread wake CPU, soak violations, schema v2, and receipt roundtrip passed"
     )
