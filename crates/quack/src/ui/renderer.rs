@@ -41,7 +41,7 @@ use crate::core::{CoreEvent, Phase, UiCommand};
 
 /// Idle safety-net drain cadence when the UI is completely settled.
 pub(crate) const IDLE_DRAIN_INTERVAL: Duration = Duration::from_millis(1000);
-/// Grace window keeping fast cadence after any discrete event (command, touch, wake, dirty).
+/// Grace window keeping fast cadence after discrete input or queued UI work.
 pub(crate) const ACTIVE_HOLD_DURATION: Duration = Duration::from_millis(500);
 
 thread_local! {
@@ -79,7 +79,9 @@ impl UiLoopWake {
             UI_DRAIN_CB.with(|cell| {
                 let cb = cell.borrow().as_ref().cloned();
                 if let Some(cb) = cb {
-                    cb(true);
+                    // Drain immediately. Sensor or dirty notifications may have no
+                    // visible effect and do not, by themselves, extend fast polling.
+                    cb(false);
                 }
             });
         };
@@ -863,7 +865,7 @@ pub fn run<S: Screen>(p: Prepared<S>, ctx: UiContext) -> Result<(), String> {
             let drain_timer = Rc::clone(&drain_timer);
             let drain_step_weak = Rc::downgrade(&drain_step_slot);
             let fb_queue_quit = fb_queue.clone();
-            Rc::new(move |external_wake: bool| {
+            Rc::new(move |handled_touch: bool| {
                 let Ok(mut s) = state.try_borrow_mut() else {
                     return;
                 };
@@ -874,7 +876,7 @@ pub fn run<S: Screen>(p: Prepared<S>, ctx: UiContext) -> Result<(), String> {
                 TEST_DRAIN_TICKS.fetch_add(1, Ordering::Relaxed);
 
                 let now = Instant::now();
-                let mut had_activity = external_wake;
+                let mut had_activity = handled_touch;
                 let ui = Rc::clone(&s.ui);
                 let booster = s.booster.clone();
                 let (core_running, drained_cmds) = s.command_relay.drain(|cmd| {
@@ -1256,9 +1258,11 @@ mod tests {
         cmd_tx.send(UiCommand::View(crate::core::Phase::Home)).unwrap();
 
         let idle_ticks_sample = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let background_ticks_sample = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let wake_latency_ms = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
         let observed_volume_55 = Arc::new(AtomicBool::new(false));
         let idle_ticks_bg = Arc::clone(&idle_ticks_sample);
+        let background_ticks_bg = Arc::clone(&background_ticks_sample);
         let wake_latency_bg = Arc::clone(&wake_latency_ms);
         let observed_bg = Arc::clone(&observed_volume_55);
 
@@ -1269,6 +1273,15 @@ mod tests {
             std::thread::sleep(Duration::from_millis(800));
             let t1 = TEST_DRAIN_TICKS.load(Ordering::Relaxed);
             idle_ticks_bg.store(t1.saturating_sub(t0), Ordering::Release);
+
+            // A background wake can prompt a drain even when no commands or visible
+            // work are pending. Four such wakes must not hold the fast timer open.
+            for _ in 0..4 {
+                wake_ui_loop();
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            let after_background = TEST_DRAIN_TICKS.load(Ordering::Relaxed);
+            background_ticks_bg.store(after_background.saturating_sub(t1), Ordering::Release);
 
             // Send a command while idle and verify demand-driven wakeup happens promptly.
             let sent = Instant::now();
@@ -1322,7 +1335,7 @@ mod tests {
             hub: None,
             ha_setup: None,
             fps: 60,
-            exit_after: Some(3.0),
+            exit_after: Some(4.0),
             screenshot: None,
             stop_requested: || false,
             sounds_bench: None,
@@ -1344,6 +1357,11 @@ mod tests {
         assert!(
             observed_volume_55.load(Ordering::Acquire),
             "command sent during idle must wake the UI loop"
+        );
+        let background_ticks = background_ticks_sample.load(Ordering::Acquire);
+        assert!(
+            (4..=8).contains(&background_ticks),
+            "four background wakes must drain promptly without a fast timer hold (observed {background_ticks} ticks in 800 ms)"
         );
         let latency = wake_latency_ms.load(Ordering::Acquire);
         assert!(
