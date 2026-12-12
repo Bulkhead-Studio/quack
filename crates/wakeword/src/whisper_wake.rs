@@ -1629,6 +1629,7 @@ struct ProbeSlotState {
     active: WhisperPhraseProbe,
     pos_embs: Vec<Vec<f32>>,
     fp_embs: Vec<Vec<f32>>,
+    base_path: Option<PathBuf>,
     persist_path: Option<PathBuf>,
     last_max_neg_margin: Option<f32>,
     adapt_rev: u64,
@@ -1642,8 +1643,14 @@ struct PendingTrigger {
 
 struct SharedWhisperWakeState {
     slots: RwLock<Vec<ProbeSlotState>>,
+    // Strict lock ordering: `adapt_lock` -> `persist_lock` -> `slots`.
+    // `reload_slots_into_shared` runs on the wake thread and never acquires `adapt_lock`,
+    // only taking `persist_lock` around its brief commit so stale feedback workers cannot
+    // resurrect deleted or re-enrolled `.adapted.qwake` files.
     adapt_lock: Mutex<()>,
+    persist_lock: Mutex<()>,
     adapt_revision: AtomicU64,
+    reload_epoch: AtomicU64,
     neg_bank_path: Option<PathBuf>,
     in_flight: AtomicBool,
     generation: AtomicU64,
@@ -1660,7 +1667,9 @@ impl SharedWhisperWakeState {
         let shared = Self {
             slots: RwLock::new(loaded_slots),
             adapt_lock: Mutex::new(()),
+            persist_lock: Mutex::new(()),
             adapt_revision: AtomicU64::new(0),
+            reload_epoch: AtomicU64::new(0),
             neg_bank_path,
             in_flight: AtomicBool::new(false),
             generation: AtomicU64::new(1),
@@ -1881,13 +1890,27 @@ fn apply_feedback_to_shared(
         return None;
     }
     let _adapt_guard = shared.adapt_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let start_reload_epoch = shared.reload_epoch.load(Ordering::Acquire);
     let neg_bank = shared
         .neg_bank_path
         .as_deref()
         .and_then(|p| NegativeEmbeddingBank::load(p).ok());
+    if shared.reload_epoch.load(Ordering::Acquire) != start_reload_epoch {
+        return None;
+    }
 
     // Self-heal first if the slot somehow holds a recall-degraded probe before applying feedback.
-    {
+    let needs_self_heal = {
+        let guard = shared.slots.read().unwrap_or_else(|e| e.into_inner());
+        guard.iter().find(|s| s.base.id == phrase_id).is_some_and(|s| {
+            check_adapted_probe_recall_guard(&s.base, &s.active.weights, s.active.bias).is_err()
+        })
+    };
+    if needs_self_heal {
+        let _persist_guard = shared.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if shared.reload_epoch.load(Ordering::Acquire) != start_reload_epoch {
+            return None;
+        }
         let mut guard = shared.slots.write().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = guard.iter_mut().find(|s| s.base.id == phrase_id)
             && self_heal_slot_if_degraded(slot, neg_bank.as_ref())
@@ -1917,33 +1940,64 @@ fn apply_feedback_to_shared(
             }
             cand_fp.push(embedding);
         }
+        let had_persisted_file = slot.persist_path.as_ref().is_some_and(|p| p.exists());
         (
             slot.base.clone(),
             cand_pos,
             cand_fp,
+            slot.base_path.clone(),
             slot.persist_path.clone(),
+            had_persisted_file,
         )
     };
-    let (base, cand_pos, cand_fp, persist_path) = snapshot;
+    let (base, cand_pos, cand_fp, base_path, persist_path, had_persisted_file) = snapshot;
     match adapt_probe_online(&base, &cand_pos, &cand_fp, neg_bank.as_ref()) {
-        Ok((adapted, AdaptationOutcome::Updated { drift_l2, max_neg_score, threshold })) => {
+        Ok((mut adapted, AdaptationOutcome::Updated { drift_l2, max_neg_score, threshold })) => {
             let pos_len = cand_pos.len();
             let fp_len = cand_fp.len();
             let margin = max_neg_score.is_finite().then_some(threshold - max_neg_score);
-            if let Some(ref p) = persist_path {
-                let history = PersistedAdaptHistory {
-                    pos_embs: cand_pos.clone(),
-                    fp_embs: cand_fp.clone(),
-                    last_max_neg_margin: margin,
-                };
-                if save_adapted_probe_atomic(p, &adapted, &history).is_err() {
-                    log::warn!(
-                        "whisper_wake persist adapted probe failed for {} (io_error)",
-                        crate::redacted_wake_id(phrase_id)
-                    );
-                }
-            }
             {
+                let _persist_guard =
+                    shared.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if shared.reload_epoch.load(Ordering::Acquire) != start_reload_epoch {
+                    return None;
+                }
+                if let Some(ref bp) = base_path
+                    && !bp.exists()
+                {
+                    return None;
+                }
+                if had_persisted_file
+                    && persist_path.as_ref().is_some_and(|p| !p.exists())
+                {
+                    return None;
+                }
+                {
+                    let guard = shared.slots.read().unwrap_or_else(|e| e.into_inner());
+                    let Some(slot) = guard.iter().find(|s| {
+                        s.base.id == phrase_id
+                            && s.base.weights == base.weights
+                            && s.base.bias == base.bias
+                            && s.persist_path == persist_path
+                    }) else {
+                        return None;
+                    };
+                    adapted.phrase = slot.base.phrase.clone();
+                    adapted.language_hint = slot.base.language_hint.clone();
+                }
+                if let Some(ref p) = persist_path {
+                    let history = PersistedAdaptHistory {
+                        pos_embs: cand_pos.clone(),
+                        fp_embs: cand_fp.clone(),
+                        last_max_neg_margin: margin,
+                    };
+                    if save_adapted_probe_atomic(p, &adapted, &history).is_err() {
+                        log::warn!(
+                            "whisper_wake persist adapted probe failed for {} (io_error)",
+                            crate::redacted_wake_id(phrase_id)
+                        );
+                    }
+                }
                 let mut guard = shared.slots.write().unwrap_or_else(|e| e.into_inner());
                 if let Some(slot) = guard.iter_mut().find(|s| {
                     s.base.id == phrase_id
@@ -2045,6 +2099,7 @@ fn build_probe_slot_from_spec(
         active: loaded.probe,
         pos_embs: loaded.history.pos_embs,
         fp_embs: loaded.history.fp_embs,
+        base_path: Some(probe_path.clone()),
         persist_path,
         last_max_neg_margin: loaded.history.last_max_neg_margin,
         adapt_rev: 0,
@@ -2060,9 +2115,12 @@ fn reload_slots_into_shared(shared: &SharedWhisperWakeState, slots: &[WakeSlotSp
         };
         next.push(slot);
     }
+    let _persist_guard = shared.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut guard = shared.slots.write().unwrap_or_else(|e| e.into_inner());
-    // Preserve any feedback or self-heal updates published while reload was reading from disk,
-    // without blocking the real-time wake thread on `adapt_lock`.
+    shared.reload_epoch.fetch_add(1, Ordering::AcqRel);
+    // Preserve any feedback or self-heal updates published for unchanged slots while reload was
+    // reading from disk, and clean up any stale adapted file written concurrently for a slot that
+    // was just deleted or re-enrolled.
     if shared.adapt_revision.load(Ordering::Acquire) != start_rev {
         for slot in &mut next {
             if let Some(cur) = guard.iter().find(|cur| {
@@ -2080,6 +2138,19 @@ fn reload_slots_into_shared(shared: &SharedWhisperWakeState, slots: &[WakeSlotSp
                 slot.fp_embs = cur.fp_embs.clone();
                 slot.last_max_neg_margin = cur.last_max_neg_margin;
                 slot.adapt_rev = cur.adapt_rev;
+            }
+        }
+        for cur in guard.iter().filter(|c| c.adapt_rev > start_rev) {
+            if let Some(ref p) = cur.persist_path {
+                let preserved = next.iter().any(|s| {
+                    s.base.id == cur.base.id
+                        && s.base.weights == cur.base.weights
+                        && s.base.bias == cur.base.bias
+                        && s.persist_path.as_deref() == Some(p.as_path())
+                });
+                if !preserved {
+                    let _ = fs::remove_file(p);
+                }
             }
         }
     }
@@ -2149,6 +2220,7 @@ impl WhisperWakeGroup {
                 base: probe,
                 pos_embs: Vec::new(),
                 fp_embs: Vec::new(),
+                base_path: None,
                 persist_path: None,
                 last_max_neg_margin: None,
                 adapt_rev: 0,
@@ -3174,12 +3246,15 @@ mod tests {
                 base: base.clone(),
                 pos_embs: Vec::new(),
                 fp_embs: Vec::new(),
+                base_path: None,
                 persist_path: Some(persist_path.clone()),
                 last_max_neg_margin: None,
                 adapt_rev: 0,
             }]),
             adapt_lock: Mutex::new(()),
+            persist_lock: Mutex::new(()),
             adapt_revision: AtomicU64::new(0),
+            reload_epoch: AtomicU64::new(0),
             neg_bank_path: None,
             in_flight: AtomicBool::new(false),
             generation: AtomicU64::new(1),
@@ -3323,6 +3398,7 @@ mod tests {
             active: poisoned,
             pos_embs: vec![pos_emb.clone(), pos_emb.clone()],
             fp_embs: vec![real_wake.clone(), real_wake],
+            base_path: None,
             persist_path: Some(adapted_path.clone()),
             last_max_neg_margin: None,
             adapt_rev: 0,
@@ -3580,6 +3656,7 @@ mod tests {
                 base: base.clone(),
                 pos_embs: Vec::new(),
                 fp_embs: Vec::new(),
+                base_path: None,
                 persist_path: None,
                 last_max_neg_margin: None,
                 adapt_rev: 0,
@@ -3820,6 +3897,171 @@ mod tests {
         let (_, disk_history) = load_qwake_with_history(&persist_path).unwrap();
         assert_eq!(disk_history.last_max_neg_margin, None);
         assert_eq!(shared.adaptation_stats().adapt_max_neg_margin, None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_feedback_after_delete_or_reenroll_reload_never_resurrects_adapted_file() {
+        let dims = 64;
+        let norm = |mut v: Vec<f32>| -> Vec<f32> {
+            let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            for x in &mut v {
+                *x /= n + 1e-8;
+            }
+            v
+        };
+        let mut w_base = vec![0.0f32; dims];
+        w_base[0] = 2.0;
+        w_base[1] = 2.0;
+        let base_v1 = WhisperPhraseProbe {
+            id: "hey_quack".into(),
+            phrase: "Hey Quack".into(),
+            language_hint: Some("en".into()),
+            dims,
+            n_bins: 5,
+            win_mel_frames: 100,
+            threshold: 0.60,
+            media_delta: 0.10,
+            sens_delta: 0.25,
+            bias: -0.50,
+            weights: w_base.clone(),
+        };
+        let mut w_base_v2 = w_base;
+        w_base_v2[2] = 0.25;
+        let base_v2 = WhisperPhraseProbe {
+            weights: w_base_v2,
+            ..base_v1.clone()
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "quack-ww-stale-resurrect-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let base_path = dir.join("hey_quack.qwake");
+        let persist_path = dir.join("hey_quack.adapted.qwake");
+        let neg_fifo = dir.join("neg.fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&neg_fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(&base_path, base_v1.to_bytes().unwrap()).unwrap();
+
+        let spec = WakeSlotSpec {
+            meta: crate::engine::WakeModelMeta {
+                id: "hey_quack".into(),
+                phrase: "Hey Quack".into(),
+                engine: WakeEngineKind::WhisperWake,
+                path: base_path.clone(),
+                cluster_paths: vec![base_path.clone(), persist_path.clone()],
+                language_hint: Some("en".into()),
+                user_recorded: false,
+                voice_clusters: 0,
+                read_only: true,
+            },
+            detector_cfg: crate::DetectorConfig::default(),
+            sensitivity: WakeSensitivityLevel::Normal,
+        };
+        let make_pos = |extra_idx: usize, a: f32, b: f32, c: f32, d: f32| -> Vec<f32> {
+            let mut v = vec![0.0f32; dims];
+            v[0] = a;
+            v[1] = b;
+            v[2] = c;
+            v[extra_idx] = d;
+            norm(v)
+        };
+        let pos_0 = make_pos(4, 0.45, 0.35, 0.82, 0.0);
+        let pos_1 = make_pos(4, 0.48, 0.36, 0.78, 0.16);
+        let pos_2 = make_pos(5, 0.44, 0.38, 0.79, 0.17);
+        let pos_3 = make_pos(6, 0.46, 0.37, 0.78, 0.18);
+
+        // Seed 3 persisted positives first without the blocking FIFO.
+        let seed_shared = SharedWhisperWakeState::new(
+            vec![build_probe_slot_from_spec(&spec, false).unwrap()],
+            None,
+        );
+        for emb in [pos_0, pos_1, pos_2] {
+            assert!(matches!(
+                apply_feedback_to_shared(&seed_shared, "hey_quack", true, emb),
+                Some(AdaptationOutcome::Updated { .. })
+            ));
+        }
+        assert!(persist_path.exists());
+
+        // Case 1: In-flight feedback worker blocks on `neg_fifo` while user deletes the adapted
+        // file and hot-reloads the same base. Old worker must abort without resurrecting disk/mem.
+        let shared_reset = SharedWhisperWakeState::new(
+            vec![build_probe_slot_from_spec(&spec, false).unwrap()],
+            Some(neg_fifo.clone()),
+        );
+        assert_eq!(shared_reset.adaptation_stats().adapt_pos, 3);
+        let mut neg_v = vec![0.0f32; dims];
+        neg_v[8] = 1.0;
+        let bank_bytes = NegativeEmbeddingBank::from_embeddings(&[neg_v])
+            .unwrap()
+            .to_bytes();
+
+        std::thread::scope(|scope| {
+            let stale_worker = scope.spawn(|| {
+                apply_feedback_to_shared(&shared_reset, "hey_quack", true, pos_3.clone())
+            });
+            let mut writer = fs::File::create(&neg_fifo).unwrap();
+            fs::remove_file(&persist_path).unwrap();
+            assert!(reload_slots_into_shared(
+                &shared_reset,
+                std::slice::from_ref(&spec)
+            ));
+            assert_eq!(shared_reset.adaptation_stats().adapt_pos, 0);
+            std::io::Write::write_all(&mut writer, &bank_bytes).unwrap();
+            drop(writer);
+            assert!(
+                stale_worker.join().unwrap().is_none(),
+                "stale feedback worker must abort after reset reload"
+            );
+        });
+        assert!(
+            !persist_path.exists(),
+            "stale feedback worker must not resurrect deleted adapted file"
+        );
+        assert_eq!(shared_reset.adaptation_stats().adapt_pos, 0);
+
+        // Case 2: Re-enrollment replaces base_v1 with base_v2 and deletes adapted file while a
+        // stale worker for base_v1 is paused on `neg_fifo`. Must not write base_v1 adaptation.
+        let shared_reenroll = SharedWhisperWakeState::new(
+            vec![build_probe_slot_from_spec(&spec, false).unwrap()],
+            Some(neg_fifo.clone()),
+        );
+        std::thread::scope(|scope| {
+            let stale_worker = scope.spawn(|| {
+                apply_feedback_to_shared(&shared_reenroll, "hey_quack", true, pos_3.clone())
+            });
+            let mut writer = fs::File::create(&neg_fifo).unwrap();
+            fs::write(&base_path, base_v2.to_bytes().unwrap()).unwrap();
+            assert!(reload_slots_into_shared(
+                &shared_reenroll,
+                std::slice::from_ref(&spec)
+            ));
+            std::io::Write::write_all(&mut writer, &bank_bytes).unwrap();
+            drop(writer);
+            assert!(
+                stale_worker.join().unwrap().is_none(),
+                "stale feedback worker must abort after re-enrollment reload"
+            );
+        });
+        assert!(
+            !persist_path.exists(),
+            "stale feedback worker must not write base_v1 adaptation onto base_v2 persist_path"
+        );
+        assert_eq!(
+            shared_reenroll.slots.read().unwrap()[0].base.weights,
+            base_v2.weights
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

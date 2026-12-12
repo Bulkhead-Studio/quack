@@ -7048,13 +7048,27 @@ fn redact_voice_error_for_log(msg: &str) -> String {
                 let next_trim = next
                     .trim_matches(|c: char| !c.is_ascii_alphanumeric())
                     .to_ascii_lowercase();
-                if matches!(next, ":" | "=") || matches!(next_trim.as_str(), "token" | "key") {
+                if (!next.is_empty() && next.chars().all(|c| matches!(c, ':' | '=')))
+                    || matches!(next_trim.as_str(), "token" | "key")
+                {
                     words.next();
                 } else {
                     break;
                 }
             }
-            words.next();
+            if let Some(cred) = words.next() {
+                // Consume the remainder of a quoted multi-word short bearer value
+                // (e.g. `Bearer "short secret"`).
+                if let Some(open_q) = cred.chars().next().filter(|c| matches!(c, '"' | '\''))
+                    && (cred.len() == 1 || !cred.ends_with(open_q))
+                {
+                    for part in words.by_ref() {
+                        if part.ends_with(open_q) {
+                            break;
+                        }
+                    }
+                }
+            }
             safe.push("[REDACTED]");
         } else if word.contains("AIza") || lower.contains("?key=") || lower.contains("&key=") {
             safe.push("[REDACTED]");
@@ -8154,10 +8168,20 @@ mod capture_tests {
         for (raw, secret) in [
             ("HTTP 401 invalid bearer token: MySecret99", "MySecret99"),
             ("Authorization: Bearer token: MySecret99", "MySecret99"),
+            ("HTTP 401 Authorization: Bearer token= MySecret99", "MySecret99"),
+            ("HTTP 401 Authorization: Bearer= MySecret99", "MySecret99"),
+            ("HTTP 401 Bearer: token= MySecret99", "MySecret99"),
+            ("HTTP 401 Authorization:Bearer token= MySecret99", "MySecret99"),
+            ("HTTP 401 Bearer =token= MySecret99", "MySecret99"),
+            ("HTTP 401 Bearer := MySecret99", "MySecret99"),
+            ("HTTP 401 Authorization == MySecret99", "MySecret99"),
+            ("HTTP 401 x-goog-api-key := MySecret99", "MySecret99"),
+            (r#"HTTP 401 {"error":"invalid","x-goog-api-key":"MySecret99"}"#, "MySecret99"),
             ("Bearer = MySecret99", "MySecret99"),
             ("Bearer : MySecret99", "MySecret99"),
             ("HTTP 401 \"Bearer\" short", "short"),
             ("HTTP 401 \"Bearer short\"", "short"),
+            ("HTTP 401 Bearer \"short secret\"", "secret"),
         ] {
             let redacted = redact_voice_error_for_log(raw);
             assert!(
@@ -8165,6 +8189,10 @@ mod capture_tests {
                 "leaked secret `{secret}` in `{redacted}` (raw=`{raw}`)"
             );
         }
+        assert!(
+            redact_voice_error_for_log("HTTP 401 invalid bearer token: MySecret99 (status 401)")
+                .contains("(status 401)")
+        );
         assert_eq!(
             redact_voice_error_for_log("internal error"),
             "internal error"

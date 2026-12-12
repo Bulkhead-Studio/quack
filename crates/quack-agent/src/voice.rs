@@ -1207,12 +1207,12 @@ pub fn is_billing_or_quota_error(msg: &str) -> bool {
         let preceded_by_http_or_status = matches!(prev1, Some("http" | "status"))
             || matches!(
                 (prev2, prev1),
-                (Some("http"), Some("error" | "status" | "code" | "2"))
+                (Some("http"), Some("error" | "status" | "code" | "2" | "3"))
                     | (Some("status"), Some("code"))
             )
             || matches!(
                 (prev3, prev2, prev1),
-                (Some("http"), Some("1"), Some("0" | "1"))
+                (Some("http"), Some("1" | "2"), Some("0" | "1"))
             );
         let followed_by_reason = matches!(
             (tok, next1),

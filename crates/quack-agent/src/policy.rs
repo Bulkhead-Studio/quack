@@ -1033,10 +1033,23 @@ fn token_has_private_or_secret_marker(raw_tok: &str) -> bool {
             .split_once('=')
             .or_else(|| path_tok.split_once(':'))
             .is_some_and(|(_, rhs)| is_fs_path_fragment(rhs));
-    let is_kv_label = trimmed
-        .split_once('=')
-        .or_else(|| trimmed.split_once(':'))
-        .is_some_and(|(lhs, rhs)| !rhs.is_empty() && label_has_secret_word(lhs));
+    let has_secret_kv_pair = |seg: &str| -> bool {
+        let clean_seg = seg.trim_matches(|c: char| {
+            !c.is_alphanumeric() && !matches!(c, '@' | ':' | '/' | '.' | '=' | '_' | '-')
+        });
+        clean_seg
+            .split_once('=')
+            .or_else(|| clean_seg.split_once(':'))
+            .is_some_and(|(lhs, rhs)| {
+                let lhs_clean = trim_outer_wrappers_and_sentence_punct(lhs).trim_end_matches('=');
+                let rhs_clean = trim_outer_wrappers_and_sentence_punct(rhs).trim_end_matches('=');
+                !rhs_clean.is_empty() && label_has_secret_word(lhs_clean)
+            })
+    };
+    let is_kv_label = has_secret_kv_pair(trimmed)
+        || raw_tok
+            .split(|c: char| matches!(c, ',' | ';' | '&' | '{' | '}' | '[' | ']'))
+            .any(has_secret_kv_pair);
     let is_secret_kv = is_kv_label
         || [
             "token=",
@@ -1168,8 +1181,8 @@ fn token_introduces_secret_value(raw_tok: &str) -> bool {
     // Handle attached header + auth scheme tokens like `Authorization:Bearer` or `Auth:Basic`
     // where the secret credential follows in the next whitespace token.
     if let Some((lhs, rhs)) = low.split_once(':').or_else(|| low.split_once('=')) {
-        let lhs_clean = trim_outer_wrappers_and_sentence_punct(lhs);
-        let rhs_clean = trim_outer_wrappers_and_sentence_punct(rhs);
+        let lhs_clean = trim_outer_wrappers_and_sentence_punct(lhs).trim_end_matches('=');
+        let rhs_clean = trim_outer_wrappers_and_sentence_punct(rhs).trim_end_matches('=');
         if label_has_secret_word(lhs_clean)
             && matches!(rhs_clean, "bearer" | "basic" | "digest" | "token" | "key")
         {
@@ -1180,13 +1193,11 @@ fn token_introduces_secret_value(raw_tok: &str) -> bool {
 }
 
 fn is_auth_scheme_or_sep(raw_tok: &str) -> bool {
-    let stripped = trim_outer_wrappers_and_sentence_punct(raw_tok);
-    if matches!(stripped, ":" | "=" | "") {
-        let raw_clean = trim_outer_quotes_and_brackets(raw_tok);
-        if matches!(raw_clean, ":" | "=") {
-            return true;
-        }
+    let raw_clean = trim_outer_quotes_and_brackets(raw_tok);
+    if !raw_clean.is_empty() && raw_clean.chars().all(|c| matches!(c, ':' | '=')) {
+        return true;
     }
+    let stripped = trim_outer_wrappers_and_sentence_punct(raw_tok).trim_end_matches('=');
     matches!(
         stripped.to_ascii_lowercase().as_str(),
         "bearer" | "basic" | "digest" | "token" | "key"
@@ -1295,13 +1306,13 @@ fn scrub_private_tokens_depth(cleaned: &str, depth: usize) -> String {
             .is_some_and(|n| (n.starts_with(':') || n.starts_with('=')) && n.len() > 1)
             && label_has_secret_word(&trimmed_low);
         if spaced_attached_sep {
-            // e.g. `password =qa-canary` drops both tokens; `Authorization :Basic qa-cred`
-            // recognizes the attached auth scheme and also drops the following credential.
+            // e.g. `password =qa-canary` drops both tokens; `Authorization :Basic qa-cred`,
+            // `Bearer := qa-cred`, and `Bearer =token= qa-cred` also drop the following credential.
             let attached_rhs = next_sep_tok
                 .unwrap_or("")
                 .trim_start_matches([':', '=']);
             i += 2;
-            if is_auth_scheme_or_sep(attached_rhs) {
+            if attached_rhs.is_empty() || is_auth_scheme_or_sep(attached_rhs) {
                 while i < words.len() && is_auth_scheme_or_sep(words[i]) {
                     i += 1;
                 }
@@ -1313,6 +1324,10 @@ fn scrub_private_tokens_depth(cleaned: &str, depth: usize) -> String {
         }
         if trimmed_low == "bearer" && next_sep_tok.is_some_and(looks_like_bearer_token) {
             i += 2;
+            continue;
+        }
+        if trimmed_low == "bearer" && next_sep_tok.is_some_and(token_introduces_secret_value) {
+            i += 1;
             continue;
         }
         if token_introduces_secret_value(tok) || spaced_exact_sep {
@@ -1390,7 +1405,7 @@ fn scrub_private_tokens_whitespace_only(cleaned: &str) -> String {
                 .unwrap_or("")
                 .trim_start_matches([':', '=']);
             i += 2;
-            if is_auth_scheme_or_sep(attached_rhs) {
+            if attached_rhs.is_empty() || is_auth_scheme_or_sep(attached_rhs) {
                 while i < words.len() && is_auth_scheme_or_sep(words[i]) {
                     i += 1;
                 }
@@ -1402,6 +1417,10 @@ fn scrub_private_tokens_whitespace_only(cleaned: &str) -> String {
         }
         if trimmed_low == "bearer" && next_sep_tok.is_some_and(looks_like_bearer_token) {
             i += 2;
+            continue;
+        }
+        if trimmed_low == "bearer" && next_sep_tok.is_some_and(token_introduces_secret_value) {
+            i += 1;
             continue;
         }
         if token_introduces_secret_value(tok) || spaced_exact_sep {
