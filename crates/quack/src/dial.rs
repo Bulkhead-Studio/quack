@@ -29,7 +29,7 @@ const SSDP_BURST_OFFSETS: [Duration; 3] = [
     Duration::from_secs(2),
     Duration::from_secs(5),
 ];
-const DIAL_LOG_MIN_INTERVAL: Duration = Duration::from_secs(15);
+const DIAL_LOG_MIN_INTERVAL: Duration = Duration::from_secs(300);
 const MAX_HEADER: usize = 8192;
 const MAX_BODY: usize = 4096;
 const MAX_CONNECTIONS: usize = 16;

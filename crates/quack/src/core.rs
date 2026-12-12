@@ -1384,8 +1384,8 @@ pub struct Core {
     last_wake_mode: Option<&'static str>,
     /// Last time a periodic zero-PII `wake_rollup` telemetry snapshot was persisted.
     last_wake_rollup_at: Option<Instant>,
-    /// Cumulative wake evaluations observed at `last_wake_rollup_at` (for `evals_per_min` delta).
-    last_wake_rollup_evals: u64,
+    /// Last wake telemetry snapshot observed at `last_wake_rollup_at` (for per-interval deltas).
+    last_wake_rollup_snap: crate::wake_thread::WakeTelemetrySnapshot,
     /// Last capture ERLE publication sequence forwarded to the active voice turn handle.
     last_forwarded_aec_erle_seq: u64,
     /// Single-owner duplex turn & media state machine (replaces split follow-up / mic / sound flags).
@@ -1670,7 +1670,7 @@ impl Core {
             last_wake_detection: None,
             last_wake_mode: None,
             last_wake_rollup_at: None,
-            last_wake_rollup_evals: 0,
+            last_wake_rollup_snap: crate::wake_thread::WakeTelemetrySnapshot::default(),
             last_forwarded_aec_erle_seq: 0,
             duplex: DuplexTurnController::default(),
             vad: audio::NeuralVad::new(audio::VadConfig::for_speaking_barge_in()),
@@ -4826,22 +4826,19 @@ impl Core {
         match self.last_wake_rollup_at {
             None => {
                 self.last_wake_rollup_at = Some(now);
-                self.last_wake_rollup_evals =
-                    crate::wake_thread::wake_telemetry_snapshot().evals_total;
+                self.last_wake_rollup_snap = crate::wake_thread::wake_telemetry_snapshot();
             }
             Some(prev) if now.saturating_duration_since(prev) >= WAKE_ROLLUP_INTERVAL => {
-                let elapsed_mins = now.saturating_duration_since(prev).as_secs_f32() / 60.0;
+                let elapsed_secs = now.saturating_duration_since(prev).as_secs_f32();
                 let snap = crate::wake_thread::wake_telemetry_snapshot();
-                let delta_evals = snap.evals_total.saturating_sub(self.last_wake_rollup_evals);
+                let interval = snap.interval_since(&self.last_wake_rollup_snap, elapsed_secs);
                 self.last_wake_rollup_at = Some(now);
-                self.last_wake_rollup_evals = snap.evals_total;
-                let evals_per_min =
-                    (elapsed_mins > 0.0).then_some(delta_evals as f32 / elapsed_mins);
+                self.last_wake_rollup_snap = snap;
                 let mut ev = quack_agent::trace::WakeTelemetryEvent::new("wake_rollup");
                 ev.wake_engine = Some("whisper_wake".to_string());
-                ev.evals_per_min = evals_per_min;
-                ev.eval_duty_pct = Some(snap.eval_duty_pct);
-                ev.eval_total_cpu_pct = Some(snap.eval_total_cpu_pct);
+                ev.evals_per_min = interval.evals_per_min;
+                ev.eval_duty_pct = Some(interval.eval_duty_pct);
+                ev.eval_total_cpu_pct = Some(interval.eval_total_cpu_pct);
                 ev.adapt_pos = Some(snap.adapt_pos);
                 ev.adapt_fp = Some(snap.adapt_fp);
                 ev.adapt_max_neg_margin = snap.adapt_max_neg_margin;
@@ -4849,17 +4846,17 @@ impl Core {
                 log::info!(
                     target: "quack::wake",
                     event = "wake_rollup",
-                    evals_delta = delta_evals,
-                    evals_per_min = evals_per_min.unwrap_or(0.0) as f64,
-                    eval_duty_pct = snap.eval_duty_pct as f64,
-                    eval_total_cpu_pct = snap.eval_total_cpu_pct as f64,
+                    evals_delta = interval.evals_delta,
+                    evals_per_min = interval.evals_per_min.unwrap_or(0.0) as f64,
+                    eval_duty_pct = interval.eval_duty_pct as f64,
+                    eval_total_cpu_pct = interval.eval_total_cpu_pct as f64,
                     adapt_pos = snap.adapt_pos as u64,
                     adapt_fp = snap.adapt_fp as u64;
                     "wake rollup: evals={} ({:.1}/min) eval_duty_pct={:.2} eval_total_cpu_pct={:.2} adapt_pos={} adapt_fp={}",
-                    delta_evals,
-                    evals_per_min.unwrap_or(0.0),
-                    snap.eval_duty_pct,
-                    snap.eval_total_cpu_pct,
+                    interval.evals_delta,
+                    interval.evals_per_min.unwrap_or(0.0),
+                    interval.eval_duty_pct,
+                    interval.eval_total_cpu_pct,
                     snap.adapt_pos,
                     snap.adapt_fp
                 );
