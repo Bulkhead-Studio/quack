@@ -76,6 +76,66 @@ pub enum BargeInSource {
     StopPhrase,
 }
 
+/// Zero-PII post-AEC local barge-in VAD window summary recorded while `Speaking`/`Thinking`
+/// render audio is active, enabling diagnosis of suppressed or delayed interruptions without
+/// storing audio or transcript content.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct BargeInVadTelemetry {
+    #[serde(default)]
+    pub armed_ms: u32,
+    #[serde(default)]
+    pub grace_blocked_ms: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_rms_dbfs: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_threshold_dbfs: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_threshold_dbfs: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_prob: Option<f32>,
+    #[serde(default)]
+    pub max_streak_ms: u32,
+    #[serde(default)]
+    pub triggered: bool,
+}
+
+impl BargeInVadTelemetry {
+    /// Records one capture frame blocked by the `Speaking`/`Thinking` barge-in onset grace window.
+    pub fn record_grace_blocked(&mut self, frame_ms: u32) {
+        self.grace_blocked_ms = self.grace_blocked_ms.saturating_add(frame_ms);
+    }
+
+    /// Records one armed post-AEC local barge-in VAD frame.
+    pub fn record_armed_frame(
+        &mut self,
+        frame_ms: u32,
+        peak_rms_dbfs: Option<f32>,
+        threshold_dbfs: Option<f32>,
+        peak_prob: f32,
+        streak_ms: u32,
+        triggered: bool,
+    ) {
+        self.armed_ms = self.armed_ms.saturating_add(frame_ms);
+        if let Some(rms) = peak_rms_dbfs.filter(|v| v.is_finite()) {
+            self.peak_rms_dbfs = Some(self.peak_rms_dbfs.map_or(rms, |cur| cur.max(rms)));
+        }
+        if let Some(thr) = threshold_dbfs.filter(|v| v.is_finite()) {
+            self.min_threshold_dbfs = Some(self.min_threshold_dbfs.map_or(thr, |cur| cur.min(thr)));
+            self.max_threshold_dbfs = Some(self.max_threshold_dbfs.map_or(thr, |cur| cur.max(thr)));
+        }
+        if peak_prob.is_finite() {
+            self.peak_prob = Some(self.peak_prob.map_or(peak_prob, |cur| cur.max(peak_prob)));
+        }
+        self.max_streak_ms = self.max_streak_ms.max(streak_ms);
+        self.triggered |= triggered;
+    }
+
+    /// True if at least one grace-blocked or armed barge-in frame was observed during the turn.
+    pub fn has_window_activity(&self) -> bool {
+        self.armed_ms > 0 || self.grace_blocked_ms > 0
+    }
+}
+
 /// Zero-PII post-wake outcome feedback shared across turn traces and wake telemetry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -247,6 +307,8 @@ pub struct TurnTrace {
     #[serde(default)]
     pub local_barge_in_retracted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub barge_in_vad: Option<BargeInVadTelemetry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aec_erle_db: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mic_snr_db: Option<f32>,
@@ -411,6 +473,7 @@ impl ActiveTurnTimer {
                 wedged_resume_triggered: false,
                 barge_in_source: BargeInSource::None,
                 local_barge_in_retracted: false,
+                barge_in_vad: None,
                 aec_erle_db: None,
                 mic_snr_db: None,
                 input_tokens: None,
@@ -1859,5 +1922,52 @@ mod tests {
         wake_val.as_object_mut().unwrap().remove("eval_total_cpu_pct");
         let legacy_wake: WakeTelemetryEvent = serde_json::from_value(wake_val).unwrap();
         assert_eq!(legacy_wake.eval_total_cpu_pct, None);
+    }
+
+    #[test]
+    fn barge_in_vad_telemetry_omits_when_none_and_roundtrips_with_legacy_jsonl() {
+        // 1. Quiet/non-playback turn omits `barge_in_vad` completely (0 extra bytes).
+        let quiet = ActiveTurnTimer::start(41, 1).finish("ok");
+        assert!(quiet.barge_in_vad.is_none());
+        let quiet_json = serde_json::to_value(&quiet).unwrap();
+        assert!(
+            quiet_json.get("barge_in_vad").is_none(),
+            "barge_in_vad must be omitted from JSON when None"
+        );
+
+        // 2. Legacy JSONL line lacking `barge_in_vad` deserializes cleanly to None.
+        let dir = tempdir().unwrap();
+        let path = dir.path().join(VOICE_TRACES_FILE);
+        std::fs::write(&path, format!("{}\n", serde_json::to_string(&quiet_json).unwrap()))
+            .unwrap();
+        let loaded = TraceStore::load_jsonl(&path, 8).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].barge_in_vad, None);
+
+        // 3. Populated BargeInVadTelemetry accumulates finite values, ignores NaN/Inf,
+        //    and round-trips losslessly through JSONL.
+        let mut vad = BargeInVadTelemetry::default();
+        assert!(!vad.has_window_activity());
+        vad.record_grace_blocked(20);
+        vad.record_grace_blocked(20);
+        vad.record_armed_frame(20, Some(-31.5), Some(-30.0), 0.72, 0, false);
+        vad.record_armed_frame(20, Some(f32::NAN), Some(f32::INFINITY), f32::NAN, 0, false);
+        vad.record_armed_frame(20, Some(-22.0), Some(-26.0), 0.94, 240, true);
+        assert!(vad.has_window_activity());
+        assert_eq!(vad.grace_blocked_ms, 40);
+        assert_eq!(vad.armed_ms, 60);
+        assert!((vad.peak_rms_dbfs.unwrap() - (-22.0)).abs() < 1e-5);
+        assert!((vad.min_threshold_dbfs.unwrap() - (-30.0)).abs() < 1e-5);
+        assert!((vad.max_threshold_dbfs.unwrap() - (-26.0)).abs() < 1e-5);
+        assert!((vad.peak_prob.unwrap() - 0.94).abs() < 1e-5);
+        assert_eq!(vad.max_streak_ms, 240);
+        assert!(vad.triggered);
+
+        let mut timer = ActiveTurnTimer::start(42, 2);
+        timer.trace.barge_in_vad = Some(vad.clone());
+        let finished = timer.finish("interrupted");
+        let serialized = serde_json::to_string(&finished).unwrap();
+        let roundtripped: TurnTrace = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(roundtripped.barge_in_vad, Some(vad));
     }
 }

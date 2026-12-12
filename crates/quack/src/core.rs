@@ -3419,6 +3419,10 @@ impl Core {
             let mut vad_update = None;
             if barge_in_armed {
                 vad_update = Some(self.vad.feed_during_playback(&f.samples));
+            } else if !wake_preroll
+                && let Some(handle) = self.quack_voice.as_ref()
+            {
+                handle.record_barge_in_vad_grace_blocked(20);
             }
             if !wake_preroll {
                 let speech_candidate = vad_update.is_some() && self.vad.last_chunk_voiced();
@@ -3436,6 +3440,9 @@ impl Core {
                     matches!(self.duplex.on_vad_frame(now, update, self.cfg.aec_enabled),
                         DuplexVadAction::LocalBargeInSpeaking { .. })
                 };
+                if let Some(handle) = self.quack_voice.as_ref() {
+                    handle.record_barge_in_vad_frame(20, update, interrupted);
+                }
                 if interrupted {
                     let start_idx = barge_in_preroll_start_index(&self.speaking_barge_in_preroll);
                     let replay_count = self.speaking_barge_in_preroll.len().saturating_sub(start_idx);
@@ -7564,6 +7571,7 @@ mod tests {
             sustained_speech_ms: sustained_ms,
             barge_in_triggered: false,
             followup_speech_triggered: false,
+            ..Default::default()
         };
         let floored_noise_update = audio::VadFrameUpdate {
             peak_prob: 0.65,
@@ -7571,6 +7579,7 @@ mod tests {
             sustained_speech_ms: 0,
             barge_in_triggered: false,
             followup_speech_triggered: false,
+            ..Default::default()
         };
         let nonspeech_update = audio::VadFrameUpdate {
             peak_prob: 0.08,
@@ -7578,6 +7587,7 @@ mod tests {
             sustained_speech_ms: 0,
             barge_in_triggered: false,
             followup_speech_triggered: false,
+            ..Default::default()
         };
 
         // 0. Warmup frames (first 3 frames = 60 ms) never unlock pre-speech even on cold-start
@@ -8345,6 +8355,7 @@ mod tests {
             sustained_speech_ms,
             barge_in_triggered: false,
             followup_speech_triggered: false,
+            ..Default::default()
         };
 
         // 1. PreSpeechBuffering warmup (3 frames) zeros output even if voice_active is true,
@@ -10971,5 +10982,248 @@ mod tests {
             }
         }
         assert_eq!(commit_at, vec![50]);
+    }
+
+    #[test]
+    fn speaking_barge_in_vad_telemetry_tracks_grace_subthreshold_trigger_and_never_leaks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.paths.state_dir = dir.path().display().to_string();
+        let runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
+            &config,
+            Some(runtime),
+        )
+        .unwrap();
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui, _commands) = std::sync::mpsc::channel();
+        let mic = Arc::new(MicControl::default());
+
+        let mut core = Core::new(
+            CoreConfig {
+                aec_enabled: true,
+                ..Default::default()
+            },
+            Deps {
+                player: audio::Player::headless(48_000),
+                ui,
+                mic: Arc::clone(&mic),
+                audio: None,
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: None,
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            Arc::clone(&quack),
+            core_tx,
+        );
+
+        let voice = Arc::new(crate::quack_qa::ScriptedVoice::default());
+        voice.push(quack_agent::voice::VoiceEvent::SessionReady);
+        quack.inject_qa_voice(voice.clone());
+        core.handle(CoreEvent::Ui(UiEvent::Talk));
+
+        let wav_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/e2e-okay-alfred-what-time.wav");
+        let speech_samples: Vec<i16> = hound::WavReader::open(&wav_path)
+            .unwrap()
+            .samples::<i16>()
+            .map(Result::unwrap)
+            .collect();
+        let scale_chunk_dbfs = |chunk: &[i16], target_dbfs: f32| -> Vec<i16> {
+            let rms = (chunk.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>()
+                / chunk.len().max(1) as f64)
+                .sqrt() as f32;
+            if rms < 1.0 {
+                return vec![0i16; chunk.len()];
+            }
+            let gain = (10.0f32.powf(target_dbfs / 20.0) * 32768.0) / rms;
+            chunk
+                .iter()
+                .map(|&s| ((s as f32) * gain).round().clamp(-32768.0, 32767.0) as i16)
+                .collect()
+        };
+
+        // (a) During Speaking onset grace window: grace_blocked_ms accumulates, armed_ms == 0,
+        //     and wake_preroll frames are excluded.
+        assert!(core.duplex.on_speaking(Instant::now(), true));
+        core.set_phase(Phase::Speaking);
+        for i in 0..5u64 {
+            let chunk = &speech_samples[i as usize * 320..(i as usize + 1) * 320];
+            core.handle(CoreEvent::MicFrame {
+                frame: CaptureFrame {
+                    level: audio::Level::of(chunk),
+                    samples: chunk.to_vec().into(),
+                    index: i,
+                },
+                wake_preroll: false,
+            });
+        }
+        core.handle(CoreEvent::MicFrame {
+            frame: CaptureFrame {
+                level: audio::Level::of(&[0i16; 320]),
+                samples: vec![0i16; 320].into(),
+                index: 99,
+            },
+            wake_preroll: true,
+        });
+        assert_eq!(core.phase, Phase::Speaking);
+        let grace_snap = core
+            .quack_voice
+            .as_ref()
+            .unwrap()
+            .take_barge_in_vad_telemetry()
+            .expect("grace-blocked frames must populate barge_in_vad");
+        assert_eq!(grace_snap.grace_blocked_ms, 100);
+        assert_eq!(grace_snap.armed_ms, 0);
+        assert_eq!(grace_snap.peak_rms_dbfs, None);
+        assert_eq!(grace_snap.max_streak_ms, 0);
+        assert!(!grace_snap.triggered);
+
+        // (b) Once armed: sub-threshold speech (-33 dBFS per frame < -30 dBFS floor) records
+        //     armed_ms > 0, peak_rms_dbfs, min/max_threshold_dbfs, peak_prob, max_streak_ms == 0,
+        //     and triggered == false.
+        core.vad.reset();
+        assert!(
+            core.duplex
+                .on_speaking(Instant::now() - Duration::from_millis(1_000), true)
+        );
+        core.set_phase(Phase::Speaking);
+        for (i, chunk) in speech_samples.chunks_exact(320).take(25).enumerate() {
+            let quiet = scale_chunk_dbfs(chunk, -33.0);
+            core.handle(CoreEvent::MicFrame {
+                frame: CaptureFrame {
+                    level: audio::Level::of(&quiet),
+                    samples: quiet.into(),
+                    index: 200 + i as u64,
+                },
+                wake_preroll: false,
+            });
+        }
+        assert_eq!(core.phase, Phase::Speaking);
+        let sub_snap = core
+            .quack_voice
+            .as_ref()
+            .unwrap()
+            .take_barge_in_vad_telemetry()
+            .expect("armed sub-threshold frames must populate barge_in_vad");
+        assert_eq!(sub_snap.grace_blocked_ms, 0);
+        assert_eq!(sub_snap.armed_ms, 500);
+        assert!(
+            sub_snap.peak_rms_dbfs.is_some_and(|v| v < -30.0),
+            "expected sub-threshold peak_rms_dbfs < -30 dBFS, got {:?}",
+            sub_snap.peak_rms_dbfs
+        );
+        assert!(
+            sub_snap
+                .min_threshold_dbfs
+                .is_some_and(|v| (v - (-30.0)).abs() < 0.1),
+            "expected min_threshold_dbfs near -30 dBFS, got {:?}",
+            sub_snap.min_threshold_dbfs
+        );
+        assert!(
+            sub_snap
+                .max_threshold_dbfs
+                .is_some_and(|v| (v - (-30.0)).abs() < 0.1),
+            "expected max_threshold_dbfs near -30 dBFS, got {:?}",
+            sub_snap.max_threshold_dbfs
+        );
+        assert!(sub_snap.peak_prob.is_some(), "expected peak_prob populated");
+        assert_eq!(sub_snap.max_streak_ms, 0);
+        assert!(!sub_snap.triggered);
+
+        // (c) Grace-blocked frames followed by armed sustained loud speech trigger local barge-in
+        //     and attach `barge_in_vad` with `triggered == true` and `max_streak_ms >= 240` to the
+        //     interrupted TurnTrace.
+        core.vad.reset();
+        assert!(core.duplex.on_speaking(Instant::now(), true));
+        core.set_phase(Phase::Speaking);
+        for i in 0..3u64 {
+            core.handle(CoreEvent::MicFrame {
+                frame: CaptureFrame {
+                    level: audio::Level::of(&[0i16; 320]),
+                    samples: vec![0i16; 320].into(),
+                    index: 300 + i,
+                },
+                wake_preroll: false,
+            });
+        }
+        assert!(
+            core.duplex
+                .on_speaking(Instant::now() - Duration::from_millis(1_000), true)
+        );
+        core.set_phase(Phase::Speaking);
+        for (i, chunk) in speech_samples.chunks_exact(320).enumerate() {
+            core.handle(CoreEvent::MicFrame {
+                frame: CaptureFrame {
+                    level: audio::Level::of(chunk),
+                    samples: chunk.to_vec().into(),
+                    index: 400 + i as u64,
+                },
+                wake_preroll: false,
+            });
+            if core.phase == Phase::Listening {
+                break;
+            }
+        }
+        assert_eq!(
+            core.phase,
+            Phase::Listening,
+            "sustained loud speech must trigger local barge-in"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && quack.runtime().ctx.traces.recent(5).is_empty() {
+            while let Ok(ev) = core_rx.try_recv() {
+                core.handle(ev);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // (d) Quiet follow-up turn on the same session must NOT inherit stale barge_in_vad.
+        voice.push(quack_agent::voice::VoiceEvent::InputTranscriptComplete(Some(
+            "what is two plus two".into(),
+        )));
+        voice.push(quack_agent::voice::VoiceEvent::OutputTranscript("Four.".into()));
+        voice.push(quack_agent::voice::VoiceEvent::TurnComplete);
+        let deadline2 = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline2 && quack.runtime().ctx.traces.recent(5).len() < 2 {
+            while let Ok(ev) = core_rx.try_recv() {
+                core.handle(ev);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let traces = quack.runtime().ctx.traces.recent(5);
+        assert!(traces.len() >= 2, "expected interrupted + follow-up TurnTraces, got {}", traces.len());
+        let interrupted = traces
+            .iter()
+            .find(|t| t.status == "interrupted")
+            .expect("expected interrupted TurnTrace");
+        let followup = &traces[0];
+        assert_eq!(followup.status, "ok");
+
+        let vad = interrupted
+            .barge_in_vad
+            .as_ref()
+            .expect("interrupted TurnTrace must carry barge_in_vad telemetry");
+        assert_eq!(vad.grace_blocked_ms, 60);
+        assert!(vad.armed_ms >= 240, "expected armed_ms >= 240, got {}", vad.armed_ms);
+        assert!(vad.peak_rms_dbfs.is_some());
+        assert!(vad.min_threshold_dbfs.is_some());
+        assert!(vad.max_threshold_dbfs.is_some());
+        assert!(vad.peak_prob.is_some_and(|p| p >= 0.62));
+        assert!(
+            vad.max_streak_ms >= 240,
+            "expected triggered barge-in max_streak_ms >= 240, got {}",
+            vad.max_streak_ms
+        );
+        assert!(vad.triggered);
+        assert_eq!(
+            followup.barge_in_vad, None,
+            "quiet follow-up turn must NOT inherit stale barge_in_vad from interrupted turn"
+        );
     }
 }

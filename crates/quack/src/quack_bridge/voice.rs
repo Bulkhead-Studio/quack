@@ -9,7 +9,9 @@ use quack_agent::health::{
     launch_tool_family,
 };
 use quack_agent::jobs::JobEvent;
-use quack_agent::trace::{BargeInSource, TranscriptClass, TurnTrace, WakeFeedbackKind};
+use quack_agent::trace::{
+    BargeInSource, BargeInVadTelemetry, TranscriptClass, TurnTrace, WakeFeedbackKind,
+};
 use quack_agent::voice::VoiceToolCallIds;
 use quack_agent::voice_memory::VoiceMemoryRequest;
 
@@ -1308,6 +1310,9 @@ pub struct LiveVoiceTurnHandle {
     pub(super) mic_snr_db_bits: Arc<std::sync::atomic::AtomicU32>,
     /// Latest observed AEC ERLE in dB (`f32::NAN.to_bits()` when unset).
     pub(super) aec_erle_db_bits: Arc<std::sync::atomic::AtomicU32>,
+    /// Zero-PII post-AEC local barge-in VAD telemetry accumulated during `Speaking`/`Thinking`
+    /// render playback for the active turn, atomically consumed on turn finalization.
+    pub(super) barge_in_vad: Arc<Mutex<Option<BargeInVadTelemetry>>>,
     /// Monotonic session start used to align lock-free `local_vad_eos_ms` timestamps with the
     /// active turn timer (`0` = unset, `ms + 1` = ms elapsed since `session_origin`).
     session_origin: Instant,
@@ -1400,6 +1405,38 @@ impl LiveVoiceTurnHandle {
             self.aec_erle_db_bits
                 .store(erle_db.to_bits(), Ordering::Release);
         }
+    }
+
+    /// Records one capture frame blocked by the `Speaking`/`Thinking` barge-in onset grace window
+    /// for zero-PII `TurnTrace` diagnostics.
+    pub fn record_barge_in_vad_grace_blocked(&self, frame_ms: u32) {
+        let mut slot = self.barge_in_vad.lock().unwrap();
+        slot.get_or_insert_with(BargeInVadTelemetry::default)
+            .record_grace_blocked(frame_ms);
+    }
+
+    /// Records one armed post-AEC local barge-in VAD frame for zero-PII `TurnTrace` diagnostics.
+    pub fn record_barge_in_vad_frame(
+        &self,
+        frame_ms: u32,
+        update: audio::VadFrameUpdate,
+        triggered: bool,
+    ) {
+        let mut slot = self.barge_in_vad.lock().unwrap();
+        slot.get_or_insert_with(BargeInVadTelemetry::default)
+            .record_armed_frame(
+                frame_ms,
+                update.peak_rms_dbfs,
+                update.barge_in_threshold_dbfs,
+                update.peak_prob,
+                update.barge_in_streak_ms,
+                triggered,
+            );
+    }
+
+    /// Atomically consumes and clears the accumulated barge-in VAD window for the active turn.
+    pub fn take_barge_in_vad_telemetry(&self) -> Option<BargeInVadTelemetry> {
+        self.barge_in_vad.lock().unwrap().take()
     }
 
     /// Records when local neural VAD / `ListeningAudioGate` detects speech end for the active
@@ -1813,6 +1850,8 @@ impl QuackApplianceController {
         let mic_snr_db_bits_bg = Arc::clone(&mic_snr_db_bits);
         let aec_erle_db_bits = Arc::new(std::sync::atomic::AtomicU32::new(f32::NAN.to_bits()));
         let aec_erle_db_bits_bg = Arc::clone(&aec_erle_db_bits);
+        let barge_in_vad = Arc::new(Mutex::new(None::<BargeInVadTelemetry>));
+        let barge_in_vad_bg = Arc::clone(&barge_in_vad);
         let session_origin = Instant::now();
         let local_vad_eos_ms_since_session = Arc::new(AtomicU64::new(0));
         let local_vad_eos_ms_bg = Arc::clone(&local_vad_eos_ms_since_session);
@@ -1938,6 +1977,7 @@ impl QuackApplianceController {
                 local_vad_eos_explicit_bg.store(false, Ordering::Release);
                 local_speech_confirmed_bg.store(false, Ordering::Release);
                 local_vad_eos_fallback_bg.lock().unwrap().reset();
+                let _ = barge_in_vad_bg.lock().unwrap().take();
                 session_origin.elapsed().as_millis() as u64
             };
             let has_local_speech_or_eos = |timer: &ActiveTurnTimer, turn_origin_ms: u64| -> bool {
@@ -1994,8 +2034,9 @@ impl QuackApplianceController {
                 }
             };
             let stamp_live_acoustics = |trace: &mut TurnTrace| {
-                // Consume both per-turn acoustic readings atomically so a quiet follow-up or
-                // post-barge-in turn can never inherit stale ERLE/SNR from an earlier turn.
+                // Consume per-turn acoustic readings atomically so a quiet follow-up or
+                // post-barge-in turn can never inherit stale ERLE/SNR/barge-in VAD telemetry
+                // from an earlier turn.
                 let snr = f32::from_bits(
                     mic_snr_db_bits_bg.swap(f32::NAN.to_bits(), Ordering::AcqRel),
                 );
@@ -2007,6 +2048,31 @@ impl QuackApplianceController {
                 );
                 if erle.is_finite() {
                     trace.aec_erle_db.set_trace_f32(erle);
+                }
+                if let Some(barge_in_vad) = barge_in_vad_bg.lock().unwrap().take()
+                    && barge_in_vad.has_window_activity()
+                {
+                    log::info!(
+                        event = "barge_in_vad_window",
+                        turn_id = trace.turn_id,
+                        armed_ms = barge_in_vad.armed_ms as u64,
+                        grace_blocked_ms = barge_in_vad.grace_blocked_ms as u64,
+                        peak_rms_dbfs = barge_in_vad.peak_rms_dbfs.map(f64::from),
+                        min_threshold_dbfs = barge_in_vad.min_threshold_dbfs.map(f64::from),
+                        max_threshold_dbfs = barge_in_vad.max_threshold_dbfs.map(f64::from),
+                        peak_prob = barge_in_vad.peak_prob.map(f64::from),
+                        max_streak_ms = barge_in_vad.max_streak_ms as u64,
+                        triggered = barge_in_vad.triggered;
+                        "Post-AEC barge-in VAD window (armed={}ms, grace_blocked={}ms, peak_rms={:?}dBFS, max_thr={:?}dBFS, peak_prob={:?}, max_streak={}ms, triggered={})",
+                        barge_in_vad.armed_ms,
+                        barge_in_vad.grace_blocked_ms,
+                        barge_in_vad.peak_rms_dbfs,
+                        barge_in_vad.max_threshold_dbfs,
+                        barge_in_vad.peak_prob,
+                        barge_in_vad.max_streak_ms,
+                        barge_in_vad.triggered
+                    );
+                    trace.barge_in_vad = Some(barge_in_vad);
                 }
             };
             stamp_session_trace_metadata(
@@ -5737,6 +5803,7 @@ impl QuackApplianceController {
             stop_phrase_barge_in,
             mic_snr_db_bits,
             aec_erle_db_bits,
+            barge_in_vad,
             session_origin,
             local_vad_eos_ms_since_session,
             local_vad_eos_explicit,
@@ -12108,6 +12175,82 @@ mod capture_tests {
         assert_eq!(
             traces[0].aec_erle_db, None,
             "quiet follow-up turn 2 must NOT inherit stale ERLE from turn 1"
+        );
+        handle.cancel(&controller);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn barge_in_vad_telemetry_is_consumed_per_turn_and_never_leaks_to_quiet_followup() {
+        let (_dir, controller) = duck_sound_controller();
+        let player = audio::Player::headless(48_000);
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+
+        let session = Arc::new(ScriptedResultVoiceSession::new());
+        session.push_ok(VoiceEvent::SessionReady);
+        controller.inject_qa_voice(session.clone());
+
+        let handle = controller
+            .start_live_voice_turn(player, core_tx, ui_tx, Some("en".into()))
+            .unwrap();
+
+        // Turn 1: grace-blocked frames followed by armed sub-threshold speech (not triggered).
+        handle.record_barge_in_vad_grace_blocked(20);
+        handle.record_barge_in_vad_grace_blocked(20);
+        handle.record_barge_in_vad_frame(
+            20,
+            audio::VadFrameUpdate {
+                peak_prob: 0.78,
+                voice_active: true,
+                sustained_speech_ms: 64,
+                barge_in_triggered: false,
+                followup_speech_triggered: false,
+                peak_rms_dbfs: Some(-31.5),
+                barge_in_threshold_dbfs: Some(-30.0),
+                barge_in_streak_ms: 0,
+            },
+            false,
+        );
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some("tell me a story".into())));
+        session.push_ok(VoiceEvent::OutputTranscript("Once upon a time.".into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![19u8; 4_800]));
+        session.push_ok(VoiceEvent::TurnComplete);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && controller.runtime().ctx.traces.recent(4).is_empty() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Turn 2: quiet follow-up with no playback barge-in frames must record `barge_in_vad: None`.
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some("thanks".into())));
+        session.push_ok(VoiceEvent::OutputTranscript("Sure thing!".into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![23u8; 4_800]));
+        session.push_ok(VoiceEvent::TurnComplete);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && controller.runtime().ctx.traces.recent(4).len() < 2 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let traces = controller.runtime().ctx.traces.recent(4);
+        assert_eq!(traces.len(), 2, "expected 2 TurnTrace records");
+        let turn1 = &traces[1];
+        let turn2 = &traces[0];
+        let vad1 = turn1
+            .barge_in_vad
+            .as_ref()
+            .expect("turn 1 must retain its barge_in_vad telemetry");
+        assert_eq!(vad1.grace_blocked_ms, 40);
+        assert_eq!(vad1.armed_ms, 20);
+        assert!((vad1.peak_rms_dbfs.unwrap() - (-31.5)).abs() < 1e-4);
+        assert!((vad1.min_threshold_dbfs.unwrap() - (-30.0)).abs() < 1e-4);
+        assert!((vad1.max_threshold_dbfs.unwrap() - (-30.0)).abs() < 1e-4);
+        assert!((vad1.peak_prob.unwrap() - 0.78).abs() < 1e-4);
+        assert_eq!(vad1.max_streak_ms, 0);
+        assert!(!vad1.triggered);
+        assert_eq!(
+            turn2.barge_in_vad, None,
+            "quiet follow-up turn 2 must NOT inherit stale barge_in_vad from turn 1"
         );
         handle.cancel(&controller);
     }

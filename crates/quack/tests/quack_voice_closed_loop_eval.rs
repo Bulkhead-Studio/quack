@@ -7701,6 +7701,8 @@ struct V2TurnReport {
     provider_pcm_ms: u64,
     thinking_duration_ms: u64,
     barge_in_cutoff_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    barge_in_vad: Option<quack_agent::trace::BargeInVadTelemetry>,
     resumed_requested: bool,
     resumed_ok: bool,
     resume_fallback_reason: Option<String>,
@@ -8708,6 +8710,7 @@ fn v2_summary_metrics_and_liveness_gates_work_deterministically() {
         provider_pcm_ms: 900,
         thinking_duration_ms: 350,
         barge_in_cutoff_ms: None,
+        barge_in_vad: None,
         resumed_requested: true,
         resumed_ok: true,
         resume_fallback_reason: None,
@@ -9697,6 +9700,22 @@ fn run_v2_session_job(
         if !output_transcript.trim().is_empty() {
             prev_assistant_output = output_transcript.clone();
         }
+        let barge_in_vad = if turn.expect_barge_in {
+            new_traces
+                .iter()
+                .find(|trace| {
+                    trace.turn_id == barge_tracker.prior_turn_id && trace.barge_in_vad.is_some()
+                })
+                .or_else(|| {
+                    new_traces
+                        .iter()
+                        .rev()
+                        .find(|trace| trace.barge_in_vad.is_some())
+                })
+                .and_then(|trace| trace.barge_in_vad.clone())
+        } else {
+            latest_trace.and_then(|trace| trace.barge_in_vad.clone())
+        };
         turn_reports.push(V2TurnReport {
             session_id: session_spec.id.clone(),
             turn_id: turn.id.clone(),
@@ -9713,6 +9732,7 @@ fn run_v2_session_job(
             provider_pcm_ms,
             thinking_duration_ms,
             barge_in_cutoff_ms: barge_tracker.cutoff_ms,
+            barge_in_vad,
             resumed_requested,
             resumed_ok,
             resume_fallback_reason,

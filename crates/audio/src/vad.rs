@@ -139,6 +139,27 @@ pub struct VadFrameUpdate {
     pub barge_in_triggered: bool,
     /// True when sustained voice meets the follow-up speech extension duration gate.
     pub followup_speech_triggered: bool,
+    /// Peak finite chunk RMS energy (dBFS) across the 16 ms chunk(s) processed in this call
+    /// (`None` when no 16 ms chunk ran).
+    pub peak_rms_dbfs: Option<f32>,
+    /// Effective adaptive barge-in RMS threshold (dBFS) evaluated across the 16 ms chunk(s)
+    /// processed in this call (`max(barge_in_min_rms_dbfs, noise_floor_dbfs + 8.0 dB)`), or
+    /// `None` when no 16 ms chunk ran.
+    pub barge_in_threshold_dbfs: Option<f32>,
+    /// Peak sustained barge-in-eligible speech streak (ms) reached across the 16 ms chunk(s)
+    /// processed in this call (observed before/at any reset).
+    pub barge_in_streak_ms: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ChunkOutcome {
+    prob: f32,
+    rms_dbfs: f32,
+    barge_in_threshold_dbfs: f32,
+    barge_in_streak_ms: u32,
+    chunk_voiced: bool,
+    barge_in_hit: bool,
+    followup_hit: bool,
 }
 
 /// Zero-allocation streaming wrapper over `Box<earshot::Detector>`.
@@ -266,6 +287,28 @@ impl NeuralVad {
         let mut ran_chunk = false;
         let mut barge_in_triggered = false;
         let mut followup_speech_triggered = false;
+        let mut peak_rms_dbfs: Option<f32> = None;
+        let mut barge_in_threshold_dbfs: Option<f32> = None;
+        let mut peak_barge_in_streak_ms: u32 = 0;
+
+        let mut accumulate = |outcome: ChunkOutcome, voice_active: bool| {
+            ran_chunk = true;
+            any_voice_active |= voice_active;
+            any_chunk_voiced |= outcome.chunk_voiced;
+            peak_prob = peak_prob.max(outcome.prob);
+            barge_in_triggered |= outcome.barge_in_hit;
+            followup_speech_triggered |= outcome.followup_hit;
+            if outcome.rms_dbfs.is_finite() {
+                peak_rms_dbfs = Some(peak_rms_dbfs.map_or(outcome.rms_dbfs, |p| p.max(outcome.rms_dbfs)));
+            }
+            if outcome.barge_in_threshold_dbfs.is_finite() {
+                barge_in_threshold_dbfs = Some(
+                    barge_in_threshold_dbfs
+                        .map_or(outcome.barge_in_threshold_dbfs, |p| p.max(outcome.barge_in_threshold_dbfs)),
+                );
+            }
+            peak_barge_in_streak_ms = peak_barge_in_streak_ms.max(outcome.barge_in_streak_ms);
+        };
 
         if self.pending_len > 0 && !samples.is_empty() {
             let need = (VAD_FRAME_SAMPLES - self.pending_len).min(samples.len());
@@ -277,27 +320,15 @@ impl NeuralVad {
             if self.pending_len == VAD_FRAME_SAMPLES {
                 self.pending_len = 0;
                 let chunk = self.pending;
-                let (prob, chunk_voiced, barge_hit, followup_hit) =
-                    self.process_chunk(&chunk, allow_floor_down);
-                ran_chunk = true;
-                any_voice_active |= self.voice_active;
-                any_chunk_voiced |= chunk_voiced;
-                peak_prob = peak_prob.max(prob);
-                barge_in_triggered |= barge_hit;
-                followup_speech_triggered |= followup_hit;
+                let outcome = self.process_chunk(&chunk, allow_floor_down);
+                accumulate(outcome, self.voice_active);
             }
         }
 
         while samples.len() >= VAD_FRAME_SAMPLES {
             let (head, tail) = samples.split_at(VAD_FRAME_SAMPLES);
-            let (prob, chunk_voiced, barge_hit, followup_hit) =
-                self.process_chunk(head, allow_floor_down);
-            ran_chunk = true;
-            any_voice_active |= self.voice_active;
-            any_chunk_voiced |= chunk_voiced;
-            peak_prob = peak_prob.max(prob);
-            barge_in_triggered |= barge_hit;
-            followup_speech_triggered |= followup_hit;
+            let outcome = self.process_chunk(head, allow_floor_down);
+            accumulate(outcome, self.voice_active);
             samples = tail;
         }
 
@@ -319,10 +350,17 @@ impl NeuralVad {
             sustained_speech_ms: self.sustained_speech_ms,
             barge_in_triggered,
             followup_speech_triggered,
+            peak_rms_dbfs,
+            barge_in_threshold_dbfs,
+            barge_in_streak_ms: if ran_chunk {
+                peak_barge_in_streak_ms
+            } else {
+                self.barge_in_speech_ms
+            },
         }
     }
 
-    fn process_chunk(&mut self, chunk: &[i16], allow_floor_down: bool) -> (f32, bool, bool, bool) {
+    fn process_chunk(&mut self, chunk: &[i16], allow_floor_down: bool) -> ChunkOutcome {
         let score = self.detector.predict(chunk);
         let prob = score.as_f32();
         let rms_dbfs = Level::of(chunk).rms_dbfs;
@@ -397,7 +435,15 @@ impl NeuralVad {
         let followup_hit = chunk_voiced
             && self.sustained_speech_ms >= self.cfg.followup_min_speech_ms.max(VAD_FRAME_MS);
 
-        (prob, chunk_voiced, barge_in_hit, followup_hit)
+        ChunkOutcome {
+            prob,
+            rms_dbfs,
+            barge_in_threshold_dbfs: barge_in_floor,
+            barge_in_streak_ms: self.barge_in_speech_ms,
+            chunk_voiced,
+            barge_in_hit,
+            followup_hit,
+        }
     }
 }
 
@@ -949,5 +995,92 @@ mod tests {
             saw_barge,
             "-20 dBFS human speech (+10 dB) must trigger barge-in over -30 dBFS noise floor (8 dB margin)"
         );
+    }
+
+    #[test]
+    fn frame_update_reports_barge_in_rms_threshold_and_streak_telemetry() {
+        // 1. Sub-threshold real speech normalized per 16 ms chunk to exact -31.5 dBFS vs -30.0 dBFS
+        //    floor: reports finite peak_rms_dbfs near -31.5 dBFS, exact -30.0 dBFS threshold,
+        //    zero barge_in_streak_ms, and no trigger.
+        let mut sub_vad = NeuralVad::new(VadConfig::for_speaking_barge_in());
+        let sub_speech = active_real_speech_slice(500, -31.5);
+        let mut sub_peak_rms: Option<f32> = None;
+        let mut sub_threshold: Option<f32> = None;
+        let mut sub_max_streak = 0u32;
+        let mut sub_triggered = false;
+        let mut sub_peak_prob = 0.0f32;
+        for chunk in sub_speech.chunks_exact(VAD_FRAME_SAMPLES) {
+            let exact_chunk = scale_to_dbfs(chunk, -31.5);
+            let upd = sub_vad.feed_during_playback(&exact_chunk);
+            if let Some(rms) = upd.peak_rms_dbfs {
+                sub_peak_rms = Some(sub_peak_rms.map_or(rms, |cur| cur.max(rms)));
+            }
+            if let Some(thr) = upd.barge_in_threshold_dbfs {
+                sub_threshold = Some(thr);
+            }
+            sub_max_streak = sub_max_streak.max(upd.barge_in_streak_ms);
+            sub_peak_prob = sub_peak_prob.max(upd.peak_prob);
+            sub_triggered |= upd.barge_in_triggered;
+        }
+        let sub_peak_rms = sub_peak_rms.expect("expected finite peak_rms_dbfs for sub-threshold speech");
+        let sub_threshold =
+            sub_threshold.expect("expected finite barge_in_threshold_dbfs for sub-threshold speech");
+        assert!(
+            (sub_peak_rms - (-31.5)).abs() < 0.25,
+            "expected peak_rms_dbfs near -31.5 dBFS, got {sub_peak_rms:.2}"
+        );
+        assert!(
+            (sub_threshold - (-30.0)).abs() < 0.05,
+            "expected quiet-room speaking barge_in_threshold_dbfs == -30.0 dBFS, got {sub_threshold:.2}"
+        );
+        assert_eq!(sub_max_streak, 0, "sub-threshold -31.5 dBFS speech must keep barge_in_streak_ms == 0");
+        assert!(!sub_triggered, "sub-threshold -31.5 dBFS speech must not trigger barge-in");
+        assert!(sub_peak_prob > 0.0, "expected positive neural speech probability");
+
+        // 2. Above-threshold real speech (-18 dBFS) over seeded -34 dBFS floor -> effective
+        //    threshold is max(-30.0, -34.0 + 8.0) = -26.0 dBFS, streak climbs >= 240 ms, triggers.
+        let mut loud_vad = NeuralVad::new(VadConfig::for_speaking_barge_in());
+        loud_vad.seed_noise_floor_dbfs(-34.0);
+        let loud_speech = active_real_speech_slice(1_000, -18.0);
+        let mut loud_peak_rms: Option<f32> = None;
+        let mut loud_min_thr: Option<f32> = None;
+        let mut loud_max_thr: Option<f32> = None;
+        let mut loud_max_streak = 0u32;
+        let mut loud_triggered = false;
+        for frame in loud_speech.chunks_exact(FRAME_SAMPLES) {
+            let upd = loud_vad.feed_during_playback(frame);
+            if let Some(rms) = upd.peak_rms_dbfs {
+                loud_peak_rms = Some(loud_peak_rms.map_or(rms, |cur| cur.max(rms)));
+            }
+            if let Some(thr) = upd.barge_in_threshold_dbfs {
+                loud_min_thr = Some(loud_min_thr.map_or(thr, |cur| cur.min(thr)));
+                loud_max_thr = Some(loud_max_thr.map_or(thr, |cur| cur.max(thr)));
+            }
+            loud_max_streak = loud_max_streak.max(upd.barge_in_streak_ms);
+            loud_triggered |= upd.barge_in_triggered;
+        }
+        let loud_peak_rms = loud_peak_rms.expect("expected finite peak_rms_dbfs for loud speech");
+        let loud_min_thr = loud_min_thr.expect("expected min threshold");
+        let loud_max_thr = loud_max_thr.expect("expected max threshold");
+        assert!(
+            loud_peak_rms > -24.0,
+            "expected -18 dBFS speech peak_rms_dbfs > -24 dBFS, got {loud_peak_rms:.2}"
+        );
+        assert!(
+            (loud_min_thr - (-26.0)).abs() < 0.05 && loud_max_thr >= loud_min_thr,
+            "expected adaptive threshold >= -26.0 dBFS for -34 dBFS floor, got min={loud_min_thr:.2} max={loud_max_thr:.2}"
+        );
+        assert!(
+            loud_max_streak >= 240,
+            "expected sustained loud speech barge_in_streak_ms >= 240 ms, got {loud_max_streak}"
+        );
+        assert!(loud_triggered, "sustained -18 dBFS speech must trigger barge-in");
+
+        // 3. Partial (< 256 samples) feed runs zero chunks -> None RMS/threshold, 0 streak.
+        let mut idle_vad = NeuralVad::new(VadConfig::for_speaking_barge_in());
+        let partial = idle_vad.feed_during_playback(&[0i16; 64]);
+        assert_eq!(partial.peak_rms_dbfs, None);
+        assert_eq!(partial.barge_in_threshold_dbfs, None);
+        assert_eq!(partial.barge_in_streak_ms, 0);
     }
 }
