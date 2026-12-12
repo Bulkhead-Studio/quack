@@ -62,6 +62,8 @@ impl TrackMemoryCache {
         let conn = self.conn.lock().unwrap();
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
+             PRAGMA wal_autocheckpoint=200;
+             PRAGMA journal_size_limit=131072;
              CREATE TABLE IF NOT EXISTS recent_tracks (
                  norm_query TEXT NOT NULL,
                  provider_id TEXT NOT NULL,
@@ -73,7 +75,14 @@ impl TrackMemoryCache {
              CREATE INDEX IF NOT EXISTS idx_recent_tracks_lru
                  ON recent_tracks (last_played_epoch DESC, play_count DESC);",
         )
-        .map_err(|e| format!("init music cache schema: {e}"))
+        .map_err(|e| format!("init music cache schema: {e}"))?;
+        let busy: i64 = conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| row.get(0))
+            .map_err(|e| format!("checkpoint music cache: {e}"))?;
+        if busy != 0 {
+            tracing::debug!("music cache startup checkpoint deferred by an active connection");
+        }
+        Ok(())
     }
 
     pub fn normalize_query(q: &str) -> String {
@@ -505,6 +514,49 @@ mod tests {
                     1_750_000_000 + TRACK_CACHE_TTL_SECS + 10
                 )
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn music_cache_checkpoints_repeated_writes_and_truncates_existing_wal_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = dir.path().join(format!("{MUSIC_CACHE_DB_FILE}-wal"));
+        let cache = TrackMemoryCache::open(dir.path()).unwrap();
+        {
+            let conn = cache.conn.lock().unwrap();
+            let pages: i64 = conn
+                .query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0))
+                .unwrap();
+            let bytes: i64 = conn
+                .query_row("PRAGMA journal_size_limit", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(pages, 200);
+            assert_eq!(bytes, 131_072);
+        }
+
+        let track = sample_track(
+            "test1234567",
+            "https://music.youtube.com/watch?v=test1234567",
+        );
+        let mut peak = 0;
+        for epoch in 1..=512 {
+            cache.record_play("test track", &track, epoch).unwrap();
+            peak = peak.max(std::fs::metadata(&wal).unwrap().len());
+        }
+        assert!(peak < 2 * 1024 * 1024, "WAL peaked at {peak} bytes");
+
+        // Leave a nonempty WAL and keep a connection open so SQLite's last-close cleanup
+        // cannot make the startup checkpoint assertion pass by itself.
+        cache.record_play("test track", &track, 513).unwrap();
+        assert!(std::fs::metadata(&wal).unwrap().len() > 0);
+        let reopened = TrackMemoryCache::open(dir.path()).unwrap();
+        assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
+        assert_eq!(
+            reopened
+                .lookup("test track", "youtube_music", 514)
+                .unwrap()
+                .track_id,
+            track.track_id
         );
     }
 

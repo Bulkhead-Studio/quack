@@ -14,7 +14,7 @@ use crate::companion_ui::{QR_IMAGE_SIZE, detect_lan_ipv4, encode_qr_rgba};
 
 use image::imageops::FilterType;
 use quack_agent::screensaver::{
-    AlbumSummary, DEFAULT_POLL_MINUTES, ScreensaverService, ScreensaverSourceConfig,
+    AlbumSummary, DEFAULT_POLL_MINUTES, ScreensaverService, ScreensaverSourceConfig, SlidePhoto,
     SlidePresentation, format_slide_subtitle,
 };
 use quack_agent::state::FocusMode;
@@ -30,7 +30,9 @@ const SINGLE_MAX_EDGE: u32 = 1440;
 const DIPTYCH_MAX_EDGE: u32 = 960;
 const EXIT_CLEANUP_DELAY: Duration = Duration::from_millis(450);
 const SERVICE_POLL_INTERVAL: Duration = Duration::from_millis(200);
-const DECODED_SLIDE_CACHE_CAPACITY: usize = 4;
+const DECODED_PHOTO_CACHE_CAPACITY: usize = 12;
+const DECODED_PHOTO_CACHE_MAX_BYTES: usize = 24 * 1024 * 1024;
+const INACTIVE_PHOTO_CACHE_CAPACITY: usize = 4;
 const UNATTENDED_KEN_BURNS_HOLD: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,51 +81,46 @@ pub struct DecodedSlide {
     pub presentation: SlidePresentation,
     pub primary: Option<SharedPixelBuffer<Rgba8Pixel>>,
     pub secondary: Option<SharedPixelBuffer<Rgba8Pixel>>,
-    /// Pixels came from the decoded-slide LRU instead of a fresh decode.
+    /// Every photo required by this presentation was already decoded.
     pub cache_hit: bool,
 }
 
-/// Pixel identity of a slide: exactly what `decode_slide_off_thread` reads (layout => max edge,
-/// photo assets). Focal points and Ken Burns presets only shape the slot view.
-///
-/// WHY: keying the LRU on `SlideKey` (focal + preset) never matched a revisited photo, whose
-/// preset rotates and whose focal changes on hydration (0/931 hits on the reference units).
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct DecodeKey {
-    layout: String,
-    primary_guid: String,
-    primary_asset: PathBuf,
-    secondary: Option<(String, PathBuf)>,
+/// WHY: a new partner, slot, focal point or motion preset can use the same decoded pixels.
+#[derive(PartialEq, Eq)]
+struct PhotoAssetKey {
+    guid: String,
+    asset_path: PathBuf,
+    max_edge: u32,
 }
 
-impl DecodeKey {
-    fn from_presentation(pres: &SlidePresentation) -> Self {
+impl PhotoAssetKey {
+    fn new(photo: &SlidePhoto, max_edge: u32) -> Self {
         Self {
-            layout: pres.layout.clone(),
-            primary_guid: pres.primary.guid.clone(),
-            primary_asset: pres.primary.asset_path.clone(),
-            secondary: pres
-                .secondary
-                .as_ref()
-                .map(|s| (s.guid.clone(), s.asset_path.clone())),
+            guid: photo.guid.clone(),
+            asset_path: photo.asset_path.clone(),
+            max_edge,
         }
     }
 }
 
-type DecodedPixels = (
-    SharedPixelBuffer<Rgba8Pixel>,
-    Option<SharedPixelBuffer<Rgba8Pixel>>,
-);
+fn decode_max_edge(pres: &SlidePresentation) -> u32 {
+    if pres.layout == "diptych" {
+        DIPTYCH_MAX_EDGE
+    } else {
+        SINGLE_MAX_EDGE
+    }
+}
 
-/// Bounded LRU of decoded slide pixels, shared by the UI thread and the decode workers so
-/// automatic advances skip re-decoding photos shown recently.
+type PhotoPixels = SharedPixelBuffer<Rgba8Pixel>;
+
+/// INVARIANT: workers read shared buffers. Only published photos enter the LRU.
 #[derive(Default)]
 struct DecodedPixelCache {
-    entries: VecDeque<(DecodeKey, DecodedPixels)>,
+    entries: VecDeque<(PhotoAssetKey, PhotoPixels)>,
 }
 
 impl DecodedPixelCache {
-    fn get(&mut self, key: &DecodeKey) -> Option<DecodedPixels> {
+    fn get(&mut self, key: &PhotoAssetKey) -> Option<PhotoPixels> {
         let pos = self.entries.iter().position(|(k, _)| k == key)?;
         let entry = self.entries.remove(pos)?;
         let pixels = entry.1.clone();
@@ -131,18 +128,43 @@ impl DecodedPixelCache {
         Some(pixels)
     }
 
-    fn put(&mut self, key: DecodeKey, pixels: DecodedPixels) {
-        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
-            self.entries.remove(pos);
+    fn lookup(&mut self, pres: &SlidePresentation) -> (Option<PhotoPixels>, Option<PhotoPixels>) {
+        let max_edge = decode_max_edge(pres);
+        let primary = self.get(&PhotoAssetKey::new(&pres.primary, max_edge));
+        let secondary = pres
+            .secondary
+            .as_ref()
+            .and_then(|photo| self.get(&PhotoAssetKey::new(photo, max_edge)));
+        (primary, secondary)
+    }
+
+    fn bytes(&self) -> usize {
+        self.entries
+            .iter()
+            .map(|(_, pixels)| std::mem::size_of_val(pixels.as_slice()))
+            .sum()
+    }
+
+    fn put(&mut self, key: PhotoAssetKey, pixels: PhotoPixels) {
+        let bytes = std::mem::size_of_val(pixels.as_slice());
+        self.entries.retain(|(k, _)| k != &key);
+        if bytes > DECODED_PHOTO_CACHE_MAX_BYTES {
+            return;
         }
-        while self.entries.len() >= DECODED_SLIDE_CACHE_CAPACITY {
+        while self.entries.len() >= DECODED_PHOTO_CACHE_CAPACITY
+            || self.bytes() > DECODED_PHOTO_CACHE_MAX_BYTES - bytes
+        {
             self.entries.pop_front();
         }
         self.entries.push_back((key, pixels));
     }
 
-    fn clear(&mut self) {
-        self.entries.clear();
+    fn trim_inactive(&mut self) {
+        let discard = self
+            .entries
+            .len()
+            .saturating_sub(INACTIVE_PHOTO_CACHE_CAPACITY);
+        self.entries.drain(..discard);
     }
 
     #[cfg(test)]
@@ -291,7 +313,7 @@ impl ScreensaverUiState {
             self.started_on_page = None;
             self.started_active_app = None;
             self.toast_until = None;
-            lock_cache(&self.decoded_cache).clear();
+            lock_cache(&self.decoded_cache).trim_inactive();
             self.manual_scrub_flag.store(false, Ordering::Release);
             self.undo_toast_flag.store(false, Ordering::Release);
             screen.set_screensaver_toast("", false);
@@ -302,24 +324,31 @@ impl ScreensaverUiState {
     }
 
     fn cache_decoded_slide(&self, slide: &DecodedSlide) {
-        let Some(primary) = slide.primary.clone() else {
+        if slide.cache_hit {
             return;
-        };
-        lock_cache(&self.decoded_cache).put(
-            DecodeKey::from_presentation(&slide.presentation),
-            (primary, slide.secondary.clone()),
-        );
+        }
+        let pres = &slide.presentation;
+        let max_edge = decode_max_edge(pres);
+        let mut cache = lock_cache(&self.decoded_cache);
+        if let Some(primary) = &slide.primary {
+            cache.put(PhotoAssetKey::new(&pres.primary, max_edge), primary.clone());
+        }
+        if let (Some(photo), Some(pixels)) = (&pres.secondary, &slide.secondary) {
+            cache.put(PhotoAssetKey::new(photo, max_edge), pixels.clone());
+        }
     }
 
-    /// Synchronous LRU hit for `pres` (manual scrub, focal refresh): no decode round trip.
+    /// Synchronous full hit for manual scrub and focal refresh.
     fn lookup_cached_slide(&self, pres: &SlidePresentation) -> Option<DecodedSlide> {
-        let (primary, secondary) =
-            lock_cache(&self.decoded_cache).get(&DecodeKey::from_presentation(pres))?;
+        let (primary, secondary) = lock_cache(&self.decoded_cache).lookup(pres);
+        if pres.secondary.is_some() && secondary.is_none() {
+            return None;
+        }
         Some(DecodedSlide {
             key: SlideKey::from_presentation(pres),
             manual: false,
             presentation: pres.clone(),
-            primary: Some(primary),
+            primary: Some(primary?),
             secondary,
             cache_hit: true,
         })
@@ -970,24 +999,50 @@ impl ScreensaverUiState {
     }
 }
 
-/// Pixels for a hydrated slide: the shared LRU when it holds them, else a fresh decode.
-/// Returns `(primary, secondary, cache_hit)`.
-///
-/// INVARIANT: workers only read the LRU; `publish_decoded_slide` (UI thread) fills it, so a decode
-/// finishing after `deactivate` cannot re-pin released buffers.
+/// A cold diptych decodes in parallel. A partial hit decodes only the missing photo.
 fn decode_or_reuse(
     cache: &SharedPixelCache,
     pres: &SlidePresentation,
-) -> (
-    Option<SharedPixelBuffer<Rgba8Pixel>>,
-    Option<SharedPixelBuffer<Rgba8Pixel>>,
-    bool,
-) {
-    if let Some((primary, secondary)) = lock_cache(cache).get(&DecodeKey::from_presentation(pres)) {
-        return (Some(primary), secondary, true);
+) -> (Option<PhotoPixels>, Option<PhotoPixels>, bool) {
+    let (primary, secondary) = lock_cache(cache).lookup(pres);
+    if primary.is_some() && (pres.secondary.is_none() || secondary.is_some()) {
+        return (primary, secondary, true);
     }
-    let (primary, secondary) = decode_slide_off_thread(pres);
+    if primary.is_none() && secondary.is_none() {
+        let (primary, secondary) = decode_slide_off_thread(pres);
+        return (primary, secondary, false);
+    }
+
+    log::info!(
+        event = "screensaver_partial_cache_hit",
+        primary_hit = primary.is_some(),
+        secondary_hit = secondary.is_some();
+        "reusing one decoded photo"
+    );
+    let max_edge = decode_max_edge(pres);
+    let primary = primary.or_else(|| decode_photo_path(&pres.primary.asset_path, max_edge));
+    let secondary = secondary.or_else(|| {
+        pres.secondary
+            .as_ref()
+            .and_then(|photo| decode_photo_path(&photo.asset_path, max_edge))
+    });
     (primary, secondary, false)
+}
+
+fn decode_slide(
+    cache: &SharedPixelCache,
+    presentation: SlidePresentation,
+    manual: bool,
+) -> DecodedSlide {
+    let (primary, secondary, cache_hit) = decode_or_reuse(cache, &presentation);
+    DecodedSlide {
+        key: SlideKey::from_presentation(&presentation),
+        manual,
+        presentation,
+        primary,
+        secondary,
+        cache_hit,
+    }
 }
 
 async fn hydrate_and_decode_slide(
@@ -1006,21 +1061,15 @@ async fn hydrate_and_decode_slide(
         };
     };
     let hydrate_ms = t0.elapsed().as_millis() as u64;
-    let key = SlideKey::from_presentation(&hydrated);
     let t_decode = Instant::now();
-    match tokio::task::spawn_blocking(move || {
-        let (primary, secondary, cache_hit) = decode_or_reuse(&cache, &hydrated);
-        (hydrated, primary, secondary, cache_hit)
-    })
-    .await
-    {
-        Ok((presentation, primary, secondary, cache_hit)) => {
+    match tokio::task::spawn_blocking(move || decode_slide(&cache, hydrated, manual)).await {
+        Ok(decoded) => {
             let decode_ms = t_decode.elapsed().as_millis() as u64;
             log::info!(
                 event = "screensaver_slide_decoded",
                 manual = manual,
-                cache_hit = cache_hit,
-                layout = presentation.layout.as_str(),
+                cache_hit = decoded.cache_hit,
+                layout = decoded.presentation.layout.as_str(),
                 hydrate_ms = hydrate_ms,
                 decode_ms = decode_ms,
                 total_ms = t0.elapsed().as_millis() as u64;
@@ -1028,17 +1077,10 @@ async fn hydrate_and_decode_slide(
                 t0.elapsed().as_millis(),
                 hydrate_ms,
                 decode_ms,
-                cache_hit,
+                decoded.cache_hit,
                 manual
             );
-            ScreensaverWorkerMsg::SlideReady(DecodedSlide {
-                key,
-                manual,
-                presentation,
-                primary,
-                secondary,
-                cache_hit,
-            })
+            ScreensaverWorkerMsg::SlideReady(decoded)
         }
         Err(_) => ScreensaverWorkerMsg::SlideEmpty {
             activate: activate_on_empty,
@@ -1422,11 +1464,7 @@ pub fn decode_slide_off_thread(
     Option<SharedPixelBuffer<Rgba8Pixel>>,
     Option<SharedPixelBuffer<Rgba8Pixel>>,
 ) {
-    let max_edge = if pres.layout == "diptych" {
-        DIPTYCH_MAX_EDGE
-    } else {
-        SINGLE_MAX_EDGE
-    };
+    let max_edge = decode_max_edge(pres);
     match pres.secondary.as_ref() {
         Some(sec) => std::thread::scope(|s| {
             let p_handle = s.spawn(|| decode_photo_path(&pres.primary.asset_path, max_edge));
@@ -1763,20 +1801,14 @@ mod tests {
         );
 
         saver.deactivate(screen);
-        assert!(
-            lock_cache(&saver.decoded_cache).len() == 0,
-            "deactivate must release decoded slide LRU buffers"
-        );
+        assert!(!saver.active);
+        assert!(saver.lookup_cached_slide(&back).is_some());
     }
 
-    #[test]
-    fn revisited_slide_hits_decoded_lru_despite_new_preset_and_hydrated_focal() {
-        use quack_agent::screensaver::{KenBurnsMotion, SlidePhoto};
-
-        let temp = tempfile::tempdir().unwrap();
-        let mk = |guid: &str, preset: usize, focal_y: f32| SlidePhoto {
-            album_id: "office".into(),
-            album_label: "Office".into(),
+    fn fixture_photo(dir: &Path, guid: &str, preset: usize, focal_y: f32) -> SlidePhoto {
+        SlidePhoto {
+            album_id: "fixture".into(),
+            album_label: "Fixture".into(),
             guid: guid.into(),
             caption: String::new(),
             taken_at_epoch: 0,
@@ -1785,8 +1817,8 @@ mod tests {
             focal_x: 0.5,
             focal_y,
             focal_source: "default".into(),
-            asset_path: temp.path().join(format!("{guid}.png")),
-            motion: KenBurnsMotion {
+            asset_path: dir.join(format!("{guid}.png")),
+            motion: quack_agent::screensaver::KenBurnsMotion {
                 start_scale: 1.01,
                 end_scale: 1.08,
                 start_x: 0.5,
@@ -1798,17 +1830,37 @@ mod tests {
             memory_badge: String::new(),
             location_label: String::new(),
             people: Vec::new(),
-        };
+        }
+    }
+
+    fn diptych(primary: &SlidePhoto, secondary: &SlidePhoto) -> SlidePresentation {
+        SlidePresentation {
+            layout: "diptych".into(),
+            primary: primary.clone(),
+            secondary: Some(secondary.clone()),
+        }
+    }
+
+    fn colored_photo(dir: &Path, id: u8) -> SlidePhoto {
+        let photo = fixture_photo(dir, &id.to_string(), 0, 0.38);
+        image::RgbImage::from_pixel(16, 10, image::Rgb([id, 80, 120]))
+            .save(&photo.asset_path)
+            .unwrap();
+        photo
+    }
+
+    #[test]
+    fn revisited_slide_hits_decoded_lru_despite_new_preset_and_hydrated_focal() {
+        let temp = tempfile::tempdir().unwrap();
+        let mk = |guid: &str, preset, focal_y| fixture_photo(temp.path(), guid, preset, focal_y);
         let single = |photo: SlidePhoto| SlidePresentation {
             layout: "single".into(),
             primary: photo,
             secondary: None,
         };
-        for guid in ["g1", "g2", "g3", "g4", "g5"] {
-            image::RgbImage::from_pixel(16, 10, image::Rgb([40, 80, 120]))
-                .save(temp.path().join(format!("{guid}.png")))
-                .unwrap();
-        }
+        image::RgbImage::from_pixel(16, 10, image::Rgb([40, 80, 120]))
+            .save(temp.path().join("g1.png"))
+            .unwrap();
 
         let saver = ScreensaverUiState::new();
         let first = single(mk("g1", 0, 0.38));
@@ -1845,21 +1897,137 @@ mod tests {
         diptych.layout = "diptych".into();
         assert!(!decode_or_reuse(&saver.decoded_cache, &diptych).2);
 
-        // Bounded: four newer photos evict the oldest.
-        for guid in ["g2", "g3", "g4", "g5"] {
-            let pres = single(mk(guid, 0, 0.38));
-            let (p, s, _) = decode_or_reuse(&saver.decoded_cache, &pres);
-            saver.cache_decoded_slide(&DecodedSlide {
-                key: SlideKey::from_presentation(&pres),
-                manual: false,
-                presentation: pres,
-                primary: p,
-                secondary: s,
-                cache_hit: false,
-            });
+        // Insert enough distinct photo keys to exercise the entry cap even for tiny images.
+        for i in 0..DECODED_PHOTO_CACHE_CAPACITY {
+            let photo = mk(&format!("new-{i}"), 0, 0.38);
+            lock_cache(&saver.decoded_cache)
+                .put(PhotoAssetKey::new(&photo, SINGLE_MAX_EDGE), primary.clone());
         }
-        assert_eq!(lock_cache(&saver.decoded_cache).len(), DECODED_SLIDE_CACHE_CAPACITY);
-        assert!(saver.lookup_cached_slide(&revisit).is_none(), "LRU evicts beyond capacity");
+        assert_eq!(
+            lock_cache(&saver.decoded_cache).len(),
+            DECODED_PHOTO_CACHE_CAPACITY
+        );
+        assert!(
+            saver.lookup_cached_slide(&revisit).is_none(),
+            "LRU evicts beyond capacity"
+        );
+    }
+
+    #[test]
+    fn diptychs_reuse_photos_with_new_partners_and_in_reverse_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let [a, b, c] = [1, 2, 3].map(|id| colored_photo(dir.path(), id));
+        let saver = ScreensaverUiState::new();
+        let first = decode_slide(&saver.decoded_cache, diptych(&a, &b), false);
+        assert!(!first.cache_hit);
+        saver.cache_decoded_slide(&first);
+        std::fs::remove_file(&a.asset_path).unwrap();
+        std::fs::remove_file(&b.asset_path).unwrap();
+
+        let partial = decode_slide(&saver.decoded_cache, diptych(&a, &c), false);
+        assert!(!partial.cache_hit);
+        assert_eq!(partial.primary.as_ref().unwrap().as_slice()[0].r, 1);
+        assert_eq!(partial.secondary.as_ref().unwrap().as_slice()[0].r, 3);
+        saver.cache_decoded_slide(&partial);
+
+        let reversed = decode_slide(&saver.decoded_cache, diptych(&b, &a), false);
+        assert!(reversed.cache_hit);
+        assert_eq!(reversed.primary.unwrap().as_slice()[0].r, 2);
+        assert_eq!(reversed.secondary.unwrap().as_slice()[0].r, 1);
+
+        // A new asset path for the same GUID must decode the replacement. Its partner still hits.
+        let mut changed = a.clone();
+        changed.asset_path = c.asset_path;
+        let replacement = decode_slide(&saver.decoded_cache, diptych(&changed, &b), false);
+        assert!(!replacement.cache_hit);
+        assert_eq!(replacement.primary.unwrap().as_slice()[0].r, 3);
+        assert_eq!(replacement.secondary.unwrap().as_slice()[0].r, 2);
+    }
+
+    #[test]
+    fn decoded_photo_lru_evicts_by_rgba_bytes_and_recency() {
+        let mut cache = DecodedPixelCache::default();
+        let key = |id: u8| PhotoAssetKey {
+            guid: id.to_string(),
+            asset_path: PathBuf::from(id.to_string()),
+            max_edge: SINGLE_MAX_EDGE,
+        };
+        let pixels = PhotoPixels::new(1024, 1024);
+        for id in 0..6 {
+            cache.put(key(id), pixels.clone());
+        }
+        assert_eq!(cache.bytes(), DECODED_PHOTO_CACHE_MAX_BYTES);
+        assert!(cache.get(&key(0)).is_some());
+        cache.put(key(6), pixels.clone());
+        assert_eq!(cache.bytes(), DECODED_PHOTO_CACHE_MAX_BYTES);
+        assert!(cache.get(&key(1)).is_none());
+        assert!(cache.get(&key(0)).is_some());
+        cache.put(key(6), PhotoPixels::new(1, 1));
+        assert_eq!(cache.bytes(), 5 * 1024 * 1024 * 4 + 4);
+        cache.put(key(7), PhotoPixels::new(3072, 2049));
+        assert!(cache.get(&key(7)).is_none());
+        assert!(cache.bytes() <= DECODED_PHOTO_CACHE_MAX_BYTES);
+    }
+
+    #[cfg(feature = "fbdev")]
+    #[test]
+    fn shuffled_diptychs_reuse_photos_across_deactivation_in_requested_order() {
+        use crate::ui::renderer::{Kind, prepare_fb};
+        use quack_agent::state::DeviceSettings;
+
+        let dir = tempfile::tempdir().unwrap();
+        let photos: Vec<_> = (0..8).map(|id| colored_photo(dir.path(), id)).collect();
+        let pairs = [
+            (0, 1),
+            (2, 3),
+            (4, 5),
+            (6, 7),
+            (3, 0),
+            (7, 2),
+            (1, 4),
+            (5, 6),
+            (6, 4),
+            (1, 5),
+            (0, 3),
+            (2, 7),
+            (5, 2),
+            (4, 0),
+            (3, 6),
+            (7, 1),
+        ];
+        let display = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let screen = &display.screen;
+        let settings = DeviceSettings::default();
+        let mut saver = ScreensaverUiState::new();
+        let mut hits = 0;
+        for (index, (a, b)) in pairs.into_iter().enumerate() {
+            if index == 8 {
+                saver.deactivate(screen);
+                assert!(!saver.active);
+                assert_eq!(
+                    lock_cache(&saver.decoded_cache).len(),
+                    INACTIVE_PHOTO_CACHE_CAPACITY
+                );
+            }
+            let pres = diptych(&photos[a], &photos[b]);
+            let expected_key = SlideKey::from_presentation(&pres);
+            let decoded = decode_slide(&saver.decoded_cache, pres, false);
+            assert_eq!(decoded.primary.as_ref().unwrap().as_slice()[0].r, a as u8);
+            assert_eq!(decoded.secondary.as_ref().unwrap().as_slice()[0].r, b as u8);
+            if index == 8 {
+                assert!(decoded.cache_hit, "recent photos survive the exit");
+            }
+            hits += usize::from(decoded.cache_hit);
+            saver.publish_decoded_slide(screen, &settings, decoded);
+            assert!(saver.active);
+            assert_eq!(saver.last_requested_slide_key.as_ref(), Some(&expected_key));
+            assert_eq!(screen.get_quack_screensaver_slide_gen(), index as i32 + 1);
+        }
+        assert!(
+            hits * 2 >= pairs.len(),
+            "only {hits} full hits in {} slides",
+            pairs.len()
+        );
     }
 
     #[test]
