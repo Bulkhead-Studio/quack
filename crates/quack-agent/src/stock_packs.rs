@@ -364,7 +364,11 @@ pub(crate) fn is_pack_user_generated(pack_dir: &Path) -> bool {
 #[derive(Debug, Default)]
 struct DiskPackStats {
     stock: BTreeSet<String>,
+    /// All user-generated pack directories on disk (used for overwrite protection and counts).
     user_generated: BTreeSet<String>,
+    /// User-generated pack directories whose `pack.toml` matches the directory ID and references
+    /// valid non-empty regular photo + audio take files (eligible to satisfy a shadowed stock slot).
+    valid_shadow_packs: BTreeSet<String>,
     has_attribution: bool,
 }
 
@@ -383,7 +387,7 @@ impl DiskPackStats {
         for id in &stamp.shadowed_user_generated {
             if !is_valid_pack_id(id)
                 || !seen_shadowed.insert(id.as_str())
-                || !self.user_generated.contains(id)
+                || !self.valid_shadow_packs.contains(id)
             {
                 return false;
             }
@@ -436,6 +440,9 @@ fn scan_disk_packs(packs_dir: &Path) -> DiskPackStats {
         }
         if is_pack_user_generated(&path) {
             stats.user_generated.insert(name_s.to_owned());
+            if validate_pack_dir(&path, name_s, true).is_ok() {
+                stats.valid_shadow_packs.insert(name_s.to_owned());
+            }
         } else if validate_stock_pack_dir(&path, name_s).is_ok() {
             stats.stock.insert(name_s.to_owned());
         }
@@ -859,18 +866,26 @@ fn write_bounded_entry<R: Read>(
 }
 
 fn validate_stock_pack_dir(dir: &Path, pack_id: &str) -> Result<(), String> {
+    validate_pack_dir(dir, pack_id, false)
+}
+
+fn validate_pack_dir(dir: &Path, pack_id: &str, expected_generated: bool) -> Result<(), String> {
     let toml_path = dir.join("pack.toml");
     let meta = fs::symlink_metadata(&toml_path)
-        .map_err(|_| format!("stock pack '{pack_id}' is missing pack.toml"))?;
+        .map_err(|_| format!("pack '{pack_id}' is missing pack.toml"))?;
     if !meta.file_type().is_file() {
-        return Err(format!("stock pack '{pack_id}' pack.toml is not a regular file"));
+        return Err(format!("pack '{pack_id}' pack.toml is not a regular file"));
     }
     let raw = fs::read_to_string(&toml_path)
-        .map_err(|e| format!("read stock {pack_id}/pack.toml: {e}"))?;
+        .map_err(|e| format!("read {pack_id}/pack.toml: {e}"))?;
     let manifest = toml::from_str::<SoundPackTomlManifest>(&raw)
-        .map_err(|e| format!("parse stock {pack_id}/pack.toml: {e}"))?;
-    if manifest.generated || manifest.id != pack_id || manifest.images.is_empty() || manifest.takes.is_empty() {
-        return Err(format!("invalid stock manifest for '{pack_id}'"));
+        .map_err(|e| format!("parse {pack_id}/pack.toml: {e}"))?;
+    if manifest.generated != expected_generated
+        || manifest.id != pack_id
+        || manifest.images.is_empty()
+        || manifest.takes.is_empty()
+    {
+        return Err(format!("invalid manifest for '{pack_id}'"));
     }
     let files = manifest.thumb.as_deref().into_iter()
         .chain(manifest.images.iter().flat_map(|img| {
@@ -884,7 +899,7 @@ fn validate_stock_pack_dir(dir: &Path, pack_id: &str) -> Result<(), String> {
             || ensure_no_symlink_components(dir, path).is_err()
             || !nonempty_regular_file(&dir.join(path))
         {
-            return Err(format!("stock pack '{pack_id}' has a missing or invalid referenced file"));
+            return Err(format!("pack '{pack_id}' has a missing or invalid referenced file"));
         }
     }
     Ok(())
@@ -1537,11 +1552,14 @@ file = "takes/take_1.ogg"
         let packs_dir = tmp.path().join("packs");
         let sha = make_standard_two_pack_tar(&tar_path);
 
-        // Pre-populate a user-generated `duck` pack with a sentinel asset.
+        // Pre-populate a valid user-generated `duck` pack with a sentinel asset.
         let user_duck = packs_dir.join("duck");
         fs::create_dir_all(user_duck.join("photos")).unwrap();
+        fs::create_dir_all(user_duck.join("takes")).unwrap();
         fs::write(user_duck.join("pack.toml"), sample_pack_toml("duck", true)).unwrap();
+        fs::write(user_duck.join("thumb.webp"), b"USER-THUMB").unwrap();
         fs::write(user_duck.join("photos/photo_1.webp"), b"USER-GENERATED-SENTINEL").unwrap();
+        fs::write(user_duck.join("takes/take_1.ogg"), b"USER-AUDIO").unwrap();
 
         let cfg = StockPacksSyncConfig {
             packs_dir: packs_dir.clone(),
@@ -1760,8 +1778,12 @@ file = "takes/take_1.ogg"
 
     fn mark_generated(packs: &Path, id: &str) {
         let dir = packs.join(id);
-        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(dir.join("photos")).unwrap();
+        fs::create_dir_all(dir.join("takes")).unwrap();
         fs::write(dir.join("pack.toml"), sample_pack_toml(id, true)).unwrap();
+        fs::write(dir.join("thumb.webp"), b"thumbnail").unwrap();
+        fs::write(dir.join("photos/photo_1.webp"), b"photo").unwrap();
+        fs::write(dir.join("takes/take_1.ogg"), b"audio").unwrap();
     }
 
     #[test]
@@ -1854,6 +1876,41 @@ file = "takes/take_1.ogg"
         )
         .expect("exact canonical shadowed IDs must succeed");
         assert_eq!(ok.installed_packs, 284);
+        assert_eq!(stock_packs_status(packs)["synced"], true);
+
+        // Tampering a shadowed pack's canonical ID (`goat` -> `family`) must fail sync & stamp
+        // while keeping overwrite protection (`user_generated` classification) intact.
+        let goat_toml = packs.join("goat/pack.toml");
+        let valid_goat = fs::read_to_string(&goat_toml).unwrap();
+        fs::write(&goat_toml, sample_pack_toml("family", true)).unwrap();
+        assert!(is_pack_user_generated(&packs.join("goat")));
+        assert_eq!(stock_packs_status(packs)["synced"], false);
+        assert!(stamp_local_stock_packs_with_shadowed(
+            packs,
+            STOCK_PACKS_VERSION,
+            STOCK_PACKS_SHA256,
+            STOCK_PACKS_COUNT,
+            &["car".into(), "fly".into(), "goat".into()],
+        )
+        .is_err());
+        fs::write(&goat_toml, valid_goat).unwrap();
+        assert_eq!(stock_packs_status(packs)["synced"], true);
+
+        // Deleting a shadowed pack's sole audio file must likewise report synced=false and fail
+        // re-stamping while still protecting the user-generated directory from overwrite.
+        let goat_audio = packs.join("goat/takes/take_1.ogg");
+        fs::remove_file(&goat_audio).unwrap();
+        assert!(is_pack_user_generated(&packs.join("goat")));
+        assert_eq!(stock_packs_status(packs)["synced"], false);
+        assert!(stamp_local_stock_packs_with_shadowed(
+            packs,
+            STOCK_PACKS_VERSION,
+            STOCK_PACKS_SHA256,
+            STOCK_PACKS_COUNT,
+            &["car".into(), "fly".into(), "goat".into()],
+        )
+        .is_err());
+        fs::write(&goat_audio, b"audio").unwrap();
         assert_eq!(stock_packs_status(packs)["synced"], true);
     }
 

@@ -1168,8 +1168,18 @@ mod tests {
         let packs = dir.path();
         std::fs::write(packs.join("ATTRIBUTION.md"), "Stock attribution").unwrap();
         for id in ["car", "fly"] {
-            std::fs::create_dir(packs.join(id)).unwrap();
-            std::fs::write(packs.join(id).join("pack.toml"), "generated = true").unwrap();
+            let pdir = packs.join(id);
+            std::fs::create_dir_all(pdir.join("photos")).unwrap();
+            std::fs::create_dir_all(pdir.join("takes")).unwrap();
+            std::fs::write(
+                pdir.join("pack.toml"),
+                format!(
+                    "schema_version = 2\nid = \"{id}\"\ngenerated = true\n[[photos]]\nfile = \"photos/photo_1.webp\"\n[[takes]]\nid = \"{id}-1\"\nfile = \"takes/take_1.ogg\"\n"
+                ),
+            )
+            .unwrap();
+            std::fs::write(pdir.join("photos/photo_1.webp"), b"img").unwrap();
+            std::fs::write(pdir.join("takes/take_1.ogg"), b"aud").unwrap();
         }
         let args = |extra: &[&str]| {
             [

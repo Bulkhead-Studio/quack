@@ -102,6 +102,10 @@ pub struct JobListResponse {
 struct JobEntry {
     record: JobRecord,
     cancel_flag: Arc<AtomicBool>,
+    /// True once the worker has crossed the irreversible publication commit boundary;
+    /// `cancel()` and `dismiss()` must fail closed while committing so a job can never
+    /// report `Cancelled` after mutating disk/archive/stock state.
+    committing: bool,
 }
 
 /// Unified thread-safe registry for all async background tasks.
@@ -163,6 +167,7 @@ impl JobRegistry {
                 JobEntry {
                     record: record.clone(),
                     cancel_flag: cancel_flag.clone(),
+                    committing: false,
                 },
             );
         }
@@ -197,6 +202,29 @@ impl JobRegistry {
         }
     }
 
+    /// Linearize publication commit against concurrent `cancel()` / `dismiss()` calls.
+    /// Returns `true` and fences further cancellation until `mark_ready` / `mark_failed` /
+    /// `abort_commit`; returns `false` if the job was already cancelled, dismissed, or terminal.
+    pub fn try_begin_commit(&self, job_id: &str) -> bool {
+        let mut map = self.entries.lock().unwrap();
+        let Some(entry) = map.get_mut(job_id) else {
+            return false;
+        };
+        if entry.record.status.is_terminal() || entry.cancel_flag.load(Ordering::SeqCst) {
+            return false;
+        }
+        entry.committing = true;
+        true
+    }
+
+    /// Release the commit fence if publication failed before committing so the job can fail cleanly.
+    pub fn abort_commit(&self, job_id: &str) {
+        let mut map = self.entries.lock().unwrap();
+        if let Some(entry) = map.get_mut(job_id) {
+            entry.committing = false;
+        }
+    }
+
     /// Transition an active job to `Ready` with its `result_ref`.
     /// Also prunes any older `Ready` entry with the exact same `(kind, result_ref)` so
     /// duplicate Ready cards for the same pack never accumulate.
@@ -209,6 +237,7 @@ impl JobRegistry {
                 if entry.record.status.is_terminal() || entry.cancel_flag.load(Ordering::SeqCst) {
                     return None;
                 }
+                entry.committing = false;
                 entry.record.status = JobStatus::Ready;
                 entry.record.stage = "Ready".to_string();
                 entry.record.progress = 1.0;
@@ -242,6 +271,7 @@ impl JobRegistry {
                 if entry.record.status.is_terminal() || entry.cancel_flag.load(Ordering::SeqCst) {
                     return None;
                 }
+                entry.committing = false;
                 entry.record.status = JobStatus::Failed;
                 entry.record.stage = "Failed".to_string();
                 entry.record.error = Some(error.into());
@@ -271,6 +301,11 @@ impl JobRegistry {
                     entry.record.status
                 ));
             }
+            if entry.committing {
+                return Err(format!(
+                    "job '{job_id}' is committing installation and cannot be cancelled"
+                ));
+            }
             entry.cancel_flag.store(true, Ordering::SeqCst);
             entry.record.status = JobStatus::Cancelled;
             entry.record.stage = "Cancelled".to_string();
@@ -292,11 +327,16 @@ impl JobRegistry {
     pub fn dismiss_visible(&self, job_id: &str, include_creator: bool) -> Result<JobRecord, String> {
         let (record, was_active) = {
             let mut map = self.entries.lock().unwrap();
-            let visible = map
+            let Some(existing) = map
                 .get(job_id)
-                .is_some_and(|e| include_creator || household_job(&e.record.kind));
-            if !visible {
+                .filter(|e| include_creator || household_job(&e.record.kind))
+            else {
                 return Err(format!("job '{job_id}' not found"));
+            };
+            if existing.committing {
+                return Err(format!(
+                    "job '{job_id}' is committing installation and cannot be dismissed"
+                ));
             }
             let mut entry = map.remove(job_id).unwrap();
             let was_active = entry.record.status.is_active();

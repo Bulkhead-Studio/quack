@@ -1158,34 +1158,22 @@ impl SoundsPipeline {
     }
 
     /// Publish both newly created and rehydrated packs while the caller holds
-    /// `publication_lock` and the cross-process `StockPacksDirLock`.
+    /// `publication_lock` and the cross-process `StockPacksDirLock` (and, for create jobs,
+    /// has already entered the `JobRegistry::try_begin_commit` boundary).
     async fn install_staged_pack_locked(
         &self,
         stage_path: &Path,
         manifest: &PackManifest,
-        cancel_job_id: Option<&str>,
         _dir_lock: &crate::stock_packs::StockPacksDirLock,
     ) -> Result<PathBuf, String> {
-        if let Some(job_id) = cancel_job_id
-            && self.is_cancelled(job_id)
-        {
-            return Err("cancelled".into());
-        }
         let packs_dir = self.installed_dir();
         let stage_path = stage_path.to_owned();
         let pack_id = manifest.id.clone();
         let generated = manifest.generated;
-        let job_registry = Arc::clone(&self.job_registry);
-        let cancel_job_id = cancel_job_id.map(str::to_owned);
         tokio::task::spawn_blocking(move || {
             use crate::stock_packs::{is_pack_user_generated, record_shadowed_stock_pack_locked};
             use std::fs;
 
-            if let Some(ref job_id) = cancel_job_id
-                && job_registry.is_cancelled(job_id)
-            {
-                return Err("cancelled".into());
-            }
             let dest = packs_dir.join(&pack_id);
             let backup = packs_dir.join(format!(".{pack_id}.prev"));
             if backup.exists() {
@@ -1256,7 +1244,7 @@ impl SoundsPipeline {
         self.evict_for_install(manifest.total_bytes, manifest.pinned, &manifest.id)?;
 
         let dest = self
-            .install_staged_pack_locked(stage_path, &manifest, None, dir_lock)
+            .install_staged_pack_locked(stage_path, &manifest, dir_lock)
             .await?;
 
         let thumb_path_str = manifest
@@ -2431,7 +2419,10 @@ impl SoundsPipeline {
         // Re-verify staged `pack.toml` + media integrity from staging disk before atomic swap.
         verify_staged_pack(stage_path)?;
 
-        if self.is_cancelled(job_id) {
+        // Linearize cancellation against irreversible publication (archive, LRU eviction, atomic
+        // swap, and stock shadow stamping) under the JobRegistry mutex so a late cancel can never
+        // report `Cancelled` while leaving disk/archive mutated.
+        if !self.job_registry.try_begin_commit(job_id) {
             return Err("cancelled".into());
         }
 
@@ -2444,7 +2435,10 @@ impl SoundsPipeline {
                     .map_err(|e| format!("atomic archive sync: {e}")));
             // After an exchange this path holds the previous archive. On failure it holds staging.
             let _ = std::fs::remove_dir_all(&arch_tmp);
-            result?;
+            if let Err(err) = result {
+                self.job_registry.abort_commit(job_id);
+                return Err(err);
+            }
             Some(format!("file://{}", arch_dest.display()))
         } else {
             None
@@ -2452,12 +2446,22 @@ impl SoundsPipeline {
 
         // 7. Enforce 112 MiB installed cap (with 32 MiB reserved for pinned Packs) via LRU eviction
         // of unpinned packs ONLY — preserving SQLite FTS5 rows with `local_path = NULL`!
-        self.evict_for_install(manifest.total_bytes, manifest.pinned, &pack_id)?;
+        if let Err(err) = self.evict_for_install(manifest.total_bytes, manifest.pinned, &pack_id) {
+            self.job_registry.abort_commit(job_id);
+            return Err(err);
+        }
 
         // 8. Atomic install directly into `<packs_dir>/<pack_id>` preserving working packs on error.
-        let dest = self
-            .install_staged_pack_locked(stage_path, &manifest, Some(job_id), &_dir_lock)
-            .await?;
+        let dest = match self
+            .install_staged_pack_locked(stage_path, &manifest, &_dir_lock)
+            .await
+        {
+            Ok(dest) => dest,
+            Err(err) => {
+                self.job_registry.abort_commit(job_id);
+                return Err(err);
+            }
+        };
 
         // 9. Update SQLite FTS5 Pack index + live hot Sounds catalog.
         let aliases_en = aliases_map
@@ -3931,6 +3935,25 @@ mod tests {
             3,
             "concurrent add_take across independent pipelines must preserve all 3 takes in archive"
         );
+
+        // (d) Commit boundary linearizes late cancellation: once `try_begin_commit` succeeds,
+        // `cancel()` and `dismiss()` must fail closed so a job can never report `Cancelled`
+        // while leaving a replaced stock pack on disk.
+        {
+            let reg = JobRegistry::new();
+            let _ = reg.register("commit-job", "sounds.create", "Duck", "Installing", 0.9, 1);
+            assert!(reg.try_begin_commit("commit-job"));
+            assert!(reg.cancel("commit-job").is_err(), "cancel during commit must fail closed");
+            assert!(reg.dismiss("commit-job").is_err(), "dismiss during commit must fail closed");
+            assert!(!reg.is_cancelled("commit-job"));
+            reg.mark_ready("commit-job", "duck");
+            assert!(!reg.is_cancelled("commit-job"));
+
+            // Conversely, if cancel wins before try_begin_commit, commit fails closed.
+            let _ = reg.register("cancelled-job", "sounds.create", "Duck", "Staging", 0.5, 2);
+            reg.cancel("cancelled-job").unwrap();
+            assert!(!reg.try_begin_commit("cancelled-job"));
+        }
     }
 
     #[tokio::test]
