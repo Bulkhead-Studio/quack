@@ -2654,7 +2654,7 @@ impl Core {
         let settings = self.quack.runtime().ctx.settings.get();
         let photo_screensaver_active = settings.active_app == "photos";
         let overlay_active = self.phase == Phase::Error
-            || self.quack.runtime().ctx.canvas.snapshot().active
+            || self.quack.runtime().ctx.canvas.is_active()
             || (settings.active_app == "sounds" && self.quack.runtime().ctx.sounds.active().is_some());
         let obs = IdleObservation {
             active_app: settings.active_app,
@@ -3721,15 +3721,13 @@ impl Core {
         // local ringing engine the moment they expire so they ring the bell and accept "Stop".
         let quack_due = self.quack.runtime().ctx.timers.take_due();
         if !quack_due.is_empty() {
+            self.quack.runtime().ctx.canvas.note_activity();
             let now = now_unix();
             for t in quack_due {
                 log::info!(
                     event = "quack_timer_due",
-                    id = t.id.as_str(),
-                    label = t.label.as_str();
-                    "quack timer {} ({}) due",
-                    t.id,
-                    t.label
+                    id = t.id.as_str();
+                    "quack timer {} due", t.id
                 );
                 self.d.timers.start_local(Some(t.label), 0, now);
             }
@@ -3835,6 +3833,7 @@ impl Core {
         self.ui(UiCommand::Messages(Vec::new()));
         self.refresh_rows(true);
         if self.phase == Phase::Ringing {
+            self.quack.runtime().ctx.canvas.note_activity();
             self.go_idle();
         }
     }
@@ -10149,6 +10148,149 @@ mod tests {
             );
             assert!(!sm.is_full_screen_clock());
         }
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn canvas_stay_on_survives_a_due_timer_and_returns_from_ringing() {
+        use crate::quack_bridge::QuackUiDriver;
+        use crate::ui::Screen;
+        use crate::ui::renderer::{Kind, prepare_fb};
+        use quack_agent::{canvas::FixtureCanvasGenerator, policy::CallerPrincipal};
+        use serde_json::json;
+        use slint::platform::{PointerEventButton, WindowEvent};
+        use slint::{LogicalPosition, LogicalSize};
+
+        let (_dir, mut core, commands) = spawn_plain_test_core();
+        let controller = Arc::clone(&core.quack);
+        let ctx = &controller.runtime().ctx;
+        let screen = prepare_fb(Kind::Headless, std::path::Path::new(""), 0)
+            .unwrap()
+            .screen;
+        Screen::window(&screen).set_size(LogicalSize::new(1280., 800.));
+        screen.set_still(true);
+        let (tx, events) = std::sync::mpsc::channel();
+        let mut driver = QuackUiDriver::new(Arc::clone(&controller), core.d.player.clone(), tx);
+        driver.wire_callbacks(&screen);
+        ctx.canvas.set_generator(Arc::new(FixtureCanvasGenerator));
+        let launch = controller.invoke_sync(
+            CallerPrincipal::TouchUi,
+            "canvas.show",
+            json!({"template_kind":"board", "brief":"Morning pancakes", "wait":true}),
+        );
+        assert!(launch.ok, "{}", launch.output);
+        ctx.canvas.interact("next_step", json!({}), None).unwrap();
+        let started = ctx.canvas.interact("start_timer", json!({}), None).unwrap();
+        let timer = ctx
+            .timers
+            .list()
+            .pop()
+            .expect("step must register an OS timer");
+        assert_eq!(started["timer_id"], timer.id);
+        let before = ctx.canvas.snapshot();
+        assert!(before.stay_on);
+        ctx.settings.set_active_app("clock").unwrap();
+        driver.sync_now(&screen);
+        assert!(screen.canvas_stay_on());
+        let now = Instant::now();
+        assert_eq!(core.step_idle_state_at(now), IdleTransition::None);
+        assert_eq!(
+            core.step_idle_state_at(now + Duration::from_secs(180)),
+            IdleTransition::None
+        );
+        assert!(!core.state_snapshot().full_screen_clock);
+        assert!(
+            !ctx.canvas
+                .park_if_idle(before.session_id, now + Duration::from_secs(2701))
+        );
+
+        // Move this exact timer's deadline into the past using the deterministic store clock.
+        ctx.timers.pause_at(&timer.id, timer.created_at).unwrap();
+        let start = timer.created_at - Duration::from_secs(timer.duration_secs + 1);
+        ctx.timers.resume_at(&timer.id, start).unwrap();
+        core.tick();
+        assert_eq!(core.phase, Phase::Ringing);
+        let apply_views = || {
+            for command in commands.try_iter() {
+                if let UiCommand::View(phase) = command {
+                    Screen::set_state(&screen, phase.name());
+                }
+            }
+        };
+        apply_views();
+        assert_eq!(screen.get_screen_overlay(), "timer_ringing");
+        screen.invoke_stop_clicked();
+        controller.flush_touch_queue();
+        let stop = events
+            .try_iter()
+            .find(|e| matches!(e, CoreEvent::Ui(UiEvent::Stop)))
+            .expect("the Stop control must notify Core");
+        core.handle(stop);
+        apply_views();
+        driver.sync_now(&screen);
+        assert_eq!(screen.get_screen_overlay(), "canvas");
+        let after = ctx.canvas.snapshot();
+        assert!(after.active, "a ringing timer must only cover the canvas");
+        assert_eq!(
+            (after.session_id, after.round_index),
+            (before.session_id, before.round_index)
+        );
+        assert!(ctx.timers.list().is_empty());
+        assert!(after.step_timer.is_none() && after.progress.timers.is_empty());
+        assert_eq!(core.d.mic.mode(), MicMode::Wake);
+
+        // Silence after dismissal reaches the parking deadline. Tap the actual Home control.
+        let idle = Instant::now();
+        assert!(
+            !ctx.canvas
+                .park_if_idle(before.session_id, idle + Duration::from_secs(2699))
+        );
+        assert!(
+            ctx.canvas
+                .park_if_idle(before.session_id, idle + Duration::from_secs(2701))
+        );
+        driver.sync_now(&screen);
+        assert!(!screen.is_canvas_active() && !screen.canvas_stay_on());
+        assert!(screen.get_quack_board().parked);
+        assert!(
+            screen.get_home_receipt_surface(),
+            "{}",
+            screen.get_screen_overlay()
+        );
+        let (tree, _) = screen.qa_ui_tree();
+        let resume = tree["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|el| el["label"] == "Resume" && el["role"] == "Button")
+            .expect("parked board must offer Resume on Home");
+        let [x, y, w, h]: [f32; 4] = serde_json::from_value(resume["bounds"].clone()).unwrap();
+        let position = LogicalPosition::new(x + w / 2., y + h / 2.);
+        let button = PointerEventButton::Left;
+        let window = Screen::window(&screen);
+        window.dispatch_event(WindowEvent::PointerMoved { position });
+        window.dispatch_event(WindowEvent::PointerPressed { position, button });
+        window.dispatch_event(WindowEvent::PointerReleased { position, button });
+        controller.flush_touch_queue();
+        driver.sync_now(&screen);
+        assert!(screen.canvas_stay_on());
+        let resumed = ctx.canvas.snapshot();
+        assert_eq!(
+            (resumed.session_id, resumed.round_index),
+            (before.session_id, before.round_index)
+        );
+        ctx.canvas
+            .interact("stay_on", json!({"value":false}), None)
+            .unwrap();
+        driver.sync_now(&screen);
+        assert!(!screen.canvas_stay_on());
+        ctx.canvas.close();
+        driver.sync_now(&screen);
+        assert_eq!(core.step_idle_state_at(idle), IdleTransition::None);
+        assert_eq!(
+            core.step_idle_state_at(idle + Duration::from_secs(180)),
+            IdleTransition::EnterFullScreenClock
+        );
     }
 
     #[cfg(feature = "qa")]

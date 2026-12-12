@@ -219,9 +219,22 @@ pub struct SpatialTurnSnapshot {
     pub rollbacks_delta: u64,
 }
 
+/// Structural state only. Document text, labels and generated identifiers never enter traces.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CanvasTelemetry {
+    pub board: bool,
+    pub render: String,
+    pub stay_on: bool,
+    pub parked: bool,
+    pub checked: usize,
+    pub step: Option<u32>,
+}
+
 /// Structured monotonic per-turn trace record shared identically by production units and evals.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TurnTrace {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canvas: Option<CanvasTelemetry>,
     pub turn_id: u64,
     pub presentation_id: u64,
     pub started_at: DateTime<Utc>,
@@ -443,6 +456,8 @@ pub struct DiagnosticsCounters {
 /// Complete payload returned by `device.diagnostics` and `quackctl trace`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiagnosticsSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canvas: Option<CanvasTelemetry>,
     pub counters: DiagnosticsCounters,
     pub recent_turns: Vec<TurnTrace>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -460,6 +475,7 @@ impl ActiveTurnTimer {
         Self {
             origin: Instant::now(),
             trace: TurnTrace {
+                canvas: None,
                 turn_id,
                 presentation_id,
                 started_at: Utc::now(),
@@ -701,6 +717,7 @@ pub struct TraceStore {
     capacity: usize,
     persist: std::sync::Arc<TracePersist>,
     spatial_hooks: Mutex<Option<SpatialTraceHooks>>,
+    canvas: std::sync::OnceLock<std::sync::Weak<crate::canvas::CanvasService>>,
     spatial_turn_lock: Mutex<()>,
     active_spatial_epoch: AtomicU64,
     reconnect_count: AtomicU64,
@@ -724,6 +741,7 @@ impl TraceStore {
                 retention_days: DEFAULT_TRACE_RETENTION_DAYS,
             }),
             spatial_hooks: Mutex::new(None),
+            canvas: Default::default(),
             spatial_turn_lock: Mutex::new(()),
             active_spatial_epoch: AtomicU64::new(0),
             reconnect_count: AtomicU64::new(0),
@@ -763,6 +781,7 @@ impl TraceStore {
                 retention_days: DEFAULT_TRACE_RETENTION_DAYS,
             }),
             spatial_hooks: Mutex::new(None),
+            canvas: Default::default(),
             spatial_turn_lock: Mutex::new(()),
             active_spatial_epoch: AtomicU64::new(0),
             reconnect_count: AtomicU64::new(0),
@@ -953,7 +972,18 @@ impl TraceStore {
         cb.and_then(|f| f())
     }
 
+    pub(crate) fn attach_canvas(&self, canvas: &std::sync::Arc<crate::canvas::CanvasService>) {
+        let _ = self.canvas.set(std::sync::Arc::downgrade(canvas));
+    }
+
+    fn canvas_telemetry(&self) -> Option<CanvasTelemetry> {
+        self.canvas.get()?.upgrade()?.telemetry()
+    }
+
     pub fn push(&self, mut trace: TurnTrace) {
+        if trace.canvas.is_none() {
+            trace.canvas = self.canvas_telemetry();
+        }
         if trace.spatial.is_none()
             && !matches!(trace.status.as_str(), "cancelled" | "interrupted")
         {
@@ -1096,6 +1126,7 @@ impl TraceStore {
     pub fn snapshot(&self, limit: usize) -> DiagnosticsSnapshot {
         let live = self.live_spatial();
         DiagnosticsSnapshot {
+            canvas: self.canvas_telemetry(),
             counters: self.counters_with_live(live.as_ref()),
             recent_turns: self.recent(limit),
             spatial: live,

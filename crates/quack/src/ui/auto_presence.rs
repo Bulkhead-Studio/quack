@@ -346,6 +346,7 @@ pub struct PresenceContext {
     pub screen_off: bool,
     pub ringing: bool,
     pub media_playing: bool,
+    pub canvas_stay_on: bool,
     pub mic_muted: bool,
     pub qa_silent: bool,
     pub pet_only_home: bool,
@@ -612,6 +613,11 @@ impl AutoPresenceEngine {
             Some(PresenceZone::Room | PresenceZone::Near | PresenceZone::Wave)
         );
         let occupied_now = self.vcnl_near || self.ultrasonic_room || self.ha_room || self.ha_near;
+        // Keep a fresh inactivity deadline for Resume without synthesizing user
+        // input, waking a manually slept panel or disabling the wave detector.
+        if ctx.canvas_stay_on && !ctx.sleep_focus {
+            self.last_activity_at = ctx.now;
+        }
         if policy.dark_sleep
             && !self.sleeping
             && !ctx.screen_off
@@ -971,6 +977,7 @@ mod tests {
             screen_off: false,
             ringing: false,
             media_playing: false,
+            canvas_stay_on: false,
             mic_muted: false,
             qa_silent: false,
             pet_only_home: false,
@@ -1290,6 +1297,46 @@ mod tests {
             .iter()
             .any(|a| matches!(a, PresenceAction::SetApproachUi { near: false, .. })));
         assert_eq!(engine.snapshot().zone, PresenceZone::Away);
+    }
+
+    #[test]
+    fn canvas_stay_on_holds_empty_room_sleep_without_simulating_occupancy() {
+        let t0 = Instant::now();
+        let mut engine = AutoPresenceEngine::new(t0);
+        let policy = PresencePolicy {
+            dark_sleep: true,
+            empty_sleep_secs: 180,
+            ..PresencePolicy::default()
+        };
+        let mut ctx = base_ctx(t0);
+        ctx.canvas_stay_on = true;
+        ctx.now = t0 + Duration::from_secs(2700);
+        let active = engine.tick(&policy, ctx);
+        assert!(
+            !active
+                .iter()
+                .any(|a| matches!(a, PresenceAction::SoftSleepScreen { .. }))
+        );
+        assert_eq!(engine.snapshot().zone, PresenceZone::Away);
+        assert!(engine.snapshot().last_source.is_none());
+
+        // A parked board needs a fresh idle interval for the Resume control.
+        ctx.canvas_stay_on = false;
+        ctx.now += Duration::from_secs(179);
+        assert!(
+            !engine
+                .tick(&policy, ctx)
+                .iter()
+                .any(|a| { matches!(a, PresenceAction::SoftSleepScreen { .. }) })
+        );
+        ctx.now += Duration::from_secs(1);
+        assert!(
+            engine
+                .tick(&policy, ctx)
+                .contains(&PresenceAction::SoftSleepScreen {
+                    reason: "room_empty",
+                })
+        );
     }
 
     #[test]

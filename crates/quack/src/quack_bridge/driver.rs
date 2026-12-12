@@ -350,6 +350,17 @@ impl QuackUiDriver {
         self.presence_ultrasonic_rate = capture_rate;
     }
 
+    /// Read the projected stack after all overlay owners have had a chance to paint.
+    fn observe_screen(&self, screen: &impl Screen) {
+        let ctx = &self.controller.runtime.ctx;
+        ctx.observe_screen(quack_agent::screen_context::ScreenObservation::new(
+            slint_page_to_quack_app(&screen.get_page()),
+            &screen.get_screen_overlay(),
+            screen.get_screen_options(),
+            ctx.canvas.presentation_key(),
+        ));
+    }
+
     /// Paint the initial state while image and audio workers load assets.
     pub fn sync_now(&mut self, screen: &impl Screen) {
         let size = screen.window().size();
@@ -378,6 +389,7 @@ impl QuackUiDriver {
         self.sync_voice_configured(screen, companion_dirty);
         self.poll_presence(screen, crate::core::Phase::Home);
         self.sync_weather_ui(screen);
+        self.observe_screen(screen);
         self.initialized = true;
         self.last_sync = Instant::now();
     }
@@ -616,15 +628,11 @@ impl QuackUiDriver {
                     .set_mirror_surface(mirror_active_ui, src_opt);
             }
             if mirror_active_ui {
-                let label = match src_opt {
-                    Some(s) => format!("AirPlay mirroring from {s}"),
-                    None => "AirPlay mirroring active".to_string(),
-                };
                 self.controller
                     .runtime
                     .ctx
                     .events
-                    .record_screen_moment("mirror", label);
+                    .record_screen_moment("mirror", "AirPlay mirroring active");
             } else {
                 self.controller
                     .runtime
@@ -706,6 +714,7 @@ impl QuackUiDriver {
         }
         self.sync_weather_ui(screen);
         self.poll_sound(screen, phase, now);
+        self.observe_screen(screen);
         // The queue also holds notifications emitted before the driver subscribed.
         while !matches!(self.ready_events.try_recv(),
             Err(tokio::sync::broadcast::error::TryRecvError::Empty | tokio::sync::broadcast::error::TryRecvError::Closed))

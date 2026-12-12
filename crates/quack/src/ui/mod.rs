@@ -502,6 +502,23 @@ pub struct CanvasOptionItemView {
     pub state: String,
 }
 
+/// User-facing document state shared by the native stage and its Home resume action.
+#[derive(Debug, Clone, Default)]
+pub struct BoardView {
+    pub rows: Vec<CanvasOptionItemView>,
+    pub lang: String,
+    pub section: String,
+    pub detail: String,
+    pub next: String,
+    pub timer: String,
+    pub timer_command: String,
+    pub scale: String,
+    pub units: String,
+    pub stay_on: bool,
+    pub parked: bool,
+    pub loading: bool,
+}
+
 /// Snapshot of the active Interactive Canvas Stage (`QuackCanvasStage`).
 #[derive(Debug, Clone, Default)]
 pub struct CanvasStageView {
@@ -526,6 +543,7 @@ pub struct CanvasStageView {
     pub wpe_frame: Image,
     pub story_illustration: Image,
     pub options: Vec<CanvasOptionItemView>,
+    pub board: BoardView,
 }
 
 /// The setters, getters and callbacks of `CompanionWindow` the body uses, with plain Rust
@@ -539,6 +557,8 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn get_state(&self) -> String;
     fn set_page(&self, s: &str);
     fn get_page(&self) -> String;
+    fn get_screen_overlay(&self) -> String;
+    fn get_screen_options(&self) -> Vec<String>;
     /// Restore the route that was visible before the camera wall opened.
     fn camera_wall_closed(&self);
     #[cfg(feature = "qa")]
@@ -730,7 +750,7 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn on_shell_history(&self, f: impl Fn(String, i32, bool) -> String + 'static);
     fn on_talk_clicked(&self, f: impl Fn() + 'static);
     fn on_character_touched(&self, f: impl Fn() + 'static);
-    fn on_stop_clicked(&self, f: impl Fn() + 'static);
+    fn on_stop_clicked(&self, f: impl Fn(&Self) + 'static);
     fn on_false_wake_clicked(&self, f: impl Fn() + 'static);
     fn on_message_ok(&self, f: impl Fn(usize) + 'static);
     fn on_home_assistant_clicked(&self, f: impl Fn() + 'static);
@@ -875,6 +895,7 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn is_canvas_active(&self) -> bool {
         false
     }
+    fn canvas_stay_on(&self) -> bool;
     fn is_sounds_overlay_active(&self) -> bool {
         false
     }
@@ -1549,6 +1570,10 @@ macro_rules! impl_screen {
                     obj.insert("canvas_score".into(), serde_json::json!(self.get_quack_canvas_score()));
                     obj.insert("canvas_total_rounds".into(), serde_json::json!(self.get_quack_canvas_total_rounds()));
                     obj.insert("canvas_completed".into(), serde_json::json!(self.get_quack_canvas_completed()));
+                    obj.insert("canvas_stay_on".into(), serde_json::json!(self.canvas_stay_on()));
+                    obj.insert("canvas_parked".into(), serde_json::json!(self.get_quack_board().parked));
+                    obj.insert("canvas_loading".into(), serde_json::json!(self.get_quack_board().loading));
+                    obj.insert("screen_overlay".into(), serde_json::json!(self.get_screen_overlay().as_str()));
                     obj.insert("play_cards_count".into(), serde_json::json!(self.get_quack_play_cards().row_count()));
                     obj.insert("weather_ready".into(), serde_json::json!(self.get_quack_weather_ready()));
                     obj.insert("weather_ambient_moment".into(), serde_json::json!(self.get_quack_weather_ambient_moment()));
@@ -1565,6 +1590,16 @@ macro_rules! impl_screen {
 
             fn get_page(&self) -> String {
                 $m::CompanionWindow::get_page(self).into()
+            }
+            fn get_screen_overlay(&self) -> String {
+                $m::CompanionWindow::get_screen_overlay(self).into()
+            }
+            fn get_screen_options(&self) -> Vec<String> {
+                (0..self.get_screen_option_count().min(12))
+                    .map(|i| self.invoke_screen_option(i))
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect()
             }
             fn camera_wall_closed(&self) {
                 $m::CompanionWindow::invoke_camera_wall_closed(self);
@@ -1970,6 +2005,10 @@ macro_rules! impl_screen {
             }
             fn is_canvas_active(&self) -> bool {
                 $m::CompanionWindow::get_quack_canvas_active(self)
+            }
+            fn canvas_stay_on(&self) -> bool {
+                self.get_quack_canvas_active() && self.get_quack_canvas_stay_on()
+                    && !self.get_is_night() && self.get_quack_focus_mode() != "sleep"
             }
             fn is_sounds_overlay_active(&self) -> bool {
                 $m::CompanionWindow::get_sounds_fullbleed(self)
@@ -2414,8 +2453,13 @@ macro_rules! impl_screen {
             fn on_character_touched(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_character_touched(self, f)
             }
-            fn on_stop_clicked(&self, f: impl Fn() + 'static) {
-                $m::CompanionWindow::on_stop_clicked(self, f)
+            fn on_stop_clicked(&self, f: impl Fn(&Self) + 'static) {
+                let weak = self.as_weak();
+                $m::CompanionWindow::on_stop_clicked(self, move || {
+                    if let Some(screen) = weak.upgrade() {
+                        f(&screen);
+                    }
+                })
             }
             fn on_false_wake_clicked(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_false_wake_clicked(self, f)
@@ -3820,7 +3864,26 @@ macro_rules! impl_screen {
                 );
             }
             fn set_canvas_stage(&self, stage: &CanvasStageView) {
-                $m::CompanionWindow::set_quack_canvas_active(self, stage.active);
+                let board = &stage.board;
+                // Ringing hides clock controls and can leave Home in standby.
+                // Reveal Resume once, then let the normal idle clock take over.
+                if board.parked && !self.get_quack_board().parked {
+                    self.set_standby(false);
+                }
+                self.set_quack_canvas_active(stage.active && !board.parked);
+                self.set_quack_canvas_stay_on(board.stay_on);
+                self.set_quack_board($m::BoardDetails {
+                    lang: board.lang.as_str().into(),
+                    section: board.section.as_str().into(),
+                    detail: board.detail.as_str().into(),
+                    next: board.next.as_str().into(),
+                    timer: board.timer.as_str().into(),
+                    timer_command: board.timer_command.as_str().into(),
+                    scale: board.scale.as_str().into(),
+                    units: board.units.as_str().into(),
+                    parked: board.parked,
+                    loading: board.loading,
+                });
                 $m::CompanionWindow::set_quack_canvas_title(self, stage.title.as_str().into());
                 $m::CompanionWindow::set_quack_canvas_subtitle(self, stage.subtitle.as_str().into());
                 $m::CompanionWindow::set_quack_canvas_tier(self, stage.tier.as_str().into());
@@ -3840,8 +3903,8 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_quack_canvas_has_wpe_frame(self, stage.has_wpe_frame);
                 $m::CompanionWindow::set_quack_canvas_wpe_frame(self, stage.wpe_frame.clone());
                 $m::CompanionWindow::set_quack_canvas_story_illustration(self, stage.story_illustration.clone());
-                let rows: Vec<$m::CanvasOptionItem> = stage
-                    .options
+                let options = if stage.template_kind == "board" { &board.rows } else { &stage.options };
+                let rows: Vec<$m::CanvasOptionItem> = options
                     .iter()
                     .map(|o| $m::CanvasOptionItem {
                         id: o.id.as_str().into(),
@@ -4508,6 +4571,212 @@ mod tests {
             assert_eq!(snap["youtube_captions_enabled"], serde_json::json!(true));
             assert_eq!(snap["youtube_chapter_count"], serde_json::json!(2));
             assert_eq!(snap["youtube_sponsor_band_count"], serde_json::json!(1));
+        }
+    }
+
+    #[test]
+    fn screen_options_follow_visible_rows_and_overlay_priority() {
+        let w = renderer::prepare_fb(renderer::Kind::Headless, std::path::Path::new(""), 0)
+            .unwrap()
+            .screen;
+        w.set_still(true);
+        w.set_page("youtube".into());
+        let videos = (0..8)
+            .map(|i| super::YouTubeVideoView {
+                id: format!("video{i}"),
+                title: format!("Title {i}"),
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        Screen::set_youtube_browse(&w, &videos, "Music");
+        assert_eq!(
+            w.get_screen_options(),
+            ["Title 0", "Title 1", "Title 2", "Title 3"]
+        );
+        Screen::set_youtube_kids_blocked(&w, true, "daily_limit");
+        assert!(w.get_screen_options().is_empty());
+        Screen::set_youtube_kids_blocked(&w, false, "");
+        w.set_page("timers".into());
+        w.set_canvas_stage(&super::CanvasStageView {
+            active: true,
+            ..Default::default()
+        });
+        assert_eq!(Screen::get_screen_overlay(&w), "canvas");
+        w.set_dialog("new-timer".into());
+        assert_eq!(Screen::get_screen_overlay(&w), "confirmation");
+        Screen::set_state(&w, "ringing");
+        assert_eq!(Screen::get_screen_overlay(&w), "timer_ringing");
+        Screen::set_state(&w, "home");
+        assert_eq!(Screen::get_screen_overlay(&w), "canvas");
+        w.set_page("apps".into());
+        assert!(w.get_screen_options().is_empty());
+        w.set_canvas_stage(&Default::default());
+        assert!(w.get_screen_options().contains(&"YouTube".to_string()));
+        w.set_quack_companion_open(true);
+        assert_eq!(Screen::get_screen_overlay(&w), "companion");
+        assert!(w.get_screen_options().is_empty());
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn wpe_touch_follows_canvas_when_the_voice_bar_pushes_it_down() {
+        use slint::platform::{PointerEventButton, WindowEvent};
+        use slint::{LogicalPosition, LogicalSize};
+        use std::rc::Rc;
+
+        let w = renderer::prepare_fb(renderer::Kind::Headless, std::path::Path::new(""), 0)
+            .unwrap()
+            .screen;
+        w.set_still(true);
+        let taps = Rc::new(RefCell::new(Vec::new()));
+        let received = taps.clone();
+        Screen::on_quack_canvas_wpe_touch(&w, move |kind, x, y| {
+            if kind == 0 {
+                received.borrow_mut().push((x, y));
+            }
+        });
+        w.set_canvas_stage(&super::CanvasStageView {
+            active: true,
+            template_kind: "board".into(),
+            has_wpe_frame: true,
+            ..Default::default()
+        });
+        Screen::set_state(&w, "listening");
+        for (width, height) in [(1280., 800.), (800., 1280.)] {
+            w.window().set_size(LogicalSize::new(width, height));
+            let inset = w.get_qa_top_push_inset();
+            assert!(inset > 0.);
+            let position = LogicalPosition::new(width / 2., (height + inset) / 2.);
+            let button = PointerEventButton::Left;
+            w.window()
+                .dispatch_event(WindowEvent::PointerPressed { position, button });
+            w.window()
+                .dispatch_event(WindowEvent::PointerReleased { position, button });
+            let taps = taps.take();
+            assert_eq!(taps.len(), 1);
+            assert!((taps[0].0 - width / 2.).abs() < 0.5);
+            assert!(
+                (taps[0].1 - height / 2.).abs() < 0.5,
+                "{height}, {inset}, {taps:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn board_controls_work_in_both_orientations() {
+        use super::{BoardView, CanvasOptionItemView, CanvasStageView};
+        use slint::platform::{PointerEventButton, WindowEvent};
+        use slint::{LogicalPosition, LogicalSize};
+        use std::rc::Rc;
+
+        let w = renderer::prepare_fb(renderer::Kind::Headless, std::path::Path::new(""), 0)
+            .unwrap()
+            .screen;
+        w.set_still(true);
+        let commands = Rc::new(RefCell::new(Vec::new()));
+        let received = commands.clone();
+        Screen::on_quack_canvas_interact(&w, move |cmd, value| {
+            received.borrow_mut().push((cmd, value));
+        });
+        let touch = |label: &str| {
+            let (tree, _) = w.qa_ui_tree();
+            let bounds = &tree["elements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|el| el["label"] == label && el["role"] == "Button")
+                .unwrap_or_else(|| panic!("missing board control {label}"))["bounds"];
+            let [x, y, width, height]: [f32; 4] = serde_json::from_value(bounds.clone()).unwrap();
+            assert!(width >= 56. && height >= 56., "{label} too small {bounds}");
+            let position = LogicalPosition::new(x + width / 2., y + height / 2.);
+            let button = PointerEventButton::Left;
+            w.window()
+                .dispatch_event(WindowEvent::PointerMoved { position });
+            w.window()
+                .dispatch_event(WindowEvent::PointerPressed { position, button });
+            w.window()
+                .dispatch_event(WindowEvent::PointerReleased { position, button });
+        };
+        let tap = |label: &str, cmd: &str, arg: &str| {
+            touch(label);
+            assert_eq!(
+                commands.take(),
+                [(cmd.to_string(), arg.to_string())],
+                "{label}"
+            );
+        };
+        for (width, height) in [(1280., 800.), (800., 1280.)] {
+            w.window().set_size(LogicalSize::new(width, height));
+            let mut stage = CanvasStageView {
+                active: true,
+                template_kind: "board".into(),
+                title: "Morning".into(),
+                prompt: "Mix".into(),
+                story_body: "Stir until combined.".into(),
+                round_index: 1,
+                total_rounds: 3,
+                board: BoardView {
+                    rows: (1..=7)
+                        .map(|i| CanvasOptionItemView {
+                            id: format!("row{i}"),
+                            label: format!("Item {i}"),
+                            sublabel: format!("{i} g"),
+                            state: "check".into(),
+                            ..Default::default()
+                        })
+                        .collect(),
+                    section: "Ingredients".into(),
+                    timer: "Start 2:00".into(),
+                    units: "g / ml".into(),
+                    scale: "1×".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            w.set_canvas_stage(&stage);
+            tap("Item 1", "check", "row1");
+            tap("Item 7", "check", "row7");
+            tap("g / ml", "units", "");
+            tap("1×", "scale", "");
+            tap("Start 2:00", "start_timer", "");
+            tap("Previous", "prev_step", "");
+            tap("Next step", "next_step", "");
+            tap("Stay on", "stay_on", "true");
+            stage.board.stay_on = true;
+            stage.board.timer = "Pause".into();
+            stage.board.timer_command = "pause_timer".into();
+            w.set_canvas_stage(&stage);
+            assert!(w.canvas_stay_on());
+            tap("Pause", "pause_timer", "");
+            Screen::set_quack_timer_rows(
+                &w,
+                &[TimerLineView {
+                    id: "t".into(),
+                    name: "Break".into(),
+                    left: "02:00".into(),
+                    remaining: 1.,
+                    paused: false,
+                    detail: String::new(),
+                }],
+            );
+            for web in [false, true] {
+                stage.has_wpe_frame = web;
+                w.set_canvas_stage(&stage);
+                assert!(w.get_qa_timer_glance_visible());
+                touch("Timers: 02:00");
+                assert_eq!(w.get_screen_overlay(), "controls");
+                w.set_control_open(false);
+                assert_eq!(w.get_screen_overlay(), "canvas");
+            }
+            stage.has_wpe_frame = false;
+            w.set_canvas_stage(&stage);
+            tap("Stay on", "stay_on", "false");
+            Screen::set_quack_timer_rows(&w, &[]);
+            stage.board.parked = true;
+            w.set_canvas_stage(&stage);
+            assert!(!w.canvas_stay_on());
+            tap("Resume", "resume", "");
         }
     }
 

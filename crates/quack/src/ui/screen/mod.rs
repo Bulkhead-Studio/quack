@@ -1119,8 +1119,11 @@ impl<S: Screen> Ui<S> {
             let screensaver_on = self.opts.quack_managed_character
                 && self.screen.get_quack_screensaver_active()
                 && !night;
+            // A held canvas uses the active light level without extending Awake.
+            // Manual sleep, Night and the normal ambient curve still own the panel.
             let dim_home = !casa
                 && !screensaver_on
+                && !(self.screen.canvas_stay_on() && !night)
                 && m.loading_until.is_none()
                 && matches!(self.view.get(), Phase::Home | Phase::Offline);
             // Select the manual or ambient level first. Quack caps both in Sleep,
@@ -1783,6 +1786,10 @@ impl<S: Screen> Ui<S> {
     }
 
     fn video_keeps_awake(&self) -> bool {
+        // A covered video page must not reawaken a manually slept board.
+        if self.screen.canvas_stay_on() {
+            return false;
+        }
         matches!(self.screen.get_page().as_str(), "cameras" | "youtube" | "quack-youtube")
             || super::webview::youtube_visible()
             || self.mirror_shown()
@@ -1853,6 +1860,7 @@ impl<S: Screen> Ui<S> {
         let music_playing = self.screen.get_music_active() && !self.screen.get_music_paused();
         if page != "home"
             && !self.video_keeps_awake()
+            && !(self.screen.canvas_stay_on() && !self.is_night_active())
             && !(matches!(page.as_str(), "music" | "airplay") && music_playing)
             && page != "setup"
             && page != super::mirror::PAGE

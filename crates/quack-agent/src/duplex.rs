@@ -64,6 +64,8 @@ pub struct ToolTurnOutcome {
     pub sound_started: bool,
     pub silent_media_started: bool,
     pub read_only_action: bool,
+    /// Successful board navigation is terminal. Games still need their answer window.
+    pub terminal_display_action: bool,
     pub target_entity_id: Option<String>,
     pub observed_area_name: Option<String>,
     pub settings_keys: Vec<String>,
@@ -94,6 +96,16 @@ impl ToolTurnOutcome {
             && output.get("started").and_then(Value::as_bool) != Some(false);
         let read_only_action = canonical_tool == "speaker.volume"
             && args.get("action").and_then(Value::as_str) == Some("status");
+        let terminal_display_action = match canonical_tool {
+            "canvas.close" => output["was_active"] == true,
+            "canvas.show" | "canvas.interact" => {
+                output["status"] != "stale_round"
+                    && (output["session"]["template_kind"] == "board"
+                        || output["template_kind"] == "board"
+                        || (canonical_tool == "canvas.show" && args["template_kind"] == "board"))
+            }
+            _ => false,
+        };
         let target_entity_id = match canonical_tool {
             "home.set" => args
                 .get("entity_id")
@@ -131,6 +143,7 @@ impl ToolTurnOutcome {
             sound_started,
             silent_media_started,
             read_only_action,
+            terminal_display_action,
             target_entity_id,
             observed_area_name,
             settings_keys,
@@ -177,7 +190,8 @@ pub fn classify_turn_closure(tool_outcomes: &[ToolTurnOutcome]) -> TurnClosurePo
             && !o.needs_confirmation
             && !o.cache_miss
             && !o.sound_started
-            && is_terminal_utility_action(&o.canonical_tool, o.read_only_action)
+            && (o.terminal_display_action
+                || is_terminal_utility_action(&o.canonical_tool, o.read_only_action))
     });
     if all_terminal_clean {
         TurnClosurePolicy::CloseMicPreserveSession
@@ -1432,9 +1446,61 @@ mod tests {
             sound_started: false,
             silent_media_started: false,
             read_only_action: false,
+            terminal_display_action: false,
             target_entity_id: None,
             observed_area_name: None,
             settings_keys: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn board_navigation_returns_to_standby_without_ending_a_game_or_confirmation() {
+        use serde_json::json;
+        for (name, args, receipt, close) in [
+            (
+                "canvas.show",
+                json!({"template_kind":"board"}),
+                json!({"status":"started"}),
+                true,
+            ),
+            (
+                "canvas.show",
+                json!({}),
+                json!({"session":{"template_kind":"board"}}),
+                true,
+            ),
+            (
+                "canvas.interact",
+                json!({"command":"next_step"}),
+                json!({"session":{"template_kind":"board"}}),
+                true,
+            ),
+            (
+                "canvas.interact",
+                json!({"command":"next_round"}),
+                json!({"session":{"template_kind":"choice_quiz"}}),
+                false,
+            ),
+            (
+                "canvas.interact",
+                json!({"command":"next_step"}),
+                json!({"status":"stale_round"}),
+                false,
+            ),
+            (
+                "canvas.show",
+                json!({"template_kind":"board"}),
+                json!({"status":"confirmation_required"}),
+                false,
+            ),
+            ("canvas.close", json!({}), json!({"was_active":true}), true),
+        ] {
+            let result = ToolTurnOutcome::from_invocation(name, &args, true, &receipt, false);
+            assert_eq!(
+                classify_turn_closure(&[result]) == TurnClosurePolicy::CloseMicPreserveSession,
+                close,
+                "{name} {receipt}"
+            );
         }
     }
 

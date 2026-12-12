@@ -427,6 +427,14 @@ fn domain_reply_already_spoken(
 /// words naming only the general subject) while preserving full metadata in `# Live Device State`
 /// and Screen Eyes for follow-up visual Q&A.
 fn shape_tool_response_for_voice(tool: &str, mut output: Value) -> Value {
+    if matches!(tool, "canvas.show" | "canvas.interact") {
+        // The tool acknowledges a mutation. Only an installed frame proves visibility.
+        for path in ["/board", "/session/board"] {
+            if let Some(board) = output.pointer_mut(path) {
+                *board = Value::String(quack_agent::screen_context::board_content(board));
+            }
+        }
+    }
     if matches!(tool, "sounds.play" | "sounds.replay" | "sounds.different") {
         let variant_matched = output
             .get("variant_matched")
@@ -461,7 +469,7 @@ fn shape_tool_response_for_voice(tool: &str, mut output: Value) -> Value {
 
 fn is_canvas_inactive(runtime: &quack_agent::tools::QuackRuntime) -> bool {
     let snap = runtime.ctx.canvas.snapshot();
-    !snap.active && snap.payload.is_none()
+    !snap.active && !snap.parked && snap.payload.is_none()
 }
 
 fn has_sanitized_user_speech(runtime: &quack_agent::tools::QuackRuntime, heard: &str) -> bool {
@@ -2191,18 +2199,12 @@ impl QuackApplianceController {
             timer.trace.language_hint = wake_language_hint.clone();
             let turn_lang_key =
                 effective_turn_language_key(&runtime, wake_language_hint.as_deref());
-            let full_prompt =
-                runtime.prompt_preview_cached_with_wake_hint(None, wake_language_hint.as_deref());
-            // Keep the full prompt in `setup.systemInstruction` with the byte-identical static
-            // prefix (`# Persona`, `# Language & Locale`, `# Voice Rules`, `# Family Safety`)
-            // placed strictly ahead of volatile `# Live Device State` / `wake_language_hint`.
-            // Note: Gemini Live (`gemini-4-live`) does not currently support context caching and
-            // requires `historyConfig.initialHistoryInClientContent` + `turnComplete: true` for
-            // initial `clientContent` seeds on configurable Live models, so we avoid mutating the
-            // Live startup protocol while preserving full implicit prefix-cache ordering.
-            let system_instruction = full_prompt;
-            let prompt_sha256 =
-                quack_agent::security::sha256_hex(system_instruction.as_bytes());
+            let (system_instruction, setup_screen) =
+                runtime.voice_prompt_and_screen(wake_language_hint.as_deref());
+            // The transport seeds dynamic context after setupComplete on supported models.
+            // Keep the SHA of the actual system instruction, including provider fallbacks.
+            let (prefix, _) = quack_agent::voice::gemini_live_prompt_parts(&model, &system_instruction);
+            let mut prompt_sha256 = quack_agent::security::sha256_hex(prefix.as_bytes());
             let voice_model_id = model.clone();
             let flush_turn_usage = |usage: &mut quack_agent::api_usage::TurnTokenUsage,
                                     step: &mut quack_agent::api_usage::TurnTokenUsage,
@@ -2357,7 +2359,11 @@ impl QuackApplianceController {
                                 .clone()
                                 .or_else(|| Some("fresh_session_fallback".to_string()));
                         }
-                        result.map(|c| c.session)
+                        result.map(|c| {
+                            prompt_sha256 = c.system_instruction_sha256;
+                            timer.trace.prompt_sha256.set_trace_str(prompt_sha256.clone());
+                            c.session
+                        })
                     }
                     _ = wake_bg.notified() => return,
                 }
@@ -2391,53 +2397,38 @@ impl QuackApplianceController {
             // audio uplink so the provider receives current screen state ahead of user speech.
             let mut job_rx = runtime.ctx.jobs.subscribe();
             let mut event_rx = runtime.ctx.events.subscribe();
-            let initial_context = runtime.live_screen_context_delta();
-            let mut last_pushed_context = if timer.trace.resumed {
-                if !initial_context.is_empty() {
-                    let authorize_and_enqueue =
-                        |enqueue: &mut (dyn FnMut() -> Result<(), String> + '_)| -> Result<bool, String> {
-                            // Strict lock order: sink -> settings -> outbound_fence -> sessions -> start_send.
-                            let Some(res) = runtime.ctx.settings.with_awake_lock(|| {
-                                let _fence = outbound_fence_bg.lock().unwrap();
-                                if cancel_bg.load(Ordering::Acquire)
-                                    || local_barge_in_bg.load(Ordering::Acquire)
-                                {
-                                    return Ok(false);
-                                }
-                                runtime
-                                    .ctx
-                                    .sessions
-                                    .with_current_turn_lock(turn_id, || {
-                                        enqueue()?;
-                                        Ok(true)
-                                    })
-                                    .unwrap_or(Ok(false))
-                            }) else {
+            let mut last_pushed_context = if timer.trace.resumed { String::new() } else { setup_screen };
+            let sync_context = async |turn: u64, last: &mut String| {
+                let generation = runtime.ctx.screen_generation();
+                let delta = runtime.live_screen_context_delta();
+                if delta == *last { return; }
+                let authorize = |enqueue: &mut (dyn FnMut() -> Result<(), String> + '_)| {
+                    // INVARIANT: sink -> UI observation -> settings -> outbound fence -> sessions.
+                    runtime.ctx.with_screen_generation(generation, || {
+                        runtime.ctx.settings.with_awake_lock(|| {
+                            let _fence = outbound_fence_bg.lock().unwrap();
+                            if cancel_bg.load(Ordering::Acquire) || local_barge_in_bg.load(Ordering::Acquire) {
                                 return Ok(false);
-                            };
-                            res
-                        };
-                    match session
-                        .send_silent_context_guarded(&initial_context, &authorize_and_enqueue)
-                        .await
-                    {
-                        Ok(true) => initial_context,
-                        Ok(false) => String::new(),
-                        Err(err) => {
-                            log::debug!(
-                                event = "quack_voice_resumed_context_error",
-                                turn_id = turn_id;
-                                "resumed silent_context push failed: {err}"
-                            );
-                            String::new()
-                        }
+                            }
+                            runtime.ctx.sessions.with_current_turn_lock(turn, || {
+                                enqueue()?;
+                                Ok(true)
+                            }).unwrap_or(Ok(false))
+                        }).unwrap_or(Ok(false))
+                    }).unwrap_or(Ok(false))
+                };
+                match session.send_silent_context_guarded(&delta, &authorize).await {
+                    Ok(true) => {
+                        log::debug!(event = "quack_screen_context_sent", turn_id = turn,
+                            chars = delta.chars().count(); "Sent visible screen context");
+                        *last = delta;
                     }
-                } else {
-                    String::new()
+                    Ok(false) => {}
+                    Err(_) => log::debug!(event = "quack_screen_context_error", turn_id = turn;
+                        "Could not deliver visible screen context"),
                 }
-            } else {
-                initial_context
             };
+            sync_context(turn_id, &mut last_pushed_context).await;
             let mut last_pushed_visual_key: Option<(String, usize, String)> = None;
             let mut pending_screen_sync = false;
             maybe_push_non_personal_screen_eye(
@@ -2772,12 +2763,7 @@ impl QuackApplianceController {
                     let sync_screen = std::mem::take(&mut pending_screen_sync);
                     let job_notes = std::mem::take(&mut pending_silent_job_notes);
                     if sync_screen {
-                        let delta = runtime.live_screen_context_delta();
-                        if delta != last_pushed_context {
-                            if session.send_silent_context(&delta).await.is_ok() {
-                                last_pushed_context = delta;
-                            }
-                        }
+                        sync_context(turn_id, &mut last_pushed_context).await;
                         maybe_push_non_personal_screen_eye(
                             &runtime,
                             &packs_dir_for_eyes,
@@ -3404,6 +3390,9 @@ impl QuackApplianceController {
                         // Sounds readiness already has its own passive UI notification. Pushing a
                         // second provider prompt can elicit a second spoken introduction.
                         Ok(JobEvent::Ready(job)) if job.kind == "sounds.create" => {}
+                        // A board is an on-screen reference. UI projection emits a silent
+                        // ScreenChanged event after success or failure, never a spoken prompt.
+                        Ok(JobEvent::Ready(job) | JobEvent::Failed(job)) if job.kind == "canvas.board" => {}
                         Ok(JobEvent::Failed(job)) if job.turn_id != 0 && job.turn_id != turn_id => {}
                         // WHY: Sending `JobEvent::Failed(sounds.create)` via `voice_inbox` /
                         // `session.send_text(turnComplete: true)` provokes unsolicited second
@@ -3425,44 +3414,13 @@ impl QuackApplianceController {
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     },
                     LoopAction::ScreenEvent(event) => match event {
-                        Ok(env)
-                            if matches!(
-                                env.event,
-                                quack_agent::events::QuackEvent::ScreenChanged { .. }
-                            ) =>
-                        {
-                            if in_flight_tools.is_empty()
-                                && pending_tool_responses.is_empty()
-                                && !tool_completed_in_turn
-                                && !speaking_notified
-                                && audio_drain_rx.is_none()
-                                && audio_feeder.is_none()
-                                && pending_sound.is_none()
-                                && draining_sound.is_none()
-                                && !turn_complete_pending
-                                && !post_tool_stray_fence.is_active(Instant::now())
-                            {
-                                pending_screen_sync = false;
-                                let delta = runtime.live_screen_context_delta();
-                                if delta != last_pushed_context
-                                    && session.send_silent_context(&delta).await.is_ok()
-                                {
-                                    last_pushed_context = delta;
-                                }
-                                maybe_push_non_personal_screen_eye(
-                                    &runtime,
-                                    &packs_dir_for_eyes,
-                                    session.as_ref(),
-                                    &mut last_pushed_visual_key,
-                                )
-                                .await;
-                            } else {
-                                pending_screen_sync = true;
-                            }
+                        Ok(env) if matches!(env.event, quack_agent::events::QuackEvent::ScreenChanged { .. }) => {
+                            pending_screen_sync = true;
                         }
-                        Ok(_)
-                        | Err(tokio::sync::broadcast::error::RecvError::Lagged(_))
-                        | Err(tokio::sync::broadcast::error::RecvError::Closed) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            pending_screen_sync = true;
+                        }
+                        _ => {}
                     },
                     LoopAction::InboxWake => {
                         if inbox_ready {
@@ -5635,7 +5593,9 @@ impl QuackApplianceController {
                                     &turn_tool_outcomes,
                                 );
                                 pending_turn_closure = Some(
-                                    if turn_output_suppressed && turn_had_chime_ack {
+                                    if (turn_output_suppressed && turn_had_chime_ack)
+                                        || (turn_tool_outcomes.is_empty() && runtime.board_visible())
+                                    {
                                         crate::duplex::TurnClosurePolicy::CloseMicPreserveSession
                                     } else {
                                         classified
@@ -8702,6 +8662,105 @@ mod capture_tests {
             before_focus
         );
         handle4.cancel(&controller);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn visible_screen_resumed_board_updates_silently_and_closes_mic_after_reply() {
+        use quack_agent::screen_context::ScreenObservation;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+        controller.set_qa_close_on_terminal_turn(true);
+        let ctx = &controller.runtime().ctx;
+        ctx.canvas
+            .set_generator(Arc::new(quack_agent::FixtureCanvasGenerator));
+        let res = controller.invoke_sync(
+            CallerPrincipal::TouchUi,
+            "canvas.show",
+            json!({
+                "brief":"Sunday breakfast", "template_kind":"board", "wait":true
+            }),
+        );
+        assert!(res.ok, "{:?}", res.output);
+        let observe = || {
+            let (sid, rid, ..) = ctx.canvas.presentation_key();
+            ctx.canvas.set_render_state(sid, rid, "native");
+            ctx.observe_screen(ScreenObservation::new(
+                "clock",
+                "canvas",
+                vec![],
+                ctx.canvas.presentation_key(),
+            ));
+        };
+        observe();
+        ctx.sessions.set_resume_token("warm-board");
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(ScriptedResultVoiceSession::new());
+        session.push_ok(VoiceEvent::SessionReady);
+        session.push_ok(VoiceEvent::ResumeToken("warm-board-next".into()));
+        controller.inject_qa_voice(session.clone());
+        let _handle = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+        let wait_for = |n| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while session.sent_silent_contexts.lock().unwrap().len() < n
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            session.sent_silent_contexts.lock().unwrap().clone()
+        };
+        let start = wait_for(1);
+        assert!(start.len() == 1 && start[0].contains("120 g"), "{start:?}");
+        ctx.jobs.register(
+            "board-quiet",
+            "canvas.board",
+            "Board ready",
+            "Preparing",
+            0.5,
+            0,
+        );
+        ctx.jobs.mark_ready("board-quiet", "Board ready");
+        ctx.canvas
+            .interact("scale", json!({"value":2}), None)
+            .unwrap();
+        observe();
+        observe();
+        let updates = wait_for(2);
+        assert!(
+            updates.len() == 2 && updates[1].contains("240 g"),
+            "{updates:?}"
+        );
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some(
+            "How much flour?".into(),
+        )));
+        session.push_ok(VoiceEvent::OutputTranscript("240 grams.".into()));
+        session.push_ok(VoiceEvent::TurnComplete);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut closed = false;
+        while Instant::now() < deadline {
+            match core_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(CoreEvent::QuackVoiceResumeListening) => panic!("board reopened the mic"),
+                Ok(CoreEvent::QuackVoiceDone { ok: true, .. }) => {
+                    closed = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(closed);
+        assert!(session.sent_texts.lock().unwrap().is_empty());
+        assert_eq!(session.sent_silent_contexts.lock().unwrap().len(), 2);
+        assert_eq!(
+            ctx.sessions.resume_token().as_deref(),
+            Some("warm-board-next")
+        );
     }
 
     #[cfg(feature = "qa")]
@@ -12235,8 +12294,8 @@ mod capture_tests {
         }
         assert_eq!(session.tool_response_count.load(Ordering::Acquire), 1);
 
-        // Fresh Live sessions keep full prompt in `setup.systemInstruction` (static prefix first)
-        // and do NOT emit an unsolicited `clientContent` turn on connect.
+        // The transport owns initial history. The bridge must not duplicate it with an
+        // unsolicited client turn before the user receives a response.
         assert!(
             session.sent_silent_contexts.lock().unwrap().is_empty(),
             "fresh session must not inject unsolicited clientContent turn"

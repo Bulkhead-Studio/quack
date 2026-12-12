@@ -306,18 +306,17 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("canvas_show")
-            .with_description("Canvas.")
+            .with_description("Board, game or creative.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
                     "brief": { "type": "string" },
                     "tier": { "type": "string", "enum": ["auto", "template", "creative"] },
-                    "template": { "type": "string", "enum": ["choice_quiz", "memory_grid", "spotlight_story", "cooking_guide"] },
+                    "template": { "type": "string", "enum": ["choice_quiz", "memory_grid", "spotlight_story", "board"] },
                     "pack_id": { "type": "string" },
                     "cameo_character_id": { "type": "string" },
                     "lang": { "type": "string", "enum": spoken_langs, "description": "ISO lang." },
-                    "update_current": { "type": "boolean" },
-                    "save_title": { "type": "string" }
+                    "update_current": { "type": "boolean" }
                 },
                 "required": ["brief"]
             })),
@@ -329,7 +328,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
-                    "command": { "type": "string", "description": "answer/next/flip/hint" },
+                    "command": { "type": "string", "description": "Board or game command." },
                     "args": {
                         "type": "object",
                         "properties": {
@@ -1124,7 +1123,21 @@ pub fn resolve_voice_facade_call(name: &str, args: Value) -> Result<(String, Val
             }
             Ok(("canvas.show".into(), clean))
         }
-        "canvas_interact" => Ok(("canvas.interact".into(), strip_confirmed(args))),
+        "canvas_interact" => {
+            let mut clean = strip_confirmed(args);
+            if clean["command"] == "board_patch" && clean["args"]["target"].is_string() {
+                let fields = &clean["args"];
+                let target = fields["target"].as_str().unwrap();
+                if !matches!(
+                    target,
+                    "label" | "value" | "alternate" | "heading" | "body" | "detail"
+                ) {
+                    return Err("invalid patch field".into());
+                }
+                clean["args"] = json!({"id":fields["id"], (target):fields["value"]});
+            }
+            Ok(("canvas.interact".into(), clean))
+        }
         "canvas_close" => Ok(("canvas.close".into(), json!({}))),
         "family" => Ok(("family".into(), strip_confirmed(args))),
         "memory" => Ok(("memory".into(), strip_confirmed(args))),

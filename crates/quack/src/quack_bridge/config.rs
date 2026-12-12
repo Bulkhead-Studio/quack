@@ -259,31 +259,34 @@ pub(super) fn build_runtime_config(cfg: &Config, characters_dir: &Path) -> Resul
         && quack_agent::companion::resolve_provider_api_key(&data_dir, "gemini", &system2_key_env)
             .is_some()
     {
-        let model = std::env::var("QUACK_SYSTEM2_GEMINI_MODEL")
+        let model_override = std::env::var("QUACK_SYSTEM2_GEMINI_MODEL")
             .ok()
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "gemini-3.5-flash-lite".to_string());
-        rt_cfg.system2_config.sources.push(
-            quack_agent::system2::System2SourceConfig {
-                id: "gemini-env-default".into(),
-                kind: "gemini".into(),
-                model,
-                base_url: None,
-                api_key_env: Some(system2_key_env),
-                roles: vec![
-                    quack_agent::system2::System2Role::SoundAuthor,
-                    quack_agent::system2::System2Role::FastTemplate,
-                    quack_agent::system2::System2Role::CreativeCanvas,
-                    quack_agent::system2::System2Role::Repair,
-                    quack_agent::system2::System2Role::Reasoning,
-                ],
-                priority: 100,
-                timeout_secs: Some(25),
-                enabled: true,
-                allow_loopback: false,
-            },
-        );
+            .filter(|s| !s.is_empty());
+        use quack_agent::system2::{System2Role, System2SourceConfig};
+        let base = System2SourceConfig {
+            id: "gemini-env-default".into(),
+            kind: "gemini".into(),
+            model: model_override.clone().unwrap_or_else(|| "gemini-3.5-flash-lite".into()),
+            base_url: None,
+            api_key_env: Some(system2_key_env),
+            roles: vec![System2Role::SoundAuthor, System2Role::Reasoning],
+            priority: 100,
+            timeout_secs: Some(25),
+            enabled: true,
+            allow_loopback: false,
+        };
+        rt_cfg.system2_config.sources.push(System2SourceConfig {
+            id: "gemini-canvas".into(),
+            model: model_override.unwrap_or_else(|| "gemini-3.8-flash".into()),
+            roles: vec![
+                System2Role::FastTemplate,
+                System2Role::CreativeCanvas,
+                System2Role::Repair,
+            ],
+            ..base.clone()
+        });
+        rt_cfg.system2_config.sources.push(base);
     }
     rt_cfg.canvas_dir = Some(cfg.state_dir().join("canvas"));
     rt_cfg.archive_dir =

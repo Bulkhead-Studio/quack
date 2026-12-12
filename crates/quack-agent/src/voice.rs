@@ -941,6 +941,7 @@ struct PendingToolResponseBatch {
 const TOOL_CALL_SUBTURN_COMPLETE_GRACE: Duration = Duration::from_millis(300);
 
 pub struct TungsteniteGeminiLiveSession {
+    system_instruction_sha256: String,
     sink: Mutex<futures_util::stream::SplitSink<VoiceWebSocket, VoiceWireFrame>>,
     source: Mutex<futures_util::stream::SplitStream<VoiceWebSocket>>,
     queue: Mutex<VecDeque<VoiceEvent>>,
@@ -1032,6 +1033,17 @@ pub fn normalize_gemini_live_tool_response(response: Value) -> Value {
     }
 }
 
+/// Return the actual system instruction and optional per-connection history.
+/// Unknown and older providers keep the complete instruction for protocol compatibility.
+pub fn gemini_live_prompt_parts<'a>(model: &str, prompt: &'a str) -> (&'a str, Option<&'a str>) {
+    match model.trim().trim_start_matches("models/") {
+        "gemini-4-live" | "gemini-3.8-live" | "gemini-3.1-flash-live-preview" => {
+            crate::prompt::split_static_and_dynamic_prompt(prompt)
+        }
+        _ => (prompt, None),
+    }
+}
+
 /// Gemini Live `BidiGenerateContent` `setup` payload for the raw WebSocket backend.
 /// Always requests session-resumption updates and sliding-window context compression;
 /// resumes from `opts.resume_handle` when set.
@@ -1070,10 +1082,11 @@ pub fn build_gemini_live_setup(cfg: &VoiceSessionConfig, opts: &VoiceConnectOpti
         generation_config["thinkingConfig"] = json!({ "thinkingLevel": level.trim() });
     }
 
+    let (instruction, context) = gemini_live_prompt_parts(&cfg.model, &cfg.system_instruction);
     let mut setup = json!({
         "model": cfg.model,
         "systemInstruction": {
-            "parts": [{ "text": cfg.system_instruction }]
+            "parts": [{ "text": instruction }]
         },
         "generationConfig": generation_config,
         "contextWindowCompression": { "slidingWindow": {} },
@@ -1085,6 +1098,9 @@ pub fn build_gemini_live_setup(cfg: &VoiceSessionConfig, opts: &VoiceConnectOpti
             None => json!({}),
         }
     });
+    if context.is_some() && opts.resume_handle.is_none() {
+        setup["historyConfig"] = json!({ "initialHistoryInClientContent": true });
+    }
     if cfg.manual_vad {
         setup["realtimeInputConfig"] = json!({
             "automaticActivityDetection": { "disabled": true }
@@ -1197,6 +1213,36 @@ impl TungsteniteGeminiLiveSession {
         cfg: VoiceSessionConfig,
         opts: VoiceConnectOptions,
     ) -> Result<Self, String> {
+        let setup = build_gemini_live_setup(&cfg, &opts);
+        let history = setup.get("historyConfig").is_some();
+        match Self::connect_with_setup(url, secret_to_redact, &cfg, &opts, &setup).await {
+            // A provider revision can reject historyConfig during setup. Retry only before
+            // realtime input is admitted, preserving the full prompt and the user's VAD.
+            Err(error)
+                if history
+                    && (error.contains("1007")
+                        || error.to_ascii_lowercase().contains("historyconfig")) =>
+            {
+                tracing::warn!(
+                    event = "voice_history_unsupported",
+                    "Retrying with inline context"
+                );
+                let mut inline = setup;
+                inline.as_object_mut().unwrap().remove("historyConfig");
+                inline["systemInstruction"]["parts"][0]["text"] = json!(cfg.system_instruction);
+                Self::connect_with_setup(url, secret_to_redact, &cfg, &opts, &inline).await
+            }
+            result => result,
+        }
+    }
+
+    async fn connect_with_setup(
+        url: &str,
+        secret_to_redact: &str,
+        cfg: &VoiceSessionConfig,
+        opts: &VoiceConnectOptions,
+        setup: &Value,
+    ) -> Result<Self, String> {
         let ws = connect_voice_websocket(url).await
             .map_err(|e| {
                 format!(
@@ -1206,7 +1252,6 @@ impl TungsteniteGeminiLiveSession {
             })?;
         let (mut sink, mut source) = VoiceWebSocket { socket: ws, endpoint: None }.split();
 
-        let setup = build_gemini_live_setup(&cfg, &opts);
         let setup_msg = json!({ "setup": setup }).to_string();
         sink.send(Message::Text(setup_msg.into()).into())
             .await
@@ -1276,6 +1321,20 @@ impl TungsteniteGeminiLiveSession {
             }
         }
 
+        // With historyConfig enabled, turnComplete ends the initial history phase without
+        // triggering a model reply. No microphone or tool input can race this first frame.
+        if setup.get("historyConfig").is_some()
+            && let (_, Some(context)) =
+                gemini_live_prompt_parts(&cfg.model, &cfg.system_instruction)
+        {
+            let seed = json!({ "clientContent": {
+                "turns": [{ "role": "user", "parts": [{ "text": context }] }],
+                "turnComplete": true
+            }});
+            sink.send(Message::Text(seed.to_string().into()).into())
+                .await
+                .map_err(|_| "failed to seed initial voice context".to_string())?;
+        }
         let mut admitted_ids = VoiceToolCallIds::default();
         let mut initial_batches = Vec::new();
         for ev in &initial_queue {
@@ -1296,6 +1355,12 @@ impl TungsteniteGeminiLiveSession {
         };
 
         Ok(Self {
+            system_instruction_sha256: crate::security::sha256_hex(
+                setup["systemInstruction"]["parts"][0]["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .as_bytes(),
+            ),
             sink: Mutex::new(sink),
             source: Mutex::new(source),
             queue: Mutex::new(initial_queue),
@@ -2020,6 +2085,8 @@ impl VoiceSession for TungsteniteGeminiLiveSession {
 
 /// A connected voice session plus how it was obtained.
 pub struct ConnectedVoiceSession {
+    /// Hash the transmitted instruction even when setup falls back to inline history.
+    pub system_instruction_sha256: String,
     pub session: Arc<dyn VoiceSession>,
     /// [`VoiceSession::backend_name`] of the session in use.
     pub backend: &'static str,
@@ -2118,6 +2185,7 @@ async fn connect_voice_session_to_url(
     };
     match primary {
         Ok(s) => Ok(ConnectedVoiceSession {
+            system_instruction_sha256: s.system_instruction_sha256.clone(),
             backend: s.backend_name(),
             session: Arc::new(s),
             resumed,
@@ -2713,6 +2781,153 @@ mod tests {
         // 0 disables batching.
         let mut passthrough = PcmUplinkBatcher::new(0);
         assert_eq!(passthrough.push(&[0u8; 64]).unwrap().len(), 64);
+    }
+
+    #[test]
+    fn live_screen_history_setup_is_static_and_optional_on_cold_and_resumed_sessions() {
+        let mut cfg = VoiceSessionConfig {
+            model: DEFAULT_GEMINI_LIVE_MODEL.into(),
+            system_instruction: "rules\n\n# Live Device State\nforeground=home".into(),
+            voice: "Kore".into(),
+            tools: vec![],
+            manual_vad: false,
+        };
+        let opts = VoiceConnectOptions::default();
+        let cold = build_gemini_live_setup(&cfg, &opts);
+        assert_eq!(cold["systemInstruction"]["parts"][0]["text"], "rules");
+        assert_eq!(cold["historyConfig"]["initialHistoryInClientContent"], true);
+        cfg.system_instruction = "rules\n\n# Live Device State\nforeground=canvas".into();
+        assert_eq!(cold, build_gemini_live_setup(&cfg, &opts));
+        let warm =
+            build_gemini_live_setup(&cfg, &opts.clone().with_resume_handle(Some("warm".into())));
+        assert!(warm.get("historyConfig").is_none());
+        assert_eq!(warm["systemInstruction"], cold["systemInstruction"]);
+        cfg.model = "models/gemini-2.5-flash-native-audio-latest".into();
+        let older = build_gemini_live_setup(&cfg, &opts);
+        assert!(older.get("historyConfig").is_none());
+        assert_eq!(
+            older["systemInstruction"]["parts"][0]["text"],
+            cfg.system_instruction
+        );
+    }
+
+    #[tokio::test]
+    async fn live_screen_history_seed_arrives_after_setup_before_pcm_once() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let setup = ws.next().await.unwrap().unwrap();
+            assert!(!setup.to_text().unwrap().contains("foreground=home"));
+            ws.send(Message::Text(r#"{"setupComplete":{}}"#.into()))
+                .await
+                .unwrap();
+            let first = ws.next().await.unwrap().unwrap();
+            let seed: Value = serde_json::from_str(first.to_text().unwrap()).unwrap();
+            assert_eq!(seed["clientContent"]["turnComplete"], true);
+            assert_eq!(
+                seed["clientContent"]["turns"][0]["parts"][0]["text"],
+                "# Live Device State\nforeground=home"
+            );
+            let second = ws.next().await.unwrap().unwrap();
+            assert!(second.to_text().unwrap().contains("realtimeInput"));
+        });
+        let cfg = VoiceSessionConfig {
+            model: DEFAULT_GEMINI_LIVE_MODEL.into(),
+            system_instruction: "rules\n\n# Live Device State\nforeground=home".into(),
+            voice: "Kore".into(),
+            tools: vec![],
+            manual_vad: false,
+        };
+        let conn = connect_voice_session_to_url(
+            &format!("ws://{addr}"),
+            "fixture",
+            cfg,
+            VoiceConnectOptions::default().with_uplink_batch_ms(0),
+        )
+        .await
+        .unwrap();
+        conn.session.send_pcm16_16k(&[0; 4]).await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn live_screen_history_preserves_unmarked_prompts() {
+        let text = "Short test instruction";
+        assert_eq!(
+            gemini_live_prompt_parts(DEFAULT_GEMINI_LIVE_MODEL, text),
+            (text, None)
+        );
+        let marked = "rules\n\n# Live Device State\nforeground=canvas";
+        for model in ["models/gemini-3.8-live", "gemini-3.1-flash-live-preview"] {
+            assert_eq!(
+                gemini_live_prompt_parts(model, marked),
+                ("rules", Some("# Live Device State\nforeground=canvas"))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn live_screen_history_rejected_during_setup_retries_inline_before_pcm() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let prompt = "rules\n\n# Live Device State\nforeground=home";
+        let server = tokio::spawn(async move {
+            for attempt in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let first = ws.next().await.unwrap().unwrap();
+                let setup: Value = serde_json::from_str(first.to_text().unwrap()).unwrap();
+                if attempt == 0 {
+                    assert_eq!(
+                        setup["setup"]["historyConfig"]["initialHistoryInClientContent"],
+                        true
+                    );
+                    use tokio_tungstenite::tungstenite::protocol::{
+                        CloseFrame, frame::coding::CloseCode,
+                    };
+                    ws.send(Message::Close(Some(CloseFrame {
+                        code: CloseCode::Invalid,
+                        reason: "historyConfig unsupported".into(),
+                    })))
+                    .await
+                    .unwrap();
+                    continue;
+                }
+                assert!(setup["setup"].get("historyConfig").is_none());
+                assert_eq!(
+                    setup["setup"]["systemInstruction"]["parts"][0]["text"],
+                    prompt
+                );
+                ws.send(Message::Text(r#"{"setupComplete":{}}"#.into()))
+                    .await
+                    .unwrap();
+                let second = ws.next().await.unwrap().unwrap();
+                assert!(second.to_text().unwrap().contains("realtimeInput"));
+            }
+        });
+        let cfg = VoiceSessionConfig {
+            model: DEFAULT_GEMINI_LIVE_MODEL.into(),
+            system_instruction: prompt.into(),
+            voice: "Kore".into(),
+            tools: vec![],
+            manual_vad: false,
+        };
+        let conn = connect_voice_session_to_url(
+            &format!("ws://{addr}"),
+            "fixture",
+            cfg,
+            VoiceConnectOptions::default().with_uplink_batch_ms(0),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            conn.system_instruction_sha256,
+            crate::security::sha256_hex(prompt.as_bytes())
+        );
+        conn.session.send_pcm16_16k(&[0; 4]).await.unwrap();
+        server.await.unwrap();
     }
 
     #[test]

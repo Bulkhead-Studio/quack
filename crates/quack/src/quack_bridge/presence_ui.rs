@@ -45,6 +45,7 @@ impl QuackUiDriver {
             sleep_focus: settings.focus_mode.is_sleep(),
             screen_off: self.is_presence_screen_off(),
             ringing: self.is_presence_ringing(phase),
+            canvas_stay_on: self.controller.runtime.ctx.canvas.keeps_display_awake(),
             media_playing: self.quack_music_active
                 || self.controller.runtime.ctx.youtube.playback_state().status == YouTubeStatus::Playing,
             mic_muted: settings.muted || self.controller.is_mic_muted(),
@@ -274,6 +275,13 @@ impl QuackUiDriver {
         let ctx_after = self.presence_context(&settings, phase);
         self.sync_presence_ui(screen, &settings, ctx_after);
         let snap = self.auto_presence.snapshot();
+        if ctx_after.canvas_stay_on
+            && !ctx_after.screen_off
+            && !ctx_after.sleep_focus
+            && snap.zone != PresenceZone::Away
+        {
+            self.controller.runtime.ctx.canvas.note_activity();
+        }
         if snap.zone != self.last_presence_zone {
             let from = self.last_presence_zone;
             self.last_presence_zone = snap.zone;
@@ -287,7 +295,7 @@ impl QuackUiDriver {
                     settings.focus_mode,
                     FocusMode::Sleep | FocusMode::DoNotDisturb
                 ),
-                on_home_screen: screen.get_page() == "home",
+                on_home_screen: screen.get_page() == "home" && !screen.is_canvas_active(),
                 weather_available: self.controller.runtime.ctx.weather.snapshot().is_some(),
             };
             let (_env, newly_triggered) = self.controller.runtime.ctx.events.publish_with_policy(

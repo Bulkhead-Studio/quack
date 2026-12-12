@@ -1,0 +1,107 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: MIT -->
+<!-- SPDX-FileCopyrightText: 2026 Guy Dahan -->
+<html lang="{{LANG}}" dir="{{DIR}}">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="{{CSP}}">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{TITLE}}</title>
+<style>
+{{BASE_CSS}}
+:root[data-palette="alabaster"] { --on-accent: var(--cream) }
+:root[data-palette="night"] { --on-accent: var(--bg) }
+body { padding: 16px 24px 24px; display:grid; grid-template-rows:78px minmax(0,1fr); gap:18px; font-size:26px; }
+header,nav,footer,.bar,.row { display:flex; align-items:center; gap:12px; }
+header { padding:0 244px 0 72px; justify-content:space-between; }
+h1,h2,p { margin:0; }
+h1 { font-size:34px; line-height:1.12; letter-spacing:-.7px; }
+h1,small { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; display:block; }
+small { font-size:20px; color:var(--muted); margin-top:4px; }
+header div,main>* { min-width:0; min-height:0 }
+main { display:grid; grid-template-columns:minmax(0,42fr) minmax(0,58fr);gap:18px; }
+main.single { grid-template-columns:1fr;grid-template-rows:1fr }
+section,article { border-radius:26px; display:flex; flex-direction:column; padding:24px; overflow:hidden; background:var(--surface-hi); }
+article { background:var(--cream); color:var(--cream-ink); padding:32px; }
+button { background:var(--track);color:var(--fg);border:0;min-height:60px;padding:0 20px; font:inherit; font-size:22px;font-weight:600; border-radius:32px; flex:none; }
+button:active { opacity:.72 }
+[hidden]{display:none!important}
+#stay[aria-pressed=true],.primary { background:var(--accent); color:var(--on-accent) }
+.bar { flex-wrap:wrap;justify-content:space-between; padding-bottom:16px }
+h2 { font-size:29px; line-height:1.15; overflow-wrap:anywhere }
+#rows,.copy { flex:1;min-height:0;overflow:auto;overflow-wrap:anywhere; }
+.row { width:100%; padding:10px 0; min-height:58px; font-size:25px; border-top:1px solid var(--hairline); background:none; border-radius:0; font-weight:500; text-align:start; }
+.row span { flex:1; }
+.row b { font-size:24px; font-variant-numeric:tabular-nums; max-width:46%; }
+.row.heading { color:var(--accent);font-weight:700 }
+.row.metric b { color:var(--accent);font-size:30px }
+.row.check:before { content:'';width:29px;height:29px;line-height:29px;text-align:center;border:2px solid var(--muted);border-radius:10px;flex:none }
+.row[aria-pressed=true]:before { content:'✓';background:var(--accent);color:var(--on-accent);border-color:var(--accent) }
+.row[aria-pressed=true] span { text-decoration:line-through;opacity:.65 }
+#progress { display:flex;gap:6px;margin-bottom:20px; }
+#progress i { flex:1;height:7px;border-radius:7px;background:currentColor;opacity:.14 }
+#progress i.on { opacity:1 }
+#count,.next { font-size:22px;font-weight:600;opacity:.82 }
+#heading { font-size:clamp(37px,4vw,54px); letter-spacing:-1.4px; margin:14px 0 18px; }
+#body { font-size:32px;line-height:1.32 }
+#detail { font-size:24px;margin-top:22px; padding:16px 20px; background:var(--butter);color:var(--butter-ink);border-radius:18px }
+.next { margin-top:22px }
+footer { margin-top:18px;flex-wrap:wrap }
+footer button { min-width:68px;min-height:68px; font-size:24px }
+#forward { margin-inline-start:auto;min-width:128px }
+#timer { background:var(--orange);color:var(--orange-ink);font-variant-numeric:tabular-nums }
+@media (orientation:portrait) { main { grid-template-columns:1fr;grid-template-rows:minmax(0,48fr) minmax(0,52fr) } h1 { font-size:30px } #heading{font-size:45px} }
+</style>
+</head>
+<body data-board>
+<script>{{BRIDGE_JS}}</script>
+<header><div><h1 id="title">{{TITLE}}</h1><small id="subtitle"></small></div><button id="stay"></button></header>
+<main>
+<section><div class="bar"><h2 id="section"></h2><nav><button id="units"></button><button id="scale"></button></nav></div><div id="rows"></div></section>
+<article><div id="progress"></div><div id="count"></div><div class="copy"><h2 id="heading"></h2><p id="body"></p><p id="detail"></p><p class="next" id="next"></p></div>
+<footer><button id="prev"></button><button id="timer"></button><button class="primary" id="forward"></button></footer></article>
+</main>
+<script>
+(function(){
+  const $=id=>document.getElementById(id);
+  const words=({he:['השאר פעיל','שלב','הבא','סיום','הקודם'],ru:['Не гасить','Шаг','Далее','Готово','Назад']})[document.documentElement.lang]||['Stay on','Step','Next','Done','Back'];
+  let current;
+  function send(command,value='') {
+    if(current) window.quack.invoke(command,{value,session_id:current.session,round_id:current.round});
+  }
+  function put(id,text){ $(id).textContent=text||''; $(id).hidden=!text; }
+  function update(s) {
+    if(current && current.session===s.session && current.round>s.round)return;
+    const same=current && current.session===s.session;
+    if(!same || current.index!==s.index)document.querySelector('.copy').scrollTop=0;
+    const scroll=same?$('rows').scrollTop:0;
+    current=s;
+    for(const id of ['title','subtitle','section','heading','body','detail','scale','units','timer'])put(id,s[id]);
+    put('stay',words[0]); $('stay').setAttribute('aria-pressed',String(s.stay));
+    $('stay').onclick=()=>send('stay_on',String(!s.stay));
+    $('scale').onclick=()=>send('scale'); $('units').onclick=()=>send('units');
+    document.querySelector('main').classList.toggle('single',!s.total||!s.rows.length);
+    document.querySelector('section').hidden=!s.rows.length;
+    document.querySelector('article').hidden=!s.total;
+    $('rows').replaceChildren(...s.rows.map(r=>{
+      const check=r.kind==='check', el=document.createElement(check?'button':'div');
+      el.className='row '+r.kind;
+      if(check){el.setAttribute('aria-pressed',String(r.checked));el.onclick=()=>send('check',r.id);}
+      const label=document.createElement('span'), value=document.createElement('b');
+      label.textContent=r.label;value.textContent=r.value;value.dir='auto';el.append(label,value);return el;
+    }));
+    $('rows').scrollTop=scroll;
+    $('progress').replaceChildren(...Array.from({length:s.total},(_,i)=>{
+      const bar=document.createElement('i');if(i<=s.index)bar.className='on';return bar;
+    }));
+    put('count',words[1]+' \u2066'+(s.index+1)+' / '+s.total+'\u2069');
+    put('next',s.next?words[2]+' · '+s.next:'');
+    put('prev',s.index?words[4]:''); $('prev').onclick=()=>send('prev_step');
+    $('timer').onclick=()=>send(s.timer_command);
+    put('forward',s.next?words[2]:words[3]);$('forward').onclick=()=>send(s.next?'next_step':'close');
+  }
+  window.quack.onCommand(m=>{if(m.command==='board_state')update(m.args)});
+})();
+</script>
+</body>
+</html>

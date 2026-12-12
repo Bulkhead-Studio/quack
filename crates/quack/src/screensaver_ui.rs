@@ -433,7 +433,7 @@ impl ScreensaverUiState {
             .sounds
             .active()
             .is_some_and(|s| s.playing);
-        let canvas_active = controller.runtime().ctx.canvas.snapshot().active;
+        let canvas_active = controller.runtime().ctx.canvas.is_active();
 
         let activity_seq = crate::ui::screen::user_activity_seq();
         let activity_changed = activity_seq != self.last_activity_seq;
@@ -513,7 +513,7 @@ impl ScreensaverUiState {
                         || controller
                             .wake_enroll_controller()
                             .is_some_and(|e| e.snapshot().open)
-                        || controller.runtime().ctx.canvas.snapshot().active;
+                        || controller.runtime().ctx.canvas.is_active();
                     if still_suppressed {
                         continue;
                     }

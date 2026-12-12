@@ -11,6 +11,7 @@ pub mod ambient;
 pub mod api_usage;
 pub mod asr_filter;
 pub mod backup;
+pub mod board;
 pub mod calendar_ical;
 pub mod cameras;
 pub mod cameras_providers;
@@ -40,6 +41,7 @@ pub mod pack_index;
 pub mod policy;
 mod private_voice_grant;
 pub mod prompt;
+pub mod screen_context;
 pub mod screensaver;
 pub mod security;
 pub mod session;
@@ -82,7 +84,7 @@ pub use canvas::{
     CanvasShowRequest, CanvasVoiceSink, FixtureCanvasGenerator, canvas_tools,
 };
 pub use canvas_templates::{
-    CANVAS_CSP, CanvasCommandSpec, CookingGuidePack, CookingStep, CreativeCanvasPayload,
+    CANVAS_CSP, CanvasCommandSpec, CreativeCanvasPayload,
     FastPackPayload, MAX_CANVAS_HTML_BYTES, TemplateKind, render_template_html,
     sanitize_and_wrap_creative_html, validate_fast_pack,
 };

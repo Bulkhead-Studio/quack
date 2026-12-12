@@ -352,7 +352,7 @@ fn canvas_interaction_and_work_reset_the_90_second_window() {
         .runtime()
         .ctx
         .jobs
-        .register("game", "canvas.create", "Game", "queued", 0.0, 0);
+        .register("game", "canvas.generate", "Game", "queued", 0.0, 0);
     f.poll(360_000, Phase::Home);
     f.assert_canvas(true);
     f.controller.runtime().ctx.jobs.mark_ready("game", "game");
@@ -364,6 +364,37 @@ fn canvas_interaction_and_work_reset_the_90_second_window() {
     f.poll(540_000, Phase::Home);
     f.assert_canvas(false);
     f.assert_route("home", "clock");
+}
+
+#[test]
+fn canvas_stay_on_renews_on_touch_then_parks_at_45_minutes() {
+    let _guard = APPLIANCE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut f = Fixture::new();
+    f.controller
+        .runtime()
+        .ctx
+        .canvas
+        .set_generator(Arc::new(quack_agent::canvas::FixtureCanvasGenerator));
+    f.call("app.open", json!({"app":"play"}));
+    f.call(
+        "canvas.show",
+        json!({"template_kind":"board", "brief":"Morning", "wait":true}),
+    );
+    let touch_ms = 44 * 60_000;
+    let expiry_ms = touch_ms + 45 * 60_000;
+    f.poll(0, Phase::Home);
+    f.poll(touch_ms - 1, Phase::Home);
+    f.assert_canvas(true);
+    f.ui.screen.invoke_character_touched();
+    f.poll(touch_ms, Phase::Home);
+    f.poll(expiry_ms - 1, Phase::Home);
+    f.assert_canvas(true);
+    f.poll(expiry_ms, Phase::Home);
+    f.assert_canvas(false);
+    f.poll(expiry_ms + 1, Phase::Home);
+    f.assert_route("home", "clock");
+    assert!(f.ui.screen.get_quack_board().parked);
+    assert!(!f.ui.screen.canvas_stay_on());
 }
 
 #[test]

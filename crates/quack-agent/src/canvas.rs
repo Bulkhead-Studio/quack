@@ -18,18 +18,19 @@ use serde_json::{Value, json};
 use crate::security::sha256_hex;
 
 use crate::backup::write_file_atomic_durable;
+use crate::board::{BoardProgress, RowKind};
 use crate::canvas_templates::{
     CanvasCommandSpec, ChoiceOption, ChoiceQuizPack, CreativeCanvasPayload, FastPackPayload,
     MAX_CANVAS_HTML_BYTES, MemoryGridPack, MemoryPair, QuizRound, StoryCameo, TemplateKind,
-    build_default_cooking_pack, build_default_story_pack, build_sounds_memory_pack,
-    build_sounds_quiz_pack, is_safe_slug, normalize_canvas_lang, render_mint_error_card_html,
-    render_template_html, sanitize_and_wrap_creative_html, validate_audio_cue, validate_fast_pack,
+    build_default_story_pack, build_sounds_memory_pack, build_sounds_quiz_pack, is_safe_slug,
+    normalize_canvas_lang, render_mint_error_card_html, render_template_html,
+    sanitize_and_wrap_creative_html, validate_audio_cue, validate_fast_pack,
 };
 use crate::character::CharacterCatalog;
 use crate::jobs::{JobRegistry, JobStatus};
 use crate::pack_index::{PackIndex, PackSearchHit};
 use crate::policy::{check_family_safe, sanitize_text};
-use crate::state::{FocusMode, SettingsStore};
+use crate::state::{FocusMode, SettingsStore, TimerStore};
 
 /// Built-in Tier 0 offline game pack IDs.
 pub const BUILTIN_GUESS_SOUND_ID: &str = "builtin-guess-sound";
@@ -321,8 +322,42 @@ impl CanvasPackIndex {
             return Ok(None);
         }
         let raw = fs::read_to_string(&path).map_err(|e| format!("read canvas pack payload: {e}"))?;
-        let payload: FastPackPayload =
+        // Only the disk reader accepts pre-board documents. The generator and bridge
+        // never accept the retired format or run its cached scripts.
+        let mut stored: Value =
             serde_json::from_str(&raw).map_err(|e| format!("parse canvas pack payload: {e}"))?;
+        if stored["template_kind"] == "cooking_guide" {
+            let rows: Vec<_> = stored["ingredients"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .map(|(i, label)| json!({"id":format!("row-{i}"),"label":label}))
+                .collect();
+            let steps: Vec<_> = stored["steps"]
+                .as_array()
+                .ok_or("saved guide has no steps")?
+                .iter()
+                .enumerate()
+                .map(|(i, step)| {
+                    json!({
+                        "id":format!("step-{i}"),"heading":step["heading"],"body":step["body"],
+                        "timer_secs":step["timer_secs"],"timer_label":step["timer_label"]
+                    })
+                })
+                .collect();
+            let section = match stored["lang"].as_str() {
+                Some("he") => "מצרכים",
+                Some("ru") => "Ингредиенты",
+                _ => "Ingredients",
+            };
+            stored = json!({"template_kind":"board","title":stored["title"],
+                "subtitle":stored["subtitle"].as_str().unwrap_or_default(),
+                "lang":stored["lang"].as_str().unwrap_or("en"),"section":section,
+                "rows":rows,"steps":steps});
+        }
+        let payload: FastPackPayload = serde_json::from_value(stored)
+            .map_err(|e| format!("parse canvas pack payload: {e}"))?;
         validate_fast_pack(&payload)?;
         Ok(Some(payload))
     }
@@ -551,14 +586,6 @@ impl CanvasGenerator for FixtureCanvasGenerator {
                 TemplateKind::MemoryGrid
             } else if lower.contains("story") || lower.contains("סיפור") || lower.contains("сказк") {
                 TemplateKind::SpotlightStory
-            } else if lower.contains("recipe")
-                || lower.contains("cook")
-                || lower.contains("bake")
-                || lower.contains("מתכון")
-                || lower.contains("בישול")
-                || lower.contains("рецепт")
-            {
-                TemplateKind::CookingGuide
             } else {
                 TemplateKind::ChoiceQuiz
             }
@@ -724,15 +751,9 @@ impl CanvasGenerator for FixtureCanvasGenerator {
                 }
                 Ok(story)
             }
-            TemplateKind::CookingGuide => {
-                let mut cook = build_default_cooking_pack(lang);
-                if let FastPackPayload::CookingGuide(ref mut c) = cook {
-                    if !clean_title.is_empty() {
-                        c.title = clean_title;
-                    }
-                    c.character_id = req.character_id.or_else(|| Some("alfred".into()));
-                }
-                Ok(cook)
+            TemplateKind::Board => {
+                serde_json::from_str(include_str!("../tests/fixtures/board.json"))
+                    .map_err(|e| e.to_string())
             }
         }
     }
@@ -860,6 +881,16 @@ pub struct CanvasLibraryItem {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CanvasSessionSnapshot {
     pub active: bool,
+    #[serde(default)]
+    pub stay_on: bool,
+    #[serde(default)]
+    pub parked: bool,
+    #[serde(default)]
+    pub render_state: String,
+    #[serde(default)]
+    pub progress: BoardProgress,
+    #[serde(default)]
+    pub step_timer: Option<(bool, u64)>,
     pub session_id: u64,
     pub round_id: u64,
     pub tier: String,
@@ -892,6 +923,11 @@ impl Default for CanvasSessionSnapshot {
     fn default() -> Self {
         Self {
             active: false,
+            stay_on: false,
+            parked: false,
+            render_state: "hidden".into(),
+            progress: BoardProgress::default(),
+            step_timer: None,
             session_id: 0,
             round_id: 0,
             tier: String::new(),
@@ -922,8 +958,20 @@ impl Default for CanvasSessionSnapshot {
 }
 
 impl CanvasSessionSnapshot {
+    pub fn board_summary(&self) -> Option<Value> {
+        let FastPackPayload::Board(doc) = self.payload.as_ref()? else {
+            return None;
+        };
+        Some(doc.summary(self.round_index as usize, &self.progress))
+    }
+
     /// Compact JSON summary (omitting raw multi-KB HTML) for voice & tool responses.
     pub fn summary_json(&self) -> Value {
+        if let Some(board) = self.board_summary() {
+            return json!({"active":self.active,"session_id":self.session_id,"round_id":self.round_id,
+                "template_kind":"board","title":self.title,"stay_on":self.stay_on,"render":self.render_state,
+                "board":board});
+        }
         json!({
             "active": self.active,
             "session_id": self.session_id,
@@ -961,6 +1009,8 @@ struct MemoryCardSlot {
 #[derive(Debug, Default)]
 struct CanvasSessionInner {
     next_session_id: u64,
+    last_activity: Option<Instant>,
+    generating: Option<String>,
     snapshot: CanvasSessionSnapshot,
     memory_deck: Vec<MemoryCardSlot>,
     story_scene_id: String,
@@ -997,6 +1047,7 @@ pub struct CanvasService {
     generator: RwLock<Arc<dyn CanvasGenerator>>,
     voice_sink: RwLock<Arc<dyn CanvasVoiceSink>>,
     generation_timeout: Duration,
+    timers: Arc<TimerStore>,
     inner: Mutex<CanvasSessionInner>,
 }
 
@@ -1016,8 +1067,136 @@ impl CanvasService {
             generator: RwLock::new(Arc::new(FixtureCanvasGenerator)),
             voice_sink: RwLock::new(Arc::new(NoopCanvasVoiceSink)),
             generation_timeout: DEFAULT_CANVAS_JOB_TIMEOUT,
+            timers: Arc::new(TimerStore::default()),
             inner: Mutex::new(CanvasSessionInner::default()),
         }
+    }
+
+    pub fn with_timers(mut self, timers: Arc<TimerStore>) -> Self {
+        self.timers = timers;
+        self
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.inner.lock().unwrap().snapshot.active
+    }
+
+    pub(crate) fn telemetry(&self) -> Option<crate::trace::CanvasTelemetry> {
+        let inner = self.inner.lock().unwrap();
+        let s = &inner.snapshot;
+        (s.active || s.parked).then(|| crate::trace::CanvasTelemetry {
+            board: s.template_kind == Some(TemplateKind::Board),
+            render: s.render_state.clone(),
+            stay_on: s.stay_on,
+            parked: s.parked,
+            checked: s.progress.checked.len(),
+            step: (s.total_rounds > 0).then_some(s.round_index + 1),
+        })
+    }
+
+    pub fn board_revision(&self) -> Option<(u64, u64)> {
+        let inner = self.inner.lock().unwrap();
+        let s = &inner.snapshot;
+        (s.active && s.template_kind == Some(TemplateKind::Board))
+            .then_some((s.session_id, s.round_id))
+    }
+
+    pub fn presentation_key(&self) -> (u64, u64, bool, String) {
+        let state = self.inner.lock().unwrap();
+        let snap = &state.snapshot;
+        (
+            snap.session_id,
+            snap.round_id,
+            snap.parked,
+            snap.render_state.clone(),
+        )
+    }
+
+    pub fn keeps_display_awake(&self) -> bool {
+        let state = self.inner.lock().unwrap();
+        state.snapshot.active && state.snapshot.stay_on
+    }
+
+    pub fn note_activity(&self) {
+        self.note_activity_at(Instant::now());
+    }
+
+    pub fn note_activity_at(&self, now: Instant) {
+        self.inner.lock().unwrap().last_activity = Some(now);
+    }
+
+    pub fn set_render_state(&self, session_id: u64, round_id: u64, render: &'static str) {
+        if !matches!(render, "native" | "wpe_live" | "failed" | "loading") {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        let s = &mut inner.snapshot;
+        if s.active
+            && (s.session_id, s.round_id) == (session_id, round_id)
+            && s.render_state != render
+        {
+            log::info!(event="canvas_render_state",render, board=s.template_kind==Some(TemplateKind::Board); "Canvas presentation changed");
+            s.render_state = render.into();
+        }
+    }
+
+    /// WPE can request only typed actions on the currently installed, trusted board document.
+    pub fn board_event(
+        &self,
+        session: u64,
+        round: u64,
+        command: &str,
+        args: Value,
+    ) -> Result<Value, String> {
+        self.ensure_not_sleep()?;
+        if !matches!(
+            command,
+            "close"
+                | "check"
+                | "scale"
+                | "units"
+                | "next_step"
+                | "prev_step"
+                | "stay_on"
+                | "start_timer"
+                | "pause_timer"
+                | "resume_timer"
+                | "cancel_timer"
+        ) {
+            return Err("unsupported board action".into());
+        }
+        self.interact_for_session(command, args, Some(round), Some(session))
+    }
+
+    /// Called on the idle path. Repainting a frame is never evidence of user activity.
+    pub fn park_if_idle(&self, session: u64, now: Instant) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        if !inner.snapshot.active || !inner.snapshot.stay_on || inner.snapshot.session_id != session
+        {
+            return false;
+        }
+        if now.saturating_duration_since(*inner.last_activity.get_or_insert(now))
+            < Duration::from_secs(45 * 60)
+        {
+            return false;
+        }
+        let s = &mut inner.snapshot;
+        if self
+            .timers
+            .list()
+            .iter()
+            .any(|t| !t.is_paused() && s.progress.timers.values().any(|id| id == &t.id))
+        {
+            inner.last_activity = Some(now);
+            return false;
+        }
+        s.active = false;
+        s.parked = true;
+        s.render_state = "hidden".into();
+        s.round_id += 1;
+        inner.pending_bridge_commands.clear();
+        log::info!(event="canvas_parked";"Parked idle canvas");
+        true
     }
 
     pub fn pack_index(&self) -> &Arc<CanvasPackIndex> {
@@ -1099,7 +1278,21 @@ impl CanvasService {
     }
 
     pub fn snapshot(&self) -> CanvasSessionSnapshot {
-        self.inner.lock().unwrap().snapshot.clone()
+        let mut snap = self.inner.lock().unwrap().snapshot.clone();
+        if !snap.progress.timers.is_empty() {
+            let live = self.timers.list();
+            snap.progress
+                .timers
+                .retain(|_, id| live.iter().any(|t| t.id == *id));
+            if let Some(FastPackPayload::Board(doc)) = &snap.payload
+                && let Some(step) = doc.steps.get(snap.round_index as usize)
+                && let Some(id) = snap.progress.timers.get(&step.id)
+                && let Some(t) = live.iter().find(|t| t.id == *id)
+            {
+                snap.step_timer = Some((t.is_paused(), t.remaining_secs()));
+            }
+        }
+        snap
     }
 
     /// Drain queued SFX cues so the audio mixer plays each cue once.
@@ -1211,7 +1404,7 @@ impl CanvasService {
                 payload.set_character_id(char_id);
             }
             let html = render_template_html(&payload)?;
-            return Ok(self.activate_fast_pack(
+            return self.activate_fast_pack(
                 payload,
                 html,
                 "builtin_template",
@@ -1219,13 +1412,28 @@ impl CanvasService {
                 true,
                 pack_id.to_string(),
                 None,
-            ));
+                None,
+            );
         }
 
         let (rec, html) = self.pack_index.load_pack_html(pack_id)?;
         let _ = self.pack_index.mark_played(pack_id);
         if let Some(payload) = self.pack_index.load_pack_payload(pack_id)? {
-            return Ok(self.activate_fast_pack(
+            let html = render_template_html(&payload)?;
+            if rec.template_kind == "cooking_guide" {
+                self.pack_index.save_pack(
+                    pack_id,
+                    &rec.title,
+                    &rec.tier,
+                    Some(payload.template_kind()),
+                    &rec.lang,
+                    &rec.tags,
+                    rec.pinned,
+                    &html,
+                    Some(&payload),
+                )?;
+            }
+            return self.activate_fast_pack(
                 payload,
                 html,
                 &rec.tier,
@@ -1233,10 +1441,14 @@ impl CanvasService {
                 rec.pinned,
                 rec.title,
                 None,
-            ));
+                None,
+            );
         }
 
-        Ok(self.activate_creative_html(
+        if !rec.template_kind.is_empty() {
+            return Err("saved canvas is missing its structured document".into());
+        }
+        self.activate_creative_html(
             CreativeCanvasPayload {
                 title: rec.title.clone(),
                 narration_summary: format!("Opened saved canvas {}.", rec.title),
@@ -1248,7 +1460,8 @@ impl CanvasService {
             Some(rec.id),
             rec.pinned,
             rec.title,
-        ))
+            None,
+        )
     }
 
     /// Show a Tier 0/cached pack synchronously or start an async Tier 1/2 generation job.
@@ -1278,7 +1491,8 @@ impl CanvasService {
                 true,
                 BUILTIN_DUCK_STORY_ID.to_string(),
                 Some(cameo),
-            );
+                None,
+            )?;
             return Ok(json!({
                 "status": "shown",
                 "cached": true,
@@ -1309,9 +1523,27 @@ impl CanvasService {
             ));
         }
 
+        if req.update_current && !req.creative {
+            let current = self.snapshot();
+            if !current.active || current.template_kind != Some(TemplateKind::Board) {
+                return Err("no active board to update".into());
+            }
+            let patch: Value = serde_json::from_str(&brief)
+                .map_err(|_| "use board_patch with an id and revised fields")?;
+            return self.interact_for_session(
+                "board_patch",
+                patch,
+                Some(current.round_id),
+                Some(current.session_id),
+            );
+        }
+
         // Fast Tier 0 or FTS5 cache hit when not forcing regeneration or editing current canvas.
         if !req.force_new && !req.update_current {
-            if let Some(builtin_id) = match_builtin_shortcut(&brief) {
+            if req.template_kind != Some(TemplateKind::Board)
+                && !req.creative
+                && let Some(builtin_id) = match_builtin_shortcut(&brief)
+            {
                 let snap =
                     self.open_builtin_or_pack(builtin_id, &lang, req.character_id.as_deref())?;
                 return Ok(json!({
@@ -1344,6 +1576,13 @@ impl CanvasService {
 
         self.check_job_concurrency_cap()?;
 
+        // Exact library/builtin matches above are instant. For an untyped, noncreative
+        // generation the safe default is a reference board, never an unrelated game.
+        let template_kind = if req.creative {
+            None
+        } else {
+            Some(req.template_kind.unwrap_or(TemplateKind::Board))
+        };
         let job_id = format!("canvas-{}", uuid::Uuid::new_v4().simple());
         let tier = if req.creative {
             "creative_html"
@@ -1353,7 +1592,11 @@ impl CanvasService {
         let label = sanitize_text(&brief, 64);
         let cancel_flag = self.jobs.register(
             job_id.clone(),
-            "canvas.generate",
+            if template_kind == Some(TemplateKind::Board) {
+                "canvas.board"
+            } else {
+                "canvas.generate"
+            },
             label.clone(),
             "Generating",
             0.15,
@@ -1366,9 +1609,26 @@ impl CanvasService {
         let lang_bg = lang.clone();
         let age_band = req.age_band.unwrap_or_else(|| "early".to_string());
         let char_id = req.character_id.clone();
-        let template_kind = req.template_kind;
         let creative = req.creative;
         let update_current = req.update_current;
+
+        {
+            let mut state = self.inner.lock().unwrap();
+            state.generating = Some(job_id.clone());
+            if template_kind == Some(TemplateKind::Board) && !creative {
+                state.next_session_id += 1;
+                state.snapshot = CanvasSessionSnapshot {
+                    active: true,
+                    session_id: state.next_session_id,
+                    tier: "loading".into(),
+                    title: label.clone(),
+                    lang: lang.clone(),
+                    rtl: lang == "he",
+                    render_state: "loading".into(),
+                    ..Default::default()
+                };
+            }
+        }
 
         let handle = tokio::spawn(async move {
             svc.jobs
@@ -1417,7 +1677,8 @@ impl CanvasService {
                         None,
                         false,
                         brief_bg.clone(),
-                    );
+                        Some(&job_id_bg),
+                    )?;
                     let sink = svc.voice_sink.read().unwrap().clone();
                     sink.on_canvas_prompt(
                         snap.session_id,
@@ -1465,7 +1726,11 @@ impl CanvasService {
                         false,
                         brief_bg.clone(),
                         None,
-                    );
+                        Some(&job_id_bg),
+                    )?;
+                    if snap.template_kind == Some(TemplateKind::Board) {
+                        return Ok(snap);
+                    }
                     let sink = svc.voice_sink.read().unwrap().clone();
                     sink.on_canvas_prompt(
                         snap.session_id,
@@ -1483,6 +1748,21 @@ impl CanvasService {
                     Ok(snap)
                 }
                 Err(err) => {
+                    let mut state = svc.inner.lock().unwrap();
+                    if state.generating.as_ref() == Some(&job_id_bg) {
+                        state.generating = None;
+                        if state.snapshot.tier == "loading" {
+                            state.snapshot.tier = "error".into();
+                            state.snapshot.render_state = "failed".into();
+                            state.snapshot.feedback = match state.snapshot.lang.as_str() {
+                                "he" => "לא ניתן להציג כעת",
+                                "ru" => "Не удалось открыть",
+                                _ => "Couldn’t build this board. Try again.",
+                            }
+                            .into();
+                        }
+                    }
+                    drop(state);
                     if !cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
                         svc.jobs.mark_failed(&job_id_bg, err.clone());
                     }
@@ -1507,7 +1787,7 @@ impl CanvasService {
             "status": "started",
             "job_id": job_id,
             "tier": tier,
-            "eta_secs": if creative { 5 } else { 2 },
+            "template_kind":template_kind,
             "hint": "Tell the user you are building it; a system update will arrive when ready."
         }))
     }
@@ -1520,12 +1800,20 @@ impl CanvasService {
         args: Value,
         round_id: Option<u64>,
     ) -> Result<Value, String> {
+        self.interact_for_session(command, args, round_id, None)
+    }
+
+    fn interact_for_session(
+        &self,
+        command: &str,
+        args: Value,
+        round_id: Option<u64>,
+        expected_session: Option<u64>,
+    ) -> Result<Value, String> {
+        self.ensure_not_sleep()?;
         let cmd = command.trim().to_ascii_lowercase();
         if cmd.is_empty() {
             return Err("canvas.interact requires a non-empty command".into());
-        }
-        if cmd == "close" {
-            return Ok(self.close());
         }
 
         let sink = self.voice_sink.read().unwrap().clone();
@@ -1535,20 +1823,61 @@ impl CanvasService {
 
         let result_json = {
             let mut inner = self.inner.lock().unwrap();
+            if expected_session.is_some_and(|id| {
+                id != inner.snapshot.session_id
+                    || inner.snapshot.template_kind != Some(TemplateKind::Board)
+            }) {
+                return Err("stale canvas".into());
+            }
+            if let Some(rid) = round_id
+                && rid != inner.snapshot.round_id
+            {
+                return Ok(
+                    json!({"status":"stale_round","expected_round_id":inner.snapshot.round_id,
+                    "received_round_id":rid}),
+                );
+            }
+            if cmd == "close" {
+                if expected_session.is_some()
+                    && (!inner.snapshot.active
+                        || inner.snapshot.round_index + 1 != inner.snapshot.total_rounds)
+                {
+                    return Err("board is not on its final step".into());
+                }
+                return Ok(self.close_locked(&mut inner));
+            }
+            if !inner.snapshot.progress.timers.is_empty() {
+                let live = self.timers.list();
+                inner
+                    .snapshot
+                    .progress
+                    .timers
+                    .retain(|_, id| live.iter().any(|t| t.id == *id));
+            }
+            if cmd == "resume" && inner.snapshot.parked {
+                inner.snapshot.parked = false;
+                inner.snapshot.active = true;
+                inner.snapshot.render_state = "loading".into();
+                inner.snapshot.round_id += 1;
+                inner.last_activity = Some(Instant::now());
+                return Ok(json!({"status":"resumed","session":inner.snapshot.summary_json()}));
+            }
             if !inner.snapshot.active {
                 return Err("no active canvas session".into());
             }
-            if let Some(rid) = round_id {
-                if rid != inner.snapshot.round_id {
-                    return Ok(json!({
-                        "status": "stale_round",
-                        "expected_round_id": inner.snapshot.round_id,
-                        "received_round_id": rid,
-                    }));
-                }
-            }
-
             let session_id = inner.snapshot.session_id;
+            inner.last_activity = Some(Instant::now());
+            if cmd == "stay_on" {
+                let enabled = match &args["value"] {
+                    Value::Bool(v) => *v,
+                    Value::String(s) => s.parse::<bool>().map_err(|_| "expected true or false")?,
+                    _ => return Err("expected stay_on value".into()),
+                };
+                inner.snapshot.stay_on = enabled;
+                inner.snapshot.round_id += 1;
+                log::info!(event="canvas_stay_on",enabled; "Canvas display preference changed");
+                return Ok(json!({"status":"updated","session":inner.snapshot.summary_json()}));
+            }
             let payload_opt = inner.snapshot.payload.clone();
 
             let out = match payload_opt {
@@ -1962,115 +2291,131 @@ impl CanvasService {
                         _ => return Err(format!("unsupported spotlight_story command '{cmd}'")),
                     }
                 }
-                Some(FastPackPayload::CookingGuide(cook)) => {
-                    let s_idx = inner.snapshot.round_index as usize;
+                Some(FastPackPayload::Board(doc)) => {
+                    let s = &mut inner.snapshot;
+                    let idx = s.round_index as usize;
+                    let id = args["id"]
+                        .as_str()
+                        .or_else(|| args["value"].as_str())
+                        .unwrap_or("");
+                    let mut response = json!({"status":"updated","template_kind":"board"});
                     match cmd.as_str() {
-                        "next_step" | "next" | "advance" => {
-                            inner.snapshot.round_id += 1;
-                            if s_idx + 1 < cook.steps.len() {
-                                let next_idx = s_idx + 1;
-                                inner.snapshot.round_index = next_idx as u32;
-                                inner.snapshot.completed = false;
-                                inner.snapshot.feedback = cook.steps[next_idx].heading.clone();
-                                inner.snapshot.pending_sfx.push("whoosh".into());
-                                sfx_events.push("whoosh".into());
-                            } else {
-                                inner.snapshot.completed = true;
-                                inner.snapshot.pending_sfx.push("win".into());
-                                sfx_events.push("win".into());
-                            }
-                            json!({
-                                "status": if inner.snapshot.completed { "completed" } else { "step_changed" },
-                                "step_index": inner.snapshot.round_index,
-                                "session": inner.snapshot.summary_json(),
-                            })
-                        }
-                        "prev_step" | "previous" | "prev" => {
-                            inner.snapshot.round_id += 1;
-                            let next_idx = s_idx.saturating_sub(1);
-                            inner.snapshot.round_index = next_idx as u32;
-                            inner.snapshot.completed = false;
-                            inner.snapshot.feedback = cook.steps[next_idx].heading.clone();
-                            inner.snapshot.pending_sfx.push("whoosh".into());
-                            sfx_events.push("whoosh".into());
-                            json!({
-                                "status": "step_changed",
-                                "step_index": inner.snapshot.round_index,
-                                "session": inner.snapshot.summary_json(),
-                            })
-                        }
-                        "goto_step" | "step" => {
-                            let target_idx = if let Some(idx) = args.get("index").and_then(Value::as_u64) {
-                                idx as usize
-                            } else if let Some(step_1) = args.get("step").and_then(Value::as_u64) {
-                                (step_1 as usize).saturating_sub(1)
-                            } else if let Some(id) = args.get("id").and_then(Value::as_str) {
-                                cook.steps
+                        "next_step" | "prev_step" | "goto_step" => {
+                            let next = match cmd.as_str() {
+                                "next_step" => Some(idx + 1),
+                                "prev_step" => idx.checked_sub(1),
+                                _ => doc
+                                    .steps
                                     .iter()
-                                    .position(|s| s.id == id)
-                                    .ok_or_else(|| format!("cooking step '{id}' not found"))?
-                            } else {
-                                return Err("goto_step requires index, step, or id".into());
-                            };
-                            if target_idx >= cook.steps.len() {
-                                return Err("step index out of bounds".into());
+                                    .position(|st| st.id == id)
+                                    .or_else(|| args["index"].as_u64().map(|i| i as usize))
+                                    .or_else(|| {
+                                        args["step"].as_u64()?.checked_sub(1).map(|i| i as usize)
+                                    }),
                             }
-                            inner.snapshot.round_id += 1;
-                            inner.snapshot.round_index = target_idx as u32;
-                            inner.snapshot.completed = false;
-                            inner.snapshot.feedback = cook.steps[target_idx].heading.clone();
-                            inner.snapshot.pending_sfx.push("whoosh".into());
-                            sfx_events.push("whoosh".into());
-                            json!({
-                                "status": "step_changed",
-                                "step_index": target_idx,
-                                "session": inner.snapshot.summary_json(),
-                            })
+                            .filter(|n| *n < doc.steps.len())
+                            .ok_or("unknown step")?;
+                            s.round_index = next as u32;
+                            response["status"] = json!("step_changed");
                         }
-                        "toggle_ingredients" | "ingredients" => {
-                            inner.snapshot.round_id += 1;
-                            json!({
-                                "status": "ingredients_toggled",
-                                "ingredients": cook.ingredients,
-                                "session": inner.snapshot.summary_json(),
-                            })
+                        "check" => {
+                            if !doc
+                                .rows
+                                .iter()
+                                .any(|r| r.id == id && r.kind == RowKind::Check)
+                            {
+                                return Err("unknown checklist item".into());
+                            }
+                            let checked = args["checked"]
+                                .as_bool()
+                                .unwrap_or_else(|| !s.progress.checked.contains(id));
+                            if checked {
+                                s.progress.checked.insert(id.to_owned());
+                            } else {
+                                s.progress.checked.remove(id);
+                            }
                         }
-                        "start_timer" => {
-                            let step = cook
-                                .steps
-                                .get(s_idx)
-                                .ok_or_else(|| "current cooking step missing".to_string())?;
-                            let secs = step
-                                .timer_secs
-                                .ok_or_else(|| "current cooking step has no timer".to_string())?;
-                            let lbl = step
-                                .timer_label
-                                .clone()
-                                .unwrap_or_else(|| step.heading.clone());
-                            inner.snapshot.pending_sfx.push("tick".into());
-                            sfx_events.push("tick".into());
-                            json!({
-                                "status": "timer_requested",
-                                "timer_secs": secs,
-                                "label": lbl,
-                                "session": inner.snapshot.summary_json(),
-                            })
+                        "scale" if doc.has_scale() => {
+                            let n = match &args["value"] {
+                                Value::Null => u64::from(s.progress.scale.unwrap_or(1) % 3 + 1),
+                                Value::Number(n) => n.as_u64().ok_or("invalid scale")?,
+                                Value::String(v) => v.parse().map_err(|_| "invalid scale")?,
+                                _ => return Err("invalid scale".into()),
+                            };
+                            if !(1..=8).contains(&n) {
+                                return Err("scale must be 1..=8".into());
+                            }
+                            s.progress.scale = Some(n as u8);
+                            // A free-text subtitle can contain both yield and time. Never scale time.
+                            s.subtitle = if n > 1 && !doc.subtitle.is_empty() {
+                                format!("1× = {}", doc.subtitle)
+                            } else {
+                                doc.subtitle.clone()
+                            };
                         }
-                        "restart" => {
-                            inner.snapshot.round_id += 1;
-                            inner.snapshot.round_index = 0;
-                            inner.snapshot.completed = false;
-                            inner.snapshot.feedback = cook
-                                .steps
-                                .first()
-                                .map(|s| s.heading.clone())
-                                .unwrap_or_default();
-                            inner.snapshot.pending_sfx.push("whoosh".into());
-                            sfx_events.push("whoosh".into());
-                            json!({ "status": "restarted", "session": inner.snapshot.summary_json() })
+                        "units" if doc.has_units() => {
+                            s.progress.alternate = match args.get("value").and_then(Value::as_str) {
+                                Some("primary") => false,
+                                Some("alternate") => true,
+                                None => !s.progress.alternate,
+                                _ => return Err("units must be primary or alternate".into()),
+                            }
                         }
-                        _ => return Err(format!("unsupported cooking_guide command '{cmd}'")),
+                        "board_patch" => {
+                            let revised = doc.patched(&args, s.progress.scale.unwrap_or(1))?;
+                            if !revised.has_units() {
+                                s.progress.alternate = false;
+                            }
+                            if !revised.has_scale() {
+                                s.progress.scale = None;
+                            }
+                            s.payload = Some(FastPackPayload::Board(revised));
+                        }
+                        "start_timer" | "pause_timer" | "resume_timer" | "cancel_timer" => {
+                            let step = doc.steps.get(idx).ok_or("no active step")?;
+                            let existing = s.progress.timers.get(&step.id).and_then(|id| {
+                                self.timers.list().into_iter().find(|t| t.id == *id)
+                            });
+                            let timer = match (cmd.as_str(), existing) {
+                                ("start_timer", None) => {
+                                    let secs = step.timer_secs.ok_or("no timer on this step")?;
+                                    let t = self.timers.set(
+                                        secs.into(),
+                                        Some(
+                                            step.timer_label
+                                                .clone()
+                                                .unwrap_or_else(|| step.heading.clone()),
+                                        ),
+                                    )?;
+                                    s.progress.timers.insert(step.id.clone(), t.id.clone());
+                                    response["status"] = json!("timer_started");
+                                    t
+                                }
+                                ("start_timer", Some(t)) => {
+                                    response["status"] = json!("already_running");
+                                    t
+                                }
+                                ("pause_timer", Some(t)) => self.timers.pause(&t.id)?,
+                                ("resume_timer", Some(t)) => self.timers.resume(&t.id)?,
+                                ("cancel_timer", Some(t)) => {
+                                    let cancelled = self.timers.cancel(&t.id)?;
+                                    s.progress.timers.remove(&step.id);
+                                    cancelled
+                                }
+                                _ => return Err("no running timer for this step".into()),
+                            };
+                            log::info!(event="board_timer",action=cmd.as_str(); "Board timer action");
+                            response["timer_id"] = json!(timer.id);
+                            response["timer_secs"] = json!(timer.duration_secs);
+                        }
+                        _ => return Err("unsupported board command".into()),
                     }
+                    s.round_id += 1;
+                    s.render_state = "loading".into();
+                    response["board"] = json!(s.board_summary());
+                    response["step_index"] = json!(s.round_index);
+                    response["round_id"] = json!(s.round_id);
+                    return Ok(response);
                 }
                 None => {
                     // Tier 2 creative HTML command passthrough.
@@ -2183,6 +2528,17 @@ impl CanvasService {
         error: Option<&str>,
         wait: bool,
     ) -> Result<Value, String> {
+        self.report_session_health(self.presentation_key().0, ok, error, wait)
+            .await
+    }
+
+    pub async fn report_session_health(
+        self: &Arc<Self>,
+        session: u64,
+        ok: bool,
+        error: Option<&str>,
+        wait: bool,
+    ) -> Result<Value, String> {
         if ok {
             return Ok(json!({ "status": "healthy" }));
         }
@@ -2190,8 +2546,13 @@ impl CanvasService {
 
         let repair_ctx = {
             let mut inner = self.inner.lock().unwrap();
-            if !inner.snapshot.active {
+            if !inner.snapshot.active || inner.snapshot.session_id != session {
                 return Ok(json!({ "status": "ignored_inactive" }));
+            }
+            if inner.snapshot.template_kind == Some(TemplateKind::Board) {
+                inner.snapshot.render_state = "native".into();
+                inner.snapshot.repair_attempted = true;
+                return Ok(json!({"status":"native_fallback"}));
             }
             let can_repair =
                 !inner.snapshot.repair_attempted && inner.snapshot.tier == "creative_html";
@@ -2317,7 +2678,7 @@ impl CanvasService {
             if !inner.snapshot.active || inner.snapshot.html.is_empty() {
                 return Err("no active canvas session to save".into());
             }
-            if inner.snapshot.tier == "error" {
+            if matches!(inner.snapshot.tier.as_str(), "error" | "loading") {
                 return Err("cannot save an error canvas card".into());
             }
             let title = title_override
@@ -2354,12 +2715,8 @@ impl CanvasService {
             html = render_template_html(&base)?;
             payload = Some(base);
         } else if let Some(ref mut p) = payload {
-            if p.title() != title {
-                p.set_title(title.clone());
-                if let Ok(rendered) = render_template_html(p) {
-                    html = rendered;
-                }
-            }
+            p.set_title(title.clone());
+            html = render_template_html(p)?;
         }
 
         let pin = pinned.unwrap_or(current_pinned || true);
@@ -2398,6 +2755,10 @@ impl CanvasService {
 
     /// Close the active Canvas stage, cancel pending Canvas jobs, and free HTML/payload buffers (`0 MiB` idle).
     pub fn close(&self) -> Value {
+        self.close_locked(&mut self.inner.lock().unwrap())
+    }
+
+    fn close_locked(&self, inner: &mut CanvasSessionInner) -> Value {
         let active_jobs = self.jobs.list(None, None).jobs;
         for job in active_jobs {
             if job.status.is_active() && job.kind.starts_with("canvas.") {
@@ -2405,7 +2766,7 @@ impl CanvasService {
             }
         }
 
-        let mut inner = self.inner.lock().unwrap();
+        inner.generating = None;
         let was_active = inner.snapshot.active;
         let prev_title = inner.snapshot.title.clone();
         inner.snapshot = CanvasSessionSnapshot::default();
@@ -2457,10 +2818,16 @@ impl CanvasService {
         pinned: bool,
         brief: String,
         cameo: Option<StoryCameo>,
-    ) -> CanvasSessionSnapshot {
+        job: Option<&str>,
+    ) -> Result<CanvasSessionSnapshot, String> {
         let sink = self.voice_sink.read().unwrap().clone();
         let snap = {
             let mut inner = self.inner.lock().unwrap();
+            if job.is_some() && inner.generating.as_deref() != job {
+                return Err("superseded canvas generation".into());
+            }
+            inner.generating = None;
+            inner.last_activity = Some(Instant::now());
             inner.next_session_id += 1;
             let session_id = inner.next_session_id;
             let lang = payload.lang().to_string();
@@ -2490,19 +2857,15 @@ impl CanvasService {
                         }
                     }
                 }
-                FastPackPayload::CookingGuide(c) => {
-                    if let Some(first) = c.steps.first()
-                        && let Some(ref cue) = first.audio_cue
-                    {
-                        pending_sfx.push(cue.clone());
-                    }
-                }
+                FastPackPayload::Board(_) => pending_sfx.clear(),
             }
 
             inner.last_brief = brief;
             inner.narration_summary = format!("Started {}.", payload.title());
             inner.snapshot = CanvasSessionSnapshot {
                 active: true,
+                stay_on: matches!(&payload, FastPackPayload::Board(d) if d.stay_on.unwrap_or(true)),
+                render_state: "loading".into(),
                 session_id,
                 round_id: 1,
                 tier: tier.to_string(),
@@ -2528,6 +2891,7 @@ impl CanvasService {
                 memory_revealed: Vec::new(),
                 memory_matched: Vec::new(),
                 hint_shown: false,
+                ..Default::default()
             };
             inner.snapshot.clone()
         };
@@ -2536,7 +2900,7 @@ impl CanvasService {
             sink.on_canvas_sfx(cue);
         }
         sink.on_canvas_state(snap.session_id, snap.round_id, snap.latest_ui_state.clone());
-        snap
+        Ok(snap)
     }
 
     fn activate_creative_html(
@@ -2546,10 +2910,16 @@ impl CanvasService {
         pack_id: Option<String>,
         pinned: bool,
         brief: String,
-    ) -> CanvasSessionSnapshot {
+        job: Option<&str>,
+    ) -> Result<CanvasSessionSnapshot, String> {
         let sink = self.voice_sink.read().unwrap().clone();
         let snap = {
             let mut inner = self.inner.lock().unwrap();
+            if job.is_some() && inner.generating.as_deref() != job {
+                return Err("superseded canvas generation".into());
+            }
+            inner.generating = None;
+            inner.last_activity = Some(Instant::now());
             inner.next_session_id += 1;
             let session_id = inner.next_session_id;
             let lang = normalize_canvas_lang(&creative.lang).to_string();
@@ -2564,6 +2934,7 @@ impl CanvasService {
                 session_id,
                 round_id: 1,
                 tier: "creative_html".to_string(),
+                render_state: "loading".into(),
                 title: creative.title,
                 subtitle: creative.narration_summary,
                 lang,
@@ -2586,13 +2957,14 @@ impl CanvasService {
                 memory_revealed: Vec::new(),
                 memory_matched: Vec::new(),
                 hint_shown: false,
+                ..Default::default()
             };
             inner.snapshot.clone()
         };
 
         sink.on_canvas_sfx("whoosh");
         sink.on_canvas_state(snap.session_id, snap.round_id, snap.latest_ui_state.clone());
-        snap
+        Ok(snap)
     }
 }
 
@@ -2930,7 +3302,7 @@ pub fn canvas_tools(service: Arc<CanvasService>) -> Vec<Arc<dyn Tool>> {
         tools.push(Arc::new(
             FunctionTool::new(
                 "canvas.show",
-                "Open a built-in mini-game or saved Canvas Pack immediately, or generate a new Fast-Path quiz/memory/story Pack or Creative HTML Canvas.",
+                "Open a built-in game or saved activity, compose a reference board, or create a custom visualization.",
                 move |_tctx, args| {
                     let svc = Arc::clone(&svc);
                     async move {
@@ -2990,12 +3362,12 @@ pub fn canvas_tools(service: Arc<CanvasService>) -> Vec<Arc<dyn Tool>> {
                 "properties": {
                     "pack_id": { "type": "string", "description": "Built-in ID (builtin-guess-sound, builtin-sound-memory, builtin-duck-story) or saved pack ID." },
                     "brief": { "type": "string", "description": "Topic or creative brief when generating a new activity or canvas." },
-                    "template_kind": { "type": "string", "enum": ["choice_quiz", "memory_grid", "spotlight_story"], "description": "Fast-Path template kind." },
+                    "template_kind": { "type": "string", "enum": ["choice_quiz", "memory_grid", "spotlight_story","board"], "description": "Fast-Path template kind." },
                     "lang": { "type": "string", "enum": ["en", "he", "ru"], "description": "Activity language." },
                     "age_band": { "type": "string", "enum": ["toddler", "early", "older"], "description": "Kid difficulty level." },
                     "cameo_character_id": { "type": "string", "description": "An enabled Character Pack ID or exact display name explicitly invited into builtin-duck-story. The current assistant narrates." },
                     "creative": { "type": "boolean", "description": "Use Tier 2 Creative HTML generation instead of a Fast-Path template." },
-                    "update_current": { "type": "boolean", "description": "Modify the currently displayed Creative HTML canvas." },
+                    "update_current": { "type": "boolean", "description": "Edit creative HTML or supply a single JSON board patch in brief." },
                     "force_new": { "type": "boolean", "description": "Bypass FTS5 cache and generate a fresh pack." },
                     "wait": { "type": "boolean", "description": "Wait synchronously for generation completion (CLI/tests)." }
                 }
@@ -3010,7 +3382,7 @@ pub fn canvas_tools(service: Arc<CanvasService>) -> Vec<Arc<dyn Tool>> {
             FunctionTool::new(
                 "canvas.interact",
                 "Send an interactive command to the active Canvas or mini-game with monotonic round_id fencing.",
-                move |_tctx, args| {
+                move |tctx, args| {
                     let svc = Arc::clone(&svc);
                     async move {
                         let command = args
@@ -3019,6 +3391,16 @@ pub fn canvas_tools(service: Arc<CanvasService>) -> Vec<Arc<dyn Tool>> {
                             .ok_or_else(|| canvas_tool_err("canvas.interact requires command"))?;
                         let round_id = args.get("round_id").and_then(Value::as_u64);
                         let cmd_args = args.get("args").cloned().unwrap_or_else(|| json!({}));
+                        if let Some(session)=args.get("board_session").and_then(Value::as_u64) {
+                            if !tctx.user_scopes().iter().any(|scope|scope=="family:touch") {
+                                return Err(canvas_tool_err("board events require local touch"));
+                            }
+                            return svc.board_event(session,round_id.ok_or_else(||canvas_tool_err("missing board revision"))?,command,cmd_args).map_err(canvas_tool_err);
+                        }
+                        if matches!(command,"check"|"uncheck") && tctx.user_scopes().iter().any(|scope|scope=="family:voice") {
+                            let id=cmd_args.get("id").or_else(||cmd_args.get("value"));
+                            return svc.interact("check",json!({"id":id,"checked":command=="check"}),round_id).map_err(canvas_tool_err);
+                        }
                         svc.interact(command, cmd_args, round_id)
                             .map_err(canvas_tool_err)
                     }
@@ -3291,6 +3673,7 @@ mod tests {
         let _ = svc
             .show(CanvasShowRequest {
                 brief: Some("Solar System Quiz".into()),
+                template_kind: Some(TemplateKind::ChoiceQuiz),
                 lang: Some("he".into()),
                 wait: true,
                 ..Default::default()
@@ -3507,7 +3890,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cooking_guide_steps_ingredients_and_step_timer_work_end_to_end() {
+    async fn board_steps_checklist_and_step_timer_work_end_to_end() {
         let (_dir, svc, _sink) = make_service();
         let tools = canvas_tools(Arc::clone(&svc));
         let find = |name: &str| tools.iter().find(|t| t.name() == name).cloned().expect(name);
@@ -3517,7 +3900,7 @@ mod tests {
 
         let show_args = json!({
             "brief": "Sunday pancake recipe",
-            "template_kind": "cooking_guide",
+            "template_kind": "board",
             "wait": true
         });
         let shown = find("canvas.show")
@@ -3525,17 +3908,23 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(shown["status"], "shown");
-        assert_eq!(shown["session"]["template_kind"], "cooking_guide");
+        assert_eq!(shown["session"]["template_kind"], "board");
 
-        let ing = find("canvas.interact")
-            .execute(
-                ctx("canvas.interact", json!({ "command": "toggle_ingredients" })),
-                json!({ "command": "toggle_ingredients" }),
-            )
+        let check = json!({"command":"check","args":{"id":"flour"}});
+        let checked = find("canvas.interact")
+            .execute(ctx("canvas.interact", check.clone()), check)
             .await
             .unwrap();
-        assert_eq!(ing["status"], "ingredients_toggled");
-        assert!(!ing["ingredients"].as_array().unwrap().is_empty());
+        assert_eq!(checked["board"]["checked"], json!(["flour"]));
+        assert_eq!(
+            svc.interact("scale", json!({"value":"2"}), None).unwrap()["board"]["scale"],
+            2
+        );
+        assert_eq!(
+            svc.interact("units", json!({}), None).unwrap()["board"]["units"],
+            "alternate"
+        );
+        assert_eq!(svc.snapshot().subtitle, "1× = 8 pancakes · 20 min");
 
         let next = find("canvas.interact")
             .execute(
@@ -3554,7 +3943,45 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(timer["status"], "timer_requested");
+        assert_eq!(timer["status"], "timer_started");
+        let duplicate = svc.interact("start_timer", json!({}), None).unwrap();
+        assert_eq!(duplicate["timer_id"], timer["timer_id"]);
+        assert_eq!(svc.timers.list().len(), 1);
+        let (sid, rid, ..) = svc.presentation_key();
+        assert!(
+            svc.board_event(sid + 1, rid, "cancel_timer", json!({}))
+                .is_err()
+        );
+        assert!(
+            svc.board_event(sid, rid, "board_patch", json!({"id":"flour","label":"Bad"}))
+                .is_err()
+        );
+        assert_eq!(
+            svc.board_event(sid, rid - 1, "cancel_timer", json!({}))
+                .unwrap()["status"],
+            "stale_round"
+        );
+        assert!(svc.board_event(sid, rid, "pause_timer", json!({})).is_ok());
+        assert!(svc.timers.list()[0].is_paused());
+        svc.interact("resume_timer", json!({}), None).unwrap();
+        assert!(!svc.timers.list()[0].is_paused());
+        let patch = json!({"id":"flour","label":"Oat flour"});
+        let edited = svc.interact("board_patch", patch, None).unwrap();
+        assert_eq!(edited["board"]["checked"], json!(["flour"]));
+        assert_eq!(edited["step_index"], 1);
+        assert!(edited["board"].to_string().contains("Oat flour"));
+        assert_eq!(
+            edited["board"]["rows"][0][2], "240 g",
+            "never reuse a different ingredient's conversion"
+        );
+        assert!(
+            svc.interact("board_patch", json!({"id":"flour","label":""}), None)
+                .is_err()
+        );
+        assert_eq!(
+            svc.interact("next_step", json!({}), Some(1)).unwrap()["status"],
+            "stale_round"
+        );
         assert_eq!(timer["timer_secs"], 120);
 
         let back = find("canvas.interact")
@@ -3574,5 +4001,112 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(jumped["step_index"], 2);
+        assert!(_sink.prompts.lock().unwrap().is_empty());
+        svc.save_active_pack(None, Some(true), None).unwrap();
+        let pack = svc.snapshot().pack_id.unwrap();
+        svc.close();
+        assert_eq!(
+            svc.timers.list().len(),
+            1,
+            "closing a board must not stop the real timer"
+        );
+        let restored = svc.open_builtin_or_pack(&pack, "en", None).unwrap();
+        assert!(
+            restored
+                .board_summary()
+                .unwrap()
+                .to_string()
+                .contains("Oat flour")
+        );
+        assert!(restored.progress.checked.is_empty());
+        assert!(svc.board_event(sid, rid, "next_step", json!({})).is_err());
+        svc.interact("next_step", json!({}), None).unwrap();
+        let linked = svc.interact("start_timer", json!({}), None).unwrap();
+        svc.timers
+            .cancel(linked["timer_id"].as_str().unwrap())
+            .unwrap();
+        let receipt = svc.interact("check", json!({"id":"milk"}), None).unwrap();
+        assert_eq!(receipt["board"]["timers"], json!({}));
+        assert!(svc.park_if_idle(
+            restored.session_id,
+            Instant::now() + Duration::from_secs(2800)
+        ));
+        for command in ["resume", "close"] {
+            assert_eq!(
+                svc.interact(command, json!({}), Some(1)).unwrap()["status"],
+                "stale_round"
+            );
+            assert!(svc.snapshot().parked);
+        }
+    }
+
+    #[test]
+    fn board_import_replaces_saved_guides_without_running_old_html() {
+        let (_dir, svc, _) = make_service();
+        let index = svc.pack_index();
+        index
+            .save_pack(
+                "saved",
+                "Breakfast",
+                "fast_pack",
+                None,
+                "en",
+                "weekend",
+                true,
+                "<div>retired template</div>",
+                None,
+            )
+            .unwrap();
+        index
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE canvas_packs SET template_kind='cooking_guide' WHERE id='saved'",
+                [],
+            )
+            .unwrap();
+        let file = index.packs_dir().join("saved.json");
+        std::fs::write(
+            &file,
+            json!({
+                "template_kind":"cooking_guide", "title":"Breakfast", "lang":"en",
+                "ingredients":["120 g flour"], "steps":[{"id":"mix","heading":"Mix","body":"Stir.",
+                    "emoji":"","timer_secs":90}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        for _ in 0..2 {
+            let snap = svc.open_builtin_or_pack("saved", "en", None).unwrap();
+            assert_eq!(snap.template_kind, Some(TemplateKind::Board));
+            assert_eq!(snap.board_summary().unwrap()["rows"][0][1], "120 g flour");
+            assert_eq!(snap.board_summary().unwrap()["current"]["timer_secs"], 90);
+            assert!(snap.pinned);
+            let (record, html) = index.load_pack_html("saved").unwrap();
+            assert_eq!(record.template_kind, "board");
+            assert_eq!(record.tags, "weekend");
+            assert!(!html.contains("retired template"));
+            assert!(
+                !std::fs::read_to_string(&file)
+                    .unwrap()
+                    .contains("cooking_guide")
+            );
+        }
+    }
+
+    #[test]
+    fn board_validation_rejects_bad_ids_and_timers_and_escapes_text() {
+        let mut doc = json!({"template_kind":"board","title":"Checklist","rows":[
+            {"id":"a","label":"</script><em>","kind":"check"}],
+            "steps":[{"id":"b","heading":"Dry","body":"Wait","timer_secs":2}]});
+        let render = |d: &Value| render_template_html(&serde_json::from_value(d.clone()).unwrap());
+        let html = render(&doc).unwrap();
+        assert!(!html.contains("</script><em>"));
+        doc["steps"][0]["timer_secs"] = json!(86401);
+        assert!(render(&doc).is_err());
+        doc["steps"][0]["timer_secs"] = json!(2);
+        doc["steps"][0]["id"] = json!("a");
+        assert!(render(&doc).is_err());
     }
 }

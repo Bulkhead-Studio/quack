@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use audio::{Clip, Player, SourceId};
+use quack_agent::board::RowKind;
 use quack_agent::canvas::CanvasSessionSnapshot;
 use quack_agent::canvas_templates::{FastPackPayload, TemplateKind};
 use quack_agent::policy::CallerPrincipal;
@@ -25,7 +26,7 @@ use crate::ui::webview::canvas::{
     CanvasWebConfig, CanvasWebController, DEFAULT_IDLE_TEARDOWN, resolve_quack_asset,
 };
 use crate::ui::sounds_bench::DecodedRgba;
-use crate::ui::{CanvasLibraryCardView, CanvasOptionItemView, CanvasStageView, Screen};
+use crate::ui::{BoardView, CanvasLibraryCardView, CanvasOptionItemView, CanvasStageView, Screen};
 
 pub const CANVAS_STAGE_IDLE_RETURN: Duration = Duration::from_secs(90);
 
@@ -89,6 +90,8 @@ pub struct CanvasUiState {
     stage_idle_since: Option<Instant>,
     stage_activity_seq: u64,
     last_active: bool,
+    parked: bool,
+    last_palette: Option<&'static str>,
     last_portrait: Option<bool>,
     last_library_sync: Option<Instant>,
     last_page_was_play: bool,
@@ -118,6 +121,7 @@ struct StageFingerprint {
     memory_revealed: Vec<usize>,
     memory_matched: Vec<usize>,
     wpe_frame_seq: Option<u64>,
+    step_timer: Option<(bool, u64)>,
 }
 
 impl CanvasUiState {
@@ -129,6 +133,8 @@ impl CanvasUiState {
             stage_idle_since: None,
             stage_activity_seq: crate::ui::screen::user_activity_seq(),
             last_active: false,
+            parked: false,
+            last_palette: None,
             last_portrait: None,
             last_library_sync: None,
             last_page_was_play: false,
@@ -205,13 +211,13 @@ impl CanvasUiState {
                     return;
                 }
                 let args_payload = build_interact_args(cmd_trimmed, &arg);
-                c.invoke_touch(
-                    "canvas.interact",
-                    json!({
-                        "command": cmd_trimmed,
-                        "args": args_payload,
-                    }),
-                );
+                let mut request = json!({"command":cmd_trimmed,"args":args_payload});
+                let canvas = &c.runtime().ctx.canvas;
+                if let Some((sid, rid)) = canvas.board_revision() {
+                    request["board_session"] = json!(sid);
+                    request["round_id"] = json!(rid);
+                }
+                c.invoke_touch("canvas.interact", request);
             });
         }
         {
@@ -237,7 +243,13 @@ impl CanvasUiState {
         now: Instant,
     ) {
         let canvas_svc = &controller.runtime().ctx.canvas;
-        let focus_mode = controller.runtime().ctx.settings.get().focus_mode;
+        let settings = controller.runtime().ctx.settings.get();
+        let focus_mode = settings.focus_mode;
+        let palette = if screen.screensaver_night() {
+            "night"
+        } else {
+            settings.accent.palette_id()
+        };
 
         if focus_mode.is_sleep() {
             canvas_svc.suppress_for_sleep();
@@ -251,9 +263,32 @@ impl CanvasUiState {
         }
 
         // Forward any incoming WPE WebKit / simulated bridge events to CanvasService.
+        let current_session = canvas_svc.presentation_key().0;
         for evt in self.web.poll_events() {
+            if current_session != self.last_session_id || current_session == 0 {
+                continue;
+            }
             match evt {
                 CanvasBridgeEvent::State { round_id, payload } => {
+                    if let Some(command) = payload["board_action"].as_str() {
+                        if let (Some(session), Some(round)) =
+                            (payload["session_id"].as_u64(), round_id)
+                            && session == current_session
+                        {
+                            let value = payload["value"].as_str().unwrap_or("");
+                            let args = if value.is_empty() {
+                                json!({})
+                            } else {
+                                json!({"value":value})
+                            };
+                            controller.invoke_touch(
+                                "canvas.interact",
+                                json!({"command":command,"args":args,
+                                "board_session":session,"round_id":round}),
+                            );
+                        }
+                        continue;
+                    }
                     match canvas_svc.handle_bridge_event("state", round_id, None, payload) {
                         Err(err) => log::debug!("canvas bridge state ignored: {err}"),
                         Ok(val)
@@ -321,7 +356,10 @@ impl CanvasUiState {
                     let svc = Arc::clone(canvas_svc);
                     let dirty_flag = controller.ui_dirty_flag();
                     controller.tokio_handle().spawn(async move {
-                        if let Err(err) = svc.report_health(ok, error.as_deref(), false).await {
+                        if let Err(err) = svc
+                            .report_session_health(current_session, ok, error.as_deref(), false)
+                            .await
+                        {
                             log::warn!("canvas health report failed: {err}");
                         }
                         dirty_flag.store(true, std::sync::atomic::Ordering::Release);
@@ -373,6 +411,11 @@ impl CanvasUiState {
         let snap = canvas_svc.snapshot();
         if snap.active {
             if self.last_session_id != snap.session_id {
+                // Never reuse the previous document's frame, touch queue or bridge events.
+                if self.last_active || self.parked {
+                    self.clear_stage(screen);
+                }
+                self.pending_wpe_touches.lock().unwrap().clear();
                 self.story_illustration = Image::default();
                 self.story_illustration_rx = snap.cameo.as_ref().map(|cameo| {
                     let roots = self.web.roots().clone();
@@ -400,7 +443,12 @@ impl CanvasUiState {
                     Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
                 }
             }
-            if !snap.html.is_empty() {
+            let board = snap.template_kind == Some(TemplateKind::Board);
+            if board && snap.repair_attempted && self.web.is_open() {
+                self.clear_stage(screen);
+            }
+            let mut opened = false;
+            if !snap.html.is_empty() && !(board && snap.repair_attempted) {
                 let fp = (snap.session_id, snap.html.len(), hash_str(&snap.html));
                 if self.last_html_fingerprint != Some(fp) && self.reconnect_guard.allow_open(fp, now)
                 {
@@ -419,7 +467,23 @@ impl CanvasUiState {
                         );
                     } else {
                         self.last_html_fingerprint = Some(fp);
+                        opened = true;
                     }
+                }
+            }
+
+            if self.web.is_open() && (opened || self.last_palette != Some(palette)) {
+                if self
+                    .web
+                    .send_command(CanvasBridgeCommand {
+                        command: "palette".into(),
+                        args: json!({"name":palette}),
+                        round_id: snap.round_id,
+                        viewport: self.web.viewport(),
+                    })
+                    .is_ok()
+                {
+                    self.last_palette = Some(palette);
                 }
             }
 
@@ -482,14 +546,33 @@ impl CanvasUiState {
             let stage_fp = StageFingerprint::from_snapshot(&snap, wpe_frame_seq);
             // Session and round IDs are part of the fingerprint, along with live WPE frame sequence.
             let changed = self.last_stage_fingerprint.as_ref() != Some(&stage_fp);
-            let busy = changed
+            let previous = self.last_stage_fingerprint.as_ref();
+            let content_changed = opened
+                || previous.is_none_or(|old| {
+                    old.session_id != snap.session_id
+                        || old.round_id != snap.round_id
+                        || old.step_timer != snap.step_timer
+                });
+            let busy = phase == crate::core::Phase::Ringing
                 || self.story_illustration_rx.is_some()
                 || self.active_sfx.is_some_and(|id| player.is_active(id));
             let hold = controller.overlay_has_activity(
-                phase, &mut self.stage_activity_seq, busy, "canvas.create",
+                phase,
+                &mut self.stage_activity_seq,
+                busy,
+                "canvas.generate",
             );
             let since = self.stage_idle_since.get_or_insert(now);
             if hold {
+                *since = now;
+                canvas_svc.note_activity_at(now);
+            } else if snap.stay_on {
+                if canvas_svc.park_if_idle(snap.session_id, now) {
+                    self.clear_stage(screen);
+                    controller.return_from_expired_canvas(screen);
+                    return;
+                }
+            } else if content_changed || (!board && changed && snap.tier != "creative_html") {
                 *since = now;
             } else if now.duration_since(*since) >= CANVAS_STAGE_IDLE_RETURN {
                 canvas_svc.close();
@@ -497,7 +580,7 @@ impl CanvasUiState {
                 controller.return_from_expired_canvas(screen);
                 return;
             }
-            if changed {
+            if changed || opened {
                 let deck_cards = if matches!(snap.template_kind, Some(TemplateKind::MemoryGrid)) {
                     canvas_svc.memory_deck_cards()
                 } else {
@@ -509,7 +592,31 @@ impl CanvasUiState {
                     &self.story_illustration,
                     wpe_frame.as_ref().map(|(_, img)| img),
                 );
+                if board && content_changed && self.web.is_open() {
+                    let result = self.web.send_command(CanvasBridgeCommand {
+                        command: "board_state".into(),
+                        args: board_wire_state(&snap, &view),
+                        round_id: snap.round_id,
+                        viewport: self.web.viewport(),
+                    });
+                    if result.is_err() {
+                        self.clear_stage(screen);
+                        self.reconnect_guard.record_disconnect(
+                            (snap.session_id, snap.html.len(), hash_str(&snap.html)),
+                            now,
+                        );
+                        return;
+                    }
+                }
                 screen.set_canvas_stage(&view);
+                let render = match snap.tier.as_str() {
+                    "error" => "failed",
+                    "loading" => "loading",
+                    _ if view.has_wpe_frame => "wpe_live",
+                    "creative_html" => "failed",
+                    _ => "native",
+                };
+                canvas_svc.set_render_state(snap.session_id, snap.round_id, render);
                 self.last_stage_fingerprint = Some(stage_fp);
             }
             // Acknowledge installed frame & retire previous-swap GL textures/WPE buffers safely.
@@ -520,7 +627,17 @@ impl CanvasUiState {
             let _ = canvas_svc.take_pending_bridge_commands();
             self.pending_wpe_touches.lock().unwrap().clear();
             self.reconnect_guard.reset();
-            self.clear_stage(screen);
+            if self.parked != snap.parked || self.last_active || self.web.is_open() {
+                self.clear_stage(screen);
+                if snap.parked {
+                    let mut view = empty_canvas_stage();
+                    view.title = snap.title;
+                    view.board.parked = true;
+                    view.board.lang = snap.lang;
+                    screen.set_canvas_stage(&view);
+                    self.parked = true;
+                }
+            }
         }
 
         // When Canvas is inactive, tear down any idle resident WPE helper cleanly (clearing Slint
@@ -569,11 +686,18 @@ impl CanvasUiState {
 
     fn clear_stage(&mut self, screen: &impl Screen) {
         // Clear Slint's borrowed texture reference BEFORE tearing down WPE GL textures!
-        if self.last_active || self.web.is_disconnected() || self.web.is_open() || self.web.wpe_active() {
+        if self.last_active
+            || self.parked
+            || self.web.is_disconnected()
+            || self.web.is_open()
+            || self.web.wpe_active()
+        {
             screen.set_canvas_stage(&empty_canvas_stage());
             self.web.close();
         }
         self.last_active = false;
+        self.parked = false;
+        self.last_palette = None;
         self.last_session_id = 0;
         self.stage_idle_since = None;
         self.last_html_fingerprint = None;
@@ -600,6 +724,7 @@ impl StageFingerprint {
             memory_revealed: snap.memory_revealed.clone(),
             memory_matched: snap.memory_matched.clone(),
             wpe_frame_seq,
+            step_timer: snap.step_timer,
         }
     }
 }
@@ -677,29 +802,7 @@ fn build_interact_args(command: &str, arg: &str) -> Value {
 }
 
 fn empty_canvas_stage() -> CanvasStageView {
-    CanvasStageView {
-        active: false,
-        title: String::new(),
-        subtitle: String::new(),
-        tier: String::new(),
-        template_kind: String::new(),
-        prompt: String::new(),
-        story_body: String::new(),
-        feedback: String::new(),
-        hint_text: String::new(),
-        hint_shown: false,
-        has_audio: false,
-        score: 0,
-        round_index: 0,
-        total_rounds: 0,
-        completed: false,
-        pinned: false,
-        rtl: false,
-        has_wpe_frame: false,
-        wpe_frame: Image::default(),
-        story_illustration: Image::default(),
-        options: Vec::new(),
-    }
+    CanvasStageView::default()
 }
 
 fn build_stage_view(
@@ -712,10 +815,18 @@ fn build_stage_view(
         Some(TemplateKind::ChoiceQuiz) => "choice_quiz".to_string(),
         Some(TemplateKind::MemoryGrid) => "memory_grid".to_string(),
         Some(TemplateKind::SpotlightStory) => "spotlight_story".to_string(),
-        Some(TemplateKind::CookingGuide) => "cooking_guide".to_string(),
+        Some(TemplateKind::Board) => "board".to_string(),
+        None if snap.tier == "loading" => "board".to_string(),
         None => String::new(),
     };
 
+    let mut board = BoardView {
+        lang: snap.lang.clone(),
+        stay_on: snap.stay_on,
+        parked: snap.parked,
+        loading: snap.tier == "loading",
+        ..Default::default()
+    };
     let mut prompt = String::new();
     let mut story_body = String::new();
     let mut story_illustration = Image::default();
@@ -817,40 +928,66 @@ fn build_stage_view(
                     .collect();
             }
         }
-        Some(FastPackPayload::CookingGuide(cook)) => {
-            if let Some(step) = cook.steps.get(snap.round_index as usize) {
+        Some(FastPackPayload::Board(doc)) => {
+            let idx = snap.round_index as usize;
+            board.section = doc.section.clone();
+            if doc.has_scale() {
+                board.scale = format!("{}×", snap.progress.scale.unwrap_or(1));
+            }
+            let local =
+                |en: &'static str, he: &'static str, ru: &'static str| match snap.lang.as_str() {
+                    "he" => he,
+                    "ru" => ru,
+                    _ => en,
+                };
+            if doc.has_units() {
+                let target = usize::from(!snap.progress.alternate);
+                board.units = doc.unit_labels.as_ref()
+                    .map(|labels| labels[target].clone())
+                    .unwrap_or_else(|| local("Units", "יחידות", "Ед.").into());
+            }
+            board.rows = doc
+                .rows
+                .iter()
+                .map(|row| CanvasOptionItemView {
+                    id: row.id.clone(),
+                    label: row.label.clone(),
+                    sublabel: row.display_value(&snap.progress),
+                    selected: snap.progress.checked.contains(&row.id),
+                    state: match row.kind {
+                        RowKind::Check => "check",
+                        RowKind::Row => "row",
+                        RowKind::Heading => "heading",
+                        RowKind::Metric => "metric",
+                    }
+                    .into(),
+                    ..Default::default()
+                })
+                .collect();
+            if let Some(step) = doc.steps.get(idx) {
                 prompt = step.heading.clone();
                 story_body = step.body.clone();
-                has_audio = step.audio_cue.is_some();
-                if snap.round_index > 0 {
-                    options.push(CanvasOptionItemView {
-                        id: "prev_step".to_string(),
-                        label: "Previous".to_string(),
-                        sublabel: String::new(),
-                        emoji: String::new(),
-                        selected: false,
-                        state: "idle".to_string(),
-                    });
+                board.detail = step.detail.clone();
+                board.next = doc
+                    .steps
+                    .get(idx + 1)
+                    .map(|s| s.heading.clone())
+                    .unwrap_or_default();
+                if let Some(seconds) = step.timer_secs {
+                    let (label, command, secs) = match snap.step_timer {
+                        Some((true, n)) => {
+                            (local("Resume", "המשך", "Продолжить"), "resume_timer", n)
+                        }
+                        Some((false, n)) => (local("Pause", "השהה", "Пауза"), "pause_timer", n),
+                        None => (
+                            local("Start", "התחל", "Старт"),
+                            "start_timer",
+                            u64::from(seconds),
+                        ),
+                    };
+                    board.timer = format!("{label} {}:{:02}", secs / 60, secs % 60);
+                    board.timer_command = command.into();
                 }
-                if let Some(secs) = step.timer_secs {
-                    options.push(CanvasOptionItemView {
-                        id: "start_timer".to_string(),
-                        label: format!("Start Timer ({secs}s)"),
-                        sublabel: step.timer_label.clone().unwrap_or_default(),
-                        emoji: String::new(),
-                        selected: false,
-                        state: "idle".to_string(),
-                    });
-                }
-                let is_last = (snap.round_index as usize) + 1 >= cook.steps.len();
-                options.push(CanvasOptionItemView {
-                    id: "next_step".to_string(),
-                    label: if is_last { "Done" } else { "Next Step" }.to_string(),
-                    sublabel: String::new(),
-                    emoji: String::new(),
-                    selected: false,
-                    state: "idle".to_string(),
-                });
             }
         }
         None => {
@@ -871,6 +1008,7 @@ fn build_stage_view(
     }
 
     CanvasStageView {
+        board,
         active: snap.active,
         title: snap.title.clone(),
         subtitle: snap.subtitle.clone(),
@@ -893,6 +1031,15 @@ fn build_stage_view(
         story_illustration,
         options,
     }
+}
+
+fn board_wire_state(snap: &CanvasSessionSnapshot, view: &CanvasStageView) -> Value {
+    let board = &view.board;
+    let rows:Vec<_>=board.rows.iter().map(|r|json!({"id":r.id,"kind":r.state,"label":r.label,"value":r.sublabel,"checked":r.selected})).collect();
+    json!({"session":snap.session_id,"round":snap.round_id,"title":view.title,"subtitle":view.subtitle,
+        "stay":board.stay_on,"rows":rows,"section":board.section,"scale":board.scale,"units":board.units,
+        "index":view.round_index,"total":view.total_rounds,"heading":view.prompt,"body":view.story_body,
+        "detail":board.detail,"next":board.next,"timer":board.timer,"timer_command":board.timer_command})
 }
 
 fn synthesize_sfx_clip(cue: &str) -> Arc<Clip> {
@@ -930,6 +1077,116 @@ fn hash_str(s: &str) -> u64 {
 mod tests {
     use super::*;
     use slint::{Rgba8Pixel, SharedPixelBuffer};
+
+    #[test]
+    fn board_units_come_from_content_in_both_renderers() {
+        let payload = serde_json::from_value(json!({
+            "template_kind":"board", "title":"Trail distances", "unit_labels":["km","mi"],
+            "rows":[{"id":"walk","kind":"metric","label":"Walk","value":"5 km","alternate":"3.1 mi"}]
+        })).unwrap();
+        let mut snap = CanvasSessionSnapshot {
+            payload: Some(payload), template_kind: Some(TemplateKind::Board),
+            ..Default::default()
+        };
+        for (alt, next, amount) in [(false,"mi","5 km"), (true,"km","3.1 mi")] {
+            snap.progress.alternate = alt;
+            let view = build_stage_view(&snap, &[], &Image::default(), None);
+            assert_eq!(view.board.units, next);
+            assert_eq!(board_wire_state(&snap, &view)["rows"][0]["value"], amount);
+        }
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn board_projects_same_rows_and_steps_on_native_and_web() {
+        use crate::ui::renderer;
+        let screen = renderer::prepare_fb(renderer::Kind::Headless, std::path::Path::new(""), 0)
+            .unwrap()
+            .screen;
+        Screen::set_still(&screen, true);
+        Screen::set_page(&screen, "home");
+        Screen::set_state(&screen, "home");
+        let base: Value =
+            serde_json::from_str(include_str!("../../quack-agent/tests/fixtures/board.json"))
+                .unwrap();
+        let examples = [
+            ("pancakes", base),
+            (
+                "workout",
+                json!({"template_kind":"board","title":"Morning stretch","subtitle":"No equipment","steps":[
+                {"id":"shoulders","heading":"Roll your shoulders","body":"Stand tall. Move both shoulders in slow circles.","timer_secs":30},
+                {"id":"rest","heading":"Rest","body":"Pause between sets."}]}),
+            ),
+            (
+                "compare",
+                json!({"template_kind":"board","title":"Getting downtown","section":"Travel time","rows":[
+                {"kind":"metric","id":"train","label":"Train","value":"22 min"},
+                {"kind":"row","id":"bus","label":"Bus","value":"35 min"}]}),
+            ),
+            (
+                "rtl",
+                json!({"template_kind":"board","lang":"he","title":"יוצאים לטיול","section":"ציוד","rows":[
+                {"id":"water","label":"מים","value":"2 ליטר"},{"id":"map","label":"מפה"},{"id":"hat","label":"כובע"}],
+                "steps":[{"id":"pack","heading":"מכינים את התיק","body":"מניחים את בקבוק המים בכיס הצדדי."},
+                {"id":"go","heading":"יוצאים לדרך","body":"לוקחים את התיק."}]}),
+            ),
+        ];
+        for (name, data) in examples {
+            let payload: FastPackPayload = serde_json::from_value(data).unwrap();
+            let html = quack_agent::render_template_html(&payload).unwrap();
+            let mut snap = CanvasSessionSnapshot {
+                active: true,
+                session_id: 5,
+                round_id: 3,
+                stay_on: true,
+                lang: payload.lang().into(),
+                rtl: payload.lang() == "he",
+                title: payload.title().into(),
+                subtitle: payload.subtitle().into(),
+                tier: "fast_pack".into(),
+                template_kind: Some(TemplateKind::Board),
+                round_index: u32::from(name == "pancakes"),
+                total_rounds: payload.total_steps(),
+                payload: Some(payload),
+                ..Default::default()
+            };
+            if name == "pancakes" {
+                snap.progress.checked.insert("flour".into());
+            }
+            let view = build_stage_view(&snap, &[], &Image::default(), None);
+            let wire = board_wire_state(&snap, &view);
+            assert_eq!(
+                wire["rows"].as_array().unwrap().len(),
+                snap.board_summary().unwrap()["rows"]
+                    .as_array()
+                    .unwrap()
+                    .len()
+            );
+            if name == "pancakes" {
+                assert_eq!(wire["rows"][0]["checked"], true);
+                assert_eq!(wire["rows"][0]["value"], "120 g");
+                assert_eq!(view.board.timer, "Start 2:00");
+                assert_eq!(view.prompt, "Watch for bubbles");
+            }
+            let out = std::env::var_os("QUACK_UI_QA_DIR").map(PathBuf::from);
+            if let Some(dir) = &out {
+                std::fs::create_dir_all(dir).unwrap();
+                std::fs::write(dir.join(format!("{name}.html")), html).unwrap();
+                std::fs::write(dir.join(format!("{name}.json")), wire.to_string()).unwrap();
+            }
+            for (w, h) in [(1280, 800), (800, 1280)] {
+                Screen::window(&screen).set_size(slint::LogicalSize::new(w as f32, h as f32));
+                Screen::set_palette(&screen, if name == "rtl" { "alabaster" } else { "citrus" });
+                screen.set_canvas_stage(&view);
+                let buf = Screen::window(&screen).take_snapshot().unwrap();
+                assert_eq!((buf.width(), buf.height()), (w, h));
+                if let Some(dir) = &out {
+                    crate::ui::screen::save_png(&screen, &dir.join(format!("{name}-{w}.png")))
+                        .unwrap();
+                }
+            }
+        }
+    }
 
     #[test]
     fn stage_view_and_fingerprint_project_live_wpe_frames() {

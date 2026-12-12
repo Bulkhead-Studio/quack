@@ -1,0 +1,17 @@
+{
+  "template_kind":"board","title":"Fluffy pancakes","subtitle":"8 pancakes · 20 min","lang":"en","section":"Ingredients","unit_labels":["Metric","Cups"],
+  "rows":[
+    {"id":"flour","label":"Plain flour","value":"120 g","alternate":"1 cup","scalable":true},
+    {"id":"milk","label":"Milk","value":"180 ml","alternate":"0.75 cup","scalable":true},
+    {"id":"egg","label":"Large egg","value":"1","scalable":true},
+    {"id":"sugar","label":"Sugar","value":"12 g","alternate":"1 tbsp","scalable":true},
+    {"id":"powder","label":"Baking powder","value":"8 g","alternate":"2 tsp","scalable":true},
+    {"id":"butter","label":"Melted butter","value":"28 g","alternate":"2 tbsp","scalable":true},
+    {"id":"salt","label":"Fine salt","value":"0.25 tsp","scalable":true}
+  ],
+  "steps":[
+    {"id":"mix","heading":"Mix the batter","body":"Whisk the dry ingredients. Beat the egg with the milk and butter, then fold into the dry mix.","detail":"A few small lumps are fine."},
+    {"id":"cook","heading":"Watch for bubbles","body":"Warm a lightly greased pan over medium heat. Pour a small ladle of batter into the center.","detail":"Flip when bubbles pop and the edges look dry.","timer_secs":120,"timer_label":"First side"},
+    {"id":"flip","heading":"Flip and finish","body":"Turn once. Cook until golden and set in the center. Repeat with the remaining batter.","timer_secs":60}
+  ]
+}

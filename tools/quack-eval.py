@@ -2725,6 +2725,37 @@ def run_voice_live_gates(out_dir_override: str | None = None) -> list[GateResult
     return [layer_b_gate, duplex_gate, c1_gate]
 
 
+def run_board_gate() -> GateResult:
+    """Replay the shared document, wire actions, timer, renderers and silent voice path."""
+    cmd = [
+        "./tools/quack-cargo.sh", "cargo", "test", "--locked", "-p", "quack-agent",
+        "-p", "quack", "--lib", "--test", "quack_overlay_idle_return", "--no-default-features", "--features",
+        "quack/fbdev,quack/gpu,quack/qa,quack/webrtc-system", "--", "--test-threads=1",
+        "board_", "canvas_stay_on", "visible_screen", "live_screen_history",
+    ]
+    started = time.perf_counter()
+    result = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True, check=False)
+    required = (
+        "board_steps_checklist_and_step_timer_work_end_to_end",
+        "board_implicit_requests_never_default_to_quiz_or_change_behind_modal",
+        "canvas_stay_on_survives_a_due_timer_and_returns_from_ringing",
+        "canvas_stay_on_renews_on_touch_then_parks_at_45_minutes",
+        "board_voice_receipts_and_diagnostics_never_invent_or_log_content",
+        "board_controls_work_in_both_orientations",
+        "board_projects_same_rows_and_steps_on_native_and_web",
+        "board_helper_inherits_no_display_capabilities",
+        "visible_screen_resumed_board_updates_silently_and_closes_mic_after_reply",
+    )
+    passed = re.findall(r"^test (.*) \.\.\. ok$", result.stdout, re.M)
+    missing = [name for name in required if not any(test.split("::")[-1] == name for test in passed)]
+    ok = result.returncode == 0 and not missing and any("canvas_stay_on" in test for test in passed)
+    details = f"{len(passed)} tests passed, missing={missing}"
+    if result.returncode:
+        details += f", rc={result.returncode} " + _tail_line(result.stderr, "board test failed")
+    return GateResult("board-replay", "pass" if ok else "fail",
+                      (time.perf_counter() - started) * 1000, details, shlex.join(cmd))
+
+
 def run_ui_gate() -> GateResult:
     out_dir = Path(os.environ.get("QUACK_SIM_OUT") or DEFAULT_SIM_OUT)
     cmd = ["./tools/quack-sim.sh", "e2e", "--out", str(out_dir)]
@@ -5307,7 +5338,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--scope",
-        choices=["hygiene", "docs", "os", "gpu", "spatial", "voice", "voice-ownership", "voice-live", "voice-v2", "media", "ui", "qa-v2", "all"],
+        choices=["hygiene", "docs", "os", "gpu", "spatial", "voice", "voice-ownership", "voice-live", "voice-v2", "media", "ui", "board", "qa-v2", "all"],
         default=None,
         help="Legacy scope selector (mapped cleanly onto gates; default: os when --gate is omitted)",
     )
@@ -5510,6 +5541,9 @@ def main() -> int:
 
         if effective_scope == "qa-v2":
             gates.append(run_quack_qa_selftest_gate())
+
+        if effective_scope in ("board", "ui", "all"):
+            gates.append(run_board_gate())
 
         if effective_scope in ("ui", "all"):
             if effective_scope == "ui":

@@ -718,33 +718,31 @@ static const char *find_tag_close_ci(const char *html, const char *tag)
     return NULL;
 }
 
-// Prepends strict offline CSP + Mint base CSS before any page script or style.
+// Prepends strict offline CSP before any page script or style.
 static char *wrap_canvas_html(const char *raw_html)
 {
     const char *after_head = find_tag_close_ci(raw_html, "head");
     if (after_head) {
         size_t prefix = (size_t)(after_head - raw_html);
-        GString *out = g_string_sized_new(strlen(raw_html) + sizeof hcw_canvas_csp_meta + sizeof hcw_canvas_base_css);
+        GString *out = g_string_sized_new(strlen(raw_html) + sizeof hcw_canvas_csp_meta);
         g_string_append_len(out, raw_html, (gssize)prefix);
         g_string_append(out, hcw_canvas_csp_meta);
-        g_string_append(out, hcw_canvas_base_css);
         g_string_append(out, after_head);
         return g_string_free(out, FALSE);
     }
     const char *after_html = find_tag_close_ci(raw_html, "html");
     if (after_html) {
         size_t prefix = (size_t)(after_html - raw_html);
-        GString *out = g_string_sized_new(strlen(raw_html) + sizeof hcw_canvas_csp_meta + sizeof hcw_canvas_base_css + 32);
+        GString *out = g_string_sized_new(strlen(raw_html) + sizeof hcw_canvas_csp_meta + 32);
         g_string_append_len(out, raw_html, (gssize)prefix);
         g_string_append(out, "<head>");
         g_string_append(out, hcw_canvas_csp_meta);
-        g_string_append(out, hcw_canvas_base_css);
         g_string_append(out, "</head>");
         g_string_append(out, after_html);
         return g_string_free(out, FALSE);
     }
-    return g_strdup_printf("<!DOCTYPE html><html><head>%s%s</head><body>%s</body></html>",
-                           hcw_canvas_csp_meta, hcw_canvas_base_css, raw_html);
+    return g_strdup_printf("<!DOCTYPE html><html><head>%s</head><body>%s</body></html>",
+                           hcw_canvas_csp_meta, raw_html);
 }
 
 static gboolean is_youtube_tv_url(const char *url)
@@ -1793,11 +1791,8 @@ static gboolean create_web_view(GError **error)
     if (app.canvas_mode) {
         g_signal_connect(ucm, "script-message-received::quack", G_CALLBACK(on_quack_message), NULL);
         webkit_user_content_manager_register_script_message_handler(ucm, "quack", NULL);
-        WebKitUserScript *bridge =
-            webkit_user_script_new(hcw_canvas_bridge_js, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
-                                   WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, NULL, NULL);
-        webkit_user_content_manager_add_script(ucm, bridge);
-        webkit_user_script_unref(bridge);
+        // The renderer embeds quack-bridge.js before application code. A second API at
+        // document start used to mask updates to the shared touch and health protocol.
         app.ucm = ucm;
     } else if (!is_youtube_tv_url(app.url)) {
         char *origin = origin_of(app.url);

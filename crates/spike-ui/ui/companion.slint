@@ -27,8 +27,8 @@ import "../fixtures/fonts/NotoSansCyrillic-Bold-subset.ttf";
 import { FamilySprite, MintScene, MintDevice, MintControlSheet, MintRoom, MintPresence, QuackRecentSwitches, QuackMintHomeApp } from "design/quack-home-presence.slint";
 import { QuackCamerasApp, CameraTile, CameraChoice, CameraPresetItem } from "design/quack-cameras.slint";
 export { CameraTile, CameraChoice, CameraPresetItem } from "design/quack-cameras.slint";
-import { CanvasLibraryCard, CanvasOptionItem, QuackPlayLibrary, QuackCanvasStage } from "design/quack-canvas.slint";
-export { CanvasLibraryCard, CanvasOptionItem } from "design/quack-canvas.slint";
+import { BoardDetails, CanvasLibraryCard, CanvasOptionItem, QuackPlayLibrary, QuackCanvasStage } from "design/quack-canvas.slint";
+export { BoardDetails, CanvasLibraryCard, CanvasOptionItem } from "design/quack-canvas.slint";
 import { Theme, Grid, Motion } from "design/tokens.slint";
 import { Icons } from "design/icons.slint";
 import { QuackIcons } from "design/quack-icons.slint";
@@ -696,6 +696,8 @@ export component CompanionWindow inherits Window {
     callback quack-play-open-pack(string);
     callback quack-play-toggle-pin(string);
 
+    in property <BoardDetails> quack-board;
+    in property <bool> quack-canvas-stay-on: false;
     in property <bool> quack-canvas-active: false;
     in property <string> quack-canvas-title: "";
     in property <string> quack-canvas-subtitle: "";
@@ -1478,6 +1480,43 @@ export component CompanionWindow inherits Window {
         || root.home-control-sheet.open
         || root.quack-canvas-active
         || root.jobs-sheet-open;
+    // Keep foreground and options in the compositor so hidden pages never supply labels.
+    private property <bool> showing-canvas: root.quack-canvas-active && root.desk && !root.is-night && !root.sleep-clock;
+    private property <bool> showing-resume: root.quack-board.parked && root.home-receipt-surface
+        && root.desk && !root.is-night && !root.live-thread-visible;
+    private property <[string]> dock-items: [root.localized("Sounds","Звуки","צלילים"), "YouTube",
+        root.localized("Music","Музыка","מוזיקה"), root.localized("Apps","Приложения","יישומים")];
+    out property <string> screen-overlay: root.ringing ? "timer_ringing"
+        : root.starting ? "startup" : root.noticing ? "notice"
+        : root.is-night || root.sleep-clock ? "night"
+        : root.restart-confirmation-open || root.mic-hud-shown ? "confirmation"
+        : root.volume-shown ? "volume" : root.brightness-shown ? "brightness"
+        : root.jobs-sheet-open && root.sounds-title == "" ? "jobs"
+        : root.quack-companion-open ? "companion"
+        : root.quack-presence-setup-open || root.quack-screensaver-setup-open ? "settings"
+        : root.clock-editor-open ? "clock_editor" : root.wake-enroll-open ? "enrollment"
+        : root.control-open || root.control-dragging ? "controls"
+        : root.sounds-title != "" ? "sounds_overlay"
+        : screensaver-overlay.active ? "photos"
+        : root.ask-shown || root.ask-done || (root.done-popup && root.done-shown) ? "confirmation"
+        : root.mirror-t > 0.001 || root.page == "mirror" ? "mirror" : CasaBridge.visible ? "home_app"
+        : root.dialog != "" ? "confirmation" : root.showing-canvas ? "canvas"
+        : root.norm-page == "photo" || root.norm-page == "photos" ? "photos"
+        : root.norm-page == "camera" || root.norm-page == "cameras" ? "cameras"
+        : root.norm-page == "settings" || root.norm-page == "quack-settings" ? "settings"
+        : root.norm-page == "home" && root.standby ? "clock_fullscreen" : "";
+    out property <int> screen-option-count: root.screen-overlay != "" ? 0
+        : root.norm-page == "apps" ? launcher.option-count
+        : root.norm-page == "play" ? play-library.option-count
+        : root.norm-page == "youtube" ? youtube-app.option-count
+        : root.norm-page == "home" ? root.dock-items.length : 0;
+    public function screen-option(index: int) -> string {
+        if (index < 0 || index >= root.screen-option-count) { return ""; }
+        if (root.norm-page == "apps") { return launcher.option(index); }
+        if (root.norm-page == "play") { return play-library.option(index); }
+        if (root.norm-page == "youtube") { return youtube-app.option(index); }
+        return root.dock-items[index];
+    }
     property <bool> shell-gestures-enabled: !CasaBridge.visible && root.desk
         && !root.wake-enroll-open && !root.quack-screensaver-active && screensaver-overlay.open-progress <= 0.001
         && root.page != "mirror" && !root.starting && !root.ringing
@@ -1618,7 +1657,10 @@ export component CompanionWindow inherits Window {
             ? (root.music-artist != "" ? root.music-title + " · " + root.music-artist : root.music-title)
             : "Now Playing")
         : (root.youtube-current-title != "" ? "YouTube · " + root.youtube-current-title : "YouTube");
-    out property <bool> qa-timer-glance-visible: root.timer-glance-visible;
+    private property <bool> board-timer: root.showing-canvas && root.quack-canvas-template-kind == "board"
+        && !root.quack-board.loading && root.active-timer-glance-text != "";
+    out property <bool> qa-timer-glance-visible: root.timer-glance-visible
+        || (root.board-timer && root.screen-overlay == "canvas");
     out property <bool> qa-voice-tool-pill-visible: root.floating-voice-tool-visible
         || (root.voice-bar-visible && root.voice-tool-text != "")
         || (root.full-voice && root.voice-tool-text != "")
@@ -1724,7 +1766,8 @@ export component CompanionWindow inherits Window {
         if (root.home-control-sheet.open) {
             root.home-sheet-closed();
         }
-        if (root.quack-canvas-active) {
+        // Ringing covers the stage. Dismissing the timer reveals the same session.
+        if (root.quack-canvas-active && !root.ringing) {
             root.quack-canvas-close();
         }
     }
@@ -2183,6 +2226,19 @@ export component CompanionWindow inherits Window {
                 text: root.mic-off-line; font-size: 23px; font-weight: 500;
                 color: Theme.ink-white; vertical-alignment: center; overflow: elide;
             }
+            if root.showing-resume: QuackBentoCard {
+                width: root.portrait ? 180px : 320px;
+                height: 56px; radius: Grid.control-radius;
+                role: "butter"; interactive: true; still: root.quiet-motion;
+                accessible-name: root.localized("Resume", "Продолжить", "להמשיך");
+                clicked => { root.quack-canvas-interact("resume", ""); }
+                Text {
+                    x: 14px; width: parent.width - 28px;
+                    text: parent.accessible-name + (root.portrait || root.quack-canvas-title == "" ? "" : " · " + root.quack-canvas-title);
+                    color: Theme.butter-ink; font-size: 21px; font-weight: 700;
+                    vertical-alignment: center; horizontal-alignment: center; overflow: elide;
+                }
+            }
             Rectangle {
                 width: notice-row.preferred-width; height: 48px;
                 background: Theme.raised-bg; border-radius: Grid.control-radius; border-width: 1px; border-color: Theme.rule-top;
@@ -2453,7 +2509,7 @@ export component CompanionWindow inherits Window {
             x: home-view.pad; y: parent.height - home-view.dock-h - 24px + 24px * home-view.tiles-ease; width: home-view.usable; height: home-view.dock-h;
             opacity: home-view.tiles-alpha;
             Rectangle { y: -9px; width: parent.width; height: 2px; background: Theme.rule-bottom; }
-            for item[i] in [root.localized("Sounds","Звуки","צלילים"), "YouTube", root.localized("Music","Музыка","מוזיקה"), root.localized("Apps","Приложения","יישומים")]: dock-card := Rectangle {
+            for item[i] in root.dock-items: dock-card := Rectangle {
                 width: (parent.width - 3 * home-view.gap) / 4; x: (root.ui-rtl ? 3 - i : i) * (self.width + home-view.gap); height: parent.height;
                 border-radius: Grid.tile-radius; border-width: 1px; border-color: Theme.tile-outline;
                 background: i == 0 ? Theme.butter : i == 1 ? Theme.sky : i == 2 ? Theme.cream : Theme.orange;
@@ -2533,7 +2589,7 @@ export component CompanionWindow inherits Window {
         visible: self.active || self.dismissing;
         animate transform-scale { duration: (root.quiet-motion || root.back-dragging || root.back-snapping) ? 0ms : 220ms; easing: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
 
-        QuackAppsLauncher {
+        launcher := QuackAppsLauncher {
             clock: root.display-clock;
             ha-configured: root.ha-configured;
             cameras-available: root.cameras-available;
@@ -3032,10 +3088,10 @@ export component CompanionWindow inherits Window {
         visible: self.active || self.dismissing;
         animate transform-scale { duration: (root.quiet-motion || root.back-dragging || root.back-snapping) ? 0ms : 220ms; easing: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
 
-        if play-library-page.active || play-library-page.visible: QuackPlayLibrary {
+        play-library := QuackPlayLibrary {
             width: parent.width;
             height: parent.height;
-            cards: root.quack-play-cards;
+            cards: play-library-page.visible ? root.quack-play-cards : [];
             portrait: root.portrait;
             still: root.quiet-motion;
             sleep-locked: root.quack-focus-mode == "sleep";
@@ -3047,40 +3103,6 @@ export component CompanionWindow inherits Window {
                 root.quack-play-toggle-pin(id);
             }
         }
-    }
-
-    // ---- Project Quack Interactive Canvas Stage (mounted below Voice Mode & Control Tray).
-    if root.quack-canvas-active && root.desk && !root.is-night: QuackCanvasStage {
-        x: 0px;
-        y: 0px;
-        width: parent.width;
-        height: parent.height;
-        title: root.quack-canvas-title;
-        subtitle: root.quack-canvas-subtitle;
-        tier: root.quack-canvas-tier;
-        template-kind: root.quack-canvas-template-kind;
-        prompt: root.quack-canvas-prompt;
-        story-body: root.quack-canvas-story-body;
-        feedback: root.quack-canvas-feedback;
-        hint-text: root.quack-canvas-hint-text;
-        hint-shown: root.quack-canvas-hint-shown;
-        has-audio: root.quack-canvas-has-audio;
-        score: root.quack-canvas-score;
-        round-index: root.quack-canvas-round-index;
-        total-rounds: root.quack-canvas-total-rounds;
-        completed: root.quack-canvas-completed;
-        pinned: root.quack-canvas-pinned;
-        rtl: root.quack-canvas-rtl;
-        portrait: root.portrait;
-        still: root.quiet-motion;
-        has-wpe-frame: root.quack-canvas-has-wpe-frame;
-        wpe-frame: root.quack-canvas-wpe-frame;
-        story-illustration: root.quack-canvas-story-illustration;
-        options: root.quack-canvas-options;
-        close => { root.quack-canvas-close(); }
-        save-pack => { root.quack-canvas-save-pack(); }
-        interact(cmd, arg) => { root.quack-canvas-interact(cmd, arg); }
-        wpe-touch(kind, tx, ty) => { root.quack-canvas-wpe-touch(kind, tx, ty); }
     }
 
     // ---- A timer has finished: it takes over everything (the Home Assistant view included).
@@ -4600,6 +4622,58 @@ export component CompanionWindow inherits Window {
         clock: root.clock;
     }
 
+    // ---- Project Quack Interactive Canvas Stage (mounted below Voice Mode & Control Tray).
+    if root.showing-canvas: QuackCanvasStage {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        title: root.quack-canvas-title;
+        board: root.quack-board;
+        lang: root.quack-board.lang == "" ? root.ui-lang : root.quack-board.lang;
+        stay-on: root.quack-canvas-stay-on;
+        has-timer: root.board-timer;
+        subtitle: root.quack-canvas-subtitle;
+        tier: root.quack-canvas-tier;
+        template-kind: root.quack-canvas-template-kind;
+        prompt: root.quack-canvas-prompt;
+        story-body: root.quack-canvas-story-body;
+        feedback: root.quack-canvas-feedback;
+        hint-text: root.quack-canvas-hint-text;
+        hint-shown: root.quack-canvas-hint-shown;
+        has-audio: root.quack-canvas-has-audio;
+        score: root.quack-canvas-score;
+        round-index: root.quack-canvas-round-index;
+        total-rounds: root.quack-canvas-total-rounds;
+        completed: root.quack-canvas-completed;
+        pinned: root.quack-canvas-pinned;
+        rtl: root.quack-canvas-rtl;
+        portrait: root.portrait;
+        still: root.quiet-motion;
+        has-wpe-frame: root.quack-canvas-has-wpe-frame;
+        wpe-frame: root.quack-canvas-wpe-frame;
+        story-illustration: root.quack-canvas-story-illustration;
+        options: root.quack-canvas-options;
+        close => { root.quack-canvas-close(); }
+        save-pack => { root.quack-canvas-save-pack(); }
+        interact(cmd, arg) => { root.quack-canvas-interact(cmd, arg); }
+        // The helper renders the full viewport even while a voice or volume bar pushes the frame.
+        wpe-touch(kind, tx, ty) => {
+            root.quack-canvas-wpe-touch(kind, tx, ty * (root.height / max(1px, active-stage.height)));
+        }
+    }
+
+    // Remain on the current step when opening the tray to manage another timer.
+    if root.board-timer: QuackTimerGlancePill {
+        x: root.quack-canvas-has-wpe-frame ? root.width - 260px
+            : root.quack-canvas-rtl ? 270px : root.width - 434px;
+        y: 22px; width: 164px; height: 56px;
+        text: root.timer-count == 1 ? root.front-timer.left : root.active-timer-glance-text;
+        urgent: root.active-timer-glance-urgent;
+        still: root.quiet-motion;
+        clicked => { root.show-tray(); }
+    }
+
     // ---- Dialogs on the desk (viewport-centered across both orientations).
     if root.dialog == "photo-delete" && root.desk && !root.is-night: Dialog {
         centre-x: root.width / 2;
@@ -5324,7 +5398,7 @@ export component CompanionWindow inherits Window {
         // Full 68px top tip strip on Clock (always pulls down tray even in expanded mode);
         // compact 36px strip on sub-pages so QuackPageHeader buttons stay 100% tappable.
         width: (root.norm-page == "home" && !root.quack-canvas-active)
-            ? root.width - 136px
+            ? root.width - 136px - (root.showing-resume ? (root.portrait ? 180px : 320px) : 0px)
             : max(0px, root.width - 310px);
         height: (root.norm-page == "home" && !root.quack-canvas-active) ? 68px : 36px;
         pointer-event(ev) => {
@@ -5839,7 +5913,7 @@ export component CompanionWindow inherits Window {
     // ---- Quiet off-home background job circular progress arc (just left of top-right corner icon).
     // Completely hidden when idle, hidden in Night mode, never shown over full-bleed Sounds playback,
     // and omitted on screens with top-right header actions (Settings, Home, Timers).
-    if root.jobs-badge-count > 0 && root.norm-page != "home" && !root.is-night && !root.starting && !root.control-open
+    if root.jobs-badge-count > 0 && !root.quack-canvas-active && root.norm-page != "home" && !root.is-night && !root.starting && !root.control-open
         && root.sounds-title == "" && !CasaBridge.visible && root.mirror-t < 0.001
         && !(root.norm-page == "youtube" && root.youtube-playing)
         && root.norm-page != "sounds-library" && root.norm-page != "airplay"
@@ -5948,9 +6022,9 @@ export component CompanionWindow inherits Window {
         enabled: root.shell-gestures-enabled && !root.control-open
             && !(direction == 1 && root.norm-page == "chat" && root.chat-open-session-id != "");
         x: direction == -1 ? 0px : root.width - self.width;
-        y: direction == -1 ? max(28px, root.top-push-inset) : max(88px, root.top-push-inset);
-        // Landscape Browse has an 82px empty gutter. Keep its existing x=30 Back swipe.
-        width: root.norm-page == "youtube"
+        // Leave canvas header controls fully tappable, and keep x=30 Back below the header.
+        y: direction == -1 && !root.quack-canvas-active ? max(28px, root.top-push-inset) : max(88px, root.top-push-inset);
+        width: root.quack-canvas-active ? 32px : root.norm-page == "youtube"
             ? (direction == -1 && !root.portrait && !root.youtube-playing ? 32px : 28px)
             : (direction == 1 || root.norm-page == "chat") ? 40px : 64px;
         height: root.height - self.y - 40px;

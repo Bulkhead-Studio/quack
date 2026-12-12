@@ -59,6 +59,64 @@ mod tests {
     }
 
     #[test]
+    fn visible_screen_driver_reports_the_installed_board_and_dismissed_timer() {
+        let temp = TestDirectory::new("visible-board");
+        let config = config(&temp.0);
+        let controller =
+            QuackApplianceController::from_config_with_override(&config, None).unwrap();
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let screen = &prepared.screen;
+        let phase = crate::core::Phase::Home;
+        let mut driver =
+            QuackUiDriver::new(controller.clone(), audio::Player::headless(48_000), core_tx);
+        let runtime = controller.runtime();
+        runtime
+            .ctx
+            .canvas
+            .set_generator(Arc::new(quack_agent::FixtureCanvasGenerator));
+        Screen::set_state(screen, "home");
+        Screen::set_page(screen, "home");
+        driver.sync_now(screen);
+        let show = controller.invoke_sync(
+            CallerPrincipal::TouchUi,
+            "canvas.show",
+            json!({
+                "brief":"Weekend breakfast", "template_kind":"board", "wait":true
+            }),
+        );
+        assert!(show.ok, "{:?}", show.output);
+        assert!(!runtime.live_screen_context_delta().contains("120 g"));
+        driver.poll(screen, phase);
+        let first = runtime.live_screen_context_delta();
+        assert!(
+            first.contains("foreground=canvas") && first.contains("120 g"),
+            "{first}"
+        );
+        let result = controller.invoke_sync(
+            CallerPrincipal::TouchUi,
+            "canvas.interact",
+            json!({
+                "command":"check", "args":{"id":"flour"}
+            }),
+        );
+        assert!(result.ok, "{:?}", result.output);
+        driver.poll(screen, phase);
+        let updated = runtime.live_screen_context_delta();
+        assert!(updated.contains("checked=[flour]"), "{updated}");
+        Screen::set_state(screen, "ringing");
+        driver.poll(screen, phase);
+        let alert = runtime.live_screen_context_delta();
+        assert!(
+            alert.contains("foreground=timer_ringing") && !alert.contains("120 g"),
+            "{alert}"
+        );
+        Screen::set_state(screen, "home");
+        driver.poll(screen, phase);
+        assert_eq!(runtime.live_screen_context_delta(), updated);
+    }
+
+    #[test]
     fn sounds_library_projects_only_when_visible_and_changed() {
         use quack_agent::state::{LocaleConfig, SoundPackEntry};
         use slint::Model as _;

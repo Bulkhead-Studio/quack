@@ -805,23 +805,10 @@ fn render_canvas_wpe_mode_a<S: Screen>(w: &S, out_dir: &Path, filename: &str, si
         title: "Solar System Explorer".into(),
         subtitle: "Tap a planet".into(),
         tier: "creative_html".into(),
-        template_kind: String::new(),
-        prompt: String::new(),
-        story_body: String::new(),
-        feedback: String::new(),
-        hint_text: String::new(),
-        hint_shown: false,
-        has_audio: false,
-        score: 0,
-        round_index: 0,
-        total_rounds: 0,
-        completed: false,
         pinned: true,
-        rtl: false,
         has_wpe_frame: true,
         wpe_frame: slint::Image::from_rgba8(buf),
-        story_illustration: slint::Image::default(),
-        options: Vec::new(),
+        ..Default::default()
     };
     w.clear_sounds_fullbleed();
     w.set_still(true);
@@ -5607,7 +5594,7 @@ fn home_receipt_close_leaves_music_and_youtube_playing() {
     let stops = std::rc::Rc::new(std::cell::Cell::new(0));
     let closed = std::rc::Rc::new(std::cell::Cell::new(0));
     let stop_calls = stops.clone();
-    Screen::on_stop_clicked(w, move || stop_calls.set(stop_calls.get() + 1));
+    Screen::on_stop_clicked(w, move |_| stop_calls.set(stop_calls.get() + 1));
     let close_calls = closed.clone();
     Screen::on_close_receipt(w, move || close_calls.set(close_calls.get() + 1));
 

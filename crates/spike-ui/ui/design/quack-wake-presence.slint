@@ -23,6 +23,13 @@ export component QuackLiveWave inherits Rectangle {
     private property <color> ink: root.phase == "thinking" ? Theme.butter-ink
         : root.phase == "speaking" ? Theme.orange-ink : Theme.sky-ink;
     background: root.phase == "thinking" ? Theme.butter : root.phase == "speaking" ? Theme.orange : Theme.sky;
+    // A short reply can switch phase halfway through the full-screen entrance.
+    // Use a steady blend across entry and settling. Easing both at once
+    // concentrates the brightness change in the last frames of the slide.
+    animate background, ink {
+        duration: root.frozen || root.compact ? 0ms : Motion.page-push-ms + Motion.palette-morph-ms;
+        easing: linear;
+    }
     accessible-role: image;
     accessible-label: root.phase == "thinking" ? @tr("Thinking") : root.phase == "speaking" ? @tr("Speaking") : @tr("Listening");
     bars-area := Rectangle {

@@ -36,6 +36,33 @@ pub const DEFAULT_CANVAS_BASE_URL: &str = "quack-asset://canvas/";
 /// Default idle teardown delay once a Canvas session closes or stays idle.
 pub const DEFAULT_IDLE_TEARDOWN: Duration = Duration::from_secs(30);
 
+/// The parent needs VT control. Bubblewrap requires an unprivileged helper.
+/// SAFETY: the post-fork hook uses only stack storage and direct Linux syscalls.
+#[cfg(target_os = "linux")]
+fn drop_canvas_capabilities(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    unsafe {
+        cmd.pre_exec(|| {
+            // Linux capability ABI v3, current thread, two zeroed 32-bit capability sets.
+            let header = [0x2008_0522_u32, 0];
+            let empty = [0_u32; 6];
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                || libc::prctl(
+                    libc::PR_CAP_AMBIENT,
+                    libc::PR_CAP_AMBIENT_CLEAR_ALL,
+                    0,
+                    0,
+                    0,
+                ) != 0
+                || libc::syscall(libc::SYS_capset, header.as_ptr(), empty.as_ptr()) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
 static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Read-only filesystem roots exposed through `quack-asset://<host>/<path>`.
@@ -1172,6 +1199,8 @@ impl CanvasWebController {
         let scale_str = format!("{:.3}", f64::from(self.config.scale_milli) / 1000.0);
         let mut cmd = Command::new(&binary);
         crate::airplay::apply_safe_subprocess_env(&mut cmd, &[]);
+        #[cfg(target_os = "linux")]
+        drop_canvas_capabilities(&mut cmd);
         cmd.arg("--canvas")
             .arg("--socket")
             .arg(&socket_path)
@@ -1385,6 +1414,21 @@ fn import_linear_shm_frame(f: &proto::Frame, fd: &OwnedFd) -> Result<Image, Stri
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn board_helper_inherits_no_display_capabilities() {
+        let mut cmd = Command::new("cat");
+        cmd.arg("/proc/self/status");
+        drop_canvas_capabilities(&mut cmd);
+        let status = cmd.output().unwrap();
+        assert!(status.status.success());
+        let text = String::from_utf8(status.stdout).unwrap();
+        for key in ["CapInh:", "CapEff:", "CapPrm:", "CapAmb:"] {
+            let value = text.lines().find_map(|l| l.strip_prefix(key)).unwrap();
+            assert_eq!(u64::from_str_radix(value.trim(), 16).unwrap(), 0, "{key}");
+        }
+    }
 
     #[test]
     fn canvas_stderr_lines_are_bounded_split_and_drained_to_eof() {

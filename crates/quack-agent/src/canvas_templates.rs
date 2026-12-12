@@ -17,7 +17,7 @@ pub const MAX_CANVAS_HTML_BYTES: usize = 128 * 1024;
 /// Strict offline sandbox CSP enforced on every Canvas document (Tier 0, 1, and 2).
 pub const CANVAS_CSP: &str = "default-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: quack-asset:; media-src 'self' data: quack-asset:; font-src 'self' data: quack-asset:;";
 
-/// Shared Quiet Hardware obsidian-and-ivory stylesheet embedded into every Canvas document.
+/// Shared Quack palette stylesheet embedded into every Canvas document.
 pub const QUACK_BASE_CSS: &str = include_str!("../assets/canvas/quack-base.css");
 
 /// Shared `window.quack` bidirectional bridge shim embedded into every Canvas document.
@@ -26,7 +26,7 @@ pub const QUACK_BRIDGE_JS: &str = include_str!("../assets/canvas/quack-bridge.js
 const CHOICE_QUIZ_TEMPLATE_HTML: &str = include_str!("../assets/canvas/choice-quiz.html");
 const MEMORY_GRID_TEMPLATE_HTML: &str = include_str!("../assets/canvas/memory-grid.html");
 const SPOTLIGHT_STORY_TEMPLATE_HTML: &str = include_str!("../assets/canvas/spotlight-story.html");
-const COOKING_GUIDE_TEMPLATE_HTML: &str = include_str!("../assets/canvas/cooking-guide.html");
+const BOARD_TEMPLATE_HTML: &str = include_str!("../assets/canvas/board.html");
 
 /// Supported pre-tested offline Mint HTML mini-game templates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -35,7 +35,7 @@ pub enum TemplateKind {
     ChoiceQuiz,
     MemoryGrid,
     SpotlightStory,
-    CookingGuide,
+    Board,
 }
 
 impl TemplateKind {
@@ -44,7 +44,7 @@ impl TemplateKind {
             Self::ChoiceQuiz => "choice_quiz",
             Self::MemoryGrid => "memory_grid",
             Self::SpotlightStory => "spotlight_story",
-            Self::CookingGuide => "cooking_guide",
+            Self::Board => "board",
         }
     }
 
@@ -55,7 +55,7 @@ impl TemplateKind {
             "spotlight_story" | "spotlight-story" | "story" | "storytime" => {
                 Some(Self::SpotlightStory)
             }
-            "cooking_guide" | "cooking-guide" | "cooking" | "recipe" => Some(Self::CookingGuide),
+            "board" => Some(Self::Board),
             _ => None,
         }
     }
@@ -223,43 +223,6 @@ pub struct SpotlightStoryPack {
     pub scenes: Vec<StoryScene>,
 }
 
-/// One step inside a kitchen `cooking_guide` pack.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CookingStep {
-    pub id: String,
-    pub heading: String,
-    pub body: String,
-    #[serde(default)]
-    pub emoji: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timer_secs: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timer_label: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub image_uri: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub audio_cue: Option<String>,
-}
-
-/// Structured kitchen recipe/step pack for `cooking-guide.html`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CookingGuidePack {
-    pub title: String,
-    #[serde(default)]
-    pub subtitle: String,
-    #[serde(default = "default_lang")]
-    pub lang: String,
-    #[serde(default = "default_age_band")]
-    pub age_band: String,
-    #[serde(default = "default_co_host")]
-    pub host_mode: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub character_id: Option<String>,
-    #[serde(default)]
-    pub ingredients: Vec<String>,
-    pub steps: Vec<CookingStep>,
-}
-
 /// Unified tagged Fast-Path payload rendered into one of Quack's pre-tested Mint HTML templates.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "template_kind", rename_all = "snake_case")]
@@ -267,7 +230,7 @@ pub enum FastPackPayload {
     ChoiceQuiz(ChoiceQuizPack),
     MemoryGrid(MemoryGridPack),
     SpotlightStory(SpotlightStoryPack),
-    CookingGuide(CookingGuidePack),
+    Board(crate::board::BoardDoc),
 }
 
 impl FastPackPayload {
@@ -276,7 +239,7 @@ impl FastPackPayload {
             Self::ChoiceQuiz(_) => TemplateKind::ChoiceQuiz,
             Self::MemoryGrid(_) => TemplateKind::MemoryGrid,
             Self::SpotlightStory(_) => TemplateKind::SpotlightStory,
-            Self::CookingGuide(_) => TemplateKind::CookingGuide,
+            Self::Board(_) => TemplateKind::Board,
         }
     }
 
@@ -285,7 +248,7 @@ impl FastPackPayload {
             Self::ChoiceQuiz(p) => &p.title,
             Self::MemoryGrid(p) => &p.title,
             Self::SpotlightStory(p) => &p.title,
-            Self::CookingGuide(p) => &p.title,
+            Self::Board(p) => &p.title,
         }
     }
 
@@ -294,7 +257,7 @@ impl FastPackPayload {
             Self::ChoiceQuiz(p) => p.title = title,
             Self::MemoryGrid(p) => p.title = title,
             Self::SpotlightStory(p) => p.title = title,
-            Self::CookingGuide(p) => p.title = title,
+            Self::Board(p) => p.title = title,
         }
     }
 
@@ -303,7 +266,7 @@ impl FastPackPayload {
             Self::ChoiceQuiz(p) => &p.subtitle,
             Self::MemoryGrid(p) => &p.subtitle,
             Self::SpotlightStory(p) => &p.subtitle,
-            Self::CookingGuide(p) => &p.subtitle,
+            Self::Board(p) => &p.subtitle,
         }
     }
 
@@ -312,7 +275,7 @@ impl FastPackPayload {
             Self::ChoiceQuiz(p) => &p.lang,
             Self::MemoryGrid(p) => &p.lang,
             Self::SpotlightStory(p) => &p.lang,
-            Self::CookingGuide(p) => &p.lang,
+            Self::Board(p) => &p.lang,
         }
     }
 
@@ -321,7 +284,7 @@ impl FastPackPayload {
             Self::ChoiceQuiz(p) => &p.host_mode,
             Self::MemoryGrid(p) => &p.host_mode,
             Self::SpotlightStory(p) => &p.host_mode,
-            Self::CookingGuide(p) => &p.host_mode,
+            Self::Board(_) => "sfx_only",
         }
     }
 
@@ -330,7 +293,7 @@ impl FastPackPayload {
             Self::ChoiceQuiz(p) => p.character_id.as_deref(),
             Self::MemoryGrid(p) => p.character_id.as_deref(),
             Self::SpotlightStory(p) => p.character_id.as_deref(),
-            Self::CookingGuide(p) => p.character_id.as_deref(),
+            Self::Board(_) => None,
         }
     }
 
@@ -339,7 +302,7 @@ impl FastPackPayload {
             Self::ChoiceQuiz(p) => p.character_id = character_id,
             Self::MemoryGrid(p) => p.character_id = character_id,
             Self::SpotlightStory(p) => p.character_id = character_id,
-            Self::CookingGuide(p) => p.character_id = character_id,
+            Self::Board(_) => {}
         }
     }
 
@@ -348,7 +311,7 @@ impl FastPackPayload {
             Self::ChoiceQuiz(p) => p.rounds.len() as u32,
             Self::MemoryGrid(p) => p.pairs.len() as u32,
             Self::SpotlightStory(p) => p.scenes.len() as u32,
-            Self::CookingGuide(p) => p.steps.len() as u32,
+            Self::Board(p) => p.steps.len() as u32,
         }
     }
 
@@ -415,38 +378,28 @@ impl FastPackPayload {
                     args: None,
                 },
             ],
-            Self::CookingGuide(_) => vec![
-                CanvasCommandSpec {
-                    name: "next_step".into(),
-                    description: "Advance to the next cooking step.".into(),
-                    args: None,
-                },
-                CanvasCommandSpec {
-                    name: "prev_step".into(),
-                    description: "Return to the previous cooking step.".into(),
-                    args: None,
-                },
-                CanvasCommandSpec {
-                    name: "goto_step".into(),
-                    description: "Jump to a specific cooking step by 0-based index, 1-based step, or id.".into(),
-                    args: Some(serde_json::json!({ "index": "integer", "step": "integer", "id": "string" })),
-                },
-                CanvasCommandSpec {
-                    name: "toggle_ingredients".into(),
-                    description: "Show or hide the ingredients checklist drawer.".into(),
-                    args: None,
-                },
-                CanvasCommandSpec {
-                    name: "start_timer".into(),
-                    description: "Start the timer attached to the current step.".into(),
-                    args: None,
-                },
-                CanvasCommandSpec {
-                    name: "restart".into(),
-                    description: "Restart the recipe from step 1.".into(),
-                    args: None,
-                },
-            ],
+            Self::Board(_) => [
+                "check",
+                "uncheck",
+                "next_step",
+                "prev_step",
+                "goto_step",
+                "scale",
+                "units",
+                "start_timer",
+                "pause_timer",
+                "resume_timer",
+                "cancel_timer",
+                "stay_on",
+                "board_patch",
+            ]
+            .into_iter()
+            .map(|name| CanvasCommandSpec {
+                name: name.into(),
+                description: name.replace('_', " "),
+                args: None,
+            })
+            .collect(),
         }
     }
 }
@@ -464,7 +417,7 @@ pub struct CreativeCanvasPayload {
     pub html: String,
 }
 
-fn default_lang() -> String {
+pub(crate) fn default_lang() -> String {
     "en".to_string()
 }
 
@@ -574,7 +527,7 @@ pub fn is_safe_slug(raw: &str, max_len: usize) -> bool {
         && raw.as_bytes()[0].is_ascii_alphanumeric()
 }
 
-fn validate_text_field(field: &str, value: &str, min_chars: usize, max_chars: usize) -> Result<(), String> {
+pub(crate) fn validate_text_field(field: &str, value: &str, min_chars: usize, max_chars: usize) -> Result<(), String> {
     if value.chars().any(|c| c == '\0' || (c.is_control() && c != '\n' && c != '\t')) {
         return Err(format!("{field} contains disallowed control characters"));
     }
@@ -593,7 +546,7 @@ fn validate_text_field(field: &str, value: &str, min_chars: usize, max_chars: us
     Ok(())
 }
 
-fn validate_common_meta(
+pub(crate) fn validate_common_meta(
     title: &str,
     subtitle: &str,
     lang: &str,
@@ -799,49 +752,7 @@ pub fn validate_fast_pack(payload: &FastPackPayload) -> Result<(), String> {
             }
             Ok(())
         }
-        FastPackPayload::CookingGuide(cook) => {
-            validate_common_meta(
-                &cook.title,
-                &cook.subtitle,
-                &cook.lang,
-                &cook.age_band,
-                &cook.host_mode,
-                cook.character_id.as_deref(),
-            )?;
-            if cook.ingredients.len() > 30 {
-                return Err("cooking_guide allows at most 30 ingredients".into());
-            }
-            for (idx, ing) in cook.ingredients.iter().enumerate() {
-                validate_text_field(&format!("ingredients[{idx}]"), ing, 1, 120)?;
-            }
-            if cook.steps.is_empty() || cook.steps.len() > 24 {
-                return Err("cooking_guide requires 1..=24 steps".into());
-            }
-            let mut step_ids = HashSet::new();
-            for (idx, step) in cook.steps.iter().enumerate() {
-                if !is_safe_slug(&step.id, 64) || !step_ids.insert(step.id.as_str()) {
-                    return Err(format!("steps[{idx}] has invalid or duplicate id '{}'", step.id));
-                }
-                validate_text_field(&format!("steps[{idx}].heading"), &step.heading, 1, 120)?;
-                validate_text_field(&format!("steps[{idx}].body"), &step.body, 1, 600)?;
-                validate_emoji_field(&format!("steps[{idx}].emoji"), &step.emoji)?;
-                if let Some(secs) = step.timer_secs
-                    && (secs == 0 || secs > 86_400)
-                {
-                    return Err(format!("steps[{idx}].timer_secs must be 1..=86400"));
-                }
-                if let Some(ref lbl) = step.timer_label {
-                    validate_text_field(&format!("steps[{idx}].timer_label"), lbl, 1, 80)?;
-                }
-                if let Some(ref uri) = step.image_uri {
-                    validate_asset_uri(uri)?;
-                }
-                if let Some(ref cue) = step.audio_cue {
-                    validate_audio_cue(cue)?;
-                }
-            }
-            Ok(())
-        }
+        FastPackPayload::Board(doc) => doc.validate(),
     }
 }
 
@@ -884,7 +795,7 @@ pub fn render_template_html(payload: &FastPackPayload) -> Result<String, String>
         TemplateKind::ChoiceQuiz => CHOICE_QUIZ_TEMPLATE_HTML,
         TemplateKind::MemoryGrid => MEMORY_GRID_TEMPLATE_HTML,
         TemplateKind::SpotlightStory => SPOTLIGHT_STORY_TEMPLATE_HTML,
-        TemplateKind::CookingGuide => COOKING_GUIDE_TEMPLATE_HTML,
+        TemplateKind::Board => BOARD_TEMPLATE_HTML,
     };
     let raw_json = serde_json::to_string(payload).map_err(|e| format!("serialize pack: {e}"))?;
     let safe_json = escape_json_for_inline_script(&raw_json);
@@ -1075,7 +986,7 @@ pub fn sanitize_and_wrap_creative_html(payload: &CreativeCanvasPayload) -> Resul
   <title>{title}</title>\n\
   <style>{css}</style>\n\
 </head>\n\
-<body>\n\
+<body data-creative>\n\
   <script>{bridge}</script>\n\
   {body}\n\
 </body>\n\
@@ -1674,130 +1585,6 @@ pub fn build_default_story_pack(lang: &str) -> FastPackPayload {
     })
 }
 
-/// Default offline kitchen step-by-step recipe pack rendered via `cooking-guide.html`.
-pub fn build_default_cooking_pack(lang: &str) -> FastPackPayload {
-    let lang = normalize_canvas_lang(lang);
-    let (title, subtitle, ingredients, steps) = match lang {
-        "he" => (
-            "פנקייק משפחתי מהיר",
-            "מדריך בישול שלב-אחר-שלב",
-            vec![
-                "כוס קמח".into(),
-                "כוס חלב".into(),
-                "ביצה אחת".into(),
-                "כפית אבקת אפייה".into(),
-            ],
-            vec![
-                CookingStep {
-                    id: "mix".into(),
-                    heading: "ערבוב הבלילה".into(),
-                    body: "מערבבים בקערה קמח, אבקת אפייה, חלב וביצה עד למרקם חלק.".into(),
-                    emoji: "🥣".into(),
-                    timer_secs: None,
-                    timer_label: None,
-                    image_uri: None,
-                    audio_cue: Some("whoosh".into()),
-                },
-                CookingStep {
-                    id: "cook".into(),
-                    heading: "טיגון במחבת".into(),
-                    body: "יוצקים למחבת חמה ומטגנים 2 דקות מכל צד עד להזהבה.".into(),
-                    emoji: "🥞".into(),
-                    timer_secs: Some(120),
-                    timer_label: Some("פנקייק".into()),
-                    image_uri: None,
-                    audio_cue: None,
-                },
-            ],
-        ),
-        "ru" => (
-            "Домашние панкейки",
-            "Пошаговый рецепт для кухни",
-            vec![
-                "1 стакан муки".into(),
-                "1 стакан молока".into(),
-                "1 яйцо".into(),
-                "1 ч. л. разрыхлителя".into(),
-            ],
-            vec![
-                CookingStep {
-                    id: "mix".into(),
-                    heading: "Смешайте тесто".into(),
-                    body: "Смешайте муку, разрыхлитель, молоко и яйцо до гладкого теста.".into(),
-                    emoji: "🥣".into(),
-                    timer_secs: None,
-                    timer_label: None,
-                    image_uri: None,
-                    audio_cue: Some("whoosh".into()),
-                },
-                CookingStep {
-                    id: "cook".into(),
-                    heading: "Обжарьте по 2 минуты".into(),
-                    body: "Выпекайте на разогретой сковороде 2 минуты до золотистого цвета.".into(),
-                    emoji: "🥞".into(),
-                    timer_secs: Some(120),
-                    timer_label: Some("Панкейки".into()),
-                    image_uri: None,
-                    audio_cue: None,
-                },
-            ],
-        ),
-        _ => (
-            "Cozy Morning Pancakes",
-            "Hands-free kitchen step guide",
-            vec![
-                "1 cup flour".into(),
-                "1 cup milk".into(),
-                "1 egg".into(),
-                "1 tsp baking powder".into(),
-            ],
-            vec![
-                CookingStep {
-                    id: "mix".into(),
-                    heading: "Whisk the batter".into(),
-                    body: "Combine flour, baking powder, milk, and egg until smooth with small bubbles.".into(),
-                    emoji: "🥣".into(),
-                    timer_secs: None,
-                    timer_label: None,
-                    image_uri: None,
-                    audio_cue: Some("whoosh".into()),
-                },
-                CookingStep {
-                    id: "cook".into(),
-                    heading: "Griddle side one".into(),
-                    body: "Pour 1/4 cup batter onto warm skillet and cook 2 minutes until bubbles pop.".into(),
-                    emoji: "🥞".into(),
-                    timer_secs: Some(120),
-                    timer_label: Some("Pancakes".into()),
-                    image_uri: None,
-                    audio_cue: None,
-                },
-                CookingStep {
-                    id: "flip".into(),
-                    heading: "Flip & finish".into(),
-                    body: "Flip gently and cook 1 more minute until golden brown. Serve warm!".into(),
-                    emoji: "🍯".into(),
-                    timer_secs: Some(60),
-                    timer_label: Some("Finish pancakes".into()),
-                    image_uri: None,
-                    audio_cue: None,
-                },
-            ],
-        ),
-    };
-
-    FastPackPayload::CookingGuide(CookingGuidePack {
-        title: title.to_string(),
-        subtitle: subtitle.to_string(),
-        lang: lang.to_string(),
-        age_band: "older".to_string(),
-        host_mode: "co_host".to_string(),
-        character_id: Some("alfred".to_string()),
-        ingredients,
-        steps,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1987,25 +1774,6 @@ mod tests {
             html: "<img src=\"QUACK-ASSET://sounds/../etc/passwd\">".into(),
         };
         assert!(sanitize_and_wrap_creative_html(&upper_trav).is_err());
-    }
-
-    #[test]
-    fn cooking_guide_template_validates_renders_offline_and_rejects_xss() {
-        for lang in ["en", "he", "ru"] {
-            let pack = build_default_cooking_pack(lang);
-            validate_fast_pack(&pack).unwrap();
-            let html = render_template_html(&pack).unwrap();
-            assert!(html.len() <= MAX_CANVAS_HTML_BYTES);
-            assert!(html.contains("cooking_guide"));
-            assert!(!html.contains("https://"));
-        }
-
-        let mut bad = match build_default_cooking_pack("en") {
-            FastPackPayload::CookingGuide(p) => p,
-            _ => unreachable!(),
-        };
-        bad.steps[0].emoji = "<script>alert(1)</script>".into();
-        assert!(validate_fast_pack(&FastPackPayload::CookingGuide(bad)).is_err());
     }
 
     #[test]

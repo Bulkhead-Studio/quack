@@ -126,7 +126,7 @@ impl<S: Screen> Ui<S> {
             }
         });
         let tx = self.core.clone();
-        self.screen.on_stop_clicked(move || {
+        self.screen.on_stop_clicked(move |_| {
             let _ = tx.send(CoreEvent::Ui(UiEvent::Stop));
         });
         let tx = self.core.clone();

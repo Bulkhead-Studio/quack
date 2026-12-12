@@ -555,6 +555,13 @@ export component QuackYouTubeApp inherits Rectangle {
         ? round(root.card-w * 9 / 16 / 1px) * 1px + 92px
         : (root.browse-height - root.card-gap) / 2;
     private property <length> row-step: root.card-h + root.card-gap;
+    private property <bool> browsing: !root.kids-blocked && !root.playing && !root.loading;
+    private property <int> first-item: max(0, floor(-root.browse-scroll-y / root.row-step)) * root.grid-cols;
+    out property <int> option-count: !root.browsing ? 0 : max(0, min(root.videos.length,
+        ceil((root.browse-height - root.browse-scroll-y) / root.row-step) * root.grid-cols) - root.first-item);
+    public function option(index: int) -> string {
+        return root.videos[root.first-item + index].title;
+    }
 
     // Playback HUD, scrubbing, double-tap seek, and EOS countdown state.
     property <bool> hud-visible: true;
@@ -809,7 +816,7 @@ export component QuackYouTubeApp inherits Rectangle {
     }
 
     // ---- Browse mode ----
-    if !root.kids-blocked && !root.playing && !root.loading: Rectangle {
+    if root.browsing: Rectangle {
         width: parent.width;
         height: parent.height;
         background: Theme.screen-bg;

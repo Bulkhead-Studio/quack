@@ -16,6 +16,113 @@ fn synthetic_alfred(dir: &Path) -> Rc<character::Character> {
 }
 
 #[test]
+fn canvas_stay_on_holds_ambient_brightness_and_page_but_yields_to_sleep_and_night() {
+    use super::super::renderer::{Kind, prepare_fb};
+    use quack_agent::state::FocusMode;
+
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let curve = Curve {
+        dark: (
+            0.2,
+            Levels {
+                idle: 40,
+                active: 400,
+            },
+        ),
+        room: (
+            20.0,
+            Levels {
+                idle: 600,
+                active: 2200,
+            },
+        ),
+        bright: (
+            100.0,
+            Levels {
+                idle: 1200,
+                active: 4095,
+            },
+        ),
+    };
+    let opts = UiOptions {
+        locales: locale::repo_locales(),
+        language: "en".into(),
+        sample_weather: false,
+        demo: None,
+        screen: ScreenOptions {
+            auto: Some(curve),
+            awake_seconds: 0.,
+            animations: false,
+            ..Default::default()
+        },
+        state_dir: None,
+        ha_linked: false,
+        ha_host: None,
+        setup_at_start: false,
+        first_start: crate::settings::FirstStart {
+            language: false,
+            home_assistant: false,
+        },
+        link: None,
+        quack_managed_character: true,
+    };
+    let ui = Ui::new(prepared.screen, None, opts, tx).unwrap();
+    ui.apply(UiCommand::QuackFocus(FocusMode::Off));
+    ui.show(Phase::Home);
+    ui.auto.borrow_mut().as_mut().unwrap().feed(20.);
+    Screen::set_page(&ui.screen, "play");
+    ui.desk.borrow_mut().touched = Some(Instant::now() - PAGE_IDLE - Duration::from_secs(1));
+    ui.screen.set_quack_canvas_active(true);
+    ui.screen.set_quack_canvas_stay_on(true);
+    ui.tick_clock();
+    assert_eq!(
+        ui.backlight_level(),
+        Some(2200),
+        "use ambient active brightness"
+    );
+    assert_eq!(
+        ui.screen.get_page(),
+        "play",
+        "do not auto-navigate under a held board"
+    );
+
+    for page in ["play", "cameras"] {
+        Screen::set_page(&ui.screen, page);
+        ui.sleep();
+        ui.step();
+        assert_eq!(
+            ui.backlight_level(),
+            Some(0),
+            "manual sleep must win above {page}"
+        );
+        ui.wake(WakeSource::Touch);
+        assert_eq!(ui.backlight_level(), Some(2200));
+    }
+
+    Screen::set_page(&ui.screen, "home");
+    ui.apply(UiCommand::QuackFocus(FocusMode::Sleep));
+    ui.tick_clock();
+    assert!(ui.desk.borrow().night_shown);
+    assert_eq!(
+        ui.backlight_level(),
+        Some(40),
+        "night mode overrides Stay On"
+    );
+    ui.apply(UiCommand::QuackFocus(FocusMode::Off));
+    ui.screen.set_quack_canvas_stay_on(false);
+    Screen::set_page(&ui.screen, "play");
+    ui.desk.borrow_mut().touched = Some(Instant::now() - PAGE_IDLE - Duration::from_secs(1));
+    ui.tick_clock();
+    assert_eq!(
+        ui.backlight_level(),
+        Some(600),
+        "ordinary canvases keep normal dimming"
+    );
+    assert_eq!(ui.screen.get_page(), "home");
+}
+
+#[test]
 fn mirror_edge_swipe_only_handles_input_while_mirroring_is_visible() {
     use super::super::renderer::{Kind, prepare_fb};
     use super::super::webview::CasaScreen as _;

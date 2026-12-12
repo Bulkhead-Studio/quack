@@ -444,12 +444,19 @@ export component QuackAppsLauncher inherits Rectangle {
         { id: "cameras", label: @tr("Cameras"), glyph: "M3 6h12v12H3z M15 11l6-4v10l-6-4", tone: "sky" },
         { id: "settings", label: @tr("Settings"), glyph: "M3 6h7m4 0h7M3 12h12m4 0h2M3 18h3m5 0h10 M10 3v6m5 0v6M7 15v6", tone: "lime" }
     ];
+    out property <int> option-count: root.apps.length;
+    public function option(index: int) -> string {
+        return root.available(root.apps[index].id) ? root.apps[index].label : "";
+    }
+    pure function available(id: string) -> bool {
+        return (id != "home" || root.ha-configured) && (id != "cameras" || root.cameras-available);
+    }
     background: Theme.screen-bg;
     AppHeader { title: @tr("Apps"); clock: root.clock; back => { root.back(); } }
     for app[i] in root.apps: QuackBentoCard {
         property <int> slot: i - (i > 3 && !root.ha-configured ? 1 : 0)
             - (i > 6 && !root.cameras-available ? 1 : 0);
-        visible: (app.id != "home" || root.ha-configured) && (app.id != "cameras" || root.cameras-available);
+        visible: root.available(app.id);
         width: (root.width - 48px - 16px * (root.columns - 1)) / root.columns;
         height: (root.height - 102px - 16px * (ceil(root.count / root.columns) - 1)) / ceil(root.count / root.columns);
         x: 24px + mod(slot,root.columns) * (self.width + 16px);

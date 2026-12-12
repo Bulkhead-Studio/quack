@@ -1,0 +1,295 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+// Responsive reference board. The host owns progress and timer state.
+// The two panes scroll independently, keeping navigation and amounts reachable.
+
+import { Theme, Type, Grid } from "tokens.slint";
+import { Icons } from "icons.slint";
+import { QuackIcons } from "quack-icons.slint";
+import { Icon, Feedback } from "components.slint";
+import { QuackBentoCard } from "quack-primitives.slint";
+import { ShellKey, QuackLoadingStage } from "quack-components.slint";
+
+export struct CanvasOptionItem {
+    id: string,
+    label: string,
+    sublabel: string,
+    emoji: string,
+    selected: bool,
+    state: string,
+}
+
+export struct BoardDetails {
+    lang: string, section: string, detail: string, next: string,
+    timer: string, timer-command: string, scale: string, units: string, parked: bool, loading: bool,
+}
+
+export component StayOn inherits ShellKey {
+    in property <bool> on;
+    in property <string> lang;
+    height: 56px; width: 162px;
+    glyph: root.on ? QuackIcons.check-small : QuackIcons.clock;
+    label: root.lang == "he" ? "מסך דולק" : root.lang == "ru" ? "Не гасить" : "Stay on";
+    fill: root.on ? Theme.sky : Theme.raised-bg;
+    ink: root.on ? Theme.sky-ink : Theme.ink-white;
+    border-width: root.on ? 0px : 1px;
+    border-color: Theme.rule-top;
+}
+
+component BoardRow inherits Rectangle {
+    in property <CanvasOptionItem> item;
+    in property <length> row-height;
+    in property <bool> rtl;
+    callback toggle();
+    private property <bool> check: root.item.state == "check";
+    private property <bool> heading: root.item.state == "heading";
+    private property <bool> metric: root.item.state == "metric";
+    private property <length> lead: root.check ? 58px : 16px;
+    private property <length> value-width: root.item.sublabel == "" ? 0px
+        : min(root.width * 0.42, value.preferred-width + 18px);
+    height: max(root.metric ? 76px : root.row-height, label.preferred-height + 18px, value.preferred-height + 18px);
+    border-radius: Grid.control-radius;
+    background: touch.pressed || root.metric ? Theme.panel-alt : transparent;
+    if !root.heading: Rectangle {
+        width: parent.width - 24px; x: 12px; y: parent.height - 1px;
+        height: 1px; background: Theme.rule-top;
+    }
+    if root.check: Rectangle {
+        x: root.rtl ? parent.width - 42px : 12px; y: (parent.height - self.height) / 2;
+        width: 30px; height: 30px; border-radius: 9px;
+        border-width: root.item.selected ? 0px : 2px; border-color: Theme.idle-ink;
+        background: root.item.selected ? Theme.sky : transparent;
+        if root.item.selected: Icon {
+            x: 2px; y: 2px; width: 26px; height: 26px;
+            source: QuackIcons.check-small; color: Theme.sky-ink;
+        }
+    }
+    label := Text {
+        x: root.rtl ? 16px + root.value-width : root.lead;
+        width: root.width - root.lead - root.value-width - 16px;
+        height: parent.height; text: root.item.label;
+        font-size: root.heading ? 22px : 24px; font-weight: root.heading ? 700 : 500;
+        color: root.item.selected ? Theme.idle-ink : root.heading ? Theme.panel-accent : Theme.ink-white;
+        horizontal-alignment: root.rtl ? right : left; vertical-alignment: center; wrap: word-wrap;
+    }
+    value := Text {
+        x: root.rtl ? 16px : parent.width - self.width - 16px;
+        width: max(1px, root.value-width - 14px); height: parent.height; text: root.item.sublabel;
+        font-size: root.metric ? 28px : 23px; font-weight: 700;
+        color: root.item.selected ? Theme.idle-ink : Theme.panel-accent;
+        horizontal-alignment: root.rtl ? left : right; vertical-alignment: center; wrap: word-wrap;
+    }
+    touch := TouchArea {
+        enabled: root.check; accessible-role: button; accessible-enabled: root.check;
+        accessible-checkable: root.check; accessible-checked: root.item.selected;
+        accessible-value: root.item.sublabel;
+        accessible-label: root.check ? root.item.label : "";
+        clicked => { Feedback.tap(); root.toggle(); }
+        accessible-action-default => { if (root.check) { root.toggle(); } }
+    }
+}
+
+export component QuackBoard inherits Rectangle {
+    in property <BoardDetails> board;
+    in property <[CanvasOptionItem]> rows;
+    in property <string> lang;
+    in property <string> title;
+    in property <string> subtitle;
+    in property <string> heading;
+    in property <string> body;
+    in property <string> feedback;
+    in property <int> index;
+    in property <int> count;
+    in property <bool> portrait;
+    in property <bool> rtl;
+    in property <bool> pinned;
+    in property <bool> stay-on;
+    in property <bool> has-timer;
+    in property <bool> still;
+    callback close();
+    callback save();
+    callback interact(string, string);
+    pure function local(en: string, ru: string, he: string) -> string {
+        return root.lang == "he" ? he : root.lang == "ru" ? ru : en;
+    }
+
+    private property <length> pad: 24px;
+    private property <length> body-y: 100px;
+    private property <length> body-h: root.height - root.body-y - root.pad;
+    private property <length> body-w: root.width - 2 * root.pad;
+    private property <bool> split: root.rows.length > 0 && root.count > 0;
+    private property <length> list-w: root.split && !root.portrait ? root.body-w * 0.43 : root.body-w;
+    private property <length> list-h: root.split && root.portrait ? min(root.body-h * 0.47, root.rows.length * 62px + 106px) : root.body-h;
+    private property <length> column-gap: root.split && !root.portrait ? root.list-w + 18px : 0px;
+    private property <length> row-gap: root.split && root.portrait ? root.list-h + 18px : 0px;
+    private property <length> utilities: root.board.loading ? 0px : root.has-timer ? 424px : 248px;
+
+    ShellKey {
+        x: root.rtl ? root.width - 84px : root.pad; y: 20px;
+        width: 60px; height: 60px; glyph: root.rtl ? Icons.chevron-right-28 : QuackIcons.arrow-left;
+        name: root.local("Close", "Закрыть", "סגירה");
+        activated => { root.close(); }
+    }
+    VerticalLayout {
+        x: root.rtl ? root.pad + root.utilities : 100px; y: 4px;
+        width: root.width - root.utilities - 124px; height: 90px;
+        alignment: center; spacing: 2px;
+        Text {
+            text: root.title; font-size: root.portrait && root.has-timer ? Type.body : Type.page; font-weight: 700;
+            color: Theme.ink-white; horizontal-alignment: root.rtl ? right : left; overflow: elide;
+        }
+        if root.subtitle != "": Text {
+            text: root.subtitle; font-size: Type.caption;
+            color: Theme.idle-ink; horizontal-alignment: root.rtl ? right : left; overflow: elide;
+        }
+    }
+    if !root.board.loading: StayOn {
+        x: root.rtl ? 96px : root.width - 96px - self.width; y: 22px;
+        on: root.stay-on; lang: root.lang;
+        activated => { root.interact("stay_on", root.stay-on ? "false" : "true"); }
+    }
+    if !root.board.loading: ShellKey {
+        x: root.rtl ? root.pad : root.width - 84px; y: 20px;
+        width: 60px; height: 60px;
+        glyph: root.pinned ? QuackIcons.pin-filled : QuackIcons.pin;
+        fill: root.pinned ? Theme.butter : Theme.raised-bg;
+        ink: root.pinned ? Theme.butter-ink : Theme.ink-white;
+        name: root.pinned ? root.local("Unpin", "Открепить", "ביטול הצמדה") : root.local("Pin", "Закрепить", "הצמדה");
+        activated => { root.save(); }
+    }
+    if root.board.loading: QuackBentoCard {
+        x: root.pad; y: root.body-y; width: root.body-w; height: root.body-h;
+        role: "panel"; still: root.still;
+        QuackLoadingStage {
+            width: parent.width; height: parent.height; still: root.still;
+            label: root.local("Getting it ready…", "Готовлю…", "בהכנה…");
+        }
+    }
+
+    if !root.board.loading && root.rows.length > 0: QuackBentoCard {
+        x: root.rtl ? root.width - root.pad - self.width : root.pad;
+        y: root.body-y; width: root.list-w; height: root.list-h;
+        still: root.still;
+        property <length> controls-w: (root.board.units == "" ? 0px : 118px) + (root.board.scale == "" ? 0px : 90px);
+        property <length> head-h: root.board.section == "" && self.controls-w == 0px ? 16px : 84px;
+        Text {
+            x: root.rtl ? 22px + parent.controls-w : 26px; y: 14px;
+            width: parent.width - parent.controls-w - 48px; height: 56px;
+            text: root.board.section; font-size: Type.body; font-weight: 700; color: Theme.ink-white;
+            horizontal-alignment: root.rtl ? right : left; vertical-alignment: center; overflow: elide;
+        }
+        if root.board.units != "": ShellKey {
+            x: root.rtl ? 18px : parent.width - 18px - self.width; y: 14px;
+            width: 108px; height: 56px; label: root.board.units; fill: Theme.track-bg;
+            activated => { root.interact("units", ""); }
+        }
+        if root.board.scale != "": ShellKey {
+            x: root.rtl ? parent.controls-w - 72px : parent.width - parent.controls-w - 8px; y: 14px;
+            width: 80px; height: 56px; label: root.board.scale; fill: Theme.track-bg;
+            activated => { root.interact("scale", ""); }
+        }
+        list := Flickable {
+            x: 12px; y: parent.head-h; width: parent.width - 24px; height: parent.height - self.y - 16px;
+            content-width: self.width; content-height: max(self.height, rows-layout.preferred-height);
+            rows-layout := VerticalLayout {
+                x: 0px; y: 0px; width: list.width; height: self.preferred-height; spacing: 2px;
+                for item in root.rows: BoardRow {
+                    item: item; rtl: root.rtl;
+                    row-height: clamp((list.height + 2px) / max(1, root.rows.length) - 2px, 60px, 84px);
+                    toggle => { root.interact("check", item.id); }
+                }
+            }
+        }
+        if list.content-height > list.height + 1px: Rectangle {
+            x: root.rtl ? 7px : parent.width - 11px; width: 4px; border-radius: 2px;
+            y: list.y - list.content-y * list.height / list.content-height;
+            height: list.height * list.height / list.content-height; background: Theme.idle-ink;
+        }
+    }
+
+    if !root.board.loading && root.count > 0: step := QuackBentoCard {
+        x: root.rtl ? root.pad : root.pad + root.column-gap;
+        y: root.body-y + root.row-gap; width: root.body-w - root.column-gap; height: root.body-h - root.row-gap;
+        role: "cream"; still: root.still;
+        property <length> inset: 30px;
+        property <length> usable: self.width - self.inset * 2;
+        property <length> segment: (self.usable - (root.count - 1) * 6px) / max(1, root.count);
+        property <length> nav-y: self.height - 98px;
+        for i in root.count: Rectangle {
+            x: step.inset + (root.rtl ? root.count - i - 1 : i) * (step.segment + 6px);
+            y: 28px; width: step.segment; height: 7px; border-radius: 3px;
+            background: i <= root.index ? Theme.cream-ink : Theme.cream-ink.with-alpha(0.16);
+        }
+        Text {
+            x: step.inset; width: step.usable; y: 50px;
+            text: root.local("Step ", "Шаг ", "שלב ") + "⁦" + (root.index + 1) + " / " + root.count + "⁩";
+            color: Theme.cream-ink; font-size: Type.reading; font-weight: 700; horizontal-alignment: root.rtl ? right : left;
+        }
+        if root.feedback != "": Text {
+            x: step.inset + (root.rtl ? 0px : 170px); y: 50px; width: step.usable - 170px;
+            text: root.feedback; color: Theme.cream-ink; font-size: Type.reading; font-weight: 700;
+            horizontal-alignment: root.rtl ? left : right; overflow: elide;
+        }
+        copy := Flickable {
+            x: step.inset; y: 100px; width: step.usable;
+            height: step.nav-y - self.y - (root.board.timer == "" ? 14px : 92px);
+            content-width: self.width; content-height: max(self.height, instructions.preferred-height);
+            property <int> current: root.index;
+            changed current => { self.content-y = 0px; }
+            instructions := VerticalLayout {
+                width: copy.width; height: self.preferred-height; spacing: 14px;
+                Text {
+                    text: root.heading; font-size: Type.headline; font-weight: 700; color: Theme.cream-ink;
+                    horizontal-alignment: root.rtl ? right : left; wrap: word-wrap;
+                }
+                Text {
+                    text: root.body; font-size: 30px; color: Theme.cream-ink;
+                    horizontal-alignment: root.rtl ? right : left; wrap: word-wrap;
+                }
+                if root.board.detail != "": Rectangle {
+                    height: tip.preferred-height + 28px;
+                    border-radius: Grid.control-radius; background: Theme.cream-ink.with-alpha(0.08);
+                    tip := Text {
+                        x: 18px; width: parent.width - 36px; height: parent.height;
+                        text: root.board.detail; font-size: Type.reading; color: Theme.cream-ink;
+                        horizontal-alignment: root.rtl ? right : left; vertical-alignment: center; wrap: word-wrap;
+                    }
+                }
+                if root.board.next != "": Text {
+                    text: root.local("Next", "Далее", "הבא") + " · " + root.board.next;
+                    color: Theme.cream-ink; font-size: 22px; font-weight: 500;
+                    horizontal-alignment: root.rtl ? right : left; wrap: word-wrap;
+                }
+            }
+        }
+        if copy.content-height > copy.height + 1px: Rectangle {
+            x: root.rtl ? 12px : parent.width - 16px; width: 4px; border-radius: 2px;
+            y: copy.y - copy.content-y * copy.height / copy.content-height;
+            height: copy.height * copy.height / copy.content-height; background: Theme.cream-ink.with-alpha(0.55);
+        }
+        if root.board.timer != "": ShellKey {
+            x: step.inset; y: step.nav-y - 80px; width: step.usable; height: 66px;
+            glyph: QuackIcons.clock; label: root.board.timer; type-size: Type.reading;
+            fill: Theme.butter; ink: Theme.butter-ink;
+            activated => { root.interact(root.board.timer-command == "" ? "start_timer" : root.board.timer-command, ""); }
+        }
+        if root.index > 0: ShellKey {
+            x: step.inset + (root.rtl ? step.usable * 0.6 + 12px : 0px); y: step.nav-y;
+            width: step.usable * 0.4 - 12px; height: 70px;
+            label: root.local("Previous", "Назад", "הקודם"); type-size: Type.reading;
+            fill: Theme.cream-ink.with-alpha(0.12); ink: Theme.cream-ink;
+            activated => { root.interact("prev_step", ""); }
+        }
+        ShellKey {
+            x: step.inset + ((root.index == 0 || root.rtl) ? 0px : step.usable * 0.4); y: step.nav-y;
+            width: root.index == 0 ? step.usable : step.usable * 0.6; height: 70px;
+            label: root.index + 1 == root.count ? root.local("Done", "Готово", "סיום") : root.local("Next step", "Далее", "הבא");
+            type-size: Type.reading; fill: Theme.sky; ink: Theme.sky-ink;
+            activated => {
+                if (root.index + 1 == root.count) { root.close(); }
+                else { root.interact("next_step", ""); }
+            }
+        }
+    }
+}

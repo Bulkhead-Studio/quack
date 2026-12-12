@@ -8,6 +8,8 @@
 import { Theme, Type, Grid, Motion } from "tokens.slint";
 import { QuackIcons } from "quack-icons.slint";
 import { Icon, Feedback } from "components.slint";
+import { CanvasOptionItem, BoardDetails, QuackBoard, StayOn } from "quack-board.slint";
+export { CanvasOptionItem, BoardDetails } from "quack-board.slint";
 import { QuackCornerButton } from "quack-components.slint";
 
 export struct CanvasLibraryCard {
@@ -18,15 +20,6 @@ export struct CanvasLibraryCard {
     badge: string,
     pinned: bool,
     builtin: bool,
-}
-
-export struct CanvasOptionItem {
-    id: string,
-    label: string,
-    sublabel: string,
-    emoji: string,
-    selected: bool,
-    state: string, // "idle" | "correct" | "wrong" | "matched" | "revealed" | "hidden"
 }
 
 component PlayActionButton inherits Rectangle {
@@ -104,6 +97,15 @@ export component QuackPlayLibrary inherits Rectangle {
     property <length> card-w: (self.grid-w - (self.grid-cols - 1) * self.card-gap) / self.grid-cols;
     property <length> card-h: root.portrait ? 188px : 176px;
     property <int> row-count: max(1, ceil(root.cards.length / self.grid-cols));
+    private property <length> scroll-y: 0px;
+    private property <length> row-step: root.card-h + root.card-gap;
+    private property <length> list-height: max(200px, root.height - 128px);
+    private property <int> first-item: max(0, floor(-root.scroll-y / root.row-step)) * root.grid-cols;
+    out property <int> option-count: root.sleep-locked ? 0 : max(0, min(root.cards.length,
+        ceil((root.list-height - root.scroll-y) / root.row-step) * root.grid-cols) - root.first-item);
+    public function option(index: int) -> string {
+        return root.cards[root.first-item + index].title;
+    }
 
     background: Theme.screen-bg;
     clip: true;
@@ -194,7 +196,8 @@ export component QuackPlayLibrary inherits Rectangle {
         x: root.pad-x;
         y: 104px;
         width: root.grid-w;
-        height: max(200px, parent.height - 128px);
+        height: root.list-height;
+        content-y <=> root.scroll-y;
         content-width: self.width;
         content-height: max(self.height, root.row-count * (root.card-h + root.card-gap) + 24px);
 
@@ -299,6 +302,10 @@ export component QuackPlayLibrary inherits Rectangle {
 }
 
 export component QuackCanvasStage inherits Rectangle {
+    in property <BoardDetails> board;
+    in property <string> lang;
+    in property <bool> stay-on;
+    in property <bool> has-timer;
     in property <string> title: "";
     in property <string> subtitle: "";
     in property <string> tier: "";
@@ -340,6 +347,9 @@ export component QuackCanvasStage inherits Rectangle {
 
     background: Theme.screen-bg;
     clip: true;
+
+    // INVARIANT: background taps must not open a hidden app, clock editor or timer.
+    TouchArea { }
 
     // ---- Mode A: Live GPU DMA-BUF WPE WebKit Canvas Frame ----
     if root.has-wpe-frame: Rectangle {
@@ -391,6 +401,11 @@ export component QuackCanvasStage inherits Rectangle {
             }
         }
 
+        if root.template-kind == "": StayOn {
+            x: parent.width - self.width - 98px; y: 24px;
+            on: root.stay-on; lang: root.lang;
+            activated => { root.interact("stay_on", root.stay-on ? "false" : "true"); }
+        }
         QuackCornerButton {
             x: parent.width - 84px;
             y: 20px;
@@ -405,7 +420,19 @@ export component QuackCanvasStage inherits Rectangle {
     }
 
     // ---- Mode B: Native Interactive Fallback (Headless Simulator Parity) ----
-    if !root.has-wpe-frame: Rectangle {
+    property <bool> show-board: root.tier != "error" && (root.template-kind == "board" || root.board.loading);
+    if !root.has-wpe-frame && root.show-board: QuackBoard {
+        width: parent.width; height: parent.height;
+        title: root.title; subtitle: root.subtitle; lang: root.lang;
+        board: root.board; rows: root.options; stay-on: root.stay-on; has-timer: root.has-timer;
+        heading: root.prompt; body: root.story-body; feedback: root.feedback;
+        index: root.round-index; count: root.total-rounds;
+        pinned: root.pinned; rtl: root.rtl; portrait: root.portrait; still: root.still;
+        close => { root.close(); }
+        save => { root.save-pack(); }
+        interact(cmd, arg) => { root.interact(cmd, arg); }
+    }
+    if !root.has-wpe-frame && !root.show-board: Rectangle {
         x: 0px;
         y: 0px;
         width: parent.width;
@@ -488,6 +515,10 @@ export component QuackCanvasStage inherits Rectangle {
                 spacing: 10px;
                 alignment: end;
 
+                if root.template-kind == "" && root.tier != "error": StayOn {
+                    on: root.stay-on; lang: root.lang;
+                    activated => { root.interact("stay_on", root.stay-on ? "false" : "true"); }
+                }
                 if root.has-audio && !root.completed: PlayActionButton {
                     icon: QuackIcons.replay;
                     has-icon: true;
@@ -875,8 +906,8 @@ export component QuackCanvasStage inherits Rectangle {
             }
         }
 
-        // 5. Spotlight Story & Cooking Guide Stage.
-        if !root.completed && root.tier != "error" && (root.template-kind == "spotlight_story" || root.template-kind == "cooking_guide"): Rectangle {
+        // 5. Spotlight Story Stage.
+        if !root.completed && root.tier != "error" && root.template-kind == "spotlight_story": Rectangle {
             x: root.pad-x;
             y: 100px;
             width: root.content-w;
@@ -971,11 +1002,7 @@ export component QuackCanvasStage inherits Rectangle {
                     st-touch := TouchArea {
                         clicked => {
                             Feedback.tap();
-                            if (root.template-kind == "cooking_guide") {
-                                root.interact(ch.id, "");
-                            } else {
-                                root.interact("choose_branch", ch.id);
-                            }
+                            root.interact("choose_branch", ch.id);
                         }
                     }
                 }

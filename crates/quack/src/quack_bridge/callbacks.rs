@@ -77,6 +77,14 @@ impl QuackApplianceController {
         }
     }
 
+    fn stop_media_from_screen(&self, screen: &impl Screen) {
+        // Timer dismissal belongs to Core. A global media.stop would also close
+        // the suspended activity and stop unrelated playback.
+        if screen.get_state() != "ringing" {
+            self.invoke_touch("media.stop", json!({}));
+        }
+    }
+
     /// Bind Slint touchscreen callbacks straight into `QuackRuntime` (`CallerPrincipal::TouchUi`)
     /// so touch, voice, `quackctl`, and MCP share ONE single governed Rust Tool Registry.
     pub fn wire_screen_callbacks(screen: &impl Screen, controller: Arc<QuackApplianceController>) {
@@ -472,9 +480,7 @@ impl QuackApplianceController {
         }
         {
             let c = Arc::clone(&controller);
-            screen.on_stop_clicked(move || {
-                c.invoke_touch("media.stop", json!({}));
-            });
+            screen.on_stop_clicked(move |screen| c.stop_media_from_screen(screen));
         }
         {
             let c = Arc::clone(&controller);
@@ -761,9 +767,9 @@ impl QuackUiDriver {
         });
         let c = Arc::clone(&self.controller);
         let tx = self.core_tx.clone();
-        screen.on_stop_clicked(move || {
+        screen.on_stop_clicked(move |screen| {
             let _ = tx.send(CoreEvent::Ui(UiEvent::Stop));
-            c.invoke_touch("media.stop", json!({}));
+            c.stop_media_from_screen(screen);
         });
         screensaver_ui::wire_screensaver_callbacks(
             screen,
