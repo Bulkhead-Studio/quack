@@ -202,6 +202,8 @@ pub struct WakeTelemetrySnapshot {
     pub eval_frames_total: u64,
     /// Total `MicMode::Wake` frames observed by the wake thread.
     pub wake_frames_total: u64,
+    /// Cumulative multi-thread wake CPU time in microseconds across active sessions.
+    pub eval_total_cpu_us: u64,
     /// Percentage of `MicMode::Wake` frames with active neural wake dispatch (`0.0..=100.0`).
     pub eval_duty_pct: f32,
     /// Multi-thread wake CPU utilization as `%` of 1 core over `MicMode::Wake` audio duration
@@ -213,6 +215,65 @@ pub struct WakeTelemetrySnapshot {
     pub adapt_fp: u32,
     /// Minimum negative-bank safety margin (`threshold - max_neg_score`) across adapted slots.
     pub adapt_max_neg_margin: Option<f32>,
+}
+
+/// Per-interval wake duty & CPU rollup computed by diffing two [`WakeTelemetrySnapshot`]s.
+///
+/// Prevents process-lifetime cumulative averages from masking burst spikes or smearing a noisy
+/// boot window across hours of quiet silence.
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct WakeRollupInterval {
+    /// Wake detector evaluations completed during this rollup interval.
+    pub evals_delta: u64,
+    /// Wake detector evaluation rate during this interval (`None` if `elapsed_secs <= 0` or non-finite).
+    pub evals_per_min: Option<f32>,
+    /// Percentage of `MicMode::Wake` frames in this interval with active neural wake dispatch.
+    pub eval_duty_pct: f32,
+    /// Multi-thread wake CPU utilization as `%` of 1 core over this interval's `MicMode::Wake` audio.
+    pub eval_total_cpu_pct: f32,
+}
+
+impl WakeTelemetrySnapshot {
+    /// Computes per-interval wake rollup metrics since an earlier snapshot `prev` over
+    /// `elapsed_secs`. Safe across counter resets, zero-frame intervals, and non-finite inputs.
+    pub fn interval_since(&self, prev: &Self, elapsed_secs: f32) -> WakeRollupInterval {
+        let evals_delta = self.evals_total.saturating_sub(prev.evals_total);
+        let delta_eval_frames = self.eval_frames_total.saturating_sub(prev.eval_frames_total);
+        let delta_wake_frames = self.wake_frames_total.saturating_sub(prev.wake_frames_total);
+        let delta_cpu_us = self.eval_total_cpu_us.saturating_sub(prev.eval_total_cpu_us);
+
+        let eval_duty_pct = if delta_wake_frames == 0 {
+            0.0
+        } else {
+            let pct = ((delta_eval_frames as f64 / delta_wake_frames as f64) * 100.0) as f32;
+            if pct.is_finite() {
+                pct.clamp(0.0, 100.0)
+            } else {
+                0.0
+            }
+        };
+
+        let eval_total_cpu_pct = if delta_wake_frames == 0 {
+            0.0
+        } else {
+            let wake_audio_s = delta_wake_frames as f64 * (audio::FRAME_MS as f64 / 1000.0);
+            let cpu_s = delta_cpu_us as f64 / 1_000_000.0;
+            let pct = ((cpu_s / wake_audio_s) * 100.0) as f32;
+            if pct.is_finite() { pct.max(0.0) } else { 0.0 }
+        };
+
+        let evals_per_min = (elapsed_secs.is_finite() && elapsed_secs > 0.0)
+            .then(|| evals_delta as f32 / (elapsed_secs / 60.0))
+            .filter(|v| v.is_finite());
+
+        WakeRollupInterval {
+            evals_delta,
+            evals_per_min,
+            eval_duty_pct,
+            eval_total_cpu_pct,
+        }
+    }
 }
 
 /// Lock-free atomic wake engine telemetry accumulator updated on the wake thread.
@@ -249,6 +310,7 @@ impl WakeTelemetry {
         let evals_total = self.evals_total.load(Ordering::Acquire);
         let eval_frames_total = self.eval_frames_total.load(Ordering::Acquire);
         let wake_frames_total = self.wake_frames_total.load(Ordering::Acquire);
+        let eval_total_cpu_us = self.eval_total_cpu_us.load(Ordering::Acquire);
         let eval_duty_pct = if wake_frames_total == 0 {
             0.0
         } else {
@@ -258,7 +320,7 @@ impl WakeTelemetry {
             0.0
         } else {
             let wake_audio_s = wake_frames_total as f64 * (audio::FRAME_MS as f64 / 1000.0);
-            let cpu_s = self.eval_total_cpu_us.load(Ordering::Acquire) as f64 / 1_000_000.0;
+            let cpu_s = eval_total_cpu_us as f64 / 1_000_000.0;
             ((cpu_s / wake_audio_s) * 100.0) as f32
         };
         let margin = f32::from_bits(self.adapt_max_neg_margin_bits.load(Ordering::Acquire));
@@ -266,6 +328,7 @@ impl WakeTelemetry {
             evals_total,
             eval_frames_total,
             wake_frames_total,
+            eval_total_cpu_us,
             eval_duty_pct,
             eval_total_cpu_pct,
             adapt_pos: self.adapt_pos.load(Ordering::Acquire),
@@ -3343,13 +3406,177 @@ mod tests {
         tel.add_eval_cpu_s(f64::NAN);
         tel.add_eval_cpu_s(-1.0);
         let snap = tel.snapshot();
+        assert_eq!(snap.eval_total_cpu_us, 250_000);
         assert!(
             (snap.eval_total_cpu_pct - 2.5).abs() < 1e-3,
             "expected 2.5% total CPU, got {}",
             snap.eval_total_cpu_pct
         );
         tel.reset();
-        assert_eq!(tel.snapshot().eval_total_cpu_pct, 0.0);
+        let reset_snap = tel.snapshot();
+        assert_eq!(reset_snap.eval_total_cpu_us, 0);
+        assert_eq!(reset_snap.eval_total_cpu_pct, 0.0);
+    }
+
+    #[test]
+    fn wake_rollup_interval_reports_zero_for_quiet_window_after_hot_boot() {
+        // Reproduces live distortion where a noisy 15-min boot window (27.16% duty) bled into
+        // subsequent silent 15-min rollups (`0.0 evals/min`).
+        let tel = WakeTelemetry::new();
+        for i in 0..45_000u64 {
+            tel.record_wake_frame(i < 12_222);
+        }
+        tel.add_evals(1_200);
+        tel.add_eval_cpu_s(180.0); // 180 s / 900 s = 20.0% of 1 core
+        let after_boot = tel.snapshot();
+        assert!((after_boot.eval_duty_pct - 27.16).abs() < 0.01);
+        assert!((after_boot.eval_total_cpu_pct - 20.0).abs() < 1e-3);
+        assert_eq!(after_boot.eval_total_cpu_us, 180_000_000);
+
+        // Next 15-min interval: 45,000 quiet wake frames, 0 neural eval frames, 0 evals, 0 CPU.
+        for _ in 0..45_000u64 {
+            tel.record_wake_frame(false);
+        }
+        let after_quiet = tel.snapshot();
+        // Lifetime cumulative fields remain smeared > 10%, while interval_since reports exact 0.0%.
+        assert!(after_quiet.eval_duty_pct > 13.0);
+        assert!(after_quiet.eval_total_cpu_pct > 9.0);
+
+        let interval = after_quiet.interval_since(&after_boot, 900.0);
+        assert_eq!(interval.evals_delta, 0);
+        assert_eq!(interval.evals_per_min, Some(0.0));
+        assert_eq!(interval.eval_duty_pct, 0.0);
+        assert_eq!(interval.eval_total_cpu_pct, 0.0);
+    }
+
+    #[test]
+    fn wake_rollup_interval_exposes_burst_spike_without_uptime_dilution() {
+        // 4 hours of quiet uptime (720,000 frames @ 20 ms = 14,400 s).
+        let prev = WakeTelemetrySnapshot {
+            evals_total: 120,
+            eval_frames_total: 3_600,
+            wake_frames_total: 720_000,
+            eval_total_cpu_us: 36_000_000,
+            eval_duty_pct: 0.5,
+            eval_total_cpu_pct: 0.25,
+            adapt_pos: 12,
+            adapt_fp: 1,
+            adapt_max_neg_margin: Some(0.80),
+        };
+        // 15-min burst interval (45,000 frames = 900 s): 3,330 evals (222.0/min), 80% duty, 50% CPU.
+        let cur = WakeTelemetrySnapshot {
+            evals_total: prev.evals_total + 3_330,
+            eval_frames_total: prev.eval_frames_total + 36_000,
+            wake_frames_total: prev.wake_frames_total + 45_000,
+            eval_total_cpu_us: prev.eval_total_cpu_us + 450_000_000,
+            // Lifetime cumulative averages would dilute this burst to ~5.18% duty / ~3.18% CPU!
+            eval_duty_pct: ((39_600.0_f64 / 765_000.0) * 100.0) as f32,
+            eval_total_cpu_pct: ((486.0_f64 / 15_300.0) * 100.0) as f32,
+            ..prev
+        };
+
+        let interval = cur.interval_since(&prev, 900.0);
+        assert_eq!(interval.evals_delta, 3_330);
+        assert!(
+            interval
+                .evals_per_min
+                .is_some_and(|r| (r - 222.0).abs() < 1e-3),
+            "expected 222.0 evals/min, got {:?}",
+            interval.evals_per_min
+        );
+        assert!(
+            (interval.eval_duty_pct - 80.0).abs() < 1e-3,
+            "expected 80.0% interval duty (not diluted lifetime {:.2}%), got {:.2}%",
+            cur.eval_duty_pct,
+            interval.eval_duty_pct
+        );
+        assert!(
+            (interval.eval_total_cpu_pct - 50.0).abs() < 1e-3,
+            "expected 50.0% interval CPU (not diluted lifetime {:.2}%), got {:.2}%",
+            cur.eval_total_cpu_pct,
+            interval.eval_total_cpu_pct
+        );
+
+        // Multi-thread CPU > 100% of 1 core (e.g. 4 ORT threads = 150%) is preserved accurately,
+        // while duty cycle clamps cleanly at 100% across non-atomic adjacent frame reads.
+        let heavy = WakeTelemetrySnapshot {
+            evals_total: cur.evals_total + 100,
+            eval_frames_total: cur.eval_frames_total + 1_001,
+            wake_frames_total: cur.wake_frames_total + 1_000,
+            eval_total_cpu_us: cur.eval_total_cpu_us + 30_000_000, // 30 s CPU over 20 s audio = 150%
+            ..cur
+        };
+        let heavy_interval = heavy.interval_since(&cur, 20.0);
+        assert_eq!(heavy_interval.eval_duty_pct, 100.0);
+        assert!((heavy_interval.eval_total_cpu_pct - 150.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn wake_rollup_interval_handles_zero_frames_counter_reset_and_non_finite_elapsed() {
+        let base = WakeTelemetrySnapshot {
+            evals_total: 5_000,
+            eval_frames_total: 25_000,
+            wake_frames_total: 100_000,
+            eval_total_cpu_us: 200_000_000,
+            eval_duty_pct: 25.0,
+            eval_total_cpu_pct: 10.0,
+            adapt_pos: 5,
+            adapt_fp: 0,
+            adapt_max_neg_margin: None,
+        };
+
+        // 1. Zero delta_wake_frames (even if eval/cpu counters moved) never divides by zero.
+        let same_wake = WakeTelemetrySnapshot {
+            evals_total: base.evals_total + 10,
+            eval_frames_total: base.eval_frames_total + 10,
+            wake_frames_total: base.wake_frames_total,
+            eval_total_cpu_us: base.eval_total_cpu_us + 500_000,
+            ..base
+        };
+        let zero_frames = same_wake.interval_since(&base, 900.0);
+        assert_eq!(zero_frames.evals_delta, 10);
+        assert_eq!(zero_frames.eval_duty_pct, 0.0);
+        assert_eq!(zero_frames.eval_total_cpu_pct, 0.0);
+        assert!(zero_frames.eval_duty_pct.is_finite() && zero_frames.eval_total_cpu_pct.is_finite());
+
+        // 2. Full counter reset (current counters smaller than prev) saturates cleanly at 0.
+        let post_reset = WakeTelemetrySnapshot {
+            evals_total: 20,
+            eval_frames_total: 100,
+            wake_frames_total: 500,
+            eval_total_cpu_us: 250_000,
+            eval_duty_pct: 20.0,
+            eval_total_cpu_pct: 2.5,
+            ..WakeTelemetrySnapshot::default()
+        };
+        let reset_interval = post_reset.interval_since(&base, 900.0);
+        assert_eq!(reset_interval.evals_delta, 0);
+        assert_eq!(reset_interval.evals_per_min, Some(0.0));
+        assert_eq!(reset_interval.eval_duty_pct, 0.0);
+        assert_eq!(reset_interval.eval_total_cpu_pct, 0.0);
+
+        // 3. Partial counter drop (only eval_frames/cpu dropped) saturates cleanly without underflow.
+        let partial_drop = WakeTelemetrySnapshot {
+            evals_total: base.evals_total,
+            eval_frames_total: 0,
+            wake_frames_total: base.wake_frames_total + 1_000,
+            eval_total_cpu_us: 0,
+            ..base
+        };
+        let partial_interval = partial_drop.interval_since(&base, 20.0);
+        assert_eq!(partial_interval.eval_duty_pct, 0.0);
+        assert_eq!(partial_interval.eval_total_cpu_pct, 0.0);
+
+        // 4. Zero, negative, NaN, and infinite elapsed_secs yield evals_per_min = None safely.
+        for bad_elapsed in [0.0f32, -15.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let interval = same_wake.interval_since(&base, bad_elapsed);
+            assert_eq!(
+                interval.evals_per_min, None,
+                "elapsed_secs={bad_elapsed} must yield evals_per_min=None"
+            );
+            assert!(interval.eval_duty_pct.is_finite());
+            assert!(interval.eval_total_cpu_pct.is_finite());
+        }
     }
 
     #[test]

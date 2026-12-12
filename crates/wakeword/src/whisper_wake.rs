@@ -110,6 +110,12 @@ pub const WHISPER_WAKE_MAX_MEDIA_DELTA: f32 = 0.02;
 
 const QWAKE_MAGIC: &[u8; 4] = b"QWK1";
 const QWAKE_VERSION: u32 = 1;
+/// Version 2 `.qwake` payload persisted in `whisper-adapted/` carrying bounded household
+/// adaptation history (`pos_embs`, `fp_embs`, `last_max_neg_margin`) behind the same `FNV-1a`
+/// checksum so adaptation state survives reboots/deploys atomically in a single file.
+const QWAKE_VERSION_ADAPTED: u32 = 2;
+/// Hard ceiling on deserialized embedding entries per list in `QWK1` v2 files to bound memory.
+const MAX_PERSISTED_HISTORY_ENTRIES: usize = 256;
 const QNB_MAGIC: &[u8; 4] = b"QNB1";
 const QNB_VERSION: u32 = 1;
 
@@ -390,8 +396,7 @@ impl WhisperPhraseProbe {
         self.threshold + sens + media
     }
 
-    /// Serializes this probe into the checksummed `QWK1` binary format.
-    pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
+    fn encode_qwake_prefix(&self, version: u32, extra_bytes: usize) -> Result<Vec<u8>, String> {
         if self.weights.len() != self.dims || self.dims == 0 || self.dims > 16_384 {
             return Err(format!("invalid probe dims {}", self.dims));
         }
@@ -401,9 +406,11 @@ impl WhisperPhraseProbe {
         if id_b.len() > 128 || ph_b.len() > 256 || lg_b.len() > 32 {
             return Err("probe metadata string exceeds length cap".into());
         }
-        let mut buf = Vec::with_capacity(48 + id_b.len() + ph_b.len() + lg_b.len() + self.dims * 4 + 8);
+        let mut buf = Vec::with_capacity(
+            48 + id_b.len() + ph_b.len() + lg_b.len() + self.dims * 4 + extra_bytes + 8,
+        );
         buf.extend_from_slice(QWAKE_MAGIC);
-        buf.extend_from_slice(&QWAKE_VERSION.to_le_bytes());
+        buf.extend_from_slice(&version.to_le_bytes());
         buf.extend_from_slice(&(self.dims as u32).to_le_bytes());
         buf.extend_from_slice(&(self.n_bins as u32).to_le_bytes());
         buf.extend_from_slice(&(self.win_mel_frames as u32).to_le_bytes());
@@ -421,90 +428,264 @@ impl WhisperPhraseProbe {
         for &w in &self.weights {
             buf.extend_from_slice(&w.to_le_bytes());
         }
+        Ok(buf)
+    }
+
+    /// Serializes this probe into the checksummed `QWK1` binary format.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
+        let mut buf = self.encode_qwake_prefix(QWAKE_VERSION, 0)?;
         let csum = fnv1a_64(&buf);
         buf.extend_from_slice(&csum.to_le_bytes());
         Ok(buf)
     }
 
-    /// Parses and checksum-verifies a `QWK1` binary probe.
+    /// Parses and checksum-verifies a `QWK1` (v1 base or v2 adapted) binary probe.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() < 52 {
-            return Err("qwake file truncated".into());
-        }
-        if &bytes[0..4] != QWAKE_MAGIC {
-            return Err("invalid qwake magic".into());
-        }
-        let body = &bytes[..bytes.len() - 8];
-        let expected = u64::from_le_bytes(bytes[bytes.len() - 8..].try_into().unwrap());
-        let actual = fnv1a_64(body);
-        if actual != expected {
-            return Err(format!("qwake checksum mismatch ({actual:#x} != {expected:#x})"));
-        }
-        let rd_u32 = |o: usize| u32::from_le_bytes(body[o..o + 4].try_into().unwrap());
-        let rd_f32 = |o: usize| f32::from_le_bytes(body[o..o + 4].try_into().unwrap());
-        let rd_u16 = |o: usize| u16::from_le_bytes(body[o..o + 2].try_into().unwrap());
+        let (probe, _) = parse_qwake_with_history(bytes)?;
+        Ok(probe)
+    }
 
-        let version = rd_u32(4);
-        if version != QWAKE_VERSION {
-            return Err(format!("unsupported qwake version {version}"));
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let data = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        Self::from_bytes(&data)
+    }
+
+    /// Writes atomically (temp file + rename) so concurrent boots never read a half-written probe.
+    pub fn save_atomic(&self, path: &Path) -> Result<(), String> {
+        let bytes = self.to_bytes()?;
+        write_atomic_bytes(path, &bytes)
+    }
+}
+
+/// Bounded household adaptation history embedded inside persisted `QWK1` v2 adapted probes.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct PersistedAdaptHistory {
+    pos_embs: Vec<Vec<f32>>,
+    fp_embs: Vec<Vec<f32>>,
+    last_max_neg_margin: Option<f32>,
+}
+
+fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    let tmp = path.with_extension(format!("qwake.tmp.{}", std::process::id()));
+    fs::write(&tmp, bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("rename {} -> {}: {e}", tmp.display(), path.display())
+    })
+}
+
+fn parse_qwake_v2_history(
+    trailer: &[u8],
+    expected_dims: usize,
+) -> (PersistedAdaptHistory, usize) {
+    if trailer.len() < 12 {
+        return (
+            PersistedAdaptHistory::default(),
+            usize::from(!trailer.is_empty()),
+        );
+    }
+    let margin_raw = f32::from_le_bytes(trailer[0..4].try_into().unwrap());
+    let last_max_neg_margin = margin_raw.is_finite().then_some(margin_raw);
+    let pos_count = u32::from_le_bytes(trailer[4..8].try_into().unwrap()) as usize;
+    let fp_count = u32::from_le_bytes(trailer[8..12].try_into().unwrap()) as usize;
+    if pos_count > MAX_PERSISTED_HISTORY_ENTRIES || fp_count > MAX_PERSISTED_HISTORY_ENTRIES {
+        return (PersistedAdaptHistory::default(), 1);
+    }
+
+    let mut off = 12usize;
+    let mut dropped = 0usize;
+
+    let read_list = |count: usize,
+                     off: &mut usize,
+                     max_keep: usize,
+                     dropped: &mut usize|
+     -> Option<Vec<Vec<f32>>> {
+        let mut out = Vec::with_capacity(count.min(max_keep));
+        for _ in 0..count {
+            let len_end = off.checked_add(4)?;
+            if len_end > trailer.len() {
+                return None;
+            }
+            let vec_len =
+                u32::from_le_bytes(trailer[*off..len_end].try_into().unwrap()) as usize;
+            *off = len_end;
+            if vec_len > 16_384 {
+                return None;
+            }
+            let byte_len = vec_len.checked_mul(4)?;
+            let data_end = off.checked_add(byte_len)?;
+            if data_end > trailer.len() {
+                return None;
+            }
+            if vec_len != expected_dims {
+                *off = data_end;
+                *dropped += 1;
+                continue;
+            }
+            let mut emb = Vec::with_capacity(vec_len);
+            let mut all_finite = true;
+            for chunk in trailer[*off..data_end].chunks_exact(4) {
+                let v = f32::from_le_bytes(chunk.try_into().unwrap());
+                if !v.is_finite() {
+                    all_finite = false;
+                    break;
+                }
+                emb.push(v);
+            }
+            *off = data_end;
+            if all_finite {
+                out.push(emb);
+            } else {
+                *dropped += 1;
+            }
         }
-        let dims = rd_u32(8) as usize;
-        let n_bins = rd_u32(12) as usize;
-        let win_mel_frames = rd_u32(16) as usize;
-        if dims == 0 || dims > 16_384 || n_bins == 0 || n_bins > 16 || win_mel_frames < 20 {
+        if out.len() > max_keep {
+            let excess = out.len() - max_keep;
+            out.drain(..excess);
+            *dropped += excess;
+        }
+        Some(out)
+    };
+
+    let Some(pos_embs) = read_list(pos_count, &mut off, MAX_ADAPT_POSITIVES, &mut dropped) else {
+        return (PersistedAdaptHistory::default(), dropped.max(1));
+    };
+    let Some(fp_embs) = read_list(fp_count, &mut off, MAX_ADAPT_FALSE_WAKES, &mut dropped) else {
+        return (
+            PersistedAdaptHistory {
+                pos_embs,
+                fp_embs: Vec::new(),
+                last_max_neg_margin,
+            },
+            dropped.max(1),
+        );
+    };
+    if off != trailer.len() {
+        dropped += 1;
+    }
+    (
+        PersistedAdaptHistory {
+            pos_embs,
+            fp_embs,
+            last_max_neg_margin,
+        },
+        dropped,
+    )
+}
+
+fn parse_qwake_with_history(
+    bytes: &[u8],
+) -> Result<(WhisperPhraseProbe, PersistedAdaptHistory), String> {
+    if bytes.len() < 52 {
+        return Err("qwake file truncated".into());
+    }
+    if &bytes[0..4] != QWAKE_MAGIC {
+        return Err("invalid qwake magic".into());
+    }
+    let body = &bytes[..bytes.len() - 8];
+    let expected = u64::from_le_bytes(bytes[bytes.len() - 8..].try_into().unwrap());
+    let actual = fnv1a_64(body);
+    if actual != expected {
+        return Err(format!(
+            "qwake checksum mismatch ({actual:#x} != {expected:#x})"
+        ));
+    }
+    let rd_u32 = |o: usize| u32::from_le_bytes(body[o..o + 4].try_into().unwrap());
+    let rd_f32 = |o: usize| f32::from_le_bytes(body[o..o + 4].try_into().unwrap());
+    let rd_u16 = |o: usize| u16::from_le_bytes(body[o..o + 2].try_into().unwrap());
+
+    let version = rd_u32(4);
+    if version != QWAKE_VERSION && version != QWAKE_VERSION_ADAPTED {
+        return Err(format!("unsupported qwake version {version}"));
+    }
+    let dims = rd_u32(8) as usize;
+    let n_bins = rd_u32(12) as usize;
+    let win_mel_frames = rd_u32(16) as usize;
+    if dims == 0 || dims > 16_384 || n_bins == 0 || n_bins > 16 || win_mel_frames < 20 {
+        return Err(format!(
+            "invalid qwake geometry dims={dims} n_bins={n_bins} win={win_mel_frames}"
+        ));
+    }
+    let threshold = rd_f32(20);
+    let media_delta = rd_f32(24);
+    let sens_delta = rd_f32(28);
+    let bias = rd_f32(32);
+    if !threshold.is_finite()
+        || !media_delta.is_finite()
+        || !sens_delta.is_finite()
+        || !bias.is_finite()
+    {
+        return Err("non-finite scalar in qwake header".into());
+    }
+    let id_len = rd_u16(36) as usize;
+    let ph_len = rd_u16(38) as usize;
+    let lg_len = rd_u16(40) as usize;
+    let weights_bytes = dims
+        .checked_mul(4)
+        .ok_or_else(|| "qwake weights size overflow".to_string())?;
+    let need = 44usize
+        .checked_add(id_len)
+        .and_then(|v| v.checked_add(ph_len))
+        .and_then(|v| v.checked_add(lg_len))
+        .and_then(|v| v.checked_add(weights_bytes))
+        .ok_or_else(|| "qwake payload length overflow".to_string())?;
+    if version == QWAKE_VERSION {
+        if body.len() != need {
             return Err(format!(
-                "invalid qwake geometry dims={dims} n_bins={n_bins} win={win_mel_frames}"
+                "qwake payload size mismatch ({} != {need})",
+                body.len()
             ));
         }
-        let threshold = rd_f32(20);
-        let media_delta = rd_f32(24);
-        let sens_delta = rd_f32(28);
-        let bias = rd_f32(32);
-        if !threshold.is_finite()
-            || !media_delta.is_finite()
-            || !sens_delta.is_finite()
-            || !bias.is_finite()
-        {
-            return Err("non-finite scalar in qwake header".into());
-        }
-        let id_len = rd_u16(36) as usize;
-        let ph_len = rd_u16(38) as usize;
-        let lg_len = rd_u16(40) as usize;
-        let weights_bytes = dims
-            .checked_mul(4)
-            .ok_or_else(|| "qwake weights size overflow".to_string())?;
-        let need = 44usize
-            .checked_add(id_len)
-            .and_then(|v| v.checked_add(ph_len))
-            .and_then(|v| v.checked_add(lg_len))
-            .and_then(|v| v.checked_add(weights_bytes))
-            .ok_or_else(|| "qwake payload length overflow".to_string())?;
-        if body.len() != need {
-            return Err(format!("qwake payload size mismatch ({} != {need})", body.len()));
-        }
-        let mut off = 44;
-        let id = std::str::from_utf8(&body[off..off + id_len])
-            .map_err(|_| "invalid utf-8 in qwake id")?
-            .to_string();
-        off += id_len;
-        let phrase = std::str::from_utf8(&body[off..off + ph_len])
-            .map_err(|_| "invalid utf-8 in qwake phrase")?
-            .to_string();
-        off += ph_len;
-        let lang_raw = std::str::from_utf8(&body[off..off + lg_len])
-            .map_err(|_| "invalid utf-8 in qwake language_hint")?;
-        let language_hint = (!lang_raw.is_empty()).then(|| lang_raw.to_string());
-        off += lg_len;
+    } else if body.len() < need {
+        return Err(format!(
+            "qwake payload size mismatch ({} < {need})",
+            body.len()
+        ));
+    }
+    let mut off = 44;
+    let id = std::str::from_utf8(&body[off..off + id_len])
+        .map_err(|_| "invalid utf-8 in qwake id")?
+        .to_string();
+    off += id_len;
+    let phrase = std::str::from_utf8(&body[off..off + ph_len])
+        .map_err(|_| "invalid utf-8 in qwake phrase")?
+        .to_string();
+    off += ph_len;
+    let lang_raw = std::str::from_utf8(&body[off..off + lg_len])
+        .map_err(|_| "invalid utf-8 in qwake language_hint")?;
+    let language_hint = (!lang_raw.is_empty()).then(|| lang_raw.to_string());
+    off += lg_len;
 
-        let mut weights = Vec::with_capacity(dims);
-        for chunk in body[off..].chunks_exact(4) {
-            let w = f32::from_le_bytes(chunk.try_into().unwrap());
-            if !w.is_finite() {
-                return Err("non-finite weight in qwake".into());
-            }
-            weights.push(w);
+    let mut weights = Vec::with_capacity(dims);
+    for chunk in body[off..need].chunks_exact(4) {
+        let w = f32::from_le_bytes(chunk.try_into().unwrap());
+        if !w.is_finite() {
+            return Err("non-finite weight in qwake".into());
         }
-        Ok(Self {
+        weights.push(w);
+    }
+
+    let history = if version == QWAKE_VERSION_ADAPTED {
+        let (h, dropped) = parse_qwake_v2_history(&body[need..], dims);
+        if dropped > 0 {
+            let safe_id = crate::redacted_wake_id(&id);
+            log::warn!(
+                event = "whisper_wake_history_sanitized",
+                id = safe_id,
+                dropped = dropped as u64;
+                "whisper_wake: sanitized {dropped} malformed/excess persisted adaptation embedding(s) for {safe_id}"
+            );
+        }
+        h
+    } else {
+        PersistedAdaptHistory::default()
+    };
+
+    Ok((
+        WhisperPhraseProbe {
             id,
             phrase,
             language_hint,
@@ -516,28 +697,82 @@ impl WhisperPhraseProbe {
             sens_delta,
             bias,
             weights,
-        })
-    }
+        },
+        history,
+    ))
+}
 
-    pub fn load(path: &Path) -> Result<Self, String> {
-        let data = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-        Self::from_bytes(&data)
+fn encode_qwake_with_history(
+    probe: &WhisperPhraseProbe,
+    history: &PersistedAdaptHistory,
+) -> Result<Vec<u8>, String> {
+    let pos_valid: Vec<&[f32]> = history
+        .pos_embs
+        .iter()
+        .filter(|e| e.len() == probe.dims && e.iter().all(|v| v.is_finite()))
+        .map(Vec::as_slice)
+        .collect();
+    let pos_slice = if pos_valid.len() > MAX_ADAPT_POSITIVES {
+        &pos_valid[pos_valid.len() - MAX_ADAPT_POSITIVES..]
+    } else {
+        &pos_valid[..]
+    };
+    let fp_valid: Vec<&[f32]> = history
+        .fp_embs
+        .iter()
+        .filter(|e| e.len() == probe.dims && e.iter().all(|v| v.is_finite()))
+        .map(Vec::as_slice)
+        .collect();
+    let fp_slice = if fp_valid.len() > MAX_ADAPT_FALSE_WAKES {
+        &fp_valid[fp_valid.len() - MAX_ADAPT_FALSE_WAKES..]
+    } else {
+        &fp_valid[..]
+    };
+    let margin = history.last_max_neg_margin.filter(|m| m.is_finite());
+    if pos_slice.is_empty() && fp_slice.is_empty() && margin.is_none() {
+        return probe.to_bytes();
     }
-
-    /// Writes atomically (temp file + rename) so concurrent boots never read a half-written probe.
-    pub fn save_atomic(&self, path: &Path) -> Result<(), String> {
-        let bytes = self.to_bytes()?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    let extra_bytes = 12usize.saturating_add(
+        pos_slice
+            .len()
+            .saturating_add(fp_slice.len())
+            .saturating_mul(4usize.saturating_add(probe.dims.saturating_mul(4))),
+    );
+    let mut buf = probe.encode_qwake_prefix(QWAKE_VERSION_ADAPTED, extra_bytes)?;
+    buf.extend_from_slice(&margin.unwrap_or(f32::NAN).to_le_bytes());
+    buf.extend_from_slice(&(pos_slice.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&(fp_slice.len() as u32).to_le_bytes());
+    for &emb in pos_slice {
+        buf.extend_from_slice(&(emb.len() as u32).to_le_bytes());
+        for &x in emb {
+            buf.extend_from_slice(&x.to_le_bytes());
         }
-        let tmp = path.with_extension(format!("qwake.tmp.{}", std::process::id()));
-        fs::write(&tmp, &bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-        fs::rename(&tmp, path).map_err(|e| {
-            let _ = fs::remove_file(&tmp);
-            format!("rename {} -> {}: {e}", tmp.display(), path.display())
-        })
     }
+    for &emb in fp_slice {
+        buf.extend_from_slice(&(emb.len() as u32).to_le_bytes());
+        for &x in emb {
+            buf.extend_from_slice(&x.to_le_bytes());
+        }
+    }
+    let csum = fnv1a_64(&buf);
+    buf.extend_from_slice(&csum.to_le_bytes());
+    Ok(buf)
+}
+
+fn load_qwake_with_history(
+    path: &Path,
+) -> Result<(WhisperPhraseProbe, PersistedAdaptHistory), String> {
+    let data = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    parse_qwake_with_history(&data)
+}
+
+fn save_adapted_probe_atomic(
+    path: &Path,
+    probe: &WhisperPhraseProbe,
+    history: &PersistedAdaptHistory,
+) -> Result<(), String> {
+    let bytes = encode_qwake_with_history(probe, history)?;
+    write_atomic_bytes(path, &bytes)
 }
 
 /// Compact int8-quantized background negative embedding bank (`QNB1`, ~2 MB for 512 x 3840).
@@ -1418,6 +1653,38 @@ struct SharedWhisperWakeState {
     pool_cpu: Mutex<crate::cpu::PoolCpuMeter>,
 }
 
+impl SharedWhisperWakeState {
+    fn new(loaded_slots: Vec<ProbeSlotState>, neg_bank_path: Option<PathBuf>) -> Self {
+        let shared = Self {
+            slots: RwLock::new(loaded_slots),
+            adapt_lock: Mutex::new(()),
+            neg_bank_path,
+            in_flight: AtomicBool::new(false),
+            generation: AtomicU64::new(1),
+            last_trigger: Mutex::new(None),
+            near_miss_log_at: Mutex::new(HashMap::new()),
+            adapt_pos: AtomicU32::new(0),
+            adapt_fp: AtomicU32::new(0),
+            adapt_max_neg_margin_bits: AtomicU32::new(f32::NAN.to_bits()),
+            pool_cpu: Mutex::new(crate::cpu::PoolCpuMeter::new("wake-whisper")),
+        };
+        if let Ok(guard) = shared.slots.read() {
+            sync_adapt_telemetry(&shared, &guard);
+        }
+        shared
+    }
+
+    fn adaptation_stats(&self) -> WakeAdaptationStats {
+        let bits = self.adapt_max_neg_margin_bits.load(Ordering::Acquire);
+        let margin = f32::from_bits(bits);
+        WakeAdaptationStats {
+            adapt_pos: self.adapt_pos.load(Ordering::Acquire),
+            adapt_fp: self.adapt_fp.load(Ordering::Acquire),
+            adapt_max_neg_margin: margin.is_finite().then_some(margin),
+        }
+    }
+}
+
 fn log_whisper_wake_near_miss(phrase_id: &str, score: f32, thr: f32, media_playing: bool) {
     let safe_id = crate::redacted_wake_id(phrase_id);
     let margin = score - thr;
@@ -1487,27 +1754,38 @@ fn purge_degraded_persisted_probe(
     }
 }
 
+struct LoadedAdaptedProbe {
+    probe: WhisperPhraseProbe,
+    is_adapted: bool,
+    history: PersistedAdaptHistory,
+}
+
 fn load_validated_adapted_probe(
     base: &WhisperPhraseProbe,
     persist_path: Option<&Path>,
     base_path: Option<&Path>,
-) -> (WhisperPhraseProbe, bool) {
+) -> LoadedAdaptedProbe {
+    let fallback = || LoadedAdaptedProbe {
+        probe: base.clone(),
+        is_adapted: false,
+        history: PersistedAdaptHistory::default(),
+    };
     let Some(path) = persist_path.filter(|p| p.is_file()) else {
-        return (base.clone(), false);
+        return fallback();
     };
     if base_path.is_some_and(|bp| bp == path) {
-        return (base.clone(), false);
+        return fallback();
     }
-    let cand = match WhisperPhraseProbe::load(path) {
-        Ok(c) => c,
+    let (cand, history) = match load_qwake_with_history(path) {
+        Ok(loaded) => loaded,
         Err(reason) => {
             purge_degraded_persisted_probe(&base.id, path, base_path, &reason);
-            return (base.clone(), false);
+            return fallback();
         }
     };
     if cand.dims != base.dims || cand.weights.len() != base.weights.len() {
         purge_degraded_persisted_probe(&base.id, path, base_path, "geometry mismatch");
-        return (base.clone(), false);
+        return fallback();
     }
     let drift_l2 = cand
         .weights
@@ -1523,13 +1801,17 @@ fn load_validated_adapted_probe(
             base_path,
             &format!("drift={drift_l2:.3} > {MAX_ADAPT_DRIFT:.1}"),
         );
-        return (base.clone(), false);
+        return fallback();
     }
     if let Err(reason) = check_adapted_probe_recall_guard(base, &cand.weights, cand.bias) {
         purge_degraded_persisted_probe(&base.id, path, base_path, &reason);
-        return (base.clone(), false);
+        return fallback();
     }
-    (cand, true)
+    LoadedAdaptedProbe {
+        probe: cand,
+        is_adapted: true,
+        history,
+    }
 }
 
 /// Self-heals a slot whose active adapted probe fails the canonical recall guard (e.g. legacy
@@ -1550,11 +1832,16 @@ fn self_heal_slot_if_degraded(
     let rebuilt = if !slot.pos_embs.is_empty() {
         match adapt_probe_online(&slot.base, &slot.pos_embs, &[], neg_bank) {
             Ok((adapted, AdaptationOutcome::Updated { max_neg_score, threshold, .. })) => {
+                let margin = max_neg_score.is_finite().then_some(threshold - max_neg_score);
                 if let Some(ref p) = slot.persist_path {
-                    let _ = adapted.save_atomic(p);
+                    let history = PersistedAdaptHistory {
+                        pos_embs: slot.pos_embs.clone(),
+                        fp_embs: Vec::new(),
+                        last_max_neg_margin: margin,
+                    };
+                    let _ = save_adapted_probe_atomic(p, &adapted, &history);
                 }
-                slot.last_max_neg_margin =
-                    max_neg_score.is_finite().then_some(threshold - max_neg_score);
+                slot.last_max_neg_margin = margin;
                 Some(adapted)
             }
             _ => None,
@@ -1587,6 +1874,9 @@ fn apply_feedback_to_shared(
     is_confirmed: bool,
     embedding: Vec<f32>,
 ) -> Option<AdaptationOutcome> {
+    if embedding.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
     let _adapt_guard = shared.adapt_lock.lock().unwrap_or_else(|e| e.into_inner());
     let neg_bank = shared
         .neg_bank_path
@@ -1606,6 +1896,9 @@ fn apply_feedback_to_shared(
     let snapshot = {
         let guard = shared.slots.read().unwrap_or_else(|e| e.into_inner());
         let slot = guard.iter().find(|s| s.base.id == phrase_id)?;
+        if embedding.len() != slot.base.dims {
+            return None;
+        }
         let mut cand_pos = slot.pos_embs.clone();
         let mut cand_fp = slot.fp_embs.clone();
         if is_confirmed {
@@ -1631,13 +1924,19 @@ fn apply_feedback_to_shared(
         Ok((adapted, AdaptationOutcome::Updated { drift_l2, max_neg_score, threshold })) => {
             let pos_len = cand_pos.len();
             let fp_len = cand_fp.len();
-            if let Some(ref p) = persist_path
-                && adapted.save_atomic(p).is_err()
-            {
-                log::warn!(
-                    "whisper_wake persist adapted probe failed for {} (io_error)",
-                    crate::redacted_wake_id(phrase_id)
-                );
+            let margin = max_neg_score.is_finite().then_some(threshold - max_neg_score);
+            if let Some(ref p) = persist_path {
+                let history = PersistedAdaptHistory {
+                    pos_embs: cand_pos.clone(),
+                    fp_embs: cand_fp.clone(),
+                    last_max_neg_margin: margin,
+                };
+                if save_adapted_probe_atomic(p, &adapted, &history).is_err() {
+                    log::warn!(
+                        "whisper_wake persist adapted probe failed for {} (io_error)",
+                        crate::redacted_wake_id(phrase_id)
+                    );
+                }
             }
             if let Ok(mut guard) = shared.slots.write() {
                 if let Some(slot) = guard
@@ -1647,8 +1946,8 @@ fn apply_feedback_to_shared(
                     slot.active = adapted;
                     slot.pos_embs = cand_pos;
                     slot.fp_embs = cand_fp;
-                    if max_neg_score.is_finite() {
-                        slot.last_max_neg_margin = Some(threshold - max_neg_score);
+                    if let Some(m) = margin {
+                        slot.last_max_neg_margin = Some(m);
                     }
                 }
                 sync_adapt_telemetry(shared, &guard);
@@ -1685,6 +1984,77 @@ fn apply_feedback_to_shared(
             None
         }
     }
+}
+
+fn build_probe_slot_from_spec(
+    spec: &WakeSlotSpec,
+    log_slot: bool,
+) -> Result<ProbeSlotState, Error> {
+    let probe_path = spec.meta.cluster_paths.first().ok_or_else(|| {
+        Error::Model(
+            spec.meta.path.clone(),
+            format!(
+                "whisper_wake slot {} missing .qwake probe path",
+                spec.meta.id
+            ),
+        )
+    })?;
+    let persist_path = spec.meta.cluster_paths.get(1).cloned();
+    let mut base =
+        WhisperPhraseProbe::load(probe_path).map_err(|e| Error::Model(probe_path.clone(), e))?;
+    if !spec.meta.id.trim().is_empty() {
+        base.id = spec.meta.id.clone();
+    }
+    if !spec.meta.phrase.trim().is_empty() {
+        base.phrase = spec.meta.phrase.clone();
+    }
+    if spec.meta.language_hint.is_some() {
+        base.language_hint = spec.meta.language_hint.clone();
+    }
+    let loaded =
+        load_validated_adapted_probe(&base, persist_path.as_deref(), Some(probe_path.as_path()));
+    if log_slot {
+        let safe_id = crate::redacted_wake_id(&base.id);
+        log::info!(
+            event = "whisper_wake_slot_loaded",
+            id = safe_id,
+            adapted = loaded.is_adapted,
+            adapt_pos = loaded.history.pos_embs.len() as u64,
+            adapt_fp = loaded.history.fp_embs.len() as u64;
+            "wake slot {} (whisper_wake 12MB MIT): dims={} thr={:.2} media_delta=+{:.2} adapted={} adapt_pos={} adapt_fp={} lang={:?}",
+            safe_id,
+            base.dims,
+            loaded.probe.threshold,
+            loaded.probe.effective_media_delta(),
+            loaded.is_adapted,
+            loaded.history.pos_embs.len(),
+            loaded.history.fp_embs.len(),
+            base.language_hint
+        );
+    }
+    Ok(ProbeSlotState {
+        base,
+        active: loaded.probe,
+        pos_embs: loaded.history.pos_embs,
+        fp_embs: loaded.history.fp_embs,
+        persist_path,
+        last_max_neg_margin: loaded.history.last_max_neg_margin,
+    })
+}
+
+fn reload_slots_into_shared(shared: &SharedWhisperWakeState, slots: &[WakeSlotSpec]) -> bool {
+    let mut next = Vec::with_capacity(slots.len());
+    for spec in slots {
+        let Ok(slot) = build_probe_slot_from_spec(spec, false) else {
+            return false;
+        };
+        next.push(slot);
+    }
+    if let Ok(mut guard) = shared.slots.write() {
+        *guard = next;
+        sync_adapt_telemetry(shared, &guard);
+    }
+    true
 }
 
 /// Streaming VAD-gated multi-phrase `WhisperWake` detector group (`WakeEngineKind::WhisperWake`).
@@ -1728,46 +2098,7 @@ impl WhisperWakeGroup {
 
         let mut loaded_slots = Vec::with_capacity(slots.len());
         for spec in slots {
-            let probe_path = spec.meta.cluster_paths.first().ok_or_else(|| {
-                Error::Model(
-                    spec.meta.path.clone(),
-                    format!("whisper_wake slot {} missing .qwake probe path", spec.meta.id),
-                )
-            })?;
-            let persist_path = spec.meta.cluster_paths.get(1).cloned();
-            let mut base = WhisperPhraseProbe::load(probe_path)
-                .map_err(|e| Error::Model(probe_path.clone(), e))?;
-            if !spec.meta.id.trim().is_empty() {
-                base.id = spec.meta.id.clone();
-            }
-            if !spec.meta.phrase.trim().is_empty() {
-                base.phrase = spec.meta.phrase.clone();
-            }
-            if spec.meta.language_hint.is_some() {
-                base.language_hint = spec.meta.language_hint.clone();
-            }
-            let (active, is_adapted) = load_validated_adapted_probe(
-                &base,
-                persist_path.as_deref(),
-                Some(probe_path.as_path()),
-            );
-            log::info!(
-                "wake slot {} (whisper_wake 12MB MIT): dims={} thr={:.2} media_delta=+{:.2} adapted={} lang={:?}",
-                crate::redacted_wake_id(&base.id),
-                base.dims,
-                active.threshold,
-                active.effective_media_delta(),
-                is_adapted,
-                base.language_hint
-            );
-            loaded_slots.push(ProbeSlotState {
-                base,
-                active,
-                pos_embs: Vec::new(),
-                fp_embs: Vec::new(),
-                persist_path,
-                last_max_neg_margin: None,
-            });
+            loaded_slots.push(build_probe_slot_from_spec(spec, true)?);
         }
         Self::from_loaded_slots(encoder_path, loaded_slots, neg_bank_path, sensitivity)
     }
@@ -1813,19 +2144,7 @@ impl WhisperWakeGroup {
             .unwrap_or(DEFAULT_ORT_THREADS)
             .clamp(1, 8);
 
-        let shared = Arc::new(SharedWhisperWakeState {
-            slots: RwLock::new(loaded_slots),
-            adapt_lock: Mutex::new(()),
-            neg_bank_path,
-            in_flight: AtomicBool::new(false),
-            generation: AtomicU64::new(1),
-            last_trigger: Mutex::new(None),
-            near_miss_log_at: Mutex::new(HashMap::new()),
-            adapt_pos: AtomicU32::new(0),
-            adapt_fp: AtomicU32::new(0),
-            adapt_max_neg_margin_bits: AtomicU32::new(f32::NAN.to_bits()),
-            pool_cpu: Mutex::new(crate::cpu::PoolCpuMeter::new("wake-whisper")),
-        });
+        let shared = Arc::new(SharedWhisperWakeState::new(loaded_slots, neg_bank_path));
         let worker_shared = Arc::clone(&shared);
         let worker_enc_path = encoder_path.clone();
         let (work_tx, work_rx) = mpsc::sync_channel::<WorkerJob>(1);
@@ -2096,44 +2415,11 @@ impl WakeDetectorGroup for WhisperWakeGroup {
         {
             return false;
         }
-        let mut next = Vec::with_capacity(slots.len());
-        for spec in slots {
-            let Some(probe_path) = spec.meta.cluster_paths.first() else {
-                return false;
-            };
-            let Ok(mut base) = WhisperPhraseProbe::load(probe_path) else {
-                return false;
-            };
-            if !spec.meta.id.trim().is_empty() {
-                base.id = spec.meta.id.clone();
-            }
-            if !spec.meta.phrase.trim().is_empty() {
-                base.phrase = spec.meta.phrase.clone();
-            }
-            if spec.meta.language_hint.is_some() {
-                base.language_hint = spec.meta.language_hint.clone();
-            }
-            let persist_path = spec.meta.cluster_paths.get(1).cloned();
-            let (active, _) = load_validated_adapted_probe(
-                &base,
-                persist_path.as_deref(),
-                Some(probe_path.as_path()),
-            );
-            next.push(ProbeSlotState {
-                base,
-                active,
-                pos_embs: Vec::new(),
-                fp_embs: Vec::new(),
-                persist_path,
-                last_max_neg_margin: None,
-            });
+        if !reload_slots_into_shared(&self.shared, slots) {
+            return false;
         }
         if let Some(first) = slots.first() {
             self.sensitivity = first.sensitivity;
-        }
-        if let Ok(mut guard) = self.shared.slots.write() {
-            *guard = next;
-            sync_adapt_telemetry(&self.shared, &guard);
         }
         self.shared.generation.fetch_add(1, Ordering::AcqRel);
         while self.result_rx.try_recv().is_ok() {}
@@ -2324,13 +2610,7 @@ impl WakeDetectorGroup for WhisperWakeGroup {
     }
 
     fn adaptation_stats(&self) -> WakeAdaptationStats {
-        let bits = self.shared.adapt_max_neg_margin_bits.load(Ordering::Acquire);
-        let margin = f32::from_bits(bits);
-        WakeAdaptationStats {
-            adapt_pos: self.shared.adapt_pos.load(Ordering::Acquire),
-            adapt_fp: self.shared.adapt_fp.load(Ordering::Acquire),
-            adapt_max_neg_margin: margin.is_finite().then_some(margin),
-        }
+        self.shared.adaptation_stats()
     }
 
     fn stats(&self) -> Stats {
@@ -2756,18 +3036,20 @@ mod tests {
         poisoned.bias -= 0.25;
         poisoned.save_atomic(&persisted).unwrap();
 
-        let (loaded, is_adapted) = load_validated_adapted_probe(&base, Some(&persisted), None);
+        let loaded = load_validated_adapted_probe(&base, Some(&persisted), None);
         assert!(
             !persisted.exists(),
             "startup self-heal must purge recall-degraded persisted probe from disk"
         );
         let _ = fs::remove_dir_all(&dir);
         assert!(
-            !is_adapted,
+            !loaded.is_adapted,
             "persisted recall-degraded probe must be rejected on startup load"
         );
-        assert_eq!(loaded.weights, base.weights);
-        assert_eq!(loaded.bias, base.bias);
+        assert_eq!(loaded.probe.weights, base.weights);
+        assert_eq!(loaded.probe.bias, base.bias);
+        assert!(loaded.history.pos_embs.is_empty());
+        assert!(loaded.history.fp_embs.is_empty());
     }
 
     #[test]
@@ -2978,10 +3260,12 @@ mod tests {
         );
 
         // 2. Startup loader validates against canonical base and purges the poisoned adapted file.
-        let (loaded, is_adapted) =
+        let loaded =
             load_validated_adapted_probe(&base, Some(&adapted_path), Some(&base_path));
-        assert!(!is_adapted);
-        assert_eq!(loaded.weights, base.weights);
+        assert!(!loaded.is_adapted);
+        assert_eq!(loaded.probe.weights, base.weights);
+        assert!(loaded.history.pos_embs.is_empty());
+        assert!(loaded.history.fp_embs.is_empty());
         assert!(
             !adapted_path.exists(),
             "poisoned adapted probe must be deleted on startup self-heal"
@@ -3028,6 +3312,11 @@ mod tests {
             "re-derived probe must retain positive adaptation gain"
         );
         assert!(adapted_path.is_file());
+        let healed_reload =
+            load_validated_adapted_probe(&base, Some(&adapted_path), Some(&base_path));
+        assert!(healed_reload.is_adapted);
+        assert_eq!(healed_reload.history.pos_embs.len(), 2);
+        assert!(healed_reload.history.fp_embs.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3078,11 +3367,392 @@ mod tests {
         let persisted = dir.join("hey_quack.qwake");
         bias_depressed.save_atomic(&persisted).unwrap();
 
-        let (loaded, is_adapted) = load_validated_adapted_probe(&base, Some(&persisted), None);
-        assert!(!is_adapted);
+        let loaded = load_validated_adapted_probe(&base, Some(&persisted), None);
+        assert!(!loaded.is_adapted);
         assert!(!persisted.exists(), "startup self-heal must delete bias-depressed adapted probe");
-        assert_eq!(loaded.bias, base.bias);
-        assert_eq!(loaded.weights, base.weights);
+        assert_eq!(loaded.probe.bias, base.bias);
+        assert_eq!(loaded.probe.weights, base.weights);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn encode_raw_v2_for_test(
+        probe: &WhisperPhraseProbe,
+        margin_raw: f32,
+        pos_embs: &[Vec<f32>],
+        fp_embs: &[Vec<f32>],
+    ) -> Vec<u8> {
+        let mut buf = probe
+            .encode_qwake_prefix(QWAKE_VERSION_ADAPTED, 0)
+            .unwrap();
+        buf.extend_from_slice(&margin_raw.to_le_bytes());
+        buf.extend_from_slice(&(pos_embs.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(fp_embs.len() as u32).to_le_bytes());
+        for emb in pos_embs {
+            buf.extend_from_slice(&(emb.len() as u32).to_le_bytes());
+            for &x in emb {
+                buf.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        for emb in fp_embs {
+            buf.extend_from_slice(&(emb.len() as u32).to_le_bytes());
+            for &x in emb {
+                buf.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        let csum = fnv1a_64(&buf);
+        buf.extend_from_slice(&csum.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn persisted_adaptation_history_survives_reboot_and_hot_reload_without_reset() {
+        let dims = 64;
+        let mut w_base = vec![0.0f32; dims];
+        w_base[0] = 2.0;
+        w_base[1] = 2.0;
+        let base = WhisperPhraseProbe {
+            id: "hey_quack".into(),
+            phrase: "Hey Quack".into(),
+            language_hint: None,
+            dims,
+            n_bins: 5,
+            win_mel_frames: 100,
+            threshold: 0.60,
+            media_delta: 0.10,
+            sens_delta: 0.25,
+            bias: -0.50,
+            weights: w_base,
+        };
+        let norm = |mut v: Vec<f32>| -> Vec<f32> {
+            let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            for x in &mut v {
+                *x /= n + 1e-8;
+            }
+            v
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "quack-ww-adapt-persist-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let presets_dir = dir.join("presets");
+        let adapted_dir = dir.join("whisper-adapted");
+        fs::create_dir_all(&presets_dir).unwrap();
+        fs::create_dir_all(&adapted_dir).unwrap();
+        let base_path = presets_dir.join("hey_quack.qwake");
+        let persist_path = adapted_dir.join("hey_quack.qwake");
+        let neg_bank_path = dir.join("neg_bank.qnb1");
+        base.save_atomic(&base_path).unwrap();
+
+        let neg_rows: Vec<Vec<f32>> = (10..50)
+            .map(|k| {
+                let mut v = vec![0.0f32; dims];
+                v[k] = 1.0;
+                v
+            })
+            .collect();
+        let bank = NegativeEmbeddingBank::from_embeddings(&neg_rows).unwrap();
+        fs::write(&neg_bank_path, bank.to_bytes()).unwrap();
+
+        let spec = WakeSlotSpec {
+            meta: crate::engine::WakeModelMeta {
+                id: "hey_quack".into(),
+                phrase: "Hey Quack".into(),
+                engine: WakeEngineKind::WhisperWake,
+                path: dir.join("tiny-encoder.int8.onnx"),
+                cluster_paths: vec![base_path.clone(), persist_path.clone()],
+                language_hint: None,
+                user_recorded: false,
+                voice_clusters: 0,
+                read_only: true,
+            },
+            detector_cfg: crate::DetectorConfig::default(),
+            sensitivity: WakeSensitivityLevel::Normal,
+        };
+
+        let make_pos = |ax: usize, a0: f32, a1: f32, a2: f32, extra: f32| -> Vec<f32> {
+            let mut v = vec![0.0f32; dims];
+            v[0] = a0;
+            v[1] = a1;
+            v[2] = a2;
+            v[ax] = extra;
+            norm(v)
+        };
+        let make_fp = |ax: usize, a0: f32, a1: f32, a_fp: f32| -> Vec<f32> {
+            let mut v = vec![0.0f32; dims];
+            v[0] = a0;
+            v[1] = a1;
+            v[ax] = a_fp;
+            norm(v)
+        };
+
+        let pos_0 = make_pos(4, 0.45, 0.35, 0.82, 0.0);
+        let pos_1 = make_pos(4, 0.48, 0.36, 0.78, 0.16);
+        let pos_2 = make_pos(5, 0.44, 0.38, 0.79, 0.17);
+        let pos_3 = make_pos(6, 0.46, 0.37, 0.78, 0.18);
+        let fp_0 = make_fp(3, 0.35, 0.10, 0.93);
+        let fp_1 = make_fp(7, 0.30, 0.12, 0.94);
+
+        // 1. Pre-reboot session: adapt with N=3 positive + M=2 false-wake embeddings.
+        let initial_slot = build_probe_slot_from_spec(&spec, false).unwrap();
+        let pre_reboot = SharedWhisperWakeState::new(vec![initial_slot], Some(neg_bank_path.clone()));
+        assert_eq!(pre_reboot.adaptation_stats().adapt_pos, 0);
+        assert_eq!(pre_reboot.adaptation_stats().adapt_fp, 0);
+
+        for (is_pos, emb) in [
+            (true, pos_0.clone()),
+            (true, pos_1.clone()),
+            (true, pos_2.clone()),
+            (false, fp_0.clone()),
+            (false, fp_1.clone()),
+        ] {
+            let out = apply_feedback_to_shared(&pre_reboot, "hey_quack", is_pos, emb);
+            assert!(
+                matches!(out, Some(AdaptationOutcome::Updated { .. })),
+                "expected safe adaptation update (is_pos={is_pos}), got {out:?}"
+            );
+        }
+        let pre_stats = pre_reboot.adaptation_stats();
+        assert_eq!(pre_stats.adapt_pos, 3);
+        assert_eq!(pre_stats.adapt_fp, 2);
+        assert!(pre_stats.adapt_max_neg_margin.is_some());
+        let pre_active = pre_reboot.slots.read().unwrap()[0].active.clone();
+
+        // Standard WhisperPhraseProbe::load still reads the persisted v2 adapted file cleanly.
+        let plain_loaded = WhisperPhraseProbe::load(&persist_path).unwrap();
+        assert_eq!(plain_loaded, pre_active);
+
+        // 2. Simulated cold reboot: load fresh state from specs -> telemetry & history restore immediately.
+        let rebooted_slot = build_probe_slot_from_spec(&spec, false).unwrap();
+        let rebooted =
+            SharedWhisperWakeState::new(vec![rebooted_slot], Some(neg_bank_path.clone()));
+        let boot_stats = rebooted.adaptation_stats();
+        assert_eq!(boot_stats.adapt_pos, 3);
+        assert_eq!(boot_stats.adapt_fp, 2);
+        assert_eq!(boot_stats.adapt_max_neg_margin, pre_stats.adapt_max_neg_margin);
+        {
+            let guard = rebooted.slots.read().unwrap();
+            assert_eq!(guard[0].active, pre_active);
+            assert_eq!(guard[0].pos_embs, vec![pos_0.clone(), pos_1.clone(), pos_2.clone()]);
+            assert_eq!(guard[0].fp_embs, vec![fp_0.clone(), fp_1.clone()]);
+        }
+
+        // 3. Simulated hot-reload (`try_update_phrases` path): restores history & telemetry identically.
+        let hot_target = SharedWhisperWakeState::new(
+            vec![ProbeSlotState {
+                active: base.clone(),
+                base: base.clone(),
+                pos_embs: Vec::new(),
+                fp_embs: Vec::new(),
+                persist_path: None,
+                last_max_neg_margin: None,
+            }],
+            Some(neg_bank_path.clone()),
+        );
+        assert_eq!(hot_target.adaptation_stats().adapt_pos, 0);
+        assert!(reload_slots_into_shared(&hot_target, std::slice::from_ref(&spec)));
+        let hot_stats = hot_target.adaptation_stats();
+        assert_eq!(hot_stats.adapt_pos, 3);
+        assert_eq!(hot_stats.adapt_fp, 2);
+        {
+            let guard = hot_target.slots.read().unwrap();
+            assert_eq!(guard[0].pos_embs.len(), 3);
+            assert_eq!(guard[0].fp_embs.len(), 2);
+        }
+
+        // 4. Post-reboot positive confirmation produces adapt_pos = N + 1 (4, NOT 1!) and preserves prior history.
+        let post_out = apply_feedback_to_shared(&rebooted, "hey_quack", true, pos_3.clone());
+        assert!(
+            matches!(post_out, Some(AdaptationOutcome::Updated { .. })),
+            "post-reboot confirmed wake must adapt cleanly, got {post_out:?}"
+        );
+        let post_stats = rebooted.adaptation_stats();
+        assert_eq!(post_stats.adapt_pos, 4, "post-reboot adapt_pos must be N+1 (4), not reset to 1");
+        assert_eq!(post_stats.adapt_fp, 2);
+        {
+            let guard = rebooted.slots.read().unwrap();
+            assert_eq!(
+                guard[0].pos_embs,
+                vec![pos_0, pos_1, pos_2, pos_3],
+                "all prior household embeddings must be preserved across reboot"
+            );
+            assert_eq!(guard[0].fp_embs, vec![fp_0, fp_1]);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_v1_adapted_qwake_without_history_loads_cleanly_with_zero_counts() {
+        let dims = 64;
+        let mut w_base = vec![0.0f32; dims];
+        w_base[0] = 2.0;
+        w_base[1] = 2.0;
+        let base = WhisperPhraseProbe {
+            id: "hey_quack".into(),
+            phrase: "Hey Quack".into(),
+            language_hint: None,
+            dims,
+            n_bins: 5,
+            win_mel_frames: 100,
+            threshold: 0.60,
+            media_delta: 0.10,
+            sens_delta: 0.25,
+            bias: -0.50,
+            weights: w_base,
+        };
+        let mut pos_v = vec![0.0f32; dims];
+        pos_v[0] = 0.45;
+        pos_v[1] = 0.35;
+        pos_v[2] = 0.82;
+        let n = pos_v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        for x in &mut pos_v {
+            *x /= n + 1e-8;
+        }
+        let (adapted, outcome) = adapt_probe_online(&base, &[pos_v], &[], None).unwrap();
+        assert!(matches!(outcome, AdaptationOutcome::Updated { .. }));
+
+        let dir = std::env::temp_dir().join(format!(
+            "quack-ww-legacy-v1-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let presets_dir = dir.join("presets");
+        let adapted_dir = dir.join("whisper-adapted");
+        fs::create_dir_all(&presets_dir).unwrap();
+        fs::create_dir_all(&adapted_dir).unwrap();
+        let base_path = presets_dir.join("hey_quack.qwake");
+        let persist_path = adapted_dir.join("hey_quack.qwake");
+        base.save_atomic(&base_path).unwrap();
+        // Write legacy v1 QWK1 adapted probe lacking embedded history trailer.
+        adapted.save_atomic(&persist_path).unwrap();
+
+        let loaded = load_validated_adapted_probe(&base, Some(&persist_path), Some(&base_path));
+        assert!(loaded.is_adapted, "legacy v1 adapted probe must remain active");
+        assert_eq!(loaded.probe, adapted);
+        assert!(loaded.history.pos_embs.is_empty());
+        assert!(loaded.history.fp_embs.is_empty());
+        assert_eq!(loaded.history.last_max_neg_margin, None);
+
+        let spec = WakeSlotSpec {
+            meta: crate::engine::WakeModelMeta {
+                id: "hey_quack".into(),
+                phrase: "Hey Quack".into(),
+                engine: WakeEngineKind::WhisperWake,
+                path: dir.join("tiny-encoder.int8.onnx"),
+                cluster_paths: vec![base_path, persist_path],
+                language_hint: None,
+                user_recorded: false,
+                voice_clusters: 0,
+                read_only: true,
+            },
+            detector_cfg: crate::DetectorConfig::default(),
+            sensitivity: WakeSensitivityLevel::Normal,
+        };
+        let slot = build_probe_slot_from_spec(&spec, false).unwrap();
+        let shared = SharedWhisperWakeState::new(vec![slot], None);
+        let stats = shared.adaptation_stats();
+        assert_eq!(stats.adapt_pos, 0);
+        assert_eq!(stats.adapt_fp, 0);
+        assert_eq!(stats.adapt_max_neg_margin, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn malformed_persisted_adaptation_embeddings_are_sanitized_safely_on_load() {
+        let dims = 64;
+        let mut w_base = vec![0.0f32; dims];
+        w_base[0] = 2.0;
+        w_base[1] = 2.0;
+        let base = WhisperPhraseProbe {
+            id: "hey_quack".into(),
+            phrase: "Hey Quack".into(),
+            language_hint: None,
+            dims,
+            n_bins: 5,
+            win_mel_frames: 100,
+            threshold: 0.60,
+            media_delta: 0.10,
+            sens_delta: 0.25,
+            bias: -0.50,
+            weights: w_base,
+        };
+        let valid_pos_1 = vec![0.125f32; dims];
+        let valid_pos_2 = vec![-0.125f32; dims];
+        let valid_fp_1 = vec![0.0625f32; dims];
+        let wrong_dim_short = vec![0.1f32; dims / 2];
+        let wrong_dim_long = vec![0.1f32; dims + 16];
+        let mut nan_emb = vec![0.1f32; dims];
+        nan_emb[7] = f32::NAN;
+        let mut inf_emb = vec![0.1f32; dims];
+        inf_emb[3] = f32::INFINITY;
+        let mut neg_inf_emb = vec![0.1f32; dims];
+        neg_inf_emb[11] = f32::NEG_INFINITY;
+
+        let dir = std::env::temp_dir().join(format!(
+            "quack-ww-sanitize-history-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let persist_path = dir.join("hey_quack.qwake");
+
+        // 1. Mixed valid + wrong-dim + NaN/Inf embeddings + non-finite margin -> only valid entries survive.
+        let raw_bytes = encode_raw_v2_for_test(
+            &base,
+            f32::INFINITY,
+            &[
+                valid_pos_1.clone(),
+                wrong_dim_short,
+                nan_emb,
+                inf_emb,
+                valid_pos_2.clone(),
+            ],
+            &[wrong_dim_long, neg_inf_emb, valid_fp_1.clone()],
+        );
+        fs::write(&persist_path, &raw_bytes).unwrap();
+
+        let loaded = load_validated_adapted_probe(&base, Some(&persist_path), None);
+        assert!(loaded.is_adapted, "valid probe with sanitized history must load cleanly");
+        assert_eq!(loaded.history.pos_embs, vec![valid_pos_1, valid_pos_2]);
+        assert_eq!(loaded.history.fp_embs, vec![valid_fp_1]);
+        assert_eq!(loaded.history.last_max_neg_margin, None);
+
+        // 2. Oversized valid history is capped to MAX_ADAPT_POSITIVES / MAX_ADAPT_FALSE_WAKES (newest kept).
+        let many_pos: Vec<Vec<f32>> = (0..(MAX_ADAPT_POSITIVES + 5))
+            .map(|i| vec![(i as f32) * 0.01; dims])
+            .collect();
+        let many_fp: Vec<Vec<f32>> = (0..(MAX_ADAPT_FALSE_WAKES + 3))
+            .map(|i| vec![-(i as f32) * 0.01; dims])
+            .collect();
+        let over_cap_bytes = encode_raw_v2_for_test(&base, 0.75, &many_pos, &many_fp);
+        fs::write(&persist_path, &over_cap_bytes).unwrap();
+        let capped = load_validated_adapted_probe(&base, Some(&persist_path), None);
+        assert!(capped.is_adapted);
+        assert_eq!(capped.history.pos_embs.len(), MAX_ADAPT_POSITIVES);
+        assert_eq!(capped.history.pos_embs.as_slice(), &many_pos[5..]);
+        assert_eq!(capped.history.fp_embs.len(), MAX_ADAPT_FALSE_WAKES);
+        assert_eq!(capped.history.fp_embs.as_slice(), &many_fp[3..]);
+        assert_eq!(capped.history.last_max_neg_margin, Some(0.75));
+
+        // 3. Truncated v2 history trailer (valid checksum) degrades gracefully to empty history without crashing.
+        let mut truncated = base
+            .encode_qwake_prefix(QWAKE_VERSION_ADAPTED, 4)
+            .unwrap();
+        truncated.extend_from_slice(&[1, 2, 3, 4]);
+        let csum = fnv1a_64(&truncated);
+        truncated.extend_from_slice(&csum.to_le_bytes());
+        fs::write(&persist_path, &truncated).unwrap();
+        let degraded = load_validated_adapted_probe(&base, Some(&persist_path), None);
+        assert!(degraded.is_adapted);
+        assert!(degraded.history.pos_embs.is_empty());
+        assert!(degraded.history.fp_embs.is_empty());
+        assert_eq!(degraded.history.last_max_neg_margin, None);
+
         let _ = fs::remove_dir_all(&dir);
     }
 
