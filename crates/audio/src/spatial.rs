@@ -71,14 +71,30 @@ const GCC_EMA_ALPHA: f32 = 0.55;
 const DEAD_HOLD_BLOCKS: u32 = 25;
 /// Noise covariance EMA factor per 4 ms hop (`tau ≈ 200 ms`, matching `0.96` at 8 ms hop).
 const NOISE_COV_ALPHA: f32 = 0.98;
+/// Faster noise covariance EMA factor (`tau ≈ 38 ms`) used briefly after warm ambience
+/// reacquisition so MVDR adapts smoothly to a shifted kitchen noise field without collapsing.
+const NOISE_COV_REACQUIRE_ALPHA: f32 = 0.90;
+/// Duration (`120 ms` = `30` hops) of accelerated noise-covariance adaptation after warm reacquire.
+const WARM_REACQUIRE_ADAPT_HOPS: u32 = 30;
 /// Minimum learned noise-only hops (`~80 ms`) before enabling MVDR and noise-subtracted DOA.
 const MIN_NOISE_HOPS_FOR_MVDR: u32 = 20;
 /// Internal onset guard hangover (`120 ms` = `30` hops): bridges unvoiced plosive closures
 /// across syllables without chaining isolated ambient fluctuations into permanent freeze.
 const INTERNAL_GUARD_HANGOVER_HOPS: u32 = 30;
+/// Minimum hangover (`48 ms` = `12` hops) for freshly confirmed onsets in high-flux rooms;
+/// ramps cleanly up to [`INTERNAL_GUARD_HANGOVER_HOPS`] as sustained speech persists.
+const INTERNAL_GUARD_MIN_HANGOVER_HOPS: u32 = 12;
 /// Consecutive triggered hops (`8 ms` = `2` hops) required before the internal onset guard
 /// latches freeze & 80 ms rollback, rejecting isolated 4 ms broadband room clicks/spikes.
 const INTERNAL_ONSET_CONFIRM_HOPS: u32 = 2;
+/// Consecutive triggered hops (`24 ms` = `6` hops, `< 1/3` of the `80 ms` rollback ring)
+/// required in sustained high-flux rooms (`ambient_var_ema >= 0.40`) before latching freeze &
+/// rollback, rejecting brief clatter/water bursts while catching speech onsets cleanly.
+const INTERNAL_ONSET_CONFIRM_HIGH_FLUX_HOPS: u32 = 6;
+/// Minimum unfrozen noise hops (`32 ms` = `8` hops) in the rollback ring before an internal-only
+/// onset trigger executes a rollback (prevents micro-flap rollback churn while external VAD
+/// transitions always roll back whenever `cov_ring_valid > 0`).
+const INTERNAL_ROLLBACK_MIN_RING_HOPS: usize = 8;
 /// Minimum speech-band STFT energy (`~ -50 dBFS` across both mics) before the internal onset guard
 /// can freeze noise adaptation, preventing `-55..-60 dBFS` quiet-room MEMS self-noise from
 /// tripping false freezes and rollback churn.
@@ -97,6 +113,10 @@ const STATIONARY_REACQUIRE_HOPS: u32 = 375;
 /// room ambience (e.g. external TV/music or noisy kitchen bed without external VAD) releases
 /// the internal onset guard so MVDR can adapt instead of locking frozen permanently.
 const AMBIENCE_REACQUIRE_HOPS: u32 = 750;
+/// Sustained non-speech high-flux duration (`~4.0 s` = `1000` hops) after which non-stationary
+/// kitchen ambience (`energy_var_ema >= 0.45`, e.g. clatter/water/footsteps without external
+/// VAD confirmation) unconditionally triggers warm ambience reacquisition.
+const NONSTATIONARY_REACQUIRE_HOPS: u32 = 1_000;
 /// Fast coherence PSD EMA (`tau ≈ 28 ms` at 4 ms hop) for Schwarz–Kellermann CDR.
 const CDR_PSD_ALPHA: f32 = 0.86;
 /// Asymmetric temporal gain smoothing on CDR post-filter (fast attack, smooth release).
@@ -496,12 +516,14 @@ pub struct DualMicSpatialProcessor {
     base_speech_energy: f32,
     energy_ema_short: f32,
     energy_var_ema: f32,
+    ambient_var_ema: f32,
     whitened_ema: f32,
     internal_speech_hangover: u32,
     internal_onset_streak: u32,
     internal_high_streak: u32,
     internal_init_hops: u32,
     reacquire_hold_until_mvdr: bool,
+    reacquire_adapt_hops: u32,
 
     // Steering, health, and telemetry
     smoothed_lag: f32,
@@ -625,12 +647,14 @@ impl DualMicSpatialProcessor {
             base_speech_energy: 0.0,
             energy_ema_short: 0.0,
             energy_var_ema: 0.0,
+            ambient_var_ema: 0.0,
             whitened_ema: 2.0,
             internal_speech_hangover: 0,
             internal_onset_streak: 0,
             internal_high_streak: 0,
             internal_init_hops: 0,
             reacquire_hold_until_mvdr: false,
+            reacquire_adapt_hops: 0,
             smoothed_lag: 0.0,
             has_lag_lock: false,
             onset_fast_steer_blocks: 0,
@@ -943,7 +967,12 @@ impl DualMicSpatialProcessor {
         if speech_active && !self.prev_speech_frozen {
             self.onset_fast_steer_blocks = 4;
             self.ema_initialized = false;
-            if self.cov_ring_valid > 0 {
+            let min_ring = if external_speech_active {
+                1
+            } else {
+                INTERNAL_ROLLBACK_MIN_RING_HOPS
+            };
+            if self.cov_ring_valid >= min_ring {
                 let restore_idx = if self.cov_ring_valid >= ROLLBACK_FRAMES {
                     self.cov_ring_wr
                 } else {
@@ -979,6 +1008,9 @@ impl DualMicSpatialProcessor {
             }
             let a = if self.noise_hops_learned < 10 {
                 (self.noise_hops_learned as f32) / (self.noise_hops_learned as f32 + 1.0)
+            } else if self.reacquire_adapt_hops > 0 {
+                self.reacquire_adapt_hops -= 1;
+                NOISE_COV_REACQUIRE_ALPHA
             } else {
                 NOISE_COV_ALPHA
             };
@@ -1368,9 +1400,11 @@ impl DualMicSpatialProcessor {
 
         let mut speech_energy = 0.0f32;
         let mut whitened_sum = 0.0f32;
-        // Require >= 40 learned noise hops (~160 ms) and use well-conditioned 10% loading so
-        // finite-window STFT jitter on a stationary directional range hood never false-triggers.
+        // Require >= 40 learned noise hops (~160 ms) and completed warm-reacquire adaptation,
+        // using well-conditioned 10% loading so finite-window STFT jitter on a stationary
+        // directional range hood never false-triggers.
         let use_whitened = self.noise_hops_learned >= 40
+            && self.reacquire_adapt_hops == 0
             && self.health == MicArrayHealth::DualSteered;
 
         for k in SPEECH_BIN_LO..=SPEECH_BIN_HI {
@@ -1420,19 +1454,40 @@ impl DualMicSpatialProcessor {
             return self.internal_speech_hangover > 0;
         }
 
+        // Adapt onset confirmation and margins using the slow, unfrozen-only ambient variability
+        // tracker (`ambient_var_ema`): stationary rooms (`< 0.35`) keep exact fast 2-hop / 3.8
+        // sensitivity while sustained high-flux kitchens (`>= 0.40`) reject brief clatter impulses
+        // without relaxing on sudden speech onset itself.
+        let flux_excess = (self.ambient_var_ema - 0.35).max(0.0);
+        let high_flux_room = self.ambient_var_ema >= 0.40;
+        let confirm_hops = if high_flux_room {
+            INTERNAL_ONSET_CONFIRM_HIGH_FLUX_HOPS
+        } else {
+            INTERNAL_ONSET_CONFIRM_HOPS
+        };
+        let spatial_thresh =
+            (INTERNAL_SPATIAL_INNOVATION_THRESHOLD * (1.0 + flux_excess)).min(5.6);
+        let energy_ratio = (INTERNAL_ENERGY_JUMP_RATIO * (1.0 + 0.5 * flux_excess)).min(5.2);
+
         let energy_jump = speech_energy
-            > (self.base_speech_energy * INTERNAL_ENERGY_JUMP_RATIO).max(MIN_ONSET_SPEECH_ENERGY);
+            > (self.base_speech_energy * energy_ratio).max(MIN_ONSET_SPEECH_ENERGY);
         let spatial_innovation = use_whitened
-            && self.whitened_ema > INTERNAL_SPATIAL_INNOVATION_THRESHOLD
+            && self.whitened_ema > spatial_thresh
             && speech_energy > MIN_ONSET_SPEECH_ENERGY;
         let triggered = energy_jump || spatial_innovation;
 
         if triggered {
-            self.internal_onset_streak = self.internal_onset_streak.saturating_add(1).min(16);
-            if self.internal_onset_streak >= INTERNAL_ONSET_CONFIRM_HOPS
-                || self.internal_speech_hangover > 0
-            {
-                self.internal_speech_hangover = INTERNAL_GUARD_HANGOVER_HOPS;
+            self.internal_onset_streak = self.internal_onset_streak.saturating_add(1).min(32);
+            if self.internal_onset_streak >= confirm_hops || self.internal_speech_hangover > 0 {
+                if high_flux_room {
+                    let extra = self.internal_onset_streak.saturating_sub(confirm_hops);
+                    let target_hang = INTERNAL_GUARD_MIN_HANGOVER_HOPS
+                        .saturating_add(extra.saturating_mul(3))
+                        .min(INTERNAL_GUARD_HANGOVER_HOPS);
+                    self.internal_speech_hangover = self.internal_speech_hangover.max(target_hang);
+                } else {
+                    self.internal_speech_hangover = INTERNAL_GUARD_HANGOVER_HOPS;
+                }
             }
         } else {
             self.internal_onset_streak = 0;
@@ -1445,34 +1500,49 @@ impl DualMicSpatialProcessor {
                 && self.energy_var_ema < 0.22;
             let reacquire_ambience = self.internal_high_streak >= AMBIENCE_REACQUIRE_HOPS
                 && self.energy_var_ema < 0.45;
-            if reacquire_stationary || reacquire_ambience {
+            let reacquire_nonstationary =
+                self.internal_high_streak >= NONSTATIONARY_REACQUIRE_HOPS;
+            if reacquire_stationary || reacquire_ambience || reacquire_nonstationary {
+                let cold_step = reacquire_stationary
+                    && (self.noise_hops_learned < MIN_NOISE_HOPS_FOR_MVDR
+                        || (!self.noise_is_directional
+                            && self.energy_ema_short > self.base_speech_energy * 8.0));
                 self.base_speech_energy = self.energy_ema_short;
                 self.whitened_ema = 2.0;
                 self.internal_high_streak = 0;
                 self.internal_onset_streak = 0;
                 self.internal_speech_hangover = 0;
-                self.noise_hops_learned = 0;
                 self.cov_ring_valid = 0;
                 self.cov_ring_wr = 0;
-                self.noise_is_directional = false;
-                self.has_speech_lag_lock = false;
-                self.has_lag_lock = false;
-                self.smoothed_lag = 0.0;
-                self.ema_initialized = false;
-                self.reacquire_hold_until_mvdr = true;
+                if cold_step {
+                    self.noise_hops_learned = 0;
+                    self.noise_is_directional = false;
+                    self.has_speech_lag_lock = false;
+                    self.has_lag_lock = false;
+                    self.smoothed_lag = 0.0;
+                    self.ema_initialized = false;
+                    self.reacquire_hold_until_mvdr = true;
+                    self.reacquire_adapt_hops = 0;
+                } else {
+                    // Warm ambience reacquisition: keep converged MVDR covariance active instead of
+                    // zeroing `noise_hops_learned`, smoothly accelerate covariance adaptation, and
+                    // lift `ambient_var_ema` to the measured room flux.
+                    self.ambient_var_ema = self.ambient_var_ema.max(self.energy_var_ema.min(1.5));
+                    self.reacquire_adapt_hops = WARM_REACQUIRE_ADAPT_HOPS;
+                    self.has_speech_lag_lock = false;
+                    self.reacquire_hold_until_mvdr = false;
+                }
                 return false;
             }
         } else {
-            self.internal_high_streak = 0;
-            // Balanced baseline tracking (2:1 instead of 10:1) so stationary ambient noise
-            // tracks its true mean instead of collapsing to the 10th-percentile trough.
-            let alpha = if speech_energy < self.base_speech_energy {
-                0.980
-            } else {
-                0.990
-            };
-            self.base_speech_energy =
-                alpha * self.base_speech_energy + (1.0 - alpha) * speech_energy;
+            // Decay rather than hard-zeroing `internal_high_streak` on brief unfrozen gaps so
+            // intermittent high-flux kitchen clatter (>50% frozen duty cycle without external VAD)
+            // still reaches bounded ambience reacquisition instead of deadlocking forever.
+            self.internal_high_streak = self.internal_high_streak.saturating_sub(1);
+            self.ambient_var_ema = 0.992 * self.ambient_var_ema + 0.008 * rel_diff;
+            // Symmetric baseline tracking so modulated ambience tracks its true mean instead of
+            // drifting down into quiet troughs.
+            self.base_speech_energy = 0.985 * self.base_speech_energy + 0.015 * speech_energy;
         }
 
         self.internal_speech_hangover > 0
@@ -1625,7 +1695,8 @@ impl DualMicSpatialProcessor {
                         0.25
                     };
                 }
-            } else if !(self.reacquire_hold_until_mvdr && !speech_active)
+            } else if !((self.reacquire_hold_until_mvdr || self.reacquire_adapt_hops > 0)
+                && !speech_active)
                 && raw_coh >= MIN_COHERENCE_UPDATE
             {
                 let jump = (raw_lag - self.smoothed_lag).abs();
@@ -1918,7 +1989,9 @@ impl DualMicSpatialProcessor {
         self.internal_high_streak = 0;
         self.internal_onset_streak = 0;
         self.internal_speech_hangover = 0;
+        self.ambient_var_ema = 0.0;
         self.reacquire_hold_until_mvdr = false;
+        self.reacquire_adapt_hops = 0;
         self.whitened_ema = 2.0;
 
         log::warn!(
@@ -2057,7 +2130,9 @@ impl DualMicSpatialProcessor {
             self.noise_is_directional = false;
             self.has_speech_lag_lock = false;
             self.ema_initialized = false;
+            self.ambient_var_ema = 0.0;
             self.reacquire_hold_until_mvdr = false;
+            self.reacquire_adapt_hops = 0;
             if next != MicArrayHealth::DualSteered && !self.logged_fallback {
                 self.logged_fallback = true;
                 log::warn!("spatial: microphone channel fault detected; switching to {next:?}");
@@ -2477,6 +2552,234 @@ mod tests {
         assert!(
             speech_frozen_blocks >= 35,
             "near-field speech must freeze noise covariance across active speech (frozen {speech_frozen_blocks}/50 blocks)"
+        );
+    }
+
+    #[test]
+    fn nonstationary_kitchen_ambience_reacquires_without_rollback_churn_or_mvdr_collapse() {
+        use crate::virtual_room::{db_to_linear, synth_speech_band_16k};
+
+        struct TestRng(u64);
+        impl TestRng {
+            fn next_u64(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                x
+            }
+            fn next_f32(&mut self) -> f32 {
+                (self.next_u64() >> 40) as f32 / ((1u32 << 24) as f32)
+            }
+            fn next_unit_normal(&mut self) -> f32 {
+                let mut sum = 0.0f32;
+                for _ in 0..4 {
+                    sum += self.next_f32() - 0.5;
+                }
+                sum * 1.732_050_8
+            }
+        }
+
+        let kitchen = VirtualSpatialKitchen::thinksmart_kitchen();
+        let n = 16_000 * 20;
+        let quiet_n = 16_000;
+
+        // 1. Realistic non-stationary kitchen ambience: 1 s quiet baseline followed by 19 s of
+        //    strongly modulated directional airflow (-55 deg, -30 dBFS) + intermittent clatter
+        //    impulses pushing `energy_var_ema` solidly into 0.45..0.75 with `external_speech_active=false`.
+        let mut hood_mono = kitchen.synth_range_hood(n, 0xCAFE_0001, db_to_linear(-30.0));
+        for (i, sample) in hood_mono.iter_mut().enumerate() {
+            if i < quiet_n {
+                *sample = 0.0;
+            } else {
+                let t = i as f32 / 16_000.0;
+                let m = 0.55
+                    + 0.45 * (2.0 * PI * 3.1 * t).sin()
+                    + 0.35 * (2.0 * PI * 6.7 * t + 0.8).sin();
+                *sample *= (m * 1.35).max(0.25);
+            }
+        }
+        let (hood_l, hood_r) = kitchen.place_point_source(&hood_mono, -55.0);
+
+        let mut rng = TestRng(0xCAFE_0002);
+        let q_amp = db_to_linear(-52.0);
+        let mut clatter_l: Vec<f32> = (0..n).map(|_| rng.next_unit_normal() * q_amp).collect();
+        let mut clatter_r: Vec<f32> = (0..n).map(|_| rng.next_unit_normal() * q_amp).collect();
+        let mut pos = quiet_n + 400;
+        while pos + 1_200 < n {
+            let step = 2_400 + (rng.next_u64() as usize % 3_000);
+            let dur = 128 + (rng.next_u64() as usize % 384);
+            let amp = db_to_linear(-22.0 + rng.next_f32() * 5.0);
+            let tau_i = (rng.next_f32() * 8.0 - 4.0).round() as isize;
+            let mut hp_x = 0.0f32;
+            let mut hp_y = 0.0f32;
+            for j in 0..dur {
+                let idx_l = pos + j;
+                if idx_l >= n {
+                    break;
+                }
+                let env = (-4.0 * (j as f32) / (dur as f32)).exp();
+                let w = rng.next_unit_normal();
+                let hp = 0.85 * (hp_y + w - hp_x);
+                hp_x = w;
+                hp_y = hp;
+                let s = hp * env * amp;
+                clatter_l[idx_l] += s;
+                let idx_r = idx_l as isize + tau_i;
+                if idx_r >= 0 && (idx_r as usize) < n {
+                    clatter_r[idx_r as usize] += s * 0.9;
+                }
+            }
+            pos += step;
+        }
+
+        let kitchen_l: Vec<i16> = (0..n).map(|i| f32_to_i16(hood_l[i] + clatter_l[i])).collect();
+        let kitchen_r: Vec<i16> = (0..n).map(|i| f32_to_i16(hood_r[i] + clatter_r[i])).collect();
+
+        let mut proc = DualMicSpatialProcessor::with_config(SpatialConfig::default());
+        let mut out = [0i16; 320];
+        let total_blocks = n / 320;
+        let steady_start = total_blocks / 2;
+        let mut steady_frozen = 0usize;
+        let mut var_ema_samples = Vec::with_capacity(total_blocks - steady_start);
+        let mut mvdr_samples = Vec::with_capacity(total_blocks - steady_start);
+
+        for blk in 0..total_blocks {
+            let base = blk * 320;
+            proc.process_stereo_16k_into(
+                &kitchen_l[base..base + 320],
+                &kitchen_r[base..base + 320],
+                false,
+                false,
+                &mut out,
+            );
+            if blk >= steady_start {
+                let t = proc.telemetry();
+                if t.noise_frozen {
+                    steady_frozen += 1;
+                }
+                var_ema_samples.push(proc.energy_var_ema);
+                mvdr_samples.push(t.mvdr_suppression_db);
+            }
+        }
+
+        var_ema_samples.sort_by(f32::total_cmp);
+        mvdr_samples.sort_by(f32::total_cmp);
+        let var_median = var_ema_samples[var_ema_samples.len() / 2];
+        let mvdr_median = mvdr_samples[mvdr_samples.len() / 2];
+        let steady_blocks = total_blocks - steady_start;
+        let frozen_ratio = (steady_frozen as f32) / (steady_blocks as f32);
+        let hops = proc.noise_hops_learned();
+        let rollbacks = proc.rollback_count();
+        let rb_ratio = (rollbacks as f32) / (hops.max(1) as f32);
+
+        assert!(
+            (0.45..=0.75).contains(&var_median),
+            "fixture must push steady-state energy_var_ema into 0.45..=0.75, got median={var_median:.3}"
+        );
+        assert!(
+            frozen_ratio < 0.25,
+            "non-stationary kitchen ambience must stay unfrozen (<25% steady-state), got {:.1}% (hops={hops}, rollbacks={rollbacks})",
+            frozen_ratio * 100.0
+        );
+        assert!(
+            hops >= 1_000 && rb_ratio < 0.25,
+            "rollback churn must stay bounded (rollbacks/noise_hops < 0.25, hops >= 1000); got rollbacks={rollbacks}, hops={hops}, ratio={rb_ratio:.4}"
+        );
+        assert!(
+            mvdr_median >= 1.5 && proc.telemetry().mvdr_suppression_db >= 1.5,
+            "MVDR directional suppression must stay >= 1.5 dB without collapsing; got median={mvdr_median:.2} dB, end={:.2} dB",
+            proc.telemetry().mvdr_suppression_db
+        );
+
+        // 2. Warm reacquisition continuity: shifting from a steady directional fridge (-40 dBFS)
+        //    to louder non-stationary kitchen airflow (-28 dBFS) must adapt without collapsing MVDR.
+        let n_shift = 16_000 * 15;
+        let mut shift_mono = kitchen.synth_range_hood(n_shift, 0xABCD_0001, 1.0);
+        for (i, sample) in shift_mono.iter_mut().enumerate() {
+            let t = i as f32 / 16_000.0;
+            if i < 16_000 * 3 {
+                *sample *= db_to_linear(-40.0);
+            } else {
+                let m = 0.55
+                    + 0.45 * (2.0 * PI * 3.1 * t).sin()
+                    + 0.35 * (2.0 * PI * 6.7 * t + 0.8).sin();
+                *sample *= db_to_linear(-28.0) * (m * 1.35).max(0.25);
+            }
+        }
+        let (sh_l_f, sh_r_f) = kitchen.place_point_source(&shift_mono, -55.0);
+        let sh_l: Vec<i16> = sh_l_f.iter().map(|&x| f32_to_i16(x)).collect();
+        let sh_r: Vec<i16> = sh_r_f.iter().map(|&x| f32_to_i16(x)).collect();
+        let mut proc_shift = DualMicSpatialProcessor::with_config(SpatialConfig::default());
+        let mut min_mvdr_post_shift = f32::INFINITY;
+        let mut shift_steady_frozen = 0usize;
+        let shift_blocks = n_shift / 320;
+        for blk in 0..shift_blocks {
+            let base = blk * 320;
+            proc_shift.process_stereo_16k_into(
+                &sh_l[base..base + 320],
+                &sh_r[base..base + 320],
+                false,
+                false,
+                &mut out,
+            );
+            let t = proc_shift.telemetry();
+            if blk >= 150 {
+                min_mvdr_post_shift = min_mvdr_post_shift.min(t.mvdr_suppression_db);
+            }
+            if blk >= 400 && t.noise_frozen {
+                shift_steady_frozen += 1;
+            }
+        }
+        let shift_frozen_ratio = (shift_steady_frozen as f32) / ((shift_blocks - 400) as f32);
+        assert!(
+            min_mvdr_post_shift >= 1.5,
+            "warm ambience reacquisition must not collapse MVDR suppression (< 1.5 dB), got min={min_mvdr_post_shift:.2} dB"
+        );
+        assert!(
+            shift_frozen_ratio < 0.25,
+            "shifted non-stationary kitchen must stay unfrozen (< 25%), got {:.1}%",
+            shift_frozen_ratio * 100.0
+        );
+
+        // 3. Paired negative control: real speech onset at +25 deg over the active non-stationary
+        //    kitchen must still freeze promptly and trigger an 80 ms pre-onset rollback!
+        let rb_before = proc.rollback_count();
+        let speech_i16 = synth_speech_band_16k(16_000, 0x59EE_C401, 0.35);
+        let speech_f: Vec<f32> = speech_i16.iter().map(|&s| s as f32 / 32_768.0).collect();
+        let (sp_l, sp_r) = kitchen.place_point_source(&speech_f, 25.0);
+        let mut left = [0i16; 320];
+        let mut right = [0i16; 320];
+        let mut speech_frozen_blocks = 0usize;
+        let mut first_freeze_blk = None;
+        for blk in 0..50 {
+            let base = blk * 320;
+            for i in 0..320 {
+                let k_idx = 16_000 * 10 + base + i;
+                left[i] = f32_to_i16(kitchen_l[k_idx] as f32 / 32_768.0 + sp_l[base + i]);
+                right[i] = f32_to_i16(kitchen_r[k_idx] as f32 / 32_768.0 + sp_r[base + i]);
+            }
+            proc.process_stereo_16k_into(&left, &right, false, false, &mut out);
+            if proc.telemetry().noise_frozen {
+                speech_frozen_blocks += 1;
+                if first_freeze_blk.is_none() {
+                    first_freeze_blk = Some(blk);
+                }
+            }
+        }
+        assert!(
+            first_freeze_blk.is_some_and(|b| b <= 4),
+            "real speech onset over active kitchen must freeze promptly (<= 100 ms), got first_freeze_blk={first_freeze_blk:?}"
+        );
+        assert!(
+            proc.rollback_count() > rb_before,
+            "real speech onset over active kitchen must trigger 80 ms pre-onset covariance rollback (before={rb_before}, after={})",
+            proc.rollback_count()
+        );
+        assert!(
+            speech_frozen_blocks >= 35,
+            "real speech onset must stay frozen across active speech (frozen {speech_frozen_blocks}/50 blocks)"
         );
     }
 }

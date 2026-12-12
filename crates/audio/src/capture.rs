@@ -22,9 +22,11 @@ use std::time::{Duration, Instant};
 const SPATIAL_LOG_ACTIVE_INTERVAL: Duration = Duration::from_secs(5);
 const SPATIAL_LOG_IDLE_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Rate-limits zero-PII `spatial_telemetry` logs to every 5 s when active, 60 s when idle,
-/// plus immediate emission on `MicArrayHealth` failover/recovery, `aec_active`, first finite
-/// `aec_erle_db` in an active playback burst, or polarity latch.
+/// Rate-limits zero-PII `spatial_telemetry` logs to every 5 s when active (playback/AEC3,
+/// external speech, or non-`DualSteered` array health), 60 s when idle (including steady
+/// directional fan/AC MVDR nulling in an idle room), plus immediate emission on
+/// `MicArrayHealth` failover/recovery, `aec_active`, first finite `aec_erle_db` in an active
+/// playback burst, or polarity latch.
 struct SpatialLogGate {
     last_emit: Option<Instant>,
     last_health: Option<MicArrayHealth>,
@@ -54,10 +56,7 @@ impl SpatialLogGate {
             self.emitted_erle_in_burst = false;
         }
         let has_finite_erle = telem.aec_erle_db.is_some_and(|v| v.is_finite());
-        let active = telem.aec_active
-            || ext_speech
-            || telem.mvdr_suppression_db >= 2.0
-            || telem.health != MicArrayHealth::DualSteered;
+        let active = telem.aec_active || ext_speech || telem.health != MicArrayHealth::DualSteered;
 
         let reason = if self
             .last_polarity_inverted
@@ -930,6 +929,86 @@ mod tests {
         assert_eq!(
             gate.poll(t1 + Duration::from_secs(9), &pol_inv, false),
             Some("polarity_corrected")
+        );
+    }
+
+    #[test]
+    fn spatial_log_gate_keeps_idle_mvdr_suppression_on_60s_idle_heartbeat() {
+        let mut gate = SpatialLogGate::new();
+        let t0 = Instant::now();
+        // Idle DualSteered room with steady directional fan/AC MVDR suppression (>= 2.0 dB)
+        // must stay on the 60 s `idle_heartbeat` cadence rather than spamming `active_heartbeat`.
+        let idle_mvdr = SpatialTelemetry {
+            coherence: 0.72,
+            tdoa_samples: 0.0,
+            mvdr_suppression_db: 2.2,
+            cdr_avg_gain: 0.58,
+            noise_frozen: false,
+            health: MicArrayHealth::DualSteered,
+            noise_hops: 500,
+            rollbacks: 0,
+            aec_active: false,
+            aec_erle_db: None,
+            polarity_inverted: false,
+        };
+
+        assert_eq!(gate.poll(t0, &idle_mvdr, false), Some("idle_heartbeat"));
+        assert_eq!(
+            gate.poll(t0 + Duration::from_secs(5), &idle_mvdr, false),
+            None
+        );
+        assert_eq!(
+            gate.poll(t0 + Duration::from_secs(10), &idle_mvdr, false),
+            None
+        );
+        assert_eq!(
+            gate.poll(t0 + Duration::from_secs(59), &idle_mvdr, false),
+            None
+        );
+        assert_eq!(
+            gate.poll(t0 + Duration::from_secs(60), &idle_mvdr, false),
+            Some("idle_heartbeat")
+        );
+
+        // External speech still accelerates to the 5 s `active_heartbeat` cadence.
+        assert_eq!(
+            gate.poll(t0 + Duration::from_secs(64), &idle_mvdr, true),
+            None
+        );
+        assert_eq!(
+            gate.poll(t0 + Duration::from_secs(65), &idle_mvdr, true),
+            Some("active_heartbeat")
+        );
+        // Returning to idle resumes the 60 s cadence even with higher steady MVDR suppression.
+        let mut idle_strong_mvdr = idle_mvdr;
+        idle_strong_mvdr.mvdr_suppression_db = 8.5;
+        assert_eq!(
+            gate.poll(t0 + Duration::from_secs(75), &idle_strong_mvdr, false),
+            None
+        );
+        assert_eq!(
+            gate.poll(t0 + Duration::from_secs(124), &idle_strong_mvdr, false),
+            None
+        );
+        assert_eq!(
+            gate.poll(t0 + Duration::from_secs(125), &idle_strong_mvdr, false),
+            Some("idle_heartbeat")
+        );
+
+        // Degraded array health still transitions immediately and logs at the 5 s active cadence.
+        let mut degraded = idle_mvdr;
+        degraded.health = MicArrayHealth::LeftFallback;
+        assert_eq!(
+            gate.poll(t0 + Duration::from_secs(126), &degraded, false),
+            Some("health_change")
+        );
+        assert_eq!(
+            gate.poll(t0 + Duration::from_secs(130), &degraded, false),
+            None
+        );
+        assert_eq!(
+            gate.poll(t0 + Duration::from_secs(131), &degraded, false),
+            Some("active_heartbeat")
         );
     }
 
