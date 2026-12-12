@@ -89,6 +89,30 @@ class McpClient:
         return structured
 
 
+def open_home_grid(client, launch_from_grid, grab, check, timings, *, unit01):
+    """Measure opening latency separately from the grid visible just before the action."""
+    home_snap, t0 = launch_from_grid("Home", "home-app")
+    deadline = time.monotonic() + 2.0
+    while home_snap["home_tile_count"] == 0 and time.monotonic() < deadline:
+        time.sleep(0.04)
+        home_snap = client.call("qa.snapshot")
+    home_ms = (time.monotonic() - t0) * 1000.0
+    if home_snap["page"] == "home-app" and home_snap["home_tile_count"] > 0:
+        timings["home_open_ms"] = home_ms
+    client.call("qa.wait_for", page="home-app", settled=True, timeout_ms=3000)
+    frame, _ = grab("09-home-app", annotate=False, expect_non_black=0.01)
+    tiles = frame.get("home_tiles") or []
+    home_budget = 600.0 if unit01 else 1500.0
+    check("04-gate3-home-open", "home_open_ms" in timings and home_ms < home_budget
+          and frame["page"] == "home-app" and bool(tiles),
+          f"tiles={len(tiles)} open_ms={home_ms:.0f}")
+    return tiles, client.call("qa.ui_tree")
+
+
+def same_tile_order(before, after):
+    return [tile["id"] for tile in before] == [tile["id"] for tile in after]
+
+
 def run_shell_gesture_checks(client, dispatch, check, grab, record_clip):
     def touch(action, **kwargs):
         client.call("qa.act", action=action, dispatch=dispatch, settle_ms=320, **kwargs)
@@ -2226,24 +2250,9 @@ def run_workflows(
                 home_skipped = True
                 reset_clock()
             else:
-                home_snap, t0 = launch_from_grid("Home", "home-app")
-                deadline = time.monotonic() + 2.0
-                while home_snap["home_tile_count"] == 0 and time.monotonic() < deadline:
-                    time.sleep(0.04)
-                    home_snap = client.call("qa.snapshot")
-                home_ms = (time.monotonic() - t0) * 1000.0
-                if home_snap["page"] == "home-app" and home_snap["home_tile_count"] > 0:
-                    timings["home_open_ms"] = home_ms
-                time.sleep(0.3)
-                grab("09-home-app", annotate=False, expect_non_black=0.01)
-
-                home_budget = 600.0 if unit01 else 1500.0
-                check("04-gate3-home-open", "home_open_ms" in timings and home_ms < home_budget,
-                      f"tiles={home_snap['home_tile_count']} open_ms={home_ms:.0f}")
-
-                home_tree = client.call("qa.ui_tree")
-                tiles = home_snap.get("home_tiles") or []
-                ids_before = [t["id"] for t in tiles]
+                tiles, home_tree = open_home_grid(
+                    client, launch_from_grid, grab, check, timings, unit01=unit01,
+                )
 
                 def open_home_room(room_name: str):
                     els = client.call("qa.ui_tree").get("elements", [])
@@ -2282,7 +2291,7 @@ def run_workflows(
                     )
                     after_home_snap = client.call("qa.snapshot")
                     after_tiles = after_home_snap.get("home_tiles") or []
-                    ids_after = [t["id"] for t in after_tiles]
+                    order_same = same_tile_order(tiles, after_tiles)
                     states_after = {t["id"]: t.get("on") for t in after_tiles if isinstance(t.get("on"), bool)}
                     check(
                         "04-gate3-home-readonly-stability",
@@ -2291,8 +2300,8 @@ def run_workflows(
                         and states_after == states_before
                         and film_home.get("home_blink_count") == 0
                         and float(film_home["max_ui_tick_ms"]) < 16.6
-                        and ids_after == ids_before,
-                        f"frames={film_home['frame_count']} state/order stable={states_after == states_before and ids_after == ids_before} "
+                        and order_same,
+                        f"frames={film_home['frame_count']} state/order stable={states_after == states_before and order_same} "
                         f"blink={film_home.get('home_blink_count')} tick={film_home['max_ui_tick_ms']}ms",
                     )
                 else:
@@ -2308,7 +2317,7 @@ def run_workflows(
                         max_frames=24,
                     )
                     after_toggle_snap = client.call("qa.snapshot")
-                    ids_after = [t["id"] for t in (after_toggle_snap.get("home_tiles") or [])]
+                    order_same = same_tile_order(tiles, after_toggle_snap.get("home_tiles") or [])
                     toggled = next((t for t in after_toggle_snap.get("home_tiles", [])
                                     if target_tile and t.get("id") == target_tile.get("id")), None)
                     state_changed = bool(target_tile and target_tile.get("id") in home_state_before
@@ -2321,10 +2330,10 @@ def run_workflows(
                         and isinstance(home_state_before.get(target_tile["id"]), bool)
                         and film_home.get("home_blink_count") == 0
                         and float(film_home["max_ui_tick_ms"]) < 16.6
-                        and ids_after == ids_before,
+                        and order_same,
                         f"frames={film_home['frame_count']} state_changed={state_changed} "
                         f"blink={film_home.get('home_blink_count')} tick={film_home['max_ui_tick_ms']}ms "
-                        f"order_same={ids_after == ids_before}",
+                        f"order_same={order_same}",
                     )
 
                 # Verify Room tab stability & Scene/Climate/Light control in Simulator.
@@ -6024,6 +6033,23 @@ def run_workflows(
 
 def run_self_test() -> int:
     """Run offline unit checks for telemetry auditing, pixel diffs, contact sheet, and MP4 encoding."""
+    # Home can expose the three clock shortcuts before projecting the full grid.
+    from unittest.mock import Mock, patch
+    grid = [{"id": str(i)} for i in range(11)]
+    opening = {"page": "home-app", "home_tile_count": 3, "home_tiles": grid[:3]}
+    captured = {**opening, "home_tile_count": len(grid), "home_tiles": grid}
+    timings, client, check = {}, Mock(), Mock()
+    with patch.object(time, "monotonic", return_value=0.125) as clock:
+        def capture(*args, **kwargs):
+            clock.return_value = 2.0
+            return captured, {}
+
+        tiles, _ = open_home_grid(client, lambda *_: (opening, 0), capture, check, timings, unit01=False)
+    assert timings["home_open_ms"] == 125 and check.call_args.args[1] is True
+    assert tiles == grid, f"Home compared {len(tiles)} opening tiles against {len(grid)} displayed tiles"
+    assert same_tile_order(tiles, grid)
+    assert not same_tile_order(tiles, grid[:-2] + grid[-2:][::-1]), "Missed a reorder beyond the shortcuts"
+
     class FailingSetupClient(McpClient):
         def __init__(self):
             self.released = False
