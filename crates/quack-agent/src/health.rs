@@ -154,6 +154,12 @@ pub struct HealthShaRollup {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_recorded_at: Option<DateTime<Utc>>,
     pub total_turns: u64,
+    #[serde(default)]
+    pub connection_error_count: u64,
+    #[serde(default)]
+    pub billing_error_count: u64,
+    #[serde(default)]
+    pub max_consecutive_connection_errors: u64,
     pub total_wakes: u64,
     pub non_productive_wakes: u64,
     pub faph_proxy: f64,
@@ -210,6 +216,12 @@ pub struct HealthScorecard {
     pub generated_at: DateTime<Utc>,
     pub window_hours: f64,
     pub total_turns: u64,
+    #[serde(default)]
+    pub connection_error_count: u64,
+    #[serde(default)]
+    pub billing_error_count: u64,
+    #[serde(default)]
+    pub max_consecutive_connection_errors: u64,
     pub total_wakes: u64,
     pub non_productive_wakes: u64,
     pub faph_proxy: f64,
@@ -1191,6 +1203,7 @@ fn compute_rollup(
         .count() as u64;
     let trace_non_prod = traces
         .iter()
+        .filter(|t| t.status != "connection_error")
         .filter(|t| {
             is_non_productive_feedback(t.wake_feedback)
                 || t.error_kind.as_deref() == Some("false_wake")
@@ -1254,6 +1267,8 @@ fn compute_rollup(
             Some(acc.map_or(v, |cur| cur.min(v)))
         });
 
+    let mut connection_error_count = 0u64;
+    let mut billing_error_count = 0u64;
     let mut wedged_resume_count: u64 = 0;
     let mut wedged_resume_without_transcript_count: u64 = 0;
     let mut pcm_dropped_total: u64 = 0;
@@ -1275,6 +1290,8 @@ fn compute_rollup(
     let mut by_language: BTreeMap<&'static str, (LanguageHealthRollup, Vec<u64>, Vec<u64>, Vec<u64>)> =
         BTreeMap::new();
 
+    let mut connection_error_turns = Vec::new();
+    let mut billing_error_turns = Vec::new();
     let mut wedged_turns = Vec::new();
     let mut wedged_no_tx_turns = Vec::new();
     let mut pcm_dropped_turns = Vec::new();
@@ -1296,6 +1313,16 @@ fn compute_rollup(
     let mut tool_stats: BTreeMap<String, (u64, u64, Vec<u64>)> = BTreeMap::new();
 
     for trace in traces {
+        if trace.status == "connection_error" {
+            connection_error_count += 1;
+            push_sample_turn_id(&mut connection_error_turns, trace.turn_id);
+        }
+        // A provider may report billing failure after setup, on an established stream.
+        if trace.error_kind.as_deref() == Some("billing_depleted") {
+            billing_error_count += 1;
+            push_sample_turn_id(&mut billing_error_turns, trace.turn_id);
+        }
+
         if is_wedged_resume(trace) {
             wedged_resume_count += 1;
             push_sample_turn_id(&mut wedged_turns, trace.turn_id);
@@ -1447,6 +1474,59 @@ fn compute_rollup(
     let mut tool_error_rates = BTreeMap::new();
     let mut hard_violations = Vec::new();
     let mut warnings = Vec::new();
+
+    let longest_streak = traces
+        .split(|t| t.status != "connection_error")
+        .max_by_key(|run| run.len())
+        .unwrap_or_default();
+    let max_consecutive_connection_errors = longest_streak.len() as u64;
+    let connection_error_rate = connection_error_count as f64 / total_turns.max(1) as f64;
+    if billing_error_count > 0 {
+        hard_violations.push(HealthViolation {
+            code: "voice_billing_depleted".into(),
+            severity: "hard".into(),
+            count: billing_error_count,
+            message: format!(
+                "{billing_error_count} voice turn(s) denied by billing, quota or access controls"
+            ),
+            sample_turn_ids: billing_error_turns,
+        });
+    } else if max_consecutive_connection_errors >= 3 {
+        let mut streak_turns = Vec::new();
+        for t in longest_streak {
+            push_sample_turn_id(&mut streak_turns, t.turn_id);
+        }
+        hard_violations.push(HealthViolation {
+            code: "voice_connection_error_streak".into(),
+            severity: "hard".into(),
+            count: max_consecutive_connection_errors,
+            message: format!(
+                "{max_consecutive_connection_errors} consecutive voice connections failed"
+            ),
+            sample_turn_ids: streak_turns,
+        });
+    } else if connection_error_count >= 2 && connection_error_rate >= 0.25 {
+        hard_violations.push(HealthViolation {
+            code: "voice_connection_error_rate".into(),
+            severity: "hard".into(),
+            count: connection_error_count,
+            message: format!(
+                "Voice connections failed on {connection_error_count}/{total_turns} turns ({:.0}%)",
+                connection_error_rate * 100.0
+            ),
+            sample_turn_ids: connection_error_turns,
+        });
+    } else if connection_error_count > 0 {
+        warnings.push(HealthViolation {
+            code: "voice_connection_errors".into(),
+            severity: "warn".into(),
+            count: connection_error_count,
+            message: format!(
+                "Voice connections failed on {connection_error_count}/{total_turns} turns"
+            ),
+            sample_turn_ids: connection_error_turns,
+        });
+    }
 
     for (tool_name, (calls, errors, err_turn_ids)) in tool_stats {
         let error_rate = if calls > 0 {
@@ -1798,6 +1878,9 @@ fn compute_rollup(
         git_sha,
         latest_recorded_at,
         total_turns,
+        connection_error_count,
+        billing_error_count,
+        max_consecutive_connection_errors,
         total_wakes,
         non_productive_wakes,
         faph_proxy,
@@ -1845,7 +1928,9 @@ pub fn evaluate_health_window(
     counters: Option<&DiagnosticsCounters>,
     window_hours: f64,
 ) -> HealthScorecard {
-    let all_traces: Vec<&TurnTrace> = traces.iter().collect();
+    // Sort once so the overall rollup and every SHA see the same chronological order.
+    let mut all_traces: Vec<&TurnTrace> = traces.iter().collect();
+    all_traces.sort_by_key(|trace| trace.started_at);
     let all_wakes: Vec<&WakeTelemetryEvent> = wake_events.iter().collect();
     let eff_window = effective_window_hours(&all_traces, &all_wakes, window_hours);
 
@@ -1882,7 +1967,7 @@ pub fn evaluate_health_window(
     let mut grouped_wakes: BTreeMap<String, Vec<&WakeTelemetryEvent>> = BTreeMap::new();
     let mut all_shas: BTreeSet<String> = BTreeSet::new();
 
-    for trace in traces {
+    for trace in all_traces {
         let sha = normalize_sha_key(trace.git_sha.as_deref());
         all_shas.insert(sha.clone());
         grouped_traces.entry(sha).or_default().push(trace);
@@ -1906,6 +1991,9 @@ pub fn evaluate_health_window(
         generated_at: Utc::now(),
         window_hours: eff_window,
         total_turns: overall.total_turns,
+        connection_error_count: overall.connection_error_count,
+        billing_error_count: overall.billing_error_count,
+        max_consecutive_connection_errors: overall.max_consecutive_connection_errors,
         total_wakes: overall.total_wakes,
         non_productive_wakes: overall.non_productive_wakes,
         faph_proxy: overall.faph_proxy,
@@ -1992,6 +2080,20 @@ fn invariant_spec_for_code(code: &str) -> Value {
         });
     }
     match code {
+        "voice_billing_depleted" => json!({
+            "metric": "billing_error_count",
+            "assertion": "billing_error_count == 0",
+            "max_allowed": 0,
+        }),
+        "voice_connection_error_streak" => json!({
+            "metric": "max_consecutive_connection_errors",
+            "assertion": "max_consecutive_connection_errors < 3",
+            "max_allowed": 2,
+        }),
+        "voice_connection_error_rate" => json!({
+            "metric": "connection_error_count",
+            "assertion": "connection_error_count < 2 || connection_error_count / total_turns < 0.25",
+        }),
         "self_echo" => json!({
             "metric": "self_echo_count",
             "assertion": format!("self_echo_count == 0 (all turns self_echo_ratio < {SELF_ECHO_THRESHOLD})"),
@@ -2352,6 +2454,131 @@ mod tests {
         assert_eq!(scorecard.by_git_sha["bbbb33334444"].total_turns, 2);
         assert_eq!(scorecard.tool_error_rates["sounds.play"].calls, 4);
         assert_eq!(scorecard.tool_error_rates["sounds.play"].errors, 0);
+    }
+
+    #[test]
+    fn voice_connection_streak_uses_start_times_and_excludes_false_wakes() {
+        let mut traces = connection_traces(12, &[1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        traces[2].wake_feedback = Some(WakeFeedbackKind::DeadAir);
+        traces.swap(1, 6);
+        let card = evaluate_health_window(&traces, &[], None, 1.0);
+        assert_eq!(card.status, "fail");
+        assert_eq!(card.total_wakes, 12);
+        assert_eq!(card.non_productive_wakes, 0);
+        assert_eq!(card.faph_proxy, 0.0);
+        assert_eq!(card.connection_error_count, 11);
+        assert_eq!(card.billing_error_count, 0);
+        assert_eq!(card.max_consecutive_connection_errors, 10);
+        assert!(card.warnings.is_empty());
+        assert_eq!(card.hard_violations.len(), 1);
+        let violation = &card.hard_violations[0];
+        assert_eq!(violation.code, "voice_connection_error_streak");
+        assert_eq!(violation.count, 10);
+        assert_eq!(violation.sample_turn_ids, (3..=12).collect::<Vec<u64>>());
+        let sha = &card.by_git_sha["aaaa11112222"];
+        assert_eq!(sha.connection_error_count, 11);
+        assert_eq!(sha.max_consecutive_connection_errors, 10);
+        assert_eq!(sha.hard_violations, card.hard_violations);
+    }
+
+    fn connection_traces(total: u64, failures: &[u64]) -> Vec<TurnTrace> {
+        let start = Utc::now();
+        (1..=total)
+            .map(|id| {
+                let mut timer = ActiveTurnTimer::start(id, id);
+                timer.trace.started_at = start + chrono::Duration::seconds(id as i64);
+                timer.trace.git_sha = Some("aaaa11112222".into());
+                timer.trace.trigger = Some("wake".into());
+                if failures.contains(&id) {
+                    timer.trace.ws_close_code = Some(1011);
+                    timer.trace.error_kind = Some("ws_1011".into());
+                    timer.finish("connection_error")
+                } else {
+                    timer.finish("ok")
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn voice_billing_depletion_fails_immediately_and_takes_priority_over_streak() {
+        let mut traces = connection_traces(3, &[1, 2, 3]);
+        traces[1].error_kind = Some("billing_depleted".into());
+        for window in [&traces[1..2], &traces[..]] {
+            let card = evaluate_health_window(window, &[], None, 1.0);
+            assert_eq!(card.status, "fail");
+            assert_eq!(card.billing_error_count, 1);
+            assert_eq!(card.by_git_sha["aaaa11112222"].billing_error_count, 1);
+            assert_eq!(card.hard_violations.len(), 1);
+            assert_eq!(card.hard_violations[0].code, "voice_billing_depleted");
+            assert_eq!(card.hard_violations[0].sample_turn_ids, [2]);
+            assert!(card.warnings.is_empty());
+        }
+        traces[1].status = "error".into();
+        let stream = evaluate_health_window(&traces[1..2], &[], None, 1.0);
+        assert_eq!(stream.connection_error_count, 0);
+        assert_eq!(stream.hard_violations[0].code, "voice_billing_depleted");
+    }
+
+    #[test]
+    fn voice_connection_rate_fails_at_one_quarter_without_a_streak() {
+        let traces = connection_traces(9, &[1, 3]);
+        for total in [4, 8] {
+            let card = evaluate_health_window(&traces[..total], &[], None, 1.0);
+            assert_eq!(card.status, "fail");
+            assert_eq!(card.max_consecutive_connection_errors, 1);
+            assert_eq!(card.hard_violations.len(), 1);
+            assert_eq!(card.hard_violations[0].code, "voice_connection_error_rate");
+            assert_eq!(card.hard_violations[0].sample_turn_ids, [1, 3]);
+            assert!(card.warnings.is_empty());
+        }
+        assert_eq!(
+            evaluate_health_window(&traces, &[], None, 1.0).status,
+            "warn"
+        );
+    }
+
+    #[test]
+    fn voice_single_transient_connection_error_warns() {
+        let traces = connection_traces(10, &[4]);
+        let card = evaluate_health_window(&traces, &[], None, 1.0);
+        assert_eq!(card.status, "warn");
+        assert_eq!(card.connection_error_count, 1);
+        assert!(card.hard_violations.is_empty());
+        assert_eq!(card.warnings.len(), 1);
+        assert_eq!(card.warnings[0].code, "voice_connection_errors");
+        assert_eq!(card.warnings[0].sample_turn_ids, [4]);
+    }
+
+    #[test]
+    fn voice_connection_counters_are_per_sha_and_default_on_legacy_cards() {
+        let mut traces = connection_traces(5, &[1, 3, 5]);
+        for index in [1, 3] {
+            traces[index].git_sha = Some("bbbb33334444".into());
+        }
+        let card = evaluate_health_window(&traces, &[], None, 1.0);
+        assert_eq!(card.max_consecutive_connection_errors, 1);
+        assert_eq!(
+            card.by_git_sha["aaaa11112222"].max_consecutive_connection_errors,
+            3
+        );
+        assert_eq!(card.by_git_sha["bbbb33334444"].status, "pass");
+        let mut legacy = serde_json::to_value(card).unwrap();
+        for key in [
+            "connection_error_count",
+            "billing_error_count",
+            "max_consecutive_connection_errors",
+        ] {
+            assert!(legacy.as_object_mut().unwrap().remove(key).is_some());
+            for sha in legacy["by_git_sha"].as_object_mut().unwrap().values_mut() {
+                assert!(sha.as_object_mut().unwrap().remove(key).is_some());
+            }
+        }
+        let parsed: HealthScorecard = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.connection_error_count, 0);
+        assert_eq!(parsed.billing_error_count, 0);
+        assert_eq!(parsed.max_consecutive_connection_errors, 0);
+        assert_eq!(parsed.by_git_sha["aaaa11112222"].connection_error_count, 0);
     }
 
     #[test]

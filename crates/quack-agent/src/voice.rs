@@ -1189,6 +1189,42 @@ fn redact_secret_from_error(msg: &str, secret: &str) -> String {
     out
 }
 
+/// A new socket cannot recover a billing, quota or authorization rejection.
+pub fn is_billing_or_quota_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| matches!(word, "401" | "402" | "403"))
+        || [
+            "prepay",
+            "billing",
+            "exceeded your current quota",
+            "resource_exhausted",
+            "insufficient quota",
+            "quota exceeded",
+            "api key",
+            "permission_denied",
+            "unauthorized",
+        ]
+        .iter()
+        .any(|&reason| lower.contains(reason))
+}
+
+fn is_transient_ws_1011(msg: &str) -> bool {
+    // Tungstenite reports "closed before setupComplete (1011:reason)". Only consider
+    // the close code, not an unrelated ID or number embedded in the reason.
+    let lower = msg.trim_start().to_ascii_lowercase();
+    let code = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .find(|word| word.len() == 4 && word.bytes().all(|b| b.is_ascii_digit()));
+    code == Some("1011")
+        && (lower.starts_with("1011")
+            || lower.contains("close")
+            || lower.contains("ws")
+            || lower.contains("websocket"))
+        && !is_billing_or_quota_error(msg)
+}
+
 impl TungsteniteGeminiLiveSession {
     pub async fn connect(api_key: &str, cfg: VoiceSessionConfig) -> Result<Self, String> {
         Self::connect_with_options(api_key, cfg, VoiceConnectOptions::default()).await
@@ -1213,27 +1249,57 @@ impl TungsteniteGeminiLiveSession {
         cfg: VoiceSessionConfig,
         opts: VoiceConnectOptions,
     ) -> Result<Self, String> {
-        let setup = build_gemini_live_setup(&cfg, &opts);
-        let history = setup.get("historyConfig").is_some();
-        match Self::connect_with_setup(url, secret_to_redact, &cfg, &opts, &setup).await {
-            // A provider revision can reject historyConfig during setup. Retry only before
-            // realtime input is admitted, preserving the full prompt and the user's VAD.
-            Err(error)
-                if history
-                    && (error.contains("1007")
-                        || error.to_ascii_lowercase().contains("historyconfig")) =>
-            {
-                tracing::warn!(
-                    event = "voice_history_unsupported",
-                    "Retrying with inline context"
-                );
-                let mut inline = setup;
-                inline.as_object_mut().unwrap().remove("historyConfig");
-                inline["systemInstruction"]["parts"][0]["text"] = json!(cfg.system_instruction);
-                Self::connect_with_setup(url, secret_to_redact, &cfg, &opts, &inline).await
-            }
-            result => result,
+        Self::connect_with_setup_retry(url, secret_to_redact, &cfg, &opts, None).await
+    }
+
+    // All fresh setup fallbacks share one retry. Direct transport callers only opt into
+    // inline history, while the live turn also allows transient and VAD recovery.
+    async fn connect_with_setup_retry(
+        url: &str,
+        secret: &str,
+        cfg: &VoiceSessionConfig,
+        opts: &VoiceConnectOptions,
+        retry_backoff: Option<Duration>,
+    ) -> Result<Self, String> {
+        let mut setup = build_gemini_live_setup(cfg, opts);
+        let error = match Self::connect_with_setup(url, secret, cfg, opts, &setup).await {
+            Ok(session) => return Ok(session),
+            Err(error) => error,
+        };
+        if opts.resume_handle.is_some() || is_billing_or_quota_error(&error) {
+            return Err(error);
         }
+        if let Some(backoff) = retry_backoff
+            && is_transient_ws_1011(&error)
+        {
+            tracing::warn!(
+                event = "voice_connect_retry_1011",
+                "Retrying fresh voice setup"
+            );
+            tokio::time::sleep(backoff).await;
+        } else if setup.get("historyConfig").is_some()
+            && (error.contains("1007") || error.to_ascii_lowercase().contains("historyconfig"))
+        {
+            tracing::warn!(
+                event = "voice_history_unsupported",
+                "Retrying with inline context"
+            );
+            setup.as_object_mut().unwrap().remove("historyConfig");
+            setup["systemInstruction"]["parts"][0]["text"] = json!(cfg.system_instruction);
+        } else if retry_backoff.is_some()
+            && !cfg.manual_vad
+            && opts.vad.is_some()
+            && error.contains("1007")
+        {
+            tracing::warn!(
+                event = "voice_vad_unsupported",
+                "Retrying with server-default VAD"
+            );
+            setup.as_object_mut().unwrap().remove("realtimeInputConfig");
+        } else {
+            return Err(error);
+        }
+        Self::connect_with_setup(url, secret, cfg, opts, &setup).await
     }
 
     async fn connect_with_setup(
@@ -2105,14 +2171,12 @@ fn resume_event(value: Option<&Value>) -> Option<VoiceEvent> {
     (!handle.trim().is_empty()).then(|| VoiceEvent::ResumeToken(handle.to_owned()))
 }
 
-/// Connect a Gemini Live session: direct `TungsteniteGeminiLiveSession` first, with optional
-/// `adk-realtime-legacy` fallback when compiled in, both with `opts` (uplink batching, thinking
-/// budget, and optional resume handle).
+/// Connect a Gemini Live session with uplink batching, thinking budget and optional resumption.
 ///
 /// Warm/resumed turns: pass `VoiceConnectOptions::default().with_resume_handle(
 /// runtime.ctx.sessions.resume_token())` and store every [`VoiceEvent::ResumeToken`] with
-/// `SessionManager::set_resume_token`. Each backend retries once without the handle if the
-/// resumed connection fails.
+/// `SessionManager::set_resume_token`. A rejected handle falls back to fresh setup, which can
+/// retry once before admitting audio. Billing, quota and authorization failures are terminal.
 pub async fn connect_voice_session(
     api_key: &str,
     cfg: VoiceSessionConfig,
@@ -2130,70 +2194,54 @@ async fn connect_voice_session_to_url(
     cfg: VoiceSessionConfig,
     opts: VoiceConnectOptions,
 ) -> Result<ConnectedVoiceSession, String> {
-    let resume_requested = opts.resume_handle.is_some();
-    let mut resumed = resume_requested;
-    let mut resume_fallback_reason: Option<String> = None;
-    let primary = match TungsteniteGeminiLiveSession::connect_to_url_with_options(
+    connect_voice_session_with_backoff(url, api_key, cfg, opts, Duration::from_millis(250)).await
+}
+
+async fn connect_voice_session_with_backoff(
+    url: &str,
+    api_key: &str,
+    cfg: VoiceSessionConfig,
+    mut opts: VoiceConnectOptions,
+    retry_backoff: Duration,
+) -> Result<ConnectedVoiceSession, String> {
+    let mut resume_fallback_reason = None;
+    let primary = TungsteniteGeminiLiveSession::connect_with_setup_retry(
         url,
         api_key,
-        cfg.clone(),
-        opts.clone(),
+        &cfg,
+        &opts,
+        Some(retry_backoff),
     )
-    .await
-    {
-        Ok(s) => Ok(s),
-        Err(e) if resume_requested => {
-            tracing::warn!(error = %e, "direct voice connect with resume handle failed; retrying fresh");
-            resumed = false;
-            resume_fallback_reason = Some(redact_secret_from_error(&e, api_key));
-            let fresh_opts = opts.clone().with_resume_handle(None);
-            match TungsteniteGeminiLiveSession::connect_to_url_with_options(
+    .await;
+    let session = match primary {
+        Err(error) if opts.resume_handle.is_some() && !is_billing_or_quota_error(&error) => {
+            tracing::warn!(
+                event = "voice_resume_failed",
+                "Retrying without the resume handle"
+            );
+            resume_fallback_reason = Some(redact_secret_from_error(&error, api_key));
+            opts.resume_handle = None;
+            TungsteniteGeminiLiveSession::connect_with_setup_retry(
                 url,
                 api_key,
-                cfg.clone(),
-                fresh_opts.clone(),
+                &cfg,
+                &opts,
+                Some(retry_backoff),
             )
             .await
-            {
-                Ok(s) => Ok(s),
-                Err(e2) if !cfg.manual_vad && fresh_opts.vad.is_some() && e2.contains("1007") => {
-                    tracing::warn!(error = %e2, "fresh voice connect hit 1007 with custom VAD; retrying with server-default VAD");
-                    TungsteniteGeminiLiveSession::connect_to_url_with_options(
-                        url,
-                        api_key,
-                        cfg.clone(),
-                        fresh_opts.with_vad(None),
-                    )
-                    .await
-                    .map_err(|e3| format!("{e} / fresh: {e2} / default-vad: {e3}"))
-                }
-                Err(e2) => Err(format!("{e} / fresh: {e2}")),
-            }
         }
-        Err(e) if !cfg.manual_vad && opts.vad.is_some() && e.contains("1007") => {
-            tracing::warn!(error = %e, "direct voice connect hit 1007 with custom VAD; retrying with server-default VAD");
-            TungsteniteGeminiLiveSession::connect_to_url_with_options(
-                url,
-                api_key,
-                cfg.clone(),
-                opts.clone().with_vad(None),
-            )
-            .await
-            .map_err(|e2| format!("{e} / default-vad: {e2}"))
-        }
-        Err(e) => Err(e),
-    };
-    match primary {
-        Ok(s) => Ok(ConnectedVoiceSession {
-            system_instruction_sha256: s.system_instruction_sha256.clone(),
-            backend: s.backend_name(),
-            session: Arc::new(s),
-            resumed,
-            resume_fallback_reason,
-            primary_error: None,
-        }),
-        Err(ws_err) => Err(format!("voice connect failed: {ws_err}")),
+        result => result,
     }
+    // Classify the terminal attempt. An earlier rejected resume handle may carry a different code.
+    .map_err(|error| format!("voice connect failed: {error}"))?;
+    Ok(ConnectedVoiceSession {
+        system_instruction_sha256: session.system_instruction_sha256.clone(),
+        backend: session.backend_name(),
+        session: Arc::new(session),
+        resumed: opts.resume_handle.is_some(),
+        resume_fallback_reason,
+        primary_error: None,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -3646,6 +3694,148 @@ mod tests {
         let literal_err = format!("handshake rejected credential {key} during upgrade");
         let cleaned_lit = redact_secret_from_error(&literal_err, key);
         assert_eq!(cleaned_lit, "handshake rejected credential [REDACTED] during upgrade");
+    }
+
+    #[test]
+    fn billing_and_quota_rejections_override_transient_ws_1011() {
+        for reason in [
+            "HTTP 402",
+            "Prepayment",
+            "BILLING",
+            "Exceeded your current quota",
+            "RESOURCE_EXHAUSTED",
+            "insufficient quota",
+            "Quota exceeded",
+            "API key",
+            "PERMISSION_DENIED",
+            "Unauthorized",
+            "HTTP 401",
+            "HTTP 403",
+        ] {
+            let msg = format!("tungstenite closed before setupComplete (1011:{reason})");
+            assert!(is_billing_or_quota_error(&msg), "{reason}");
+            assert!(!is_transient_ws_1011(&msg), "{reason}");
+        }
+        assert!(is_transient_ws_1011("1011 internal server error"));
+        assert!(!is_transient_ws_1011("closed (1007:invalid field)"));
+        assert!(!is_transient_ws_1011("closed (1007:invalid field 1011)"));
+        assert!(!is_transient_ws_1011("request 1011 timed out"));
+        assert!(!is_transient_ws_1011("request 10112 timed out"));
+        assert!(!is_billing_or_quota_error(
+            "closed (4401:peer gone after 402ms)"
+        ));
+    }
+
+    // Serve setup rejections followed by a successful upgrade. Keep accepting until the client
+    // returns so an unexpected retry is visible even in tests that expect a terminal error.
+    async fn connect_with_mock_closes(
+        closes: &[(u16, &str)],
+        expected_resume_attempts: &[bool],
+    ) -> Result<ConnectedVoiceSession, String> {
+        use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let cfg = VoiceSessionConfig {
+            model: DEFAULT_GEMINI_LIVE_MODEL.into(),
+            system_instruction: "rules\n\n# Live Device State\nforeground=home".into(),
+            voice: "Kore".into(),
+            tools: vec![],
+            manual_vad: false,
+        };
+        let opts = VoiceConnectOptions::default()
+            .with_resume_handle(expected_resume_attempts[0].then(|| "warm".into()));
+        let mut attempts = Vec::new();
+        let server = async {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let frame = ws.next().await.unwrap().unwrap();
+                let setup: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                let attempt = attempts.len();
+                attempts.push(setup["setup"]["sessionResumption"].get("handle").is_some());
+                if let Some(&(code, reason)) = closes.get(attempt) {
+                    ws.send(Message::Close(Some(CloseFrame {
+                        code: code.into(),
+                        reason: reason.to_owned().into(),
+                    })))
+                    .await
+                    .unwrap();
+                } else {
+                    ws.send(Message::Text(r#"{"setupComplete":{}}"#.into()))
+                        .await
+                        .unwrap();
+                    let _ = ws.next().await;
+                }
+            }
+        };
+        let result = tokio::select! {
+            result = connect_voice_session_with_backoff(&url, "", cfg, opts, Duration::ZERO) => result,
+            _ = server => unreachable!(),
+            _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("voice setup stalled"),
+        };
+        assert_eq!(attempts, expected_resume_attempts);
+        result
+    }
+
+    #[tokio::test]
+    async fn connect_retries_transient_ws_1011_once_before_audio() {
+        let conn =
+            connect_with_mock_closes(&[(1011, "1011 internal server error")], &[false, false])
+                .await
+                .unwrap();
+        assert!(!conn.resumed);
+        assert!(conn.resume_fallback_reason.is_none());
+        assert!(matches!(
+            conn.session
+                .next_event(Duration::from_secs(1))
+                .await
+                .unwrap(),
+            Some(VoiceEvent::SessionReady)
+        ));
+    }
+
+    #[tokio::test]
+    async fn connect_fails_fast_on_billing_even_with_resume_or_history() {
+        for resumed in [false, true] {
+            let error = connect_with_mock_closes(
+                &[(1011, "1011 Your prepayment credits are depleted")],
+                &[resumed],
+            )
+            .await
+            .err()
+            .unwrap();
+            assert!(error.contains("1011") && is_billing_or_quota_error(&error));
+        }
+        assert!(
+            connect_with_mock_closes(&[(1007, "historyConfig: PERMISSION_DENIED")], &[false])
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn fresh_after_rejected_resume_has_one_shared_retry() {
+        let expired = (1008, "expired handle");
+        let transient = (1011, "internal server error");
+        let conn = connect_with_mock_closes(&[expired, transient], &[true, false, false])
+            .await
+            .unwrap();
+        assert!(!conn.resumed);
+        assert!(
+            conn.resume_fallback_reason
+                .unwrap()
+                .contains("expired handle")
+        );
+        for first in [transient, (1007, "historyConfig unsupported")] {
+            let error =
+                connect_with_mock_closes(&[expired, first, transient], &[true, false, false])
+                    .await
+                    .err()
+                    .unwrap();
+            assert!(is_transient_ws_1011(&error));
+            assert!(!error.contains("1008"));
+        }
     }
 
     #[test]

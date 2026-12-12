@@ -1450,6 +1450,8 @@ pub struct LiveVoiceTurnHandle {
     pub(super) wake_outcome: Arc<std::sync::atomic::AtomicU8>,
     /// True once this live session is running on a resumed or multi-turn provider session.
     pub(super) was_resumed: Arc<AtomicBool>,
+    /// Published before QuackVoiceDone. Only the matching handle can supply failure metadata.
+    terminal_error: Arc<std::sync::OnceLock<(String, Option<u16>)>>,
     /// Set when the live session detected a wedged/non-resumable `ResumeToken` so `Core` can
     /// transparently reconnect on a fresh session instead of dropping `phase -> home`.
     pub(super) wedged_resume: Arc<AtomicBool>,
@@ -1502,6 +1504,13 @@ impl LiveVoiceTurnHandle {
     /// follow-up turn.
     pub fn was_resumed(&self) -> bool {
         self.was_resumed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn terminal_error(&self) -> (Option<&str>, Option<u16>) {
+        self.terminal_error
+            .get()
+            .map(|(kind, code)| (Some(kind.as_str()), *code))
+            .unwrap_or_default()
     }
 
     #[cfg(all(test, feature = "qa"))]
@@ -2027,6 +2036,8 @@ impl QuackApplianceController {
         let wake_outcome_bg = Arc::clone(&wake_outcome);
         let was_resumed = Arc::new(AtomicBool::new(false));
         let was_resumed_bg = Arc::clone(&was_resumed);
+        let terminal_error = Arc::new(std::sync::OnceLock::new());
+        let terminal_error_bg = Arc::clone(&terminal_error);
         let wedged_resume = Arc::new(AtomicBool::new(false));
         let wedged_resume_bg = Arc::clone(&wedged_resume);
         let pcm24k_zero_dropout = Arc::new(AtomicBool::new(false));
@@ -2151,6 +2162,11 @@ impl QuackApplianceController {
 
             let mut turn_id = initial_turn_id;
             let mut timer = ActiveTurnTimer::start(turn_id, presentation_id);
+            let publish_terminal_error = |trace: &TurnTrace| {
+                if let Some(kind) = &trace.error_kind {
+                    let _ = terminal_error_bg.set((kind.clone(), trace.ws_close_code));
+                }
+            };
             let mut turn_origin_ms_since_session: u64 = 0;
             let stamp_local_vad_eos =
                 |timer: &mut ActiveTurnTimer, turn_origin_ms: u64| {
@@ -2356,7 +2372,8 @@ impl QuackApplianceController {
                             timer.trace.resumed = false;
                             timer.trace.resume_fallback_reason = conn
                                 .resume_fallback_reason
-                                .clone()
+                                .as_deref()
+                                .map(redact_voice_error_for_log)
                                 .or_else(|| Some("fresh_session_fallback".to_string()));
                         }
                         result.map(|c| {
@@ -2376,8 +2393,8 @@ impl QuackApplianceController {
                         dialogue(DialogueUpdate::ForgetThread);
                     }
                     capture.cancel();
-                    timer.trace.ws_close_code = extract_ws_close_code(&err);
-                    timer.trace.error_kind = Some(classify_voice_error(&err));
+                    record_voice_error(&mut timer.trace, "quack_voice_connect_error", &err);
+                    publish_terminal_error(&timer.trace);
                     stamp_live_acoustics(&mut timer.trace);
                     runtime.ctx.traces.push(timer.finish("connection_error"));
                     drop(activity);
@@ -2814,10 +2831,7 @@ impl QuackApplianceController {
                 macro_rules! send_response {
                     ($id:expr, $name:expr, $output:expr $(,)?) => {
                         if let Err(err) = session.send_tool_response($id, $name, $output).await {
-                            log::warn!(event = "quack_voice_tool_response_error", turn_id = turn_id;
-                                "Gemini Live tool response send failed: {err}");
-                            timer.trace.ws_close_code = extract_ws_close_code(&err);
-                            timer.trace.error_kind = Some(classify_voice_error(&err));
+                            record_voice_error(&mut timer.trace, "quack_voice_tool_response_error", &err);
                             outcome_ok = false;
                             abort_playback = true;
                             break 'live;
@@ -2835,10 +2849,7 @@ impl QuackApplianceController {
                             pending_screen_sync = true;
                             let batch = std::mem::take(&mut pending_tool_responses);
                             if let Err(err) = session.send_tool_response_batch(batch).await {
-                                log::warn!(event = "quack_voice_tool_response_error", turn_id = turn_id;
-                                    "Gemini Live tool response batch send failed: {err}");
-                                timer.trace.ws_close_code = extract_ws_close_code(&err);
-                                timer.trace.error_kind = Some(classify_voice_error(&err));
+                                record_voice_error(&mut timer.trace, "quack_voice_tool_response_error", &err);
                                 outcome_ok = false;
                                 abort_playback = true;
                                 break 'live;
@@ -3112,14 +3123,7 @@ impl QuackApplianceController {
                     LoopAction::Cancelled => break,
                     LoopAction::UplinkClosed => {}
                     LoopAction::UplinkFailed(err) => {
-                        log::warn!(
-                            event = "quack_voice_uplink_error",
-                            turn_id = turn_id,
-                            error = err.as_str();
-                            "Gemini Live audio uplink failed; closing dead turn cleanly: {err}"
-                        );
-                        timer.trace.ws_close_code = extract_ws_close_code(&err);
-                        timer.trace.error_kind = Some(classify_voice_error(&err));
+                        record_voice_error(&mut timer.trace, "quack_voice_uplink_error", &err);
                         outcome_ok = false;
                         abort_playback = true;
                         opening_guard.reset();
@@ -4984,14 +4988,11 @@ impl QuackApplianceController {
                             }
                             pending_screen_sync = true;
                             if let Err(err) = session.settle_tool_call_batch(&ids).await {
-                                log::warn!(
-                                    event = "quack_voice_tool_cancel_settle_error",
-                                    turn_id = turn_id,
-                                    error = err.as_str();
-                                    "Failed flushing remaining batched tool responses after cancellation: {err}"
+                                record_voice_error(
+                                    &mut timer.trace,
+                                    "quack_voice_tool_cancel_settle_error",
+                                    &err,
                                 );
-                                timer.trace.ws_close_code = extract_ws_close_code(&err);
-                                timer.trace.error_kind = Some(classify_voice_error(&err));
                                 outcome_ok = false;
                                 break;
                             }
@@ -5710,8 +5711,7 @@ impl QuackApplianceController {
                         }
                         Ok(None) => break,
                         Ok(Some(VoiceEvent::Error(err))) => {
-                            timer.trace.ws_close_code = extract_ws_close_code(&err);
-                            timer.trace.error_kind = Some(classify_voice_error(&err));
+                            record_voice_error(&mut timer.trace, "quack_voice_stream_error", &err);
                             outcome_ok = false;
                             break;
                         }
@@ -5727,8 +5727,7 @@ impl QuackApplianceController {
                                         "Project Quack voice session timed out quietly while idle (resume token preserved)"
                                     );
                                 } else {
-                                    timer.trace.ws_close_code = extract_ws_close_code(&err);
-                                    timer.trace.error_kind = Some(classify_voice_error(&err));
+                                    record_voice_error(&mut timer.trace, "quack_voice_stream_error", &err);
                                     outcome_ok = false;
                                 }
                             }
@@ -5800,6 +5799,7 @@ impl QuackApplianceController {
             // Local VAD ambient chatter without `saw_user_input_transcript` must NOT wipe the
             // `ResumeToken` or trigger replay storms.
             let wedged = !go_away_rotated
+                && timer.trace.error_kind.as_deref() != Some("billing_depleted")
                 && !not_addressed_closed
                 && !closed_for_terminal_action
                 && !closed_for_silent_ack
@@ -5981,6 +5981,9 @@ impl QuackApplianceController {
             timer.trace.go_away = go_away_received;
             stamp_local_vad_eos(&mut timer, turn_origin_ms_since_session);
             flush_turn_usage(&mut turn_usage, &mut step_usage, &mut timer);
+            if !outcome_ok {
+                publish_terminal_error(&timer.trace);
+            }
             if !closed_for_terminal_action {
                 runtime.ctx.traces.push(timer.finish(status));
             }
@@ -6012,6 +6015,7 @@ impl QuackApplianceController {
             user_pcm_admitted,
             wake_outcome,
             was_resumed,
+            terminal_error,
             wedged_resume,
             pcm24k_zero_dropout,
             saw_input_transcript,
@@ -7007,10 +7011,13 @@ async fn maybe_push_non_personal_screen_eye(
 }
 
 fn classify_voice_error(msg: &str) -> String {
-    let lower = msg.to_ascii_lowercase();
+    if quack_agent::voice::is_billing_or_quota_error(msg) {
+        return "billing_depleted".to_string();
+    }
     if let Some(code) = extract_ws_close_code(msg) {
         return format!("ws_{code}");
     }
+    let lower = msg.to_ascii_lowercase();
     if lower.contains("timeout") || lower.contains("timed out") {
         "timeout".to_string()
     } else if lower.contains("tls") || lower.contains("handshake") {
@@ -7022,6 +7029,40 @@ fn classify_voice_error(msg: &str) -> String {
     } else {
         "provider_error".to_string()
     }
+}
+
+fn redact_voice_error_for_log(msg: &str) -> String {
+    // Reject whole credential-bearing tokens before truncation, including short bearer
+    // credentials that the general-purpose privacy scrubber may treat as ordinary words.
+    let clean = quack_agent::policy::sanitize_text(msg, 480);
+    let mut words = clean.split_whitespace();
+    let mut safe = Vec::new();
+    while let Some(word) = words.next() {
+        let lower = word.to_ascii_lowercase();
+        if lower.ends_with("bearer") {
+            words.next();
+            safe.push("[REDACTED]");
+        } else if word.contains("AIza") || lower.contains("?key=") || lower.contains("&key=") {
+            safe.push("[REDACTED]");
+        } else {
+            safe.push(word);
+        }
+    }
+    // sanitize_text appends an ellipsis when clipping. Reserve one character for it.
+    quack_agent::policy::redact_live_context_text(&safe.join(" "), 239)
+}
+
+fn record_voice_error(trace: &mut TurnTrace, event: &'static str, msg: &str) {
+    trace.error_kind = Some(classify_voice_error(msg));
+    trace.ws_close_code = extract_ws_close_code(msg);
+    log::warn!(
+        event = event,
+        turn_id = trace.turn_id,
+        error_kind = trace.error_kind.as_deref(),
+        ws_close_code = trace.ws_close_code,
+        reason = redact_voice_error_for_log(msg).as_str();
+        "Direct voice transport failed"
+    );
 }
 
 #[derive(Clone)]
@@ -8060,6 +8101,49 @@ mod capture_tests {
     }
 
     #[test]
+    fn classify_voice_error_prioritizes_billing_and_preserves_ws_code() {
+        for (msg, kind, code) in [
+            (
+                "closed (1011:Your prepayment credits are depleted)",
+                "billing_depleted",
+                Some(1011),
+            ),
+            ("closed (1011:internal server error)", "ws_1011", Some(1011)),
+            ("HTTP 402 Payment Required", "billing_depleted", None),
+        ] {
+            assert_eq!(classify_voice_error(msg), kind);
+            let mut timer = ActiveTurnTimer::start(7, 7);
+            record_voice_error(&mut timer.trace, "quack_voice_connect_error", msg);
+            assert_eq!(timer.trace.error_kind.as_deref(), Some(kind));
+            assert_eq!(timer.trace.ws_close_code, code);
+        }
+    }
+
+    #[test]
+    fn redact_voice_error_for_log_strips_credentials_before_unicode_clipping() {
+        let msg = format!(
+            "1011 prepayment wss://ha.example/ws?key=one&alt=json path?x=y&key=two \
+             (AIzaFixture_12-test) Authorization:Bearer short bEaReR\tother\n{}",
+            "ש".repeat(400)
+        );
+        let safe = redact_voice_error_for_log(&msg);
+        assert!(safe.starts_with("1011 prepayment"));
+        for secret in [
+            "?key=", "&key=", "one", "two", "AIza", "Fixture", "short", "other", "\n", "\t",
+        ] {
+            assert!(
+                !safe.contains(secret),
+                "unexpected credential or control character"
+            );
+        }
+        assert_eq!(safe.chars().count(), 240);
+        assert_eq!(
+            redact_voice_error_for_log("internal error"),
+            "internal error"
+        );
+    }
+
+    #[test]
     fn idle_next_event_timeout_matcher_distinguishes_timeout_from_transport_errors() {
         assert!(is_idle_next_event_timeout("tungstenite next_event timed out"));
         assert!(is_idle_next_event_timeout("adk-realtime next_event timed out"));
@@ -8212,6 +8296,49 @@ mod capture_tests {
         async fn close(&self) -> Result<(), String> {
             self.closed.store(true, Ordering::Release);
             Ok(())
+        }
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn voice_stream_failure_publishes_billing_and_close_code_before_done() {
+        for provider_event in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut cfg = crate::config::Config::default();
+            cfg.paths.state_dir = dir.path().display().to_string();
+            let controller = QuackApplianceController::from_config(&cfg).unwrap();
+            let session = Arc::new(ScriptedResultVoiceSession::new());
+            session.push_ok(VoiceEvent::SessionReady);
+            session.push_ok(VoiceEvent::ResumeUnavailable);
+            let msg = "closed (1011:prepayment credits depleted)";
+            if provider_event {
+                session.push_ok(VoiceEvent::Error(msg.into()));
+            } else {
+                session.push_err(msg);
+            }
+            controller.inject_qa_voice(session);
+            let (core_tx, core_rx) = std::sync::mpsc::channel();
+            let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+            let handle = controller
+                .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+                .unwrap();
+            loop {
+                if let CoreEvent::QuackVoiceDone { turn_id, ok, .. } =
+                    core_rx.recv_timeout(Duration::from_secs(3)).unwrap()
+                {
+                    assert_eq!(turn_id, handle.turn_id());
+                    assert!(!ok);
+                    break;
+                }
+            }
+            assert!(!handle.wedged_resume_detected());
+            assert_eq!(
+                handle.terminal_error(),
+                (Some("billing_depleted"), Some(1011))
+            );
+            let traces = controller.runtime().ctx.traces.recent(1);
+            assert_eq!(traces[0].error_kind.as_deref(), Some("billing_depleted"));
+            assert_eq!(traces[0].ws_close_code, Some(1011));
         }
     }
 

@@ -2167,7 +2167,17 @@ impl Core {
                     self.d.mic.request_reset();
                     self.wave.clear();
                     if !ok && !pcm24k_dropout_detected {
-                        log::warn!(event = "quack_voice_error"; "Direct voice session failed");
+                        let (error_kind, ws_close_code) = done_handle
+                            .as_ref()
+                            .map(|handle| handle.terminal_error())
+                            .unwrap_or_default();
+                        log::warn!(
+                            event = "quack_voice_error",
+                            turn_id = turn_id,
+                            error_kind = error_kind,
+                            ws_close_code = ws_close_code;
+                            "Direct voice session failed"
+                        );
                         self.cue("error");
                         self.set_phase(Phase::Error);
                     } else {
