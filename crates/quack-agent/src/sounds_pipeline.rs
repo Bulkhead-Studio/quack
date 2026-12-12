@@ -1785,13 +1785,21 @@ impl SoundsPipeline {
                     .map(|entry| entry.ready_preference);
                 let owns_key = preference.is_some();
                 let preference = preference.unwrap_or(ReadyPreference::Quiet);
-                if let Ok((manifest, _, _)) = &result {
-                    self.job_registry.mark_ready(job_id, &manifest.id);
-                }
-                let result = if self.is_cancelled(job_id) {
-                    Err("cancelled".into())
-                } else {
-                    result
+                // Once `execute_pipeline` has crossed `try_begin_commit`, neither a concurrent
+                // `dismiss()` right after `mark_ready` nor a late `cancel()` on a post-commit
+                // failure may rewrite the outcome to `Cancelled`.
+                let result = match result {
+                    Ok(installed) => {
+                        self.job_registry.mark_ready(job_id, &installed.0.id);
+                        Ok(installed)
+                    }
+                    Err(err) => {
+                        if !self.job_registry.is_committing(job_id) && self.is_cancelled(job_id) {
+                            Err("cancelled".into())
+                        } else {
+                            Err(err)
+                        }
+                    }
                 };
                 let delivery = self.decisions.as_ref().filter(|_| {
                     result.is_ok() && preference == ReadyPreference::WhenConvenient
@@ -2420,8 +2428,10 @@ impl SoundsPipeline {
         verify_staged_pack(stage_path)?;
 
         // Linearize cancellation against irreversible publication (archive, LRU eviction, atomic
-        // swap, and stock shadow stamping) under the JobRegistry mutex so a late cancel can never
-        // report `Cancelled` while leaving disk/archive mutated.
+        // swap, and stock shadow stamping) under the JobRegistry mutex. The commit fence stays
+        // active all the way through terminal `mark_ready` / `mark_failed` so neither concurrent
+        // `cancel()` nor `dismiss()` can rewrite a committed install or post-commit failure into
+        // `Cancelled`.
         if !self.job_registry.try_begin_commit(job_id) {
             return Err("cancelled".into());
         }
@@ -2435,10 +2445,7 @@ impl SoundsPipeline {
                     .map_err(|e| format!("atomic archive sync: {e}")));
             // After an exchange this path holds the previous archive. On failure it holds staging.
             let _ = std::fs::remove_dir_all(&arch_tmp);
-            if let Err(err) = result {
-                self.job_registry.abort_commit(job_id);
-                return Err(err);
-            }
+            result?;
             Some(format!("file://{}", arch_dest.display()))
         } else {
             None
@@ -2446,22 +2453,12 @@ impl SoundsPipeline {
 
         // 7. Enforce 112 MiB installed cap (with 32 MiB reserved for pinned Packs) via LRU eviction
         // of unpinned packs ONLY — preserving SQLite FTS5 rows with `local_path = NULL`!
-        if let Err(err) = self.evict_for_install(manifest.total_bytes, manifest.pinned, &pack_id) {
-            self.job_registry.abort_commit(job_id);
-            return Err(err);
-        }
+        self.evict_for_install(manifest.total_bytes, manifest.pinned, &pack_id)?;
 
         // 8. Atomic install directly into `<packs_dir>/<pack_id>` preserving working packs on error.
-        let dest = match self
+        let dest = self
             .install_staged_pack_locked(stage_path, &manifest, &_dir_lock)
-            .await
-        {
-            Ok(dest) => dest,
-            Err(err) => {
-                self.job_registry.abort_commit(job_id);
-                return Err(err);
-            }
-        };
+            .await?;
 
         // 9. Update SQLite FTS5 Pack index + live hot Sounds catalog.
         let aliases_en = aliases_map
@@ -3953,6 +3950,53 @@ mod tests {
             let _ = reg.register("cancelled-job", "sounds.create", "Duck", "Staging", 0.5, 2);
             reg.cancel("cancelled-job").unwrap();
             assert!(!reg.try_begin_commit("cancelled-job"));
+
+            // And if a post-commit failure happens, the fence stays active through `mark_failed`
+            // so concurrent cancel cannot rewrite a failed publication into `Cancelled`.
+            let _ = reg.register("fail-commit-job", "sounds.create", "Duck", "Installing", 0.9, 3);
+            assert!(reg.try_begin_commit("fail-commit-job"));
+            assert!(reg.is_committing("fail-commit-job"));
+            assert!(reg.cancel("fail-commit-job").is_err());
+            reg.mark_failed("fail-commit-job", "budget exceeded");
+            assert!(!reg.is_committing("fail-commit-job"));
+            assert!(!reg.is_cancelled("fail-commit-job"));
+        }
+
+        // (e) Immediately dismissing a `Ready` job event on a concurrent subscriber must NOT
+        // rewrite a committed `sounds.create` job from `Installed` to `Cancelled`.
+        {
+            let jobs = Arc::new(JobRegistry::new());
+            let mut rx = jobs.subscribe();
+            let jobs_dismiss = Arc::clone(&jobs);
+            let dismisser = tokio::spawn(async move {
+                while let Ok(evt) = rx.recv().await {
+                    if let crate::jobs::JobEvent::Ready(rec) = evt {
+                        let _ = jobs_dismiss.dismiss(&rec.job_id);
+                        break;
+                    }
+                }
+            });
+            let p_ready = Arc::new(
+                SoundsPipeline::new(
+                    &packs,
+                    Some(dir.path().join("archive")),
+                    PackBudget::default(),
+                    Arc::new(FixtureVisualProvider::default()),
+                    Arc::new(FixtureAudioProvider::default()),
+                    Arc::new(SoundsCatalog::empty()),
+                    Arc::new(PackIndex::open(&dir.path().join("packs4.db")).unwrap()),
+                    Arc::new(SessionManager::default()),
+                    Arc::clone(&jobs),
+                )
+                .unwrap(),
+            );
+            let outcome = p_ready.create_and_wait("goat", None, false).await.unwrap();
+            let _ = dismisser.await;
+            assert!(
+                matches!(outcome.state, CreateJobState::Installed),
+                "dismissing Ready must keep Installed state, got {outcome:?}"
+            );
+            assert_eq!(stock_packs_status(&packs)["synced"], true);
         }
     }
 

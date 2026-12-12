@@ -203,8 +203,9 @@ impl JobRegistry {
     }
 
     /// Linearize publication commit against concurrent `cancel()` / `dismiss()` calls.
-    /// Returns `true` and fences further cancellation until `mark_ready` / `mark_failed` /
-    /// `abort_commit`; returns `false` if the job was already cancelled, dismissed, or terminal.
+    /// Returns `true` and fences further cancellation until `mark_ready` or `mark_failed`
+    /// atomically transitions the job to a terminal state; returns `false` if the job was
+    /// already cancelled, dismissed, or terminal.
     pub fn try_begin_commit(&self, job_id: &str) -> bool {
         let mut map = self.entries.lock().unwrap();
         let Some(entry) = map.get_mut(job_id) else {
@@ -217,12 +218,13 @@ impl JobRegistry {
         true
     }
 
-    /// Release the commit fence if publication failed before committing so the job can fail cleanly.
-    pub fn abort_commit(&self, job_id: &str) {
-        let mut map = self.entries.lock().unwrap();
-        if let Some(entry) = map.get_mut(job_id) {
-            entry.committing = false;
-        }
+    /// True if the job has crossed `try_begin_commit` and has not yet finalized.
+    pub fn is_committing(&self, job_id: &str) -> bool {
+        self.entries
+            .lock()
+            .unwrap()
+            .get(job_id)
+            .is_some_and(|e| e.committing)
     }
 
     /// Transition an active job to `Ready` with its `result_ref`.
