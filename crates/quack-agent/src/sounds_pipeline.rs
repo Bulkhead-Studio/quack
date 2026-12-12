@@ -1847,10 +1847,14 @@ impl SoundsPipeline {
                         rec.error = Some(err);
                     }
                     Err(err) => {
-                        tracing::warn!(job_id, subject, qualifier = qualifier.unwrap_or(""), error = %err, "sounds.create job failed");
-                        self.job_registry.mark_failed(job_id, &err);
-                        rec.state = CreateJobState::Failed;
-                        rec.error = Some(err);
+                        if self.job_registry.mark_failed(job_id, &err) {
+                            tracing::warn!(job_id, subject, qualifier = qualifier.unwrap_or(""), error = %err, "sounds.create job failed");
+                            rec.state = CreateJobState::Failed;
+                            rec.error = Some(err);
+                        } else {
+                            rec.state = CreateJobState::Cancelled;
+                            rec.error = Some("cancelled".into());
+                        }
                     }
                 }
             }
@@ -3957,9 +3961,15 @@ mod tests {
             assert!(reg.try_begin_commit("fail-commit-job"));
             assert!(reg.is_committing("fail-commit-job"));
             assert!(reg.cancel("fail-commit-job").is_err());
-            reg.mark_failed("fail-commit-job", "budget exceeded");
+            assert!(reg.mark_failed("fail-commit-job", "budget exceeded"));
             assert!(!reg.is_committing("fail-commit-job"));
             assert!(!reg.is_cancelled("fail-commit-job"));
+
+            // And if cancel already won before mark_failed on a pre-commit failure, mark_failed
+            // returns false so the pipeline propagates Cancelled matching the registry.
+            let _ = reg.register("race-fail-job", "sounds.create", "Duck", "Validating", 0.4, 4);
+            reg.cancel("race-fail-job").unwrap();
+            assert!(!reg.mark_failed("race-fail-job", "validation error"));
         }
 
         // (e) Immediately dismissing a `Ready` job event on a concurrent subscriber must NOT

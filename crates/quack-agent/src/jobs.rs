@@ -266,7 +266,9 @@ impl JobRegistry {
     }
 
     /// Transition an active job to `Failed` with error detail.
-    pub fn mark_failed(&self, job_id: &str, error: impl Into<String>) {
+    /// Returns `true` if `Failed` won the terminal transition, or `false` if the job was
+    /// already terminal (e.g. cancelled) or removed so callers never disagree with the registry.
+    pub fn mark_failed(&self, job_id: &str, error: impl Into<String>) -> bool {
         let emitted = {
             let mut map = self.entries.lock().unwrap();
             map.get_mut(job_id).and_then(|entry| {
@@ -283,6 +285,9 @@ impl JobRegistry {
         };
         if let Some(record) = emitted {
             let _ = self.events.send(JobEvent::Failed(record));
+            true
+        } else {
+            false
         }
     }
 
