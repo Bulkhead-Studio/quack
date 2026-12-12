@@ -1930,7 +1930,7 @@ pub fn evaluate_health_window(
 ) -> HealthScorecard {
     // Sort once so the overall rollup and every SHA see the same chronological order.
     let mut all_traces: Vec<&TurnTrace> = traces.iter().collect();
-    all_traces.sort_by_key(|trace| trace.started_at);
+    all_traces.sort_by_key(|trace| (trace.started_at, trace.turn_id));
     let all_wakes: Vec<&WakeTelemetryEvent> = wake_events.iter().collect();
     let eff_window = effective_window_hours(&all_traces, &all_wakes, window_hours);
 

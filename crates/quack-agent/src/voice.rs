@@ -1192,18 +1192,48 @@ fn redact_secret_from_error(msg: &str, secret: &str) -> String {
 /// A new socket cannot recover a billing, quota or authorization rejection.
 pub fn is_billing_or_quota_error(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
-    lower
+    let tokens: Vec<&str> = lower
         .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|word| matches!(word, "401" | "402" | "403"))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let has_http_auth_or_billing_code = tokens.iter().enumerate().any(|(i, &tok)| {
+        if !matches!(tok, "401" | "402" | "403") {
+            return false;
+        }
+        let prev1 = i.checked_sub(1).and_then(|j| tokens.get(j)).copied();
+        let prev2 = i.checked_sub(2).and_then(|j| tokens.get(j)).copied();
+        let prev3 = i.checked_sub(3).and_then(|j| tokens.get(j)).copied();
+        let next1 = tokens.get(i + 1).copied();
+        let preceded_by_http_or_status = matches!(prev1, Some("http" | "status"))
+            || matches!(
+                (prev2, prev1),
+                (Some("http"), Some("error" | "status" | "code" | "2"))
+                    | (Some("status"), Some("code"))
+            )
+            || matches!(
+                (prev3, prev2, prev1),
+                (Some("http"), Some("1"), Some("0" | "1"))
+            );
+        let followed_by_reason = matches!(
+            (tok, next1),
+            ("401", Some("unauthorized"))
+                | ("402", Some("payment"))
+                | ("403", Some("forbidden"))
+        );
+        preceded_by_http_or_status || followed_by_reason
+    });
+    has_http_auth_or_billing_code
         || [
             "prepay",
             "billing",
+            "payment required",
             "exceeded your current quota",
             "resource_exhausted",
             "insufficient quota",
             "quota exceeded",
             "api key",
             "permission_denied",
+            "unauthenticated",
             "unauthorized",
         ]
         .iter()
@@ -1269,6 +1299,24 @@ impl TungsteniteGeminiLiveSession {
         if opts.resume_handle.is_some() || is_billing_or_quota_error(&error) {
             return Err(error);
         }
+        let lower_err = error.to_ascii_lowercase();
+        let has_history = setup.get("historyConfig").is_some();
+        let has_custom_vad = retry_backoff.is_some()
+            && !cfg.manual_vad
+            && opts.vad.is_some()
+            && setup.get("realtimeInputConfig").is_some();
+        let mentions_history =
+            lower_err.contains("historyconfig") || lower_err.contains("history_config");
+        let mentions_vad = lower_err.contains("realtimeinputconfig")
+            || lower_err.contains("realtime_input_config")
+            || lower_err.contains("automaticactivitydetection")
+            || lower_err.contains("automatic_activity_detection")
+            || lower_err.contains("activityhandling")
+            || lower_err.contains("activity_handling")
+            || lower_err
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|w| w == "vad");
+
         if let Some(backoff) = retry_backoff
             && is_transient_ws_1011(&error)
         {
@@ -1277,25 +1325,29 @@ impl TungsteniteGeminiLiveSession {
                 "Retrying fresh voice setup"
             );
             tokio::time::sleep(backoff).await;
-        } else if setup.get("historyConfig").is_some()
-            && (error.contains("1007") || error.to_ascii_lowercase().contains("historyconfig"))
+        } else if (error.contains("1007") && (has_history || has_custom_vad))
+            || (has_history && mentions_history)
         {
-            tracing::warn!(
-                event = "voice_history_unsupported",
-                "Retrying with inline context"
-            );
-            setup.as_object_mut().unwrap().remove("historyConfig");
-            setup["systemInstruction"]["parts"][0]["text"] = json!(cfg.system_instruction);
-        } else if retry_backoff.is_some()
-            && !cfg.manual_vad
-            && opts.vad.is_some()
-            && error.contains("1007")
-        {
-            tracing::warn!(
-                event = "voice_vad_unsupported",
-                "Retrying with server-default VAD"
-            );
-            setup.as_object_mut().unwrap().remove("realtimeInputConfig");
+            let strip_history = has_history && (mentions_history || !mentions_vad);
+            let strip_vad = has_custom_vad && (mentions_vad || !mentions_history);
+            if strip_history {
+                tracing::warn!(
+                    event = "voice_history_unsupported",
+                    "Retrying with inline context"
+                );
+                setup.as_object_mut().unwrap().remove("historyConfig");
+                setup["systemInstruction"]["parts"][0]["text"] = json!(cfg.system_instruction);
+            }
+            if strip_vad {
+                tracing::warn!(
+                    event = "voice_vad_unsupported",
+                    "Retrying with server-default VAD"
+                );
+                setup.as_object_mut().unwrap().remove("realtimeInputConfig");
+            }
+            if !strip_history && !strip_vad {
+                return Err(error);
+            }
         } else {
             return Err(error);
         }
@@ -3711,6 +3763,11 @@ mod tests {
             "Unauthorized",
             "HTTP 401",
             "HTTP 403",
+            "HTTP error: 402 Payment Required",
+            "HTTP/1.1 402",
+            "status 403",
+            "403 Forbidden",
+            "UNAUTHENTICATED",
         ] {
             let msg = format!("tungstenite closed before setupComplete (1011:{reason})");
             assert!(is_billing_or_quota_error(&msg), "{reason}");
@@ -3721,8 +3778,20 @@ mod tests {
         assert!(!is_transient_ws_1011("closed (1007:invalid field 1011)"));
         assert!(!is_transient_ws_1011("request 1011 timed out"));
         assert!(!is_transient_ws_1011("request 10112 timed out"));
-        assert!(!is_billing_or_quota_error(
-            "closed (4401:peer gone after 402ms)"
+        for non_billing in [
+            "closed (4401:peer gone after 402ms)",
+            "gemini json parse: expected value at line 1 column 402",
+            "tungstenite closed before setupComplete (1011:Internal error; retry in 402 ms)",
+            "tungstenite closed before setupComplete (1011:Internal error, request 401)",
+            "tungstenite closed before setupComplete (1008:Resume handle expired at 2026-12-13 10:04:02.403)",
+        ] {
+            assert!(
+                !is_billing_or_quota_error(non_billing),
+                "false positive billing classification on: {non_billing}"
+            );
+        }
+        assert!(is_transient_ws_1011(
+            "tungstenite closed before setupComplete (1011:Internal error; retry in 402 ms)"
         ));
     }
 
@@ -3990,6 +4059,77 @@ mod tests {
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
         let _ = connected.session.close().await;
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn connect_falls_back_to_server_default_vad_on_1007_with_live_device_state_prompt() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+        use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+
+        for (close_reason, expect_history_kept) in [
+            ("1007 unknown VAD field", true),
+            ("1007 invalid argument", false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let attempts_srv = Arc::clone(&attempts);
+            let reason_owned = close_reason.to_string();
+
+            let server = tokio::spawn(async move {
+                for _ in 0..2 {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                    let attempt = attempts_srv.fetch_add(1, Ordering::SeqCst);
+                    let Some(Ok(Message::Text(setup_txt))) = ws.next().await else {
+                        panic!("expected setup frame");
+                    };
+                    let setup_json: Value = serde_json::from_str(&setup_txt).unwrap();
+                    if attempt == 0 {
+                        assert!(setup_json["setup"].get("historyConfig").is_some());
+                        assert!(setup_json["setup"].get("realtimeInputConfig").is_some());
+                        let _ = ws
+                            .send(Message::Close(Some(CloseFrame {
+                                code: CloseCode::Invalid,
+                                reason: reason_owned.clone().into(),
+                            })))
+                            .await;
+                        continue;
+                    }
+                    assert!(
+                        setup_json["setup"].get("realtimeInputConfig").is_none(),
+                        "retry must strip realtimeInputConfig for `{reason_owned}`"
+                    );
+                    assert_eq!(
+                        setup_json["setup"].get("historyConfig").is_some(),
+                        expect_history_kept,
+                        "unexpected historyConfig presence for `{reason_owned}`"
+                    );
+                    ws.send(Message::Text(r#"{"setupComplete":{}}"#.into()))
+                        .await
+                        .unwrap();
+                    let _ = ws.close(None).await;
+                }
+            });
+
+            let cfg = VoiceSessionConfig {
+                model: DEFAULT_GEMINI_LIVE_MODEL.to_string(),
+                system_instruction: "be brief\n\n# Live Device State\nforeground=home".into(),
+                voice: "Puck".into(),
+                tools: vec![],
+                manual_vad: false,
+            };
+            let url = format!("ws://{addr}");
+            let connected =
+                connect_voice_session_to_url(&url, "", cfg, VoiceConnectOptions::default())
+                    .await
+                    .expect("1007 with historyConfig + custom VAD must recover on single retry");
+            assert_eq!(attempts.load(Ordering::SeqCst), 2);
+            let _ = connected.session.close().await;
+            server.await.unwrap();
+        }
     }
 
     #[tokio::test]

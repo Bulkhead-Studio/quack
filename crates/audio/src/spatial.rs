@@ -486,6 +486,7 @@ pub struct DualMicSpatialProcessor {
     cov_ring_valid: usize,
     noise_hops_learned: u32,
     prev_speech_frozen: bool,
+    pending_external_rollback: bool,
 
     // Fast smoothed stereo PSD for Schwarz–Kellermann CDR & post-MVDR output PSD
     cdr_psd: [Cov2x2; STFT_BINS],
@@ -623,6 +624,7 @@ impl DualMicSpatialProcessor {
             cov_ring_valid: 0,
             noise_hops_learned: 0,
             prev_speech_frozen: false,
+            pending_external_rollback: false,
             cdr_psd: [Cov2x2::default(); STFT_BINS],
             post_mvdr_psd: [0.0; STFT_BINS],
             noise_is_directional: false,
@@ -963,10 +965,16 @@ impl DualMicSpatialProcessor {
         };
         let speech_active = external_speech_active || internal_speech;
 
-        // 4. Pre-onset 80 ms covariance rollback on `false -> true` speech transition.
-        if speech_active && !self.prev_speech_frozen {
+        // 4. Pre-onset 80 ms covariance rollback on `false -> true` speech transition, or when
+        //    external VAD confirms speech after an internal-only transition deferred rollback
+        //    due to insufficient unfrozen ring history (`< INTERNAL_ROLLBACK_MIN_RING_HOPS`).
+        let newly_frozen = speech_active && !self.prev_speech_frozen;
+        if newly_frozen {
             self.onset_fast_steer_blocks = 4;
             self.ema_initialized = false;
+        }
+        let deferred_external_confirm = external_speech_active && self.pending_external_rollback;
+        if newly_frozen || deferred_external_confirm {
             let min_ring = if external_speech_active {
                 1
             } else {
@@ -984,8 +992,14 @@ impl DualMicSpatialProcessor {
                 // afterward can never restore discarded hops from onset 1.
                 self.cov_ring_valid = 0;
                 self.cov_ring_wr = 0;
+                self.pending_external_rollback = false;
                 self.rollback_count = self.rollback_count.saturating_add(1);
+            } else if !external_speech_active && self.cov_ring_valid > 0 {
+                self.pending_external_rollback = true;
             }
+        }
+        if !speech_active {
+            self.pending_external_rollback = false;
         }
         self.prev_speech_frozen = speech_active;
 
@@ -1440,8 +1454,12 @@ impl DualMicSpatialProcessor {
         };
         self.whitened_ema = 0.70 * self.whitened_ema + 0.30 * mean_whitened;
 
-        let prev_short = self.energy_ema_short.max(1e-12);
-        let rel_diff = ((speech_energy - prev_short) / prev_short).abs().min(3.0);
+        let rel_diff = if speech_energy <= 1e-10 && self.energy_ema_short <= 1e-10 {
+            0.0
+        } else {
+            let prev_short = self.energy_ema_short.max(1e-12);
+            ((speech_energy - prev_short) / prev_short).abs().min(3.0)
+        };
         self.energy_ema_short = 0.85 * self.energy_ema_short + 0.15 * speech_energy;
         self.energy_var_ema = 0.96 * self.energy_var_ema + 0.04 * rel_diff;
 
@@ -1972,6 +1990,7 @@ impl DualMicSpatialProcessor {
         self.cov_ring_valid = 0;
         self.noise_hops_learned = 0;
         self.prev_speech_frozen = false;
+        self.pending_external_rollback = false;
         self.cdr_psd.fill(Cov2x2::default());
         self.post_mvdr_psd.fill(0.0);
         self.cdr_gain_raw.fill(1.0);
@@ -2130,6 +2149,7 @@ impl DualMicSpatialProcessor {
             self.noise_hops_learned = 0;
             self.cov_ring_valid = 0;
             self.cov_ring_wr = 0;
+            self.pending_external_rollback = false;
             self.noise_is_directional = false;
             self.has_speech_lag_lock = false;
             self.ema_initialized = false;
@@ -2805,6 +2825,60 @@ mod tests {
         assert!(
             speech_frozen_blocks >= 35,
             "real speech onset must stay frozen across active speech (frozen {speech_frozen_blocks}/50 blocks)"
+        );
+    }
+
+    #[test]
+    fn delayed_external_vad_confirmation_executes_deferred_rollback() {
+        let mut p = DualMicSpatialProcessor::default();
+        let mut out = [0i16; 320];
+        let q = VirtualSpatialKitchen::thinksmart_kitchen().synth_range_hood(26_560, 23, 0.001);
+        let q: Vec<i16> = q.into_iter().map(f32_to_i16).collect();
+        let s = crate::virtual_room::synth_speech_band_16k(16_000, 0x59EE_C401, 0.25);
+        for f in q[..16_000].chunks_exact(320) {
+            p.process_stereo_16k_into(f, f, false, false, &mut out);
+        }
+        for f in s.chunks_exact(320) {
+            p.process_stereo_16k_into(f, f, true, false, &mut out);
+        }
+        assert_eq!(p.rollback_count(), 1);
+        for f in q[16_000..26_240].chunks_exact(320) {
+            p.process_stereo_16k_into(f, f, true, false, &mut out);
+        }
+        // Only 1 unfrozen frame (5 hops < INTERNAL_ROLLBACK_MIN_RING_HOPS) separates utterance 1
+        // from utterance 2, so the internal onset guard latches before external VAD confirms.
+        p.process_stereo_16k_into(&q[26_240..], &q[26_240..], false, false, &mut out);
+        for (i, f) in s.chunks_exact(320).enumerate() {
+            p.process_stereo_16k_into(f, f, i >= 2, false, &mut out);
+        }
+        assert_eq!(
+            p.rollback_count(),
+            2,
+            "external VAD confirmation must execute deferred covariance rollback"
+        );
+    }
+
+    #[test]
+    fn digital_silence_does_not_inflate_ambient_flux_or_slow_speech_onset() {
+        let mut p = DualMicSpatialProcessor::default();
+        let mut out = [0i16; 320];
+        let zeros = [0i16; 320];
+        // Feed 1.5 s of exact digital silence.
+        for _ in 0..75 {
+            p.process_stereo_16k_into(&zeros, &zeros, false, false, &mut out);
+        }
+        assert!(
+            p.ambient_var_ema < 0.05,
+            "digital silence must not classify as high flux (got ambient_var_ema={:.4})",
+            p.ambient_var_ema
+        );
+        // Immediate speech onset after digital silence must freeze on the first 20 ms frame
+        // (2-hop stationary confirmation = 8 ms), not wait 24 ms for high-flux confirmation.
+        let s = crate::virtual_room::synth_speech_band_16k(320, 0x59EE_C401, 0.25);
+        p.process_stereo_16k_into(&s, &s, false, false, &mut out);
+        assert!(
+            p.telemetry().noise_frozen,
+            "speech onset after digital silence must freeze within first 20 ms frame"
         );
     }
 }

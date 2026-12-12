@@ -7032,14 +7032,28 @@ fn classify_voice_error(msg: &str) -> String {
 }
 
 fn redact_voice_error_for_log(msg: &str) -> String {
-    // Reject whole credential-bearing tokens before truncation, including short bearer
-    // credentials that the general-purpose privacy scrubber may treat as ordinary words.
-    let clean = quack_agent::policy::sanitize_text(msg, 480);
-    let mut words = clean.split_whitespace();
+    // Run the structured privacy/credential scrubber FIRST so multi-token secret labels such as
+    // `bearer token: <secret>`, `Authorization: Bearer token: <secret>`, and `Bearer = <secret>`
+    // are dropped intact before the short-bearer / raw-API-key fallback pass runs.
+    let scrubbed = quack_agent::policy::redact_live_context_text(msg, 480);
+    let mut words = scrubbed.split_whitespace().peekable();
     let mut safe = Vec::new();
     while let Some(word) = words.next() {
         let lower = word.to_ascii_lowercase();
-        if lower.ends_with("bearer") {
+        let trimmed_lower = word
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+            .to_ascii_lowercase();
+        if trimmed_lower.ends_with("bearer") {
+            while let Some(&next) = words.peek() {
+                let next_trim = next
+                    .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+                    .to_ascii_lowercase();
+                if matches!(next, ":" | "=") || matches!(next_trim.as_str(), "token" | "key") {
+                    words.next();
+                } else {
+                    break;
+                }
+            }
             words.next();
             safe.push("[REDACTED]");
         } else if word.contains("AIza") || lower.contains("?key=") || lower.contains("&key=") {
@@ -7049,7 +7063,7 @@ fn redact_voice_error_for_log(msg: &str) -> String {
         }
     }
     // sanitize_text appends an ellipsis when clipping. Reserve one character for it.
-    quack_agent::policy::redact_live_context_text(&safe.join(" "), 239)
+    quack_agent::policy::sanitize_text(&safe.join(" "), 239)
 }
 
 fn record_voice_error(trace: &mut TurnTrace, event: &'static str, msg: &str) {
@@ -8137,6 +8151,20 @@ mod capture_tests {
             );
         }
         assert_eq!(safe.chars().count(), 240);
+        for (raw, secret) in [
+            ("HTTP 401 invalid bearer token: MySecret99", "MySecret99"),
+            ("Authorization: Bearer token: MySecret99", "MySecret99"),
+            ("Bearer = MySecret99", "MySecret99"),
+            ("Bearer : MySecret99", "MySecret99"),
+            ("HTTP 401 \"Bearer\" short", "short"),
+            ("HTTP 401 \"Bearer short\"", "short"),
+        ] {
+            let redacted = redact_voice_error_for_log(raw);
+            assert!(
+                !redacted.contains(secret),
+                "leaked secret `{secret}` in `{redacted}` (raw=`{raw}`)"
+            );
+        }
         assert_eq!(
             redact_voice_error_for_log("internal error"),
             "internal error"

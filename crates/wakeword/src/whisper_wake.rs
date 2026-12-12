@@ -1631,6 +1631,7 @@ struct ProbeSlotState {
     fp_embs: Vec<Vec<f32>>,
     persist_path: Option<PathBuf>,
     last_max_neg_margin: Option<f32>,
+    adapt_rev: u64,
 }
 
 struct PendingTrigger {
@@ -1642,6 +1643,7 @@ struct PendingTrigger {
 struct SharedWhisperWakeState {
     slots: RwLock<Vec<ProbeSlotState>>,
     adapt_lock: Mutex<()>,
+    adapt_revision: AtomicU64,
     neg_bank_path: Option<PathBuf>,
     in_flight: AtomicBool,
     generation: AtomicU64,
@@ -1658,6 +1660,7 @@ impl SharedWhisperWakeState {
         let shared = Self {
             slots: RwLock::new(loaded_slots),
             adapt_lock: Mutex::new(()),
+            adapt_revision: AtomicU64::new(0),
             neg_bank_path,
             in_flight: AtomicBool::new(false),
             generation: AtomicU64::new(1),
@@ -1889,6 +1892,8 @@ fn apply_feedback_to_shared(
         if let Some(slot) = guard.iter_mut().find(|s| s.base.id == phrase_id)
             && self_heal_slot_if_degraded(slot, neg_bank.as_ref())
         {
+            let rev = shared.adapt_revision.fetch_add(1, Ordering::AcqRel) + 1;
+            slot.adapt_rev = rev;
             sync_adapt_telemetry(shared, &guard);
         }
     }
@@ -1938,17 +1943,20 @@ fn apply_feedback_to_shared(
                     );
                 }
             }
-            if let Ok(mut guard) = shared.slots.write() {
-                if let Some(slot) = guard
-                    .iter_mut()
-                    .find(|s| s.base.id == phrase_id && s.base.weights == base.weights)
-                {
+            {
+                let mut guard = shared.slots.write().unwrap_or_else(|e| e.into_inner());
+                if let Some(slot) = guard.iter_mut().find(|s| {
+                    s.base.id == phrase_id
+                        && s.base.weights == base.weights
+                        && s.base.bias == base.bias
+                        && s.persist_path == persist_path
+                }) {
+                    let rev = shared.adapt_revision.fetch_add(1, Ordering::AcqRel) + 1;
                     slot.active = adapted;
                     slot.pos_embs = cand_pos;
                     slot.fp_embs = cand_fp;
-                    if let Some(m) = margin {
-                        slot.last_max_neg_margin = Some(m);
-                    }
+                    slot.last_max_neg_margin = margin;
+                    slot.adapt_rev = rev;
                 }
                 sync_adapt_telemetry(shared, &guard);
             }
@@ -2039,10 +2047,12 @@ fn build_probe_slot_from_spec(
         fp_embs: loaded.history.fp_embs,
         persist_path,
         last_max_neg_margin: loaded.history.last_max_neg_margin,
+        adapt_rev: 0,
     })
 }
 
 fn reload_slots_into_shared(shared: &SharedWhisperWakeState, slots: &[WakeSlotSpec]) -> bool {
+    let start_rev = shared.adapt_revision.load(Ordering::Acquire);
     let mut next = Vec::with_capacity(slots.len());
     for spec in slots {
         let Ok(slot) = build_probe_slot_from_spec(spec, false) else {
@@ -2050,10 +2060,31 @@ fn reload_slots_into_shared(shared: &SharedWhisperWakeState, slots: &[WakeSlotSp
         };
         next.push(slot);
     }
-    if let Ok(mut guard) = shared.slots.write() {
-        *guard = next;
-        sync_adapt_telemetry(shared, &guard);
+    let mut guard = shared.slots.write().unwrap_or_else(|e| e.into_inner());
+    // Preserve any feedback or self-heal updates published while reload was reading from disk,
+    // without blocking the real-time wake thread on `adapt_lock`.
+    if shared.adapt_revision.load(Ordering::Acquire) != start_rev {
+        for slot in &mut next {
+            if let Some(cur) = guard.iter().find(|cur| {
+                cur.adapt_rev > start_rev
+                    && cur.base.id == slot.base.id
+                    && cur.base.weights == slot.base.weights
+                    && cur.base.bias == slot.base.bias
+                    && cur.persist_path == slot.persist_path
+            }) {
+                let mut merged_active = cur.active.clone();
+                merged_active.phrase = slot.base.phrase.clone();
+                merged_active.language_hint = slot.base.language_hint.clone();
+                slot.active = merged_active;
+                slot.pos_embs = cur.pos_embs.clone();
+                slot.fp_embs = cur.fp_embs.clone();
+                slot.last_max_neg_margin = cur.last_max_neg_margin;
+                slot.adapt_rev = cur.adapt_rev;
+            }
+        }
     }
+    *guard = next;
+    sync_adapt_telemetry(shared, &guard);
     true
 }
 
@@ -2120,6 +2151,7 @@ impl WhisperWakeGroup {
                 fp_embs: Vec::new(),
                 persist_path: None,
                 last_max_neg_margin: None,
+                adapt_rev: 0,
             })
             .collect();
         Self::from_loaded_slots(encoder_path, loaded_slots, neg_bank_path, sensitivity)
@@ -3144,8 +3176,10 @@ mod tests {
                 fp_embs: Vec::new(),
                 persist_path: Some(persist_path.clone()),
                 last_max_neg_margin: None,
+                adapt_rev: 0,
             }]),
             adapt_lock: Mutex::new(()),
+            adapt_revision: AtomicU64::new(0),
             neg_bank_path: None,
             in_flight: AtomicBool::new(false),
             generation: AtomicU64::new(1),
@@ -3291,6 +3325,7 @@ mod tests {
             fp_embs: vec![real_wake.clone(), real_wake],
             persist_path: Some(adapted_path.clone()),
             last_max_neg_margin: None,
+            adapt_rev: 0,
         };
         assert!(self_heal_slot_if_degraded(&mut slot, None));
         assert!(
@@ -3547,6 +3582,7 @@ mod tests {
                 fp_embs: Vec::new(),
                 persist_path: None,
                 last_max_neg_margin: None,
+                adapt_rev: 0,
             }],
             Some(neg_bank_path.clone()),
         );
@@ -3580,6 +3616,210 @@ mod tests {
             assert_eq!(guard[0].fp_embs, vec![fp_0, fp_1]);
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_hot_reload_preserves_accepted_adaptation_history() {
+        let dims = 64;
+        let norm = |mut v: Vec<f32>| -> Vec<f32> {
+            let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            for x in &mut v {
+                *x /= n + 1e-8;
+            }
+            v
+        };
+        let mut w_base = vec![0.0f32; dims];
+        w_base[0] = 2.0;
+        w_base[1] = 2.0;
+        let base = WhisperPhraseProbe {
+            id: "hey_quack".into(),
+            phrase: "Hey Quack".into(),
+            language_hint: Some("en".into()),
+            dims,
+            n_bins: 5,
+            win_mel_frames: 100,
+            threshold: 0.60,
+            media_delta: 0.10,
+            sens_delta: 0.25,
+            bias: -0.50,
+            weights: w_base,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "quack-ww-reload-race-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let base_path = dir.join("hey_quack.qwake");
+        let persist_path = dir.join("hey_quack.adapted.qwake");
+        fs::write(&base_path, base.to_bytes().unwrap()).unwrap();
+
+        let spec = WakeSlotSpec {
+            meta: crate::engine::WakeModelMeta {
+                id: "hey_quack".into(),
+                phrase: "Hey Quack".into(),
+                engine: WakeEngineKind::WhisperWake,
+                path: base_path.clone(),
+                cluster_paths: vec![base_path.clone(), persist_path.clone()],
+                language_hint: Some("en".into()),
+                user_recorded: false,
+                voice_clusters: 0,
+                read_only: true,
+            },
+            detector_cfg: crate::DetectorConfig::default(),
+            sensitivity: WakeSensitivityLevel::Normal,
+        };
+
+        let make_pos = |extra_idx: usize, a: f32, b: f32, c: f32, d: f32| -> Vec<f32> {
+            let mut v = vec![0.0f32; dims];
+            v[0] = a;
+            v[1] = b;
+            v[2] = c;
+            v[extra_idx] = d;
+            norm(v)
+        };
+        let pos_0 = make_pos(4, 0.45, 0.35, 0.82, 0.0);
+        let pos_1 = make_pos(4, 0.48, 0.36, 0.78, 0.16);
+        let pos_2 = make_pos(5, 0.44, 0.38, 0.79, 0.17);
+        let pos_3 = make_pos(6, 0.46, 0.37, 0.78, 0.18);
+
+        let initial_slot = build_probe_slot_from_spec(&spec, false).unwrap();
+        let shared = SharedWhisperWakeState::new(vec![initial_slot], None);
+        for emb in [pos_0.clone(), pos_1.clone(), pos_2.clone()] {
+            assert!(matches!(
+                apply_feedback_to_shared(&shared, "hey_quack", true, emb),
+                Some(AdaptationOutcome::Updated { .. })
+            ));
+        }
+
+        let fifo = dir.join("second.qwake");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut second = spec.clone();
+        second.meta.id = "second".into();
+        second.meta.cluster_paths = vec![fifo.clone()];
+
+        std::thread::scope(|scope| {
+            let reload =
+                scope.spawn(|| reload_slots_into_shared(&shared, &[spec.clone(), second]));
+            // Opening the FIFO writer synchronizes with the reload thread after it has already
+            // loaded `spec` (with 3 positives) from disk and blocked on `second`.
+            let mut writer = fs::File::create(&fifo).unwrap();
+            assert!(matches!(
+                apply_feedback_to_shared(&shared, "hey_quack", true, pos_3.clone()),
+                Some(AdaptationOutcome::Updated { .. })
+            ));
+            std::io::Write::write_all(&mut writer, &base.to_bytes().unwrap()).unwrap();
+            drop(writer);
+            assert!(reload.join().unwrap());
+        });
+
+        assert_eq!(shared.adaptation_stats().adapt_pos, 4);
+        assert!(matches!(
+            apply_feedback_to_shared(&shared, "hey_quack", true, pos_1.clone()),
+            Some(AdaptationOutcome::Updated { .. })
+        ));
+        let (_, disk_history) = load_qwake_with_history(&persist_path).unwrap();
+        assert_eq!(disk_history.pos_embs.len(), 5);
+        assert!(
+            disk_history.pos_embs.contains(&pos_3),
+            "concurrent hot-reload must not erase accepted adaptation history"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unavailable_negative_bank_clears_memory_and_disk_margin_consistently() {
+        let dims = 64;
+        let norm = |mut v: Vec<f32>| -> Vec<f32> {
+            let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            for x in &mut v {
+                *x /= n + 1e-8;
+            }
+            v
+        };
+        let mut w_base = vec![0.0f32; dims];
+        w_base[0] = 2.0;
+        w_base[1] = 2.0;
+        let base = WhisperPhraseProbe {
+            id: "hey_quack".into(),
+            phrase: "Hey Quack".into(),
+            language_hint: None,
+            dims,
+            n_bins: 5,
+            win_mel_frames: 100,
+            threshold: 0.60,
+            media_delta: 0.10,
+            sens_delta: 0.25,
+            bias: -0.50,
+            weights: w_base,
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "quack-ww-margin-sync-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let base_path = dir.join("hey_quack.qwake");
+        let persist_path = dir.join("hey_quack.adapted.qwake");
+        let neg_bank_path = dir.join("neg.bin");
+        fs::write(&base_path, base.to_bytes().unwrap()).unwrap();
+        let mut neg_v = vec![0.0f32; dims];
+        neg_v[8] = 1.0;
+        let bank = NegativeEmbeddingBank::from_embeddings(&[neg_v]).unwrap();
+        fs::write(&neg_bank_path, bank.to_bytes()).unwrap();
+
+        let spec = WakeSlotSpec {
+            meta: crate::engine::WakeModelMeta {
+                id: "hey_quack".into(),
+                phrase: "Hey Quack".into(),
+                engine: WakeEngineKind::WhisperWake,
+                path: base_path.clone(),
+                cluster_paths: vec![base_path, persist_path.clone()],
+                language_hint: None,
+                user_recorded: false,
+                voice_clusters: 0,
+                read_only: true,
+            },
+            detector_cfg: crate::DetectorConfig::default(),
+            sensitivity: WakeSensitivityLevel::Normal,
+        };
+        let slot = build_probe_slot_from_spec(&spec, false).unwrap();
+        let shared = SharedWhisperWakeState::new(vec![slot], Some(neg_bank_path.clone()));
+        let mut pos_a = vec![0.0f32; dims];
+        pos_a[0] = 0.45;
+        pos_a[1] = 0.35;
+        pos_a[2] = 0.82;
+        assert!(matches!(
+            apply_feedback_to_shared(&shared, "hey_quack", true, norm(pos_a)),
+            Some(AdaptationOutcome::Updated { .. })
+        ));
+        assert!(shared.adaptation_stats().adapt_max_neg_margin.is_some());
+
+        // Remove negative bank so the next update has `margin = None` on disk and in memory.
+        fs::remove_file(&neg_bank_path).unwrap();
+        let mut pos_b = vec![0.0f32; dims];
+        pos_b[0] = 0.48;
+        pos_b[1] = 0.36;
+        pos_b[2] = 0.78;
+        pos_b[4] = 0.16;
+        assert!(matches!(
+            apply_feedback_to_shared(&shared, "hey_quack", true, norm(pos_b)),
+            Some(AdaptationOutcome::Updated { .. })
+        ));
+        let (_, disk_history) = load_qwake_with_history(&persist_path).unwrap();
+        assert_eq!(disk_history.last_max_neg_margin, None);
+        assert_eq!(shared.adaptation_stats().adapt_max_neg_margin, None);
         let _ = fs::remove_dir_all(&dir);
     }
 
