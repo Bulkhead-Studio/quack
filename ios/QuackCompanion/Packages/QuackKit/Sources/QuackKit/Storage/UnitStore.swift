@@ -173,12 +173,13 @@ public final class UnitStore {
         guard let discoveredURL = discovered.baseURL else {
             return savedUnits.first { Self.strictlyMatches($0, discovered: discovered) }
         }
-        // Only treat a Bonjour advertisement as already paired if it matches BOTH the unit
-        // identity AND the paired origin (so a moved DHCP IP or spoofed host surfaces for
-        // explicit 6-digit tap-to-approve re-pairing instead of silently receiving credentials).
+        // Match when BOTH identity and a pinned/authenticated route match (normalized across
+        // trailing slashes and server-learned `.local`/LAN routes so DHCP renewals do not
+        // spuriously prompt re-pairing while unauthenticated spoofed IPs still fail closed).
         return savedUnits.first { saved in
             Self.strictlyMatches(saved, discovered: discovered)
-                && saved.lastKnownEndpointURL == discoveredURL
+                && (saved.matchesRouteURL(discoveredURL)
+                    || (discovered.txtHostURL.map { saved.matchesRouteURL($0) } ?? false))
         }
     }
 
@@ -443,6 +444,106 @@ public final class UnitStore {
     /// - Never learns loopback hosts (`localhost`, `127.x.x.x`, `::1`).
     /// - Never adds cleartext `http://` routes onto an HTTPS-only paired unit.
     /// - Preserves explicit user-paired routes and sorts LAN -> Tailscale -> HTTPS.
+    /// Atomically migrates a legacy non-UUID `SavedUnit` (paired before server UUIDs were stored)
+    /// to its server-verified `unit_id` after an authenticated `/api/state` response succeeds,
+    /// preserving Keychain bearer tokens, HTTPS-only policy, linked albums, routes, and active selection.
+    @discardableResult
+    public func migrateVerifiedUnitId(from oldId: String, to verifiedUnitId: String) -> SavedUnit? {
+        let trimmedNew = verifiedUnitId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedNew.isEmpty,
+              oldId != trimmedNew,
+              let oldIndex = savedUnits.firstIndex(where: { $0.id == oldId }) else {
+            return savedUnits.first(where: { $0.id == trimmedNew || $0.id == oldId })
+        }
+
+        let oldUnit = savedUnits[oldIndex]
+        let targetExisting = savedUnits.first(where: { $0.id == trimmedNew })
+        let targetAlreadyHasToken = targetExisting != nil && hasToken(for: trimmedNew)
+
+        // Never overwrite an existing canonical UUID's credential, and never weaken an
+        // adopted HTTPS-only token onto cleartext HTTP routes.
+        let adoptedOldToken: Bool
+        if targetAlreadyHasToken {
+            adoptedOldToken = false
+        } else if let existingToken = token(for: oldId) {
+            do {
+                try saveBearerToken(existingToken, for: trimmedNew)
+                adoptedOldToken = true
+            } catch {
+                return nil
+            }
+        } else {
+            adoptedOldToken = false
+        }
+
+        let mergedHTTPSOnly: Bool
+        if let targetExisting, targetAlreadyHasToken {
+            mergedHTTPSOnly = targetExisting.pairedOverHTTPSOnly
+        } else if adoptedOldToken {
+            mergedHTTPSOnly = oldUnit.pairedOverHTTPSOnly
+        } else {
+            mergedHTTPSOnly = (targetExisting?.pairedOverHTTPSOnly ?? oldUnit.pairedOverHTTPSOnly)
+        }
+
+        var mergedRoutes = targetExisting?.routes ?? []
+        for route in oldUnit.routes {
+            Self.upsertRoute(route, into: &mergedRoutes, preserveExplicit: true)
+        }
+        if mergedHTTPSOnly {
+            mergedRoutes = mergedRoutes.filter(\.isHTTPS)
+        }
+        var mergedAlbums = targetExisting?.linkedAlbums ?? []
+        for album in oldUnit.linkedAlbums where !mergedAlbums.contains(where: { $0.id == album.id }) {
+            mergedAlbums.append(album)
+        }
+        let mergedLastKnown = mergedHTTPSOnly
+            ? nil
+            : (targetExisting?.lastKnownEndpointURLString ?? oldUnit.lastKnownEndpointURLString)
+
+        let merged = SavedUnit(
+            id: trimmedNew,
+            friendlyName: targetExisting?.friendlyName.isEmpty == false ? targetExisting!.friendlyName : oldUnit.friendlyName,
+            bonjourServiceName: targetExisting?.bonjourServiceName ?? oldUnit.bonjourServiceName,
+            remoteURLString: targetExisting?.remoteURLString ?? oldUnit.remoteURLString,
+            lastKnownEndpointURLString: mergedLastKnown,
+            routes: mergedRoutes,
+            pairedOverHTTPSOnly: mergedHTTPSOnly,
+            linkedAlbums: mergedAlbums,
+            lastConnectedAt: max(targetExisting?.lastConnectedAt ?? .distantPast, oldUnit.lastConnectedAt ?? Date()),
+            homeGroup: targetExisting?.homeGroup ?? oldUnit.homeGroup,
+            calendarSyncEnabled: (targetExisting?.calendarSyncEnabled ?? false) || oldUnit.calendarSyncEnabled,
+            syncedCalendarIds: targetExisting?.syncedCalendarIds.isEmpty == false ? targetExisting!.syncedCalendarIds : oldUnit.syncedCalendarIds,
+            shareCalendarWithLinked: (targetExisting?.shareCalendarWithLinked ?? false) || oldUnit.shareCalendarWithLinked,
+            calendarSourceLabel: targetExisting?.calendarSourceLabel ?? oldUnit.calendarSourceLabel,
+            lastKnownVersion: targetExisting?.lastKnownVersion ?? oldUnit.lastKnownVersion,
+            lastKnownPalette: targetExisting?.lastKnownPalette ?? oldUnit.lastKnownPalette
+        )
+
+        if let existingIdx = savedUnits.firstIndex(where: { $0.id == trimmedNew }) {
+            savedUnits[existingIdx] = merged
+            savedUnits.removeAll { $0.id == oldId }
+        } else {
+            savedUnits[oldIndex] = merged
+        }
+
+        if let oldActiveRoute = activeRouteByUnitId.removeValue(forKey: oldId),
+           activeRouteByUnitId[trimmedNew] == nil,
+           (!mergedHTTPSOnly || oldActiveRoute.isHTTPS) {
+            activeRouteByUnitId[trimmedNew] = oldActiveRoute
+        }
+        if activeUnitId == oldId {
+            activeUnitId = trimmedNew
+        }
+        if defaults.string(forKey: lastShareUnitDefaultsKey) == oldId {
+            defaults.set(trimmedNew, forKey: lastShareUnitDefaultsKey)
+        }
+        // Persist the migrated unit record BEFORE deleting the legacy Keychain entry so a crash
+        // between steps never strands a saved record without a token.
+        persist()
+        clearToken(for: oldId)
+        return merged
+    }
+
     public func mergeLearnedRoutes(for unitId: String, reported: [DirectEndpointSummary]) {
         guard !reported.isEmpty,
               let index = savedUnits.firstIndex(where: { $0.id == unitId }) else { return }
@@ -475,6 +576,12 @@ public final class UnitStore {
             )
             if Self.upsertRoute(candidate, into: &routes, preserveExplicit: true) {
                 changed = true
+            }
+            if scheme == "http" && allowPlainHTTP && kind == .lan && !host.hasSuffix(".local") {
+                if savedUnits[index].lastKnownEndpointURLString.map(UnitRoute.normalize) != candidate.urlString {
+                    savedUnits[index].lastKnownEndpointURLString = candidate.urlString
+                    changed = true
+                }
             }
             if scheme == "https" && savedUnits[index].remoteURLString == nil {
                 savedUnits[index].remoteURLString = candidate.urlString
@@ -574,11 +681,16 @@ public final class UnitStore {
             return true
         }
         // Remote-only HTTPS units never derive online presence from unauthenticated LAN Bonjour.
-        guard !unit.pairedOverHTTPSOnly, let pinnedLocal = unit.lastKnownEndpointURL else {
+        guard !unit.pairedOverHTTPSOnly else {
             return false
         }
         return discovered.contains { item in
-            Self.strictlyMatches(unit, discovered: item) && item.baseURL == pinnedLocal
+            guard Self.strictlyMatches(unit, discovered: item),
+                  let baseURL = item.baseURL else {
+                return false
+            }
+            return unit.matchesRouteURL(baseURL)
+                || (item.txtHostURL.map { unit.matchesRouteURL($0) } ?? false)
         }
     }
 
@@ -639,10 +751,11 @@ public final class UnitStore {
             // Refresh passive metadata ONLY when the advertisement matches BOTH identity AND
             // the pinned LAN origin established at pairing time. Never rewrite credentials'
             // target origin from an unauthenticated Bonjour probe.
-            if let index = savedUnits.firstIndex(where: {
-                Self.strictlyMatches($0, discovered: item)
-                    && $0.remoteURLString == nil
-                    && $0.lastKnownEndpointURL == discoveredURL
+            if let index = savedUnits.firstIndex(where: { saved in
+                Self.strictlyMatches(saved, discovered: item)
+                    && saved.remoteURLString == nil
+                    && (saved.matchesRouteURL(discoveredURL)
+                        || (item.txtHostURL.map { saved.matchesRouteURL($0) } ?? false))
             }) {
                 if item.probedInfo?.unitId == savedUnits[index].id {
                     if savedUnits[index].friendlyName != item.displayName {

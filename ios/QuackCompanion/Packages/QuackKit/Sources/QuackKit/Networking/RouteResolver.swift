@@ -105,6 +105,15 @@ public enum UnitRouteRacer {
               !state.unit.unitId.isEmpty else {
             return
         }
+        // Only enforce strict conflict when the saved unit already carries an authoritative ID
+        // (UUID or synthetic test ID). Legacy pre-UUID records saved under a Bonjour service name
+        // (e.g. "QuackDev") that cryptographically authenticated with a pinned bearer token are
+        // allowed through so UnitStore migrates them to `state.unit.unitId`.
+        let isAuthoritativeExpected = UUID(uuidString: expectedUnitId) != nil
+            || expectedUnitId.hasPrefix("u-")
+        guard isAuthoritativeExpected else {
+            return
+        }
         if state.unit.unitId != expectedUnitId {
             throw QuackAPIError.conflict("Connected endpoint reported a different Quack display ID.")
         }

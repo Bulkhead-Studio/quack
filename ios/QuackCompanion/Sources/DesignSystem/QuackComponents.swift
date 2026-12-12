@@ -572,3 +572,20 @@ struct QuackRouteBadge: View {
         .accessibilityLabel(kind.shortLabel)
     }
 }
+
+/// Circular iOS 26/27 Liquid Glass toolbar/header control with crisp circle fallback on iOS 17–25.
+struct QuackCircularGlassButtonModifier: ViewModifier {
+    let fallbackBg: Color
+    let border: Color
+
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content
+                .glassEffect(.regular.interactive(), in: Circle())
+        } else {
+            content
+                .background(fallbackBg, in: Circle())
+                .overlay(Circle().strokeBorder(border, lineWidth: 1))
+        }
+    }
+}

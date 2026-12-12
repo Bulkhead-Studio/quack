@@ -65,12 +65,12 @@ struct DisplayWorkspaceView: View {
                 .ignoresSafeArea()
 
             VStack(spacing: 0) {
-                topBar
+                headerStrip
 
                 if coordinator.authExpiredUnitIds.contains(unit.id) {
                     sessionExpiredBanner
                         .padding(.horizontal, 18)
-                        .padding(.top, 12)
+                        .padding(.top, 10)
                 }
 
                 if let notice = coordinator.statusNotice {
@@ -78,7 +78,7 @@ struct DisplayWorkspaceView: View {
                         coordinator.statusNotice = nil
                     }
                     .padding(.horizontal, 18)
-                    .padding(.top, 10)
+                    .padding(.top, 8)
                 }
 
                 if let error = coordinator.errorMessage {
@@ -86,40 +86,30 @@ struct DisplayWorkspaceView: View {
                         coordinator.errorMessage = nil
                     }
                     .padding(.horizontal, 18)
-                    .padding(.top, 10)
+                    .padding(.top, 8)
                 }
 
-                TabView(selection: $activeTab) {
-                    DisplayControlsTab(coordinator: coordinator, unit: currentUnit)
-                        .background(palette.screenBg.color.ignoresSafeArea())
-                        .tag(DisplayWorkspaceTab.display)
-                        .tabItem {
-                            Label(DisplayWorkspaceTab.display.label, systemImage: DisplayWorkspaceTab.display.systemImage)
-                        }
-
-                    ScreensaverAlbumsTab(coordinator: coordinator, unit: currentUnit)
-                        .background(palette.screenBg.color.ignoresSafeArea())
-                        .tag(DisplayWorkspaceTab.photos)
-                        .tabItem {
-                            Label(DisplayWorkspaceTab.photos.label, systemImage: DisplayWorkspaceTab.photos.systemImage)
-                        }
-
-                    AccountsSyncTab(coordinator: coordinator, unit: currentUnit)
-                        .background(palette.screenBg.color.ignoresSafeArea())
-                        .tag(DisplayWorkspaceTab.accounts)
-                        .tabItem {
-                            Label(DisplayWorkspaceTab.accounts.label, systemImage: DisplayWorkspaceTab.accounts.systemImage)
-                        }
-
-                    VersionHistoryTab(coordinator: coordinator, unit: currentUnit)
-                        .background(palette.screenBg.color.ignoresSafeArea())
-                        .tag(DisplayWorkspaceTab.history)
-                        .tabItem {
-                            Label(DisplayWorkspaceTab.history.label, systemImage: DisplayWorkspaceTab.history.systemImage)
-                        }
+                Group {
+                    switch activeTab {
+                    case .display:
+                        DisplayControlsTab(coordinator: coordinator, unit: currentUnit)
+                    case .photos:
+                        ScreensaverAlbumsTab(coordinator: coordinator, unit: currentUnit)
+                    case .accounts:
+                        AccountsSyncTab(coordinator: coordinator, unit: currentUnit)
+                    case .history:
+                        VersionHistoryTab(coordinator: coordinator, unit: currentUnit)
+                    }
                 }
-                .tint(palette.id.isLight ? palette.panelAccent.color : palette.butter.color)
+                .background(palette.screenBg.color.ignoresSafeArea())
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .navigationTitle(currentUnit.friendlyName)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                statusPill
             }
         }
         .sheet(item: $repairTarget) { target in
@@ -147,88 +137,60 @@ struct DisplayWorkspaceView: View {
         coordinator.state(for: unit.id)
     }
 
-    private var topBar: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                Button {
-                    coordinator.clearMessages()
-                    coordinator.unitStore.clearActiveUnit()
-                } label: {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 15, weight: .bold))
-                        .foregroundStyle(palette.inkWhite.color)
-                        .frame(width: 38, height: 38)
-                        .background(
-                            palette.raisedBg.color,
-                            in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous)
-                                .strokeBorder(palette.ruleTop.color, lineWidth: 1)
-                        )
+    private var headerStrip: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 6) {
+                QuackRouteBadge(route: coordinator.activeRoute(for: currentUnit))
+                if let ver = currentUnit.lastKnownVersion {
+                    Text("v\(ver)")
+                        .font(QuackFont.tabular(11.5, bold: true))
                 }
-                .buttonStyle(QuackPressButtonStyle(isStill: isStill))
-                .accessibilityLabel("Back to Flock")
-
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(currentUnit.friendlyName)
-                        .font(QuackFont.title())
-                        .tracking(-0.3)
-                        .foregroundStyle(palette.inkWhite.color)
-                        .lineLimit(1)
-
-                    HStack(spacing: 6) {
-                        QuackRouteBadge(route: coordinator.activeRoute(for: currentUnit))
-                        if let ver = currentUnit.lastKnownVersion {
-                            Text("v\(ver)")
-                                .font(QuackFont.tabular(11.5, bold: true))
-                        }
-                        if let rev = liveState?.settings.settings.revision {
-                            Text("· #\(rev)")
-                                .font(QuackFont.tabular(11.5, bold: false))
-                        } else if !isOnline {
-                            Text("· Offline")
-                                .font(QuackFont.caption())
-                        }
-                    }
-                    .foregroundStyle(palette.idleInk.color)
+                if let rev = liveState?.settings.settings.revision {
+                    Text("· #\(rev)")
+                        .font(QuackFont.tabular(11.5, bold: false))
+                } else if !isOnline {
+                    Text("· Offline")
+                        .font(QuackFont.caption())
                 }
-
                 Spacer()
-
-                statusPill
             }
+            .foregroundStyle(palette.idleInk.color)
             .padding(.horizontal, 18)
-            .padding(.vertical, 10)
+
+            Picker("Section", selection: $activeTab) {
+                ForEach(DisplayWorkspaceTab.allCases) { tab in
+                    Text(tab.label).tag(tab)
+                }
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 18)
+            .padding(.bottom, 10)
 
             Rectangle()
                 .fill(palette.ruleTop.color)
                 .frame(height: 1)
         }
+        .padding(.top, 4)
         .background(palette.screenBg.color)
     }
 
+    @ViewBuilder
     private var statusPill: some View {
         let focus = liveState?.settings.settings.resolvedFocus ?? .off
         let isInitialLoad = coordinator.isInitialLoading(unitId: unit.id)
-        let label: String
-        let dotColor: Color
-        if isInitialLoad {
-            label = "Syncing"
-            dotColor = palette.butter.color
-        } else if !isOnline {
-            label = "Offline"
-            dotColor = palette.idleInk.color
-        } else if focus != .off {
-            label = focus.displayName
-            dotColor = palette.orange.color
-        } else {
-            label = "Live"
-            dotColor = QuackTokens.Semantic.ok.color
-        }
+        let (label, dotColor): (String, Color) = {
+            if isInitialLoad {
+                return ("Syncing", palette.butter.color)
+            } else if !isOnline {
+                return ("Offline", palette.idleInk.color)
+            } else if focus != .off {
+                return (focus.displayName, palette.orange.color)
+            } else {
+                return ("Live", QuackTokens.Semantic.ok.color)
+            }
+        }()
 
-        let shape = RoundedRectangle(cornerRadius: QuackTokens.Radii.stamp, style: .continuous)
-        return HStack(spacing: 6) {
+        let content = HStack(spacing: 6) {
             if isInitialLoad {
                 ProgressView()
                     .controlSize(.mini)
@@ -243,14 +205,22 @@ struct DisplayWorkspaceView: View {
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
         }
-        .frame(minWidth: 56)
-        .padding(.horizontal, 9)
-        .padding(.vertical, 5)
-        .background(palette.trackBg.color, in: shape)
-        .overlay(shape.strokeBorder(palette.trackBorder.color, lineWidth: 1))
         .transaction { txn in
             // Prevent jarring text crossfades/jumps on routine settings refreshes.
             txn.animation = nil
+        }
+
+        if #available(iOS 26.0, *) {
+            content
+                .padding(.horizontal, 6)
+        } else {
+            let shape = RoundedRectangle(cornerRadius: QuackTokens.Radii.stamp, style: .continuous)
+            content
+                .frame(minWidth: 56)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(palette.trackBg.color, in: shape)
+                .overlay(shape.strokeBorder(palette.trackBorder.color, lineWidth: 1))
         }
     }
 

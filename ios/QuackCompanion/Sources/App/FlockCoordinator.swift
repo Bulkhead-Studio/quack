@@ -339,35 +339,60 @@ final class FlockCoordinator {
 
             let state = outcome.state
             let winningURL = outcome.route.url ?? candidates.first!.url!
-            statesByUnitId[unit.id] = state
-            unitStore.recordRouteSuccess(for: unit.id, url: winningURL, latencyMs: outcome.latencyMs)
+            let effectiveUnitId: String
+            let effectiveGen: UInt64
+            let effectiveUnit: SavedUnit
+            if !state.unit.unitId.isEmpty,
+               state.unit.unitId != currentSaved.id,
+               let migrated = unitStore.migrateVerifiedUnitId(from: currentSaved.id, to: state.unit.unitId) {
+                migrateCoordinatorState(from: currentSaved.id, to: migrated.id)
+                effectiveUnitId = migrated.id
+                effectiveGen = (refreshGenerations[effectiveUnitId] ?? 0) &+ 1
+                refreshGenerations[effectiveUnitId] = effectiveGen
+                effectiveUnit = migrated
+            } else {
+                effectiveUnitId = currentSaved.id
+                effectiveGen = nextGen
+                effectiveUnit = currentSaved
+            }
+            let effectiveToken = unitStore.token(for: effectiveUnitId) ?? token
+            let effectiveURL: URL? = if effectiveUnit.pairedOverHTTPSOnly && winningURL.scheme?.lowercased() != "https" {
+                effectiveUnit.remoteURL ?? effectiveUnit.usableRoutes.first(where: \.isHTTPS)?.url
+            } else {
+                winningURL
+            }
+
+            statesByUnitId[effectiveUnitId] = state
+            if !effectiveUnit.pairedOverHTTPSOnly || winningURL.scheme?.lowercased() == "https" {
+                unitStore.recordRouteSuccess(for: effectiveUnitId, url: winningURL, latencyMs: outcome.latencyMs)
+            }
             if !state.unit.endpoints.isEmpty {
-                unitStore.mergeLearnedRoutes(for: unit.id, reported: state.unit.endpoints)
+                unitStore.mergeLearnedRoutes(for: effectiveUnitId, reported: state.unit.endpoints)
             }
             if !state.isOwner {
-                haStatusesByUnitId.removeValue(forKey: unit.id)
-                youtubePolicyByUnitId.removeValue(forKey: unit.id)
-                haRefreshGenerations[unit.id, default: 0] &+= 1
+                haStatusesByUnitId.removeValue(forKey: effectiveUnitId)
+                youtubePolicyByUnitId.removeValue(forKey: effectiveUnitId)
+                haRefreshGenerations[effectiveUnitId, default: 0] &+= 1
             }
-            authExpiredUnitIds.remove(unit.id)
+            authExpiredUnitIds.remove(effectiveUnitId)
 
             // Use embedded `unit.version` when available to skip an extra `/api/info` roundtrip.
             let version: String?
             if let embeddedVersion = state.unit.version, !embeddedVersion.isEmpty {
                 version = embeddedVersion
-            } else if currentSaved.lastKnownVersion == nil {
-                let info = try? await apiClient.fetchInfo(baseURL: winningURL, bearerToken: token)
+            } else if currentSaved.lastKnownVersion == nil, let infoURL = effectiveURL {
+                let info = try? await apiClient.fetchInfo(baseURL: infoURL, bearerToken: effectiveToken)
                 if let endpoints = info?.endpoints, !endpoints.isEmpty {
-                    unitStore.mergeLearnedRoutes(for: unit.id, reported: endpoints)
+                    unitStore.mergeLearnedRoutes(for: effectiveUnitId, reported: endpoints)
                 }
                 version = info?.version
             } else {
                 version = currentSaved.lastKnownVersion
             }
 
-            guard !Task.isCancelled, refreshGenerations[unit.id] == nextGen else { return }
+            guard !Task.isCancelled, refreshGenerations[effectiveUnitId] == effectiveGen else { return }
             unitStore.updateUnitMetadata(
-                unitId: unit.id,
+                unitId: effectiveUnitId,
                 friendlyName: state.unit.name,
                 version: version,
                 palette: state.settings.settings.resolvedPalette
@@ -378,8 +403,8 @@ final class FlockCoordinator {
                 Task { await stateCache.saveStates(snapshotToCache) }
             }
 
-            if includeSecondary {
-                let ctx = (baseURL: winningURL, token: token)
+            if includeSecondary, let secondaryURL = effectiveURL {
+                let ctx = (baseURL: secondaryURL, token: effectiveToken)
                 async let eventsTask: EventBusSnapshot? = try? apiClient.fetchRecentEvents(baseURL: ctx.baseURL, bearerToken: ctx.token)
                 async let backupTask: BackupStatusSnapshot? = state.isOwner
                     ? (try? apiClient.fetchBackupStatus(baseURL: ctx.baseURL, bearerToken: ctx.token))
@@ -394,27 +419,60 @@ final class FlockCoordinator {
                 async let pinnedTask: PinnedMusicList? = try? apiClient.fetchPinnedMusic(baseURL: ctx.baseURL, bearerToken: ctx.token)
 
                 let (ev, bk, yt, lounge, pinned) = await (eventsTask, backupTask, ytPolicyTask, ytLoungeTask, pinnedTask)
-                guard !Task.isCancelled, refreshGenerations[unit.id] == nextGen else { return }
+                guard !Task.isCancelled, refreshGenerations[effectiveUnitId] == effectiveGen else { return }
                 if let ev {
-                    eventsByUnitId[unit.id] = ev
+                    eventsByUnitId[effectiveUnitId] = ev
                 }
                 if let bk {
-                    backupByUnitId[unit.id] = bk
+                    backupByUnitId[effectiveUnitId] = bk
                 }
                 if let yt {
-                    youtubePolicyByUnitId[unit.id] = yt
+                    youtubePolicyByUnitId[effectiveUnitId] = yt
                 }
                 if let lounge {
-                    youtubeLoungeByUnitId[unit.id] = lounge
+                    youtubeLoungeByUnitId[effectiveUnitId] = lounge
                 }
                 if let pinned {
-                    pinnedMusicByUnitId[unit.id] = pinned
+                    pinnedMusicByUnitId[effectiveUnitId] = pinned
                 }
             }
         } catch {
             guard !Task.isCancelled, refreshGenerations[unit.id] == nextGen else { return }
             handleError(error, for: unit.id, surfaceError: includeSecondary && !silent)
         }
+    }
+
+    private func migrateCoordinatorState(from oldId: String, to newId: String) {
+        guard oldId != newId else { return }
+        // Invalidate any overlapping pre-migration refresh tasks targeting either ID so a late
+        // 401 from an older duplicate record cannot re-flag the newly migrated unit as expired.
+        refreshGenerations[oldId, default: 0] &+= 1
+        refreshGenerations[newId, default: 0] &+= 1
+        loadingUnitIds.remove(oldId)
+        loadingUnitIds.remove(newId)
+        if let v = statesByUnitId.removeValue(forKey: oldId), statesByUnitId[newId] == nil {
+            statesByUnitId[newId] = v
+        }
+        if let v = eventsByUnitId.removeValue(forKey: oldId), eventsByUnitId[newId] == nil {
+            eventsByUnitId[newId] = v
+        }
+        if let v = backupByUnitId.removeValue(forKey: oldId), backupByUnitId[newId] == nil {
+            backupByUnitId[newId] = v
+        }
+        if let v = youtubePolicyByUnitId.removeValue(forKey: oldId), youtubePolicyByUnitId[newId] == nil {
+            youtubePolicyByUnitId[newId] = v
+        }
+        if let v = youtubeLoungeByUnitId.removeValue(forKey: oldId), youtubeLoungeByUnitId[newId] == nil {
+            youtubeLoungeByUnitId[newId] = v
+        }
+        if let v = pinnedMusicByUnitId.removeValue(forKey: oldId), pinnedMusicByUnitId[newId] == nil {
+            pinnedMusicByUnitId[newId] = v
+        }
+        if let v = haStatusesByUnitId.removeValue(forKey: oldId), haStatusesByUnitId[newId] == nil {
+            haStatusesByUnitId[newId] = v
+        }
+        authExpiredUnitIds.remove(oldId)
+        authExpiredUnitIds.remove(newId)
     }
 
     // MARK: - Optimistic Display & Settings Mutations

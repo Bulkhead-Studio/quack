@@ -13,6 +13,7 @@ struct QuackVoiceView: View {
     @Environment(\.dismiss) private var dismiss
 
     @Bindable var voice: QuackVoiceController
+    var showsDismissButton: Bool = true
     let onSyncHome: () -> Void
     let onOpenLicenses: () -> Void
 
@@ -83,25 +84,28 @@ struct QuackVoiceView: View {
                         showAPIKeySheet = true
                     } label: {
                         Image(systemName: voice.hasAPIKey ? "key.fill" : "key")
+                            .foregroundStyle(voice.hasAPIKey ? palette.idleInk.color : palette.butter.color)
                     }
                     .accessibilityLabel("Gemini API Key")
                 }
-                ToolbarItem(placement: .topBarTrailing) {
-                    HStack(spacing: 10) {
-                        Button {
-                            onOpenLicenses()
-                        } label: {
-                            Image(systemName: "doc.text")
-                        }
-                        .accessibilityLabel("Open Source Licenses")
+                if showsDismissButton {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        HStack(spacing: 10) {
+                            Button {
+                                onOpenLicenses()
+                            } label: {
+                                Image(systemName: "doc.text")
+                            }
+                            .accessibilityLabel("Open Source Licenses")
 
-                        Button {
-                            voice.stop()
-                            dismiss()
-                        } label: {
-                            Image(systemName: "xmark")
+                            Button {
+                                voice.stop()
+                                dismiss()
+                            } label: {
+                                Image(systemName: "xmark")
+                            }
+                            .accessibilityLabel("Close")
                         }
-                        .accessibilityLabel("Close")
                     }
                 }
             }

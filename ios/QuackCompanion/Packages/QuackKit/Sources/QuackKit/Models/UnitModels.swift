@@ -88,9 +88,22 @@ public struct DiscoveredUnit: Identifiable, Hashable, Sendable {
         if let explicitBaseURL {
             return explicitBaseURL
         }
+        return Self.makeHTTPURL(host: normalizedHostForURL, port: port, basePath: basePath)
+    }
+
+    /// Optional mDNS `.local` URL advertised in the Bonjour TXT `host` record (survives DHCP IP rotation).
+    public var txtHostURL: URL? {
+        guard let txtHost = txtHost?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !txtHost.isEmpty else {
+            return nil
+        }
+        return Self.makeHTTPURL(host: txtHost, port: port, basePath: basePath)
+    }
+
+    private static func makeHTTPURL(host: String, port: UInt16, basePath: String) -> URL? {
         var components = URLComponents()
         components.scheme = "http"
-        components.host = normalizedHostForURL
+        components.host = host
         if port > 0 && port != 80 {
             components.port = Int(port)
         }
@@ -411,6 +424,19 @@ public struct SavedUnit: Codable, Identifiable, Hashable, Sendable {
 
     public var hasTailscaleRoute: Bool {
         usableRoutes.contains { $0.kind == .tailscale }
+    }
+
+    /// True when `url` matches this unit's pinned origin or any authenticated/learned route
+    /// (normalized for lowercase scheme/host and trailing slash).
+    public func matchesRouteURL(_ url: URL) -> Bool {
+        let normalized = UnitRoute.normalize(url.absoluteString)
+        if let pinned = lastKnownEndpointURLString, UnitRoute.normalize(pinned) == normalized {
+            return true
+        }
+        if let remote = remoteURLString, UnitRoute.normalize(remote) == normalized {
+            return true
+        }
+        return usableRoutes.contains { $0.urlString == normalized }
     }
 }
 

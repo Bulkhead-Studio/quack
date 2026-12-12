@@ -195,8 +195,12 @@ public final class TapPairingController {
                                 firmwareVersion: info?.version ?? unit.firmwareVersion,
                                 homeGroup: unit.preferredHomeGroup
                             )
-                            if let endpoints = info?.endpoints, !endpoints.isEmpty {
-                                unitStore.mergeLearnedRoutes(for: saved.id, reported: endpoints)
+                            var learned = info?.endpoints ?? []
+                            if let friendly = info?.friendlyUrl, !friendly.isEmpty {
+                                learned.append(DirectEndpointSummary(kind: "lan", url: friendly))
+                            }
+                            if !learned.isEmpty {
+                                unitStore.mergeLearnedRoutes(for: saved.id, reported: learned)
                             }
                             self.phase = .approved(saved)
                             return
@@ -267,8 +271,12 @@ public final class TapPairingController {
             bearerToken: token,
             firmwareVersion: info?.version
         )
-        if let endpoints = info?.endpoints, !endpoints.isEmpty {
-            unitStore.mergeLearnedRoutes(for: saved.id, reported: endpoints)
+        var learned = info?.endpoints ?? []
+        if let friendly = info?.friendlyUrl, !friendly.isEmpty {
+            learned.append(DirectEndpointSummary(kind: "lan", url: friendly))
+        }
+        if !learned.isEmpty {
+            unitStore.mergeLearnedRoutes(for: saved.id, reported: learned)
         }
         return saved
     }

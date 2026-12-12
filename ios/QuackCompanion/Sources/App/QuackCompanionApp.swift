@@ -36,6 +36,12 @@ struct DemoLaunchConfig {
     }
 }
 
+enum QuackRootTab: String, CaseIterable, Hashable {
+    case home
+    case talk
+    case settings
+}
+
 @main
 struct QuackCompanionApp: App {
     @UIApplicationDelegateAdaptor(QuackAppDelegate.self) private var appDelegate
@@ -44,8 +50,8 @@ struct QuackCompanionApp: App {
 
     @State private var coordinator: FlockCoordinator
     @State private var voiceController: QuackVoiceController
+    @State private var selectedTab: QuackRootTab
     @State private var workspaceTabOverride: DisplayWorkspaceTab?
-    @State private var showVoiceSheet = false
     @State private var showLicensesSheet = false
     private let demoConfig: DemoLaunchConfig
 
@@ -59,11 +65,17 @@ struct QuackCompanionApp: App {
             }
             _coordinator = State(initialValue: demo)
             _voiceController = State(initialValue: QuackVoiceController(isDemoMode: true))
-            _showVoiceSheet = State(initialValue: config.screen == "voice")
+            let initialTab: QuackRootTab = switch config.screen {
+            case "voice": .talk
+            case "settings": .settings
+            default: .home
+            }
+            _selectedTab = State(initialValue: initialTab)
             _showLicensesSheet = State(initialValue: config.screen == "licenses")
         } else {
             _coordinator = State(initialValue: FlockCoordinator())
             _voiceController = State(initialValue: QuackVoiceController(isDemoMode: false))
+            _selectedTab = State(initialValue: .home)
         }
     }
 
@@ -71,9 +83,14 @@ struct QuackCompanionApp: App {
         WindowGroup {
             RootAppView(
                 coordinator: coordinator,
+                voiceController: voiceController,
+                selectedTab: $selectedTab,
                 demoConfig: demoConfig,
                 workspaceTabOverride: workspaceTabOverride,
-                onOpenVoice: { openVoice(trigger: "tap") },
+                onSyncHome: {
+                    voiceController.updateFlockContext(from: coordinator)
+                    Task { await voiceController.syncFromHomeIfPaired() }
+                },
                 onOpenLicenses: { showLicensesSheet = true },
                 onToggleDemoMode: toggleDemoMode
             )
@@ -88,25 +105,14 @@ struct QuackCompanionApp: App {
                 guard let request = QuackVoiceLaunchBridge.shared.take() else { return }
                 openVoice(trigger: request.trigger, prompt: request.prompt)
             }
-            .sheet(isPresented: $showVoiceSheet) {
-                QuackVoiceView(
-                    voice: voiceController,
-                    onSyncHome: {
-                        voiceController.updateFlockContext(from: coordinator)
-                        Task { await voiceController.syncFromHomeIfPaired() }
-                    },
-                    onOpenLicenses: {
-                        showVoiceSheet = false
-                        showLicensesSheet = true
-                    }
-                )
-                .environment(\.quackPalette, activePalette)
-                .environment(\.quackStill, activePalette.id == .night || reduceMotion)
-                .task {
+            .onChange(of: selectedTab, initial: true) { _, tab in
+                if tab == .talk {
                     voiceController.updateFlockContext(from: coordinator)
-                    await voiceController.syncFromHomeIfPaired()
-                    if demoConfig.enabled && demoConfig.screen == "voice" && voiceController.phase == .idle {
-                        await voiceController.startTurn(trigger: "tap")
+                    Task {
+                        await voiceController.syncFromHomeIfPaired()
+                        if demoConfig.enabled && demoConfig.screen == "voice" && voiceController.phase == .idle {
+                            await voiceController.startTurn(trigger: "tap")
+                        }
                     }
                 }
             }
@@ -178,7 +184,7 @@ struct QuackCompanionApp: App {
 
     private func openVoice(trigger: String, prompt: String? = nil) {
         voiceController.updateFlockContext(from: coordinator)
-        showVoiceSheet = true
+        selectedTab = .talk
         guard voiceController.hasAPIKey else { return }
         if voiceController.phase.isActive {
             if let prompt { Task { await voiceController.sendText(prompt) } }
@@ -201,7 +207,9 @@ struct QuackCompanionApp: App {
             showLicensesSheet = true
         case "switch-unit":
             coordinator.unitStore.clearActiveUnit()
+            selectedTab = .home
         case "pair":
+            selectedTab = .home
             Task { await coordinator.handlePairingDeepLink(url) }
         case "demo":
             let screen = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
@@ -215,26 +223,36 @@ struct QuackCompanionApp: App {
             case "voice":
                 demo.unitStore.activeUnitId = nil
                 workspaceTabOverride = nil
-                showVoiceSheet = true
+                selectedTab = .talk
+            case "settings":
+                demo.unitStore.activeUnitId = nil
+                workspaceTabOverride = nil
+                selectedTab = .settings
             case "licenses":
                 demo.unitStore.activeUnitId = nil
                 workspaceTabOverride = nil
+                selectedTab = .home
                 showLicensesSheet = true
             case "display":
                 demo.unitStore.activeUnitId = DemoFlockData.kitchenUnitId
                 workspaceTabOverride = .display
+                selectedTab = .home
             case "photos":
                 demo.unitStore.activeUnitId = DemoFlockData.kitchenUnitId
                 workspaceTabOverride = .photos
+                selectedTab = .home
             case "accounts":
                 demo.unitStore.activeUnitId = DemoFlockData.kitchenUnitId
                 workspaceTabOverride = .accounts
+                selectedTab = .home
             case "history":
                 demo.unitStore.activeUnitId = DemoFlockData.kitchenUnitId
                 workspaceTabOverride = .history
+                selectedTab = .home
             default:
                 demo.unitStore.activeUnitId = nil
                 workspaceTabOverride = nil
+                selectedTab = .home
             }
             coordinator = demo
         case "live":
@@ -246,32 +264,84 @@ struct QuackCompanionApp: App {
 }
 
 private struct RootAppView: View {
+    @Environment(\.quackPalette) private var palette
+    @Environment(\.quackStill) private var isStill
+
     @Bindable var coordinator: FlockCoordinator
+    @Bindable var voiceController: QuackVoiceController
+    @Binding var selectedTab: QuackRootTab
     let demoConfig: DemoLaunchConfig
     let workspaceTabOverride: DisplayWorkspaceTab?
-    let onOpenVoice: () -> Void
+    let onSyncHome: () -> Void
     let onOpenLicenses: () -> Void
     let onToggleDemoMode: (Bool) -> Void
 
+    private var activeUnitBinding: Binding<SavedUnit?> {
+        Binding(
+            get: { coordinator.unitStore.activeUnit },
+            set: { newValue in
+                if let newValue {
+                    coordinator.unitStore.activeUnitId = newValue.id
+                } else {
+                    coordinator.clearMessages()
+                    coordinator.unitStore.clearActiveUnit()
+                }
+            }
+        )
+    }
+
     var body: some View {
-        Group {
-            if let activeUnit = coordinator.unitStore.activeUnit {
-                DisplayWorkspaceView(
-                    coordinator: coordinator,
-                    unit: activeUnit,
-                    initialTab: workspaceTabOverride ?? initialWorkspaceTab
-                )
-                .id("\(activeUnit.id)-\(workspaceTabOverride?.rawValue ?? "default")")
-            } else {
+        TabView(selection: $selectedTab) {
+            NavigationStack {
                 FlockHomeView(
                     coordinator: coordinator,
                     autoPresentDemoPairing: demoConfig.enabled && demoConfig.screen == "pairing",
-                    onOpenVoice: onOpenVoice,
-                    onOpenLicenses: onOpenLicenses,
+                    onToggleDemoMode: onToggleDemoMode
+                )
+                .navigationDestination(item: activeUnitBinding) { unit in
+                    DisplayWorkspaceView(
+                        coordinator: coordinator,
+                        unit: unit,
+                        initialTab: workspaceTabOverride ?? initialWorkspaceTab
+                    )
+                    .id("\(unit.id)-\(workspaceTabOverride?.rawValue ?? "default")")
+                }
+            }
+            .tag(QuackRootTab.home)
+            .tabItem {
+                Label("Home", systemImage: "house.fill")
+            }
+
+            QuackVoiceView(
+                voice: voiceController,
+                showsDismissButton: false,
+                onSyncHome: onSyncHome,
+                onOpenLicenses: onOpenLicenses
+            )
+            .task {
+                voiceController.updateFlockContext(from: coordinator)
+                await voiceController.syncFromHomeIfPaired()
+            }
+            .tag(QuackRootTab.talk)
+            .tabItem {
+                Label("Talk", systemImage: "waveform")
+            }
+
+            NavigationStack {
+                QuackSettingsView(
+                    coordinator: coordinator,
+                    voice: voiceController,
+                    onSyncHome: onSyncHome,
                     onToggleDemoMode: onToggleDemoMode
                 )
             }
+            .tag(QuackRootTab.settings)
+            .tabItem {
+                Label("Settings", systemImage: "gearshape.fill")
+            }
         }
+        .tint(palette.id.isLight ? palette.panelAccent.color : palette.butter.color)
+        .modifier(QuackTabBarMinimizeModifier())
     }
 
     private var initialWorkspaceTab: DisplayWorkspaceTab {
@@ -280,6 +350,16 @@ private struct RootAppView: View {
         case "accounts": .accounts
         case "history": .history
         default: .display
+        }
+    }
+}
+
+private struct QuackTabBarMinimizeModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content.tabBarMinimizeBehavior(.onScrollDown)
+        } else {
+            content
         }
     }
 }

@@ -289,4 +289,117 @@ struct FlockDiscoveryAndStoreTests {
         #expect(store.token(for: oldUnit.id) == nil)
         #expect(store.activeUnitId == "unit-dev-verified-uuid")
     }
+
+    @Test("Legacy non-UUID paired unit self-heals on authenticated state and survives DHCP IP rotation without fake NEW DISPLAY")
+    @MainActor
+    func legacyUnitSelfHealsAndMatchesLearnedRoutesAcrossDHCP() async throws {
+        let suiteName = "quack-selfheal-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let tokenStore = InMemoryTokenStore()
+        let store = UnitStore(defaults: defaults, tokenStore: tokenStore)
+
+        // Legacy Dec-8 pairing saved under Bonjour service name ("QuackDev") before UUID unit_id persisted.
+        let legacy = try store.registerPairedUnit(
+            unitId: nil,
+            friendlyName: "QuackDev",
+            bonjourServiceName: "QuackDev",
+            endpointURL: URL(string: "http://192.0.2.10:8080/")!,
+            bearerToken: "tok-valid-256bit"
+        )
+        #expect(legacy.id == "QuackDev")
+        store.linkAlbum(
+            LinkedAlbum(id: "alb-1", slug: "favorites", label: "Favorites", syncedCount: 386),
+            to: legacy.id
+        )
+
+        let verifiedUUID = "e7c04b0b-5e91-469d-b0c5-506cb7ff42ca"
+        let migrated = try #require(store.migrateVerifiedUnitId(from: legacy.id, to: verifiedUUID))
+        #expect(migrated.id == verifiedUUID)
+        #expect(migrated.linkedAlbums.first?.syncedCount == 386)
+        #expect(store.token(for: verifiedUUID) == "tok-valid-256bit")
+        #expect(store.token(for: "QuackDev") == nil)
+
+        // Authenticated /api/state reports both the new DHCP LAN IP and stable mDNS host route.
+        let mdnsHost = "quack-dev." + "local"
+        store.mergeLearnedRoutes(for: verifiedUUID, reported: [
+            DirectEndpointSummary(kind: "lan", url: "http://192.0.2.148:8080/"),
+            DirectEndpointSummary(kind: "lan", url: "http://\(mdnsHost):8080/")
+        ])
+
+        // Bonjour discovers the unit at the new DHCP IP (and mDNS TXT host) — must match as paired, NOT NEW DISPLAY.
+        let discoveredNewIP = DiscoveredUnit(
+            id: "QuackDev",
+            serviceName: "QuackDev",
+            friendlyName: "QuackDev",
+            host: "192.0.2.148",
+            port: 8080,
+            txtHost: mdnsHost,
+            probedInfo: UnitInfoResponse(name: "QuackDev", unitId: verifiedUUID, friendlyUrl: "http://\(mdnsHost):8080", version: "0.3.1", paired: false, role: nil)
+        )
+        #expect(store.matchingSavedUnit(for: discoveredNewIP)?.id == verifiedUUID)
+        #expect(store.unpairedDiscoveredUnits(from: [discoveredNewIP]).isEmpty)
+        #expect(store.isOnline(store.savedUnits[0], discovered: [discoveredNewIP]))
+
+        // An unauthenticated rogue IP (NOT learned from authenticated state) still fails closed.
+        let rogueIP = DiscoveredUnit(
+            id: "QuackDev-spoof",
+            serviceName: "QuackDev",
+            friendlyName: "QuackDev",
+            host: "192.0.2.250",
+            port: 8080,
+            txtHost: nil,
+            probedInfo: UnitInfoResponse(name: "QuackDev", unitId: verifiedUUID, friendlyUrl: nil, version: "0.3.1", paired: false, role: nil)
+        )
+        #expect(store.matchingSavedUnit(for: rogueIP) == nil)
+
+        // Route racer permits authenticated legacy non-UUID ID ("QuackDev") to self-heal,
+        // while still rejecting a mismatched authoritative UUID with `.conflict`.
+        let demoAPI = DemoQuackAPIClient()
+        let demoRoute = UnitRoute(urlString: "http://192.0.2.10:8080/", kind: .lan)
+        let healedOutcome = try await UnitRouteRacer.fetchStateRacing(
+            routes: [demoRoute],
+            expectedUnitId: "QuackDev",
+            bearerToken: "tok-valid-256bit",
+            apiClient: demoAPI
+        )
+        #expect(healedOutcome.state.unit.unitId == DemoFlockData.kitchenUnitId)
+
+        let wrongUUID = "11111111-1111-4111-8111-111111111111"
+        await #expect(throws: QuackAPIError.self) {
+            _ = try await UnitRouteRacer.fetchStateRacing(
+                routes: [demoRoute],
+                expectedUnitId: wrongUUID,
+                bearerToken: "tok-valid-256bit",
+                apiClient: demoAPI
+            )
+        }
+
+        // Merging a duplicate HTTPS-only remote record onto an existing canonical UUID preserves
+        // the canonical token, while adopting an HTTPS-only token onto a tokenless UUID enforces HTTPS-only.
+        let remoteDup = try store.addRemoteUnit(
+            friendlyName: "QuackDev Remote",
+            remoteURL: URL(string: "https://quackdev.tail999.ts.net/")!,
+            bearerToken: "tok-remote-https-only",
+            homeGroup: .myHome
+        )
+        let mergedExisting = try #require(store.migrateVerifiedUnitId(from: remoteDup.id, to: verifiedUUID))
+        #expect(mergedExisting.id == verifiedUUID)
+        #expect(store.token(for: verifiedUUID) == "tok-valid-256bit")
+        #expect(store.token(for: remoteDup.id) == nil)
+        #expect(mergedExisting.hasTailscaleRoute)
+
+        let httpsOnlyRemote = try store.addRemoteUnit(
+            friendlyName: "Cabin",
+            remoteURL: URL(string: "https://cabin.tail999.ts.net/")!,
+            bearerToken: "tok-cabin-https-only",
+            homeGroup: .linkedHome
+        )
+        let cabinUUID = "22222222-2222-4222-8222-222222222222"
+        let migratedCabin = try #require(store.migrateVerifiedUnitId(from: httpsOnlyRemote.id, to: cabinUUID))
+        #expect(migratedCabin.pairedOverHTTPSOnly)
+        let cabinAllHTTPS = migratedCabin.usableRoutes.allSatisfy(\.isHTTPS)
+        #expect(cabinAllHTTPS)
+        #expect(store.token(for: cabinUUID) == "tok-cabin-https-only")
+    }
 }

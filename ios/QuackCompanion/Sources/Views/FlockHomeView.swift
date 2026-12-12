@@ -10,8 +10,6 @@ struct FlockHomeView: View {
 
     @Bindable var coordinator: FlockCoordinator
     var autoPresentDemoPairing: Bool = false
-    var onOpenVoice: (() -> Void)? = nil
-    var onOpenLicenses: (() -> Void)? = nil
     var onToggleDemoMode: ((Bool) -> Void)? = nil
 
     @State private var pairingTarget: DiscoveredUnit?
@@ -21,12 +19,11 @@ struct FlockHomeView: View {
     @State private var didAutoPresentDemo = false
 
     var body: some View {
-        NavigationStack {
-            ZStack {
-                palette.screenBg.color
-                    .ignoresSafeArea()
+        ZStack {
+            palette.screenBg.color
+                .ignoresSafeArea()
 
-                List {
+            List {
                     headerBar
                         .listRowInsets(EdgeInsets(top: 10, leading: 18, bottom: 10, trailing: 18))
                         .listRowBackground(Color.clear)
@@ -124,9 +121,8 @@ struct FlockHomeView: View {
                     }
                     await coordinator.refreshFlock()
                 }
-            }
-            .toolbar(.hidden, for: .navigationBar)
         }
+        .toolbar(.hidden, for: .navigationBar)
         .sheet(item: $pairingTarget) { target in
             PairingSheetView(
                 coordinator: coordinator,
@@ -216,20 +212,6 @@ struct FlockHomeView: View {
 
             Spacer()
 
-            if let onOpenVoice {
-                Button(action: onOpenVoice) {
-                    Label("Talk", systemImage: "mic.fill")
-                        .font(QuackFont.headline())
-                        .foregroundStyle(palette.butterInk.color)
-                        .fixedSize()
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 44)
-                        .background(palette.butter.color, in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control))
-                }
-                .buttonStyle(QuackPressButtonStyle(isStill: isStill))
-                .accessibilityLabel("Talk to Quack")
-            }
-
             Menu {
                 Button {
                     if !coordinator.isDemoMode {
@@ -253,40 +235,15 @@ struct FlockHomeView: View {
                 } label: {
                     Label("Add Tailscale / Remote", systemImage: "network")
                 }
-
-                if let onOpenLicenses {
-                    Divider()
-                    Button {
-                        onOpenLicenses()
-                    } label: {
-                        Label("Open Source Licenses", systemImage: "doc.text")
-                    }
-                }
-
-                if let onToggleDemoMode {
-                    Divider()
-                    Button {
-                        onToggleDemoMode(!coordinator.isDemoMode)
-                    } label: {
-                        Label(
-                            coordinator.isDemoMode ? "Exit Demo" : "Try Demo",
-                            systemImage: coordinator.isDemoMode ? "xmark.circle" : "sparkles"
-                        )
-                    }
-                }
             } label: {
                 Image(systemName: "plus")
-                    .font(.system(size: 16, weight: .bold))
+                    .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(palette.inkWhite.color)
                     .frame(width: 40, height: 40)
-                    .background(
-                        palette.raisedBg.color,
-                        in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous)
-                            .strokeBorder(palette.ruleTop.color, lineWidth: 1)
-                    )
+                    .modifier(QuackCircularGlassButtonModifier(
+                        fallbackBg: palette.raisedBg.color,
+                        border: palette.ruleTop.color
+                    ))
             }
             .accessibilityLabel("Add or refresh displays")
         }
