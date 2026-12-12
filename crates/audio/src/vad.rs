@@ -57,6 +57,12 @@ const ADAPTIVE_BARGE_IN_MARGIN_DB: f32 = 8.0;
 /// Brief unvoiced gap bridged across plosive / stop-consonant closures (3 chunks = 48 ms)
 /// inside continuous human speech without merging separate transient clinks or baby coos.
 const CONSONANT_BRIDGE_MS: u32 = 48;
+/// Wider attenuation-dip bridge (5 chunks = 80 ms) applied ONLY while `earshot` still classifies
+/// the frame as active human voice (`chunk_voiced == true`), bridging brief WebRTC AEC3 nonlinear
+/// double-talk gain dips below `barge_in_floor` (`-30 dBFS`) while keeping true unvoiced/silent
+/// gaps strictly hard-reset at [`CONSONANT_BRIDGE_MS`] (`48 ms`) so baby coos and discontinuous
+/// echo bursts can never accumulate across silence.
+const AEC_VOICED_DIP_BRIDGE_MS: u32 = 80;
 
 /// Tunable thresholds for [`NeuralVad`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -104,10 +110,10 @@ impl VadConfig {
         }
     }
     /// Profile for local post-AEC3 barge-in during Gemini TTS playback (`>= 240 ms`, `>= -30 dBFS`,
-    /// `prob >= 0.62`): rejects `<= 224 ms` (`<= 14` chunks) residual TTS echo bursts and `-31.5 dBFS`
-    /// echo tails on ThinkSmart speakers while preserving single-word/two-word human barge-in
-    /// (`240 ms` continuous loud speech) over noisy `-30 dBFS` kitchens. Paired with the 650 ms
-    /// speaking onset grace in `duplex.rs`.
+    /// `prob >= 0.62`, bridging up to `80 ms` of voiced-only AEC3 double-talk attenuation dips
+    /// while hard-resetting unvoiced/silent gaps at `48 ms`): rejects `<= 224 ms` residual TTS
+    /// echo bursts, `-31.5 dBFS` echo tails, and baby coos while preserving continuous human
+    /// double-talk over noisy `-30 dBFS` kitchens. Paired with the 650 ms grace in `duplex.rs`.
     pub fn for_speaking_barge_in() -> Self {
         Self {
             barge_in_min_speech_ms: 240,
@@ -175,6 +181,7 @@ pub struct NeuralVad {
     unvoiced_gap_ms: u32,
     barge_in_speech_ms: u32,
     barge_in_gap_ms: u32,
+    barge_in_gap_saw_unvoiced: bool,
     noise_floor_dbfs: f32,
 }
 
@@ -213,6 +220,7 @@ impl NeuralVad {
             unvoiced_gap_ms: 0,
             barge_in_speech_ms: 0,
             barge_in_gap_ms: 0,
+            barge_in_gap_saw_unvoiced: false,
             noise_floor_dbfs: NOISE_FLOOR_INITIAL_DBFS,
         }
     }
@@ -265,6 +273,7 @@ impl NeuralVad {
         self.unvoiced_gap_ms = 0;
         self.barge_in_speech_ms = 0;
         self.barge_in_gap_ms = 0;
+        self.barge_in_gap_saw_unvoiced = false;
     }
 
     /// Feeds an arbitrary slice of 16 kHz mono PCM16 samples with zero heap allocations.
@@ -422,10 +431,19 @@ impl NeuralVad {
 
         if chunk_barge_in {
             self.barge_in_gap_ms = 0;
+            self.barge_in_gap_saw_unvoiced = false;
             self.barge_in_speech_ms = self.barge_in_speech_ms.saturating_add(VAD_FRAME_MS);
         } else {
             self.barge_in_gap_ms = self.barge_in_gap_ms.saturating_add(VAD_FRAME_MS);
-            if self.barge_in_gap_ms > CONSONANT_BRIDGE_MS {
+            self.barge_in_gap_saw_unvoiced |= !chunk_voiced;
+            // Extended 80 ms bridge applies ONLY when every chunk in the gap remained voiced;
+            // any gap containing an unvoiced chunk enforces the strict 48 ms consonant bridge.
+            let max_gap_ms = if self.barge_in_gap_saw_unvoiced {
+                CONSONANT_BRIDGE_MS
+            } else {
+                AEC_VOICED_DIP_BRIDGE_MS
+            };
+            if self.barge_in_gap_ms > max_gap_ms {
                 self.barge_in_speech_ms = 0;
             }
         }
@@ -1082,5 +1100,213 @@ mod tests {
         assert_eq!(partial.peak_rms_dbfs, None);
         assert_eq!(partial.barge_in_threshold_dbfs, None);
         assert_eq!(partial.barge_in_streak_ms, 0);
+    }
+
+    #[test]
+    fn barge_in_bridges_voiced_aec_dip_while_rejecting_discontinuous_echo_baby_coos_and_media_bypass() {
+        let speech = active_real_speech_slice(1_200, -14.0);
+        let mut probe = NeuralVad::new(VadConfig::for_speaking_barge_in());
+        let mut strong_chunks: Vec<Vec<i16>> = Vec::new();
+        for chunk in speech.chunks_exact(VAD_FRAME_SAMPLES) {
+            let scaled = scale_to_dbfs(chunk, -14.0);
+            let upd = probe.feed_during_playback(&scaled);
+            if upd.peak_prob >= 0.90 {
+                strong_chunks.push(chunk.to_vec());
+            }
+        }
+        assert!(strong_chunks.len() >= 25);
+        let silence_chunk = [0i16; VAD_FRAME_SAMPLES];
+
+        // 1. Positive control: 208 ms loud double-talk (-22 dBFS) + 64 ms voiced AEC3 attenuation
+        //    dip (-36 dBFS, chunk_voiced == true, <= 80 ms) + continuation MUST bridge cleanly
+        //    and trigger at 240 ms!
+        let mut vad = NeuralVad::new(VadConfig::for_speaking_barge_in());
+        let mut streak_before_dip = 0u32;
+        for chunk in strong_chunks.iter().take(13) {
+            let c = scale_to_dbfs(chunk, -22.0);
+            let upd = vad.feed_during_playback(&c);
+            streak_before_dip = upd.barge_in_streak_ms;
+            assert!(!upd.barge_in_triggered);
+        }
+        assert!(streak_before_dip >= 192);
+        for chunk in strong_chunks.iter().skip(13).take(4) {
+            let dip = scale_to_dbfs(chunk, -36.0);
+            let upd = vad.feed_during_playback(&dip);
+            assert!(!upd.barge_in_triggered);
+        }
+        assert_eq!(
+            vad.barge_in_speech_ms(),
+            streak_before_dip,
+            "64 ms voiced AEC3 attenuation dip must stay inside 80 ms bridge"
+        );
+        let mut triggered = false;
+        for chunk in strong_chunks.iter().skip(17).take(4) {
+            let c = scale_to_dbfs(chunk, -22.0);
+            triggered |= vad.feed_during_playback(&c).barge_in_triggered;
+        }
+        assert!(triggered, "voiced 64 ms AEC3 dip + continuation must trigger 240 ms barge-in");
+
+        // 2. Negative control: > 80 ms voiced dip (96 ms = 6 chunks at -36 dBFS) hard-resets to 0.
+        vad.reset();
+        for chunk in strong_chunks.iter().take(10) {
+            let c = scale_to_dbfs(chunk, -22.0);
+            assert!(!vad.feed_during_playback(&c).barge_in_triggered);
+        }
+        for chunk in strong_chunks.iter().skip(10).take(6) {
+            let dip = scale_to_dbfs(chunk, -36.0);
+            assert!(!vad.feed_during_playback(&dip).barge_in_triggered);
+        }
+        assert_eq!(vad.barge_in_speech_ms(), 0, "96 ms voiced dip (> 80 ms) must hard-reset to 0");
+
+        // 3. Codex Blocker #1a: two 160 ms bursts at -24 dBFS separated by 112 ms at -55 dBFS
+        //    MUST hard-reset across the unvoiced gap and NEVER trigger!
+        vad.reset();
+        let quiet_55 = synth_pink_noise(112, 0x5555_0001, -55.0);
+        for chunk in strong_chunks.iter().take(10) {
+            let c = scale_to_dbfs(chunk, -24.0);
+            assert!(!vad.feed_during_playback(&c).barge_in_triggered);
+        }
+        for chunk in quiet_55.chunks_exact(VAD_FRAME_SAMPLES) {
+            assert!(!vad.feed_during_playback(chunk).barge_in_triggered);
+        }
+        assert_eq!(vad.barge_in_speech_ms(), 0);
+        for chunk in strong_chunks.iter().skip(10).take(10) {
+            let c = scale_to_dbfs(chunk, -24.0);
+            assert!(!vad.feed_during_playback(&c).barge_in_triggered);
+        }
+
+        // 4. Codex Blocker #1b + R2 misaligned-offset regressions:
+        //    (a) Both exact Round 2 misaligned 64 ms silence patterns (20 ms offset chunks 7..24
+        //        at -24 dBFS and 40 ms offset chunks 25..42 at -14 dBFS) MUST reject because any
+        //        gap containing an unvoiced chunk enforces the strict 48 ms consonant bridge.
+        for &(offset_ms, start_idx, target_dbfs) in &[
+            (0usize, 7usize, -24.0f32),
+            (0usize, 7usize, -14.0f32),
+            (20usize, 7usize, -24.0f32),
+            (40usize, 25usize, -14.0f32),
+        ] {
+            if strong_chunks.len() < start_idx + 18 {
+                continue;
+            }
+            vad.reset();
+            let mut stream: Vec<i16> = vec![0i16; (VAD_SAMPLE_RATE as usize * offset_ms) / 1000];
+            for chunk in strong_chunks.iter().skip(start_idx).take(9) {
+                stream.extend_from_slice(&scale_to_dbfs(chunk, target_dbfs));
+            }
+            stream.extend(std::iter::repeat_n(0i16, (VAD_SAMPLE_RATE as usize * 64) / 1000));
+            for chunk in strong_chunks.iter().skip(start_idx + 9).take(9) {
+                stream.extend_from_slice(&scale_to_dbfs(chunk, target_dbfs));
+            }
+            for frame in stream.chunks(FRAME_SAMPLES) {
+                assert!(
+                    !vad.feed_during_playback(frame).barge_in_triggered,
+                    "two 144 ms bursts at {target_dbfs} dBFS (start={start_idx}, offset={offset_ms} ms) separated by 64 ms silence must not trigger"
+                );
+            }
+        }
+        //    (b) 80 ms digital silence guarantees >= 4 full unvoiced 16 ms chunks at EVERY phase
+        //        offset (0, 4, 8, 12, 20, 40 ms) and MUST reject at both -24 dBFS and -14 dBFS.
+        for target_dbfs in [-24.0f32, -14.0] {
+            for offset_ms in [0usize, 4, 8, 12, 20, 40] {
+                vad.reset();
+                let mut stream: Vec<i16> = vec![0i16; (VAD_SAMPLE_RATE as usize * offset_ms) / 1000];
+                for chunk in strong_chunks.iter().skip(7).take(9) {
+                    stream.extend_from_slice(&scale_to_dbfs(chunk, target_dbfs));
+                }
+                stream.extend(std::iter::repeat_n(0i16, (VAD_SAMPLE_RATE as usize * 80) / 1000));
+                for chunk in strong_chunks.iter().skip(16).take(9) {
+                    stream.extend_from_slice(&scale_to_dbfs(chunk, target_dbfs));
+                }
+                for frame in stream.chunks(FRAME_SAMPLES) {
+                    assert!(
+                        !vad.feed_during_playback(frame).barge_in_triggered,
+                        "two 144 ms bursts at {target_dbfs} dBFS separated by 80 ms silence (offset={offset_ms} ms) must not trigger"
+                    );
+                }
+            }
+        }
+
+        // 4b. Mixed voiced + unvoiced gap exceeding 48 ms (e.g. 48 ms voiced dip + 16 ms silence =
+        //     64 ms total) MUST hard-reset to 0.
+        vad.reset();
+        for chunk in strong_chunks.iter().take(10) {
+            let c = scale_to_dbfs(chunk, -22.0);
+            assert!(!vad.feed_during_playback(&c).barge_in_triggered);
+        }
+        for chunk in strong_chunks.iter().skip(10).take(3) {
+            let dip = scale_to_dbfs(chunk, -36.0);
+            assert!(!vad.feed_during_playback(&dip).barge_in_triggered);
+        }
+        assert!(vad.barge_in_speech_ms() > 0, "48 ms voiced dip stays bridged");
+        assert!(!vad.feed_during_playback(&silence_chunk).barge_in_triggered);
+        assert_eq!(
+            vad.barge_in_speech_ms(),
+            0,
+            "mixed 48 ms voiced dip + 16 ms unvoiced silence (64 ms > 48 ms) must hard-reset"
+        );
+
+        // 5. Codex Blocker #1c: 256 synthetic baby coos matching `train_mww_wakeword.py:763`
+        //    MUST produce 0/256 false barge-in triggers!
+        let mut baby_fp = 0usize;
+        for seed in 0u64..256 {
+            vad.reset();
+            let mut rng = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let mut next_f32 = || -> f32 {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((rng >> 40) as f32) / ((1u64 << 24) as f32)
+            };
+            let f0_base = 360.0 + 200.0 * next_f32();
+            let f0_mod = 40.0 + 80.0 * next_f32();
+            let f0_rate = 1.2 + 2.0 * next_f32();
+            let syl_rate = 2.5 + 3.0 * next_f32();
+            let n = VAD_SAMPLE_RATE as usize * 2; // 2.0 s clip
+            let mut ph = 0.0f32;
+            let mut ph1 = 0.0f32;
+            let mut ph2 = 0.0f32;
+            let mut pcm = Vec::with_capacity(n);
+            for i in 0..n {
+                let t = i as f32 / VAD_SAMPLE_RATE as f32;
+                let f0 = f0_base + f0_mod * (TAU * f0_rate * t).sin();
+                let f1 = 900.0 + 350.0 * (TAU * 2.4 * t).sin();
+                let f2 = 2400.0 + 600.0 * (TAU * 1.9 * t).cos();
+                ph += TAU * f0 / VAD_SAMPLE_RATE as f32;
+                ph1 += TAU * f1 / VAD_SAMPLE_RATE as f32;
+                ph2 += TAU * f2 / VAD_SAMPLE_RATE as f32;
+                let syl = (TAU * syl_rate * t).sin().max(0.0).powf(0.7);
+                let white = (next_f32() * 2.0 - 1.0) * 0.01;
+                let s = ((0.35 * ph.sin() + 0.30 * ph1.sin() + 0.18 * ph2.sin()) * syl * 0.40 + white)
+                    .clamp(-0.95, 0.95);
+                pcm.push((s * 32767.0).round() as i16);
+            }
+            let mut hit = false;
+            for frame in pcm.chunks_exact(FRAME_SAMPLES) {
+                hit |= vad.feed_during_playback(frame).barge_in_triggered;
+            }
+            if hit {
+                baby_fp += 1;
+            }
+        }
+        assert_eq!(baby_fp, 0, "synthetic baby coos must produce 0/256 false barge-ins");
+
+        // 6. Codex Blocker #2: MediaBargeInGuard (260 ms) and default (220 ms) MUST enforce their
+        //    exact configured duration even on loud -14 dBFS speech (no duration bypass)!
+        let mut media_vad = NeuralVad::new(VadConfig::for_media_barge_in());
+        for chunk in strong_chunks.iter().take(15) {
+            // 15 chunks = 240 ms < 260 ms media minimum
+            let c = scale_to_dbfs(chunk, -14.0);
+            assert!(
+                !media_vad.feed_during_playback(&c).barge_in_triggered,
+                "for_media_barge_in() must enforce full 260 ms even at -14 dBFS"
+            );
+        }
+        let mut default_vad = NeuralVad::default();
+        for chunk in strong_chunks.iter().take(13) {
+            // 13 chunks = 208 ms < 220 ms default minimum
+            let c = scale_to_dbfs(chunk, -14.0);
+            assert!(
+                !default_vad.feed(&c).barge_in_triggered,
+                "VadConfig::default() must enforce full 220 ms even at -14 dBFS"
+            );
+        }
     }
 }
