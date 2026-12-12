@@ -1530,6 +1530,9 @@ impl DualMicSpatialProcessor {
                     self.ambient_var_ema = self.ambient_var_ema.max(self.energy_var_ema.min(1.5));
                     self.reacquire_adapt_hops = WARM_REACQUIRE_ADAPT_HOPS;
                     self.has_speech_lag_lock = false;
+                    if self.noise_is_directional {
+                        self.smoothed_lag = 0.0;
+                    }
                     self.reacquire_hold_until_mvdr = false;
                 }
                 return false;
@@ -2712,7 +2715,10 @@ mod tests {
         let sh_l: Vec<i16> = sh_l_f.iter().map(|&x| f32_to_i16(x)).collect();
         let sh_r: Vec<i16> = sh_r_f.iter().map(|&x| f32_to_i16(x)).collect();
         let mut proc_shift = DualMicSpatialProcessor::with_config(SpatialConfig::default());
-        let mut min_mvdr_post_shift = f32::INFINITY;
+        let mut reacquired_blk: Option<usize> = None;
+        let mut saw_shift_freeze = false;
+        let mut min_hops_post_shift = u32::MAX;
+        let mut min_mvdr_post_reacquire = f32::INFINITY;
         let mut shift_steady_frozen = 0usize;
         let shift_blocks = n_shift / 320;
         for blk in 0..shift_blocks {
@@ -2726,16 +2732,35 @@ mod tests {
             );
             let t = proc_shift.telemetry();
             if blk >= 150 {
-                min_mvdr_post_shift = min_mvdr_post_shift.min(t.mvdr_suppression_db);
+                min_hops_post_shift = min_hops_post_shift.min(t.noise_hops);
+                if t.noise_frozen {
+                    saw_shift_freeze = true;
+                } else if saw_shift_freeze && reacquired_blk.is_none() {
+                    reacquired_blk = Some(blk);
+                }
+                if let Some(rb) = reacquired_blk
+                    && blk >= rb + 5
+                {
+                    min_mvdr_post_reacquire = min_mvdr_post_reacquire.min(t.mvdr_suppression_db);
+                }
             }
             if blk >= 400 && t.noise_frozen {
                 shift_steady_frozen += 1;
             }
         }
         let shift_frozen_ratio = (shift_steady_frozen as f32) / ((shift_blocks - 400) as f32);
+        let rb = reacquired_blk.expect("shifted non-stationary kitchen must warm-reacquire");
         assert!(
-            min_mvdr_post_shift >= 1.5,
-            "warm ambience reacquisition must not collapse MVDR suppression (< 1.5 dB), got min={min_mvdr_post_shift:.2} dB"
+            rb <= 400,
+            "warm reacquisition must complete within 5 s of shift (blk <= 400), got blk={rb}"
+        );
+        assert!(
+            min_hops_post_shift >= 500,
+            "warm ambience reacquisition must preserve learned noise covariance (hops >= 500), got min={min_hops_post_shift}"
+        );
+        assert!(
+            min_mvdr_post_reacquire >= 5.0,
+            "warm ambience reacquisition must keep MVDR suppression strong (>= 5.0 dB), got min={min_mvdr_post_reacquire:.2} dB"
         );
         assert!(
             shift_frozen_ratio < 0.25,
