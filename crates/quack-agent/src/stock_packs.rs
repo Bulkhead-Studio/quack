@@ -119,6 +119,9 @@ pub struct StockPacksStamp {
     /// (`generated = true`) already owns that directory.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shadowed_user_generated: Vec<String>,
+    /// Digest of the sorted stock IDs, including those covered by family packs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stock_ids_sha256: Option<String>,
 }
 
 /// RAII cleanup guard ensuring temporary download/staging artifacts are removed on every exit path.
@@ -265,7 +268,7 @@ fn write_stamp(packs_dir: &Path, stamp: &StockPacksStamp) -> Result<(), String> 
 }
 
 /// Check the user-generated flag before ever replacing a pack.
-fn is_pack_user_generated(pack_dir: &Path) -> bool {
+pub(crate) fn is_pack_user_generated(pack_dir: &Path) -> bool {
     let toml_path = pack_dir.join("pack.toml");
     let Ok(meta) = fs::symlink_metadata(&toml_path) else {
         return false;
@@ -294,8 +297,14 @@ struct DiskPackStats {
 }
 
 impl DiskPackStats {
-    fn matches(&self, count: usize) -> bool {
-        count > 0 && self.stock.len() == count && self.has_attribution
+    fn stock_ids_sha256(&self, shadowed: &[String]) -> String {
+        let ids: BTreeSet<_> = self.stock.iter().chain(shadowed).collect();
+        let mut digest = Sha256::new();
+        for id in ids {
+            digest.update(id.as_bytes());
+            digest.update(b"\n");
+        }
+        format_digest_hex(&digest.finalize())
     }
 
     fn matches_stamp(&self, stamp: &StockPacksStamp) -> bool {
@@ -311,7 +320,12 @@ impl DiskPackStats {
         let covered = stamp
             .pack_count
             .saturating_add(stamp.shadowed_user_generated.len());
-        covered > 0 && self.stock.len() == stamp.pack_count && self.has_attribution
+        covered > 0
+            && self.stock.len() == stamp.pack_count
+            && self.has_attribution
+            && stamp.stock_ids_sha256.as_ref().is_none_or(|expected| {
+                self.stock_ids_sha256(&stamp.shadowed_user_generated) == *expected
+            })
     }
 }
 
@@ -1019,6 +1033,7 @@ pub async fn sync_stock_packs(cfg: &StockPacksSyncConfig) -> Result<StockPacksSy
         source: source_label.to_string(),
         synced_at_unix: unix_now_secs(),
         pack_count: expected_count,
+        stock_ids_sha256: Some(final_stats.stock_ids_sha256(&shadowed_user_generated)),
         shadowed_user_generated,
     };
     if !final_stats.matches_stamp(&stamp) {
@@ -1042,6 +1057,45 @@ pub async fn sync_stock_packs(cfg: &StockPacksSyncConfig) -> Result<StockPacksSy
     })
 }
 
+/// Record a committed stock-to-family replacement without changing total release coverage.
+pub fn record_shadowed_stock_pack(packs_dir: &Path, pack_id: &str) -> Result<bool, String> {
+    if !is_valid_pack_id(pack_id) {
+        return Err("invalid stock pack ID".into());
+    }
+    ensure_real_packs_dir(packs_dir)?;
+    let _lock = lock_stock_packs(packs_dir)?;
+    let Some(mut stamp) = read_stamp(packs_dir) else {
+        return Ok(false);
+    };
+    if stamp.pack_count == 0 || stamp.shadowed_user_generated.iter().any(|id| id == pack_id) {
+        return Ok(false);
+    }
+
+    // WHY: a missing stock directory and an unrelated new family pack also differ by one.
+    // Before ID digests were recorded, only the pipeline's pre-swap backup proves ownership.
+    if stamp.stock_ids_sha256.is_none() {
+        let previous = packs_dir.join(format!(".{pack_id}.prev"));
+        if !fs::symlink_metadata(&previous).is_ok_and(|m| m.is_dir())
+            || validate_stock_pack_dir(&previous, pack_id).is_err()
+        {
+            return Ok(false);
+        }
+    }
+    let stats = scan_disk_packs(packs_dir);
+    stamp.pack_count -= 1;
+    stamp.shadowed_user_generated.push(pack_id.to_owned());
+    stamp.shadowed_user_generated.sort_unstable();
+    // Also checks real, non-symlink generated directories, uniqueness and attribution.
+    if !stats.matches_stamp(&stamp) {
+        return Ok(false);
+    }
+    if stamp.stock_ids_sha256.is_none() {
+        stamp.stock_ids_sha256 = Some(stats.stock_ids_sha256(&stamp.shadowed_user_generated));
+    }
+    write_stamp(packs_dir, &stamp)?;
+    Ok(true)
+}
+
 /// Write `.stock-packs-sync.json` after an offline/local `--sound-packs-dir` install so
 /// `quack-sound-packs.service` skips redundant GitHub downloads on boot and upgrades.
 pub fn stamp_local_stock_packs(
@@ -1050,37 +1104,61 @@ pub fn stamp_local_stock_packs(
     sha256: &str,
     pack_count: usize,
 ) -> Result<StockPacksSyncReport, String> {
+    stamp_local_stock_packs_with_shadowed(packs_dir, version, sha256, pack_count, &[])
+}
+
+/// Stamp a local release including explicitly identified stock slots occupied by family packs.
+pub fn stamp_local_stock_packs_with_shadowed(
+    packs_dir: &Path,
+    version: &str,
+    sha256: &str,
+    total_stock_count: usize,
+    shadowed_user_generated: &[String],
+) -> Result<StockPacksSyncReport, String> {
     let version = validate_version(version)?;
     let expected_sha256 = normalize_sha256(sha256)?;
-    ensure_real_packs_dir(packs_dir)?;
-    let _lock = lock_stock_packs(packs_dir)?;
-
-    let disk_stats = scan_disk_packs(packs_dir);
     if version == STOCK_PACKS_VERSION
-        && (expected_sha256 != STOCK_PACKS_SHA256 || pack_count != STOCK_PACKS_COUNT)
+        && (expected_sha256 != STOCK_PACKS_SHA256 || total_stock_count != STOCK_PACKS_COUNT)
     {
         return Err(format!("stamping {version} requires the pinned SHA-256 and {STOCK_PACKS_COUNT} stock packs"));
     }
-    if let Some(stamp) = read_stamp(packs_dir)
+    ensure_real_packs_dir(packs_dir)?;
+    let _lock = lock_stock_packs(packs_dir)?;
+    let existing = read_stamp(packs_dir);
+    if let Some(stamp) = &existing
         && compare_release_versions(&stamp.version, &version).is_some_and(|order| order.is_gt())
     {
         return Err(format!("refusing to replace the newer {} stock stamp", stamp.version));
     }
-    if !disk_stats.matches(pack_count) {
-        return Err(format!(
-            "cannot stamp stock packs: expected {pack_count} valid stock packs and ATTRIBUTION.md, found {} stock packs",
-            disk_stats.stock.len()
-        ));
-    }
-
-    let stamp = StockPacksStamp {
+    let disk_stats = scan_disk_packs(packs_dir);
+    let mut shadowed = shadowed_user_generated.to_vec();
+    shadowed.sort_unstable();
+    let pack_count = disk_stats.stock.len();
+    let mut stamp = StockPacksStamp {
         version: version.clone(),
         sha256: expected_sha256.clone(),
         source: "local_dir".to_string(),
         synced_at_unix: unix_now_secs(),
         pack_count,
-        shadowed_user_generated: Vec::new(),
+        stock_ids_sha256: None,
+        shadowed_user_generated: shadowed,
     };
+    if pack_count + shadowed_user_generated.len() != total_stock_count
+        || !disk_stats.matches_stamp(&stamp)
+    {
+        return Err(format!(
+            "cannot stamp stock packs: expected {total_stock_count} stock slots and ATTRIBUTION.md, found {pack_count} stock packs. Shadowed IDs must be unique, valid generated packs"
+        ));
+    }
+    stamp.stock_ids_sha256 = Some(disk_stats.stock_ids_sha256(&stamp.shadowed_user_generated));
+    if let Some(previous) = existing
+        && previous.version == version
+        && previous.sha256.eq_ignore_ascii_case(&expected_sha256)
+        && previous.stock_ids_sha256.is_some()
+        && previous.stock_ids_sha256 != stamp.stock_ids_sha256
+    {
+        return Err("stock IDs differ from the previously stamped release".into());
+    }
     write_stamp(packs_dir, &stamp)?;
 
     Ok(StockPacksSyncReport {
@@ -1128,7 +1206,7 @@ pub fn stock_packs_status(packs_dir: &Path) -> Value {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::security::sha256_hex;
     use tempfile::tempdir;
@@ -1151,6 +1229,19 @@ id = "{id}-take-1"
 file = "takes/take_1.ogg"
 "#
         )
+    }
+
+    pub(crate) fn write_stock_inventory(packs_dir: &Path, named: &[&str]) {
+        for index in 0..STOCK_PACKS_COUNT {
+            let id = named.get(index).map_or_else(|| format!("pack-{index}"), |id| id.to_string());
+            let dir = packs_dir.join(&id);
+            fs::create_dir_all(dir.join("photos")).unwrap();
+            fs::create_dir_all(dir.join("takes")).unwrap();
+            fs::write(dir.join("pack.toml"), sample_pack_toml(&id, false)).unwrap();
+            fs::write(dir.join("thumb.webp"), b"thumbnail").unwrap();
+            fs::write(dir.join("photos/photo_1.webp"), b"photo").unwrap();
+            fs::write(dir.join("takes/take_1.ogg"), b"audio").unwrap();
+        }
     }
 
     fn build_tar_file(
@@ -1515,20 +1606,92 @@ file = "takes/take_1.ogg"
         assert_eq!(fs::read_to_string(packs_dir.join("ATTRIBUTION.md")).unwrap(), "v3.0\n");
     }
 
+    fn mark_generated(packs: &Path, id: &str) {
+        let dir = packs.join(id);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("pack.toml"), sample_pack_toml(id, true)).unwrap();
+    }
+
+    #[test]
+    fn record_shadowed_stock_pack_updates_stamp_for_upgraded_stock_pack_and_ignores_new_user_pack() {
+        let tmp = tempdir().unwrap();
+        let packs = tmp.path();
+        write_stock_inventory(packs, &["car", "goat"]);
+        fs::write(packs.join("ATTRIBUTION.md"), "Stock attribution").unwrap();
+        let record = |id| record_shadowed_stock_pack(packs, id);
+        assert!(!record("car").unwrap());
+        stamp_local_stock_packs(packs, STOCK_PACKS_VERSION, STOCK_PACKS_SHA256, STOCK_PACKS_COUNT)
+            .unwrap();
+
+        mark_generated(packs, "bunuelo");
+        assert!(!record("bunuelo").unwrap());
+        mark_generated(packs, "goat");
+        // A count deficit alone cannot establish which ID previously occupied a stock slot.
+        assert!(!record("bunuelo").unwrap());
+        assert!(record("goat").unwrap());
+        assert!(!record("goat").unwrap());
+        mark_generated(packs, "car");
+        assert!(record("car").unwrap());
+        let stamp = read_stamp(packs).unwrap();
+        assert_eq!(stamp.pack_count, STOCK_PACKS_COUNT - 2);
+        assert_eq!(stamp.shadowed_user_generated, ["car", "goat"]);
+        assert_eq!(stock_packs_status(packs)["synced"], true);
+        assert!(record("../escape").is_err());
+        fs::remove_dir_all(packs.join("pack-2")).unwrap();
+        assert!(!record("bunuelo").unwrap());
+        assert_eq!(read_stamp(packs).unwrap(), stamp);
+        assert_eq!(stock_packs_status(packs)["synced"], false);
+    }
+
+    #[test]
+    fn stamp_local_stock_packs_with_shadowed_validates_strictly_and_detects_later_removal() {
+        let tmp = tempdir().unwrap();
+        let packs = tmp.path();
+        write_stock_inventory(packs, &["car", "fly", "goat"]);
+        for id in ["car", "fly", "goat", "bunuelo"] {
+            mark_generated(packs, id);
+        }
+        let stamp = |ids: &[&str], count, sha| {
+            let shadowed = ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+            stamp_local_stock_packs_with_shadowed(packs, STOCK_PACKS_VERSION, sha, count, &shadowed)
+        };
+        let ids = ["goat", "car", "fly"];
+        assert!(stamp(&ids, STOCK_PACKS_COUNT, STOCK_PACKS_SHA256).is_err());
+        fs::write(packs.join("ATTRIBUTION.md"), "Stock attribution").unwrap();
+        for bad in ["missing", "pack-3", "car", "../fly", ""] {
+            assert!(stamp(&["goat", "car", bad], STOCK_PACKS_COUNT, STOCK_PACKS_SHA256).is_err());
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(packs.join("fly"), packs.join("alias")).unwrap();
+            assert!(stamp(&["car", "goat", "alias"], STOCK_PACKS_COUNT, STOCK_PACKS_SHA256).is_err());
+        }
+        assert!(stamp(&ids[..2], STOCK_PACKS_COUNT, STOCK_PACKS_SHA256).is_err());
+        assert!(stamp(&ids[..2], STOCK_PACKS_COUNT - 1, STOCK_PACKS_SHA256).is_err());
+        let wrong_sha = "a".repeat(64);
+        assert!(stamp(&ids, STOCK_PACKS_COUNT, &wrong_sha).is_err());
+        assert!(read_stamp(packs).is_none());
+
+        let report = stamp(&ids, STOCK_PACKS_COUNT, STOCK_PACKS_SHA256).unwrap();
+        assert_eq!(report.installed_packs, 284);
+        let status = stock_packs_status(packs);
+        assert_eq!(status["synced"], true);
+        assert_eq!(status["stamp"]["pack_count"], 284);
+        assert_eq!(status["stamp"]["shadowed_user_generated"], json!(["car", "fly", "goat"]));
+        assert!(stamp(&["car", "fly", "bunuelo"], STOCK_PACKS_COUNT, STOCK_PACKS_SHA256).is_err());
+        assert_eq!(stock_packs_status(packs)["stamp"], status["stamp"]);
+        for id in ["pack-3", "fly"] {
+            fs::rename(packs.join(id), packs.join(".removed")).unwrap();
+            assert_eq!(stock_packs_status(packs)["synced"], false);
+            fs::rename(packs.join(".removed"), packs.join(id)).unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn v3_inventory_requires_the_full_stock_count_and_assets() {
         let tmp = tempdir().unwrap();
         let packs_dir = tmp.path().join("packs");
-        for index in 0..STOCK_PACKS_COUNT {
-            let id = format!("pack-{index}");
-            let dir = packs_dir.join(&id);
-            fs::create_dir_all(dir.join("photos")).unwrap();
-            fs::create_dir_all(dir.join("takes")).unwrap();
-            fs::write(dir.join("pack.toml"), sample_pack_toml(&id, false)).unwrap();
-            fs::write(dir.join("thumb.webp"), b"thumbnail").unwrap();
-            fs::write(dir.join("photos/photo_1.webp"), b"photo").unwrap();
-            fs::write(dir.join("takes/take_1.ogg"), b"audio").unwrap();
-        }
+        write_stock_inventory(&packs_dir, &[]);
         assert!(stamp_local_stock_packs(
             &packs_dir, STOCK_PACKS_VERSION, STOCK_PACKS_SHA256, STOCK_PACKS_COUNT,
         ).is_err(), "attribution is required");
@@ -1578,6 +1741,7 @@ file = "takes/take_1.ogg"
             source: "release".into(),
             synced_at_unix: 1,
             pack_count: STOCK_PACKS_COUNT,
+            stock_ids_sha256: None,
             shadowed_user_generated: Vec::new(),
         }).unwrap();
         let tar_path = tmp.path().join("previous.tar");
@@ -1648,17 +1812,9 @@ file = "takes/take_1.ogg"
         let v3_dir = tmp.path().join("v3-packs");
         fs::create_dir_all(&v3_dir).unwrap();
         fs::write(v3_dir.join("ATTRIBUTION.md"), b"Stock attribution").unwrap();
-        for index in 0..STOCK_PACKS_COUNT {
-            let id = format!("pack-{index}");
-            let is_user = index < 2;
-            let dir = v3_dir.join(&id);
-            fs::create_dir_all(dir.join("photos")).unwrap();
-            fs::create_dir_all(dir.join("takes")).unwrap();
-            fs::write(dir.join("pack.toml"), sample_pack_toml(&id, is_user)).unwrap();
-            fs::write(dir.join("thumb.webp"), b"thumb").unwrap();
-            fs::write(dir.join("photos/photo_1.webp"), b"photo").unwrap();
-            fs::write(dir.join("takes/take_1.ogg"), b"audio").unwrap();
-        }
+        write_stock_inventory(&v3_dir, &[]);
+        mark_generated(&v3_dir, "pack-0");
+        mark_generated(&v3_dir, "pack-1");
         write_stamp(
             &v3_dir,
             &StockPacksStamp {
@@ -1667,6 +1823,7 @@ file = "takes/take_1.ogg"
                 source: "local_tar".into(),
                 synced_at_unix: 1,
                 pack_count: STOCK_PACKS_COUNT - 2,
+                stock_ids_sha256: None,
                 shadowed_user_generated: vec!["pack-0".into(), "pack-1".into()],
             },
         )

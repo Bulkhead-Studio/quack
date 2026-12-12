@@ -56,6 +56,10 @@ fn has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
 }
 
+const PACKS_USAGE: &str = "quackctl packs sync-stock [--packs-dir <dir>] [--file <tar>] [--url <url>] [--sha256 <hex>] [--version <ver>] [--force] [--json]
+  quackctl packs stamp-stock [--packs-dir <dir>] [--sha256 <hex>] [--version <ver>] [--pack-count <total>] [--shadowed <id1,id2,...>] [--json]
+  quackctl packs status [--packs-dir <dir>] [--json]";
+
 fn print_usage() {
     eprintln!(
         "\
@@ -75,7 +79,7 @@ USAGE:
   quackctl cameras <sources|list|test <id>|presets [list|save|delete]> [--config <path>]
   quackctl backup <keygen [--rotate]|hash|export|restore> [--state-dir <dir>] [--config <path>] [--out <file>] [--in <file>] [--key <recovery_key>] [--no-packs]
   quackctl live-spike [--model <id>] [--out-dir <path>]
-  quackctl packs <sync-stock|stamp-stock|status> [--packs-dir <dir>] [--file <tar>] [--url <url>] [--sha256 <hex>] [--version <ver>] [--pack-count <n>] [--force] [--json]
+  {PACKS_USAGE}
 "
     );
 }
@@ -1045,7 +1049,7 @@ async fn run_packs_cli(args: &[String]) -> Result<(), String> {
     use quack_agent::stock_packs::{
         DEFAULT_STOCK_PACKS_DIR, STOCK_PACKS_COUNT, STOCK_PACKS_RELEASE_URL, STOCK_PACKS_SHA256,
         STOCK_PACKS_VERSION,
-        StockPacksSyncConfig, stamp_local_stock_packs, stock_packs_status, sync_stock_packs,
+        StockPacksSyncConfig, stamp_local_stock_packs_with_shadowed, stock_packs_status, sync_stock_packs,
     };
 
     let sub = args.first().map(String::as_str).unwrap_or("");
@@ -1101,7 +1105,19 @@ async fn run_packs_cli(args: &[String]) -> Result<(), String> {
                 None if version == STOCK_PACKS_VERSION => STOCK_PACKS_COUNT,
                 None => return Err("--pack-count is required for a custom stock release".into()),
             };
-            let report = stamp_local_stock_packs(&packs_dir, &version, &sha256, pack_count)?;
+            let shadowed = match args.iter().filter(|arg| *arg == "--shadowed").count() {
+                0 => Vec::new(),
+                1 => parse_flag(args, "--shadowed")
+                    .filter(|csv| !csv.starts_with("--"))
+                    .ok_or("missing --shadowed value")?
+                    .split(',')
+                    .map(String::from)
+                    .collect(),
+                _ => return Err("specify --shadowed once with comma-separated IDs".into()),
+            };
+            let report = stamp_local_stock_packs_with_shadowed(
+                &packs_dir, &version, &sha256, pack_count, &shadowed,
+            )?;
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&report).unwrap());
             } else {
@@ -1133,10 +1149,7 @@ async fn run_packs_cli(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
-        _ => Err(
-            "usage: quackctl packs <sync-stock|stamp-stock|status> [--packs-dir <dir>] [--file <tar>] [--url <url>] [--sha256 <hex>] [--version <ver>] [--pack-count <n>] [--force] [--json]"
-                .to_string(),
-        ),
+        _ => Err(format!("usage: {PACKS_USAGE}")),
     }
 }
 
@@ -1148,6 +1161,34 @@ mod tests {
         WAKE_TELEMETRY_FILE, WakeTelemetryEvent, WakeTelemetryStore,
     };
     use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn stamp_stock_parses_shadowed_csv_and_rejects_missing_or_repeated_values() {
+        let dir = tempdir().unwrap();
+        let packs = dir.path();
+        std::fs::write(packs.join("ATTRIBUTION.md"), "Stock attribution").unwrap();
+        for id in ["car", "fly"] {
+            std::fs::create_dir(packs.join(id)).unwrap();
+            std::fs::write(packs.join(id).join("pack.toml"), "generated = true").unwrap();
+        }
+        let args = |extra: &[&str]| {
+            [
+                "stamp-stock", "--packs-dir", packs.to_str().unwrap(), "--version", "v2.0",
+                "--pack-count", "2", "--shadowed",
+            ]
+            .into_iter()
+            .chain(extra.iter().copied())
+            .map(String::from)
+            .collect::<Vec<_>>()
+        };
+        run_packs_cli(&args(&["fly,car", "--json"])).await.unwrap();
+        let status = quack_agent::stock_packs::stock_packs_status(packs);
+        assert_eq!(status["stamp"]["shadowed_user_generated"], serde_json::json!(["car", "fly"]));
+        assert_eq!(status["stamp"]["pack_count"], 0);
+        for invalid in [&[][..], &["--json"], &["car,,fly"], &["car,fly", "--shadowed", "car"]] {
+            assert!(run_packs_cli(&args(invalid)).await.is_err());
+        }
+    }
 
     #[test]
     fn traces_cli_formats_json_and_text_without_legacy_export_eval() {

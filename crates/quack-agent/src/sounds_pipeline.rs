@@ -1136,6 +1136,59 @@ impl SoundsPipeline {
         res
     }
 
+    /// Publish both newly created and rehydrated packs under the pipeline publication lock.
+    async fn install_staged_pack(
+        &self,
+        stage_path: &Path,
+        manifest: &PackManifest,
+    ) -> Result<PathBuf, String> {
+        let packs_dir = self.installed_dir();
+        let stage_path = stage_path.to_owned();
+        let pack_id = manifest.id.clone();
+        let generated = manifest.generated;
+        tokio::task::spawn_blocking(move || {
+            use crate::stock_packs::{is_pack_user_generated, record_shadowed_stock_pack};
+            use std::fs;
+
+            let dest = packs_dir.join(&pack_id);
+            let backup = packs_dir.join(format!(".{pack_id}.prev"));
+            if backup.exists() {
+                let _ = fs::remove_dir_all(&backup);
+            }
+            let had_existing = dest.exists();
+            let was_stock = generated
+                && fs::symlink_metadata(&dest).is_ok_and(|m| m.is_dir())
+                && !is_pack_user_generated(&dest);
+            if had_existing {
+                fs::rename(&dest, &backup).map_err(|e| format!("backup existing pack: {e}"))?;
+            }
+            if let Err(e) = fs::rename(stage_path, &dest) {
+                if had_existing {
+                    let _ = fs::rename(&backup, &dest);
+                }
+                return Err(format!("atomic install rename failed: {e}"));
+            }
+            // Keep the original directory available as evidence for pre-digest stamps.
+            if was_stock {
+                match record_shadowed_stock_pack(&packs_dir, &pack_id) {
+                    Ok(true) => log::info!(
+                        event = "sounds_stock_shadow_recorded"; "updated stock coverage"
+                    ),
+                    Ok(false) => {}
+                    Err(_) => log::warn!(
+                        event = "sounds_stock_shadow_failed"; "family pack installed but stock stamp update failed"
+                    ),
+                }
+            }
+            if had_existing {
+                let _ = fs::remove_dir_all(&backup);
+            }
+            Ok(dest)
+        })
+        .await
+        .map_err(|e| format!("install staged pack: {e}"))?
+    }
+
     async fn rehydrate_via_staging(
         &self,
         archive_path: &Path,
@@ -1165,26 +1218,7 @@ impl SoundsPipeline {
         // Enforce 112 MiB installed cap before atomic swap.
         self.evict_for_install(manifest.total_bytes, manifest.pinned, &manifest.id)?;
 
-        let dest = self.installed_dir().join(&manifest.id);
-        let backup = self.installed_dir().join(format!(".{}.prev", manifest.id));
-        if backup.exists() {
-            let _ = tokio::fs::remove_dir_all(&backup).await;
-        }
-        let had_existing = dest.exists();
-        if had_existing {
-            tokio::fs::rename(&dest, &backup)
-                .await
-                .map_err(|e| format!("backup existing pack: {e}"))?;
-        }
-        if let Err(e) = tokio::fs::rename(stage_path, &dest).await {
-            if had_existing {
-                let _ = tokio::fs::rename(&backup, &dest).await;
-            }
-            return Err(format!("atomic rehydrate rename failed: {e}"));
-        }
-        if had_existing {
-            let _ = tokio::fs::remove_dir_all(&backup).await;
-        }
+        let dest = self.install_staged_pack(stage_path, &manifest).await?;
 
         let thumb_path_str = manifest
             .thumb_file
@@ -2381,26 +2415,7 @@ impl SoundsPipeline {
         self.evict_for_install(manifest.total_bytes, manifest.pinned, &pack_id)?;
 
         // 8. Atomic install directly into `<packs_dir>/<pack_id>` preserving working packs on error.
-        let dest = self.installed_dir().join(&pack_id);
-        let backup = self.installed_dir().join(format!(".{pack_id}.prev"));
-        if backup.exists() {
-            let _ = tokio::fs::remove_dir_all(&backup).await;
-        }
-        let had_existing = dest.exists();
-        if had_existing {
-            tokio::fs::rename(&dest, &backup)
-                .await
-                .map_err(|e| format!("backup existing pack: {e}"))?;
-        }
-        if let Err(e) = tokio::fs::rename(stage_path, &dest).await {
-            if had_existing {
-                let _ = tokio::fs::rename(&backup, &dest).await;
-            }
-            return Err(format!("atomic install rename failed: {e}"));
-        }
-        if had_existing {
-            let _ = tokio::fs::remove_dir_all(&backup).await;
-        }
+        let dest = self.install_staged_pack(stage_path, &manifest).await?;
 
         // 9. Update SQLite FTS5 Pack index + live hot Sounds catalog.
         let aliases_en = aliases_map
@@ -3678,6 +3693,77 @@ mod tests {
         let frog_after = pack_index.get("frog").unwrap().unwrap();
         assert!(frog_after.local_path.is_some(), "local_path restored after rehydration");
         assert!(catalog.get_pack("frog").is_some());
+    }
+
+    #[tokio::test]
+    async fn create_over_stock_preserves_sync_and_family_pack() {
+        use crate::stock_packs::{
+            STOCK_PACKS_COUNT, STOCK_PACKS_SHA256, STOCK_PACKS_VERSION, stamp_local_stock_packs,
+            stock_packs_status, tests::write_stock_inventory,
+        };
+
+        let dir = tempdir().unwrap();
+        let packs = dir.path().join("packs");
+        let pipeline = Arc::new(SoundsPipeline::new(
+            &packs,
+            Some(dir.path().join("archive")),
+            PackBudget::default(),
+            Arc::new(FixtureVisualProvider::default()),
+            Arc::new(FixtureAudioProvider::default()),
+            Arc::new(SoundsCatalog::empty()),
+            Arc::new(PackIndex::open(&dir.path().join("packs.db")).unwrap()),
+            Arc::new(SessionManager::default()),
+            Arc::new(JobRegistry::new()),
+        ).unwrap());
+        write_stock_inventory(&packs, &["car"]);
+        std::fs::write(packs.join("ATTRIBUTION.md"), "Stock attribution").unwrap();
+        let stamp = || {
+            stamp_local_stock_packs(&packs, STOCK_PACKS_VERSION, STOCK_PACKS_SHA256, STOCK_PACKS_COUNT)
+                .unwrap();
+        };
+        stamp();
+        // Existing installations have only a stock count and an optional shadow list.
+        let path = packs.join(crate::stock_packs::STOCK_PACKS_STAMP_FILE);
+        let mut legacy = stock_packs_status(&packs)["stamp"].take();
+        legacy.as_object_mut().unwrap().remove("stock_ids_sha256");
+        std::fs::write(path, legacy.to_string()).unwrap();
+        let assert_shadow = || {
+            assert!(verify_staged_pack(&packs.join("car")).unwrap().generated);
+            let status = stock_packs_status(&packs);
+            assert_eq!(status["synced"], true);
+            assert_eq!(status["stamp"]["shadowed_user_generated"], serde_json::json!(["car"]));
+        };
+        let created = pipeline.create_and_wait("car", None, false).await.unwrap();
+        assert!(matches!(created.state, CreateJobState::Installed), "{created:?}");
+        assert_shadow();
+
+        // Reuse the valid media to simulate a stock reinstall before each operation.
+        let reinstall_stock = || {
+            let path = packs.join("car/pack.toml");
+            let mut manifest: SoundPackTomlManifest =
+                toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            manifest.generated = false;
+            std::fs::write(&path, toml::to_string(&manifest).unwrap()).unwrap();
+            stamp();
+        };
+        reinstall_stock();
+        pipeline.rehydrate_from_archive("car").await.unwrap();
+        assert_shadow();
+
+        reinstall_stock();
+        let stock = SoundPackEntry::from_pack_dir(&packs.join("car")).unwrap();
+        pipeline.catalog.register_pack(stock.clone());
+        let remix = pipeline.remix_pack_visual(&stock, 0, "in the snow", &[]).await.unwrap();
+        assert!(!remix.updated_pack.generated);
+        assert!(remix.updated_pack.images.last().unwrap().generated);
+        assert_eq!(stock_packs_status(&packs)["synced"], true);
+
+        let added = pipeline.create_and_wait_with_metadata(
+            "car", None, false, CreatePackMetadata { add_take: true, ..Default::default() },
+        ).await.unwrap();
+        assert!(matches!(added.state, CreateJobState::Installed), "{added:?}");
+        assert_eq!(pipeline.catalog.get_pack("car").unwrap().takes.len(), 2);
+        assert_shadow();
     }
 
     #[tokio::test]
