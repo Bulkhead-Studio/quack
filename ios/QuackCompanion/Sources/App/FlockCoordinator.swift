@@ -329,9 +329,15 @@ final class FlockCoordinator {
         }
 
         do {
+            let otherSavedIds = Set(
+                unitStore.savedUnits
+                    .map(\.id)
+                    .filter { $0 != currentSaved.id }
+            )
             let outcome = try await UnitRouteRacer.fetchStateRacing(
                 routes: candidates,
                 expectedUnitId: currentSaved.id,
+                otherSavedUnitIds: otherSavedIds,
                 bearerToken: token,
                 apiClient: apiClient
             )
@@ -343,13 +349,24 @@ final class FlockCoordinator {
             let effectiveGen: UInt64
             let effectiveUnit: SavedUnit
             if !state.unit.unitId.isEmpty,
-               state.unit.unitId != currentSaved.id,
-               let migrated = unitStore.migrateVerifiedUnitId(from: currentSaved.id, to: state.unit.unitId) {
-                migrateCoordinatorState(from: currentSaved.id, to: migrated.id)
-                effectiveUnitId = migrated.id
-                effectiveGen = (refreshGenerations[effectiveUnitId] ?? 0) &+ 1
-                refreshGenerations[effectiveUnitId] = effectiveGen
-                effectiveUnit = migrated
+               state.unit.unitId != currentSaved.id {
+                // Re-check live unitStore synchronously on MainActor right before migrating so
+                // an overlapping refresh that already claimed `state.unit.unitId` cannot merge
+                // two distinct displays together.
+                if unitStore.savedUnits.contains(where: { $0.id == state.unit.unitId && $0.id != currentSaved.id }) {
+                    throw QuackAPIError.conflict("Connected endpoint reported a different Quack display ID.")
+                }
+                if let migrated = unitStore.migrateVerifiedUnitId(from: currentSaved.id, to: state.unit.unitId) {
+                    migrateCoordinatorState(from: currentSaved.id, to: migrated.id)
+                    effectiveUnitId = migrated.id
+                    effectiveGen = (refreshGenerations[effectiveUnitId] ?? 0) &+ 1
+                    refreshGenerations[effectiveUnitId] = effectiveGen
+                    effectiveUnit = migrated
+                } else {
+                    effectiveUnitId = currentSaved.id
+                    effectiveGen = nextGen
+                    effectiveUnit = currentSaved
+                }
             } else {
                 effectiveUnitId = currentSaved.id
                 effectiveGen = nextGen

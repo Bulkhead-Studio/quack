@@ -3,10 +3,18 @@
 
 @preconcurrency import AVFAudio
 import Foundation
+import os
+import QuackKit
 
 /// Full-duplex iOS hardware-AEC voice audio engine (16 kHz mono PCM16 uplink,
 /// 24 kHz mono PCM16 Gemini Live downlink with barge-in flush).
+///
+/// Uses `installTap(..., format: nil)` + pure-Swift `PCM16Resampler` directly on channel 0
+/// so iPhone Pro multi-channel VPIO (48 kHz / 24 kHz / 16 kHz, 1–9 channels) never silently
+/// drops mic audio inside `AVAudioConverter`.
 final class AVAudioVoiceIO: @unchecked Sendable {
+    private static let logger = Logger(subsystem: "org.projectquack.companion", category: "voice-audio")
+
     private let lock = NSLock()
     private var engine: AVAudioEngine?
     private var playerNode: AVAudioPlayerNode?
@@ -62,7 +70,7 @@ final class AVAudioVoiceIO: @unchecked Sendable {
             try session.setCategory(
                 .playAndRecord,
                 mode: .voiceChat,
-                options: [.defaultToSpeaker, .allowBluetoothHFP, .allowBluetoothA2DP]
+                options: [.defaultToSpeaker, .allowBluetoothHFP]
             )
         } else {
             try session.setCategory(
@@ -71,9 +79,19 @@ final class AVAudioVoiceIO: @unchecked Sendable {
                 options: [.allowBluetoothA2DP]
             )
         }
-        try session.setPreferredSampleRate(24_000)
         try session.setPreferredIOBufferDuration(0.020)
         try session.setActive(true, options: [])
+        if enableMic {
+            // Ensure loudspeaker playback when no headphones/Bluetooth headset are connected
+            // (VPIO `.voiceChat` can otherwise route quietly to the earpiece).
+            let hasExternalOutput = session.currentRoute.outputs.contains { out in
+                out.portType != .builtInReceiver && out.portType != .builtInSpeaker
+            }
+            if !hasExternalOutput {
+                try? session.overrideOutputAudioPort(.speaker)
+            }
+        }
+
         var started = false
         defer {
             if !started { try? session.setActive(false, options: [.notifyOthersOnDeactivation]) }
@@ -83,12 +101,7 @@ final class AVAudioVoiceIO: @unchecked Sendable {
         let playerNode = AVAudioPlayerNode()
         engine.attach(playerNode)
 
-        guard let targetMicFormat = AVAudioFormat(
-            commonFormat: .pcmFormatInt16,
-            sampleRate: 16_000,
-            channels: 1,
-            interleaved: true
-        ), let outFormat = AVAudioFormat(
+        guard let outFormat = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
             sampleRate: 24_000,
             channels: 1,
@@ -97,63 +110,81 @@ final class AVAudioVoiceIO: @unchecked Sendable {
             throw NSError(
                 domain: "org.projectquack.voice",
                 code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "Failed to construct 16 kHz / 24 kHz audio formats."]
+                userInfo: [NSLocalizedDescriptionKey: "Failed to construct 24 kHz playback format."]
             )
         }
+
+        // Connect playback graph BEFORE enabling VPIO so output & mixer negotiate cleanly.
+        engine.connect(playerNode, to: engine.mainMixerNode, format: outFormat)
+        engine.mainMixerNode.outputVolume = 1.0
 
         if enableMic {
             let inputNode = engine.inputNode
             try? inputNode.setVoiceProcessingEnabled(true)
             let hwInputFormat = inputNode.outputFormat(forBus: 0)
-            let converter = AVAudioConverter(from: hwInputFormat, to: targetMicFormat)
+            Self.logger.info(
+                "voice_audio_start sr=\(hwInputFormat.sampleRate, privacy: .public) ch=\(hwInputFormat.channelCount, privacy: .public) fmt=\(hwInputFormat.commonFormat.rawValue, privacy: .public)"
+            )
+
             let micHandler: (@Sendable ([Int16], Float) -> Void)? = {
                 lock.lock()
                 defer { lock.unlock() }
                 return onMicFrame
             }()
+            let resampler = PCM16Resampler(targetSampleRate: 16_000)
 
-            let tapBufferFrames = AVAudioFrameCount(max(320, Int(hwInputFormat.sampleRate * 0.020)))
-            inputNode.installTap(onBus: 0, bufferSize: tapBufferFrames, format: hwInputFormat) { buffer, _ in
-                guard let converter else { return }
-                let ratio = targetMicFormat.sampleRate / max(hwInputFormat.sampleRate, 1)
-                let outCapacity = AVAudioFrameCount(max(160, Int(Double(buffer.frameLength) * ratio) + 32))
-                guard let converted = AVAudioPCMBuffer(pcmFormat: targetMicFormat, frameCapacity: outCapacity) else {
-                    return
-                }
+            // Pass `format: nil` so AVAudioEngine delivers buffers in the node's live native format
+            // (immune to VPIO multi-channel/sample-rate reconfigurations).
+            let tapFrames: AVAudioFrameCount = hwInputFormat.sampleRate > 0
+                ? AVAudioFrameCount(max(320, Int(hwInputFormat.sampleRate * 0.020)))
+                : 1024
+            inputNode.installTap(onBus: 0, bufferSize: tapFrames, format: nil) { buffer, _ in
+                let frameCount = Int(buffer.frameLength)
+                guard frameCount > 0 else { return }
+                let sr = buffer.format.sampleRate
+                guard sr > 0 else { return }
 
-                nonisolated(unsafe) var provided = false
-                var convErr: NSError?
-                let status = converter.convert(to: converted, error: &convErr) { _, outStatus in
-                    if provided {
-                        outStatus.pointee = .noDataNow
-                        return nil
+                let result: (samples: [Int16], rmsDbfs: Float)
+                if let ch0 = buffer.floatChannelData?[0] {
+                    let stride = buffer.stride
+                    if stride == 1 {
+                        result = resampler.processFloatMono(
+                            UnsafeBufferPointer(start: ch0, count: frameCount),
+                            inputSampleRate: sr
+                        )
+                    } else {
+                        var mono = [Float](repeating: 0, count: frameCount)
+                        for i in 0..<frameCount {
+                            mono[i] = ch0[i * stride]
+                        }
+                        result = mono.withUnsafeBufferPointer {
+                            resampler.processFloatMono($0, inputSampleRate: sr)
+                        }
                     }
-                    provided = true
-                    outStatus.pointee = .haveData
-                    return buffer
-                }
-
-                guard status != .error, convErr == nil,
-                      converted.frameLength > 0,
-                      let chData = converted.int16ChannelData?[0] else {
+                } else if let ch0 = buffer.int16ChannelData?[0] {
+                    let stride = buffer.stride
+                    if stride == 1 {
+                        result = resampler.processInt16Mono(
+                            UnsafeBufferPointer(start: ch0, count: frameCount),
+                            inputSampleRate: sr
+                        )
+                    } else {
+                        var mono = [Int16](repeating: 0, count: frameCount)
+                        for i in 0..<frameCount {
+                            mono[i] = ch0[i * stride]
+                        }
+                        result = mono.withUnsafeBufferPointer {
+                            resampler.processInt16Mono($0, inputSampleRate: sr)
+                        }
+                    }
+                } else {
                     return
                 }
-                let count = Int(converted.frameLength)
-                var samples = [Int16](repeating: 0, count: count)
-                var sumSq: Double = 0
-                for i in 0..<count {
-                    let s = chData[i]
-                    samples[i] = s
-                    let norm = Double(s) / 32768.0
-                    sumSq += norm * norm
-                }
-                let rms = sqrt(sumSq / Double(max(count, 1)))
-                let rmsDbfs = Float(rms > 1e-6 ? 20.0 * log10(rms) : -96.0)
-                micHandler?(samples, rmsDbfs)
+
+                guard !result.samples.isEmpty else { return }
+                micHandler?(result.samples, result.rmsDbfs)
             }
         }
-
-        engine.connect(playerNode, to: engine.mainMixerNode, format: outFormat)
 
         engine.prepare()
         try engine.start()
@@ -167,7 +198,6 @@ final class AVAudioVoiceIO: @unchecked Sendable {
         self.hasMicTap = enableMic
         started = true
         lock.unlock()
-
     }
 
     func enqueuePCM24k(_ samples: [Int16]) {

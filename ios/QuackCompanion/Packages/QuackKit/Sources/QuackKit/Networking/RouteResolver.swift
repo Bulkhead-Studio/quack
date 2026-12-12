@@ -27,6 +27,7 @@ public enum UnitRouteRacer {
     public static func fetchStateRacing(
         routes: [UnitRoute],
         expectedUnitId: String,
+        otherSavedUnitIds: Set<String> = [],
         bearerToken: String,
         apiClient: any QuackAPIClientProtocol,
         lanHeadstartNanoseconds: UInt64 = 450_000_000
@@ -39,7 +40,11 @@ public enum UnitRouteRacer {
         if validRoutes.count == 1, let only = validRoutes.first, let url = only.url {
             let start = ContinuousClock.now
             let state = try await apiClient.fetchState(baseURL: url, bearerToken: bearerToken)
-            try verifyUnitIdentity(state: state, expectedUnitId: expectedUnitId)
+            try verifyUnitIdentity(
+                state: state,
+                expectedUnitId: expectedUnitId,
+                otherSavedUnitIds: otherSavedUnitIds
+            )
             return RouteFetchOutcome(route: only, state: state, latencyMs: elapsedMs(since: start))
         }
 
@@ -62,7 +67,11 @@ public enum UnitRouteRacer {
                     let start = ContinuousClock.now
                     do {
                         let state = try await apiClient.fetchState(baseURL: url, bearerToken: bearerToken)
-                        try verifyUnitIdentity(state: state, expectedUnitId: expectedUnitId)
+                        try verifyUnitIdentity(
+                            state: state,
+                            expectedUnitId: expectedUnitId,
+                            otherSavedUnitIds: otherSavedUnitIds
+                        )
                         return .success(RouteFetchOutcome(
                             route: route,
                             state: state,
@@ -99,22 +108,21 @@ public enum UnitRouteRacer {
         }
     }
 
-    private static func verifyUnitIdentity(state: CompanionStateResponse, expectedUnitId: String) throws {
+    private static func verifyUnitIdentity(
+        state: CompanionStateResponse,
+        expectedUnitId: String,
+        otherSavedUnitIds: Set<String>
+    ) throws {
         guard !expectedUnitId.isEmpty,
-              !expectedUnitId.hasPrefix("remote-"),
-              !state.unit.unitId.isEmpty else {
+              !state.unit.unitId.isEmpty,
+              state.unit.unitId != expectedUnitId else {
             return
         }
-        // Only enforce strict conflict when the saved unit already carries an authoritative ID
-        // (UUID or synthetic test ID). Legacy pre-UUID records saved under a Bonjour service name
-        // (e.g. "QuackDev") that cryptographically authenticated with a pinned bearer token are
-        // allowed through so UnitStore migrates them to `state.unit.unitId`.
-        let isAuthoritativeExpected = UUID(uuidString: expectedUnitId) != nil
-            || expectedUnitId.hasPrefix("u-")
-        guard isAuthoritativeExpected else {
-            return
-        }
-        if state.unit.unitId != expectedUnitId {
+        // Reject only when the endpoint's reported unit_id belongs to a DIFFERENT already-saved
+        // display. Otherwise, because this request already authenticated our pinned 256-bit bearer
+        // token on a pinned route, permit seamless UUID self-heal (e.g. displays whose `unit_id`
+        // rotated across restarts prior to persisting `family-links.json`, or legacy QR UUIDs).
+        if otherSavedUnitIds.contains(state.unit.unitId) {
             throw QuackAPIError.conflict("Connected endpoint reported a different Quack display ID.")
         }
     }

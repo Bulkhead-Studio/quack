@@ -375,7 +375,9 @@ impl StoredPeer {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct StoredLinkState {
+    #[serde(default)]
     unit_id: String,
+    #[serde(default)]
     unit_name: String,
     #[serde(default)]
     peers: Vec<StoredPeer>,
@@ -884,23 +886,59 @@ impl FamilyLinkService {
 
         let clean_default_name = sanitize_label(&unit_name, 48).unwrap_or_else(|| "Quack".into());
         let link_path = state_dir.join(LINKED_UNITS_FILE);
-        let loaded_links: Option<StoredLinkState> = load_json_with_bak(&link_path);
+        let bak_path = backup_sidecar_path(&link_path).ok();
+        let loaded_links = load_link_state_with_bak(&link_path);
         let link_state = match loaded_links {
-            Some(mut st) => {
-                if st.unit_id.trim().is_empty() {
-                    st.unit_id = Uuid::new_v4().to_string();
-                }
+            Some((mut st, from_backup)) => {
+                let mut repaired = from_backup;
                 if st.unit_name.trim().is_empty() {
                     st.unit_name = clean_default_name;
+                    repaired = true;
+                }
+                if repaired
+                    && let Ok(bytes) = serde_json::to_vec_pretty(&st)
+                {
+                    let res = if from_backup {
+                        // Primary was unreadable or empty (e.g. `{}`): repair primary directly
+                        // without rotating the broken primary over the good `.bak`.
+                        crate::backup::write_file_atomic_durable(&link_path, &bytes, 0o600)
+                    } else {
+                        write_file_atomic_durable_with_bak(&link_path, &bytes, 0o600)
+                    };
+                    if let Err(err) = res {
+                        log::warn!(
+                            event = "family_link_persist_failed",
+                            error = err.to_string();
+                            "failed to persist repaired linked-units.json"
+                        );
+                    }
                 }
                 st
             }
-            None => StoredLinkState {
-                unit_id: Uuid::new_v4().to_string(),
-                unit_name: clean_default_name,
-                peers: Vec::new(),
-                shared_photo_albums: Vec::new(),
-            },
+            None => {
+                let fresh = StoredLinkState {
+                    unit_id: Uuid::new_v4().to_string(),
+                    unit_name: clean_default_name,
+                    peers: Vec::new(),
+                    shared_photo_albums: Vec::new(),
+                };
+                if bak_path
+                    .as_ref()
+                    .is_some_and(|b| fs::symlink_metadata(b).is_ok())
+                {
+                    // Preserve any unreadable backup sidecar rather than writing an empty state.
+                    log::warn!(
+                        event = "family_link_unreadable_preserved";
+                        "existing linked-units backup could not be parsed; preserving on disk"
+                    );
+                    fresh
+                } else {
+                    // Atomically create `link_path` via temp-file + `hard_link`: if another
+                    // constructor raced ahead, `AlreadyExists` reads the winner's persisted file;
+                    // if a corrupt primary already exists, `AlreadyExists` leaves it untouched.
+                    persist_initial_link_state_exclusively(&state_dir, &link_path, fresh)
+                }
+            }
         };
 
         let events_path = state_dir.join(FAMILY_EVENTS_FILE);
@@ -3543,6 +3581,105 @@ async fn read_response_capped(mut resp: reqwest::Response, max_bytes: usize) -> 
     Ok(out)
 }
 
+/// Atomically creates `link_path` (`0600`) via temp-file + `hard_link` so concurrent
+/// `FamilyLinkService::new` callers on a fresh directory agree on one persisted `unit_id`
+/// and never observe a half-written file.
+fn persist_initial_link_state_exclusively(
+    state_dir: &Path,
+    link_path: &Path,
+    fresh: StoredLinkState,
+) -> StoredLinkState {
+    use std::io::Write;
+    let Ok(bytes) = serde_json::to_vec_pretty(&fresh) else {
+        return fresh;
+    };
+    if let Err(err) = fs::create_dir_all(state_dir) {
+        log::warn!(
+            event = "family_link_persist_failed",
+            error = err.to_string();
+            "failed to create state directory for initial linked-units.json"
+        );
+        return fresh;
+    }
+    let tmp_path = state_dir.join(format!(".linked-units-init-{}.tmp", Uuid::new_v4()));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let write_res = opts.open(&tmp_path).and_then(|mut f| {
+        f.write_all(&bytes)?;
+        f.sync_all()
+    });
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        log::warn!(
+            event = "family_link_persist_failed",
+            error = err.to_string();
+            "failed to stage initial linked-units.json"
+        );
+        return fresh;
+    }
+    let link_res = fs::hard_link(&tmp_path, link_path);
+    let _ = fs::remove_file(&tmp_path);
+    match link_res {
+        Ok(()) => {
+            #[cfg(unix)]
+            if let Ok(dir) = fs::File::open(state_dir) {
+                let _ = dir.sync_all();
+            }
+            fresh
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            if let Some((winner, _)) = load_link_state_with_bak(link_path) {
+                return winner;
+            }
+            log::warn!(
+                event = "family_link_unreadable_preserved";
+                "existing linked-units file could not be parsed; preserving on disk"
+            );
+            fresh
+        }
+        Err(err) => {
+            log::warn!(
+                event = "family_link_persist_failed",
+                error = err.to_string();
+                "failed to link initial linked-units.json"
+            );
+            fresh
+        }
+    }
+}
+
+/// Loads `StoredLinkState` from primary or `.bak`, requiring a non-empty `unit_id` so an empty
+/// `{}` primary never shadows a valid recovery `.bak`. Returns `(state, loaded_from_backup)`.
+fn load_link_state_with_bak(path: &Path) -> Option<(StoredLinkState, bool)> {
+    let candidates: [(Option<PathBuf>, bool); 2] = [
+        (Some(path.to_path_buf()), false),
+        (backup_sidecar_path(path).ok(), true),
+    ];
+    for (maybe_path, is_backup) in candidates {
+        let Some(candidate) = maybe_path else { continue };
+        let Ok(meta) = fs::symlink_metadata(&candidate) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&candidate) else {
+            continue;
+        };
+        if let Ok(parsed) = serde_json::from_str::<StoredLinkState>(&raw)
+            && !parsed.unit_id.trim().is_empty()
+        {
+            return Some((parsed, is_backup));
+        }
+    }
+    None
+}
+
 fn load_json_with_bak<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
     for candidate in [Some(path.to_path_buf()), backup_sidecar_path(path).ok()]
         .into_iter()
@@ -4780,5 +4917,76 @@ mod tests {
             fs::read(room_dir.path().join(AGENT_TIMERS_FILENAME)).unwrap(),
             dst_timers
         );
+    }
+
+    #[test]
+    fn unit_id_persists_across_restarts_even_without_linked_peers() {
+        let dir = tempdir().unwrap();
+        let first = FamilyLinkService::new(dir.path().to_path_buf(), "Kitchen".into(), true);
+        let first_id = first.unit_id();
+        assert!(!first_id.is_empty());
+        assert!(dir.path().join(LINKED_UNITS_FILE).is_file());
+        drop(first);
+
+        let second = FamilyLinkService::new(dir.path().to_path_buf(), "Kitchen".into(), true);
+        assert_eq!(second.unit_id(), first_id, "unit_id must stay stable across restarts");
+    }
+
+    #[test]
+    fn concurrent_fresh_constructors_agree_on_one_persisted_unit_id() {
+        let dir = tempdir().unwrap();
+        let p1 = dir.path().to_path_buf();
+        let p2 = dir.path().to_path_buf();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let b1 = std::sync::Arc::clone(&barrier);
+        let b2 = std::sync::Arc::clone(&barrier);
+        let t1 = std::thread::spawn(move || {
+            b1.wait();
+            FamilyLinkService::new(p1, "Kitchen".into(), true).unit_id()
+        });
+        let t2 = std::thread::spawn(move || {
+            b2.wait();
+            FamilyLinkService::new(p2, "Kitchen".into(), true).unit_id()
+        });
+        let id1 = t1.join().unwrap();
+        let id2 = t2.join().unwrap();
+        let reopened = FamilyLinkService::new(dir.path().to_path_buf(), "Kitchen".into(), true).unit_id();
+        assert_eq!(id1, id2, "concurrent startup must agree on one unit_id");
+        assert_eq!(id1, reopened);
+    }
+
+    #[test]
+    fn startup_preserves_partial_and_corrupt_linked_units_files() {
+        // 1. Missing unit_name in existing linked-units.json keeps saved unit_id and shared albums.
+        let dir_partial = tempdir().unwrap();
+        let partial_path = dir_partial.path().join(LINKED_UNITS_FILE);
+        fs::write(
+            &partial_path,
+            r#"{"unit_id":"saved-id-123","shared_photo_albums":["summer"]}"#,
+        )
+        .unwrap();
+        let svc = FamilyLinkService::new(dir_partial.path().to_path_buf(), "Kitchen".into(), true);
+        assert_eq!(svc.unit_id(), "saved-id-123");
+        assert_eq!(svc.unit_name(), "Kitchen");
+        assert_eq!(svc.shared_photo_albums(), vec!["summer".to_string()]);
+
+        // 2. Unparseable existing file is never overwritten on startup.
+        let dir_corrupt = tempdir().unwrap();
+        let corrupt_path = dir_corrupt.path().join(LINKED_UNITS_FILE);
+        fs::write(&corrupt_path, b"{corrupt-recoverable-json").unwrap();
+        let _svc2 = FamilyLinkService::new(dir_corrupt.path().to_path_buf(), "Kitchen".into(), true);
+        assert_eq!(fs::read(&corrupt_path).unwrap(), b"{corrupt-recoverable-json");
+
+        // 3. Empty `{}` primary falls back to valid `.bak` without overwriting `.bak` with `{}`.
+        let dir_empty = tempdir().unwrap();
+        let primary_path = dir_empty.path().join(LINKED_UNITS_FILE);
+        let bak_path = backup_sidecar_path(&primary_path).unwrap();
+        let bak_json = r#"{"unit_id":"bak-id-999","unit_name":"Kitchen","shared_photo_albums":["trips"]}"#;
+        fs::write(&primary_path, b"{}").unwrap();
+        fs::write(&bak_path, bak_json).unwrap();
+        let svc3 = FamilyLinkService::new(dir_empty.path().to_path_buf(), "Kitchen".into(), true);
+        assert_eq!(svc3.unit_id(), "bak-id-999");
+        assert_eq!(svc3.shared_photo_albums(), vec!["trips".to_string()]);
+        assert_eq!(fs::read_to_string(&bak_path).unwrap(), bak_json);
     }
 }

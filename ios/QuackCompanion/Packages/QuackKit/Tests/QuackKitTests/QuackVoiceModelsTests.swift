@@ -111,4 +111,21 @@ struct QuackVoiceModelsTests {
         #expect(ids.contains("symphonia"))
         #expect(ids.contains("fonts"))
     }
+
+    @Test("PCM16Resampler converts 48k, 44.1k, 24k, 16k, and 8k mono buffers cleanly to 16 kHz Int16")
+    func pcm16ResamplerCoversAllHardwareRates() {
+        for sampleRate in [48_000.0, 44_100.0, 24_000.0, 16_000.0, 8_000.0] {
+            let resampler = PCM16Resampler(targetSampleRate: 16_000)
+            let totalFrames = Int(sampleRate * 0.1) // 100 ms of 440 Hz tone
+            let input: [Float] = (0..<totalFrames).map { i in
+                0.5 * sinf(Float(2.0 * Double.pi * 440.0 * Double(i) / sampleRate))
+            }
+            let (out, rmsDbfs) = input.withUnsafeBufferPointer {
+                resampler.processFloatMono($0, inputSampleRate: sampleRate)
+            }
+            // 100 ms at 16 kHz = ~1600 samples (+/- 4 for fractional phase).
+            #expect(abs(out.count - 1600) <= 4, "rate=\(sampleRate) got \(out.count)")
+            #expect(rmsDbfs > -15.0 && rmsDbfs < -5.0, "rate=\(sampleRate) rms=\(rmsDbfs)")
+        }
+    }
 }

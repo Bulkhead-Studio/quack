@@ -775,6 +775,39 @@ async fn run_voice_session_loop_with_timeouts<S: VoiceSession + 'static>(
                                 }));
                             }
                         }
+                        Ok(Some(VoiceEvent::InputTranscriptComplete(Some(raw)))) => {
+                            let locale = runtime.ctx.locale();
+                            if let Some(clean) = quack_agent::asr_filter::sanitize_input_transcript(
+                                &raw,
+                                &locale.spoken_languages,
+                            ) {
+                                let _ = duplex.lock().unwrap().on_user_activity(Instant::now());
+                                sink.emit_event(&json!({
+                                    "type": "input_caption",
+                                    "turn_id": turn_id,
+                                    "text": clean,
+                                }));
+                            }
+                        }
+                        Ok(Some(VoiceEvent::InputSpeechEnded)) => {
+                            let entered_thinking = {
+                                let mut d = duplex.lock().unwrap();
+                                if matches!(d.state(), quack_agent::duplex::DuplexState::Listening { .. }) {
+                                    let _ = d.on_thinking();
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if entered_thinking {
+                                *response_idle_since.lock().unwrap() = Some(Instant::now());
+                                sink.emit_event(&json!({
+                                    "type": "state",
+                                    "state": "thinking",
+                                    "turn_id": turn_id,
+                                }));
+                            }
+                        }
                         Ok(Some(VoiceEvent::OutputTranscript(delta))) => {
                             if !delta.is_empty() {
                                 *response_idle_since.lock().unwrap() = Some(Instant::now());
@@ -1682,6 +1715,68 @@ mod tests {
     }
 
     #[test]
+    fn input_speech_ended_after_first_audio_never_downgrades_speaking_to_thinking() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = QuackRuntime::new(QuackRuntimeConfig::new(dir.path().to_path_buf())).unwrap();
+        let home_peer = Mutex::new(None);
+        let http = build_http_client().unwrap();
+        let cap = Box::new(CaptureState::default());
+        let cap_ptr = (&*cap as *const CaptureState) as *mut c_void;
+        let sink = CallbackSink {
+            event_cb: Some(capture_event_cb),
+            audio_cb: Some(capture_audio_cb),
+            user_data: cap_ptr as usize,
+            turn_open: None,
+        };
+        let mock = Arc::new(MockTimeoutVoiceSession {
+            script: Mutex::new(std::collections::VecDeque::from([
+                Ok(Some(VoiceEvent::AudioPcm24k(vec![0u8; 480]))),
+                Ok(Some(VoiceEvent::InputSpeechEnded)),
+                Ok(Some(VoiceEvent::AudioPcm24k(vec![0u8; 480]))),
+                Ok(Some(VoiceEvent::TurnComplete)),
+                Ok(None),
+            ])),
+            mic_chunks: Mutex::new(0),
+        });
+        let tokio_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_tx, rx) = mpsc::channel(16);
+        let mut trace = ActiveTurnTimer::start(1, 1);
+
+        tokio_rt.block_on(run_voice_session_loop(
+            mock,
+            11,
+            &mut trace,
+            None,
+            rx,
+            false,
+            &runtime,
+            &home_peer,
+            &http,
+            &sink,
+        ));
+
+        let states: Vec<String> = cap
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e["type"] == "state")
+            .filter_map(|e| e["state"].as_str().map(str::to_string))
+            .collect();
+        assert!(
+            !states.iter().any(|s| s == "thinking"),
+            "InputSpeechEnded arriving after AudioPcm24k must never emit thinking: {states:?}"
+        );
+        assert!(
+            states.iter().any(|s| s == "speaking"),
+            "expected speaking state: {states:?}"
+        );
+    }
+
+    #[test]
     #[ignore = "Live 0 dB E2E test requiring GEMINI_API_KEY in env or ~/.config/quack/secrets.env"]
     fn live_e2e_gemini_voice_turn_0db() {
         let mut api_key = std::env::var("GEMINI_API_KEY")
@@ -1823,6 +1918,139 @@ mod tests {
         );
         eprintln!(
             "LIVE 0 dB E2E PASS: {audio_samples} PCM24k samples ({:.2}s), caption={captions:?}",
+            audio_samples as f64 / 24000.0
+        );
+    }
+
+    #[test]
+    #[ignore = "Live 0 dB spoken-PCM E2E test requiring GEMINI_API_KEY and QUACK_TEST_WAV (16kHz mono PCM16 WAV)"]
+    fn live_e2e_gemini_spoken_pcm_0db() {
+        let wav_path = std::env::var("QUACK_TEST_WAV")
+            .unwrap_or_else(|_| "/tmp/quack-voice-probe.wav".to_string());
+        let raw_wav = std::fs::read(&wav_path).expect("read QUACK_TEST_WAV");
+        let data_pos = raw_wav
+            .windows(4)
+            .position(|w| w == b"data")
+            .expect("WAV data chunk")
+            + 8;
+        let pcm_bytes = &raw_wav[data_pos..];
+        let samples: Vec<i16> = pcm_bytes
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert!(samples.len() > 3200, "spoken WAV too short");
+
+        let mut api_key = std::env::var("GEMINI_API_KEY")
+            .or_else(|_| std::env::var("GOOGLE_API_KEY"))
+            .unwrap_or_default();
+        if api_key.trim().is_empty()
+            && let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+            && let Ok(raw) = std::fs::read_to_string(home.join(".config/quack/secrets.env"))
+        {
+            for line in raw.lines() {
+                let trimmed = line.trim();
+                if let Some((k, v)) = trimmed.split_once('=') {
+                    let k = k.trim();
+                    let v = v.trim().trim_matches('"').trim_matches('\'');
+                    if matches!(k, "GEMINI_API_KEY" | "GOOGLE_API_KEY") && !v.is_empty() {
+                        api_key = v.to_string();
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(!api_key.trim().is_empty(), "GEMINI_API_KEY required");
+
+        let dir = tempfile::tempdir().unwrap();
+        let cap = Box::new(CaptureState::default());
+        let cap_ptr = (&*cap as *const CaptureState) as *mut c_void;
+        let engine = QuackMobileHandle::new(
+            MobileEngineConfig {
+                data_dir: dir.path().to_string_lossy().into_owned(),
+                unit_id: Some("ios-spoken-e2e".into()),
+                friendly_name: Some("iPhone Spoken E2E".into()),
+                ui_language: Some("en".into()),
+                spoken_languages: Some(vec!["en".into(), "he".into()]),
+            },
+            Some(capture_event_cb),
+            Some(capture_audio_cb),
+            cap_ptr,
+        )
+        .unwrap();
+
+        let tid = engine
+            .start_voice_turn(StartVoiceTurnOptions {
+                api_key,
+                model: None,
+                voice: None,
+                trigger: Some("tap".into()),
+                initial_text: None,
+                peers: vec![],
+                claim_id: "2c271d18-8034-4714-b928-b01d7958c74b".into(),
+            })
+            .unwrap()
+            .expect("phone admitted");
+        assert!(engine.activate_voice_turn(tid));
+
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(10) {
+            let events = cap.events.lock().unwrap();
+            if events.iter().any(|e| e["type"] == "error") {
+                panic!("live connect error: {:?}", *events);
+            }
+            if events
+                .iter()
+                .any(|e| e["type"] == "state" && e["state"] == "listening")
+            {
+                break;
+            }
+            drop(events);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        for chunk in samples.chunks(320) {
+            assert_eq!(engine.push_mic_pcm16(chunk), 0);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let silence = [0i16; 320];
+        for _ in 0..100 {
+            let _ = engine.push_mic_pcm16(&silence);
+            std::thread::sleep(Duration::from_millis(20));
+            let events = cap.events.lock().unwrap();
+            if events.iter().any(|e| e["type"] == "turn_complete") {
+                break;
+            }
+        }
+
+        let wait_start = Instant::now();
+        while wait_start.elapsed() < Duration::from_secs(15) {
+            let events = cap.events.lock().unwrap();
+            if events.iter().any(|e| e["type"] == "error") {
+                panic!("live spoken error: {:?}", *events);
+            }
+            if events.iter().any(|e| e["type"] == "turn_complete") {
+                break;
+            }
+            drop(events);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        engine.stop_voice_turn(tid);
+        let events = cap.events.lock().unwrap();
+        let captions: String = events
+            .iter()
+            .filter(|e| e["type"] == "output_caption")
+            .filter_map(|e| e["text"].as_str())
+            .collect();
+        let heard: String = events
+            .iter()
+            .filter(|e| e["type"] == "input_caption")
+            .filter_map(|e| e["text"].as_str())
+            .collect();
+        let audio_samples = *cap.audio_samples.lock().unwrap();
+        assert!(audio_samples > 0, "expected 24 kHz reply audio from spoken PCM; events={events:?}");
+        eprintln!(
+            "LIVE SPOKEN PCM E2E PASS: heard={heard:?}, reply={captions:?}, audio_samples={audio_samples} ({:.2}s)",
             audio_samples as f64 / 24000.0
         );
     }

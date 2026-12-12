@@ -230,7 +230,7 @@ public enum QuackVoiceEngineEvent: Equatable, Sendable {
     public static func decode(fromJSONString raw: String) -> (turnID: UInt64, event: Self)? {
         guard let data = raw.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let turnID = obj["turn_id"] as? UInt64, turnID != 0,
+              let turnID = (obj["turn_id"] as? NSNumber)?.uint64Value, turnID != 0,
               let kind = obj["type"] as? String,
               let event = Self.decode(kind, fields: obj) else {
             return nil

@@ -353,23 +353,25 @@ struct FlockDiscoveryAndStoreTests {
         )
         #expect(store.matchingSavedUnit(for: rogueIP) == nil)
 
-        // Route racer permits authenticated legacy non-UUID ID ("QuackDev") to self-heal,
-        // while still rejecting a mismatched authoritative UUID with `.conflict`.
+        // Route racer permits authenticated rotated UUID on the pinned route to self-heal,
+        // while rejecting a collision with another already-saved unit's UUID as `.conflict`.
         let demoAPI = DemoQuackAPIClient()
         let demoRoute = UnitRoute(urlString: "http://192.0.2.10:8080/", kind: .lan)
+        let rotatedUUID = "11111111-1111-4111-8111-111111111111"
         let healedOutcome = try await UnitRouteRacer.fetchStateRacing(
             routes: [demoRoute],
-            expectedUnitId: "QuackDev",
+            expectedUnitId: rotatedUUID,
+            otherSavedUnitIds: ["33333333-3333-4333-8333-333333333333"],
             bearerToken: "tok-valid-256bit",
             apiClient: demoAPI
         )
         #expect(healedOutcome.state.unit.unitId == DemoFlockData.kitchenUnitId)
 
-        let wrongUUID = "11111111-1111-4111-8111-111111111111"
         await #expect(throws: QuackAPIError.self) {
             _ = try await UnitRouteRacer.fetchStateRacing(
                 routes: [demoRoute],
-                expectedUnitId: wrongUUID,
+                expectedUnitId: rotatedUUID,
+                otherSavedUnitIds: [DemoFlockData.kitchenUnitId],
                 bearerToken: "tok-valid-256bit",
                 apiClient: demoAPI
             )
