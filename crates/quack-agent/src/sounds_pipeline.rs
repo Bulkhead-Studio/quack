@@ -1147,9 +1147,14 @@ impl SoundsPipeline {
         let pack_id = manifest.id.clone();
         let generated = manifest.generated;
         tokio::task::spawn_blocking(move || {
-            use crate::stock_packs::{is_pack_user_generated, record_shadowed_stock_pack};
+            use crate::stock_packs::{
+                is_pack_user_generated, lock_stock_packs_dir, record_shadowed_stock_pack_locked,
+            };
             use std::fs;
 
+            // Hold the cross-process packs-dir flock across classification, swap, and stamp
+            // update so concurrent pipeline instances cannot race and lose a shadowed stock ID.
+            let _stock_lock = lock_stock_packs_dir(&packs_dir)?;
             let dest = packs_dir.join(&pack_id);
             let backup = packs_dir.join(format!(".{pack_id}.prev"));
             if backup.exists() {
@@ -1170,7 +1175,7 @@ impl SoundsPipeline {
             }
             // Keep the original directory available as evidence for pre-digest stamps.
             if was_stock {
-                match record_shadowed_stock_pack(&packs_dir, &pack_id) {
+                match record_shadowed_stock_pack_locked(&packs_dir, &pack_id) {
                     Ok(true) => log::info!(
                         event = "sounds_stock_shadow_recorded"; "updated stock coverage"
                     ),
@@ -3764,6 +3769,54 @@ mod tests {
         assert!(matches!(added.state, CreateJobState::Installed), "{added:?}");
         assert_eq!(pipeline.catalog.get_pack("car").unwrap().takes.len(), 2);
         assert_shadow();
+    }
+
+    #[tokio::test]
+    async fn two_independent_pipelines_concurrently_shadowing_stock_packs_stay_synced() {
+        use crate::stock_packs::{
+            STOCK_PACKS_COUNT, STOCK_PACKS_SHA256, STOCK_PACKS_VERSION, stamp_local_stock_packs,
+            stock_packs_status, tests::write_stock_inventory,
+        };
+
+        let dir = tempdir().unwrap();
+        let packs = dir.path().join("packs");
+        let make_pipeline = |db_name: &str| {
+            Arc::new(
+                SoundsPipeline::new(
+                    &packs,
+                    Some(dir.path().join("archive")),
+                    PackBudget::default(),
+                    Arc::new(FixtureVisualProvider::default()),
+                    Arc::new(FixtureAudioProvider::default()),
+                    Arc::new(SoundsCatalog::empty()),
+                    Arc::new(PackIndex::open(&dir.path().join(db_name)).unwrap()),
+                    Arc::new(SessionManager::default()),
+                    Arc::new(JobRegistry::new()),
+                )
+                .unwrap(),
+            )
+        };
+        let p1 = make_pipeline("packs1.db");
+        let p2 = make_pipeline("packs2.db");
+        write_stock_inventory(&packs, &["car", "fly"]);
+        std::fs::write(packs.join("ATTRIBUTION.md"), "Stock attribution").unwrap();
+        stamp_local_stock_packs(&packs, STOCK_PACKS_VERSION, STOCK_PACKS_SHA256, STOCK_PACKS_COUNT)
+            .unwrap();
+
+        let (r1, r2) = tokio::join!(
+            p1.create_and_wait("car", None, false),
+            p2.create_and_wait("fly", None, false),
+        );
+        assert!(matches!(r1.unwrap().state, CreateJobState::Installed));
+        assert!(matches!(r2.unwrap().state, CreateJobState::Installed));
+
+        let status = stock_packs_status(&packs);
+        assert_eq!(status["synced"], true, "concurrent pipelines must preserve sync: {status}");
+        assert_eq!(status["stamp"]["pack_count"], STOCK_PACKS_COUNT - 2);
+        assert_eq!(
+            status["stamp"]["shadowed_user_generated"],
+            serde_json::json!(["car", "fly"])
+        );
     }
 
     #[tokio::test]

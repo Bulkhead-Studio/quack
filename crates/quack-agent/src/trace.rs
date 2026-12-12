@@ -134,6 +134,32 @@ impl BargeInVadTelemetry {
     pub fn has_window_activity(&self) -> bool {
         self.armed_ms > 0 || self.grace_blocked_ms > 0
     }
+
+    /// Merges playback-tail barge-in VAD telemetry from the same speaking turn into `self`.
+    pub fn merge_from(&mut self, other: &Self) {
+        self.armed_ms = self.armed_ms.saturating_add(other.armed_ms);
+        self.grace_blocked_ms = self.grace_blocked_ms.saturating_add(other.grace_blocked_ms);
+        if let Some(rms) = other.peak_rms_dbfs.filter(|v| v.is_finite()) {
+            self.peak_rms_dbfs = Some(self.peak_rms_dbfs.map_or(rms, |cur| cur.max(rms)));
+        }
+        if let Some(min_thr) = other.min_threshold_dbfs.filter(|v| v.is_finite()) {
+            self.min_threshold_dbfs =
+                Some(self.min_threshold_dbfs.map_or(min_thr, |cur| cur.min(min_thr)));
+        }
+        if let Some(max_thr) = other.max_threshold_dbfs.filter(|v| v.is_finite()) {
+            self.max_threshold_dbfs =
+                Some(self.max_threshold_dbfs.map_or(max_thr, |cur| cur.max(max_thr)));
+        }
+        if let Some(prob) = other.peak_prob.filter(|v| v.is_finite()) {
+            self.peak_prob = Some(self.peak_prob.map_or(prob, |cur| cur.max(prob)));
+        }
+        self.max_streak_ms = self.max_streak_ms.max(other.max_streak_ms);
+        self.triggered |= other.triggered;
+    }
+
+    fn total_observed_ms(&self) -> u32 {
+        self.armed_ms.saturating_add(self.grace_blocked_ms)
+    }
 }
 
 /// Zero-PII post-wake outcome feedback shared across turn traces and wake telemetry.
@@ -326,6 +352,23 @@ pub struct TurnTrace {
     pub audio_output_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimated_cost_usd: Option<f64>,
+}
+
+/// Stable identifier for a single recorded [`TurnTrace`] within a [`TraceStore`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TraceTurnKey {
+    pub turn_id: u64,
+    pub started_at: DateTime<Utc>,
+}
+
+impl TurnTrace {
+    /// Returns the stable key matching this trace inside [`TraceStore`].
+    pub fn key(&self) -> TraceTurnKey {
+        TraceTurnKey {
+            turn_id: self.turn_id,
+            started_at: self.started_at,
+        }
+    }
 }
 
 /// Standalone zero-PII wake-word event / periodic rollup persisted to `wake-telemetry.jsonl`.
@@ -760,8 +803,8 @@ impl TraceStore {
         since: Option<DateTime<Utc>>,
         limit: usize,
     ) -> Result<Vec<TurnTrace>, String> {
-        let mut entries = Vec::new();
-        let mut seen: HashMap<(u64, u64, DateTime<Utc>, String), usize> = HashMap::new();
+        let mut entries: Vec<TurnTrace> = Vec::new();
+        let mut seen: HashMap<(u64, u64, DateTime<Utc>, String), Vec<usize>> = HashMap::new();
         let min_date = since.map(|c| c.date_naive() - Duration::days(1));
 
         for (day, rotated_path) in list_rotated_jsonl_files(path) {
@@ -778,7 +821,8 @@ impl TraceStore {
                     item.started_at,
                     item.status.clone(),
                 );
-                *seen.entry(key).or_insert(0) += 1;
+                let idx = entries.len();
+                seen.entry(key).or_default().push(idx);
                 entries.push(item);
             }
         }
@@ -793,10 +837,28 @@ impl TraceStore {
                 item.started_at,
                 item.status.clone(),
             );
-            if let Some(count) = seen.get_mut(&key)
-                && *count > 0
+            if let Some(indices) = seen.get_mut(&key)
+                && !indices.is_empty()
             {
-                *count -= 1;
+                let idx = indices.remove(0);
+                // Prefer the live ring snapshot when playback-tail barge-in telemetry was merged
+                // after the initial daily-archive append.
+                let ring_ms = item
+                    .barge_in_vad
+                    .as_ref()
+                    .map_or(0, BargeInVadTelemetry::total_observed_ms);
+                let archive_ms = entries[idx]
+                    .barge_in_vad
+                    .as_ref()
+                    .map_or(0, BargeInVadTelemetry::total_observed_ms);
+                let ring_triggered = item.barge_in_vad.as_ref().is_some_and(|v| v.triggered);
+                let archive_triggered = entries[idx]
+                    .barge_in_vad
+                    .as_ref()
+                    .is_some_and(|v| v.triggered);
+                if ring_ms > archive_ms || (ring_triggered && !archive_triggered) {
+                    entries[idx] = item;
+                }
                 continue;
             }
             entries.push(item);
@@ -941,6 +1003,46 @@ impl TraceStore {
                 self.persist.flush_latest();
             }
         }
+    }
+
+    /// Merges playback-tail [`BargeInVadTelemetry`] onto an already-recorded speaking turn
+    /// identified by `key`, updating both the active ring and any unflushed daily-archive entry
+    /// before flushing `turns.jsonl`.
+    pub fn merge_barge_in_vad(&self, key: TraceTurnKey, delta: BargeInVadTelemetry) -> bool {
+        if !delta.has_window_activity() {
+            return false;
+        }
+        let persist_daily = self.persist.jsonl_path.is_some();
+        let updated = {
+            let mut ring = self.persist.ring.lock().unwrap();
+            let mut found = false;
+            if let Some(trace) = ring.iter_mut().rev().find(|t| t.key() == key) {
+                match trace.barge_in_vad.as_mut() {
+                    Some(existing) => existing.merge_from(&delta),
+                    None => trace.barge_in_vad = Some(delta.clone()),
+                }
+                found = true;
+            }
+            if found && persist_daily {
+                let mut pending = self.persist.pending_daily.lock().unwrap();
+                if let Some(trace) = pending.iter_mut().rev().find(|t| t.key() == key) {
+                    match trace.barge_in_vad.as_mut() {
+                        Some(existing) => existing.merge_from(&delta),
+                        None => trace.barge_in_vad = Some(delta),
+                    }
+                }
+            }
+            found
+        };
+        if updated && persist_daily {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let persist = std::sync::Arc::clone(&self.persist);
+                handle.spawn_blocking(move || persist.flush_latest());
+            } else {
+                self.persist.flush_latest();
+            }
+        }
+        updated
     }
 
     pub fn record_tool_call(&self) {
@@ -1969,5 +2071,28 @@ mod tests {
         let serialized = serde_json::to_string(&finished).unwrap();
         let roundtripped: TurnTrace = serde_json::from_str(&serialized).unwrap();
         assert_eq!(roundtripped.barge_in_vad, Some(vad));
+
+        // 4. Playback-tail merge updates both the active ring and persisted load_history().
+        let hist_dir = tempdir().unwrap();
+        let hist_path = hist_dir.path().join(VOICE_TRACES_FILE);
+        let store = TraceStore::open_jsonl(&hist_path, 8);
+        let initial = ActiveTurnTimer::start(99, 3).finish("ok");
+        let key = initial.key();
+        store.push(initial);
+        store.flush_sync();
+
+        let mut tail = BargeInVadTelemetry::default();
+        tail.record_grace_blocked(100);
+        tail.record_armed_frame(20, Some(-24.0), Some(-30.0), 0.91, 240, true);
+        assert!(store.merge_barge_in_vad(key, tail.clone()));
+        store.flush_sync();
+
+        let recent = store.recent(4);
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].barge_in_vad, Some(tail.clone()));
+
+        let history = TraceStore::load_jsonl_with_rotated(&hist_path, None, 8).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].barge_in_vad, Some(tail));
     }
 }

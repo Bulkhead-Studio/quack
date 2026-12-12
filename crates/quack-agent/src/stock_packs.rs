@@ -47,6 +47,78 @@ pub const STOCK_PACKS_SHA256: &str =
 
 pub const STOCK_PACKS_COUNT: usize = 287;
 
+/// Exact lowercase SHA-256 hex digest of the newline-terminated sorted canonical pack IDs
+/// in `quack-sound-packs-v3.0.tar` (`STOCK_PACKS_V3_IDS`).
+pub const STOCK_PACKS_IDS_SHA256: &str =
+    "58cfa4261fd81eaf1e9d5d1a7369bf55251605fd057d717188e2e6eb0446aeed";
+
+/// Sorted canonical pack IDs shipped in the pinned `v3.0` stock Sound Packs release.
+pub const STOCK_PACKS_V3_IDS: [&str; STOCK_PACKS_COUNT] = [
+    "accordion", "acoustic_guitar", "airplane", "alarm_clock", "alien", "alligator",
+    "alpaca", "ambulance", "anteater", "antelope", "applause", "armadillo",
+    "babbling_brook", "baboon", "baby_shusher", "badger", "bagpipes", "bald_eagle",
+    "banjo", "bass_guitar", "bat", "bear", "beaver", "bee",
+    "beetle", "bell", "beluga_whale", "bicycle_bell", "bird", "blender",
+    "blizzard", "blue_jay", "boar", "boat", "bongo", "brown_noise",
+    "bubble_pop", "budgie", "buffalo", "bull", "bulldozer", "bullfrog",
+    "bus", "camel", "camera_shutter", "canary", "capybara", "car",
+    "car_horn", "cardinal", "castanets", "cat", "cello", "chainsaw",
+    "cheetah", "chick", "chicken", "chimpanzee", "chinchilla", "chipmunk",
+    "church_bell", "cicada", "clarinet", "cockatiel", "coffee_maker", "conga",
+    "country_night", "cow", "cowbell", "coyote", "crackling_fire", "cricket",
+    "crocodile", "crow", "crying", "cuckoo", "cuckoo_clock", "cymbal",
+    "deer", "didgeridoo", "dinosaur", "dishwasher", "dog", "dolphin",
+    "donkey", "doorbell", "double_bass", "dove", "dragon", "dragonfly",
+    "drill", "drums", "duck", "dump_truck", "eagle", "electric_guitar",
+    "elephant", "elk", "excavator", "falcon", "ferret", "fire_truck",
+    "fireworks", "flamingo", "flute", "fly", "foghorn", "forest",
+    "fox", "french_horn", "frog", "garbage_truck", "ghost", "gibbon",
+    "giraffe", "glockenspiel", "goat", "gong", "goose", "gorilla",
+    "grasshopper", "guinea_pig", "guitar", "hammer", "hamster", "harmonica",
+    "harp", "hawk", "heartbeat", "heavy_rain", "hedgehog", "helicopter",
+    "hippopotamus", "hornet", "horse", "hot_air_balloon", "hummingbird", "humpback_whale",
+    "hyena", "jackal", "jaguar", "jet", "kalimba", "kangaroo",
+    "kettle", "knock_on_door", "koala", "kookaburra", "laughter", "lawnmower",
+    "lemur", "leopard", "lion", "llama", "lullaby", "mammoth",
+    "manatee", "mandolin", "marimba", "meerkat", "microwave", "monkey",
+    "monster", "moose", "mosquito", "motorcycle", "mouse", "mule",
+    "nightingale", "ocean_waves", "opossum", "orangutan", "orca", "organ",
+    "oscillating_fan", "ostrich", "otter", "owl", "panda", "panther",
+    "parrot", "party_horn", "peacock", "pelican", "penguin", "piano",
+    "pig", "pigeon", "pink_noise", "polar_bear", "police_car", "porcupine",
+    "portuguese_water_dog", "puma", "rabbit", "raccoon", "race_car", "rain",
+    "ram", "rattlesnake", "raven", "recorder", "reindeer", "rhinoceros",
+    "river", "robin", "robot", "rocket", "rooster", "sailboat",
+    "saw", "saxophone", "school_bus", "sea_lion", "seagull", "seal",
+    "shark", "sheep", "ship", "sitar", "skunk", "sleigh_bells",
+    "sloth", "snake", "snare_drum", "sneeze", "snoring", "snow_leopard",
+    "snowmobile", "spaceship", "sparrow", "squirrel", "steam_train", "steel_drum",
+    "stegosaurus", "submarine", "subway", "swan", "synthesizer", "t_rex",
+    "tambourine", "telephone", "thunder", "ticking_clock", "tiger", "timpani",
+    "toad", "toucan", "tractor", "train", "tram", "triangle",
+    "triceratops", "trombone", "truck", "trumpet", "tuba", "tugboat",
+    "turkey", "turtle", "typewriter", "ukulele", "unicorn", "vacuum_cleaner",
+    "velociraptor", "vibraphone", "viola", "violin", "volcano", "vulture",
+    "walrus", "washing_machine", "wasp", "water_buffalo", "waterfall", "whale",
+    "whistle", "white_noise", "wind", "wind_chimes", "wolf", "woodpecker",
+    "xylophone", "yak", "yawn", "yeti", "zebra",
+];
+
+fn hash_pack_id_set<'a>(ids: impl IntoIterator<Item = &'a str>) -> String {
+    let sorted: BTreeSet<&'a str> = ids.into_iter().collect();
+    let mut digest = Sha256::new();
+    for id in sorted {
+        digest.update(id.as_bytes());
+        digest.update(b"\n");
+    }
+    format_digest_hex(&digest.finalize())
+}
+
+fn is_pinned_v3_release(version: &str, sha256: &str) -> bool {
+    version == STOCK_PACKS_VERSION
+        && constant_time_eq_str(&sha256.to_ascii_lowercase(), STOCK_PACKS_SHA256)
+}
+
 /// Stamp file written atomically inside `<packs_dir>` once stock packs are synced or stamped.
 pub const STOCK_PACKS_STAMP_FILE: &str = ".stock-packs-sync.json";
 
@@ -298,13 +370,12 @@ struct DiskPackStats {
 
 impl DiskPackStats {
     fn stock_ids_sha256(&self, shadowed: &[String]) -> String {
-        let ids: BTreeSet<_> = self.stock.iter().chain(shadowed).collect();
-        let mut digest = Sha256::new();
-        for id in ids {
-            digest.update(id.as_bytes());
-            digest.update(b"\n");
-        }
-        format_digest_hex(&digest.finalize())
+        hash_pack_id_set(
+            self.stock
+                .iter()
+                .chain(shadowed)
+                .map(String::as_str),
+        )
     }
 
     fn matches_stamp(&self, stamp: &StockPacksStamp) -> bool {
@@ -320,12 +391,19 @@ impl DiskPackStats {
         let covered = stamp
             .pack_count
             .saturating_add(stamp.shadowed_user_generated.len());
-        covered > 0
-            && self.stock.len() == stamp.pack_count
-            && self.has_attribution
-            && stamp.stock_ids_sha256.as_ref().is_none_or(|expected| {
-                self.stock_ids_sha256(&stamp.shadowed_user_generated) == *expected
-            })
+        if covered == 0 || self.stock.len() != stamp.pack_count || !self.has_attribution {
+            return false;
+        }
+        let actual_digest = self.stock_ids_sha256(&stamp.shadowed_user_generated);
+        if is_pinned_v3_release(&stamp.version, &stamp.sha256)
+            && !constant_time_eq_str(&actual_digest, STOCK_PACKS_IDS_SHA256)
+        {
+            return false;
+        }
+        stamp
+            .stock_ids_sha256
+            .as_ref()
+            .is_none_or(|expected| constant_time_eq_str(&actual_digest, expected))
     }
 }
 
@@ -849,6 +927,32 @@ fn checked_sync_stamp(
     Ok(stamp)
 }
 
+/// Cross-process exclusive guard on the packs directory, shared between stock sync,
+/// `quackctl packs stamp-stock`, and `SoundsPipeline` atomic installs.
+pub(crate) struct StockPacksDirLock {
+    #[cfg(unix)]
+    _file: File,
+    #[cfg(not(unix))]
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+/// Acquire the cross-process exclusive directory lock for `<packs_dir>`.
+pub(crate) fn lock_stock_packs_dir(packs_dir: &Path) -> Result<StockPacksDirLock, String> {
+    ensure_real_packs_dir(packs_dir)?;
+    #[cfg(unix)]
+    {
+        Ok(StockPacksDirLock {
+            _file: lock_stock_packs(packs_dir)?,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(StockPacksDirLock {
+            _guard: lock_stock_packs(packs_dir)?,
+        })
+    }
+}
+
 #[cfg(unix)]
 fn lock_stock_packs(packs_dir: &Path) -> Result<File, String> {
     use std::os::fd::AsRawFd;
@@ -959,8 +1063,14 @@ pub async fn sync_stock_packs(cfg: &StockPacksSyncConfig) -> Result<StockPacksSy
     if !has_attribution || !nonempty_regular_file(&staged_attr) {
         return Err("stock packs archive is missing ATTRIBUTION.md".into());
     }
-    if pinned_release && staged_pack_ids.len() != STOCK_PACKS_COUNT {
-        return Err(format!("pinned stock archive must contain {STOCK_PACKS_COUNT} packs"));
+    if pinned_release {
+        if staged_pack_ids.len() != STOCK_PACKS_COUNT {
+            return Err(format!("pinned stock archive must contain {STOCK_PACKS_COUNT} packs"));
+        }
+        let staged_digest = hash_pack_id_set(staged_pack_ids.iter().map(String::as_str));
+        if !constant_time_eq_str(&staged_digest, STOCK_PACKS_IDS_SHA256) {
+            return Err("pinned stock archive pack IDs do not match v3.0 inventory digest".into());
+        }
     }
 
     // Recheck under the lock after I/O. A concurrent sync may have installed a newer release.
@@ -1059,11 +1169,19 @@ pub async fn sync_stock_packs(cfg: &StockPacksSyncConfig) -> Result<StockPacksSy
 
 /// Record a committed stock-to-family replacement without changing total release coverage.
 pub fn record_shadowed_stock_pack(packs_dir: &Path, pack_id: &str) -> Result<bool, String> {
+    let _lock = lock_stock_packs_dir(packs_dir)?;
+    record_shadowed_stock_pack_locked(packs_dir, pack_id)
+}
+
+/// Same as [`record_shadowed_stock_pack`] when the caller already holds [`StockPacksDirLock`].
+pub(crate) fn record_shadowed_stock_pack_locked(
+    packs_dir: &Path,
+    pack_id: &str,
+) -> Result<bool, String> {
     if !is_valid_pack_id(pack_id) {
         return Err("invalid stock pack ID".into());
     }
     ensure_real_packs_dir(packs_dir)?;
-    let _lock = lock_stock_packs(packs_dir)?;
     let Some(mut stamp) = read_stamp(packs_dir) else {
         return Ok(false);
     };
@@ -1072,8 +1190,9 @@ pub fn record_shadowed_stock_pack(packs_dir: &Path, pack_id: &str) -> Result<boo
     }
 
     // WHY: a missing stock directory and an unrelated new family pack also differ by one.
-    // Before ID digests were recorded, only the pipeline's pre-swap backup proves ownership.
-    if stamp.stock_ids_sha256.is_none() {
+    // For non-pinned releases without a recorded ID digest, only the pipeline's pre-swap backup
+    // proves ownership; pinned v3.0 is also independently bound by `STOCK_PACKS_IDS_SHA256`.
+    if stamp.stock_ids_sha256.is_none() && !is_pinned_v3_release(&stamp.version, &stamp.sha256) {
         let previous = packs_dir.join(format!(".{pack_id}.prev"));
         if !fs::symlink_metadata(&previous).is_ok_and(|m| m.is_dir())
             || validate_stock_pack_dir(&previous, pack_id).is_err()
@@ -1085,7 +1204,7 @@ pub fn record_shadowed_stock_pack(packs_dir: &Path, pack_id: &str) -> Result<boo
     stamp.pack_count -= 1;
     stamp.shadowed_user_generated.push(pack_id.to_owned());
     stamp.shadowed_user_generated.sort_unstable();
-    // Also checks real, non-symlink generated directories, uniqueness and attribution.
+    // Also checks real, non-symlink generated directories, uniqueness, attribution, and pinned IDs.
     if !stats.matches_stamp(&stamp) {
         return Ok(false);
     }
@@ -1232,12 +1351,17 @@ file = "takes/take_1.ogg"
     }
 
     pub(crate) fn write_stock_inventory(packs_dir: &Path, named: &[&str]) {
-        for index in 0..STOCK_PACKS_COUNT {
-            let id = named.get(index).map_or_else(|| format!("pack-{index}"), |id| id.to_string());
-            let dir = packs_dir.join(&id);
+        for required in named {
+            assert!(
+                STOCK_PACKS_V3_IDS.contains(required),
+                "test pack ID '{required}' must belong to STOCK_PACKS_V3_IDS"
+            );
+        }
+        for id in STOCK_PACKS_V3_IDS {
+            let dir = packs_dir.join(id);
             fs::create_dir_all(dir.join("photos")).unwrap();
             fs::create_dir_all(dir.join("takes")).unwrap();
-            fs::write(dir.join("pack.toml"), sample_pack_toml(&id, false)).unwrap();
+            fs::write(dir.join("pack.toml"), sample_pack_toml(id, false)).unwrap();
             fs::write(dir.join("thumb.webp"), b"thumbnail").unwrap();
             fs::write(dir.join("photos/photo_1.webp"), b"photo").unwrap();
             fs::write(dir.join("takes/take_1.ogg"), b"audio").unwrap();
@@ -1637,10 +1761,72 @@ file = "takes/take_1.ogg"
         assert_eq!(stamp.shadowed_user_generated, ["car", "goat"]);
         assert_eq!(stock_packs_status(packs)["synced"], true);
         assert!(record("../escape").is_err());
-        fs::remove_dir_all(packs.join("pack-2")).unwrap();
+        fs::remove_dir_all(packs.join("duck")).unwrap();
         assert!(!record("bunuelo").unwrap());
         assert_eq!(read_stamp(packs).unwrap(), stamp);
         assert_eq!(stock_packs_status(packs)["synced"], false);
+    }
+
+    #[test]
+    fn pinned_v3_ids_digest_blocks_forged_shadow_on_legacy_stamp() {
+        assert_eq!(hash_pack_id_set(STOCK_PACKS_V3_IDS), STOCK_PACKS_IDS_SHA256);
+
+        // Reproduce legacy re-stamping attack: 286 stock (missing `goat`) + unrelated generated
+        // `family` + pre-digest legacy stamp must reject `--shadowed family`.
+        let tmp = tempdir().unwrap();
+        let packs = tmp.path();
+        write_stock_inventory(packs, &[]);
+        fs::write(packs.join("ATTRIBUTION.md"), "Stock attribution").unwrap();
+        write_stamp(
+            packs,
+            &StockPacksStamp {
+                version: STOCK_PACKS_VERSION.into(),
+                sha256: STOCK_PACKS_SHA256.into(),
+                source: "local_tar".into(),
+                synced_at_unix: 1,
+                pack_count: STOCK_PACKS_COUNT,
+                stock_ids_sha256: None,
+                shadowed_user_generated: Vec::new(),
+            },
+        )
+        .unwrap();
+        fs::remove_dir_all(packs.join("goat")).unwrap();
+        mark_generated(packs, "family");
+
+        assert!(stamp_local_stock_packs_with_shadowed(
+            packs,
+            STOCK_PACKS_VERSION,
+            STOCK_PACKS_SHA256,
+            STOCK_PACKS_COUNT,
+            &["family".to_string()],
+        )
+        .is_err());
+        assert_eq!(stock_packs_status(packs)["synced"], false);
+
+        // Kitchen-shaped fixture: submitting `car,fly,family0` first must fail closed without
+        // locking out the legitimate `car,fly,goat` stamp afterward.
+        mark_generated(packs, "car");
+        mark_generated(packs, "fly");
+        mark_generated(packs, "goat");
+        mark_generated(packs, "family0");
+        assert!(stamp_local_stock_packs_with_shadowed(
+            packs,
+            STOCK_PACKS_VERSION,
+            STOCK_PACKS_SHA256,
+            STOCK_PACKS_COUNT,
+            &["car".into(), "fly".into(), "family0".into()],
+        )
+        .is_err());
+        let ok = stamp_local_stock_packs_with_shadowed(
+            packs,
+            STOCK_PACKS_VERSION,
+            STOCK_PACKS_SHA256,
+            STOCK_PACKS_COUNT,
+            &["car".into(), "fly".into(), "goat".into()],
+        )
+        .expect("exact canonical shadowed IDs must succeed");
+        assert_eq!(ok.installed_packs, 284);
+        assert_eq!(stock_packs_status(packs)["synced"], true);
     }
 
     #[test]
@@ -1658,7 +1844,7 @@ file = "takes/take_1.ogg"
         let ids = ["goat", "car", "fly"];
         assert!(stamp(&ids, STOCK_PACKS_COUNT, STOCK_PACKS_SHA256).is_err());
         fs::write(packs.join("ATTRIBUTION.md"), "Stock attribution").unwrap();
-        for bad in ["missing", "pack-3", "car", "../fly", ""] {
+        for bad in ["missing", "duck", "car", "../fly", ""] {
             assert!(stamp(&["goat", "car", bad], STOCK_PACKS_COUNT, STOCK_PACKS_SHA256).is_err());
         }
         #[cfg(unix)]
@@ -1680,7 +1866,7 @@ file = "takes/take_1.ogg"
         assert_eq!(status["stamp"]["shadowed_user_generated"], json!(["car", "fly", "goat"]));
         assert!(stamp(&["car", "fly", "bunuelo"], STOCK_PACKS_COUNT, STOCK_PACKS_SHA256).is_err());
         assert_eq!(stock_packs_status(packs)["stamp"], status["stamp"]);
-        for id in ["pack-3", "fly"] {
+        for id in ["duck", "fly"] {
             fs::rename(packs.join(id), packs.join(".removed")).unwrap();
             assert_eq!(stock_packs_status(packs)["synced"], false);
             fs::rename(packs.join(".removed"), packs.join(id)).unwrap();
@@ -1711,14 +1897,14 @@ file = "takes/take_1.ogg"
         fs::create_dir(&copied_stamp).unwrap();
         fs::copy(packs_dir.join(STOCK_PACKS_STAMP_FILE), copied_stamp.join(STOCK_PACKS_STAMP_FILE)).unwrap();
         fs::copy(packs_dir.join("ATTRIBUTION.md"), copied_stamp.join("ATTRIBUTION.md")).unwrap();
-        fs::rename(packs_dir.join("pack-0"), copied_stamp.join("pack-0")).unwrap();
+        fs::rename(packs_dir.join("accordion"), copied_stamp.join("accordion")).unwrap();
         assert_eq!(stock_packs_status(&copied_stamp)["synced"], false);
         assert!(stamp_local_stock_packs(
             &copied_stamp, STOCK_PACKS_VERSION, STOCK_PACKS_SHA256, 1,
         ).is_err());
 
-        fs::rename(copied_stamp.join("pack-0"), packs_dir.join("pack-0")).unwrap();
-        fs::remove_file(packs_dir.join("pack-1/takes/take_1.ogg")).unwrap();
+        fs::rename(copied_stamp.join("accordion"), packs_dir.join("accordion")).unwrap();
+        fs::remove_file(packs_dir.join("airplane/takes/take_1.ogg")).unwrap();
         assert_eq!(stock_packs_status(&packs_dir)["synced"], false);
         assert!(sync_stock_packs(&cfg).await.is_err(), "a missing take triggers a repair");
     }
@@ -1813,8 +1999,8 @@ file = "takes/take_1.ogg"
         fs::create_dir_all(&v3_dir).unwrap();
         fs::write(v3_dir.join("ATTRIBUTION.md"), b"Stock attribution").unwrap();
         write_stock_inventory(&v3_dir, &[]);
-        mark_generated(&v3_dir, "pack-0");
-        mark_generated(&v3_dir, "pack-1");
+        mark_generated(&v3_dir, "car");
+        mark_generated(&v3_dir, "fly");
         write_stamp(
             &v3_dir,
             &StockPacksStamp {
@@ -1824,7 +2010,7 @@ file = "takes/take_1.ogg"
                 synced_at_unix: 1,
                 pack_count: STOCK_PACKS_COUNT - 2,
                 stock_ids_sha256: None,
-                shadowed_user_generated: vec!["pack-0".into(), "pack-1".into()],
+                shadowed_user_generated: vec!["car".into(), "fly".into()],
             },
         )
         .unwrap();
@@ -1834,7 +2020,7 @@ file = "takes/take_1.ogg"
         assert_eq!(status["user_generated_pack_count"], 2);
 
         // Removing a shadowed pack or forging duplicate shadowed IDs must report synced=false.
-        fs::remove_dir_all(v3_dir.join("pack-0")).unwrap();
+        fs::remove_dir_all(v3_dir.join("car")).unwrap();
         assert_eq!(stock_packs_status(&v3_dir)["synced"], false);
     }
 }
