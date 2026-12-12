@@ -222,6 +222,9 @@ pub enum CoreEvent {
     QuackVoiceResumeListening,
     /// The provider interrupted playback. Retire any Sound Pack before listening again.
     QuackVoiceInterrupted,
+    /// Monotonic barge-in VAD telemetry window epoch (`0` closes the window; `>= 1` binds
+    /// `Core::on_mic` frames to that exact speaking/thinking turn across async queues).
+    QuackVoiceBargeInEpoch(u64),
     /// Project Quack Sound Pack playback started on `SourceId`; when `AudioEvent::Finished`
     /// fires for this source during an active voice session, Core resumes follow-up listening.
     QuackSoundStarted(SourceId),
@@ -1415,6 +1418,8 @@ pub struct Core {
     /// Timestamp when `Phase::Thinking` was entered (or refreshed on tool progress).
     thinking_started_at: Option<Instant>,
     thinking_render_started_at: Option<Instant>,
+    /// Active barge-in VAD telemetry window epoch synced from `voice.rs` (`0` = closed).
+    barge_in_vad_epoch: u64,
     /// Last timestamp when mixer speaker output exceeded `-55 dBFS`, used to freeze downward
     /// VAD noise-floor adaptation while AEC3's residual echo suppressor (+ 500 ms reverb tail)
     /// is actively attenuating room noise (including right after the wake chime).
@@ -1677,6 +1682,7 @@ impl Core {
             mic_pause_started_at: None,
             thinking_started_at: None,
             thinking_render_started_at: None,
+            barge_in_vad_epoch: 0,
             last_playback_active_at: None,
             sunrise_dismissed: false,
             sunrise_activity_seq: 0,
@@ -1961,6 +1967,11 @@ impl Core {
                 }
             }
             CoreEvent::QuackVoiceThinking => {
+                if self.barge_in_vad_epoch == 0
+                    && let Some(handle) = self.quack_voice.as_ref()
+                {
+                    self.barge_in_vad_epoch = handle.current_barge_in_vad_epoch();
+                }
                 if quack_voice_thinking_applies(self.phase, self.quack_voice.is_some())
                     && self.duplex.on_thinking().is_some()
                 {
@@ -1980,6 +1991,11 @@ impl Core {
             }
             CoreEvent::QuackVoiceSpeaking => {
                 if self.quack_voice.is_some() {
+                    if self.barge_in_vad_epoch == 0
+                        && let Some(handle) = self.quack_voice.as_ref()
+                    {
+                        self.barge_in_vad_epoch = handle.current_barge_in_vad_epoch();
+                    }
                     self.wedged_resume_retried = false;
                     self.wedged_retry_audio.clear();
                     self.mic_pause_started_at = None;
@@ -2026,6 +2042,7 @@ impl Core {
                 }
             }
             CoreEvent::QuackVoiceResumeListening => {
+                self.barge_in_vad_epoch = 0;
                 if self.quack_voice.is_some() && !self.duplex.is_media_playing() {
                     self.pcm24k_dropout_retried = false;
                     self.mic_pause_started_at = None;
@@ -2033,6 +2050,7 @@ impl Core {
                 }
             }
             CoreEvent::QuackVoiceInterrupted => {
+                self.barge_in_vad_epoch = 0;
                 if self.quack_voice.is_some() {
                     self.mic_pause_started_at = None;
                     if let Some(source) = self.duplex.on_interrupted(Instant::now()) {
@@ -2045,6 +2063,11 @@ impl Core {
                     self.wave.clear();
                     self.set_phase(Phase::Listening);
                     let _ = self.listening_gate.mark_speech_seen(false);
+                }
+            }
+            CoreEvent::QuackVoiceBargeInEpoch(epoch) => {
+                if self.quack_voice.is_some() {
+                    self.barge_in_vad_epoch = epoch;
                 }
             }
             CoreEvent::QuackSoundStarted(source_id) => {
@@ -2504,6 +2527,7 @@ impl Core {
         ) {
             Ok(handle) => {
                 let replayed = handle.push_recovery_replay(&replay);
+                self.barge_in_vad_epoch = handle.current_barge_in_vad_epoch();
                 self.quack_voice = Some(handle);
                 self.mic_pause_started_at = None;
                 self.duplex.start_listening_for(Instant::now(), false);
@@ -2886,6 +2910,7 @@ impl Core {
             self.last_wake_mode,
         ) {
             Ok(handle) => {
+                self.barge_in_vad_epoch = handle.current_barge_in_vad_epoch();
                 self.quack_voice = Some(handle);
                 self.mic_pause_started_at = None;
                 self.duplex
@@ -3422,7 +3447,7 @@ impl Core {
             } else if !wake_preroll
                 && let Some(handle) = self.quack_voice.as_ref()
             {
-                handle.record_barge_in_vad_grace_blocked(20);
+                handle.record_barge_in_vad_grace_blocked_for_epoch(self.barge_in_vad_epoch, 20);
             }
             if !wake_preroll {
                 let speech_candidate = vad_update.is_some() && self.vad.last_chunk_voiced();
@@ -3441,9 +3466,15 @@ impl Core {
                         DuplexVadAction::LocalBargeInSpeaking { .. })
                 };
                 if let Some(handle) = self.quack_voice.as_ref() {
-                    handle.record_barge_in_vad_frame(20, update, interrupted);
+                    handle.record_barge_in_vad_frame_for_epoch(
+                        self.barge_in_vad_epoch,
+                        20,
+                        update,
+                        interrupted,
+                    );
                 }
                 if interrupted {
+                    self.barge_in_vad_epoch = 0;
                     let start_idx = barge_in_preroll_start_index(&self.speaking_barge_in_preroll);
                     let replay_count = self.speaking_barge_in_preroll.len().saturating_sub(start_idx);
                     log::info!(
@@ -11225,5 +11256,198 @@ mod tests {
             followup.barge_in_vad, None,
             "quiet follow-up turn must NOT inherit stale barge_in_vad from interrupted turn"
         );
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn barge_in_vad_epoch_fences_queued_mic_frames_across_interrupt_and_resume_to_thinking() {
+        let make_core = || {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = crate::config::Config::default();
+            config.paths.state_dir = dir.path().display().to_string();
+            let runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+            let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
+                &config,
+                Some(runtime),
+            )
+            .unwrap();
+            let (core_tx, core_rx) = std::sync::mpsc::channel();
+            let (ui, _commands) = std::sync::mpsc::channel();
+            let player = audio::Player::headless(48_000);
+            let core = Core::new(
+                CoreConfig {
+                    aec_enabled: true,
+                    ..Default::default()
+                },
+                Deps {
+                    player: player.clone(),
+                    ui,
+                    mic: Arc::new(MicControl::default()),
+                    audio: None,
+                    timers: Timers::in_memory(),
+                    alarms: Alarms::in_memory(),
+                    settings: None,
+                    volume: None,
+                    wake_stats: Arc::new(Mutex::new(None)),
+                    stop_flag: None,
+                    music: None,
+                },
+                Arc::clone(&quack),
+                core_tx,
+            );
+            (dir, quack, player, core, core_rx)
+        };
+        let silent_frame = |idx: u64| CoreEvent::MicFrame {
+            frame: CaptureFrame {
+                level: audio::Level::of(&[0i16; 320]),
+                samples: vec![0i16; 320].into(),
+                index: idx,
+            },
+            wake_preroll: false,
+        };
+
+        // (a) MicFrame queued while Core is in Turn 1 Speaking -> worker emits Interrupted +
+        //     Turn 2 Thinking BEFORE Core drains the queued MicFrame: 0 ms must escape into Turn 2.
+        {
+            let (_dir, quack, _player, mut core, core_rx) = make_core();
+            let voice = Arc::new(crate::quack_qa::ScriptedVoice::default());
+            voice.push(quack_agent::voice::VoiceEvent::SessionReady);
+            quack.inject_qa_voice(voice.clone());
+            core.handle(CoreEvent::Ui(UiEvent::Talk));
+
+            voice.push(quack_agent::voice::VoiceEvent::OutputTranscript(
+                "Counting one two three.".into(),
+            ));
+            voice.push(quack_agent::voice::VoiceEvent::AudioPcm24k(vec![17u8; 60_000]));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline && core.phase != Phase::Speaking {
+                while let Ok(ev) = core_rx.try_recv() {
+                    core.handle(ev);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(core.phase, Phase::Speaking);
+
+            // Worker processes server Interrupted + Turn 2 Thinking (reopening CurrentTurn)
+            // while Core still holds a queued MicFrame from Turn 1's Speaking phase.
+            voice.push(quack_agent::voice::VoiceEvent::Interrupted);
+            voice.push(quack_agent::voice::VoiceEvent::TurnComplete); // interrupted turn tail
+            voice.push(quack_agent::voice::VoiceEvent::InputTranscriptComplete(Some(
+                "never mind".into(),
+            )));
+            voice.push(quack_agent::voice::VoiceEvent::OutputTranscript("Okay.".into()));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut buffered = Vec::new();
+            let mut saw_thinking = false;
+            while Instant::now() < deadline && !saw_thinking {
+                while let Ok(ev) = core_rx.try_recv() {
+                    if matches!(ev, CoreEvent::QuackVoiceThinking) {
+                        saw_thinking = true;
+                    }
+                    buffered.push(ev);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(saw_thinking, "expected worker to emit QuackVoiceThinking for Turn 2");
+
+            // Deliver queued Turn 1 MicFrame BEFORE Interrupted + Thinking events!
+            core.handle(silent_frame(1));
+            for ev in buffered {
+                core.handle(ev);
+            }
+            voice.push(quack_agent::voice::VoiceEvent::TurnComplete);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline && quack.runtime().ctx.traces.recent(4).len() < 2 {
+                while let Ok(ev) = core_rx.try_recv() {
+                    core.handle(ev);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let traces = quack.runtime().ctx.traces.recent(4);
+            assert_eq!(traces.len(), 2);
+            assert_eq!(
+                traces[0].barge_in_vad, None,
+                "queued Turn 1 MicFrame across Interrupted -> Thinking must NOT escape into Turn 2"
+            );
+        }
+
+        // (b) MicFrame queued while Core is in Turn 1 Speaking -> real mixer drain completes
+        //     (ResumeListening) + Turn 2 enters Thinking BEFORE Core drains queued MicFrame:
+        //     0 ms must escape into Turn 2.
+        {
+            let (_dir, quack, player, mut core, core_rx) = make_core();
+            let voice = Arc::new(crate::quack_qa::ScriptedVoice::default());
+            voice.push(quack_agent::voice::VoiceEvent::SessionReady);
+            quack.inject_qa_voice(voice.clone());
+            core.handle(CoreEvent::Ui(UiEvent::Talk));
+
+            voice.push(quack_agent::voice::VoiceEvent::OutputTranscript(
+                "Here is a short reply.".into(),
+            ));
+            voice.push(quack_agent::voice::VoiceEvent::AudioPcm24k(vec![17u8; 4_800]));
+            voice.push(quack_agent::voice::VoiceEvent::TurnComplete);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline && core.phase != Phase::Speaking {
+                while let Ok(ev) = core_rx.try_recv() {
+                    core.handle(ev);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(core.phase, Phase::Speaking);
+
+            // Actually drive the headless mixer to retire Turn 1's audio stream!
+            let mut buffered = Vec::new();
+            let mut saw_resume = false;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline && !saw_resume {
+                let _ = player.render_frames(960, 2);
+                while let Ok(ev) = core_rx.try_recv() {
+                    if matches!(ev, CoreEvent::QuackVoiceResumeListening) {
+                        saw_resume = true;
+                    }
+                    buffered.push(ev);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(saw_resume, "expected QuackVoiceResumeListening after render_frames drain");
+
+            // Now Turn 2 enters Thinking before Core drains the queued MicFrame + ResumeListening!
+            voice.push(quack_agent::voice::VoiceEvent::InputTranscriptComplete(Some(
+                "thanks".into(),
+            )));
+            voice.push(quack_agent::voice::VoiceEvent::OutputTranscript("Welcome!".into()));
+            let mut saw_thinking = false;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline && !saw_thinking {
+                while let Ok(ev) = core_rx.try_recv() {
+                    if matches!(ev, CoreEvent::QuackVoiceThinking) {
+                        saw_thinking = true;
+                    }
+                    buffered.push(ev);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(saw_thinking, "expected Turn 2 QuackVoiceThinking");
+
+            // Deliver stale queued Turn 1 MicFrame BEFORE buffered ResumeListening + Thinking!
+            core.handle(silent_frame(2));
+            for ev in buffered {
+                core.handle(ev);
+            }
+            voice.push(quack_agent::voice::VoiceEvent::TurnComplete);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline && quack.runtime().ctx.traces.recent(4).len() < 2 {
+                while let Ok(ev) = core_rx.try_recv() {
+                    core.handle(ev);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let traces = quack.runtime().ctx.traces.recent(4);
+            assert_eq!(traces.len(), 2);
+            assert_eq!(
+                traces[0].barge_in_vad, None,
+                "queued Turn 1 MicFrame across ResumeListening -> Thinking must NOT escape into Turn 2"
+            );
+        }
     }
 }

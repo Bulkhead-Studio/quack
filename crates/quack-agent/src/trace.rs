@@ -795,6 +795,18 @@ impl TraceStore {
         Ok(entries)
     }
 
+    fn is_richer_barge_in_vad(candidate: &Option<BargeInVadTelemetry>, current: &Option<BargeInVadTelemetry>) -> bool {
+        let cand_ms = candidate
+            .as_ref()
+            .map_or(0, BargeInVadTelemetry::total_observed_ms);
+        let cur_ms = current
+            .as_ref()
+            .map_or(0, BargeInVadTelemetry::total_observed_ms);
+        let cand_trig = candidate.as_ref().is_some_and(|v| v.triggered);
+        let cur_trig = current.as_ref().is_some_and(|v| v.triggered);
+        cand_ms > cur_ms || (cand_trig && !cur_trig)
+    }
+
     /// Read traces across rotated `voice-traces-YYYY-MM-DD.jsonl` daily archives AND active
     /// `voice-traces.jsonl` without duplicating entries present in both files, optionally filtered
     /// by `since` and capped to the newest `limit` records (`limit == 0` returns all matching).
@@ -804,8 +816,26 @@ impl TraceStore {
         limit: usize,
     ) -> Result<Vec<TurnTrace>, String> {
         let mut entries: Vec<TurnTrace> = Vec::new();
-        let mut seen: HashMap<(u64, u64, DateTime<Utc>, String), Vec<usize>> = HashMap::new();
+        let mut seen: HashMap<(u64, u64, DateTime<Utc>, String), usize> = HashMap::new();
         let min_date = since.map(|c| c.date_naive() - Duration::days(1));
+
+        let mut upsert = |item: TurnTrace| {
+            let key = (
+                item.turn_id,
+                item.presentation_id,
+                item.started_at,
+                item.status.clone(),
+            );
+            if let Some(&idx) = seen.get(&key) {
+                if Self::is_richer_barge_in_vad(&item.barge_in_vad, &entries[idx].barge_in_vad) {
+                    entries[idx] = item;
+                }
+            } else {
+                let idx = entries.len();
+                seen.insert(key, idx);
+                entries.push(item);
+            }
+        };
 
         for (day, rotated_path) in list_rotated_jsonl_files(path) {
             if min_date.is_some_and(|d| day < d) {
@@ -815,15 +845,7 @@ impl TraceStore {
                 if since.is_some_and(|c| item.started_at < c) {
                     continue;
                 }
-                let key = (
-                    item.turn_id,
-                    item.presentation_id,
-                    item.started_at,
-                    item.status.clone(),
-                );
-                let idx = entries.len();
-                seen.entry(key).or_default().push(idx);
-                entries.push(item);
+                upsert(item);
             }
         }
 
@@ -831,37 +853,7 @@ impl TraceStore {
             if since.is_some_and(|c| item.started_at < c) {
                 continue;
             }
-            let key = (
-                item.turn_id,
-                item.presentation_id,
-                item.started_at,
-                item.status.clone(),
-            );
-            if let Some(indices) = seen.get_mut(&key)
-                && !indices.is_empty()
-            {
-                let idx = indices.remove(0);
-                // Prefer the live ring snapshot when playback-tail barge-in telemetry was merged
-                // after the initial daily-archive append.
-                let ring_ms = item
-                    .barge_in_vad
-                    .as_ref()
-                    .map_or(0, BargeInVadTelemetry::total_observed_ms);
-                let archive_ms = entries[idx]
-                    .barge_in_vad
-                    .as_ref()
-                    .map_or(0, BargeInVadTelemetry::total_observed_ms);
-                let ring_triggered = item.barge_in_vad.as_ref().is_some_and(|v| v.triggered);
-                let archive_triggered = entries[idx]
-                    .barge_in_vad
-                    .as_ref()
-                    .is_some_and(|v| v.triggered);
-                if ring_ms > archive_ms || (ring_triggered && !archive_triggered) {
-                    entries[idx] = item;
-                }
-                continue;
-            }
-            entries.push(item);
+            upsert(item);
         }
 
         entries.sort_by_key(|e| e.started_at);
@@ -1015,24 +1007,29 @@ impl TraceStore {
         let persist_daily = self.persist.jsonl_path.is_some();
         let updated = {
             let mut ring = self.persist.ring.lock().unwrap();
-            let mut found = false;
+            let mut updated_trace = None;
             if let Some(trace) = ring.iter_mut().rev().find(|t| t.key() == key) {
                 match trace.barge_in_vad.as_mut() {
                     Some(existing) => existing.merge_from(&delta),
                     None => trace.barge_in_vad = Some(delta.clone()),
                 }
-                found = true;
+                updated_trace = Some(trace.clone());
             }
-            if found && persist_daily {
-                let mut pending = self.persist.pending_daily.lock().unwrap();
-                if let Some(trace) = pending.iter_mut().rev().find(|t| t.key() == key) {
-                    match trace.barge_in_vad.as_mut() {
-                        Some(existing) => existing.merge_from(&delta),
-                        None => trace.barge_in_vad = Some(delta),
+            if let Some(merged_snapshot) = updated_trace {
+                if persist_daily {
+                    let mut pending = self.persist.pending_daily.lock().unwrap();
+                    if let Some(trace) = pending.iter_mut().rev().find(|t| t.key() == key) {
+                        *trace = merged_snapshot;
+                    } else {
+                        // Already flushed to the daily rotated archive before playback-tail drain
+                        // completed; append the merged snapshot so ring eviction never loses it.
+                        pending.push(merged_snapshot);
                     }
                 }
+                true
+            } else {
+                false
             }
-            found
         };
         if updated && persist_daily {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -2072,10 +2069,11 @@ mod tests {
         let roundtripped: TurnTrace = serde_json::from_str(&serialized).unwrap();
         assert_eq!(roundtripped.barge_in_vad, Some(vad));
 
-        // 4. Playback-tail merge updates both the active ring and persisted load_history().
+        // 4. Playback-tail merge updates the active ring AND survives ring eviction in the
+        //    rotated daily archive without producing duplicate rows.
         let hist_dir = tempdir().unwrap();
         let hist_path = hist_dir.path().join(VOICE_TRACES_FILE);
-        let store = TraceStore::open_jsonl(&hist_path, 8);
+        let store = TraceStore::open_jsonl(&hist_path, 1);
         let initial = ActiveTurnTimer::start(99, 3).finish("ok");
         let key = initial.key();
         store.push(initial);
@@ -2091,8 +2089,19 @@ mod tests {
         assert_eq!(recent.len(), 1);
         assert_eq!(recent[0].barge_in_vad, Some(tail.clone()));
 
+        // Push a second turn to evict turn 99 from the capacity-1 ring.
+        store.push(ActiveTurnTimer::start(100, 4).finish("ok"));
+        store.flush_sync();
+        assert_eq!(store.recent(4).len(), 1);
+        assert_eq!(store.recent(4)[0].turn_id, 100);
+
         let history = TraceStore::load_jsonl_with_rotated(&hist_path, None, 8).unwrap();
-        assert_eq!(history.len(), 1);
-        assert_eq!(history[0].barge_in_vad, Some(tail));
+        assert_eq!(history.len(), 2, "deduplicated history must keep both turns without duplicates");
+        let evicted = history.iter().find(|t| t.turn_id == 99).expect("turn 99 in archive");
+        assert_eq!(
+            evicted.barge_in_vad,
+            Some(tail),
+            "archived playback-tail telemetry must survive ring eviction"
+        );
     }
 }

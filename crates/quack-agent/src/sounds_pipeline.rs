@@ -1069,6 +1069,21 @@ impl SoundsPipeline {
         Err("sounds.create timed out".into())
     }
 
+    async fn acquire_publication_locks(
+        &self,
+    ) -> Result<(tokio::sync::MutexGuard<'_, ()>, crate::stock_packs::StockPacksDirLock), String>
+    {
+        // Strict lock order: in-process publication mutex, then cross-process packs-dir flock.
+        let publication = self.publication_lock.lock().await;
+        let packs_dir = self.installed_dir();
+        let dir_lock = tokio::task::spawn_blocking(move || {
+            crate::stock_packs::lock_stock_packs_dir(&packs_dir)
+        })
+        .await
+        .map_err(|e| format!("acquire stock packs dir lock: {e}"))??;
+        Ok((publication, dir_lock))
+    }
+
     /// Atomically re-hydrate an evicted Pack from the configured archive back into the
     /// 112 MiB hot cache (verifying manifest + SHA-256 + enforcing LRU budget before swap).
     pub async fn rehydrate_from_archive(&self, canonical_id: &str) -> Result<PackManifest, String> {
@@ -1080,7 +1095,7 @@ impl SoundsPipeline {
         {
             return Err(format!("invalid canonical pack id '{canonical_id}'"));
         }
-        let _publication = self.publication_lock.lock().await;
+        let (_publication, _dir_lock) = self.acquire_publication_locks().await?;
         let rec = self
             .pack_index
             .get(canonical_id)?
@@ -1128,7 +1143,13 @@ impl SoundsPipeline {
             .staging_dir()
             .join(format!("rehydrate-{canonical_id}-{}", uuid::Uuid::new_v4()));
         let res = self
-            .rehydrate_via_staging(&archive_path, &stage_path, canonical_id, &rec.sha256)
+            .rehydrate_via_staging(
+                &archive_path,
+                &stage_path,
+                canonical_id,
+                &rec.sha256,
+                &_dir_lock,
+            )
             .await;
         if stage_path.exists() {
             let _ = tokio::fs::remove_dir_all(&stage_path).await;
@@ -1136,25 +1157,35 @@ impl SoundsPipeline {
         res
     }
 
-    /// Publish both newly created and rehydrated packs under the pipeline publication lock.
-    async fn install_staged_pack(
+    /// Publish both newly created and rehydrated packs while the caller holds
+    /// `publication_lock` and the cross-process `StockPacksDirLock`.
+    async fn install_staged_pack_locked(
         &self,
         stage_path: &Path,
         manifest: &PackManifest,
+        cancel_job_id: Option<&str>,
+        _dir_lock: &crate::stock_packs::StockPacksDirLock,
     ) -> Result<PathBuf, String> {
+        if let Some(job_id) = cancel_job_id
+            && self.is_cancelled(job_id)
+        {
+            return Err("cancelled".into());
+        }
         let packs_dir = self.installed_dir();
         let stage_path = stage_path.to_owned();
         let pack_id = manifest.id.clone();
         let generated = manifest.generated;
+        let job_registry = Arc::clone(&self.job_registry);
+        let cancel_job_id = cancel_job_id.map(str::to_owned);
         tokio::task::spawn_blocking(move || {
-            use crate::stock_packs::{
-                is_pack_user_generated, lock_stock_packs_dir, record_shadowed_stock_pack_locked,
-            };
+            use crate::stock_packs::{is_pack_user_generated, record_shadowed_stock_pack_locked};
             use std::fs;
 
-            // Hold the cross-process packs-dir flock across classification, swap, and stamp
-            // update so concurrent pipeline instances cannot race and lose a shadowed stock ID.
-            let _stock_lock = lock_stock_packs_dir(&packs_dir)?;
+            if let Some(ref job_id) = cancel_job_id
+                && job_registry.is_cancelled(job_id)
+            {
+                return Err("cancelled".into());
+            }
             let dest = packs_dir.join(&pack_id);
             let backup = packs_dir.join(format!(".{pack_id}.prev"));
             if backup.exists() {
@@ -1200,6 +1231,7 @@ impl SoundsPipeline {
         stage_path: &Path,
         canonical_id: &str,
         expected_bundle_sha: &str,
+        dir_lock: &crate::stock_packs::StockPacksDirLock,
     ) -> Result<PackManifest, String> {
         copy_dir_files(archive_path, stage_path)?;
         let mut manifest = verify_staged_pack(stage_path)?;
@@ -1223,7 +1255,9 @@ impl SoundsPipeline {
         // Enforce 112 MiB installed cap before atomic swap.
         self.evict_for_install(manifest.total_bytes, manifest.pinned, &manifest.id)?;
 
-        let dest = self.install_staged_pack(stage_path, &manifest).await?;
+        let dest = self
+            .install_staged_pack_locked(stage_path, &manifest, None, dir_lock)
+            .await?;
 
         let thumb_path_str = manifest
             .thumb_file
@@ -2085,9 +2119,10 @@ impl SoundsPipeline {
             None => base_title,
         };
 
-        // Builds may fetch concurrently. Publication reads the previous manifest and mutates
-        // the shared LRU budget, archive, installed directory and index as one ordered operation.
-        let _publication = self.publication_lock.lock().await;
+        // Builds may fetch concurrently. Publication acquires both the in-process publication
+        // lock and the cross-process packs-dir flock before reading existing manifests (add_take)
+        // or mutating the shared LRU budget, archive, installed directory, stock stamp, and index.
+        let (_publication, _dir_lock) = self.acquire_publication_locks().await?;
         if self.is_cancelled(job_id) {
             return Err("cancelled".into());
         }
@@ -2420,7 +2455,9 @@ impl SoundsPipeline {
         self.evict_for_install(manifest.total_bytes, manifest.pinned, &pack_id)?;
 
         // 8. Atomic install directly into `<packs_dir>/<pack_id>` preserving working packs on error.
-        let dest = self.install_staged_pack(stage_path, &manifest).await?;
+        let dest = self
+            .install_staged_pack_locked(stage_path, &manifest, Some(job_id), &_dir_lock)
+            .await?;
 
         // 9. Update SQLite FTS5 Pack index + live hot Sounds catalog.
         let aliases_en = aliases_map
@@ -3816,6 +3853,83 @@ mod tests {
         assert_eq!(
             status["stamp"]["shadowed_user_generated"],
             serde_json::json!(["car", "fly"])
+        );
+
+        // (b) Holding the cross-process directory lock, cancelling a queued install of a stock
+        // pack (`goat`), and then releasing the lock must leave `goat` untouched as stock.
+        {
+            let jobs = Arc::new(JobRegistry::new());
+            let p_cancel = Arc::new(
+                SoundsPipeline::new(
+                    &packs,
+                    Some(dir.path().join("archive")),
+                    PackBudget::default(),
+                    Arc::new(FixtureVisualProvider::default()),
+                    Arc::new(FixtureAudioProvider::default()),
+                    Arc::new(SoundsCatalog::empty()),
+                    Arc::new(PackIndex::open(&dir.path().join("packs3.db")).unwrap()),
+                    Arc::new(SessionManager::default()),
+                    Arc::clone(&jobs),
+                )
+                .unwrap(),
+            );
+            let held_lock = crate::stock_packs::lock_stock_packs_dir(&packs).unwrap();
+            let p_bg = Arc::clone(&p_cancel);
+            let task = tokio::spawn(async move { p_bg.create_and_wait("goat", None, false).await });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            let mut job_id = None;
+            while std::time::Instant::now() < deadline {
+                if let Some(j) = jobs
+                    .list(None, None)
+                    .jobs
+                    .into_iter()
+                    .find(|j| !j.status.is_terminal())
+                {
+                    job_id = Some(j.job_id);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let jid = job_id.expect("expected active job while directory lock is held");
+            let _ = jobs.cancel(&jid).expect("cancel active job");
+            drop(held_lock);
+            let outcome = task.await.unwrap().unwrap();
+            assert!(matches!(outcome.state, CreateJobState::Cancelled), "{outcome:?}");
+            assert!(
+                !crate::stock_packs::is_pack_user_generated(&packs.join("goat")),
+                "cancelled install must NOT overwrite stock pack on disk"
+            );
+            let after_cancel = stock_packs_status(&packs);
+            assert_eq!(after_cancel["synced"], true);
+            assert_eq!(
+                after_cancel["stamp"]["shadowed_user_generated"],
+                serde_json::json!(["car", "fly"])
+            );
+        }
+
+        // (c) Two independent pipelines concurrently appending takes (`add_take = true`) to the
+        // same 1-take pack (`car`) must serialize cleanly and produce 3 takes on disk AND archive.
+        let add_meta = CreatePackMetadata {
+            add_take: true,
+            ..Default::default()
+        };
+        let (a1, a2) = tokio::join!(
+            p1.create_and_wait_with_metadata("car", None, false, add_meta.clone()),
+            p2.create_and_wait_with_metadata("car", None, false, add_meta),
+        );
+        assert!(matches!(a1.unwrap().state, CreateJobState::Installed));
+        assert!(matches!(a2.unwrap().state, CreateJobState::Installed));
+        let disk_entry = SoundPackEntry::from_pack_dir(&packs.join("car")).unwrap();
+        assert_eq!(
+            disk_entry.takes.len(),
+            3,
+            "concurrent add_take across independent pipelines must preserve all 3 takes on disk"
+        );
+        let arch_entry = SoundPackEntry::from_pack_dir(&dir.path().join("archive/car")).unwrap();
+        assert_eq!(
+            arch_entry.takes.len(),
+            3,
+            "concurrent add_take across independent pipelines must preserve all 3 takes in archive"
         );
     }
 

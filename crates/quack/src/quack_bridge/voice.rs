@@ -1275,6 +1275,8 @@ pub(super) enum BargeInVadOwner {
 /// speaking turn and stale queued frames after interruption or drain are dropped cleanly.
 #[derive(Debug)]
 pub(super) struct BargeInVadWindowState {
+    next_epoch: u64,
+    active_epoch: u64,
     owner: Option<BargeInVadOwner>,
     telemetry: Option<BargeInVadTelemetry>,
 }
@@ -1282,6 +1284,8 @@ pub(super) struct BargeInVadWindowState {
 impl Default for BargeInVadWindowState {
     fn default() -> Self {
         Self {
+            next_epoch: 2,
+            active_epoch: 1,
             owner: Some(BargeInVadOwner::CurrentTurn),
             telemetry: None,
         }
@@ -1289,8 +1293,18 @@ impl Default for BargeInVadWindowState {
 }
 
 impl BargeInVadWindowState {
-    fn record_grace_blocked(&mut self, frame_ms: u32) {
+    fn accepts_epoch(&self, epoch: Option<u64>) -> bool {
         if self.owner.is_none() {
+            return false;
+        }
+        match epoch {
+            Some(e) => e != 0 && e == self.active_epoch,
+            None => true,
+        }
+    }
+
+    fn record_grace_blocked(&mut self, epoch: Option<u64>, frame_ms: u32) {
+        if !self.accepts_epoch(epoch) {
             return;
         }
         self.telemetry
@@ -1300,6 +1314,7 @@ impl BargeInVadWindowState {
 
     fn record_armed_frame(
         &mut self,
+        epoch: Option<u64>,
         frame_ms: u32,
         peak_rms_dbfs: Option<f32>,
         threshold_dbfs: Option<f32>,
@@ -1307,7 +1322,7 @@ impl BargeInVadWindowState {
         streak_ms: u32,
         triggered: bool,
     ) {
-        if self.owner.is_none() {
+        if !self.accepts_epoch(epoch) {
             return;
         }
         self.telemetry
@@ -1327,6 +1342,7 @@ impl BargeInVadWindowState {
     ) -> Option<(quack_agent::trace::TraceTurnKey, BargeInVadTelemetry)> {
         if let Some(BargeInVadOwner::DrainingTurn(key)) = self.owner {
             self.owner = None;
+            self.active_epoch = 0;
             return self
                 .telemetry
                 .take()
@@ -1338,14 +1354,17 @@ impl BargeInVadWindowState {
 
     fn begin_current_turn(
         &mut self,
-    ) -> Option<(quack_agent::trace::TraceTurnKey, BargeInVadTelemetry)> {
+    ) -> (u64, Option<(quack_agent::trace::TraceTurnKey, BargeInVadTelemetry)>) {
         if self.owner == Some(BargeInVadOwner::CurrentTurn) {
-            return None;
+            return (self.active_epoch, None);
         }
         let flushed = self.take_draining_and_close();
+        let epoch = self.next_epoch;
+        self.next_epoch = self.next_epoch.wrapping_add(1).max(1);
+        self.active_epoch = epoch;
         self.owner = Some(BargeInVadOwner::CurrentTurn);
         self.telemetry = None;
-        flushed
+        (epoch, flushed)
     }
 
     fn take_current_and_close(&mut self) -> Option<BargeInVadTelemetry> {
@@ -1355,6 +1374,7 @@ impl BargeInVadWindowState {
             None
         };
         self.owner = None;
+        self.active_epoch = 0;
         self.telemetry = None;
         out
     }
@@ -1362,6 +1382,7 @@ impl BargeInVadWindowState {
     fn take_current_preserving_draining(&mut self) -> Option<BargeInVadTelemetry> {
         if self.owner == Some(BargeInVadOwner::CurrentTurn) {
             self.owner = None;
+            self.active_epoch = 0;
             self.telemetry.take()
         } else {
             None
@@ -1377,6 +1398,13 @@ impl BargeInVadWindowState {
         } else {
             None
         };
+        // Keep `active_epoch` unchanged so playback-tail frames emitted by Core under the
+        // speaking turn's epoch continue landing in `DrainingTurn(key)` until AudioDrained.
+        if self.active_epoch == 0 {
+            let epoch = self.next_epoch;
+            self.next_epoch = self.next_epoch.wrapping_add(1).max(1);
+            self.active_epoch = epoch;
+        }
         self.owner = Some(BargeInVadOwner::DrainingTurn(key));
         self.telemetry = None;
         out
@@ -1535,13 +1563,27 @@ impl LiveVoiceTurnHandle {
         }
     }
 
+    /// Returns the currently active barge-in VAD window epoch (`0` when closed).
+    pub fn current_barge_in_vad_epoch(&self) -> u64 {
+        self.barge_in_vad.lock().unwrap().active_epoch
+    }
+
     /// Records one capture frame blocked by the `Speaking`/`Thinking` barge-in onset grace window
     /// for zero-PII `TurnTrace` diagnostics.
     pub fn record_barge_in_vad_grace_blocked(&self, frame_ms: u32) {
         self.barge_in_vad
             .lock()
             .unwrap()
-            .record_grace_blocked(frame_ms);
+            .record_grace_blocked(None, frame_ms);
+    }
+
+    /// Epoch-fenced variant called by `Core::on_mic` so queued capture frames from a retired
+    /// turn cannot escape into a successor turn even if the worker reopened ownership early.
+    pub fn record_barge_in_vad_grace_blocked_for_epoch(&self, epoch: u64, frame_ms: u32) {
+        self.barge_in_vad
+            .lock()
+            .unwrap()
+            .record_grace_blocked(Some(epoch), frame_ms);
     }
 
     /// Records one armed post-AEC local barge-in VAD frame for zero-PII `TurnTrace` diagnostics.
@@ -1552,6 +1594,26 @@ impl LiveVoiceTurnHandle {
         triggered: bool,
     ) {
         self.barge_in_vad.lock().unwrap().record_armed_frame(
+            None,
+            frame_ms,
+            update.peak_rms_dbfs,
+            update.barge_in_threshold_dbfs,
+            update.peak_prob,
+            update.barge_in_streak_ms,
+            triggered,
+        );
+    }
+
+    /// Epoch-fenced variant called by `Core::on_mic`.
+    pub fn record_barge_in_vad_frame_for_epoch(
+        &self,
+        epoch: u64,
+        frame_ms: u32,
+        update: audio::VadFrameUpdate,
+        triggered: bool,
+    ) {
+        self.barge_in_vad.lock().unwrap().record_armed_frame(
+            Some(epoch),
             frame_ms,
             update.peak_rms_dbfs,
             update.barge_in_threshold_dbfs,
@@ -2190,11 +2252,12 @@ impl QuackApplianceController {
                 }
             };
             let begin_current_turn_barge_in_window = || {
-                let flushed = barge_in_vad_bg.lock().unwrap().begin_current_turn();
+                let (epoch, flushed) = barge_in_vad_bg.lock().unwrap().begin_current_turn();
                 if let Some((draining_key, vad)) = flushed {
                     log_barge_in_vad_window(draining_key.turn_id, &vad);
                     let _ = runtime.ctx.traces.merge_barge_in_vad(draining_key, vad);
                 }
+                let _ = core_tx.send(CoreEvent::QuackVoiceBargeInEpoch(epoch));
             };
             let stamp_live_acoustics_with_mode =
                 |trace: &mut TurnTrace,
@@ -3329,6 +3392,7 @@ impl QuackApplianceController {
                             );
                             break;
                         } else if !go_away_received {
+                            let _ = core_tx.send(CoreEvent::QuackVoiceBargeInEpoch(0));
                             let _ = core_tx.send(CoreEvent::QuackVoiceResumeListening);
                             if thinking_notified {
                                 begin_current_turn_barge_in_window();
@@ -5233,6 +5297,7 @@ impl QuackApplianceController {
                                 CaptureWindow::Cancelled,
                             );
                             if !is_local_barge_in {
+                                let _ = core_tx.send(CoreEvent::QuackVoiceBargeInEpoch(0));
                                 let _ = core_tx.send(CoreEvent::QuackVoiceInterrupted);
                             }
                         }
@@ -5414,11 +5479,14 @@ impl QuackApplianceController {
                                 has_prev_output,
                                 local_barge_in_retracted_bg.swap(false, Ordering::AcqRel),
                             );
-                            if playback_pending {
-                                // Buffered TTS audio is still draining on speaker after
-                                // TurnComplete: stamp pre-TurnComplete frames onto this speaking
-                                // turn and hand ownership of playback-tail frames to its
-                                // already-pushed trace key until AudioDrained or interruption.
+                            let this_turn_draining = playback_pending
+                                && audio_drain_rx.is_none()
+                                && timer.trace.first_audio_ms.is_some();
+                            if this_turn_draining {
+                                // Buffered TTS audio from THIS turn is still draining on speaker
+                                // after TurnComplete: stamp pre-TurnComplete frames onto this
+                                // speaking turn and hand playback-tail ownership to its key until
+                                // AudioDrained or interruption.
                                 flush_draining_barge_in_vad();
                                 let drain_key = timer.trace.key();
                                 stamp_live_acoustics_with_mode(
@@ -5428,8 +5496,8 @@ impl QuackApplianceController {
                                 );
                             } else if audio_drain_rx.is_some() {
                                 // An earlier speaking turn is still draining while this quiet
-                                // follow-up completed; keep draining ownership on that speaking
-                                // turn so none of its tail frames leak into this follow-up.
+                                // follow-up completed; preserve that earlier turn's DrainingTurn
+                                // ownership so none of its playback-tail frames are stolen.
                                 stamp_live_acoustics_with_mode(&mut timer.trace, None, true);
                             } else {
                                 stamp_live_acoustics(&mut timer.trace);
@@ -12478,40 +12546,46 @@ mod capture_tests {
         assert_eq!(controller.runtime().ctx.traces.recent(4).len(), 1);
 
         // Five 20 ms grace-blocked frames arrive while Turn 1's audio is still draining on speaker.
+        // Also send a quiet follow-up TurnComplete BEFORE Turn 1 finishes draining to prove the
+        // quiet follow-up cannot steal Turn 1's playback-tail ownership!
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some("okay".into())));
+        session.push_ok(VoiceEvent::TurnComplete);
+        let q_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < q_deadline && controller.runtime().ctx.traces.recent(4).len() < 2 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(controller.runtime().ctx.traces.recent(4).len(), 2);
+
         for _ in 0..5 {
             handle.record_barge_in_vad_grace_blocked(20);
         }
 
-        // Drain the headless mixer so AudioDrained fires and flushes DrainingTurn(T1) -> Turn 1.
+        // Advance the real headless mixer via `render_frames` so the stream actually retires
+        // and `AudioDrained` fires, flushing DrainingTurn(T1) -> Turn 1!
         let drain_deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < drain_deadline {
-            let _ = player.tap_samples(9_600);
+            let _ = player.render_frames(2_400, 2);
             if controller
                 .runtime()
                 .ctx
                 .traces
                 .recent(4)
-                .first()
+                .iter()
+                .find(|t| t.first_audio_ms.is_some())
                 .and_then(|t| t.barge_in_vad.as_ref())
                 .is_some()
             {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(5));
         }
 
-        // Quiet follow-up Turn 2 (no audio, no barge-in frames).
-        session.push_ok(VoiceEvent::InputTranscriptComplete(Some("okay".into())));
-        session.push_ok(VoiceEvent::TurnComplete);
-
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < deadline && controller.runtime().ctx.traces.recent(4).len() < 2 {
-            std::thread::sleep(Duration::from_millis(10));
-        }
         let traces = controller.runtime().ctx.traces.recent(4);
         assert_eq!(traces.len(), 2, "expected speaking turn + quiet followup");
         let turn1 = &traces[1];
         let turn2 = &traces[0];
+        assert!(turn1.first_audio_ms.is_some());
+        assert!(turn2.first_audio_ms.is_none());
         let vad1 = turn1
             .barge_in_vad
             .as_ref()
@@ -12521,7 +12595,7 @@ mod capture_tests {
         assert!(!vad1.triggered);
         assert_eq!(
             turn2.barge_in_vad, None,
-            "quiet follow-up turn 2 must NOT inherit playback-tail VAD telemetry from turn 1"
+            "quiet follow-up turn 2 completing during Turn 1 drain must NOT steal Turn 1's playback-tail VAD telemetry"
         );
         handle.cancel(&controller);
     }

@@ -933,7 +933,24 @@ pub(crate) struct StockPacksDirLock {
     #[cfg(unix)]
     _file: File,
     #[cfg(not(unix))]
-    _guard: std::sync::MutexGuard<'static, ()>,
+    _guard: NonUnixDirLockGuard,
+}
+
+#[cfg(not(unix))]
+struct NonUnixDirLockGuard;
+
+#[cfg(not(unix))]
+static NON_UNIX_DIR_LOCK: (std::sync::Mutex<bool>, std::sync::Condvar) =
+    (std::sync::Mutex::new(false), std::sync::Condvar::new());
+
+#[cfg(not(unix))]
+impl Drop for NonUnixDirLockGuard {
+    fn drop(&mut self) {
+        if let Ok(mut held) = NON_UNIX_DIR_LOCK.0.lock() {
+            *held = false;
+            NON_UNIX_DIR_LOCK.1.notify_one();
+        }
+    }
 }
 
 /// Acquire the cross-process exclusive directory lock for `<packs_dir>`.
@@ -947,8 +964,19 @@ pub(crate) fn lock_stock_packs_dir(packs_dir: &Path) -> Result<StockPacksDirLock
     }
     #[cfg(not(unix))]
     {
+        let mut held = NON_UNIX_DIR_LOCK
+            .0
+            .lock()
+            .map_err(|_| "stock packs lock poisoned".to_string())?;
+        while *held {
+            held = NON_UNIX_DIR_LOCK
+                .1
+                .wait(held)
+                .map_err(|_| "stock packs lock poisoned".to_string())?;
+        }
+        *held = true;
         Ok(StockPacksDirLock {
-            _guard: lock_stock_packs(packs_dir)?,
+            _guard: NonUnixDirLockGuard,
         })
     }
 }
