@@ -14,14 +14,14 @@ Pull live appliance logs over SSH (`192.0.2.x` example host):
 ```sh
 ssh root@192.0.2.10 'journalctl -u quack -u quack-companion -u quack-web --since "2 hours ago" --no-pager'
 # Filter specific structured events (`event="..."`):
-ssh root@192.0.2.10 'journalctl -u quack --since "24 hours ago" --no-pager | grep -E "wake_word|dev_wake_capture_|quack_voice_idle_timeout|sounds_|audio_started"'
+ssh root@192.0.2.10 'journalctl -u quack --since "24 hours ago" --no-pager | grep -E "wake_word|dev_wake_capture_|quack_voice_idle_timeout|barge_in_vad_window|sounds_|audio_started"'
 # Post-deploy 0 dB health & service canary:
 ./tools/quack-canary-check.sh root@192.0.2.10
 ```
 
 ## 2. Turn Traces, Wake Telemetry & Health Scorecards (`quackctl`)
 
-Inspect persisted `TurnTrace` (`voice-traces.jsonl`), wake telemetry (`wake_detected`, `wake_feedback`), API usage, and `device.diagnostics`:
+Inspect persisted `TurnTrace` (`voice-traces.jsonl`, including zero-PII `barge_in_vad` post-AEC window metrics), wake telemetry (`wake_detected`, `wake_feedback`), API usage, and `device.diagnostics`:
 
 ```sh
 quackctl traces --state-dir /var/lib/quack --last 20 --json
@@ -70,7 +70,7 @@ uv run --script tools/quack-audio-judge.py classify /path/to/wavs/ --out /tmp/tr
 
 **Acoustic QA & device sync rules:**
 - Prefer `--local-audio-qa` (`LocalPackAudioJudge`: DSP + AST + unprimed 287-way CLAP + Aesthetics) over LLMs for non-speech Sound Pack audio — primed LLMs are sycophantic, while unprimed LLMs misidentify non-speech SFX (e.g. elephant trumpet → `"sneakers squeaking"`, foghorn → `"dental drill"`). [`audit_packs.py`](../../../tools/quack-pack-builder/audit_packs.py) keeps a hardened 2-pass blind protocol for photo QA and fallback audits.
-- Before syncing packs to a device (`/var/lib/quack/packs`), remove any builder `.cache/` inside `~/.local/share/quack/sound-packs-v3.0/`, protect device-only user packs (`--filter='P /<user_pack>' --filter='P /.*' --filter='P /ATTRIBUTION.md'`), `chown -R quack:quack /var/lib/quack/packs`, and stamp with `quackctl packs stamp-stock` so `quack-sound-packs.service` sees `synced: true` on reboot.
+- Before syncing packs to a device (`/var/lib/quack/packs`), remove any builder `.cache/` inside `~/.local/share/quack/sound-packs-v3.0/`, protect device-only user packs (`--filter='P /<user_pack>' --filter='P /.*' --filter='P /ATTRIBUTION.md'`), `chown -R quack:quack /var/lib/quack/packs`, and stamp with `quackctl packs stamp-stock` (or `--shadowed <csv>` when valid family-created packs replace pinned stock IDs) so `quack-sound-packs.service` sees `synced: true` on reboot.
 
 ## 5. Dev-Only Wake Capture (Storage-Bounded, Zero Server Upload)
 
