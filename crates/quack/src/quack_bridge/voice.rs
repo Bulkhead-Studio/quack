@@ -7056,14 +7056,24 @@ fn redact_voice_error_for_log(msg: &str) -> String {
                     break;
                 }
             }
+            let word_open_q = word.chars().next().filter(|c| matches!(c, '"' | '\''))
+                .filter(|&q| word.len() == 1 || !word.trim_end_matches(|c| matches!(c, '.' | ',' | ';' | ':' | ')' | ']' | '}')).ends_with(q));
             if let Some(cred) = words.next() {
-                // Consume the remainder of a quoted multi-word short bearer value
-                // (e.g. `Bearer "short secret"`).
-                if let Some(open_q) = cred.chars().next().filter(|c| matches!(c, '"' | '\''))
-                    && (cred.len() == 1 || !cred.ends_with(open_q))
+                // Consume the remainder of a quoted multi-word short bearer value whether the
+                // quote opened on `"Bearer` or on `"short` (`"Bearer short secret"` or `Bearer "short secret"`).
+                let open_q = word_open_q.or_else(|| {
+                    cred.chars().next().filter(|c| matches!(c, '"' | '\''))
+                });
+                let cred_trim = cred.trim_end_matches(|c| matches!(c, '.' | ',' | ';' | ':' | ')' | ']' | '}'));
+                if let Some(q) = open_q
+                    && (word_open_q.is_some() || cred_trim.len() == 1 || !cred_trim.ends_with(q))
+                    && !(word_open_q.is_some() && cred_trim.ends_with(q))
                 {
                     for part in words.by_ref() {
-                        if part.ends_with(open_q) {
+                        let part_trim = part.trim_end_matches(|c| {
+                            matches!(c, '.' | ',' | ';' | ':' | ')' | ']' | '}')
+                        });
+                        if part_trim.ends_with(q) {
                             break;
                         }
                     }
@@ -8177,10 +8187,20 @@ mod capture_tests {
             ("HTTP 401 Authorization == MySecret99", "MySecret99"),
             ("HTTP 401 x-goog-api-key := MySecret99", "MySecret99"),
             (r#"HTTP 401 {"error":"invalid","x-goog-api-key":"MySecret99"}"#, "MySecret99"),
+            (r#"HTTP 401 {"error":"invalid","x-goog-api-key":"abc123=="}"#, "abc123"),
+            (r#"HTTP 401 {"error":"invalid","authorization":"Basic dXNlcjpwYXNz=="}"#, "dXNlcjpwYXNz"),
+            ("HTTP 401 x-goog-api-key:abc=123", "abc=123"),
+            ("HTTP 401 Authorization: Bearer:= MySecret99", "MySecret99"),
+            ("HTTP 401 Authorization: Bearer token:= MySecret99", "MySecret99"),
+            ("HTTP 401 Bearer :token:= MySecret99", "MySecret99"),
+            ("HTTP 401 Authorization:=Bearer MySecret99", "MySecret99"),
+            ("HTTP 401 Authorization::Bearer MySecret99", "MySecret99"),
+            ("HTTP 401 Authorization==Bearer MySecret99", "MySecret99"),
             ("Bearer = MySecret99", "MySecret99"),
             ("Bearer : MySecret99", "MySecret99"),
             ("HTTP 401 \"Bearer\" short", "short"),
             ("HTTP 401 \"Bearer short\"", "short"),
+            ("HTTP 401 \"Bearer short secret\"", "secret"),
             ("HTTP 401 Bearer \"short secret\"", "secret"),
         ] {
             let redacted = redact_voice_error_for_log(raw);
@@ -8193,6 +8213,8 @@ mod capture_tests {
             redact_voice_error_for_log("HTTP 401 invalid bearer token: MySecret99 (status 401)")
                 .contains("(status 401)")
         );
+        let kept_tail = redact_voice_error_for_log("HTTP 401 Bearer \"short secret\", retry failed");
+        assert!(!kept_tail.contains("secret") && kept_tail.contains("retry failed"));
         assert_eq!(
             redact_voice_error_for_log("internal error"),
             "internal error"

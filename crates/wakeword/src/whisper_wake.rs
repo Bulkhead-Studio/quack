@@ -457,12 +457,36 @@ impl WhisperPhraseProbe {
     }
 }
 
+/// Optional footer tag inside `QWK1` v2 trailers binding persisted adaptation to its canonical base.
+const QWAKE_BASE_TAG: [u8; 4] = *b"BASE";
+
+/// Stable 64-bit fingerprint of a canonical base probe's geometry, bias, and weights.
+fn base_probe_fingerprint(base: &WhisperPhraseProbe) -> u64 {
+    let mut bytes = Vec::with_capacity(8 + base.weights.len() * 4);
+    bytes.extend_from_slice(&(base.dims as u32).to_le_bytes());
+    bytes.extend_from_slice(&base.bias.to_le_bytes());
+    for &w in &base.weights {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    fnv1a_64(&bytes)
+}
+
+fn base_path_matches_base(base_path: Option<&Path>, base: &WhisperPhraseProbe) -> bool {
+    let Some(bp) = base_path else {
+        return true;
+    };
+    WhisperPhraseProbe::load(bp)
+        .map(|disk| disk.dims == base.dims && disk.weights == base.weights && disk.bias == base.bias)
+        .unwrap_or(false)
+}
+
 /// Bounded household adaptation history embedded inside persisted `QWK1` v2 adapted probes.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct PersistedAdaptHistory {
     pos_embs: Vec<Vec<f32>>,
     fp_embs: Vec<Vec<f32>>,
     last_max_neg_margin: Option<f32>,
+    base_fingerprint: Option<u64>,
 }
 
 fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -559,10 +583,18 @@ fn parse_qwake_v2_history(
                 pos_embs,
                 fp_embs: Vec::new(),
                 last_max_neg_margin,
+                base_fingerprint: None,
             },
             dropped.max(1),
         );
     };
+    let mut base_fingerprint = None;
+    if trailer.len().saturating_sub(off) == 12 && trailer[off..off + 4] == QWAKE_BASE_TAG {
+        base_fingerprint = Some(u64::from_le_bytes(
+            trailer[off + 4..off + 12].try_into().unwrap(),
+        ));
+        off += 12;
+    }
     if off != trailer.len() {
         dropped += 1;
     }
@@ -571,6 +603,7 @@ fn parse_qwake_v2_history(
             pos_embs,
             fp_embs,
             last_max_neg_margin,
+            base_fingerprint,
         },
         dropped,
     )
@@ -729,15 +762,26 @@ fn encode_qwake_with_history(
         &fp_valid[..]
     };
     let margin = history.last_max_neg_margin.filter(|m| m.is_finite());
-    if pos_slice.is_empty() && fp_slice.is_empty() && margin.is_none() {
+    if pos_slice.is_empty()
+        && fp_slice.is_empty()
+        && margin.is_none()
+        && history.base_fingerprint.is_none()
+    {
         return probe.to_bytes();
     }
-    let extra_bytes = 12usize.saturating_add(
-        pos_slice
-            .len()
-            .saturating_add(fp_slice.len())
-            .saturating_mul(4usize.saturating_add(probe.dims.saturating_mul(4))),
-    );
+    let fp_extra = if history.base_fingerprint.is_some() {
+        12usize
+    } else {
+        0
+    };
+    let extra_bytes = 12usize
+        .saturating_add(fp_extra)
+        .saturating_add(
+            pos_slice
+                .len()
+                .saturating_add(fp_slice.len())
+                .saturating_mul(4usize.saturating_add(probe.dims.saturating_mul(4))),
+        );
     let mut buf = probe.encode_qwake_prefix(QWAKE_VERSION_ADAPTED, extra_bytes)?;
     buf.extend_from_slice(&margin.unwrap_or(f32::NAN).to_le_bytes());
     buf.extend_from_slice(&(pos_slice.len() as u32).to_le_bytes());
@@ -753,6 +797,10 @@ fn encode_qwake_with_history(
         for &x in emb {
             buf.extend_from_slice(&x.to_le_bytes());
         }
+    }
+    if let Some(fp) = history.base_fingerprint {
+        buf.extend_from_slice(&QWAKE_BASE_TAG);
+        buf.extend_from_slice(&fp.to_le_bytes());
     }
     let csum = fnv1a_64(&buf);
     buf.extend_from_slice(&csum.to_le_bytes());
@@ -1631,6 +1679,7 @@ struct ProbeSlotState {
     fp_embs: Vec<Vec<f32>>,
     base_path: Option<PathBuf>,
     persist_path: Option<PathBuf>,
+    has_persisted_adaptation: bool,
     last_max_neg_margin: Option<f32>,
     adapt_rev: u64,
 }
@@ -1639,6 +1688,7 @@ struct PendingTrigger {
     phrase_id: String,
     embedding: Vec<f32>,
     captured_at: Instant,
+    reload_epoch: u64,
 }
 
 struct SharedWhisperWakeState {
@@ -1799,6 +1849,12 @@ fn load_validated_adapted_probe(
         purge_degraded_persisted_probe(&base.id, path, base_path, "geometry mismatch");
         return fallback();
     }
+    if let Some(fp) = history.base_fingerprint
+        && fp != base_probe_fingerprint(base)
+    {
+        purge_degraded_persisted_probe(&base.id, path, base_path, "base probe changed");
+        return fallback();
+    }
     let drift_l2 = cand
         .weights
         .iter()
@@ -1850,8 +1906,11 @@ fn self_heal_slot_if_degraded(
                         pos_embs: slot.pos_embs.clone(),
                         fp_embs: Vec::new(),
                         last_max_neg_margin: margin,
+                        base_fingerprint: Some(base_probe_fingerprint(&slot.base)),
                     };
-                    let _ = save_adapted_probe_atomic(p, &adapted, &history);
+                    if save_adapted_probe_atomic(p, &adapted, &history).is_ok() {
+                        slot.has_persisted_adaptation = true;
+                    }
                 }
                 slot.last_max_neg_margin = margin;
                 Some(adapted)
@@ -1866,6 +1925,7 @@ fn self_heal_slot_if_degraded(
     } else {
         slot.active = slot.base.clone();
         slot.last_max_neg_margin = None;
+        slot.has_persisted_adaptation = false;
         if let Some(ref p) = slot.persist_path {
             let _ = fs::remove_file(p);
         }
@@ -1880,17 +1940,32 @@ fn self_heal_slot_if_degraded(
 /// Evaluates one household feedback embedding against a candidate copy of `(pos_embs, fp_embs)`
 /// before committing so `RejectedSafetyGate` or solver errors atomically roll back without ever
 /// wedging a bad embedding into slot state or telemetry.
+#[cfg(test)]
 fn apply_feedback_to_shared(
     shared: &SharedWhisperWakeState,
     phrase_id: &str,
     is_confirmed: bool,
     embedding: Vec<f32>,
 ) -> Option<AdaptationOutcome> {
+    apply_feedback_to_shared_at_epoch(shared, phrase_id, is_confirmed, embedding, None)
+}
+
+fn apply_feedback_to_shared_at_epoch(
+    shared: &SharedWhisperWakeState,
+    phrase_id: &str,
+    is_confirmed: bool,
+    embedding: Vec<f32>,
+    expected_reload_epoch: Option<u64>,
+) -> Option<AdaptationOutcome> {
     if embedding.iter().any(|v| !v.is_finite()) {
         return None;
     }
     let _adapt_guard = shared.adapt_lock.lock().unwrap_or_else(|e| e.into_inner());
-    let start_reload_epoch = shared.reload_epoch.load(Ordering::Acquire);
+    let start_reload_epoch =
+        expected_reload_epoch.unwrap_or_else(|| shared.reload_epoch.load(Ordering::Acquire));
+    if shared.reload_epoch.load(Ordering::Acquire) != start_reload_epoch {
+        return None;
+    }
     let neg_bank = shared
         .neg_bank_path
         .as_deref()
@@ -1913,6 +1988,7 @@ fn apply_feedback_to_shared(
         }
         let mut guard = shared.slots.write().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = guard.iter_mut().find(|s| s.base.id == phrase_id)
+            && base_path_matches_base(slot.base_path.as_deref(), &slot.base)
             && self_heal_slot_if_degraded(slot, neg_bank.as_ref())
         {
             let rev = shared.adapt_revision.fetch_add(1, Ordering::AcqRel) + 1;
@@ -1940,17 +2016,16 @@ fn apply_feedback_to_shared(
             }
             cand_fp.push(embedding);
         }
-        let had_persisted_file = slot.persist_path.as_ref().is_some_and(|p| p.exists());
         (
             slot.base.clone(),
             cand_pos,
             cand_fp,
             slot.base_path.clone(),
             slot.persist_path.clone(),
-            had_persisted_file,
+            slot.has_persisted_adaptation,
         )
     };
-    let (base, cand_pos, cand_fp, base_path, persist_path, had_persisted_file) = snapshot;
+    let (base, cand_pos, cand_fp, base_path, persist_path, had_persisted_adaptation) = snapshot;
     match adapt_probe_online(&base, &cand_pos, &cand_fp, neg_bank.as_ref()) {
         Ok((mut adapted, AdaptationOutcome::Updated { drift_l2, max_neg_score, threshold })) => {
             let pos_len = cand_pos.len();
@@ -1962,12 +2037,10 @@ fn apply_feedback_to_shared(
                 if shared.reload_epoch.load(Ordering::Acquire) != start_reload_epoch {
                     return None;
                 }
-                if let Some(ref bp) = base_path
-                    && !bp.exists()
-                {
+                if !base_path_matches_base(base_path.as_deref(), &base) {
                     return None;
                 }
-                if had_persisted_file
+                if had_persisted_adaptation
                     && persist_path.as_ref().is_some_and(|p| !p.exists())
                 {
                     return None;
@@ -1985,17 +2058,27 @@ fn apply_feedback_to_shared(
                     adapted.phrase = slot.base.phrase.clone();
                     adapted.language_hint = slot.base.language_hint.clone();
                 }
+                let mut persisted_ok = false;
                 if let Some(ref p) = persist_path {
                     let history = PersistedAdaptHistory {
                         pos_embs: cand_pos.clone(),
                         fp_embs: cand_fp.clone(),
                         last_max_neg_margin: margin,
+                        base_fingerprint: Some(base_probe_fingerprint(&base)),
                     };
                     if save_adapted_probe_atomic(p, &adapted, &history).is_err() {
                         log::warn!(
                             "whisper_wake persist adapted probe failed for {} (io_error)",
                             crate::redacted_wake_id(phrase_id)
                         );
+                    } else {
+                        // Re-verify canonical base on disk after write so an out-of-band delete or
+                        // re-enrollment racing the rename cannot leave a stale adapted file behind.
+                        if !base_path_matches_base(base_path.as_deref(), &base) {
+                            let _ = fs::remove_file(p);
+                            return None;
+                        }
+                        persisted_ok = true;
                     }
                 }
                 let mut guard = shared.slots.write().unwrap_or_else(|e| e.into_inner());
@@ -2009,6 +2092,7 @@ fn apply_feedback_to_shared(
                     slot.active = adapted;
                     slot.pos_embs = cand_pos;
                     slot.fp_embs = cand_fp;
+                    slot.has_persisted_adaptation |= persisted_ok;
                     slot.last_max_neg_margin = margin;
                     slot.adapt_rev = rev;
                 }
@@ -2101,6 +2185,7 @@ fn build_probe_slot_from_spec(
         fp_embs: loaded.history.fp_embs,
         base_path: Some(probe_path.clone()),
         persist_path,
+        has_persisted_adaptation: loaded.is_adapted,
         last_max_neg_margin: loaded.history.last_max_neg_margin,
         adapt_rev: 0,
     })
@@ -2119,8 +2204,8 @@ fn reload_slots_into_shared(shared: &SharedWhisperWakeState, slots: &[WakeSlotSp
     let mut guard = shared.slots.write().unwrap_or_else(|e| e.into_inner());
     shared.reload_epoch.fetch_add(1, Ordering::AcqRel);
     // Preserve any feedback or self-heal updates published for unchanged slots while reload was
-    // reading from disk, and clean up any stale adapted file written concurrently for a slot that
-    // was just deleted or re-enrolled.
+    // reading from disk, and clean up any stale adapted file only when its canonical base was
+    // deleted or replaced on disk (never when a wake word is merely toggled off / switched).
     if shared.adapt_revision.load(Ordering::Acquire) != start_rev {
         for slot in &mut next {
             if let Some(cur) = guard.iter().find(|cur| {
@@ -2136,20 +2221,35 @@ fn reload_slots_into_shared(shared: &SharedWhisperWakeState, slots: &[WakeSlotSp
                 slot.active = merged_active;
                 slot.pos_embs = cur.pos_embs.clone();
                 slot.fp_embs = cur.fp_embs.clone();
+                slot.has_persisted_adaptation = cur.has_persisted_adaptation;
                 slot.last_max_neg_margin = cur.last_max_neg_margin;
                 slot.adapt_rev = cur.adapt_rev;
             }
         }
-        for cur in guard.iter().filter(|c| c.adapt_rev > start_rev) {
-            if let Some(ref p) = cur.persist_path {
-                let preserved = next.iter().any(|s| {
-                    s.base.id == cur.base.id
-                        && s.base.weights == cur.base.weights
-                        && s.base.bias == cur.base.bias
-                        && s.persist_path.as_deref() == Some(p.as_path())
-                });
-                if !preserved {
-                    let _ = fs::remove_file(p);
+    }
+    for cur in guard.iter() {
+        let Some(ref p) = cur.persist_path else {
+            continue;
+        };
+        let replaced_by_new_base = next.iter().any(|s| {
+            s.persist_path.as_deref() == Some(p.as_path())
+                && (s.base.weights != cur.base.weights || s.base.bias != cur.base.bias)
+        });
+        let base_deleted_or_changed = !base_path_matches_base(cur.base_path.as_deref(), &cur.base);
+        if replaced_by_new_base || base_deleted_or_changed {
+            let _ = fs::remove_file(p);
+            if replaced_by_new_base {
+                for slot in &mut next {
+                    if slot.persist_path.as_deref() == Some(p.as_path())
+                        && (slot.base.weights != cur.base.weights
+                            || slot.base.bias != cur.base.bias)
+                    {
+                        slot.active = slot.base.clone();
+                        slot.pos_embs.clear();
+                        slot.fp_embs.clear();
+                        slot.has_persisted_adaptation = false;
+                        slot.last_max_neg_margin = None;
+                    }
                 }
             }
         }
@@ -2222,6 +2322,7 @@ impl WhisperWakeGroup {
                 fp_embs: Vec::new(),
                 base_path: None,
                 persist_path: None,
+                has_persisted_adaptation: false,
                 last_max_neg_margin: None,
                 adapt_rev: 0,
             })
@@ -2495,6 +2596,7 @@ impl WhisperWakeGroup {
 impl Drop for WhisperWakeGroup {
     fn drop(&mut self) {
         self.shared.generation.fetch_add(1, Ordering::AcqRel);
+        self.shared.reload_epoch.fetch_add(1, Ordering::AcqRel);
         self.work_tx.take();
         if let Some(h) = self.worker.take() {
             let _ = h.join();
@@ -2535,6 +2637,7 @@ impl WakeDetectorGroup for WhisperWakeGroup {
             WakeFeedback::Confirmed { phrase_id } => (phrase_id, true),
             WakeFeedback::RejectedFalseWake { phrase_id } => (phrase_id, false),
         };
+        let cur_reload_epoch = self.shared.reload_epoch.load(Ordering::Acquire);
         let pending = self
             .shared
             .last_trigger
@@ -2542,7 +2645,9 @@ impl WakeDetectorGroup for WhisperWakeGroup {
             .ok()
             .and_then(|mut g| g.take())
             .filter(|t| {
-                t.phrase_id == phrase_id && t.captured_at.elapsed() <= FEEDBACK_MAX_AGE
+                t.phrase_id == phrase_id
+                    && t.reload_epoch == cur_reload_epoch
+                    && t.captured_at.elapsed() <= FEEDBACK_MAX_AGE
             });
         let Some(trigger) = pending else {
             return;
@@ -2553,11 +2658,12 @@ impl WakeDetectorGroup for WhisperWakeGroup {
         let _ = std::thread::Builder::new()
             .name("wake-adapt".into())
             .spawn(move || {
-                let _ = apply_feedback_to_shared(
+                let _ = apply_feedback_to_shared_at_epoch(
                     &shared,
                     &phrase_id,
                     is_confirmed,
                     trigger.embedding,
+                    Some(trigger.reload_epoch),
                 );
             });
     }
@@ -2588,6 +2694,7 @@ impl WakeDetectorGroup for WhisperWakeGroup {
                             phrase_id: det.id.clone(),
                             embedding: emb,
                             captured_at: Instant::now(),
+                            reload_epoch: self.shared.reload_epoch.load(Ordering::Acquire),
                         });
                     }
                     let total_cpu_ms = (res.worker_cpu_s + res.pool_cpu_s) * 1000.0;
@@ -3248,6 +3355,7 @@ mod tests {
                 fp_embs: Vec::new(),
                 base_path: None,
                 persist_path: Some(persist_path.clone()),
+                has_persisted_adaptation: false,
                 last_max_neg_margin: None,
                 adapt_rev: 0,
             }]),
@@ -3400,6 +3508,7 @@ mod tests {
             fp_embs: vec![real_wake.clone(), real_wake],
             base_path: None,
             persist_path: Some(adapted_path.clone()),
+            has_persisted_adaptation: false,
             last_max_neg_margin: None,
             adapt_rev: 0,
         };
@@ -3658,6 +3767,7 @@ mod tests {
                 fp_embs: Vec::new(),
                 base_path: None,
                 persist_path: None,
+                has_persisted_adaptation: false,
                 last_max_neg_margin: None,
                 adapt_rev: 0,
             }],
@@ -4061,6 +4171,162 @@ mod tests {
         assert_eq!(
             shared_reenroll.slots.read().unwrap()[0].base.weights,
             base_v2.weights
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn switching_wake_word_off_preserves_adapted_file_and_fingerprint_blocks_stale_v1() {
+        let dims = 64;
+        let norm = |mut v: Vec<f32>| -> Vec<f32> {
+            let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            for x in &mut v {
+                *x /= n + 1e-8;
+            }
+            v
+        };
+        let mut w_v1 = vec![0.0f32; dims];
+        w_v1[0] = 2.0;
+        w_v1[1] = 2.0;
+        let base_v1 = WhisperPhraseProbe {
+            id: "hey_quack".into(),
+            phrase: "Hey Quack".into(),
+            language_hint: Some("en".into()),
+            dims,
+            n_bins: 5,
+            win_mel_frames: 100,
+            threshold: 0.60,
+            media_delta: 0.10,
+            sens_delta: 0.25,
+            bias: -0.50,
+            weights: w_v1.clone(),
+        };
+        let mut w_v2 = w_v1.clone();
+        w_v2[2] = 0.25;
+        let base_v2 = WhisperPhraseProbe {
+            weights: w_v2,
+            ..base_v1.clone()
+        };
+        let mut w_other = vec![0.0f32; dims];
+        w_other[3] = 2.0;
+        w_other[4] = 2.0;
+        let other_base = WhisperPhraseProbe {
+            id: "computer".into(),
+            phrase: "Computer".into(),
+            weights: w_other,
+            ..base_v1.clone()
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "quack-ww-toggle-fp-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let base_path = dir.join("hey_quack.qwake");
+        let persist_path = dir.join("hey_quack.adapted.qwake");
+        let other_fifo = dir.join("computer.qwake");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&other_fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(&base_path, base_v1.to_bytes().unwrap()).unwrap();
+
+        let quack_spec = WakeSlotSpec {
+            meta: crate::engine::WakeModelMeta {
+                id: "hey_quack".into(),
+                phrase: "Hey Quack".into(),
+                engine: WakeEngineKind::WhisperWake,
+                path: base_path.clone(),
+                cluster_paths: vec![base_path.clone(), persist_path.clone()],
+                language_hint: Some("en".into()),
+                user_recorded: false,
+                voice_clusters: 0,
+                read_only: true,
+            },
+            detector_cfg: crate::DetectorConfig::default(),
+            sensitivity: WakeSensitivityLevel::Normal,
+        };
+        let other_spec = WakeSlotSpec {
+            meta: crate::engine::WakeModelMeta {
+                id: "computer".into(),
+                phrase: "Computer".into(),
+                engine: WakeEngineKind::WhisperWake,
+                path: other_fifo.clone(),
+                cluster_paths: vec![other_fifo.clone()],
+                language_hint: Some("en".into()),
+                user_recorded: false,
+                voice_clusters: 0,
+                read_only: true,
+            },
+            detector_cfg: crate::DetectorConfig::default(),
+            sensitivity: WakeSensitivityLevel::Normal,
+        };
+        let mut pos_v = vec![0.0f32; dims];
+        pos_v[0] = 0.45;
+        pos_v[1] = 0.35;
+        pos_v[2] = 0.82;
+        let pos_0 = norm(pos_v);
+
+        // 1. Toggling off / switching away from `hey_quack` while its feedback commits concurrently
+        //    must NOT delete `hey_quack.adapted.qwake` because `hey_quack.qwake` is still on disk.
+        let shared = SharedWhisperWakeState::new(
+            vec![build_probe_slot_from_spec(&quack_spec, false).unwrap()],
+            None,
+        );
+        let epoch_before_switch = shared.reload_epoch.load(Ordering::Acquire);
+        std::thread::scope(|scope| {
+            let switch =
+                scope.spawn(|| reload_slots_into_shared(&shared, std::slice::from_ref(&other_spec)));
+            let mut writer = fs::File::create(&other_fifo).unwrap();
+            assert!(matches!(
+                apply_feedback_to_shared_at_epoch(
+                    &shared,
+                    "hey_quack",
+                    true,
+                    pos_0.clone(),
+                    Some(epoch_before_switch),
+                ),
+                Some(AdaptationOutcome::Updated { .. })
+            ));
+            std::io::Write::write_all(&mut writer, &other_base.to_bytes().unwrap()).unwrap();
+            drop(writer);
+            assert!(switch.join().unwrap());
+        });
+        assert!(
+            persist_path.exists(),
+            "switching away from a wake word must preserve its persisted adaptation file"
+        );
+
+        // 2. A stale trigger captured before reload cannot cross into a newer enrollment epoch.
+        assert!(
+            apply_feedback_to_shared_at_epoch(
+                &shared,
+                "hey_quack",
+                true,
+                pos_0.clone(),
+                Some(epoch_before_switch),
+            )
+            .is_none(),
+            "queued feedback from a prior reload epoch must abort"
+        );
+
+        // 3. Re-enrolling with base_v2 rejects and purges any base_v1 adapted file via base_fingerprint.
+        fs::write(&base_path, base_v2.to_bytes().unwrap()).unwrap();
+        let loaded_v2 =
+            load_validated_adapted_probe(&base_v2, Some(&persist_path), Some(&base_path));
+        assert!(
+            !loaded_v2.is_adapted && loaded_v2.history.pos_embs.is_empty(),
+            "base_v2 must never load a base_v1 adapted file"
+        );
+        assert!(
+            !persist_path.exists(),
+            "mismatched base_v1 adapted file must be purged on load"
         );
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1037,14 +1037,14 @@ fn token_has_private_or_secret_marker(raw_tok: &str) -> bool {
         let clean_seg = seg.trim_matches(|c: char| {
             !c.is_alphanumeric() && !matches!(c, '@' | ':' | '/' | '.' | '=' | '_' | '-')
         });
-        clean_seg
-            .split_once('=')
-            .or_else(|| clean_seg.split_once(':'))
-            .is_some_and(|(lhs, rhs)| {
-                let lhs_clean = trim_outer_wrappers_and_sentence_punct(lhs).trim_end_matches('=');
-                let rhs_clean = trim_outer_wrappers_and_sentence_punct(rhs).trim_end_matches('=');
-                !rhs_clean.is_empty() && label_has_secret_word(lhs_clean)
-            })
+        clean_seg.find([':', '=']).is_some_and(|idx| {
+            let (lhs, rhs) = (&clean_seg[..idx], &clean_seg[idx + 1..]);
+            let lhs_clean = trim_outer_wrappers_and_sentence_punct(lhs)
+                .trim_matches(|c: char| matches!(c, ':' | '='));
+            let rhs_clean = trim_outer_wrappers_and_sentence_punct(rhs)
+                .trim_matches(|c: char| matches!(c, ':' | '='));
+            !rhs_clean.is_empty() && label_has_secret_word(lhs_clean)
+        })
     };
     let is_kv_label = has_secret_kv_pair(trimmed)
         || raw_tok
@@ -1180,9 +1180,12 @@ fn token_introduces_secret_value(raw_tok: &str) -> bool {
     }
     // Handle attached header + auth scheme tokens like `Authorization:Bearer` or `Auth:Basic`
     // where the secret credential follows in the next whitespace token.
-    if let Some((lhs, rhs)) = low.split_once(':').or_else(|| low.split_once('=')) {
-        let lhs_clean = trim_outer_wrappers_and_sentence_punct(lhs).trim_end_matches('=');
-        let rhs_clean = trim_outer_wrappers_and_sentence_punct(rhs).trim_end_matches('=');
+    if let Some(sep_idx) = low.find([':', '=']) {
+        let (lhs, rhs) = (&low[..sep_idx], &low[sep_idx + 1..]);
+        let lhs_clean = trim_outer_wrappers_and_sentence_punct(lhs)
+            .trim_matches(|c: char| matches!(c, ':' | '='));
+        let rhs_clean = trim_outer_wrappers_and_sentence_punct(rhs)
+            .trim_matches(|c: char| matches!(c, ':' | '='));
         if label_has_secret_word(lhs_clean)
             && matches!(rhs_clean, "bearer" | "basic" | "digest" | "token" | "key")
         {
@@ -1197,7 +1200,8 @@ fn is_auth_scheme_or_sep(raw_tok: &str) -> bool {
     if !raw_clean.is_empty() && raw_clean.chars().all(|c| matches!(c, ':' | '=')) {
         return true;
     }
-    let stripped = trim_outer_wrappers_and_sentence_punct(raw_tok).trim_end_matches('=');
+    let stripped = trim_outer_wrappers_and_sentence_punct(raw_tok)
+        .trim_matches(|c: char| matches!(c, ':' | '='));
     matches!(
         stripped.to_ascii_lowercase().as_str(),
         "bearer" | "basic" | "digest" | "token" | "key"
