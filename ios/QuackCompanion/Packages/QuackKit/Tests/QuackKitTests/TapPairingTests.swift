@@ -49,6 +49,15 @@ private actor FakePairingAPI: QuackAPIClientProtocol {
     func updatePhotoFocalPoints(baseURL: URL, bearerToken: String, albumSlug: String, updates: [PhotoFocalUpdateItem]) async throws -> PhotoFocalBackfillResponse { PhotoFocalBackfillResponse() }
     func saveAIProviderKey(baseURL: URL, bearerToken: String, provider: String, apiKey: String) async throws -> AIAuthStatusSnapshot { AIAuthStatusSnapshot() }
     func disconnectAIProvider(baseURL: URL, bearerToken: String, provider: String) async throws -> AIAuthStatusSnapshot { AIAuthStatusSnapshot() }
+    func startVoiceDeviceSignIn(baseURL: URL, bearerToken: String, kind: VoiceDeviceAuthKind) async throws -> VoiceDeviceCodeChallenge {
+        VoiceDeviceCodeChallenge(kind: kind, userCode: "CODE-1234", verificationUrl: kind.defaultVerificationURL, intervalSecs: 5, expiresAt: 0)
+    }
+    func pollVoiceDeviceSignIn(baseURL: URL, bearerToken: String, kind: VoiceDeviceAuthKind) async throws -> VoiceDeviceCodePollResponse {
+        VoiceDeviceCodePollResponse(ok: true, status: "pending")
+    }
+    func updateVoiceProviderPreferences(baseURL: URL, bearerToken: String, voiceProvider: String?, codexVoice: String?, xaiVoice: String?) async throws -> VoiceProviderPreferences {
+        VoiceProviderPreferences(voiceProvider: voiceProvider ?? "auto", codexVoice: codexVoice ?? "sol", xaiVoice: xaiVoice ?? "ara")
+    }
     func updateApiUsageBudget(baseURL: URL, bearerToken: String, monthlyBudgetUsd: Double?, budgetResetDay: Int?) async throws -> ApiUsageSnapshot { ApiUsageSnapshot(monthlyBudgetUsd: monthlyBudgetUsd, budgetResetDay: budgetResetDay ?? 1) }
     func startOAuth(baseURL: URL, bearerToken: String, provider: String, redirectURI: String) async throws -> OAuthStartResponse { OAuthStartResponse(provider: provider, authorizeUrl: "https://quack.example", state: "s", expiresAt: 0) }
     func exchangeOAuth(baseURL: URL, bearerToken: String, provider: String, state: String, code: String) async throws {}

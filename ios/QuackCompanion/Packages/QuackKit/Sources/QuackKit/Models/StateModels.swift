@@ -340,6 +340,9 @@ public struct DeviceSettingsSnapshot: Codable, Hashable, Sendable {
     public var weatherFahrenheit: Bool?
     public var monthlyBudgetUsd: Double?
     public var budgetResetDay: Int
+    public var voiceProvider: String
+    public var codexVoice: String
+    public var xaiVoice: String
 
     enum CodingKeys: String, CodingKey {
         case revision, volume, brightness, accent, muted, locale
@@ -366,6 +369,9 @@ public struct DeviceSettingsSnapshot: Codable, Hashable, Sendable {
         case weatherFahrenheit = "weather_fahrenheit"
         case monthlyBudgetUsd = "monthly_budget_usd"
         case budgetResetDay = "budget_reset_day"
+        case voiceProvider = "voice_provider"
+        case codexVoice = "codex_voice"
+        case xaiVoice = "xai_voice"
     }
 
     public init(
@@ -397,7 +403,10 @@ public struct DeviceSettingsSnapshot: Codable, Hashable, Sendable {
         weatherLocationName: String? = nil,
         weatherFahrenheit: Bool? = nil,
         monthlyBudgetUsd: Double? = nil,
-        budgetResetDay: Int = 1
+        budgetResetDay: Int = 1,
+        voiceProvider: String = "auto",
+        codexVoice: String = "sol",
+        xaiVoice: String = "ara"
     ) {
         self.revision = revision
         self.volume = volume
@@ -428,6 +437,9 @@ public struct DeviceSettingsSnapshot: Codable, Hashable, Sendable {
         self.weatherFahrenheit = weatherFahrenheit
         self.monthlyBudgetUsd = monthlyBudgetUsd
         self.budgetResetDay = budgetResetDay
+        self.voiceProvider = voiceProvider
+        self.codexVoice = codexVoice
+        self.xaiVoice = xaiVoice
     }
 
     public init(from decoder: Decoder) throws {
@@ -461,6 +473,9 @@ public struct DeviceSettingsSnapshot: Codable, Hashable, Sendable {
         weatherFahrenheit = try c.decodeIfPresent(Bool.self, forKey: .weatherFahrenheit)
         monthlyBudgetUsd = try c.decodeIfPresent(Double.self, forKey: .monthlyBudgetUsd)
         budgetResetDay = try c.decodeIfPresent(Int.self, forKey: .budgetResetDay) ?? 1
+        voiceProvider = try c.decodeIfPresent(String.self, forKey: .voiceProvider) ?? "auto"
+        codexVoice = try c.decodeIfPresent(String.self, forKey: .codexVoice) ?? "sol"
+        xaiVoice = try c.decodeIfPresent(String.self, forKey: .xaiVoice) ?? "ara"
     }
 
     public var resolvedPalette: QuackPaletteID {
@@ -834,6 +849,213 @@ public struct AIAuthStatusSnapshot: Codable, Hashable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         providers = try c.decodeIfPresent([AIProviderStatus].self, forKey: .providers) ?? []
+    }
+}
+
+/// Device-code subscription sign-in providers supported by Quack Live Voice.
+public enum VoiceDeviceAuthKind: String, CaseIterable, Codable, Hashable, Identifiable, Sendable {
+    case openaiCodex = "openai_codex"
+    case xaiOauth = "xai_oauth"
+
+    public var id: String { rawValue }
+
+    public var displayTitle: String {
+        switch self {
+        case .openaiCodex: "ChatGPT"
+        case .xaiOauth: "xAI Grok"
+        }
+    }
+
+    public var signInTitle: String {
+        switch self {
+        case .openaiCodex: "Sign in with ChatGPT"
+        case .xaiOauth: "Sign in with xAI"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .openaiCodex: "ChatGPT subscription · Live Voice"
+        case .xaiOauth: "SuperGrok / X · Grok Voice"
+        }
+    }
+
+    public var startPath: String {
+        switch self {
+        case .openaiCodex: "api/auth/codex/device/start"
+        case .xaiOauth: "api/auth/xai/device/start"
+        }
+    }
+
+    public var pollPath: String {
+        switch self {
+        case .openaiCodex: "api/auth/codex/device/poll"
+        case .xaiOauth: "api/auth/xai/device/poll"
+        }
+    }
+
+    public var defaultVerificationURL: String {
+        switch self {
+        case .openaiCodex: "https://auth.openai.com/codex/device"
+        case .xaiOauth: "https://accounts.x.ai/device"
+        }
+    }
+}
+
+public struct VoiceDeviceCodeChallenge: Codable, Hashable, Identifiable, Sendable {
+    public let kind: VoiceDeviceAuthKind
+    public let userCode: String
+    public let verificationUrl: String
+    public let verificationUri: String?
+    public let intervalSecs: Int
+    public let expiresAt: UInt64
+
+    public var id: String { "\(kind.rawValue):\(userCode):\(expiresAt)" }
+
+    public var preferredVerificationURLString: String {
+        let primary = verificationUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !primary.isEmpty { return primary }
+        if let fallback = verificationUri?.trimmingCharacters(in: .whitespacesAndNewlines), !fallback.isEmpty {
+            return fallback
+        }
+        return kind.defaultVerificationURL
+    }
+
+    public var safePollIntervalSeconds: Int {
+        max(2, min(intervalSecs, 30))
+    }
+
+    public init(
+        kind: VoiceDeviceAuthKind,
+        userCode: String,
+        verificationUrl: String,
+        verificationUri: String? = nil,
+        intervalSecs: Int = 5,
+        expiresAt: UInt64
+    ) {
+        self.kind = kind
+        self.userCode = userCode
+        self.verificationUrl = verificationUrl
+        self.verificationUri = verificationUri
+        self.intervalSecs = intervalSecs
+        self.expiresAt = expiresAt
+    }
+}
+
+public struct VoiceDeviceCodePollResponse: Codable, Hashable, Sendable {
+    public enum Outcome: Equatable, Sendable {
+        case pending
+        case slowDown(extraSecs: Int)
+        case authorized(AIAuthStatusSnapshot?)
+    }
+
+    public let ok: Bool
+    public let status: String
+    public let extraSecs: Int?
+    public let auth: AIAuthStatusSnapshot?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, status, auth
+        case extraSecs = "extra_secs"
+    }
+
+    public init(
+        ok: Bool = true,
+        status: String,
+        extraSecs: Int? = nil,
+        auth: AIAuthStatusSnapshot? = nil
+    ) {
+        self.ok = ok
+        self.status = status
+        self.extraSecs = extraSecs
+        self.auth = auth
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? true
+        status = try c.decodeIfPresent(String.self, forKey: .status) ?? "pending"
+        extraSecs = try c.decodeIfPresent(Int.self, forKey: .extraSecs)
+        auth = try c.decodeIfPresent(AIAuthStatusSnapshot.self, forKey: .auth)
+    }
+
+    public var outcome: Outcome {
+        switch status.lowercased() {
+        case "authorized":
+            return .authorized(auth)
+        case "slow_down":
+            return .slowDown(extraSecs: max(1, extraSecs ?? 5))
+        default:
+            return .pending
+        }
+    }
+}
+
+public struct VoiceProviderPreferences: Codable, Hashable, Sendable {
+    public let voiceProvider: String
+    public let codexVoice: String
+    public let xaiVoice: String
+
+    enum CodingKeys: String, CodingKey {
+        case voiceProvider = "voice_provider"
+        case codexVoice = "codex_voice"
+        case xaiVoice = "xai_voice"
+    }
+
+    public init(
+        voiceProvider: String = "auto",
+        codexVoice: String = "sol",
+        xaiVoice: String = "ara"
+    ) {
+        self.voiceProvider = voiceProvider
+        self.codexVoice = codexVoice
+        self.xaiVoice = xaiVoice
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        voiceProvider = try c.decodeIfPresent(String.self, forKey: .voiceProvider) ?? "auto"
+        codexVoice = try c.decodeIfPresent(String.self, forKey: .codexVoice) ?? "sol"
+        xaiVoice = try c.decodeIfPresent(String.self, forKey: .xaiVoice) ?? "ara"
+    }
+
+    public static let chatgptLiveVoices: [String] = [
+        "sol", "arbor", "breeze", "cove", "ember", "juniper", "maple", "spruce", "vale"
+    ]
+
+    public static let xaiLiveVoices: [String] = [
+        "ara", "eve", "rex", "sal", "leo"
+    ]
+}
+
+public enum VoiceRoutingOption: String, CaseIterable, Hashable, Identifiable, Sendable {
+    case auto = "auto"
+    case openaiCodex = "openai_codex"
+    case xaiGrok = "xai_grok"
+    case gemini = "gemini"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .auto: "Auto (ChatGPT → xAI → Gemini)"
+        case .openaiCodex: "ChatGPT Live only"
+        case .xaiGrok: "xAI Grok Live only"
+        case .gemini: "Gemini Live only"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .auto: "Auto"
+        case .openaiCodex: "ChatGPT"
+        case .xaiGrok: "xAI Grok"
+        case .gemini: "Gemini"
+        }
+    }
+
+    public static func parse(_ raw: String?) -> VoiceRoutingOption {
+        VoiceRoutingOption(rawValue: (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) ?? .auto
     }
 }
 

@@ -86,10 +86,15 @@ struct QuackCompanionApp: App {
                 voiceController: voiceController,
                 selectedTab: $selectedTab,
                 demoConfig: demoConfig,
-                workspaceTabOverride: workspaceTabOverride,
+                workspaceTabOverride: $workspaceTabOverride,
                 onSyncHome: {
                     voiceController.updateFlockContext(from: coordinator)
                     Task { await voiceController.syncFromHomeIfPaired() }
+                },
+                onOpenDisplayAccounts: { unit in
+                    coordinator.unitStore.activeUnitId = unit.id
+                    workspaceTabOverride = .accounts
+                    selectedTab = .home
                 },
                 onOpenLicenses: { showLicensesSheet = true },
                 onToggleDemoMode: toggleDemoMode
@@ -271,8 +276,9 @@ private struct RootAppView: View {
     @Bindable var voiceController: QuackVoiceController
     @Binding var selectedTab: QuackRootTab
     let demoConfig: DemoLaunchConfig
-    let workspaceTabOverride: DisplayWorkspaceTab?
+    @Binding var workspaceTabOverride: DisplayWorkspaceTab?
     let onSyncHome: () -> Void
+    let onOpenDisplayAccounts: (SavedUnit) -> Void
     let onOpenLicenses: () -> Void
     let onToggleDemoMode: (Bool) -> Void
 
@@ -285,6 +291,7 @@ private struct RootAppView: View {
                 } else {
                     coordinator.clearMessages()
                     coordinator.unitStore.clearActiveUnit()
+                    workspaceTabOverride = nil
                 }
             }
         )
@@ -332,6 +339,7 @@ private struct RootAppView: View {
                     coordinator: coordinator,
                     voice: voiceController,
                     onSyncHome: onSyncHome,
+                    onOpenDisplayAccounts: onOpenDisplayAccounts,
                     onToggleDemoMode: onToggleDemoMode
                 )
             }

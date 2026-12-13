@@ -507,7 +507,7 @@ struct QuackBrandIcon: View {
     static func aiAssetName(for providerId: String) -> String? {
         switch providerId.lowercased() {
         case "gemini", "google", "google_gemini": "brand-gemini"
-        case "openai", "chatgpt": "brand-openai"
+        case "openai", "openai_codex", "chatgpt": "brand-openai"
         case "anthropic", "claude": "brand-anthropic"
         case "openrouter": "brand-openrouter"
         default: nil

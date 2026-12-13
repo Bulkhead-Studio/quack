@@ -28,6 +28,11 @@ final class FlockCoordinator {
     private(set) var authExpiredUnitIds: Set<String> = []
     private(set) var activeSyncByUnitId: [String: SyncProgress] = [:]
     private(set) var activeMusicChallenge: MusicLinkChallenge?
+    private(set) var activeVoiceDeviceChallenge: VoiceDeviceCodeChallenge?
+    private(set) var activeVoiceDeviceChallengeUnitId: String?
+    private(set) var voiceDeviceSignInStatus: String?
+    private(set) var isStartingVoiceDeviceSignIn: VoiceDeviceAuthKind?
+    private var voiceDeviceChallengeGeneration: UInt64 = 0
 
     func activeSyncProgress(for unitId: String) -> SyncProgress? {
         activeSyncByUnitId[unitId]
@@ -1066,10 +1071,155 @@ final class FlockCoordinator {
     func disconnectAIProvider(unit: SavedUnit, providerId: String) async {
         guard let ctx = connectionContext(for: unit) else { return }
         do {
-            _ = try await apiClient.disconnectAIProvider(baseURL: ctx.baseURL, bearerToken: ctx.token, provider: providerId)
-            statusNotice = "Disconnected \(providerId.capitalized)."
+            let updated = try await apiClient.disconnectAIProvider(baseURL: ctx.baseURL, bearerToken: ctx.token, provider: providerId)
+            if var state = statesByUnitId[unit.id] {
+                state.auth = updated
+                statesByUnitId[unit.id] = state
+            }
+            let displayName = switch providerId.lowercased() {
+            case "openai_codex": "ChatGPT"
+            case "xai_oauth": "xAI Grok"
+            case "gemini": "Google Gemini"
+            default: providerId.capitalized
+            }
+            statusNotice = "Disconnected \(displayName)."
             await refreshUnit(unit, includeSecondary: false)
         } catch {
+            handleError(error, for: unit.id)
+        }
+    }
+
+    func startVoiceDeviceSignIn(unit: SavedUnit, kind: VoiceDeviceAuthKind) async {
+        guard let ctx = connectionContext(for: unit) else { return }
+        voiceDeviceChallengeGeneration &+= 1
+        let generation = voiceDeviceChallengeGeneration
+        activeVoiceDeviceChallenge = nil
+        activeVoiceDeviceChallengeUnitId = nil
+        voiceDeviceSignInStatus = nil
+        isStartingVoiceDeviceSignIn = kind
+        errorMessage = nil
+        defer {
+            if isStartingVoiceDeviceSignIn == kind {
+                isStartingVoiceDeviceSignIn = nil
+            }
+        }
+        do {
+            let challenge = try await apiClient.startVoiceDeviceSignIn(
+                baseURL: ctx.baseURL,
+                bearerToken: ctx.token,
+                kind: kind
+            )
+            guard voiceDeviceChallengeGeneration == generation else { return }
+            activeVoiceDeviceChallengeUnitId = unit.id
+            activeVoiceDeviceChallenge = challenge
+            voiceDeviceSignInStatus = "Waiting for sign-in..."
+        } catch is CancellationError {
+            return
+        } catch {
+            guard voiceDeviceChallengeGeneration == generation else { return }
+            handleError(error, for: unit.id)
+        }
+    }
+
+    func pollVoiceDeviceSignIn(unit: SavedUnit, challenge: VoiceDeviceCodeChallenge) async {
+        guard let ctx = connectionContext(for: unit) else { return }
+        let generation = voiceDeviceChallengeGeneration
+        var intervalSeconds = challenge.safePollIntervalSeconds
+        var isFirstTick = true
+        do {
+            while !Task.isCancelled,
+                  voiceDeviceChallengeGeneration == generation,
+                  activeVoiceDeviceChallenge == challenge {
+                let nowEpoch = UInt64(Date().timeIntervalSince1970)
+                if challenge.expiresAt > 0, nowEpoch >= challenge.expiresAt {
+                    dismissVoiceDeviceChallenge()
+                    errorMessage = "\(challenge.kind.displayTitle) sign-in code expired. Tap Sign In to get a fresh code."
+                    return
+                }
+                let sleepSeconds = isFirstTick ? min(intervalSeconds, 3) : intervalSeconds
+                isFirstTick = false
+                try await Task.sleep(for: .seconds(sleepSeconds))
+                guard !Task.isCancelled,
+                      voiceDeviceChallengeGeneration == generation,
+                      activeVoiceDeviceChallenge == challenge else {
+                    return
+                }
+                let poll = try await apiClient.pollVoiceDeviceSignIn(
+                    baseURL: ctx.baseURL,
+                    bearerToken: ctx.token,
+                    kind: challenge.kind
+                )
+                guard !Task.isCancelled,
+                      voiceDeviceChallengeGeneration == generation,
+                      activeVoiceDeviceChallenge == challenge else {
+                    return
+                }
+                switch poll.outcome {
+                case .authorized(let auth):
+                    if let auth, var state = statesByUnitId[unit.id] {
+                        state.auth = auth
+                        statesByUnitId[unit.id] = state
+                    }
+                    dismissVoiceDeviceChallenge()
+                    statusNotice = "Connected \(challenge.kind.displayTitle) on \(unit.friendlyName)."
+                    await refreshUnit(unit, includeSecondary: false)
+                    return
+                case .slowDown(let extraSecs):
+                    intervalSeconds = min(60, intervalSeconds + extraSecs)
+                    voiceDeviceSignInStatus = "Waiting for sign-in (slowing check to \(intervalSeconds)s)..."
+                case .pending:
+                    voiceDeviceSignInStatus = "Waiting for approval in browser..."
+                }
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            if voiceDeviceChallengeGeneration == generation, activeVoiceDeviceChallenge == challenge {
+                dismissVoiceDeviceChallenge()
+                handleError(error, for: unit.id)
+            }
+        }
+    }
+
+    func dismissVoiceDeviceChallenge() {
+        voiceDeviceChallengeGeneration &+= 1
+        activeVoiceDeviceChallenge = nil
+        activeVoiceDeviceChallengeUnitId = nil
+        voiceDeviceSignInStatus = nil
+    }
+
+    func updateVoiceProviderPreferences(
+        unit: SavedUnit,
+        voiceProvider: String? = nil,
+        codexVoice: String? = nil,
+        xaiVoice: String? = nil
+    ) async {
+        guard let ctx = connectionContext(for: unit) else { return }
+        let rollback = statesByUnitId[unit.id]
+        if var optimistic = rollback {
+            if let voiceProvider { optimistic.settings.settings.voiceProvider = voiceProvider }
+            if let codexVoice { optimistic.settings.settings.codexVoice = codexVoice }
+            if let xaiVoice { optimistic.settings.settings.xaiVoice = xaiVoice }
+            statesByUnitId[unit.id] = optimistic
+        }
+        do {
+            let updated = try await apiClient.updateVoiceProviderPreferences(
+                baseURL: ctx.baseURL,
+                bearerToken: ctx.token,
+                voiceProvider: voiceProvider,
+                codexVoice: codexVoice,
+                xaiVoice: xaiVoice
+            )
+            if var state = statesByUnitId[unit.id] {
+                state.settings.settings.voiceProvider = updated.voiceProvider
+                state.settings.settings.codexVoice = updated.codexVoice
+                state.settings.settings.xaiVoice = updated.xaiVoice
+                statesByUnitId[unit.id] = state
+            }
+            statusNotice = "Updated live voice settings on \(unit.friendlyName)."
+            await refreshUnit(unit, includeSecondary: false, silent: true)
+        } catch {
+            if let rollback { statesByUnitId[unit.id] = rollback }
             handleError(error, for: unit.id)
         }
     }

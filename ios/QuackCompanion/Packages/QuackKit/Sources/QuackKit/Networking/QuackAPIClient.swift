@@ -277,6 +277,15 @@ public protocol QuackAPIClientProtocol: Sendable {
     ) async throws -> PhotoFocalBackfillResponse
     func saveAIProviderKey(baseURL: URL, bearerToken: String, provider: String, apiKey: String) async throws -> AIAuthStatusSnapshot
     func disconnectAIProvider(baseURL: URL, bearerToken: String, provider: String) async throws -> AIAuthStatusSnapshot
+    func startVoiceDeviceSignIn(baseURL: URL, bearerToken: String, kind: VoiceDeviceAuthKind) async throws -> VoiceDeviceCodeChallenge
+    func pollVoiceDeviceSignIn(baseURL: URL, bearerToken: String, kind: VoiceDeviceAuthKind) async throws -> VoiceDeviceCodePollResponse
+    func updateVoiceProviderPreferences(
+        baseURL: URL,
+        bearerToken: String,
+        voiceProvider: String?,
+        codexVoice: String?,
+        xaiVoice: String?
+    ) async throws -> VoiceProviderPreferences
     func updateApiUsageBudget(baseURL: URL, bearerToken: String, monthlyBudgetUsd: Double?, budgetResetDay: Int?) async throws -> ApiUsageSnapshot
     func startOAuth(baseURL: URL, bearerToken: String, provider: String, redirectURI: String) async throws -> OAuthStartResponse
     func exchangeOAuth(baseURL: URL, bearerToken: String, provider: String, state: String, code: String) async throws
@@ -600,6 +609,102 @@ public actor QuackAPIClient: QuackAPIClientProtocol {
             body: Payload(provider: provider, disconnect: true)
         )
         return resp.status
+    }
+
+    public func startVoiceDeviceSignIn(
+        baseURL: URL,
+        bearerToken: String,
+        kind: VoiceDeviceAuthKind
+    ) async throws -> VoiceDeviceCodeChallenge {
+        struct WireResponse: Decodable {
+            let userCode: String
+            let verificationUrl: String?
+            let verificationUri: String?
+            let intervalSecs: Int?
+            let expiresAt: UInt64
+
+            enum CodingKeys: String, CodingKey {
+                case userCode = "user_code"
+                case verificationUrl = "verification_url"
+                case verificationUri = "verification_uri"
+                case intervalSecs = "interval_secs"
+                case expiresAt = "expires_at"
+            }
+        }
+        let wire: WireResponse = try await sendJSON(
+            method: "POST",
+            url: try endpoint(baseURL, path: kind.startPath),
+            bearerToken: bearerToken,
+            body: EmptyPayload(),
+            timeout: 20,
+            allowRedirects: false
+        )
+        let challenge = VoiceDeviceCodeChallenge(
+            kind: kind,
+            userCode: wire.userCode.trimmingCharacters(in: .whitespacesAndNewlines),
+            verificationUrl: wire.verificationUrl ?? wire.verificationUri ?? kind.defaultVerificationURL,
+            verificationUri: wire.verificationUri,
+            intervalSecs: wire.intervalSecs ?? 5,
+            expiresAt: wire.expiresAt
+        )
+        guard !challenge.userCode.isEmpty else {
+            throw QuackAPIError.decodingFailed("Missing device sign-in code.")
+        }
+        _ = try OAuthValidator.validateVoiceDeviceVerificationURL(
+            challenge.preferredVerificationURLString,
+            kind: kind
+        )
+        return challenge
+    }
+
+    public func pollVoiceDeviceSignIn(
+        baseURL: URL,
+        bearerToken: String,
+        kind: VoiceDeviceAuthKind
+    ) async throws -> VoiceDeviceCodePollResponse {
+        try await sendJSON(
+            method: "POST",
+            url: try endpoint(baseURL, path: kind.pollPath),
+            bearerToken: bearerToken,
+            body: EmptyPayload(),
+            timeout: 20,
+            allowRedirects: false
+        )
+    }
+
+    public func updateVoiceProviderPreferences(
+        baseURL: URL,
+        bearerToken: String,
+        voiceProvider: String?,
+        codexVoice: String?,
+        xaiVoice: String?
+    ) async throws -> VoiceProviderPreferences {
+        struct Payload: Encodable {
+            let voice_provider: String?
+            let codex_voice: String?
+            let xai_voice: String?
+
+            func encode(to encoder: Encoder) throws {
+                var c = encoder.container(keyedBy: CodingKeys.self)
+                if let voice_provider { try c.encode(voice_provider, forKey: .voice_provider) }
+                if let codex_voice { try c.encode(codex_voice, forKey: .codex_voice) }
+                if let xai_voice { try c.encode(xai_voice, forKey: .xai_voice) }
+            }
+
+            enum CodingKeys: String, CodingKey {
+                case voice_provider, codex_voice, xai_voice
+            }
+        }
+        return try await sendJSON(
+            method: "POST",
+            url: try endpoint(baseURL, path: "api/auth/voice-provider"),
+            bearerToken: bearerToken,
+            body: Payload(
+                voice_provider: voiceProvider,
+                codex_voice: codexVoice,
+                xai_voice: xaiVoice
+            )
+        )
     }
 
     public func updateApiUsageBudget(

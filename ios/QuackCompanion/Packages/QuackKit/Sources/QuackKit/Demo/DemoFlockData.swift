@@ -259,6 +259,8 @@ public enum DemoFlockData {
                 sensitivity: "normal"
             ),
             auth: AIAuthStatusSnapshot(providers: [
+                AIProviderStatus(id: "openai_codex", label: "ChatGPT (Sign in with GPT)", configured: true, source: "oauth", hint: "...gpt1", updatedAt: 1796500000),
+                AIProviderStatus(id: "xai_oauth", label: "xAI Grok (Sign in with xAI)", configured: false),
                 AIProviderStatus(id: "gemini", label: "Google Gemini", configured: true, source: "saved", hint: "...8f2a", updatedAt: 1796500000),
                 AIProviderStatus(id: "openai", label: "OpenAI", configured: false),
                 AIProviderStatus(id: "anthropic", label: "Anthropic", configured: false),
@@ -637,6 +639,47 @@ public actor DemoQuackAPIClient: QuackAPIClientProtocol {
         state.auth = AIAuthStatusSnapshot(providers: updated)
         statesByHost[key] = state
         return state.auth
+    }
+    public func startVoiceDeviceSignIn(baseURL: URL, bearerToken: String, kind: VoiceDeviceAuthKind) async throws -> VoiceDeviceCodeChallenge {
+        VoiceDeviceCodeChallenge(
+            kind: kind,
+            userCode: kind == .openaiCodex ? "QUACK-GPT" : "QUACK-XAI",
+            verificationUrl: kind.defaultVerificationURL,
+            verificationUri: kind.defaultVerificationURL,
+            intervalSecs: 2,
+            expiresAt: UInt64(Date().addingTimeInterval(600).timeIntervalSince1970)
+        )
+    }
+    public func pollVoiceDeviceSignIn(baseURL: URL, bearerToken: String, kind: VoiceDeviceAuthKind) async throws -> VoiceDeviceCodePollResponse {
+        let key = hostKey(baseURL)
+        var state = statesByHost[key] ?? DemoFlockData.makeState(for: DemoFlockData.kitchenUnitId)
+        let updated = state.auth.providers.map { p in
+            p.id == kind.rawValue
+                ? AIProviderStatus(id: p.id, label: p.label, configured: true, source: "oauth", hint: "...demo", updatedAt: UInt64(Date().timeIntervalSince1970))
+                : p
+        }
+        state.auth = AIAuthStatusSnapshot(providers: updated)
+        statesByHost[key] = state
+        return VoiceDeviceCodePollResponse(ok: true, status: "authorized", auth: state.auth)
+    }
+    public func updateVoiceProviderPreferences(
+        baseURL: URL,
+        bearerToken: String,
+        voiceProvider: String?,
+        codexVoice: String?,
+        xaiVoice: String?
+    ) async throws -> VoiceProviderPreferences {
+        let key = hostKey(baseURL)
+        var state = statesByHost[key] ?? DemoFlockData.makeState(for: DemoFlockData.kitchenUnitId)
+        if let voiceProvider { state.settings.settings.voiceProvider = voiceProvider }
+        if let codexVoice { state.settings.settings.codexVoice = codexVoice }
+        if let xaiVoice { state.settings.settings.xaiVoice = xaiVoice }
+        statesByHost[key] = state
+        return VoiceProviderPreferences(
+            voiceProvider: state.settings.settings.voiceProvider,
+            codexVoice: state.settings.settings.codexVoice,
+            xaiVoice: state.settings.settings.xaiVoice
+        )
     }
     public func updateApiUsageBudget(baseURL: URL, bearerToken: String, monthlyBudgetUsd: Double?, budgetResetDay: Int?) async throws -> ApiUsageSnapshot {
         let key = hostKey(baseURL)

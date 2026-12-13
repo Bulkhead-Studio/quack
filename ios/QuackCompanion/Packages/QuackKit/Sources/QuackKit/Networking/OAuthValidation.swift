@@ -46,6 +46,10 @@ public enum OAuthValidator {
             return ["openrouter.ai"]
         case "openai":
             return ["auth.openai.com"]
+        case "openai_codex":
+            return ["auth.openai.com", "chatgpt.com"]
+        case "xai_oauth":
+            return ["auth.x.ai", "accounts.x.ai", "x.ai", "grok.com", "www.grok.com"]
         case "spotify":
             return ["accounts.spotify.com"]
         default:
@@ -76,6 +80,17 @@ public enum OAuthValidator {
     }
 
     public static let spotifyRedirectURI = "quack-spotify://oauth/callback"
+
+    public static func validateVoiceDeviceVerificationURL(
+        _ rawURL: String,
+        kind: VoiceDeviceAuthKind
+    ) throws -> URL {
+        let url = try validateAuthorizeURL(rawURL, allowedHosts: allowedHosts(forProvider: kind.rawValue))
+        guard url.fragment == nil else {
+            throw OAuthValidationError.invalidAuthorizeURL
+        }
+        return url
+    }
 
     public static func validateMusicLinkURL(_ challenge: MusicLinkChallenge) throws -> URL? {
         switch challenge.authMethod {

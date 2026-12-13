@@ -13,7 +13,34 @@ struct QuackSettingsView: View {
     @Bindable var coordinator: FlockCoordinator
     @Bindable var voice: QuackVoiceController
     let onSyncHome: () -> Void
+    let onOpenDisplayAccounts: (SavedUnit) -> Void
     let onToggleDemoMode: (Bool) -> Void
+
+    private var primaryOwnerUnit: SavedUnit? {
+        if let active = coordinator.unitStore.activeUnit,
+           coordinator.state(for: active.id)?.isOwner ?? true {
+            return active
+        }
+        return coordinator.unitStore.savedUnits.first {
+            coordinator.state(for: $0.id)?.isOwner ?? true
+        }
+    }
+
+    private func displayVoiceSummary(for unit: SavedUnit) -> (subtitle: String, active: Bool) {
+        let providers = coordinator.state(for: unit.id)?.auth.providers ?? []
+        let hasCodex = providers.first(where: { $0.id.lowercased() == "openai_codex" })?.configured ?? false
+        let hasXai = providers.first(where: { $0.id.lowercased() == "xai_oauth" })?.configured ?? false
+        switch (hasCodex, hasXai) {
+        case (true, true):
+            return ("ChatGPT & xAI connected · \(unit.friendlyName)", true)
+        case (true, false):
+            return ("ChatGPT connected · \(unit.friendlyName)", true)
+        case (false, true):
+            return ("xAI Grok connected · \(unit.friendlyName)", true)
+        case (false, false):
+            return ("Sign in with ChatGPT or xAI on \(unit.friendlyName)", false)
+        }
+    }
 
     @State private var showAPIKeySheet = false
     @State private var apiKeyDraft = ""
@@ -35,6 +62,30 @@ struct QuackSettingsView: View {
 
             List {
                 Section("Voice & AI") {
+                    if let ownerUnit = primaryOwnerUnit {
+                        let summary = displayVoiceSummary(for: ownerUnit)
+                        Button {
+                            onOpenDisplayAccounts(ownerUnit)
+                        } label: {
+                            HStack(spacing: 12) {
+                                QuackBrandIcon(assetName: "brand-openai", size: 20)
+                                    .frame(width: 22)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Display Live Voice (ChatGPT & xAI)")
+                                        .foregroundStyle(palette.inkWhite.color)
+                                    Text(summary.subtitle)
+                                        .font(QuackFont.caption())
+                                        .foregroundStyle(palette.idleInk.color)
+                                }
+                                Spacer()
+                                QuackStampBadge(
+                                    text: summary.active ? "Active" : "Sign In",
+                                    color: summary.active ? QuackTokens.Semantic.ok.color : palette.butter.color
+                                )
+                            }
+                        }
+                    }
+
                     Button {
                         apiKeyDraft = ""
                         apiKeySaveError = nil
@@ -45,7 +96,7 @@ struct QuackSettingsView: View {
                                 .foregroundStyle(voice.hasAPIKey ? QuackTokens.Semantic.ok.color : palette.butter.color)
                                 .frame(width: 22)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("Gemini API Key")
+                                Text("Gemini API Key (iPhone Talk)")
                                     .foregroundStyle(palette.inkWhite.color)
                                 Text(voice.hasAPIKey ? "Saved in Keychain" : "Required for direct iPhone voice")
                                     .font(QuackFont.caption())

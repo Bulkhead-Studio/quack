@@ -939,4 +939,157 @@ struct APIClientTests {
         #expect(resp.updated == 1)
         #expect(resp.skipped == 0)
     }
+
+    @Test("ChatGPT and xAI device sign-in and voice preferences match Companion REST contract")
+    func voiceDeviceSignInAndPreferencesRESTContract() async throws {
+        final class AtomicCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func next() -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                value += 1
+                return value
+            }
+        }
+        let ownerTok = "tok-voice-owner"
+        let pollCounter = AtomicCounter()
+
+        MockURLProtocol.setHandler { req in
+            #expect(req.httpMethod == "POST")
+            #expect(req.value(forHTTPHeaderField: "Authorization") == "Bearer \(ownerTok)")
+            #expect(req.value(forHTTPHeaderField: "X-Quack-Client") == "ios-native")
+            switch req.url?.path {
+            case "/api/auth/codex/device/start":
+                let body = Data(#"""
+                {
+                  "ok": true,
+                  "user_code": "GPT-8421",
+                  "verification_url": "https://auth.openai.com/codex/device",
+                  "interval_secs": 5,
+                  "expires_at": 1796550900
+                }
+                """#.utf8)
+                return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!, body)
+            case "/api/auth/codex/device/poll":
+                let body = Data(#"""
+                {
+                  "ok": true,
+                  "status": "authorized",
+                  "auth": {
+                    "providers": [
+                      {"id": "openai_codex", "label": "ChatGPT (Sign in with GPT)", "configured": true, "source": "oauth", "hint": "...abcd"}
+                    ]
+                  }
+                }
+                """#.utf8)
+                return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!, body)
+            case "/api/auth/xai/device/start":
+                let body = Data(#"""
+                {
+                  "ok": true,
+                  "user_code": "XAI-9001",
+                  "verification_url": "https://accounts.x.ai/device?user_code=XAI-9001",
+                  "verification_uri": "https://accounts.x.ai/device",
+                  "interval_secs": 5,
+                  "expires_at": 1796550900
+                }
+                """#.utf8)
+                return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!, body)
+            case "/api/auth/xai/device/poll":
+                let callNum = pollCounter.next()
+                let body: Data
+                if callNum == 1 {
+                    body = Data(#"{"ok":true,"status":"pending"}"#.utf8)
+                } else {
+                    body = Data(#"{"ok":true,"status":"slow_down","extra_secs":7}"#.utf8)
+                }
+                return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!, body)
+            case "/api/auth/voice-provider":
+                let reqBody = Self.readRequestBody(req)
+                let dict = try #require(try JSONSerialization.jsonObject(with: reqBody) as? [String: Any])
+                #expect(dict["voice_provider"] as? String == "openai_codex")
+                #expect(dict["codex_voice"] as? String == "arbor")
+                #expect(dict["xai_voice"] == nil)
+                let body = Data(#"""
+                {
+                  "ok": true,
+                  "voice_provider": "openai_codex",
+                  "codex_voice": "arbor",
+                  "xai_voice": "ara"
+                }
+                """#.utf8)
+                return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!, body)
+            default:
+                return (HTTPURLResponse(url: req.url!, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: nil)!, Data())
+            }
+        }
+        defer { MockURLProtocol.setHandler(nil) }
+
+        let client = makeClient()
+
+        let codexStart = try await client.startVoiceDeviceSignIn(baseURL: baseURL, bearerToken: ownerTok, kind: .openaiCodex)
+        #expect(codexStart.kind == .openaiCodex)
+        #expect(codexStart.userCode == "GPT-8421")
+        #expect(codexStart.preferredVerificationURLString == "https://auth.openai.com/codex/device")
+
+        let codexPoll = try await client.pollVoiceDeviceSignIn(baseURL: baseURL, bearerToken: ownerTok, kind: .openaiCodex)
+        if case .authorized(let auth) = codexPoll.outcome {
+            #expect(auth?.providers.first?.id == "openai_codex")
+            #expect(auth?.providers.first?.configured == true)
+        } else {
+            Issue.record("Expected authorized outcome, got \(codexPoll.outcome)")
+        }
+
+        let xaiStart = try await client.startVoiceDeviceSignIn(baseURL: baseURL, bearerToken: ownerTok, kind: .xaiOauth)
+        #expect(xaiStart.kind == .xaiOauth)
+        #expect(xaiStart.userCode == "XAI-9001")
+        #expect(xaiStart.verificationUri == "https://accounts.x.ai/device")
+
+        let xaiPending = try await client.pollVoiceDeviceSignIn(baseURL: baseURL, bearerToken: ownerTok, kind: .xaiOauth)
+        #expect(xaiPending.outcome == .pending)
+
+        let xaiSlowDown = try await client.pollVoiceDeviceSignIn(baseURL: baseURL, bearerToken: ownerTok, kind: .xaiOauth)
+        #expect(xaiSlowDown.outcome == .slowDown(extraSecs: 7))
+
+        let prefs = try await client.updateVoiceProviderPreferences(
+            baseURL: baseURL,
+            bearerToken: ownerTok,
+            voiceProvider: "openai_codex",
+            codexVoice: "arbor",
+            xaiVoice: nil
+        )
+        #expect(prefs == VoiceProviderPreferences(voiceProvider: "openai_codex", codexVoice: "arbor", xaiVoice: "ara"))
+
+        // Reject untrusted verification host on device sign-in start
+        MockURLProtocol.setHandler { req in
+            let body = Data(#"""
+            {
+              "ok": true,
+              "user_code": "BAD-1234",
+              "verification_url": "https://evil.example/device",
+              "interval_secs": 5,
+              "expires_at": 1796550900
+            }
+            """#.utf8)
+            return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!, body)
+        }
+        await #expect(throws: OAuthValidationError.unexpectedAuthorizeHost("evil.example")) {
+            _ = try await client.startVoiceDeviceSignIn(baseURL: baseURL, bearerToken: ownerTok, kind: .openaiCodex)
+        }
+
+        // DeviceSettingsSnapshot decodes new voice routing fields and defaults gracefully on legacy payloads
+        let modernSettings = try JSONDecoder().decode(
+            DeviceSettingsSnapshot.self,
+            from: Data(#"{"voice_provider":"xai_grok","codex_voice":"ember","xai_voice":"eve"}"#.utf8)
+        )
+        #expect(modernSettings.voiceProvider == "xai_grok")
+        #expect(modernSettings.codexVoice == "ember")
+        #expect(modernSettings.xaiVoice == "eve")
+
+        let legacySettings = try JSONDecoder().decode(DeviceSettingsSnapshot.self, from: Data("{}".utf8))
+        #expect(legacySettings.voiceProvider == "auto")
+        #expect(legacySettings.codexVoice == "sol")
+        #expect(legacySettings.xaiVoice == "ara")
+    }
 }

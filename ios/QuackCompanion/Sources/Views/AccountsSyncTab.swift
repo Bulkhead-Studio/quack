@@ -131,6 +131,22 @@ struct AccountsSyncTab: View {
             .environment(\.quackPalette, palette)
         }
         .sheet(item: Binding(
+            get: {
+                coordinator.activeVoiceDeviceChallengeUnitId == unit.id
+                    ? coordinator.activeVoiceDeviceChallenge
+                    : nil
+            },
+            set: { if $0 == nil { coordinator.dismissVoiceDeviceChallenge() } }
+        )) { challenge in
+            VoiceDeviceSignInSheet(
+                challenge: challenge,
+                statusText: coordinator.voiceDeviceSignInStatus ?? "Waiting for sign-in...",
+                onPoll: { await coordinator.pollVoiceDeviceSignIn(unit: unit, challenge: challenge) },
+                onCancel: { coordinator.dismissVoiceDeviceChallenge() }
+            )
+            .environment(\.quackPalette, palette)
+        }
+        .sheet(item: Binding(
             get: { coordinator.activeMusicChallenge.map(IdentifiableMusicChallenge.init) },
             set: { if $0 == nil { coordinator.dismissMusicChallenge() } }
         )) { wrapped in
@@ -238,11 +254,17 @@ struct AccountsSyncTab: View {
         }
     }
 
-    // MARK: - AI Provider & API Usage (Google Gemini — Live Voice, Search & Images)
+    // MARK: - AI Providers, Live Voice Routing & API Usage
 
     private var aiProvidersCard: some View {
-        let gemini = (state?.auth.providers ?? []).first(where: { $0.id.lowercased() == "gemini" })
+        let providers = state?.auth.providers ?? []
+        let codex = providers.first(where: { $0.id.lowercased() == "openai_codex" })
+            ?? AIProviderStatus(id: "openai_codex", label: "ChatGPT (Sign in with GPT)", configured: false)
+        let xai = providers.first(where: { $0.id.lowercased() == "xai_oauth" })
+            ?? AIProviderStatus(id: "xai_oauth", label: "xAI Grok (Sign in with xAI)", configured: false)
+        let gemini = providers.first(where: { $0.id.lowercased() == "gemini" })
             ?? AIProviderStatus(id: "gemini", label: "Google Gemini", configured: false, source: nil, hint: nil, updatedAt: nil)
+        let anyConfigured = codex.configured || xai.configured || gemini.configured
 
         return QuackBentoCard(role: .panel, padding: 16) {
             VStack(alignment: .leading, spacing: 12) {
@@ -250,10 +272,18 @@ struct AccountsSyncTab: View {
                     QuackSectionEyebrow(title: "AI Engine")
                     Spacer()
                     QuackStampBadge(
-                        text: gemini.configured ? "Active" : "Not set",
-                        color: gemini.configured ? QuackTokens.Semantic.ok.color : nil
+                        text: anyConfigured ? "Active" : "Not set",
+                        color: anyConfigured ? QuackTokens.Semantic.ok.color : nil
                     )
                 }
+
+                voiceDeviceProviderRow(kind: .openaiCodex, status: codex)
+
+                Divider().overlay(palette.ruleTop.color)
+
+                voiceDeviceProviderRow(kind: .xaiOauth, status: xai)
+
+                Divider().overlay(palette.ruleTop.color)
 
                 HStack(spacing: 12) {
                     QuackBrandIcon(assetName: "brand-gemini", size: 20, framed: true)
@@ -262,7 +292,7 @@ struct AccountsSyncTab: View {
                         Text("Google Gemini")
                             .font(QuackFont.body())
                             .lineLimit(1)
-                        Text(gemini.configured ? (gemini.hint ?? "Voice · Search · Images") : "Voice · Search · Images")
+                        Text(gemini.configured ? (gemini.hint ?? "Voice · Search · Images") : "API Key · Voice · Search · Images")
                             .font(gemini.configured ? QuackFont.tabular(11.5, bold: false) : QuackFont.caption())
                             .foregroundStyle(gemini.configured ? QuackTokens.Semantic.ok.color : palette.idleInk.color)
                             .lineLimit(1)
@@ -282,12 +312,201 @@ struct AccountsSyncTab: View {
                     }
                 }
 
+                if isOwner {
+                    Divider().overlay(palette.ruleTop.color)
+                    liveVoiceRoutingStrip
+                }
+
                 if let usage = state?.apiUsage {
                     Divider().overlay(palette.ruleTop.color)
                     apiUsageStrip(usage)
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private func voiceDeviceProviderRow(kind: VoiceDeviceAuthKind, status: AIProviderStatus) -> some View {
+        let isStarting = coordinator.isStartingVoiceDeviceSignIn == kind
+        HStack(spacing: 12) {
+            if kind == .openaiCodex {
+                QuackBrandIcon(assetName: "brand-openai", size: 20, framed: true)
+            } else {
+                QuackIconBadge(systemImage: "waveform", tint: palette.inkWhite.color, size: 34)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(kind.displayTitle)
+                    .font(QuackFont.body())
+                    .lineLimit(1)
+                Text(status.configured ? (status.hint.map { "Connected (\($0))" } ?? "Connected") : kind.subtitle)
+                    .font(status.configured ? QuackFont.tabular(11.5, bold: false) : QuackFont.caption())
+                    .foregroundStyle(status.configured ? QuackTokens.Semantic.ok.color : palette.idleInk.color)
+                    .lineLimit(1)
+            }
+
+            Spacer()
+
+            if isOwner {
+                if isStarting {
+                    ProgressView()
+                        .controlSize(.small)
+                        .frame(minWidth: 76)
+                } else if status.configured {
+                    Menu {
+                        Button {
+                            Task { await coordinator.startVoiceDeviceSignIn(unit: unit, kind: kind) }
+                        } label: {
+                            Label("Sign In Again", systemImage: "arrow.clockwise")
+                        }
+                        Button(role: .destructive) {
+                            Task { await coordinator.disconnectAIProvider(unit: unit, providerId: kind.rawValue) }
+                        } label: {
+                            Label("Disconnect \(kind.displayTitle)", systemImage: "trash")
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text("Connected")
+                                .font(QuackFont.tabular(11, bold: true))
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 9, weight: .bold))
+                        }
+                        .foregroundStyle(QuackTokens.Semantic.ok.color)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(
+                            RoundedRectangle(cornerRadius: QuackTokens.Radii.stamp, style: .continuous)
+                                .fill(palette.raisedBg.color)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: QuackTokens.Radii.stamp, style: .continuous)
+                                        .strokeBorder(QuackTokens.Semantic.ok.color.opacity(0.55), lineWidth: 1)
+                                )
+                        )
+                    }
+                    .accessibilityLabel("Manage \(kind.displayTitle)")
+                } else {
+                    QuackActionButton(
+                        title: "Sign In",
+                        tone: .butter,
+                        compact: true,
+                        minWidth: 76,
+                        isDisabled: coordinator.isStartingVoiceDeviceSignIn != nil
+                    ) {
+                        Task { await coordinator.startVoiceDeviceSignIn(unit: unit, kind: kind) }
+                    }
+                }
+            }
+        }
+    }
+
+    private var liveVoiceRoutingStrip: some View {
+        let currentRouting = VoiceRoutingOption.parse(state?.settings.settings.voiceProvider)
+        let currentCodexVoice = state?.settings.settings.codexVoice ?? "sol"
+        let currentXaiVoice = state?.settings.settings.xaiVoice ?? "ara"
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text("LIVE VOICE")
+                    .font(QuackFont.eyebrow())
+                    .tracking(0.8)
+                    .foregroundStyle(palette.idleInk.color)
+                Spacer()
+                Menu {
+                    ForEach(VoiceRoutingOption.allCases) { option in
+                        Button {
+                            Task {
+                                await coordinator.updateVoiceProviderPreferences(
+                                    unit: unit,
+                                    voiceProvider: option.rawValue
+                                )
+                            }
+                        } label: {
+                            if option == currentRouting {
+                                Label(option.displayName, systemImage: "checkmark")
+                            } else {
+                                Text(option.displayName)
+                            }
+                        }
+                    }
+                } label: {
+                    voiceMenuPill(label: currentRouting.shortLabel, accent: palette.butter.color)
+                }
+                .accessibilityLabel("Live voice provider")
+            }
+
+            HStack(spacing: 10) {
+                Menu {
+                    ForEach(VoiceProviderPreferences.chatgptLiveVoices, id: \.self) { voiceName in
+                        Button {
+                            Task {
+                                await coordinator.updateVoiceProviderPreferences(
+                                    unit: unit,
+                                    codexVoice: voiceName
+                                )
+                            }
+                        } label: {
+                            if voiceName == currentCodexVoice.lowercased() {
+                                Label(voiceName.capitalized, systemImage: "checkmark")
+                            } else {
+                                Text(voiceName.capitalized)
+                            }
+                        }
+                    }
+                } label: {
+                    voiceMenuPill(label: "GPT: \(currentCodexVoice.capitalized)", accent: palette.inkWhite.color)
+                }
+                .accessibilityLabel("ChatGPT voice")
+
+                Menu {
+                    ForEach(VoiceProviderPreferences.xaiLiveVoices, id: \.self) { voiceName in
+                        Button {
+                            Task {
+                                await coordinator.updateVoiceProviderPreferences(
+                                    unit: unit,
+                                    xaiVoice: voiceName
+                                )
+                            }
+                        } label: {
+                            if voiceName == currentXaiVoice.lowercased() {
+                                Label(voiceName.capitalized, systemImage: "checkmark")
+                            } else {
+                                Text(voiceName.capitalized)
+                            }
+                        }
+                    }
+                } label: {
+                    voiceMenuPill(label: "Grok: \(currentXaiVoice.capitalized)", accent: palette.inkWhite.color)
+                }
+                .accessibilityLabel("Grok voice")
+
+                Spacer()
+            }
+
+            Text("Auto prioritizes ChatGPT → xAI → Gemini and syncs across linked SameHome displays.")
+                .font(QuackFont.caption())
+                .foregroundStyle(palette.idleInk.color)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func voiceMenuPill(label: String, accent: Color) -> some View {
+        HStack(spacing: 4) {
+            Text(label)
+                .font(QuackFont.tabular(11, bold: true))
+            Image(systemName: "chevron.up.chevron.down")
+                .font(.system(size: 9, weight: .bold))
+        }
+        .foregroundStyle(accent)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: QuackTokens.Radii.stamp, style: .continuous)
+                .fill(palette.raisedBg.color)
+                .overlay(
+                    RoundedRectangle(cornerRadius: QuackTokens.Radii.stamp, style: .continuous)
+                        .strokeBorder(palette.ruleTop.color, lineWidth: 1)
+                )
+        )
     }
 
     private func apiUsageStrip(_ usage: ApiUsageSnapshot) -> some View {
@@ -1364,6 +1583,131 @@ private struct AIKeyEntrySheet: View {
             }
         }
         .presentationDetents([.medium])
+        .presentationCornerRadius(QuackTokens.Radii.screen)
+    }
+}
+
+private struct VoiceDeviceSignInSheet: View {
+    @Environment(\.quackPalette) private var palette
+    @Environment(\.openURL) private var openURL
+
+    let challenge: VoiceDeviceCodeChallenge
+    let statusText: String
+    let onPoll: () async -> Void
+    let onCancel: () -> Void
+
+    @State private var copiedCode = false
+
+    private var validatedURL: URL? {
+        try? OAuthValidator.validateVoiceDeviceVerificationURL(
+            challenge.preferredVerificationURLString,
+            kind: challenge.kind
+        )
+    }
+
+    private var verificationHostDisplay: String {
+        validatedURL?.host ?? challenge.kind.defaultVerificationURL
+    }
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                palette.screenBg.color.ignoresSafeArea()
+                VStack(alignment: .leading, spacing: 16) {
+                    QuackBentoCard(role: .panel) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            HStack(spacing: 10) {
+                                if challenge.kind == .openaiCodex {
+                                    QuackBrandIcon(assetName: "brand-openai", size: 20, framed: true)
+                                } else {
+                                    QuackIconBadge(systemImage: "waveform", tint: palette.inkWhite.color, size: 34)
+                                }
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(challenge.kind.signInTitle)
+                                        .font(QuackFont.body())
+                                    Text(verificationHostDisplay)
+                                        .font(QuackFont.caption())
+                                        .foregroundStyle(palette.idleInk.color)
+                                }
+                                Spacer()
+                                if copiedCode {
+                                    QuackStampBadge(text: "Copied", color: QuackTokens.Semantic.ok.color)
+                                }
+                            }
+
+                            Button {
+                                UIPasteboard.general.string = challenge.userCode
+                                copiedCode = true
+                            } label: {
+                                Text(challenge.userCode)
+                                    .font(QuackFont.tabular(30, bold: true))
+                                    .tracking(3)
+                                    .foregroundStyle(palette.inkWhite.color)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 14)
+                                    .background(
+                                        palette.trackBg.color,
+                                        in: RoundedRectangle(cornerRadius: QuackTokens.Radii.track, style: .continuous)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Sign-in code \(challenge.userCode). Tap to copy.")
+
+                            Text("Tap the button below to copy this code, open \(verificationHostDisplay), paste the code, and approve sign-in. Credentials stay on your display.")
+                                .font(QuackFont.subheadline())
+                                .foregroundStyle(palette.idleInk.color)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+
+                    if let url = validatedURL {
+                        QuackActionButton(
+                            title: "Copy Code & Open Sign-In",
+                            systemImage: "safari",
+                            tone: .butter,
+                            fullWidth: true
+                        ) {
+                            UIPasteboard.general.string = challenge.userCode
+                            copiedCode = true
+                            openURL(url)
+                        }
+                    }
+
+                    QuackActionButton(
+                        title: copiedCode ? "Code Copied" : "Copy Code Only",
+                        systemImage: copiedCode ? "checkmark" : "doc.on.doc",
+                        tone: .panel,
+                        fullWidth: true
+                    ) {
+                        UIPasteboard.general.string = challenge.userCode
+                        copiedCode = true
+                    }
+
+                    HStack(spacing: 10) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text(statusText)
+                            .font(QuackFont.caption())
+                            .foregroundStyle(palette.idleInk.color)
+                    }
+                    .padding(.horizontal, 4)
+
+                    Spacer()
+                }
+                .padding(18)
+            }
+            .navigationTitle(challenge.kind.signInTitle)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel", action: onCancel)
+                }
+            }
+        }
+        .task(id: challenge.id) {
+            await onPoll()
+        }
+        .presentationDetents([.medium, .large])
         .presentationCornerRadius(QuackTokens.Radii.screen)
     }
 }
