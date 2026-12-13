@@ -196,6 +196,7 @@ pub fn build_grok_voice_instructions(base_instruction: &str) -> String {
     let grok_discipline = "\
 GROK VOICE STYLE & TOOL DISCIPLINE:
 - Speak like a calm, concise adult in the room: 1-2 short spoken sentences max unless asked for detail.
+- Call tools SILENTLY first with ZERO pre-tool filler (never say \"Checking\", \"Let me check\", \"One moment\", or \"בודק את זה\" before invoking a tool).
 - For weather, give only current temperature and sky plus today's high/low in Celsius/metric unless the user explicitly asked for Fahrenheit or a multi-day forecast; never recite a multi-day essay.
 - When `sounds` returns `status: \"playing\"` or `\"replaying\"`, say ONLY a 2-3 word lead-in naming the subject in the user's language (e.g. \"Here's a cat.\" or \"הנה חתול.\") and stop immediately. NEVER add cheerleader sign-offs or extra filler such as \"Enjoy!\", \"Listen!\", \"Here you go!\", \"תהנו!\", or \"שימו לב!\".";
     let trimmed = base_instruction.trim();
@@ -522,26 +523,19 @@ fn is_benign_grok_race_error(code: &str, message: &str) -> bool {
         || m.contains("no active response")
 }
 
-/// Returns true when a Grok `response.done` payload only emitted function calls (no spoken
-/// audio/message output), meaning it is an intermediate tool sub-turn rather than final turn end.
-fn is_tool_only_response_done(parsed: &Value) -> bool {
-    let Some(output) = parsed
+/// Returns true when a Grok `response.done` payload emitted any function call, meaning it is an
+/// intermediate tool sub-turn rather than final turn end (even if the model also spoke pre-tool
+/// filler such as "Checking..." in the same response).
+fn response_done_has_function_call(parsed: &Value) -> bool {
+    parsed
         .get("response")
         .and_then(|r| r.get("output"))
         .and_then(Value::as_array)
-    else {
-        return false;
-    };
-    if output.is_empty() {
-        return false;
-    }
-    let has_function_call = output
-        .iter()
-        .any(|item| item.get("type").and_then(Value::as_str) == Some("function_call"));
-    let has_message = output
-        .iter()
-        .any(|item| item.get("type").and_then(Value::as_str) == Some("message"));
-    has_function_call && !has_message
+        .is_some_and(|output| {
+            output
+                .iter()
+                .any(|item| item.get("type").and_then(Value::as_str) == Some("function_call"))
+        })
 }
 
 fn is_silent_tool_output(val: &Value) -> bool {
@@ -579,6 +573,14 @@ fn parse_grok_frame_with_state(
     match ev_type {
         "session.updated" => {
             out.push(VoiceEvent::SessionReady);
+        }
+        "response.created" => {
+            if let Some(flag) = tool_call_in_response {
+                flag.store(false, Ordering::Release);
+            }
+            if let Some(flag) = assistant_speaking {
+                flag.store(false, Ordering::Release);
+            }
         }
         "response.audio.delta" | "response.output_audio.delta" => {
             if let Some(b64) = parsed
@@ -635,6 +637,9 @@ fn parse_grok_frame_with_state(
                     if let Some(flag) = tool_call_in_response {
                         flag.store(true, Ordering::Release);
                     }
+                    if let Some(flag) = assistant_speaking {
+                        flag.store(false, Ordering::Release);
+                    }
                     if seen_tool_calls.insert(cid.to_string()) {
                         let args = match parsed.get("arguments") {
                             Some(Value::String(s)) => {
@@ -666,6 +671,9 @@ fn parse_grok_frame_with_state(
                     if let Some(flag) = tool_call_in_response {
                         flag.store(true, Ordering::Release);
                     }
+                    if let Some(flag) = assistant_speaking {
+                        flag.store(false, Ordering::Release);
+                    }
                     if seen_tool_calls.insert(cid.to_string()) {
                         let args = match item.get("arguments") {
                             Some(Value::String(s)) => {
@@ -684,14 +692,15 @@ fn parse_grok_frame_with_state(
             }
         }
         "response.done" => {
-            let was_speaking = assistant_speaking
+            let spoke_after_tool = assistant_speaking
                 .map(|flag| flag.swap(false, Ordering::AcqRel))
                 .unwrap_or(false);
             let had_tool_call = tool_call_in_response
                 .map(|flag| flag.swap(false, Ordering::AcqRel))
                 .unwrap_or(false);
-            let tool_only = is_tool_only_response_done(&parsed) || (had_tool_call && !was_speaking);
-            if !tool_only {
+            let is_tool_subturn =
+                response_done_has_function_call(&parsed) || (had_tool_call && !spoke_after_tool);
+            if !is_tool_subturn {
                 out.push(VoiceEvent::TurnComplete);
             }
         }
@@ -1451,6 +1460,47 @@ mod tests {
         assert_eq!(evs3.len(), 1);
         assert!(matches!(evs3[0], VoiceEvent::TurnComplete));
 
+        // Even when Grok speaks pre-tool filler ("בודק את זה.") in the SAME response as a
+        // function_call, that intermediate response.done must STILL suppress TurnComplete!
+        let filler_audio = BASE64_STANDARD.encode(vec![5u8; 8]);
+        let _ = parse_grok_frame_with_state(
+            &json!({"type": "response.output_audio.delta", "delta": filler_audio}).to_string(),
+            &mut seen,
+            Some(&speaking),
+            Some(&tool_in_resp),
+        );
+        let _ = parse_grok_frame_with_state(
+            &json!({
+                "type": "response.function_call_arguments.done",
+                "call_id": "fc_cat_he",
+                "name": "sounds",
+                "arguments": "{\"action\":\"play\",\"subject\":\"cat\",\"lang\":\"he\"}"
+            })
+            .to_string(),
+            &mut seen,
+            Some(&speaking),
+            Some(&tool_in_resp),
+        );
+        let evs_filler_done = parse_grok_frame_with_state(
+            &json!({
+                "type": "response.done",
+                "response": {
+                    "output": [
+                        { "type": "message" },
+                        { "type": "function_call", "call_id": "fc_cat_he", "name": "sounds" }
+                    ]
+                }
+            })
+            .to_string(),
+            &mut seen,
+            Some(&speaking),
+            Some(&tool_in_resp),
+        );
+        assert!(
+            evs_filler_done.is_empty(),
+            "tool sub-turn with pre-tool filler must not emit premature TurnComplete: {evs_filler_done:?}"
+        );
+
         // Silent tool outputs must be recognized so Grok skips response.create.
         assert!(is_silent_tool_output(&json!({
             "ok": true,
@@ -1464,8 +1514,11 @@ mod tests {
             "presentation": { "title": "Cat", "playing": true }
         })));
 
-        // Grok instructions must forbid cheerleader filler ("Enjoy!", "תהנו!", "שימו לב!").
+        // Grok instructions must forbid cheerleader filler ("Enjoy!", "תהנו!", "שימו לב!")
+        // and pre-tool filler ("בודק את זה").
         let instr = build_grok_voice_instructions("Base prompt.");
+        assert!(instr.contains("ZERO pre-tool filler"));
+        assert!(instr.contains("בודק את זה"));
         assert!(instr.contains("Enjoy!"));
         assert!(instr.contains("תהנו!"));
         assert!(instr.contains("שימו לב!"));
