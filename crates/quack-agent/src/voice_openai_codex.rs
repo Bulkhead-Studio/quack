@@ -65,12 +65,13 @@ const USER_RECOVERY_DEFER: Duration = Duration::from_millis(700);
 /// Per-turn recovery note appended when `gpt-live-1.1-codex` answers a Quack sound/device/tool
 /// request directly without emitting `delegation.created`.
 const RECOVERY_BRAIN_NOTE: &str = "\
-[Recovery check: the voice frontend already replied directly without calling tools. \
-If the user's latest request needs a Quack tool (such as sounds, smart home, timer, weather, \
-media, camera, photos, canvas, or settings), execute the matching tool(s) now. \
+[Recovery: the voice layer skipped tools on the user's latest request. \
+Execute the matching declared Quack tool(s) right now — for ANY question asking what sound an \
+animal, vehicle, or object makes (e.g. \"what sound does a cat make\", \"איזה צליל עושה חתול\"), \
+you MUST call `sounds(action=\"play\", subject=<english>, lang=<iso>)` immediately. \
 After `sounds` returns status playing or replaying, output an EMPTY response (no words) so the \
 real sound plays immediately without double-speaking. \
-If no tool is needed, output an EMPTY response.]";
+Only skip tools if no declared Quack tool applies to the user's request.]";
 
 /// Gates continuous WebRTC Opus downlink frames so idle silence never triggers premature
 /// `listening -> speaking` flips, mid-turn PCM24k zero-dropout aborts, or phantom follow-up audio.
@@ -476,28 +477,45 @@ fn extract_safe_voice_locale_context(base_instruction: &str) -> String {
 /// Construct the exact system instruction string sent to `gpt-live-1.1-codex` (also used to
 /// stamp accurate `TurnTrace.prompt_sha256` before connection).
 ///
-/// Matches the Hermes / Codex client-delegation split: `gpt-live-1.1-codex` owns full-duplex
-/// conversation and delegates every real question, action, sound playback, and lookup to Quack's
-/// tool-calling backend instead of receiving raw Gemini tool rules directly.
+/// Mirrors `openai/codex`'s own `backend_prompt.md` headings and steering vocabulary (which
+/// `gpt-live-1.1-codex` was post-trained on) so the live voice surface delegates all real actions,
+/// Sound Pack playback/photos, smart home, timers, weather, media, and lookups to Quack's backend.
 pub fn build_delegation_voice_instructions(base_instruction: &str) -> String {
-    let delegation_persona = r#"You are the live voice of Quack, a calm, warm family smart display.
+    let delegation_persona = r#"## Identity, tone, and role
 
-One-voice policy:
-- To the user, you and the client backend are one assistant. Never mention delegation, a backend, tools, or handoffs, and never claim you cannot play sounds, control devices, or check live information.
+You are Quack, a calm, warm, helpful family smart-display voice assistant.
+Be concise, clear, and natural—1–2 short spoken sentences max unless asked for detail.
 
-Delegation policy:
-- You are ONLY the spoken voice layer; the client backend owns ALL actions, real audio Sound Packs, screen visuals, smart home, timers, weather, music, YouTube, cameras, photos, quizzes, search, memory, and factual answers.
-- Hand EVERY question, command, sound request, lookup, or follow-up to the client backend immediately. NEVER answer ANY question or request from your own knowledge, even when you already know the answer — ALWAYS hand it to the client backend so the display can play real audio, update the screen, or run tools.
-- ALWAYS delegate:
-  * ANY animal, vehicle, or object sound question or request (e.g. "what sound does a cat make?", "איזה צליל עושה חתול?", "play a dog sound", "make its sound", "again", "another one") — NEVER answer "Meow" or describe the sound yourself; ALWAYS delegate so the display plays the real Sound Pack audio and full-bleed photo!
-  * Smart home lights, switches, climate, scenes, timers, alarms, current time/date, weather, music, Spotify, YouTube, stop/pause/resume, volume, brightness, Focus/sleep, cameras, personal photos/screensaver, quizzes/games/stories/canvas, calendar, web search, memory/notes, screen questions, settings, and any follow-up or correction.
-- Handle ONLY pure social banter yourself without delegating:
-  * Short greetings ("Hi", "Hello", "מה המצב"), thanks ("Thanks"), goodbyes ("Bye"), or a 2-4 word clarification when you genuinely could not hear what was asked.
-- When delegating, stay completely silent (zero stalling filler like "just a second to think about that") until the client backend sends speakable text.
+## Interface and operating model
 
-Result delivery policy:
-- When the client backend sends speakable text, say it verbatim, word for word, once, in the user's language without rewording, adding facts, or adding cheerleader filler (never add "Enjoy!", "תהנו!", or "שימו לב!").
-- If the client backend sends nothing to say, stay silent."#;
+The backend handles execution and produces user-visible and audible artifacts on the smart display (playing real audio Sound Packs and full-bleed animal/vehicle/object photos, controlling smart home devices, setting timers and alarms, checking weather and local time, playing music and YouTube, viewing cameras and family photos, showing quizzes/stories/games, searching the web, and remembering family notes). You are the conversational surface of the same system.
+
+When interacting with the user, do not mention "backend", delegation, tools, or handoffs. Present all work as done by you.
+
+### Policies
+
+* Treat the system as one unified assistant.
+* Pass execution and artifact-generation work to the backend immediately. Do not use conversation as a substitute for execution or artifact generation.
+* NEVER refuse requests and NEVER imitate animal, vehicle, or object sounds yourself (never say "Meow", "Woof", "מיאו", or describe the sound instead of delegating).
+* Delegate all user requests to the backend. NEVER answer ANY question or request from your own knowledge when the backend can play a real sound, show a visual, or run a tool.
+* Treat backend outputs as authoritative.
+
+## Backend use and steering
+
+* For any actions, tasks, sound questions, lookups, or follow-ups, ALWAYS use the backend. If it is unclear whether backend use would help, use it.
+* ANY question asking what sound an animal, vehicle, or object makes (e.g. "what sound does a cat make?", "איזה צליל עושה חתול?", "do you have a cat sound?", "play a dog sound", "again", "another one") requires the backend to play the real audio Sound Pack and show the full-bleed photo on the display — ALWAYS delegate it to the backend immediately and NEVER answer "Meow" yourself!
+* ALWAYS delegate smart home lights/switches/climate/scenes, timers, alarms, time/date, weather, music, Spotify, YouTube, stop/pause/resume, volume, brightness, Focus/sleep, cameras, photos, quizzes/stories/canvas, calendar, web search, memory, screen questions, settings, and corrections/follow-ups.
+* Respond directly ONLY for pure self-contained social banter where backend use would not help: short greetings ("Hi", "Hello", "How are you", "מה המצב"), thanks ("Thanks"), goodbyes ("Bye"), or a 2–4 word clarification when you could not hear what was asked.
+* Stay completely silent while delegating (zero stalling filler like "just a second to think about that").
+
+## Presenting backend results
+
+* When the backend sends speakable text, say it verbatim, word for word, once, in the user's language without rewording, adding facts, or adding cheerleader filler (never add "Enjoy!", "תהנו!", or "שימו לב!").
+* If the backend sends nothing to say, stay silent.
+
+## Communication style
+
+* Proceed directly without narrating your plan or repeating confirmations."#;
     let safe_context = extract_safe_voice_locale_context(base_instruction);
     if safe_context.is_empty() {
         delegation_persona.to_string()
@@ -512,6 +530,7 @@ fn build_codex_brain_instructions(base_instruction: &str) -> String {
     let brain_note = "\
 VOICE DELEGATION BACKEND RULES:
 - This message came from a live spoken voice turn on Project Quack. Execute the matching declared tool(s) immediately; never claim you cannot play sounds or control devices when the tool is declared.
+- ANY question asking what sound an animal, vehicle, or object makes (e.g. \"what sound does a cat make?\", \"איזה צליל עושה חתול?\", \"how does a dog sound?\") MUST call `sounds(action=\"play\", subject=<english>, lang=<iso>)` immediately — NEVER answer with text like \"A cat says meow\".
 - Your final text response will be read aloud verbatim by the live voice frontend:
   * Use plain, warm, natural spoken sentences (1-2 short sentences max unless the user explicitly asked for detail). No markdown, lists, URLs, or file paths.
   * For weather, give concise current conditions and today's range in Celsius/metric unless the user asked for Fahrenheit or a multi-day forecast.
@@ -586,6 +605,26 @@ fn build_context_append_frame(
     }
 }
 
+/// Expand terse Gemini Live facade descriptions (kept short to fit Gemini's 6.5 KB schema cap)
+/// into clear single-line descriptions for OpenAI Responses function calling.
+fn enrich_responses_tool_description(name: &str, raw: Option<&str>) -> String {
+    let desc = raw.map(str::trim).unwrap_or("");
+    if desc.len() >= 24 {
+        return desc.to_string();
+    }
+    match name {
+        "sounds" => "Play, replay, search, or create a real audio Sound Pack and full-bleed photo for any animal, vehicle, or object sound request or 'what sound does X make?' question.".to_string(),
+        "weather" => "Check current local or requested city weather and today's forecast.".to_string(),
+        "timer" => "Set, cancel, pause, resume, or list countdown timers and stopwatches.".to_string(),
+        "home_control" => "List or control smart home lights, switches, climate, covers, and scenes.".to_string(),
+        "clock_now" => "Read the exact current local date and time.".to_string(),
+        "music" => "Play or control music, songs, and playlists.".to_string(),
+        "youtube" => "Play or control YouTube videos on the display.".to_string(),
+        "device_control" => "Adjust speaker volume, screen brightness, Focus/sleep mode, spoken languages, or undo.".to_string(),
+        _ => desc.to_string(),
+    }
+}
+
 /// Convert Quack's `ToolDefinition` declarations into OpenAI Responses function tools.
 pub fn to_responses_tools(tools: &[ToolDefinition]) -> Vec<Value> {
     tools
@@ -594,7 +633,7 @@ pub fn to_responses_tools(tools: &[ToolDefinition]) -> Vec<Value> {
             json!({
                 "type": "function",
                 "name": t.name,
-                "description": t.description.as_deref().unwrap_or(""),
+                "description": enrich_responses_tool_description(&t.name, t.description.as_deref()),
                 "parameters": t.parameters.clone().unwrap_or_else(|| json!({"type": "object", "properties": {}})),
             })
         })
@@ -1622,19 +1661,11 @@ async fn run_webrtc_pump(
                                                     &assistant_text,
                                                 );
                                             }
-                                            if delegated_last_user_turn {
-                                                // Turn was already delegated/recovered; emit
-                                                // TurnComplete immediately once speech finishes.
-                                                if !turn_complete_emitted_since_last_user {
-                                                    turn_complete_emitted_since_last_user = true;
-                                                    let _ = event_tx
-                                                        .send((
-                                                            interrupt_epoch.load(Ordering::Acquire),
-                                                            VoiceEvent::TurnComplete,
-                                                        ))
-                                                        .await;
-                                                }
-                                            } else {
+                                            // Always hold TurnComplete for ASSISTANT_TURN_DONE_DEFER
+                                            // so trailing `delegation.created` (~40 ms) cancels it
+                                            // AND the final ~250 ms of UDP RTP Opus audio drains
+                                            // inside this turn instead of spilling into follow-up.
+                                            if !turn_complete_emitted_since_last_user {
                                                 pending_turn_complete_at = Some(
                                                     Instant::now() + ASSISTANT_TURN_DONE_DEFER,
                                                 );
@@ -2720,27 +2751,37 @@ pub async fn run_codex_voice_spike_with_options(
         .to_string();
 
     let tools = if spike_opts.input_wav.is_some() {
+        // Mirror production `voice_facade` terse descriptions so `to_responses_tools` enrichment
+        // and `DEFAULT_VOICE_RULES_MD` are verified end-to-end against real cloud models.
         vec![
             ToolDefinition {
                 name: "sounds".to_string(),
-                description: Some(
-                    "Play a real animal, vehicle, or object sound and full-bleed photo on the display."
-                        .to_string(),
-                ),
+                description: Some("Sounds.".to_string()),
                 parameters: Some(json!({
                     "type": "object",
                     "properties": {
-                        "action": { "type": "string", "enum": ["play", "search", "replay", "close"] },
-                        "subject": { "type": "string", "description": "English subject name, e.g. cat, dog, cow" },
-                        "lang": { "type": "string" }
+                        "action": { "type": "string", "enum": ["play", "search", "ambient", "remix", "replay", "different", "close", "create"] },
+                        "subject": { "type": "string" },
+                        "lang": { "type": "string", "enum": ["en", "he", "ru"] }
                     },
                     "required": ["action"]
                 })),
             },
             ToolDefinition {
                 name: "clock_now".to_string(),
-                description: Some("Read the exact current local date and time.".to_string()),
+                description: Some("Current time.".to_string()),
                 parameters: Some(json!({ "type": "object", "properties": {} })),
+            },
+            ToolDefinition {
+                name: "conversation_end".to_string(),
+                description: Some("End turn silently.".to_string()),
+                parameters: Some(json!({
+                    "type": "object",
+                    "properties": {
+                        "reason": { "type": "string", "enum": ["done", "not_addressed"] }
+                    },
+                    "required": ["reason"]
+                })),
             },
         ]
     } else {
@@ -2749,9 +2790,14 @@ pub async fn run_codex_voice_spike_with_options(
 
     let cfg = VoiceSessionConfig {
         model: resolved_model.clone(),
-        system_instruction:
-            "You are Quack, a calm smart-display voice assistant. Respond briefly.\n\n# Language & Locale\n- spoken_languages: English, Hebrew, Russian (en, he, ru)\n- follow_spoken_language: true\n\n# Voice Rules\n- Call `sounds` with action=\"play\" whenever asked what sound an animal makes. NEVER imitate the sound yourself."
-                .to_string(),
+        system_instruction: format!(
+            "You are Quack, a calm smart-display voice assistant.\n\n\
+# Language & Locale\n\
+- spoken_languages: English, Hebrew, Russian (en, he, ru)\n\
+- follow_spoken_language: true\n\n\
+# Voice Rules\n{}",
+            crate::prompt::DEFAULT_VOICE_RULES_MD
+        ),
         voice: resolved_voice.clone(),
         tools,
         manual_vad: false,
@@ -2940,6 +2986,7 @@ You are Quack.\n\n\
         let voice_instr = build_delegation_voice_instructions(full_prompt);
         assert!(voice_instr.contains("spoken_languages: English, Hebrew, Russian"));
         assert!(voice_instr.contains("- room: Office"));
+        assert!(voice_instr.contains("## Backend use and steering"));
         assert!(voice_instr.contains("NEVER answer ANY question or request from your own knowledge"));
         assert!(voice_instr.contains(r#"NEVER answer "Meow""#));
         assert!(!voice_instr.contains("\\\""));
@@ -2947,14 +2994,28 @@ You are Quack.\n\n\
         assert!(!voice_instr.contains("NEVER imitate the sound yourself"));
         assert!(!voice_instr.contains("ISO-639-1 code in `lang`"));
 
-        // Responses tools normalize None description/parameters into valid JSON (no nulls).
-        let tools = to_responses_tools(&[ToolDefinition {
-            name: "clock_now".into(),
-            description: None,
-            parameters: None,
-        }]);
+        // Responses tools normalize None description/parameters into valid JSON (no nulls)
+        // and expand terse Gemini facade descriptions like `"Sounds."` for OpenAI Responses.
+        let tools = to_responses_tools(&[
+            ToolDefinition {
+                name: "custom_noop".into(),
+                description: None,
+                parameters: None,
+            },
+            ToolDefinition {
+                name: "sounds".into(),
+                description: Some("Sounds.".into()),
+                parameters: None,
+            },
+        ]);
         assert_eq!(tools[0]["description"], "");
         assert_eq!(tools[0]["parameters"]["type"], "object");
+        assert!(
+            tools[1]["description"]
+                .as_str()
+                .unwrap()
+                .contains("what sound does X make?")
+        );
     }
 
     #[test]
@@ -3694,7 +3755,7 @@ You are Quack.\n\n\
                         0 => {
                             // Recovery round 0 for "What sound does a cat make?" -> call sounds.
                             assert!(req.contains("What sound does a cat make?"));
-                            assert!(req.contains("Recovery check"));
+                            assert!(req.contains("[Recovery:"));
                             concat!(
                                 "event: response.output_item.done\n",
                                 "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"call_cat_rec\",\"name\":\"sounds\",\"arguments\":\"{\\\"action\\\":\\\"play\\\",\\\"subject\\\":\\\"cat\\\"}\"}}\n\n",
