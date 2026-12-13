@@ -7,6 +7,7 @@
 //! Built on cherry-picked modular `adk-rust 2.3.0` crates (`adk-core`, `adk-tool`,
 //! `adk-plugin`) with zero WebRTC/LiveKit/Opus bloat.
 
+pub mod ai_auth_store;
 pub mod ambient;
 pub mod api_usage;
 pub mod asr_filter;
@@ -20,6 +21,7 @@ pub mod canvas_templates;
 pub mod character;
 pub mod character_pipeline;
 pub mod cloud_media;
+pub mod codex_auth;
 pub mod companion;
 pub mod decisions;
 pub mod duplex;
@@ -56,12 +58,16 @@ pub mod voice;
 pub mod voice_facade;
 pub mod voice_inbox;
 pub mod voice_memory;
+pub mod voice_openai_codex;
+pub mod voice_xai_grok;
 pub mod weather;
 pub mod web_search;
+pub mod xai_auth;
 pub mod youtube;
 pub mod youtube_enrichment;
 pub mod youtube_policy;
 
+pub use ai_auth_store::FlockRefreshOutcome;
 pub use ambient::{
     AmbientController, AmbientPlaybackBackend, AmbientPreset, AmbientSessionState, SleepTarget,
     SleepTimerAction, match_ambient_preset, night_fallback_preset,
@@ -97,9 +103,19 @@ pub use cloud_media::{
     AudioBackend, DEFAULT_CLOUD_MEDIA_TIMEOUT, HttpAudioProvider, HttpVisualProvider,
     MAX_AUDIO_BODY_BYTES, MAX_VISUAL_BODY_BYTES, VisualBackend,
 };
+pub use codex_auth::{
+    CODEX_AUTH_PROVIDER_ID, CODEX_BACKEND_BASE_URL, CODEX_OAUTH_CLIENT_ID, CODEX_OAUTH_ISSUER,
+    CodexAuthError, CodexDeviceChallenge, CodexDevicePollOutcome, CodexFlockRefreshHook,
+    CodexJwtClaims, CodexOAuthTokens, codex_request_headers, decode_codex_jwt_claims,
+    exchange_device_authorization_code, has_codex_credentials, load_codex_tokens_readonly,
+    poll_device_code_once, refresh_codex_tokens, resolve_codex_access_token,
+    resolve_codex_access_token_after_unauthorized, resolve_codex_access_token_with_flock,
+    save_codex_tokens, start_device_code_login,
+};
 pub use companion::{
     CompanionConfig, CompanionServerHandle, CompanionUiSnapshot, DeviceRole, PairedDeviceSummary,
-    PendingPairRequest, mdns_fqdn, resolve_provider_api_key, start_companion_server,
+    PendingPairRequest, mdns_fqdn, push_local_ai_auth_to_flock, resolve_provider_api_key,
+    start_companion_server,
 };
 pub use duplex::{
     DuplexState, DuplexTurnController, DuplexVadAction, DuplexVadUpdate, FollowupPolicy,
@@ -116,11 +132,12 @@ pub use events::{
     QuackEventBus,
 };
 pub use family_link::{
-    AcceptInviteRequest, AcceptInviteResponse, AuthenticatedPeer, ClockFamilyGlance,
+    AcceptInviteRequest, AcceptInviteResponse, AiAuthFlockRevision, AiAuthFlockUpdate,
+    AiAuthRefreshRequest, AiAuthRefreshResponse, AuthenticatedPeer, ClockFamilyGlance,
     CompanionEventInput, CompanionEventsSyncResult, FamilyEvent, FamilyEventInput,
     FamilyEventKind, FamilyEventSource, FamilyLinkService, FamilyNote, LinkInviteView,
     LinkScope, LinkedPeerSummary, MusicTransferPayload, PeerCapabilities, PeerCapabilitiesPatch,
-    PeerSyncReport, UpcomingFamilyEvent,
+    PeerSyncReport, SyncedAiAuthEntry, UpcomingFamilyEvent,
 };
 pub use health::{
     HealthScorecard, HealthShaRollup, HealthViolation, ToolHealthRate, classify_transcript_script,
@@ -192,6 +209,18 @@ pub use voice_facade::{
     resolve_voice_facade_call, voice_facade_tool_definitions,
 };
 pub use voice_inbox::{CanvasStateSnapshot, DEFAULT_PROMPT_DEBOUNCE, VoiceInbox, VoiceInboxEvent};
+pub use voice_openai_codex::{
+    CHATGPT_LIVE_VOICES, CodexLiveError, CodexResponsesClient, CodexVoiceConnectOptions,
+    CodexVoiceSpikeReport, DEFAULT_CODEX_BRAIN_MODEL, DEFAULT_CODEX_LIVE_MODEL,
+    DEFAULT_CODEX_LIVE_VOICE, OpenAiCodexLiveSession, VoiceProviderKind, VoiceProviderPreference,
+    build_chatgpt_live_session_json, build_delegation_voice_instructions, is_gemini_fallback_error,
+    ordered_voice_providers, resolve_chatgpt_live_voice, run_codex_voice_spike,
+};
+pub use voice_xai_grok::{
+    DEFAULT_XAI_LIVE_MODEL, DEFAULT_XAI_LIVE_VOICE, GROK_LIVE_VOICES, GrokRealtimeVoiceSession,
+    XaiLiveError, XaiVoiceConnectOptions, XaiVoiceSpikeReport, build_grok_session_update,
+    mint_xai_client_secret, resolve_xai_live_voice, run_xai_voice_spike,
+};
 pub use weather::{
     AutoLocationWeatherProvider, DailyForecast, DiscoveredLocation, GeocodedPlace, HourlyForecast,
     OpenMeteoWeatherProvider, WeatherConfig, WeatherProvider, WeatherService, WeatherSnapshot,
@@ -204,6 +233,14 @@ pub use web_search::{
     GeminiGroundedSearchProvider, MAX_WEB_SEARCH_BODY_BYTES, UnconfiguredWebSearchProvider,
     WEB_SEARCH_MODEL_ENV, WebSearchConfig, WebSearchProvider, WebSearchResult, WebSearchService,
     WebSearchSource,
+};
+pub use xai_auth::{
+    XAI_API_BASE_URL, XAI_AUTH_PROVIDER_ID, XAI_OAUTH_CLIENT_ID, XAI_OAUTH_ISSUER, XAI_OAUTH_SCOPE,
+    XaiAuthError, XaiDeviceChallenge, XaiDevicePollOutcome, XaiFlockRefreshHook, XaiOAuthTokens,
+    discover_xai_token_endpoint, has_xai_oauth_credentials, load_xai_tokens_readonly,
+    poll_xai_device_code_once, refresh_xai_tokens, resolve_xai_access_token,
+    resolve_xai_access_token_after_unauthorized, resolve_xai_access_token_with_flock,
+    save_xai_tokens, start_xai_device_code_login,
 };
 pub use youtube::{
     FixtureYouTubeProvider, HttpInvidiousProvider, ResolvedYouTubeStreams, SponsorSkipSegment,

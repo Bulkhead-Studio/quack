@@ -1942,19 +1942,75 @@ impl QuackApplianceController {
         })
     }
 
+    /// Resolve effective live voice provider preference: runtime Phone Companion setting overrides
+    /// TOML `"auto"`, while explicit TOML `"gemini"` / `"openai_codex"` / `"xai_grok"` applies when
+    /// settings are `"auto"`.
+    pub(super) fn effective_voice_provider_preference(
+        &self,
+    ) -> quack_agent::VoiceProviderPreference {
+        let settings_pref = quack_agent::VoiceProviderPreference::parse(
+            &self.runtime.ctx.settings.get().voice_provider,
+        )
+        .unwrap_or_default();
+        if settings_pref != quack_agent::VoiceProviderPreference::Auto {
+            return settings_pref;
+        }
+        quack_agent::VoiceProviderPreference::parse(&self.voice_cfg.provider).unwrap_or_default()
+    }
+
+    /// Resolve ordered live voice provider candidates and optional Gemini API key.
+    pub(super) fn resolve_voice_candidates(
+        &self,
+    ) -> Result<(Option<String>, Vec<quack_agent::VoiceProviderKind>), String> {
+        let pref = self.effective_voice_provider_preference();
+        let has_codex = quack_agent::has_codex_credentials(&self.state_dir);
+        let has_xai = quack_agent::has_xai_oauth_credentials(&self.state_dir);
+        let gemini_res = self.resolve_voice_api_key();
+        let gemini_key = gemini_res.as_ref().ok().cloned();
+        let candidates =
+            quack_agent::ordered_voice_providers(pref, has_codex, has_xai, gemini_key.is_some());
+        if !candidates.is_empty() {
+            return Ok((gemini_key, candidates));
+        }
+        match pref {
+            quack_agent::VoiceProviderPreference::OpenAiCodex => Err(
+                "Sign in with ChatGPT is not connected (connect in Phone Companion or `quackctl codex-login`)"
+                    .into(),
+            ),
+            quack_agent::VoiceProviderPreference::XaiGrok => Err(
+                "Sign in with xAI is not connected (connect in Phone Companion or `quackctl xai-login`)"
+                    .into(),
+            ),
+            quack_agent::VoiceProviderPreference::Gemini
+            | quack_agent::VoiceProviderPreference::Auto => {
+                Err(gemini_res.unwrap_err())
+            }
+        }
+    }
+
     /// Pre-flight credential check: returns `true` when either a QA voice transport is
-    /// injected or a non-empty provider API key is available in `<state_dir>/ai-auth.json`
-    /// or `self.api_key_env`.
+    /// injected or at least one configured live voice provider (`openai_codex`, `xai_grok`, or
+    /// `gemini`) has credentials available under the active provider preference.
     pub fn has_voice_api_key(&self) -> bool {
         #[cfg(feature = "qa")]
         if self.qa_next_voice.lock().unwrap().is_some() {
             return true;
         }
-        self.resolve_voice_api_key().is_ok()
+        self.resolve_voice_candidates().is_ok()
     }
 
-    /// Short, calm household setup notice for the configured voice provider when no key is set.
+    /// Short, calm household setup notice for the configured voice provider when no credential is set.
     pub fn voice_api_key_setup_notice(&self) -> String {
+        match self.effective_voice_provider_preference() {
+            quack_agent::VoiceProviderPreference::OpenAiCodex => {
+                return "Voice needs Sign in with ChatGPT — connect it in Phone Companion.".into();
+            }
+            quack_agent::VoiceProviderPreference::XaiGrok => {
+                return "Voice needs Sign in with xAI — connect it in Phone Companion.".into();
+            }
+            quack_agent::VoiceProviderPreference::Auto
+            | quack_agent::VoiceProviderPreference::Gemini => {}
+        }
         let (article, provider) = match voice_provider_id_for_env(&self.api_key_env) {
             Some("openai") => ("an", "OpenAI"),
             _ => ("a", "Gemini"),
@@ -2002,11 +2058,13 @@ impl QuackApplianceController {
             injected.is_none() || self.qa_close_on_terminal_turn.load(Ordering::Acquire);
         #[cfg(not(feature = "qa"))]
         let close_on_terminal_turn = true;
-        let api_key = if injected.is_some() {
-            String::new()
+        let (gemini_api_key, voice_candidates) = if injected.is_some() {
+            (None, Vec::new())
         } else {
-            self.resolve_voice_api_key()?
+            self.resolve_voice_candidates()?
         };
+        let state_dir_bg = self.state_dir.clone();
+        let voice_cfg_bg = self.voice_cfg.clone();
 
         self.clear_voice_tool_pill();
         let pill_bridge = VoicePillBridge {
@@ -2221,16 +2279,19 @@ impl QuackApplianceController {
             // Keep the SHA of the actual system instruction, including provider fallbacks.
             let (prefix, _) = quack_agent::voice::gemini_live_prompt_parts(&model, &system_instruction);
             let mut prompt_sha256 = quack_agent::security::sha256_hex(prefix.as_bytes());
-            let voice_model_id = model.clone();
+            let mut voice_model_id = model.clone();
+            let mut active_usage_provider = "gemini";
             let flush_turn_usage = |usage: &mut quack_agent::api_usage::TurnTokenUsage,
                                     step: &mut quack_agent::api_usage::TurnTokenUsage,
-                                    timer: &mut ActiveTurnTimer| {
+                                    timer: &mut ActiveTurnTimer,
+                                    provider_name: &str,
+                                    model_id: &str| {
                 usage.add(&std::mem::take(step));
                 if !usage.is_empty() {
                     let taken = std::mem::take(usage);
                     let cost = runtime.ctx.api_usage.record(quack_agent::api_usage::ApiUsageEvent::new(
-                        "gemini",
-                        &voice_model_id,
+                        provider_name,
+                        model_id,
                         quack_agent::api_usage::UsageModality::VoiceLive,
                         taken.clone(),
                         1,
@@ -2360,30 +2421,269 @@ impl QuackApplianceController {
             let opts = VoiceConnectOptions::default()
                 .with_resume_handle(resume_handle)
                 .with_vad(Some(vad_cfg));
-            let connection = if let Some(session) = injected {
+            let connection: Result<Arc<dyn VoiceSession>, String> = if let Some(session) = injected {
                 Ok(session)
             } else {
-                tokio::select! {
-                    result = connect_voice_session(&api_key, cfg, opts) => {
-                        if let Ok(ref conn) = result
-                            && timer.trace.resumed
-                            && !conn.resumed
-                        {
+                let mut last_err = "no live voice provider candidates available".to_string();
+                let mut connected_session: Option<Arc<dyn VoiceSession>> = None;
+                let total_candidates = voice_candidates.len();
+                let make_flock_broadcast = || -> Arc<dyn Fn() + Send + Sync> {
+                    let state_dir_cb = state_dir_bg.clone();
+                    let rt_cb = Arc::clone(&runtime);
+                    let handle_cb = tokio::runtime::Handle::current();
+                    Arc::new(move || {
+                        let state_dir_task = state_dir_cb.clone();
+                        let rt_task = Arc::clone(&rt_cb);
+                        handle_cb.spawn(async move {
+                            quack_agent::push_local_ai_auth_to_flock(
+                                &state_dir_task,
+                                &rt_task.ctx.family_link,
+                                &rt_task.ctx.settings,
+                            )
+                            .await;
+                        });
+                    })
+                };
+                for (idx, provider_kind) in voice_candidates.iter().copied().enumerate() {
+                    let has_more = idx + 1 < total_candidates;
+                    let next_provider = voice_candidates
+                        .get(idx + 1)
+                        .map(|k| k.as_str())
+                        .unwrap_or("none");
+                    match provider_kind {
+                        quack_agent::VoiceProviderKind::OpenAiCodex => {
+                            let codex_model = if voice_cfg_bg.codex_model.trim().is_empty() {
+                                quack_agent::DEFAULT_CODEX_LIVE_MODEL.to_string()
+                            } else {
+                                voice_cfg_bg.codex_model.trim().to_string()
+                            };
+                            let settings_snap = runtime.ctx.settings.get();
+                            let codex_voice = resolve_provider_voice_selection(
+                                settings_snap.codex_voice_explicit,
+                                &settings_snap.codex_voice,
+                                &voice_cfg_bg.codex_voice,
+                                quack_agent::resolve_chatgpt_live_voice,
+                            );
+                            let codex_instructions =
+                                quack_agent::build_delegation_voice_instructions(
+                                    &cfg.system_instruction,
+                                );
+                            let codex_prompt_sha256 =
+                                quack_agent::security::sha256_hex(codex_instructions.as_bytes());
+                            // Stamp attempted provider model & actual serialized instruction digest
+                            // BEFORE connecting so even failed connections record accurate metadata.
+                            voice_model_id = codex_model.clone();
+                            prompt_sha256 = codex_prompt_sha256;
+                            active_usage_provider = "openai_codex";
                             timer.trace.resumed = false;
-                            timer.trace.resume_fallback_reason = conn
-                                .resume_fallback_reason
-                                .as_deref()
-                                .map(redact_voice_error_for_log)
-                                .or_else(|| Some("fresh_session_fallback".to_string()));
+                            timer
+                                .trace
+                                .voice_model_id
+                                .set_trace_str(voice_model_id.clone());
+                            timer
+                                .trace
+                                .prompt_sha256
+                                .set_trace_str(prompt_sha256.clone());
+                            let codex_cfg = VoiceSessionConfig {
+                                model: codex_model.clone(),
+                                system_instruction: cfg.system_instruction.clone(),
+                                voice: codex_voice,
+                                tools: cfg.tools.clone(),
+                                manual_vad: false,
+                            };
+                            let mut codex_opts = quack_agent::CodexVoiceConnectOptions::default();
+                            if !voice_cfg_bg.codex_brain_model.trim().is_empty() {
+                                codex_opts.brain_model =
+                                    voice_cfg_bg.codex_brain_model.trim().to_string();
+                            }
+                            if !voice_cfg_bg.codex_base_url.trim().is_empty() {
+                                codex_opts.base_url =
+                                    voice_cfg_bg.codex_base_url.trim().to_string();
+                            }
+                            codex_opts.broker_from_owner =
+                                Some(runtime.ctx.family_link.build_codex_flock_refresh_hook());
+                            codex_opts.on_rotated_broadcast = Some(make_flock_broadcast());
+                            let res = tokio::select! {
+                                r = quack_agent::OpenAiCodexLiveSession::connect_from_state_dir(
+                                    &state_dir_bg,
+                                    codex_cfg,
+                                    codex_opts,
+                                ) => r,
+                                _ = wake_bg.notified() => return,
+                            };
+                            match res {
+                                Ok(sess) => {
+                                    log::info!(
+                                        event = "voice_provider_connected",
+                                        provider = "openai_codex",
+                                        model = voice_model_id.as_str();
+                                        "live voice connected via Sign in with ChatGPT"
+                                    );
+                                    connected_session = Some(Arc::new(sess));
+                                    break;
+                                }
+                                Err(err) => {
+                                    let eligible = err.is_fallback_eligible();
+                                    let reason_tag = err.kind_tag();
+                                    last_err = err.to_string();
+                                    if has_more && eligible {
+                                        log::warn!(
+                                            event = "voice_provider_fallback",
+                                            from = "openai_codex",
+                                            to = next_provider,
+                                            reason = reason_tag;
+                                            "ChatGPT Live unavailable ({reason_tag}); falling back to {next_provider}"
+                                        );
+                                        continue;
+                                    }
+                                    break;
+                                }
+                            }
                         }
-                        result.map(|c| {
-                            prompt_sha256 = c.system_instruction_sha256;
-                            timer.trace.prompt_sha256.set_trace_str(prompt_sha256.clone());
-                            c.session
-                        })
+                        quack_agent::VoiceProviderKind::XaiGrok => {
+                            let xai_model = if voice_cfg_bg.xai_model.trim().is_empty() {
+                                quack_agent::DEFAULT_XAI_LIVE_MODEL.to_string()
+                            } else {
+                                voice_cfg_bg.xai_model.trim().to_string()
+                            };
+                            let settings_snap = runtime.ctx.settings.get();
+                            let xai_voice = resolve_provider_voice_selection(
+                                settings_snap.xai_voice_explicit,
+                                &settings_snap.xai_voice,
+                                &voice_cfg_bg.xai_voice,
+                                quack_agent::resolve_xai_live_voice,
+                            );
+                            let xai_prompt_sha256 =
+                                quack_agent::security::sha256_hex(cfg.system_instruction.as_bytes());
+                            voice_model_id = xai_model.clone();
+                            prompt_sha256 = xai_prompt_sha256;
+                            active_usage_provider = "xai_grok";
+                            timer.trace.resumed = false;
+                            timer
+                                .trace
+                                .voice_model_id
+                                .set_trace_str(voice_model_id.clone());
+                            timer
+                                .trace
+                                .prompt_sha256
+                                .set_trace_str(prompt_sha256.clone());
+                            let xai_cfg = VoiceSessionConfig {
+                                model: xai_model.clone(),
+                                system_instruction: cfg.system_instruction.clone(),
+                                voice: xai_voice,
+                                tools: cfg.tools.clone(),
+                                manual_vad: false,
+                            };
+                            let mut xai_opts = quack_agent::XaiVoiceConnectOptions::default();
+                            if !voice_cfg_bg.xai_api_base_url.trim().is_empty() {
+                                xai_opts.api_base_url =
+                                    voice_cfg_bg.xai_api_base_url.trim().to_string();
+                            }
+                            xai_opts.broker_from_owner =
+                                Some(runtime.ctx.family_link.build_xai_flock_refresh_hook());
+                            xai_opts.on_rotated_broadcast = Some(make_flock_broadcast());
+                            let res = tokio::select! {
+                                r = quack_agent::GrokRealtimeVoiceSession::connect_from_state_dir(
+                                    &state_dir_bg,
+                                    xai_cfg,
+                                    xai_opts,
+                                ) => r,
+                                _ = wake_bg.notified() => return,
+                            };
+                            match res {
+                                Ok(sess) => {
+                                    log::info!(
+                                        event = "voice_provider_connected",
+                                        provider = "xai_grok",
+                                        model = voice_model_id.as_str();
+                                        "live voice connected via Sign in with xAI"
+                                    );
+                                    connected_session = Some(Arc::new(sess));
+                                    break;
+                                }
+                                Err(err) => {
+                                    let eligible = err.is_fallback_eligible();
+                                    let reason_tag = err.kind_tag();
+                                    last_err = err.to_string();
+                                    if has_more && eligible {
+                                        log::warn!(
+                                            event = "voice_provider_fallback",
+                                            from = "xai_grok",
+                                            to = next_provider,
+                                            reason = reason_tag;
+                                            "Grok Voice unavailable ({reason_tag}); falling back to {next_provider}"
+                                        );
+                                        continue;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        quack_agent::VoiceProviderKind::Gemini => {
+                            let Some(ref api_key) = gemini_api_key else {
+                                last_err = "missing Gemini API key".into();
+                                continue;
+                            };
+                            let (gemini_prefix, _) = quack_agent::voice::gemini_live_prompt_parts(
+                                &model,
+                                &cfg.system_instruction,
+                            );
+                            voice_model_id = model.clone();
+                            prompt_sha256 =
+                                quack_agent::security::sha256_hex(gemini_prefix.as_bytes());
+                            active_usage_provider = "gemini";
+                            timer.trace.resumed = prior_resume_handle.is_some();
+                            timer
+                                .trace
+                                .voice_model_id
+                                .set_trace_str(voice_model_id.clone());
+                            timer
+                                .trace
+                                .prompt_sha256
+                                .set_trace_str(prompt_sha256.clone());
+                            let res = tokio::select! {
+                                result = connect_voice_session(api_key, cfg.clone(), opts.clone()) => result,
+                                _ = wake_bg.notified() => return,
+                            };
+                            match res {
+                                Ok(conn) => {
+                                    if timer.trace.resumed && !conn.resumed {
+                                        timer.trace.resumed = false;
+                                        timer.trace.resume_fallback_reason = conn
+                                            .resume_fallback_reason
+                                            .as_deref()
+                                            .map(redact_voice_error_for_log)
+                                            .or_else(|| Some("fresh_session_fallback".to_string()));
+                                    }
+                                    prompt_sha256 = conn.system_instruction_sha256;
+                                    timer
+                                        .trace
+                                        .prompt_sha256
+                                        .set_trace_str(prompt_sha256.clone());
+                                    active_usage_provider = "gemini";
+                                    connected_session = Some(conn.session);
+                                    break;
+                                }
+                                Err(err) => {
+                                    let eligible = quack_agent::is_gemini_fallback_error(&err);
+                                    last_err = err;
+                                    if has_more && eligible {
+                                        log::warn!(
+                                            event = "voice_provider_fallback",
+                                            from = "gemini",
+                                            to = next_provider,
+                                            reason = "gemini_quota_or_auth";
+                                            "Gemini Live unavailable; falling back to {next_provider}"
+                                        );
+                                        continue;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
                     }
-                    _ = wake_bg.notified() => return,
                 }
+                connected_session.ok_or(last_err)
             };
             let session = match connection {
                 Ok(session) => session,
@@ -3299,6 +3599,12 @@ impl QuackApplianceController {
                     LoopAction::LocalBargeIn => {
                         if !local_barge_in_bg.swap(false, Ordering::AcqRel) {
                             continue;
+                        }
+                        // For transports that require explicit cancellation (Codex delegated brain
+                        // & Grok Realtime `response.cancel`), cancel in-flight provider state and
+                        // flush stale pre-barge-in events while leaving Gemini server-VAD untouched.
+                        if session.requires_explicit_local_barge_in_interrupt() {
+                            let _ = session.interrupt().await;
                         }
                         voice_event = Some(Ok(Some(VoiceEvent::Interrupted)));
                     }
@@ -5132,7 +5438,13 @@ impl QuackApplianceController {
                             }
 
                             stamp_local_vad_eos(&mut timer, turn_origin_ms_since_session);
-                            flush_turn_usage(&mut turn_usage, &mut step_usage, &mut timer);
+                            flush_turn_usage(
+    &mut turn_usage,
+    &mut step_usage,
+    &mut timer,
+    active_usage_provider,
+    &voice_model_id,
+);
                             runtime.ctx.traces.push(timer.finish("interrupted"));
                             let _ = runtime.ctx.traces.reset_spatial_turn_if_epoch(spatial_epoch);
                             turn_id = runtime.ctx.sessions.barge_in();
@@ -5503,7 +5815,13 @@ impl QuackApplianceController {
                                 "ok"
                             };
                             stamp_local_vad_eos(&mut timer, turn_origin_ms_since_session);
-                            flush_turn_usage(&mut turn_usage, &mut step_usage, &mut timer);
+                            flush_turn_usage(
+    &mut turn_usage,
+    &mut step_usage,
+    &mut timer,
+    active_usage_provider,
+    &voice_model_id,
+);
                             runtime.ctx.traces.push(timer.finish(turn_status));
                             timer = ActiveTurnTimer::start(
                                 turn_id,
@@ -5980,7 +6298,13 @@ impl QuackApplianceController {
             timer.trace.dropped_pcm_frames = take_turn_dropped_pcm();
             timer.trace.go_away = go_away_received;
             stamp_local_vad_eos(&mut timer, turn_origin_ms_since_session);
-            flush_turn_usage(&mut turn_usage, &mut step_usage, &mut timer);
+            flush_turn_usage(
+                &mut turn_usage,
+                &mut step_usage,
+                &mut timer,
+                active_usage_provider,
+                &voice_model_id,
+            );
             if !outcome_ok {
                 publish_terminal_error(&timer.trace);
             }
@@ -6676,6 +7000,25 @@ fn extract_ws_close_code(msg: &str) -> Option<u16> {
         }
     }
     None
+}
+
+/// Resolve a provider voice name with explicit Companion override precedence:
+/// 1. Explicit Phone Companion / settings override (`explicit == true`)
+/// 2. Explicit `quack.toml` `[quack.voice].<provider>_voice` config
+/// 3. Provider default via `normalize("")`
+fn resolve_provider_voice_selection(
+    explicit: bool,
+    setting_voice: &str,
+    config_voice: &str,
+    normalize: fn(&str) -> &'static str,
+) -> String {
+    if explicit && !setting_voice.trim().is_empty() {
+        normalize(setting_voice).to_string()
+    } else if !config_voice.trim().is_empty() {
+        normalize(config_voice).to_string()
+    } else {
+        normalize("").to_string()
+    }
 }
 
 /// True when `session.next_event(...)` returned an inactivity read timeout rather than a
@@ -7990,6 +8333,144 @@ mod capture_tests {
         assert!(err.contains("QUACK_TEST_MISSING_VOICE_ENV_KEY"), "unexpected error: {err}");
     }
 
+    #[test]
+    fn multi_provider_voice_routing_supports_codex_alongside_gemini_and_respects_preference() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_codex_access = ["codex", "voice", "fixture", "1"].join("-");
+        let fake_codex_refresh = ["codex", "voice", "rot", "1"].join("-");
+        let fake_gemini_fallback = ["gemini", "voice", "fixture", "2"].join("-");
+        let fake_xai_access = ["xai", "voice", "fixture", "3"].join("-");
+        let fake_xai_refresh = ["xai", "voice", "rot", "3"].join("-");
+        let codex_tok = quack_agent::CodexOAuthTokens {
+            access_token: fake_codex_access,
+            refresh_token: Some(fake_codex_refresh),
+            expires_at: Some(u64::MAX / 2),
+            account_id: Some("acct_test".into()),
+            residency: None,
+            owner_unit_id: None,
+        };
+        quack_agent::save_codex_tokens(dir.path(), &codex_tok).unwrap();
+
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        cfg.quack.api_key_env = "QUACK_TEST_MISSING_VOICE_ENV_KEY".into();
+        let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+
+        // With ONLY openai_codex linked (no Gemini key), auto mode is ready and selects OpenAiCodex.
+        assert!(controller.has_voice_api_key());
+        let (gemini_key, candidates) = controller.resolve_voice_candidates().unwrap();
+        assert!(gemini_key.is_none());
+        assert_eq!(candidates, vec![quack_agent::VoiceProviderKind::OpenAiCodex]);
+
+        // Switching Phone Companion setting to "gemini" enforces Gemini-only (no silent ChatGPT use).
+        controller
+            .runtime()
+            .ctx
+            .settings
+            .patch(quack_agent::state::SettingsPatch {
+                voice_provider: Some("gemini".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!controller.has_voice_api_key());
+
+        // Switching to "xai_grok" without xAI linked is also fail-closed and reports xAI setup notice.
+        controller
+            .runtime()
+            .ctx
+            .settings
+            .patch(quack_agent::state::SettingsPatch {
+                voice_provider: Some("xai_grok".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!controller.has_voice_api_key());
+        assert!(controller.voice_api_key_setup_notice().contains("Sign in with xAI"));
+
+        // Add Gemini key alongside openai_codex: "gemini" uses Gemini only, "auto" uses Codex -> Gemini.
+        let auth_path = dir.path().join("ai-auth.json");
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&auth_path).unwrap()).unwrap();
+        raw["providers"]["gemini"] = serde_json::json!({
+            "credential": fake_gemini_fallback,
+            "source": "saved",
+            "updated_at": 1_700_000_000u64,
+        });
+        std::fs::write(&auth_path, serde_json::to_vec(&raw).unwrap()).unwrap();
+
+        controller
+            .runtime()
+            .ctx
+            .settings
+            .patch(quack_agent::state::SettingsPatch {
+                voice_provider: Some("gemini".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(controller.has_voice_api_key());
+        let (gemini_key, candidates) = controller.resolve_voice_candidates().unwrap();
+        assert_eq!(gemini_key.as_deref(), Some(fake_gemini_fallback.as_str()));
+        assert_eq!(candidates, vec![quack_agent::VoiceProviderKind::Gemini]);
+
+        controller
+            .runtime()
+            .ctx
+            .settings
+            .patch(quack_agent::state::SettingsPatch {
+                voice_provider: Some("auto".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let (gemini_key, candidates) = controller.resolve_voice_candidates().unwrap();
+        assert_eq!(gemini_key.as_deref(), Some(fake_gemini_fallback.as_str()));
+        assert_eq!(
+            candidates,
+            vec![
+                quack_agent::VoiceProviderKind::OpenAiCodex,
+                quack_agent::VoiceProviderKind::Gemini,
+            ]
+        );
+
+        // Add xAI OAuth alongside ChatGPT + Gemini:
+        // "auto" keeps OpenAiCodex #1 -> XaiGrok #2 -> Gemini #3 (never disturbs GPT-Live priority).
+        quack_agent::save_xai_tokens(
+            dir.path(),
+            &quack_agent::XaiOAuthTokens {
+                access_token: fake_xai_access,
+                refresh_token: Some(fake_xai_refresh),
+                expires_at: Some(u64::MAX / 2),
+                token_endpoint: Some("https://accounts.x.ai/oauth2/token".into()),
+                owner_unit_id: None,
+            },
+        )
+        .unwrap();
+        let (gemini_key, candidates) = controller.resolve_voice_candidates().unwrap();
+        assert_eq!(gemini_key.as_deref(), Some(fake_gemini_fallback.as_str()));
+        assert_eq!(
+            candidates,
+            vec![
+                quack_agent::VoiceProviderKind::OpenAiCodex,
+                quack_agent::VoiceProviderKind::XaiGrok,
+                quack_agent::VoiceProviderKind::Gemini,
+            ]
+        );
+
+        // Explicit "xai_grok" pins strictly to XaiGrok.
+        controller
+            .runtime()
+            .ctx
+            .settings
+            .patch(quack_agent::state::SettingsPatch {
+                voice_provider: Some("xai_grok".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let (_gemini_key, candidates) = controller.resolve_voice_candidates().unwrap();
+        assert_eq!(candidates, vec![quack_agent::VoiceProviderKind::XaiGrok]);
+    }
+
     #[cfg(feature = "qa")]
     #[test]
     fn has_voice_api_key_accepts_qa_injected_session_without_consuming_it() {
@@ -8245,6 +8726,8 @@ mod capture_tests {
         sent_texts: std::sync::Mutex<Vec<String>>,
         sent_silent_contexts: std::sync::Mutex<Vec<String>>,
         pending_batch_ids: std::sync::Mutex<Vec<String>>,
+        explicit_barge_in_interrupt: bool,
+        interrupt_calls: std::sync::atomic::AtomicUsize,
     }
 
     #[cfg(feature = "qa")]
@@ -8264,7 +8747,14 @@ mod capture_tests {
                 sent_texts: std::sync::Mutex::new(Vec::new()),
                 sent_silent_contexts: std::sync::Mutex::new(Vec::new()),
                 pending_batch_ids: std::sync::Mutex::new(Vec::new()),
+                explicit_barge_in_interrupt: false,
+                interrupt_calls: std::sync::atomic::AtomicUsize::new(0),
             }
+        }
+
+        fn with_explicit_barge_in_interrupt(mut self) -> Self {
+            self.explicit_barge_in_interrupt = true;
+            self
         }
 
         fn register_batch(&self, ids: &[&str]) {
@@ -8360,7 +8850,11 @@ mod capture_tests {
                     .iter()
                     .any(|id| !call_ids.iter().any(|c| *c == id.as_str()))
         }
+        fn requires_explicit_local_barge_in_interrupt(&self) -> bool {
+            self.explicit_barge_in_interrupt
+        }
         async fn interrupt(&self) -> Result<(), String> {
+            self.interrupt_calls.fetch_add(1, Ordering::AcqRel);
             Ok(())
         }
         async fn next_event(&self, timeout: Duration) -> Result<Option<VoiceEvent>, String> {
@@ -13632,6 +14126,87 @@ mod capture_tests {
             traces[0].first_audio_ms.is_some() && traces[0].suppressed_audio_chunks == 0,
             "server-EOS prompted reply inside post-sound window must play: {:?}",
             traces[0]
+        );
+        handle.cancel(&controller);
+    }
+
+    #[test]
+    fn resolve_provider_voice_selection_honors_toml_until_companion_explicit_override() {
+        // Default runtime settings (explicit=false, "sol"/"ara") must NOT shadow explicit TOML voice.
+        assert_eq!(
+            resolve_provider_voice_selection(
+                false,
+                "sol",
+                "breeze",
+                quack_agent::resolve_chatgpt_live_voice,
+            ),
+            "breeze"
+        );
+        assert_eq!(
+            resolve_provider_voice_selection(
+                false,
+                "ara",
+                "rex",
+                quack_agent::resolve_xai_live_voice,
+            ),
+            "rex"
+        );
+        // Once the user explicitly picks a voice via Phone Companion (even the default "sol"),
+        // explicit=true overrides quack.toml.
+        assert_eq!(
+            resolve_provider_voice_selection(
+                true,
+                "sol",
+                "breeze",
+                quack_agent::resolve_chatgpt_live_voice,
+            ),
+            "sol"
+        );
+        // Empty TOML + unset Companion falls back to provider default.
+        assert_eq!(
+            resolve_provider_voice_selection(
+                false,
+                "sol",
+                "",
+                quack_agent::resolve_chatgpt_live_voice,
+            ),
+            "sol"
+        );
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn local_barge_in_invokes_transport_interrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(
+            ScriptedResultVoiceSession::new().with_explicit_barge_in_interrupt(),
+        );
+        session.push_ok(VoiceEvent::SessionReady);
+        session.push_ok(VoiceEvent::InputTranscript("Tell me a story".into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![17u8; 4_800]));
+        controller.inject_qa_voice(session.clone());
+
+        let handle = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        handle.local_barge_in(&controller);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && session.interrupt_calls.load(Ordering::Acquire) == 0 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            session.interrupt_calls.load(Ordering::Acquire) >= 1,
+            "local barge-in must invoke session.interrupt() to cancel Codex/Grok generations"
         );
         handle.cancel(&controller);
     }

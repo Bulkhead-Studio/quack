@@ -1,0 +1,2599 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+//! Pure-Rust WebRTC (`str0m`) + Opus (`opus-pure`) full-duplex voice session for OpenAI's
+//! Sign in with ChatGPT (`gpt-live-1.1-codex`) endpoint, paired with a delegated Codex
+//! `/responses` tool-calling brain loop that bridges seamlessly onto Quack's [`VoiceSession`]
+//! trait.
+//!
+//! **100% SILENT BY DESIGN:** Never opens physical audio hardware; streams 16 kHz PCM16 uplink
+//! encoded as RFC 6716 Opus over SRTP and decodes remote Opus audio straight to 24 kHz PCM16
+//! [`VoiceEvent::AudioPcm24k`] frames.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use opus_pure::{Application as OpusApplication, MAX_PACKET_BYTES, OpusDecoder, OpusEncoder};
+use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderName, HeaderValue};
+use reqwest::redirect::Policy;
+use serde_json::{Value, json};
+use str0m::channel::ChannelId;
+use str0m::change::SdpAnswer;
+use str0m::format::Codec;
+use str0m::media::{Direction, Frequency, MediaKind, MediaTime, Mid};
+use str0m::net::{Protocol, Receive};
+use str0m::{Candidate, Event as RtcEvent, IceConnectionState, Input, Output, Rtc, RtcConfig};
+use tokio::net::UdpSocket;
+use tokio::sync::{Mutex, mpsc};
+use tokio::task::JoinHandle;
+
+use crate::codex_auth::{
+    CODEX_BACKEND_BASE_URL, CodexAuthError, CodexFlockRefreshHook, codex_request_headers,
+    resolve_codex_access_token_after_unauthorized, resolve_codex_access_token_with_flock,
+};
+use crate::voice::{ToolDefinition, VoiceEvent, VoiceSession, VoiceSessionConfig, WavStats};
+
+/// Default ChatGPT subscription live voice model (matches `openai/codex` & Hermes Agent).
+pub const DEFAULT_CODEX_LIVE_MODEL: &str = "gpt-live-1.1-codex";
+
+/// Default ChatGPT Codex brain model used to execute delegated Quack tool calls via `/responses`.
+pub const DEFAULT_CODEX_BRAIN_MODEL: &str = "gpt-5.4";
+
+/// Default prebuilt voice name accepted by the ChatGPT subscription live endpoint.
+pub const DEFAULT_CODEX_LIVE_VOICE: &str = "sol";
+
+/// Complete voice catalog accepted by `chatgpt.com/backend-api/codex/realtime/calls`.
+/// Standard OpenAI API voices (`cedar`, `marin`) and Gemini voices (`Kore`, `Aoede`) are refused.
+pub const CHATGPT_LIVE_VOICES: &[&str] = &[
+    "sol", "arbor", "breeze", "cove", "ember", "juniper", "maple", "spruce", "vale",
+];
+
+/// Concrete live voice backend selected for a turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoiceProviderKind {
+    Gemini,
+    OpenAiCodex,
+    XaiGrok,
+}
+
+impl VoiceProviderKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Gemini => "gemini",
+            Self::OpenAiCodex => "openai_codex",
+            Self::XaiGrok => "xai_grok",
+        }
+    }
+}
+
+/// Household/config voice provider routing preference (`"auto" | "gemini" | "openai_codex" | "xai_grok"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VoiceProviderPreference {
+    /// Prefer ChatGPT subscription (`openai_codex`) when connected, then Sign in with xAI
+    /// (`xai_grok`), then Gemini Live (`gemini`), automatically failing over on quota/auth refusal.
+    #[default]
+    Auto,
+    /// Use Google Gemini Live only.
+    Gemini,
+    /// Use Sign in with ChatGPT (`gpt-live-1.1-codex`) only.
+    OpenAiCodex,
+    /// Use Sign in with xAI (`grok-voice-latest`) only.
+    XaiGrok,
+}
+
+impl VoiceProviderPreference {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "" | "auto" => Some(Self::Auto),
+            "gemini" | "gemini_live" => Some(Self::Gemini),
+            "openai_codex" | "chatgpt" | "gpt_live" | "codex" => Some(Self::OpenAiCodex),
+            "xai_grok" | "xai" | "grok" | "grok_live" | "xai_oauth" => Some(Self::XaiGrok),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Gemini => "gemini",
+            Self::OpenAiCodex => "openai_codex",
+            Self::XaiGrok => "xai_grok",
+        }
+    }
+}
+
+/// Ordered candidate live voice providers to attempt for the next turn, given configured
+/// preference and credential availability.
+pub fn ordered_voice_providers(
+    preference: VoiceProviderPreference,
+    has_codex: bool,
+    has_xai: bool,
+    has_gemini: bool,
+) -> Vec<VoiceProviderKind> {
+    let mut out = Vec::with_capacity(3);
+    match preference {
+        VoiceProviderPreference::Auto => {
+            if has_codex {
+                out.push(VoiceProviderKind::OpenAiCodex);
+            }
+            if has_xai {
+                out.push(VoiceProviderKind::XaiGrok);
+            }
+            if has_gemini {
+                out.push(VoiceProviderKind::Gemini);
+            }
+        }
+        VoiceProviderPreference::Gemini => {
+            if has_gemini {
+                out.push(VoiceProviderKind::Gemini);
+            }
+        }
+        VoiceProviderPreference::OpenAiCodex => {
+            if has_codex {
+                out.push(VoiceProviderKind::OpenAiCodex);
+            }
+        }
+        VoiceProviderPreference::XaiGrok => {
+            if has_xai {
+                out.push(VoiceProviderKind::XaiGrok);
+            }
+        }
+    }
+    out
+}
+
+/// Returns `true` when a Gemini Live connection error reflects depleted credits/quota or auth
+/// refusal (HTTP 402/429/401/403), making fallback to another configured provider appropriate.
+pub fn is_gemini_fallback_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("402")
+        || lower.contains("429")
+        || lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("quota")
+        || lower.contains("resource_exhausted")
+        || lower.contains("billing")
+        || lower.contains("credit")
+}
+
+const CHATGPT_CALL_QUERY: &str = "intent=quicksilver&architecture=avas";
+const CODEX_ALPHA_HEADER: &str = "quicksilver=v2";
+const MAX_SDP_ANSWER_BYTES: usize = 256 * 1024;
+const MAX_RESPONSES_BODY_BYTES: usize = 2 * 1024 * 1024;
+/// Codex FramelessBidi `*.context.append` chunk cap (`methods_frameless_bidi.rs::CONTEXT_APPEND_MAX_BYTES`).
+const APPEND_BYTE_LIMIT: usize = 500;
+const OPUS_UPLINK_FRAME_SAMPLES_16K: usize = 320; // 20 ms @ 16 kHz mono
+const OPUS_UPLINK_FRAME_BYTES_16K: usize = OPUS_UPLINK_FRAME_SAMPLES_16K * 2;
+const OPUS_RTP_TICKS_PER_20MS: u64 = 960; // RFC 7587: 48 kHz RTP clock, 20 ms = 960
+const OPUS_DECODE_MAX_SAMPLES_24K: usize = 2_880; // 120 ms max RFC 6716 frame @ 24 kHz
+const MAX_BRAIN_TOOL_ROUNDS: usize = 4;
+const MAX_BRAIN_HISTORY_ITEMS: usize = 32;
+const MAX_TRANSCRIPT_WINDOW_CHARS: usize = 3_000;
+const CONNECT_READY_TIMEOUT: Duration = Duration::from_secs(20);
+/// HTTP timeout for SDP signaling and delegated Codex `/responses` brain calls.
+/// Strictly shorter than the voice bridge's 25 s `next_event` active-turn timeout so a stalled
+/// delegated brain call surfaces cleanly via `VoiceEvent::Error` before the outer voice loop times out.
+const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Normalize a requested voice name into the ChatGPT subscription live catalog.
+pub fn resolve_chatgpt_live_voice(requested: &str) -> &'static str {
+    let trimmed = requested.trim();
+    for &v in CHATGPT_LIVE_VOICES {
+        if v.eq_ignore_ascii_case(trimmed) {
+            return v;
+        }
+    }
+    DEFAULT_CODEX_LIVE_VOICE
+}
+
+/// Structured error from opening or running a ChatGPT Live session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodexLiveError {
+    /// ChatGPT plan's rolling voice allowance is spent (HTTP 429).
+    QuotaExhausted { status: u16, detail: String },
+    /// ChatGPT plan refused the sign-in or token (HTTP 400/401/403).
+    AuthRefused { status: u16, detail: String },
+    /// No ChatGPT OAuth credential stored or refresh failed requiring relogin.
+    MissingCredentials(String),
+    /// Network / WebRTC transport failure.
+    Transport(String),
+    /// Unexpected vendor response or protocol violation.
+    Protocol(String),
+}
+
+impl CodexLiveError {
+    /// Whether `auto` provider routing should transparently fall back to the next provider (e.g. Gemini).
+    pub fn is_fallback_eligible(&self) -> bool {
+        matches!(
+            self,
+            Self::QuotaExhausted { .. }
+                | Self::AuthRefused { .. }
+                | Self::MissingCredentials(_)
+        )
+    }
+
+    /// Short machine-readable classification for `TurnTrace` / `log::kv`.
+    pub fn kind_tag(&self) -> &'static str {
+        match self {
+            Self::QuotaExhausted { .. } => "codex_quota_exhausted",
+            Self::AuthRefused { .. } => "codex_auth_refused",
+            Self::MissingCredentials(_) => "codex_missing_credentials",
+            Self::Transport(_) => "codex_transport_error",
+            Self::Protocol(_) => "codex_protocol_error",
+        }
+    }
+}
+
+impl fmt::Display for CodexLiveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::QuotaExhausted { status, detail } => {
+                write!(f, "ChatGPT Live voice quota exhausted (HTTP {status}): {detail}")
+            }
+            Self::AuthRefused { status, detail } => {
+                write!(f, "ChatGPT Live refused sign-in (HTTP {status}): {detail}")
+            }
+            Self::MissingCredentials(msg) => write!(f, "ChatGPT Live credentials unavailable: {msg}"),
+            Self::Transport(msg) => write!(f, "ChatGPT Live transport error: {msg}"),
+            Self::Protocol(msg) => write!(f, "ChatGPT Live protocol error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for CodexLiveError {}
+
+impl From<CodexAuthError> for CodexLiveError {
+    fn from(err: CodexAuthError) -> Self {
+        match err {
+            CodexAuthError::Missing
+            | CodexAuthError::ReloginRequired(_)
+            | CodexAuthError::OwnerUnavailable(_) => Self::MissingCredentials(err.to_string()),
+            CodexAuthError::RateLimited { detail, .. } => Self::QuotaExhausted {
+                status: 429,
+                detail,
+            },
+            CodexAuthError::Http { status, detail } if matches!(status, 400 | 401 | 403) => {
+                Self::AuthRefused { status, detail }
+            }
+            other => Self::Transport(other.to_string()),
+        }
+    }
+}
+
+/// Connection tuning for [`OpenAiCodexLiveSession`].
+#[derive(Clone)]
+pub struct CodexVoiceConnectOptions {
+    /// Override Codex backend base URL (defaults to `https://chatgpt.com/backend-api/codex`).
+    pub base_url: String,
+    /// Override OAuth issuer URL (defaults to `https://auth.openai.com`).
+    pub issuer_override: Option<String>,
+    /// Model used for the delegated Codex `/responses` tool-calling brain.
+    pub brain_model: String,
+    /// Timeout waiting for ICE + `oai-events` DataChannel + `session.started`.
+    pub ready_timeout: Duration,
+    /// Bind loopback-only UDP (used in deterministic offline tests).
+    pub loopback_only: bool,
+    /// Optional Flock owner-unit refresh brokering hook.
+    pub broker_from_owner: Option<CodexFlockRefreshHook>,
+    /// Optional Flock broadcast trigger after local single-use refresh-token rotation.
+    pub on_rotated_broadcast: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl fmt::Debug for CodexVoiceConnectOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CodexVoiceConnectOptions")
+            .field("base_url", &self.base_url)
+            .field("issuer_override", &self.issuer_override)
+            .field("brain_model", &self.brain_model)
+            .field("ready_timeout", &self.ready_timeout)
+            .field("loopback_only", &self.loopback_only)
+            .finish()
+    }
+}
+
+impl Default for CodexVoiceConnectOptions {
+    fn default() -> Self {
+        Self {
+            base_url: CODEX_BACKEND_BASE_URL.to_string(),
+            issuer_override: None,
+            brain_model: DEFAULT_CODEX_BRAIN_MODEL.to_string(),
+            ready_timeout: CONNECT_READY_TIMEOUT,
+            loopback_only: false,
+            broker_from_owner: None,
+            on_rotated_broadcast: None,
+        }
+    }
+}
+
+fn ensure_str0m_crypto() {
+    static INIT: OnceLock<()> = OnceLock::new();
+    INIT.get_or_init(|| {
+        str0m::crypto::from_feature_flags().install_process_default();
+    });
+}
+
+fn build_http_client() -> Result<reqwest::Client, CodexLiveError> {
+    crate::voice::ensure_rustls_crypto_provider();
+    reqwest::Client::builder()
+        .redirect(Policy::none())
+        .timeout(HTTP_TIMEOUT)
+        .build()
+        .map_err(|e| CodexLiveError::Transport(e.to_string()))
+}
+
+/// Extract the actionable notice from a ChatGPT realtime call HTTP error body.
+pub fn extract_chatgpt_vendor_detail(raw: &str) -> String {
+    if let Ok(parsed) = serde_json::from_str::<Value>(raw) {
+        if let Some(notice) = parsed
+            .get("voice_limit_message")
+            .and_then(|v| v.get("description_markdown"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return notice.chars().take(400).collect();
+        }
+        if let Some(msg) = parsed
+            .get("error")
+            .and_then(|e| e.get("message").or(Some(e)))
+            .and_then(Value::as_str)
+            .or_else(|| parsed.get("detail").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return msg.chars().take(400).collect();
+        }
+    }
+    raw.trim().chars().take(400).collect()
+}
+
+/// Build the `session` JSON object for `POST /backend-api/codex/realtime/calls`.
+pub fn build_chatgpt_live_session_json(cfg: &VoiceSessionConfig) -> Value {
+    let model = if cfg.model.trim().is_empty() || cfg.model.starts_with("models/gemini") {
+        DEFAULT_CODEX_LIVE_MODEL
+    } else {
+        cfg.model.trim()
+    };
+    let voice = resolve_chatgpt_live_voice(&cfg.voice);
+    let instructions = build_delegation_voice_instructions(&cfg.system_instruction);
+    json!({
+        "model": model,
+        "instructions": instructions,
+        "audio": {
+            "output": {
+                "voice": voice
+            }
+        },
+        "delegation": {
+            "type": "client"
+        }
+    })
+}
+
+/// Construct the exact system instruction string sent to `gpt-live-1.1-codex` (also used to
+/// stamp accurate `TurnTrace.prompt_sha256` before connection).
+pub fn build_delegation_voice_instructions(base_instruction: &str) -> String {
+    let delegation_addendum = "\
+VOICE DELEGATION CONTRACT:\n\
+- You are the live full-duplex voice interface for Project Quack, a calm family smart display.\n\
+- For casual greetings, small talk, simple questions, or clarifications, answer concisely in the user's spoken language (EN/HE/RU).\n\
+- For ANY action or lookup (smart home lights/devices, timers, alarms, music, YouTube, Sound Packs, cameras, weather, calendar, web search, memory, boards, canvas, device volume/brightness/sleep), ALWAYS delegate to the client backend instead of guessing or pretending the action happened.\n\
+- When the client sends commentary with a tool result or answer, speak it naturally, concisely, and faithfully in the user's language without inventing extra facts.";
+    let trimmed = base_instruction.trim();
+    if trimmed.is_empty() {
+        delegation_addendum.to_string()
+    } else {
+        format!("{delegation_addendum}\n\n{trimmed}")
+    }
+}
+
+/// Split text into UTF-8 char-boundary-safe chunks of at most `max_bytes` bytes for
+/// Codex FramelessBidi `session.context.append` / `delegation.context.append`.
+pub fn chunk_commentary(text: &str, max_bytes: usize) -> Vec<String> {
+    let clean: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.is_empty() || max_bytes == 0 {
+        return Vec::new();
+    }
+    if clean.len() <= max_bytes {
+        return vec![clean];
+    }
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    while start < clean.len() {
+        let mut end = (start + max_bytes).min(clean.len());
+        while end > start && !clean.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end < clean.len()
+            && let Some(rel_space) = clean[start..end].rfind(' ')
+            && rel_space > 0
+        {
+            end = start + rel_space;
+        }
+        let slice = clean[start..end].trim();
+        if !slice.is_empty() {
+            chunks.push(slice.to_string());
+        }
+        start = end;
+        while start < clean.len() && clean.as_bytes()[start] == b' ' {
+            start += 1;
+        }
+    }
+    chunks
+}
+
+/// Build a FramelessBidi `delegation.context.append` or `session.context.append` JSON frame.
+fn build_context_append_frame(
+    delegation_item_id: Option<&str>,
+    channel: &str,
+    chunk: &str,
+) -> Value {
+    let content = json!([{
+        "type": "input_text",
+        "text": chunk,
+    }]);
+    if let Some(id) = delegation_item_id.filter(|s| !s.is_empty()) {
+        json!({
+            "type": "delegation.context.append",
+            "delegation_item_id": id,
+            "channel": channel,
+            "content": content,
+        })
+    } else {
+        json!({
+            "type": "session.context.append",
+            "channel": channel,
+            "content": content,
+        })
+    }
+}
+
+/// Convert Quack's `ToolDefinition` declarations into OpenAI Responses function tools.
+pub fn to_responses_tools(tools: &[ToolDefinition]) -> Vec<Value> {
+    tools
+        .iter()
+        .map(|t| {
+            json!({
+                "type": "function",
+                "name": t.name,
+                "description": t.description,
+                "parameters": t.parameters,
+            })
+        })
+        .collect()
+}
+
+/// Exchange an SDP offer with `POST {base_url}/realtime/calls?intent=quicksilver&architecture=avas`.
+async fn exchange_chatgpt_realtime_call(
+    base_url: &str,
+    access_token: &str,
+    sdp_offer: &str,
+    session_json: &Value,
+) -> Result<(String, String), CodexLiveError> {
+    let client = build_http_client()?;
+    let call_uuid = uuid::Uuid::new_v4().to_string();
+    let mut headers = codex_request_headers(access_token, base_url)?;
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    headers.insert(
+        HeaderName::from_static("openai-alpha"),
+        HeaderValue::from_static(CODEX_ALPHA_HEADER),
+    );
+    if let Ok(v) = HeaderValue::from_str(&call_uuid) {
+        headers.insert(HeaderName::from_static("session-id"), v.clone());
+        headers.insert(HeaderName::from_static("thread-id"), v.clone());
+        headers.insert(HeaderName::from_static("x-session-id"), v);
+    }
+
+    let url = format!(
+        "{}/realtime/calls?{CHATGPT_CALL_QUERY}",
+        base_url.trim_end_matches('/')
+    );
+    let resp = client
+        .post(&url)
+        .headers(headers)
+        .json(&json!({
+            "sdp": sdp_offer,
+            "session": session_json,
+        }))
+        .send()
+        .await
+        .map_err(|e| CodexLiveError::Transport(e.without_url().to_string()))?;
+
+    let status = resp.status().as_u16();
+    let location = resp
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+
+    let mut body = Vec::new();
+    let mut resp = resp;
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| CodexLiveError::Transport(e.without_url().to_string()))?
+    {
+        let remaining = (MAX_SDP_ANSWER_BYTES + 1).saturating_sub(body.len());
+        if remaining == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+    }
+    let text = String::from_utf8_lossy(&body).to_string();
+
+    if status == 429 {
+        return Err(CodexLiveError::QuotaExhausted {
+            status,
+            detail: extract_chatgpt_vendor_detail(&text),
+        });
+    }
+    if matches!(status, 400 | 401 | 403) {
+        return Err(CodexLiveError::AuthRefused {
+            status,
+            detail: extract_chatgpt_vendor_detail(&text),
+        });
+    }
+    if !(200..300).contains(&status) {
+        return Err(CodexLiveError::Transport(format!(
+            "HTTP {status}: {}",
+            extract_chatgpt_vendor_detail(&text)
+        )));
+    }
+    if !text.starts_with("v=0") || body.len() > MAX_SDP_ANSWER_BYTES {
+        return Err(CodexLiveError::Protocol(
+            "ChatGPT realtime call response did not contain a valid SDP answer".into(),
+        ));
+    }
+
+    let call_id = location
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&call_uuid)
+        .to_string();
+    Ok((call_id, text))
+}
+
+// ---------------------------------------------------------------------------
+// Delegated Codex `/responses` Brain Client (SSE + JSON)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BrainFunctionCall {
+    pub call_id: String,
+    pub name: String,
+    pub arguments: Value,
+    pub raw_arguments: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BrainStepOutput {
+    pub spoken_text: String,
+    pub function_calls: Vec<BrainFunctionCall>,
+}
+
+/// Client for `POST {base_url}/responses` used as the tool-calling brain behind `gpt-live-1.1-codex`.
+#[derive(Clone)]
+pub struct CodexResponsesClient {
+    base_url: String,
+    brain_model: String,
+    access_token: String,
+    instructions: String,
+    tools_json: Vec<Value>,
+}
+
+impl CodexResponsesClient {
+    pub fn new(
+        base_url: String,
+        brain_model: String,
+        access_token: String,
+        instructions: String,
+        tools: &[ToolDefinition],
+    ) -> Self {
+        Self {
+            base_url,
+            brain_model,
+            access_token,
+            instructions,
+            tools_json: to_responses_tools(tools),
+        }
+    }
+
+    pub async fn run_step(&self, input: &[Value]) -> Result<BrainStepOutput, CodexLiveError> {
+        let client = build_http_client()?;
+        let mut headers = codex_request_headers(&self.access_token, &self.base_url)?;
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
+
+        let url = format!("{}/responses", self.base_url.trim_end_matches('/'));
+        let mut body = json!({
+            "model": self.brain_model,
+            "stream": true,
+            "store": false,
+            "instructions": self.instructions,
+            "input": input,
+            "tool_choice": "auto",
+            "parallel_tool_calls": true,
+        });
+        if !self.tools_json.is_empty() {
+            body["tools"] = Value::Array(self.tools_json.clone());
+        }
+
+        let resp = client
+            .post(&url)
+            .headers(headers)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| CodexLiveError::Transport(e.without_url().to_string()))?;
+
+        let status = resp.status().as_u16();
+        let is_sse = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.contains("text/event-stream"));
+
+        let mut raw = Vec::new();
+        let mut resp = resp;
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| CodexLiveError::Transport(e.without_url().to_string()))?
+        {
+            let remaining = MAX_RESPONSES_BODY_BYTES.saturating_sub(raw.len());
+            if remaining == 0 {
+                break;
+            }
+            raw.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+        }
+
+        let body_text = String::from_utf8_lossy(&raw);
+        if status == 429 {
+            return Err(CodexLiveError::QuotaExhausted {
+                status,
+                detail: extract_chatgpt_vendor_detail(&body_text),
+            });
+        }
+        if matches!(status, 400 | 401 | 403) {
+            return Err(CodexLiveError::AuthRefused {
+                status,
+                detail: extract_chatgpt_vendor_detail(&body_text),
+            });
+        }
+        if !(200..300).contains(&status) {
+            return Err(CodexLiveError::Transport(format!(
+                "Codex /responses HTTP {status}: {}",
+                extract_chatgpt_vendor_detail(&body_text)
+            )));
+        }
+
+        if is_sse || body_text.trim_start().starts_with("event:") || body_text.trim_start().starts_with("data:") {
+            parse_codex_responses_sse(&body_text)
+        } else {
+            parse_codex_responses_json(&body_text)
+        }
+    }
+}
+
+fn parse_function_call_item(item: &Value) -> Option<BrainFunctionCall> {
+    if item.get("type").and_then(Value::as_str) != Some("function_call") {
+        return None;
+    }
+    let call_id = item
+        .get("call_id")
+        .or_else(|| item.get("id"))
+        .and_then(Value::as_str)?
+        .trim()
+        .to_string();
+    let name = item.get("name").and_then(Value::as_str)?.trim().to_string();
+    if call_id.is_empty() || name.is_empty() {
+        return None;
+    }
+    let raw_arguments = match item.get("arguments") {
+        Some(Value::String(s)) => s.clone(),
+        Some(other) => other.to_string(),
+        None => "{}".to_string(),
+    };
+    let arguments = serde_json::from_str::<Value>(&raw_arguments).unwrap_or_else(|_| json!({}));
+    Some(BrainFunctionCall {
+        call_id,
+        name,
+        arguments,
+        raw_arguments,
+    })
+}
+
+fn extract_message_text_from_item(item: &Value) -> String {
+    if item.get("type").and_then(Value::as_str) != Some("message") {
+        return String::new();
+    }
+    let Some(content) = item.get("content").and_then(Value::as_array) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for part in content {
+        let ptype = part.get("type").and_then(Value::as_str).unwrap_or("");
+        if matches!(ptype, "output_text" | "text")
+            && let Some(t) = part.get("text").and_then(Value::as_str)
+        {
+            out.push_str(t);
+        }
+    }
+    out
+}
+
+/// Parse a Codex `/responses` SSE stream into spoken text + function calls.
+pub fn parse_codex_responses_sse(sse: &str) -> Result<BrainStepOutput, CodexLiveError> {
+    let mut text_deltas = String::new();
+    let mut message_done_text = String::new();
+    let mut calls: Vec<BrainFunctionCall> = Vec::new();
+    let mut seen_call_ids: BTreeMap<String, usize> = BTreeMap::new();
+
+    for line in sse.lines() {
+        let line = line.trim();
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+        let Ok(ev) = serde_json::from_str::<Value>(data) else {
+            continue;
+        };
+        let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or("");
+        match ev_type {
+            "response.output_text.delta" => {
+                if let Some(d) = ev.get("delta").and_then(Value::as_str) {
+                    text_deltas.push_str(d);
+                }
+            }
+            "response.output_item.done" => {
+                if let Some(item) = ev.get("item") {
+                    if let Some(fc) = parse_function_call_item(item) {
+                        if let Some(&idx) = seen_call_ids.get(&fc.call_id) {
+                            calls[idx] = fc;
+                        } else {
+                            seen_call_ids.insert(fc.call_id.clone(), calls.len());
+                            calls.push(fc);
+                        }
+                    } else {
+                        let msg_text = extract_message_text_from_item(item);
+                        if !msg_text.is_empty() {
+                            if !message_done_text.is_empty() {
+                                message_done_text.push(' ');
+                            }
+                            message_done_text.push_str(&msg_text);
+                        }
+                    }
+                }
+            }
+            "response.completed" => {
+                if let Some(output) = ev
+                    .get("response")
+                    .and_then(|r| r.get("output"))
+                    .and_then(Value::as_array)
+                {
+                    for item in output {
+                        if let Some(fc) = parse_function_call_item(item)
+                            && !seen_call_ids.contains_key(&fc.call_id)
+                        {
+                            seen_call_ids.insert(fc.call_id.clone(), calls.len());
+                            calls.push(fc);
+                        }
+                    }
+                }
+            }
+            "response.failed" | "error" => {
+                let msg = ev
+                    .get("response")
+                    .and_then(|r| r.get("error"))
+                    .or_else(|| ev.get("error"))
+                    .and_then(|e| e.get("message").or(Some(e)))
+                    .and_then(Value::as_str)
+                    .unwrap_or("Codex responses stream error");
+                return Err(CodexLiveError::Protocol(msg.to_string()));
+            }
+            _ => {}
+        }
+    }
+
+    let spoken_text = if !text_deltas.trim().is_empty() {
+        text_deltas.trim().to_string()
+    } else {
+        message_done_text.trim().to_string()
+    };
+    Ok(BrainStepOutput {
+        spoken_text,
+        function_calls: calls,
+    })
+}
+
+fn parse_codex_responses_json(raw: &str) -> Result<BrainStepOutput, CodexLiveError> {
+    let parsed: Value = serde_json::from_str(raw)
+        .map_err(|e| CodexLiveError::Protocol(format!("invalid responses json: {e}")))?;
+    let mut spoken = String::new();
+    let mut calls = Vec::new();
+    if let Some(output) = parsed.get("output").and_then(Value::as_array) {
+        for item in output {
+            if let Some(fc) = parse_function_call_item(item) {
+                calls.push(fc);
+            } else {
+                let t = extract_message_text_from_item(item);
+                if !t.is_empty() {
+                    if !spoken.is_empty() {
+                        spoken.push(' ');
+                    }
+                    spoken.push_str(&t);
+                }
+            }
+        }
+    }
+    if spoken.is_empty()
+        && let Some(t) = parsed.get("output_text").and_then(Value::as_str)
+    {
+        spoken = t.trim().to_string();
+    }
+    Ok(BrainStepOutput {
+        spoken_text: spoken,
+        function_calls: calls,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Internal Pump Commands & Delegation State
+// ---------------------------------------------------------------------------
+
+enum PumpCommand {
+    SendPcm16(Vec<u8>),
+    SendCommentary {
+        delegation_id: Option<String>,
+        text: String,
+    },
+    SendInstructions(String),
+    ToolResponses(Vec<(String, String, Value)>),
+    SettleCancelledTools(Vec<String>),
+    Interrupt,
+    Close,
+}
+
+struct ActiveDelegation {
+    delegation_id: String,
+    round: usize,
+    pending_calls: HashMap<String, Option<Value>>,
+    brain_input: Vec<Value>,
+}
+
+enum BrainAsyncMsg {
+    StepResult {
+        delegation_id: String,
+        generation: u64,
+        interrupt_epoch: u64,
+        result: Result<BrainStepOutput, CodexLiveError>,
+    },
+}
+
+fn select_local_host_ip(loopback_only: bool) -> IpAddr {
+    if loopback_only {
+        return IpAddr::V4(Ipv4Addr::LOCALHOST);
+    }
+    if let Ok(sock) = StdUdpSocket::bind("0.0.0.0:0")
+        && sock.connect("1.1.1.1:80").is_ok()
+        && let Ok(local) = sock.local_addr()
+        && !local.ip().is_unspecified()
+    {
+        return local.ip();
+    }
+    IpAddr::V4(Ipv4Addr::LOCALHOST)
+}
+
+/// Pure-Rust WebRTC + Opus + Codex `/responses` live voice session implementing [`VoiceSession`].
+pub struct OpenAiCodexLiveSession {
+    cmd_tx: mpsc::Sender<PumpCommand>,
+    event_rx: Mutex<mpsc::Receiver<(u64, VoiceEvent)>>,
+    closed: Arc<AtomicBool>,
+    interrupt_epoch: Arc<AtomicU64>,
+    pending_batch_ids: Arc<std::sync::Mutex<Vec<String>>>,
+    call_id: String,
+    pump_handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl OpenAiCodexLiveSession {
+    /// Returns the vendor call ID returned in the `Location` header.
+    pub fn call_id(&self) -> &str {
+        &self.call_id
+    }
+
+    /// Connect using stored Codex OAuth credentials from `<state_dir>/ai-auth.json`
+    /// (refreshing proactively if expiring, and retrying once on early HTTP 401 with coalesced
+    /// forced token rotation).
+    pub async fn connect_from_state_dir(
+        state_dir: &Path,
+        cfg: VoiceSessionConfig,
+        opts: CodexVoiceConnectOptions,
+    ) -> Result<Self, CodexLiveError> {
+        let initial = resolve_codex_access_token_with_flock(
+            state_dir,
+            opts.issuer_override.as_deref(),
+            opts.broker_from_owner.clone(),
+            opts.on_rotated_broadcast.clone(),
+        )
+        .await?;
+        match Self::connect_with_access_token(&initial.access_token, cfg.clone(), opts.clone())
+            .await
+        {
+            Ok(sess) => Ok(sess),
+            Err(CodexLiveError::AuthRefused { status: 401, .. }) => {
+                let refreshed = resolve_codex_access_token_after_unauthorized(
+                    state_dir,
+                    opts.issuer_override.as_deref(),
+                    &initial.access_token,
+                    opts.broker_from_owner.clone(),
+                    opts.on_rotated_broadcast.clone(),
+                )
+                .await?;
+                if refreshed.access_token == initial.access_token {
+                    return Err(CodexLiveError::AuthRefused {
+                        status: 401,
+                        detail: "ChatGPT OAuth access token refused even after refresh".into(),
+                    });
+                }
+                Self::connect_with_access_token(&refreshed.access_token, cfg, opts).await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Connect using an explicit ChatGPT OAuth access token.
+    pub async fn connect_with_access_token(
+        access_token: &str,
+        cfg: VoiceSessionConfig,
+        opts: CodexVoiceConnectOptions,
+    ) -> Result<Self, CodexLiveError> {
+        let base_url = opts.base_url.clone();
+        let token = access_token.trim().to_string();
+        let signal_token = token.clone();
+        let session_json = build_chatgpt_live_session_json(&cfg);
+        Self::connect_with_signaler(
+            &token,
+            cfg,
+            opts,
+            move |offer_sdp: String| {
+                let base_url = base_url.clone();
+                let token = signal_token.clone();
+                let session_json = session_json.clone();
+                async move {
+                    exchange_chatgpt_realtime_call(&base_url, &token, &offer_sdp, &session_json)
+                        .await
+                }
+            },
+        )
+        .await
+    }
+
+    /// Core WebRTC setup using an injectable SDP signaler (used by both production HTTP
+    /// signaling and deterministic offline loopback WebRTC tests).
+    pub async fn connect_with_signaler<F, Fut>(
+        access_token: &str,
+        cfg: VoiceSessionConfig,
+        opts: CodexVoiceConnectOptions,
+        signaler: F,
+    ) -> Result<Self, CodexLiveError>
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: std::future::Future<Output = Result<(String, String), CodexLiveError>>,
+    {
+        ensure_str0m_crypto();
+
+        let host_ip = select_local_host_ip(opts.loopback_only);
+        let udp = UdpSocket::bind(SocketAddr::new(host_ip, 0))
+            .await
+            .map_err(|e| CodexLiveError::Transport(format!("bind UDP: {e}")))?;
+        let local_addr = udp
+            .local_addr()
+            .map_err(|e| CodexLiveError::Transport(format!("local_addr: {e}")))?;
+
+        let mut rtc = RtcConfig::new().build(Instant::now());
+        let candidate = Candidate::host(local_addr, "udp")
+            .map_err(|e| CodexLiveError::Transport(format!("host candidate: {e}")))?;
+        rtc.add_local_candidate(candidate);
+
+        let mut changes = rtc.sdp_api();
+        let audio_mid = changes.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
+        let _dc_id = changes.add_channel("oai-events".to_string());
+        let (offer, pending) = changes
+            .apply()
+            .ok_or_else(|| CodexLiveError::Protocol("failed to create local SDP offer".into()))?;
+        let offer_sdp = offer.to_sdp_string();
+
+        let (call_id, answer_sdp) = signaler(offer_sdp).await?;
+        let answer = SdpAnswer::from_sdp_string(&answer_sdp)
+            .map_err(|e| CodexLiveError::Protocol(format!("invalid remote SDP answer: {e}")))?;
+        rtc.sdp_api()
+            .accept_answer(pending, answer)
+            .map_err(|e| CodexLiveError::Protocol(format!("accept SDP answer: {e}")))?;
+
+        let brain_client = Arc::new(CodexResponsesClient::new(
+            opts.base_url.clone(),
+            opts.brain_model.clone(),
+            access_token.trim().to_string(),
+            cfg.system_instruction.clone(),
+            &cfg.tools,
+        ));
+
+        let (cmd_tx, cmd_rx) = mpsc::channel::<PumpCommand>(256);
+        let (event_tx, mut event_rx) = mpsc::channel::<(u64, VoiceEvent)>(512);
+        let closed = Arc::new(AtomicBool::new(false));
+        let interrupt_epoch = Arc::new(AtomicU64::new(0));
+        let pending_batch_ids = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let pump_closed = Arc::clone(&closed);
+        let pump_interrupt_epoch = Arc::clone(&interrupt_epoch);
+        let pump_pending_ids = Arc::clone(&pending_batch_ids);
+        let pump_handle = tokio::spawn(run_webrtc_pump(
+            rtc,
+            udp,
+            local_addr,
+            audio_mid,
+            brain_client,
+            cmd_rx,
+            event_tx,
+            pump_closed,
+            pump_interrupt_epoch,
+            pump_pending_ids,
+        ));
+
+        // Gate connect() on SessionReady (mirrors TungsteniteGeminiLiveSession::setupComplete).
+        let ready = tokio::time::timeout(opts.ready_timeout, async {
+            while let Some((_epoch, ev)) = event_rx.recv().await {
+                match ev {
+                    VoiceEvent::SessionReady => return Ok(()),
+                    VoiceEvent::Error(msg) => return Err(CodexLiveError::Protocol(msg)),
+                    _ => {}
+                }
+            }
+            Err(CodexLiveError::Transport(
+                "WebRTC session closed before session.started".into(),
+            ))
+        })
+        .await;
+
+        match ready {
+            Ok(Ok(())) => Ok(Self {
+                cmd_tx,
+                event_rx: Mutex::new(event_rx),
+                closed,
+                interrupt_epoch,
+                pending_batch_ids,
+                call_id,
+                pump_handle: Mutex::new(Some(pump_handle)),
+            }),
+            Ok(Err(e)) => {
+                closed.store(true, Ordering::Release);
+                pump_handle.abort();
+                Err(e)
+            }
+            Err(_) => {
+                closed.store(true, Ordering::Release);
+                pump_handle.abort();
+                Err(CodexLiveError::Transport(format!(
+                    "timed out after {}s waiting for ChatGPT Live WebRTC session.started",
+                    opts.ready_timeout.as_secs()
+                )))
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_webrtc_pump(
+    mut rtc: Rtc,
+    udp: UdpSocket,
+    local_addr: SocketAddr,
+    audio_mid: Mid,
+    brain_client: Arc<CodexResponsesClient>,
+    mut cmd_rx: mpsc::Receiver<PumpCommand>,
+    event_tx: mpsc::Sender<(u64, VoiceEvent)>,
+    closed: Arc<AtomicBool>,
+    interrupt_epoch: Arc<AtomicU64>,
+    pending_batch_ids: Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    let mut encoder = match OpusEncoder::new(16_000, 1, OpusApplication::Voip) {
+        Ok(e) => e,
+        Err(e) => {
+            let _ = event_tx
+                .send((
+                    interrupt_epoch.load(Ordering::Acquire),
+                    VoiceEvent::Error(format!("opus encoder init: {e:?}")),
+                ))
+                .await;
+            closed.store(true, Ordering::Release);
+            return;
+        }
+    };
+    let mut decoder = match OpusDecoder::new(24_000, 1) {
+        Ok(d) => d,
+        Err(e) => {
+            let _ = event_tx
+                .send((
+                    interrupt_epoch.load(Ordering::Acquire),
+                    VoiceEvent::Error(format!("opus decoder init: {e:?}")),
+                ))
+                .await;
+            closed.store(true, Ordering::Release);
+            return;
+        }
+    };
+
+    let mut uplink_pcm_buf: Vec<u8> = Vec::with_capacity(OPUS_UPLINK_FRAME_BYTES_16K * 4);
+    let mut enc_packet = vec![0u8; MAX_PACKET_BYTES];
+    let mut dec_samples = vec![0i16; OPUS_DECODE_MAX_SAMPLES_24K];
+    let mut udp_buf = vec![0u8; 4096];
+    let mut rtp_ticks_48k: u64 = 0;
+
+    let mut events_channel_id: Option<ChannelId> = None;
+    let mut session_started_emitted = false;
+    let mut recent_user_transcript = String::new();
+    let mut brain_history: VecDeque<Value> = VecDeque::new();
+    let mut active_delegation: Option<ActiveDelegation> = None;
+    let mut delegation_generation: u64 = 0;
+    let mut active_brain_task: Option<JoinHandle<()>> = None;
+    let (brain_tx, mut brain_rx) = mpsc::channel::<BrainAsyncMsg>(16);
+
+    let send_dc_json = |rtc: &mut Rtc, cid: Option<ChannelId>, payload: Value| {
+        if let Some(id) = cid
+            && let Some(mut ch) = rtc.channel(id)
+            && let Ok(text) = serde_json::to_string(&payload)
+        {
+            let _ = ch.write(false, text.as_bytes());
+        }
+    };
+
+    'pump: loop {
+        // 1. Drain all str0m outputs until next Timeout.
+        let next_timeout = loop {
+            match rtc.poll_output() {
+                Ok(Output::Timeout(at)) => break at,
+                Ok(Output::Transmit(tx)) => {
+                    let _ = udp.send_to(&tx.contents, tx.destination).await;
+                }
+                Ok(Output::Event(ev)) => match ev {
+                    RtcEvent::IceConnectionStateChange(IceConnectionState::Disconnected) => {
+                        break 'pump;
+                    }
+                    RtcEvent::ChannelOpen(cid, label) => {
+                        if label == "oai-events" || events_channel_id.is_none() {
+                            events_channel_id = Some(cid);
+                        }
+                    }
+                    RtcEvent::ChannelClose(cid) => {
+                        if events_channel_id == Some(cid) {
+                            break 'pump;
+                        }
+                    }
+                    RtcEvent::ChannelData(cd) => {
+                        if let Ok(text) = std::str::from_utf8(&cd.data)
+                            && let Ok(parsed) = serde_json::from_str::<Value>(text)
+                        {
+                            let ev_type =
+                                parsed.get("type").and_then(Value::as_str).unwrap_or("");
+                            log::debug!(
+                                event = "codex_dc_event",
+                                wire_type = ev_type;
+                                "received oai-events frame"
+                            );
+                            match ev_type {
+                                "session.started" => {
+                                    if !session_started_emitted {
+                                        session_started_emitted = true;
+                                        let _ = event_tx
+                                            .send((
+                                                interrupt_epoch.load(Ordering::Acquire),
+                                                VoiceEvent::SessionReady,
+                                            ))
+                                            .await;
+                                    }
+                                }
+                                "session.input_transcript.delta" => {
+                                    if let Some(delta) =
+                                        parsed.get("delta").and_then(Value::as_str)
+                                        && !delta.is_empty()
+                                    {
+                                        append_bounded_transcript(
+                                            &mut recent_user_transcript,
+                                            delta,
+                                            MAX_TRANSCRIPT_WINDOW_CHARS,
+                                        );
+                                        let _ = event_tx
+                                            .send((
+                                                interrupt_epoch.load(Ordering::Acquire),
+                                                VoiceEvent::InputTranscript(delta.to_string()),
+                                            ))
+                                            .await;
+                                    }
+                                }
+                                "input_transcript.added" => {
+                                    if let Some(delta) = parsed
+                                        .get("item")
+                                        .and_then(|i| i.get("text"))
+                                        .and_then(Value::as_str)
+                                        && !delta.is_empty()
+                                    {
+                                        append_bounded_transcript(
+                                            &mut recent_user_transcript,
+                                            delta,
+                                            MAX_TRANSCRIPT_WINDOW_CHARS,
+                                        );
+                                        let _ = event_tx
+                                            .send((
+                                                interrupt_epoch.load(Ordering::Acquire),
+                                                VoiceEvent::InputTranscript(delta.to_string()),
+                                            ))
+                                            .await;
+                                    }
+                                }
+                                "session.output_transcript.delta" => {
+                                    if let Some(delta) =
+                                        parsed.get("delta").and_then(Value::as_str)
+                                        && !delta.is_empty()
+                                    {
+                                        let _ = event_tx
+                                            .send((
+                                                interrupt_epoch.load(Ordering::Acquire),
+                                                VoiceEvent::OutputTranscript(delta.to_string()),
+                                            ))
+                                            .await;
+                                    }
+                                }
+                                "output_transcript.added" => {
+                                    if let Some(delta) = parsed
+                                        .get("item")
+                                        .and_then(|i| i.get("text"))
+                                        .and_then(Value::as_str)
+                                        && !delta.is_empty()
+                                    {
+                                        let _ = event_tx
+                                            .send((
+                                                interrupt_epoch.load(Ordering::Acquire),
+                                                VoiceEvent::OutputTranscript(delta.to_string()),
+                                            ))
+                                            .await;
+                                    }
+                                }
+                                "turn.done" => {
+                                    let role = parsed
+                                        .get("turn")
+                                        .and_then(|t| t.get("role"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    let transcript = parsed
+                                        .get("turn")
+                                        .and_then(|t| t.get("transcript"))
+                                        .and_then(Value::as_str)
+                                        .map(str::to_string);
+                                    if role == "user" {
+                                        let _ = event_tx
+                                            .send((
+                                                interrupt_epoch.load(Ordering::Acquire),
+                                                VoiceEvent::InputTranscriptComplete(transcript),
+                                            ))
+                                            .await;
+                                    } else if role == "assistant" {
+                                        let _ = event_tx
+                                            .send((
+                                                interrupt_epoch.load(Ordering::Acquire),
+                                                VoiceEvent::TurnComplete,
+                                            ))
+                                            .await;
+                                    }
+                                }
+                                "session.delegation.created" | "delegation.created" => {
+                                    if let Some((del_id, explicit_text)) =
+                                        parse_delegation_event(&parsed)
+                                    {
+                                        let user_request = if !explicit_text.trim().is_empty() {
+                                            explicit_text
+                                        } else {
+                                            recent_user_transcript.trim().to_string()
+                                        };
+                                        recent_user_transcript.clear();
+                                        if !user_request.is_empty() {
+                                            if let Some(prev) = active_brain_task.take() {
+                                                prev.abort();
+                                            }
+                                            delegation_generation =
+                                                delegation_generation.wrapping_add(1);
+                                            let gen_id = delegation_generation;
+                                            let started_epoch =
+                                                interrupt_epoch.load(Ordering::Acquire);
+
+                                            let mut input_items: Vec<Value> =
+                                                brain_history.iter().cloned().collect();
+                                            let user_msg = json!({
+                                                "type": "message",
+                                                "role": "user",
+                                                "content": [{"type": "input_text", "text": user_request}],
+                                            });
+                                            push_bounded_history(&mut brain_history, user_msg.clone());
+                                            input_items.push(user_msg);
+
+                                            active_delegation = Some(ActiveDelegation {
+                                                delegation_id: del_id.clone(),
+                                                round: 0,
+                                                pending_calls: HashMap::new(),
+                                                brain_input: input_items.clone(),
+                                            });
+                                            pending_batch_ids.lock().unwrap().clear();
+
+                                            let client = Arc::clone(&brain_client);
+                                            let tx = brain_tx.clone();
+                                            active_brain_task = Some(tokio::spawn(async move {
+                                                let result = client.run_step(&input_items).await;
+                                                let _ = tx
+                                                    .send(BrainAsyncMsg::StepResult {
+                                                        delegation_id: del_id,
+                                                        generation: gen_id,
+                                                        interrupt_epoch: started_epoch,
+                                                        result,
+                                                    })
+                                                    .await;
+                                            }));
+                                        }
+                                    }
+                                }
+                                "error" => {
+                                    let code = parsed
+                                        .get("error")
+                                        .and_then(|e| e.get("code"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    if code != "context_injection_incomplete" {
+                                        let msg = parsed
+                                            .get("error")
+                                            .and_then(|e| e.get("message"))
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("ChatGPT Live session error");
+                                        let _ = event_tx
+                                            .send((
+                                                interrupt_epoch.load(Ordering::Acquire),
+                                                VoiceEvent::Error(msg.to_string()),
+                                            ))
+                                            .await;
+                                    }
+                                }
+                                "session.closed" => {
+                                    break 'pump;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    RtcEvent::MediaData(md) => {
+                        if md.params.spec().codec == Codec::Opus
+                            && let Ok(n_samples) =
+                                decoder.decode_s16(&md.data, OPUS_DECODE_MAX_SAMPLES_24K, &mut dec_samples)
+                            && n_samples > 0
+                        {
+                            let mut pcm_bytes = Vec::with_capacity(n_samples * 2);
+                            for &s in &dec_samples[..n_samples] {
+                                pcm_bytes.extend_from_slice(&s.to_le_bytes());
+                            }
+                            let _ = event_tx
+                                .send((
+                                    interrupt_epoch.load(Ordering::Acquire),
+                                    VoiceEvent::AudioPcm24k(pcm_bytes),
+                                ))
+                                .await;
+                        }
+                    }
+                    _ => {}
+                },
+                Err(e) => {
+                    let _ = event_tx
+                        .send((
+                            interrupt_epoch.load(Ordering::Acquire),
+                            VoiceEvent::Error(format!("WebRTC poll error: {e}")),
+                        ))
+                        .await;
+                    break 'pump;
+                }
+            }
+        };
+
+        let now = Instant::now();
+        let wait = next_timeout.saturating_duration_since(now);
+        if wait.is_zero() {
+            if rtc.handle_input(Input::Timeout(now)).is_err() {
+                break 'pump;
+            }
+            continue;
+        }
+
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {
+                if rtc.handle_input(Input::Timeout(Instant::now())).is_err() {
+                    break 'pump;
+                }
+            }
+            recv = udp.recv_from(&mut udp_buf) => {
+                match recv {
+                    Ok((n, source)) => {
+                        if let Ok(contents) = udp_buf[..n].try_into() {
+                            let input = Input::Receive(
+                                Instant::now(),
+                                Receive {
+                                    proto: Protocol::Udp,
+                                    source,
+                                    destination: local_addr,
+                                    contents,
+                                },
+                            );
+                            if rtc.handle_input(input).is_err() {
+                                break 'pump;
+                            }
+                        }
+                    }
+                    Err(_) => break 'pump,
+                }
+            }
+            brain_msg = brain_rx.recv() => {
+                if let Some(BrainAsyncMsg::StepResult {
+                    delegation_id,
+                    generation,
+                    interrupt_epoch: msg_epoch,
+                    result,
+                }) = brain_msg
+                {
+                    let cur_epoch = interrupt_epoch.load(Ordering::Acquire);
+                    if generation != delegation_generation || msg_epoch != cur_epoch {
+                        continue;
+                    }
+                    match result {
+                        Ok(step) => {
+                            if !step.function_calls.is_empty()
+                                && let Some(ref mut active) = active_delegation
+                                && active.delegation_id == delegation_id
+                                && active.round < MAX_BRAIN_TOOL_ROUNDS
+                            {
+                                active.round += 1;
+                                active.pending_calls.clear();
+                                let mut ids = Vec::with_capacity(step.function_calls.len());
+                                for fc in &step.function_calls {
+                                    active.brain_input.push(json!({
+                                        "type": "function_call",
+                                        "call_id": fc.call_id,
+                                        "name": fc.name,
+                                        "arguments": fc.raw_arguments,
+                                    }));
+                                    active.pending_calls.insert(fc.call_id.clone(), None);
+                                    ids.push(fc.call_id.clone());
+                                }
+                                *pending_batch_ids.lock().unwrap() = ids;
+                                for fc in step.function_calls {
+                                    let _ = event_tx
+                                        .send((
+                                            cur_epoch,
+                                            VoiceEvent::ToolCall {
+                                                call_id: fc.call_id,
+                                                name: fc.name,
+                                                arguments: fc.arguments,
+                                            },
+                                        ))
+                                        .await;
+                                }
+                            } else {
+                                // Final spoken reply from brain -> send as commentary on oai-events.
+                                let spoken = step.spoken_text.trim().to_string();
+                                if !spoken.is_empty() {
+                                    push_bounded_history(&mut brain_history, json!({
+                                        "type": "message",
+                                        "role": "assistant",
+                                        "content": [{"type": "output_text", "text": spoken}],
+                                    }));
+                                    for chunk in chunk_commentary(&spoken, APPEND_BYTE_LIMIT) {
+                                        send_dc_json(
+                                            &mut rtc,
+                                            events_channel_id,
+                                            build_context_append_frame(
+                                                Some(&delegation_id),
+                                                "speakable",
+                                                &chunk,
+                                            ),
+                                        );
+                                    }
+                                }
+                                active_delegation = None;
+                                pending_batch_ids.lock().unwrap().clear();
+                            }
+                        }
+                        Err(err) => {
+                            log::warn!(
+                                event = "codex_brain_step_failed",
+                                error_kind = err.kind_tag();
+                                "delegated Codex /responses brain step failed"
+                            );
+                            let _ = event_tx
+                                .send((cur_epoch, VoiceEvent::Error(err.to_string())))
+                                .await;
+                            active_delegation = None;
+                            pending_batch_ids.lock().unwrap().clear();
+                        }
+                    }
+                }
+            }
+            cmd = cmd_rx.recv() => {
+                let Some(cmd) = cmd else {
+                    break 'pump;
+                };
+                match cmd {
+                    PumpCommand::SendPcm16(bytes) => {
+                        uplink_pcm_buf.extend_from_slice(&bytes);
+                        while uplink_pcm_buf.len() >= OPUS_UPLINK_FRAME_BYTES_16K {
+                            let frame_bytes: Vec<u8> =
+                                uplink_pcm_buf.drain(..OPUS_UPLINK_FRAME_BYTES_16K).collect();
+                            let mut samples = [0i16; OPUS_UPLINK_FRAME_SAMPLES_16K];
+                            for (i, ch) in frame_bytes.chunks_exact(2).enumerate() {
+                                samples[i] = i16::from_le_bytes([ch[0], ch[1]]);
+                            }
+                            if let Ok(encoded_len) = encoder.encode_s16(
+                                &samples,
+                                OPUS_UPLINK_FRAME_SAMPLES_16K,
+                                &mut enc_packet,
+                            ) && let Some(writer) = rtc.writer(audio_mid)
+                            {
+                                let opus_pt = writer
+                                    .payload_params()
+                                    .find(|p| p.spec().codec == Codec::Opus)
+                                    .map(|p| p.pt());
+                                if let Some(pt) = opus_pt {
+                                    let media_time = MediaTime::new(rtp_ticks_48k, Frequency::FORTY_EIGHT_KHZ);
+                                    rtp_ticks_48k = rtp_ticks_48k.wrapping_add(OPUS_RTP_TICKS_PER_20MS);
+                                    let _ = writer.write(
+                                        pt,
+                                        Instant::now(),
+                                        media_time,
+                                        enc_packet[..encoded_len].to_vec(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    PumpCommand::SendCommentary { delegation_id, text } => {
+                        for chunk in chunk_commentary(&text, APPEND_BYTE_LIMIT) {
+                            send_dc_json(
+                                &mut rtc,
+                                events_channel_id,
+                                build_context_append_frame(
+                                    delegation_id.as_deref(),
+                                    "speakable",
+                                    &chunk,
+                                ),
+                            );
+                        }
+                    }
+                    PumpCommand::SendInstructions(text) => {
+                        for chunk in chunk_commentary(&text, APPEND_BYTE_LIMIT) {
+                            send_dc_json(
+                                &mut rtc,
+                                events_channel_id,
+                                build_context_append_frame(None, "commentary", &chunk),
+                            );
+                        }
+                    }
+                    PumpCommand::ToolResponses(responses) => {
+                        if let Some(ref mut active) = active_delegation {
+                            for (call_id, _name, resp_val) in responses {
+                                if let Some(slot) = active.pending_calls.get_mut(&call_id) {
+                                    *slot = Some(resp_val);
+                                }
+                            }
+                            let all_answered = !active.pending_calls.is_empty()
+                                && active.pending_calls.values().all(Option::is_some);
+                            if all_answered {
+                                let answered: Vec<(String, Value)> = active
+                                    .pending_calls
+                                    .drain()
+                                    .filter_map(|(id, v)| v.map(|val| (id, val)))
+                                    .collect();
+                                pending_batch_ids.lock().unwrap().clear();
+                                for (call_id, val) in answered {
+                                    let output_str = match val {
+                                        Value::String(s) => s,
+                                        other => other.to_string(),
+                                    };
+                                    active.brain_input.push(json!({
+                                        "type": "function_call_output",
+                                        "call_id": call_id,
+                                        "output": output_str,
+                                    }));
+                                }
+                                let next_input = active.brain_input.clone();
+                                let del_id = active.delegation_id.clone();
+                                let gen_id = delegation_generation;
+                                let started_epoch = interrupt_epoch.load(Ordering::Acquire);
+                                let client = Arc::clone(&brain_client);
+                                let tx = brain_tx.clone();
+                                active_brain_task = Some(tokio::spawn(async move {
+                                    let result = client.run_step(&next_input).await;
+                                    let _ = tx
+                                        .send(BrainAsyncMsg::StepResult {
+                                            delegation_id: del_id,
+                                            generation: gen_id,
+                                            interrupt_epoch: started_epoch,
+                                            result,
+                                        })
+                                        .await;
+                                }));
+                            }
+                        }
+                    }
+                    PumpCommand::SettleCancelledTools(cancelled_ids) => {
+                        if let Some(ref mut active) = active_delegation {
+                            for id in &cancelled_ids {
+                                active.pending_calls.remove(id);
+                            }
+                            pending_batch_ids
+                                .lock()
+                                .unwrap()
+                                .retain(|id| !cancelled_ids.contains(id));
+                        }
+                    }
+                    PumpCommand::Interrupt => {
+                        delegation_generation = delegation_generation.wrapping_add(1);
+                        if let Some(task) = active_brain_task.take() {
+                            task.abort();
+                        }
+                        active_delegation = None;
+                        pending_batch_ids.lock().unwrap().clear();
+                        uplink_pcm_buf.clear();
+                    }
+                    PumpCommand::Close => {
+                        send_dc_json(&mut rtc, events_channel_id, json!({ "type": "session.close" }));
+                        // Flush outbound close packet briefly before exiting.
+                        for _ in 0..8 {
+                            match rtc.poll_output() {
+                                Ok(Output::Transmit(tx)) => {
+                                    let _ = udp.send_to(&tx.contents, tx.destination).await;
+                                }
+                                _ => break,
+                            }
+                        }
+                        break 'pump;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(task) = active_brain_task.take() {
+        task.abort();
+    }
+    closed.store(true, Ordering::Release);
+}
+
+fn append_bounded_transcript(buf: &mut String, delta: &str, max_chars: usize) {
+    buf.push_str(delta);
+    let count = buf.chars().count();
+    if count > max_chars {
+        let drop_n = count - max_chars;
+        if let Some((idx, _)) = buf.char_indices().nth(drop_n) {
+            buf.drain(..idx);
+        }
+    }
+}
+
+fn push_bounded_history(history: &mut VecDeque<Value>, item: Value) {
+    if history.len() >= MAX_BRAIN_HISTORY_ITEMS {
+        history.pop_front();
+    }
+    history.push_back(item);
+}
+
+/// Parse either `session.delegation.created` (WebRTC DataChannel) or `delegation.created`
+/// (frameless bidi) into `(delegation_id, optional_explicit_text)`.
+pub fn parse_delegation_event(parsed: &Value) -> Option<(String, String)> {
+    if let Some(del) = parsed.get("delegation").and_then(Value::as_object) {
+        let id = del.get("id").and_then(Value::as_str)?.trim().to_string();
+        if id.is_empty() {
+            return None;
+        }
+        let text = del
+            .get("request")
+            .or_else(|| del.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        return Some((id, text));
+    }
+    if let Some(item) = parsed.get("item").and_then(Value::as_object)
+        && item.get("type").and_then(Value::as_str) == Some("delegation")
+        && item.get("target").and_then(Value::as_str) == Some("client")
+    {
+        let id = item.get("id").and_then(Value::as_str)?.trim().to_string();
+        if id.is_empty() {
+            return None;
+        }
+        let text = item
+            .get("content")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter(|c| c.get("type").and_then(Value::as_str) == Some("input_text"))
+                    .filter_map(|c| c.get("text").and_then(Value::as_str))
+                    .collect::<String>()
+            })
+            .unwrap_or_default();
+        return Some((id, text));
+    }
+    None
+}
+
+#[async_trait]
+impl VoiceSession for OpenAiCodexLiveSession {
+    fn backend_name(&self) -> &'static str {
+        "openai-codex-webrtc"
+    }
+
+    async fn send_pcm16_16k(&self, pcm_bytes: &[u8]) -> Result<(), String> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err("ChatGPT Live session is closed".into());
+        }
+        self.cmd_tx
+            .send(PumpCommand::SendPcm16(pcm_bytes.to_vec()))
+            .await
+            .map_err(|_| "ChatGPT Live pump stopped".to_string())
+    }
+
+    async fn commit_audio(&self) -> Result<(), String> {
+        // WebRTC full-duplex continuous stream relies on server VAD; no explicit commit frame.
+        Ok(())
+    }
+
+    async fn send_text(&self, text: &str) -> Result<(), String> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err("ChatGPT Live session is closed".into());
+        }
+        self.cmd_tx
+            .send(PumpCommand::SendCommentary {
+                delegation_id: None,
+                text: text.to_string(),
+            })
+            .await
+            .map_err(|_| "ChatGPT Live pump stopped".to_string())
+    }
+
+    async fn send_silent_context(&self, text: &str) -> Result<(), String> {
+        if self.closed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.cmd_tx
+            .send(PumpCommand::SendInstructions(text.to_string()))
+            .await
+            .map_err(|_| "ChatGPT Live pump stopped".to_string())
+    }
+
+    async fn send_tool_response(
+        &self,
+        call_id: &str,
+        name: &str,
+        response: Value,
+    ) -> Result<(), String> {
+        self.send_tool_response_batch(vec![(call_id.to_string(), name.to_string(), response)])
+            .await
+    }
+
+    async fn send_tool_response_batch(
+        &self,
+        responses: Vec<(String, String, Value)>,
+    ) -> Result<(), String> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err("ChatGPT Live session is closed".into());
+        }
+        // Synchronously clear answered call IDs so `has_pending_batch_siblings(...)` reflects
+        // settled siblings immediately (prevents deadlock when `conversation.end(not_addressed)`
+        // is deferred behind a sibling tool call in the same parallel batch).
+        {
+            let mut guard = self.pending_batch_ids.lock().unwrap();
+            guard.retain(|id| !responses.iter().any(|(answered_id, _, _)| answered_id == id));
+        }
+        self.cmd_tx
+            .send(PumpCommand::ToolResponses(responses))
+            .await
+            .map_err(|_| "ChatGPT Live pump stopped".to_string())
+    }
+
+    async fn settle_tool_call_batch(&self, call_ids: &[String]) -> Result<(), String> {
+        if self.closed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        {
+            let mut guard = self.pending_batch_ids.lock().unwrap();
+            guard.retain(|id| !call_ids.contains(id));
+        }
+        let _ = self
+            .cmd_tx
+            .send(PumpCommand::SettleCancelledTools(call_ids.to_vec()))
+            .await;
+        Ok(())
+    }
+
+    fn has_pending_batch_siblings(&self, call_ids: &[&str]) -> bool {
+        let guard = self.pending_batch_ids.lock().unwrap();
+        if guard.is_empty() {
+            return false;
+        }
+        let intersects = guard.iter().any(|id| call_ids.contains(&id.as_str()));
+        intersects && guard.iter().any(|id| !call_ids.contains(&id.as_str()))
+    }
+
+    fn requires_explicit_local_barge_in_interrupt(&self) -> bool {
+        true
+    }
+
+    async fn interrupt(&self) -> Result<(), String> {
+        // Advance the interrupt epoch synchronously so any stale queued AudioPcm24k/ToolCall/
+        // TurnComplete events already buffered in `event_rx` are discarded on next read, and
+        // cancel any in-flight delegated Codex brain request inside the pump.
+        self.interrupt_epoch.fetch_add(1, Ordering::AcqRel);
+        self.pending_batch_ids.lock().unwrap().clear();
+        if self.closed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let _ = self.cmd_tx.send(PumpCommand::Interrupt).await;
+        Ok(())
+    }
+
+    async fn next_event(&self, timeout: Duration) -> Result<Option<VoiceEvent>, String> {
+        let mut rx = self.event_rx.lock().await;
+        let deadline = Instant::now() + timeout;
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err("openai-codex next_event timed out".to_string());
+            }
+            match tokio::time::timeout(rem, rx.recv()).await {
+                Ok(Some((ev_epoch, ev))) => {
+                    if ev_epoch < self.interrupt_epoch.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    return Ok(Some(ev));
+                }
+                Ok(None) => return Ok(None),
+                Err(_) => return Err("openai-codex next_event timed out".to_string()),
+            }
+        }
+    }
+
+    async fn close(&self) -> Result<(), String> {
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            let _ = self.cmd_tx.send(PumpCommand::Close).await;
+        }
+        if let Some(handle) = self.pump_handle.lock().await.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+        }
+        Ok(())
+    }
+}
+
+/// Summary of the `0 dB` file-backed ChatGPT Live verification spike.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CodexVoiceSpikeReport {
+    pub call_id: String,
+    pub model: String,
+    pub voice: String,
+    pub connected: bool,
+    pub output_transcript: String,
+    pub audio_wav_path: String,
+    pub audio_stats: WavStats,
+    pub errors: Vec<String>,
+}
+
+/// Run a `0 dB` silent live verification spike against ChatGPT Live (`gpt-live-1.1-codex`):
+/// connects via WebRTC + Opus, asks the model to speak a short greeting via commentary, captures
+/// returned 24 kHz audio to a WAV file on disk, and disconnects cleanly with zero speaker output.
+pub async fn run_codex_voice_spike(
+    state_dir: &Path,
+    out_dir: &Path,
+    voice: &str,
+    model: Option<&str>,
+) -> Result<CodexVoiceSpikeReport, CodexLiveError> {
+    std::fs::create_dir_all(out_dir)
+        .map_err(|e| CodexLiveError::Transport(format!("create out_dir: {e}")))?;
+
+    let resolved_voice = resolve_chatgpt_live_voice(voice).to_string();
+    let resolved_model = model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_CODEX_LIVE_MODEL)
+        .to_string();
+
+    let cfg = VoiceSessionConfig {
+        model: resolved_model.clone(),
+        system_instruction: "You are Quack, a calm smart-display voice assistant. Respond briefly."
+            .to_string(),
+        voice: resolved_voice.clone(),
+        tools: Vec::new(),
+        manual_vad: false,
+    };
+
+    let session = OpenAiCodexLiveSession::connect_from_state_dir(
+        state_dir,
+        cfg,
+        CodexVoiceConnectOptions::default(),
+    )
+    .await?;
+
+    // Send 400 ms of quiet 16 kHz PCM16 silence so the RTP uplink stream activates cleanly,
+    // then ask GPT-Live to speak one short verification sentence.
+    let silence_frame = vec![0u8; OPUS_UPLINK_FRAME_BYTES_16K];
+    for _ in 0..20 {
+        let _ = session.send_pcm16_16k(&silence_frame).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let _ = session
+        .send_text("Say exactly: Quack ChatGPT voice check complete.")
+        .await;
+
+    let mut pcm24k = Vec::new();
+    let mut output_transcript = String::new();
+    let mut errors = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let mut last_audio_at: Option<Instant> = None;
+
+    while Instant::now() < deadline {
+        match session.next_event(Duration::from_millis(250)).await {
+            Ok(Some(VoiceEvent::AudioPcm24k(chunk))) => {
+                pcm24k.extend_from_slice(&chunk);
+                last_audio_at = Some(Instant::now());
+            }
+            Ok(Some(VoiceEvent::OutputTranscript(t))) => {
+                output_transcript.push_str(&t);
+            }
+            Ok(Some(VoiceEvent::TurnComplete)) => {
+                if !pcm24k.is_empty() {
+                    break;
+                }
+            }
+            Ok(Some(VoiceEvent::Error(e))) => {
+                errors.push(e);
+                break;
+            }
+            Ok(None) => break,
+            Ok(Some(_)) => {}
+            Err(e) if e.contains("next_event timed out") => {
+                if let Some(t) = last_audio_at
+                    && t.elapsed() > Duration::from_millis(1200)
+                {
+                    break;
+                }
+            }
+            Err(e) => {
+                errors.push(e);
+                break;
+            }
+        }
+    }
+
+    let call_id = session.call_id().to_string();
+    let _ = session.close().await;
+
+    let wav_path = out_dir.join("codex-voice-spike.wav");
+    let stats = crate::voice::write_and_analyze_pcm16_wav(&wav_path, &pcm24k, 24_000)
+        .map_err(CodexLiveError::Transport)?;
+    Ok(CodexVoiceSpikeReport {
+        call_id,
+        model: resolved_model,
+        voice: resolved_voice,
+        connected: true,
+        output_transcript: output_transcript.trim().to_string(),
+        audio_wav_path: wav_path.display().to_string(),
+        audio_stats: stats,
+        errors,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn normalizes_voice_catalog_and_builds_session_json() {
+        assert_eq!(resolve_chatgpt_live_voice("Kore"), "sol");
+        assert_eq!(resolve_chatgpt_live_voice("cedar"), "sol");
+        assert_eq!(resolve_chatgpt_live_voice("EMBER"), "ember");
+        assert_eq!(resolve_chatgpt_live_voice("juniper"), "juniper");
+
+        let cfg = VoiceSessionConfig {
+            model: "models/gemini-4-live".into(),
+            system_instruction: "Be brief.".into(),
+            voice: "Aoede".into(),
+            tools: Vec::new(),
+            manual_vad: false,
+        };
+        let payload = build_chatgpt_live_session_json(&cfg);
+        assert_eq!(payload["model"], DEFAULT_CODEX_LIVE_MODEL);
+        assert_eq!(payload["audio"]["output"]["voice"], "sol");
+        assert_eq!(payload["delegation"]["type"], "client");
+        assert!(
+            payload["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("Be brief.")
+        );
+    }
+
+    #[test]
+    fn extracts_chatgpt_voice_limit_notice_and_fallback_eligibility() {
+        let raw = json!({
+            "voice_limit_message": {
+                "description_markdown": "Voice is unavailable until usage resets in 6 hours."
+            }
+        })
+        .to_string();
+        let detail = extract_chatgpt_vendor_detail(&raw);
+        assert_eq!(detail, "Voice is unavailable until usage resets in 6 hours.");
+
+        let quota = CodexLiveError::QuotaExhausted {
+            status: 429,
+            detail,
+        };
+        assert!(quota.is_fallback_eligible());
+        assert!(
+            CodexLiveError::AuthRefused {
+                status: 403,
+                detail: "denied".into()
+            }
+            .is_fallback_eligible()
+        );
+        assert!(!CodexLiveError::Transport("timeout".into()).is_fallback_eligible());
+    }
+
+    #[test]
+    fn opus_16k_encode_to_24k_decode_roundtrip_preserves_tone_energy() {
+        let mut enc = OpusEncoder::new(16_000, 1, OpusApplication::Voip).unwrap();
+        let mut dec = OpusDecoder::new(24_000, 1).unwrap();
+        let mut pkt = vec![0u8; MAX_PACKET_BYTES];
+        let mut out = vec![0i16; OPUS_DECODE_MAX_SAMPLES_24K];
+
+        let mut total_energy: f64 = 0.0;
+        let mut total_decoded = 0usize;
+        for frame_idx in 0..5 {
+            let mut pcm = [0i16; OPUS_UPLINK_FRAME_SAMPLES_16K];
+            for (i, sample) in pcm.iter_mut().enumerate() {
+                let t = (frame_idx * OPUS_UPLINK_FRAME_SAMPLES_16K + i) as f64 / 16_000.0;
+                *sample = (12_000.0 * (2.0 * std::f64::consts::PI * 440.0 * t).sin()) as i16;
+            }
+            let n = enc
+                .encode_s16(&pcm, OPUS_UPLINK_FRAME_SAMPLES_16K, &mut pkt)
+                .unwrap();
+            assert!(n > 0);
+            let decoded = dec
+                .decode_s16(&pkt[..n], OPUS_DECODE_MAX_SAMPLES_24K, &mut out)
+                .unwrap();
+            assert_eq!(decoded, 480, "20 ms @ 24 kHz must decode to 480 samples");
+            for &s in &out[..decoded] {
+                total_energy += (s as f64) * (s as f64);
+            }
+            total_decoded += decoded;
+        }
+        let rms = (total_energy / total_decoded as f64).sqrt();
+        assert!(rms > 1500.0, "expected audible decoded tone RMS, got {rms}");
+    }
+
+    #[test]
+    fn parses_codex_responses_sse_function_call_and_text() {
+        let sse = concat!(
+            "event: response.output_item.done\n",
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"fc_1\",\"name\":\"home.set_light\",\"arguments\":\"{\\\"room\\\":\\\"kitchen\\\",\\\"on\\\":true}\"}}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n\n"
+        );
+        let step = parse_codex_responses_sse(sse).unwrap();
+        assert_eq!(step.function_calls.len(), 1);
+        assert_eq!(step.function_calls[0].call_id, "fc_1");
+        assert_eq!(step.function_calls[0].name, "home.set_light");
+        assert_eq!(step.function_calls[0].arguments["room"], "kitchen");
+
+        let sse2 = concat!(
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Kitchen lights \"}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"are on.\"}\n\n"
+        );
+        let step2 = parse_codex_responses_sse(sse2).unwrap();
+        assert_eq!(step2.spoken_text, "Kitchen lights are on.");
+        assert!(step2.function_calls.is_empty());
+    }
+
+    #[tokio::test]
+    async fn full_loopback_webrtc_opus_and_delegated_tool_call_roundtrip() {
+        ensure_str0m_crypto();
+
+        // 1. Spawn a mock Codex `/responses` HTTP server (round 1 -> tool call, round 2 -> spoken answer).
+        let brain_round = Arc::new(AtomicUsize::new(0));
+        let brain_round_srv = Arc::clone(&brain_round);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let brain_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let round_c = Arc::clone(&brain_round_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let round = round_c.fetch_add(1, Ordering::SeqCst);
+                    let sse = if round == 0 {
+                        concat!(
+                            "event: response.output_item.done\n",
+                            "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"call_light_1\",\"name\":\"home.light\",\"arguments\":\"{\\\"on\\\":true}\"}}\n\n",
+                            "event: response.completed\n",
+                            "data: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n\n"
+                        )
+                    } else {
+                        assert!(
+                            req.contains("function_call_output") && req.contains("call_light_1"),
+                            "round 2 must include function_call_output"
+                        );
+                        concat!(
+                            "event: response.output_text.delta\n",
+                            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Done, kitchen light is on.\"}\n\n",
+                            "event: response.completed\n",
+                            "data: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n\n"
+                        )
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                        sse.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        // 2. Spawn a local str0m WebRTC peer acting as OpenAI's SFU.
+        let (commentary_tx, mut commentary_rx) = mpsc::channel::<Value>(16);
+        let cfg = VoiceSessionConfig {
+            model: DEFAULT_CODEX_LIVE_MODEL.into(),
+            system_instruction: "Test prompt".into(),
+            voice: "sol".into(),
+            tools: vec![ToolDefinition {
+                name: "home.light".into(),
+                description: Some("Toggle light".into()),
+                parameters: Some(json!({"type": "object", "properties": {"on": {"type": "boolean"}}})),
+            }],
+            manual_vad: false,
+        };
+        let opts = CodexVoiceConnectOptions {
+            base_url: format!("http://{brain_addr}"),
+            brain_model: DEFAULT_CODEX_BRAIN_MODEL.into(),
+            ready_timeout: Duration::from_secs(10),
+            loopback_only: true,
+            ..Default::default()
+        };
+
+        let session = OpenAiCodexLiveSession::connect_with_signaler(
+            "test-token",
+            cfg,
+            opts,
+            move |offer_sdp| async move {
+                let server_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let server_addr = server_udp.local_addr().unwrap();
+                let mut server_rtc = RtcConfig::new().build(Instant::now());
+                server_rtc
+                    .add_local_candidate(Candidate::host(server_addr, "udp").unwrap());
+
+                let offer = str0m::change::SdpOffer::from_sdp_string(&offer_sdp).unwrap();
+                let answer = server_rtc.sdp_api().accept_offer(offer).unwrap();
+                let answer_sdp = answer.to_sdp_string();
+
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let mut server_audio_mid: Option<Mid> = None;
+                    let mut enc = OpusEncoder::new(16_000, 1, OpusApplication::Voip).unwrap();
+                    let mut pkt = vec![0u8; MAX_PACKET_BYTES];
+                    let mut sent_delegation = false;
+                    let mut sent_audio = false;
+                    let mut server_dc: Option<ChannelId> = None;
+                    let deadline = Instant::now() + Duration::from_secs(10);
+
+                    while Instant::now() < deadline {
+                        let timeout = loop {
+                            match server_rtc.poll_output() {
+                                Ok(Output::Timeout(at)) => break at,
+                                Ok(Output::Transmit(tx)) => {
+                                    let _ = server_udp.send_to(&tx.contents, tx.destination).await;
+                                }
+                                Ok(Output::Event(ev)) => match ev {
+                                    RtcEvent::MediaAdded(ma) => {
+                                        if ma.kind == MediaKind::Audio {
+                                            server_audio_mid = Some(ma.mid);
+                                        }
+                                    }
+                                    RtcEvent::ChannelOpen(cid, _label) => {
+                                        server_dc = Some(cid);
+                                        if let Some(mut ch) = server_rtc.channel(cid) {
+                                            let _ = ch.write(
+                                                false,
+                                                br#"{"type":"session.started","session":{"id":"rtc_loopback_1"}}"#,
+                                            );
+                                            let _ = ch.write(
+                                                false,
+                                                br#"{"type":"session.input_transcript.delta","delta":"Turn on the kitchen light"}"#,
+                                            );
+                                        }
+                                    }
+                                    RtcEvent::ChannelData(cd) => {
+                                        if let Ok(text) = std::str::from_utf8(&cd.data)
+                                            && let Ok(val) = serde_json::from_str::<Value>(text)
+                                        {
+                                            if val["type"] == "delegation.context.append"
+                                                || val["type"] == "session.context.append"
+                                            {
+                                                let _ = commentary_tx.send(val.clone()).await;
+                                            }
+                                            if val["type"] == "session.close" {
+                                                return;
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                },
+                                Err(_) => return,
+                            }
+                        };
+
+                        if !sent_audio
+                            && let Some(mid) = server_audio_mid
+                            && server_dc.is_some()
+                            && let Some(writer) = server_rtc.writer(mid)
+                        {
+                            let opus_pt = writer
+                                .payload_params()
+                                .find(|p| p.spec().codec == Codec::Opus)
+                                .map(|p| p.pt());
+                            if let Some(pt) = opus_pt {
+                                let mut tone = [0i16; OPUS_UPLINK_FRAME_SAMPLES_16K];
+                                for (i, s) in tone.iter_mut().enumerate() {
+                                    *s = (10_000.0 * (2.0 * std::f64::consts::PI * 440.0 * (i as f64 / 16_000.0)).sin()) as i16;
+                                }
+                                let n = enc.encode_s16(&tone, OPUS_UPLINK_FRAME_SAMPLES_16K, &mut pkt).unwrap();
+                                let _ = writer.write(
+                                    pt,
+                                    Instant::now(),
+                                    MediaTime::new(0, Frequency::FORTY_EIGHT_KHZ),
+                                    pkt[..n].to_vec(),
+                                );
+                                sent_audio = true;
+                            }
+                        }
+
+                        if !sent_delegation
+                            && let Some(cid) = server_dc
+                            && let Some(mut ch) = server_rtc.channel(cid)
+                        {
+                            let _ = ch.write(
+                                false,
+                                br#"{"type":"session.delegation.created","delegation":{"id":"del_42","type":"delegation","target":"client"}}"#,
+                            );
+                            sent_delegation = true;
+                        }
+
+                        let wait = timeout.saturating_duration_since(Instant::now());
+                        if wait.is_zero() {
+                            let _ = server_rtc.handle_input(Input::Timeout(Instant::now()));
+                            continue;
+                        }
+                        tokio::select! {
+                            _ = tokio::time::sleep(wait.min(Duration::from_millis(25))) => {
+                                let _ = server_rtc.handle_input(Input::Timeout(Instant::now()));
+                            }
+                            Ok((n, src)) = server_udp.recv_from(&mut buf) => {
+                                if let Ok(contents) = buf[..n].try_into() {
+                                    let _ = server_rtc.handle_input(Input::Receive(
+                                        Instant::now(),
+                                        Receive {
+                                            proto: Protocol::Udp,
+                                            source: src,
+                                            destination: server_addr,
+                                            contents,
+                                        },
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                });
+
+                Ok(("rtc_loopback_1".to_string(), answer_sdp))
+            },
+        )
+        .await
+        .expect("loopback WebRTC connect must succeed");
+
+        assert_eq!(session.call_id(), "rtc_loopback_1");
+
+        // 3. Verify we receive real decoded 24 kHz Opus audio + InputTranscript + ToolCall!
+        let mut saw_audio = false;
+        let mut saw_transcript = false;
+        let mut saw_tool_call = None;
+        let loop_deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < loop_deadline && (!saw_audio || !saw_transcript || saw_tool_call.is_none()) {
+            match session.next_event(Duration::from_millis(200)).await {
+                Ok(Some(ev)) => match ev {
+                    VoiceEvent::AudioPcm24k(pcm) => {
+                        if !pcm.is_empty() {
+                            saw_audio = true;
+                        }
+                    }
+                    VoiceEvent::InputTranscript(t) => {
+                        if t.contains("kitchen light") {
+                            saw_transcript = true;
+                        }
+                    }
+                    VoiceEvent::ToolCall {
+                        call_id,
+                        name,
+                        arguments,
+                    } => {
+                        saw_tool_call = Some((call_id, name, arguments));
+                    }
+                    _ => {}
+                },
+                Ok(None) => break,
+                Err(e) if e.contains("next_event timed out") => continue,
+                Err(e) => panic!("unexpected next_event error: {e}"),
+            }
+        }
+        assert!(saw_audio, "must decode incoming WebRTC Opus audio to PCM24k");
+        assert!(saw_transcript, "must emit InputTranscript from oai-events");
+        let (call_id, name, args) = saw_tool_call.expect("must emit ToolCall from Codex brain");
+        assert_eq!(call_id, "call_light_1");
+        assert_eq!(name, "home.light");
+        assert_eq!(args["on"], true);
+
+        // 4. Send tool response and verify Codex brain replies with session.commentary.append!
+        session
+            .send_tool_response_batch(vec![(
+                call_id,
+                name,
+                json!({"status": "ok", "state": "on"}),
+            )])
+            .await
+            .unwrap();
+
+        let commentary = tokio::time::timeout(Duration::from_secs(5), commentary_rx.recv())
+            .await
+            .expect("timed out waiting for commentary")
+            .expect("commentary frame");
+        assert_eq!(commentary["type"], "delegation.context.append");
+        assert_eq!(commentary["delegation_item_id"], "del_42");
+        assert_eq!(commentary["channel"], "speakable");
+        assert_eq!(commentary["content"][0]["type"], "input_text");
+        assert_eq!(commentary["content"][0]["text"], "Done, kitchen light is on.");
+
+        session.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn parallel_batch_synchronous_settlement_interrupt_epoch_and_timeout_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        ensure_str0m_crypto();
+
+        // Mock /responses brain:
+        // - Step 1 returns a 2-call parallel batch: `[conversation_end(not_addressed), timer(set)]`.
+        // - Step 2 (after both outputs arrive) replies with final commentary.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let brain_addr = listener.local_addr().unwrap();
+        let brain_step = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let brain_step_srv = Arc::clone(&brain_step);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let step_c = Arc::clone(&brain_step_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 32768];
+                    let _ = sock.read(&mut buf).await;
+                    let step = step_c.fetch_add(1, Ordering::SeqCst);
+                    let sse = if step == 0 {
+                        concat!(
+                            "event: response.completed\n",
+                            "data: {\"type\":\"response.completed\",\"response\":{\"output\":[",
+                            "{\"type\":\"function_call\",\"call_id\":\"c-na\",\"name\":\"conversation_end\",\"arguments\":\"{\\\"reason\\\":\\\"not_addressed\\\"}\"},",
+                            "{\"type\":\"function_call\",\"call_id\":\"c-timer\",\"name\":\"timer\",\"arguments\":\"{\\\"action\\\":\\\"set\\\",\\\"duration_secs\\\":60}\"}",
+                            "]}}\n\n"
+                        )
+                    } else {
+                        concat!(
+                            "event: response.output_text.delta\n",
+                            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Timer set for one minute.\"}\n\n",
+                            "event: response.completed\n",
+                            "data: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n\n"
+                        )
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                        sse.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let (commentary_tx, mut commentary_rx) = mpsc::channel::<Value>(8);
+        let cfg = VoiceSessionConfig {
+            model: DEFAULT_CODEX_LIVE_MODEL.into(),
+            system_instruction: "Test parallel batch.".into(),
+            voice: "sol".into(),
+            tools: vec![],
+            manual_vad: false,
+        };
+        let opts = CodexVoiceConnectOptions {
+            base_url: format!("http://{brain_addr}"),
+            brain_model: "gpt-5.4".into(),
+            ready_timeout: Duration::from_secs(10),
+            loopback_only: true,
+            ..Default::default()
+        };
+
+        let session = OpenAiCodexLiveSession::connect_with_signaler(
+            "test-loopback-jwt",
+            cfg,
+            opts,
+            move |offer_sdp: String| async move {
+                let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let srv_addr = udp.local_addr().unwrap();
+                let mut rtc = RtcConfig::new().build(Instant::now());
+                rtc.add_local_candidate(Candidate::host(srv_addr, "udp").unwrap());
+                let offer = str0m::change::SdpOffer::from_sdp_string(&offer_sdp).unwrap();
+                let answer = rtc.sdp_api().accept_offer(offer).unwrap();
+                let answer_sdp = answer.to_sdp_string();
+
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let mut dc_id: Option<ChannelId> = None;
+                    let mut sent_delegation = false;
+                    loop {
+                        let next_timeout = loop {
+                            match rtc.poll_output() {
+                                Ok(Output::Timeout(at)) => break at,
+                                Ok(Output::Transmit(tx)) => {
+                                    let _ = udp.send_to(&tx.contents, tx.destination).await;
+                                }
+                                Ok(Output::Event(ev)) => match ev {
+                                    RtcEvent::ChannelOpen(cid, _) => {
+                                        dc_id = Some(cid);
+                                        if let Some(mut ch) = rtc.channel(cid) {
+                                            let _ = ch.write(false, br#"{"type":"session.started"}"#);
+                                        }
+                                    }
+                                    RtcEvent::ChannelData(cd) => {
+                                        if let Ok(text) = std::str::from_utf8(&cd.data)
+                                            && let Ok(v) = serde_json::from_str::<Value>(text)
+                                        {
+                                            if matches!(
+                                                v.get("type").and_then(Value::as_str),
+                                                Some("delegation.context.append" | "session.context.append")
+                                            ) {
+                                                let _ = commentary_tx.send(v.clone()).await;
+                                            }
+                                            if v.get("type").and_then(Value::as_str) == Some("session.close") {
+                                                return;
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                },
+                                Err(_) => return,
+                            }
+                        };
+                        if !sent_delegation && let Some(cid) = dc_id {
+                            sent_delegation = true;
+                            if let Some(mut ch) = rtc.channel(cid) {
+                                let _ = ch.write(
+                                    false,
+                                    br#"{"type":"session.delegation.created","delegation":{"id":"del_par","request":"Set a 1 minute timer"}}"#,
+                                );
+                            }
+                        }
+                        let wait = next_timeout.saturating_duration_since(Instant::now());
+                        tokio::select! {
+                            _ = tokio::time::sleep(wait.min(Duration::from_millis(20))) => {
+                                let _ = rtc.handle_input(Input::Timeout(Instant::now()));
+                            }
+                            Ok((n, src)) = udp.recv_from(&mut buf) => {
+                                if let Ok(contents) = buf[..n].try_into() {
+                                    let _ = rtc.handle_input(Input::Receive(Instant::now(), Receive {
+                                        proto: Protocol::Udp,
+                                        source: src,
+                                        destination: srv_addr,
+                                        contents,
+                                    }));
+                                }
+                            }
+                        }
+                    }
+                });
+                Ok(("rtc_par_1".to_string(), answer_sdp))
+            },
+        )
+        .await
+        .unwrap();
+
+        // Receive both parallel tool calls.
+        let mut received = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline && received.len() < 2 {
+            match session.next_event(Duration::from_millis(150)).await {
+                Ok(Some(VoiceEvent::ToolCall { call_id, name, .. })) => {
+                    received.push((call_id, name));
+                }
+                Ok(Some(_)) => {}
+                Err(e) if e.contains("next_event timed out") => continue,
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert_eq!(received.len(), 2);
+        // While both are pending, `c-na` sees sibling `c-timer`.
+        assert!(session.has_pending_batch_siblings(&["c-na"]));
+
+        // Answer `c-timer` FIRST (leaving `c-na` deferred, just like quack_bridge/voice.rs does).
+        session
+            .send_tool_response_batch(vec![(
+                "c-timer".into(),
+                "timer".into(),
+                json!({ "ok": true }),
+            )])
+            .await
+            .unwrap();
+        // Immediately after answering `c-timer`, `has_pending_batch_siblings(&["c-na"])` MUST be
+        // false synchronously so the bridge releases `c-na` instead of deadlocking!
+        assert!(
+            !session.has_pending_batch_siblings(&["c-na"]),
+            "answering sibling timer must synchronously clear it from pending_batch_ids"
+        );
+
+        // Now release deferred `c-na` -> triggers step 2 commentary!
+        session
+            .send_tool_response_batch(vec![(
+                "c-na".into(),
+                "conversation_end".into(),
+                json!({ "status": "deferred_until_reply_spoken", "conversation_ended": false }),
+            )])
+            .await
+            .unwrap();
+        let commentary = tokio::time::timeout(Duration::from_secs(5), commentary_rx.recv())
+            .await
+            .expect("timed out waiting for step-2 commentary")
+            .expect("commentary frame");
+        assert_eq!(commentary["content"][0]["text"], "Timer set for one minute.");
+
+        // Verify next_event timeout returns a distinguishable timeout error (NOT Ok(None))!
+        let timeout_err = session
+            .next_event(Duration::from_millis(80))
+            .await
+            .expect_err("idle timeout must return Err with 'next_event timed out', not Ok(None)");
+        assert!(
+            timeout_err.contains("next_event timed out"),
+            "unexpected timeout error: {timeout_err}"
+        );
+
+        // Verify interrupt advances epoch cleanly and cancels pending state without errors.
+        session.interrupt().await.unwrap();
+        assert!(!session.has_pending_batch_siblings(&["c-na"]));
+
+        session.close().await.unwrap();
+    }
+}

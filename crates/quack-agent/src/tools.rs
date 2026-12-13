@@ -3593,6 +3593,18 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         monthly_budget_usd,
                         monthly_budget_clear,
                         budget_reset_day,
+                        voice_provider: args
+                            .get("voice_provider")
+                            .and_then(Value::as_str)
+                            .map(String::from),
+                        codex_voice: args
+                            .get("codex_voice")
+                            .and_then(Value::as_str)
+                            .map(String::from),
+                        xai_voice: args
+                            .get("xai_voice")
+                            .and_then(Value::as_str)
+                            .map(String::from),
                     };
                     let budget_dirty = patch.monthly_budget_clear == Some(true)
                         || patch.monthly_budget_usd.is_some()

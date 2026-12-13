@@ -763,6 +763,12 @@ pub trait VoiceSession: Send + Sync {
     fn has_pending_batch_siblings(&self, _call_ids: &[&str]) -> bool {
         false
     }
+    /// Whether local barge-in should call [`VoiceSession::interrupt`] to cancel an in-flight
+    /// provider response or delegated brain generation (true for Codex WebRTC and Grok Realtime;
+    /// false for Gemini Live server-VAD where mic uplink drives interruption directly).
+    fn requires_explicit_local_barge_in_interrupt(&self) -> bool {
+        false
+    }
     async fn interrupt(&self) -> Result<(), String>;
     async fn next_event(&self, timeout: Duration) -> Result<Option<VoiceEvent>, String>;
     async fn close(&self) -> Result<(), String>;

@@ -16,8 +16,7 @@
 //!   checks, EXIF/GPS stripping, canonical path containment, and instant revocation sync.
 //! - Redacted AI provider key & OAuth PKCE onboarding (`/api/auth/*`).
 
-use std::collections::{BTreeMap, HashMap};
-use std::fmt;
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
@@ -206,6 +205,11 @@ fn is_owner_only_route(method: &str, path: &str) -> bool {
             | ("POST", "/api/auth/provider")
             | ("POST", "/api/auth/oauth/start")
             | ("POST", "/api/auth/oauth/exchange")
+            | ("POST", "/api/auth/codex/device/start")
+            | ("POST", "/api/auth/codex/device/poll")
+            | ("POST", "/api/auth/xai/device/start")
+            | ("POST", "/api/auth/xai/device/poll")
+            | ("POST", "/api/auth/voice-provider")
             | ("POST", "/api/usage/budget")
             | ("GET", "/api/ha/status")
             | ("POST", "/api/ha/oauth/start")
@@ -375,31 +379,7 @@ enum MusicOAuthFlow {
     YouTube { device_code: String, next_poll: u64, interval: u64 },
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-struct StoredAuthCredential {
-    credential: String,
-    #[serde(default)]
-    refresh_token: Option<String>,
-    source: String,
-    updated_at: u64,
-}
-
-impl fmt::Debug for StoredAuthCredential {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("StoredAuthCredential")
-            .field("credential", &"<redacted>")
-            .field("has_refresh_token", &self.refresh_token.is_some())
-            .field("source", &self.source)
-            .field("updated_at", &self.updated_at)
-            .finish()
-    }
-}
-
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
-struct PersistedAiAuth {
-    #[serde(default)]
-    providers: BTreeMap<String, StoredAuthCredential>,
-}
+use crate::ai_auth_store::{PersistedAiAuth, StoredAuthCredential};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CompanionPhotoManifestEntry {
@@ -454,6 +434,8 @@ struct CompanionState {
     pair_failures: Mutex<HashMap<IpAddr, Vec<u64>>>,
     tap_requests: Mutex<HashMap<IpAddr, Vec<u64>>>,
     oauth_pending: Mutex<Vec<OAuthPendingEntry>>,
+    codex_device_pending: Mutex<Option<crate::codex_auth::CodexDeviceChallenge>>,
+    xai_device_pending: Mutex<Option<crate::xai_auth::XaiDeviceChallenge>>,
     music_oauth_pending: Mutex<Vec<MusicOAuthPendingEntry>>,
     ha_oauth_pending: Mutex<Vec<HaOAuthPendingEntry>>,
     ha_disconnect_epoch: AtomicU64,
@@ -461,6 +443,8 @@ struct CompanionState {
     ha_flock_sync_lock: AsyncMutex<()>,
     ha_flock_delivered: Mutex<HashMap<String, HaFlockRevision>>,
     ha_flock_active: Mutex<Option<(HaFlockRevision, u64)>>,
+    ai_auth_flock_sync_lock: AsyncMutex<()>,
+    ai_auth_flock_delivered: Mutex<HashMap<String, crate::family_link::AiAuthFlockRevision>>,
     #[cfg(test)]
     ha_attach_failure_once: AtomicBool,
     auth_file_lock: Arc<Mutex<()>>,
@@ -479,6 +463,11 @@ pub struct CompanionServerHandle {
 impl CompanionServerHandle {
     pub async fn sync_home_assistant_flock(&self) {
         sync_ha_flock(&self.state).await;
+        sync_ai_auth_flock(&self.state).await;
+    }
+
+    pub async fn sync_ai_subscriptions_flock(&self) {
+        sync_ai_auth_flock(&self.state).await;
     }
 
     pub fn snapshot(&self) -> CompanionUiSnapshot {
@@ -642,6 +631,8 @@ pub async fn start_companion_server(
         pair_failures: Mutex::new(HashMap::new()),
         tap_requests: Mutex::new(HashMap::new()),
         oauth_pending: Mutex::new(Vec::new()),
+        codex_device_pending: Mutex::new(None),
+        xai_device_pending: Mutex::new(None),
         music_oauth_pending: Mutex::new(Vec::new()),
         ha_oauth_pending: Mutex::new(Vec::new()),
         ha_disconnect_epoch: AtomicU64::new(0),
@@ -649,6 +640,8 @@ pub async fn start_companion_server(
         ha_flock_sync_lock: AsyncMutex::new(()),
         ha_flock_delivered: Mutex::new(HashMap::new()),
         ha_flock_active: Mutex::new(None),
+        ai_auth_flock_sync_lock: AsyncMutex::new(()),
+        ai_auth_flock_delivered: Mutex::new(HashMap::new()),
         #[cfg(test)]
         ha_attach_failure_once: AtomicBool::new(false),
         auth_file_lock: Arc::new(Mutex::new(())),
@@ -1220,6 +1213,8 @@ async fn handle_connection(
             | ("POST", "/api/link/focus")
             | ("POST", "/api/link/media-transfer")
             | ("POST", "/api/link/ha")
+            | ("POST", "/api/link/ai-auth")
+            | ("POST", "/api/link/ai-auth/refresh")
             | ("POST", "/api/link/youtube-policy")
     );
     if is_api && !is_public_api {
@@ -1235,11 +1230,13 @@ async fn handle_connection(
                 )
                 .await;
             }
-            if head.path == "/api/link/ha"
-                && (!ha_secure_transport(&state, &head.headers, peer)
-                    || !authenticated_peer.as_ref().is_some_and(|linked| {
-                        state.runtime.ctx.family_link.can_sync_ha(linked)
-                    }))
+            if matches!(
+                head.path.as_str(),
+                "/api/link/ha" | "/api/link/ai-auth" | "/api/link/ai-auth/refresh"
+            ) && (!ha_secure_transport(&state, &head.headers, peer)
+                || !authenticated_peer.as_ref().is_some_and(|linked| {
+                    state.runtime.ctx.family_link.can_sync_ha(linked)
+                }))
             {
                 let mut stream = reader.into_inner();
                 return write_json_error(&mut stream, "403 Forbidden", "secure same-home link required", true).await;
@@ -1906,6 +1903,10 @@ async fn dispatch_request(
     // paired-phone admin route below.
     match (req.method.as_str(), req.path.as_str()) {
         ("POST", "/api/link/ha") => return handle_ha_flock_update(state, req, peer).await,
+        ("POST", "/api/link/ai-auth") => return handle_ai_auth_flock_update(state, req, peer).await,
+        ("POST", "/api/link/ai-auth/refresh") => {
+            return handle_ai_auth_flock_refresh(state, req, peer).await;
+        }
         ("GET", "/api/link/feed") => {
             let Some(auth_peer) = authenticate_peer_bearer(state, req) else {
                 return HttpResponse::json(
@@ -2125,6 +2126,11 @@ async fn dispatch_request(
         ("POST", "/api/auth/provider") => handle_auth_provider(state, req).await,
         ("POST", "/api/auth/oauth/start") => handle_auth_oauth_start(state, req).await,
         ("POST", "/api/auth/oauth/exchange") => handle_auth_oauth_exchange(state, req).await,
+        ("POST", "/api/auth/codex/device/start") => handle_auth_codex_device_start(state).await,
+        ("POST", "/api/auth/codex/device/poll") => handle_auth_codex_device_poll(state).await,
+        ("POST", "/api/auth/xai/device/start") => handle_auth_xai_device_start(state).await,
+        ("POST", "/api/auth/xai/device/poll") => handle_auth_xai_device_poll(state).await,
+        ("POST", "/api/auth/voice-provider") => handle_auth_voice_provider(state, req).await,
         ("GET", "/api/usage") => {
             HttpResponse::json("200 OK", json!(state.runtime.ctx.api_usage.summary()))
         }
@@ -2925,6 +2931,9 @@ async fn handle_post_tool(
             "monthly_budget_usd",
             "monthly_budget_clear",
             "budget_reset_day",
+            "voice_provider",
+            "codex_voice",
+            "xai_voice",
         ]
         .iter()
         .any(|k| args.get(*k).is_some() || clean.get(*k).is_some());
@@ -3912,6 +3921,7 @@ async fn handle_link_accept(
             state.mark_ui_dirty();
             if resp.ha_sync_trusted {
                 schedule_ha_flock_sync(state);
+                schedule_ai_auth_flock_sync(state);
             }
             HttpResponse::json("200 OK", serde_json::to_value(resp).unwrap())
         }
@@ -4955,6 +4965,7 @@ async fn handle_link_join(
     }
     state.mark_ui_dirty();
     schedule_ha_flock_sync(state);
+    schedule_ai_auth_flock_sync(state);
     HttpResponse::json(
         "200 OK",
         json!({
@@ -5084,8 +5095,10 @@ fn handle_link_shared_albums(state: &Arc<CompanionState>, req: &ParsedRequest) -
     }
 }
 
-fn ai_provider_catalog() -> [(&'static str, &'static str, &'static str); 4] {
+fn ai_provider_catalog() -> [(&'static str, &'static str, &'static str); 6] {
     [
+        ("openai_codex", "ChatGPT (Sign in with GPT)", ""),
+        ("xai_oauth", "xAI Grok (Sign in with xAI)", ""),
         ("gemini", "Google Gemini", "GEMINI_API_KEY"),
         ("openai", "OpenAI", "OPENAI_API_KEY"),
         ("anthropic", "Anthropic", "ANTHROPIC_API_KEY"),
@@ -5104,18 +5117,17 @@ fn redact_secret_hint(secret: &str) -> String {
 }
 
 fn load_ai_auth(path: &Path) -> Result<PersistedAiAuth, String> {
-    let Some(bytes) = crate::backup::read_private_regular_file(path, 256 * 1024)
-        .map_err(|e| format!("read ai-auth.json: {e}"))?
-    else {
-        return Ok(PersistedAiAuth::default());
-    };
-    serde_json::from_slice::<PersistedAiAuth>(&bytes)
-        .map_err(|e| format!("parse ai-auth.json: {e}"))
+    let state_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    crate::ai_auth_store::read_ai_auth_readonly(state_dir)
 }
 
+#[cfg(test)]
 fn save_ai_auth(path: &Path, data: &PersistedAiAuth) -> Result<(), String> {
-    let bytes = serde_json::to_vec_pretty(data).map_err(|e| format!("serialize ai-auth.json: {e}"))?;
-    write_file_atomic_0600(path, &bytes)
+    let state_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    crate::ai_auth_store::with_ai_auth_transaction(state_dir, |store| {
+        *store = data.clone();
+        Ok((true, ()))
+    })
 }
 
 async fn handle_usage_budget(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpResponse {
@@ -5209,7 +5221,8 @@ fn build_auth_status(path: &Path) -> Value {
                     "hint": redact_secret_hint(&entry.credential),
                     "updated_at": entry.updated_at,
                 })
-            } else if let Ok(env_val) = std::env::var(env_var)
+            } else if !env_var.is_empty()
+                && let Ok(env_val) = std::env::var(env_var)
                 && !env_val.trim().is_empty()
             {
                 json!({
@@ -5298,16 +5311,19 @@ async fn handle_auth_provider(state: &Arc<CompanionState>, req: &ParsedRequest) 
         .unwrap_or(false);
 
     if disconnect {
-        let _lock = state.auth_file_lock.lock().unwrap();
-        let mut auth = match load_ai_auth(&state.ai_auth_path) {
-            Ok(a) => a,
-            Err(e) => return HttpResponse::json("500 Internal Server Error", json!({ "error": e })),
-        };
-        auth.providers.remove(provider);
-        if let Err(e) = save_ai_auth(&state.ai_auth_path, &auth) {
-            return HttpResponse::json("500 Internal Server Error", json!({ "error": e }));
+        let unit_id = state.runtime.ctx.family_link.unit_id();
+        {
+            let _lock = state.auth_file_lock.lock().unwrap();
+            if let Err(e) = crate::ai_auth_store::disconnect_provider_credential(
+                &state.config.state_dir,
+                provider,
+                Some(&unit_id),
+            ) {
+                return HttpResponse::json("500 Internal Server Error", json!({ "error": e }));
+            }
         }
         state.mark_ui_dirty();
+        schedule_ai_auth_flock_sync(state);
         return HttpResponse::json(
             "200 OK",
             json!({ "ok": true, "status": build_auth_status(&state.ai_auth_path) }),
@@ -5332,26 +5348,26 @@ async fn handle_auth_provider(state: &Arc<CompanionState>, req: &ParsedRequest) 
     }
 
     {
+        let unit_id = state.runtime.ctx.family_link.unit_id();
         let _lock = state.auth_file_lock.lock().unwrap();
-        let mut auth = match load_ai_auth(&state.ai_auth_path) {
-            Ok(a) => a,
-            Err(e) => return HttpResponse::json("500 Internal Server Error", json!({ "error": e })),
-        };
-        auth.providers.insert(
-            provider.to_string(),
+        if let Err(e) = crate::ai_auth_store::save_provider_credential(
+            &state.config.state_dir,
+            provider,
             StoredAuthCredential {
                 credential: clean_key.to_string(),
                 refresh_token: None,
                 source: "saved".to_string(),
                 updated_at: now_epoch_u64(),
+                ..Default::default()
             },
-        );
-        if let Err(e) = save_ai_auth(&state.ai_auth_path, &auth) {
+            Some(&unit_id),
+        ) {
             return HttpResponse::json("500 Internal Server Error", json!({ "error": e }));
         }
     }
 
     state.mark_ui_dirty();
+    schedule_ai_auth_flock_sync(state);
     HttpResponse::json(
         "200 OK",
         json!({ "ok": true, "status": build_auth_status(&state.ai_auth_path) }),
@@ -5612,30 +5628,572 @@ async fn handle_auth_oauth_exchange(state: &Arc<CompanionState>, req: &ParsedReq
         .map(str::to_string);
 
     {
+        let unit_id = state.runtime.ctx.family_link.unit_id();
         let _lock = state.auth_file_lock.lock().unwrap();
-        let mut auth = match load_ai_auth(&state.ai_auth_path) {
-            Ok(a) => a,
-            Err(e) => return HttpResponse::json("500 Internal Server Error", json!({ "error": e })),
-        };
-        auth.providers.insert(
-            provider.to_string(),
+        if let Err(e) = crate::ai_auth_store::save_provider_credential(
+            &state.config.state_dir,
+            provider,
             StoredAuthCredential {
                 credential,
                 refresh_token,
                 source: "oauth".to_string(),
                 updated_at: now_epoch_u64(),
+                owner_unit_id: Some(unit_id.clone()),
+                ..Default::default()
             },
-        );
-        if let Err(e) = save_ai_auth(&state.ai_auth_path, &auth) {
+            Some(&unit_id),
+        ) {
             return HttpResponse::json("500 Internal Server Error", json!({ "error": e }));
         }
     }
 
     state.mark_ui_dirty();
+    schedule_ai_auth_flock_sync(state);
     HttpResponse::json(
         "200 OK",
         json!({ "ok": true, "status": build_auth_status(&state.ai_auth_path) }),
     )
+}
+
+async fn handle_auth_codex_device_start(state: &Arc<CompanionState>) -> HttpResponse {
+    match crate::codex_auth::start_device_code_login(None).await {
+        Ok(challenge) => {
+            *state.codex_device_pending.lock().unwrap() = Some(challenge.clone());
+            HttpResponse::json(
+                "200 OK",
+                json!({
+                    "ok": true,
+                    "user_code": challenge.user_code,
+                    "verification_url": challenge.verification_url,
+                    "interval_secs": challenge.interval_secs,
+                    "expires_at": challenge.expires_at,
+                }),
+            )
+        }
+        Err(err) => HttpResponse::json(
+            "502 Bad Gateway",
+            json!({ "error": err.to_string() }),
+        ),
+    }
+}
+
+async fn handle_auth_codex_device_poll(state: &Arc<CompanionState>) -> HttpResponse {
+    let challenge = {
+        let guard = state.codex_device_pending.lock().unwrap();
+        guard.clone()
+    };
+    let Some(challenge) = challenge else {
+        return HttpResponse::json(
+            "400 Bad Request",
+            json!({ "error": "no active ChatGPT device sign-in challenge" }),
+        );
+    };
+    if now_epoch_u64() >= challenge.expires_at {
+        *state.codex_device_pending.lock().unwrap() = None;
+        return HttpResponse::json(
+            "410 Gone",
+            json!({ "error": "ChatGPT device sign-in code expired; start again" }),
+        );
+    }
+
+    match crate::codex_auth::poll_device_code_once(&challenge, None).await {
+        Ok(crate::codex_auth::CodexDevicePollOutcome::Pending) => HttpResponse::json(
+            "200 OK",
+            json!({ "ok": true, "status": "pending" }),
+        ),
+        Ok(crate::codex_auth::CodexDevicePollOutcome::Authorized {
+            authorization_code,
+            code_verifier,
+        }) => {
+            let mut tokens = match crate::codex_auth::exchange_device_authorization_code(
+                &authorization_code,
+                &code_verifier,
+                None,
+            )
+            .await
+            {
+                Ok(t) => t,
+                Err(err) => {
+                    return HttpResponse::json(
+                        "502 Bad Gateway",
+                        json!({ "error": err.to_string() }),
+                    );
+                }
+            };
+            tokens.owner_unit_id = Some(state.runtime.ctx.family_link.unit_id());
+            {
+                let _lock = state.auth_file_lock.lock().unwrap();
+                if let Err(err) =
+                    crate::codex_auth::save_codex_tokens(&state.config.state_dir, &tokens)
+                {
+                    return HttpResponse::json(
+                        "500 Internal Server Error",
+                        json!({ "error": err.to_string() }),
+                    );
+                }
+            }
+            *state.codex_device_pending.lock().unwrap() = None;
+            state.mark_ui_dirty();
+            schedule_ai_auth_flock_sync(state);
+            HttpResponse::json(
+                "200 OK",
+                json!({
+                    "ok": true,
+                    "status": "authorized",
+                    "auth": build_auth_status(&state.ai_auth_path),
+                }),
+            )
+        }
+        Err(err) => HttpResponse::json(
+            "502 Bad Gateway",
+            json!({ "error": err.to_string() }),
+        ),
+    }
+}
+
+async fn handle_auth_xai_device_start(state: &Arc<CompanionState>) -> HttpResponse {
+    match crate::xai_auth::start_xai_device_code_login(None).await {
+        Ok(challenge) => {
+            *state.xai_device_pending.lock().unwrap() = Some(challenge.clone());
+            HttpResponse::json(
+                "200 OK",
+                json!({
+                    "ok": true,
+                    "user_code": challenge.user_code,
+                    "verification_url": challenge.verification_uri_complete,
+                    "verification_uri": challenge.verification_uri,
+                    "interval_secs": challenge.interval_secs,
+                    "expires_at": challenge.expires_at,
+                }),
+            )
+        }
+        Err(err) => HttpResponse::json(
+            "502 Bad Gateway",
+            json!({ "error": err.to_string() }),
+        ),
+    }
+}
+
+async fn handle_auth_xai_device_poll(state: &Arc<CompanionState>) -> HttpResponse {
+    let challenge = {
+        let guard = state.xai_device_pending.lock().unwrap();
+        guard.clone()
+    };
+    let Some(challenge) = challenge else {
+        return HttpResponse::json(
+            "400 Bad Request",
+            json!({ "error": "no active xAI device sign-in challenge" }),
+        );
+    };
+    if now_epoch_u64() >= challenge.expires_at {
+        *state.xai_device_pending.lock().unwrap() = None;
+        return HttpResponse::json(
+            "410 Gone",
+            json!({ "error": "xAI device sign-in code expired; start again" }),
+        );
+    }
+
+    match crate::xai_auth::poll_xai_device_code_once(&challenge, None).await {
+        Ok(crate::xai_auth::XaiDevicePollOutcome::Pending) => HttpResponse::json(
+            "200 OK",
+            json!({ "ok": true, "status": "pending" }),
+        ),
+        Ok(crate::xai_auth::XaiDevicePollOutcome::SlowDown { extra_secs }) => HttpResponse::json(
+            "200 OK",
+            json!({ "ok": true, "status": "slow_down", "extra_secs": extra_secs }),
+        ),
+        Ok(crate::xai_auth::XaiDevicePollOutcome::Authorized(mut tokens)) => {
+            tokens.owner_unit_id = Some(state.runtime.ctx.family_link.unit_id());
+            {
+                let _lock = state.auth_file_lock.lock().unwrap();
+                if let Err(err) =
+                    crate::xai_auth::save_xai_tokens(&state.config.state_dir, &tokens)
+                {
+                    return HttpResponse::json(
+                        "500 Internal Server Error",
+                        json!({ "error": err.to_string() }),
+                    );
+                }
+            }
+            *state.xai_device_pending.lock().unwrap() = None;
+            state.mark_ui_dirty();
+            schedule_ai_auth_flock_sync(state);
+            HttpResponse::json(
+                "200 OK",
+                json!({
+                    "ok": true,
+                    "status": "authorized",
+                    "auth": build_auth_status(&state.ai_auth_path),
+                }),
+            )
+        }
+        Err(err) => HttpResponse::json(
+            "502 Bad Gateway",
+            json!({ "error": err.to_string() }),
+        ),
+    }
+}
+
+async fn handle_auth_voice_provider(
+    state: &Arc<CompanionState>,
+    req: &ParsedRequest,
+) -> HttpResponse {
+    let Ok(payload) = serde_json::from_slice::<Value>(&req.body) else {
+        return HttpResponse::json("400 Bad Request", json!({ "error": "invalid json" }));
+    };
+    let voice_provider = payload
+        .get("voice_provider")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let codex_voice = payload
+        .get("codex_voice")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let xai_voice = payload
+        .get("xai_voice")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if voice_provider.is_none() && codex_voice.is_none() && xai_voice.is_none() {
+        return HttpResponse::json(
+            "400 Bad Request",
+            json!({ "error": "voice_provider, codex_voice, or xai_voice is required" }),
+        );
+    }
+    let patch = crate::state::SettingsPatch {
+        voice_provider,
+        codex_voice,
+        xai_voice,
+        ..Default::default()
+    };
+    if let Err(err) = state.runtime.ctx.settings.patch(patch) {
+        return HttpResponse::json("400 Bad Request", json!({ "error": err }));
+    }
+    {
+        let _lock = state.auth_file_lock.lock().unwrap();
+        let _ = crate::ai_auth_store::bump_voice_prefs_revision(
+            &state.config.state_dir,
+            &state.runtime.ctx.family_link.unit_id(),
+        );
+    }
+    state.mark_ui_dirty();
+    schedule_ai_auth_flock_sync(state);
+    let updated = state.runtime.ctx.settings.get();
+    HttpResponse::json(
+        "200 OK",
+        json!({
+            "ok": true,
+            "voice_provider": updated.voice_provider,
+            "codex_voice": updated.codex_voice,
+            "xai_voice": updated.xai_voice,
+        }),
+    )
+}
+
+fn build_ai_auth_flock_snapshot(
+    state_dir: &Path,
+    unit_id: &str,
+    settings: &crate::state::DeviceSettings,
+) -> Result<Option<crate::family_link::AiAuthFlockUpdate>, String> {
+    crate::ai_auth_store::build_flock_snapshot(state_dir, unit_id, settings)
+}
+
+/// Push the current local AI subscriptions & voice routing snapshot to all trusted `SameHome`
+/// Flock peers (used both by Companion mutations and after local OAuth refresh-token rotation).
+pub async fn push_local_ai_auth_to_flock(
+    state_dir: &Path,
+    family_link: &crate::family_link::FamilyLinkService,
+    settings: &crate::state::SettingsStore,
+) {
+    if !family_link.ha_peers().iter().any(|(_, _, trusted)| *trusted) {
+        return;
+    }
+    let unit_id = family_link.unit_id();
+    let snap = settings.get();
+    if let Ok(Some(update)) = build_ai_auth_flock_snapshot(state_dir, &unit_id, &snap) {
+        let _ = family_link.push_ai_auth_update(&update).await;
+    }
+}
+
+fn schedule_ai_auth_flock_sync(state: &Arc<CompanionState>) {
+    let state = Arc::clone(state);
+    tokio::spawn(async move { sync_ai_auth_flock(&state).await });
+}
+
+async fn sync_ai_auth_flock(state: &CompanionState) {
+    let fl = &state.runtime.ctx.family_link;
+    if !state.running.load(Ordering::Acquire) || !fl.ha_peers().iter().any(|(_, _, trusted)| *trusted)
+    {
+        return;
+    }
+    let _sync = state.ai_auth_flock_sync_lock.lock().await;
+    let update = {
+        let _lock = state.auth_file_lock.lock().unwrap();
+        let snap = state.runtime.ctx.settings.get();
+        let Ok(Some(update)) =
+            build_ai_auth_flock_snapshot(&state.config.state_dir, &fl.unit_id(), &snap)
+        else {
+            return;
+        };
+        update
+    };
+    for (id, delivered) in fl.push_ai_auth_update(&update).await {
+        let mut reports = state.ai_auth_flock_delivered.lock().unwrap();
+        if delivered {
+            reports.insert(id, update.revision.clone());
+        } else {
+            reports.remove(&id);
+        }
+    }
+    state.mark_ui_dirty();
+}
+
+fn ai_auth_flock_peer(state: &CompanionState, req: &ParsedRequest, source: SocketAddr) -> bool {
+    ha_secure_transport(state, &req.headers, source)
+        && authenticate_peer_bearer(state, req)
+            .is_some_and(|peer| state.runtime.ctx.family_link.can_sync_ai_auth(&peer))
+}
+
+fn valid_flock_revision(rev: &crate::family_link::AiAuthFlockRevision) -> bool {
+    uuid::Uuid::parse_str(&rev.unit_id).is_ok()
+        && rev.timestamp_ms > 0
+        && rev.timestamp_ms <= ha_now_ms().saturating_add(3_600_000)
+}
+
+async fn handle_ai_auth_flock_update(
+    state: &Arc<CompanionState>,
+    req: &ParsedRequest,
+    source: SocketAddr,
+) -> HttpResponse {
+    if !ai_auth_flock_peer(state, req, source) {
+        return HttpResponse::json(
+            "403 Forbidden",
+            json!({ "error": "secure same-home link required" }),
+        );
+    }
+    let Ok(update) = serde_json::from_slice::<crate::family_link::AiAuthFlockUpdate>(&req.body)
+    else {
+        return HttpResponse::json(
+            "400 Bad Request",
+            json!({ "error": "invalid ai-auth sync payload" }),
+        );
+    };
+    if !valid_flock_revision(&update.revision) {
+        return HttpResponse::json(
+            "400 Bad Request",
+            json!({ "error": "invalid ai-auth revision" }),
+        );
+    }
+    if let Some(ref vrev) = update.voice_prefs_revision
+        && !valid_flock_revision(vrev)
+    {
+        return HttpResponse::json(
+            "400 Bad Request",
+            json!({ "error": "invalid voice_prefs_revision" }),
+        );
+    }
+
+    // Validate every synced provider, per-provider revision, tombstone, and secret hygiene
+    // before touching disk.
+    for (provider_id, entry) in &update.providers {
+        if !ai_provider_catalog()
+            .iter()
+            .any(|(id, _, _)| *id == provider_id)
+        {
+            return HttpResponse::json(
+                "400 Bad Request",
+                json!({ "error": format!("unsupported synced provider: {provider_id}") }),
+            );
+        }
+        if let Some(ref erev) = entry.revision
+            && !valid_flock_revision(erev)
+        {
+            return HttpResponse::json(
+                "400 Bad Request",
+                json!({ "error": format!("invalid revision for provider: {provider_id}") }),
+            );
+        }
+        let valid_secret = |s: &str| {
+            let t = s.trim();
+            !t.is_empty() && t.len() <= MAX_API_KEY_BYTES && !t.chars().any(char::is_control)
+        };
+        if !valid_secret(&entry.credential) {
+            return HttpResponse::json(
+                "400 Bad Request",
+                json!({ "error": "invalid synced provider credential" }),
+            );
+        }
+        if let Some(ref rt) = entry.refresh_token
+            && !valid_secret(rt)
+        {
+            return HttpResponse::json(
+                "400 Bad Request",
+                json!({ "error": "invalid synced provider refresh_token" }),
+            );
+        }
+    }
+    for (provider_id, tomb_rev) in &update.tombstones {
+        if !ai_provider_catalog()
+            .iter()
+            .any(|(id, _, _)| *id == provider_id)
+        {
+            return HttpResponse::json(
+                "400 Bad Request",
+                json!({ "error": format!("unsupported tombstone provider: {provider_id}") }),
+            );
+        }
+        if !valid_flock_revision(tomb_rev) {
+            return HttpResponse::json(
+                "400 Bad Request",
+                json!({ "error": format!("invalid tombstone revision for provider: {provider_id}") }),
+            );
+        }
+    }
+
+    let merge = {
+        let _lock = state.auth_file_lock.lock().unwrap();
+        match crate::ai_auth_store::merge_flock_update(&state.config.state_dir, &update) {
+            Ok(outcome) => outcome,
+            Err(e) => return HttpResponse::json("500 Internal Server Error", json!({ "error": e })),
+        }
+    };
+
+    match merge {
+        crate::ai_auth_store::FlockMergeOutcome::Stale => {
+            return HttpResponse::json(
+                "409 Conflict",
+                json!({ "error": "newer AI subscription state already applied" }),
+            );
+        }
+        crate::ai_auth_store::FlockMergeOutcome::AlreadyCurrent => {
+            return HttpResponse::json("200 OK", json!({ "ok": true }));
+        }
+        crate::ai_auth_store::FlockMergeOutcome::Applied {
+            voice_prefs_updated,
+            applied_providers,
+        } => {
+            if voice_prefs_updated
+                && (update.voice_provider.is_some()
+                    || update.codex_voice.is_some()
+                    || update.xai_voice.is_some())
+            {
+                let _ = state.runtime.ctx.settings.patch(crate::state::SettingsPatch {
+                    voice_provider: update.voice_provider.clone(),
+                    codex_voice: update.codex_voice.clone(),
+                    xai_voice: update.xai_voice.clone(),
+                    ..Default::default()
+                });
+            }
+            state.mark_ui_dirty();
+            schedule_ai_auth_flock_sync(state);
+            log::info!(
+                event = "ai_auth_flock_applied",
+                applied_providers = applied_providers,
+                voice_prefs_updated = voice_prefs_updated,
+                revision_ms = update.revision.timestamp_ms;
+                "applied synced Flock AI subscriptions"
+            );
+            HttpResponse::json("200 OK", json!({ "ok": true }))
+        }
+    }
+}
+
+async fn handle_ai_auth_flock_refresh(
+    state: &Arc<CompanionState>,
+    req: &ParsedRequest,
+    source: SocketAddr,
+) -> HttpResponse {
+    if !ai_auth_flock_peer(state, req, source) {
+        return HttpResponse::json(
+            "403 Forbidden",
+            json!({ "error": "secure same-home link required" }),
+        );
+    }
+    let Ok(body) = serde_json::from_slice::<crate::family_link::AiAuthRefreshRequest>(&req.body)
+    else {
+        return HttpResponse::json(
+            "400 Bad Request",
+            json!({ "error": "invalid refresh request" }),
+        );
+    };
+    let unit_id = state.runtime.ctx.family_link.unit_id();
+    let failed_tok = body.failed_access_token.as_deref();
+    let entry_res = match body.provider.as_str() {
+        crate::codex_auth::CODEX_AUTH_PROVIDER_ID => {
+            crate::codex_auth::resolve_codex_access_token_with_failed(
+                &state.config.state_dir,
+                None,
+                body.force,
+                failed_tok,
+            )
+            .await
+            .map(|t| {
+                let rev = crate::ai_auth_store::read_ai_auth_readonly(&state.config.state_dir)
+                    .ok()
+                    .and_then(|s| s.provider_revisions.get(crate::codex_auth::CODEX_AUTH_PROVIDER_ID).cloned());
+                crate::family_link::SyncedAiAuthEntry {
+                    credential: t.access_token,
+                    refresh_token: t.refresh_token,
+                    source: "oauth".into(),
+                    updated_at: now_epoch_u64(),
+                    expires_at: t.expires_at,
+                    account_id: t.account_id,
+                    residency: t.residency,
+                    token_endpoint: None,
+                    owner_unit_id: t.owner_unit_id.or(Some(unit_id.clone())),
+                    revision: rev,
+                }
+            })
+            .map_err(|e| e.to_string())
+        }
+        crate::xai_auth::XAI_AUTH_PROVIDER_ID => {
+            crate::xai_auth::resolve_xai_access_token_with_failed(
+                &state.config.state_dir,
+                None,
+                body.force,
+                failed_tok,
+            )
+            .await
+            .map(|t| {
+                let rev = crate::ai_auth_store::read_ai_auth_readonly(&state.config.state_dir)
+                    .ok()
+                    .and_then(|s| s.provider_revisions.get(crate::xai_auth::XAI_AUTH_PROVIDER_ID).cloned());
+                crate::family_link::SyncedAiAuthEntry {
+                    credential: t.access_token,
+                    refresh_token: t.refresh_token,
+                    source: "oauth".into(),
+                    updated_at: now_epoch_u64(),
+                    expires_at: t.expires_at,
+                    account_id: None,
+                    residency: None,
+                    token_endpoint: t.token_endpoint,
+                    owner_unit_id: t.owner_unit_id.or(Some(unit_id.clone())),
+                    revision: rev,
+                }
+            })
+            .map_err(|e| e.to_string())
+        }
+        _ => {
+            return HttpResponse::json(
+                "400 Bad Request",
+                json!({ "error": "unsupported refresh provider" }),
+            );
+        }
+    };
+
+    match entry_res {
+        Ok(entry) => {
+            schedule_ai_auth_flock_sync(state);
+            HttpResponse::json(
+                "200 OK",
+                json!(crate::family_link::AiAuthRefreshResponse {
+                    ok: true,
+                    provider: body.provider,
+                    entry,
+                }),
+            )
+        }
+        Err(err) => HttpResponse::json("502 Bad Gateway", json!({ "error": err })),
+    }
 }
 
 fn is_lan_ha_hostname(host: &str) -> bool {
@@ -10112,6 +10670,7 @@ mod tests {
                 refresh_token: None,
                 source: "saved".to_string(),
                 updated_at: 1_700_000_000,
+                ..Default::default()
             },
         );
         let auth_path = dir.path().join("ai-auth.json");
@@ -10162,6 +10721,7 @@ mod tests {
                 refresh_token: None,
                 source: "saved".to_string(),
                 updated_at: 1_700_000_001,
+                ..Default::default()
             },
         );
         save_ai_auth(&dir.path().join("ai-auth.json"), &auth).unwrap();
@@ -10196,6 +10756,7 @@ mod tests {
                 refresh_token: None,
                 source: "saved".to_string(),
                 updated_at: 1_700_000_002,
+                ..Default::default()
             },
         );
         auth.providers.insert(
@@ -10205,6 +10766,7 @@ mod tests {
                 refresh_token: None,
                 source: "saved".to_string(),
                 updated_at: 1_700_000_002,
+                ..Default::default()
             },
         );
         save_ai_auth(&dir.path().join("ai-auth.json"), &auth).unwrap();
@@ -11514,6 +12076,241 @@ mod tests {
         c.shutdown();
         mock_one.abort();
         mock_two.abort();
+    }
+
+    #[tokio::test]
+    async fn ai_subscriptions_flock_syncs_and_brokers_refresh_only_for_secure_same_home_peers() {
+        let dir_a = tempdir().unwrap();
+        let dir_b = tempdir().unwrap();
+        let dir_c = tempdir().unwrap();
+        let (rt_a, a, _) = spawn_link_test_server(dir_a.path(), "Kitchen", "kitchen").await;
+        let (rt_b, b, _) = spawn_link_test_server(dir_b.path(), "Living Room", "living-room").await;
+        let (_rt_c, c, _) = spawn_link_test_server(dir_c.path(), "Second Home", "second-home").await;
+        let client = reqwest::Client::new();
+        let owner_a = pair_via_qr(&a, &client).await;
+        let owner_b = pair_via_qr(&b, &client).await;
+        let owner_c = pair_via_qr(&c, &client).await;
+        let base_a = format!("http://{}", a.local_addr());
+        let base_b = format!("http://{}", b.local_addr());
+
+        for (peer, owner, scope) in [
+            (&b, &owner_b, "same_home"),
+            (&c, &owner_c, "family_home"),
+        ] {
+            let invite: Value = client
+                .post(format!("{base_a}/api/link/invite"))
+                .bearer_auth(&owner_a)
+                .json(&json!({ "scope": scope }))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let peer_base = format!("http://{}", peer.local_addr());
+            let res = client
+                .post(format!("{peer_base}/api/link/join"))
+                .bearer_auth(owner)
+                .json(&json!({
+                    "peer_url": base_a,
+                    "self_url": peer_base,
+                    "scope": scope,
+                    "invite_code": invite["code"],
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), 200);
+        }
+
+        // Save Gemini API key via owner Companion API + seed ChatGPT and xAI OAuth tokens on Kitchen (unit A).
+        let fake_gemini_key = ["flock", "gemini", "fixture", "1234"].join("-");
+        let fake_codex_access = ["codex", "flock", "val", "1"].join("-");
+        let fake_codex_refresh = ["codex", "flock", "rot", "1"].join("-");
+        let fake_xai_access = ["xai", "flock", "val", "1"].join("-");
+        let fake_xai_refresh = ["xai", "flock", "rot", "1"].join("-");
+        assert_eq!(
+            client
+                .post(format!("{base_a}/api/auth/provider"))
+                .bearer_auth(&owner_a)
+                .json(&json!({ "provider": "gemini", "api_key": fake_gemini_key }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200,
+        );
+        let unit_a_id = rt_a.ctx.family_link.unit_id();
+        let future_exp = now_epoch_u64() + 7_200;
+        crate::codex_auth::save_codex_tokens(
+            &a.state.config.state_dir,
+            &crate::codex_auth::CodexOAuthTokens {
+                access_token: fake_codex_access.clone(),
+                refresh_token: Some(fake_codex_refresh.clone()),
+                expires_at: Some(future_exp),
+                account_id: Some("acct_flock_1".into()),
+                residency: Some("us".into()),
+                owner_unit_id: Some(unit_a_id.clone()),
+            },
+        )
+        .unwrap();
+        crate::xai_auth::save_xai_tokens(
+            &a.state.config.state_dir,
+            &crate::xai_auth::XaiOAuthTokens {
+                access_token: fake_xai_access.clone(),
+                refresh_token: Some(fake_xai_refresh.clone()),
+                expires_at: Some(future_exp),
+                token_endpoint: Some("https://accounts.x.ai/oauth2/token".into()),
+                owner_unit_id: Some(unit_a_id.clone()),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            client
+                .post(format!("{base_a}/api/auth/voice-provider"))
+                .bearer_auth(&owner_a)
+                .json(&json!({
+                    "voice_provider": "xai_grok",
+                    "codex_voice": "arbor",
+                    "xai_voice": "eve"
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200,
+        );
+
+        a.sync_ai_subscriptions_flock().await;
+
+        // SameHome Living Room (B) automatically receives all 3 subscriptions + voice settings with 0600 perms.
+        assert!(crate::codex_auth::has_codex_credentials(&b.state.config.state_dir));
+        assert!(crate::xai_auth::has_xai_oauth_credentials(&b.state.config.state_dir));
+        assert_eq!(
+            resolve_provider_api_key(&b.state.config.state_dir, "gemini", "QUACK_TEST_UNSET_GEMINI"),
+            Some(fake_gemini_key.clone()),
+        );
+        let b_xai = crate::xai_auth::load_xai_tokens_readonly(&b.state.config.state_dir)
+            .unwrap();
+        assert_eq!(b_xai.access_token, fake_xai_access);
+        assert_eq!(b_xai.owner_unit_id.as_deref(), Some(unit_a_id.as_str()));
+        let b_settings = rt_b.ctx.settings.get();
+        assert_eq!(b_settings.voice_provider, "xai_grok");
+        assert_eq!(b_settings.codex_voice, "arbor");
+        assert_eq!(b_settings.xai_voice, "eve");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&b.state.ai_auth_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // FamilyHome Second Home (C) must NEVER receive household subscriptions or be allowed to sync/broker.
+        assert!(!crate::codex_auth::has_codex_credentials(&c.state.config.state_dir));
+        assert!(!crate::xai_auth::has_xai_oauth_credentials(&c.state.config.state_dir));
+        assert_eq!(
+            resolve_provider_api_key(&c.state.config.state_dir, "gemini", "QUACK_TEST_UNSET_GEMINI"),
+            None,
+        );
+        let stale_update = {
+            let _lock = a.state.auth_file_lock.lock().unwrap();
+            build_ai_auth_flock_snapshot(
+                &a.state.config.state_dir,
+                &unit_a_id,
+                &rt_a.ctx.settings.get(),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let family_token = read_outbound_token(&dir_c.path().join("runtime"), &unit_a_id);
+        assert_eq!(
+            client
+                .post(format!("{base_a}/api/link/ai-auth"))
+                .bearer_auth(&family_token)
+                .json(&stale_update)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403,
+        );
+        assert_eq!(
+            client
+                .post(format!("{base_a}/api/link/ai-auth/refresh"))
+                .bearer_auth(&family_token)
+                .json(&json!({ "provider": "xai_oauth", "force": false }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403,
+        );
+        // Owner bearer token must NOT be accepted on peer link routes.
+        assert_eq!(
+            client
+                .post(format!("{base_a}/api/link/ai-auth"))
+                .bearer_auth(&owner_a)
+                .json(&stale_update)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401,
+        );
+
+        // Follower (B) brokering refresh from owner (A) returns the fresh token without rotating locally.
+        let brokered_xai = match rt_b
+            .ctx
+            .family_link
+            .request_owner_ai_auth_refresh(&unit_a_id, "xai_oauth", false, None)
+            .await
+        {
+            crate::ai_auth_store::FlockRefreshOutcome::Brokered(entry) => entry,
+            other => panic!("expected same_home refresh broker Brokered, got {other:?}"),
+        };
+        assert_eq!(brokered_xai.credential, fake_xai_access);
+        assert_eq!(
+            brokered_xai.token_endpoint.as_deref(),
+            Some("https://accounts.x.ai/oauth2/token"),
+        );
+
+        // Disconnecting xAI on B propagates removal back to A, and stale revision gets 409 Conflict.
+        assert_eq!(
+            client
+                .post(format!("{base_b}/api/auth/provider"))
+                .bearer_auth(&owner_b)
+                .json(&json!({ "provider": "xai_oauth", "disconnect": true }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200,
+        );
+        b.sync_ai_subscriptions_flock().await;
+        assert!(!crate::xai_auth::has_xai_oauth_credentials(&a.state.config.state_dir));
+        assert!(crate::codex_auth::has_codex_credentials(&a.state.config.state_dir));
+        let same_home_token = read_outbound_token(&dir_b.path().join("runtime"), &unit_a_id);
+        assert_eq!(
+            client
+                .post(format!("{base_a}/api/link/ai-auth"))
+                .bearer_auth(&same_home_token)
+                .json(&stale_update)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            409,
+        );
+
+        a.shutdown();
+        b.shutdown();
+        c.shutdown();
     }
 
     #[tokio::test]

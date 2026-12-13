@@ -300,6 +300,47 @@
             <h2>AI Providers</h2>
             <span class="muted small">Keys stay on your unit</span>
           </div>
+          <div class="row gap-sm wrap mb-sm" id="voice-provider-controls">
+            <label class="muted small" for="voice-provider-select">Live Voice:</label>
+            <select id="voice-provider-select" aria-label="Live voice provider">
+              <option value="auto">Auto (ChatGPT → xAI → Gemini)</option>
+              <option value="openai_codex">ChatGPT Live only</option>
+              <option value="xai_grok">xAI Grok Live only</option>
+              <option value="gemini">Gemini Live only</option>
+            </select>
+            <label class="muted small" for="codex-voice-select">ChatGPT Voice:</label>
+            <select id="codex-voice-select" aria-label="ChatGPT voice">
+              <option value="sol">Sol</option>
+              <option value="arbor">Arbor</option>
+              <option value="breeze">Breeze</option>
+              <option value="cove">Cove</option>
+              <option value="ember">Ember</option>
+              <option value="juniper">Juniper</option>
+              <option value="maple">Maple</option>
+              <option value="spruce">Spruce</option>
+              <option value="vale">Vale</option>
+            </select>
+            <label class="muted small" for="xai-voice-select">Grok Voice:</label>
+            <select id="xai-voice-select" aria-label="Grok voice">
+              <option value="ara">Ara</option>
+              <option value="eve">Eve</option>
+              <option value="rex">Rex</option>
+              <option value="sal">Sal</option>
+              <option value="leo">Leo</option>
+            </select>
+          </div>
+          <div id="codex-device-panel" class="backup-section stack-sm hidden mb-sm">
+            <div class="label-text" id="codex-device-title">Finish Sign in with ChatGPT</div>
+            <div class="code-box" id="codex-device-code"></div>
+            <p class="muted small m-0">
+              Open <a id="codex-device-link" href="https://auth.openai.com/codex/device" target="_blank" rel="noopener noreferrer">auth.openai.com/codex/device</a> and enter the code above.
+            </p>
+            <div class="row gap-sm wrap">
+              <button class="btn btn-primary btn-sm" type="button" id="codex-device-copy-btn">Copy code &amp; open</button>
+              <button class="btn btn-secondary btn-sm" type="button" id="codex-device-cancel-btn">Cancel</button>
+              <span class="muted small" id="codex-device-status">Waiting for sign-in…</span>
+            </div>
+          </div>
           <div id="auth-providers-list" class="stack-sm"></div>
         </div>
 

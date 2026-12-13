@@ -163,6 +163,48 @@ pub struct QuackCfg {
     /// lights/switches/fans/media_players).
     #[serde(default)]
     pub room: String,
+    /// Multi-provider live voice routing (`[quack.voice]`): Gemini Live + Sign in with ChatGPT
+    /// (`gpt-live-1.1-codex`) with automatic quota/auth fallback.
+    #[serde(default)]
+    pub voice: QuackVoiceCfg,
+}
+
+/// Multi-provider live voice settings (`[quack.voice]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct QuackVoiceCfg {
+    /// Routing preference: `"auto"` (ChatGPT → xAI Grok → Gemini Live with automatic fallback),
+    /// `"openai_codex"`, `"xai_grok"`, or `"gemini"`.
+    pub provider: String,
+    /// ChatGPT Live model ID (default `"gpt-live-1.1-codex"`).
+    pub codex_model: String,
+    /// Delegated Codex `/responses` brain model ID for tool execution (default `"gpt-5.4"`).
+    pub codex_brain_model: String,
+    /// Default ChatGPT Live voice name (`sol`, `arbor`, `breeze`, `cove`, `ember`, `juniper`, `maple`, `spruce`, `vale`).
+    pub codex_voice: String,
+    /// Optional override for the Codex backend base URL (empty = canonical `chatgpt.com/backend-api/codex`).
+    pub codex_base_url: String,
+    /// xAI Grok Voice model ID (default `"grok-voice-latest"`).
+    pub xai_model: String,
+    /// Default xAI Grok Voice name (`ara`, `eve`, `rex`, `sal`, `leo`).
+    pub xai_voice: String,
+    /// Optional override for the xAI API base URL (empty = canonical `https://api.x.ai/v1`).
+    pub xai_api_base_url: String,
+}
+
+impl Default for QuackVoiceCfg {
+    fn default() -> Self {
+        Self {
+            provider: "auto".into(),
+            codex_model: quack_agent::voice_openai_codex::DEFAULT_CODEX_LIVE_MODEL.into(),
+            codex_brain_model: quack_agent::voice_openai_codex::DEFAULT_CODEX_BRAIN_MODEL.into(),
+            codex_voice: quack_agent::voice_openai_codex::DEFAULT_CODEX_LIVE_VOICE.into(),
+            codex_base_url: String::new(),
+            xai_model: quack_agent::DEFAULT_XAI_LIVE_MODEL.into(),
+            xai_voice: quack_agent::DEFAULT_XAI_LIVE_VOICE.into(),
+            xai_api_base_url: String::new(),
+        }
+    }
 }
 
 /// Declarative pluggable wake-word settings (`[quack.wake]`).
@@ -247,6 +289,7 @@ impl Default for QuackCfg {
             weather: quack_agent::WeatherConfig::default(),
             web_search: quack_agent::WebSearchConfig::default(),
             room: String::new(),
+            voice: QuackVoiceCfg::default(),
         }
     }
 }

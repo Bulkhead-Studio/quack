@@ -726,10 +726,39 @@ pub struct DeviceSettings {
     /// Billing-cycle reset day of month (`1..=28`, default `1`).
     #[serde(default = "default_budget_reset_day")]
     pub budget_reset_day: u8,
+    /// Preferred live voice provider (`"auto" | "gemini" | "openai_codex" | "xai_grok"`, default `"auto"`).
+    #[serde(default = "default_voice_provider")]
+    pub voice_provider: String,
+    /// Preferred ChatGPT Live voice name (`"sol"`, `"arbor"`, `"breeze"`, etc., default `"sol"`).
+    #[serde(default = "default_codex_voice")]
+    pub codex_voice: String,
+    /// Whether `codex_voice` was explicitly chosen via Phone Companion / settings patch (so
+    /// `quack.toml` `[quack.voice].codex_voice` wins until the user explicitly overrides it).
+    #[serde(default)]
+    pub codex_voice_explicit: bool,
+    /// Preferred Grok Voice name (`"ara"`, `"eve"`, `"rex"`, `"sal"`, `"leo"`, default `"ara"`).
+    #[serde(default = "default_xai_voice")]
+    pub xai_voice: String,
+    /// Whether `xai_voice` was explicitly chosen via Phone Companion / settings patch (so
+    /// `quack.toml` `[quack.voice].xai_voice` wins until the user explicitly overrides it).
+    #[serde(default)]
+    pub xai_voice_explicit: bool,
 }
 
 fn default_budget_reset_day() -> u8 {
     crate::api_usage::DEFAULT_BUDGET_RESET_DAY
+}
+
+fn default_voice_provider() -> String {
+    "auto".to_string()
+}
+
+fn default_codex_voice() -> String {
+    crate::voice_openai_codex::DEFAULT_CODEX_LIVE_VOICE.to_string()
+}
+
+fn default_xai_voice() -> String {
+    crate::voice_xai_grok::DEFAULT_XAI_LIVE_VOICE.to_string()
 }
 
 fn default_character_id() -> String {
@@ -823,6 +852,11 @@ impl Default for DeviceSettings {
             weather_fahrenheit: None,
             monthly_budget_usd: None,
             budget_reset_day: default_budget_reset_day(),
+            voice_provider: default_voice_provider(),
+            codex_voice: default_codex_voice(),
+            codex_voice_explicit: false,
+            xai_voice: default_xai_voice(),
+            xai_voice_explicit: false,
         }
     }
 }
@@ -892,6 +926,12 @@ pub struct SettingsPatch {
     pub monthly_budget_usd: Option<f64>,
     pub monthly_budget_clear: Option<bool>,
     pub budget_reset_day: Option<u8>,
+    /// Live voice provider routing (`"auto" | "gemini" | "openai_codex" | "xai_grok"`).
+    pub voice_provider: Option<String>,
+    /// Preferred ChatGPT Live voice (`"sol"`, `"arbor"`, `"breeze"`, etc.).
+    pub codex_voice: Option<String>,
+    /// Preferred Grok Voice (`"ara"`, `"eve"`, `"rex"`, `"sal"`, `"leo"`).
+    pub xai_voice: Option<String>,
 }
 
 /// Declarative layout proposal validated by `layout.preview` and committed by `layout.apply`.
@@ -1028,6 +1068,22 @@ fn load_persisted_settings_file(path: &Path) -> Result<PersistedSettings, String
         if let Some(cap) = settings.monthly_budget_usd {
             settings.monthly_budget_usd =
                 crate::api_usage::validate_monthly_budget_usd(Some(cap)).ok().flatten();
+        }
+        settings.voice_provider =
+            crate::voice_openai_codex::VoiceProviderPreference::parse(&settings.voice_provider)
+                .unwrap_or_default()
+                .as_str()
+                .to_string();
+        settings.codex_voice =
+            crate::voice_openai_codex::resolve_chatgpt_live_voice(&settings.codex_voice)
+                .to_string();
+        if settings.codex_voice != crate::voice_openai_codex::DEFAULT_CODEX_LIVE_VOICE {
+            settings.codex_voice_explicit = true;
+        }
+        settings.xai_voice =
+            crate::voice_xai_grok::resolve_xai_live_voice(&settings.xai_voice).to_string();
+        if settings.xai_voice != crate::voice_xai_grok::DEFAULT_XAI_LIVE_VOICE {
+            settings.xai_voice_explicit = true;
         }
     }
     Ok(persisted)
@@ -1179,6 +1235,52 @@ impl SettingsStore {
             };
             let validated_budget_reset_day = match patch.budget_reset_day {
                 Some(day) => Some(crate::api_usage::validate_budget_reset_day(day)?),
+                None => None,
+            };
+            let validated_voice_provider = match patch.voice_provider {
+                Some(raw) => {
+                    let parsed =
+                        crate::voice_openai_codex::VoiceProviderPreference::parse(&raw)
+                            .ok_or_else(|| {
+                                "voice_provider must be auto, gemini, openai_codex, or xai_grok"
+                                    .to_string()
+                            })?;
+                    Some(parsed.as_str().to_string())
+                }
+                None => None,
+            };
+            let validated_codex_voice = match patch.codex_voice {
+                Some(raw) => {
+                    let trimmed = raw.trim();
+                    let matched = crate::voice_openai_codex::CHATGPT_LIVE_VOICES
+                        .iter()
+                        .find(|v| v.eq_ignore_ascii_case(trimmed))
+                        .copied()
+                        .ok_or_else(|| {
+                            format!(
+                                "codex_voice must be one of: {}",
+                                crate::voice_openai_codex::CHATGPT_LIVE_VOICES.join(", ")
+                            )
+                        })?;
+                    Some(matched.to_string())
+                }
+                None => None,
+            };
+            let validated_xai_voice = match patch.xai_voice {
+                Some(raw) => {
+                    let trimmed = raw.trim();
+                    let matched = crate::voice_xai_grok::GROK_LIVE_VOICES
+                        .iter()
+                        .find(|v| v.eq_ignore_ascii_case(trimmed))
+                        .copied()
+                        .ok_or_else(|| {
+                            format!(
+                                "xai_voice must be one of: {}",
+                                crate::voice_xai_grok::GROK_LIVE_VOICES.join(", ")
+                            )
+                        })?;
+                    Some(matched.to_string())
+                }
                 None => None,
             };
             let validated_screensaver_style = match patch.screensaver_style {
@@ -1488,6 +1590,17 @@ impl SettingsStore {
             if let Some(day) = validated_budget_reset_day {
                 cur.budget_reset_day = day;
             }
+            if let Some(provider) = validated_voice_provider {
+                cur.voice_provider = provider;
+            }
+            if let Some(voice) = validated_codex_voice {
+                cur.codex_voice = voice;
+                cur.codex_voice_explicit = true;
+            }
+            if let Some(voice) = validated_xai_voice {
+                cur.xai_voice = voice;
+                cur.xai_voice_explicit = true;
+            }
             cur.revision += 1;
             Ok(())
         })
@@ -1586,9 +1699,14 @@ impl SettingsStore {
                     return Err("restoring installation or pack settings requires a maintainer".into());
                 }
             }
-            // Owner-only API credit budget settings are never reverted by `settings.undo`.
+            // Owner-only API credit budget & voice provider settings are never reverted by `settings.undo`.
             previous.monthly_budget_usd = g.current.monthly_budget_usd;
             previous.budget_reset_day = g.current.budget_reset_day;
+            previous.voice_provider = g.current.voice_provider.clone();
+            previous.codex_voice = g.current.codex_voice.clone();
+            previous.codex_voice_explicit = g.current.codex_voice_explicit;
+            previous.xai_voice = g.current.xai_voice.clone();
+            previous.xai_voice_explicit = g.current.xai_voice_explicit;
             // Preserve monotonic revision counter while restoring all other settings values.
             previous.revision = g.current.revision + 1;
             g.current = previous;

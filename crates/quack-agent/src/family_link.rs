@@ -19,7 +19,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -536,6 +536,101 @@ pub(crate) struct HaFlockUpdate {
     // A null record is a disconnect tombstone. A missing field is malformed.
     #[serde(deserialize_with = "Option::deserialize")]
     pub(crate) credentials: Option<StoredHaAuth>,
+}
+
+/// Lamport-style revision for Flock-wide AI subscription & voice routing sync.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct AiAuthFlockRevision {
+    pub timestamp_ms: u64,
+    pub unit_id: String,
+}
+
+/// One AI provider credential synced across trusted `SameHome` Flock units (redacted in `Debug`).
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncedAiAuthEntry {
+    pub credential: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    pub source: String,
+    pub updated_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub residency: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_endpoint: Option<String>,
+    /// Unit ID that originally completed OAuth sign-in; acts as the primary single-use refresh broker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_unit_id: Option<String>,
+    /// Per-provider Lamport revision for active grant ordering during Flock merges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<AiAuthFlockRevision>,
+}
+
+impl std::fmt::Debug for SyncedAiAuthEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncedAiAuthEntry")
+            .field("credential", &"<redacted>")
+            .field("has_refresh_token", &self.refresh_token.is_some())
+            .field("source", &self.source)
+            .field("updated_at", &self.updated_at)
+            .field("expires_at", &self.expires_at)
+            .field("owner_unit_id", &self.owner_unit_id)
+            .field("revision", &self.revision)
+            .finish()
+    }
+}
+
+/// Full household AI subscription snapshot synced over secure `SameHome` Flock links.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct AiAuthFlockUpdate {
+    pub revision: AiAuthFlockRevision,
+    #[serde(default)]
+    pub providers: std::collections::BTreeMap<String, SyncedAiAuthEntry>,
+    /// Explicit per-provider disconnect tombstones preventing stale peers from resurrecting removed accounts.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub tombstones: std::collections::BTreeMap<String, AiAuthFlockRevision>,
+    /// Independent Lamport revision for voice routing / voice name preferences.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_prefs_revision: Option<AiAuthFlockRevision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_voice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xai_voice: Option<String>,
+}
+
+/// Peer-to-peer single-use OAuth refresh request sent from a Flock follower to the grant owner.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct AiAuthRefreshRequest {
+    pub provider: String,
+    #[serde(default)]
+    pub force: bool,
+    /// Access token that was rejected (e.g. HTTP 401), enabling the owner to coalesce concurrent
+    /// forced retries onto a single upstream rotation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_access_token: Option<String>,
+}
+
+impl std::fmt::Debug for AiAuthRefreshRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AiAuthRefreshRequest")
+            .field("provider", &self.provider)
+            .field("force", &self.force)
+            .field("has_failed_access_token", &self.failed_access_token.is_some())
+            .finish()
+    }
+}
+
+/// Response from the grant owner after performing a coalesced single-use OAuth refresh.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct AiAuthRefreshResponse {
+    pub ok: bool,
+    pub provider: String,
+    pub entry: SyncedAiAuthEntry,
 }
 
 /// Category of a shared family event or milestone.
@@ -1448,6 +1543,234 @@ impl FamilyLinkService {
             reports.push(report);
         }
         reports
+    }
+
+    /// Whether a peer is trusted for secure `SameHome` AI subscription sync & refresh brokering.
+    pub fn can_sync_ai_auth(&self, peer: &AuthenticatedPeer) -> bool {
+        self.can_sync_ha(peer)
+    }
+
+    /// Push a versioned household AI subscription snapshot (`openai_codex`, `xai_oauth`, `gemini`,
+    /// voice routing preference) to all trusted `SameHome` Flock peers (`POST /api/link/ai-auth`).
+    pub async fn push_ai_auth_update(&self, update: &AiAuthFlockUpdate) -> Vec<(String, bool)> {
+        use futures_util::stream::{FuturesUnordered, StreamExt};
+
+        let peers: Vec<_> = self
+            .link_state
+            .lock()
+            .unwrap()
+            .peers
+            .iter()
+            .filter(|peer| peer.scope == LinkScope::SameHome && peer.ha_sync_trusted)
+            .filter_map(|peer| {
+                Some((
+                    peer.unit_id.clone(),
+                    self.ha_peer_url(peer.peer_url.as_deref()?)?,
+                    peer.outbound_token.clone()?,
+                ))
+            })
+            .collect();
+        let mut pending = FuturesUnordered::new();
+        for (id, base_url, token) in peers {
+            let client = &self.ha_http;
+            pending.push(async move {
+                let url = base_url
+                    .join("api/link/ai-auth")
+                    .expect("validated peer origin");
+                let delivered = client
+                    .post(url)
+                    .bearer_auth(token)
+                    .json(update)
+                    .send()
+                    .await
+                    .is_ok_and(|response| response.status() == reqwest::StatusCode::OK);
+                (id, delivered)
+            });
+        }
+        let mut reports = Vec::new();
+        while let Some(report) = pending.next().await {
+            reports.push(report);
+        }
+        reports
+    }
+
+    /// Ask the trusted `SameHome` peer that owns an OAuth subscription (`owner_unit_id`) to
+    /// perform the single-use token refresh on behalf of the Flock (`POST /api/link/ai-auth/refresh`).
+    ///
+    /// Distinguishes `LocalOwner` (this unit is the owner or no trusted SameHome owner peer is
+    /// linked) from `OwnerUnavailable` (a trusted owner exists, but timed out or refused) so
+    /// followers NEVER concurrently consume the owner's single-use refresh token.
+    pub async fn request_owner_ai_auth_refresh(
+        &self,
+        owner_unit_id: &str,
+        provider: &str,
+        force: bool,
+        failed_access_token: Option<String>,
+    ) -> crate::ai_auth_store::FlockRefreshOutcome<SyncedAiAuthEntry> {
+        use crate::ai_auth_store::FlockRefreshOutcome;
+
+        let owner = owner_unit_id.trim();
+        if owner.is_empty() || owner == self.unit_id() {
+            return FlockRefreshOutcome::LocalOwner;
+        }
+        let target = self
+            .link_state
+            .lock()
+            .unwrap()
+            .peers
+            .iter()
+            .find(|peer| {
+                peer.scope == LinkScope::SameHome
+                    && peer.ha_sync_trusted
+                    && peer.unit_id == owner
+            })
+            .and_then(|peer| {
+                Some((
+                    self.ha_peer_url(peer.peer_url.as_deref()?)?,
+                    peer.outbound_token.clone()?,
+                ))
+            });
+        let Some((base_url, token)) = target else {
+            return FlockRefreshOutcome::LocalOwner;
+        };
+        let url = base_url
+            .join("api/link/ai-auth/refresh")
+            .expect("validated peer origin");
+        // Strictly exceeds the owner's 20 s upstream OAuth `/token` timeout so a slow refresh on
+        // the owner never triggers a premature broker timeout on a follower.
+        let resp = match self
+            .ha_http
+            .post(url)
+            .timeout(Duration::from_secs(30))
+            .bearer_auth(token)
+            .json(&AiAuthRefreshRequest {
+                provider: provider.to_string(),
+                force,
+                failed_access_token,
+            })
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                return FlockRefreshOutcome::OwnerUnavailable(format!(
+                    "refresh broker request failed: {}",
+                    e.without_url()
+                ));
+            }
+        };
+        let status = resp.status();
+        if status != reqwest::StatusCode::OK {
+            return FlockRefreshOutcome::OwnerUnavailable(format!(
+                "refresh broker returned HTTP {}",
+                status.as_u16()
+            ));
+        }
+        let parsed: AiAuthRefreshResponse = match resp.json().await {
+            Ok(p) => p,
+            Err(e) => {
+                return FlockRefreshOutcome::OwnerUnavailable(format!(
+                    "refresh broker returned invalid JSON: {e}"
+                ));
+            }
+        };
+        if parsed.ok && parsed.provider == provider {
+            FlockRefreshOutcome::Brokered(parsed.entry)
+        } else {
+            FlockRefreshOutcome::OwnerUnavailable("refresh broker response provider mismatch".into())
+        }
+    }
+
+    /// Build a Codex OAuth refresh-brokering hook that delegates single-use rotation to the
+    /// `owner_unit_id` SameHome peer without ever allowing concurrent follower rotation.
+    pub fn build_codex_flock_refresh_hook(
+        self: &Arc<Self>,
+    ) -> crate::codex_auth::CodexFlockRefreshHook {
+        let fl = Arc::clone(self);
+        Arc::new(
+            move |state_dir: PathBuf, force: bool, failed_access_token: Option<String>| {
+                let fl = Arc::clone(&fl);
+                Box::pin(async move {
+                    use crate::ai_auth_store::FlockRefreshOutcome;
+                    let Some(stored) = crate::codex_auth::load_codex_tokens_readonly(&state_dir)
+                    else {
+                        return FlockRefreshOutcome::LocalOwner;
+                    };
+                    let Some(owner) = stored.owner_unit_id.as_deref() else {
+                        return FlockRefreshOutcome::LocalOwner;
+                    };
+                    match fl
+                        .request_owner_ai_auth_refresh(
+                            owner,
+                            crate::codex_auth::CODEX_AUTH_PROVIDER_ID,
+                            force,
+                            failed_access_token,
+                        )
+                        .await
+                    {
+                        FlockRefreshOutcome::LocalOwner => FlockRefreshOutcome::LocalOwner,
+                        FlockRefreshOutcome::OwnerUnavailable(msg) => {
+                            FlockRefreshOutcome::OwnerUnavailable(msg)
+                        }
+                        FlockRefreshOutcome::Brokered(entry) => FlockRefreshOutcome::Brokered((
+                            crate::codex_auth::CodexOAuthTokens {
+                                access_token: entry.credential,
+                                refresh_token: entry.refresh_token,
+                                expires_at: entry.expires_at,
+                                account_id: entry.account_id,
+                                residency: entry.residency,
+                                owner_unit_id: entry.owner_unit_id,
+                            },
+                            entry.revision,
+                        )),
+                    }
+                })
+            },
+        )
+    }
+
+    /// Build an xAI OAuth refresh-brokering hook that delegates single-use rotation to the
+    /// `owner_unit_id` SameHome peer without ever allowing concurrent follower rotation.
+    pub fn build_xai_flock_refresh_hook(self: &Arc<Self>) -> crate::xai_auth::XaiFlockRefreshHook {
+        let fl = Arc::clone(self);
+        Arc::new(
+            move |state_dir: PathBuf, force: bool, failed_access_token: Option<String>| {
+                let fl = Arc::clone(&fl);
+                Box::pin(async move {
+                    use crate::ai_auth_store::FlockRefreshOutcome;
+                    let Some(stored) = crate::xai_auth::load_xai_tokens_readonly(&state_dir) else {
+                        return FlockRefreshOutcome::LocalOwner;
+                    };
+                    let Some(owner) = stored.owner_unit_id.as_deref() else {
+                        return FlockRefreshOutcome::LocalOwner;
+                    };
+                    match fl
+                        .request_owner_ai_auth_refresh(
+                            owner,
+                            crate::xai_auth::XAI_AUTH_PROVIDER_ID,
+                            force,
+                            failed_access_token,
+                        )
+                        .await
+                    {
+                        FlockRefreshOutcome::LocalOwner => FlockRefreshOutcome::LocalOwner,
+                        FlockRefreshOutcome::OwnerUnavailable(msg) => {
+                            FlockRefreshOutcome::OwnerUnavailable(msg)
+                        }
+                        FlockRefreshOutcome::Brokered(entry) => FlockRefreshOutcome::Brokered((
+                            crate::xai_auth::XaiOAuthTokens {
+                                access_token: entry.credential,
+                                refresh_token: entry.refresh_token,
+                                expires_at: entry.expires_at,
+                                token_endpoint: entry.token_endpoint,
+                                owner_unit_id: entry.owner_unit_id,
+                            },
+                            entry.revision,
+                        )),
+                    }
+                })
+            },
+        )
     }
 
     /// Push a versioned household YouTube allowlist update to all `SameHome` peers

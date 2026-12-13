@@ -79,6 +79,10 @@ USAGE:
   quackctl cameras <sources|list|test <id>|presets [list|save|delete]> [--config <path>]
   quackctl backup <keygen [--rotate]|hash|export|restore> [--state-dir <dir>] [--config <path>] [--out <file>] [--in <file>] [--key <recovery_key>] [--no-packs]
   quackctl live-spike [--model <id>] [--out-dir <path>]
+  quackctl codex-login [--state-dir <dir>]
+  quackctl codex-voice-spike [--state-dir <dir>] [--out-dir <path>] [--voice <sol|arbor|...>] [--model <id>]
+  quackctl xai-login [--state-dir <dir>]
+  quackctl xai-voice-spike [--state-dir <dir>] [--out-dir <path>] [--voice <ara|eve|rex|sal|leo>] [--model <id>]
   {PACKS_USAGE}
 "
     );
@@ -276,6 +280,155 @@ async fn run_cli() -> Result<(), String> {
                     }
                 }
                 Err(e) => Err(e),
+            }
+        }
+        "codex-login" => {
+            let state_dir = parse_flag(&args, "--state-dir")
+                .map(PathBuf::from)
+                .unwrap_or_else(default_data_dir);
+            let challenge = quack_agent::start_device_code_login(None)
+                .await
+                .map_err(|e| e.to_string())?;
+            eprintln!("Sign in with ChatGPT for Project Quack:\n");
+            eprintln!("  1. Open:  {}", challenge.verification_url);
+            eprintln!("  2. Code:  {}\n", challenge.user_code);
+            eprintln!("Waiting for sign-in (polling every {}s)...", challenge.interval_secs);
+            let poll_interval = std::time::Duration::from_secs(challenge.interval_secs.max(3));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15 * 60);
+            loop {
+                if std::time::Instant::now() >= deadline {
+                    return Err("ChatGPT device sign-in timed out after 15 minutes".into());
+                }
+                tokio::time::sleep(poll_interval).await;
+                match quack_agent::poll_device_code_once(&challenge, None)
+                    .await
+                    .map_err(|e| e.to_string())?
+                {
+                    quack_agent::CodexDevicePollOutcome::Pending => continue,
+                    quack_agent::CodexDevicePollOutcome::Authorized {
+                        authorization_code,
+                        code_verifier,
+                    } => {
+                        let tokens = quack_agent::exchange_device_authorization_code(
+                            &authorization_code,
+                            &code_verifier,
+                            None,
+                        )
+                        .await
+                        .map_err(|e| e.to_string())?;
+                        quack_agent::save_codex_tokens(&state_dir, &tokens)
+                            .map_err(|e| e.to_string())?;
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "ok": true,
+                                "provider": quack_agent::CODEX_AUTH_PROVIDER_ID,
+                                "state_dir": state_dir.display().to_string(),
+                                "has_refresh_token": tokens.refresh_token.is_some(),
+                                "has_account_id": tokens.account_id.is_some(),
+                                "expires_at": tokens.expires_at,
+                            }))
+                            .unwrap()
+                        );
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        "codex-voice-spike" => {
+            let state_dir = parse_flag(&args, "--state-dir")
+                .map(PathBuf::from)
+                .unwrap_or_else(default_data_dir);
+            let out_dir = parse_flag(&args, "--out-dir")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/tmp/quack-codex-voice-spike"));
+            let voice = parse_flag(&args, "--voice")
+                .unwrap_or_else(|| quack_agent::DEFAULT_CODEX_LIVE_VOICE.to_string());
+            let model = parse_flag(&args, "--model");
+            let report = quack_agent::run_codex_voice_spike(
+                &state_dir,
+                &out_dir,
+                &voice,
+                model.as_deref(),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            if report.connected && report.errors.is_empty() && report.audio_stats.sample_count > 0 {
+                Ok(())
+            } else {
+                Err("codex-voice-spike completed with errors or zero decoded audio".into())
+            }
+        }
+        "xai-login" => {
+            let state_dir = parse_flag(&args, "--state-dir")
+                .map(PathBuf::from)
+                .unwrap_or_else(default_data_dir);
+            let challenge = quack_agent::start_xai_device_code_login(None)
+                .await
+                .map_err(|e| e.to_string())?;
+            eprintln!("Sign in with xAI (SuperGrok / X Subscription) for Project Quack:\n");
+            eprintln!("  1. Open:  {}", challenge.verification_uri_complete);
+            eprintln!("  2. Code:  {}\n", challenge.user_code);
+            let mut poll_secs = challenge.interval_secs.max(3);
+            eprintln!("Waiting for sign-in (polling every {}s)...", poll_secs);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15 * 60);
+            loop {
+                if std::time::Instant::now() >= deadline {
+                    return Err("xAI device sign-in timed out after 15 minutes".into());
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(poll_secs)).await;
+                match quack_agent::poll_xai_device_code_once(&challenge, None)
+                    .await
+                    .map_err(|e| e.to_string())?
+                {
+                    quack_agent::XaiDevicePollOutcome::Pending => continue,
+                    quack_agent::XaiDevicePollOutcome::SlowDown { extra_secs } => {
+                        poll_secs = poll_secs.saturating_add(extra_secs.max(1)).min(30);
+                        continue;
+                    }
+                    quack_agent::XaiDevicePollOutcome::Authorized(tokens) => {
+                        quack_agent::save_xai_tokens(&state_dir, &tokens)
+                            .map_err(|e| e.to_string())?;
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "ok": true,
+                                "provider": quack_agent::XAI_AUTH_PROVIDER_ID,
+                                "state_dir": state_dir.display().to_string(),
+                                "has_refresh_token": tokens.refresh_token.is_some(),
+                                "expires_at": tokens.expires_at,
+                            }))
+                            .unwrap()
+                        );
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        "xai-voice-spike" => {
+            let state_dir = parse_flag(&args, "--state-dir")
+                .map(PathBuf::from)
+                .unwrap_or_else(default_data_dir);
+            let out_dir = parse_flag(&args, "--out-dir")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/tmp/quack-xai-voice-spike"));
+            let voice = parse_flag(&args, "--voice")
+                .unwrap_or_else(|| quack_agent::DEFAULT_XAI_LIVE_VOICE.to_string());
+            let model = parse_flag(&args, "--model");
+            let report = quack_agent::run_xai_voice_spike(
+                &state_dir,
+                &out_dir,
+                &voice,
+                model.as_deref(),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            if report.connected && report.errors.is_empty() && report.audio_stats.sample_count > 0 {
+                Ok(())
+            } else {
+                Err("xai-voice-spike completed with errors or zero decoded audio".into())
             }
         }
         "memory-eval" => {

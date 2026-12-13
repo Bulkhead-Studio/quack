@@ -506,7 +506,7 @@
     renderTimers((data.timers && data.timers.timers) || []);
     renderPhotosTab(data.screensaver || {});
     renderFamily(data.family || {}, (data.screensaver && data.screensaver.albums) || []);
-    renderAuthProviders((data.auth && data.auth.providers) || []);
+    renderAuthProviders((data.auth && data.auth.providers) || [], settings);
     renderMusicWake(data.music || {}, data.wake || {}, settings.revision);
     renderPairedDevices(data.paired_devices || [], data.current_device || null);
     renderVoiceMemory(data.voice_memory);
@@ -1223,7 +1223,176 @@
 
   // ---- Settings: AI Providers, Music/Wake, Family, Voice Memory, Paired Devices, Backup -------
 
-  function renderAuthProviders(providers) {
+  let codexPollTimer = null;
+  let codexPollGen = 0;
+  let codexPollAbort = null;
+  let codexDeviceUrl = "https://auth.openai.com/codex/device";
+  let codexDeviceCode = "";
+
+  function isAbortError(err) {
+    return Boolean(
+      err && (err.name === "AbortError" || (err.cause && err.cause.name === "AbortError"))
+    );
+  }
+
+  function stopCodexDevicePolling() {
+    codexPollGen += 1;
+    if (codexPollTimer) {
+      clearTimeout(codexPollTimer);
+      codexPollTimer = null;
+    }
+    if (codexPollAbort) {
+      try {
+        codexPollAbort.abort();
+      } catch (_) {}
+      codexPollAbort = null;
+    }
+    const panel = $("codex-device-panel");
+    if (panel) panel.classList.add("hidden");
+  }
+
+  async function startProviderDeviceSignIn(opts) {
+    stopCodexDevicePolling();
+    const myGen = codexPollGen;
+    const startCtrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    codexPollAbort = startCtrl;
+    let res;
+    try {
+      res = await apiFetch(
+        opts.startPath,
+        startCtrl ? { method: "POST", signal: startCtrl.signal } : { method: "POST" }
+      );
+    } catch (err) {
+      if (myGen !== codexPollGen || isAbortError(err)) return;
+      throw err;
+    }
+    if (myGen !== codexPollGen) return;
+    codexPollAbort = null;
+    codexDeviceCode = res.user_code || "";
+    codexDeviceUrl = res.verification_url || res.verification_uri || opts.defaultUrl;
+    const panel = $("codex-device-panel");
+    if (panel) {
+      const title = $("codex-device-title");
+      if (title) title.textContent = "Finish Sign in with " + opts.label;
+      $("codex-device-code").textContent = codexDeviceCode;
+      const link = $("codex-device-link");
+      if (link) {
+        link.href = codexDeviceUrl;
+        const displayUrl = res.verification_uri || res.verification_url || codexDeviceUrl;
+        link.textContent = displayUrl.replace(/^https?:\/\//, "");
+      }
+      $("codex-device-status").textContent = "Waiting for " + opts.label + " sign-in…";
+      panel.classList.remove("hidden");
+    }
+    let intervalMs = Math.max(3, Number(res.interval_secs) || 5) * 1000;
+    const pollOnce = async () => {
+      if (myGen !== codexPollGen) return;
+      codexPollTimer = null;
+      const pollCtrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+      codexPollAbort = pollCtrl;
+      try {
+        const poll = await apiFetch(
+          opts.pollPath,
+          pollCtrl ? { method: "POST", signal: pollCtrl.signal } : { method: "POST" }
+        );
+        if (myGen !== codexPollGen) return;
+        codexPollAbort = null;
+        if (poll && poll.status === "authorized") {
+          stopCodexDevicePolling();
+          await loadAppState();
+          showToast("Signed in with " + opts.label, "ok");
+          return;
+        }
+        if (poll && poll.status === "slow_down") {
+          intervalMs += Math.max(1, Number(poll.extra_secs) || 5) * 1000;
+        }
+        if (myGen === codexPollGen) {
+          codexPollTimer = setTimeout(pollOnce, intervalMs);
+        }
+      } catch (err) {
+        if (myGen !== codexPollGen || isAbortError(err)) return;
+        stopCodexDevicePolling();
+        showToast(opts.label + " sign-in ended: " + (err.message || err), "error");
+      }
+    };
+    if (myGen === codexPollGen) {
+      codexPollTimer = setTimeout(pollOnce, intervalMs);
+    }
+  }
+
+  function startCodexDeviceSignIn() {
+    return startProviderDeviceSignIn({
+      label: "ChatGPT",
+      startPath: "/api/auth/codex/device/start",
+      pollPath: "/api/auth/codex/device/poll",
+      defaultUrl: "https://auth.openai.com/codex/device",
+    });
+  }
+
+  function startXaiDeviceSignIn() {
+    return startProviderDeviceSignIn({
+      label: "xAI",
+      startPath: "/api/auth/xai/device/start",
+      pollPath: "/api/auth/xai/device/poll",
+      defaultUrl: "https://accounts.x.ai/device",
+    });
+  }
+
+  const codexCopyBtn = $("codex-device-copy-btn");
+  if (codexCopyBtn) {
+    codexCopyBtn.addEventListener("click", async () => {
+      try {
+        if (codexDeviceCode && navigator.clipboard) {
+          await navigator.clipboard.writeText(codexDeviceCode);
+          showToast("Code copied: " + codexDeviceCode, "ok");
+        }
+      } catch (_) {}
+      window.open(codexDeviceUrl, "_blank", "noopener,noreferrer");
+    });
+  }
+  const codexCancelBtn = $("codex-device-cancel-btn");
+  if (codexCancelBtn) {
+    codexCancelBtn.addEventListener("click", () => stopCodexDevicePolling());
+  }
+
+  const voiceProviderSelect = $("voice-provider-select");
+  const codexVoiceSelect = $("codex-voice-select");
+  const xaiVoiceSelect = $("xai-voice-select");
+  async function saveVoiceProviderPrefs() {
+    if (!voiceProviderSelect || !codexVoiceSelect) return;
+    try {
+      const payload = {
+        voice_provider: voiceProviderSelect.value,
+        codex_voice: codexVoiceSelect.value,
+      };
+      if (xaiVoiceSelect) {
+        payload.xai_voice = xaiVoiceSelect.value;
+      }
+      await apiFetch("/api/auth/voice-provider", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      await loadAppState();
+      showToast("Voice provider updated", "ok");
+    } catch (err) {
+      showToast("Voice provider update failed: " + (err.message || err), "error");
+    }
+  }
+  if (voiceProviderSelect) voiceProviderSelect.addEventListener("change", saveVoiceProviderPrefs);
+  if (codexVoiceSelect) codexVoiceSelect.addEventListener("change", saveVoiceProviderPrefs);
+  if (xaiVoiceSelect) xaiVoiceSelect.addEventListener("change", saveVoiceProviderPrefs);
+
+  function renderAuthProviders(providers, settings) {
+    if (voiceProviderSelect && settings && settings.voice_provider) {
+      voiceProviderSelect.value = settings.voice_provider;
+    }
+    if (codexVoiceSelect && settings && settings.codex_voice) {
+      codexVoiceSelect.value = settings.codex_voice;
+    }
+    if (xaiVoiceSelect && settings && settings.xai_voice) {
+      xaiVoiceSelect.value = settings.xai_voice;
+    }
     const root = $("auth-providers-list");
     root.replaceChildren();
     providers.forEach((p) => {
@@ -1244,47 +1413,67 @@
       const controls = document.createElement("div");
       controls.className = "row gap-sm wrap mt-xs";
 
-      if (p.id === "openrouter" || p.id === "openai") {
-        const oauthBtn = document.createElement("button");
-        oauthBtn.className = "btn btn-secondary btn-sm";
-        oauthBtn.type = "button";
-        oauthBtn.textContent = window.QuackNative ? "Sign in via iOS Sheet" : "Connect OAuth";
-        oauthBtn.addEventListener("click", () => runAction(oauthBtn, () => startOAuth(p.id), {
-          errorPrefix: "OAuth start failed",
+      if (p.id === "openai_codex") {
+        const signInBtn = document.createElement("button");
+        signInBtn.className = "btn btn-primary btn-sm";
+        signInBtn.type = "button";
+        signInBtn.textContent = p.configured ? "Re-authenticate ChatGPT" : "Sign in with ChatGPT";
+        signInBtn.addEventListener("click", () => runAction(signInBtn, () => startCodexDeviceSignIn(), {
+          errorPrefix: "ChatGPT sign-in failed",
         }));
-        controls.appendChild(oauthBtn);
+        controls.appendChild(signInBtn);
+      } else if (p.id === "xai_oauth") {
+        const signInBtn = document.createElement("button");
+        signInBtn.className = "btn btn-primary btn-sm";
+        signInBtn.type = "button";
+        signInBtn.textContent = p.configured ? "Re-authenticate xAI" : "Sign in with xAI";
+        signInBtn.addEventListener("click", () => runAction(signInBtn, () => startXaiDeviceSignIn(), {
+          errorPrefix: "xAI sign-in failed",
+        }));
+        controls.appendChild(signInBtn);
+      } else {
+        if (p.id === "openrouter" || p.id === "openai") {
+          const oauthBtn = document.createElement("button");
+          oauthBtn.className = "btn btn-secondary btn-sm";
+          oauthBtn.type = "button";
+          oauthBtn.textContent = window.QuackNative ? "Sign in via iOS Sheet" : "Connect OAuth";
+          oauthBtn.addEventListener("click", () => runAction(oauthBtn, () => startOAuth(p.id), {
+            errorPrefix: "OAuth start failed",
+          }));
+          controls.appendChild(oauthBtn);
+        }
+
+        const keyInput = document.createElement("input");
+        keyInput.type = "password";
+        keyInput.placeholder = "Paste " + p.label + " API key";
+        keyInput.autocomplete = "off";
+        keyInput.style.flex = "1";
+
+        const saveBtn = document.createElement("button");
+        saveBtn.className = "btn btn-primary btn-sm";
+        saveBtn.type = "button";
+        saveBtn.textContent = "Save";
+        saveBtn.addEventListener("click", () => {
+          const val = keyInput.value.trim();
+          if (!val) {
+            showToast("Paste an API key first", "error");
+            return;
+          }
+          runAction(saveBtn, async () => {
+            await apiFetch("/api/auth/provider", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ provider: p.id, api_key: val }),
+            });
+            keyInput.value = "";
+            await loadAppState();
+            showToast(p.label + " key saved", "ok");
+          }, { errorPrefix: "Save key failed" });
+        });
+        controls.append(keyInput, saveBtn);
       }
 
-      const keyInput = document.createElement("input");
-      keyInput.type = "password";
-      keyInput.placeholder = "Paste " + p.label + " API key";
-      keyInput.autocomplete = "off";
-      keyInput.style.flex = "1";
-
-      const saveBtn = document.createElement("button");
-      saveBtn.className = "btn btn-primary btn-sm";
-      saveBtn.type = "button";
-      saveBtn.textContent = "Save";
-      saveBtn.addEventListener("click", () => {
-        const val = keyInput.value.trim();
-        if (!val) {
-          showToast("Paste an API key first", "error");
-          return;
-        }
-        runAction(saveBtn, async () => {
-          await apiFetch("/api/auth/provider", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ provider: p.id, api_key: val }),
-          });
-          keyInput.value = "";
-          await loadAppState();
-          showToast(p.label + " key saved", "ok");
-        }, { errorPrefix: "Save key failed" });
-      });
-      controls.append(keyInput, saveBtn);
-
-      if (p.configured && p.source === "saved") {
+      if (p.configured && (p.source === "saved" || p.source === "oauth")) {
         const discBtn = document.createElement("button");
         discBtn.className = "btn btn-danger btn-sm";
         discBtn.type = "button";
