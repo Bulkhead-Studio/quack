@@ -80,7 +80,7 @@ USAGE:
   quackctl backup <keygen [--rotate]|hash|export|restore> [--state-dir <dir>] [--config <path>] [--out <file>] [--in <file>] [--key <recovery_key>] [--no-packs]
   quackctl live-spike [--model <id>] [--out-dir <path>]
   quackctl codex-login [--state-dir <dir>]
-  quackctl codex-voice-spike [--state-dir <dir>] [--out-dir <path>] [--voice <sol|arbor|...>] [--model <id>]
+  quackctl codex-voice-spike [--state-dir <dir>] [--out-dir <path>] [--voice <sol|arbor|...>] [--model <id>] [--input-wav <path>] [--followup-wav <path>]
   quackctl xai-login [--state-dir <dir>]
   quackctl xai-voice-spike [--state-dir <dir>] [--out-dir <path>] [--voice <ara|eve|rex|sal|leo>] [--model <id>]
   {PACKS_USAGE}
@@ -347,6 +347,7 @@ async fn run_cli() -> Result<(), String> {
             let model = parse_flag(&args, "--model");
             let prompt = parse_flag(&args, "--prompt");
             let input_wav = parse_flag(&args, "--input-wav").map(PathBuf::from);
+            let followup_wav = parse_flag(&args, "--followup-wav").map(PathBuf::from);
             let report = quack_agent::run_codex_voice_spike_with_options(
                 &state_dir,
                 &out_dir,
@@ -355,6 +356,7 @@ async fn run_cli() -> Result<(), String> {
                     model: model.as_deref(),
                     prompt: prompt.as_deref(),
                     input_wav: input_wav.as_deref(),
+                    followup_wav: followup_wav.as_deref(),
                 },
             )
             .await

@@ -5948,8 +5948,13 @@ impl QuackApplianceController {
                             if youtube_play_recheck_at(youtube_play_hold_deadline).is_none() {
                                 youtube_play_hold_deadline = None;
                             }
-                            let receipt = ((turn_had_chime_ack || turn_output_suppressed)
-                                && !meta_asr_suppressed_turn).then_some(committed_pill);
+                            let receipt = ((turn_had_chime_ack
+                                || turn_output_suppressed
+                                || ((sound_still_active || turn_had_action_launch)
+                                    && answer.trim().is_empty()
+                                    && !delivered_audio))
+                                && !meta_asr_suppressed_turn)
+                                .then_some(committed_pill);
                             if !turn_self_echo_suppressed
                                 && !meta_asr_suppressed_turn
                                 && !turn_output_suppressed
@@ -10732,6 +10737,97 @@ mod capture_tests {
         assert_eq!(responses.len(), 2);
         assert_eq!(responses[1].2["status"], "replaying");
         drop(responses);
+        handle.cancel(&controller);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn silent_fast_path_sound_turn_complete_releases_sound_immediately_and_allows_followup() {
+        let (_dir, controller) = duck_sound_controller();
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        // Mirrors `OpenAiCodexLiveSession` (`absorbs_tool_call_subturn_complete == true`):
+        // fast-path `sounds(playing)` emits `TurnComplete` immediately with 0 TTS audio chunks.
+        let session = Arc::new(ScriptedResultVoiceSession::new().with_absorbs_subturn_complete());
+        session.push_ok(VoiceEvent::SessionReady);
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some(
+            "What sound does a duck make?".into(),
+        )));
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "duck-fast-1".into(),
+            name: "sounds".into(),
+            arguments: json!({ "action": "play", "subject": "duck", "lang": "en" }),
+        });
+        controller.inject_qa_voice(session.clone());
+        let handle = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+
+        let wait_tool = Instant::now() + Duration::from_secs(2);
+        while session.tool_response_count.load(Ordering::Acquire) < 1 && Instant::now() < wait_tool {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(session.tool_response_count.load(Ordering::Acquire), 1);
+        let responses = session.tool_responses.lock().unwrap();
+        assert_eq!(responses[0].2["status"], "playing");
+        assert!(
+            responses[0].2.get("ok").is_none(),
+            "production sounds.play response omits `ok` key: {:?}",
+            responses[0].2
+        );
+        drop(responses);
+
+        let complete_sent_at = Instant::now();
+        session.push_ok(VoiceEvent::TurnComplete);
+
+        // Must release `voice_sound_boundary` immediately (< 400 ms, NOT waiting 1200 ms timeout).
+        let wait_boundary = Instant::now() + Duration::from_millis(500);
+        while controller.voice_sound_boundary.load(Ordering::Acquire) == 0
+            && Instant::now() < wait_boundary
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let elapsed = complete_sent_at.elapsed();
+        let id = controller.voice_sound_boundary.swap(0, Ordering::AcqRel);
+        assert_ne!(id, 0, "silent fast-path TurnComplete must release voice_sound_boundary immediately");
+        assert!(
+            elapsed < Duration::from_millis(450),
+            "expected immediate release without 1200ms fallback timeout, got {elapsed:?}"
+        );
+
+        let sounds = &controller.runtime().ctx.sounds;
+        assert_eq!(sounds.active().unwrap().presentation_id, id);
+        let events: Vec<CoreEvent> = core_rx.try_iter().collect();
+        assert!(events.iter().any(|ev| matches!(ev, CoreEvent::QuackVoicePauseMic)));
+        assert!(
+            !events
+                .iter()
+                .any(|ev| matches!(ev, CoreEvent::QuackVoiceResumeListening)),
+            "mic must stay paused while released Sound Pack owns speaker"
+        );
+
+        let traces = controller.runtime().ctx.traces.snapshot(5).recent_turns;
+        assert!(
+            traces
+                .iter()
+                .any(|t| t.status == "ok" && t.wake_feedback == Some(WakeFeedbackKind::Confirmed)),
+            "silent fast-path Sound Pack turn must record confirmed ok trace: {traces:?}"
+        );
+
+        // Finish sound playback and verify Turn 2 replay works cleanly on the same live session.
+        assert!(sounds.stop_audio_for_presentation(id));
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some("Again".into())));
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "duck-fast-2".into(),
+            name: "sounds".into(),
+            arguments: json!({ "action": "replay" }),
+        });
+        let wait_tool2 = Instant::now() + Duration::from_secs(2);
+        while session.tool_response_count.load(Ordering::Acquire) < 2 && Instant::now() < wait_tool2 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(session.tool_response_count.load(Ordering::Acquire), 2);
+        assert_eq!(session.tool_responses.lock().unwrap()[1].2["status"], "replaying");
         handle.cancel(&controller);
     }
 

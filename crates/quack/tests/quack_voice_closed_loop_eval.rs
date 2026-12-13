@@ -4037,18 +4037,18 @@ fn start_speaking_and_warm_aec_with_bg(
     let speaking_deadline = Instant::now() + WAIT;
     let mut speaking_entered_at: Option<Instant> = None;
     let mut far_ticks_in_speaking = 0u32;
+    let grace_clear = quack_agent::duplex::FollowupPolicy::default().speaking_barge_in_grace
+        + Duration::from_millis(30);
     while Instant::now() < speaking_deadline {
         let near = bg_noise
             .as_deref_mut()
             .map(|n| n.next_frame(FRAME_SAMPLES))
             .unwrap_or_default();
         app.tick_20ms(&near, Some(monitor));
-        if app.snap()["state"] == "speaking" {
+        if app.snap()["state"] == "speaking" && app.recent_speaker_rms_dbfs > -42.0 {
             let entered = *speaking_entered_at.get_or_insert_with(Instant::now);
-            if app.recent_speaker_rms_dbfs > -42.0 {
-                far_ticks_in_speaking += 1;
-            }
-            if far_ticks_in_speaking >= 22 && entered.elapsed() >= Duration::from_millis(420) {
+            far_ticks_in_speaking += 1;
+            if far_ticks_in_speaking >= 22 && entered.elapsed() >= grace_clear {
                 break;
             }
         }
@@ -9472,12 +9472,13 @@ fn run_v2_session_job(
                 );
             }
             if next_turn_barges_in {
-                if st_snap["state"] == "speaking" {
+                let grace_clear = quack_agent::duplex::FollowupPolicy::default()
+                    .speaking_barge_in_grace
+                    + Duration::from_millis(30);
+                if st_snap["state"] == "speaking" && app.player.voice_output_rms_dbfs() > -42.0 {
                     let entered = *speaking_entered_at.get_or_insert_with(Instant::now);
-                    if app.player.voice_output_rms_dbfs() > -42.0 {
-                        speaking_ticks += 1;
-                    }
-                    if speaking_ticks >= 22 && entered.elapsed() >= Duration::from_millis(420) {
+                    speaking_ticks += 1;
+                    if speaking_ticks >= 22 && entered.elapsed() >= grace_clear {
                         break;
                     }
                 }

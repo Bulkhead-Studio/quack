@@ -65,13 +65,18 @@ const USER_RECOVERY_DEFER: Duration = Duration::from_millis(200);
 /// Upper bound to wait for a muted direct `gpt-live-1.1-codex` turn's `turn.done` before flushing
 /// the backend's speakable reply onto the wire.
 const MUTED_TURN_SPEAK_MAX_WAIT: Duration = Duration::from_millis(1_500);
+/// Window after a `sounds` tool executes during which short follow-ups ("What about a dog?",
+/// "Again", "Another one", "עוד פעם", "ועכשיו כלב") are routed through missed-delegation recovery
+/// unless they are pure social banter/closing ("Thanks", "How are you?", "Bye").
+const SOUND_FOLLOWUP_WINDOW: Duration = Duration::from_secs(90);
 /// Per-turn recovery note appended when `gpt-live-1.1-codex` answers a Quack sound/device/tool
 /// request directly without emitting `delegation.created`.
 const RECOVERY_BRAIN_NOTE: &str = "\
 [Recovery: the voice layer skipped tools on the user's latest request and its direct audio was \
 held back. Execute the matching declared Quack tool(s) right now — for ANY question asking what \
-sound an animal, vehicle, or object makes (e.g. \"what sound does a cat make\", \"איזה צליל עושה חתול\"), \
-you MUST call `sounds(action=\"play\", subject=<english>, lang=<iso>)` immediately. \
+sound an animal, vehicle, or object makes (e.g. \"what sound does a cat make\", \"איזה צליל עושה חתול\") \
+OR a sound follow-up (e.g. \"what about a dog\", \"again\", \"another one\", \"עוד פעם\", \"ועכשיו כלב\"), \
+you MUST call `sounds` (`action=\"play\"`/`\"replay\"`/`\"different\"`) immediately. \
 If no declared Quack tool applies, reply with one brief warm spoken sentence in the user's language.]";
 
 /// Gates continuous WebRTC Opus downlink frames so idle silence never triggers premature
@@ -1138,6 +1143,10 @@ struct ActiveDelegation {
 /// Returns true when a tool response is already complete on-device without needing a follow-up
 /// spoken synthesis round (e.g. `sounds` immediately playing/replaying real audio + photo, or
 /// silent/deduplicated transport/ack actions).
+///
+/// NOTE: Production `tools.rs` `sounds.play` / `sounds.replay` / `sounds.different` responses
+/// omit an `"ok"` boolean and return `{ "status": "playing"|"replaying", "presentation": { "playing": true, ... } }`.
+/// Errors carry `"ok": false` or an `"error"` field.
 fn is_self_sufficient_sound_or_silent_response(name: &str, val: &Value) -> bool {
     if val.get("deduplicated").and_then(Value::as_bool) == Some(true)
         || val.get("status").and_then(Value::as_str) == Some("already_applied")
@@ -1152,9 +1161,52 @@ fn is_self_sufficient_sound_or_silent_response(name: &str, val: &Value) -> bool 
         name,
         "sounds" | "sounds.play" | "sounds.replay" | "sounds.different"
     );
-    let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let not_failed = val.get("ok").and_then(Value::as_bool) != Some(false)
+        && val.get("error").is_none();
     let status = val.get("status").and_then(Value::as_str).unwrap_or("");
-    is_sounds && ok && matches!(status, "playing" | "replaying")
+    let pres_playing = val
+        .get("presentation")
+        .and_then(|p| p.get("playing"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    is_sounds && not_failed && pres_playing && matches!(status, "playing" | "replaying")
+}
+
+fn summarize_fast_path_tools(answered: &[(String, String, Value)]) -> String {
+    let mut parts = Vec::new();
+    for (_, name, val) in answered {
+        if matches!(
+            name.as_str(),
+            "sounds" | "sounds.play" | "sounds.replay" | "sounds.different"
+        ) {
+            let verb = if val.get("status").and_then(Value::as_str) == Some("replaying") {
+                "Replayed"
+            } else {
+                "Played"
+            };
+            let subject = val
+                .get("presentation")
+                .and_then(|p| {
+                    p.get("subject")
+                        .or_else(|| p.get("pack_id"))
+                        .or_else(|| p.get("title"))
+                })
+                .or_else(|| val.get("subject"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(subj) = subject {
+                parts.push(format!("[{verb} sound: {subj}]"));
+            } else {
+                parts.push(format!("[{verb} sound]"));
+            }
+        }
+    }
+    if parts.is_empty() {
+        "[Completed silent tool action]".to_string()
+    } else {
+        parts.join(" ")
+    }
 }
 
 enum BrainAsyncMsg {
@@ -1442,6 +1494,7 @@ async fn run_webrtc_pump(
     let mut delegated_last_user_turn = false;
     let mut last_delegated_user_norm = String::new();
     let mut last_delegated_at: Option<Instant> = None;
+    let mut last_sounds_tool_at: Option<Instant> = None;
     let mut pending_user_recovery_at: Option<Instant> = None;
     let mut pending_turn_complete_at: Option<Instant> = None;
     let mut turn_complete_emitted_since_last_user = false;
@@ -1510,6 +1563,12 @@ async fn run_webrtc_pump(
                                         parsed.get("delta").and_then(Value::as_str)
                                         && !delta.is_empty()
                                     {
+                                        if recent_user_transcript.is_empty()
+                                            && active_delegation.is_none()
+                                        {
+                                            suppress_undelegated_downlink = false;
+                                            suppressed_direct_audio_in_turn = false;
+                                        }
                                         pending_user_recovery_at = None;
                                         pending_turn_complete_at = None;
                                         pending_speak_after_muted_turn = None;
@@ -1519,11 +1578,14 @@ async fn run_webrtc_pump(
                                             delta,
                                             MAX_TRANSCRIPT_WINDOW_CHARS,
                                         );
+                                        let recent_sound_active = last_sounds_tool_at
+                                            .is_some_and(|at| at.elapsed() < SOUND_FOLLOWUP_WINDOW);
                                         if brain_client.has_tools()
                                             && active_delegation.is_none()
-                                            && should_recover_missed_delegation(
+                                            && should_recover_missed_delegation_with_context(
                                                 &recent_user_transcript,
                                                 "",
+                                                recent_sound_active,
                                             )
                                         {
                                             suppress_undelegated_downlink = true;
@@ -1543,6 +1605,12 @@ async fn run_webrtc_pump(
                                         .and_then(Value::as_str)
                                         && !delta.is_empty()
                                     {
+                                        if recent_user_transcript.is_empty()
+                                            && active_delegation.is_none()
+                                        {
+                                            suppress_undelegated_downlink = false;
+                                            suppressed_direct_audio_in_turn = false;
+                                        }
                                         pending_user_recovery_at = None;
                                         pending_turn_complete_at = None;
                                         pending_speak_after_muted_turn = None;
@@ -1552,11 +1620,14 @@ async fn run_webrtc_pump(
                                             delta,
                                             MAX_TRANSCRIPT_WINDOW_CHARS,
                                         );
+                                        let recent_sound_active = last_sounds_tool_at
+                                            .is_some_and(|at| at.elapsed() < SOUND_FOLLOWUP_WINDOW);
                                         if brain_client.has_tools()
                                             && active_delegation.is_none()
-                                            && should_recover_missed_delegation(
+                                            && should_recover_missed_delegation_with_context(
                                                 &recent_user_transcript,
                                                 "",
+                                                recent_sound_active,
                                             )
                                         {
                                             suppress_undelegated_downlink = true;
@@ -1662,23 +1733,33 @@ async fn run_webrtc_pump(
                                             recent_assistant_transcript.clear();
                                             last_assistant_transcript.clear();
                                         }
-                                        if let Some(trimmed) = trimmed_opt {
+                                        let fallback_recent = recent_user_transcript.trim().to_string();
+                                        let effective_user = trimmed_opt
+                                            .map(str::to_string)
+                                            .or_else(|| {
+                                                (!fallback_recent.is_empty())
+                                                    .then_some(fallback_recent)
+                                            });
+                                        // Scope `recent_user_transcript` strictly to the active
+                                        // streaming user utterance so Turn 1 text never bleeds into
+                                        // Turn 2's `input_transcript.added` mute classification.
+                                        recent_user_transcript.clear();
+                                        let recent_sound_active = last_sounds_tool_at
+                                            .is_some_and(|at| at.elapsed() < SOUND_FOLLOWUP_WINDOW);
+                                        if let Some(trimmed) = effective_user.as_deref() {
                                             last_user_transcript = trimmed.to_string();
                                             push_unique_history_message(
                                                 &mut brain_history,
                                                 "user",
                                                 trimmed,
                                             );
-                                            if recent_user_transcript.trim().is_empty() {
-                                                append_bounded_transcript(
-                                                    &mut recent_user_transcript,
-                                                    trimmed,
-                                                    MAX_TRANSCRIPT_WINDOW_CHARS,
-                                                );
-                                            }
                                             if !same_as_recent_delegation
                                                 && brain_client.has_tools()
-                                                && should_recover_missed_delegation(trimmed, "")
+                                                && should_recover_missed_delegation_with_context(
+                                                    trimmed,
+                                                    "",
+                                                    recent_sound_active,
+                                                )
                                             {
                                                 suppress_undelegated_downlink = true;
                                                 pending_user_recovery_at =
@@ -1967,10 +2048,17 @@ async fn run_webrtc_pump(
         if launch_recovery_now {
             pending_user_recovery_at = None;
             pending_turn_complete_at = None;
+            recent_user_transcript.clear();
             let user_req = last_user_transcript.trim().to_string();
+            let recent_sound_active =
+                last_sounds_tool_at.is_some_and(|at| at.elapsed() < SOUND_FOLLOWUP_WINDOW);
             if brain_client.has_tools()
                 && !user_req.is_empty()
-                && should_recover_missed_delegation(&user_req, &last_assistant_transcript)
+                && should_recover_missed_delegation_with_context(
+                    &user_req,
+                    &last_assistant_transcript,
+                    recent_sound_active,
+                )
             {
                 delegated_last_user_turn = true;
                 last_delegated_user_norm = normalize_utterance_key(&user_req);
@@ -2025,11 +2113,18 @@ async fn run_webrtc_pump(
             pending_user_recovery_at = None;
             if active_delegation.is_none() {
                 let user_req = last_user_transcript.trim().to_string();
+                let recent_sound_active =
+                    last_sounds_tool_at.is_some_and(|at| at.elapsed() < SOUND_FOLLOWUP_WINDOW);
                 let should_recover = brain_client.has_tools()
                     && !delegated_last_user_turn
                     && !user_req.is_empty()
-                    && should_recover_missed_delegation(&user_req, &last_assistant_transcript);
+                    && should_recover_missed_delegation_with_context(
+                        &user_req,
+                        &last_assistant_transcript,
+                        recent_sound_active,
+                    );
                 if should_recover {
+                    recent_user_transcript.clear();
                     delegated_last_user_turn = true;
                     last_delegated_user_norm = normalize_utterance_key(&user_req);
                     last_delegated_at = Some(Instant::now());
@@ -2249,9 +2344,15 @@ async fn run_webrtc_pump(
                                     }
                                 } else if !assistant_turn_open || suppress_undelegated_downlink {
                                     // Silent brain completion (e.g. silent/chime ack or post-sound
-                                    // recovery): finish turn immediately; if muted direct audio is
-                                    // still finishing on WebRTC, keep `suppress_undelegated_downlink`
-                                    // latched until its `turn.done` drains cleanly.
+                                    // recovery): finish turn immediately. If no direct assistant
+                                    // turn is open (native delegation with `ack_filler: false`),
+                                    // release the downlink mute right away so Turn 2 never clips;
+                                    // if a muted direct turn is still finishing on WebRTC, keep
+                                    // `suppress_undelegated_downlink` latched until its `turn.done`.
+                                    if !assistant_turn_open {
+                                        suppress_undelegated_downlink = false;
+                                        suppressed_direct_audio_in_turn = false;
+                                    }
                                     turn_complete_emitted_since_last_user = true;
                                     let _ = event_tx
                                         .send((cur_epoch, VoiceEvent::TurnComplete))
@@ -2352,6 +2453,18 @@ async fn run_webrtc_pump(
                                     .filter_map(|(id, (name, v))| v.map(|val| (id, name, val)))
                                     .collect();
                                 pending_batch_ids.lock().unwrap().clear();
+                                if answered.iter().any(|(_, name, val)| {
+                                    matches!(
+                                        name.as_str(),
+                                        "sounds"
+                                            | "sounds.play"
+                                            | "sounds.replay"
+                                            | "sounds.different"
+                                    ) && val.get("ok").and_then(Value::as_bool) != Some(false)
+                                        && val.get("error").is_none()
+                                }) {
+                                    last_sounds_tool_at = Some(Instant::now());
+                                }
                                 let all_self_sufficient = !answered.is_empty()
                                     && answered.iter().all(|(_, name, val)| {
                                         is_self_sufficient_sound_or_silent_response(name, val)
@@ -2360,12 +2473,22 @@ async fn run_webrtc_pump(
                                     // Sound Pack is already playing real audio + full-bleed photo
                                     // (or silent/dedup action completed): finish immediately with
                                     // zero extra LLM round-trip and zero fake voice imitation!
+                                    let summary = summarize_fast_path_tools(&answered);
+                                    push_unique_history_message(
+                                        &mut brain_history,
+                                        "assistant",
+                                        &summary,
+                                    );
                                     log::info!(
                                         event = "codex_tool_fast_path_complete",
                                         tool_count = answered.len() as u64;
                                         "completed self-sufficient Sound Pack / silent tool batch without extra LLM round"
                                     );
                                     active_delegation = None;
+                                    if !assistant_turn_open {
+                                        suppress_undelegated_downlink = false;
+                                        suppressed_direct_audio_in_turn = false;
+                                    }
                                     turn_complete_emitted_since_last_user = true;
                                     let _ = event_tx
                                         .send((
@@ -2432,6 +2555,7 @@ async fn run_webrtc_pump(
                         last_delegated_user_norm.clear();
                         last_delegated_at = None;
                         turn_complete_emitted_since_last_user = false;
+                        recent_user_transcript.clear();
                         recent_assistant_transcript.clear();
                         pending_batch_ids.lock().unwrap().clear();
                         uplink_pcm_buf.clear();
@@ -2540,6 +2664,98 @@ fn utterance_matches_delegated(user_text: &str, delegated_norm: &str) -> bool {
 /// playback, smart home control, timer/alarm, weather, media, camera/photos, settings, or an
 /// unkept work promise / capability refusal). Pure greetings and general Q&A return `false`.
 pub fn should_recover_missed_delegation(user_text: &str, assistant_text: &str) -> bool {
+    should_recover_missed_delegation_with_context(user_text, assistant_text, false)
+}
+
+fn is_pure_social_banter(user_text: &str) -> bool {
+    let norm = normalize_utterance_key(user_text);
+    if norm.is_empty() {
+        return true;
+    }
+    const SOCIAL_BANTER: &[&str] = &[
+        "hi",
+        "hello",
+        "hey",
+        "hey quack",
+        "hi quack",
+        "hello quack",
+        "how are you",
+        "how are you doing",
+        "how are you doing today",
+        "how s it going",
+        "hows it going",
+        "what s up",
+        "whats up",
+        "thanks",
+        "thank you",
+        "thank you so much",
+        "thanks so much",
+        "bye",
+        "goodbye",
+        "good bye",
+        "see you",
+        "see ya",
+        "good night",
+        "goodnight",
+        "good morning",
+        "good evening",
+        "ok",
+        "okay",
+        "alright",
+        "all right",
+        "cool",
+        "nice",
+        "great",
+        "awesome",
+        "wow",
+        "haha",
+        "never mind",
+        "nevermind",
+        "no thanks",
+        "היי",
+        "שלום",
+        "מה נשמע",
+        "מה המצב",
+        "מה קורה",
+        "תודה",
+        "תודה רבה",
+        "ביי",
+        "להתראות",
+        "לילה טוב",
+        "בוקר טוב",
+        "ערב טוב",
+        "סבבה",
+        "יופי",
+        "מגניב",
+        "אחלה",
+        "וואו",
+        "הכל טוב",
+        "לא משנה",
+        "привет",
+        "как дела",
+        "спасибо",
+        "пока",
+        "до свидания",
+        "спокойной ночи",
+        "доброе утро",
+        "хорошо",
+        "ладно",
+        "классно",
+        "круто",
+        "неважно",
+    ];
+    SOCIAL_BANTER.contains(&norm.as_str())
+}
+
+/// Context-aware missed-delegation detector: extends [`should_recover_missed_delegation`] so
+/// short Sound Pack follow-ups ("What about a dog?", "Again", "Another one", "עוד פעם",
+/// "ועכשיו כלב") right after a `sounds` call are also recovered while pure social banter stays
+/// direct and unmuted on `gpt-live-1.1-codex`.
+pub fn should_recover_missed_delegation_with_context(
+    user_text: &str,
+    assistant_text: &str,
+    recent_sound_active: bool,
+) -> bool {
     let u = user_text.trim().to_lowercase();
     if u.is_empty() {
         return false;
@@ -2549,8 +2765,10 @@ pub fn should_recover_missed_delegation(user_text: &str, assistant_text: &str) -
     const USER_TOOL_MARKERS: &[&str] = &[
         // Sound Packs / animal & object sounds (EN / HE / RU)
         "sound", "noise", "meow", "woof", "bark", "roar", "moo", "oink", "quack", "chirp",
-        "siren", "built-in", "builtin", "what does a ", "what does the ",
-        "צליל", "קול", "קולות", "חיה", "חיות", "איך עושה", "מה עושה", "מיאו", "האו", "געגע",
+        "siren", "built-in", "builtin", "what does a ", "what does the ", "how does a ",
+        "how does the ", "show me a ", "show me the ",
+        "צליל", "קול", "קולות", "חיה", "חיות", "איך עושה", "מה עושה", "איך נשמע", "איך נשמעת",
+        "מה הצליל", "תראה לי", "שוב פעם", "מיאו", "האו", "געגע",
         "звук", "голос", "как говорит", "как кричит", "мяу", "гав",
         // Smart home, timers, weather, media, camera, photos, settings (EN / HE / RU)
         "light", "lamp", "switch", "turn on", "turn off", "dim ", "bright", "thermostat",
@@ -2568,6 +2786,10 @@ pub fn should_recover_missed_delegation(user_text: &str, assistant_text: &str) -
         "сколько времени",
     ];
     if USER_TOOL_MARKERS.iter().any(|m| u.contains(m)) {
+        return true;
+    }
+
+    if recent_sound_active && !is_pure_social_banter(&u) {
         return true;
     }
 
@@ -2790,6 +3012,8 @@ pub struct CodexVoiceSpikeReport {
     pub audio_wav_path: String,
     pub audio_stats: WavStats,
     pub errors: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub turns: Vec<Value>,
 }
 
 /// Optional WAV/prompt inputs for [`run_codex_voice_spike_with_options`].
@@ -2798,6 +3022,7 @@ pub struct CodexVoiceSpikeOptions<'a> {
     pub model: Option<&'a str>,
     pub prompt: Option<&'a str>,
     pub input_wav: Option<&'a Path>,
+    pub followup_wav: Option<&'a Path>,
 }
 
 fn read_pcm16_wav_bytes(path: &Path) -> Result<Vec<u8>, CodexLiveError> {
@@ -2878,6 +3103,7 @@ pub async fn run_codex_voice_spike(
             model,
             prompt: None,
             input_wav: None,
+            followup_wav: None,
         },
     )
     .await
@@ -2995,77 +3221,158 @@ pub async fn run_codex_voice_spike_with_options(
     let mut output_transcript = String::new();
     let mut tool_calls = Vec::new();
     let mut errors = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let mut last_audio_at: Option<Instant> = None;
+    let mut turns: Vec<Value> = Vec::new();
+    let mut last_played_subject = String::from("cat");
 
-    while Instant::now() < deadline {
-        // Keep WebRTC uplink alive with silent frames while waiting for cloud delegation.
-        if spike_opts.input_wav.is_some() {
-            let _ = session.send_pcm16_16k(&silence_frame).await;
+    let run_turn = |turn_wav: Option<&Path>, is_followup: bool| {
+        (turn_wav.map(Path::to_path_buf), is_followup)
+    };
+    let mut pending_turns: Vec<(Option<std::path::PathBuf>, bool)> = vec![run_turn(None, false)];
+    if let Some(fu) = spike_opts.followup_wav {
+        pending_turns.push(run_turn(Some(fu), true));
+    }
+
+    for (maybe_wav, is_followup) in pending_turns {
+        if let Some(wav_in) = maybe_wav {
+            // Wait briefly between turns so any muted direct Turn 1 finishes cleanly on WebRTC.
+            for _ in 0..25 {
+                let _ = session.send_pcm16_16k(&silence_frame).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let pcm_in = read_pcm16_wav_bytes(&wav_in)?;
+            for chunk in pcm_in.chunks(OPUS_UPLINK_FRAME_BYTES_16K) {
+                let _ = session.send_pcm16_16k(chunk).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            for _ in 0..50 {
+                let _ = session.send_pcm16_16k(&silence_frame).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
         }
-        match session.next_event(Duration::from_millis(250)).await {
-            Ok(Some(VoiceEvent::AudioPcm24k(chunk))) => {
-                pcm24k.extend_from_slice(&chunk);
-                last_audio_at = Some(Instant::now());
+
+        let mut turn_pcm24k = Vec::new();
+        let mut turn_in = String::new();
+        let mut turn_out = String::new();
+        let mut turn_tools = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut last_audio_at: Option<Instant> = None;
+
+        while Instant::now() < deadline {
+            // Keep WebRTC uplink alive with silent frames while waiting for cloud delegation.
+            if spike_opts.input_wav.is_some() || is_followup {
+                let _ = session.send_pcm16_16k(&silence_frame).await;
             }
-            Ok(Some(VoiceEvent::InputTranscript(t))) => {
-                input_transcript.push_str(&t);
-            }
-            Ok(Some(VoiceEvent::InputTranscriptComplete(Some(t)))) => {
-                if input_transcript.trim().is_empty() {
-                    input_transcript = t;
+            match session.next_event(Duration::from_millis(250)).await {
+                Ok(Some(VoiceEvent::AudioPcm24k(chunk))) => {
+                    turn_pcm24k.extend_from_slice(&chunk);
+                    pcm24k.extend_from_slice(&chunk);
+                    last_audio_at = Some(Instant::now());
                 }
-            }
-            Ok(Some(VoiceEvent::OutputTranscript(t))) => {
-                output_transcript.push_str(&t);
-            }
-            Ok(Some(VoiceEvent::ToolCall {
-                call_id,
-                name,
-                arguments,
-            })) => {
-                tool_calls.push(json!({
-                    "call_id": call_id,
-                    "name": name,
-                    "arguments": arguments,
-                }));
-                let mock_resp = if name == "sounds" {
-                    let subj = arguments
-                        .get("subject")
-                        .and_then(Value::as_str)
-                        .unwrap_or("cat");
-                    json!({
-                        "ok": true,
-                        "status": "playing",
-                        "presentation": { "title": subj, "playing": true }
-                    })
-                } else {
-                    json!({ "ok": true, "local_time": "12:00 PM" })
-                };
-                let _ = session.send_tool_response(&call_id, &name, mock_resp).await;
-            }
-            Ok(Some(VoiceEvent::TurnComplete)) => {
-                if !pcm24k.is_empty() || !tool_calls.is_empty() {
+                Ok(Some(VoiceEvent::InputTranscript(t))) => {
+                    turn_in.push_str(&t);
+                }
+                Ok(Some(VoiceEvent::InputTranscriptComplete(Some(t)))) => {
+                    if turn_in.trim().is_empty() {
+                        turn_in = t;
+                    }
+                }
+                Ok(Some(VoiceEvent::OutputTranscript(t))) => {
+                    turn_out.push_str(&t);
+                }
+                Ok(Some(VoiceEvent::ToolCall {
+                    call_id,
+                    name,
+                    arguments,
+                })) => {
+                    let record = json!({
+                        "call_id": call_id,
+                        "name": name,
+                        "arguments": arguments,
+                    });
+                    turn_tools.push(record.clone());
+                    tool_calls.push(record);
+                    // Mirror REAL production `tools.rs` JSON shape (no `"ok": true` key on sounds!).
+                    let mock_resp = if name == "sounds" {
+                        let action = arguments
+                            .get("action")
+                            .and_then(Value::as_str)
+                            .unwrap_or("play");
+                        let subj = arguments
+                            .get("subject")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| {
+                                last_played_subject = s.to_string();
+                                s.to_string()
+                            })
+                            .unwrap_or_else(|| last_played_subject.clone());
+                        let status = if action == "replay" {
+                            "replaying"
+                        } else {
+                            "playing"
+                        };
+                        json!({
+                            "status": status,
+                            "presentation": {
+                                "pack_id": subj,
+                                "subject": subj,
+                                "title": subj,
+                                "playing": true
+                            }
+                        })
+                    } else {
+                        json!({ "ok": true, "local_time": "12:00 PM" })
+                    };
+                    let _ = session.send_tool_response(&call_id, &name, mock_resp).await;
+                }
+                Ok(Some(VoiceEvent::TurnComplete)) => {
+                    if !turn_pcm24k.is_empty() || !turn_tools.is_empty() {
+                        break;
+                    }
+                }
+                Ok(Some(VoiceEvent::Error(e))) => {
+                    errors.push(e);
+                    break;
+                }
+                Ok(None) => break,
+                Ok(Some(_)) => {}
+                Err(e) if e.contains("next_event timed out") => {
+                    if let Some(t) = last_audio_at
+                        && t.elapsed() > Duration::from_millis(6000)
+                    {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    errors.push(e);
                     break;
                 }
             }
-            Ok(Some(VoiceEvent::Error(e))) => {
-                errors.push(e);
-                break;
+        }
+        if !turn_in.trim().is_empty() {
+            if !input_transcript.is_empty() {
+                input_transcript.push_str(" | ");
             }
-            Ok(None) => break,
-            Ok(Some(_)) => {}
-            Err(e) if e.contains("next_event timed out") => {
-                if let Some(t) = last_audio_at
-                    && t.elapsed() > Duration::from_millis(6000)
-                {
-                    break;
-                }
+            input_transcript.push_str(turn_in.trim());
+        }
+        if !turn_out.trim().is_empty() {
+            if !output_transcript.is_empty() {
+                output_transcript.push_str(" | ");
             }
-            Err(e) => {
-                errors.push(e);
-                break;
-            }
+            output_transcript.push_str(turn_out.trim());
+        }
+        if spike_opts.followup_wav.is_some() {
+            turns.push(json!({
+                "turn": if is_followup { 2 } else { 1 },
+                "input_transcript": turn_in.trim(),
+                "output_transcript": turn_out.trim(),
+                "tool_calls": turn_tools,
+                "audio_ms": (turn_pcm24k.len() / 2) * 1000 / 24_000,
+            }));
+        }
+        if !errors.is_empty() {
+            break;
         }
     }
 
@@ -3086,6 +3393,7 @@ pub async fn run_codex_voice_spike_with_options(
         audio_wav_path: wav_path.display().to_string(),
         audio_stats: stats,
         errors,
+        turns,
     })
 }
 
@@ -4201,6 +4509,357 @@ You are Quack.\n\n\
             saw_turn1_in_turn2.load(Ordering::Acquire),
             "Turn 2 delegated brain call must include Turn 1 non-delegated history"
         );
+
+        session.close().await.unwrap();
+    }
+
+    #[test]
+    fn fast_path_matches_real_production_sounds_json_and_context_followups() {
+        // Real `tools.rs` `sounds.play` / `sounds.replay` JSON omits `"ok": true`!
+        let prod_play = json!({
+            "status": "playing",
+            "cache_hit": true,
+            "reply_lang": "en",
+            "presentation": {
+                "presentation_id": 7,
+                "pack_id": "cat",
+                "subject": "cat",
+                "title": "Cat",
+                "playing": true
+            }
+        });
+        assert!(is_self_sufficient_sound_or_silent_response("sounds", &prod_play));
+        assert!(is_self_sufficient_sound_or_silent_response(
+            "sounds",
+            &json!({ "status": "replaying", "presentation": { "pack_id": "cat", "playing": true } })
+        ));
+        assert!(!is_self_sufficient_sound_or_silent_response(
+            "sounds",
+            &json!({ "status": "cache_miss", "presentation": { "playing": false } })
+        ));
+        assert!(!is_self_sufficient_sound_or_silent_response(
+            "sounds",
+            &json!({ "ok": false, "status": "playing", "error": "failed" })
+        ));
+        assert!(!is_self_sufficient_sound_or_silent_response(
+            "sounds",
+            &json!({ "status": "playing", "presentation": { "playing": false } })
+        ));
+        assert_eq!(
+            summarize_fast_path_tools(&[("c1".into(), "sounds".into(), prod_play)]),
+            "[Played sound: cat]"
+        );
+
+        // Short toddler/family Sound Pack follow-ups recover when a sound just played,
+        // while pure social banter stays direct and unmuted.
+        for followup in [
+            "What about a dog?",
+            "And a cow?",
+            "Again",
+            "Another one",
+            "עוד פעם",
+            "אחד אחר",
+            "ועכשיו כלב",
+            "כלב",
+            "Dog",
+        ] {
+            assert!(
+                should_recover_missed_delegation_with_context(followup, "", true),
+                "expected sound follow-up {followup:?} to recover when recent_sound_active=true"
+            );
+        }
+        for banter in [
+            "Thanks!",
+            "Thank you",
+            "How are you doing today?",
+            "Bye",
+            "תודה",
+            "ביי",
+            "מה נשמע",
+            "סבבה",
+        ] {
+            assert!(
+                !should_recover_missed_delegation_with_context(banter, "", true),
+                "pure social banter {banter:?} must stay unmuted even after a sound"
+            );
+        }
+        assert!(should_recover_missed_delegation("How does a cow go?", ""));
+        assert!(should_recover_missed_delegation("תראה לי אריה", ""));
+    }
+
+    #[tokio::test]
+    async fn loopback_native_fast_path_unmutes_social_turn2_and_recovers_sound_followup_turn3() {
+        let brain_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let brain_addr = brain_listener.local_addr().unwrap();
+        let brain_hits = Arc::new(AtomicUsize::new(0));
+        let saw_played_cat_history = Arc::new(AtomicBool::new(false));
+        let brain_hits_srv = Arc::clone(&brain_hits);
+        let saw_cat_srv = Arc::clone(&saw_played_cat_history);
+
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = brain_listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = vec![0u8; 32_768];
+                let n = stream.read(&mut req_buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                let hit = brain_hits_srv.fetch_add(1, Ordering::AcqRel);
+                let body = if hit == 0 {
+                    // Turn 1: native delegation -> call sounds(play, cat)
+                    concat!(
+                        "event: response.completed\n",
+                        "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"function_call\",\"call_id\":\"call_cat_1\",\"name\":\"sounds\",\"arguments\":\"{\\\"action\\\":\\\"play\\\",\\\"subject\\\":\\\"cat\\\",\\\"lang\\\":\\\"en\\\"}\"}]}}\n\n"
+                    )
+                } else {
+                    // Turn 3: follow-up "What about a dog?" must see `[Played sound: cat]` in history!
+                    if req_str.contains("[Played sound: cat]") {
+                        saw_cat_srv.store(true, Ordering::Release);
+                    }
+                    concat!(
+                        "event: response.completed\n",
+                        "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"function_call\",\"call_id\":\"call_dog_3\",\"name\":\"sounds\",\"arguments\":\"{\\\"action\\\":\\\"play\\\",\\\"subject\\\":\\\"dog\\\",\\\"lang\\\":\\\"en\\\"}\"}]}}\n\n"
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let (turn_tx, mut turn_rx) = mpsc::channel::<u8>(4);
+
+        let cfg = VoiceSessionConfig {
+            model: DEFAULT_CODEX_LIVE_MODEL.into(),
+            system_instruction: "Be brief.".into(),
+            voice: "sol".into(),
+            tools: vec![ToolDefinition {
+                name: "sounds".into(),
+                description: Some("Sounds.".into()),
+                parameters: Some(json!({"type": "object", "properties": {"action": {"type": "string"}, "subject": {"type": "string"}}})),
+            }],
+            manual_vad: false,
+        };
+        let opts = CodexVoiceConnectOptions {
+            base_url: format!("http://{brain_addr}"),
+            ready_timeout: Duration::from_secs(10),
+            loopback_only: true,
+            ..Default::default()
+        };
+
+        let session = OpenAiCodexLiveSession::connect_with_signaler(
+            "test-token",
+            cfg,
+            opts,
+            move |offer_sdp| async move {
+                let server_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let server_addr = server_udp.local_addr().unwrap();
+                let mut server_rtc = RtcConfig::new().build(Instant::now());
+                server_rtc.add_local_candidate(Candidate::host(server_addr, "udp").unwrap());
+                let offer = str0m::change::SdpOffer::from_sdp_string(&offer_sdp).unwrap();
+                let answer = server_rtc.sdp_api().accept_offer(offer).unwrap();
+                let answer_sdp = answer.to_sdp_string();
+
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let mut server_dc: Option<ChannelId> = None;
+                    let mut started = false;
+                    loop {
+                        let timeout = loop {
+                            match server_rtc.poll_output() {
+                                Ok(Output::Timeout(t)) => break t,
+                                Ok(Output::Transmit(tx)) => {
+                                    let _ = server_udp.send_to(&tx.contents, tx.destination).await;
+                                }
+                                Ok(Output::Event(RtcEvent::ChannelOpen(cid, _))) => {
+                                    server_dc = Some(cid);
+                                    if !started {
+                                        started = true;
+                                        if let Some(mut ch) = server_rtc.channel(cid) {
+                                            let _ = ch.write(false, br#"{"type":"session.started"}"#);
+                                            // Turn 1: native delegation with ack_filler:false (NO assistant turn.done!)
+                                            let _ = ch.write(
+                                                false,
+                                                br#"{"type":"input_transcript.added","item":{"text":"Play a cat sound"}}"#,
+                                            );
+                                            let _ = ch.write(
+                                                false,
+                                                br#"{"type":"turn.done","turn":{"role":"user","transcript":"Play a cat sound"}}"#,
+                                            );
+                                            let _ = ch.write(
+                                                false,
+                                                br#"{"type":"delegation.created","delegation":{"id":"del_t1","request":"Play a cat sound"}}"#,
+                                            );
+                                        }
+                                    }
+                                }
+                                Ok(Output::Event(RtcEvent::ChannelClose(_)))
+                                | Ok(Output::Event(RtcEvent::IceConnectionStateChange(
+                                    IceConnectionState::Disconnected,
+                                )))
+                                | Err(_) => return,
+                                _ => {}
+                            }
+                        };
+                        let wait = timeout.saturating_duration_since(Instant::now());
+                        tokio::select! {
+                            _ = tokio::time::sleep(wait) => {
+                                if Instant::now() >= timeout {
+                                    let _ = server_rtc.handle_input(Input::Timeout(Instant::now()));
+                                }
+                            }
+                            Some(step) = turn_rx.recv() => {
+                                if let Some(cid) = server_dc
+                                    && let Some(mut ch) = server_rtc.channel(cid)
+                                {
+                                    if step == 2 {
+                                        // Turn 2: pure social banter, assistant starts speaking BEFORE turn.done(user)!
+                                        let _ = ch.write(
+                                            false,
+                                            br#"{"type":"input_transcript.added","item":{"text":"How are you?"}}"#,
+                                        );
+                                        let _ = ch.write(
+                                            false,
+                                            br#"{"type":"output_transcript.added","item":{"text":"I'm doing great!"}}"#,
+                                        );
+                                        let _ = ch.write(
+                                            false,
+                                            br#"{"type":"turn.done","turn":{"role":"user","transcript":"How are you?"}}"#,
+                                        );
+                                        let _ = ch.write(
+                                            false,
+                                            br#"{"type":"turn.done","turn":{"role":"assistant","transcript":"I'm doing great!"}}"#,
+                                        );
+                                    } else if step == 3 {
+                                        // Turn 3: short Sound Pack follow-up with NO "sound" word and NO delegation.created!
+                                        let _ = ch.write(
+                                            false,
+                                            br#"{"type":"input_transcript.added","item":{"text":"What about a dog?"}}"#,
+                                        );
+                                        let _ = ch.write(
+                                            false,
+                                            br#"{"type":"turn.done","turn":{"role":"user","transcript":"What about a dog?"}}"#,
+                                        );
+                                        let _ = ch.write(
+                                            false,
+                                            br#"{"type":"output_transcript.added","item":{"text":"Woof!"}}"#,
+                                        );
+                                        let _ = ch.write(
+                                            false,
+                                            br#"{"type":"turn.done","turn":{"role":"assistant","transcript":"Woof!"}}"#,
+                                        );
+                                    }
+                                }
+                            }
+                            recv = server_udp.recv_from(&mut buf) => {
+                                if let Ok((n, src)) = recv
+                                    && let Ok(contents) = buf[..n].try_into()
+                                {
+                                    let _ = server_rtc.handle_input(Input::Receive(
+                                        Instant::now(),
+                                        Receive {
+                                            proto: Protocol::Udp,
+                                            source: src,
+                                            destination: server_addr,
+                                            contents,
+                                        },
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                });
+
+                Ok(("rtc_multi_1".into(), answer_sdp))
+            },
+        )
+        .await
+        .unwrap();
+
+        // Turn 1: native delegation -> sounds(play, cat) -> production JSON (NO "ok" key!) -> fast-path TurnComplete!
+        let mut saw_t1_tool = false;
+        while let Some(ev) = session.next_event(Duration::from_secs(3)).await.unwrap() {
+            match ev {
+                VoiceEvent::ToolCall { call_id, name, arguments } => {
+                    assert_eq!(call_id, "call_cat_1");
+                    assert_eq!(name, "sounds");
+                    assert_eq!(arguments["subject"], "cat");
+                    saw_t1_tool = true;
+                    session
+                        .send_tool_response(
+                            &call_id,
+                            &name,
+                            json!({
+                                "status": "playing",
+                                "presentation": { "pack_id": "cat", "subject": "cat", "title": "Cat", "playing": true }
+                            }),
+                        )
+                        .await
+                        .unwrap();
+                }
+                VoiceEvent::TurnComplete => break,
+                _ => {}
+            }
+        }
+        assert!(saw_t1_tool);
+
+        // Turn 2: social banter MUST NOT be muted even before turn.done(user) arrives!
+        turn_tx.send(2).await.unwrap();
+        let mut saw_t2_greeting = false;
+        while let Some(ev) = session.next_event(Duration::from_secs(3)).await.unwrap() {
+            match ev {
+                VoiceEvent::OutputTranscript(t) => {
+                    if t.contains("doing great") {
+                        saw_t2_greeting = true;
+                    }
+                }
+                VoiceEvent::TurnComplete => break,
+                _ => {}
+            }
+        }
+        assert!(
+            saw_t2_greeting,
+            "Turn 2 pure social reply must NOT be clipped by stale Turn 1 mute!"
+        );
+
+        // Turn 3: short Sound Pack follow-up ("What about a dog?") mutes "Woof!" and recovers sounds(play, dog)!
+        turn_tx.send(3).await.unwrap();
+        let mut saw_t3_dog = false;
+        while let Some(ev) = session.next_event(Duration::from_secs(3)).await.unwrap() {
+            match ev {
+                VoiceEvent::OutputTranscript(t) => {
+                    panic!("Turn 3 un-delegated imitation must be muted, leaked: {t:?}");
+                }
+                VoiceEvent::ToolCall { call_id, name, arguments } => {
+                    assert_eq!(call_id, "call_dog_3");
+                    assert_eq!(name, "sounds");
+                    assert_eq!(arguments["subject"], "dog");
+                    saw_t3_dog = true;
+                    session
+                        .send_tool_response(
+                            &call_id,
+                            &name,
+                            json!({
+                                "status": "playing",
+                                "presentation": { "pack_id": "dog", "subject": "dog", "title": "Dog", "playing": true }
+                            }),
+                        )
+                        .await
+                        .unwrap();
+                }
+                VoiceEvent::TurnComplete => break,
+                _ => {}
+            }
+        }
+        assert!(saw_t3_dog);
+        assert!(
+            saw_played_cat_history.load(Ordering::Acquire),
+            "Turn 3 brain history must include Turn 1's `[Played sound: cat]` summary"
+        );
+        assert_eq!(brain_hits.load(Ordering::Acquire), 2);
 
         session.close().await.unwrap();
     }
