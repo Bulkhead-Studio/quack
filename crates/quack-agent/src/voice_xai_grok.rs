@@ -13,7 +13,7 @@ use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -50,6 +50,8 @@ const END_OF_TURN_SILENCE_MS: u32 = 700;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 const SETUP_ACK_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
+/// Minimum 16 kHz mono PCM16 bytes (100 ms) required by Realtime `input_audio_buffer.commit`.
+const MIN_COMMIT_PCM16_BYTES: usize = 3_200;
 
 /// Normalize a requested voice name into the Grok Voice catalog (defaulting to `"ara"`).
 pub fn resolve_xai_live_voice(requested: &str) -> &'static str {
@@ -317,6 +319,7 @@ pub struct GrokRealtimeVoiceSession {
     pending_events: Mutex<VecDeque<VoiceEvent>>,
     seen_tool_calls: Mutex<HashSet<String>>,
     assistant_speaking: AtomicBool,
+    audio_bytes_since_commit: AtomicUsize,
     closed: AtomicBool,
 }
 
@@ -435,15 +438,22 @@ impl GrokRealtimeVoiceSession {
         .await;
 
         match setup_res {
-            Ok(Ok(())) => Ok(Self {
-                sink: Mutex::new(sink),
-                source: Mutex::new(source),
-                batcher: Mutex::new(PcmUplinkBatcher::new(opts.uplink_batch_ms)),
-                pending_events: Mutex::new(queued),
-                seen_tool_calls: Mutex::new(seen_tools),
-                assistant_speaking: AtomicBool::new(false),
-                closed: AtomicBool::new(false),
-            }),
+            Ok(Ok(())) => {
+                // INVARIANT: Every `VoiceSession` MUST yield `VoiceEvent::SessionReady` on its
+                // first `next_event()` call after `connect()` returns so the voice bridge opens
+                // microphone PCM uplink immediately (otherwise all mic frames drop on full channel).
+                queued.push_front(VoiceEvent::SessionReady);
+                Ok(Self {
+                    sink: Mutex::new(sink),
+                    source: Mutex::new(source),
+                    batcher: Mutex::new(PcmUplinkBatcher::new(opts.uplink_batch_ms)),
+                    pending_events: Mutex::new(queued),
+                    seen_tool_calls: Mutex::new(seen_tools),
+                    assistant_speaking: AtomicBool::new(false),
+                    audio_bytes_since_commit: AtomicUsize::new(0),
+                    closed: AtomicBool::new(false),
+                })
+            }
             Ok(Err(e)) => Err(e),
             Err(_) => Err(XaiLiveError::Transport(format!(
                 "timed out after {}s waiting for Grok Voice session.updated",
@@ -469,8 +479,22 @@ impl GrokRealtimeVoiceSession {
             "type": "input_audio_buffer.append",
             "audio": b64,
         }))
-        .await
+        .await?;
+        self.audio_bytes_since_commit
+            .fetch_add(pcm_bytes.len(), Ordering::AcqRel);
+        Ok(())
     }
+}
+
+fn is_benign_grok_race_error(code: &str, message: &str) -> bool {
+    let c = code.trim().to_ascii_lowercase();
+    let m = message.trim().to_ascii_lowercase();
+    matches!(
+        c.as_str(),
+        "input_audio_buffer_commit_empty" | "response_cancel_not_active"
+    ) || m.contains("buffer too small")
+        || m.contains("input_audio_buffer_commit_empty")
+        || m.contains("no active response")
 }
 
 /// Parse one Grok Voice Realtime JSON frame into ordered Quack [`VoiceEvent`]s.
@@ -588,13 +612,26 @@ pub fn parse_grok_frame(
             out.push(VoiceEvent::TurnComplete);
         }
         "error" => {
+            let code = parsed
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
             let msg = parsed
                 .get("error")
                 .and_then(|e| e.get("message").or(Some(e)))
                 .or_else(|| parsed.get("message"))
                 .and_then(Value::as_str)
                 .unwrap_or("Grok Voice realtime error");
-            out.push(VoiceEvent::Error(msg.to_string()));
+            if is_benign_grok_race_error(code, msg) {
+                log::debug!(
+                    event = "xai_grok_benign_error_ignored",
+                    code = code;
+                    "ignoring benign Grok Realtime race error"
+                );
+            } else {
+                out.push(VoiceEvent::Error(msg.to_string()));
+            }
         }
         _ => {}
     }
@@ -625,6 +662,13 @@ impl VoiceSession for GrokRealtimeVoiceSession {
         };
         if let Some(chunk) = flushed {
             self.send_pcm_chunk(&chunk).await?;
+        }
+        // Only send explicit commit when >= 100 ms of PCM16 is actually buffered since the last
+        // commit/server_vad endpoint; otherwise server_vad already committed and an empty commit
+        // would trigger `input_audio_buffer_commit_empty`.
+        let buffered = self.audio_bytes_since_commit.swap(0, Ordering::AcqRel);
+        if buffered < MIN_COMMIT_PCM16_BYTES {
+            return Ok(());
         }
         self.send_json(&json!({ "type": "input_audio_buffer.commit" }))
             .await
@@ -700,6 +744,7 @@ impl VoiceSession for GrokRealtimeVoiceSession {
 
     async fn interrupt(&self) -> Result<(), String> {
         self.assistant_speaking.store(false, Ordering::Release);
+        self.audio_bytes_since_commit.store(0, Ordering::Release);
         {
             let mut batcher = self.batcher.lock().await;
             batcher.clear();
@@ -731,6 +776,14 @@ impl VoiceSession for GrokRealtimeVoiceSession {
             };
             match next_msg {
                 Some(Ok(Message::Text(text))) => {
+                    if let Ok(parsed) = serde_json::from_str::<Value>(&text)
+                        && matches!(
+                            parsed.get("type").and_then(Value::as_str),
+                            Some("input_audio_buffer.committed" | "input_audio_buffer.speech_stopped")
+                        )
+                    {
+                        self.audio_bytes_since_commit.store(0, Ordering::Release);
+                    }
                     let mut seen = self.seen_tool_calls.lock().await;
                     let events = parse_grok_frame(&text, &mut seen, Some(&self.assistant_speaking));
                     drop(seen);
@@ -1042,6 +1095,46 @@ mod tests {
         )
         .await
         .unwrap();
+
+        // First event MUST be SessionReady so the voice bridge opens mic PCM uplink!
+        assert!(
+            matches!(
+                session.next_event(Duration::from_secs(1)).await.unwrap(),
+                Some(VoiceEvent::SessionReady)
+            ),
+            "GrokRealtimeVoiceSession must yield SessionReady on first next_event() after connect()"
+        );
+
+        // Benign server_vad race errors must NOT kill the session; real errors MUST surface.
+        let mut dummy_tools = HashSet::new();
+        assert!(
+            parse_grok_frame(
+                r#"{"type":"error","error":{"code":"input_audio_buffer_commit_empty","message":"Error committing input audio buffer: buffer too small."}}"#,
+                &mut dummy_tools,
+                None,
+            )
+            .is_empty()
+        );
+        assert!(
+            parse_grok_frame(
+                r#"{"type":"error","error":{"code":"response_cancel_not_active","message":"Cancellation failed: no active response found"}}"#,
+                &mut dummy_tools,
+                None,
+            )
+            .is_empty()
+        );
+        assert!(matches!(
+            parse_grok_frame(
+                r#"{"type":"error","error":{"code":"server_error","message":"upstream failed"}}"#,
+                &mut dummy_tools,
+                None,
+            )
+            .as_slice(),
+            [VoiceEvent::Error(m)] if m == "upstream failed"
+        ));
+
+        // Empty commit_audio() before enough PCM is buffered must be a safe no-op.
+        session.commit_audio().await.unwrap();
 
         session.send_pcm16_16k(&[0u8; 640]).await.unwrap();
 

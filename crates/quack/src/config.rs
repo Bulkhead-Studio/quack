@@ -178,7 +178,7 @@ pub struct QuackVoiceCfg {
     pub provider: String,
     /// ChatGPT Live model ID (default `"gpt-live-1.1-codex"`).
     pub codex_model: String,
-    /// Delegated Codex `/responses` brain model ID for tool execution (default `"gpt-5.4"`).
+    /// Delegated Codex `/responses` brain model ID for tool execution (default `"gpt-6.2-sol"`).
     pub codex_brain_model: String,
     /// Default ChatGPT Live voice name (`sol`, `arbor`, `breeze`, `cove`, `ember`, `juniper`, `maple`, `spruce`, `vale`).
     pub codex_voice: String,

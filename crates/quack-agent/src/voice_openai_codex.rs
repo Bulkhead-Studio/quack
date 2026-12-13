@@ -43,7 +43,47 @@ use crate::voice::{ToolDefinition, VoiceEvent, VoiceSession, VoiceSessionConfig,
 pub const DEFAULT_CODEX_LIVE_MODEL: &str = "gpt-live-1.1-codex";
 
 /// Default ChatGPT Codex brain model used to execute delegated Quack tool calls via `/responses`.
-pub const DEFAULT_CODEX_BRAIN_MODEL: &str = "gpt-5.4";
+/// Matches `openai/codex` public ChatGPT catalog; if ever retired on a user's plan,
+/// [`CodexResponsesClient`] automatically discovers an accepted model via `GET /models` and retries.
+pub const DEFAULT_CODEX_BRAIN_MODEL: &str = "gpt-6.2-sol";
+
+const CODEX_MODELS_CLIENT_VERSION: &str = "0.114.0";
+/// Peak sample threshold (~ -62.7 dBFS) separating real speech from WebRTC idle digital zeros / DTX.
+const WEBRTC_DOWNLINK_SILENCE_PEAK: i16 = 24;
+/// 400 ms hang time (20 × 20 ms Opus frames) preserving natural intra-sentence pauses while
+/// dropping continuous WebRTC idle silence before the 1.5 s PCM24k zero-dropout watchdog can trip.
+const WEBRTC_DOWNLINK_HANG_FRAMES: u32 = 20;
+
+/// Gates continuous WebRTC Opus downlink frames so idle silence never triggers premature
+/// `listening -> speaking` flips, mid-turn PCM24k zero-dropout aborts, or phantom follow-up audio.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct WebRtcDownlinkSilenceGate {
+    hang_frames: u32,
+}
+
+impl WebRtcDownlinkSilenceGate {
+    /// Returns `true` when `samples` contains active speech or falls within the short
+    /// post-speech hang window; returns `false` for continuous idle WebRTC silence.
+    pub fn should_emit(&mut self, samples: &[i16]) -> bool {
+        let has_energy = samples
+            .iter()
+            .any(|&s| s.saturating_abs() > WEBRTC_DOWNLINK_SILENCE_PEAK);
+        if has_energy {
+            self.hang_frames = WEBRTC_DOWNLINK_HANG_FRAMES;
+            true
+        } else if self.hang_frames > 0 {
+            self.hang_frames -= 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Clear hang window immediately on assistant `turn.done` or local barge-in interrupt.
+    pub fn reset(&mut self) {
+        self.hang_frames = 0;
+    }
+}
 
 /// Default prebuilt voice name accepted by the ChatGPT subscription live endpoint.
 pub const DEFAULT_CODEX_LIVE_VOICE: &str = "sol";
@@ -581,13 +621,53 @@ pub struct BrainStepOutput {
 }
 
 /// Client for `POST {base_url}/responses` used as the tool-calling brain behind `gpt-live-1.1-codex`.
-#[derive(Clone)]
 pub struct CodexResponsesClient {
     base_url: String,
-    brain_model: String,
+    resolved_model: Mutex<String>,
     access_token: String,
     instructions: String,
     tools_json: Vec<Value>,
+}
+
+fn pick_preferred_codex_model(catalog: &Value, exclude_slug: &str) -> Option<String> {
+    let models = catalog.get("models").and_then(Value::as_array)?;
+    let mut candidates: Vec<(bool, bool, u64, String)> = Vec::new();
+    for item in models {
+        let Some(slug) = item
+            .get("slug")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if slug.eq_ignore_ascii_case(exclude_slug) {
+            continue;
+        }
+        let vis = item
+            .get("visibility")
+            .and_then(Value::as_str)
+            .unwrap_or("list");
+        let is_hidden = vis.eq_ignore_ascii_case("hide");
+        let lower = slug.to_ascii_lowercase();
+        let is_fast_tier = !(lower.contains("sol") || lower.contains("luna") || lower.contains("mini"));
+        let priority = item.get("priority").and_then(Value::as_u64).unwrap_or(999);
+        candidates.push((is_hidden, is_fast_tier, priority, slug.to_string()));
+    }
+    candidates.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+    candidates.into_iter().next().map(|(_, _, _, slug)| slug)
+}
+
+fn is_unsupported_model_error(status: u16, detail: &str) -> bool {
+    if status != 400 {
+        return false;
+    }
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("model")
+        && (lower.contains("not supported")
+            || lower.contains("unsupported")
+            || lower.contains("does not exist")
+            || lower.contains("not found"))
 }
 
 impl CodexResponsesClient {
@@ -600,14 +680,35 @@ impl CodexResponsesClient {
     ) -> Self {
         Self {
             base_url,
-            brain_model,
+            resolved_model: Mutex::new(brain_model),
             access_token,
             instructions,
             tools_json: to_responses_tools(tools),
         }
     }
 
-    pub async fn run_step(&self, input: &[Value]) -> Result<BrainStepOutput, CodexLiveError> {
+    async fn discover_supported_model(&self, failed_model: &str) -> Option<String> {
+        let client = build_http_client().ok()?;
+        let mut headers = codex_request_headers(&self.access_token, &self.base_url).ok()?;
+        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+        let url = format!(
+            "{}/models?client_version={CODEX_MODELS_CLIENT_VERSION}",
+            self.base_url.trim_end_matches('/')
+        );
+        let resp = client.get(&url).headers(headers).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let bytes = resp.bytes().await.ok()?;
+        let parsed: Value = serde_json::from_slice(&bytes).ok()?;
+        pick_preferred_codex_model(&parsed, failed_model)
+    }
+
+    async fn post_responses(
+        &self,
+        model: &str,
+        input: &[Value],
+    ) -> Result<BrainStepOutput, CodexLiveError> {
         let client = build_http_client()?;
         let mut headers = codex_request_headers(&self.access_token, &self.base_url)?;
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -615,11 +716,12 @@ impl CodexResponsesClient {
 
         let url = format!("{}/responses", self.base_url.trim_end_matches('/'));
         let mut body = json!({
-            "model": self.brain_model,
+            "model": model,
             "stream": true,
             "store": false,
             "instructions": self.instructions,
             "input": input,
+            "reasoning": { "effort": "low" },
             "tool_choice": "auto",
             "parallel_tool_calls": true,
         });
@@ -680,6 +782,29 @@ impl CodexResponsesClient {
             parse_codex_responses_sse(&body_text)
         } else {
             parse_codex_responses_json(&body_text)
+        }
+    }
+
+    pub async fn run_step(&self, input: &[Value]) -> Result<BrainStepOutput, CodexLiveError> {
+        let initial_model = self.resolved_model.lock().await.clone();
+        match self.post_responses(&initial_model, input).await {
+            Ok(out) => Ok(out),
+            Err(CodexLiveError::AuthRefused { status, detail })
+                if is_unsupported_model_error(status, &detail) =>
+            {
+                if let Some(fallback) = self.discover_supported_model(&initial_model).await {
+                    log::info!(
+                        event = "codex_brain_model_fallback",
+                        from = initial_model.as_str(),
+                        to = fallback.as_str();
+                        "Codex brain model unsupported on account; switched to catalog model"
+                    );
+                    *self.resolved_model.lock().await = fallback.clone();
+                    return self.post_responses(&fallback, input).await;
+                }
+                Err(CodexLiveError::AuthRefused { status, detail })
+            }
+            Err(err) => Err(err),
         }
     }
 }
@@ -900,6 +1025,7 @@ fn select_local_host_ip(loopback_only: bool) -> IpAddr {
 pub struct OpenAiCodexLiveSession {
     cmd_tx: mpsc::Sender<PumpCommand>,
     event_rx: Mutex<mpsc::Receiver<(u64, VoiceEvent)>>,
+    pending_session_ready: AtomicBool,
     closed: Arc<AtomicBool>,
     interrupt_epoch: Arc<AtomicU64>,
     pending_batch_ids: Arc<std::sync::Mutex<Vec<String>>>,
@@ -1071,6 +1197,9 @@ impl OpenAiCodexLiveSession {
             Ok(Ok(())) => Ok(Self {
                 cmd_tx,
                 event_rx: Mutex::new(event_rx),
+                // INVARIANT: Re-emit `VoiceEvent::SessionReady` on first `next_event()` so the
+                // voice bridge unblocks microphone PCM uplink immediately without waiting for speech.
+                pending_session_ready: AtomicBool::new(true),
                 closed,
                 interrupt_epoch,
                 pending_batch_ids,
@@ -1142,6 +1271,7 @@ async fn run_webrtc_pump(
 
     let mut events_channel_id: Option<ChannelId> = None;
     let mut session_started_emitted = false;
+    let mut downlink_silence_gate = WebRtcDownlinkSilenceGate::default();
     let mut recent_user_transcript = String::new();
     let mut brain_history: VecDeque<Value> = VecDeque::new();
     let mut active_delegation: Option<ActiveDelegation> = None;
@@ -1288,6 +1418,7 @@ async fn run_webrtc_pump(
                                             ))
                                             .await;
                                     } else if role == "assistant" {
+                                        downlink_silence_gate.reset();
                                         let _ = event_tx
                                             .send((
                                                 interrupt_epoch.load(Ordering::Acquire),
@@ -1382,6 +1513,7 @@ async fn run_webrtc_pump(
                             && let Ok(n_samples) =
                                 decoder.decode_s16(&md.data, OPUS_DECODE_MAX_SAMPLES_24K, &mut dec_samples)
                             && n_samples > 0
+                            && downlink_silence_gate.should_emit(&dec_samples[..n_samples])
                         {
                             let mut pcm_bytes = Vec::with_capacity(n_samples * 2);
                             for &s in &dec_samples[..n_samples] {
@@ -1655,6 +1787,7 @@ async fn run_webrtc_pump(
                         active_delegation = None;
                         pending_batch_ids.lock().unwrap().clear();
                         uplink_pcm_buf.clear();
+                        downlink_silence_gate.reset();
                     }
                     PumpCommand::Close => {
                         send_dc_json(&mut rtc, events_channel_id, json!({ "type": "session.close" }));
@@ -1853,6 +1986,9 @@ impl VoiceSession for OpenAiCodexLiveSession {
     }
 
     async fn next_event(&self, timeout: Duration) -> Result<Option<VoiceEvent>, String> {
+        if self.pending_session_ready.swap(false, Ordering::AcqRel) {
+            return Ok(Some(VoiceEvent::SessionReady));
+        }
         let mut rx = self.event_rx.lock().await;
         let deadline = Instant::now() + timeout;
         loop {
@@ -2324,6 +2460,15 @@ mod tests {
 
         assert_eq!(session.call_id(), "rtc_loopback_1");
 
+        // First event MUST be SessionReady so the voice bridge opens mic uplink immediately!
+        assert!(
+            matches!(
+                session.next_event(Duration::from_secs(1)).await.unwrap(),
+                Some(VoiceEvent::SessionReady)
+            ),
+            "OpenAiCodexLiveSession must yield SessionReady on first next_event() after connect()"
+        );
+
         // 3. Verify we receive real decoded 24 kHz Opus audio + InputTranscript + ToolCall!
         let mut saw_audio = false;
         let mut saw_transcript = false;
@@ -2442,7 +2587,7 @@ mod tests {
         };
         let opts = CodexVoiceConnectOptions {
             base_url: format!("http://{brain_addr}"),
-            brain_model: "gpt-5.4".into(),
+            brain_model: DEFAULT_CODEX_BRAIN_MODEL.into(),
             ready_timeout: Duration::from_secs(10),
             loopback_only: true,
             ..Default::default()
@@ -2595,5 +2740,109 @@ mod tests {
         assert!(!session.has_pending_batch_siblings(&["c-na"]));
 
         session.close().await.unwrap();
+    }
+
+    #[test]
+    fn webrtc_downlink_silence_gate_drops_idle_zeros_and_preserves_speech_pauses() {
+        let mut gate = WebRtcDownlinkSilenceGate::default();
+        let zeros = vec![0i16; 480];
+        let quiet_dtx = vec![10i16; 480];
+        let speech = vec![2_500i16; 480];
+
+        // Leading idle WebRTC zeros / DTX must NEVER be emitted before real speech.
+        assert!(!gate.should_emit(&zeros));
+        assert!(!gate.should_emit(&quiet_dtx));
+
+        // Real speech opens the gate immediately.
+        assert!(gate.should_emit(&speech));
+
+        // Short intra-sentence silence stays open for the hang window (400 ms = 20 frames).
+        for _ in 0..WEBRTC_DOWNLINK_HANG_FRAMES {
+            assert!(gate.should_emit(&zeros));
+        }
+        // Continuous silence beyond hang time is dropped before the 1.5 s dropout watchdog.
+        assert!(!gate.should_emit(&zeros));
+
+        // Explicit reset (turn.done / barge-in) closes the gate immediately.
+        assert!(gate.should_emit(&speech));
+        gate.reset();
+        assert!(!gate.should_emit(&zeros));
+    }
+
+    #[tokio::test]
+    async fn codex_brain_recovers_from_unsupported_model_400_via_models_catalog() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_srv = Arc::clone(&calls);
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let calls_c = Arc::clone(&calls_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 32768];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    if req.starts_with("GET /models") {
+                        let body = json!({
+                            "models": [
+                                {"slug": "gpt-6.3-astra", "visibility": "list", "priority": 1},
+                                {"slug": "gpt-6.2-sol", "visibility": "list", "priority": 2},
+                                {"slug": "hidden-model", "visibility": "hide", "priority": 0}
+                            ]
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if req.contains("\"model\":\"retired-model\"") {
+                        calls_c.fetch_add(1, Ordering::SeqCst);
+                        let body = r#"{"detail":"The 'retired-model' model is not supported when using Codex with a ChatGPT account."}"#;
+                        let resp = format!(
+                            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if req.contains("\"model\":\"gpt-6.2-sol\"") {
+                        calls_c.fetch_add(1, Ordering::SeqCst);
+                        let sse = concat!(
+                            "event: response.output_text.delta\n",
+                            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Lights are on.\"}\n\n",
+                            "event: response.completed\n",
+                            "data: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n\n"
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                            sse.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let client = CodexResponsesClient::new(
+            format!("http://{addr}"),
+            "retired-model".into(),
+            "test-token".into(),
+            "Be brief.".into(),
+            &[],
+        );
+        let out = client
+            .run_step(&[json!({
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Turn on lights"}]
+            })])
+            .await
+            .expect("must auto-fallback to catalog model and succeed");
+        assert_eq!(out.spoken_text, "Lights are on.");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(*client.resolved_model.lock().await, "gpt-6.2-sol");
     }
 }
