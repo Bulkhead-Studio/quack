@@ -508,6 +508,7 @@ struct QuackBrandIcon: View {
         switch providerId.lowercased() {
         case "gemini", "google", "google_gemini": "brand-gemini"
         case "openai", "openai_codex", "chatgpt": "brand-openai"
+        case "xai", "xai_oauth", "xai_grok", "grok": "brand-grok"
         case "anthropic", "claude": "brand-anthropic"
         case "openrouter": "brand-openrouter"
         default: nil

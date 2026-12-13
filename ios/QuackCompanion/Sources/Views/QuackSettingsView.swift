@@ -16,29 +16,32 @@ struct QuackSettingsView: View {
     let onOpenDisplayAccounts: (SavedUnit) -> Void
     let onToggleDemoMode: (Bool) -> Void
 
-    private var primaryOwnerUnit: SavedUnit? {
-        if let active = coordinator.unitStore.activeUnit,
-           coordinator.state(for: active.id)?.isOwner ?? true {
+    private var primaryDisplayUnit: SavedUnit? {
+        if let active = coordinator.unitStore.activeUnit {
             return active
         }
         return coordinator.unitStore.savedUnits.first {
-            coordinator.state(for: $0.id)?.isOwner ?? true
-        }
+            coordinator.state(for: $0.id)?.isOwner ?? false
+        } ?? coordinator.unitStore.savedUnits.first
     }
 
-    private func displayVoiceSummary(for unit: SavedUnit) -> (subtitle: String, active: Bool) {
-        let providers = coordinator.state(for: unit.id)?.auth.providers ?? []
+    private func displayVoiceSummary(for unit: SavedUnit) -> (subtitle: String, badge: String, active: Bool) {
+        let state = coordinator.state(for: unit.id)
+        if let state, !state.isOwner {
+            return ("Member access · \(unit.friendlyName)", "Member", false)
+        }
+        let providers = state?.auth.providers ?? []
         let hasCodex = providers.first(where: { $0.id.lowercased() == "openai_codex" })?.configured ?? false
         let hasXai = providers.first(where: { $0.id.lowercased() == "xai_oauth" })?.configured ?? false
         switch (hasCodex, hasXai) {
         case (true, true):
-            return ("ChatGPT & xAI connected · \(unit.friendlyName)", true)
+            return ("ChatGPT & Grok · \(unit.friendlyName)", "Active", true)
         case (true, false):
-            return ("ChatGPT connected · \(unit.friendlyName)", true)
+            return ("ChatGPT · \(unit.friendlyName)", "Active", true)
         case (false, true):
-            return ("xAI Grok connected · \(unit.friendlyName)", true)
+            return ("xAI Grok · \(unit.friendlyName)", "Active", true)
         case (false, false):
-            return ("Sign in with ChatGPT or xAI on \(unit.friendlyName)", false)
+            return ("ChatGPT & xAI · \(unit.friendlyName)", "Sign In", false)
         }
     }
 
@@ -62,25 +65,27 @@ struct QuackSettingsView: View {
 
             List {
                 Section("Voice & AI") {
-                    if let ownerUnit = primaryOwnerUnit {
-                        let summary = displayVoiceSummary(for: ownerUnit)
+                    if let displayUnit = primaryDisplayUnit {
+                        let summary = displayVoiceSummary(for: displayUnit)
                         Button {
-                            onOpenDisplayAccounts(ownerUnit)
+                            onOpenDisplayAccounts(displayUnit)
                         } label: {
                             HStack(spacing: 12) {
                                 QuackBrandIcon(assetName: "brand-openai", size: 20)
                                     .frame(width: 22)
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text("Display Live Voice (ChatGPT & xAI)")
+                                    Text("Display Live Voice")
                                         .foregroundStyle(palette.inkWhite.color)
+                                        .lineLimit(1)
                                     Text(summary.subtitle)
                                         .font(QuackFont.caption())
                                         .foregroundStyle(palette.idleInk.color)
+                                        .lineLimit(1)
                                 }
                                 Spacer()
                                 QuackStampBadge(
-                                    text: summary.active ? "Active" : "Sign In",
-                                    color: summary.active ? QuackTokens.Semantic.ok.color : palette.butter.color
+                                    text: summary.badge,
+                                    color: summary.active ? QuackTokens.Semantic.ok.color : (summary.badge == "Member" ? palette.idleInk.color : palette.butter.color)
                                 )
                             }
                         }

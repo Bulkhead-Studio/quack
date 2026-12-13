@@ -271,10 +271,14 @@ struct AccountsSyncTab: View {
                 HStack {
                     QuackSectionEyebrow(title: "AI Engine")
                     Spacer()
-                    QuackStampBadge(
-                        text: anyConfigured ? "Active" : "Not set",
-                        color: anyConfigured ? QuackTokens.Semantic.ok.color : nil
-                    )
+                    if state != nil && !isOwner {
+                        QuackStampBadge(text: "Member", color: palette.idleInk.color)
+                    } else {
+                        QuackStampBadge(
+                            text: anyConfigured ? "Active" : "Not set",
+                            color: anyConfigured ? QuackTokens.Semantic.ok.color : nil
+                        )
+                    }
                 }
 
                 voiceDeviceProviderRow(kind: .openaiCodex, status: codex)
@@ -292,20 +296,20 @@ struct AccountsSyncTab: View {
                         Text("Google Gemini")
                             .font(QuackFont.body())
                             .lineLimit(1)
-                        Text(gemini.configured ? (gemini.hint ?? "Voice · Search · Images") : "API Key · Voice · Search · Images")
+                        Text(gemini.configured ? (gemini.hint.map { "API key \($0)" } ?? "API key saved") : "API key · Voice · Search · Images")
                             .font(gemini.configured ? QuackFont.tabular(11.5, bold: false) : QuackFont.caption())
                             .foregroundStyle(gemini.configured ? QuackTokens.Semantic.ok.color : palette.idleInk.color)
                             .lineLimit(1)
                     }
 
-                    Spacer()
+                    Spacer(minLength: 8)
 
                     if isOwner {
                         QuackActionButton(
                             title: gemini.configured ? "Edit" : "Add Key",
                             tone: gemini.configured ? .panel : .butter,
                             compact: true,
-                            minWidth: 76
+                            minWidth: 84
                         ) {
                             editingAIProvider = gemini
                         }
@@ -313,8 +317,28 @@ struct AccountsSyncTab: View {
                 }
 
                 if isOwner {
-                    Divider().overlay(palette.ruleTop.color)
                     liveVoiceRoutingStrip
+                } else if state != nil {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "lock.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(palette.id.isLight ? palette.panelAccent.color : palette.butter.color)
+                            .padding(.top, 2)
+                        Text("This iPhone is paired as Member on \(unit.friendlyName). Owner access is required to sign in or edit AI providers.")
+                            .font(QuackFont.caption())
+                            .foregroundStyle(palette.idleInk.color)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        palette.trackBg.color,
+                        in: RoundedRectangle(cornerRadius: QuackTokens.Radii.track, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: QuackTokens.Radii.track, style: .continuous)
+                            .strokeBorder(palette.ruleTop.color, lineWidth: 1)
+                    )
                 }
 
                 if let usage = state?.apiUsage {
@@ -328,30 +352,29 @@ struct AccountsSyncTab: View {
     @ViewBuilder
     private func voiceDeviceProviderRow(kind: VoiceDeviceAuthKind, status: AIProviderStatus) -> some View {
         let isStarting = coordinator.isStartingVoiceDeviceSignIn == kind
+        let iconName = kind == .openaiCodex ? "brand-openai" : "brand-grok"
+        let connectedSubtitle = kind == .openaiCodex ? "Signed in · Live Voice" : "Signed in · Grok Voice"
+
         HStack(spacing: 12) {
-            if kind == .openaiCodex {
-                QuackBrandIcon(assetName: "brand-openai", size: 20, framed: true)
-            } else {
-                QuackIconBadge(systemImage: "waveform", tint: palette.inkWhite.color, size: 34)
-            }
+            QuackBrandIcon(assetName: iconName, size: 20, framed: true)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(kind.displayTitle)
                     .font(QuackFont.body())
                     .lineLimit(1)
-                Text(status.configured ? (status.hint.map { "Connected (\($0))" } ?? "Connected") : kind.subtitle)
-                    .font(status.configured ? QuackFont.tabular(11.5, bold: false) : QuackFont.caption())
+                Text(status.configured ? connectedSubtitle : kind.subtitle)
+                    .font(QuackFont.caption())
                     .foregroundStyle(status.configured ? QuackTokens.Semantic.ok.color : palette.idleInk.color)
                     .lineLimit(1)
             }
 
-            Spacer()
+            Spacer(minLength: 8)
 
             if isOwner {
                 if isStarting {
                     ProgressView()
                         .controlSize(.small)
-                        .frame(minWidth: 76)
+                        .frame(minWidth: 84, minHeight: 36)
                 } else if status.configured {
                     Menu {
                         Button {
@@ -365,23 +388,30 @@ struct AccountsSyncTab: View {
                             Label("Disconnect \(kind.displayTitle)", systemImage: "trash")
                         }
                     } label: {
-                        HStack(spacing: 4) {
-                            Text("Connected")
-                                .font(QuackFont.tabular(11, bold: true))
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(QuackTokens.Semantic.ok.color)
+                                .frame(width: 6, height: 6)
+                            Text("Manage")
+                                .font(QuackFont.caption())
+                                .fontWeight(.semibold)
                             Image(systemName: "chevron.up.chevron.down")
                                 .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(palette.idleInk.color)
                         }
-                        .foregroundStyle(QuackTokens.Semantic.ok.color)
+                        .foregroundStyle(palette.inkWhite.color)
                         .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
+                        .frame(minWidth: 84, minHeight: 36)
                         .background(
-                            RoundedRectangle(cornerRadius: QuackTokens.Radii.stamp, style: .continuous)
+                            RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous)
                                 .fill(palette.raisedBg.color)
                                 .overlay(
-                                    RoundedRectangle(cornerRadius: QuackTokens.Radii.stamp, style: .continuous)
-                                        .strokeBorder(QuackTokens.Semantic.ok.color.opacity(0.55), lineWidth: 1)
+                                    RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous)
+                                        .strokeBorder(palette.ruleTop.color, lineWidth: 1)
                                 )
                         )
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                     }
                     .accessibilityLabel("Manage \(kind.displayTitle)")
                 } else {
@@ -389,7 +419,7 @@ struct AccountsSyncTab: View {
                         title: "Sign In",
                         tone: .butter,
                         compact: true,
-                        minWidth: 76,
+                        minWidth: 84,
                         isDisabled: coordinator.isStartingVoiceDeviceSignIn != nil
                     ) {
                         Task { await coordinator.startVoiceDeviceSignIn(unit: unit, kind: kind) }
@@ -403,14 +433,22 @@ struct AccountsSyncTab: View {
         let currentRouting = VoiceRoutingOption.parse(state?.settings.settings.voiceProvider)
         let currentCodexVoice = state?.settings.settings.codexVoice ?? "sol"
         let currentXaiVoice = state?.settings.settings.xaiVoice ?? "ara"
+        let panelShape = RoundedRectangle(cornerRadius: QuackTokens.Radii.track, style: .continuous)
+        let routingAccent = palette.id.isLight ? palette.panelAccent.color : palette.butter.color
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Text("LIVE VOICE")
-                    .font(QuackFont.eyebrow())
-                    .tracking(0.8)
-                    .foregroundStyle(palette.idleInk.color)
-                Spacer()
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("LIVE VOICE")
+                        .font(QuackFont.eyebrow())
+                        .tracking(0.8)
+                        .foregroundStyle(palette.idleInk.color)
+                    Text("Auto: ChatGPT → xAI → Gemini")
+                        .font(QuackFont.caption())
+                        .foregroundStyle(palette.idleInk.color)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 8)
                 Menu {
                     ForEach(VoiceRoutingOption.allCases) { option in
                         Button {
@@ -429,12 +467,28 @@ struct AccountsSyncTab: View {
                         }
                     }
                 } label: {
-                    voiceMenuPill(label: currentRouting.shortLabel, accent: palette.butter.color)
+                    HStack(spacing: 5) {
+                        Text(currentRouting.shortLabel)
+                            .font(QuackFont.tabular(11.5, bold: true))
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 9, weight: .bold))
+                    }
+                    .foregroundStyle(routingAccent)
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 32)
+                    .background(
+                        RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous)
+                            .fill(palette.raisedBg.color)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous)
+                                    .strokeBorder(routingAccent.opacity(0.45), lineWidth: 1)
+                            )
+                    )
                 }
                 .accessibilityLabel("Live voice provider")
             }
 
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 Menu {
                     ForEach(VoiceProviderPreferences.chatgptLiveVoices, id: \.self) { voiceName in
                         Button {
@@ -453,7 +507,11 @@ struct AccountsSyncTab: View {
                         }
                     }
                 } label: {
-                    voiceMenuPill(label: "GPT: \(currentCodexVoice.capitalized)", accent: palette.inkWhite.color)
+                    voiceSelectorCell(
+                        assetName: "brand-openai",
+                        providerLabel: "GPT",
+                        voiceName: currentCodexVoice.capitalized
+                    )
                 }
                 .accessibilityLabel("ChatGPT voice")
 
@@ -475,38 +533,45 @@ struct AccountsSyncTab: View {
                         }
                     }
                 } label: {
-                    voiceMenuPill(label: "Grok: \(currentXaiVoice.capitalized)", accent: palette.inkWhite.color)
+                    voiceSelectorCell(
+                        assetName: "brand-grok",
+                        providerLabel: "Grok",
+                        voiceName: currentXaiVoice.capitalized
+                    )
                 }
                 .accessibilityLabel("Grok voice")
-
-                Spacer()
             }
 
-            Text("Auto prioritizes ChatGPT → xAI → Gemini and syncs across linked SameHome displays.")
+            Text("Sign-ins & voice choices sync automatically across linked SameHome displays.")
                 .font(QuackFont.caption())
                 .foregroundStyle(palette.idleInk.color)
                 .fixedSize(horizontal: false, vertical: true)
         }
+        .padding(12)
+        .background(palette.trackBg.color, in: panelShape)
+        .overlay(panelShape.strokeBorder(palette.ruleTop.color, lineWidth: 1))
     }
 
-    private func voiceMenuPill(label: String, accent: Color) -> some View {
-        HStack(spacing: 4) {
-            Text(label)
-                .font(QuackFont.tabular(11, bold: true))
+    private func voiceSelectorCell(assetName: String, providerLabel: String, voiceName: String) -> some View {
+        let cellShape = RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous)
+        return HStack(spacing: 6) {
+            QuackBrandIcon(assetName: assetName, size: 13, tint: palette.idleInk.color)
+            Text(providerLabel)
+                .font(QuackFont.caption())
+                .foregroundStyle(palette.idleInk.color)
+            Spacer(minLength: 4)
+            Text(voiceName)
+                .font(QuackFont.tabular(12, bold: true))
+                .foregroundStyle(palette.inkWhite.color)
+                .lineLimit(1)
             Image(systemName: "chevron.up.chevron.down")
                 .font(.system(size: 9, weight: .bold))
+                .foregroundStyle(palette.idleInk.color)
         }
-        .foregroundStyle(accent)
         .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(
-            RoundedRectangle(cornerRadius: QuackTokens.Radii.stamp, style: .continuous)
-                .fill(palette.raisedBg.color)
-                .overlay(
-                    RoundedRectangle(cornerRadius: QuackTokens.Radii.stamp, style: .continuous)
-                        .strokeBorder(palette.ruleTop.color, lineWidth: 1)
-                )
-        )
+        .frame(maxWidth: .infinity, minHeight: 36)
+        .background(palette.raisedBg.color, in: cellShape)
+        .overlay(cellShape.strokeBorder(palette.ruleTop.color, lineWidth: 1))
     }
 
     private func apiUsageStrip(_ usage: ApiUsageSnapshot) -> some View {
@@ -1617,11 +1682,11 @@ private struct VoiceDeviceSignInSheet: View {
                     QuackBentoCard(role: .panel) {
                         VStack(alignment: .leading, spacing: 12) {
                             HStack(spacing: 10) {
-                                if challenge.kind == .openaiCodex {
-                                    QuackBrandIcon(assetName: "brand-openai", size: 20, framed: true)
-                                } else {
-                                    QuackIconBadge(systemImage: "waveform", tint: palette.inkWhite.color, size: 34)
-                                }
+                                QuackBrandIcon(
+                                    assetName: challenge.kind == .openaiCodex ? "brand-openai" : "brand-grok",
+                                    size: 20,
+                                    framed: true
+                                )
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(challenge.kind.signInTitle)
                                         .font(QuackFont.body())
@@ -1639,16 +1704,26 @@ private struct VoiceDeviceSignInSheet: View {
                                 UIPasteboard.general.string = challenge.userCode
                                 copiedCode = true
                             } label: {
-                                Text(challenge.userCode)
-                                    .font(QuackFont.tabular(30, bold: true))
-                                    .tracking(3)
-                                    .foregroundStyle(palette.inkWhite.color)
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 14)
-                                    .background(
-                                        palette.trackBg.color,
-                                        in: RoundedRectangle(cornerRadius: QuackTokens.Radii.track, style: .continuous)
-                                    )
+                                VStack(spacing: 4) {
+                                    Text(copiedCode ? "CODE COPIED" : "TAP TO COPY CODE")
+                                        .font(QuackFont.eyebrow())
+                                        .tracking(0.8)
+                                        .foregroundStyle(copiedCode ? QuackTokens.Semantic.ok.color : palette.idleInk.color)
+                                    Text(challenge.userCode)
+                                        .font(QuackFont.tabular(30, bold: true))
+                                        .tracking(3)
+                                        .foregroundStyle(palette.inkWhite.color)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 14)
+                                .background(
+                                    palette.trackBg.color,
+                                    in: RoundedRectangle(cornerRadius: QuackTokens.Radii.track, style: .continuous)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: QuackTokens.Radii.track, style: .continuous)
+                                        .strokeBorder(palette.ruleTop.color, lineWidth: 1)
+                                )
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel("Sign-in code \(challenge.userCode). Tap to copy.")
