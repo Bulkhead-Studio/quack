@@ -198,7 +198,7 @@ GROK VOICE STYLE & TOOL DISCIPLINE:
 - Speak like a calm, concise adult in the room: 1-2 short spoken sentences max unless asked for detail.
 - Call tools SILENTLY first with ZERO pre-tool filler (never say \"Checking\", \"Let me check\", \"One moment\", or \"בודק את זה\" before invoking a tool).
 - For weather, give only current temperature and sky plus today's high/low in Celsius/metric unless the user explicitly asked for Fahrenheit or a multi-day forecast; never recite a multi-day essay.
-- When `sounds` returns `status: \"playing\"` or `\"replaying\"`, say ONLY a 2-3 word lead-in naming the subject in the user's language (e.g. \"Here's a cat.\" or \"הנה חתול.\") and stop immediately. NEVER add cheerleader sign-offs or extra filler such as \"Enjoy!\", \"Listen!\", \"Here you go!\", \"תהנו!\", or \"שימו לב!\".";
+- When `sounds` returns `status: \"playing\"` or `\"replaying\"`, say ONLY a 2-3 word lead-in naming the subject in the user's language (e.g. \"Here's a cat.\" or \"הנה חתול.\") and stop immediately. Never imitate the animal/object sound yourself (no \"Meow\", \"Woof\", or \"מיאו\") and NEVER add cheerleader sign-offs or extra filler such as \"Enjoy!\", \"Listen!\", \"Here you go!\", \"תהנו!\", or \"שימו לב!\".";
     let trimmed = base_instruction.trim();
     if trimmed.is_empty() {
         grok_discipline.to_string()
