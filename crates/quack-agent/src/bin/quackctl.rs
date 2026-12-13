@@ -80,9 +80,9 @@ USAGE:
   quackctl backup <keygen [--rotate]|hash|export|restore> [--state-dir <dir>] [--config <path>] [--out <file>] [--in <file>] [--key <recovery_key>] [--no-packs]
   quackctl live-spike [--model <id>] [--out-dir <path>]
   quackctl codex-login [--state-dir <dir>]
-  quackctl codex-voice-spike [--state-dir <dir>] [--out-dir <path>] [--voice <sol|arbor|...>] [--model <id>] [--input-wav <path>] [--followup-wav <path>]
+  quackctl codex-voice-spike [--state-dir <dir>] [--out-dir <path>] [--voice <sol|arbor|...>] [--model <id>] [--input-wav <path>] [--followup-wav <path>] [--prod-facade]
   quackctl xai-login [--state-dir <dir>]
-  quackctl xai-voice-spike [--state-dir <dir>] [--out-dir <path>] [--voice <ara|eve|rex|sal|leo>] [--model <id>]
+  quackctl xai-voice-spike [--state-dir <dir>] [--out-dir <path>] [--voice <ara|eve|rex|sal|leo>] [--model <id>] [--with-sounds] [--prod-facade]
   {PACKS_USAGE}
 "
     );
@@ -348,6 +348,7 @@ async fn run_cli() -> Result<(), String> {
             let prompt = parse_flag(&args, "--prompt");
             let input_wav = parse_flag(&args, "--input-wav").map(PathBuf::from);
             let followup_wav = parse_flag(&args, "--followup-wav").map(PathBuf::from);
+            let prod_facade = has_flag(&args, "--prod-facade");
             let report = quack_agent::run_codex_voice_spike_with_options(
                 &state_dir,
                 &out_dir,
@@ -357,18 +358,27 @@ async fn run_cli() -> Result<(), String> {
                     prompt: prompt.as_deref(),
                     input_wav: input_wav.as_deref(),
                     followup_wav: followup_wav.as_deref(),
+                    prod_facade,
                 },
             )
             .await
             .map_err(|e| e.to_string())?;
             println!("{}", serde_json::to_string_pretty(&report).unwrap());
-            if report.connected
-                && report.errors.is_empty()
-                && (report.audio_stats.sample_count > 0 || !report.tool_calls.is_empty())
-            {
+            let turns_ok = if followup_wav.is_some() {
+                report.turns.len() == 2
+                    && report.turns.iter().all(|t| {
+                        let audio_ms = t["audio_ms"].as_u64().unwrap_or(0);
+                        let calls = t["tool_calls"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                        audio_ms > 0 || quack_agent::is_silent_only_spike_tool_calls(calls)
+                    })
+            } else {
+                report.audio_stats.sample_count > 0
+                    || quack_agent::is_silent_only_spike_tool_calls(&report.tool_calls)
+            };
+            if report.connected && report.errors.is_empty() && turns_ok {
                 Ok(())
             } else {
-                Err("codex-voice-spike completed with errors or zero decoded audio".into())
+                Err("codex-voice-spike completed with errors, missing follow-up, or missing spoken audio for non-silent tools".into())
             }
         }
         "xai-login" => {
@@ -429,24 +439,30 @@ async fn run_cli() -> Result<(), String> {
             let model = parse_flag(&args, "--model");
             let prompt = parse_flag(&args, "--prompt");
             let with_sounds = has_flag(&args, "--with-sounds");
-            let report = quack_agent::run_xai_voice_spike_with_prompt(
+            let prod_facade = has_flag(&args, "--prod-facade");
+            let report = quack_agent::run_xai_voice_spike_with_options(
                 &state_dir,
                 &out_dir,
                 &voice,
-                model.as_deref(),
-                prompt.as_deref(),
-                with_sounds,
+                quack_agent::XaiVoiceSpikeOptions {
+                    model: model.as_deref(),
+                    prompt: prompt.as_deref(),
+                    with_sounds_tool: with_sounds,
+                    prod_facade,
+                },
             )
             .await
             .map_err(|e| e.to_string())?;
             println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            let silent_only =
+                quack_agent::is_silent_only_spike_tool_calls(&report.tool_calls);
             if report.connected
                 && report.errors.is_empty()
-                && (report.audio_stats.sample_count > 0 || !report.tool_calls.is_empty())
+                && (report.audio_stats.sample_count > 0 || silent_only)
             {
                 Ok(())
             } else {
-                Err("xai-voice-spike completed with errors or zero decoded audio".into())
+                Err("xai-voice-spike completed with errors or missing spoken audio for non-silent tools".into())
             }
         }
         "memory-eval" => {

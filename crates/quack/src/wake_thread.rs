@@ -2530,25 +2530,40 @@ mod tests {
         }
         assert!(!gate.is_open());
 
-        // 2. Casual mid-field pre-AGC office speech (-45 dBFS average, +15 dB above -60 dBFS
-        //    ambient floor) previously starved WhisperWake under the post-AGC -42 dBFS floor;
-        //    it must now open BOTH WakeVadGate and neural_speech_active cleanly.
+        // 2. Casual mid-field pre-AGC office speech (-51 dBFS average, +9 dB above -60 dBFS
+        //    ambient floor) must open BOTH WakeVadGate and neural_speech_active under the -48 dBFS
+        //    pre-AGC floor while the legacy -42 dBFS post-AGC floor rejects every frame (proving
+        //    the regression test actually fails if the floor regresses to -42 dBFS).
         gate.reset();
         gate.seed_noise_floor_dbfs(-60.0);
-        let midfield_speech = scale_slice(-45.0);
+        let midfield_speech = scale_slice(-51.0);
+        let mut legacy_vad = audio::NeuralVad::new(audio::VadConfig {
+            hangover_ms: 0,
+            voiced_margin_db: 2.5,
+            ..audio::VadConfig::default()
+        });
+        legacy_vad.seed_noise_floor_dbfs(-60.0);
         let mut saw_open = false;
-        let mut saw_neural = false;
+        let mut neural_frames = 0usize;
+        let mut legacy_neural_frames = 0usize;
         for chunk in midfield_speech.chunks_exact(audio::FRAME_SAMPLES) {
             if gate.feed(chunk) {
                 saw_open = true;
             }
             if gate.neural_speech_active() {
-                saw_neural = true;
+                neural_frames += 1;
+            }
+            if legacy_vad.feed(chunk).voice_active {
+                legacy_neural_frames += 1;
             }
         }
+        assert_eq!(
+            legacy_neural_frames, 0,
+            "control check: -42 dBFS post-AGC floor must produce 0 voiced frames on -51 dBFS pre-AGC speech"
+        );
         assert!(
-            saw_open && saw_neural,
-            "mid-field -45 dBFS pre-AGC speech over -60 dBFS floor must open WakeVadGate and neural dispatch (open={saw_open}, neural={saw_neural})"
+            saw_open && neural_frames >= 5,
+            "mid-field -51 dBFS pre-AGC speech over -60 dBFS floor must open WakeVadGate and neural dispatch (open={saw_open}, neural_frames={neural_frames})"
         );
     }
 

@@ -214,14 +214,15 @@ pub use voice_openai_codex::{
     CodexVoiceSpikeOptions, CodexVoiceSpikeReport, DEFAULT_CODEX_BRAIN_MODEL,
     DEFAULT_CODEX_LIVE_MODEL, DEFAULT_CODEX_LIVE_VOICE, OpenAiCodexLiveSession, VoiceProviderKind,
     VoiceProviderPreference, build_chatgpt_live_session_json, build_delegation_voice_instructions,
-    is_gemini_fallback_error, ordered_voice_providers, resolve_chatgpt_live_voice,
-    run_codex_voice_spike, run_codex_voice_spike_with_options,
+    is_gemini_fallback_error, is_silent_only_spike_tool_calls, ordered_voice_providers,
+    resolve_chatgpt_live_voice, run_codex_voice_spike, run_codex_voice_spike_with_options,
 };
 pub use voice_xai_grok::{
     DEFAULT_XAI_LIVE_MODEL, DEFAULT_XAI_LIVE_VOICE, GROK_LIVE_VOICES, GrokRealtimeVoiceSession,
-    XaiLiveError, XaiVoiceConnectOptions, XaiVoiceSpikeReport, build_grok_session_update,
-    build_grok_voice_instructions, mint_xai_client_secret, resolve_xai_live_voice,
-    run_xai_voice_spike, run_xai_voice_spike_with_prompt,
+    XaiLiveError, XaiVoiceConnectOptions, XaiVoiceSpikeOptions, XaiVoiceSpikeReport,
+    build_grok_session_update, build_grok_voice_instructions, mint_xai_client_secret,
+    resolve_xai_live_voice, run_xai_voice_spike, run_xai_voice_spike_with_options,
+    run_xai_voice_spike_with_prompt,
 };
 pub use weather::{
     AutoLocationWeatherProvider, DailyForecast, DiscoveredLocation, GeocodedPlace, HourlyForecast,

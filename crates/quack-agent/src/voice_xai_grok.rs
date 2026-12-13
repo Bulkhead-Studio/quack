@@ -23,7 +23,7 @@ use futures_util::{SinkExt, StreamExt};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use reqwest::redirect::Policy;
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
@@ -336,13 +336,146 @@ type WsStream =
 type WsSink = futures_util::stream::SplitSink<WsStream, Message>;
 type WsSource = futures_util::stream::SplitStream<WsStream>;
 
+/// Tracks in-flight parallel tool calls within one Grok model response so:
+/// 1. While `response_in_progress` is true, `ToolCall` events are buffered and flushed atomically on
+///    `response.done`, guaranteeing every sibling ID is already registered before the voice bridge
+///    calls `has_pending_batch_siblings(...)` (no solo `conversation_end(not_addressed)` deadlock
+///    and no premature `QuackVoicePauseMic`).
+/// 2. Continuation (`response.create` or silent `TurnComplete`) waits until BOTH `response.done`
+///    has arrived AND every parallel `function_call` in that response is answered or settled.
+/// 3. Server barge-in (`input_audio_buffer.speech_started`) or aborted `response.done`
+///    (`cancelled`/`failed`/`incomplete`) resets the batch cleanly so stale calls never fire.
+#[derive(Debug, Default)]
+struct GrokToolBatchState {
+    response_in_progress: bool,
+    response_aborted: bool,
+    unanswered_call_ids: Vec<String>,
+    buffered_tool_calls: Vec<VoiceEvent>,
+    continuation_pending: bool,
+    all_outputs_silent: bool,
+    submitted_count: usize,
+}
+
+impl GrokToolBatchState {
+    fn reset_for_new_response(&mut self) {
+        self.response_in_progress = true;
+        self.response_aborted = false;
+        self.unanswered_call_ids.clear();
+        self.buffered_tool_calls.clear();
+        self.continuation_pending = false;
+        self.all_outputs_silent = true;
+        self.submitted_count = 0;
+    }
+
+    /// Invoked on server barge-in (`input_audio_buffer.speech_started`) and local `interrupt()`.
+    /// Drops any buffered/pending tool calls immediately while keeping `response_in_progress` true
+    /// (with `response_aborted = true`) until the cancelled `response.done` arrives so trailing
+    /// `response.output_item.done` / `response.function_call_arguments.done` frames from the
+    /// cancelled response cannot leak out as executable `VoiceEvent::ToolCall`s.
+    fn on_barge_in(&mut self) {
+        let was_in_progress = self.response_in_progress;
+        *self = Self::default();
+        if was_in_progress {
+            self.response_in_progress = true;
+            self.response_aborted = true;
+        }
+    }
+
+    /// Register one incoming `VoiceEvent::ToolCall`. Drops calls belonging to a barged-in/aborted
+    /// response; while `response_in_progress` is true, buffers the event until `response.done` so
+    /// parallel batches are delivered with complete sibling sets.
+    fn record_or_buffer_tool_call(&mut self, ev: VoiceEvent) -> Option<VoiceEvent> {
+        if let VoiceEvent::ToolCall { ref call_id, .. } = ev {
+            if self.response_aborted {
+                return None;
+            }
+            if !self.unanswered_call_ids.iter().any(|id| id == call_id) {
+                self.unanswered_call_ids.push(call_id.clone());
+            }
+            if self.submitted_count == 0 && !self.continuation_pending {
+                self.all_outputs_silent = true;
+            }
+            if self.response_in_progress {
+                self.buffered_tool_calls.push(ev);
+                return None;
+            }
+        }
+        Some(ev)
+    }
+
+    /// Record one submitted tool response batch; returns `Some(all_silent)` when BOTH
+    /// `response.done` has arrived AND every sibling call in the batch is answered.
+    fn record_responses(&mut self, entries: &[(String, bool)]) -> Option<bool> {
+        for (call_id, silent) in entries {
+            self.unanswered_call_ids.retain(|id| id != call_id);
+            if self.submitted_count == 0 {
+                self.all_outputs_silent = *silent;
+            } else {
+                self.all_outputs_silent &= *silent;
+            }
+            self.submitted_count = self.submitted_count.saturating_add(1);
+        }
+        self.continuation_pending = true;
+        self.take_ready_continuation()
+    }
+
+    /// Mark cancelled tool IDs settled; returns `Some(all_silent)` if that completes a held batch.
+    fn settle_cancelled(&mut self, call_ids: &[String]) -> Option<bool> {
+        self.unanswered_call_ids
+            .retain(|id| !call_ids.contains(id));
+        self.take_ready_continuation()
+    }
+
+    /// Mark `response.done` received; returns `(flushed_tool_calls, ready_continuation, was_aborted)`.
+    /// On an aborted (`cancelled` / `failed` / `incomplete` or barged-in) response, drops all
+    /// buffered calls and resets the batch so no stale tool call, `TurnComplete`, or `response.create` fires.
+    fn on_response_done(&mut self, aborted: bool) -> (Vec<VoiceEvent>, Option<bool>, bool) {
+        if aborted || self.response_aborted {
+            *self = Self::default();
+            return (Vec::new(), None, true);
+        }
+        self.response_in_progress = false;
+        let flushed = std::mem::take(&mut self.buffered_tool_calls);
+        let ready = self.take_ready_continuation();
+        (flushed, ready, false)
+    }
+
+    fn take_ready_continuation(&mut self) -> Option<bool> {
+        if self.continuation_pending
+            && !self.response_in_progress
+            && self.unanswered_call_ids.is_empty()
+        {
+            let all_silent = self.all_outputs_silent;
+            self.continuation_pending = false;
+            self.all_outputs_silent = true;
+            self.submitted_count = 0;
+            Some(all_silent)
+        } else {
+            None
+        }
+    }
+
+    fn has_pending_siblings(&self, call_ids: &[&str]) -> bool {
+        let intersects = call_ids
+            .iter()
+            .any(|id| self.unanswered_call_ids.iter().any(|p| p == id));
+        intersects
+            && self
+                .unanswered_call_ids
+                .iter()
+                .any(|p| !call_ids.contains(&p.as_str()))
+    }
+}
+
 /// Pure-Rust `tokio-tungstenite` Grok Voice Realtime session implementing [`VoiceSession`].
 pub struct GrokRealtimeVoiceSession {
     sink: Mutex<WsSink>,
     source: Mutex<WsSource>,
     batcher: Mutex<PcmUplinkBatcher>,
     pending_events: Mutex<VecDeque<VoiceEvent>>,
+    pending_notify: Notify,
     seen_tool_calls: Mutex<HashSet<String>>,
+    tool_batch: std::sync::Mutex<GrokToolBatchState>,
     assistant_speaking: AtomicBool,
     tool_call_in_response: AtomicBool,
     audio_bytes_since_commit: AtomicUsize,
@@ -480,7 +613,9 @@ impl GrokRealtimeVoiceSession {
                     source: Mutex::new(source),
                     batcher: Mutex::new(PcmUplinkBatcher::new(opts.uplink_batch_ms)),
                     pending_events: Mutex::new(queued),
+                    pending_notify: Notify::new(),
                     seen_tool_calls: Mutex::new(seen_tools),
+                    tool_batch: std::sync::Mutex::new(GrokToolBatchState::default()),
                     assistant_speaking: AtomicBool::new(false),
                     tool_call_in_response: AtomicBool::new(false),
                     audio_bytes_since_commit: AtomicUsize::new(0),
@@ -667,6 +802,10 @@ fn parse_grok_frame_with_state(
         "response.output_item.done" => {
             if let Some(item) = parsed.get("item")
                 && item.get("type").and_then(Value::as_str) == Some("function_call")
+                && !matches!(
+                    item.get("status").and_then(Value::as_str),
+                    Some("incomplete" | "cancelled" | "failed")
+                )
                 && let (Some(call_id), Some(name)) = (
                     item.get("call_id").and_then(Value::as_str),
                     item.get("name").and_then(Value::as_str),
@@ -705,10 +844,27 @@ fn parse_grok_frame_with_state(
             let had_tool_call = tool_call_in_response
                 .map(|flag| flag.swap(false, Ordering::AcqRel))
                 .unwrap_or(false);
-            let is_tool_subturn =
-                response_done_has_function_call(&parsed) || (had_tool_call && !spoke_after_tool);
-            if !is_tool_subturn {
-                out.push(VoiceEvent::TurnComplete);
+            let status = parsed
+                .get("response")
+                .and_then(|r| r.get("status"))
+                .and_then(Value::as_str);
+            if status == Some("failed") {
+                if let Some(err_msg) = parsed
+                    .get("response")
+                    .and_then(|r| r.get("status_details"))
+                    .and_then(|sd| sd.get("error"))
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    out.push(VoiceEvent::Error(err_msg.to_string()));
+                }
+            } else if !matches!(status, Some("cancelled" | "incomplete")) {
+                let is_tool_subturn = response_done_has_function_call(&parsed)
+                    || (had_tool_call && !spoke_after_tool);
+                if !is_tool_subturn {
+                    out.push(VoiceEvent::TurnComplete);
+                }
             }
         }
         "error" => {
@@ -824,13 +980,12 @@ impl VoiceSession for GrokRealtimeVoiceSession {
         if responses.is_empty() {
             return Ok(());
         }
-        let all_silent = responses.iter().all(|(_, name, resp_val)| {
-            is_silent_tool_output(resp_val)
+        let mut recorded = Vec::with_capacity(responses.len());
+        for (call_id, name, resp_val) in responses {
+            let silent = is_silent_tool_output(&resp_val)
                 || crate::voice_openai_codex::is_self_sufficient_sound_or_silent_response(
-                    name, resp_val,
-                )
-        });
-        for (call_id, _name, resp_val) in responses {
+                    &name, &resp_val,
+                );
             let output = match resp_val {
                 Value::String(s) => s,
                 other => other.to_string(),
@@ -844,15 +999,47 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                 },
             }))
             .await?;
+            recorded.push((call_id, silent));
         }
-        if all_silent {
-            self.pending_events
-                .lock()
-                .await
-                .push_back(VoiceEvent::TurnComplete);
+        let ready = self.tool_batch.lock().unwrap().record_responses(&recorded);
+        match ready {
+            Some(true) => {
+                self.pending_events
+                    .lock()
+                    .await
+                    .push_back(VoiceEvent::TurnComplete);
+                self.pending_notify.notify_one();
+                Ok(())
+            }
+            Some(false) => self.send_json(&json!({ "type": "response.create" })).await,
+            None => Ok(()),
+        }
+    }
+
+    async fn settle_tool_call_batch(&self, call_ids: &[String]) -> Result<(), String> {
+        if self.closed.load(Ordering::Acquire) || call_ids.is_empty() {
             return Ok(());
         }
-        self.send_json(&json!({ "type": "response.create" })).await
+        let ready = self.tool_batch.lock().unwrap().settle_cancelled(call_ids);
+        match ready {
+            Some(true) => {
+                self.pending_events
+                    .lock()
+                    .await
+                    .push_back(VoiceEvent::TurnComplete);
+                self.pending_notify.notify_one();
+                Ok(())
+            }
+            Some(false) => self.send_json(&json!({ "type": "response.create" })).await,
+            None => Ok(()),
+        }
+    }
+
+    fn has_pending_batch_siblings(&self, call_ids: &[&str]) -> bool {
+        self.tool_batch
+            .lock()
+            .unwrap()
+            .has_pending_siblings(call_ids)
     }
 
     fn requires_explicit_local_barge_in_interrupt(&self) -> bool {
@@ -863,6 +1050,7 @@ impl VoiceSession for GrokRealtimeVoiceSession {
         self.assistant_speaking.store(false, Ordering::Release);
         self.tool_call_in_response.store(false, Ordering::Release);
         self.audio_bytes_since_commit.store(0, Ordering::Release);
+        self.tool_batch.lock().unwrap().on_barge_in();
         {
             let mut batcher = self.batcher.lock().await;
             batcher.clear();
@@ -876,40 +1064,96 @@ impl VoiceSession for GrokRealtimeVoiceSession {
     }
 
     async fn next_event(&self, timeout: Duration) -> Result<Option<VoiceEvent>, String> {
-        if let Some(ev) = self.pending_events.lock().await.pop_front() {
-            return Ok(Some(ev));
-        }
         let deadline = Instant::now() + timeout;
         loop {
+            let notified = self.pending_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(ev) = self.pending_events.lock().await.pop_front() {
+                return Ok(Some(ev));
+            }
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 return Err("xai-grok next_event timed out".to_string());
             }
             let next_msg = {
                 let mut src = self.source.lock().await;
-                match tokio::time::timeout(rem, src.next()).await {
-                    Ok(msg) => msg,
-                    Err(_) => return Err("xai-grok next_event timed out".to_string()),
+                tokio::select! {
+                    biased;
+                    _ = &mut notified => continue,
+                    res = tokio::time::timeout(rem, src.next()) => match res {
+                        Ok(msg) => msg,
+                        Err(_) => return Err("xai-grok next_event timed out".to_string()),
+                    },
                 }
             };
             match next_msg {
                 Some(Ok(Message::Text(text))) => {
-                    if let Ok(parsed) = serde_json::from_str::<Value>(&text)
-                        && matches!(
-                            parsed.get("type").and_then(Value::as_str),
-                            Some("input_audio_buffer.committed" | "input_audio_buffer.speech_stopped")
-                        )
-                    {
+                    let parsed = serde_json::from_str::<Value>(&text).ok();
+                    let parsed_ev_type = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("type").and_then(Value::as_str));
+                    if matches!(
+                        parsed_ev_type,
+                        Some("input_audio_buffer.committed" | "input_audio_buffer.speech_stopped")
+                    ) {
                         self.audio_bytes_since_commit.store(0, Ordering::Release);
                     }
+                    if parsed_ev_type == Some("input_audio_buffer.speech_started") {
+                        self.tool_call_in_response.store(false, Ordering::Release);
+                        self.tool_batch.lock().unwrap().on_barge_in();
+                    }
+                    if parsed_ev_type == Some("response.created") {
+                        self.tool_batch.lock().unwrap().reset_for_new_response();
+                    }
                     let mut seen = self.seen_tool_calls.lock().await;
-                    let events = parse_grok_frame_with_state(
+                    let raw_events = parse_grok_frame_with_state(
                         &text,
                         &mut seen,
                         Some(&self.assistant_speaking),
                         Some(&self.tool_call_in_response),
                     );
                     drop(seen);
+                    let mut events = Vec::with_capacity(raw_events.len());
+                    {
+                        let mut batch = self.tool_batch.lock().unwrap();
+                        for ev in raw_events {
+                            if let Some(pass_through) = batch.record_or_buffer_tool_call(ev) {
+                                events.push(pass_through);
+                            }
+                        }
+                    }
+                    if parsed_ev_type == Some("response.done") {
+                        let aborted = matches!(
+                            parsed
+                                .as_ref()
+                                .and_then(|v| v.get("response"))
+                                .and_then(|r| r.get("status"))
+                                .and_then(Value::as_str),
+                            Some("cancelled" | "failed" | "incomplete")
+                        );
+                        let (flushed_calls, ready, was_aborted) =
+                            self.tool_batch.lock().unwrap().on_response_done(aborted);
+                        if was_aborted {
+                            events.retain(|e| !matches!(e, VoiceEvent::TurnComplete));
+                        }
+                        if !flushed_calls.is_empty() {
+                            let mut combined = flushed_calls;
+                            combined.extend(events);
+                            events = combined;
+                        }
+                        match ready {
+                            Some(true) => {
+                                if !events.iter().any(|e| matches!(e, VoiceEvent::TurnComplete)) {
+                                    events.push(VoiceEvent::TurnComplete);
+                                }
+                            }
+                            Some(false) => {
+                                self.send_json(&json!({ "type": "response.create" })).await?;
+                            }
+                            None => {}
+                        }
+                    }
                     if !events.is_empty() {
                         let mut iter = events.into_iter();
                         let first = iter.next().unwrap();
@@ -968,6 +1212,15 @@ pub async fn run_xai_voice_spike(
     run_xai_voice_spike_with_prompt(state_dir, out_dir, voice, model, None, false).await
 }
 
+/// Options for [`run_xai_voice_spike_with_options`].
+#[derive(Debug, Clone, Default)]
+pub struct XaiVoiceSpikeOptions<'a> {
+    pub model: Option<&'a str>,
+    pub prompt: Option<&'a str>,
+    pub with_sounds_tool: bool,
+    pub prod_facade: bool,
+}
+
 /// Extended `0 dB` silent Grok Voice verification spike supporting custom prompt & mock `sounds`
 /// tool verification (checks zero premature `TurnComplete` and clean post-sound lead-in).
 pub async fn run_xai_voice_spike_with_prompt(
@@ -978,18 +1231,44 @@ pub async fn run_xai_voice_spike_with_prompt(
     prompt: Option<&str>,
     with_sounds_tool: bool,
 ) -> Result<XaiVoiceSpikeReport, XaiLiveError> {
+    run_xai_voice_spike_with_options(
+        state_dir,
+        out_dir,
+        voice,
+        XaiVoiceSpikeOptions {
+            model,
+            prompt,
+            with_sounds_tool,
+            prod_facade: false,
+        },
+    )
+    .await
+}
+
+/// Extended `0 dB` silent Grok Voice verification spike supporting full ~21-tool production facade
+/// (`prod_facade = true`) with real assembled system prompt and safe dry-run tool responders.
+pub async fn run_xai_voice_spike_with_options(
+    state_dir: &Path,
+    out_dir: &Path,
+    voice: &str,
+    spike_opts: XaiVoiceSpikeOptions<'_>,
+) -> Result<XaiVoiceSpikeReport, XaiLiveError> {
     std::fs::create_dir_all(out_dir)
         .map_err(|e| XaiLiveError::Transport(format!("create out_dir: {e}")))?;
 
     let resolved_voice = resolve_xai_live_voice(voice).to_string();
-    let resolved_model = model
+    let resolved_model = spike_opts
+        .model
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(DEFAULT_XAI_LIVE_MODEL)
         .to_string();
 
-    let tools = if with_sounds_tool {
-        vec![
+    let (system_instruction, tools) = if spike_opts.prod_facade {
+        crate::voice_openai_codex::build_prod_facade_spike_config(out_dir)
+            .map_err(XaiLiveError::Transport)?
+    } else if spike_opts.with_sounds_tool {
+        let tools = vec![
             ToolDefinition {
                 name: "sounds".to_string(),
                 description: Some("Sounds.".to_string()),
@@ -1018,22 +1297,21 @@ pub async fn run_xai_voice_spike_with_prompt(
                 description: Some("Current time.".to_string()),
                 parameters: Some(json!({ "type": "object", "properties": {} })),
             },
-        ]
-    } else {
-        Vec::new()
-    };
-
-    let system_instruction = if with_sounds_tool {
-        format!(
+        ];
+        let prompt = format!(
             "You are Quack, a calm smart-display voice assistant.\n\n\
 # Language & Locale\n\
 - spoken_languages: English, Hebrew, Russian (en, he, ru)\n\
 - follow_spoken_language: true\n\n\
 # Voice Rules\n{}",
             crate::prompt::DEFAULT_VOICE_RULES_MD
-        )
+        );
+        (prompt, tools)
     } else {
-        "You are Quack, a calm smart-display voice assistant. Respond briefly.".to_string()
+        (
+            "You are Quack, a calm smart-display voice assistant. Respond briefly.".to_string(),
+            Vec::new(),
+        )
     };
 
     let cfg = VoiceSessionConfig {
@@ -1051,16 +1329,19 @@ pub async fn run_xai_voice_spike_with_prompt(
     )
     .await?;
 
-    let text_prompt = prompt.unwrap_or(if with_sounds_tool {
-        "What sound does a cat make?"
-    } else {
-        "Say exactly: Quack Grok voice check complete."
-    });
+    let text_prompt = spike_opts.prompt.unwrap_or(
+        if spike_opts.with_sounds_tool || spike_opts.prod_facade {
+            "What sound does a cat make?"
+        } else {
+            "Say exactly: Quack Grok voice check complete."
+        },
+    );
     let _ = session.send_text(text_prompt).await;
 
     let mut pcm24k = Vec::new();
     let mut output_transcript = String::new();
     let mut tool_calls = Vec::new();
+    let mut last_played_subject = String::from("cat");
     let mut awaiting_tool_reply = false;
     let mut premature_turn_completes = 0u32;
     let mut errors = Vec::new();
@@ -1081,33 +1362,18 @@ pub async fn run_xai_voice_spike_with_prompt(
                     "name": name,
                     "arguments": arguments,
                 }));
-                let mock_resp = if name == "sounds" {
-                    let subj = arguments
-                        .get("subject")
-                        .and_then(Value::as_str)
-                        .unwrap_or("cat");
-                    json!({
-                        "status": "playing",
-                        "presentation": { "pack_id": subj, "subject": subj, "title": subj, "playing": true }
-                    })
-                } else if name == "weather" {
-                    json!({
-                        "location": "Tel Aviv",
-                        "temp_c": 24,
-                        "condition": "sunny",
-                        "high_c": 27,
-                        "low_c": 19
-                    })
-                } else {
-                    json!({ "local_time": "12:00 PM" })
-                };
+                let mock_resp = crate::voice_openai_codex::mock_prod_facade_tool_response(
+                    &name,
+                    &arguments,
+                    &mut last_played_subject,
+                );
                 let _ = session
                     .send_tool_response(&call_id, &name, mock_resp)
                     .await;
             }
             Ok(Some(VoiceEvent::TurnComplete)) => {
                 if awaiting_tool_reply && pcm24k.is_empty() && output_transcript.is_empty() {
-                    if tool_calls.iter().any(|tc| tc["name"] == "sounds") {
+                    if crate::voice_openai_codex::is_silent_only_spike_tool_calls(&tool_calls) {
                         break;
                     }
                     premature_turn_completes += 1;
@@ -1590,5 +1856,437 @@ mod tests {
         assert!(instr.contains("תהנו!"));
         assert!(instr.contains("שימו לב!"));
         assert!(instr.contains("Base prompt."));
+    }
+
+    #[tokio::test]
+    async fn grok_parallel_compound_turn_holds_continuation_until_response_done_and_all_outputs() {
+        // Reproduces Codex P1 #4: in a compound turn `[sounds(playing), home_control(off)]`,
+        // `sounds` completes locally BEFORE the second sibling `function_call` and `response.done`
+        // have even been read off the WebSocket. Grok MUST hold continuation (NOT emit silent
+        // `TurnComplete` and NOT send an early `response.create`) until BOTH `response.done`
+        // arrives AND `home_control` is answered, then send EXACTLY ONE `response.create`!
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let response_creates = Arc::new(AtomicUsize::new(0));
+        let outputs_seen = Arc::new(AtomicUsize::new(0));
+        let creates_srv = Arc::clone(&response_creates);
+        let outputs_srv = Arc::clone(&outputs_seen);
+
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = accept_hdr_async(tcp, |_req: &Request, mut resp: Response| {
+                resp.headers_mut().insert(
+                    "sec-websocket-protocol",
+                    HeaderValue::from_static("xai-client-secret.test-secret"),
+                );
+                Ok(resp)
+            })
+            .await
+            .unwrap();
+            // 1. Read session.update -> send session.updated
+            let _ = ws.next().await;
+            ws.send(Message::Text(json!({"type": "session.updated"}).to_string().into()))
+                .await
+                .unwrap();
+            // 2. Read user turn -> stream response.created + BOTH parallel calls + response.done
+            // (matching real xAI Realtime wire framing where all tool calls arrive before response.done).
+            let _ = ws.next().await; // conversation.item.create
+            let _ = ws.next().await; // response.create
+            ws.send(Message::Text(json!({"type": "response.created"}).to_string().into()))
+                .await
+                .unwrap();
+            ws.send(Message::Text(
+                json!({
+                    "type": "response.function_call_arguments.done",
+                    "call_id": "fc_comp_sound",
+                    "name": "sounds",
+                    "arguments": "{\"action\":\"play\",\"subject\":\"cat\"}"
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(
+                json!({
+                    "type": "response.function_call_arguments.done",
+                    "call_id": "fc_comp_home",
+                    "name": "home_control",
+                    "arguments": "{\"action\":\"set\",\"entity_id\":\"light.kitchen\",\"command\":\"off\"}"
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(
+                json!({
+                    "type": "response.done",
+                    "response": {
+                        "status": "completed",
+                        "output": [
+                            {"type": "function_call", "call_id": "fc_comp_sound", "name": "sounds"},
+                            {"type": "function_call", "call_id": "fc_comp_home", "name": "home_control"}
+                        ]
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            // Client answers `sounds` first (silent fast-path), then `home_control`, and MUST send
+            // EXACTLY ONE `response.create` after BOTH outputs have arrived.
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                match v["type"].as_str() {
+                    Some("conversation.item.create") if v["item"]["type"] == "function_call_output" => {
+                        outputs_srv.fetch_add(1, Ordering::AcqRel);
+                    }
+                    Some("response.create") => {
+                        assert_eq!(
+                            outputs_srv.load(Ordering::Acquire),
+                            2,
+                            "response.create must ONLY be sent after ALL parallel outputs!"
+                        );
+                        creates_srv.fetch_add(1, Ordering::AcqRel);
+                        ws.send(Message::Text(
+                            json!({"type": "response.created"}).to_string().into(),
+                        ))
+                        .await
+                        .unwrap();
+                        ws.send(Message::Text(
+                            json!({"type": "response.output_audio_transcript.delta", "delta": "Kitchen light is off."})
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        ws.send(Message::Text(
+                            json!({"type": "response.done", "response": {"status": "completed", "output": [{"type": "message"}]}})
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let cfg = VoiceSessionConfig {
+            model: DEFAULT_XAI_LIVE_MODEL.into(),
+            system_instruction: "Be brief.".into(),
+            voice: "ara".into(),
+            tools: vec![ToolDefinition::new("sounds"), ToolDefinition::new("home_control")],
+            manual_vad: false,
+        };
+        let session = GrokRealtimeVoiceSession::connect_with_client_secret(
+            &format!("ws://{addr}/realtime"),
+            "test-secret",
+            cfg,
+            XaiVoiceConnectOptions::default(),
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::SessionReady)
+        ));
+        session
+            .send_text("Play a cat sound and turn off the kitchen light")
+            .await
+            .unwrap();
+
+        // 1. Both parallel tool calls were buffered until response.done so `has_pending_batch_siblings`
+        // sees `fc_comp_home` right when `fc_comp_sound` arrives!
+        let ev1 = session.next_event(Duration::from_secs(2)).await.unwrap();
+        assert!(matches!(ev1, Some(VoiceEvent::ToolCall { ref name, .. }) if name == "sounds"));
+        assert!(session.has_pending_batch_siblings(&["fc_comp_sound"]));
+        assert!(
+            !session.has_pending_batch_siblings(&["fc_unrelated"]),
+            "unrelated IDs must not intersect active batch"
+        );
+        session
+            .send_tool_response(
+                "fc_comp_sound",
+                "sounds",
+                json!({"status": "playing", "presentation": {"pack_id": "cat", "playing": true}}),
+            )
+            .await
+            .unwrap();
+
+        // 2. Next event MUST be sibling `home_control`, NOT premature `TurnComplete`!
+        let ev2 = session.next_event(Duration::from_secs(2)).await.unwrap();
+        assert!(
+            matches!(ev2, Some(VoiceEvent::ToolCall { ref name, .. }) if name == "home_control"),
+            "fast sounds(playing) must NOT emit TurnComplete before sibling home_control arrives, got {ev2:?}"
+        );
+        assert!(!session.has_pending_batch_siblings(&["fc_comp_home"]));
+        session
+            .send_tool_response("fc_comp_home", "home_control", json!({"ok": true, "state": "off"}))
+            .await
+            .unwrap();
+
+        // 3. After both outputs, Grok sends ONE `response.create` and speaks confirmation!
+        let mut saw_confirm = false;
+        let mut saw_done = false;
+        while let Some(ev) = session.next_event(Duration::from_secs(2)).await.unwrap() {
+            match ev {
+                VoiceEvent::OutputTranscript(t) if t.contains("Kitchen light is off") => {
+                    saw_confirm = true;
+                }
+                VoiceEvent::TurnComplete => {
+                    saw_done = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_confirm && saw_done);
+        assert_eq!(outputs_seen.load(Ordering::Acquire), 2);
+        assert_eq!(response_creates.load(Ordering::Acquire), 1);
+
+        session.close().await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn grok_solo_not_addressed_has_no_siblings_and_barge_in_discards_aborted_batch_and_notify_wakes_reader() {
+        // Proves P0 #1 (solo conversation_end(not_addressed) does NOT deadlock), P1 #5 (server
+        // barge-in + cancelled response.done discards buffered calls without stale TurnComplete or
+        // response.create), and P2 #9 (concurrent pending_events push wakes blocked next_event).
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let unexpected_creates = Arc::new(AtomicUsize::new(0));
+        let creates_srv = Arc::clone(&unexpected_creates);
+        let (step_tx, mut step_rx) = tokio::sync::mpsc::channel::<u8>(8);
+
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = accept_hdr_async(tcp, |_req: &Request, mut resp: Response| {
+                resp.headers_mut().insert(
+                    "sec-websocket-protocol",
+                    HeaderValue::from_static("xai-client-secret.test-secret"),
+                );
+                Ok(resp)
+            })
+            .await
+            .unwrap();
+            let _ = ws.next().await; // session.update
+            ws.send(Message::Text(json!({"type": "session.updated"}).to_string().into()))
+                .await
+                .unwrap();
+
+            // Step 1: Solo conversation_end(not_addressed) wrapped in response.created .. response.done
+            ws.send(Message::Text(json!({"type": "response.created"}).to_string().into()))
+                .await
+                .unwrap();
+            ws.send(Message::Text(
+                json!({
+                    "type": "response.function_call_arguments.done",
+                    "call_id": "fc_solo_end",
+                    "name": "conversation_end",
+                    "arguments": "{\"reason\":\"not_addressed\"}"
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(
+                json!({
+                    "type": "response.done",
+                    "response": {
+                        "status": "completed",
+                        "output": [{"type": "function_call", "call_id": "fc_solo_end", "name": "conversation_end"}]
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            loop {
+                tokio::select! {
+                    step = step_rx.recv() => {
+                        match step {
+                            Some(2) => {
+                                // Step 2: Mid-response server barge-in cancels buffered tool call!
+                                ws.send(Message::Text(json!({"type": "response.created"}).to_string().into()))
+                                    .await
+                                    .unwrap();
+                                ws.send(Message::Text(
+                                    json!({
+                                        "type": "response.function_call_arguments.done",
+                                        "call_id": "fc_cancelled_tool",
+                                        "name": "timer",
+                                        "arguments": "{\"seconds\":60}"
+                                    })
+                                    .to_string()
+                                    .into(),
+                                ))
+                                .await
+                                .unwrap();
+                                ws.send(Message::Text(
+                                    json!({"type": "input_audio_buffer.speech_started"}).to_string().into(),
+                                ))
+                                .await
+                                .unwrap();
+                                // P1-A: trailing cancelled/incomplete output_item.done AND
+                                // function_call_arguments.done arriving AFTER speech_started but
+                                // BEFORE response.done(cancelled) must be dropped, never leaked!
+                                ws.send(Message::Text(
+                                    json!({
+                                        "type": "response.output_item.done",
+                                        "item": {
+                                            "type": "function_call",
+                                            "status": "incomplete",
+                                            "call_id": "fc_truncated_after_barge",
+                                            "name": "home_control",
+                                            "arguments": "{\"action\":\"set\""
+                                        }
+                                    })
+                                    .to_string()
+                                    .into(),
+                                ))
+                                .await
+                                .unwrap();
+                                ws.send(Message::Text(
+                                    json!({
+                                        "type": "response.function_call_arguments.done",
+                                        "call_id": "fc_trailing_after_barge",
+                                        "name": "timer",
+                                        "arguments": "{\"seconds\":120}"
+                                    })
+                                    .to_string()
+                                    .into(),
+                                ))
+                                .await
+                                .unwrap();
+                                ws.send(Message::Text(
+                                    json!({
+                                        "type": "response.done",
+                                        "response": {
+                                            "status": "cancelled",
+                                            "output": [{"type": "function_call", "call_id": "fc_cancelled_tool", "name": "timer"}]
+                                        }
+                                    })
+                                    .to_string()
+                                    .into(),
+                                ))
+                                .await
+                                .unwrap();
+                                // Follow with a clean user speech end to prove the channel is alive
+                                // and emitted neither the cancelled tool call nor a stale TurnComplete.
+                                ws.send(Message::Text(
+                                    json!({"type": "input_audio_buffer.speech_stopped"}).to_string().into(),
+                                ))
+                                .await
+                                .unwrap();
+                            }
+                            _ => break,
+                        }
+                    }
+                    msg = ws.next() => {
+                        match msg {
+                            Some(Ok(Message::Text(txt))) => {
+                                let v: Value = serde_json::from_str(&txt).unwrap();
+                                if v["type"] == "response.create" {
+                                    creates_srv.fetch_add(1, Ordering::AcqRel);
+                                }
+                            }
+                            Some(Ok(Message::Close(_))) | None => break,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        });
+
+        let cfg = VoiceSessionConfig {
+            model: DEFAULT_XAI_LIVE_MODEL.into(),
+            system_instruction: "Be brief.".into(),
+            voice: "ara".into(),
+            tools: vec![
+                ToolDefinition::new("conversation_end"),
+                ToolDefinition::new("timer"),
+            ],
+            manual_vad: false,
+        };
+        let session = Arc::new(
+            GrokRealtimeVoiceSession::connect_with_client_secret(
+                &format!("ws://{addr}/realtime"),
+                "test-secret",
+                cfg,
+                XaiVoiceConnectOptions::default(),
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::SessionReady)
+        ));
+
+        // 1. Solo conversation_end(not_addressed): arrives AFTER response.done -> ZERO siblings!
+        let ev = session.next_event(Duration::from_secs(2)).await.unwrap();
+        assert!(matches!(
+            ev,
+            Some(VoiceEvent::ToolCall { ref call_id, ref name, .. })
+                if call_id == "fc_solo_end" && name == "conversation_end"
+        ));
+        assert!(
+            !session.has_pending_batch_siblings(&["fc_solo_end"]),
+            "solo conversation_end(not_addressed) must NEVER report pending siblings!"
+        );
+
+        // 2. Prove P2 #9 Notify wakeup: start `next_event(5s)` FIRST, then concurrently submit the
+        // silent tool response from another task; reader must wake in < 500ms with TurnComplete!
+        let reader_session = Arc::clone(&session);
+        let read_handle = tokio::spawn(async move {
+            let started = Instant::now();
+            let ev = reader_session
+                .next_event(Duration::from_secs(5))
+                .await
+                .unwrap();
+            (ev, started.elapsed())
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        session
+            .send_tool_response(
+                "fc_solo_end",
+                "conversation_end",
+                json!({"ok": true, "instruction": "Stay silent."}),
+            )
+            .await
+            .unwrap();
+        let (woke_ev, elapsed) = read_handle.await.unwrap();
+        assert!(
+            matches!(woke_ev, Some(VoiceEvent::TurnComplete)),
+            "expected TurnComplete wakeup, got {woke_ev:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "Notify wakeup took {elapsed:?} (should be immediate, not 5s timeout)"
+        );
+
+        // 3. Prove P1 #5: server barge-in + cancelled response.done discards buffered timer call.
+        step_tx.send(2).await.unwrap();
+        let next = session.next_event(Duration::from_secs(2)).await.unwrap();
+        assert!(
+            matches!(next, Some(VoiceEvent::InputSpeechEnded)),
+            "cancelled buffered tool call must be discarded cleanly, got {next:?}"
+        );
+        assert_eq!(unexpected_creates.load(Ordering::Acquire), 0);
+
+        let _ = step_tx.send(99).await;
+        session.close().await.unwrap();
+        server.await.unwrap();
     }
 }

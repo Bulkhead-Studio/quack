@@ -2943,6 +2943,7 @@ impl QuackApplianceController {
             let mut saw_post_tool_caption = false;
             let mut turn_had_clean_action_launch = false;
             let mut turn_had_non_launch_tool = false;
+            let mut turn_had_non_sound_tool = false;
             let mut turn_tool_outcomes: Vec<crate::duplex::ToolTurnOutcome> = Vec::new();
             let mut pending_turn_closure: Option<crate::duplex::TurnClosurePolicy> = None;
             let mut closed_for_terminal_action = false;
@@ -3856,7 +3857,11 @@ impl QuackApplianceController {
                                 // If Gemini already spoke a pre-tool lead-in, also suppress any
                                 // duplicate post-tool lead-in. Never arm while other tools are still
                                 // in flight (compound requests like "play lion and turn off light").
-                                if in_flight_tools.is_empty() {
+                                if in_flight_tools.is_empty()
+                                    && !session.has_pending_batch_siblings(&[completed.call_id.as_str()])
+                                    && !turn_had_non_launch_tool
+                                    && !turn_had_non_sound_tool
+                                {
                                     if timer.trace.audio_chunks_pre_tool > 0 {
                                         suppress_post_tool_sound_audio = true;
                                     }
@@ -3868,7 +3873,9 @@ impl QuackApplianceController {
                                 timer.mark_first_frame();
                             }
                         } else if !late {
-                            // A non-sound tool completed (e.g. compound request): allow confirmation/error speech.
+                            // A non-sound tool completed (e.g. compound request): allow confirmation/error speech
+                            // regardless of whether the sibling sound finishes before or after it.
+                            turn_had_non_sound_tool = true;
                             suppress_post_tool_sound_audio = false;
                         }
                         if !late {
@@ -3885,6 +3892,7 @@ impl QuackApplianceController {
                                 // a clean action tool (and no data-query tool ran in this turn),
                                 // silence duplicate post-tool chatter.
                                 if in_flight_tools.is_empty()
+                                    && !session.has_pending_batch_siblings(&[completed.call_id.as_str()])
                                     && !turn_had_non_launch_tool
                                     && timer.trace.audio_chunks_pre_tool > 0
                                 {
@@ -5368,6 +5376,7 @@ impl QuackApplianceController {
                             saw_post_tool_caption = false;
                             turn_had_clean_action_launch = false;
                             turn_had_non_launch_tool = false;
+                            turn_had_non_sound_tool = false;
                             let saw_input_before_interrupt = saw_user_input_transcript;
                             if is_local_barge_in {
                                 saw_user_input_transcript = false;
@@ -5873,6 +5882,7 @@ impl QuackApplianceController {
                             let turn_post_tool_caption =
                                 std::mem::take(&mut saw_post_tool_caption);
                             turn_had_non_launch_tool = false;
+                            turn_had_non_sound_tool = false;
                             let turn_had_chime_ack =
                                 std::mem::take(&mut suppress_post_tool_chime_audio);
                             let turn_output_suppressed =
