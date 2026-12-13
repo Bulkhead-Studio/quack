@@ -1091,5 +1091,16 @@ struct APIClientTests {
         #expect(legacySettings.voiceProvider == "auto")
         #expect(legacySettings.codexVoice == "sol")
         #expect(legacySettings.xaiVoice == "ara")
+
+        // Background/Safari round-trip timeouts & transient gateway errors must remain retryable during polling
+        #expect(QuackAPIError.transport("The request timed out.").isRetryableDuringDevicePoll == true)
+        #expect(QuackAPIError.rateLimited("slow down").isRetryableDuringDevicePoll == true)
+        #expect(QuackAPIError.httpError(statusCode: 502, message: "bad gateway").isRetryableDuringDevicePoll == true)
+        #expect(QuackAPIError.httpError(statusCode: 503, message: "unavailable").isRetryableDuringDevicePoll == true)
+        #expect(QuackAPIError.httpError(statusCode: 504, message: "timeout").isRetryableDuringDevicePoll == true)
+        #expect(QuackAPIError.expired.isRetryableDuringDevicePoll == false)
+        #expect(QuackAPIError.unauthorized.isRetryableDuringDevicePoll == false)
+        #expect(QuackAPIError.ownerRequired.isRetryableDuringDevicePoll == false)
+        #expect(QuackAPIError.httpError(statusCode: 400, message: "no active challenge").isRetryableDuringDevicePoll == false)
     }
 }

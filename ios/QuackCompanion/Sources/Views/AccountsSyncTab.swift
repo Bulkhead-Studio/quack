@@ -141,7 +141,16 @@ struct AccountsSyncTab: View {
             VoiceDeviceSignInSheet(
                 challenge: challenge,
                 statusText: coordinator.voiceDeviceSignInStatus ?? "Waiting for sign-in...",
-                onPoll: { await coordinator.pollVoiceDeviceSignIn(unit: unit, challenge: challenge) },
+                onPoll: { pollImmediately in
+                    await coordinator.pollVoiceDeviceSignIn(
+                        unit: unit,
+                        challenge: challenge,
+                        pollImmediately: pollImmediately
+                    )
+                },
+                onCheckNow: {
+                    await coordinator.checkVoiceDeviceSignInNow(unit: unit, challenge: challenge)
+                },
                 onCancel: { coordinator.dismissVoiceDeviceChallenge() }
             )
             .environment(\.quackPalette, palette)
@@ -1655,13 +1664,17 @@ private struct AIKeyEntrySheet: View {
 private struct VoiceDeviceSignInSheet: View {
     @Environment(\.quackPalette) private var palette
     @Environment(\.openURL) private var openURL
+    @Environment(\.scenePhase) private var scenePhase
 
     let challenge: VoiceDeviceCodeChallenge
     let statusText: String
-    let onPoll: () async -> Void
+    let onPoll: (Bool) async -> Void
+    let onCheckNow: () async -> Void
     let onCancel: () -> Void
 
     @State private var copiedCode = false
+    @State private var openedBrowser = false
+    @State private var isCheckingNow = false
 
     private var validatedURL: URL? {
         try? OAuthValidator.validateVoiceDeviceVerificationURL(
@@ -1737,25 +1750,42 @@ private struct VoiceDeviceSignInSheet: View {
 
                     if let url = validatedURL {
                         QuackActionButton(
-                            title: "Copy Code & Open Sign-In",
+                            title: openedBrowser ? "Reopen Sign-In Page" : "Copy Code & Open Sign-In",
                             systemImage: "safari",
-                            tone: .butter,
+                            tone: openedBrowser ? .panel : .butter,
                             fullWidth: true
                         ) {
                             UIPasteboard.general.string = challenge.userCode
                             copiedCode = true
+                            openedBrowser = true
                             openURL(url)
                         }
                     }
 
-                    QuackActionButton(
-                        title: copiedCode ? "Code Copied" : "Copy Code Only",
-                        systemImage: copiedCode ? "checkmark" : "doc.on.doc",
-                        tone: .panel,
-                        fullWidth: true
-                    ) {
-                        UIPasteboard.general.string = challenge.userCode
-                        copiedCode = true
+                    if openedBrowser {
+                        QuackActionButton(
+                            title: "I Approved — Finish Sign-In",
+                            systemImage: "checkmark.circle",
+                            tone: .butter,
+                            fullWidth: true,
+                            isLoading: isCheckingNow
+                        ) {
+                            Task {
+                                isCheckingNow = true
+                                defer { isCheckingNow = false }
+                                await onCheckNow()
+                            }
+                        }
+                    } else {
+                        QuackActionButton(
+                            title: copiedCode ? "Code Copied" : "Copy Code Only",
+                            systemImage: copiedCode ? "checkmark" : "doc.on.doc",
+                            tone: .panel,
+                            fullWidth: true
+                        ) {
+                            UIPasteboard.general.string = challenge.userCode
+                            copiedCode = true
+                        }
                     }
 
                     HStack(spacing: 10) {
@@ -1779,8 +1809,11 @@ private struct VoiceDeviceSignInSheet: View {
                 }
             }
         }
-        .task(id: challenge.id) {
-            await onPoll()
+        .task(id: "\(challenge.id)-\(scenePhase == .active ? "fg" : "bg")") {
+            // Pause polling while backgrounded in Safari so iOS never freezes an in-flight
+            // socket into NSURLErrorTimedOut; poll immediately on foreground return.
+            guard scenePhase == .active else { return }
+            await onPoll(openedBrowser)
         }
         .presentationDetents([.medium, .large])
         .presentationCornerRadius(QuackTokens.Radii.screen)

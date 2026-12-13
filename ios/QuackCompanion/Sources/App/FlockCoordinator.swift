@@ -1121,29 +1121,43 @@ final class FlockCoordinator {
         }
     }
 
-    func pollVoiceDeviceSignIn(unit: SavedUnit, challenge: VoiceDeviceCodeChallenge) async {
+    func pollVoiceDeviceSignIn(
+        unit: SavedUnit,
+        challenge: VoiceDeviceCodeChallenge,
+        pollImmediately: Bool = false
+    ) async {
         guard let ctx = connectionContext(for: unit) else { return }
         let generation = voiceDeviceChallengeGeneration
         var intervalSeconds = challenge.safePollIntervalSeconds
         var isFirstTick = true
-        do {
-            while !Task.isCancelled,
-                  voiceDeviceChallengeGeneration == generation,
-                  activeVoiceDeviceChallenge == challenge {
-                let nowEpoch = UInt64(Date().timeIntervalSince1970)
-                if challenge.expiresAt > 0, nowEpoch >= challenge.expiresAt {
-                    dismissVoiceDeviceChallenge()
-                    errorMessage = "\(challenge.kind.displayTitle) sign-in code expired. Tap Sign In to get a fresh code."
-                    return
-                }
+        while !Task.isCancelled,
+              voiceDeviceChallengeGeneration == generation,
+              activeVoiceDeviceChallenge == challenge {
+            let nowEpoch = UInt64(Date().timeIntervalSince1970)
+            if challenge.expiresAt > 0, nowEpoch >= challenge.expiresAt {
+                dismissVoiceDeviceChallenge()
+                errorMessage = "\(challenge.kind.displayTitle) sign-in code expired. Tap Sign In to get a fresh code."
+                return
+            }
+            let immediateCheck = isFirstTick && pollImmediately
+            if !immediateCheck {
                 let sleepSeconds = isFirstTick ? min(intervalSeconds, 3) : intervalSeconds
-                isFirstTick = false
-                try await Task.sleep(for: .seconds(sleepSeconds))
-                guard !Task.isCancelled,
-                      voiceDeviceChallengeGeneration == generation,
-                      activeVoiceDeviceChallenge == challenge else {
+                do {
+                    try await Task.sleep(for: .seconds(sleepSeconds))
+                } catch {
                     return
                 }
+            }
+            isFirstTick = false
+            guard !Task.isCancelled,
+                  voiceDeviceChallengeGeneration == generation,
+                  activeVoiceDeviceChallenge == challenge else {
+                return
+            }
+            if immediateCheck {
+                voiceDeviceSignInStatus = "Checking sign-in status..."
+            }
+            do {
                 let poll = try await apiClient.pollVoiceDeviceSignIn(
                     baseURL: ctx.baseURL,
                     bearerToken: ctx.token,
@@ -1166,13 +1180,85 @@ final class FlockCoordinator {
                     return
                 case .slowDown(let extraSecs):
                     intervalSeconds = min(60, intervalSeconds + extraSecs)
-                    voiceDeviceSignInStatus = "Waiting for sign-in (slowing check to \(intervalSeconds)s)..."
+                    voiceDeviceSignInStatus = "Waiting for sign-in (checking every \(intervalSeconds)s)..."
                 case .pending:
                     voiceDeviceSignInStatus = "Waiting for approval in browser..."
                 }
+            } catch is CancellationError {
+                return
+            } catch let apiError as QuackAPIError where apiError.isRetryableDuringDevicePoll {
+                guard !Task.isCancelled,
+                      voiceDeviceChallengeGeneration == generation,
+                      activeVoiceDeviceChallenge == challenge else {
+                    return
+                }
+                if case .rateLimited = apiError {
+                    intervalSeconds = min(60, intervalSeconds + 5)
+                    voiceDeviceSignInStatus = "Waiting for sign-in (checking every \(intervalSeconds)s)..."
+                } else {
+                    voiceDeviceSignInStatus = "Reconnecting to \(unit.friendlyName)..."
+                }
+                do {
+                    try await Task.sleep(for: .seconds(2))
+                } catch {
+                    return
+                }
+            } catch QuackAPIError.expired {
+                if voiceDeviceChallengeGeneration == generation, activeVoiceDeviceChallenge == challenge {
+                    dismissVoiceDeviceChallenge()
+                    errorMessage = "\(challenge.kind.displayTitle) sign-in code expired. Tap Sign In to get a fresh code."
+                }
+                return
+            } catch {
+                if voiceDeviceChallengeGeneration == generation, activeVoiceDeviceChallenge == challenge {
+                    dismissVoiceDeviceChallenge()
+                    handleError(error, for: unit.id)
+                }
+                return
+            }
+        }
+    }
+
+    func checkVoiceDeviceSignInNow(unit: SavedUnit, challenge: VoiceDeviceCodeChallenge) async {
+        guard let ctx = connectionContext(for: unit) else { return }
+        let generation = voiceDeviceChallengeGeneration
+        voiceDeviceSignInStatus = "Checking sign-in status..."
+        do {
+            let poll = try await apiClient.pollVoiceDeviceSignIn(
+                baseURL: ctx.baseURL,
+                bearerToken: ctx.token,
+                kind: challenge.kind
+            )
+            guard !Task.isCancelled,
+                  voiceDeviceChallengeGeneration == generation,
+                  activeVoiceDeviceChallenge == challenge else {
+                return
+            }
+            switch poll.outcome {
+            case .authorized(let auth):
+                if let auth, var state = statesByUnitId[unit.id] {
+                    state.auth = auth
+                    statesByUnitId[unit.id] = state
+                }
+                dismissVoiceDeviceChallenge()
+                statusNotice = "Connected \(challenge.kind.displayTitle) on \(unit.friendlyName)."
+                await refreshUnit(unit, includeSecondary: false)
+            case .slowDown(let extraSecs):
+                voiceDeviceSignInStatus = "Still pending — will retry in \(max(5, challenge.safePollIntervalSeconds + extraSecs))s."
+            case .pending:
+                voiceDeviceSignInStatus = "Still waiting for approval — finish in Safari, then return here."
             }
         } catch is CancellationError {
             return
+        } catch let apiError as QuackAPIError where apiError.isRetryableDuringDevicePoll {
+            if voiceDeviceChallengeGeneration == generation, activeVoiceDeviceChallenge == challenge {
+                voiceDeviceSignInStatus = "Reconnecting to \(unit.friendlyName)..."
+            }
+        } catch QuackAPIError.expired {
+            if voiceDeviceChallengeGeneration == generation, activeVoiceDeviceChallenge == challenge {
+                dismissVoiceDeviceChallenge()
+                errorMessage = "\(challenge.kind.displayTitle) sign-in code expired. Tap Sign In to get a fresh code."
+            }
         } catch {
             if voiceDeviceChallengeGeneration == generation, activeVoiceDeviceChallenge == challenge {
                 dismissVoiceDeviceChallenge()

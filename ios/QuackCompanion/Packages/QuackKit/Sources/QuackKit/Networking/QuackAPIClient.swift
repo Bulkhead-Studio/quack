@@ -49,6 +49,22 @@ public enum QuackAPIError: Error, LocalizedError, Equatable, Sendable {
             return detail
         }
     }
+
+    /// Whether a transient error during OAuth device-code polling should keep the
+    /// sign-in sheet open and retry (e.g., iOS background socket suspension while the
+    /// user completes login in Safari) rather than aborting the challenge.
+    public var isRetryableDuringDevicePoll: Bool {
+        switch self {
+        case .transport, .rateLimited:
+            return true
+        case .httpError(let statusCode, _):
+            return statusCode == 408 || statusCode == 429 || statusCode == 502 || statusCode == 503 || statusCode == 504
+        case .invalidEndpoint, .unauthorized, .oauthStateInvalid, .invalidPairingCode,
+             .ownerRequired, .recoveryKeyAlreadyRevealed, .conflict, .expired,
+             .denied, .decodingFailed:
+            return false
+        }
+    }
 }
 
 /// Arbitrary JSON value wrapper for type-safe `POST /api/tool` arguments without losing `Sendable`.
@@ -667,7 +683,7 @@ public actor QuackAPIClient: QuackAPIClientProtocol {
             url: try endpoint(baseURL, path: kind.pollPath),
             bearerToken: bearerToken,
             body: EmptyPayload(),
-            timeout: 20,
+            timeout: 30,
             allowRedirects: false
         )
     }
