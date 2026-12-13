@@ -120,7 +120,7 @@ pub const CHATGPT_LIVE_VOICES: &[&str] = &[
 ];
 
 /// Concrete live voice backend selected for a turn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VoiceProviderKind {
     Gemini,
     OpenAiCodex,
@@ -3339,6 +3339,9 @@ pub(crate) fn build_prod_facade_spike_config(
         }),
         ..Default::default()
     });
+    let _ = runtime
+        .ctx
+        .home_entities_cached(Duration::from_secs(60));
     let (system_instruction, _) = runtime.voice_prompt_and_screen(None);
     let tools = crate::voice::voice_tool_definitions(&runtime);
     Ok((system_instruction, tools))

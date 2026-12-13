@@ -1958,6 +1958,49 @@ impl QuackApplianceController {
         quack_agent::VoiceProviderPreference::parse(&self.voice_cfg.provider).unwrap_or_default()
     }
 
+    fn voice_provider_cooldown_duration(reason_tag: &str, err_msg: &str) -> Duration {
+        let lower_reason = reason_tag.to_ascii_lowercase();
+        let lower_err = err_msg.to_ascii_lowercase();
+        if lower_reason.contains("quota")
+            || lower_reason.contains("rate")
+            || lower_err.contains("429")
+            || lower_err.contains("402")
+            || lower_err.contains("depleted")
+            || lower_err.contains("exhausted")
+            || lower_err.contains("usage limit")
+        {
+            Duration::from_secs(15 * 60)
+        } else {
+            Duration::from_secs(2 * 60)
+        }
+    }
+
+    /// Stable-partition `candidates` so providers currently inside a quota/auth cooldown window
+    /// are deprioritized behind healthy fallbacks (eliminating repeated 5 s 429 delays on every
+    /// wake turn), while remaining at the tail as last-resort fallbacks if every other provider
+    /// also fails.
+    pub(super) fn prioritize_non_cooled_providers(
+        candidates: &mut Vec<quack_agent::VoiceProviderKind>,
+        cooldowns: &mut HashMap<quack_agent::VoiceProviderKind, Instant>,
+        now: Instant,
+    ) {
+        cooldowns.retain(|_, until| *until > now);
+        if candidates.len() <= 1 || cooldowns.is_empty() {
+            return;
+        }
+        let mut healthy = Vec::with_capacity(candidates.len());
+        let mut cooled = Vec::new();
+        for kind in candidates.drain(..) {
+            if cooldowns.get(&kind).is_some_and(|until| *until > now) {
+                cooled.push(kind);
+            } else {
+                healthy.push(kind);
+            }
+        }
+        healthy.extend(cooled);
+        *candidates = healthy;
+    }
+
     /// Resolve ordered live voice provider candidates and optional Gemini API key.
     pub(super) fn resolve_voice_candidates(
         &self,
@@ -1967,8 +2010,11 @@ impl QuackApplianceController {
         let has_xai = quack_agent::has_xai_oauth_credentials(&self.state_dir);
         let gemini_res = self.resolve_voice_api_key();
         let gemini_key = gemini_res.as_ref().ok().cloned();
-        let candidates =
+        let mut candidates =
             quack_agent::ordered_voice_providers(pref, has_codex, has_xai, gemini_key.is_some());
+        if let Ok(mut cooldowns) = self.voice_provider_cooldowns.lock() {
+            Self::prioritize_non_cooled_providers(&mut candidates, &mut cooldowns, Instant::now());
+        }
         if !candidates.is_empty() {
             return Ok((gemini_key, candidates));
         }
@@ -2132,6 +2178,7 @@ impl QuackApplianceController {
             compute_wake_pack_sha256(self.whisper_wake_pack.lock().unwrap().as_ref());
         let git_sha = resolve_runtime_git_sha();
         let history_path = self.state_dir.join("conversations.json");
+        let provider_cooldowns_bg = Arc::clone(&self.voice_provider_cooldowns);
         let has_native_youtube_player = self.youtube_player.lock().unwrap().is_some();
 
         let runtime = Arc::clone(&self.runtime);
@@ -2513,6 +2560,9 @@ impl QuackApplianceController {
                             };
                             match res {
                                 Ok(sess) => {
+                                    if let Ok(mut cds) = provider_cooldowns_bg.lock() {
+                                        cds.remove(&provider_kind);
+                                    }
                                     log::info!(
                                         event = "voice_provider_connected",
                                         provider = "openai_codex",
@@ -2527,12 +2577,21 @@ impl QuackApplianceController {
                                     let reason_tag = err.kind_tag();
                                     last_err = err.to_string();
                                     if has_more && eligible {
+                                        let cooldown = Self::voice_provider_cooldown_duration(
+                                            reason_tag,
+                                            &last_err,
+                                        );
+                                        if let Ok(mut cds) = provider_cooldowns_bg.lock() {
+                                            cds.insert(provider_kind, Instant::now() + cooldown);
+                                        }
                                         log::warn!(
                                             event = "voice_provider_fallback",
                                             from = "openai_codex",
                                             to = next_provider,
-                                            reason = reason_tag;
-                                            "ChatGPT Live unavailable ({reason_tag}); falling back to {next_provider}"
+                                            reason = reason_tag,
+                                            cooldown_secs = cooldown.as_secs();
+                                            "ChatGPT Live unavailable ({reason_tag}); falling back to {next_provider} (cooldown {}s)",
+                                            cooldown.as_secs()
                                         );
                                         continue;
                                     }
@@ -2594,6 +2653,9 @@ impl QuackApplianceController {
                             };
                             match res {
                                 Ok(sess) => {
+                                    if let Ok(mut cds) = provider_cooldowns_bg.lock() {
+                                        cds.remove(&provider_kind);
+                                    }
                                     log::info!(
                                         event = "voice_provider_connected",
                                         provider = "xai_grok",
@@ -2608,12 +2670,21 @@ impl QuackApplianceController {
                                     let reason_tag = err.kind_tag();
                                     last_err = err.to_string();
                                     if has_more && eligible {
+                                        let cooldown = Self::voice_provider_cooldown_duration(
+                                            reason_tag,
+                                            &last_err,
+                                        );
+                                        if let Ok(mut cds) = provider_cooldowns_bg.lock() {
+                                            cds.insert(provider_kind, Instant::now() + cooldown);
+                                        }
                                         log::warn!(
                                             event = "voice_provider_fallback",
                                             from = "xai_grok",
                                             to = next_provider,
-                                            reason = reason_tag;
-                                            "Grok Voice unavailable ({reason_tag}); falling back to {next_provider}"
+                                            reason = reason_tag,
+                                            cooldown_secs = cooldown.as_secs();
+                                            "Grok Voice unavailable ({reason_tag}); falling back to {next_provider} (cooldown {}s)",
+                                            cooldown.as_secs()
                                         );
                                         continue;
                                     }
@@ -2649,6 +2720,9 @@ impl QuackApplianceController {
                             };
                             match res {
                                 Ok(conn) => {
+                                    if let Ok(mut cds) = provider_cooldowns_bg.lock() {
+                                        cds.remove(&provider_kind);
+                                    }
                                     if timer.trace.resumed && !conn.resumed {
                                         timer.trace.resumed = false;
                                         timer.trace.resume_fallback_reason = conn
@@ -2670,12 +2744,21 @@ impl QuackApplianceController {
                                     let eligible = quack_agent::is_gemini_fallback_error(&err);
                                     last_err = err;
                                     if has_more && eligible {
+                                        let cooldown = Self::voice_provider_cooldown_duration(
+                                            "gemini_quota_or_auth",
+                                            &last_err,
+                                        );
+                                        if let Ok(mut cds) = provider_cooldowns_bg.lock() {
+                                            cds.insert(provider_kind, Instant::now() + cooldown);
+                                        }
                                         log::warn!(
                                             event = "voice_provider_fallback",
                                             from = "gemini",
                                             to = next_provider,
-                                            reason = "gemini_quota_or_auth";
-                                            "Gemini Live unavailable; falling back to {next_provider}"
+                                            reason = "gemini_quota_or_auth",
+                                            cooldown_secs = cooldown.as_secs();
+                                            "Gemini Live unavailable; falling back to {next_provider} (cooldown {}s)",
+                                            cooldown.as_secs()
                                         );
                                         continue;
                                     }
@@ -8348,6 +8431,51 @@ mod capture_tests {
         assert!(err.contains("missing voice API key"), "unexpected error: {err}");
         assert!(err.contains("gemini"), "unexpected error: {err}");
         assert!(err.contains("QUACK_TEST_MISSING_VOICE_ENV_KEY"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn provider_quota_cooldown_deprioritizes_exhausted_provider_without_dropping_fallback() {
+        use quack_agent::VoiceProviderKind::{Gemini, OpenAiCodex, XaiGrok};
+        let now = Instant::now();
+        let mut cooldowns = HashMap::new();
+        let dur = QuackApplianceController::voice_provider_cooldown_duration(
+            "quota_exhausted",
+            "ChatGPT Live voice quota exhausted (HTTP 429)",
+        );
+        assert_eq!(dur, Duration::from_secs(15 * 60));
+        cooldowns.insert(OpenAiCodex, now + dur);
+
+        let mut candidates = vec![OpenAiCodex, XaiGrok, Gemini];
+        QuackApplianceController::prioritize_non_cooled_providers(
+            &mut candidates,
+            &mut cooldowns,
+            now,
+        );
+        assert_eq!(
+            candidates,
+            vec![XaiGrok, Gemini, OpenAiCodex],
+            "exhausted OpenAiCodex must move behind healthy XaiGrok & Gemini while staying as last-resort fallback"
+        );
+
+        // Once the cooldown expires, OpenAiCodex automatically returns to #1 priority.
+        let mut after_expiry = vec![OpenAiCodex, XaiGrok, Gemini];
+        QuackApplianceController::prioritize_non_cooled_providers(
+            &mut after_expiry,
+            &mut cooldowns,
+            now + dur + Duration::from_secs(1),
+        );
+        assert_eq!(after_expiry, vec![OpenAiCodex, XaiGrok, Gemini]);
+        assert!(cooldowns.is_empty());
+
+        // Single pinned provider is never removed even if cooled.
+        cooldowns.insert(OpenAiCodex, now + dur);
+        let mut pinned = vec![OpenAiCodex];
+        QuackApplianceController::prioritize_non_cooled_providers(
+            &mut pinned,
+            &mut cooldowns,
+            now,
+        );
+        assert_eq!(pinned, vec![OpenAiCodex]);
     }
 
     #[test]

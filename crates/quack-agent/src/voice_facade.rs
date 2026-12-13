@@ -186,7 +186,10 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
                     "properties": {
                         "action": { "type": "string", "enum": ["set", "scene", "list", "get"] },
                         "entity_id": { "type": "string" },
-                        "command": { "type": "string", "description": "on/off/toggle/set_temperature/set_percentage/set_position/set_hvac_mode" },
+                        "command": {
+                            "type": "string",
+                            "enum": ["on", "off", "toggle", "set_temperature", "set_percentage", "set_position", "set_hvac_mode"]
+                        },
                         "value": { "type": "string" },
                         "scene": { "type": "string" }
                     },
@@ -222,8 +225,11 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["volume", "brightness", "focus", "status", "undo", "add_language", "remove_language", "request_restart"] },
-                    "level": { "type": "integer", "description": "1-10 or 0-100" },
-                    "mode": { "type": "string", "description": "off/do_not_disturb/sleep; percent/min/max/up/down/mute/unmute/status" },
+                    "level": { "type": "integer", "description": "1-10/0-100" },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["off", "do_not_disturb", "sleep", "percent", "min", "max", "up", "down", "mute", "unmute", "status"]
+                    },
                     "value": { "type": "string", "description": "ISO-639-1" },
                     "count": { "type": "integer" }
                 },
