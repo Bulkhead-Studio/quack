@@ -183,7 +183,10 @@ pub fn to_grok_realtime_tools(tools: &[ToolDefinition]) -> Vec<Value> {
             json!({
                 "type": "function",
                 "name": t.name,
-                "description": t.description.as_deref().unwrap_or(""),
+                "description": crate::voice_openai_codex::enrich_realtime_tool_description(
+                    &t.name,
+                    t.description.as_deref(),
+                ),
                 "parameters": t.parameters.clone().unwrap_or_else(|| json!({"type": "object", "properties": {}})),
             })
         })
@@ -981,16 +984,13 @@ pub async fn run_xai_voice_spike_with_prompt(
     let tools = if with_sounds_tool {
         vec![ToolDefinition {
             name: "sounds".to_string(),
-            description: Some(
-                "Play a real animal, vehicle, or object sound and full-bleed photo on the display."
-                    .to_string(),
-            ),
+            description: Some("Sounds.".to_string()),
             parameters: Some(json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["play", "search", "replay", "close"] },
+                    "action": { "type": "string", "enum": ["play", "search", "ambient", "remix", "replay", "different", "close", "create"] },
                     "subject": { "type": "string" },
-                    "lang": { "type": "string" }
+                    "lang": { "type": "string", "enum": ["en", "he", "ru"] }
                 },
                 "required": ["action"]
             })),
@@ -999,10 +999,22 @@ pub async fn run_xai_voice_spike_with_prompt(
         Vec::new()
     };
 
+    let system_instruction = if with_sounds_tool {
+        format!(
+            "You are Quack, a calm smart-display voice assistant.\n\n\
+# Language & Locale\n\
+- spoken_languages: English, Hebrew, Russian (en, he, ru)\n\
+- follow_spoken_language: true\n\n\
+# Voice Rules\n{}",
+            crate::prompt::DEFAULT_VOICE_RULES_MD
+        )
+    } else {
+        "You are Quack, a calm smart-display voice assistant. Respond briefly.".to_string()
+    };
+
     let cfg = VoiceSessionConfig {
         model: resolved_model.clone(),
-        system_instruction: "You are Quack, a calm smart-display voice assistant. Respond briefly."
-            .to_string(),
+        system_instruction,
         voice: resolved_voice.clone(),
         tools,
         manual_vad: false,
