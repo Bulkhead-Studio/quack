@@ -1375,6 +1375,8 @@ async fn run_webrtc_pump(
     let mut last_assistant_transcript = String::new();
     let mut assistant_turn_open = false;
     let mut delegated_last_user_turn = false;
+    let mut last_delegated_user_norm = String::new();
+    let mut last_delegated_at: Option<Instant> = None;
     let mut pending_user_recovery_at: Option<Instant> = None;
     let mut pending_turn_complete_at: Option<Instant> = None;
     let mut turn_complete_emitted_since_last_user = false;
@@ -1536,33 +1538,55 @@ async fn run_webrtc_pump(
                                     if role == "user" {
                                         pending_user_recovery_at = None;
                                         pending_turn_complete_at = None;
-                                        turn_complete_emitted_since_last_user = false;
-                                        delegated_last_user_turn = false;
-                                        assistant_turn_open = false;
-                                        recent_assistant_transcript.clear();
-                                        last_assistant_transcript.clear();
-                                        if let Some(ref t) = transcript {
-                                            let trimmed = t.trim();
-                                            if !trimmed.is_empty() {
-                                                last_user_transcript = trimmed.to_string();
-                                                push_unique_history_message(
-                                                    &mut brain_history,
-                                                    "user",
-                                                    trimmed,
-                                                );
-                                                if recent_user_transcript.trim().is_empty() {
-                                                    append_bounded_transcript(
-                                                        &mut recent_user_transcript,
+                                        let trimmed_opt = transcript
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty());
+                                        let same_as_recent_delegation = active_delegation.is_some()
+                                            || trimmed_opt.is_some_and(|trimmed| {
+                                                last_delegated_at.is_some_and(|at| {
+                                                    at.elapsed() < Duration::from_secs(12)
+                                                }) && !last_delegated_user_norm.is_empty()
+                                                    && utterance_matches_delegated(
                                                         trimmed,
-                                                        MAX_TRANSCRIPT_WINDOW_CHARS,
-                                                    );
-                                                }
-                                                if brain_client.has_tools()
-                                                    && should_recover_missed_delegation(trimmed, "")
-                                                {
-                                                    pending_user_recovery_at =
-                                                        Some(Instant::now() + USER_RECOVERY_DEFER);
-                                                }
+                                                        &last_delegated_user_norm,
+                                                    )
+                                            });
+                                        if same_as_recent_delegation {
+                                            // Late `turn.done { role: "user" }` arriving during or
+                                            // right after a native delegation for the same utterance:
+                                            // keep `delegated_last_user_turn = true` so recovery
+                                            // never double-runs tools.
+                                            delegated_last_user_turn = true;
+                                        } else {
+                                            turn_complete_emitted_since_last_user = false;
+                                            delegated_last_user_turn = false;
+                                            last_delegated_user_norm.clear();
+                                            last_delegated_at = None;
+                                            assistant_turn_open = false;
+                                            recent_assistant_transcript.clear();
+                                            last_assistant_transcript.clear();
+                                        }
+                                        if let Some(trimmed) = trimmed_opt {
+                                            last_user_transcript = trimmed.to_string();
+                                            push_unique_history_message(
+                                                &mut brain_history,
+                                                "user",
+                                                trimmed,
+                                            );
+                                            if recent_user_transcript.trim().is_empty() {
+                                                append_bounded_transcript(
+                                                    &mut recent_user_transcript,
+                                                    trimmed,
+                                                    MAX_TRANSCRIPT_WINDOW_CHARS,
+                                                );
+                                            }
+                                            if !same_as_recent_delegation
+                                                && brain_client.has_tools()
+                                                && should_recover_missed_delegation(trimmed, "")
+                                            {
+                                                pending_user_recovery_at =
+                                                    Some(Instant::now() + USER_RECOVERY_DEFER);
                                             }
                                         }
                                         let _ = event_tx
@@ -1670,6 +1694,9 @@ async fn run_webrtc_pump(
                                                 turn_complete_emitted_since_last_user = false;
                                             }
                                             delegated_last_user_turn = true;
+                                            last_delegated_user_norm =
+                                                normalize_utterance_key(&user_request);
+                                            last_delegated_at = Some(Instant::now());
                                             if let Some(prev) = active_brain_task.take() {
                                                 prev.abort();
                                             }
@@ -1816,6 +1843,8 @@ async fn run_webrtc_pump(
                 && should_recover_missed_delegation(&user_req, &last_assistant_transcript)
             {
                 delegated_last_user_turn = true;
+                last_delegated_user_norm = normalize_utterance_key(&user_req);
+                last_delegated_at = Some(Instant::now());
                 log::info!(
                     event = "codex_delegation_recovered",
                     trigger = "user_turn_parallel",
@@ -1872,6 +1901,8 @@ async fn run_webrtc_pump(
                     && should_recover_missed_delegation(&user_req, &last_assistant_transcript);
                 if should_recover {
                     delegated_last_user_turn = true;
+                    last_delegated_user_norm = normalize_utterance_key(&user_req);
+                    last_delegated_at = Some(Instant::now());
                     log::info!(
                         event = "codex_delegation_recovered",
                         trigger = "assistant_turn_done",
@@ -2215,6 +2246,8 @@ async fn run_webrtc_pump(
                         pending_user_recovery_at = None;
                         pending_turn_complete_at = None;
                         assistant_turn_open = false;
+                        last_delegated_user_norm.clear();
+                        last_delegated_at = None;
                         turn_complete_emitted_since_last_user = false;
                         recent_assistant_transcript.clear();
                         pending_batch_ids.lock().unwrap().clear();
@@ -2294,6 +2327,29 @@ fn push_unique_history_message(history: &mut VecDeque<Value>, role: &str, text: 
             "content": [{"type": content_type, "text": trimmed}],
         }),
     );
+}
+
+fn normalize_utterance_key(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_alphanumeric() {
+                c.to_lowercase().next().unwrap_or(c)
+            } else {
+                ' '
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn utterance_matches_delegated(user_text: &str, delegated_norm: &str) -> bool {
+    let norm = normalize_utterance_key(user_text);
+    if norm.is_empty() || delegated_norm.is_empty() {
+        return false;
+    }
+    norm == delegated_norm || norm.contains(delegated_norm) || delegated_norm.contains(&norm)
 }
 
 /// Returns `true` when `gpt-live-1.1-codex` answered a turn directly without emitting
@@ -3602,6 +3658,16 @@ You are Quack.\n\n\
             "Why is the sky blue?",
             "Because shorter blue wavelengths scatter more in the atmosphere."
         ));
+
+        // Late `turn.done(user)` arriving after native `delegation.created` for the same utterance
+        // must match cleanly even across punctuation/case differences so recovery never double-runs.
+        let del_norm =
+            normalize_utterance_key("Turn off the kitchen lights and check what time it is.");
+        assert!(utterance_matches_delegated(
+            "Turn off the kitchen lights and check what time it is",
+            &del_norm
+        ));
+        assert!(!utterance_matches_delegated("What sound does a dog make?", &del_norm));
     }
 
     #[tokio::test]
