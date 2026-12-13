@@ -1147,7 +1147,7 @@ struct ActiveDelegation {
 /// NOTE: Production `tools.rs` `sounds.play` / `sounds.replay` / `sounds.different` responses
 /// omit an `"ok"` boolean and return `{ "status": "playing"|"replaying", "presentation": { "playing": true, ... } }`.
 /// Errors carry `"ok": false` or an `"error"` field.
-fn is_self_sufficient_sound_or_silent_response(name: &str, val: &Value) -> bool {
+pub(crate) fn is_self_sufficient_sound_or_silent_response(name: &str, val: &Value) -> bool {
     if val.get("deduplicated").and_then(Value::as_bool) == Some(true)
         || val.get("status").and_then(Value::as_str) == Some("already_applied")
         || val

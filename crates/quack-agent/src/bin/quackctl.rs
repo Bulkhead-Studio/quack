@@ -440,7 +440,10 @@ async fn run_cli() -> Result<(), String> {
             .await
             .map_err(|e| e.to_string())?;
             println!("{}", serde_json::to_string_pretty(&report).unwrap());
-            if report.connected && report.errors.is_empty() && report.audio_stats.sample_count > 0 {
+            if report.connected
+                && report.errors.is_empty()
+                && (report.audio_stats.sample_count > 0 || !report.tool_calls.is_empty())
+            {
                 Ok(())
             } else {
                 Err("xai-voice-spike completed with errors or zero decoded audio".into())

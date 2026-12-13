@@ -824,9 +824,12 @@ impl VoiceSession for GrokRealtimeVoiceSession {
         if responses.is_empty() {
             return Ok(());
         }
-        let all_silent = responses
-            .iter()
-            .all(|(_, _, resp_val)| is_silent_tool_output(resp_val));
+        let all_silent = responses.iter().all(|(_, name, resp_val)| {
+            is_silent_tool_output(resp_val)
+                || crate::voice_openai_codex::is_self_sufficient_sound_or_silent_response(
+                    name, resp_val,
+                )
+        });
         for (call_id, _name, resp_val) in responses {
             let output = match resp_val {
                 Value::String(s) => s,
@@ -1104,10 +1107,13 @@ pub async fn run_xai_voice_spike_with_prompt(
             }
             Ok(Some(VoiceEvent::TurnComplete)) => {
                 if awaiting_tool_reply && pcm24k.is_empty() && output_transcript.is_empty() {
+                    if tool_calls.iter().any(|tc| tc["name"] == "sounds") {
+                        break;
+                    }
                     premature_turn_completes += 1;
                     continue;
                 }
-                if !pcm24k.is_empty() || !output_transcript.is_empty() {
+                if !pcm24k.is_empty() || !output_transcript.is_empty() || !tool_calls.is_empty() {
                     break;
                 }
             }
@@ -1542,17 +1548,37 @@ mod tests {
             "tool sub-turn with pre-tool filler must not emit premature TurnComplete: {evs_filler_done:?}"
         );
 
-        // Silent tool outputs must be recognized so Grok skips response.create.
+        // Silent tool outputs and self-sufficient `sounds(playing)` responses must skip
+        // `response.create` so Grok can never emit "Bark." / "Enjoy!" / "תהנו!" over a Sound Pack,
+        // while `cache_miss` / `weather` / `clock_now` still trigger spoken synthesis.
         assert!(is_silent_tool_output(&json!({
             "ok": true,
             "deduplicated": true,
             "status": "already_applied",
             "instruction": "Already applied in this turn; stay silent."
         })));
+        assert!(
+            crate::voice_openai_codex::is_self_sufficient_sound_or_silent_response(
+                "sounds",
+                &json!({
+                    "status": "playing",
+                    "presentation": { "pack_id": "dog", "title": "Dog", "playing": true }
+                })
+            )
+        );
+        assert!(
+            !crate::voice_openai_codex::is_self_sufficient_sound_or_silent_response(
+                "sounds",
+                &json!({
+                    "status": "cache_miss",
+                    "presentation": { "playing": false }
+                })
+            )
+        );
         assert!(!is_silent_tool_output(&json!({
-            "ok": true,
-            "status": "playing",
-            "presentation": { "title": "Cat", "playing": true }
+            "location": "Tel Aviv",
+            "temp_c": 24,
+            "condition": "sunny"
         })));
 
         // Grok instructions must forbid cheerleader filler ("Enjoy!", "תהנו!", "שימו לב!")
