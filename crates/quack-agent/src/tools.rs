@@ -16,12 +16,13 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use adk_core::{AdkError, CallbackContext, ErrorCategory, ErrorComponent, Result as AdkResult, Tool, ToolContext, async_trait};
 use adk_plugin::{AfterToolCallResult, BeforeToolCallResult, EnhancedPluginManager};
 use adk_tool::FunctionTool;
 use chrono::{Local, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::ambient::AmbientController;
@@ -169,6 +170,24 @@ pub struct RuntimeContext {
     /// Monotonic generation bumped on every Screen Eyes surface/overlay transition so async
     /// frame decoders revalidate authorization before transmitting.
     screen_surface_gen: std::sync::atomic::AtomicU64,
+    /// Static `quack.toml` System 2 base config preserved for zero-restart `reload_system2_from_disk`.
+    system2_base_config: System2Config,
+    /// Default Gemini API key env var name used for System 2 fallback resolution.
+    default_gemini_api_key_env: String,
+    /// Live runtime voice provider telemetry surfaced to Companion (`active_voice_backend`, cooldowns).
+    voice_runtime_status: std::sync::RwLock<VoiceRuntimeStatus>,
+}
+
+/// Live runtime voice provider health & cooldown telemetry exposed in Companion `GET /api/state`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VoiceRuntimeStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_model: Option<String>,
+    /// Active provider cooldown deadlines (`provider_id -> unix_epoch_secs`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cooldowns_until: BTreeMap<String, u64>,
 }
 
 /// Live non-personal UI surface metadata mirrored from Slint into `QuackRuntime`.
@@ -227,6 +246,57 @@ impl SceneSelection {
 }
 
 impl RuntimeContext {
+    /// Atomically rebuild and hot-reload [`System2Router`] from `<state_dir>/ai-config.json`,
+    /// saved credentials in `ai-auth.json`, and the static `quack.toml` System 2 base config.
+    pub fn reload_system2_from_disk(&self) -> Result<u64, String> {
+        let runtime_ai = crate::ai_config::load_ai_config_readonly(&self.data_dir);
+        let effective = runtime_ai.build_effective_system2_config(
+            &self.system2_base_config,
+            &self.data_dir,
+            &self.default_gemini_api_key_env,
+        );
+        self.system2
+            .reload(&effective, Some(&self.data_dir))
+            .map_err(|e| e.to_string())
+    }
+
+    /// Record the most recently connected live voice backend and clear any active cooldown for it.
+    pub fn record_voice_provider_connected(&self, provider: &str, model: &str) {
+        if let Ok(mut guard) = self.voice_runtime_status.write() {
+            guard.active_provider = Some(provider.to_string());
+            guard.active_model = Some(model.to_string());
+            guard.cooldowns_until.remove(provider);
+        }
+    }
+
+    /// Record a failover cooldown window for a live voice provider.
+    pub fn record_voice_provider_cooldown(&self, provider: &str, cooldown_secs: u64) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if let Ok(mut guard) = self.voice_runtime_status.write() {
+            guard
+                .cooldowns_until
+                .insert(provider.to_string(), now.saturating_add(cooldown_secs));
+        }
+    }
+
+    /// Snapshot live voice provider telemetry with expired cooldowns pruned.
+    pub fn voice_runtime_status(&self) -> VoiceRuntimeStatus {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let mut snap = self
+            .voice_runtime_status
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        snap.cooldowns_until.retain(|_, until| *until > now);
+        snap
+    }
+
     pub fn scene_selection(&self) -> SceneSelection {
         self.scene_selection.lock().unwrap().clone()
     }
@@ -1315,6 +1385,7 @@ pub struct QuackRuntimeConfig {
     pub room: Option<String>,
     pub allow_loopback_link_http: bool,
     pub system2_config: System2Config,
+    pub default_gemini_api_key_env: String,
     pub canvas_dir: Option<PathBuf>,
     pub weather: WeatherConfig,
     pub web_search: WebSearchConfig,
@@ -1353,6 +1424,7 @@ impl QuackRuntimeConfig {
             room: None,
             allow_loopback_link_http: false,
             system2_config: System2Config::default(),
+            default_gemini_api_key_env: "GEMINI_API_KEY".to_string(),
             canvas_dir: None,
             weather: WeatherConfig::default(),
             web_search: WebSearchConfig::default(),
@@ -1649,8 +1721,26 @@ impl QuackRuntime {
         let audio_provider = cfg
             .audio_provider
             .unwrap_or_else(|| Arc::new(FixtureAudioProvider::default()));
+        let system2_base_config = cfg.system2_config.clone();
+        let default_gemini_api_key_env = if cfg.default_gemini_api_key_env.trim().is_empty() {
+            "GEMINI_API_KEY".to_string()
+        } else {
+            cfg.default_gemini_api_key_env.trim().to_string()
+        };
+        let effective_system2_cfg = crate::ai_config::load_ai_config_readonly(&cfg.data_dir)
+            .build_effective_system2_config(
+                &system2_base_config,
+                &cfg.data_dir,
+                &default_gemini_api_key_env,
+            );
         let system2 = Arc::new(
-            System2Router::from_config_with_state_dir(&cfg.system2_config, Some(&cfg.data_dir))
+            System2Router::from_config_with_state_dir(&effective_system2_cfg, Some(&cfg.data_dir))
+                .or_else(|_| {
+                    System2Router::from_config_with_state_dir(
+                        &system2_base_config,
+                        Some(&cfg.data_dir),
+                    )
+                })
                 .unwrap_or_else(|_| System2Router::with_providers(Vec::new(), 2, 25))
                 .with_api_usage(Arc::clone(&api_usage)),
         );
@@ -1885,6 +1975,9 @@ impl QuackRuntime {
             orientation_status: std::sync::RwLock::new(DisplayOrientationSnapshot::default()),
             live_surface_state: Mutex::new(LiveScreenSurfaceState::default()),
             screen_surface_gen: std::sync::atomic::AtomicU64::new(0),
+            system2_base_config,
+            default_gemini_api_key_env,
+            voice_runtime_status: std::sync::RwLock::new(VoiceRuntimeStatus::default()),
         });
         if cfg.strict_disk_packs {
             runtime_ctx.reconcile_sound_packs(&packs_root)?;

@@ -30,19 +30,26 @@ struct QuackSettingsView: View {
         if let state, !state.isOwner {
             return ("Member access · \(unit.friendlyName)", "Member", false)
         }
+        let aiConfig = state?.aiConfig
+        let routing = VoiceRoutingOption.parse(state?.settings.settings.voiceProvider)
+        let hasLocal = !(aiConfig?.localServer.baseUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         let providers = state?.auth.providers ?? []
         let hasCodex = providers.first(where: { $0.id.lowercased() == "openai_codex" })?.configured ?? false
         let hasXai = providers.first(where: { $0.id.lowercased() == "xai_oauth" })?.configured ?? false
-        switch (hasCodex, hasXai) {
-        case (true, true):
-            return ("ChatGPT & Grok · \(unit.friendlyName)", "Active", true)
-        case (true, false):
-            return ("ChatGPT · \(unit.friendlyName)", "Active", true)
-        case (false, true):
-            return ("xAI Grok · \(unit.friendlyName)", "Active", true)
-        case (false, false):
-            return ("ChatGPT & xAI · \(unit.friendlyName)", "Sign In", false)
+        let hasGemini = providers.first(where: { $0.id.lowercased() == "gemini" })?.configured ?? false
+
+        if hasLocal && (routing == .localRealtime || routing == .localModular || routing == .auto) {
+            let modeLabel = routing == .localModular ? "Local Modular" : "Local Realtime"
+            return ("\(modeLabel) · \(unit.friendlyName)", "Local", true)
         }
+        var activeNames: [String] = []
+        if hasCodex { activeNames.append("ChatGPT") }
+        if hasXai { activeNames.append("Grok") }
+        if hasGemini { activeNames.append("Gemini") }
+        if !activeNames.isEmpty {
+            return ("\(activeNames.joined(separator: " · ")) · \(unit.friendlyName)", "Active", true)
+        }
+        return ("Local Server or Cloud · \(unit.friendlyName)", "Set Up", false)
     }
 
     @State private var showAPIKeySheet = false
@@ -64,17 +71,18 @@ struct QuackSettingsView: View {
                 .ignoresSafeArea()
 
             List {
-                Section("Voice & AI") {
+                Section("Display AI (Voice & Brain)") {
                     if let displayUnit = primaryDisplayUnit {
                         let summary = displayVoiceSummary(for: displayUnit)
                         Button {
                             onOpenDisplayAccounts(displayUnit)
                         } label: {
                             HStack(spacing: 12) {
-                                QuackBrandIcon(assetName: "brand-openai", size: 20)
+                                Image(systemName: summary.badge == "Local" ? "cpu" : "waveform.circle.fill")
+                                    .foregroundStyle(summary.active ? QuackTokens.Semantic.ok.color : palette.butter.color)
                                     .frame(width: 22)
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text("Display Live Voice")
+                                    Text("Display Voice & Brain")
                                         .foregroundStyle(palette.inkWhite.color)
                                         .lineLimit(1)
                                     Text(summary.subtitle)
@@ -90,7 +98,9 @@ struct QuackSettingsView: View {
                             }
                         }
                     }
+                }
 
+                Section("iPhone Direct Talk") {
                     Button {
                         apiKeyDraft = ""
                         apiKeySaveError = nil
@@ -101,9 +111,9 @@ struct QuackSettingsView: View {
                                 .foregroundStyle(voice.hasAPIKey ? QuackTokens.Semantic.ok.color : palette.butter.color)
                                 .frame(width: 22)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("Gemini API Key (iPhone Talk)")
+                                Text("Gemini API Key (iPhone Only)")
                                     .foregroundStyle(palette.inkWhite.color)
-                                Text(voice.hasAPIKey ? "Saved in Keychain" : "Required for direct iPhone voice")
+                                Text(voice.hasAPIKey ? "Saved in iOS Keychain · separate from Display AI" : "Direct on-iPhone Gemini Live (separate from Display AI)")
                                     .font(QuackFont.caption())
                                     .foregroundStyle(palette.idleInk.color)
                             }

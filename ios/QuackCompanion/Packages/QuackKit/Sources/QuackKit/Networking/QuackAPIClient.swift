@@ -302,6 +302,43 @@ public protocol QuackAPIClientProtocol: Sendable {
         codexVoice: String?,
         xaiVoice: String?
     ) async throws -> VoiceProviderPreferences
+    func probeAIServer(
+        baseURL: URL,
+        bearerToken: String,
+        serverURL: String?,
+        apiKey: String?,
+        allowLanHttp: Bool,
+        allowLoopback: Bool,
+        allowTailscale: Bool
+    ) async throws -> AiServerProbeResultSnapshot
+    func saveLocalAIServer(
+        baseURL: URL,
+        bearerToken: String,
+        serverURL: String,
+        apiKey: String?,
+        clearApiKey: Bool,
+        allowLanHttp: Bool,
+        allowLoopback: Bool,
+        allowTailscale: Bool,
+        applyPreset: String?,
+        discoveredModels: RecommendedAiModelsSnapshot?,
+        voice: String?
+    ) async throws -> RuntimeAiConfigSnapshot
+    func updateAIVoiceConfig(
+        baseURL: URL,
+        bearerToken: String,
+        voiceProvider: String?,
+        codexVoice: String?,
+        xaiVoice: String?,
+        geminiVoice: String?,
+        localRealtime: LocalRealtimeVoiceConfigSnapshot?,
+        localModular: LocalModularVoiceConfigSnapshot?
+    ) async throws -> RuntimeAiConfigSnapshot
+    func updateAISystem2Config(
+        baseURL: URL,
+        bearerToken: String,
+        config: RuntimeSystem2ConfigSnapshot
+    ) async throws -> RuntimeAiConfigSnapshot
     func updateApiUsageBudget(baseURL: URL, bearerToken: String, monthlyBudgetUsd: Double?, budgetResetDay: Int?) async throws -> ApiUsageSnapshot
     func startOAuth(baseURL: URL, bearerToken: String, provider: String, redirectURI: String) async throws -> OAuthStartResponse
     func exchangeOAuth(baseURL: URL, bearerToken: String, provider: String, state: String, code: String) async throws
@@ -375,6 +412,55 @@ public extension QuackAPIClientProtocol {
             videoID: videoID,
             positionSecs: positionSecs
         )
+    }
+
+    func probeAIServer(
+        baseURL: URL,
+        bearerToken: String,
+        serverURL: String?,
+        apiKey: String?,
+        allowLanHttp: Bool,
+        allowLoopback: Bool,
+        allowTailscale: Bool
+    ) async throws -> AiServerProbeResultSnapshot {
+        AiServerProbeResultSnapshot(ok: false, baseUrl: serverURL ?? "")
+    }
+
+    func saveLocalAIServer(
+        baseURL: URL,
+        bearerToken: String,
+        serverURL: String,
+        apiKey: String?,
+        clearApiKey: Bool,
+        allowLanHttp: Bool,
+        allowLoopback: Bool,
+        allowTailscale: Bool,
+        applyPreset: String?,
+        discoveredModels: RecommendedAiModelsSnapshot?,
+        voice: String?
+    ) async throws -> RuntimeAiConfigSnapshot {
+        RuntimeAiConfigSnapshot()
+    }
+
+    func updateAIVoiceConfig(
+        baseURL: URL,
+        bearerToken: String,
+        voiceProvider: String?,
+        codexVoice: String?,
+        xaiVoice: String?,
+        geminiVoice: String?,
+        localRealtime: LocalRealtimeVoiceConfigSnapshot?,
+        localModular: LocalModularVoiceConfigSnapshot?
+    ) async throws -> RuntimeAiConfigSnapshot {
+        RuntimeAiConfigSnapshot()
+    }
+
+    func updateAISystem2Config(
+        baseURL: URL,
+        bearerToken: String,
+        config: RuntimeSystem2ConfigSnapshot
+    ) async throws -> RuntimeAiConfigSnapshot {
+        RuntimeAiConfigSnapshot()
     }
 }
 
@@ -721,6 +807,137 @@ public actor QuackAPIClient: QuackAPIClientProtocol {
                 xai_voice: xaiVoice
             )
         )
+    }
+
+    public func probeAIServer(
+        baseURL: URL,
+        bearerToken: String,
+        serverURL: String?,
+        apiKey: String?,
+        allowLanHttp: Bool,
+        allowLoopback: Bool,
+        allowTailscale: Bool
+    ) async throws -> AiServerProbeResultSnapshot {
+        struct Payload: Encodable {
+            let base_url: String?
+            let api_key: String?
+            let allow_lan_http: Bool
+            let allow_loopback: Bool
+            let allow_tailscale: Bool
+        }
+        return try await sendJSON(
+            method: "POST",
+            url: try endpoint(baseURL, path: "api/ai/probe"),
+            bearerToken: bearerToken,
+            body: Payload(
+                base_url: serverURL,
+                api_key: apiKey,
+                allow_lan_http: allowLanHttp,
+                allow_loopback: allowLoopback,
+                allow_tailscale: allowTailscale
+            ),
+            timeout: 10
+        )
+    }
+
+    public func saveLocalAIServer(
+        baseURL: URL,
+        bearerToken: String,
+        serverURL: String,
+        apiKey: String?,
+        clearApiKey: Bool,
+        allowLanHttp: Bool,
+        allowLoopback: Bool,
+        allowTailscale: Bool,
+        applyPreset: String?,
+        discoveredModels: RecommendedAiModelsSnapshot?,
+        voice: String?
+    ) async throws -> RuntimeAiConfigSnapshot {
+        struct Payload: Encodable {
+            let base_url: String
+            let api_key: String?
+            let clear_api_key: Bool
+            let allow_lan_http: Bool
+            let allow_loopback: Bool
+            let allow_tailscale: Bool
+            let apply_preset: String?
+            let discovered_models: RecommendedAiModelsSnapshot?
+            let voice: String?
+        }
+        struct Response: Decodable {
+            let ai_config: RuntimeAiConfigSnapshot
+        }
+        let resp: Response = try await sendJSON(
+            method: "POST",
+            url: try endpoint(baseURL, path: "api/ai/local-server"),
+            bearerToken: bearerToken,
+            body: Payload(
+                base_url: serverURL,
+                api_key: apiKey,
+                clear_api_key: clearApiKey,
+                allow_lan_http: allowLanHttp,
+                allow_loopback: allowLoopback,
+                allow_tailscale: allowTailscale,
+                apply_preset: applyPreset,
+                discovered_models: discoveredModels,
+                voice: voice
+            )
+        )
+        return resp.ai_config
+    }
+
+    public func updateAIVoiceConfig(
+        baseURL: URL,
+        bearerToken: String,
+        voiceProvider: String?,
+        codexVoice: String?,
+        xaiVoice: String?,
+        geminiVoice: String?,
+        localRealtime: LocalRealtimeVoiceConfigSnapshot?,
+        localModular: LocalModularVoiceConfigSnapshot?
+    ) async throws -> RuntimeAiConfigSnapshot {
+        struct Payload: Encodable {
+            let voice_provider: String?
+            let codex_voice: String?
+            let xai_voice: String?
+            let gemini_voice: String?
+            let local_realtime: LocalRealtimeVoiceConfigSnapshot?
+            let local_modular: LocalModularVoiceConfigSnapshot?
+        }
+        struct Response: Decodable {
+            let ai_config: RuntimeAiConfigSnapshot
+        }
+        let resp: Response = try await sendJSON(
+            method: "POST",
+            url: try endpoint(baseURL, path: "api/ai/voice"),
+            bearerToken: bearerToken,
+            body: Payload(
+                voice_provider: voiceProvider,
+                codex_voice: codexVoice,
+                xai_voice: xaiVoice,
+                gemini_voice: geminiVoice,
+                local_realtime: localRealtime,
+                local_modular: localModular
+            )
+        )
+        return resp.ai_config
+    }
+
+    public func updateAISystem2Config(
+        baseURL: URL,
+        bearerToken: String,
+        config: RuntimeSystem2ConfigSnapshot
+    ) async throws -> RuntimeAiConfigSnapshot {
+        struct Response: Decodable {
+            let ai_config: RuntimeAiConfigSnapshot
+        }
+        let resp: Response = try await sendJSON(
+            method: "POST",
+            url: try endpoint(baseURL, path: "api/ai/system2"),
+            bearerToken: bearerToken,
+            body: config
+        )
+        return resp.ai_config
     }
 
     public func updateApiUsageBudget(

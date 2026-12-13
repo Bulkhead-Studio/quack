@@ -601,6 +601,9 @@ pub struct AiAuthFlockUpdate {
     pub codex_voice: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub xai_voice: Option<String>,
+    /// Independent Lamport-versioned Local AI / Voice / System 2 configuration snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_config: Option<crate::ai_config::RuntimeAiConfig>,
 }
 
 /// Peer-to-peer single-use OAuth refresh request sent from a Flock follower to the grant owner.

@@ -2001,17 +2001,46 @@ impl QuackApplianceController {
         *candidates = healthy;
     }
 
+    /// Merge persisted `<state_dir>/ai-config.json` with static TOML `[quack.voice.local_*]`
+    /// fallbacks so either Phone Companion or `quack.toml` can configure Local Voice cleanly.
+    fn effective_runtime_ai_config(&self) -> quack_agent::RuntimeAiConfig {
+        Self::effective_runtime_ai_config_from(&self.state_dir, &self.voice_cfg)
+    }
+
+    fn effective_runtime_ai_config_from(
+        state_dir: &Path,
+        voice_cfg: &crate::config::QuackVoiceCfg,
+    ) -> quack_agent::RuntimeAiConfig {
+        let mut rt = quack_agent::load_ai_config_readonly(state_dir);
+        if !rt.has_local_realtime() && voice_cfg.local_realtime.enabled {
+            rt.local_realtime = voice_cfg.local_realtime.clone();
+        }
+        if !rt.has_local_modular() && voice_cfg.local_modular.enabled {
+            rt.local_modular = voice_cfg.local_modular.clone();
+        }
+        rt
+    }
+
     /// Resolve ordered live voice provider candidates and optional Gemini API key.
     pub(super) fn resolve_voice_candidates(
         &self,
     ) -> Result<(Option<String>, Vec<quack_agent::VoiceProviderKind>), String> {
         let pref = self.effective_voice_provider_preference();
+        let ai_cfg = self.effective_runtime_ai_config();
+        let has_local_realtime = ai_cfg.has_local_realtime();
+        let has_local_modular = ai_cfg.has_local_modular();
         let has_codex = quack_agent::has_codex_credentials(&self.state_dir);
         let has_xai = quack_agent::has_xai_oauth_credentials(&self.state_dir);
         let gemini_res = self.resolve_voice_api_key();
         let gemini_key = gemini_res.as_ref().ok().cloned();
-        let mut candidates =
-            quack_agent::ordered_voice_providers(pref, has_codex, has_xai, gemini_key.is_some());
+        let mut candidates = quack_agent::ordered_voice_providers_with_local(
+            pref,
+            has_local_realtime,
+            has_local_modular,
+            has_codex,
+            has_xai,
+            gemini_key.is_some(),
+        );
         if let Ok(mut cooldowns) = self.voice_provider_cooldowns.lock() {
             Self::prioritize_non_cooled_providers(&mut candidates, &mut cooldowns, Instant::now());
         }
@@ -2019,6 +2048,14 @@ impl QuackApplianceController {
             return Ok((gemini_key, candidates));
         }
         match pref {
+            quack_agent::VoiceProviderPreference::LocalRealtime => Err(
+                "Local Realtime Voice server is not configured (set Server URL in Phone Companion)"
+                    .into(),
+            ),
+            quack_agent::VoiceProviderPreference::LocalModular => Err(
+                "Local Modular Voice endpoints are not configured (set Server URL in Phone Companion)"
+                    .into(),
+            ),
             quack_agent::VoiceProviderPreference::OpenAiCodex => Err(
                 "Sign in with ChatGPT is not connected (connect in Phone Companion or `quackctl codex-login`)"
                     .into(),
@@ -2028,15 +2065,14 @@ impl QuackApplianceController {
                     .into(),
             ),
             quack_agent::VoiceProviderPreference::Gemini
-            | quack_agent::VoiceProviderPreference::Auto => {
-                Err(gemini_res.unwrap_err())
-            }
+            | quack_agent::VoiceProviderPreference::Auto => Err(gemini_res.unwrap_err()),
         }
     }
 
     /// Pre-flight credential check: returns `true` when either a QA voice transport is
-    /// injected or at least one configured live voice provider (`openai_codex`, `xai_grok`, or
-    /// `gemini`) has credentials available under the active provider preference.
+    /// injected or at least one configured live voice provider (`local_realtime`, `local_modular`,
+    /// `openai_codex`, `xai_grok`, or `gemini`) has credentials/endpoints available under the
+    /// active provider preference.
     pub fn has_voice_api_key(&self) -> bool {
         #[cfg(feature = "qa")]
         if self.qa_next_voice.lock().unwrap().is_some() {
@@ -2048,6 +2084,10 @@ impl QuackApplianceController {
     /// Short, calm household setup notice for the configured voice provider when no credential is set.
     pub fn voice_api_key_setup_notice(&self) -> String {
         match self.effective_voice_provider_preference() {
+            quack_agent::VoiceProviderPreference::LocalRealtime
+            | quack_agent::VoiceProviderPreference::LocalModular => {
+                return "Local Voice needs a server URL — configure it in Phone Companion.".into();
+            }
             quack_agent::VoiceProviderPreference::OpenAiCodex => {
                 return "Voice needs Sign in with ChatGPT — connect it in Phone Companion.".into();
             }
@@ -2498,6 +2538,216 @@ impl QuackApplianceController {
                         .map(|k| k.as_str())
                         .unwrap_or("none");
                     match provider_kind {
+                        quack_agent::VoiceProviderKind::LocalRealtime => {
+                            let rt_ai =
+                                Self::effective_runtime_ai_config_from(&state_dir_bg, &voice_cfg_bg);
+                            let base_url = rt_ai.effective_realtime_base_url();
+                            let (allow_lan_http, allow_loopback, allow_tailscale) =
+                                rt_ai.effective_realtime_lan_policy();
+                            let local_model = if rt_ai.local_realtime.model.trim().is_empty() {
+                                quack_agent::DEFAULT_LOCAL_REALTIME_MODEL.to_string()
+                            } else {
+                                rt_ai.local_realtime.model.trim().to_string()
+                            };
+                            let local_voice =
+                                quack_agent::resolve_local_voice(&rt_ai.local_realtime.voice);
+                            let local_api_key = quack_agent::resolve_provider_api_key(
+                                &state_dir_bg,
+                                "local_server",
+                                &rt_ai.local_realtime.api_key_env,
+                            );
+                            voice_model_id = local_model.clone();
+                            prompt_sha256 = quack_agent::security::sha256_hex(
+                                cfg.system_instruction.as_bytes(),
+                            );
+                            active_usage_provider = "local_realtime";
+                            timer.trace.resumed = false;
+                            timer
+                                .trace
+                                .voice_model_id
+                                .set_trace_str(voice_model_id.clone());
+                            timer
+                                .trace
+                                .prompt_sha256
+                                .set_trace_str(prompt_sha256.clone());
+                            let local_cfg = VoiceSessionConfig {
+                                model: local_model,
+                                system_instruction: cfg.system_instruction.clone(),
+                                voice: local_voice,
+                                tools: cfg.tools.clone(),
+                                manual_vad: false,
+                            };
+                            let local_opts = quack_agent::LocalRealtimeConnectOptions {
+                                base_url,
+                                api_key: local_api_key,
+                                allow_lan_http,
+                                allow_loopback,
+                                allow_tailscale,
+                                silence_duration_ms: rt_ai.local_realtime.silence_duration_ms,
+                                uplink_batch_ms: rt_ai.local_realtime.uplink_batch_ms,
+                                ..Default::default()
+                            };
+                            let res = tokio::select! {
+                                r = quack_agent::OpenAiRealtimeVoiceSession::connect(
+                                    local_cfg,
+                                    local_opts,
+                                ) => r,
+                                _ = wake_bg.notified() => return,
+                            };
+                            match res {
+                                Ok(sess) => {
+                                    if let Ok(mut cds) = provider_cooldowns_bg.lock() {
+                                        cds.remove(&provider_kind);
+                                    }
+                                    runtime.ctx.record_voice_provider_connected(
+                                        "local_realtime",
+                                        &voice_model_id,
+                                    );
+                                    log::info!(
+                                        event = "voice_provider_connected",
+                                        provider = "local_realtime",
+                                        model = voice_model_id.as_str();
+                                        "live voice connected via Local Realtime WebSocket"
+                                    );
+                                    connected_session = Some(Arc::new(sess));
+                                    break;
+                                }
+                                Err(err) => {
+                                    let eligible = err.is_fallback_eligible();
+                                    let reason_tag = err.kind_tag();
+                                    last_err = err.to_string();
+                                    if has_more && eligible {
+                                        let cooldown = Duration::from_secs(60);
+                                        if let Ok(mut cds) = provider_cooldowns_bg.lock() {
+                                            cds.insert(provider_kind, Instant::now() + cooldown);
+                                        }
+                                        runtime.ctx.record_voice_provider_cooldown(
+                                            "local_realtime",
+                                            cooldown.as_secs(),
+                                        );
+                                        log::warn!(
+                                            event = "voice_provider_fallback",
+                                            from = "local_realtime",
+                                            to = next_provider,
+                                            reason = reason_tag,
+                                            cooldown_secs = cooldown.as_secs();
+                                            "Local Realtime unavailable ({reason_tag}); falling back to {next_provider} (cooldown {}s)",
+                                            cooldown.as_secs()
+                                        );
+                                        continue;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        quack_agent::VoiceProviderKind::LocalModular => {
+                            let rt_ai =
+                                Self::effective_runtime_ai_config_from(&state_dir_bg, &voice_cfg_bg);
+                            let (asr_url, llm_url, tts_url) = rt_ai.effective_modular_urls();
+                            let (allow_lan_http, allow_loopback, allow_tailscale) =
+                                rt_ai.effective_modular_lan_policy();
+                            let llm_model = if rt_ai.local_modular.llm_model.trim().is_empty() {
+                                quack_agent::DEFAULT_LOCAL_BRAIN_MODEL.to_string()
+                            } else {
+                                rt_ai.local_modular.llm_model.trim().to_string()
+                            };
+                            let local_api_key = quack_agent::resolve_provider_api_key(
+                                &state_dir_bg,
+                                "local_server",
+                                &rt_ai.local_modular.api_key_env,
+                            );
+                            voice_model_id = llm_model.clone();
+                            prompt_sha256 = quack_agent::security::sha256_hex(
+                                cfg.system_instruction.as_bytes(),
+                            );
+                            active_usage_provider = "local_modular";
+                            timer.trace.resumed = false;
+                            timer
+                                .trace
+                                .voice_model_id
+                                .set_trace_str(voice_model_id.clone());
+                            timer
+                                .trace
+                                .prompt_sha256
+                                .set_trace_str(prompt_sha256.clone());
+                            let mod_cfg = VoiceSessionConfig {
+                                model: llm_model.clone(),
+                                system_instruction: cfg.system_instruction.clone(),
+                                voice: quack_agent::resolve_local_voice(
+                                    &rt_ai.local_modular.tts_voice,
+                                ),
+                                tools: cfg.tools.clone(),
+                                manual_vad: false,
+                            };
+                            let mod_opts = quack_agent::ModularVoiceConnectOptions {
+                                asr_base_url: asr_url,
+                                asr_model: rt_ai.local_modular.asr_model.clone(),
+                                llm_base_url: llm_url,
+                                llm_model,
+                                tts_base_url: tts_url,
+                                tts_model: rt_ai.local_modular.tts_model.clone(),
+                                tts_voice: rt_ai.local_modular.tts_voice.clone(),
+                                tts_style_mode: rt_ai.local_modular.tts_style_mode.clone(),
+                                api_key: local_api_key,
+                                allow_lan_http,
+                                allow_loopback,
+                                allow_tailscale,
+                                silence_duration_ms: rt_ai.local_modular.silence_duration_ms,
+                                ..Default::default()
+                            };
+                            let res = tokio::select! {
+                                r = quack_agent::ModularVoiceSession::connect(
+                                    mod_cfg,
+                                    mod_opts,
+                                ) => r,
+                                _ = wake_bg.notified() => return,
+                            };
+                            match res {
+                                Ok(sess) => {
+                                    if let Ok(mut cds) = provider_cooldowns_bg.lock() {
+                                        cds.remove(&provider_kind);
+                                    }
+                                    runtime.ctx.record_voice_provider_connected(
+                                        "local_modular",
+                                        &voice_model_id,
+                                    );
+                                    log::info!(
+                                        event = "voice_provider_connected",
+                                        provider = "local_modular",
+                                        model = voice_model_id.as_str();
+                                        "live voice connected via Local Modular Pipeline"
+                                    );
+                                    connected_session = Some(Arc::new(sess));
+                                    break;
+                                }
+                                Err(err) => {
+                                    let eligible = err.is_fallback_eligible();
+                                    let reason_tag = err.kind_tag();
+                                    last_err = err.to_string();
+                                    if has_more && eligible {
+                                        let cooldown = Duration::from_secs(60);
+                                        if let Ok(mut cds) = provider_cooldowns_bg.lock() {
+                                            cds.insert(provider_kind, Instant::now() + cooldown);
+                                        }
+                                        runtime.ctx.record_voice_provider_cooldown(
+                                            "local_modular",
+                                            cooldown.as_secs(),
+                                        );
+                                        log::warn!(
+                                            event = "voice_provider_fallback",
+                                            from = "local_modular",
+                                            to = next_provider,
+                                            reason = reason_tag,
+                                            cooldown_secs = cooldown.as_secs();
+                                            "Local Modular unavailable ({reason_tag}); falling back to {next_provider} (cooldown {}s)",
+                                            cooldown.as_secs()
+                                        );
+                                        continue;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
                         quack_agent::VoiceProviderKind::OpenAiCodex => {
                             let codex_model = if voice_cfg_bg.codex_model.trim().is_empty() {
                                 quack_agent::DEFAULT_CODEX_LIVE_MODEL.to_string()
@@ -2563,6 +2813,10 @@ impl QuackApplianceController {
                                     if let Ok(mut cds) = provider_cooldowns_bg.lock() {
                                         cds.remove(&provider_kind);
                                     }
+                                    runtime.ctx.record_voice_provider_connected(
+                                        "openai_codex",
+                                        &voice_model_id,
+                                    );
                                     log::info!(
                                         event = "voice_provider_connected",
                                         provider = "openai_codex",
@@ -2584,6 +2838,10 @@ impl QuackApplianceController {
                                         if let Ok(mut cds) = provider_cooldowns_bg.lock() {
                                             cds.insert(provider_kind, Instant::now() + cooldown);
                                         }
+                                        runtime.ctx.record_voice_provider_cooldown(
+                                            "openai_codex",
+                                            cooldown.as_secs(),
+                                        );
                                         log::warn!(
                                             event = "voice_provider_fallback",
                                             from = "openai_codex",
@@ -2656,6 +2914,10 @@ impl QuackApplianceController {
                                     if let Ok(mut cds) = provider_cooldowns_bg.lock() {
                                         cds.remove(&provider_kind);
                                     }
+                                    runtime.ctx.record_voice_provider_connected(
+                                        "xai_grok",
+                                        &voice_model_id,
+                                    );
                                     log::info!(
                                         event = "voice_provider_connected",
                                         provider = "xai_grok",
@@ -2677,6 +2939,10 @@ impl QuackApplianceController {
                                         if let Ok(mut cds) = provider_cooldowns_bg.lock() {
                                             cds.insert(provider_kind, Instant::now() + cooldown);
                                         }
+                                        runtime.ctx.record_voice_provider_cooldown(
+                                            "xai_grok",
+                                            cooldown.as_secs(),
+                                        );
                                         log::warn!(
                                             event = "voice_provider_fallback",
                                             from = "xai_grok",
@@ -2737,6 +3003,10 @@ impl QuackApplianceController {
                                         .prompt_sha256
                                         .set_trace_str(prompt_sha256.clone());
                                     active_usage_provider = "gemini";
+                                    runtime.ctx.record_voice_provider_connected(
+                                        "gemini",
+                                        &voice_model_id,
+                                    );
                                     connected_session = Some(conn.session);
                                     break;
                                 }
@@ -2751,6 +3021,10 @@ impl QuackApplianceController {
                                         if let Ok(mut cds) = provider_cooldowns_bg.lock() {
                                             cds.insert(provider_kind, Instant::now() + cooldown);
                                         }
+                                        runtime.ctx.record_voice_provider_cooldown(
+                                            "gemini",
+                                            cooldown.as_secs(),
+                                        );
                                         log::warn!(
                                             event = "voice_provider_fallback",
                                             from = "gemini",
@@ -7057,6 +7331,16 @@ pub(super) fn resolve_live_voice(runtime: &QuackRuntime) -> String {
 }
 
 fn resolve_configured_assistant_voice(runtime: &QuackRuntime) -> String {
+    let ai_cfg_voice = quack_agent::load_ai_config_readonly(&runtime.ctx.data_dir)
+        .gemini_voice;
+    let ai_trimmed = ai_cfg_voice.trim();
+    if !ai_trimmed.is_empty()
+        && let Some(canonical) = quack_agent::voice::GEMINI_LIVE_VOICES
+            .iter()
+            .find(|v| v.eq_ignore_ascii_case(ai_trimmed))
+    {
+        return (*canonical).to_string();
+    }
     let saved_voice = crate::settings::Settings::in_dir(&runtime.ctx.data_dir)
         .assistant()
         .voice;
@@ -8614,6 +8898,60 @@ mod capture_tests {
             .unwrap();
         let (_gemini_key, candidates) = controller.resolve_voice_candidates().unwrap();
         assert_eq!(candidates, vec![quack_agent::VoiceProviderKind::XaiGrok]);
+
+        // Enabling a Local AI Server + Local Realtime puts LocalRealtime #1 in "auto" mode,
+        // while keeping cloud providers behind it for cooldown failover.
+        let mut local_cfg = quack_agent::RuntimeAiConfig::default();
+        local_cfg.local_server.base_url = "http://192.0.2.50:8080".into();
+        local_cfg.local_realtime.enabled = true;
+        local_cfg.local_modular.enabled = true;
+        quack_agent::save_ai_config(dir.path(), &local_cfg).unwrap();
+
+        controller
+            .runtime()
+            .ctx
+            .settings
+            .patch(quack_agent::state::SettingsPatch {
+                voice_provider: Some("auto".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let (_gemini_key, candidates) = controller.resolve_voice_candidates().unwrap();
+        assert_eq!(
+            candidates,
+            vec![
+                quack_agent::VoiceProviderKind::LocalRealtime,
+                quack_agent::VoiceProviderKind::LocalModular,
+                quack_agent::VoiceProviderKind::OpenAiCodex,
+                quack_agent::VoiceProviderKind::XaiGrok,
+                quack_agent::VoiceProviderKind::Gemini,
+            ]
+        );
+
+        // Explicit "local_realtime" and "local_modular" pin strictly to their respective backends.
+        controller
+            .runtime()
+            .ctx
+            .settings
+            .patch(quack_agent::state::SettingsPatch {
+                voice_provider: Some("local_realtime".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let (_gemini_key, candidates) = controller.resolve_voice_candidates().unwrap();
+        assert_eq!(candidates, vec![quack_agent::VoiceProviderKind::LocalRealtime]);
+
+        controller
+            .runtime()
+            .ctx
+            .settings
+            .patch(quack_agent::state::SettingsPatch {
+                voice_provider: Some("local_modular".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let (_gemini_key, candidates) = controller.resolve_voice_candidates().unwrap();
+        assert_eq!(candidates, vec![quack_agent::VoiceProviderKind::LocalModular]);
     }
 
     #[cfg(feature = "qa")]

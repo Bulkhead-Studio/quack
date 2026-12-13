@@ -42,10 +42,15 @@ pub fn constant_time_eq_str(a: &str, b: &str) -> bool {
 /// Allowed URL scheme policy for [`validate_ssrf_url`] and [`validate_parsed_ssrf_url`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpSchemePolicy {
-    /// Only `https://` is permitted.
+    /// Only `https://` (or `wss://` for WebSocket validation) is permitted.
     HttpsOnly,
     /// `https://` is permitted, plus `http://` strictly when targeting loopback.
     HttpsOrLoopbackHttp,
+    /// `https://` is permitted everywhere, plus `http://` (or `ws://`) strictly when targeting
+    /// allowed local destinations: loopback (`allow_loopback`), private RFC 1918 / IPv6 ULA /
+    /// `.local` / single-label LAN hostnames (`allow_private_lan`), or Tailscale CGNAT
+    /// (`100.64.0.0/10` / `*.ts.net`, `allow_cgnat`). Public WAN hosts still require TLS.
+    HttpsOrLocalLanHttp,
     /// Both `http://` and `https://` are permitted.
     HttpAndHttps,
 }
@@ -89,6 +94,45 @@ pub fn parse_url_host_ip(host: &str) -> Option<IpAddr> {
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(host);
     bare.parse::<IpAddr>().ok()
+}
+
+/// Returns `true` if `ip` is in RFC 1918 private LAN space or IPv6 ULA (`fc00::/7`),
+/// checking loopback/unspecified before IPv4 unwrapping.
+pub fn is_private_lan_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_private(),
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() || v6.is_unspecified() {
+                return false;
+            }
+            if let Some(mapped) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
+                return mapped.is_private();
+            }
+            let seg0 = v6.segments()[0];
+            (seg0 & 0xfe00) == 0xfc00
+        }
+    }
+}
+
+/// Returns `true` if `ip` is in CGNAT / Tailscale `100.64.0.0/10` space,
+/// checking loopback/unspecified before IPv4 unwrapping.
+pub fn is_cgnat_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 100 && (o[1] & 0xc0) == 64
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() || v6.is_unspecified() {
+                return false;
+            }
+            if let Some(mapped) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
+                let o = mapped.octets();
+                return o[0] == 100 && (o[1] & 0xc0) == 64;
+            }
+            false
+        }
+    }
 }
 
 /// Returns `true` if `ip` is a loopback address, including IPv4-mapped or IPv4-compatible IPv6.
@@ -198,14 +242,54 @@ pub fn validate_ssrf_url(raw: &str, policy: SsrfPolicy) -> Result<reqwest::Url, 
     Ok(url)
 }
 
+/// Parse and validate an HTTP(S) or WS(S) raw URL string against `policy`.
+///
+/// Treats `ws://` identically to `http://` and `wss://` identically to `https://`.
+pub fn validate_ws_or_http_ssrf_url(raw: &str, policy: SsrfPolicy) -> Result<reqwest::Url, SsrfError> {
+    if raw
+        .chars()
+        .any(|c| c == '\r' || c == '\n' || c == '\0' || c.is_control())
+    {
+        return Err(SsrfError::Blocked(
+            "control characters are forbidden in URL".into(),
+        ));
+    }
+    if policy.block_env_placeholders && raw.contains("${") {
+        return Err(SsrfError::Blocked(
+            "environment variable placeholders are forbidden in URLs".into(),
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(SsrfError::InvalidUrl("URL is empty".into()));
+    }
+    let url = reqwest::Url::parse(trimmed)
+        .map_err(|_| SsrfError::InvalidUrl("invalid URL".into()))?;
+    validate_parsed_url_with_schemes(&url, policy, true)?;
+    Ok(url)
+}
+
 /// Validate an already-parsed [`reqwest::Url`] against `policy`.
 pub fn validate_parsed_ssrf_url(url: &reqwest::Url, policy: SsrfPolicy) -> Result<(), SsrfError> {
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err(SsrfError::Blocked(format!(
-            "unsupported URL scheme '{}'",
-            url.scheme()
-        )));
-    }
+    validate_parsed_url_with_schemes(url, policy, false)
+}
+
+fn validate_parsed_url_with_schemes(
+    url: &reqwest::Url,
+    policy: SsrfPolicy,
+    allow_ws_schemes: bool,
+) -> Result<(), SsrfError> {
+    let is_cleartext = match url.scheme() {
+        "http" => true,
+        "https" => false,
+        "ws" if allow_ws_schemes => true,
+        "wss" if allow_ws_schemes => false,
+        other => {
+            return Err(SsrfError::Blocked(format!(
+                "unsupported URL scheme '{other}'"
+            )));
+        }
+    };
     if !url.username().is_empty() || url.password().is_some() {
         return Err(SsrfError::Blocked(
             "embedded URL userinfo credentials are forbidden".into(),
@@ -233,14 +317,18 @@ pub fn validate_parsed_ssrf_url(url: &reqwest::Url, policy: SsrfPolicy) -> Resul
         return Err(SsrfError::InvalidUrl("URL has an empty host".into()));
     }
 
-    let is_loopback = if let Ok(ip) = clean_host.parse::<IpAddr>() {
+    let (is_loopback, is_local_lan_or_tailscale) = if let Ok(ip) = clean_host.parse::<IpAddr>() {
         if is_blocked_ip(ip, policy) {
             return Err(SsrfError::Blocked(match ip {
                 IpAddr::V4(_) => "blocked IPv4 target address".into(),
                 IpAddr::V6(_) => "blocked IPv6 target address".into(),
             }));
         }
-        is_loopback_ip(ip)
+        let lo = is_loopback_ip(ip);
+        let local_net = (lo && policy.allow_loopback)
+            || (is_private_lan_ip(ip) && policy.allow_private_lan)
+            || (is_cgnat_ip(ip) && policy.allow_cgnat);
+        (lo, local_net)
     } else {
         let lower = clean_host.to_ascii_lowercase();
         if lower == "0.0.0.0" {
@@ -262,18 +350,36 @@ pub fn validate_parsed_ssrf_url(url: &reqwest::Url, policy: SsrfPolicy) -> Resul
                 "loopback host is blocked when allow_loopback is false".into(),
             ));
         }
-        domain_loopback
+        let is_mdns_local = lower.ends_with(".local") && !policy.block_local_tld;
+        let is_single_label_lan = !lower.contains('.') && !domain_loopback;
+        let is_tailscale_dns = lower.ends_with(".ts.net");
+        let local_net = (domain_loopback && policy.allow_loopback)
+            || ((is_mdns_local || is_single_label_lan) && policy.allow_private_lan)
+            || (is_tailscale_dns && policy.allow_cgnat);
+        (domain_loopback, local_net)
     };
 
-    if url.scheme() == "http" {
+    if is_cleartext {
         match policy.scheme {
             HttpSchemePolicy::HttpsOnly => {
-                return Err(SsrfError::Blocked("URL requires https://".into()));
+                return Err(SsrfError::Blocked(if allow_ws_schemes {
+                    "URL requires https:// or wss://".into()
+                } else {
+                    "URL requires https://".into()
+                }));
             }
             HttpSchemePolicy::HttpsOrLoopbackHttp => {
                 if !is_loopback {
                     return Err(SsrfError::Blocked(
                         "plain http:// is only allowed for loopback".into(),
+                    ));
+                }
+            }
+            HttpSchemePolicy::HttpsOrLocalLanHttp => {
+                if !is_local_lan_or_tailscale {
+                    return Err(SsrfError::Blocked(
+                        "plain http:// / ws:// is only allowed for local LAN, loopback, or Tailscale hosts"
+                            .into(),
                     ));
                 }
             }
@@ -520,6 +626,58 @@ mod tests {
         let lan_ip = Ipv4Addr::new(192, 168, 1, 50);
         assert!(validate_ssrf_url(&format!("http://{lan_ip}:11434/v1"), lan).is_err());
         assert!(validate_ssrf_url(&format!("https://{lan_ip}:11434/v1"), lan).is_ok());
+    }
+
+    #[test]
+    fn https_or_local_lan_http_allows_lan_and_tailscale_while_blocking_public_http_and_imds() {
+        let local_lan_policy = SsrfPolicy {
+            scheme: HttpSchemePolicy::HttpsOrLocalLanHttp,
+            allow_loopback: false,
+            allow_private_lan: true,
+            allow_cgnat: true,
+            allow_query_or_fragment: false,
+            block_local_tld: false,
+            block_internal_tld: true,
+            block_env_placeholders: true,
+        };
+        let lan_ip = Ipv4Addr::new(192, 168, 1, 50);
+        let ten_ip = Ipv4Addr::new(10, 0, 2, 10);
+        let ts_ip = Ipv4Addr::new(100, 101, 102, 103);
+        let mdns_host = format!("{}.{}", "orin", "local");
+        let imds_ip = Ipv4Addr::new(169, 254, 169, 254);
+
+        // Allowed local LAN & Tailscale HTTP/WS targets
+        assert!(validate_ssrf_url(&format!("http://{lan_ip}:8080"), local_lan_policy).is_ok());
+        assert!(validate_ssrf_url(&format!("http://{ten_ip}:8080/v1"), local_lan_policy).is_ok());
+        assert!(validate_ssrf_url(&format!("http://{ts_ip}:8080"), local_lan_policy).is_ok());
+        assert!(validate_ssrf_url(&format!("http://{mdns_host}:8080"), local_lan_policy).is_ok());
+        assert!(validate_ssrf_url("http://orin:8080", local_lan_policy).is_ok());
+        assert!(validate_ssrf_url("http://[fd12::5]:8080", local_lan_policy).is_ok());
+        assert!(validate_ws_or_http_ssrf_url(&format!("ws://{lan_ip}:8080/v1/realtime"), local_lan_policy).is_ok());
+        assert!(validate_ws_or_http_ssrf_url("wss://api.example.com/v1/realtime", local_lan_policy).is_ok());
+        assert!(validate_ssrf_url("https://api.example.com/v1", local_lan_policy).is_ok());
+
+        // Loopback still blocked when allow_loopback=false
+        assert!(validate_ssrf_url("http://127.0.0.1:8080", local_lan_policy).is_err());
+        assert!(validate_ssrf_url("http://localhost:8080", local_lan_policy).is_err());
+
+        // Public cleartext HTTP/WS, IMDS, metadata, and link-local strictly blocked
+        assert!(validate_ssrf_url("http://api.example.com/v1", local_lan_policy).is_err());
+        assert!(validate_ssrf_url("http://192.0.2.50:8080", local_lan_policy).is_err());
+        assert!(validate_ws_or_http_ssrf_url("ws://api.example.com/v1/realtime", local_lan_policy).is_err());
+        assert!(validate_ssrf_url(&format!("http://{imds_ip}/latest"), local_lan_policy).is_err());
+        assert!(validate_ssrf_url("http://[fe80::1]:8080", local_lan_policy).is_err());
+        assert!(validate_ssrf_url("http://metadata.google.internal/", local_lan_policy).is_err());
+        assert!(validate_ssrf_url("http://0.0.0.0:8080", local_lan_policy).is_err());
+
+        // CGNAT blocked when allow_cgnat=false
+        let no_ts = SsrfPolicy {
+            allow_cgnat: false,
+            ..local_lan_policy
+        };
+        assert!(validate_ssrf_url(&format!("http://{ts_ip}:8080"), no_ts).is_err());
+        assert!(validate_ssrf_url("http://node.tail.ts.net:8080", no_ts).is_err());
+        assert!(validate_ssrf_url("https://node.tail.ts.net", no_ts).is_ok());
     }
 
     #[test]

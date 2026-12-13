@@ -24,6 +24,8 @@ final class FlockCoordinator {
     private(set) var youtubePolicyByUnitId: [String: YouTubePolicySnapshot] = [:]
     private(set) var youtubeLoungeByUnitId: [String: YouTubeLoungeStatus] = [:]
     private(set) var pinnedMusicByUnitId: [String: PinnedMusicList] = [:]
+    private(set) var aiProbeResultsByUnitId: [String: AiServerProbeResultSnapshot] = [:]
+    private(set) var isProbingAIServer = false
     private(set) var loadingUnitIds: Set<String> = []
     private(set) var authExpiredUnitIds: Set<String> = []
     private(set) var activeSyncByUnitId: [String: SyncProgress] = [:]
@@ -1307,6 +1309,143 @@ final class FlockCoordinator {
         } catch {
             if let rollback { statesByUnitId[unit.id] = rollback }
             handleError(error, for: unit.id)
+        }
+    }
+
+    func probeAIServer(
+        unit: SavedUnit,
+        serverURL: String? = nil,
+        apiKey: String? = nil,
+        allowLanHttp: Bool = true,
+        allowLoopback: Bool = false,
+        allowTailscale: Bool = true
+    ) async -> AiServerProbeResultSnapshot? {
+        guard let ctx = connectionContext(for: unit) else { return nil }
+        isProbingAIServer = true
+        defer { isProbingAIServer = false }
+        do {
+            let result = try await apiClient.probeAIServer(
+                baseURL: ctx.baseURL,
+                bearerToken: ctx.token,
+                serverURL: serverURL,
+                apiKey: apiKey,
+                allowLanHttp: allowLanHttp,
+                allowLoopback: allowLoopback,
+                allowTailscale: allowTailscale
+            )
+            aiProbeResultsByUnitId[unit.id] = result
+            if result.ok {
+                statusNotice = "Connected to Local AI Server (\(result.latencyMs) ms · \(result.models.count) models)."
+            } else if let err = result.error {
+                errorMessage = err
+            }
+            return result
+        } catch {
+            handleError(error, for: unit.id)
+            return nil
+        }
+    }
+
+    func saveLocalAIServer(
+        unit: SavedUnit,
+        serverURL: String,
+        apiKey: String? = nil,
+        clearApiKey: Bool = false,
+        allowLanHttp: Bool = true,
+        allowLoopback: Bool = false,
+        allowTailscale: Bool = true,
+        applyPreset: String? = nil,
+        voice: String? = nil
+    ) async -> Bool {
+        guard let ctx = connectionContext(for: unit) else { return false }
+        let discovered = aiProbeResultsByUnitId[unit.id]?.recommended
+        do {
+            let updated = try await apiClient.saveLocalAIServer(
+                baseURL: ctx.baseURL,
+                bearerToken: ctx.token,
+                serverURL: serverURL,
+                apiKey: apiKey,
+                clearApiKey: clearApiKey,
+                allowLanHttp: allowLanHttp,
+                allowLoopback: allowLoopback,
+                allowTailscale: allowTailscale,
+                applyPreset: applyPreset,
+                discoveredModels: discovered,
+                voice: voice
+            )
+            if var state = statesByUnitId[unit.id] {
+                state.aiConfig = updated
+                statesByUnitId[unit.id] = state
+            }
+            statusNotice = applyPreset != nil
+                ? "Activated Local AI Server for Voice & Brain on \(unit.friendlyName)."
+                : "Saved Local AI Server on \(unit.friendlyName)."
+            await refreshUnit(unit, includeSecondary: false, silent: true)
+            return true
+        } catch {
+            handleError(error, for: unit.id)
+            return false
+        }
+    }
+
+    func updateAIVoiceConfig(
+        unit: SavedUnit,
+        voiceProvider: String? = nil,
+        codexVoice: String? = nil,
+        xaiVoice: String? = nil,
+        geminiVoice: String? = nil,
+        localRealtime: LocalRealtimeVoiceConfigSnapshot? = nil,
+        localModular: LocalModularVoiceConfigSnapshot? = nil
+    ) async -> Bool {
+        guard let ctx = connectionContext(for: unit) else { return false }
+        do {
+            let updated = try await apiClient.updateAIVoiceConfig(
+                baseURL: ctx.baseURL,
+                bearerToken: ctx.token,
+                voiceProvider: voiceProvider,
+                codexVoice: codexVoice,
+                xaiVoice: xaiVoice,
+                geminiVoice: geminiVoice,
+                localRealtime: localRealtime,
+                localModular: localModular
+            )
+            if var state = statesByUnitId[unit.id] {
+                if let voiceProvider { state.settings.settings.voiceProvider = voiceProvider }
+                if let codexVoice { state.settings.settings.codexVoice = codexVoice }
+                if let xaiVoice { state.settings.settings.xaiVoice = xaiVoice }
+                state.aiConfig = updated
+                statesByUnitId[unit.id] = state
+            }
+            statusNotice = "Updated Voice (System 1) settings on \(unit.friendlyName)."
+            await refreshUnit(unit, includeSecondary: false, silent: true)
+            return true
+        } catch {
+            handleError(error, for: unit.id)
+            return false
+        }
+    }
+
+    func updateAISystem2Config(
+        unit: SavedUnit,
+        config: RuntimeSystem2ConfigSnapshot
+    ) async -> Bool {
+        guard let ctx = connectionContext(for: unit) else { return false }
+        do {
+            let updated = try await apiClient.updateAISystem2Config(
+                baseURL: ctx.baseURL,
+                bearerToken: ctx.token,
+                config: config
+            )
+            if var state = statesByUnitId[unit.id] {
+                state.aiConfig = updated
+                statesByUnitId[unit.id] = state
+            }
+            statusNotice = "Hot-reloaded Brain (System 2) on \(unit.friendlyName)."
+            await refreshUnit(unit, includeSecondary: false, silent: true)
+            return true
+        } catch {
+            handleError(error, for: unit.id)
+            return false
         }
     }
 

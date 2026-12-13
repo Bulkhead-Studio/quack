@@ -210,6 +210,11 @@ fn is_owner_only_route(method: &str, path: &str) -> bool {
             | ("POST", "/api/auth/xai/device/start")
             | ("POST", "/api/auth/xai/device/poll")
             | ("POST", "/api/auth/voice-provider")
+            | ("GET", "/api/ai/config")
+            | ("POST", "/api/ai/local-server")
+            | ("POST", "/api/ai/voice")
+            | ("POST", "/api/ai/system2")
+            | ("POST", "/api/ai/probe")
             | ("POST", "/api/usage/budget")
             | ("GET", "/api/ha/status")
             | ("POST", "/api/ha/oauth/start")
@@ -2131,6 +2136,11 @@ async fn dispatch_request(
         ("POST", "/api/auth/xai/device/start") => handle_auth_xai_device_start(state).await,
         ("POST", "/api/auth/xai/device/poll") => handle_auth_xai_device_poll(state).await,
         ("POST", "/api/auth/voice-provider") => handle_auth_voice_provider(state, req).await,
+        ("GET", "/api/ai/config") => HttpResponse::json("200 OK", build_ai_config_snapshot(state)),
+        ("POST", "/api/ai/local-server") => handle_ai_local_server(state, req).await,
+        ("POST", "/api/ai/voice") => handle_ai_voice(state, req).await,
+        ("POST", "/api/ai/system2") => handle_ai_system2(state, req).await,
+        ("POST", "/api/ai/probe") => handle_ai_probe(state, req).await,
         ("GET", "/api/usage") => {
             HttpResponse::json("200 OK", json!(state.runtime.ctx.api_usage.summary()))
         }
@@ -2739,6 +2749,7 @@ async fn handle_get_state(
             "music": music.output,
             "wake": wake.output,
             "auth": auth,
+            "ai_config": build_ai_config_snapshot(state),
             "api_usage": state.runtime.ctx.api_usage.summary(),
             "home_assistant": home_assistant,
             "current_device": {
@@ -5095,8 +5106,9 @@ fn handle_link_shared_albums(state: &Arc<CompanionState>, req: &ParsedRequest) -
     }
 }
 
-fn ai_provider_catalog() -> [(&'static str, &'static str, &'static str); 6] {
+fn ai_provider_catalog() -> [(&'static str, &'static str, &'static str); 7] {
     [
+        ("local_server", "Local AI Server", ""),
         ("openai_codex", "ChatGPT (Sign in with GPT)", ""),
         ("xai_oauth", "xAI Grok (Sign in with xAI)", ""),
         ("gemini", "Google Gemini", "GEMINI_API_KEY"),
@@ -5322,6 +5334,7 @@ async fn handle_auth_provider(state: &Arc<CompanionState>, req: &ParsedRequest) 
                 return HttpResponse::json("500 Internal Server Error", json!({ "error": e }));
             }
         }
+        let _ = state.runtime.ctx.reload_system2_from_disk();
         state.mark_ui_dirty();
         schedule_ai_auth_flock_sync(state);
         return HttpResponse::json(
@@ -5366,6 +5379,7 @@ async fn handle_auth_provider(state: &Arc<CompanionState>, req: &ParsedRequest) 
         }
     }
 
+    let _ = state.runtime.ctx.reload_system2_from_disk();
     state.mark_ui_dirty();
     schedule_ai_auth_flock_sync(state);
     HttpResponse::json(
@@ -5647,6 +5661,7 @@ async fn handle_auth_oauth_exchange(state: &Arc<CompanionState>, req: &ParsedReq
         }
     }
 
+    let _ = state.runtime.ctx.reload_system2_from_disk();
     state.mark_ui_dirty();
     schedule_ai_auth_flock_sync(state);
     HttpResponse::json(
@@ -5733,6 +5748,7 @@ async fn handle_auth_codex_device_poll(state: &Arc<CompanionState>) -> HttpRespo
                 }
             }
             *state.codex_device_pending.lock().unwrap() = None;
+            let _ = state.runtime.ctx.reload_system2_from_disk();
             state.mark_ui_dirty();
             schedule_ai_auth_flock_sync(state);
             HttpResponse::json(
@@ -5816,6 +5832,7 @@ async fn handle_auth_xai_device_poll(state: &Arc<CompanionState>) -> HttpRespons
                 }
             }
             *state.xai_device_pending.lock().unwrap() = None;
+            let _ = state.runtime.ctx.reload_system2_from_disk();
             state.mark_ui_dirty();
             schedule_ai_auth_flock_sync(state);
             HttpResponse::json(
@@ -5887,6 +5904,497 @@ async fn handle_auth_voice_provider(
             "xai_voice": updated.xai_voice,
         }),
     )
+}
+
+fn build_ai_config_snapshot(state: &CompanionState) -> Value {
+    let cfg = crate::ai_config::load_ai_config_readonly(&state.config.state_dir);
+    let saved_auth = load_ai_auth(&state.ai_auth_path).unwrap_or_default();
+    let local_key_entry = saved_auth.providers.get("local_server");
+    let voice_runtime = state.runtime.ctx.voice_runtime_status();
+    let system2_active: Vec<Value> = state
+        .runtime
+        .ctx
+        .system2
+        .active_providers_summary()
+        .into_iter()
+        .map(|(id, roles)| json!({ "id": id, "roles": roles }))
+        .collect();
+    json!({
+        "local_server": {
+            "base_url": cfg.local_server.base_url,
+            "allow_lan_http": cfg.local_server.allow_lan_http,
+            "allow_loopback": cfg.local_server.allow_loopback,
+            "allow_tailscale": cfg.local_server.allow_tailscale,
+            "has_api_key": local_key_entry.is_some(),
+            "api_key_hint": local_key_entry.map(|e| redact_secret_hint(&e.credential)),
+        },
+        "local_realtime": cfg.local_realtime,
+        "local_modular": cfg.local_modular,
+        "system2": cfg.system2,
+        "gemini_voice": cfg.gemini_voice,
+        "voice_runtime": voice_runtime,
+        "system2_active": system2_active,
+        "system2_revision": state.runtime.ctx.system2.config_revision(),
+    })
+}
+
+async fn handle_ai_local_server(
+    state: &Arc<CompanionState>,
+    req: &ParsedRequest,
+) -> HttpResponse {
+    let Ok(payload) = serde_json::from_slice::<Value>(&req.body) else {
+        return HttpResponse::json("400 Bad Request", json!({ "error": "invalid json" }));
+    };
+    let current = crate::ai_config::load_ai_config_readonly(&state.config.state_dir);
+    let base_url = payload
+        .get("base_url")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| current.local_server.base_url.clone());
+    let allow_lan_http = payload
+        .get("allow_lan_http")
+        .and_then(Value::as_bool)
+        .unwrap_or(current.local_server.allow_lan_http);
+    let allow_loopback = payload
+        .get("allow_loopback")
+        .and_then(Value::as_bool)
+        .unwrap_or(current.local_server.allow_loopback);
+    let allow_tailscale = payload
+        .get("allow_tailscale")
+        .and_then(Value::as_bool)
+        .unwrap_or(current.local_server.allow_tailscale);
+
+    if !base_url.is_empty()
+        && let Err(err) = crate::system2::validate_provider_url_with_policy(
+            &base_url,
+            allow_loopback,
+            allow_lan_http,
+            allow_tailscale,
+        )
+    {
+        return HttpResponse::json("400 Bad Request", json!({ "error": err.to_string() }));
+    }
+
+    let unit_id = state.runtime.ctx.family_link.unit_id();
+    let clear_api_key = payload
+        .get("clear_api_key")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if clear_api_key {
+        let _lock = state.auth_file_lock.lock().unwrap();
+        let _ = crate::ai_auth_store::disconnect_provider_credential(
+            &state.config.state_dir,
+            "local_server",
+            Some(&unit_id),
+        );
+    } else if let Some(raw_key) = payload
+        .get("api_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if raw_key.len() > MAX_API_KEY_BYTES || raw_key.chars().any(char::is_control) {
+            return HttpResponse::json(
+                "400 Bad Request",
+                json!({ "error": "invalid local server api_key" }),
+            );
+        }
+        let _lock = state.auth_file_lock.lock().unwrap();
+        if let Err(e) = crate::ai_auth_store::save_provider_credential(
+            &state.config.state_dir,
+            "local_server",
+            StoredAuthCredential {
+                credential: raw_key.to_string(),
+                refresh_token: None,
+                source: "saved".to_string(),
+                updated_at: now_epoch_u64(),
+                ..Default::default()
+            },
+            Some(&unit_id),
+        ) {
+            return HttpResponse::json("500 Internal Server Error", json!({ "error": e }));
+        }
+    }
+
+    let apply_preset = payload
+        .get("apply_preset")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    let discovered = payload.get("discovered_models");
+    let voice_opt = payload
+        .get("voice")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(crate::voice_openai_realtime::resolve_local_voice);
+
+    let mut next_voice_provider: Option<String> = None;
+    let update_res = crate::ai_config::update_ai_config(
+        &state.config.state_dir,
+        Some(&unit_id),
+        |cfg| {
+            cfg.local_server.base_url = base_url.clone();
+            cfg.local_server.allow_lan_http = allow_lan_http;
+            cfg.local_server.allow_loopback = allow_loopback;
+            cfg.local_server.allow_tailscale = allow_tailscale;
+            if let Some(d) = discovered {
+                if let Some(m) = d.get("realtime").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                    cfg.local_realtime.model = m.trim().to_string();
+                }
+                if let Some(m) = d.get("asr").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                    cfg.local_modular.asr_model = m.trim().to_string();
+                }
+                if let Some(m) = d.get("chat").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                    cfg.local_modular.llm_model = m.trim().to_string();
+                    cfg.system2.model = m.trim().to_string();
+                }
+                if let Some(m) = d.get("tts").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                    cfg.local_modular.tts_model = m.trim().to_string();
+                }
+            }
+            if let Some(ref v) = voice_opt {
+                cfg.local_realtime.voice = v.clone();
+                cfg.local_modular.tts_voice = v.clone();
+            }
+            match apply_preset.as_deref() {
+                Some("voice_and_brain" | "voice_realtime_and_brain") => {
+                    cfg.local_realtime.enabled = true;
+                    cfg.local_realtime.use_shared_server = true;
+                    cfg.system2.preset = "local_server".to_string();
+                    next_voice_provider = Some("local_realtime".to_string());
+                }
+                Some("voice_modular_and_brain") => {
+                    cfg.local_modular.enabled = true;
+                    cfg.local_modular.use_shared_server = true;
+                    cfg.system2.preset = "local_server".to_string();
+                    next_voice_provider = Some("local_modular".to_string());
+                }
+                Some("voice_only") => {
+                    cfg.local_realtime.enabled = true;
+                    cfg.local_realtime.use_shared_server = true;
+                    next_voice_provider = Some("local_realtime".to_string());
+                }
+                Some("brain_only") => {
+                    cfg.system2.preset = "local_server".to_string();
+                }
+                _ => {}
+            }
+            Ok(())
+        },
+    );
+    if let Err(err) = update_res {
+        return HttpResponse::json("500 Internal Server Error", json!({ "error": err }));
+    }
+
+    if let Some(vp) = next_voice_provider {
+        let _ = state.runtime.ctx.settings.patch(crate::state::SettingsPatch {
+            voice_provider: Some(vp),
+            ..Default::default()
+        });
+        let _lock = state.auth_file_lock.lock().unwrap();
+        let _ = crate::ai_auth_store::bump_voice_prefs_revision(&state.config.state_dir, &unit_id);
+    }
+
+    let _ = state.runtime.ctx.reload_system2_from_disk();
+    state.mark_ui_dirty();
+    schedule_ai_auth_flock_sync(state);
+
+    HttpResponse::json(
+        "200 OK",
+        json!({
+            "ok": true,
+            "ai_config": build_ai_config_snapshot(state),
+            "auth": build_auth_status(&state.ai_auth_path),
+            "settings": state.runtime.ctx.settings.get(),
+        }),
+    )
+}
+
+async fn handle_ai_voice(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpResponse {
+    let Ok(payload) = serde_json::from_slice::<Value>(&req.body) else {
+        return HttpResponse::json("400 Bad Request", json!({ "error": "invalid json" }));
+    };
+
+    let voice_provider = payload
+        .get("voice_provider")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let codex_voice = payload
+        .get("codex_voice")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let xai_voice = payload
+        .get("xai_voice")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let gemini_voice = payload
+        .get("gemini_voice")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string());
+
+    let parsed_realtime: Option<crate::ai_config::LocalRealtimeVoiceConfig> = match payload
+        .get("local_realtime")
+    {
+        Some(v) if !v.is_null() => match serde_json::from_value(v.clone()) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                return HttpResponse::json(
+                    "400 Bad Request",
+                    json!({ "error": format!("invalid local_realtime config: {e}") }),
+                );
+            }
+        },
+        _ => None,
+    };
+    let parsed_modular: Option<crate::ai_config::LocalModularVoiceConfig> = match payload
+        .get("local_modular")
+    {
+        Some(v) if !v.is_null() => match serde_json::from_value(v.clone()) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                return HttpResponse::json(
+                    "400 Bad Request",
+                    json!({ "error": format!("invalid local_modular config: {e}") }),
+                );
+            }
+        },
+        _ => None,
+    };
+
+    // Validate any explicit override URLs before persisting.
+    if let Some(ref rt) = parsed_realtime
+        && !rt.use_shared_server
+        && !rt.base_url.trim().is_empty()
+    {
+        let opts = crate::voice_openai_realtime::LocalRealtimeConnectOptions {
+            base_url: rt.base_url.clone(),
+            allow_lan_http: rt.allow_lan_http,
+            allow_loopback: rt.allow_loopback,
+            allow_tailscale: rt.allow_tailscale,
+            ..Default::default()
+        };
+        if let Err(err) = crate::voice_openai_realtime::build_local_realtime_ws_url(&opts, &rt.model)
+        {
+            return HttpResponse::json("400 Bad Request", json!({ "error": err.to_string() }));
+        }
+    }
+    if let Some(ref md) = parsed_modular
+        && !md.use_shared_server
+    {
+        for raw_url in [&md.asr_base_url, &md.llm_base_url, &md.tts_base_url] {
+            if !raw_url.trim().is_empty()
+                && let Err(err) = crate::system2::validate_provider_url_with_policy(
+                    raw_url,
+                    md.allow_loopback,
+                    md.allow_lan_http,
+                    md.allow_tailscale,
+                )
+            {
+                return HttpResponse::json("400 Bad Request", json!({ "error": err.to_string() }));
+            }
+        }
+    }
+
+    if voice_provider.is_some() || codex_voice.is_some() || xai_voice.is_some() {
+        let patch = crate::state::SettingsPatch {
+            voice_provider: voice_provider.clone(),
+            codex_voice,
+            xai_voice,
+            ..Default::default()
+        };
+        if let Err(err) = state.runtime.ctx.settings.patch(patch) {
+            return HttpResponse::json("400 Bad Request", json!({ "error": err }));
+        }
+    }
+
+    let unit_id = state.runtime.ctx.family_link.unit_id();
+    let enable_realtime_from_mode = voice_provider.as_deref() == Some("local_realtime");
+    let enable_modular_from_mode = voice_provider.as_deref() == Some("local_modular");
+    if parsed_realtime.is_some()
+        || parsed_modular.is_some()
+        || gemini_voice.is_some()
+        || enable_realtime_from_mode
+        || enable_modular_from_mode
+    {
+        if let Err(err) = crate::ai_config::update_ai_config(
+            &state.config.state_dir,
+            Some(&unit_id),
+            |cfg| {
+                if let Some(mut rt) = parsed_realtime.clone() {
+                    rt.voice = crate::voice_openai_realtime::resolve_local_voice(&rt.voice);
+                    rt.silence_duration_ms = rt.silence_duration_ms.clamp(200, 1500);
+                    rt.uplink_batch_ms = rt.uplink_batch_ms.clamp(20, 200);
+                    cfg.local_realtime = rt;
+                }
+                if let Some(mut md) = parsed_modular.clone() {
+                    md.tts_voice = crate::voice_openai_realtime::resolve_local_voice(&md.tts_voice);
+                    md.silence_duration_ms = md.silence_duration_ms.clamp(200, 1500);
+                    cfg.local_modular = md;
+                }
+                if enable_realtime_from_mode {
+                    cfg.local_realtime.enabled = true;
+                }
+                if enable_modular_from_mode {
+                    cfg.local_modular.enabled = true;
+                }
+                if let Some(ref gv) = gemini_voice {
+                    cfg.gemini_voice = gv.clone();
+                }
+                Ok(())
+            },
+        ) {
+            return HttpResponse::json("500 Internal Server Error", json!({ "error": err }));
+        }
+    }
+
+    {
+        let _lock = state.auth_file_lock.lock().unwrap();
+        let _ = crate::ai_auth_store::bump_voice_prefs_revision(&state.config.state_dir, &unit_id);
+    }
+    state.mark_ui_dirty();
+    schedule_ai_auth_flock_sync(state);
+
+    let updated = state.runtime.ctx.settings.get();
+    HttpResponse::json(
+        "200 OK",
+        json!({
+            "ok": true,
+            "voice_provider": updated.voice_provider,
+            "codex_voice": updated.codex_voice,
+            "xai_voice": updated.xai_voice,
+            "ai_config": build_ai_config_snapshot(state),
+        }),
+    )
+}
+
+async fn handle_ai_system2(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpResponse {
+    let Ok(s2_cfg) = serde_json::from_slice::<crate::ai_config::RuntimeSystem2Config>(&req.body)
+    else {
+        return HttpResponse::json("400 Bad Request", json!({ "error": "invalid system2 json" }));
+    };
+
+    // Validate custom base URLs up front before committing to disk.
+    if !s2_cfg.custom_base_url.trim().is_empty()
+        && let Err(err) = crate::system2::validate_provider_url_with_policy(
+            &s2_cfg.custom_base_url,
+            s2_cfg.allow_loopback,
+            s2_cfg.allow_lan_http,
+            s2_cfg.allow_tailscale,
+        )
+    {
+        return HttpResponse::json("400 Bad Request", json!({ "error": err.to_string() }));
+    }
+    for ov in [
+        &s2_cfg.boards_override,
+        &s2_cfg.canvas_override,
+        &s2_cfg.reasoning_override,
+    ] {
+        if ov.enabled
+            && !ov.base_url.trim().is_empty()
+            && let Err(err) = crate::system2::validate_provider_url_with_policy(
+                &ov.base_url,
+                s2_cfg.allow_loopback,
+                s2_cfg.allow_lan_http,
+                s2_cfg.allow_tailscale,
+            )
+        {
+            return HttpResponse::json("400 Bad Request", json!({ "error": err.to_string() }));
+        }
+    }
+
+    let unit_id = state.runtime.ctx.family_link.unit_id();
+    let prev = crate::ai_config::load_ai_config_readonly(&state.config.state_dir);
+    if let Err(err) = crate::ai_config::update_ai_config(
+        &state.config.state_dir,
+        Some(&unit_id),
+        |cfg| {
+            cfg.system2 = s2_cfg;
+            Ok(())
+        },
+    ) {
+        return HttpResponse::json("500 Internal Server Error", json!({ "error": err }));
+    }
+
+    let reload_rev = match state.runtime.ctx.reload_system2_from_disk() {
+        Ok(rev) => rev,
+        Err(err) => {
+            // Roll back on invalid router construction so live System 2 stays healthy.
+            let _ = crate::ai_config::save_ai_config(&state.config.state_dir, &prev);
+            let _ = state.runtime.ctx.reload_system2_from_disk();
+            return HttpResponse::json("400 Bad Request", json!({ "error": err }));
+        }
+    };
+
+    state.mark_ui_dirty();
+    schedule_ai_auth_flock_sync(state);
+
+    HttpResponse::json(
+        "200 OK",
+        json!({
+            "ok": true,
+            "system2_revision": reload_rev,
+            "ai_config": build_ai_config_snapshot(state),
+        }),
+    )
+}
+
+async fn handle_ai_probe(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpResponse {
+    let payload: Value = if req.body.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice(&req.body) {
+            Ok(v) => v,
+            Err(_) => {
+                return HttpResponse::json("400 Bad Request", json!({ "error": "invalid json" }));
+            }
+        }
+    };
+    let saved = crate::ai_config::load_ai_config_readonly(&state.config.state_dir);
+    let base_url = payload
+        .get("base_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| saved.local_server.base_url.clone());
+    if base_url.trim().is_empty() {
+        return HttpResponse::json(
+            "400 Bad Request",
+            json!({ "error": "base_url is required to probe a server" }),
+        );
+    }
+    let allow_lan_http = payload
+        .get("allow_lan_http")
+        .and_then(Value::as_bool)
+        .unwrap_or(saved.local_server.allow_lan_http);
+    let allow_loopback = payload
+        .get("allow_loopback")
+        .and_then(Value::as_bool)
+        .unwrap_or(saved.local_server.allow_loopback);
+    let allow_tailscale = payload
+        .get("allow_tailscale")
+        .and_then(Value::as_bool)
+        .unwrap_or(saved.local_server.allow_tailscale);
+    let api_key = payload
+        .get("api_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| resolve_provider_api_key(&state.config.state_dir, "local_server", ""));
+
+    match crate::ai_config::probe_ai_server(
+        &base_url,
+        api_key.as_deref(),
+        allow_lan_http,
+        allow_loopback,
+        allow_tailscale,
+    )
+    .await
+    {
+        Ok(res) => HttpResponse::json("200 OK", json!(res)),
+        Err(err) => HttpResponse::json("400 Bad Request", json!({ "error": err })),
+    }
 }
 
 fn build_ai_auth_flock_snapshot(
@@ -6083,6 +6591,7 @@ async fn handle_ai_auth_flock_update(
                     ..Default::default()
                 });
             }
+            let _ = state.runtime.ctx.reload_system2_from_disk();
             state.mark_ui_dirty();
             schedule_ai_auth_flock_sync(state);
             log::info!(
@@ -14139,6 +14648,178 @@ mod tests {
             .iter()
             .any(|f| f.contains("metric units")));
 
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn companion_ai_endpoints_probe_save_hot_reload_and_enforce_owner_rbac() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let mock_srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = mock_listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let body = if path == "/health" {
+                    json!({
+                        "status": "ok",
+                        "model": "qwen4-35b-a3b",
+                        "capabilities": {"chat": true, "realtime": true, "asr": true, "tts": true},
+                        "voice": {
+                            "realtime_model": "orin-voice-trilingual",
+                            "asr_model": "whisper-large-v3-turbo-trilingual",
+                            "tts_model": "qwen3-tts-trilingual",
+                            "voices": ["serena", "ryan", "aiden", "vivian"],
+                            "languages": ["en", "he", "ru"]
+                        }
+                    })
+                    .to_string()
+                } else {
+                    json!({
+                        "object": "list",
+                        "data": [
+                            {"id": "qwen4-35b-a3b", "meta": {"role": "chat"}},
+                            {"id": "orin-voice-trilingual", "meta": {"role": "realtime"}}
+                        ]
+                    })
+                    .to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().to_path_buf();
+        let rt = QuackRuntime::new(crate::tools::QuackRuntimeConfig::new(state_dir.clone())).unwrap();
+        let handle = start_companion_server(
+            Arc::clone(&rt),
+            CompanionConfig {
+                bind_addr: "127.0.0.1:0".into(),
+                friendly_name: "Office".into(),
+                mdns_hostname: "quack-office".into(),
+                state_dir: state_dir.clone(),
+                ui_dirty: None,
+            },
+        )
+        .await
+        .unwrap();
+        let base = format!("http://{}", handle.local_addr());
+        let client = reqwest::Client::new();
+
+        // Pair Owner device
+        let snap = handle.start_qr_pairing("127.0.0.1");
+        let code = snap.qr_pair_url.unwrap().split("pair=").nth(1).unwrap().to_string();
+        let claimed: Value = client
+            .post(format!("{base}/api/pair/claim"))
+            .header("X-Quack-Client", "ios-native")
+            .json(&json!({ "code": code, "device_name": "OwnerPhone" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let token = claimed["token"].as_str().unwrap().to_string();
+
+        // 1. Live probe against loopback mock Orin server discovers models + capabilities.
+        let probe_resp: Value = client
+            .post(format!("{base}/api/ai/probe"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "base_url": format!("http://{mock_addr}"),
+                "allow_lan_http": true,
+                "allow_loopback": true,
+                "allow_tailscale": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(probe_resp["ok"], true);
+        assert_eq!(probe_resp["capabilities"]["realtime"], true);
+        assert_eq!(probe_resp["recommended"]["realtime"], "orin-voice-trilingual");
+
+        // 2. Save Local Server + 1-click "voice_and_brain" preset -> hot-reloads System2Router immediately!
+        let rev_before = rt.ctx.system2.config_revision();
+        let save_resp: Value = client
+            .post(format!("{base}/api/ai/local-server"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "base_url": format!("http://{mock_addr}"),
+                "allow_lan_http": true,
+                "allow_loopback": true,
+                "allow_tailscale": true,
+                "api_key": "test-local-bearer",
+                "apply_preset": "voice_and_brain",
+                "discovered_models": {
+                    "realtime": "orin-voice-trilingual",
+                    "chat": "qwen4-35b-a3b"
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(save_resp["ok"], true);
+        assert_eq!(save_resp["settings"]["voice_provider"], "local_realtime");
+        assert_eq!(save_resp["ai_config"]["local_server"]["has_api_key"], true);
+        assert!(rt.ctx.system2.config_revision() > rev_before);
+        assert!(
+            rt.ctx
+                .system2
+                .active_providers_summary()
+                .iter()
+                .any(|(id, _)| id == "s2-primary-local_server")
+        );
+
+        // 3. GET /api/state exposes ai_config without ever leaking the saved API key.
+        let state_text = client
+            .get(format!("{base}/api/state"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(!state_text.contains("test-local-bearer"));
+        let state_val: Value = serde_json::from_str(&state_text).unwrap();
+        assert_eq!(state_val["ai_config"]["system2"]["preset"], "local_server");
+        assert_eq!(state_val["ai_config"]["local_realtime"]["enabled"], true);
+
+        // 4. SSRF blocks public cleartext HTTP in /api/ai/probe.
+        let blocked = client
+            .post(format!("{base}/api/ai/probe"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "base_url": "http://api.example.com:8080",
+                "allow_lan_http": true,
+                "allow_loopback": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(blocked.status().as_u16(), 400);
+
+        mock_srv.await.unwrap();
         handle.shutdown();
     }
 }

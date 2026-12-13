@@ -334,6 +334,20 @@ const OUTPUT_CONTROL_NAMES: &[&str] = &[
     "sigh",
 ];
 
+const OUTPUT_TONE_DIRECTIVE_PREFIXES: &[&str] = &["tone:", "style:", "emotion:", "mood:"];
+
+const OUTPUT_STANDALONE_TONE_NAMES: &[&str] = &[
+    "warm",
+    "calm",
+    "cheerful",
+    "playful",
+    "soft",
+    "whisper",
+    "whispering",
+    "excited",
+    "empathetic",
+];
+
 fn normalize_control_inner(raw: &str) -> Option<String> {
     if !raw.is_ascii() {
         return None;
@@ -345,7 +359,20 @@ fn normalize_control_inner(raw: &str) -> Option<String> {
     Some(stripped.to_ascii_lowercase())
 }
 
-fn is_output_control_name(raw: &str) -> bool {
+fn is_tone_directive_inner(norm: &str) -> bool {
+    for prefix in OUTPUT_TONE_DIRECTIVE_PREFIXES {
+        if let Some(val) = norm.strip_prefix(prefix) {
+            let v = val.trim();
+            return !v.is_empty()
+                && v.len() <= 24
+                && v.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b' '));
+        }
+    }
+    false
+}
+
+fn is_output_control_name_with_delim(raw: &str, open: Option<u8>) -> bool {
     let Some(norm) = normalize_control_inner(raw) else {
         return false;
     };
@@ -355,9 +382,21 @@ fn is_output_control_name(raw: &str) -> bool {
     {
         return true;
     }
-    OUTPUT_CONTROL_NAMES
-        .iter()
-        .any(|&tok| norm == tok)
+    if is_tone_directive_inner(&norm) {
+        return true;
+    }
+    // Strip bare prosody adjectives like `[warm]` or `<whisper>` only inside non-parenthetical
+    // control delimiters so normal parenthetical prose like "(warm)" is preserved.
+    if matches!(open, Some(b'[' | b'<' | b'{'))
+        && OUTPUT_STANDALONE_TONE_NAMES.iter().any(|&tok| norm == tok)
+    {
+        return true;
+    }
+    OUTPUT_CONTROL_NAMES.iter().any(|&tok| norm == tok)
+}
+
+fn is_output_control_name(raw: &str) -> bool {
+    is_output_control_name_with_delim(raw, None)
 }
 
 fn is_output_control_prefix(raw: &str) -> bool {
@@ -373,8 +412,21 @@ fn is_output_control_prefix(raw: &str) -> bool {
     if let Some(rest) = lower.strip_prefix("ctrl") {
         return rest.bytes().all(|b| b.is_ascii_digit());
     }
+    if OUTPUT_TONE_DIRECTIVE_PREFIXES.iter().any(|&p| {
+        p.starts_with(&lower)
+            || lower.strip_prefix(p).is_some_and(|v| {
+                v.len() <= 24
+                    && v.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b' '))
+            })
+    }) {
+        return true;
+    }
     "ctrl".starts_with(&lower)
         || OUTPUT_CONTROL_NAMES.iter().any(|&tok| tok.starts_with(&lower))
+        || OUTPUT_STANDALONE_TONE_NAMES
+            .iter()
+            .any(|&tok| tok.starts_with(&lower))
 }
 
 fn control_close_for(open: u8) -> Option<u8> {
@@ -432,9 +484,10 @@ fn match_output_control_token(rest: &str) -> Option<usize> {
         return Some(len);
     }
     let bytes = rest.as_bytes();
-    let close = control_close_for(*bytes.first()?)?;
+    let open = *bytes.first()?;
+    let close = control_close_for(open)?;
     let mut end_idx = None;
-    for (i, &b) in bytes.iter().enumerate().skip(1).take(32) {
+    for (i, &b) in bytes.iter().enumerate().skip(1).take(40) {
         if !b.is_ascii() {
             return None;
         }
@@ -447,7 +500,55 @@ fn match_output_control_token(rest: &str) -> Option<usize> {
         }
     }
     let end = end_idx?;
-    is_output_control_name(&rest[1..end]).then_some(end + 1)
+    is_output_control_name_with_delim(&rest[1..end], Some(open)).then_some(end + 1)
+}
+
+/// Extract an optional leading `[tone:<value>]` (or `<style:...>`) brain-driven prosody tag,
+/// returning `(Some(canonical_tone), remainder_trimmed_start)` without leaking the tag into text.
+pub fn extract_leading_tone_tag(raw: &str) -> (Option<String>, &str) {
+    let trimmed = raw.trim_start();
+    let bytes = trimmed.as_bytes();
+    let Some(&open) = bytes.first() else {
+        return (None, raw);
+    };
+    let Some(close) = control_close_for(open) else {
+        return (None, raw);
+    };
+    if !matches!(open, b'[' | b'<' | b'{') {
+        return (None, raw);
+    }
+    let mut end_idx = None;
+    for (i, &b) in bytes.iter().enumerate().skip(1).take(40) {
+        if !b.is_ascii() {
+            return (None, raw);
+        }
+        if b == close {
+            end_idx = Some(i);
+            break;
+        }
+        if control_close_for(b).is_some() {
+            return (None, raw);
+        }
+    }
+    let Some(end) = end_idx else {
+        return (None, raw);
+    };
+    let inner = trimmed[1..end].trim().to_ascii_lowercase();
+    for prefix in OUTPUT_TONE_DIRECTIVE_PREFIXES {
+        if let Some(val) = inner.strip_prefix(prefix) {
+            let clean = val.trim();
+            if !clean.is_empty()
+                && clean.len() <= 24
+                && clean
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b' '))
+            {
+                let rest = trimmed[end + 1..].trim_start();
+                return (Some(clean.to_string()), rest);
+            }
+        }
+    }
+    (None, raw)
 }
 
 /// Matches a malformed orphan closing boundary token (e.g. `speech>` or `no speech>`) at byte

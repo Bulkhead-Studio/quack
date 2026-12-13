@@ -1242,7 +1242,7 @@ impl SettingsStore {
                     let parsed =
                         crate::voice_openai_codex::VoiceProviderPreference::parse(&raw)
                             .ok_or_else(|| {
-                                "voice_provider must be auto, gemini, openai_codex, or xai_grok"
+                                "voice_provider must be auto, local_realtime, local_modular, gemini, openai_codex, or xai_grok"
                                     .to_string()
                             })?;
                     Some(parsed.as_str().to_string())

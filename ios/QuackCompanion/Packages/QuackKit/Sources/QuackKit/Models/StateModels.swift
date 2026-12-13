@@ -1026,10 +1026,20 @@ public struct VoiceProviderPreferences: Codable, Hashable, Sendable {
     public static let xaiLiveVoices: [String] = [
         "ara", "eve", "rex", "sal", "leo"
     ]
+
+    public static let localCanonicalVoices: [String] = [
+        "serena", "ryan", "aiden", "vivian"
+    ]
+
+    public static let geminiLiveVoices: [String] = [
+        "Kore", "Aoede", "Puck", "Charon", "Fenrir"
+    ]
 }
 
 public enum VoiceRoutingOption: String, CaseIterable, Hashable, Identifiable, Sendable {
     case auto = "auto"
+    case localRealtime = "local_realtime"
+    case localModular = "local_modular"
     case openaiCodex = "openai_codex"
     case xaiGrok = "xai_grok"
     case gemini = "gemini"
@@ -1038,7 +1048,9 @@ public enum VoiceRoutingOption: String, CaseIterable, Hashable, Identifiable, Se
 
     public var displayName: String {
         switch self {
-        case .auto: "Auto (ChatGPT → xAI → Gemini)"
+        case .auto: "Auto (Local → ChatGPT → Grok → Gemini)"
+        case .localRealtime: "Local Realtime (WS /v1/realtime)"
+        case .localModular: "Local Modular (ASR → Brain → TTS)"
         case .openaiCodex: "ChatGPT Live only"
         case .xaiGrok: "xAI Grok Live only"
         case .gemini: "Gemini Live only"
@@ -1048,6 +1060,8 @@ public enum VoiceRoutingOption: String, CaseIterable, Hashable, Identifiable, Se
     public var shortLabel: String {
         switch self {
         case .auto: "Auto"
+        case .localRealtime: "Local WS"
+        case .localModular: "Modular"
         case .openaiCodex: "ChatGPT"
         case .xaiGrok: "xAI Grok"
         case .gemini: "Gemini"
@@ -1056,6 +1070,526 @@ public enum VoiceRoutingOption: String, CaseIterable, Hashable, Identifiable, Se
 
     public static func parse(_ raw: String?) -> VoiceRoutingOption {
         VoiceRoutingOption(rawValue: (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) ?? .auto
+    }
+}
+
+public enum System2PresetOption: String, CaseIterable, Hashable, Identifiable, Sendable {
+    case auto = "auto"
+    case localServer = "local_server"
+    case gemini = "gemini"
+    case openai = "openai"
+    case anthropic = "anthropic"
+    case openrouter = "openrouter"
+    case customOpenai = "custom_openai"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .auto: "Auto (Local Server → Cloud)"
+        case .localServer: "Local Server (OpenAI-Compatible)"
+        case .gemini: "Google Gemini"
+        case .openai: "OpenAI"
+        case .anthropic: "Anthropic"
+        case .openrouter: "OpenRouter"
+        case .customOpenai: "Custom OpenAI-Compatible URL"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .auto: "Auto"
+        case .localServer: "Local"
+        case .gemini: "Gemini"
+        case .openai: "OpenAI"
+        case .anthropic: "Anthropic"
+        case .openrouter: "OpenRouter"
+        case .customOpenai: "Custom"
+        }
+    }
+
+    public static func parse(_ raw: String?) -> System2PresetOption {
+        System2PresetOption(rawValue: (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) ?? .auto
+    }
+}
+
+// MARK: - Local AI Server, Voice (System 1) & Brain (System 2) Config
+
+public struct LocalServerSnapshot: Codable, Hashable, Sendable {
+    public var baseUrl: String
+    public var allowLanHttp: Bool
+    public var allowLoopback: Bool
+    public var allowTailscale: Bool
+    public var hasApiKey: Bool
+    public var apiKeyHint: String?
+
+    enum CodingKeys: String, CodingKey {
+        case baseUrl = "base_url"
+        case allowLanHttp = "allow_lan_http"
+        case allowLoopback = "allow_loopback"
+        case allowTailscale = "allow_tailscale"
+        case hasApiKey = "has_api_key"
+        case apiKeyHint = "api_key_hint"
+    }
+
+    public init(
+        baseUrl: String = "",
+        allowLanHttp: Bool = true,
+        allowLoopback: Bool = false,
+        allowTailscale: Bool = true,
+        hasApiKey: Bool = false,
+        apiKeyHint: String? = nil
+    ) {
+        self.baseUrl = baseUrl
+        self.allowLanHttp = allowLanHttp
+        self.allowLoopback = allowLoopback
+        self.allowTailscale = allowTailscale
+        self.hasApiKey = hasApiKey
+        self.apiKeyHint = apiKeyHint
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        baseUrl = try c.decodeIfPresent(String.self, forKey: .baseUrl) ?? ""
+        allowLanHttp = try c.decodeIfPresent(Bool.self, forKey: .allowLanHttp) ?? true
+        allowLoopback = try c.decodeIfPresent(Bool.self, forKey: .allowLoopback) ?? false
+        allowTailscale = try c.decodeIfPresent(Bool.self, forKey: .allowTailscale) ?? true
+        hasApiKey = try c.decodeIfPresent(Bool.self, forKey: .hasApiKey) ?? false
+        apiKeyHint = try c.decodeIfPresent(String.self, forKey: .apiKeyHint)
+    }
+}
+
+public struct LocalRealtimeVoiceConfigSnapshot: Codable, Hashable, Sendable {
+    public var enabled: Bool
+    public var useSharedServer: Bool
+    public var baseUrl: String
+    public var model: String
+    public var voice: String
+    public var allowLanHttp: Bool
+    public var allowLoopback: Bool
+    public var allowTailscale: Bool
+    public var silenceDurationMs: Int
+    public var uplinkBatchMs: Int
+
+    enum CodingKeys: String, CodingKey {
+        case enabled, model, voice
+        case useSharedServer = "use_shared_server"
+        case baseUrl = "base_url"
+        case allowLanHttp = "allow_lan_http"
+        case allowLoopback = "allow_loopback"
+        case allowTailscale = "allow_tailscale"
+        case silenceDurationMs = "silence_duration_ms"
+        case uplinkBatchMs = "uplink_batch_ms"
+    }
+
+    public init(
+        enabled: Bool = false,
+        useSharedServer: Bool = true,
+        baseUrl: String = "",
+        model: String = "orin-voice-trilingual",
+        voice: String = "serena",
+        allowLanHttp: Bool = true,
+        allowLoopback: Bool = false,
+        allowTailscale: Bool = true,
+        silenceDurationMs: Int = 450,
+        uplinkBatchMs: Int = 40
+    ) {
+        self.enabled = enabled
+        self.useSharedServer = useSharedServer
+        self.baseUrl = baseUrl
+        self.model = model
+        self.voice = voice
+        self.allowLanHttp = allowLanHttp
+        self.allowLoopback = allowLoopback
+        self.allowTailscale = allowTailscale
+        self.silenceDurationMs = silenceDurationMs
+        self.uplinkBatchMs = uplinkBatchMs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        useSharedServer = try c.decodeIfPresent(Bool.self, forKey: .useSharedServer) ?? true
+        baseUrl = try c.decodeIfPresent(String.self, forKey: .baseUrl) ?? ""
+        model = try c.decodeIfPresent(String.self, forKey: .model) ?? "orin-voice-trilingual"
+        voice = try c.decodeIfPresent(String.self, forKey: .voice) ?? "serena"
+        allowLanHttp = try c.decodeIfPresent(Bool.self, forKey: .allowLanHttp) ?? true
+        allowLoopback = try c.decodeIfPresent(Bool.self, forKey: .allowLoopback) ?? false
+        allowTailscale = try c.decodeIfPresent(Bool.self, forKey: .allowTailscale) ?? true
+        silenceDurationMs = try c.decodeIfPresent(Int.self, forKey: .silenceDurationMs) ?? 450
+        uplinkBatchMs = try c.decodeIfPresent(Int.self, forKey: .uplinkBatchMs) ?? 40
+    }
+}
+
+public struct LocalModularVoiceConfigSnapshot: Codable, Hashable, Sendable {
+    public var enabled: Bool
+    public var useSharedServer: Bool
+    public var asrBaseUrl: String
+    public var asrModel: String
+    public var llmBaseUrl: String
+    public var llmModel: String
+    public var ttsBaseUrl: String
+    public var ttsModel: String
+    public var ttsVoice: String
+    public var ttsStyleMode: String
+    public var allowLanHttp: Bool
+    public var allowLoopback: Bool
+    public var allowTailscale: Bool
+    public var silenceDurationMs: Int
+
+    enum CodingKeys: String, CodingKey {
+        case enabled
+        case useSharedServer = "use_shared_server"
+        case asrBaseUrl = "asr_base_url"
+        case asrModel = "asr_model"
+        case llmBaseUrl = "llm_base_url"
+        case llmModel = "llm_model"
+        case ttsBaseUrl = "tts_base_url"
+        case ttsModel = "tts_model"
+        case ttsVoice = "tts_voice"
+        case ttsStyleMode = "tts_style_mode"
+        case allowLanHttp = "allow_lan_http"
+        case allowLoopback = "allow_loopback"
+        case allowTailscale = "allow_tailscale"
+        case silenceDurationMs = "silence_duration_ms"
+    }
+
+    public init(
+        enabled: Bool = false,
+        useSharedServer: Bool = true,
+        asrBaseUrl: String = "",
+        asrModel: String = "whisper-large-v3-turbo-trilingual",
+        llmBaseUrl: String = "",
+        llmModel: String = "qwen4-35b-a3b",
+        ttsBaseUrl: String = "",
+        ttsModel: String = "qwen3-tts-trilingual",
+        ttsVoice: String = "serena",
+        ttsStyleMode: String = "auto",
+        allowLanHttp: Bool = true,
+        allowLoopback: Bool = false,
+        allowTailscale: Bool = true,
+        silenceDurationMs: Int = 500
+    ) {
+        self.enabled = enabled
+        self.useSharedServer = useSharedServer
+        self.asrBaseUrl = asrBaseUrl
+        self.asrModel = asrModel
+        self.llmBaseUrl = llmBaseUrl
+        self.llmModel = llmModel
+        self.ttsBaseUrl = ttsBaseUrl
+        self.ttsModel = ttsModel
+        self.ttsVoice = ttsVoice
+        self.ttsStyleMode = ttsStyleMode
+        self.allowLanHttp = allowLanHttp
+        self.allowLoopback = allowLoopback
+        self.allowTailscale = allowTailscale
+        self.silenceDurationMs = silenceDurationMs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        useSharedServer = try c.decodeIfPresent(Bool.self, forKey: .useSharedServer) ?? true
+        asrBaseUrl = try c.decodeIfPresent(String.self, forKey: .asrBaseUrl) ?? ""
+        asrModel = try c.decodeIfPresent(String.self, forKey: .asrModel) ?? "whisper-large-v3-turbo-trilingual"
+        llmBaseUrl = try c.decodeIfPresent(String.self, forKey: .llmBaseUrl) ?? ""
+        llmModel = try c.decodeIfPresent(String.self, forKey: .llmModel) ?? "qwen4-35b-a3b"
+        ttsBaseUrl = try c.decodeIfPresent(String.self, forKey: .ttsBaseUrl) ?? ""
+        ttsModel = try c.decodeIfPresent(String.self, forKey: .ttsModel) ?? "qwen3-tts-trilingual"
+        ttsVoice = try c.decodeIfPresent(String.self, forKey: .ttsVoice) ?? "serena"
+        ttsStyleMode = try c.decodeIfPresent(String.self, forKey: .ttsStyleMode) ?? "auto"
+        allowLanHttp = try c.decodeIfPresent(Bool.self, forKey: .allowLanHttp) ?? true
+        allowLoopback = try c.decodeIfPresent(Bool.self, forKey: .allowLoopback) ?? false
+        allowTailscale = try c.decodeIfPresent(Bool.self, forKey: .allowTailscale) ?? true
+        silenceDurationMs = try c.decodeIfPresent(Int.self, forKey: .silenceDurationMs) ?? 500
+    }
+}
+
+public struct System2RoleOverrideSnapshot: Codable, Hashable, Sendable {
+    public var enabled: Bool
+    public var provider: String
+    public var model: String
+    public var baseUrl: String
+
+    enum CodingKeys: String, CodingKey {
+        case enabled, provider, model
+        case baseUrl = "base_url"
+    }
+
+    public init(enabled: Bool = false, provider: String = "", model: String = "", baseUrl: String = "") {
+        self.enabled = enabled
+        self.provider = provider
+        self.model = model
+        self.baseUrl = baseUrl
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        provider = try c.decodeIfPresent(String.self, forKey: .provider) ?? ""
+        model = try c.decodeIfPresent(String.self, forKey: .model) ?? ""
+        baseUrl = try c.decodeIfPresent(String.self, forKey: .baseUrl) ?? ""
+    }
+}
+
+public struct RuntimeSystem2ConfigSnapshot: Codable, Hashable, Sendable {
+    public var preset: String
+    public var model: String
+    public var customBaseUrl: String
+    public var allowLanHttp: Bool
+    public var allowLoopback: Bool
+    public var allowTailscale: Bool
+    public var boardsOverride: System2RoleOverrideSnapshot
+    public var canvasOverride: System2RoleOverrideSnapshot
+    public var reasoningOverride: System2RoleOverrideSnapshot
+
+    enum CodingKeys: String, CodingKey {
+        case preset, model
+        case customBaseUrl = "custom_base_url"
+        case allowLanHttp = "allow_lan_http"
+        case allowLoopback = "allow_loopback"
+        case allowTailscale = "allow_tailscale"
+        case boardsOverride = "boards_override"
+        case canvasOverride = "canvas_override"
+        case reasoningOverride = "reasoning_override"
+    }
+
+    public init(
+        preset: String = "auto",
+        model: String = "",
+        customBaseUrl: String = "",
+        allowLanHttp: Bool = true,
+        allowLoopback: Bool = false,
+        allowTailscale: Bool = true,
+        boardsOverride: System2RoleOverrideSnapshot = System2RoleOverrideSnapshot(),
+        canvasOverride: System2RoleOverrideSnapshot = System2RoleOverrideSnapshot(),
+        reasoningOverride: System2RoleOverrideSnapshot = System2RoleOverrideSnapshot()
+    ) {
+        self.preset = preset
+        self.model = model
+        self.customBaseUrl = customBaseUrl
+        self.allowLanHttp = allowLanHttp
+        self.allowLoopback = allowLoopback
+        self.allowTailscale = allowTailscale
+        self.boardsOverride = boardsOverride
+        self.canvasOverride = canvasOverride
+        self.reasoningOverride = reasoningOverride
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        preset = try c.decodeIfPresent(String.self, forKey: .preset) ?? "auto"
+        model = try c.decodeIfPresent(String.self, forKey: .model) ?? ""
+        customBaseUrl = try c.decodeIfPresent(String.self, forKey: .customBaseUrl) ?? ""
+        allowLanHttp = try c.decodeIfPresent(Bool.self, forKey: .allowLanHttp) ?? true
+        allowLoopback = try c.decodeIfPresent(Bool.self, forKey: .allowLoopback) ?? false
+        allowTailscale = try c.decodeIfPresent(Bool.self, forKey: .allowTailscale) ?? true
+        boardsOverride = try c.decodeIfPresent(System2RoleOverrideSnapshot.self, forKey: .boardsOverride) ?? System2RoleOverrideSnapshot()
+        canvasOverride = try c.decodeIfPresent(System2RoleOverrideSnapshot.self, forKey: .canvasOverride) ?? System2RoleOverrideSnapshot()
+        reasoningOverride = try c.decodeIfPresent(System2RoleOverrideSnapshot.self, forKey: .reasoningOverride) ?? System2RoleOverrideSnapshot()
+    }
+}
+
+public struct VoiceRuntimeStatusSnapshot: Codable, Hashable, Sendable {
+    public var activeProvider: String?
+    public var activeModel: String?
+    public var cooldownsUntil: [String: UInt64]
+
+    enum CodingKeys: String, CodingKey {
+        case activeProvider = "active_provider"
+        case activeModel = "active_model"
+        case cooldownsUntil = "cooldowns_until"
+    }
+
+    public init(activeProvider: String? = nil, activeModel: String? = nil, cooldownsUntil: [String: UInt64] = [:]) {
+        self.activeProvider = activeProvider
+        self.activeModel = activeModel
+        self.cooldownsUntil = cooldownsUntil
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        activeProvider = try c.decodeIfPresent(String.self, forKey: .activeProvider)
+        activeModel = try c.decodeIfPresent(String.self, forKey: .activeModel)
+        cooldownsUntil = try c.decodeIfPresent([String: UInt64].self, forKey: .cooldownsUntil) ?? [:]
+    }
+}
+
+public struct System2ActiveProviderSummary: Codable, Hashable, Identifiable, Sendable {
+    public let id: String
+    public let roles: [String]
+
+    public init(id: String, roles: [String] = []) {
+        self.id = id
+        self.roles = roles
+    }
+}
+
+public struct RuntimeAiConfigSnapshot: Codable, Hashable, Sendable {
+    public var localServer: LocalServerSnapshot
+    public var localRealtime: LocalRealtimeVoiceConfigSnapshot
+    public var localModular: LocalModularVoiceConfigSnapshot
+    public var system2: RuntimeSystem2ConfigSnapshot
+    public var geminiVoice: String
+    public var voiceRuntime: VoiceRuntimeStatusSnapshot
+    public var system2Active: [System2ActiveProviderSummary]
+    public var system2Revision: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case localServer = "local_server"
+        case localRealtime = "local_realtime"
+        case localModular = "local_modular"
+        case system2
+        case geminiVoice = "gemini_voice"
+        case voiceRuntime = "voice_runtime"
+        case system2Active = "system2_active"
+        case system2Revision = "system2_revision"
+    }
+
+    public init(
+        localServer: LocalServerSnapshot = LocalServerSnapshot(),
+        localRealtime: LocalRealtimeVoiceConfigSnapshot = LocalRealtimeVoiceConfigSnapshot(),
+        localModular: LocalModularVoiceConfigSnapshot = LocalModularVoiceConfigSnapshot(),
+        system2: RuntimeSystem2ConfigSnapshot = RuntimeSystem2ConfigSnapshot(),
+        geminiVoice: String = "",
+        voiceRuntime: VoiceRuntimeStatusSnapshot = VoiceRuntimeStatusSnapshot(),
+        system2Active: [System2ActiveProviderSummary] = [],
+        system2Revision: UInt64 = 1
+    ) {
+        self.localServer = localServer
+        self.localRealtime = localRealtime
+        self.localModular = localModular
+        self.system2 = system2
+        self.geminiVoice = geminiVoice
+        self.voiceRuntime = voiceRuntime
+        self.system2Active = system2Active
+        self.system2Revision = system2Revision
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        localServer = try c.decodeIfPresent(LocalServerSnapshot.self, forKey: .localServer) ?? LocalServerSnapshot()
+        localRealtime = try c.decodeIfPresent(LocalRealtimeVoiceConfigSnapshot.self, forKey: .localRealtime) ?? LocalRealtimeVoiceConfigSnapshot()
+        localModular = try c.decodeIfPresent(LocalModularVoiceConfigSnapshot.self, forKey: .localModular) ?? LocalModularVoiceConfigSnapshot()
+        system2 = try c.decodeIfPresent(RuntimeSystem2ConfigSnapshot.self, forKey: .system2) ?? RuntimeSystem2ConfigSnapshot()
+        geminiVoice = try c.decodeIfPresent(String.self, forKey: .geminiVoice) ?? ""
+        voiceRuntime = try c.decodeIfPresent(VoiceRuntimeStatusSnapshot.self, forKey: .voiceRuntime) ?? VoiceRuntimeStatusSnapshot()
+        system2Active = try c.decodeIfPresent([System2ActiveProviderSummary].self, forKey: .system2Active) ?? []
+        system2Revision = try c.decodeIfPresent(UInt64.self, forKey: .system2Revision) ?? 1
+    }
+}
+
+public struct AiServerCapabilitiesSnapshot: Codable, Hashable, Sendable {
+    public var chat: Bool
+    public var realtime: Bool
+    public var asr: Bool
+    public var tts: Bool
+
+    public init(chat: Bool = false, realtime: Bool = false, asr: Bool = false, tts: Bool = false) {
+        self.chat = chat
+        self.realtime = realtime
+        self.asr = asr
+        self.tts = tts
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        chat = try c.decodeIfPresent(Bool.self, forKey: .chat) ?? false
+        realtime = try c.decodeIfPresent(Bool.self, forKey: .realtime) ?? false
+        asr = try c.decodeIfPresent(Bool.self, forKey: .asr) ?? false
+        tts = try c.decodeIfPresent(Bool.self, forKey: .tts) ?? false
+    }
+}
+
+public struct DiscoveredAiModelSnapshot: Codable, Hashable, Identifiable, Sendable {
+    public let id: String
+    public let role: String?
+
+    public init(id: String, role: String? = nil) {
+        self.id = id
+        self.role = role
+    }
+}
+
+public struct RecommendedAiModelsSnapshot: Codable, Hashable, Sendable {
+    public var realtime: String?
+    public var asr: String?
+    public var chat: String?
+    public var tts: String?
+
+    public init(realtime: String? = nil, asr: String? = nil, chat: String? = nil, tts: String? = nil) {
+        self.realtime = realtime
+        self.asr = asr
+        self.chat = chat
+        self.tts = tts
+    }
+}
+
+public struct AiServerProbeResultSnapshot: Codable, Hashable, Sendable {
+    public var ok: Bool
+    public var baseUrl: String
+    public var latencyMs: UInt64
+    public var healthStatus: String?
+    public var capabilities: AiServerCapabilitiesSnapshot
+    public var models: [DiscoveredAiModelSnapshot]
+    public var voices: [String]
+    public var languages: [String]
+    public var recommended: RecommendedAiModelsSnapshot
+    public var tjC: Double?
+    public var gpuMhz: Double?
+    public var error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, capabilities, models, voices, languages, recommended, error
+        case baseUrl = "base_url"
+        case latencyMs = "latency_ms"
+        case healthStatus = "health_status"
+        case tjC = "tj_c"
+        case gpuMhz = "gpu_mhz"
+    }
+
+    public init(
+        ok: Bool,
+        baseUrl: String,
+        latencyMs: UInt64 = 0,
+        healthStatus: String? = nil,
+        capabilities: AiServerCapabilitiesSnapshot = AiServerCapabilitiesSnapshot(),
+        models: [DiscoveredAiModelSnapshot] = [],
+        voices: [String] = [],
+        languages: [String] = [],
+        recommended: RecommendedAiModelsSnapshot = RecommendedAiModelsSnapshot(),
+        tjC: Double? = nil,
+        gpuMhz: Double? = nil,
+        error: String? = nil
+    ) {
+        self.ok = ok
+        self.baseUrl = baseUrl
+        self.latencyMs = latencyMs
+        self.healthStatus = healthStatus
+        self.capabilities = capabilities
+        self.models = models
+        self.voices = voices
+        self.languages = languages
+        self.recommended = recommended
+        self.tjC = tjC
+        self.gpuMhz = gpuMhz
+        self.error = error
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        baseUrl = try c.decodeIfPresent(String.self, forKey: .baseUrl) ?? ""
+        latencyMs = try c.decodeIfPresent(UInt64.self, forKey: .latencyMs) ?? 0
+        healthStatus = try c.decodeIfPresent(String.self, forKey: .healthStatus)
+        capabilities = try c.decodeIfPresent(AiServerCapabilitiesSnapshot.self, forKey: .capabilities) ?? AiServerCapabilitiesSnapshot()
+        models = try c.decodeIfPresent([DiscoveredAiModelSnapshot].self, forKey: .models) ?? []
+        voices = try c.decodeIfPresent([String].self, forKey: .voices) ?? []
+        languages = try c.decodeIfPresent([String].self, forKey: .languages) ?? []
+        recommended = try c.decodeIfPresent(RecommendedAiModelsSnapshot.self, forKey: .recommended) ?? RecommendedAiModelsSnapshot()
+        tjC = try c.decodeIfPresent(Double.self, forKey: .tjC)
+        gpuMhz = try c.decodeIfPresent(Double.self, forKey: .gpuMhz)
+        error = try c.decodeIfPresent(String.self, forKey: .error)
     }
 }
 
@@ -2101,6 +2635,7 @@ public struct CompanionStateResponse: Codable, Hashable, Sendable {
     public var music: MusicStatusSnapshot
     public var wake: WakeStatusSnapshot
     public var auth: AIAuthStatusSnapshot
+    public var aiConfig: RuntimeAiConfigSnapshot?
     public var apiUsage: ApiUsageSnapshot?
     public var homeAssistant: HomeAssistantStatusSnapshot
     public var currentDevice: CurrentDeviceIdentity
@@ -2110,6 +2645,7 @@ public struct CompanionStateResponse: Codable, Hashable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case unit, device, settings, screensaver, music, wake, auth, family
+        case aiConfig = "ai_config"
         case apiUsage = "api_usage"
         case homeAssistant = "home_assistant"
         case currentDevice = "current_device"
@@ -2125,6 +2661,7 @@ public struct CompanionStateResponse: Codable, Hashable, Sendable {
         music: MusicStatusSnapshot,
         wake: WakeStatusSnapshot,
         auth: AIAuthStatusSnapshot,
+        aiConfig: RuntimeAiConfigSnapshot? = nil,
         apiUsage: ApiUsageSnapshot? = nil,
         homeAssistant: HomeAssistantStatusSnapshot = HomeAssistantStatusSnapshot(),
         currentDevice: CurrentDeviceIdentity,
@@ -2139,6 +2676,7 @@ public struct CompanionStateResponse: Codable, Hashable, Sendable {
         self.music = music
         self.wake = wake
         self.auth = auth
+        self.aiConfig = aiConfig
         self.apiUsage = apiUsage
         self.homeAssistant = homeAssistant
         self.currentDevice = currentDevice
@@ -2156,6 +2694,7 @@ public struct CompanionStateResponse: Codable, Hashable, Sendable {
         music = try c.decode(MusicStatusSnapshot.self, forKey: .music)
         wake = try c.decode(WakeStatusSnapshot.self, forKey: .wake)
         auth = try c.decode(AIAuthStatusSnapshot.self, forKey: .auth)
+        aiConfig = try c.decodeIfPresent(RuntimeAiConfigSnapshot.self, forKey: .aiConfig)
         apiUsage = try c.decodeIfPresent(ApiUsageSnapshot.self, forKey: .apiUsage)
         homeAssistant = try c.decodeIfPresent(HomeAssistantStatusSnapshot.self, forKey: .homeAssistant)
             ?? HomeAssistantStatusSnapshot(

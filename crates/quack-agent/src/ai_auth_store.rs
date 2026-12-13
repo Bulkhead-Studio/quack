@@ -428,8 +428,10 @@ pub fn build_flock_snapshot(
     settings: &crate::state::DeviceSettings,
 ) -> Result<Option<AiAuthFlockUpdate>, String> {
     let uid = normalize_unit_id(state_dir, Some(unit_id));
+    let local_ai_cfg = crate::ai_config::load_ai_config_readonly(state_dir);
+    let has_ai_config = local_ai_cfg.revision.is_some();
     with_ai_auth_transaction(state_dir, |store| {
-        if !store.has_syncable_state() {
+        if !store.has_syncable_state() && !has_ai_config {
             return Ok((false, None));
         }
         // Backfill missing per-provider revisions for any legacy `ai-auth.json` written before
@@ -481,6 +483,11 @@ pub fn build_flock_snapshot(
             })
             .collect();
         let include_voice_prefs = store.voice_prefs_revision.is_some();
+        let ai_config = has_ai_config.then(|| local_ai_cfg.clone());
+        let overall_rev = match ai_config.as_ref().and_then(|c| c.revision.as_ref()) {
+            Some(cfg_rev) if cfg_rev > &overall_rev => cfg_rev.clone(),
+            _ => overall_rev,
+        };
         let update = AiAuthFlockUpdate {
             revision: overall_rev,
             providers,
@@ -491,6 +498,7 @@ pub fn build_flock_snapshot(
                 .then(|| settings.codex_voice.clone()),
             xai_voice: (include_voice_prefs && settings.xai_voice_explicit)
                 .then(|| settings.xai_voice.clone()),
+            ai_config,
         };
         Ok((dirty, Some(update)))
     })
@@ -635,6 +643,16 @@ pub fn merge_flock_update(
                     }
                 }
             }
+        }
+
+        // Merge independent runtime Local AI / System 2 configuration if newer.
+        let ai_config_updated = match update.ai_config.as_ref() {
+            Some(inc_cfg) => crate::ai_config::merge_flock_ai_config(state_dir, inc_cfg)
+                .unwrap_or(false),
+            None => false,
+        };
+        if ai_config_updated {
+            voice_prefs_updated = true;
         }
 
         if applied_providers > 0 || voice_prefs_updated {

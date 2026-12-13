@@ -254,6 +254,7 @@ pub(super) fn build_runtime_config(cfg: &Config, characters_dir: &Path) -> Resul
     } else {
         cfg.quack.api_key_env.trim().to_string()
     };
+    rt_cfg.default_gemini_api_key_env = system2_key_env.clone();
     if rt_cfg.system2_config.enabled
         && rt_cfg.system2_config.sources.is_empty()
         && quack_agent::companion::resolve_provider_api_key(&data_dir, "gemini", &system2_key_env)
@@ -275,6 +276,7 @@ pub(super) fn build_runtime_config(cfg: &Config, characters_dir: &Path) -> Resul
             timeout_secs: Some(25),
             enabled: true,
             allow_loopback: false,
+            ..Default::default()
         };
         rt_cfg.system2_config.sources.push(System2SourceConfig {
             id: "gemini-canvas".into(),

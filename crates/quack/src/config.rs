@@ -173,8 +173,8 @@ pub struct QuackCfg {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct QuackVoiceCfg {
-    /// Routing preference: `"auto"` (ChatGPT → xAI Grok → Gemini Live with automatic fallback),
-    /// `"openai_codex"`, `"xai_grok"`, or `"gemini"`.
+    /// Routing preference: `"auto"` (Local → ChatGPT → xAI Grok → Gemini Live with automatic
+    /// fallback), `"local_realtime"`, `"local_modular"`, `"openai_codex"`, `"xai_grok"`, or `"gemini"`.
     pub provider: String,
     /// ChatGPT Live model ID (default `"gpt-live-1.1-codex"`).
     pub codex_model: String,
@@ -190,6 +190,12 @@ pub struct QuackVoiceCfg {
     pub xai_voice: String,
     /// Optional override for the xAI API base URL (empty = canonical `https://api.x.ai/v1`).
     pub xai_api_base_url: String,
+    /// OpenAI-standard Local / Custom Realtime WebSocket (`[quack.voice.local_realtime]`).
+    #[serde(default)]
+    pub local_realtime: quack_agent::LocalRealtimeVoiceConfig,
+    /// OpenAI-standard Modular Voice Pipeline (`[quack.voice.local_modular]`).
+    #[serde(default)]
+    pub local_modular: quack_agent::LocalModularVoiceConfig,
 }
 
 impl Default for QuackVoiceCfg {
@@ -203,6 +209,8 @@ impl Default for QuackVoiceCfg {
             xai_model: quack_agent::DEFAULT_XAI_LIVE_MODEL.into(),
             xai_voice: quack_agent::DEFAULT_XAI_LIVE_VOICE.into(),
             xai_api_base_url: String::new(),
+            local_realtime: quack_agent::LocalRealtimeVoiceConfig::default(),
+            local_modular: quack_agent::LocalModularVoiceConfig::default(),
         }
     }
 }

@@ -4547,6 +4547,7 @@ mod tests {
                 timeout_secs: Some(30),
                 enabled: true,
                 allow_loopback: false,
+                ..Default::default()
             }],
         };
         let system2 = Arc::new(

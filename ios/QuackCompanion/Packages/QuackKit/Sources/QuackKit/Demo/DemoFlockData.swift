@@ -681,6 +681,128 @@ public actor DemoQuackAPIClient: QuackAPIClientProtocol {
             xaiVoice: state.settings.settings.xaiVoice
         )
     }
+    public func probeAIServer(
+        baseURL: URL,
+        bearerToken: String,
+        serverURL: String?,
+        apiKey: String?,
+        allowLanHttp: Bool,
+        allowLoopback: Bool,
+        allowTailscale: Bool
+    ) async throws -> AiServerProbeResultSnapshot {
+        AiServerProbeResultSnapshot(
+            ok: true,
+            baseUrl: serverURL ?? "http://192.0.2.50:8080",
+            latencyMs: 3,
+            healthStatus: "ok",
+            capabilities: AiServerCapabilitiesSnapshot(chat: true, realtime: true, asr: true, tts: true),
+            models: [
+                DiscoveredAiModelSnapshot(id: "qwen4-35b-a3b", role: "chat"),
+                DiscoveredAiModelSnapshot(id: "orin-voice-trilingual", role: "realtime"),
+                DiscoveredAiModelSnapshot(id: "whisper-large-v3-turbo-trilingual", role: "asr"),
+                DiscoveredAiModelSnapshot(id: "qwen3-tts-trilingual", role: "tts")
+            ],
+            voices: VoiceProviderPreferences.localCanonicalVoices,
+            languages: ["en", "he", "ru"],
+            recommended: RecommendedAiModelsSnapshot(
+                realtime: "orin-voice-trilingual",
+                asr: "whisper-large-v3-turbo-trilingual",
+                chat: "qwen4-35b-a3b",
+                tts: "qwen3-tts-trilingual"
+            ),
+            tjC: 48.9,
+            gpuMhz: 1300.5
+        )
+    }
+    public func saveLocalAIServer(
+        baseURL: URL,
+        bearerToken: String,
+        serverURL: String,
+        apiKey: String?,
+        clearApiKey: Bool,
+        allowLanHttp: Bool,
+        allowLoopback: Bool,
+        allowTailscale: Bool,
+        applyPreset: String?,
+        discoveredModels: RecommendedAiModelsSnapshot?,
+        voice: String?
+    ) async throws -> RuntimeAiConfigSnapshot {
+        let key = hostKey(baseURL)
+        var state = statesByHost[key] ?? DemoFlockData.makeState(for: DemoFlockData.kitchenUnitId)
+        var cfg = state.aiConfig ?? RuntimeAiConfigSnapshot()
+        cfg.localServer.baseUrl = serverURL
+        cfg.localServer.allowLanHttp = allowLanHttp
+        cfg.localServer.allowLoopback = allowLoopback
+        cfg.localServer.allowTailscale = allowTailscale
+        if clearApiKey {
+            cfg.localServer.hasApiKey = false
+            cfg.localServer.apiKeyHint = nil
+        } else if let apiKey, !apiKey.isEmpty {
+            cfg.localServer.hasApiKey = true
+            cfg.localServer.apiKeyHint = "...demo"
+        }
+        if let rec = discoveredModels {
+            if let rt = rec.realtime { cfg.localRealtime.model = rt }
+            if let asr = rec.asr { cfg.localModular.asrModel = asr }
+            if let chat = rec.chat {
+                cfg.localModular.llmModel = chat
+                cfg.system2.model = chat
+            }
+            if let tts = rec.tts { cfg.localModular.ttsModel = tts }
+        }
+        if let voice, !voice.isEmpty {
+            cfg.localRealtime.voice = voice
+            cfg.localModular.ttsVoice = voice
+        }
+        if applyPreset == "voice_and_brain" || applyPreset == "voice_realtime_and_brain" {
+            cfg.localRealtime.enabled = true
+            state.settings.settings.voiceProvider = "local_realtime"
+            cfg.system2.preset = "local_server"
+            cfg.system2Active = [System2ActiveProviderSummary(id: "s2-primary-local_server", roles: ["fast_template", "creative_canvas", "repair", "sound_author", "reasoning"])]
+            cfg.system2Revision &+= 1
+        }
+        state.aiConfig = cfg
+        statesByHost[key] = state
+        return cfg
+    }
+    public func updateAIVoiceConfig(
+        baseURL: URL,
+        bearerToken: String,
+        voiceProvider: String?,
+        codexVoice: String?,
+        xaiVoice: String?,
+        geminiVoice: String?,
+        localRealtime: LocalRealtimeVoiceConfigSnapshot?,
+        localModular: LocalModularVoiceConfigSnapshot?
+    ) async throws -> RuntimeAiConfigSnapshot {
+        let key = hostKey(baseURL)
+        var state = statesByHost[key] ?? DemoFlockData.makeState(for: DemoFlockData.kitchenUnitId)
+        var cfg = state.aiConfig ?? RuntimeAiConfigSnapshot()
+        if let voiceProvider { state.settings.settings.voiceProvider = voiceProvider }
+        if let codexVoice { state.settings.settings.codexVoice = codexVoice }
+        if let xaiVoice { state.settings.settings.xaiVoice = xaiVoice }
+        if let geminiVoice { cfg.geminiVoice = geminiVoice }
+        if let localRealtime { cfg.localRealtime = localRealtime }
+        if let localModular { cfg.localModular = localModular }
+        state.aiConfig = cfg
+        statesByHost[key] = state
+        return cfg
+    }
+    public func updateAISystem2Config(
+        baseURL: URL,
+        bearerToken: String,
+        config: RuntimeSystem2ConfigSnapshot
+    ) async throws -> RuntimeAiConfigSnapshot {
+        let key = hostKey(baseURL)
+        var state = statesByHost[key] ?? DemoFlockData.makeState(for: DemoFlockData.kitchenUnitId)
+        var cfg = state.aiConfig ?? RuntimeAiConfigSnapshot()
+        cfg.system2 = config
+        cfg.system2Revision &+= 1
+        cfg.system2Active = [System2ActiveProviderSummary(id: "s2-primary-\(config.preset)", roles: ["fast_template", "creative_canvas", "repair", "sound_author", "reasoning"])]
+        state.aiConfig = cfg
+        statesByHost[key] = state
+        return cfg
+    }
     public func updateApiUsageBudget(baseURL: URL, bearerToken: String, monthlyBudgetUsd: Double?, budgetResetDay: Int?) async throws -> ApiUsageSnapshot {
         let key = hostKey(baseURL)
         var state = statesByHost[key] ?? DemoFlockData.makeState(for: DemoFlockData.kitchenUnitId)

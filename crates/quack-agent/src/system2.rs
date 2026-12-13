@@ -9,7 +9,8 @@
 //! throttling, and deterministic `check_family_safe` pre/post filtering.
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -22,7 +23,7 @@ use crate::policy::check_family_safe;
 use crate::voice::ensure_rustls_crypto_provider;
 
 pub const DEFAULT_SYSTEM2_TIMEOUT_SECS: u64 = 25;
-pub const MAX_SYSTEM2_TIMEOUT_SECS: u64 = 25;
+pub const MAX_SYSTEM2_TIMEOUT_SECS: u64 = 60;
 pub const DEFAULT_MAX_CONCURRENT_JOBS: usize = 2;
 pub const MAX_CONCURRENT_JOBS_CAP: usize = 4;
 pub const MAX_SYSTEM2_OUTPUT_BYTES: usize = 128 * 1024;
@@ -76,6 +77,12 @@ pub struct System2SourceConfig {
     pub timeout_secs: Option<u64>,
     pub enabled: bool,
     pub allow_loopback: bool,
+    /// Permit plain `http://` to private RFC 1918 LAN / `.local` / single-label LAN hosts.
+    #[serde(default)]
+    pub allow_lan_http: bool,
+    /// Permit Tailscale CGNAT (`100.64.0.0/10` / `*.ts.net`) targets.
+    #[serde(default)]
+    pub allow_tailscale: bool,
 }
 
 impl Default for System2SourceConfig {
@@ -91,6 +98,8 @@ impl Default for System2SourceConfig {
             timeout_secs: None,
             enabled: true,
             allow_loopback: false,
+            allow_lan_http: false,
+            allow_tailscale: false,
         }
     }
 }
@@ -108,6 +117,8 @@ impl fmt::Debug for System2SourceConfig {
             .field("timeout_secs", &self.timeout_secs)
             .field("enabled", &self.enabled)
             .field("allow_loopback", &self.allow_loopback)
+            .field("allow_lan_http", &self.allow_lan_http)
+            .field("allow_tailscale", &self.allow_tailscale)
             .finish()
     }
 }
@@ -215,15 +226,28 @@ pub trait System2Provider: Send + Sync {
 
 /// Validate a provider URL against SSRF, env-interpolation, control-char, and credential-leak rules.
 pub fn validate_provider_url(raw: &str, allow_loopback: bool) -> Result<reqwest::Url, System2Error> {
+    validate_provider_url_with_policy(raw, allow_loopback, false, false)
+}
+
+/// Validate a provider URL with explicit private-LAN HTTP and Tailscale CGNAT toggles.
+pub fn validate_provider_url_with_policy(
+    raw: &str,
+    allow_loopback: bool,
+    allow_lan_http: bool,
+    allow_tailscale: bool,
+) -> Result<reqwest::Url, System2Error> {
+    let scheme = if allow_lan_http {
+        crate::security::HttpSchemePolicy::HttpsOrLocalLanHttp
+    } else if allow_loopback {
+        crate::security::HttpSchemePolicy::HttpsOrLoopbackHttp
+    } else {
+        crate::security::HttpSchemePolicy::HttpsOnly
+    };
     let policy = crate::security::SsrfPolicy {
-        scheme: if allow_loopback {
-            crate::security::HttpSchemePolicy::HttpsOrLoopbackHttp
-        } else {
-            crate::security::HttpSchemePolicy::HttpsOnly
-        },
+        scheme,
         allow_loopback,
         allow_private_lan: true,
-        allow_cgnat: false,
+        allow_cgnat: allow_tailscale,
         allow_query_or_fragment: false,
         block_local_tld: false,
         block_internal_tld: true,
@@ -233,6 +257,110 @@ pub fn validate_provider_url(raw: &str, allow_loopback: bool) -> Result<reqwest:
         crate::security::SsrfError::InvalidUrl(msg) => System2Error::InvalidConfig(msg),
         crate::security::SsrfError::Blocked(msg) => System2Error::SsrfBlocked(msg),
     })
+}
+
+/// Normalize an OpenAI-compatible base URL so both `http://host:8080` and
+/// `http://host:8080/v1` produce `{root}/v1/{suffix}` without doubling `/v1/v1/`.
+pub fn normalize_openai_endpoint(base: &reqwest::Url, v1_suffix: &str) -> String {
+    let trimmed = base.as_str().trim_end_matches('/');
+    let root = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
+    let suffix = v1_suffix.trim_start_matches('/');
+    format!("{root}/v1/{suffix}")
+}
+
+/// Strip leading/inline `<think>...</think>` reasoning blocks emitted by reasoning models.
+pub fn strip_think_blocks(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let Some(open_idx) = lower.find("<think>") else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..open_idx]);
+        let after_open = &rest[open_idx + 7..];
+        let lower_after = after_open.to_ascii_lowercase();
+        if let Some(close_idx) = lower_after.find("</think>") {
+            rest = &after_open[close_idx + 8..];
+        } else {
+            // Unclosed reasoning prefix: keep text after opening tag only if nothing else exists.
+            break;
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Strip outer markdown code fences (e.g. ```` ```json ... ``` ````) if present.
+fn strip_markdown_json_fence(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let Some(after_ticks) = trimmed.strip_prefix("```") else {
+        return trimmed;
+    };
+    let after_lang = match after_ticks.find('\n') {
+        Some(nl) => &after_ticks[nl + 1..],
+        None => after_ticks,
+    };
+    after_lang
+        .trim_end()
+        .strip_suffix("```")
+        .map(str::trim)
+        .unwrap_or(trimmed)
+}
+
+/// Extract a JSON value from model output, tolerating `<think>...</think>` blocks,
+/// markdown ```json fences, or brief prose wrapping a top-level `{...}`/`[...]` object.
+pub fn extract_json_value(text: &str) -> Option<Value> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        return Some(v);
+    }
+    let no_think = strip_think_blocks(trimmed);
+    let unfenced = strip_markdown_json_fence(&no_think);
+    if let Ok(v) = serde_json::from_str::<Value>(unfenced) {
+        return Some(v);
+    }
+    // Scan for the first balanced JSON object or array, respecting JSON string literals.
+    let bytes = unfenced.as_bytes();
+    for (start, &b) in bytes.iter().enumerate() {
+        if b != b'{' && b != b'[' {
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut in_str = false;
+        let mut escape = false;
+        for (i, &c) in bytes[start..].iter().enumerate() {
+            if in_str {
+                if escape {
+                    escape = false;
+                } else if c == b'\\' {
+                    escape = true;
+                } else if c == b'"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match c {
+                b'"' => in_str = true,
+                b'{' | b'[' => depth += 1,
+                b'}' | b']' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        let candidate = &unfenced[start..=start + i];
+                        if let Ok(v) = serde_json::from_str::<Value>(candidate) {
+                            return Some(v);
+                        }
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
 }
 
 fn resolve_api_key_env(spec: &str) -> Result<String, System2Error> {
@@ -618,10 +746,40 @@ impl OpenAiCompatibleSystem2Provider {
         timeout_secs: u64,
         allow_loopback: bool,
     ) -> Result<Self, System2Error> {
+        Self::new_with_policy(
+            id,
+            model,
+            base_url,
+            api_key,
+            roles,
+            timeout_secs,
+            allow_loopback,
+            false,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_policy(
+        id: impl Into<String>,
+        model: impl Into<String>,
+        base_url: Option<&str>,
+        api_key: Option<String>,
+        roles: Vec<System2Role>,
+        timeout_secs: u64,
+        allow_loopback: bool,
+        allow_lan_http: bool,
+        allow_tailscale: bool,
+    ) -> Result<Self, System2Error> {
         let model = model.into();
         validate_model_name(&model)?;
-        let base = validate_provider_url(base_url.unwrap_or(DEFAULT_OPENAI_BASE_URL), allow_loopback)?;
-        let endpoint = format!("{}/v1/chat/completions", base.as_str().trim_end_matches('/'));
+        let base = validate_provider_url_with_policy(
+            base_url.unwrap_or(DEFAULT_OPENAI_BASE_URL),
+            allow_loopback,
+            allow_lan_http,
+            allow_tailscale,
+        )?;
+        let endpoint = normalize_openai_endpoint(&base, "chat/completions");
         Ok(Self {
             id: id.into(),
             model,
@@ -683,16 +841,38 @@ impl System2Provider for OpenAiCompatibleSystem2Provider {
             });
         }
 
-        let bytes = send_json_bounded(
+        let bytes = match send_json_bounded(
             &self.client,
             &self.endpoint,
-            headers,
+            headers.clone(),
             &body,
             req.max_output_bytes,
             &self.id,
             self.api_key.as_deref(),
         )
-        .await?;
+        .await
+        {
+            Ok(bytes) => bytes,
+            Err(System2Error::ProviderFailed { ref message, .. })
+                if req.json_schema.is_some()
+                    && (message.starts_with("HTTP 400") || message.starts_with("HTTP 422")) =>
+            {
+                // Some OpenAI-compatible servers reject `response_format.type = "json_schema"`;
+                // retry once with portable `json_object` before failing.
+                body["response_format"] = json!({ "type": "json_object" });
+                send_json_bounded(
+                    &self.client,
+                    &self.endpoint,
+                    headers,
+                    &body,
+                    req.max_output_bytes,
+                    &self.id,
+                    self.api_key.as_deref(),
+                )
+                .await?
+            }
+            Err(err) => return Err(err),
+        };
 
         let raw: Value = serde_json::from_slice(&bytes).map_err(|e| System2Error::ProviderFailed {
             provider_id: self.id.clone(),
@@ -705,7 +885,7 @@ impl System2Provider for OpenAiCompatibleSystem2Provider {
             raw.get("usage")
                 .and_then(crate::api_usage::TurnTokenUsage::from_openai_usage),
         );
-        let text = raw["choices"][0]["message"]["content"]
+        let raw_text = raw["choices"][0]["message"]["content"]
             .as_str()
             .map(str::to_string)
             .filter(|s| !s.is_empty())
@@ -713,10 +893,12 @@ impl System2Provider for OpenAiCompatibleSystem2Provider {
                 provider_id: self.id.clone(),
                 message: "missing choices[0].message.content".into(),
             })?;
+        let cleaned = strip_think_blocks(&raw_text);
+        let text = if cleaned.is_empty() { raw_text } else { cleaned };
         let parsed_json = req
             .json_schema
             .as_ref()
-            .and_then(|_| serde_json::from_str::<Value>(&text).ok());
+            .and_then(|_| extract_json_value(&text));
 
         Ok(System2Response {
             provider_id: self.id.clone(),
@@ -1343,24 +1525,31 @@ impl System2Provider for FixtureSystem2Provider {
 // Router
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 struct ProviderSlot {
     timeout_secs: Option<u64>,
     provider: Arc<dyn System2Provider>,
 }
 
 pub struct System2Router {
-    slots: Vec<ProviderSlot>,
+    slots: RwLock<Vec<ProviderSlot>>,
     semaphore: Arc<Semaphore>,
-    default_timeout_secs: u64,
+    default_timeout_secs: AtomicU64,
     usage_sink: UsageSink,
+    revision: AtomicU64,
 }
 
 impl fmt::Debug for System2Router {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let ids: Vec<&str> = self.slots.iter().map(|s| s.provider.id()).collect();
+        let ids: Vec<String> = self
+            .slots
+            .read()
+            .map(|guard| guard.iter().map(|s| s.provider.id().to_string()).collect())
+            .unwrap_or_default();
         f.debug_struct("System2Router")
             .field("providers", &ids)
-            .field("default_timeout_secs", &self.default_timeout_secs)
+            .field("default_timeout_secs", &self.default_timeout_secs.load(Ordering::Relaxed))
+            .field("revision", &self.revision.load(Ordering::Relaxed))
             .finish_non_exhaustive()
     }
 }
@@ -1381,6 +1570,169 @@ fn resolve_api_key_or_state(
     resolve_api_key_env(spec)
 }
 
+fn build_system2_slots(
+    cfg: &System2Config,
+    state_dir: Option<&std::path::Path>,
+    usage_sink: &UsageSink,
+) -> Result<(Vec<ProviderSlot>, u64), System2Error> {
+    let default_timeout = cfg.default_timeout_secs.clamp(1, MAX_SYSTEM2_TIMEOUT_SECS);
+    if !cfg.enabled {
+        return Ok((Vec::new(), default_timeout));
+    }
+
+    let mut indexed: Vec<(i32, usize, ProviderSlot)> = Vec::new();
+    for (idx, src) in cfg.sources.iter().enumerate() {
+        if !src.enabled {
+            continue;
+        }
+        if src.id.trim().is_empty() {
+            return Err(System2Error::InvalidConfig(
+                "system2 source id cannot be empty".into(),
+            ));
+        }
+        let src_timeout = src
+            .timeout_secs
+            .unwrap_or(default_timeout)
+            .clamp(1, MAX_SYSTEM2_TIMEOUT_SECS);
+        let roles = if src.roles.is_empty() {
+            vec![
+                System2Role::FastTemplate,
+                System2Role::CreativeCanvas,
+                System2Role::Repair,
+                System2Role::SoundAuthor,
+            ]
+        } else {
+            src.roles.clone()
+        };
+
+        let provider: Arc<dyn System2Provider> = match src.kind.trim().to_ascii_lowercase().as_str() {
+            "gemini" => {
+                let key_env = src.api_key_env.as_deref().ok_or_else(|| {
+                    System2Error::InvalidConfig(format!(
+                        "gemini source '{}' requires api_key_env",
+                        src.id
+                    ))
+                })?;
+                let key = resolve_api_key_or_state("gemini", key_env, state_dir)?;
+                Arc::new(
+                    GeminiSystem2Provider::new(
+                        &src.id,
+                        &src.model,
+                        src.base_url.as_deref(),
+                        key,
+                        roles,
+                        src_timeout,
+                        src.allow_loopback,
+                    )?
+                    .with_usage_sink(Arc::clone(usage_sink)),
+                )
+            }
+            "openai_compatible" | "openai" | "local_openai" | "openrouter" => {
+                let auth_provider_id = if src.kind.eq_ignore_ascii_case("openrouter") {
+                    "openrouter"
+                } else if src.kind.eq_ignore_ascii_case("local_openai")
+                    || src.id.eq_ignore_ascii_case("local_server")
+                    || src.id.starts_with("local")
+                {
+                    "local_server"
+                } else {
+                    "openai"
+                };
+                let key = match src.api_key_env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(env_name) => Some(resolve_api_key_or_state(auth_provider_id, env_name, state_dir)?),
+                    None => state_dir.and_then(|dir| {
+                        crate::companion::resolve_provider_api_key(dir, auth_provider_id, "")
+                    }),
+                };
+                let base_url = src.base_url.as_deref().or_else(|| {
+                    src.kind
+                        .eq_ignore_ascii_case("openrouter")
+                        .then_some("https://openrouter.ai/api/v1")
+                });
+                Arc::new(
+                    OpenAiCompatibleSystem2Provider::new_with_policy(
+                        &src.id,
+                        &src.model,
+                        base_url,
+                        key,
+                        roles,
+                        src_timeout,
+                        src.allow_loopback,
+                        src.allow_lan_http,
+                        src.allow_tailscale,
+                    )?
+                    .with_usage_sink(Arc::clone(usage_sink)),
+                )
+            }
+            "anthropic" => {
+                let key_env = src.api_key_env.as_deref().ok_or_else(|| {
+                    System2Error::InvalidConfig(format!(
+                        "anthropic source '{}' requires api_key_env",
+                        src.id
+                    ))
+                })?;
+                let key = resolve_api_key_or_state("anthropic", key_env, state_dir)?;
+                Arc::new(
+                    AnthropicSystem2Provider::new(
+                        &src.id,
+                        &src.model,
+                        src.base_url.as_deref(),
+                        key,
+                        roles,
+                        src_timeout,
+                        src.allow_loopback,
+                    )?
+                    .with_usage_sink(Arc::clone(usage_sink)),
+                )
+            }
+            "http_plugin" => {
+                let base = src.base_url.as_deref().ok_or_else(|| {
+                    System2Error::InvalidConfig(format!(
+                        "http_plugin source '{}' requires base_url",
+                        src.id
+                    ))
+                })?;
+                let key = src
+                    .api_key_env
+                    .as_deref()
+                    .map(resolve_api_key_env)
+                    .transpose()?;
+                Arc::new(
+                    HttpPluginSystem2Provider::new(
+                        &src.id,
+                        &src.model,
+                        base,
+                        key,
+                        roles,
+                        src_timeout,
+                        src.allow_loopback,
+                    )?
+                    .with_usage_sink(Arc::clone(usage_sink)),
+                )
+            }
+            "fixture" => Arc::new(FixtureSystem2Provider::with_id_and_roles(&src.id, roles)),
+            other => {
+                return Err(System2Error::InvalidConfig(format!(
+                    "unsupported system2 source kind '{other}'"
+                )));
+            }
+        };
+
+        indexed.push((
+            src.priority,
+            idx,
+            ProviderSlot {
+                timeout_secs: src.timeout_secs.map(|t| t.clamp(1, MAX_SYSTEM2_TIMEOUT_SECS)),
+                provider,
+            },
+        ));
+    }
+
+    indexed.sort_by_key(|(prio, idx, _)| (*prio, *idx));
+    let slots = indexed.into_iter().map(|(_, _, slot)| slot).collect();
+    Ok((slots, default_timeout))
+}
+
 impl System2Router {
     pub fn from_config(cfg: &System2Config) -> Result<Self, System2Error> {
         Self::from_config_with_state_dir(cfg, None)
@@ -1391,155 +1743,53 @@ impl System2Router {
         state_dir: Option<&std::path::Path>,
     ) -> Result<Self, System2Error> {
         let concurrency = cfg.max_concurrent_jobs.clamp(1, MAX_CONCURRENT_JOBS_CAP);
-        let default_timeout = cfg.default_timeout_secs.clamp(1, MAX_SYSTEM2_TIMEOUT_SECS);
         let usage_sink = empty_usage_sink();
-        if !cfg.enabled {
-            return Ok(Self {
-                slots: Vec::new(),
-                semaphore: Arc::new(Semaphore::new(concurrency)),
-                default_timeout_secs: default_timeout,
-                usage_sink,
-            });
-        }
-
-        let mut indexed: Vec<(i32, usize, ProviderSlot)> = Vec::new();
-        for (idx, src) in cfg.sources.iter().enumerate() {
-            if !src.enabled {
-                continue;
-            }
-            if src.id.trim().is_empty() {
-                return Err(System2Error::InvalidConfig(
-                    "system2 source id cannot be empty".into(),
-                ));
-            }
-            let src_timeout = src
-                .timeout_secs
-                .unwrap_or(default_timeout)
-                .clamp(1, MAX_SYSTEM2_TIMEOUT_SECS);
-            let roles = if src.roles.is_empty() {
-                vec![
-                    System2Role::FastTemplate,
-                    System2Role::CreativeCanvas,
-                    System2Role::Repair,
-                    System2Role::SoundAuthor,
-                ]
-            } else {
-                src.roles.clone()
-            };
-
-            let provider: Arc<dyn System2Provider> = match src.kind.trim().to_ascii_lowercase().as_str() {
-                "gemini" => {
-                    let key_env = src.api_key_env.as_deref().ok_or_else(|| {
-                        System2Error::InvalidConfig(format!(
-                            "gemini source '{}' requires api_key_env",
-                            src.id
-                        ))
-                    })?;
-                    let key = resolve_api_key_or_state("gemini", key_env, state_dir)?;
-                    Arc::new(
-                        GeminiSystem2Provider::new(
-                            &src.id,
-                            &src.model,
-                            src.base_url.as_deref(),
-                            key,
-                            roles,
-                            src_timeout,
-                            src.allow_loopback,
-                        )?
-                        .with_usage_sink(Arc::clone(&usage_sink)),
-                    )
-                }
-                "openai_compatible" => {
-                    let key = src
-                        .api_key_env
-                        .as_deref()
-                        .map(|env_name| resolve_api_key_or_state("openai", env_name, state_dir))
-                        .transpose()?;
-                    Arc::new(
-                        OpenAiCompatibleSystem2Provider::new(
-                            &src.id,
-                            &src.model,
-                            src.base_url.as_deref(),
-                            key,
-                            roles,
-                            src_timeout,
-                            src.allow_loopback,
-                        )?
-                        .with_usage_sink(Arc::clone(&usage_sink)),
-                    )
-                }
-                "anthropic" => {
-                    let key_env = src.api_key_env.as_deref().ok_or_else(|| {
-                        System2Error::InvalidConfig(format!(
-                            "anthropic source '{}' requires api_key_env",
-                            src.id
-                        ))
-                    })?;
-                    let key = resolve_api_key_or_state("anthropic", key_env, state_dir)?;
-                    Arc::new(
-                        AnthropicSystem2Provider::new(
-                            &src.id,
-                            &src.model,
-                            src.base_url.as_deref(),
-                            key,
-                            roles,
-                            src_timeout,
-                            src.allow_loopback,
-                        )?
-                        .with_usage_sink(Arc::clone(&usage_sink)),
-                    )
-                }
-                "http_plugin" => {
-                    let base = src.base_url.as_deref().ok_or_else(|| {
-                        System2Error::InvalidConfig(format!(
-                            "http_plugin source '{}' requires base_url",
-                            src.id
-                        ))
-                    })?;
-                    let key = src
-                        .api_key_env
-                        .as_deref()
-                        .map(resolve_api_key_env)
-                        .transpose()?;
-                    Arc::new(
-                        HttpPluginSystem2Provider::new(
-                            &src.id,
-                            &src.model,
-                            base,
-                            key,
-                            roles,
-                            src_timeout,
-                            src.allow_loopback,
-                        )?
-                        .with_usage_sink(Arc::clone(&usage_sink)),
-                    )
-                }
-                "fixture" => Arc::new(FixtureSystem2Provider::with_id_and_roles(&src.id, roles)),
-                other => {
-                    return Err(System2Error::InvalidConfig(format!(
-                        "unsupported system2 source kind '{other}'"
-                    )));
-                }
-            };
-
-            indexed.push((
-                src.priority,
-                idx,
-                ProviderSlot {
-                    timeout_secs: src.timeout_secs.map(|t| t.clamp(1, MAX_SYSTEM2_TIMEOUT_SECS)),
-                    provider,
-                },
-            ));
-        }
-
-        indexed.sort_by_key(|(prio, idx, _)| (*prio, *idx));
-        let slots = indexed.into_iter().map(|(_, _, slot)| slot).collect();
+        let (slots, default_timeout) = build_system2_slots(cfg, state_dir, &usage_sink)?;
         Ok(Self {
-            slots,
+            slots: RwLock::new(slots),
             semaphore: Arc::new(Semaphore::new(concurrency)),
-            default_timeout_secs: default_timeout,
+            default_timeout_secs: AtomicU64::new(default_timeout),
             usage_sink,
+            revision: AtomicU64::new(1),
         })
+    }
+
+    /// Atomically hot-reload System-2 providers at runtime across all shared `Arc<System2Router>`
+    /// holders (`canvas`, `sounds_pipeline`, `voice_memory`, `history`, `ctx.system2`).
+    pub fn reload(
+        &self,
+        cfg: &System2Config,
+        state_dir: Option<&std::path::Path>,
+    ) -> Result<u64, System2Error> {
+        let (new_slots, default_timeout) = build_system2_slots(cfg, state_dir, &self.usage_sink)?;
+        {
+            let mut guard = self
+                .slots
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = new_slots;
+        }
+        self.default_timeout_secs
+            .store(default_timeout, Ordering::Release);
+        let rev = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
+        Ok(rev)
+    }
+
+    /// Snapshot currently active provider IDs and their configured roles (for diagnostics/Companion).
+    pub fn active_providers_summary(&self) -> Vec<(String, Vec<System2Role>)> {
+        self.slots
+            .read()
+            .map(|guard| {
+                guard
+                    .iter()
+                    .map(|s| (s.provider.id().to_string(), s.provider.roles().to_vec()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn config_revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
     }
 
     pub fn with_providers(
@@ -1557,10 +1807,11 @@ impl System2Router {
             })
             .collect();
         Self {
-            slots,
+            slots: RwLock::new(slots),
             semaphore: Arc::new(Semaphore::new(concurrency)),
-            default_timeout_secs: default_timeout,
+            default_timeout_secs: AtomicU64::new(default_timeout),
             usage_sink: empty_usage_sink(),
+            revision: AtomicU64::new(1),
         }
     }
 
@@ -1599,21 +1850,29 @@ impl System2Router {
             )));
         }
 
-        let mut matching: Vec<&ProviderSlot> = self
-            .slots
-            .iter()
-            .filter(|s| s.provider.roles().contains(&req.role))
-            .collect();
-        if matching.is_empty() && req.role == System2Role::SoundAuthor {
-            matching = self
+        let (matching, default_timeout_secs): (Vec<ProviderSlot>, u64) = {
+            let guard = self
                 .slots
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut m: Vec<ProviderSlot> = guard
                 .iter()
-                .filter(|s| {
-                    let r = s.provider.roles();
-                    r.contains(&System2Role::Reasoning) || r.contains(&System2Role::FastTemplate)
-                })
+                .filter(|s| s.provider.roles().contains(&req.role))
+                .cloned()
                 .collect();
-        }
+            if m.is_empty() && req.role == System2Role::SoundAuthor {
+                m = guard
+                    .iter()
+                    .filter(|s| {
+                        let r = s.provider.roles();
+                        r.contains(&System2Role::Reasoning)
+                            || r.contains(&System2Role::FastTemplate)
+                    })
+                    .cloned()
+                    .collect();
+            }
+            (m, self.default_timeout_secs.load(Ordering::Acquire))
+        };
         if matching.is_empty() {
             return Err(System2Error::NoProviderForRole(req.role));
         }
@@ -1636,7 +1895,7 @@ impl System2Router {
             }
             let timeout_secs = slot
                 .timeout_secs
-                .unwrap_or(self.default_timeout_secs)
+                .unwrap_or(default_timeout_secs)
                 .clamp(1, MAX_SYSTEM2_TIMEOUT_SECS);
             let res = tokio::time::timeout(
                 Duration::from_secs(timeout_secs),
@@ -2304,5 +2563,125 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(no_role, System2Error::NoProviderForRole(System2Role::Reasoning)));
+    }
+
+    #[tokio::test]
+    async fn system2_router_hot_reload_and_openai_resilience() {
+        // 1. Hot-reload swaps providers across shared Arc<System2Router> without restart.
+        let router = Arc::new(System2Router::from_config(&System2Config::default()).unwrap());
+        let err = router
+            .generate(&System2Request::new(System2Role::FastTemplate, "quiz"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, System2Error::NoProviderForRole(System2Role::FastTemplate)));
+
+        let reloaded_cfg = System2Config {
+            enabled: true,
+            max_concurrent_jobs: 2,
+            default_timeout_secs: 45,
+            sources: vec![System2SourceConfig {
+                id: "hot-reloaded-fixture".into(),
+                kind: "fixture".into(),
+                model: "qwen4-35b-a3b".into(),
+                roles: vec![System2Role::FastTemplate, System2Role::Reasoning],
+                priority: 10,
+                enabled: true,
+                ..Default::default()
+            }],
+        };
+        let rev = router.reload(&reloaded_cfg, None).unwrap();
+        assert_eq!(rev, 2);
+        let res = router
+            .generate(&System2Request::new(System2Role::FastTemplate, "quiz"))
+            .await
+            .unwrap();
+        assert_eq!(res.provider_id, "hot-reloaded-fixture");
+
+        // 2. extract_json_value strips <think>, markdown fences, and outer prose.
+        let fenced = "<think>checking</think>\n```json\n{\"ok\":true,\"items\":[1,2]}\n```";
+        assert_eq!(
+            extract_json_value(fenced),
+            Some(json!({"ok": true, "items": [1, 2]}))
+        );
+        assert_eq!(
+            extract_json_value("Here is JSON: {\"title\":\"בדיקה\"} done."),
+            Some(json!({"title": "בדיקה"}))
+        );
+
+        // 3. /v1 normalization avoids /v1/v1 doubling and supports kind = "openai" + LAN HTTP + 400 fallback.
+        let base_a = validate_provider_url_with_policy("http://127.0.0.1:8080/v1", true, true, true).unwrap();
+        assert_eq!(
+            normalize_openai_endpoint(&base_a, "chat/completions"),
+            "http://127.0.0.1:8080/v1/chat/completions"
+        );
+        let base_b = validate_provider_url_with_policy("http://127.0.0.1:8080", true, true, true).unwrap();
+        assert_eq!(
+            normalize_openai_endpoint(&base_b, "chat/completions"),
+            "http://127.0.0.1:8080/v1/chat/completions"
+        );
+
+        // 4. Loopback OpenAI server rejecting json_schema with HTTP 400 retries with json_object & parses fenced JSON.
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for attempt in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                if attempt == 0 {
+                    assert!(req_str.contains("\"json_schema\""));
+                    let resp = "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: 31\r\nConnection: close\r\n\r\n{\"error\":\"unsupported schema\"}";
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                } else {
+                    assert!(req_str.contains("\"json_object\""));
+                    let body = json!({
+                        "choices": [{
+                            "message": {
+                                "content": "<think>plan</think>\n```json\n{\"kind\":\"board\",\"title\":\"שלום\"}\n```"
+                            }
+                        }]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                }
+            }
+        });
+
+        let openai_cfg = System2Config {
+            enabled: true,
+            max_concurrent_jobs: 2,
+            default_timeout_secs: 10,
+            sources: vec![System2SourceConfig {
+                id: "local_server".into(),
+                kind: "openai".into(),
+                model: "qwen4-35b-a3b".into(),
+                base_url: Some(format!("http://{addr}/v1")),
+                api_key_env: None,
+                roles: vec![System2Role::FastTemplate],
+                priority: 1,
+                enabled: true,
+                allow_loopback: true,
+                allow_lan_http: true,
+                allow_tailscale: true,
+                ..Default::default()
+            }],
+        };
+        router.reload(&openai_cfg, None).unwrap();
+        let req = System2Request::new(System2Role::FastTemplate, "make board")
+            .with_json_schema(json!({"type": "object"}));
+        let out = router.generate(&req).await.unwrap();
+        assert_eq!(out.provider_id, "local_server");
+        assert_eq!(
+            out.json,
+            Some(json!({"kind": "board", "title": "שלום"}))
+        );
+        srv.await.unwrap();
     }
 }

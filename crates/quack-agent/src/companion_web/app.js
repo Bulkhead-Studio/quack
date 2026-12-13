@@ -471,7 +471,7 @@
   function renderState(data) {
     state.snapshot = data;
     const owner = isOwnerDevice();
-    for (const id of ["auth-providers-card", "youtube-policy-card", "backup-card", "link-invite-section", "form-link-join", "link-shared-albums-section", "btn-voice-memory-erase"]) {
+    for (const id of ["ai-local-server-card", "ai-voice-card", "ai-system2-card", "auth-providers-card", "youtube-policy-card", "backup-card", "link-invite-section", "form-link-join", "link-shared-albums-section", "btn-voice-memory-erase"]) {
       const el = $(id);
       if (el) el.classList.toggle("hidden", !owner);
     }
@@ -506,7 +506,7 @@
     renderTimers((data.timers && data.timers.timers) || []);
     renderPhotosTab(data.screensaver || {});
     renderFamily(data.family || {}, (data.screensaver && data.screensaver.albums) || []);
-    renderAuthProviders((data.auth && data.auth.providers) || [], settings);
+    renderAuthProviders((data.auth && data.auth.providers) || [], settings, data.ai_config || null);
     renderMusicWake(data.music || {}, data.wake || {}, settings.revision);
     renderPairedDevices(data.paired_devices || [], data.current_device || null);
     renderVoiceMemory(data.voice_memory);
@@ -1358,32 +1358,435 @@
   const voiceProviderSelect = $("voice-provider-select");
   const codexVoiceSelect = $("codex-voice-select");
   const xaiVoiceSelect = $("xai-voice-select");
-  async function saveVoiceProviderPrefs() {
-    if (!voiceProviderSelect || !codexVoiceSelect) return;
+  const geminiVoiceSelect = $("gemini-voice-select");
+  let lastAiProbeResult = null;
+  let lastRenderedAiConfig = null;
+  let lastRenderedProviders = [];
+
+  const AI_CAPABILITY_LABELS = {
+    openai_codex: ["Voice"],
+    xai_oauth: ["Voice"],
+    gemini: ["Voice", "Brain", "Search & Images"],
+    openai: ["Brain", "Modular Voice"],
+    anthropic: ["Brain"],
+    openrouter: ["Brain"],
+  };
+
+  function populateDatalist(id, values) {
+    const dl = $(id);
+    if (!dl) return;
+    dl.replaceChildren();
+    values.forEach((v) => {
+      const opt = document.createElement("option");
+      opt.value = v;
+      dl.appendChild(opt);
+    });
+  }
+
+  function applyDiscoveredProbeToControls(probe) {
+    lastAiProbeResult = probe;
+    const pill = $("ai-local-probe-pill");
+    const details = $("ai-local-probe-details");
+    const chips = $("ai-local-cap-chips");
+    const summary = $("ai-local-probe-summary");
+    if (!probe) return;
+    if (pill) {
+      pill.textContent = probe.ok
+        ? ("Connected · " + probe.latency_ms + " ms")
+        : "Probe failed";
+      pill.className = "pill " + (probe.ok ? "pill-sage" : "pill-coral");
+    }
+    if (details) details.classList.remove("hidden");
+    if (chips) {
+      chips.replaceChildren();
+      const caps = probe.capabilities || {};
+      [["realtime", "Realtime WS"], ["asr", "ASR"], ["chat", "Brain / Chat"], ["tts", "TTS"]].forEach(([k, label]) => {
+        if (caps[k]) {
+          const sp = document.createElement("span");
+          sp.className = "pill pill-sage";
+          sp.textContent = label;
+          chips.appendChild(sp);
+        }
+      });
+    }
+    if (summary) {
+      if (probe.ok) {
+        const parts = [(probe.models || []).length + " models"];
+        if (probe.languages && probe.languages.length) parts.push(probe.languages.join("/").toUpperCase());
+        if (typeof probe.tj_c === "number") parts.push(probe.tj_c.toFixed(1) + "°C");
+        summary.textContent = parts.join(" · ");
+      } else {
+        summary.textContent = probe.error || "Server unreachable";
+      }
+    }
+    if (probe.ok && Array.isArray(probe.models)) {
+      const allIds = probe.models.map((m) => m.id);
+      const byRole = (role) => probe.models.filter((m) => m.role === role).map((m) => m.id);
+      populateDatalist("ai-models-realtime-list", byRole("realtime").length ? byRole("realtime") : allIds);
+      populateDatalist("ai-models-asr-list", byRole("asr").length ? byRole("asr") : allIds);
+      populateDatalist("ai-models-chat-list", byRole("chat").length ? byRole("chat") : allIds);
+      populateDatalist("ai-models-tts-list", byRole("tts").length ? byRole("tts") : allIds);
+      if (probe.recommended) {
+        if (probe.recommended.realtime && $("ai-rt-model") && !$("ai-rt-model").value.trim()) {
+          $("ai-rt-model").value = probe.recommended.realtime;
+        }
+        if (probe.recommended.asr && $("ai-mod-asr-model") && !$("ai-mod-asr-model").value.trim()) {
+          $("ai-mod-asr-model").value = probe.recommended.asr;
+        }
+        if (probe.recommended.chat) {
+          if ($("ai-mod-llm-model") && !$("ai-mod-llm-model").value.trim()) {
+            $("ai-mod-llm-model").value = probe.recommended.chat;
+          }
+          if ($("ai-s2-model") && !$("ai-s2-model").value.trim()) {
+            $("ai-s2-model").value = probe.recommended.chat;
+          }
+        }
+        if (probe.recommended.tts && $("ai-mod-tts-model") && !$("ai-mod-tts-model").value.trim()) {
+          $("ai-mod-tts-model").value = probe.recommended.tts;
+        }
+      }
+    }
+  }
+
+  function updateVoiceContextualPanels() {
+    const mode = (voiceProviderSelect && voiceProviderSelect.value) || "auto";
+    const rtPanel = $("ai-voice-realtime-panel");
+    const modPanel = $("ai-voice-modular-panel");
+    const rtShared = $("ai-rt-use-shared");
+    const rtUrlWrap = $("ai-rt-custom-url-wrap");
+    const modShared = $("ai-mod-use-shared");
+    const hasConfigured = (id) => lastRenderedProviders.some((p) => p.id === id && p.configured);
+    const localConfigured = Boolean(
+      lastRenderedAiConfig &&
+      lastRenderedAiConfig.local_server &&
+      lastRenderedAiConfig.local_server.base_url
+    );
+
+    if (rtPanel) {
+      const showRt = mode === "local_realtime" || (mode === "auto" && localConfigured);
+      rtPanel.classList.toggle("hidden", !showRt);
+    }
+    if (rtUrlWrap && rtShared) {
+      rtUrlWrap.classList.toggle("hidden", rtShared.checked);
+    }
+    if (modPanel) {
+      modPanel.classList.toggle("hidden", mode !== "local_modular");
+    }
+    document.querySelectorAll(".ai-mod-stage-url").forEach((el) => {
+      el.classList.toggle("hidden", Boolean(modShared && modShared.checked));
+    });
+
+    const codexWrap = $("codex-voice-wrap");
+    const xaiWrap = $("xai-voice-wrap");
+    const geminiWrap = $("gemini-voice-wrap");
+    if (codexWrap) {
+      codexWrap.classList.toggle("hidden", !(mode === "openai_codex" || (mode === "auto" && hasConfigured("openai_codex"))));
+    }
+    if (xaiWrap) {
+      xaiWrap.classList.toggle("hidden", !(mode === "xai_grok" || (mode === "auto" && hasConfigured("xai_oauth"))));
+    }
+    if (geminiWrap) {
+      geminiWrap.classList.toggle("hidden", !(mode === "gemini" || (mode === "auto" && hasConfigured("gemini"))));
+    }
+
+    const s2Preset = $("ai-s2-preset");
+    const s2CustomWrap = $("ai-s2-custom-url-wrap");
+    if (s2Preset && s2CustomWrap) {
+      s2CustomWrap.classList.toggle("hidden", s2Preset.value !== "custom_openai");
+    }
+  }
+
+  function collectLocalRealtimePayload() {
+    const base = (lastRenderedAiConfig && lastRenderedAiConfig.local_realtime) || {};
+    return {
+      ...base,
+      enabled: true,
+      use_shared_server: $("ai-rt-use-shared") ? $("ai-rt-use-shared").checked : true,
+      base_url: ($("ai-rt-url") && $("ai-rt-url").value.trim()) || "",
+      model: ($("ai-rt-model") && $("ai-rt-model").value.trim()) || "orin-voice-trilingual",
+      voice: ($("ai-rt-voice") && $("ai-rt-voice").value) || "serena",
+      silence_duration_ms: parseInt(($("ai-rt-silence") && $("ai-rt-silence").value) || "450", 10) || 450,
+      allow_lan_http: $("ai-local-lan-http") ? $("ai-local-lan-http").checked : true,
+      allow_loopback: $("ai-local-loopback") ? $("ai-local-loopback").checked : false,
+      allow_tailscale: $("ai-local-tailscale") ? $("ai-local-tailscale").checked : true,
+    };
+  }
+
+  function collectLocalModularPayload() {
+    const base = (lastRenderedAiConfig && lastRenderedAiConfig.local_modular) || {};
+    return {
+      ...base,
+      enabled: true,
+      use_shared_server: $("ai-mod-use-shared") ? $("ai-mod-use-shared").checked : true,
+      asr_base_url: ($("ai-mod-asr-url") && $("ai-mod-asr-url").value.trim()) || "",
+      asr_model: ($("ai-mod-asr-model") && $("ai-mod-asr-model").value.trim()) || "whisper-large-v3-turbo-trilingual",
+      llm_base_url: ($("ai-mod-llm-url") && $("ai-mod-llm-url").value.trim()) || "",
+      llm_model: ($("ai-mod-llm-model") && $("ai-mod-llm-model").value.trim()) || "qwen4-35b-a3b",
+      tts_base_url: ($("ai-mod-tts-url") && $("ai-mod-tts-url").value.trim()) || "",
+      tts_model: ($("ai-mod-tts-model") && $("ai-mod-tts-model").value.trim()) || "qwen3-tts-trilingual",
+      tts_voice: ($("ai-mod-tts-voice") && $("ai-mod-tts-voice").value) || "serena",
+      tts_style_mode: ($("ai-mod-tts-style") && $("ai-mod-tts-style").value) || "auto",
+      silence_duration_ms: parseInt(($("ai-mod-silence") && $("ai-mod-silence").value) || "500", 10) || 500,
+      allow_lan_http: $("ai-local-lan-http") ? $("ai-local-lan-http").checked : true,
+      allow_loopback: $("ai-local-loopback") ? $("ai-local-loopback").checked : false,
+      allow_tailscale: $("ai-local-tailscale") ? $("ai-local-tailscale").checked : true,
+    };
+  }
+
+  async function saveVoiceProviderPrefs(includeLocalBlocks) {
+    if (!voiceProviderSelect) return;
     try {
       const payload = {
         voice_provider: voiceProviderSelect.value,
-        codex_voice: codexVoiceSelect.value,
       };
-      if (xaiVoiceSelect) {
-        payload.xai_voice = xaiVoiceSelect.value;
+      if (codexVoiceSelect) payload.codex_voice = codexVoiceSelect.value;
+      if (xaiVoiceSelect) payload.xai_voice = xaiVoiceSelect.value;
+      if (geminiVoiceSelect) payload.gemini_voice = geminiVoiceSelect.value;
+      if (includeLocalBlocks === "realtime" || voiceProviderSelect.value === "local_realtime") {
+        payload.local_realtime = collectLocalRealtimePayload();
       }
-      await apiFetch("/api/auth/voice-provider", {
+      if (includeLocalBlocks === "modular" || voiceProviderSelect.value === "local_modular") {
+        payload.local_modular = collectLocalModularPayload();
+      }
+      await apiFetch("/api/ai/voice", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
       await loadAppState();
-      showToast("Voice provider updated", "ok");
+      showToast("Voice settings updated", "ok");
     } catch (err) {
-      showToast("Voice provider update failed: " + (err.message || err), "error");
+      showToast("Voice update failed: " + (err.message || err), "error");
     }
   }
-  if (voiceProviderSelect) voiceProviderSelect.addEventListener("change", saveVoiceProviderPrefs);
-  if (codexVoiceSelect) codexVoiceSelect.addEventListener("change", saveVoiceProviderPrefs);
-  if (xaiVoiceSelect) xaiVoiceSelect.addEventListener("change", saveVoiceProviderPrefs);
 
-  function renderAuthProviders(providers, settings) {
+  async function saveLocalServer(applyPreset) {
+    const baseUrl = ($("ai-local-url") && $("ai-local-url").value.trim()) || "";
+    const apiKey = ($("ai-local-key") && $("ai-local-key").value.trim()) || "";
+    const payload = {
+      base_url: baseUrl,
+      allow_lan_http: $("ai-local-lan-http") ? $("ai-local-lan-http").checked : true,
+      allow_tailscale: $("ai-local-tailscale") ? $("ai-local-tailscale").checked : true,
+      allow_loopback: $("ai-local-loopback") ? $("ai-local-loopback").checked : false,
+    };
+    if (apiKey) payload.api_key = apiKey;
+    if (applyPreset) {
+      const prefersModular = lastAiProbeResult && lastAiProbeResult.capabilities && !lastAiProbeResult.capabilities.realtime && lastAiProbeResult.capabilities.asr && lastAiProbeResult.capabilities.tts;
+      payload.apply_preset = prefersModular ? "voice_modular_and_brain" : applyPreset;
+      if (lastAiProbeResult && lastAiProbeResult.recommended) {
+        payload.discovered_models = lastAiProbeResult.recommended;
+      }
+    }
+    await apiFetch("/api/ai/local-server", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if ($("ai-local-key")) $("ai-local-key").value = "";
+    await loadAppState();
+    showToast(applyPreset ? "Local server activated for Voice & Brain" : "Local server saved", "ok");
+  }
+
+  async function saveSystem2Settings() {
+    const payload = {
+      preset: ($("ai-s2-preset") && $("ai-s2-preset").value) || "auto",
+      model: ($("ai-s2-model") && $("ai-s2-model").value.trim()) || "",
+      custom_base_url: ($("ai-s2-custom-url") && $("ai-s2-custom-url").value.trim()) || "",
+      allow_lan_http: $("ai-local-lan-http") ? $("ai-local-lan-http").checked : true,
+      allow_tailscale: $("ai-local-tailscale") ? $("ai-local-tailscale").checked : true,
+      allow_loopback: $("ai-local-loopback") ? $("ai-local-loopback").checked : false,
+      boards_override: {
+        enabled: Boolean($("ai-s2-ov-boards-en") && $("ai-s2-ov-boards-en").checked),
+        provider: ($("ai-s2-ov-boards-prov") && $("ai-s2-ov-boards-prov").value) || "",
+        model: ($("ai-s2-ov-boards-model") && $("ai-s2-ov-boards-model").value.trim()) || "",
+        base_url: "",
+      },
+      canvas_override: {
+        enabled: Boolean($("ai-s2-ov-canvas-en") && $("ai-s2-ov-canvas-en").checked),
+        provider: ($("ai-s2-ov-canvas-prov") && $("ai-s2-ov-canvas-prov").value) || "",
+        model: ($("ai-s2-ov-canvas-model") && $("ai-s2-ov-canvas-model").value.trim()) || "",
+        base_url: "",
+      },
+      reasoning_override: {
+        enabled: Boolean($("ai-s2-ov-reason-en") && $("ai-s2-ov-reason-en").checked),
+        provider: ($("ai-s2-ov-reason-prov") && $("ai-s2-ov-reason-prov").value) || "",
+        model: ($("ai-s2-ov-reason-model") && $("ai-s2-ov-reason-model").value.trim()) || "",
+        base_url: "",
+      },
+    };
+    await apiFetch("/api/ai/system2", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    await loadAppState();
+    showToast("Brain (System 2) hot-reloaded", "ok");
+  }
+
+  if (voiceProviderSelect) {
+    voiceProviderSelect.addEventListener("change", () => {
+      updateVoiceContextualPanels();
+      saveVoiceProviderPrefs();
+    });
+  }
+  if (codexVoiceSelect) codexVoiceSelect.addEventListener("change", () => saveVoiceProviderPrefs());
+  if (xaiVoiceSelect) xaiVoiceSelect.addEventListener("change", () => saveVoiceProviderPrefs());
+  if (geminiVoiceSelect) geminiVoiceSelect.addEventListener("change", () => saveVoiceProviderPrefs());
+  if ($("ai-rt-use-shared")) $("ai-rt-use-shared").addEventListener("change", updateVoiceContextualPanels);
+  if ($("ai-mod-use-shared")) $("ai-mod-use-shared").addEventListener("change", updateVoiceContextualPanels);
+  if ($("ai-s2-preset")) $("ai-s2-preset").addEventListener("change", updateVoiceContextualPanels);
+
+  const btnProbeLocal = $("btn-ai-local-probe");
+  if (btnProbeLocal) {
+    btnProbeLocal.addEventListener("click", () => runAction(btnProbeLocal, async () => {
+      const baseUrl = ($("ai-local-url") && $("ai-local-url").value.trim()) || "";
+      if (!baseUrl) {
+        showToast("Enter a server URL first", "error");
+        return;
+      }
+      const apiKey = ($("ai-local-key") && $("ai-local-key").value.trim()) || "";
+      const body = {
+        base_url: baseUrl,
+        allow_lan_http: $("ai-local-lan-http") ? $("ai-local-lan-http").checked : true,
+        allow_tailscale: $("ai-local-tailscale") ? $("ai-local-tailscale").checked : true,
+        allow_loopback: $("ai-local-loopback") ? $("ai-local-loopback").checked : false,
+      };
+      if (apiKey) body.api_key = apiKey;
+      const probe = await apiFetch("/api/ai/probe", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      applyDiscoveredProbeToControls(probe);
+      showToast(probe.ok ? ("Server ready (" + probe.latency_ms + " ms)") : (probe.error || "Probe failed"), probe.ok ? "ok" : "error");
+    }, { errorPrefix: "Server probe failed" }));
+  }
+  const btnSaveLocal = $("btn-ai-local-save");
+  if (btnSaveLocal) {
+    btnSaveLocal.addEventListener("click", () => runAction(btnSaveLocal, () => saveLocalServer(null), { errorPrefix: "Save server failed" }));
+  }
+  const btnUseAllLocal = $("btn-ai-local-use-all");
+  if (btnUseAllLocal) {
+    btnUseAllLocal.addEventListener("click", () => runAction(btnUseAllLocal, () => saveLocalServer("voice_and_brain"), { errorPrefix: "Activate local server failed" }));
+  }
+  const btnClearLocalKey = $("btn-ai-local-key-clear");
+  if (btnClearLocalKey) {
+    btnClearLocalKey.addEventListener("click", () => runAction(btnClearLocalKey, async () => {
+      await apiFetch("/api/ai/local-server", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ clear_api_key: true }),
+      });
+      await loadAppState();
+      showToast("Local server key cleared");
+    }, { errorPrefix: "Clear key failed" }));
+  }
+  const btnSaveRt = $("btn-ai-voice-rt-save");
+  if (btnSaveRt) {
+    btnSaveRt.addEventListener("click", () => runAction(btnSaveRt, () => saveVoiceProviderPrefs("realtime"), { errorPrefix: "Save Realtime Voice failed" }));
+  }
+  const btnSaveMod = $("btn-ai-voice-mod-save");
+  if (btnSaveMod) {
+    btnSaveMod.addEventListener("click", () => runAction(btnSaveMod, () => saveVoiceProviderPrefs("modular"), { errorPrefix: "Save Modular Pipeline failed" }));
+  }
+  const btnSaveS2 = $("btn-ai-s2-save");
+  if (btnSaveS2) {
+    btnSaveS2.addEventListener("click", () => runAction(btnSaveS2, () => saveSystem2Settings(), { errorPrefix: "Save Brain settings failed" }));
+  }
+
+  function renderAiConfig(aiConfig, settings) {
+    if (!aiConfig) return;
+    lastRenderedAiConfig = aiConfig;
+    const ls = aiConfig.local_server || {};
+    if ($("ai-local-url") && document.activeElement !== $("ai-local-url")) {
+      $("ai-local-url").value = ls.base_url || "";
+    }
+    if ($("ai-local-lan-http")) $("ai-local-lan-http").checked = ls.allow_lan_http !== false;
+    if ($("ai-local-tailscale")) $("ai-local-tailscale").checked = ls.allow_tailscale !== false;
+    if ($("ai-local-loopback")) $("ai-local-loopback").checked = Boolean(ls.allow_loopback);
+    if ($("ai-local-key-hint")) {
+      $("ai-local-key-hint").textContent = ls.has_api_key ? ("Key " + (ls.api_key_hint || "saved")) : "";
+      $("ai-local-key-hint").classList.toggle("hidden", !ls.has_api_key);
+    }
+    if ($("btn-ai-local-key-clear")) {
+      $("btn-ai-local-key-clear").classList.toggle("hidden", !ls.has_api_key);
+    }
+    if ($("ai-local-probe-pill") && !lastAiProbeResult) {
+      $("ai-local-probe-pill").textContent = ls.base_url ? "Saved" : "Not configured";
+      $("ai-local-probe-pill").className = "pill " + (ls.base_url ? "pill-sage" : "");
+    }
+
+    const rt = aiConfig.local_realtime || {};
+    if ($("ai-rt-use-shared")) $("ai-rt-use-shared").checked = rt.use_shared_server !== false;
+    if ($("ai-rt-url") && document.activeElement !== $("ai-rt-url")) $("ai-rt-url").value = rt.base_url || "";
+    if ($("ai-rt-model") && document.activeElement !== $("ai-rt-model")) $("ai-rt-model").value = rt.model || "orin-voice-trilingual";
+    if ($("ai-rt-voice") && rt.voice) $("ai-rt-voice").value = rt.voice;
+    if ($("ai-rt-silence") && rt.silence_duration_ms) $("ai-rt-silence").value = String(rt.silence_duration_ms);
+
+    const md = aiConfig.local_modular || {};
+    if ($("ai-mod-use-shared")) $("ai-mod-use-shared").checked = md.use_shared_server !== false;
+    if ($("ai-mod-asr-url") && document.activeElement !== $("ai-mod-asr-url")) $("ai-mod-asr-url").value = md.asr_base_url || "";
+    if ($("ai-mod-asr-model") && document.activeElement !== $("ai-mod-asr-model")) $("ai-mod-asr-model").value = md.asr_model || "whisper-large-v3-turbo-trilingual";
+    if ($("ai-mod-llm-url") && document.activeElement !== $("ai-mod-llm-url")) $("ai-mod-llm-url").value = md.llm_base_url || "";
+    if ($("ai-mod-llm-model") && document.activeElement !== $("ai-mod-llm-model")) $("ai-mod-llm-model").value = md.llm_model || "qwen4-35b-a3b";
+    if ($("ai-mod-tts-url") && document.activeElement !== $("ai-mod-tts-url")) $("ai-mod-tts-url").value = md.tts_base_url || "";
+    if ($("ai-mod-tts-model") && document.activeElement !== $("ai-mod-tts-model")) $("ai-mod-tts-model").value = md.tts_model || "qwen3-tts-trilingual";
+    if ($("ai-mod-tts-voice") && md.tts_voice) $("ai-mod-tts-voice").value = md.tts_voice;
+    if ($("ai-mod-tts-style") && md.tts_style_mode) $("ai-mod-tts-style").value = md.tts_style_mode;
+    if ($("ai-mod-silence") && md.silence_duration_ms) $("ai-mod-silence").value = String(md.silence_duration_ms);
+    if (geminiVoiceSelect) geminiVoiceSelect.value = aiConfig.gemini_voice || "";
+
+    const vr = aiConfig.voice_runtime || {};
+    const activePill = $("ai-voice-active-pill");
+    if (activePill) {
+      if (vr.active_provider) {
+        activePill.textContent = vr.active_provider.replace(/_/g, " ") + (vr.active_model ? (" · " + vr.active_model) : "");
+        activePill.className = "pill pill-sage";
+      } else {
+        activePill.textContent = ((settings && settings.voice_provider) || "auto").replace(/_/g, " ");
+        activePill.className = "pill";
+      }
+    }
+    const cdBanner = $("ai-voice-cooldown-banner");
+    if (cdBanner) {
+      const cds = Object.keys(vr.cooldowns_until || {});
+      if (cds.length) {
+        cdBanner.textContent = "Failover cooldown active: " + cds.join(", ");
+        cdBanner.classList.remove("hidden");
+      } else {
+        cdBanner.classList.add("hidden");
+      }
+    }
+
+    const s2 = aiConfig.system2 || {};
+    if ($("ai-s2-preset")) $("ai-s2-preset").value = s2.preset || "auto";
+    if ($("ai-s2-model") && document.activeElement !== $("ai-s2-model")) $("ai-s2-model").value = s2.model || "";
+    if ($("ai-s2-custom-url") && document.activeElement !== $("ai-s2-custom-url")) $("ai-s2-custom-url").value = s2.custom_base_url || "";
+    const bindOv = (prefix, ov) => {
+      const o = ov || {};
+      if ($(prefix + "-en")) $(prefix + "-en").checked = Boolean(o.enabled);
+      if ($(prefix + "-prov")) $(prefix + "-prov").value = o.provider || "";
+      if ($(prefix + "-model") && document.activeElement !== $(prefix + "-model")) $(prefix + "-model").value = o.model || "";
+    };
+    bindOv("ai-s2-ov-boards", s2.boards_override);
+    bindOv("ai-s2-ov-canvas", s2.canvas_override);
+    bindOv("ai-s2-ov-reason", s2.reasoning_override);
+
+    const s2Pill = $("ai-s2-active-pill");
+    if (s2Pill) {
+      const activeList = aiConfig.system2_active || [];
+      if (activeList.length) {
+        s2Pill.textContent = activeList[0].id.replace(/^s2-primary-|^auto-/, "") + " · live";
+        s2Pill.className = "pill pill-sage";
+      } else {
+        s2Pill.textContent = "Not active";
+        s2Pill.className = "pill";
+      }
+    }
+  }
+
+  function renderAuthProviders(providers, settings, aiConfig) {
+    lastRenderedProviders = providers || [];
     if (voiceProviderSelect && settings && settings.voice_provider) {
       voiceProviderSelect.value = settings.voice_provider;
     }
@@ -1393,22 +1796,35 @@
     if (xaiVoiceSelect && settings && settings.xai_voice) {
       xaiVoiceSelect.value = settings.xai_voice;
     }
+    renderAiConfig(aiConfig, settings);
+    updateVoiceContextualPanels();
+
     const root = $("auth-providers-list");
     root.replaceChildren();
-    providers.forEach((p) => {
+    providers.filter((p) => p.id !== "local_server").forEach((p) => {
       const card = document.createElement("div");
       card.className = "list-item";
       card.style.flexDirection = "column";
       card.style.alignItems = "stretch";
 
       const head = document.createElement("div");
-      head.className = "row between";
+      head.className = "row between wrap gap-xs";
+      const titleWrap = document.createElement("div");
+      titleWrap.className = "row gap-xs wrap";
       const title = document.createElement("div");
       title.textContent = p.label;
+      titleWrap.appendChild(title);
+      (AI_CAPABILITY_LABELS[p.id] || []).forEach((cap) => {
+        const chip = document.createElement("span");
+        chip.className = "pill";
+        chip.style.fontSize = "11px";
+        chip.textContent = cap;
+        titleWrap.appendChild(chip);
+      });
       const badge = document.createElement("span");
       badge.className = "pill " + (p.configured ? "pill-sage" : "");
       badge.textContent = p.configured ? (p.hint || "Configured") : "Not connected";
-      head.append(title, badge);
+      head.append(titleWrap, badge);
 
       const controls = document.createElement("div");
       controls.className = "row gap-sm wrap mt-xs";

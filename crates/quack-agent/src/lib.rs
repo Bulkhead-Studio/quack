@@ -8,6 +8,7 @@
 //! `adk-plugin`) with zero WebRTC/LiveKit/Opus bloat.
 
 pub mod ai_auth_store;
+pub mod ai_config;
 pub mod ambient;
 pub mod api_usage;
 pub mod asr_filter;
@@ -58,7 +59,9 @@ pub mod voice;
 pub mod voice_facade;
 pub mod voice_inbox;
 pub mod voice_memory;
+pub mod voice_modular;
 pub mod voice_openai_codex;
+pub mod voice_openai_realtime;
 pub mod voice_xai_grok;
 pub mod weather;
 pub mod web_search;
@@ -68,6 +71,13 @@ pub mod youtube_enrichment;
 pub mod youtube_policy;
 
 pub use ai_auth_store::FlockRefreshOutcome;
+pub use ai_config::{
+    AI_CONFIG_FILE, AiServerCapabilities, AiServerProbeResult, DiscoveredAiModel,
+    LocalModularVoiceConfig, LocalRealtimeVoiceConfig, LocalServerProfile, RecommendedAiModels,
+    RuntimeAiConfig, RuntimeSystem2Config, System2RoleOverride, ai_config_path,
+    load_ai_config_readonly, merge_flock_ai_config, probe_ai_server, save_ai_config,
+    update_ai_config,
+};
 pub use ambient::{
     AmbientController, AmbientPlaybackBackend, AmbientPreset, AmbientSessionState, SleepTarget,
     SleepTimerAction, match_ambient_preset, night_fallback_preset,
@@ -209,13 +219,24 @@ pub use voice_facade::{
     resolve_voice_facade_call, voice_facade_tool_definitions,
 };
 pub use voice_inbox::{CanvasStateSnapshot, DEFAULT_PROMPT_DEBOUNCE, VoiceInbox, VoiceInboxEvent};
+pub use voice_modular::{
+    DEFAULT_LOCAL_ASR_MODEL, DEFAULT_LOCAL_BRAIN_MODEL, DEFAULT_LOCAL_TTS_MODEL,
+    ModularVoiceConnectOptions, ModularVoiceError, ModularVoiceSession,
+};
 pub use voice_openai_codex::{
     CHATGPT_LIVE_VOICES, CodexLiveError, CodexResponsesClient, CodexVoiceConnectOptions,
     CodexVoiceSpikeOptions, CodexVoiceSpikeReport, DEFAULT_CODEX_BRAIN_MODEL,
     DEFAULT_CODEX_LIVE_MODEL, DEFAULT_CODEX_LIVE_VOICE, OpenAiCodexLiveSession, VoiceProviderKind,
     VoiceProviderPreference, build_chatgpt_live_session_json, build_delegation_voice_instructions,
     is_gemini_fallback_error, is_silent_only_spike_tool_calls, ordered_voice_providers,
-    resolve_chatgpt_live_voice, run_codex_voice_spike, run_codex_voice_spike_with_options,
+    ordered_voice_providers_with_local, resolve_chatgpt_live_voice, run_codex_voice_spike,
+    run_codex_voice_spike_with_options,
+};
+pub use voice_openai_realtime::{
+    DEFAULT_LOCAL_REALTIME_MODEL, DEFAULT_LOCAL_SILENCE_MS, DEFAULT_LOCAL_UPLINK_BATCH_MS,
+    DEFAULT_LOCAL_VOICE, LOCAL_CANONICAL_VOICES, LocalRealtimeConnectOptions, LocalRealtimeError,
+    OpenAiRealtimeVoiceSession, build_local_realtime_session_update, build_local_realtime_ws_url,
+    parse_local_realtime_frame, resolve_local_voice,
 };
 pub use voice_xai_grok::{
     DEFAULT_XAI_LIVE_MODEL, DEFAULT_XAI_LIVE_VOICE, GROK_LIVE_VOICES, GrokRealtimeVoiceSession,

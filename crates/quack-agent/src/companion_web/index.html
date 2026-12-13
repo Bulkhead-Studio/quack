@@ -295,39 +295,263 @@
 
       <!-- SETTINGS TAB (AI, FAMILY & LINKED UNITS, VOICE MEMORY, DEVICES, BACKUP) -->
       <section id="tab-settings" class="tab-panel hidden">
+        <!-- CARD 1: LOCAL AI SERVER (ORIN / CUSTOM OPENAI-COMPATIBLE) -->
+        <div class="card" id="ai-local-server-card">
+          <div class="card-head">
+            <h2>Local AI Server</h2>
+            <span class="pill" id="ai-local-probe-pill">Not configured</span>
+          </div>
+          <p class="muted small m-0 mb-sm">
+            Point to a local OpenAI-compatible server (e.g. Jetson Orin, vLLM, or llama.cpp). Discovers Realtime, ASR, Chat, and TTS models automatically.
+          </p>
+          <div class="stack-sm">
+            <div class="row gap-sm wrap">
+              <input id="ai-local-url" type="url" placeholder="http://192.0.2.50:8080" autocomplete="off" style="flex:1; min-width:200px;" aria-label="Local AI server base URL">
+              <button class="btn btn-secondary btn-sm" type="button" id="btn-ai-local-probe">Test &amp; Discover</button>
+            </div>
+            <div class="row gap-sm wrap">
+              <input id="ai-local-key" type="password" placeholder="Optional Bearer API key" autocomplete="off" style="flex:1; min-width:180px;" aria-label="Local AI server optional API key">
+              <span class="muted small hidden" id="ai-local-key-hint"></span>
+              <button class="btn btn-ghost btn-sm hidden" type="button" id="btn-ai-local-key-clear">Clear key</button>
+            </div>
+            <div class="row gap-sm wrap">
+              <label class="row gap-xs small muted"><input type="checkbox" id="ai-local-lan-http" checked> Allow LAN HTTP</label>
+              <label class="row gap-xs small muted"><input type="checkbox" id="ai-local-tailscale" checked> Allow Tailscale</label>
+              <label class="row gap-xs small muted"><input type="checkbox" id="ai-local-loopback"> Allow Loopback</label>
+            </div>
+            <div id="ai-local-probe-details" class="backup-section stack-xs hidden">
+              <div class="row gap-xs wrap" id="ai-local-cap-chips"></div>
+              <div class="muted small" id="ai-local-probe-summary"></div>
+            </div>
+            <div class="row gap-sm wrap">
+              <button class="btn btn-secondary btn-sm" type="button" id="btn-ai-local-save">Save Server</button>
+              <button class="btn btn-primary btn-sm" type="button" id="btn-ai-local-use-all">Use for Voice &amp; Brain</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- CARD 2: VOICE · REAL-TIME TALK (SYSTEM 1) -->
+        <div class="card" id="ai-voice-card">
+          <div class="card-head">
+            <h2>Voice · Real-Time Talk</h2>
+            <span class="pill" id="ai-voice-active-pill">Auto</span>
+          </div>
+          <p class="muted small m-0 mb-sm">
+            System 1 live conversation engine. Syncs automatically across linked SameHome displays.
+          </p>
+          <div id="ai-voice-cooldown-banner" class="muted small hidden mb-sm"></div>
+          <div class="stack-sm" id="voice-provider-controls">
+            <div class="row gap-sm wrap">
+              <label class="muted small" for="voice-provider-select">Voice Mode:</label>
+              <select id="voice-provider-select" aria-label="Live voice provider" style="flex:1; min-width:210px;">
+                <option value="auto">Auto (Local → ChatGPT → Grok → Gemini)</option>
+                <option value="local_realtime">Local Realtime (WS /v1/realtime)</option>
+                <option value="local_modular">Local Modular (ASR → Brain → TTS)</option>
+                <option value="openai_codex">ChatGPT Live only</option>
+                <option value="xai_grok">xAI Grok Live only</option>
+                <option value="gemini">Gemini Live only</option>
+              </select>
+            </div>
+
+            <!-- Local Realtime WS contextual controls -->
+            <div id="ai-voice-realtime-panel" class="backup-section stack-sm hidden">
+              <div class="row between wrap gap-xs">
+                <span class="label-text">Local Realtime WebSocket</span>
+                <label class="row gap-xs small muted"><input type="checkbox" id="ai-rt-use-shared" checked> Use Local Server above</label>
+              </div>
+              <div id="ai-rt-custom-url-wrap" class="row gap-sm hidden">
+                <input id="ai-rt-url" type="url" placeholder="ws://192.0.2.50:8080/v1/realtime" autocomplete="off" style="flex:1;" aria-label="Custom Realtime WS URL">
+              </div>
+              <div class="row gap-sm wrap">
+                <label class="muted small" for="ai-rt-model">Model:</label>
+                <input id="ai-rt-model" type="text" list="ai-models-realtime-list" placeholder="orin-voice-trilingual" style="flex:1; min-width:160px;">
+                <label class="muted small" for="ai-rt-voice">Voice:</label>
+                <select id="ai-rt-voice" aria-label="Local Realtime voice">
+                  <option value="serena">Serena</option>
+                  <option value="ryan">Ryan</option>
+                  <option value="aiden">Aiden</option>
+                  <option value="vivian">Vivian</option>
+                </select>
+                <label class="muted small" for="ai-rt-silence">VAD:</label>
+                <select id="ai-rt-silence" aria-label="Realtime VAD silence ms">
+                  <option value="350">350 ms</option>
+                  <option value="450" selected>450 ms</option>
+                  <option value="600">600 ms</option>
+                  <option value="800">800 ms</option>
+                </select>
+              </div>
+              <div class="row gap-sm">
+                <button class="btn btn-primary btn-sm" type="button" id="btn-ai-voice-rt-save">Save Realtime Voice</button>
+              </div>
+            </div>
+
+            <!-- Local Modular Pipeline contextual controls -->
+            <div id="ai-voice-modular-panel" class="backup-section stack-sm hidden">
+              <div class="row between wrap gap-xs">
+                <span class="label-text">Modular Voice Pipeline (ASR → Brain → TTS)</span>
+                <label class="row gap-xs small muted"><input type="checkbox" id="ai-mod-use-shared" checked> Use same local server</label>
+              </div>
+              <div class="row gap-sm wrap">
+                <label class="muted small" for="ai-mod-asr-model" style="min-width:56px;">ASR:</label>
+                <input id="ai-mod-asr-model" type="text" list="ai-models-asr-list" placeholder="whisper-large-v3-turbo-trilingual" style="flex:1; min-width:160px;">
+                <input id="ai-mod-asr-url" class="ai-mod-stage-url hidden" type="url" placeholder="ASR base URL" style="flex:1; min-width:160px;">
+              </div>
+              <div class="row gap-sm wrap">
+                <label class="muted small" for="ai-mod-llm-model" style="min-width:56px;">Brain:</label>
+                <input id="ai-mod-llm-model" type="text" list="ai-models-chat-list" placeholder="qwen4-35b-a3b" style="flex:1; min-width:160px;">
+                <input id="ai-mod-llm-url" class="ai-mod-stage-url hidden" type="url" placeholder="LLM base URL" style="flex:1; min-width:160px;">
+              </div>
+              <div class="row gap-sm wrap">
+                <label class="muted small" for="ai-mod-tts-model" style="min-width:56px;">TTS:</label>
+                <input id="ai-mod-tts-model" type="text" list="ai-models-tts-list" placeholder="qwen3-tts-trilingual" style="flex:1; min-width:140px;">
+                <select id="ai-mod-tts-voice" aria-label="Modular TTS voice">
+                  <option value="serena">Serena</option>
+                  <option value="ryan">Ryan</option>
+                  <option value="aiden">Aiden</option>
+                  <option value="vivian">Vivian</option>
+                </select>
+                <select id="ai-mod-tts-style" aria-label="Expressive tone control">
+                  <option value="auto">Tone: Auto</option>
+                  <option value="instructions">Tone: Instructions</option>
+                  <option value="off">Tone: Off</option>
+                </select>
+                <input id="ai-mod-tts-url" class="ai-mod-stage-url hidden" type="url" placeholder="TTS base URL" style="flex:1; min-width:160px;">
+              </div>
+              <div class="row gap-sm wrap">
+                <label class="muted small" for="ai-mod-silence">VAD Silence:</label>
+                <select id="ai-mod-silence" aria-label="Modular VAD silence ms">
+                  <option value="350">350 ms</option>
+                  <option value="500" selected>500 ms</option>
+                  <option value="650">650 ms</option>
+                  <option value="850">850 ms</option>
+                </select>
+                <button class="btn btn-primary btn-sm" type="button" id="btn-ai-voice-mod-save">Save Modular Pipeline</button>
+              </div>
+            </div>
+
+            <!-- Cloud voice selectors (shown ONLY when relevant) -->
+            <div id="ai-voice-cloud-panel" class="row gap-sm wrap">
+              <div id="codex-voice-wrap" class="row gap-xs hidden">
+                <label class="muted small" for="codex-voice-select">ChatGPT Voice:</label>
+                <select id="codex-voice-select" aria-label="ChatGPT voice">
+                  <option value="sol">Sol</option>
+                  <option value="arbor">Arbor</option>
+                  <option value="breeze">Breeze</option>
+                  <option value="cove">Cove</option>
+                  <option value="ember">Ember</option>
+                  <option value="juniper">Juniper</option>
+                  <option value="maple">Maple</option>
+                  <option value="spruce">Spruce</option>
+                  <option value="vale">Vale</option>
+                </select>
+              </div>
+              <div id="xai-voice-wrap" class="row gap-xs hidden">
+                <label class="muted small" for="xai-voice-select">Grok Voice:</label>
+                <select id="xai-voice-select" aria-label="Grok voice">
+                  <option value="ara">Ara</option>
+                  <option value="eve">Eve</option>
+                  <option value="rex">Rex</option>
+                  <option value="sal">Sal</option>
+                  <option value="leo">Leo</option>
+                </select>
+              </div>
+              <div id="gemini-voice-wrap" class="row gap-xs hidden">
+                <label class="muted small" for="gemini-voice-select">Gemini Voice:</label>
+                <select id="gemini-voice-select" aria-label="Gemini voice">
+                  <option value="">Default (Kore)</option>
+                  <option value="Kore">Kore</option>
+                  <option value="Aoede">Aoede</option>
+                  <option value="Puck">Puck</option>
+                  <option value="Charon">Charon</option>
+                  <option value="Fenrir">Fenrir</option>
+                </select>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- CARD 3: BRAIN · DEEP TASKS (SYSTEM 2) -->
+        <div class="card" id="ai-system2-card">
+          <div class="card-head">
+            <h2>Brain · Deep Tasks (System 2)</h2>
+            <span class="pill" id="ai-s2-active-pill">Auto</span>
+          </div>
+          <p class="muted small m-0 mb-sm">
+            Powers Boards, Creative Canvas, Repair, Sound Packs, and History Cleanup. Hot-reloads live with zero restart.
+          </p>
+          <div class="stack-sm">
+            <div class="row gap-sm wrap">
+              <label class="muted small" for="ai-s2-preset">Engine:</label>
+              <select id="ai-s2-preset" aria-label="System 2 engine preset" style="flex:1; min-width:170px;">
+                <option value="auto">Auto (Local Server → Cloud)</option>
+                <option value="local_server">Local Server (OpenAI-Compatible)</option>
+                <option value="gemini">Google Gemini</option>
+                <option value="openai">OpenAI</option>
+                <option value="anthropic">Anthropic</option>
+                <option value="openrouter">OpenRouter</option>
+                <option value="custom_openai">Custom OpenAI-Compatible URL</option>
+              </select>
+              <input id="ai-s2-model" type="text" list="ai-models-chat-list" placeholder="Model (auto default)" style="flex:1; min-width:150px;" aria-label="System 2 model">
+            </div>
+            <div id="ai-s2-custom-url-wrap" class="row gap-sm wrap hidden">
+              <input id="ai-s2-custom-url" type="url" placeholder="http://192.0.2.50:8080/v1" autocomplete="off" style="flex:1;" aria-label="Custom System 2 base URL">
+            </div>
+            <details id="ai-s2-roles-details" class="backup-section">
+              <summary class="small muted" style="cursor:pointer;">Per-Role Overrides (Boards, Canvas, Reasoning)</summary>
+              <div class="stack-sm mt-xs">
+                <div class="row gap-xs wrap">
+                  <label class="row gap-xs small" style="min-width:130px;"><input type="checkbox" id="ai-s2-ov-boards-en"> Boards &amp; Cleanup</label>
+                  <select id="ai-s2-ov-boards-prov" aria-label="Boards provider">
+                    <option value="">Inherit</option>
+                    <option value="local_server">Local Server</option>
+                    <option value="gemini">Gemini</option>
+                    <option value="openai">OpenAI</option>
+                    <option value="anthropic">Anthropic</option>
+                    <option value="openrouter">OpenRouter</option>
+                  </select>
+                  <input id="ai-s2-ov-boards-model" type="text" list="ai-models-chat-list" placeholder="Model override" style="flex:1; min-width:120px;">
+                </div>
+                <div class="row gap-xs wrap">
+                  <label class="row gap-xs small" style="min-width:130px;"><input type="checkbox" id="ai-s2-ov-canvas-en"> Canvas &amp; Repair</label>
+                  <select id="ai-s2-ov-canvas-prov" aria-label="Canvas provider">
+                    <option value="">Inherit</option>
+                    <option value="local_server">Local Server</option>
+                    <option value="gemini">Gemini</option>
+                    <option value="openai">OpenAI</option>
+                    <option value="anthropic">Anthropic</option>
+                    <option value="openrouter">OpenRouter</option>
+                  </select>
+                  <input id="ai-s2-ov-canvas-model" type="text" list="ai-models-chat-list" placeholder="Model override" style="flex:1; min-width:120px;">
+                </div>
+                <div class="row gap-xs wrap">
+                  <label class="row gap-xs small" style="min-width:130px;"><input type="checkbox" id="ai-s2-ov-reason-en"> Sounds &amp; Reasoning</label>
+                  <select id="ai-s2-ov-reason-prov" aria-label="Reasoning provider">
+                    <option value="">Inherit</option>
+                    <option value="local_server">Local Server</option>
+                    <option value="gemini">Gemini</option>
+                    <option value="openai">OpenAI</option>
+                    <option value="anthropic">Anthropic</option>
+                    <option value="openrouter">OpenRouter</option>
+                  </select>
+                  <input id="ai-s2-ov-reason-model" type="text" list="ai-models-chat-list" placeholder="Model override" style="flex:1; min-width:120px;">
+                </div>
+              </div>
+            </details>
+            <div class="row gap-sm">
+              <button class="btn btn-primary btn-sm" type="button" id="btn-ai-s2-save">Save Brain Settings</button>
+            </div>
+          </div>
+          <datalist id="ai-models-realtime-list"></datalist>
+          <datalist id="ai-models-asr-list"></datalist>
+          <datalist id="ai-models-chat-list"></datalist>
+          <datalist id="ai-models-tts-list"></datalist>
+        </div>
+
+        <!-- CARD 4: CLOUD ACCOUNTS & API KEYS -->
         <div class="card" id="auth-providers-card">
           <div class="card-head">
-            <h2>AI Providers</h2>
+            <h2>Cloud Accounts &amp; API Keys</h2>
             <span class="muted small">Keys stay on your unit</span>
-          </div>
-          <div class="row gap-sm wrap mb-sm" id="voice-provider-controls">
-            <label class="muted small" for="voice-provider-select">Live Voice:</label>
-            <select id="voice-provider-select" aria-label="Live voice provider">
-              <option value="auto">Auto (ChatGPT → xAI → Gemini)</option>
-              <option value="openai_codex">ChatGPT Live only</option>
-              <option value="xai_grok">xAI Grok Live only</option>
-              <option value="gemini">Gemini Live only</option>
-            </select>
-            <label class="muted small" for="codex-voice-select">ChatGPT Voice:</label>
-            <select id="codex-voice-select" aria-label="ChatGPT voice">
-              <option value="sol">Sol</option>
-              <option value="arbor">Arbor</option>
-              <option value="breeze">Breeze</option>
-              <option value="cove">Cove</option>
-              <option value="ember">Ember</option>
-              <option value="juniper">Juniper</option>
-              <option value="maple">Maple</option>
-              <option value="spruce">Spruce</option>
-              <option value="vale">Vale</option>
-            </select>
-            <label class="muted small" for="xai-voice-select">Grok Voice:</label>
-            <select id="xai-voice-select" aria-label="Grok voice">
-              <option value="ara">Ara</option>
-              <option value="eve">Eve</option>
-              <option value="rex">Rex</option>
-              <option value="sal">Sal</option>
-              <option value="leo">Leo</option>
-            </select>
           </div>
           <div id="codex-device-panel" class="backup-section stack-sm hidden mb-sm">
             <div class="label-text" id="codex-device-title">Finish Sign in with ChatGPT</div>

@@ -1103,4 +1103,60 @@ struct APIClientTests {
         #expect(QuackAPIError.ownerRequired.isRetryableDuringDevicePoll == false)
         #expect(QuackAPIError.httpError(statusCode: 400, message: "no active challenge").isRetryableDuringDevicePoll == false)
     }
+
+    @Test("Decodes local AI server probe, runtime AI config, and routing/System2 options")
+    func decodesLocalAiServerProbeAndRuntimeConfig() async throws {
+        let probeJSON = Data(#"""
+        {
+          "ok": true,
+          "base_url": "http://192.0.2.50:8080",
+          "latency_ms": 4,
+          "health_status": "ok",
+          "capabilities": { "chat": true, "realtime": true, "asr": true, "tts": true },
+          "models": [
+            { "id": "qwen4-35b-a3b", "role": "chat" },
+            { "id": "orin-voice-trilingual", "role": "realtime" }
+          ],
+          "voices": ["serena", "ryan", "aiden", "vivian"],
+          "languages": ["en", "he", "ru"],
+          "recommended": {
+            "realtime": "orin-voice-trilingual",
+            "asr": "whisper-large-v3-turbo-trilingual",
+            "chat": "qwen4-35b-a3b",
+            "tts": "qwen3-tts-trilingual"
+          },
+          "tj_c": 48.9,
+          "gpu_mhz": 1300.5
+        }
+        """#.utf8)
+        let probe = try JSONDecoder().decode(AiServerProbeResultSnapshot.self, from: probeJSON)
+        #expect(probe.ok == true)
+        #expect(probe.capabilities.realtime == true)
+        #expect(probe.models.count == 2)
+        #expect(probe.recommended.realtime == "orin-voice-trilingual")
+        #expect(probe.voices == ["serena", "ryan", "aiden", "vivian"])
+
+        #expect(VoiceRoutingOption.parse("local_realtime") == .localRealtime)
+        #expect(VoiceRoutingOption.parse("local_modular") == .localModular)
+        #expect(System2PresetOption.parse("local_server") == .localServer)
+
+        let demo = DemoQuackAPIClient()
+        let saved = try await demo.saveLocalAIServer(
+            baseURL: URL(string: "http://192.0.2.10:8080")!,
+            bearerToken: "demo",
+            serverURL: "http://192.0.2.50:8080",
+            apiKey: "tok-local",
+            clearApiKey: false,
+            allowLanHttp: true,
+            allowLoopback: false,
+            allowTailscale: true,
+            applyPreset: "voice_and_brain",
+            discoveredModels: probe.recommended,
+            voice: "serena"
+        )
+        #expect(saved.localServer.baseUrl == "http://192.0.2.50:8080")
+        #expect(saved.localServer.hasApiKey == true)
+        #expect(saved.localRealtime.enabled == true)
+        #expect(saved.system2.preset == "local_server")
+    }
 }

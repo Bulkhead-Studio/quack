@@ -15,6 +15,9 @@ struct AccountsSyncTab: View {
     let unit: SavedUnit
 
     @State private var editingAIProvider: AIProviderStatus?
+    @State private var showLocalAIServerSheet = false
+    @State private var showLocalVoiceConfigSheet = false
+    @State private var showBrainSystem2Sheet = false
     @State private var showUsageBudgetSheet = false
     @State private var showHomeAssistantSheet = false
     @State private var showCalendarPicker = false
@@ -34,6 +37,9 @@ struct AccountsSyncTab: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 homeAssistantCard
+                localAIServerCard
+                voiceSystem1Card
+                brainSystem2Card
                 aiProvidersCard
                 musicServicesCard
                 calendarCard
@@ -72,6 +78,37 @@ struct AccountsSyncTab: View {
                 unit: unit,
                 currentStatus: coordinator.homeAssistantStatus(for: unit.id) ?? HomeAssistantStatusSnapshot(),
                 onDismiss: { showHomeAssistantSheet = false }
+            )
+            .environment(\.quackPalette, palette)
+        }
+        .sheet(isPresented: $showLocalAIServerSheet) {
+            LocalAIServerSheet(
+                coordinator: coordinator,
+                unit: unit,
+                current: state?.aiConfig?.localServer ?? LocalServerSnapshot(),
+                probe: coordinator.aiProbeResultsByUnitId[unit.id],
+                onDismiss: { showLocalAIServerSheet = false }
+            )
+            .environment(\.quackPalette, palette)
+        }
+        .sheet(isPresented: $showLocalVoiceConfigSheet) {
+            LocalVoiceConfigSheet(
+                coordinator: coordinator,
+                unit: unit,
+                routing: VoiceRoutingOption.parse(state?.settings.settings.voiceProvider),
+                aiConfig: state?.aiConfig ?? RuntimeAiConfigSnapshot(),
+                probe: coordinator.aiProbeResultsByUnitId[unit.id],
+                onDismiss: { showLocalVoiceConfigSheet = false }
+            )
+            .environment(\.quackPalette, palette)
+        }
+        .sheet(isPresented: $showBrainSystem2Sheet) {
+            BrainSystem2Sheet(
+                coordinator: coordinator,
+                unit: unit,
+                current: state?.aiConfig?.system2 ?? RuntimeSystem2ConfigSnapshot(),
+                probe: coordinator.aiProbeResultsByUnitId[unit.id],
+                onDismiss: { showBrainSystem2Sheet = false }
             )
             .environment(\.quackPalette, palette)
         }
@@ -263,28 +300,260 @@ struct AccountsSyncTab: View {
         }
     }
 
-    // MARK: - AI Providers, Live Voice Routing & API Usage
+    // MARK: - Card 1: Local AI Server (Orin / Custom OpenAI-Compatible)
 
-    private var aiProvidersCard: some View {
-        let providers = state?.auth.providers ?? []
-        let codex = providers.first(where: { $0.id.lowercased() == "openai_codex" })
-            ?? AIProviderStatus(id: "openai_codex", label: "ChatGPT (Sign in with GPT)", configured: false)
-        let xai = providers.first(where: { $0.id.lowercased() == "xai_oauth" })
-            ?? AIProviderStatus(id: "xai_oauth", label: "xAI Grok (Sign in with xAI)", configured: false)
-        let gemini = providers.first(where: { $0.id.lowercased() == "gemini" })
-            ?? AIProviderStatus(id: "gemini", label: "Google Gemini", configured: false, source: nil, hint: nil, updatedAt: nil)
-        let anyConfigured = codex.configured || xai.configured || gemini.configured
+    private var localAIServerCard: some View {
+        let local = state?.aiConfig?.localServer ?? LocalServerSnapshot()
+        let probe = coordinator.aiProbeResultsByUnitId[unit.id]
+        let hasURL = !local.baseUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
         return QuackBentoCard(role: .panel, padding: 16) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    QuackSectionEyebrow(title: "AI Engine")
+                    QuackSectionEyebrow(title: "Local AI Server")
+                    Spacer()
+                    if let probe {
+                        QuackStampBadge(
+                            text: probe.ok ? "Connected · \(probe.latencyMs)ms" : "Offline",
+                            color: probe.ok ? QuackTokens.Semantic.ok.color : QuackTokens.Semantic.danger.color
+                        )
+                    } else {
+                        QuackStampBadge(
+                            text: hasURL ? "Configured" : "Not set",
+                            color: hasURL ? QuackTokens.Semantic.ok.color : nil
+                        )
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(hasURL ? local.baseUrl : "Jetson Orin, vLLM, or custom OpenAI server")
+                        .font(hasURL ? QuackFont.tabular(12.5, bold: true) : QuackFont.body())
+                        .foregroundStyle(hasURL ? palette.inkWhite.color : palette.idleInk.color)
+                        .lineLimit(1)
+                    if let probe, probe.ok {
+                        let caps = [
+                            probe.capabilities.realtime ? "Realtime WS" : nil,
+                            probe.capabilities.asr ? "ASR" : nil,
+                            probe.capabilities.chat ? "Brain" : nil,
+                            probe.capabilities.tts ? "TTS" : nil,
+                        ].compactMap { $0 }
+                        let tempSuffix = probe.tjC.map { String(format: " · %.1f°C", $0) } ?? ""
+                        Text("\(caps.joined(separator: " · ")) · \(probe.models.count) models\(tempSuffix)")
+                            .font(QuackFont.caption())
+                            .foregroundStyle(QuackTokens.Semantic.ok.color)
+                            .lineLimit(2)
+                    } else if local.hasApiKey {
+                        Text("Bearer key \(local.apiKeyHint ?? "saved") · LAN \(local.allowLanHttp ? "HTTP" : "HTTPS")")
+                            .font(QuackFont.caption())
+                            .foregroundStyle(palette.idleInk.color)
+                    } else {
+                        Text("Discovers Realtime, ASR, Brain & TTS models via /health + /v1/models.")
+                            .font(QuackFont.caption())
+                            .foregroundStyle(palette.idleInk.color)
+                    }
+                }
+
+                if isOwner {
+                    HStack(spacing: 8) {
+                        QuackActionButton(
+                            title: hasURL ? "Configure" : "Set Up Server",
+                            tone: hasURL ? .panel : .butter,
+                            fullWidth: !hasURL,
+                            compact: true
+                        ) {
+                            showLocalAIServerSheet = true
+                        }
+                        if hasURL {
+                            QuackActionButton(
+                                title: coordinator.isProbingAIServer ? "Testing…" : "Test",
+                                tone: .panel,
+                                compact: true,
+                                isDisabled: coordinator.isProbingAIServer
+                            ) {
+                                Task {
+                                    _ = await coordinator.probeAIServer(
+                                        unit: unit,
+                                        serverURL: local.baseUrl,
+                                        allowLanHttp: local.allowLanHttp,
+                                        allowLoopback: local.allowLoopback,
+                                        allowTailscale: local.allowTailscale
+                                    )
+                                }
+                            }
+                            QuackActionButton(
+                                title: "Use All",
+                                tone: .butter,
+                                compact: true
+                            ) {
+                                Task {
+                                    let preset = (probe?.capabilities.realtime == false && probe?.capabilities.asr == true)
+                                        ? "voice_modular_and_brain"
+                                        : "voice_and_brain"
+                                    _ = await coordinator.saveLocalAIServer(
+                                        unit: unit,
+                                        serverURL: local.baseUrl,
+                                        allowLanHttp: local.allowLanHttp,
+                                        allowLoopback: local.allowLoopback,
+                                        allowTailscale: local.allowTailscale,
+                                        applyPreset: preset
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Card 2: Voice · Real-Time Talk (System 1)
+
+    private var voiceSystem1Card: some View {
+        let currentRouting = VoiceRoutingOption.parse(state?.settings.settings.voiceProvider)
+        let aiConfig = state?.aiConfig ?? RuntimeAiConfigSnapshot()
+        let activeRuntime = aiConfig.voiceRuntime
+        let activeBadge: String = {
+            if let active = activeRuntime.activeProvider, !active.isEmpty {
+                return VoiceRoutingOption.parse(active).shortLabel
+            }
+            return currentRouting.shortLabel
+        }()
+
+        return QuackBentoCard(role: .panel, padding: 16) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    QuackSectionEyebrow(title: "Voice · Real-Time Talk")
+                    Spacer()
+                    QuackStampBadge(
+                        text: activeBadge,
+                        color: activeRuntime.activeProvider != nil ? QuackTokens.Semantic.ok.color : nil
+                    )
+                }
+
+                if !activeRuntime.cooldownsUntil.isEmpty {
+                    let cooled = activeRuntime.cooldownsUntil.keys.sorted().joined(separator: ", ")
+                    Text("Failover cooldown active: \(cooled)")
+                        .font(QuackFont.caption())
+                        .foregroundStyle(QuackTokens.Semantic.warn.color)
+                }
+
+                if isOwner {
+                    liveVoiceRoutingStrip
+                } else if state != nil {
+                    Text("Voice mode: \(currentRouting.displayName). Owner access is required to change Voice settings.")
+                        .font(QuackFont.caption())
+                        .foregroundStyle(palette.idleInk.color)
+                }
+            }
+        }
+    }
+
+    // MARK: - Card 3: Brain · Deep Tasks (System 2)
+
+    private var brainSystem2Card: some View {
+        let aiConfig = state?.aiConfig ?? RuntimeAiConfigSnapshot()
+        let s2 = aiConfig.system2
+        let preset = System2PresetOption.parse(s2.preset)
+        let activeFirst = aiConfig.system2Active.first?.id
+            .replacingOccurrences(of: "s2-primary-", with: "")
+            .replacingOccurrences(of: "auto-", with: "")
+        let badgeText = activeFirst.map { "\($0) · Live" } ?? preset.shortLabel
+        let routingAccent = palette.id.isLight ? palette.panelAccent.color : palette.butter.color
+
+        return QuackBentoCard(role: .panel, padding: 16) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    QuackSectionEyebrow(title: "Brain · Deep Tasks")
+                    Spacer()
+                    QuackStampBadge(
+                        text: badgeText,
+                        color: activeFirst != nil ? QuackTokens.Semantic.ok.color : nil
+                    )
+                }
+
+                Text("Boards, Creative Canvas, Repair, Sound Packs & History Cleanup. Hot-reloads live with zero restart.")
+                    .font(QuackFont.caption())
+                    .foregroundStyle(palette.idleInk.color)
+
+                if isOwner {
+                    HStack(spacing: 8) {
+                        Menu {
+                            ForEach(System2PresetOption.allCases) { option in
+                                Button {
+                                    var next = s2
+                                    next.preset = option.rawValue
+                                    Task { _ = await coordinator.updateAISystem2Config(unit: unit, config: next) }
+                                } label: {
+                                    if option == preset {
+                                        Label(option.displayName, systemImage: "checkmark")
+                                    } else {
+                                        Text(option.displayName)
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Text(preset.displayName)
+                                    .font(QuackFont.tabular(12, bold: true))
+                                    .lineLimit(1)
+                                Spacer(minLength: 4)
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.system(size: 9, weight: .bold))
+                            }
+                            .foregroundStyle(routingAccent)
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: 36)
+                            .background(
+                                RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous)
+                                    .fill(palette.raisedBg.color)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous)
+                                            .strokeBorder(routingAccent.opacity(0.45), lineWidth: 1)
+                                    )
+                            )
+                        }
+
+                        QuackActionButton(title: "Roles", tone: .panel, compact: true, minWidth: 74) {
+                            showBrainSystem2Sheet = true
+                        }
+                    }
+
+                    if !s2.model.isEmpty {
+                        Text("Model: \(s2.model)")
+                            .font(QuackFont.tabular(11.5, bold: false))
+                            .foregroundStyle(palette.idleInk.color)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Card 4: Cloud Accounts, API Keys & Usage
+
+    private var aiProvidersCard: some View {
+        let providers = (state?.auth.providers ?? []).filter { $0.id.lowercased() != "local_server" }
+        let codex = providers.first(where: { $0.id.lowercased() == "openai_codex" })
+            ?? AIProviderStatus(id: "openai_codex", label: "ChatGPT (Sign in with GPT)", configured: false)
+        let xai = providers.first(where: { $0.id.lowercased() == "xai_oauth" })
+            ?? AIProviderStatus(id: "xai_oauth", label: "xAI Grok (Sign in with xAI)", configured: false)
+        let apiKeySpecs: [(id: String, title: String, icon: String, caps: String)] = [
+            ("gemini", "Google Gemini", "brand-gemini", "Voice · Brain · Search · Images"),
+            ("openai", "OpenAI", "brand-openai", "Brain · Modular Voice"),
+            ("anthropic", "Anthropic", "brand-anthropic", "Brain (System 2)"),
+            ("openrouter", "OpenRouter", "brand-openrouter", "Brain (System 2)"),
+        ]
+        let anyConfigured = providers.contains(where: \.configured)
+
+        return QuackBentoCard(role: .panel, padding: 16) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    QuackSectionEyebrow(title: "Cloud Accounts & Keys")
                     Spacer()
                     if state != nil && !isOwner {
                         QuackStampBadge(text: "Member", color: palette.idleInk.color)
                     } else {
                         QuackStampBadge(
-                            text: anyConfigured ? "Active" : "Not set",
+                            text: anyConfigured ? "Connected" : "Optional",
                             color: anyConfigured ? QuackTokens.Semantic.ok.color : nil
                         )
                     }
@@ -296,44 +565,45 @@ struct AccountsSyncTab: View {
 
                 voiceDeviceProviderRow(kind: .xaiOauth, status: xai)
 
-                Divider().overlay(palette.ruleTop.color)
+                ForEach(apiKeySpecs, id: \.id) { spec in
+                    let status = providers.first(where: { $0.id.lowercased() == spec.id })
+                        ?? AIProviderStatus(id: spec.id, label: spec.title, configured: false)
+                    Divider().overlay(palette.ruleTop.color)
+                    HStack(spacing: 12) {
+                        QuackBrandIcon(assetName: spec.icon, size: 20, framed: true)
 
-                HStack(spacing: 12) {
-                    QuackBrandIcon(assetName: "brand-gemini", size: 20, framed: true)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(spec.title)
+                                .font(QuackFont.body())
+                                .lineLimit(1)
+                            Text(status.configured ? (status.hint.map { "Key \($0) · \(spec.caps)" } ?? "Saved · \(spec.caps)") : spec.caps)
+                                .font(status.configured ? QuackFont.tabular(11, bold: false) : QuackFont.caption())
+                                .foregroundStyle(status.configured ? QuackTokens.Semantic.ok.color : palette.idleInk.color)
+                                .lineLimit(1)
+                        }
 
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Google Gemini")
-                            .font(QuackFont.body())
-                            .lineLimit(1)
-                        Text(gemini.configured ? (gemini.hint.map { "API key \($0)" } ?? "API key saved") : "API key · Voice · Search · Images")
-                            .font(gemini.configured ? QuackFont.tabular(11.5, bold: false) : QuackFont.caption())
-                            .foregroundStyle(gemini.configured ? QuackTokens.Semantic.ok.color : palette.idleInk.color)
-                            .lineLimit(1)
-                    }
+                        Spacer(minLength: 8)
 
-                    Spacer(minLength: 8)
-
-                    if isOwner {
-                        QuackActionButton(
-                            title: gemini.configured ? "Edit" : "Add Key",
-                            tone: gemini.configured ? .panel : .butter,
-                            compact: true,
-                            minWidth: 84
-                        ) {
-                            editingAIProvider = gemini
+                        if isOwner {
+                            QuackActionButton(
+                                title: status.configured ? "Edit" : "Add Key",
+                                tone: status.configured ? .panel : .butter,
+                                compact: true,
+                                minWidth: 84
+                            ) {
+                                editingAIProvider = status
+                            }
                         }
                     }
                 }
 
-                if isOwner {
-                    liveVoiceRoutingStrip
-                } else if state != nil {
+                if state != nil && !isOwner {
                     HStack(alignment: .top, spacing: 8) {
                         Image(systemName: "lock.fill")
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(palette.id.isLight ? palette.panelAccent.color : palette.butter.color)
                             .padding(.top, 2)
-                        Text("This iPhone is paired as Member on \(unit.friendlyName). Owner access is required to sign in or edit AI providers.")
+                        Text("This iPhone is paired as Member on \(unit.friendlyName). Owner access is required to edit AI providers.")
                             .font(QuackFont.caption())
                             .foregroundStyle(palette.idleInk.color)
                             .fixedSize(horizontal: false, vertical: true)
@@ -442,17 +712,23 @@ struct AccountsSyncTab: View {
         let currentRouting = VoiceRoutingOption.parse(state?.settings.settings.voiceProvider)
         let currentCodexVoice = state?.settings.settings.codexVoice ?? "sol"
         let currentXaiVoice = state?.settings.settings.xaiVoice ?? "ara"
+        let aiConfig = state?.aiConfig ?? RuntimeAiConfigSnapshot()
+        let providers = state?.auth.providers ?? []
+        let hasCodex = providers.first(where: { $0.id.lowercased() == "openai_codex" })?.configured ?? false
+        let hasXai = providers.first(where: { $0.id.lowercased() == "xai_oauth" })?.configured ?? false
+        let hasGemini = providers.first(where: { $0.id.lowercased() == "gemini" })?.configured ?? false
+        let hasLocal = !aiConfig.localServer.baseUrl.isEmpty
         let panelShape = RoundedRectangle(cornerRadius: QuackTokens.Radii.track, style: .continuous)
         let routingAccent = palette.id.isLight ? palette.panelAccent.color : palette.butter.color
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("LIVE VOICE")
+                    Text("ROUTING MODE")
                         .font(QuackFont.eyebrow())
                         .tracking(0.8)
                         .foregroundStyle(palette.idleInk.color)
-                    Text("Auto: ChatGPT → xAI → Gemini")
+                    Text(currentRouting.displayName)
                         .font(QuackFont.caption())
                         .foregroundStyle(palette.idleInk.color)
                         .lineLimit(1)
@@ -462,7 +738,7 @@ struct AccountsSyncTab: View {
                     ForEach(VoiceRoutingOption.allCases) { option in
                         Button {
                             Task {
-                                await coordinator.updateVoiceProviderPreferences(
+                                _ = await coordinator.updateAIVoiceConfig(
                                     unit: unit,
                                     voiceProvider: option.rawValue
                                 )
@@ -497,61 +773,161 @@ struct AccountsSyncTab: View {
                 .accessibilityLabel("Live voice provider")
             }
 
-            HStack(spacing: 8) {
-                Menu {
-                    ForEach(VoiceProviderPreferences.chatgptLiveVoices, id: \.self) { voiceName in
-                        Button {
-                            Task {
-                                await coordinator.updateVoiceProviderPreferences(
-                                    unit: unit,
-                                    codexVoice: voiceName
-                                )
-                            }
-                        } label: {
-                            if voiceName == currentCodexVoice.lowercased() {
-                                Label(voiceName.capitalized, systemImage: "checkmark")
-                            } else {
-                                Text(voiceName.capitalized)
+            // Contextual Local Voice row (only when Local Realtime / Modular or Auto+Local)
+            if currentRouting == .localRealtime || currentRouting == .localModular || (currentRouting == .auto && hasLocal) {
+                HStack(spacing: 8) {
+                    Menu {
+                        ForEach(VoiceProviderPreferences.localCanonicalVoices, id: \.self) { voiceName in
+                            Button {
+                                var rt = aiConfig.localRealtime
+                                var md = aiConfig.localModular
+                                rt.voice = voiceName
+                                md.ttsVoice = voiceName
+                                Task {
+                                    _ = await coordinator.updateAIVoiceConfig(
+                                        unit: unit,
+                                        localRealtime: rt,
+                                        localModular: md
+                                    )
+                                }
+                            } label: {
+                                let activeVoice = currentRouting == .localModular ? aiConfig.localModular.ttsVoice : aiConfig.localRealtime.voice
+                                if voiceName == activeVoice.lowercased() {
+                                    Label(voiceName.capitalized, systemImage: "checkmark")
+                                } else {
+                                    Text(voiceName.capitalized)
+                                }
                             }
                         }
+                    } label: {
+                        let activeVoice = currentRouting == .localModular ? aiConfig.localModular.ttsVoice : aiConfig.localRealtime.voice
+                        HStack(spacing: 6) {
+                            Image(systemName: "waveform")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(palette.idleInk.color)
+                            Text("Local")
+                                .font(QuackFont.caption())
+                                .foregroundStyle(palette.idleInk.color)
+                            Spacer(minLength: 4)
+                            Text(activeVoice.capitalized)
+                                .font(QuackFont.tabular(12, bold: true))
+                                .foregroundStyle(palette.inkWhite.color)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(palette.idleInk.color)
+                        }
+                        .padding(.horizontal, 10)
+                        .frame(maxWidth: .infinity, minHeight: 36)
+                        .background(
+                            RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous)
+                                .fill(palette.raisedBg.color)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous)
+                                        .strokeBorder(palette.ruleTop.color, lineWidth: 1)
+                                )
+                        )
                     }
-                } label: {
-                    voiceSelectorCell(
-                        assetName: "brand-openai",
-                        providerLabel: "GPT",
-                        voiceName: currentCodexVoice.capitalized
-                    )
-                }
-                .accessibilityLabel("ChatGPT voice")
 
-                Menu {
-                    ForEach(VoiceProviderPreferences.xaiLiveVoices, id: \.self) { voiceName in
-                        Button {
-                            Task {
-                                await coordinator.updateVoiceProviderPreferences(
-                                    unit: unit,
-                                    xaiVoice: voiceName
-                                )
-                            }
-                        } label: {
-                            if voiceName == currentXaiVoice.lowercased() {
-                                Label(voiceName.capitalized, systemImage: "checkmark")
-                            } else {
-                                Text(voiceName.capitalized)
-                            }
-                        }
+                    QuackActionButton(title: "Pipeline", tone: .panel, compact: true, minWidth: 82) {
+                        showLocalVoiceConfigSheet = true
                     }
-                } label: {
-                    voiceSelectorCell(
-                        assetName: "brand-grok",
-                        providerLabel: "Grok",
-                        voiceName: currentXaiVoice.capitalized
-                    )
                 }
-                .accessibilityLabel("Grok voice")
             }
 
-            Text("Sign-ins & voice choices sync automatically across linked SameHome displays.")
+            // Contextual Cloud voice pickers (only shown for active/connected providers)
+            let showCodex = currentRouting == .openaiCodex || (currentRouting == .auto && hasCodex)
+            let showXai = currentRouting == .xaiGrok || (currentRouting == .auto && hasXai)
+            let showGemini = currentRouting == .gemini || (currentRouting == .auto && hasGemini)
+            if showCodex || showXai || showGemini {
+                HStack(spacing: 8) {
+                    if showCodex {
+                        Menu {
+                            ForEach(VoiceProviderPreferences.chatgptLiveVoices, id: \.self) { voiceName in
+                                Button {
+                                    Task {
+                                        await coordinator.updateVoiceProviderPreferences(
+                                            unit: unit,
+                                            codexVoice: voiceName
+                                        )
+                                    }
+                                } label: {
+                                    if voiceName == currentCodexVoice.lowercased() {
+                                        Label(voiceName.capitalized, systemImage: "checkmark")
+                                    } else {
+                                        Text(voiceName.capitalized)
+                                    }
+                                }
+                            }
+                        } label: {
+                            voiceSelectorCell(
+                                assetName: "brand-openai",
+                                providerLabel: "GPT",
+                                voiceName: currentCodexVoice.capitalized
+                            )
+                        }
+                        .accessibilityLabel("ChatGPT voice")
+                    }
+
+                    if showXai {
+                        Menu {
+                            ForEach(VoiceProviderPreferences.xaiLiveVoices, id: \.self) { voiceName in
+                                Button {
+                                    Task {
+                                        await coordinator.updateVoiceProviderPreferences(
+                                            unit: unit,
+                                            xaiVoice: voiceName
+                                        )
+                                    }
+                                } label: {
+                                    if voiceName == currentXaiVoice.lowercased() {
+                                        Label(voiceName.capitalized, systemImage: "checkmark")
+                                    } else {
+                                        Text(voiceName.capitalized)
+                                    }
+                                }
+                            }
+                        } label: {
+                            voiceSelectorCell(
+                                assetName: "brand-grok",
+                                providerLabel: "Grok",
+                                voiceName: currentXaiVoice.capitalized
+                            )
+                        }
+                        .accessibilityLabel("Grok voice")
+                    }
+
+                    if showGemini {
+                        Menu {
+                            ForEach(VoiceProviderPreferences.geminiLiveVoices, id: \.self) { voiceName in
+                                Button {
+                                    Task {
+                                        _ = await coordinator.updateAIVoiceConfig(
+                                            unit: unit,
+                                            geminiVoice: voiceName
+                                        )
+                                    }
+                                } label: {
+                                    let activeGem = aiConfig.geminiVoice.isEmpty ? "Kore" : aiConfig.geminiVoice
+                                    if voiceName.lowercased() == activeGem.lowercased() {
+                                        Label(voiceName, systemImage: "checkmark")
+                                    } else {
+                                        Text(voiceName)
+                                    }
+                                }
+                            }
+                        } label: {
+                            voiceSelectorCell(
+                                assetName: "brand-gemini",
+                                providerLabel: "Gemini",
+                                voiceName: aiConfig.geminiVoice.isEmpty ? "Kore" : aiConfig.geminiVoice
+                            )
+                        }
+                        .accessibilityLabel("Gemini voice")
+                    }
+                }
+            }
+
+            Text("Local server, voice & Brain settings sync automatically across linked SameHome displays.")
                 .font(QuackFont.caption())
                 .foregroundStyle(palette.idleInk.color)
                 .fixedSize(horizontal: false, vertical: true)
@@ -2276,5 +2652,422 @@ private struct ApiUsageBudgetSheet: View {
         }
         .presentationDetents([.large])
         .presentationCornerRadius(QuackTokens.Radii.screen)
+    }
+}
+
+private struct LocalAIServerSheet: View {
+    @Environment(\.quackPalette) private var palette
+    @Bindable var coordinator: FlockCoordinator
+    let unit: SavedUnit
+    let current: LocalServerSnapshot
+    let probe: AiServerProbeResultSnapshot?
+    let onDismiss: () -> Void
+
+    @State private var baseUrl: String
+    @State private var apiKey: String = ""
+    @State private var allowLanHttp: Bool
+    @State private var allowTailscale: Bool
+    @State private var allowLoopback: Bool
+    @State private var isSaving = false
+
+    init(
+        coordinator: FlockCoordinator,
+        unit: SavedUnit,
+        current: LocalServerSnapshot,
+        probe: AiServerProbeResultSnapshot?,
+        onDismiss: @escaping () -> Void
+    ) {
+        self.coordinator = coordinator
+        self.unit = unit
+        self.current = current
+        self.probe = probe
+        self.onDismiss = onDismiss
+        _baseUrl = State(initialValue: current.baseUrl)
+        _allowLanHttp = State(initialValue: current.allowLanHttp)
+        _allowTailscale = State(initialValue: current.allowTailscale)
+        _allowLoopback = State(initialValue: current.allowLoopback)
+    }
+
+    var body: some View {
+        let liveProbe = coordinator.aiProbeResultsByUnitId[unit.id] ?? probe
+        NavigationStack {
+            ZStack {
+                palette.screenBg.color.ignoresSafeArea()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        QuackBentoCard(role: .panel) {
+                            VStack(alignment: .leading, spacing: 10) {
+                                QuackSectionEyebrow(title: "Server Endpoint")
+                                TextField("http://192.0.2.50:8080", text: $baseUrl)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                    .keyboardType(.URL)
+                                    .padding(12)
+                                    .background(palette.trackBg.color, in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous))
+                                SecureField(current.hasApiKey ? "Replace Bearer key (\(current.apiKeyHint ?? "saved"))" : "Optional Bearer API key", text: $apiKey)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                    .padding(12)
+                                    .background(palette.trackBg.color, in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous))
+                                Toggle("Allow LAN HTTP", isOn: $allowLanHttp).font(QuackFont.caption())
+                                Toggle("Allow Tailscale (100.64/10)", isOn: $allowTailscale).font(QuackFont.caption())
+                                Toggle("Allow Loopback", isOn: $allowLoopback).font(QuackFont.caption())
+                            }
+                        }
+
+                        if let liveProbe {
+                            QuackBentoCard(role: .panel) {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack {
+                                        QuackSectionEyebrow(title: "Discovery Result")
+                                        Spacer()
+                                        QuackStampBadge(
+                                            text: liveProbe.ok ? "OK · \(liveProbe.latencyMs)ms" : "Failed",
+                                            color: liveProbe.ok ? QuackTokens.Semantic.ok.color : QuackTokens.Semantic.danger.color
+                                        )
+                                    }
+                                    if liveProbe.ok {
+                                        ForEach(liveProbe.models) { model in
+                                            HStack {
+                                                Text(model.id).font(QuackFont.tabular(11.5, bold: true))
+                                                Spacer()
+                                                if let role = model.role {
+                                                    QuackStampBadge(text: role.uppercased(), color: QuackTokens.Semantic.ok.color)
+                                                }
+                                            }
+                                        }
+                                    } else if let err = liveProbe.error {
+                                        Text(err).font(QuackFont.caption()).foregroundStyle(QuackTokens.Semantic.danger.color)
+                                    }
+                                }
+                            }
+                        }
+
+                        QuackActionButton(
+                            title: coordinator.isProbingAIServer ? "Testing…" : "Test & Discover Models",
+                            tone: .panel,
+                            fullWidth: true,
+                            isDisabled: baseUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || coordinator.isProbingAIServer
+                        ) {
+                            Task {
+                                _ = await coordinator.probeAIServer(
+                                    unit: unit,
+                                    serverURL: baseUrl.trimmingCharacters(in: .whitespacesAndNewlines),
+                                    apiKey: apiKey.isEmpty ? nil : apiKey,
+                                    allowLanHttp: allowLanHttp,
+                                    allowLoopback: allowLoopback,
+                                    allowTailscale: allowTailscale
+                                )
+                            }
+                        }
+
+                        QuackActionButton(
+                            title: "Use for Voice & Brain",
+                            tone: .butter,
+                            fullWidth: true,
+                            isDisabled: baseUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSaving
+                        ) {
+                            isSaving = true
+                            Task {
+                                let preset = (liveProbe?.capabilities.realtime == false && liveProbe?.capabilities.asr == true)
+                                    ? "voice_modular_and_brain"
+                                    : "voice_and_brain"
+                                let ok = await coordinator.saveLocalAIServer(
+                                    unit: unit,
+                                    serverURL: baseUrl.trimmingCharacters(in: .whitespacesAndNewlines),
+                                    apiKey: apiKey.isEmpty ? nil : apiKey,
+                                    allowLanHttp: allowLanHttp,
+                                    allowLoopback: allowLoopback,
+                                    allowTailscale: allowTailscale,
+                                    applyPreset: preset
+                                )
+                                isSaving = false
+                                if ok { onDismiss() }
+                            }
+                        }
+
+                        QuackActionButton(
+                            title: "Save Server Only",
+                            tone: .panel,
+                            fullWidth: true,
+                            isDisabled: isSaving
+                        ) {
+                            isSaving = true
+                            Task {
+                                let ok = await coordinator.saveLocalAIServer(
+                                    unit: unit,
+                                    serverURL: baseUrl.trimmingCharacters(in: .whitespacesAndNewlines),
+                                    apiKey: apiKey.isEmpty ? nil : apiKey,
+                                    allowLanHttp: allowLanHttp,
+                                    allowLoopback: allowLoopback,
+                                    allowTailscale: allowTailscale
+                                )
+                                isSaving = false
+                                if ok { onDismiss() }
+                            }
+                        }
+
+                        if current.hasApiKey {
+                            QuackActionButton(title: "Clear Saved Key", tone: .danger, fullWidth: true, isDisabled: isSaving) {
+                                isSaving = true
+                                Task {
+                                    let ok = await coordinator.saveLocalAIServer(
+                                        unit: unit,
+                                        serverURL: baseUrl.trimmingCharacters(in: .whitespacesAndNewlines),
+                                        clearApiKey: true,
+                                        allowLanHttp: allowLanHttp,
+                                        allowLoopback: allowLoopback,
+                                        allowTailscale: allowTailscale
+                                    )
+                                    isSaving = false
+                                    if ok { onDismiss() }
+                                }
+                            }
+                        }
+                    }
+                    .padding(18)
+                }
+            }
+            .navigationTitle("Local AI Server")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Close", action: onDismiss) }
+            }
+        }
+        .presentationDetents([.large])
+        .presentationCornerRadius(QuackTokens.Radii.screen)
+    }
+}
+
+private struct LocalVoiceConfigSheet: View {
+    @Environment(\.quackPalette) private var palette
+    @Bindable var coordinator: FlockCoordinator
+    let unit: SavedUnit
+    let routing: VoiceRoutingOption
+    let aiConfig: RuntimeAiConfigSnapshot
+    let probe: AiServerProbeResultSnapshot?
+    let onDismiss: () -> Void
+
+    @State private var rt: LocalRealtimeVoiceConfigSnapshot
+    @State private var md: LocalModularVoiceConfigSnapshot
+    @State private var isSaving = false
+
+    init(
+        coordinator: FlockCoordinator,
+        unit: SavedUnit,
+        routing: VoiceRoutingOption,
+        aiConfig: RuntimeAiConfigSnapshot,
+        probe: AiServerProbeResultSnapshot?,
+        onDismiss: @escaping () -> Void
+    ) {
+        self.coordinator = coordinator
+        self.unit = unit
+        self.routing = routing
+        self.aiConfig = aiConfig
+        self.probe = probe
+        self.onDismiss = onDismiss
+        _rt = State(initialValue: aiConfig.localRealtime)
+        _md = State(initialValue: aiConfig.localModular)
+    }
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                palette.screenBg.color.ignoresSafeArea()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        QuackBentoCard(role: .panel) {
+                            VStack(alignment: .leading, spacing: 10) {
+                                QuackSectionEyebrow(title: "Realtime WebSocket (/v1/realtime)")
+                                Toggle("Use shared Local AI Server", isOn: $rt.useSharedServer).font(QuackFont.caption())
+                                if !rt.useSharedServer {
+                                    TextField("ws://192.0.2.50:8080/v1/realtime", text: $rt.baseUrl)
+                                        .textInputAutocapitalization(.never)
+                                        .autocorrectionDisabled()
+                                        .padding(10)
+                                        .background(palette.trackBg.color, in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous))
+                                }
+                                TextField("Realtime model", text: $rt.model)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                    .padding(10)
+                                    .background(palette.trackBg.color, in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous))
+                                Stepper("VAD Silence: \(rt.silenceDurationMs) ms", value: $rt.silenceDurationMs, in: 250...1200, step: 50)
+                                    .font(QuackFont.caption())
+                            }
+                        }
+
+                        QuackBentoCard(role: .panel) {
+                            VStack(alignment: .leading, spacing: 10) {
+                                QuackSectionEyebrow(title: "Modular Pipeline (ASR → Brain → TTS)")
+                                Toggle("Use same local server for all 3 stages", isOn: $md.useSharedServer).font(QuackFont.caption())
+                                TextField("ASR model", text: $md.asrModel)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                    .padding(10)
+                                    .background(palette.trackBg.color, in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous))
+                                if !md.useSharedServer {
+                                    TextField("ASR base URL", text: $md.asrBaseUrl)
+                                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                                        .padding(10)
+                                        .background(palette.trackBg.color, in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous))
+                                }
+                                TextField("Voice Brain model", text: $md.llmModel)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                    .padding(10)
+                                    .background(palette.trackBg.color, in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous))
+                                if !md.useSharedServer {
+                                    TextField("Brain base URL", text: $md.llmBaseUrl)
+                                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                                        .padding(10)
+                                        .background(palette.trackBg.color, in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous))
+                                }
+                                TextField("Expressive TTS model", text: $md.ttsModel)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                    .padding(10)
+                                    .background(palette.trackBg.color, in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous))
+                                if !md.useSharedServer {
+                                    TextField("TTS base URL", text: $md.ttsBaseUrl)
+                                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                                        .padding(10)
+                                        .background(palette.trackBg.color, in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous))
+                                }
+                                Picker("Tone Control", selection: $md.ttsStyleMode) {
+                                    Text("Auto").tag("auto")
+                                    Text("Instructions").tag("instructions")
+                                    Text("Off").tag("off")
+                                }
+                                .pickerStyle(.segmented)
+                            }
+                        }
+
+                        QuackActionButton(title: "Save Voice Pipeline", tone: .butter, fullWidth: true, isDisabled: isSaving) {
+                            isSaving = true
+                            rt.enabled = true
+                            md.enabled = true
+                            Task {
+                                let ok = await coordinator.updateAIVoiceConfig(
+                                    unit: unit,
+                                    localRealtime: rt,
+                                    localModular: md
+                                )
+                                isSaving = false
+                                if ok { onDismiss() }
+                            }
+                        }
+                    }
+                    .padding(18)
+                }
+            }
+            .navigationTitle("Local Voice Pipeline")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Close", action: onDismiss) }
+            }
+        }
+        .presentationDetents([.large])
+        .presentationCornerRadius(QuackTokens.Radii.screen)
+    }
+}
+
+private struct BrainSystem2Sheet: View {
+    @Environment(\.quackPalette) private var palette
+    @Bindable var coordinator: FlockCoordinator
+    let unit: SavedUnit
+    let current: RuntimeSystem2ConfigSnapshot
+    let probe: AiServerProbeResultSnapshot?
+    let onDismiss: () -> Void
+
+    @State private var draft: RuntimeSystem2ConfigSnapshot
+    @State private var isSaving = false
+
+    init(
+        coordinator: FlockCoordinator,
+        unit: SavedUnit,
+        current: RuntimeSystem2ConfigSnapshot,
+        probe: AiServerProbeResultSnapshot?,
+        onDismiss: @escaping () -> Void
+    ) {
+        self.coordinator = coordinator
+        self.unit = unit
+        self.current = current
+        self.probe = probe
+        self.onDismiss = onDismiss
+        _draft = State(initialValue: current)
+    }
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                palette.screenBg.color.ignoresSafeArea()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        QuackBentoCard(role: .panel) {
+                            VStack(alignment: .leading, spacing: 10) {
+                                QuackSectionEyebrow(title: "Default Model & Endpoint")
+                                TextField("Default model (blank = auto)", text: $draft.model)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                    .padding(10)
+                                    .background(palette.trackBg.color, in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous))
+                                if draft.preset == "custom_openai" {
+                                    TextField("http://192.0.2.50:8080/v1", text: $draft.customBaseUrl)
+                                        .textInputAutocapitalization(.never)
+                                        .autocorrectionDisabled()
+                                        .padding(10)
+                                        .background(palette.trackBg.color, in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous))
+                                }
+                            }
+                        }
+
+                        roleOverrideCard(title: "Boards & History Cleanup", override: $draft.boardsOverride)
+                        roleOverrideCard(title: "Creative Canvas & Repair", override: $draft.canvasOverride)
+                        roleOverrideCard(title: "Sound Packs & Reasoning", override: $draft.reasoningOverride)
+
+                        QuackActionButton(title: "Save & Hot-Reload Brain", tone: .butter, fullWidth: true, isDisabled: isSaving) {
+                            isSaving = true
+                            Task {
+                                let ok = await coordinator.updateAISystem2Config(unit: unit, config: draft)
+                                isSaving = false
+                                if ok { onDismiss() }
+                            }
+                        }
+                    }
+                    .padding(18)
+                }
+            }
+            .navigationTitle("Brain · System 2 Roles")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Close", action: onDismiss) }
+            }
+        }
+        .presentationDetents([.large])
+        .presentationCornerRadius(QuackTokens.Radii.screen)
+    }
+
+    private func roleOverrideCard(title: String, override: Binding<System2RoleOverrideSnapshot>) -> some View {
+        QuackBentoCard(role: .panel) {
+            VStack(alignment: .leading, spacing: 8) {
+                Toggle(title, isOn: override.enabled).font(QuackFont.body())
+                if override.wrappedValue.enabled {
+                    Picker("Provider", selection: override.provider) {
+                        Text("Inherit Default").tag("")
+                        Text("Local Server").tag("local_server")
+                        Text("Google Gemini").tag("gemini")
+                        Text("OpenAI").tag("openai")
+                        Text("Anthropic").tag("anthropic")
+                        Text("OpenRouter").tag("openrouter")
+                    }
+                    TextField("Model override", text: override.model)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .padding(10)
+                        .background(palette.trackBg.color, in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous))
+                }
+            }
+        }
     }
 }

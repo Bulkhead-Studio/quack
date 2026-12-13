@@ -122,6 +122,8 @@ pub const CHATGPT_LIVE_VOICES: &[&str] = &[
 /// Concrete live voice backend selected for a turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VoiceProviderKind {
+    LocalRealtime,
+    LocalModular,
     Gemini,
     OpenAiCodex,
     XaiGrok,
@@ -130,6 +132,8 @@ pub enum VoiceProviderKind {
 impl VoiceProviderKind {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::LocalRealtime => "local_realtime",
+            Self::LocalModular => "local_modular",
             Self::Gemini => "gemini",
             Self::OpenAiCodex => "openai_codex",
             Self::XaiGrok => "xai_grok",
@@ -137,13 +141,19 @@ impl VoiceProviderKind {
     }
 }
 
-/// Household/config voice provider routing preference (`"auto" | "gemini" | "openai_codex" | "xai_grok"`).
+/// Household/config voice provider routing preference
+/// (`"auto" | "local_realtime" | "local_modular" | "gemini" | "openai_codex" | "xai_grok"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VoiceProviderPreference {
-    /// Prefer ChatGPT subscription (`openai_codex`) when connected, then Sign in with xAI
-    /// (`xai_grok`), then Gemini Live (`gemini`), automatically failing over on quota/auth refusal.
+    /// Prefer configured Local AI server (`local_realtime` -> `local_modular`), then ChatGPT
+    /// (`openai_codex`), then Sign in with xAI (`xai_grok`), then Gemini Live (`gemini`),
+    /// automatically failing over on unreachable/quota/auth errors.
     #[default]
     Auto,
+    /// Use OpenAI-standard Local / Custom Realtime WebSocket (`WS /v1/realtime`) only.
+    LocalRealtime,
+    /// Use OpenAI-standard Modular Voice Pipeline (`ASR -> LLM -> TTS`) only.
+    LocalModular,
     /// Use Google Gemini Live only.
     Gemini,
     /// Use Sign in with ChatGPT (`gpt-live-1.1-codex`) only.
@@ -156,6 +166,10 @@ impl VoiceProviderPreference {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
             "" | "auto" => Some(Self::Auto),
+            "local_realtime" | "local" | "orin" | "orin_realtime" | "openai_realtime" => {
+                Some(Self::LocalRealtime)
+            }
+            "local_modular" | "modular" | "orin_modular" => Some(Self::LocalModular),
             "gemini" | "gemini_live" => Some(Self::Gemini),
             "openai_codex" | "chatgpt" | "gpt_live" | "codex" => Some(Self::OpenAiCodex),
             "xai_grok" | "xai" | "grok" | "grok_live" | "xai_oauth" => Some(Self::XaiGrok),
@@ -166,6 +180,8 @@ impl VoiceProviderPreference {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
+            Self::LocalRealtime => "local_realtime",
+            Self::LocalModular => "local_modular",
             Self::Gemini => "gemini",
             Self::OpenAiCodex => "openai_codex",
             Self::XaiGrok => "xai_grok",
@@ -173,17 +189,35 @@ impl VoiceProviderPreference {
     }
 }
 
-/// Ordered candidate live voice providers to attempt for the next turn, given configured
-/// preference and credential availability.
+/// Ordered candidate live voice providers (cloud-only helper preserved for compatibility).
 pub fn ordered_voice_providers(
     preference: VoiceProviderPreference,
     has_codex: bool,
     has_xai: bool,
     has_gemini: bool,
 ) -> Vec<VoiceProviderKind> {
-    let mut out = Vec::with_capacity(3);
+    ordered_voice_providers_with_local(preference, false, false, has_codex, has_xai, has_gemini)
+}
+
+/// Ordered candidate live voice providers including configured Local Realtime & Local Modular
+/// backends ahead of cloud fallbacks in `Auto` mode.
+pub fn ordered_voice_providers_with_local(
+    preference: VoiceProviderPreference,
+    has_local_realtime: bool,
+    has_local_modular: bool,
+    has_codex: bool,
+    has_xai: bool,
+    has_gemini: bool,
+) -> Vec<VoiceProviderKind> {
+    let mut out = Vec::with_capacity(5);
     match preference {
         VoiceProviderPreference::Auto => {
+            if has_local_realtime {
+                out.push(VoiceProviderKind::LocalRealtime);
+            }
+            if has_local_modular {
+                out.push(VoiceProviderKind::LocalModular);
+            }
             if has_codex {
                 out.push(VoiceProviderKind::OpenAiCodex);
             }
@@ -192,6 +226,16 @@ pub fn ordered_voice_providers(
             }
             if has_gemini {
                 out.push(VoiceProviderKind::Gemini);
+            }
+        }
+        VoiceProviderPreference::LocalRealtime => {
+            if has_local_realtime {
+                out.push(VoiceProviderKind::LocalRealtime);
+            }
+        }
+        VoiceProviderPreference::LocalModular => {
+            if has_local_modular {
+                out.push(VoiceProviderKind::LocalModular);
             }
         }
         VoiceProviderPreference::Gemini => {
