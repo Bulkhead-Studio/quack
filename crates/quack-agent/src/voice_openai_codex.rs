@@ -1580,15 +1580,12 @@ async fn run_webrtc_pump(
                                         );
                                         let recent_sound_active = last_sounds_tool_at
                                             .is_some_and(|at| at.elapsed() < SOUND_FOLLOWUP_WINDOW);
-                                        if brain_client.has_tools()
-                                            && active_delegation.is_none()
-                                            && should_recover_missed_delegation_with_context(
-                                                &recent_user_transcript,
-                                                "",
-                                                recent_sound_active,
-                                            )
-                                        {
-                                            suppress_undelegated_downlink = true;
+                                        if brain_client.has_tools() && active_delegation.is_none() {
+                                            suppress_undelegated_downlink =
+                                                should_mute_streaming_user_delta(
+                                                    &recent_user_transcript,
+                                                    recent_sound_active,
+                                                );
                                         }
                                         let _ = event_tx
                                             .send((
@@ -1622,15 +1619,12 @@ async fn run_webrtc_pump(
                                         );
                                         let recent_sound_active = last_sounds_tool_at
                                             .is_some_and(|at| at.elapsed() < SOUND_FOLLOWUP_WINDOW);
-                                        if brain_client.has_tools()
-                                            && active_delegation.is_none()
-                                            && should_recover_missed_delegation_with_context(
-                                                &recent_user_transcript,
-                                                "",
-                                                recent_sound_active,
-                                            )
-                                        {
-                                            suppress_undelegated_downlink = true;
+                                        if brain_client.has_tools() && active_delegation.is_none() {
+                                            suppress_undelegated_downlink =
+                                                should_mute_streaming_user_delta(
+                                                    &recent_user_transcript,
+                                                    recent_sound_active,
+                                                );
                                         }
                                         let _ = event_tx
                                             .send((
@@ -2745,6 +2739,38 @@ fn is_pure_social_banter(user_text: &str) -> bool {
         "неважно",
     ];
     SOCIAL_BANTER.contains(&norm.as_str())
+}
+
+/// Streaming partial-delta downlink mute predicate: strictly narrower than
+/// [`should_recover_missed_delegation_with_context`] so incomplete 1-word social prefixes like
+/// `"How"` (from `"How are you doing today?"`) NEVER clip Sol's opening audio right after a Sound
+/// Pack finishes, while clear tool requests and Sound Pack follow-up cues mute immediately.
+pub fn should_mute_streaming_user_delta(
+    partial_user_text: &str,
+    recent_sound_active: bool,
+) -> bool {
+    if should_recover_missed_delegation(partial_user_text, "") {
+        return true;
+    }
+    if !recent_sound_active {
+        return false;
+    }
+    let u = partial_user_text.trim().to_lowercase();
+    if u.is_empty() || is_pure_social_banter(&u) {
+        return false;
+    }
+    const SOUND_FOLLOWUP_MARKERS: &[&str] = &[
+        "again", "another", "one more", "replay", "different", "what about", "how about",
+        "and a ", "and the ", "now a ", "now the ", "next", "cat", "dog", "cow", "duck",
+        "lion", "pig", "horse", "sheep", "frog", "owl", "bird", "chicken", "rooster",
+        "elephant", "monkey", "tiger", "bear", "wolf", "whale", "dolphin", "train", "car",
+        "truck", "fire", "police", "ambulance", "plane", "helicopter", "boat", "bell", "drum",
+        "עוד פעם", "שוב", "אחד אחר", "עוד אחד", "ועכשיו", "ומה עם", "מה עם", "כלב", "חתול",
+        "פרה", "אריה", "ברווז", "סוס", "כבשה", "צפרדע", "ינשוף", "ציפור", "תרנגול", "פיל",
+        "קוף", "נמר", "דוב", "זאב", "רכבת", "אוטו", "משאית", "משטרה", "אמבולנס", "מטוס",
+        "ещё раз", "еще раз", "другой", "а теперь", "собак", "кошк", "коров", "лев", "утк",
+    ];
+    SOUND_FOLLOWUP_MARKERS.iter().any(|m| u.contains(m))
 }
 
 /// Context-aware missed-delegation detector: extends [`should_recover_missed_delegation`] so
@@ -4585,6 +4611,16 @@ You are Quack.\n\n\
         }
         assert!(should_recover_missed_delegation("How does a cow go?", ""));
         assert!(should_recover_missed_delegation("תראה לי אריה", ""));
+
+        // Streaming partial deltas right after a Sound Pack must NEVER clip social openings
+        // like "How" / "How are" (from "How are you doing today?"), while still muting
+        // unambiguous follow-up cues ("What about a dog?", "Again", "ועכשיו כלב").
+        assert!(!should_mute_streaming_user_delta("How", true));
+        assert!(!should_mute_streaming_user_delta("How are", true));
+        assert!(!should_mute_streaming_user_delta("Thank", true));
+        assert!(should_mute_streaming_user_delta("What about a dog?", true));
+        assert!(should_mute_streaming_user_delta("Again", true));
+        assert!(should_mute_streaming_user_delta("ועכשיו כלב", true));
     }
 
     #[tokio::test]
@@ -4716,14 +4752,19 @@ You are Quack.\n\n\
                                     && let Some(mut ch) = server_rtc.channel(cid)
                                 {
                                     if step == 2 {
-                                        // Turn 2: pure social banter, assistant starts speaking BEFORE turn.done(user)!
+                                        // Turn 2: pure social banter streaming word-by-word ("How" -> " are you?"),
+                                        // assistant starts speaking BEFORE turn.done(user)!
                                         let _ = ch.write(
                                             false,
-                                            br#"{"type":"input_transcript.added","item":{"text":"How are you?"}}"#,
+                                            br#"{"type":"input_transcript.added","item":{"text":"How"}}"#,
                                         );
                                         let _ = ch.write(
                                             false,
                                             br#"{"type":"output_transcript.added","item":{"text":"I'm doing great!"}}"#,
+                                        );
+                                        let _ = ch.write(
+                                            false,
+                                            br#"{"type":"input_transcript.added","item":{"text":" are you?"}}"#,
                                         );
                                         let _ = ch.write(
                                             false,

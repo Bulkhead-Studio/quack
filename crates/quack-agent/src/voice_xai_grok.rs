@@ -213,7 +213,11 @@ GROK VOICE STYLE & TOOL DISCIPLINE:
 /// Build the initial `session.update` frame sent right after opening the Grok Voice WebSocket.
 pub fn build_grok_session_update(cfg: &VoiceSessionConfig, silence_duration_ms: u32) -> Value {
     let voice = resolve_xai_live_voice(&cfg.voice);
-    let instructions = build_grok_voice_instructions(&cfg.system_instruction);
+    let instructions = if cfg.tools.is_empty() {
+        cfg.system_instruction.trim().to_string()
+    } else {
+        build_grok_voice_instructions(&cfg.system_instruction)
+    };
     let mut session = json!({
         "voice": voice,
         "instructions": instructions,
@@ -982,19 +986,36 @@ pub async fn run_xai_voice_spike_with_prompt(
         .to_string();
 
     let tools = if with_sounds_tool {
-        vec![ToolDefinition {
-            name: "sounds".to_string(),
-            description: Some("Sounds.".to_string()),
-            parameters: Some(json!({
-                "type": "object",
-                "properties": {
-                    "action": { "type": "string", "enum": ["play", "search", "ambient", "remix", "replay", "different", "close", "create"] },
-                    "subject": { "type": "string" },
-                    "lang": { "type": "string", "enum": ["en", "he", "ru"] }
-                },
-                "required": ["action"]
-            })),
-        }]
+        vec![
+            ToolDefinition {
+                name: "sounds".to_string(),
+                description: Some("Sounds.".to_string()),
+                parameters: Some(json!({
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["play", "search", "ambient", "remix", "replay", "different", "close", "create"] },
+                        "subject": { "type": "string" },
+                        "lang": { "type": "string", "enum": ["en", "he", "ru"] }
+                    },
+                    "required": ["action"]
+                })),
+            },
+            ToolDefinition {
+                name: "weather".to_string(),
+                description: Some("Weather.".to_string()),
+                parameters: Some(json!({
+                    "type": "object",
+                    "properties": {
+                        "location": { "type": "string" }
+                    }
+                })),
+            },
+            ToolDefinition {
+                name: "clock_now".to_string(),
+                description: Some("Current time.".to_string()),
+                parameters: Some(json!({ "type": "object", "properties": {} })),
+            },
+        ]
     } else {
         Vec::new()
     };
@@ -1057,20 +1078,28 @@ pub async fn run_xai_voice_spike_with_prompt(
                     "name": name,
                     "arguments": arguments,
                 }));
-                let subj = arguments
-                    .get("subject")
-                    .and_then(Value::as_str)
-                    .unwrap_or("cat");
+                let mock_resp = if name == "sounds" {
+                    let subj = arguments
+                        .get("subject")
+                        .and_then(Value::as_str)
+                        .unwrap_or("cat");
+                    json!({
+                        "status": "playing",
+                        "presentation": { "pack_id": subj, "subject": subj, "title": subj, "playing": true }
+                    })
+                } else if name == "weather" {
+                    json!({
+                        "location": "Tel Aviv",
+                        "temp_c": 24,
+                        "condition": "sunny",
+                        "high_c": 27,
+                        "low_c": 19
+                    })
+                } else {
+                    json!({ "local_time": "12:00 PM" })
+                };
                 let _ = session
-                    .send_tool_response(
-                        &call_id,
-                        &name,
-                        json!({
-                            "ok": true,
-                            "status": "playing",
-                            "presentation": { "title": subj, "playing": true }
-                        }),
-                    )
+                    .send_tool_response(&call_id, &name, mock_resp)
                     .await;
             }
             Ok(Some(VoiceEvent::TurnComplete)) => {
