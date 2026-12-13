@@ -58,6 +58,10 @@ const WEBRTC_DOWNLINK_HANG_FRAMES: u32 = 20;
 /// `turn.done { role: "assistant" }` (e.g. after a 1-word spoken acknowledgement); deferring
 /// `TurnComplete` avoids rotating the voice bridge into silent follow-up and dropping the reply.
 const ASSISTANT_TURN_DONE_DEFER: Duration = Duration::from_millis(250);
+/// Parallel missed-delegation recovery delay after `turn.done { role: "user" }` for clear Quack
+/// tool/sound turns: runs the `/responses` brain alongside GPT-Live's speech so real Sound Pack
+/// audio plays right as speech ends instead of waiting 2–3 s after `turn.done { role: "assistant" }`.
+const USER_RECOVERY_DEFER: Duration = Duration::from_millis(700);
 /// Per-turn recovery note appended when `gpt-live-1.1-codex` answers a Quack sound/device/tool
 /// request directly without emitting `delegation.created`.
 const RECOVERY_BRAIN_NOTE: &str = "\
@@ -1369,7 +1373,9 @@ async fn run_webrtc_pump(
     let mut last_user_transcript = String::new();
     let mut recent_assistant_transcript = String::new();
     let mut last_assistant_transcript = String::new();
+    let mut assistant_turn_open = false;
     let mut delegated_last_user_turn = false;
+    let mut pending_user_recovery_at: Option<Instant> = None;
     let mut pending_turn_complete_at: Option<Instant> = None;
     let mut turn_complete_emitted_since_last_user = false;
     let mut brain_history: VecDeque<Value> = VecDeque::new();
@@ -1437,6 +1443,7 @@ async fn run_webrtc_pump(
                                         parsed.get("delta").and_then(Value::as_str)
                                         && !delta.is_empty()
                                     {
+                                        pending_user_recovery_at = None;
                                         pending_turn_complete_at = None;
                                         turn_complete_emitted_since_last_user = false;
                                         append_bounded_transcript(
@@ -1459,6 +1466,7 @@ async fn run_webrtc_pump(
                                         .and_then(Value::as_str)
                                         && !delta.is_empty()
                                     {
+                                        pending_user_recovery_at = None;
                                         pending_turn_complete_at = None;
                                         turn_complete_emitted_since_last_user = false;
                                         append_bounded_transcript(
@@ -1479,6 +1487,7 @@ async fn run_webrtc_pump(
                                         parsed.get("delta").and_then(Value::as_str)
                                         && !delta.is_empty()
                                     {
+                                        assistant_turn_open = true;
                                         append_bounded_transcript(
                                             &mut recent_assistant_transcript,
                                             delta,
@@ -1499,6 +1508,7 @@ async fn run_webrtc_pump(
                                         .and_then(Value::as_str)
                                         && !delta.is_empty()
                                     {
+                                        assistant_turn_open = true;
                                         append_bounded_transcript(
                                             &mut recent_assistant_transcript,
                                             delta,
@@ -1524,9 +1534,11 @@ async fn run_webrtc_pump(
                                         .and_then(Value::as_str)
                                         .map(str::to_string);
                                     if role == "user" {
+                                        pending_user_recovery_at = None;
                                         pending_turn_complete_at = None;
                                         turn_complete_emitted_since_last_user = false;
                                         delegated_last_user_turn = false;
+                                        assistant_turn_open = false;
                                         recent_assistant_transcript.clear();
                                         last_assistant_transcript.clear();
                                         if let Some(ref t) = transcript {
@@ -1545,6 +1557,12 @@ async fn run_webrtc_pump(
                                                         MAX_TRANSCRIPT_WINDOW_CHARS,
                                                     );
                                                 }
+                                                if brain_client.has_tools()
+                                                    && should_recover_missed_delegation(trimmed, "")
+                                                {
+                                                    pending_user_recovery_at =
+                                                        Some(Instant::now() + USER_RECOVERY_DEFER);
+                                                }
                                             }
                                         }
                                         let _ = event_tx
@@ -1555,6 +1573,7 @@ async fn run_webrtc_pump(
                                             .await;
                                     } else if role == "assistant" {
                                         downlink_silence_gate.reset();
+                                        assistant_turn_open = false;
                                         let assistant_text = transcript
                                             .as_deref()
                                             .map(str::trim)
@@ -1579,8 +1598,23 @@ async fn run_webrtc_pump(
                                                     &assistant_text,
                                                 );
                                             }
-                                            pending_turn_complete_at =
-                                                Some(Instant::now() + ASSISTANT_TURN_DONE_DEFER);
+                                            if delegated_last_user_turn {
+                                                // Turn was already delegated/recovered; emit
+                                                // TurnComplete immediately once speech finishes.
+                                                if !turn_complete_emitted_since_last_user {
+                                                    turn_complete_emitted_since_last_user = true;
+                                                    let _ = event_tx
+                                                        .send((
+                                                            interrupt_epoch.load(Ordering::Acquire),
+                                                            VoiceEvent::TurnComplete,
+                                                        ))
+                                                        .await;
+                                                }
+                                            } else {
+                                                pending_turn_complete_at = Some(
+                                                    Instant::now() + ASSISTANT_TURN_DONE_DEFER,
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -1588,6 +1622,7 @@ async fn run_webrtc_pump(
                                     if let Some((del_id, explicit_text)) =
                                         parse_delegation_event(&parsed)
                                     {
+                                        pending_user_recovery_at = None;
                                         pending_turn_complete_at = None;
                                         if let Some(ref mut active) = active_delegation
                                             && active.is_recovery
@@ -1769,10 +1804,66 @@ async fn run_webrtc_pump(
         };
 
         let now = Instant::now();
+        let launch_recovery_now = pending_user_recovery_at.is_some_and(|due| now >= due)
+            && active_delegation.is_none()
+            && !delegated_last_user_turn;
+        if launch_recovery_now {
+            pending_user_recovery_at = None;
+            pending_turn_complete_at = None;
+            let user_req = last_user_transcript.trim().to_string();
+            if brain_client.has_tools()
+                && !user_req.is_empty()
+                && should_recover_missed_delegation(&user_req, &last_assistant_transcript)
+            {
+                delegated_last_user_turn = true;
+                log::info!(
+                    event = "codex_delegation_recovered",
+                    trigger = "user_turn_parallel",
+                    user_chars = user_req.chars().count() as u64;
+                    "ChatGPT Live skipped delegation on a Quack tool/sound request; running parallel client recovery"
+                );
+                if let Some(prev) = active_brain_task.take() {
+                    prev.abort();
+                }
+                delegation_generation = delegation_generation.wrapping_add(1);
+                let gen_id = delegation_generation;
+                let started_epoch = interrupt_epoch.load(Ordering::Acquire);
+                push_unique_history_message(&mut brain_history, "user", &user_req);
+                let mut input_items: Vec<Value> = brain_history.iter().cloned().collect();
+                input_items.push(json!({
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": RECOVERY_BRAIN_NOTE}],
+                }));
+                active_delegation = Some(ActiveDelegation {
+                    delegation_id: String::new(),
+                    is_recovery: true,
+                    round: 0,
+                    pending_calls: HashMap::new(),
+                    brain_input: input_items.clone(),
+                });
+                pending_batch_ids.lock().unwrap().clear();
+                let client = Arc::clone(&brain_client);
+                let tx = brain_tx.clone();
+                active_brain_task = Some(tokio::spawn(async move {
+                    let result = client.run_step(&input_items).await;
+                    let _ = tx
+                        .send(BrainAsyncMsg::StepResult {
+                            delegation_id: String::new(),
+                            generation: gen_id,
+                            interrupt_epoch: started_epoch,
+                            result,
+                        })
+                        .await;
+                }));
+            }
+        }
+
         if let Some(due_at) = pending_turn_complete_at
             && now >= due_at
         {
             pending_turn_complete_at = None;
+            pending_user_recovery_at = None;
             if active_delegation.is_none() {
                 let user_req = last_user_transcript.trim().to_string();
                 let should_recover = brain_client.has_tools()
@@ -1783,6 +1874,7 @@ async fn run_webrtc_pump(
                     delegated_last_user_turn = true;
                     log::info!(
                         event = "codex_delegation_recovered",
+                        trigger = "assistant_turn_done",
                         user_chars = user_req.chars().count() as u64,
                         assistant_chars = last_assistant_transcript.chars().count() as u64;
                         "ChatGPT Live skipped delegation on a Quack tool/sound request; running client recovery"
@@ -1833,10 +1925,13 @@ async fn run_webrtc_pump(
             }
         }
 
-        let wake_at = match pending_turn_complete_at {
-            Some(due) => next_timeout.min(due),
-            None => next_timeout,
-        };
+        let mut wake_at = next_timeout;
+        if let Some(due) = pending_turn_complete_at {
+            wake_at = wake_at.min(due);
+        }
+        if let Some(due) = pending_user_recovery_at {
+            wake_at = wake_at.min(due);
+        }
         let wait = wake_at.saturating_duration_since(Instant::now());
         if wait.is_zero() {
             if Instant::now() >= next_timeout
@@ -1968,9 +2063,10 @@ async fn run_webrtc_pump(
                                             ),
                                         );
                                     }
-                                } else {
+                                } else if !assistant_turn_open {
                                     // Silent brain completion (e.g. silent/chime ack or post-sound
-                                    // recovery): finish turn immediately instead of stalling 25 s.
+                                    // recovery) and GPT-Live already finished speaking: finish turn
+                                    // immediately instead of stalling 25 s.
                                     turn_complete_emitted_since_last_user = true;
                                     let _ = event_tx
                                         .send((cur_epoch, VoiceEvent::TurnComplete))
@@ -2116,7 +2212,9 @@ async fn run_webrtc_pump(
                             task.abort();
                         }
                         active_delegation = None;
+                        pending_user_recovery_at = None;
                         pending_turn_complete_at = None;
+                        assistant_turn_open = false;
                         turn_complete_emitted_since_last_user = false;
                         recent_assistant_transcript.clear();
                         pending_batch_ids.lock().unwrap().clear();
@@ -2705,7 +2803,7 @@ pub async fn run_codex_voice_spike_with_options(
             Ok(Some(_)) => {}
             Err(e) if e.contains("next_event timed out") => {
                 if let Some(t) = last_audio_at
-                    && t.elapsed() > Duration::from_millis(1500)
+                    && t.elapsed() > Duration::from_millis(6000)
                 {
                     break;
                 }
