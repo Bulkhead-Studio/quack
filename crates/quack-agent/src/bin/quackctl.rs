@@ -345,16 +345,25 @@ async fn run_cli() -> Result<(), String> {
             let voice = parse_flag(&args, "--voice")
                 .unwrap_or_else(|| quack_agent::DEFAULT_CODEX_LIVE_VOICE.to_string());
             let model = parse_flag(&args, "--model");
-            let report = quack_agent::run_codex_voice_spike(
+            let prompt = parse_flag(&args, "--prompt");
+            let input_wav = parse_flag(&args, "--input-wav").map(PathBuf::from);
+            let report = quack_agent::run_codex_voice_spike_with_options(
                 &state_dir,
                 &out_dir,
                 &voice,
-                model.as_deref(),
+                quack_agent::CodexVoiceSpikeOptions {
+                    model: model.as_deref(),
+                    prompt: prompt.as_deref(),
+                    input_wav: input_wav.as_deref(),
+                },
             )
             .await
             .map_err(|e| e.to_string())?;
             println!("{}", serde_json::to_string_pretty(&report).unwrap());
-            if report.connected && report.errors.is_empty() && report.audio_stats.sample_count > 0 {
+            if report.connected
+                && report.errors.is_empty()
+                && (report.audio_stats.sample_count > 0 || !report.tool_calls.is_empty())
+            {
                 Ok(())
             } else {
                 Err("codex-voice-spike completed with errors or zero decoded audio".into())
@@ -416,11 +425,15 @@ async fn run_cli() -> Result<(), String> {
             let voice = parse_flag(&args, "--voice")
                 .unwrap_or_else(|| quack_agent::DEFAULT_XAI_LIVE_VOICE.to_string());
             let model = parse_flag(&args, "--model");
-            let report = quack_agent::run_xai_voice_spike(
+            let prompt = parse_flag(&args, "--prompt");
+            let with_sounds = has_flag(&args, "--with-sounds");
+            let report = quack_agent::run_xai_voice_spike_with_prompt(
                 &state_dir,
                 &out_dir,
                 &voice,
                 model.as_deref(),
+                prompt.as_deref(),
+                with_sounds,
             )
             .await
             .map_err(|e| e.to_string())?;

@@ -2492,11 +2492,12 @@ mod tests {
     }
 
     #[test]
-    fn wake_vad_gate_rejects_quiet_minus_50dbfs_speech_even_with_raw_prob() {
+    fn wake_vad_gate_rejects_quiet_minus_56dbfs_speech_and_accepts_midfield_pre_agc_speech() {
         let mut gate = WakeVadGate::new();
+        gate.seed_noise_floor_dbfs(-60.0);
         let speech = load_speech_fixture();
-        // Extract active speech region and scale by its own active RMS to -50 dBFS so even the
-        // loudest vowel frames stay strictly below NeuralVad's -42 dBFS RMS energy floor.
+        // 1. Scale active speech region to -56 dBFS so every frame stays strictly below the
+        //    pre-AGC -48 dBFS quiet-room floor: must never open regardless of earshot probability.
         let active_start = speech
             .windows(audio::FRAME_SAMPLES)
             .position(|w| audio::Level::of(w).rms_dbfs > -24.0)
@@ -2507,24 +2508,48 @@ mod tests {
             .map(|&s| f64::from(s) * f64::from(s))
             .sum();
         let cur_rms = (sq_sum / active_slice.len().max(1) as f64).sqrt().max(1.0);
-        let target_rms = 10.0f64.powf(-50.0 / 20.0) * 32768.0;
-        let gain = target_rms / cur_rms;
-        let quiet_speech: Vec<i16> = active_slice
-            .iter()
-            .map(|&s| (f64::from(s) * gain).round().clamp(-32768.0, 32767.0) as i16)
-            .collect();
+        let scale_slice = |target_db: f64| -> Vec<i16> {
+            let target_rms = 10.0f64.powf(target_db / 20.0) * 32768.0;
+            let gain = target_rms / cur_rms;
+            active_slice
+                .iter()
+                .map(|&s| (f64::from(s) * gain).round().clamp(-32768.0, 32767.0) as i16)
+                .collect()
+        };
+        let quiet_speech = scale_slice(-56.0);
         for chunk in quiet_speech.chunks_exact(audio::FRAME_SAMPLES) {
             assert!(
-                audio::Level::of(chunk).rms_dbfs < -42.0,
+                audio::Level::of(chunk).rms_dbfs < -48.0,
                 "scaled quiet fixture chunk reached {:.2} dBFS",
                 audio::Level::of(chunk).rms_dbfs
             );
             assert!(
                 !gate.feed(chunk),
-                "WakeVadGate must never open on sub--42 dBFS silent-room audio regardless of raw earshot probability"
+                "WakeVadGate must never open on sub--48 dBFS silent-room audio regardless of raw earshot probability"
             );
         }
         assert!(!gate.is_open());
+
+        // 2. Casual mid-field pre-AGC office speech (-45 dBFS average, +15 dB above -60 dBFS
+        //    ambient floor) previously starved WhisperWake under the post-AGC -42 dBFS floor;
+        //    it must now open BOTH WakeVadGate and neural_speech_active cleanly.
+        gate.reset();
+        gate.seed_noise_floor_dbfs(-60.0);
+        let midfield_speech = scale_slice(-45.0);
+        let mut saw_open = false;
+        let mut saw_neural = false;
+        for chunk in midfield_speech.chunks_exact(audio::FRAME_SAMPLES) {
+            if gate.feed(chunk) {
+                saw_open = true;
+            }
+            if gate.neural_speech_active() {
+                saw_neural = true;
+            }
+        }
+        assert!(
+            saw_open && saw_neural,
+            "mid-field -45 dBFS pre-AGC speech over -60 dBFS floor must open WakeVadGate and neural dispatch (open={saw_open}, neural={saw_neural})"
+        );
     }
 
     #[test]

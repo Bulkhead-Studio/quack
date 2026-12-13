@@ -46,7 +46,7 @@ pub const DEFAULT_XAI_LIVE_VOICE: &str = "ara";
 pub const GROK_LIVE_VOICES: &[&str] = &["ara", "eve", "rex", "sal", "leo"];
 
 const CLIENT_SECRET_TTL_SECS: u64 = 300;
-const END_OF_TURN_SILENCE_MS: u32 = 700;
+const END_OF_TURN_SILENCE_MS: u32 = 500;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 const SETUP_ACK_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
@@ -190,12 +190,29 @@ pub fn to_grok_realtime_tools(tools: &[ToolDefinition]) -> Vec<Value> {
         .collect()
 }
 
+/// Construct the exact system instruction string sent to Grok Voice (`grok-voice-latest`),
+/// also used by `voice.rs` to stamp an accurate `TurnTrace.prompt_sha256`.
+pub fn build_grok_voice_instructions(base_instruction: &str) -> String {
+    let grok_discipline = "\
+GROK VOICE STYLE & TOOL DISCIPLINE:
+- Speak like a calm, concise adult in the room: 1-2 short spoken sentences max unless asked for detail.
+- For weather, give only current temperature and sky plus today's high/low in Celsius/metric unless the user explicitly asked for Fahrenheit or a multi-day forecast; never recite a multi-day essay.
+- When `sounds` returns `status: \"playing\"` or `\"replaying\"`, say ONLY a 2-3 word lead-in naming the subject in the user's language (e.g. \"Here's a cat.\" or \"הנה חתול.\") and stop immediately. NEVER add cheerleader sign-offs or extra filler such as \"Enjoy!\", \"Listen!\", \"Here you go!\", \"תהנו!\", or \"שימו לב!\".";
+    let trimmed = base_instruction.trim();
+    if trimmed.is_empty() {
+        grok_discipline.to_string()
+    } else {
+        format!("{grok_discipline}\n\n{trimmed}")
+    }
+}
+
 /// Build the initial `session.update` frame sent right after opening the Grok Voice WebSocket.
 pub fn build_grok_session_update(cfg: &VoiceSessionConfig, silence_duration_ms: u32) -> Value {
     let voice = resolve_xai_live_voice(&cfg.voice);
+    let instructions = build_grok_voice_instructions(&cfg.system_instruction);
     let mut session = json!({
         "voice": voice,
-        "instructions": cfg.system_instruction,
+        "instructions": instructions,
         "audio": {
             "input": {
                 "format": { "type": "audio/pcm", "rate": 16_000 },
@@ -319,6 +336,7 @@ pub struct GrokRealtimeVoiceSession {
     pending_events: Mutex<VecDeque<VoiceEvent>>,
     seen_tool_calls: Mutex<HashSet<String>>,
     assistant_speaking: AtomicBool,
+    tool_call_in_response: AtomicBool,
     audio_bytes_since_commit: AtomicUsize,
     closed: AtomicBool,
 }
@@ -402,10 +420,16 @@ impl GrokRealtimeVoiceSession {
         let mut queued = VecDeque::new();
         let mut seen_tools = HashSet::new();
         let setup_res = tokio::time::timeout(opts.setup_timeout, async {
+            let setup_tool_in_resp = AtomicBool::new(false);
             while let Some(frame) = source.next().await {
                 match frame {
                     Ok(Message::Text(text)) => {
-                        let parsed_events = parse_grok_frame(&text, &mut seen_tools, None);
+                        let parsed_events = parse_grok_frame_with_state(
+                            &text,
+                            &mut seen_tools,
+                            None,
+                            Some(&setup_tool_in_resp),
+                        );
                         let mut ready = false;
                         for ev in parsed_events {
                             match ev {
@@ -450,6 +474,7 @@ impl GrokRealtimeVoiceSession {
                     pending_events: Mutex::new(queued),
                     seen_tool_calls: Mutex::new(seen_tools),
                     assistant_speaking: AtomicBool::new(false),
+                    tool_call_in_response: AtomicBool::new(false),
                     audio_bytes_since_commit: AtomicUsize::new(0),
                     closed: AtomicBool::new(false),
                 })
@@ -497,11 +522,54 @@ fn is_benign_grok_race_error(code: &str, message: &str) -> bool {
         || m.contains("no active response")
 }
 
+/// Returns true when a Grok `response.done` payload only emitted function calls (no spoken
+/// audio/message output), meaning it is an intermediate tool sub-turn rather than final turn end.
+fn is_tool_only_response_done(parsed: &Value) -> bool {
+    let Some(output) = parsed
+        .get("response")
+        .and_then(|r| r.get("output"))
+        .and_then(Value::as_array)
+    else {
+        return false;
+    };
+    if output.is_empty() {
+        return false;
+    }
+    let has_function_call = output
+        .iter()
+        .any(|item| item.get("type").and_then(Value::as_str) == Some("function_call"));
+    let has_message = output
+        .iter()
+        .any(|item| item.get("type").and_then(Value::as_str) == Some("message"));
+    has_function_call && !has_message
+}
+
+fn is_silent_tool_output(val: &Value) -> bool {
+    if val.get("deduplicated").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    if val.get("status").and_then(Value::as_str) == Some("already_applied") {
+        return true;
+    }
+    val.get("instruction")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.to_ascii_lowercase().contains("stay silent"))
+}
+
 /// Parse one Grok Voice Realtime JSON frame into ordered Quack [`VoiceEvent`]s.
 pub fn parse_grok_frame(
     raw: &str,
     seen_tool_calls: &mut HashSet<String>,
     assistant_speaking: Option<&AtomicBool>,
+) -> Vec<VoiceEvent> {
+    parse_grok_frame_with_state(raw, seen_tool_calls, assistant_speaking, None)
+}
+
+fn parse_grok_frame_with_state(
+    raw: &str,
+    seen_tool_calls: &mut HashSet<String>,
+    assistant_speaking: Option<&AtomicBool>,
+    tool_call_in_response: Option<&AtomicBool>,
 ) -> Vec<VoiceEvent> {
     let Ok(parsed) = serde_json::from_str::<Value>(raw) else {
         return Vec::new();
@@ -563,19 +631,24 @@ pub fn parse_grok_frame(
             ) {
                 let cid = call_id.trim();
                 let fname = name.trim();
-                if !cid.is_empty() && !fname.is_empty() && seen_tool_calls.insert(cid.to_string()) {
-                    let args = match parsed.get("arguments") {
-                        Some(Value::String(s)) => {
-                            serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({}))
-                        }
-                        Some(v) if v.is_object() => v.clone(),
-                        _ => json!({}),
-                    };
-                    out.push(VoiceEvent::ToolCall {
-                        call_id: cid.to_string(),
-                        name: fname.to_string(),
-                        arguments: args,
-                    });
+                if !cid.is_empty() && !fname.is_empty() {
+                    if let Some(flag) = tool_call_in_response {
+                        flag.store(true, Ordering::Release);
+                    }
+                    if seen_tool_calls.insert(cid.to_string()) {
+                        let args = match parsed.get("arguments") {
+                            Some(Value::String(s)) => {
+                                serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({}))
+                            }
+                            Some(v) if v.is_object() => v.clone(),
+                            _ => json!({}),
+                        };
+                        out.push(VoiceEvent::ToolCall {
+                            call_id: cid.to_string(),
+                            name: fname.to_string(),
+                            arguments: args,
+                        });
+                    }
                 }
             }
         }
@@ -589,27 +662,38 @@ pub fn parse_grok_frame(
             {
                 let cid = call_id.trim();
                 let fname = name.trim();
-                if !cid.is_empty() && !fname.is_empty() && seen_tool_calls.insert(cid.to_string()) {
-                    let args = match item.get("arguments") {
-                        Some(Value::String(s)) => {
-                            serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({}))
-                        }
-                        Some(v) if v.is_object() => v.clone(),
-                        _ => json!({}),
-                    };
-                    out.push(VoiceEvent::ToolCall {
-                        call_id: cid.to_string(),
-                        name: fname.to_string(),
-                        arguments: args,
-                    });
+                if !cid.is_empty() && !fname.is_empty() {
+                    if let Some(flag) = tool_call_in_response {
+                        flag.store(true, Ordering::Release);
+                    }
+                    if seen_tool_calls.insert(cid.to_string()) {
+                        let args = match item.get("arguments") {
+                            Some(Value::String(s)) => {
+                                serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({}))
+                            }
+                            Some(v) if v.is_object() => v.clone(),
+                            _ => json!({}),
+                        };
+                        out.push(VoiceEvent::ToolCall {
+                            call_id: cid.to_string(),
+                            name: fname.to_string(),
+                            arguments: args,
+                        });
+                    }
                 }
             }
         }
         "response.done" => {
-            if let Some(flag) = assistant_speaking {
-                flag.store(false, Ordering::Release);
+            let was_speaking = assistant_speaking
+                .map(|flag| flag.swap(false, Ordering::AcqRel))
+                .unwrap_or(false);
+            let had_tool_call = tool_call_in_response
+                .map(|flag| flag.swap(false, Ordering::AcqRel))
+                .unwrap_or(false);
+            let tool_only = is_tool_only_response_done(&parsed) || (had_tool_call && !was_speaking);
+            if !tool_only {
+                out.push(VoiceEvent::TurnComplete);
             }
-            out.push(VoiceEvent::TurnComplete);
         }
         "error" => {
             let code = parsed
@@ -642,6 +726,10 @@ pub fn parse_grok_frame(
 impl VoiceSession for GrokRealtimeVoiceSession {
     fn backend_name(&self) -> &'static str {
         "xai-grok-realtime-ws"
+    }
+
+    fn absorbs_tool_call_subturn_complete(&self) -> bool {
+        true
     }
 
     async fn send_pcm16_16k(&self, pcm_bytes: &[u8]) -> Result<(), String> {
@@ -720,6 +808,9 @@ impl VoiceSession for GrokRealtimeVoiceSession {
         if responses.is_empty() {
             return Ok(());
         }
+        let all_silent = responses
+            .iter()
+            .all(|(_, _, resp_val)| is_silent_tool_output(resp_val));
         for (call_id, _name, resp_val) in responses {
             let output = match resp_val {
                 Value::String(s) => s,
@@ -735,6 +826,13 @@ impl VoiceSession for GrokRealtimeVoiceSession {
             }))
             .await?;
         }
+        if all_silent {
+            self.pending_events
+                .lock()
+                .await
+                .push_back(VoiceEvent::TurnComplete);
+            return Ok(());
+        }
         self.send_json(&json!({ "type": "response.create" })).await
     }
 
@@ -744,6 +842,7 @@ impl VoiceSession for GrokRealtimeVoiceSession {
 
     async fn interrupt(&self) -> Result<(), String> {
         self.assistant_speaking.store(false, Ordering::Release);
+        self.tool_call_in_response.store(false, Ordering::Release);
         self.audio_bytes_since_commit.store(0, Ordering::Release);
         {
             let mut batcher = self.batcher.lock().await;
@@ -785,7 +884,12 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                         self.audio_bytes_since_commit.store(0, Ordering::Release);
                     }
                     let mut seen = self.seen_tool_calls.lock().await;
-                    let events = parse_grok_frame(&text, &mut seen, Some(&self.assistant_speaking));
+                    let events = parse_grok_frame_with_state(
+                        &text,
+                        &mut seen,
+                        Some(&self.assistant_speaking),
+                        Some(&self.tool_call_in_response),
+                    );
                     drop(seen);
                     if !events.is_empty() {
                         let mut iter = events.into_iter();
@@ -826,6 +930,8 @@ pub struct XaiVoiceSpikeReport {
     pub voice: String,
     pub connected: bool,
     pub output_transcript: String,
+    pub tool_calls: Vec<Value>,
+    pub premature_turn_completes: u32,
     pub audio_wav_path: String,
     pub audio_stats: WavStats,
     pub errors: Vec<String>,
@@ -840,6 +946,19 @@ pub async fn run_xai_voice_spike(
     voice: &str,
     model: Option<&str>,
 ) -> Result<XaiVoiceSpikeReport, XaiLiveError> {
+    run_xai_voice_spike_with_prompt(state_dir, out_dir, voice, model, None, false).await
+}
+
+/// Extended `0 dB` silent Grok Voice verification spike supporting custom prompt & mock `sounds`
+/// tool verification (checks zero premature `TurnComplete` and clean post-sound lead-in).
+pub async fn run_xai_voice_spike_with_prompt(
+    state_dir: &Path,
+    out_dir: &Path,
+    voice: &str,
+    model: Option<&str>,
+    prompt: Option<&str>,
+    with_sounds_tool: bool,
+) -> Result<XaiVoiceSpikeReport, XaiLiveError> {
     std::fs::create_dir_all(out_dir)
         .map_err(|e| XaiLiveError::Transport(format!("create out_dir: {e}")))?;
 
@@ -850,12 +969,33 @@ pub async fn run_xai_voice_spike(
         .unwrap_or(DEFAULT_XAI_LIVE_MODEL)
         .to_string();
 
+    let tools = if with_sounds_tool {
+        vec![ToolDefinition {
+            name: "sounds".to_string(),
+            description: Some(
+                "Play a real animal, vehicle, or object sound and full-bleed photo on the display."
+                    .to_string(),
+            ),
+            parameters: Some(json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["play", "search", "replay", "close"] },
+                    "subject": { "type": "string" },
+                    "lang": { "type": "string" }
+                },
+                "required": ["action"]
+            })),
+        }]
+    } else {
+        Vec::new()
+    };
+
     let cfg = VoiceSessionConfig {
         model: resolved_model.clone(),
         system_instruction: "You are Quack, a calm smart-display voice assistant. Respond briefly."
             .to_string(),
         voice: resolved_voice.clone(),
-        tools: Vec::new(),
+        tools,
         manual_vad: false,
     };
 
@@ -866,20 +1006,57 @@ pub async fn run_xai_voice_spike(
     )
     .await?;
 
-    let _ = session
-        .send_text("Say exactly: Quack Grok voice check complete.")
-        .await;
+    let text_prompt = prompt.unwrap_or(if with_sounds_tool {
+        "What sound does a cat make?"
+    } else {
+        "Say exactly: Quack Grok voice check complete."
+    });
+    let _ = session.send_text(text_prompt).await;
 
     let mut pcm24k = Vec::new();
     let mut output_transcript = String::new();
+    let mut tool_calls = Vec::new();
+    let mut awaiting_tool_reply = false;
+    let mut premature_turn_completes = 0u32;
     let mut errors = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(12);
+    let deadline = Instant::now() + Duration::from_secs(15);
 
     while Instant::now() < deadline {
         match session.next_event(Duration::from_millis(250)).await {
             Ok(Some(VoiceEvent::AudioPcm24k(chunk))) => pcm24k.extend_from_slice(&chunk),
             Ok(Some(VoiceEvent::OutputTranscript(t))) => output_transcript.push_str(&t),
+            Ok(Some(VoiceEvent::ToolCall {
+                call_id,
+                name,
+                arguments,
+            })) => {
+                awaiting_tool_reply = true;
+                tool_calls.push(json!({
+                    "call_id": call_id,
+                    "name": name,
+                    "arguments": arguments,
+                }));
+                let subj = arguments
+                    .get("subject")
+                    .and_then(Value::as_str)
+                    .unwrap_or("cat");
+                let _ = session
+                    .send_tool_response(
+                        &call_id,
+                        &name,
+                        json!({
+                            "ok": true,
+                            "status": "playing",
+                            "presentation": { "title": subj, "playing": true }
+                        }),
+                    )
+                    .await;
+            }
             Ok(Some(VoiceEvent::TurnComplete)) => {
+                if awaiting_tool_reply && pcm24k.is_empty() && output_transcript.is_empty() {
+                    premature_turn_completes += 1;
+                    continue;
+                }
                 if !pcm24k.is_empty() || !output_transcript.is_empty() {
                     break;
                 }
@@ -908,6 +1085,8 @@ pub async fn run_xai_voice_spike(
         voice: resolved_voice,
         connected: true,
         output_transcript: output_transcript.trim().to_string(),
+        tool_calls,
+        premature_turn_completes,
         audio_wav_path: wav_path.display().to_string(),
         audio_stats: stats,
         errors,
@@ -1206,5 +1385,90 @@ mod tests {
 
         session.close().await.unwrap();
         server.await.unwrap();
+    }
+
+    #[test]
+    fn suppresses_premature_turn_complete_on_tool_call_response_done() {
+        let mut seen = HashSet::new();
+        let speaking = AtomicBool::new(false);
+        let tool_in_resp = AtomicBool::new(false);
+
+        let evs1 = parse_grok_frame_with_state(
+            &json!({
+                "type": "response.function_call_arguments.done",
+                "call_id": "fc_cat_1",
+                "name": "sounds",
+                "arguments": "{\"action\":\"play\",\"subject\":\"cat\"}"
+            })
+            .to_string(),
+            &mut seen,
+            Some(&speaking),
+            Some(&tool_in_resp),
+        );
+        assert_eq!(evs1.len(), 1);
+        assert!(matches!(evs1[0], VoiceEvent::ToolCall { .. }));
+
+        // Grok immediately follows function_call with response.done -> must NOT emit TurnComplete!
+        let evs2 = parse_grok_frame_with_state(
+            &json!({
+                "type": "response.done",
+                "response": {
+                    "output": [{
+                        "type": "function_call",
+                        "call_id": "fc_cat_1",
+                        "name": "sounds"
+                    }]
+                }
+            })
+            .to_string(),
+            &mut seen,
+            Some(&speaking),
+            Some(&tool_in_resp),
+        );
+        assert!(
+            evs2.is_empty(),
+            "tool-call-only response.done must not emit premature TurnComplete: {evs2:?}"
+        );
+
+        // After audio reply arrives, final response.done MUST emit TurnComplete.
+        let audio_b64 = BASE64_STANDARD.encode(vec![9u8; 8]);
+        let _ = parse_grok_frame_with_state(
+            &json!({"type": "response.output_audio.delta", "delta": audio_b64}).to_string(),
+            &mut seen,
+            Some(&speaking),
+            Some(&tool_in_resp),
+        );
+        let evs3 = parse_grok_frame_with_state(
+            &json!({
+                "type": "response.done",
+                "response": { "output": [{ "type": "message" }] }
+            })
+            .to_string(),
+            &mut seen,
+            Some(&speaking),
+            Some(&tool_in_resp),
+        );
+        assert_eq!(evs3.len(), 1);
+        assert!(matches!(evs3[0], VoiceEvent::TurnComplete));
+
+        // Silent tool outputs must be recognized so Grok skips response.create.
+        assert!(is_silent_tool_output(&json!({
+            "ok": true,
+            "deduplicated": true,
+            "status": "already_applied",
+            "instruction": "Already applied in this turn; stay silent."
+        })));
+        assert!(!is_silent_tool_output(&json!({
+            "ok": true,
+            "status": "playing",
+            "presentation": { "title": "Cat", "playing": true }
+        })));
+
+        // Grok instructions must forbid cheerleader filler ("Enjoy!", "תהנו!", "שימו לב!").
+        let instr = build_grok_voice_instructions("Base prompt.");
+        assert!(instr.contains("Enjoy!"));
+        assert!(instr.contains("תהנו!"));
+        assert!(instr.contains("שימו לב!"));
+        assert!(instr.contains("Base prompt."));
     }
 }

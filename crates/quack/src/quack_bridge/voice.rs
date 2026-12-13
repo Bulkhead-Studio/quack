@@ -2553,8 +2553,10 @@ impl QuackApplianceController {
                                 &voice_cfg_bg.xai_voice,
                                 quack_agent::resolve_xai_live_voice,
                             );
+                            let xai_instructions =
+                                quack_agent::build_grok_voice_instructions(&cfg.system_instruction);
                             let xai_prompt_sha256 =
-                                quack_agent::security::sha256_hex(cfg.system_instruction.as_bytes());
+                                quack_agent::security::sha256_hex(xai_instructions.as_bytes());
                             voice_model_id = xai_model.clone();
                             prompt_sha256 = xai_prompt_sha256;
                             active_usage_provider = "xai_grok";

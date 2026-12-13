@@ -411,25 +411,99 @@ pub fn build_chatgpt_live_session_json(cfg: &VoiceSessionConfig) -> Value {
             }
         },
         "delegation": {
-            "type": "client"
+            "type": "client",
+            "ack_filler": false
         }
     })
 }
 
-/// Construct the exact system instruction string sent to `gpt-live-1.1-codex` (also used to
-/// stamp accurate `TurnTrace.prompt_sha256` before connection).
-pub fn build_delegation_voice_instructions(base_instruction: &str) -> String {
-    let delegation_addendum = "\
-VOICE DELEGATION CONTRACT:\n\
-- You are the live full-duplex voice interface for Project Quack, a calm family smart display.\n\
-- For casual greetings, small talk, simple questions, or clarifications, answer concisely in the user's spoken language (EN/HE/RU).\n\
-- For ANY action or lookup (smart home lights/devices, timers, alarms, music, YouTube, Sound Packs, cameras, weather, calendar, web search, memory, boards, canvas, device volume/brightness/sleep), ALWAYS delegate to the client backend instead of guessing or pretending the action happened.\n\
-- When the client sends commentary with a tool result or answer, speak it naturally, concisely, and faithfully in the user's language without inventing extra facts.";
+/// Extract only safe household locale & room lines from Quack's full assembled system prompt
+/// so `gpt-live-1.1-codex` (which runs in client-delegation mode with zero function tools)
+/// stays language-locked without receiving Gemini tool-calling rules that conflict with delegation.
+fn extract_safe_voice_locale_context(base_instruction: &str) -> String {
     let trimmed = base_instruction.trim();
     if trimmed.is_empty() {
-        delegation_addendum.to_string()
+        return String::new();
+    }
+    // Preserve short custom instructions verbatim (used in unit tests and diagnostic spikes).
+    if !trimmed.contains("# Voice Rules") {
+        return trimmed.to_string();
+    }
+    let mut kept: Vec<&str> = Vec::new();
+    let mut in_locale = false;
+    for line in trimmed.lines() {
+        let l = line.trim();
+        if l.starts_with("# ") {
+            in_locale = l == "# Language & Locale";
+            if in_locale {
+                kept.push(l);
+            }
+            continue;
+        }
+        if in_locale {
+            // Skip tool-parameter rules that reference function names unavailable to the voice layer.
+            if l.contains("ISO-639-1 code in `lang`") || l.contains("`sounds`") {
+                continue;
+            }
+            if !l.is_empty() {
+                kept.push(l);
+            }
+        } else if l.starts_with("- room:") || l.starts_with("- wake_language_hint:") {
+            kept.push(l);
+        }
+    }
+    kept.join("\n")
+}
+
+/// Construct the exact system instruction string sent to `gpt-live-1.1-codex` (also used to
+/// stamp accurate `TurnTrace.prompt_sha256` before connection).
+///
+/// Matches the Hermes / Codex client-delegation split: `gpt-live-1.1-codex` owns full-duplex
+/// conversation and delegates every real question, action, sound playback, and lookup to Quack's
+/// tool-calling backend instead of receiving raw Gemini tool rules directly.
+pub fn build_delegation_voice_instructions(base_instruction: &str) -> String {
+    let delegation_persona = "\
+You are the live voice of Quack, a calm, warm family smart display.
+
+One-voice policy:
+- To the user, you and the client backend are one assistant. Never mention delegation, a backend, tools, or handoffs, and never claim you cannot play sounds, control devices, or check live information.
+
+Delegation policy:
+- Hand EVERY real request, action, lookup, or factual question to the client backend immediately.
+- ALWAYS delegate:
+  * Animal, vehicle, or object sound requests (including \"what sound does a cat/dog/cow make?\", \"איזה צליל עושה חתול\", \"play a lion sound\", \"make the real sound\", \"again\", \"another one\") so the display plays the real sound and photo. NEVER answer a sound request with a text description (\"a cat says meow\") and NEVER refuse.
+  * Smart home lights, switches, climate, scenes, timers, alarms, current time/date, weather, music, Spotify, YouTube, stop/pause/resume, volume, brightness, Focus/sleep, cameras, personal photos/screensaver, quizzes/games/stories/canvas, calendar, web search, memory/notes, screen questions, settings, and any follow-up or correction to a request.
+- Handle ONLY pure conversation yourself without delegating:
+  * Short casual greetings (\"Hi\", \"מה המצב\"), thanks, goodbyes, and a brief 2-4 word clarification when you genuinely could not hear what was asked.
+- When delegating, stay quiet and wait for the client backend instead of speaking stalling filler (\"just a second to think about that\").
+
+Result delivery policy:
+- When the client backend sends speakable text, speak it naturally, warmly, and faithfully in the user's language without adding extra facts or cheerleader filler (never add \"Enjoy!\", \"תהנו!\", or \"שימו לב!\").
+- If the client backend sends nothing to say, stay silent.";
+    let safe_context = extract_safe_voice_locale_context(base_instruction);
+    if safe_context.is_empty() {
+        delegation_persona.to_string()
     } else {
-        format!("{delegation_addendum}\n\n{trimmed}")
+        format!("{delegation_persona}\n\n{safe_context}")
+    }
+}
+
+/// Construct the system instruction string sent to the delegated Codex `/responses` tool-calling
+/// brain (which holds every declared Quack tool).
+fn build_codex_brain_instructions(base_instruction: &str) -> String {
+    let brain_note = "\
+VOICE DELEGATION BACKEND RULES:
+- This message came from a live spoken voice turn on Project Quack. Execute the matching declared tool(s) immediately; never claim you cannot play sounds or control devices when the tool is declared.
+- Your final text response will be read aloud verbatim by the live voice frontend:
+  * Use plain, warm, natural spoken sentences (1-2 short sentences max unless the user explicitly asked for detail). No markdown, lists, URLs, or file paths.
+  * For weather, give concise current conditions and today's range in Celsius/metric unless the user asked for Fahrenheit or a multi-day forecast.
+  * For `sounds` returning `status: \"playing\"` or `\"replaying\"`, output ONLY a 2-3 word lead-in naming the subject in the user's language (e.g. \"Here's a cat.\" or \"הנה חתול.\") with ZERO extra exclamation or filler (NEVER say \"Enjoy!\", \"תהנו!\", or \"שימו לב!\").
+  * For silent or deduplicated actions (`already_applied`, `media_stop`, or tools instructing to stay silent), output an empty response.";
+    let trimmed = base_instruction.trim();
+    if trimmed.is_empty() {
+        brain_note.to_string()
+    } else {
+        format!("{brain_note}\n\n{trimmed}")
     }
 }
 
@@ -502,8 +576,8 @@ pub fn to_responses_tools(tools: &[ToolDefinition]) -> Vec<Value> {
             json!({
                 "type": "function",
                 "name": t.name,
-                "description": t.description,
-                "parameters": t.parameters,
+                "description": t.description.as_deref().unwrap_or(""),
+                "parameters": t.parameters.clone().unwrap_or_else(|| json!({"type": "object", "properties": {}})),
             })
         })
         .collect()
@@ -1152,7 +1226,7 @@ impl OpenAiCodexLiveSession {
             opts.base_url.clone(),
             opts.brain_model.clone(),
             access_token.trim().to_string(),
-            cfg.system_instruction.clone(),
+            build_codex_brain_instructions(&cfg.system_instruction),
             &cfg.tools,
         ));
 
@@ -1273,6 +1347,7 @@ async fn run_webrtc_pump(
     let mut session_started_emitted = false;
     let mut downlink_silence_gate = WebRtcDownlinkSilenceGate::default();
     let mut recent_user_transcript = String::new();
+    let mut last_user_transcript = String::new();
     let mut brain_history: VecDeque<Value> = VecDeque::new();
     let mut active_delegation: Option<ActiveDelegation> = None;
     let mut delegation_generation: u64 = 0;
@@ -1411,6 +1486,19 @@ async fn run_webrtc_pump(
                                         .and_then(Value::as_str)
                                         .map(str::to_string);
                                     if role == "user" {
+                                        if let Some(ref t) = transcript {
+                                            let trimmed = t.trim();
+                                            if !trimmed.is_empty() {
+                                                last_user_transcript = trimmed.to_string();
+                                                if recent_user_transcript.trim().is_empty() {
+                                                    append_bounded_transcript(
+                                                        &mut recent_user_transcript,
+                                                        trimmed,
+                                                        MAX_TRANSCRIPT_WINDOW_CHARS,
+                                                    );
+                                                }
+                                            }
+                                        }
                                         let _ = event_tx
                                             .send((
                                                 interrupt_epoch.load(Ordering::Acquire),
@@ -1419,24 +1507,39 @@ async fn run_webrtc_pump(
                                             .await;
                                     } else if role == "assistant" {
                                         downlink_silence_gate.reset();
-                                        let _ = event_tx
-                                            .send((
-                                                interrupt_epoch.load(Ordering::Acquire),
-                                                VoiceEvent::TurnComplete,
-                                            ))
-                                            .await;
+                                        // Do not prematurely rotate the turn while a delegated
+                                        // Codex `/responses` brain step or Quack tool batch is
+                                        // still in flight (e.g. after a brief spoken ack).
+                                        if active_delegation.is_none() {
+                                            let _ = event_tx
+                                                .send((
+                                                    interrupt_epoch.load(Ordering::Acquire),
+                                                    VoiceEvent::TurnComplete,
+                                                ))
+                                                .await;
+                                        }
                                     }
                                 }
                                 "session.delegation.created" | "delegation.created" => {
                                     if let Some((del_id, explicit_text)) =
                                         parse_delegation_event(&parsed)
                                     {
-                                        let user_request = if !explicit_text.trim().is_empty() {
+                                        let has_explicit = !explicit_text.trim().is_empty();
+                                        let user_request = if has_explicit {
                                             explicit_text
-                                        } else {
+                                        } else if !recent_user_transcript.trim().is_empty() {
                                             recent_user_transcript.trim().to_string()
+                                        } else {
+                                            last_user_transcript.trim().to_string()
                                         };
                                         recent_user_transcript.clear();
+                                        log::info!(
+                                            event = "codex_delegation_created",
+                                            wire_type = ev_type,
+                                            has_explicit_text = has_explicit,
+                                            request_chars = user_request.chars().count() as u64;
+                                            "ChatGPT Live delegated turn to Quack backend"
+                                        );
                                         if !user_request.is_empty() {
                                             if let Some(prev) = active_brain_task.take() {
                                                 prev.abort();
@@ -1478,7 +1581,19 @@ async fn run_webrtc_pump(
                                                     })
                                                     .await;
                                             }));
+                                        } else {
+                                            log::warn!(
+                                                event = "codex_delegation_empty_request",
+                                                wire_type = ev_type;
+                                                "ChatGPT Live delegation arrived with empty request text"
+                                            );
                                         }
+                                    } else {
+                                        log::warn!(
+                                            event = "codex_delegation_unparsed",
+                                            wire_type = ev_type;
+                                            "ChatGPT Live delegation frame did not match client delegation schema"
+                                        );
                                     }
                                 }
                                 "error" => {
@@ -1504,7 +1619,19 @@ async fn run_webrtc_pump(
                                 "session.closed" => {
                                     break 'pump;
                                 }
-                                _ => {}
+                                other => {
+                                    if other.contains("delegat")
+                                        || other.contains("handoff")
+                                        || other.contains("tool")
+                                        || other.contains("function")
+                                    {
+                                        log::info!(
+                                            event = "codex_dc_unhandled",
+                                            wire_type = other;
+                                            "unhandled ChatGPT Live delegation/tool wire event"
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
@@ -1591,6 +1718,16 @@ async fn run_webrtc_pump(
                     }
                     match result {
                         Ok(step) => {
+                            let round_num = active_delegation
+                                .as_ref()
+                                .map_or(0, |a| a.round) as u64;
+                            log::info!(
+                                event = "codex_brain_step_ok",
+                                round = round_num,
+                                tool_calls = step.function_calls.len() as u64,
+                                spoken_chars = step.spoken_text.trim().chars().count() as u64;
+                                "delegated Codex /responses brain step completed"
+                            );
                             if !step.function_calls.is_empty()
                                 && let Some(ref mut active) = active_delegation
                                 && active.delegation_id == delegation_id
@@ -1625,6 +1762,8 @@ async fn run_webrtc_pump(
                             } else {
                                 // Final spoken reply from brain -> send as commentary on oai-events.
                                 let spoken = step.spoken_text.trim().to_string();
+                                active_delegation = None;
+                                pending_batch_ids.lock().unwrap().clear();
                                 if !spoken.is_empty() {
                                     push_bounded_history(&mut brain_history, json!({
                                         "type": "message",
@@ -1642,9 +1781,13 @@ async fn run_webrtc_pump(
                                             ),
                                         );
                                     }
+                                } else {
+                                    // Silent brain completion (e.g. silent/chime ack): finish turn
+                                    // immediately instead of stalling 25 s waiting for assistant audio.
+                                    let _ = event_tx
+                                        .send((cur_epoch, VoiceEvent::TurnComplete))
+                                        .await;
                                 }
-                                active_delegation = None;
-                                pending_batch_ids.lock().unwrap().clear();
                             }
                         }
                         Err(err) => {
@@ -1876,6 +2019,10 @@ impl VoiceSession for OpenAiCodexLiveSession {
         "openai-codex-webrtc"
     }
 
+    fn absorbs_tool_call_subturn_complete(&self) -> bool {
+        true
+    }
+
     async fn send_pcm16_16k(&self, pcm_bytes: &[u8]) -> Result<(), String> {
         if self.closed.load(Ordering::Acquire) {
             return Err("ChatGPT Live session is closed".into());
@@ -2027,10 +2174,81 @@ pub struct CodexVoiceSpikeReport {
     pub model: String,
     pub voice: String,
     pub connected: bool,
+    pub input_transcript: String,
     pub output_transcript: String,
+    pub tool_calls: Vec<Value>,
     pub audio_wav_path: String,
     pub audio_stats: WavStats,
     pub errors: Vec<String>,
+}
+
+/// Optional WAV/prompt inputs for [`run_codex_voice_spike_with_options`].
+#[derive(Debug, Clone, Default)]
+pub struct CodexVoiceSpikeOptions<'a> {
+    pub model: Option<&'a str>,
+    pub prompt: Option<&'a str>,
+    pub input_wav: Option<&'a Path>,
+}
+
+fn read_pcm16_wav_bytes(path: &Path) -> Result<Vec<u8>, CodexLiveError> {
+    let raw = std::fs::read(path)
+        .map_err(|e| CodexLiveError::Transport(format!("read {}: {e}", path.display())))?;
+    if raw.len() < 44 || &raw[0..4] != b"RIFF" || &raw[8..12] != b"WAVE" {
+        return Err(CodexLiveError::Protocol(format!(
+            "{} is not a RIFF/WAVE file",
+            path.display()
+        )));
+    }
+    let mut pos = 12usize;
+    let mut sample_rate = 16_000u32;
+    let mut channels = 1u16;
+    let mut bits_per_sample = 16u16;
+    let mut data_slice: Option<&[u8]> = None;
+    while pos + 8 <= raw.len() {
+        let id = &raw[pos..pos + 4];
+        let size = u32::from_le_bytes([raw[pos + 4], raw[pos + 5], raw[pos + 6], raw[pos + 7]])
+            as usize;
+        pos += 8;
+        let end = pos.saturating_add(size).min(raw.len());
+        if id == b"fmt " && end - pos >= 16 {
+            channels = u16::from_le_bytes([raw[pos + 2], raw[pos + 3]]);
+            sample_rate =
+                u32::from_le_bytes([raw[pos + 4], raw[pos + 5], raw[pos + 6], raw[pos + 7]]);
+            bits_per_sample = u16::from_le_bytes([raw[pos + 14], raw[pos + 15]]);
+        } else if id == b"data" {
+            data_slice = Some(&raw[pos..end]);
+            break;
+        }
+        pos = end + (size & 1);
+    }
+    let data = data_slice
+        .ok_or_else(|| CodexLiveError::Protocol(format!("{} missing data chunk", path.display())))?;
+    if bits_per_sample != 16 || channels == 0 {
+        return Err(CodexLiveError::Protocol(format!(
+            "unsupported WAV format (channels={channels}, bits={bits_per_sample})"
+        )));
+    }
+    let mut mono: Vec<i16> = Vec::with_capacity(data.len() / (2 * channels as usize));
+    for frame in data.chunks_exact(2 * channels as usize) {
+        mono.push(i16::from_le_bytes([frame[0], frame[1]]));
+    }
+    let resampled: Vec<i16> = if sample_rate == 16_000 {
+        mono
+    } else {
+        let out_len = ((mono.len() as u64 * 16_000) / sample_rate.max(1) as u64) as usize;
+        let mut out = Vec::with_capacity(out_len);
+        for i in 0..out_len {
+            let src_pos = (i as f64) * (sample_rate as f64) / 16_000.0;
+            let idx = (src_pos as usize).min(mono.len().saturating_sub(1));
+            out.push(mono[idx]);
+        }
+        out
+    };
+    let mut bytes = Vec::with_capacity(resampled.len() * 2);
+    for s in resampled {
+        bytes.extend_from_slice(&s.to_le_bytes());
+    }
+    Ok(bytes)
 }
 
 /// Run a `0 dB` silent live verification spike against ChatGPT Live (`gpt-live-1.1-codex`):
@@ -2042,22 +2260,73 @@ pub async fn run_codex_voice_spike(
     voice: &str,
     model: Option<&str>,
 ) -> Result<CodexVoiceSpikeReport, CodexLiveError> {
+    run_codex_voice_spike_with_options(
+        state_dir,
+        out_dir,
+        voice,
+        CodexVoiceSpikeOptions {
+            model,
+            prompt: None,
+            input_wav: None,
+        },
+    )
+    .await
+}
+
+/// Extended `0 dB` silent ChatGPT Live spike supporting custom prompt or 16 kHz spoken WAV input
+/// with mock `sounds` + `clock_now` tools to verify live client delegation end to end.
+pub async fn run_codex_voice_spike_with_options(
+    state_dir: &Path,
+    out_dir: &Path,
+    voice: &str,
+    spike_opts: CodexVoiceSpikeOptions<'_>,
+) -> Result<CodexVoiceSpikeReport, CodexLiveError> {
     std::fs::create_dir_all(out_dir)
         .map_err(|e| CodexLiveError::Transport(format!("create out_dir: {e}")))?;
 
     let resolved_voice = resolve_chatgpt_live_voice(voice).to_string();
-    let resolved_model = model
+    let resolved_model = spike_opts
+        .model
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(DEFAULT_CODEX_LIVE_MODEL)
         .to_string();
 
+    let tools = if spike_opts.input_wav.is_some() {
+        vec![
+            ToolDefinition {
+                name: "sounds".to_string(),
+                description: Some(
+                    "Play a real animal, vehicle, or object sound and full-bleed photo on the display."
+                        .to_string(),
+                ),
+                parameters: Some(json!({
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["play", "search", "replay", "close"] },
+                        "subject": { "type": "string", "description": "English subject name, e.g. cat, dog, cow" },
+                        "lang": { "type": "string" }
+                    },
+                    "required": ["action"]
+                })),
+            },
+            ToolDefinition {
+                name: "clock_now".to_string(),
+                description: Some("Read the exact current local date and time.".to_string()),
+                parameters: Some(json!({ "type": "object", "properties": {} })),
+            },
+        ]
+    } else {
+        Vec::new()
+    };
+
     let cfg = VoiceSessionConfig {
         model: resolved_model.clone(),
-        system_instruction: "You are Quack, a calm smart-display voice assistant. Respond briefly."
-            .to_string(),
+        system_instruction:
+            "You are Quack, a calm smart-display voice assistant. Respond briefly.\n\n# Language & Locale\n- spoken_languages: English, Hebrew, Russian (en, he, ru)\n- follow_spoken_language: true\n\n# Voice Rules\n- Call `sounds` with action=\"play\" whenever asked what sound an animal makes. NEVER imitate the sound yourself."
+                .to_string(),
         voice: resolved_voice.clone(),
-        tools: Vec::new(),
+        tools,
         manual_vad: false,
     };
 
@@ -2068,34 +2337,90 @@ pub async fn run_codex_voice_spike(
     )
     .await?;
 
-    // Send 400 ms of quiet 16 kHz PCM16 silence so the RTP uplink stream activates cleanly,
-    // then ask GPT-Live to speak one short verification sentence.
     let silence_frame = vec![0u8; OPUS_UPLINK_FRAME_BYTES_16K];
-    for _ in 0..20 {
-        let _ = session.send_pcm16_16k(&silence_frame).await;
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    if let Some(wav_in) = spike_opts.input_wav {
+        let pcm_in = read_pcm16_wav_bytes(wav_in)?;
+        for _ in 0..10 {
+            let _ = session.send_pcm16_16k(&silence_frame).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        for chunk in pcm_in.chunks(OPUS_UPLINK_FRAME_BYTES_16K) {
+            let _ = session.send_pcm16_16k(chunk).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        for _ in 0..50 {
+            let _ = session.send_pcm16_16k(&silence_frame).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    } else {
+        // Send 400 ms of quiet 16 kHz PCM16 silence so the RTP uplink stream activates cleanly,
+        // then ask GPT-Live to speak one short verification sentence.
+        for _ in 0..20 {
+            let _ = session.send_pcm16_16k(&silence_frame).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let prompt = spike_opts
+            .prompt
+            .unwrap_or("Say exactly: Quack ChatGPT voice check complete.");
+        let _ = session.send_text(prompt).await;
     }
-    let _ = session
-        .send_text("Say exactly: Quack ChatGPT voice check complete.")
-        .await;
 
     let mut pcm24k = Vec::new();
+    let mut input_transcript = String::new();
     let mut output_transcript = String::new();
+    let mut tool_calls = Vec::new();
     let mut errors = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(12);
+    let deadline = Instant::now() + Duration::from_secs(20);
     let mut last_audio_at: Option<Instant> = None;
 
     while Instant::now() < deadline {
+        // Keep WebRTC uplink alive with silent frames while waiting for cloud delegation.
+        if spike_opts.input_wav.is_some() {
+            let _ = session.send_pcm16_16k(&silence_frame).await;
+        }
         match session.next_event(Duration::from_millis(250)).await {
             Ok(Some(VoiceEvent::AudioPcm24k(chunk))) => {
                 pcm24k.extend_from_slice(&chunk);
                 last_audio_at = Some(Instant::now());
             }
+            Ok(Some(VoiceEvent::InputTranscript(t))) => {
+                input_transcript.push_str(&t);
+            }
+            Ok(Some(VoiceEvent::InputTranscriptComplete(Some(t)))) => {
+                if input_transcript.trim().is_empty() {
+                    input_transcript = t;
+                }
+            }
             Ok(Some(VoiceEvent::OutputTranscript(t))) => {
                 output_transcript.push_str(&t);
             }
+            Ok(Some(VoiceEvent::ToolCall {
+                call_id,
+                name,
+                arguments,
+            })) => {
+                tool_calls.push(json!({
+                    "call_id": call_id,
+                    "name": name,
+                    "arguments": arguments,
+                }));
+                let mock_resp = if name == "sounds" {
+                    let subj = arguments
+                        .get("subject")
+                        .and_then(Value::as_str)
+                        .unwrap_or("cat");
+                    json!({
+                        "ok": true,
+                        "status": "playing",
+                        "presentation": { "title": subj, "playing": true }
+                    })
+                } else {
+                    json!({ "ok": true, "local_time": "12:00 PM" })
+                };
+                let _ = session.send_tool_response(&call_id, &name, mock_resp).await;
+            }
             Ok(Some(VoiceEvent::TurnComplete)) => {
-                if !pcm24k.is_empty() {
+                if !pcm24k.is_empty() || !tool_calls.is_empty() {
                     break;
                 }
             }
@@ -2107,7 +2432,7 @@ pub async fn run_codex_voice_spike(
             Ok(Some(_)) => {}
             Err(e) if e.contains("next_event timed out") => {
                 if let Some(t) = last_audio_at
-                    && t.elapsed() > Duration::from_millis(1200)
+                    && t.elapsed() > Duration::from_millis(1500)
                 {
                     break;
                 }
@@ -2130,7 +2455,9 @@ pub async fn run_codex_voice_spike(
         model: resolved_model,
         voice: resolved_voice,
         connected: true,
+        input_transcript: input_transcript.trim().to_string(),
         output_transcript: output_transcript.trim().to_string(),
+        tool_calls,
         audio_wav_path: wav_path.display().to_string(),
         audio_stats: stats,
         errors,
@@ -2162,12 +2489,42 @@ mod tests {
         assert_eq!(payload["model"], DEFAULT_CODEX_LIVE_MODEL);
         assert_eq!(payload["audio"]["output"]["voice"], "sol");
         assert_eq!(payload["delegation"]["type"], "client");
+        assert_eq!(payload["delegation"]["ack_filler"], false);
         assert!(
             payload["instructions"]
                 .as_str()
                 .unwrap()
                 .contains("Be brief.")
         );
+
+        // Full Quack Gemini prompt must be stripped of `# Voice Rules` / `"NEVER imitate"`
+        // so `gpt-live-1.1-codex` delegates instead of refusing, while preserving locale & room.
+        let full_prompt = "\
+You are Quack.\n\n\
+# Language & Locale\n\
+- spoken_languages: English, Hebrew, Russian (en, he, ru)\n\
+- follow_spoken_language: true\n\
+- Pass the utterance's ISO-639-1 code in `lang` on `sounds`, `canvas_show` and `web_search`.\n\n\
+# Voice Rules\n\
+- Call `sounds` with action=\"play\". NEVER imitate the sound yourself.\n\n\
+# Live Device State\n\
+- room: Office\n\
+- active_app: clock\n";
+        let voice_instr = build_delegation_voice_instructions(full_prompt);
+        assert!(voice_instr.contains("spoken_languages: English, Hebrew, Russian"));
+        assert!(voice_instr.contains("- room: Office"));
+        assert!(!voice_instr.contains("# Voice Rules"));
+        assert!(!voice_instr.contains("NEVER imitate the sound yourself"));
+        assert!(!voice_instr.contains("ISO-639-1 code in `lang`"));
+
+        // Responses tools normalize None description/parameters into valid JSON (no nulls).
+        let tools = to_responses_tools(&[ToolDefinition {
+            name: "clock_now".into(),
+            description: None,
+            parameters: None,
+        }]);
+        assert_eq!(tools[0]["description"], "");
+        assert_eq!(tools[0]["parameters"]["type"], "object");
     }
 
     #[test]

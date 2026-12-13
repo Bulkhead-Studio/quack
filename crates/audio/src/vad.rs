@@ -25,10 +25,18 @@ pub const VAD_FRAME_SAMPLES: usize = earshot::FRAME_SIZE;
 /// Duration of one `earshot` inference frame in milliseconds (`16` ms at 16 kHz).
 pub const VAD_FRAME_MS: u32 = 16;
 
-/// Quiet-room RMS floor (dBFS) below which frames are never classified as active human speech,
-/// ensuring `-55..-60 dBFS` AEC residual echo (including brief `-45 dBFS` peaks) and room noise
-/// floors cannot accumulate speech streaks even if spectral shape resembles voice.
+/// Quiet-room RMS floor (dBFS) below which post-AGC frames are never classified as active human
+/// speech, ensuring `-55..-60 dBFS` AEC residual echo (including brief `-45 dBFS` peaks) and room
+/// noise floors cannot accumulate speech streaks even if spectral shape resembles voice.
 const DEFAULT_VOICE_FLOOR_DBFS: f32 = -42.0;
+/// Pre-AGC2 quiet-room RMS floor (dBFS) for `VadConfig::for_wake_gate()`.
+/// WHY: `WakeVadGate` feeds raw post-MVDR/CDR pre-AGC2 audio where ThinkSmart View's ambient floor
+/// is `-59..-64 dBFS` and idle CDR attenuates by ~6-7 dB (`cdr_avg_gain ≈ 0.45`). At `-42.0 dBFS`,
+/// casual 1.5-3 m office speech (`-47..-42 dBFS` pre-AGC, +13..+18 dB SNR) starved `WhisperWake`
+/// (`wake_invocations = 0`). `-48.0 dBFS` restores +6 dB (2x distance) in quiet rooms while leaving
+/// noisy kitchens (`noise_floor > -50.5 dBFS`) governed identically by `noise_floor + voiced_margin_db`
+/// and keeping `-56..-64 dBFS` ambient/echo floors strictly blocked.
+const WAKE_GATE_PRE_AGC_VOICE_FLOOR_DBFS: f32 = -48.0;
 
 /// Adaptive ambient noise floor bounds (dBFS) for quiet bedrooms vs noisy `-35 dBFS` kitchens.
 const NOISE_FLOOR_MIN_DBFS: f32 = -65.0;
@@ -83,6 +91,10 @@ pub struct VadConfig {
     /// Required SNR margin above the adaptive ambient noise floor (dB) for general voiced speech
     /// classification (default `4.5` dB).
     pub voiced_margin_db: f32,
+    /// Absolute quiet-room RMS floor (dBFS) below which frames are never classified as voiced
+    /// speech (`-42.0` dBFS default for post-AGC2 barge-in/follow-up; `-48.0` dBFS for pre-AGC2
+    /// `WakeVadGate`).
+    pub voice_floor_dbfs: f32,
 }
 
 impl Default for VadConfig {
@@ -94,18 +106,20 @@ impl Default for VadConfig {
             followup_min_speech_ms: 320,
             hangover_ms: 250,
             voiced_margin_db: ADAPTIVE_VOICED_MARGIN_DB,
+            voice_floor_dbfs: DEFAULT_VOICE_FLOOR_DBFS,
         }
     }
 }
 
 impl VadConfig {
-    /// Profile for `WakeVadGate` (`hangover_ms = 0`, relaxed `2.5 dB` SNR margin above ambient
-    /// floor so kitchen-noise far-field wake words stay reliable while keeping `-42 dBFS` quiet
-    /// floor and stationary-noise protection intact).
+    /// Profile for pre-AGC2 `WakeVadGate` (`hangover_ms = 0`, relaxed `2.5 dB` SNR margin above
+    /// ambient floor, and `-48 dBFS` pre-AGC quiet-room floor so casual/mid-field office wakes
+    /// open reliably while noisy kitchens remain strictly SNR-gated above their ambient floor).
     pub fn for_wake_gate() -> Self {
         Self {
             hangover_ms: 0,
             voiced_margin_db: 2.5,
+            voice_floor_dbfs: WAKE_GATE_PRE_AGC_VOICE_FLOOR_DBFS,
             ..Self::default()
         }
     }
@@ -400,7 +414,10 @@ impl NeuralVad {
                     .clamp(NOISE_FLOOR_MIN_DBFS, NOISE_FLOOR_MAX_DBFS);
             }
         }
-        let base_voice_floor = self.cfg.barge_in_min_rms_dbfs.min(DEFAULT_VOICE_FLOOR_DBFS);
+        let base_voice_floor = self
+            .cfg
+            .barge_in_min_rms_dbfs
+            .min(self.cfg.voice_floor_dbfs);
         let voiced_floor = base_voice_floor.max(self.noise_floor_dbfs + self.cfg.voiced_margin_db);
         let barge_in_floor = self
             .cfg

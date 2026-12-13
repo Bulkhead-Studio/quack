@@ -211,15 +211,17 @@ pub use voice_facade::{
 pub use voice_inbox::{CanvasStateSnapshot, DEFAULT_PROMPT_DEBOUNCE, VoiceInbox, VoiceInboxEvent};
 pub use voice_openai_codex::{
     CHATGPT_LIVE_VOICES, CodexLiveError, CodexResponsesClient, CodexVoiceConnectOptions,
-    CodexVoiceSpikeReport, DEFAULT_CODEX_BRAIN_MODEL, DEFAULT_CODEX_LIVE_MODEL,
-    DEFAULT_CODEX_LIVE_VOICE, OpenAiCodexLiveSession, VoiceProviderKind, VoiceProviderPreference,
-    build_chatgpt_live_session_json, build_delegation_voice_instructions, is_gemini_fallback_error,
-    ordered_voice_providers, resolve_chatgpt_live_voice, run_codex_voice_spike,
+    CodexVoiceSpikeOptions, CodexVoiceSpikeReport, DEFAULT_CODEX_BRAIN_MODEL,
+    DEFAULT_CODEX_LIVE_MODEL, DEFAULT_CODEX_LIVE_VOICE, OpenAiCodexLiveSession, VoiceProviderKind,
+    VoiceProviderPreference, build_chatgpt_live_session_json, build_delegation_voice_instructions,
+    is_gemini_fallback_error, ordered_voice_providers, resolve_chatgpt_live_voice,
+    run_codex_voice_spike, run_codex_voice_spike_with_options,
 };
 pub use voice_xai_grok::{
     DEFAULT_XAI_LIVE_MODEL, DEFAULT_XAI_LIVE_VOICE, GROK_LIVE_VOICES, GrokRealtimeVoiceSession,
     XaiLiveError, XaiVoiceConnectOptions, XaiVoiceSpikeReport, build_grok_session_update,
-    mint_xai_client_secret, resolve_xai_live_voice, run_xai_voice_spike,
+    build_grok_voice_instructions, mint_xai_client_secret, resolve_xai_live_voice,
+    run_xai_voice_spike, run_xai_voice_spike_with_prompt,
 };
 pub use weather::{
     AutoLocationWeatherProvider, DailyForecast, DiscoveredLocation, GeocodedPlace, HourlyForecast,
