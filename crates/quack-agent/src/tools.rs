@@ -3704,6 +3704,21 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                             .get("xai_voice")
                             .and_then(Value::as_str)
                             .map(String::from),
+                        home_overrides: match args.get("home_overrides") {
+                            Some(Value::Array(items)) => Some(
+                                items
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .map(String::from)
+                                    .collect(),
+                            ),
+                            Some(_) => {
+                                return Err(tool_err(
+                                    "home_overrides must be an array of override key strings",
+                                ));
+                            }
+                            None => None,
+                        },
                     };
                     let budget_dirty = patch.monthly_budget_clear == Some(true)
                         || patch.monthly_budget_usd.is_some()

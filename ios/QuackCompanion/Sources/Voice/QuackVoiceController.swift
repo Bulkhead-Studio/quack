@@ -126,7 +126,10 @@ final class QuackVoiceController {
         let tokenStore = KeychainTokenStore.shared
         var localPeers: [HomePeerConnection] = []
         var preferred: HomePeerConnection?
-        for unit in coordinator.unitStore.savedUnits where unit.homeGroup == .myHome {
+        let candidateUnits = coordinator.unitStore.activeHomeUnits.isEmpty
+            ? coordinator.unitStore.savedUnits
+            : coordinator.unitStore.activeHomeUnits
+        for unit in candidateUnits {
             guard let token = tokenStore.loadToken(for: unit.id) else { continue }
             // Only paired or authenticated origins may receive this unit's bearer.
             let routes = coordinator.unitStore.orderedCandidateRoutes(for: unit)

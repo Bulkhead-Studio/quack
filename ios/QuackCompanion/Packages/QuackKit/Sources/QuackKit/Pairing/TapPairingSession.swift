@@ -193,7 +193,8 @@ public final class TapPairingController {
                                 endpointURL: baseURL,
                                 bearerToken: token,
                                 firmwareVersion: info?.version ?? unit.firmwareVersion,
-                                homeGroup: unit.preferredHomeGroup
+                                homeGroup: unit.preferredHomeGroup,
+                                homeId: unit.preferredHomeId
                             )
                             var learned = info?.endpoints ?? []
                             if let friendly = info?.friendlyUrl, !friendly.isEmpty {

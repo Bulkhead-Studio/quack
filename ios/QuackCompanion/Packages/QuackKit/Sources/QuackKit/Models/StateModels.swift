@@ -343,6 +343,7 @@ public struct DeviceSettingsSnapshot: Codable, Hashable, Sendable {
     public var voiceProvider: String
     public var codexVoice: String
     public var xaiVoice: String
+    public var homeOverrides: [String]
 
     enum CodingKeys: String, CodingKey {
         case revision, volume, brightness, accent, muted, locale
@@ -372,6 +373,7 @@ public struct DeviceSettingsSnapshot: Codable, Hashable, Sendable {
         case voiceProvider = "voice_provider"
         case codexVoice = "codex_voice"
         case xaiVoice = "xai_voice"
+        case homeOverrides = "home_overrides"
     }
 
     public init(
@@ -406,7 +408,8 @@ public struct DeviceSettingsSnapshot: Codable, Hashable, Sendable {
         budgetResetDay: Int = 1,
         voiceProvider: String = "auto",
         codexVoice: String = "sol",
-        xaiVoice: String = "ara"
+        xaiVoice: String = "ara",
+        homeOverrides: [String] = []
     ) {
         self.revision = revision
         self.volume = volume
@@ -440,6 +443,7 @@ public struct DeviceSettingsSnapshot: Codable, Hashable, Sendable {
         self.voiceProvider = voiceProvider
         self.codexVoice = codexVoice
         self.xaiVoice = xaiVoice
+        self.homeOverrides = homeOverrides
     }
 
     public init(from decoder: Decoder) throws {
@@ -476,6 +480,27 @@ public struct DeviceSettingsSnapshot: Codable, Hashable, Sendable {
         voiceProvider = try c.decodeIfPresent(String.self, forKey: .voiceProvider) ?? "auto"
         codexVoice = try c.decodeIfPresent(String.self, forKey: .codexVoice) ?? "sol"
         xaiVoice = try c.decodeIfPresent(String.self, forKey: .xaiVoice) ?? "ara"
+        homeOverrides = try c.decodeIfPresent([String].self, forKey: .homeOverrides) ?? []
+    }
+
+    public func isOverridingHome(_ key: HomeOverrideKey) -> Bool {
+        homeOverrides.contains(key.rawValue)
+    }
+
+    public func isFollowingHome(_ key: HomeOverrideKey) -> Bool {
+        !isOverridingHome(key)
+    }
+
+    public var isFollowingHomeLook: Bool {
+        isFollowingHome(.palette) && isFollowingHome(.clockFace)
+    }
+
+    public var isFollowingHomeScreensaver: Bool {
+        isFollowingHome(.screensaver)
+    }
+
+    public var isFollowingHomeVoice: Bool {
+        isFollowingHome(.voiceProvider)
     }
 
     public var resolvedPalette: QuackPaletteID {
@@ -493,6 +518,26 @@ public struct DeviceSettingsSnapshot: Codable, Hashable, Sendable {
 
     public var resolvedClockFace: QuackClockFace {
         QuackClockFace.parse(clockFace)
+    }
+}
+
+/// Settings fields that a single display may pin locally instead of following its `QuackHome` default.
+/// Matches `HOME_OVERRIDE_KEYS` in `crates/quack-agent/src/state.rs`.
+public enum HomeOverrideKey: String, CaseIterable, Codable, Hashable, Identifiable, Sendable {
+    case palette
+    case clockFace = "clock_face"
+    case screensaver
+    case voiceProvider = "voice_provider"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .palette: "Theme"
+        case .clockFace: "Clock Face"
+        case .screensaver: "Screensaver"
+        case .voiceProvider: "Voice Route"
+        }
     }
 }
 

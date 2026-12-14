@@ -5,37 +5,33 @@ import QuackKit
 import SwiftUI
 
 enum DisplayWorkspaceTab: String, CaseIterable, Hashable, Identifiable {
-    case display
-    case photos
-    case accounts
-    case history
+    case controls
+    case look
+    case activity
 
     var id: String { rawValue }
 
     var label: String {
         switch self {
-        case .display: "Display"
-        case .photos: "Photos"
-        case .accounts: "Accounts"
-        case .history: "History"
+        case .controls: "Controls"
+        case .look: "Look & Photos"
+        case .activity: "Activity"
         }
     }
 
     var systemImage: String {
         switch self {
-        case .display: "dial.medium"
-        case .photos: "photo.on.rectangle"
-        case .accounts: "person.crop.circle"
-        case .history: "clock.arrow.circlepath"
+        case .controls: "dial.medium"
+        case .look: "paintpalette"
+        case .activity: "waveform.path.ecg"
         }
     }
 
     var selectedSystemImage: String {
         switch self {
-        case .display: "dial.medium.fill"
-        case .photos: "photo.fill.on.rectangle.fill"
-        case .accounts: "person.crop.circle.fill"
-        case .history: "clock.arrow.circlepath"
+        case .controls: "dial.medium.fill"
+        case .look: "paintpalette.fill"
+        case .activity: "waveform.path.ecg"
         }
     }
 }
@@ -52,7 +48,7 @@ struct DisplayWorkspaceView: View {
     init(
         coordinator: FlockCoordinator,
         unit: SavedUnit,
-        initialTab: DisplayWorkspaceTab = .display
+        initialTab: DisplayWorkspaceTab = .controls
     ) {
         self.coordinator = coordinator
         self.unit = unit
@@ -91,13 +87,11 @@ struct DisplayWorkspaceView: View {
 
                 Group {
                     switch activeTab {
-                    case .display:
+                    case .controls:
                         DisplayControlsTab(coordinator: coordinator, unit: currentUnit)
-                    case .photos:
-                        ScreensaverAlbumsTab(coordinator: coordinator, unit: currentUnit)
-                    case .accounts:
-                        AccountsSyncTab(coordinator: coordinator, unit: currentUnit)
-                    case .history:
+                    case .look:
+                        DisplayLookAndPhotosTab(coordinator: coordinator, unit: currentUnit)
+                    case .activity:
                         VersionHistoryTab(coordinator: coordinator, unit: currentUnit)
                     }
                 }
@@ -133,6 +127,10 @@ struct DisplayWorkspaceView: View {
         coordinator.unitStore.savedUnits.first(where: { $0.id == unit.id }) ?? unit
     }
 
+    private var owningHome: QuackHome {
+        coordinator.unitStore.home(for: currentUnit)
+    }
+
     private var liveState: CompanionStateResponse? {
         coordinator.state(for: unit.id)
     }
@@ -141,8 +139,10 @@ struct DisplayWorkspaceView: View {
         VStack(spacing: 10) {
             HStack(spacing: 6) {
                 QuackRouteBadge(route: coordinator.activeRoute(for: currentUnit))
+                Text("· \(owningHome.name)")
+                    .font(QuackFont.caption())
                 if let ver = currentUnit.lastKnownVersion {
-                    Text("v\(ver)")
+                    Text("· v\(ver)")
                         .font(QuackFont.tabular(11.5, bold: true))
                 }
                 if let rev = liveState?.settings.settings.revision {
@@ -248,7 +248,8 @@ struct DisplayWorkspaceView: View {
                             id: currentUnit.id,
                             serviceName: currentUnit.bonjourServiceName ?? "",
                             friendlyName: currentUnit.friendlyName,
-                            explicitBaseURL: url
+                            explicitBaseURL: url,
+                            preferredHomeId: currentUnit.homeId
                         )
                     }
                 }

@@ -16,78 +16,52 @@ struct DisplayControlsTab: View {
     @State private var showWeatherSheet = false
     @State private var showRoomSheet = false
 
+    private var home: QuackHome {
+        coordinator.unitStore.home(for: unit)
+    }
+
     private var settings: DeviceSettingsSnapshot {
         coordinator.state(for: unit.id)?.settings.settings ?? DeviceSettingsSnapshot()
+    }
+
+    private var voiceRouteBadgeText: String {
+        if settings.isFollowingHomeVoice {
+            return "Follows \(home.name)"
+        }
+        return "Custom · \(VoiceRoutingOption.parse(settings.voiceProvider).shortLabel)"
     }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                // 1. Clock Face — Cream Bento Hero (matches crates/spike-ui/ui/design/quack-settings.slint)
+                // 1. Focus Mode — Cream Bento Hero (Day / Do Not Disturb / Sleep)
                 QuackBentoCard(role: .cream, padding: 16) {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
-                            Text("CLOCK FACE")
+                            Text("FOCUS MODE")
                                 .font(QuackFont.eyebrow())
                                 .tracking(0.9)
                                 .foregroundStyle(palette.creamInk.color.opacity(0.78))
                             Spacer()
-                            Text(settings.resolvedClockFace.displayName)
+                            Text(settings.resolvedFocus.displayName)
                                 .font(QuackFont.caption())
                                 .foregroundStyle(palette.creamInk.color.opacity(0.72))
                         }
 
                         QuackSegmentedTrack(
-                            items: QuackClockFace.allCases.map { QuackSegmentItem(id: $0, label: $0.displayName) },
-                            selection: settings.resolvedClockFace,
-                            tone: .sky,
+                            items: QuackFocusMode.allCases.map { QuackSegmentItem(id: $0, label: $0.displayName) },
+                            selection: settings.resolvedFocus,
+                            tone: .orange,
                             keyHeight: 40
-                        ) { face in
+                        ) { mode in
                             Task {
-                                await coordinator.patchSettings(unit: unit, args: ["clock_face": .string(face.rawValue)])
+                                await coordinator.setFocus(unit: unit, mode: mode)
                             }
                         }
                     }
                 }
 
-                // 2. Color Palette & Focus Mode
-                QuackBentoCard(role: .panel, padding: 16) {
-                    VStack(alignment: .leading, spacing: 16) {
-                        VStack(alignment: .leading, spacing: 8) {
-                            QuackSectionEyebrow(title: "Palette")
-                            QuackSegmentedTrack(
-                                items: [
-                                    QuackSegmentItem(id: QuackPaletteID.citrus, label: "Citrus", swatch: QuackTokens.citrus.orange.color),
-                                    QuackSegmentItem(id: QuackPaletteID.alabaster, label: "Alabaster", swatch: QuackTokens.alabaster.cream.color),
-                                    QuackSegmentItem(id: QuackPaletteID.lagoon, label: "Lagoon", swatch: QuackTokens.lagoon.sky.color)
-                                ],
-                                selection: settings.resolvedDayPalette,
-                                tone: .butter,
-                                keyHeight: 40
-                            ) { pal in
-                                Task {
-                                    await coordinator.patchSettings(unit: unit, args: ["palette": .string(pal.rawValue)])
-                                }
-                            }
-                        }
-
-                        VStack(alignment: .leading, spacing: 8) {
-                            QuackSectionEyebrow(title: "Focus")
-                            QuackSegmentedTrack(
-                                items: QuackFocusMode.allCases.map { QuackSegmentItem(id: $0, label: $0.displayName) },
-                                selection: settings.resolvedFocus,
-                                tone: .orange,
-                                keyHeight: 40
-                            ) { mode in
-                                Task {
-                                    await coordinator.setFocus(unit: unit, mode: mode)
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // 3. Brightness & Volume (live scrubbing + 1:1 hardware sync)
+                // 2. Brightness & Volume (live scrubbing + 1:1 hardware sync)
                 QuackBentoCard(role: .panel, padding: 16) {
                     VStack(alignment: .leading, spacing: 14) {
                         QuackSliderRow(
@@ -168,6 +142,18 @@ struct DisplayControlsTab: View {
                             icon: "waveform"
                         ) {
                             showRoomSheet = true
+                        }
+
+                        if coordinator.state(for: unit.id)?.isOwner ?? false {
+                            Divider().overlay(palette.ruleTop.color).padding(.vertical, 10)
+
+                            compactRow(
+                                title: "Voice AI Route",
+                                value: voiceRouteBadgeText,
+                                icon: settings.isFollowingHomeVoice ? "house.fill" : "cpu"
+                            ) {
+                                showRoomSheet = true
+                            }
                         }
                     }
                 }
@@ -424,6 +410,74 @@ private struct RoomVoiceSettingsSheet: View {
                             }
                             .font(QuackFont.body())
                             .tint(palette.butter.color)
+                        }
+
+                        // Room Voice Route Override (Owner only — tucked here so everyday displays follow Home AI)
+                        if state?.isOwner ?? false {
+                            let home = coordinator.unitStore.home(for: unit)
+                            let followingVoice = settings.isFollowingHomeVoice
+                            QuackBentoCard(role: .panel) {
+                                VStack(alignment: .leading, spacing: 12) {
+                                    HStack {
+                                        QuackSectionEyebrow(title: "Voice AI Override")
+                                        Spacer()
+                                        QuackStampBadge(
+                                            text: followingVoice ? "Follows Home" : "Room Override",
+                                            color: followingVoice ? QuackTokens.Semantic.ok.color : palette.butter.color
+                                        )
+                                    }
+
+                                    Toggle(isOn: Binding(
+                                        get: { followingVoice },
+                                        set: { follow in
+                                            Task {
+                                                await coordinator.setRoomOverrides(
+                                                    unit: unit,
+                                                    keys: [.voiceProvider],
+                                                    enabled: !follow
+                                                )
+                                            }
+                                        }
+                                    )) {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text("Follow \(home.name) AI")
+                                                .font(QuackFont.body())
+                                            Text(followingVoice
+                                                ? "Uses \(home.name)'s shared Voice AI route"
+                                                : "Pin a custom voice route just on \(unit.friendlyName)")
+                                                .font(QuackFont.caption())
+                                                .foregroundStyle(palette.idleInk.color)
+                                        }
+                                    }
+                                    .tint(palette.butter.color)
+
+                                    if !followingVoice {
+                                        let currentRoute = VoiceRoutingOption.parse(settings.voiceProvider)
+                                        VStack(alignment: .leading, spacing: 8) {
+                                            ForEach(VoiceRoutingOption.allCases) { option in
+                                                let selected = option == currentRoute
+                                                Button {
+                                                    Task {
+                                                        await coordinator.setRoomVoiceOverride(unit: unit, voiceProvider: option.rawValue)
+                                                    }
+                                                } label: {
+                                                    HStack(spacing: 10) {
+                                                        Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                                                            .foregroundStyle(selected ? palette.butter.color : palette.idleInk.color)
+                                                        Text(option.displayName)
+                                                            .font(QuackFont.subheadline())
+                                                            .foregroundStyle(palette.inkWhite.color)
+                                                            .multilineTextAlignment(.leading)
+                                                        Spacer()
+                                                    }
+                                                    .padding(.vertical, 6)
+                                                }
+                                                .buttonStyle(.plain)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     .padding(18)

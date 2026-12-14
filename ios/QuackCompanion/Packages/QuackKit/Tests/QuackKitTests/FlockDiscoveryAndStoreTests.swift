@@ -404,4 +404,88 @@ struct FlockDiscoveryAndStoreTests {
         #expect(cabinAllHTTPS)
         #expect(store.token(for: cabinUUID) == "tok-cabin-https-only")
     }
+
+    @Test("Legacy SavedUnit decoding migrates homeGroup to QuackHome and persists multi-Home CRUD")
+    @MainActor
+    func multiHomeMigrationAndCRUD() throws {
+        let suiteName = "org.projectquack.test.homes.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // Simulate legacy UserDefaults payload saved before `homeId` / `savedHomes` existed.
+        let legacyJSON = """
+        [
+          {
+            "id": "unit-kitchen",
+            "friendlyName": "Kitchen",
+            "lastKnownEndpointURLString": "http://192.0.2.10:8080/",
+            "homeGroup": "my_home"
+          },
+          {
+            "id": "unit-parents",
+            "friendlyName": "Parents Kitchen",
+            "remoteURLString": "https://parents.quack.example/",
+            "homeGroup": "linked_home"
+          }
+        ]
+        """
+        defaults.set(Data(legacyJSON.utf8), forKey: QuackSharedContainer.savedUnitsDefaultsKey)
+
+        let store = UnitStore(defaults: defaults, tokenStore: InMemoryTokenStore())
+        #expect(store.homes.count == 2)
+        #expect(store.home(id: QuackHome.defaultHomeId)?.name == "My Home")
+        #expect(store.home(id: QuackHome.legacyLinkedHomeId)?.name == "Linked Home")
+        #expect(store.units(in: QuackHome.defaultHomeId).map(\.id) == ["unit-kitchen"])
+        #expect(store.units(in: QuackHome.legacyLinkedHomeId).map(\.id) == ["unit-parents"])
+
+        // Create a third home, customize defaults, assign unit, rename, and delete safely.
+        let cabin = store.createHome(
+            name: "Cabin",
+            defaults: HomeDefaults(palette: .lagoon, clockFace: .minimal, screensaverEnabled: false)
+        )
+        #expect(store.homes.count == 3)
+        store.renameHome(id: cabin.id, name: "Mountain Cabin")
+        #expect(store.home(id: cabin.id)?.name == "Mountain Cabin")
+
+        store.assignUnit("unit-kitchen", toHome: cabin.id)
+        #expect(store.units(in: cabin.id).map(\.id) == ["unit-kitchen"])
+        store.activeHomeId = cabin.id
+        #expect(store.activeHome.id == cabin.id)
+
+        // Reload from persisted defaults and verify state survives restart.
+        let reloaded = UnitStore(defaults: defaults, tokenStore: InMemoryTokenStore())
+        #expect(reloaded.homes.count == 3)
+        #expect(reloaded.activeHome.id == cabin.id)
+        #expect(reloaded.home(id: cabin.id)?.defaults.palette == .lagoon)
+        #expect(reloaded.home(id: cabin.id)?.defaults.screensaverEnabled == false)
+        #expect(reloaded.units(in: cabin.id).map(\.id) == ["unit-kitchen"])
+
+        // Deleting active home reassigns its units to the surviving home and never removes the last home.
+        #expect(reloaded.deleteHome(id: cabin.id) == true)
+        #expect(reloaded.activeHome.id == QuackHome.defaultHomeId)
+        #expect(reloaded.units(in: QuackHome.defaultHomeId).map(\.id) == ["unit-kitchen"])
+        #expect(reloaded.deleteHome(id: QuackHome.legacyLinkedHomeId) == true)
+        #expect(reloaded.deleteHome(id: QuackHome.defaultHomeId) == false)
+        #expect(reloaded.homes.count == 1)
+    }
+
+    @Test("DeviceSettingsSnapshot decodes home_overrides and exposes Follow Home helpers")
+    func homeOverridesSnapshotDecoding() throws {
+        let json = """
+        {
+          "revision": 7,
+          "clock_face": "flip",
+          "accent": "citrus",
+          "voice_provider": "local_realtime",
+          "home_overrides": ["palette", "voice_provider"]
+        }
+        """
+        let decoded = try JSONDecoder().decode(DeviceSettingsSnapshot.self, from: Data(json.utf8))
+        #expect(decoded.homeOverrides == ["palette", "voice_provider"])
+        #expect(decoded.isOverridingHome(.palette))
+        #expect(decoded.isFollowingHome(.clockFace))
+        #expect(!decoded.isFollowingHomeLook)
+        #expect(decoded.isFollowingHomeScreensaver)
+        #expect(!decoded.isFollowingHomeVoice)
+    }
 }

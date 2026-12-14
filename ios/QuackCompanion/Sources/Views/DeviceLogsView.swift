@@ -14,6 +14,7 @@ struct DeviceLogsView: View {
     @Environment(\.quackStill) private var isStill
 
     @Bindable var coordinator: FlockCoordinator
+    private let homeId: String?
     @State private var selectedUnitId: String
     @State private var severityFilter: DeviceLogSeverityFilter = .all
     @State private var typeFilter: DeviceLogTypeFilter = .all
@@ -24,17 +25,24 @@ struct DeviceLogsView: View {
     @State private var isLoading = false
     @State private var loadError: String?
 
-    init(coordinator: FlockCoordinator, initialUnit: SavedUnit?) {
+    init(coordinator: FlockCoordinator, initialUnit: SavedUnit?, homeId: String? = nil) {
         self.coordinator = coordinator
+        self.homeId = homeId
+        let scoped = homeId.map { coordinator.unitStore.units(in: $0) } ?? coordinator.unitStore.savedUnits
+        let fallbackList = scoped.isEmpty ? coordinator.unitStore.savedUnits : scoped
         let fallbackId = initialUnit?.id
-            ?? coordinator.unitStore.activeUnit?.id
-            ?? coordinator.unitStore.savedUnits.first?.id
+            ?? coordinator.unitStore.activeUnit.flatMap { active in fallbackList.contains(where: { $0.id == active.id }) ? active.id : nil }
+            ?? fallbackList.first?.id
             ?? ""
         _selectedUnitId = State(initialValue: fallbackId)
     }
 
     private var savedUnits: [SavedUnit] {
-        coordinator.unitStore.savedUnits
+        if let homeId {
+            let scoped = coordinator.unitStore.units(in: homeId)
+            if !scoped.isEmpty { return scoped }
+        }
+        return coordinator.unitStore.savedUnits
     }
 
     private var selectedUnit: SavedUnit? {

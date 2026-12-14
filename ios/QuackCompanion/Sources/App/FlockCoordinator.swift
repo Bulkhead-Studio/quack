@@ -78,7 +78,8 @@ final class FlockCoordinator {
         let store = UnitStore(
             defaults: defaults,
             tokenStore: tokenStore,
-            preloadUnits: DemoFlockData.savedUnits
+            preloadUnits: DemoFlockData.savedUnits,
+            preloadHomes: DemoFlockData.homes
         )
         let api = DemoQuackAPIClient(paletteOverride: palette)
         let coordinator = FlockCoordinator(unitStore: store, apiClient: api, isDemoMode: true)
@@ -185,6 +186,7 @@ final class FlockCoordinator {
         unitStore.activeUnitId = unit.id
         if !isDemoMode {
             await refreshUnit(unit, includeSecondary: true)
+            _ = await autoLinkSameHomePeers(in: unit.homeId, surfaceNotice: false)
         }
     }
 
@@ -574,6 +576,11 @@ final class FlockCoordinator {
                 active: ids,
                 sensitivity: current.wake.sensitivity
             )
+        }
+        if case .array(let arr) = args["home_overrides"] {
+            current.settings.settings.homeOverrides = arr.compactMap {
+                if case .string(let s) = $0 { return s } else { return nil }
+            }
         }
         statesByUnitId[unitId] = current
         return previous
@@ -1395,7 +1402,8 @@ final class FlockCoordinator {
         xaiVoice: String? = nil,
         geminiVoice: String? = nil,
         localRealtime: LocalRealtimeVoiceConfigSnapshot? = nil,
-        localModular: LocalModularVoiceConfigSnapshot? = nil
+        localModular: LocalModularVoiceConfigSnapshot? = nil,
+        roomOverride: Bool = false
     ) async -> Bool {
         guard let ctx = connectionContext(for: unit) else { return false }
         do {
@@ -1407,7 +1415,8 @@ final class FlockCoordinator {
                 xaiVoice: xaiVoice,
                 geminiVoice: geminiVoice,
                 localRealtime: localRealtime,
-                localModular: localModular
+                localModular: localModular,
+                roomOverride: roomOverride
             )
             if var state = statesByUnitId[unit.id] {
                 if let voiceProvider { state.settings.settings.voiceProvider = voiceProvider }
@@ -1416,7 +1425,9 @@ final class FlockCoordinator {
                 state.aiConfig = updated
                 statesByUnitId[unit.id] = state
             }
-            statusNotice = "Updated Voice (System 1) settings on \(unit.friendlyName)."
+            statusNotice = roomOverride
+                ? "Pinned custom voice route on \(unit.friendlyName)."
+                : "Updated Voice (System 1) settings for \(unitStore.home(for: unit).name)."
             await refreshUnit(unit, includeSecondary: false, silent: true)
             return true
         } catch {
@@ -1931,6 +1942,302 @@ final class FlockCoordinator {
             handleError(error, for: unit.id)
             return false
         }
+    }
+
+    // MARK: - Home Entity, Auto-SameHome Linking & Defaults Fan-Out
+
+    var activeHome: QuackHome {
+        unitStore.activeHome
+    }
+
+    var activeHomeUnits: [SavedUnit] {
+        unitStore.activeHomeUnits
+    }
+
+    /// Selects the authoritative anchor display for a Home (prefers online Owner units
+    /// that already hold configured AI accounts, falling back cleanly to the first unit).
+    func primaryOwnerUnit(in homeId: String) -> SavedUnit? {
+        let units = unitStore.units(in: homeId)
+        guard !units.isEmpty else { return nil }
+        return units.max { lhs, rhs in
+            anchorScore(for: lhs) < anchorScore(for: rhs)
+        }
+    }
+
+    private func anchorScore(for unit: SavedUnit) -> Int {
+        var score = 0
+        if unitStore.hasToken(for: unit.id) { score += 10 }
+        if unitStore.isOnline(unit, discovered: discovery.discoveredUnits) { score += 20 }
+        if let state = statesByUnitId[unit.id] {
+            score += 30
+            if state.isOwner { score += 40 }
+            if state.auth.providers.contains(where: \.configured) { score += 50 }
+        }
+        return score
+    }
+
+    /// Summarizes how many displays in `homeId` are linked via `same_home` peer sync with the Home anchor.
+    func homeSyncSummary(for homeId: String) -> (total: Int, linked: Int, unlinked: [SavedUnit]) {
+        let units = unitStore.units(in: homeId)
+        guard units.count >= 2, let anchor = primaryOwnerUnit(in: homeId) else {
+            return (units.count, units.count, [])
+        }
+        let anchorPeerUnitIds = Set(
+            (statesByUnitId[anchor.id]?.family.peers ?? [])
+                .filter { $0.scope == "same_home" }
+                .flatMap { [$0.unitId, $0.id] }
+        )
+        let unlinked = units.filter { sibling in
+            guard sibling.id != anchor.id else { return false }
+            if anchorPeerUnitIds.contains(sibling.id) {
+                return false
+            }
+            let siblingPeers = (statesByUnitId[sibling.id]?.family.peers ?? [])
+                .filter { $0.scope == "same_home" }
+            return !siblingPeers.contains { $0.unitId == anchor.id || $0.id == anchor.id }
+        }
+        return (units.count, units.count - unlinked.count, unlinked)
+    }
+
+    /// Brokers automatic `SameHome` peer linking across all reachable displays in `homeId`
+    /// so AI credentials, AI runtime config, Home Assistant, Photos, and Events stay synced
+    /// across the household without manual invite codes.
+    @discardableResult
+    func autoLinkSameHomePeers(in homeId: String, surfaceNotice: Bool = false) async -> Int {
+        let homeName = unitStore.home(id: homeId)?.name ?? "Home"
+        if isDemoMode {
+            if surfaceNotice {
+                statusNotice = "All displays in \(homeName) are linked and synced."
+            }
+            return 0
+        }
+        let summary = homeSyncSummary(for: homeId)
+        guard summary.total >= 2,
+              let anchor = primaryOwnerUnit(in: homeId),
+              let anchorCtx = connectionContext(for: anchor) else {
+            if surfaceNotice {
+                statusNotice = "Add at least two reachable displays to sync \(homeName)."
+            }
+            return 0
+        }
+        if let anchorState = statesByUnitId[anchor.id], !anchorState.isOwner {
+            if surfaceNotice {
+                errorMessage = "Owner permissions on \(anchor.friendlyName) are required to link displays in \(homeName)."
+            }
+            return 0
+        }
+        guard !summary.unlinked.isEmpty else {
+            if surfaceNotice {
+                statusNotice = "All \(summary.total) displays in \(homeName) are already linked."
+            }
+            return 0
+        }
+
+        let peerBaseURL = anchor.usableRoutes.first(where: { $0.kind == .lan })?.url?.absoluteString
+            ?? anchorCtx.baseURL.absoluteString
+        var linkedCount = 0
+        var linkedUnits: [SavedUnit] = []
+        var firstError: Error?
+
+        for sibling in summary.unlinked {
+            guard let targetCtx = connectionContext(for: sibling) else { continue }
+            do {
+                let invite = try await apiClient.createLinkInvite(
+                    baseURL: anchorCtx.baseURL,
+                    bearerToken: anchorCtx.token,
+                    scope: "same_home"
+                )
+                try await apiClient.joinLinkPeer(
+                    baseURL: targetCtx.baseURL,
+                    bearerToken: targetCtx.token,
+                    peerURL: peerBaseURL,
+                    inviteCode: invite.code,
+                    peerName: anchor.friendlyName,
+                    scope: "same_home"
+                )
+                linkedCount += 1
+                linkedUnits.append(sibling)
+            } catch {
+                if firstError == nil {
+                    firstError = error
+                }
+            }
+        }
+
+        if linkedCount > 0 {
+            await refreshUnit(anchor, includeSecondary: false, silent: true)
+            for sibling in linkedUnits {
+                await refreshUnit(sibling, includeSecondary: false, silent: true)
+            }
+            statusNotice = "Linked & synced \(linkedCount) display\(linkedCount == 1 ? "" : "s") in \(homeName)."
+        } else if surfaceNotice {
+            if let firstError {
+                handleError(firstError, for: anchor.id)
+            } else {
+                statusNotice = "No reachable unlinked displays found in \(homeName)."
+            }
+        }
+        return linkedCount
+    }
+
+    /// Reassigns a display to a different `QuackHome`, cleanly unlinking `same_home` peers
+    /// from its previous Home and automatically linking peers in the target Home.
+    func moveUnit(_ unit: SavedUnit, toHome targetHomeId: String) async {
+        guard unit.homeId != targetHomeId,
+              let targetHome = unitStore.home(id: targetHomeId) else {
+            return
+        }
+        let previousHomeId = unit.homeId
+        let previousSiblingIds = Set(
+            unitStore.units(in: previousHomeId)
+                .map(\.id)
+                .filter { $0 != unit.id }
+        )
+
+        if !isDemoMode, !previousSiblingIds.isEmpty {
+            if let unitCtx = connectionContext(for: unit) {
+                let unitPeers = statesByUnitId[unit.id]?.family.peers ?? []
+                let oldPeers = unitPeers.filter {
+                    $0.scope == "same_home" && (previousSiblingIds.contains($0.unitId) || previousSiblingIds.contains($0.id))
+                }
+                for peer in oldPeers {
+                    try? await apiClient.unlinkPeer(baseURL: unitCtx.baseURL, bearerToken: unitCtx.token, peerId: peer.id)
+                }
+            }
+            for sibling in unitStore.units(in: previousHomeId) where sibling.id != unit.id {
+                if let siblingCtx = connectionContext(for: sibling) {
+                    let siblingPeers = statesByUnitId[sibling.id]?.family.peers ?? []
+                    let matchingPeers = siblingPeers.filter {
+                        $0.scope == "same_home" && ($0.unitId == unit.id || $0.id == unit.id)
+                    }
+                    for peer in matchingPeers {
+                        try? await apiClient.unlinkPeer(baseURL: siblingCtx.baseURL, bearerToken: siblingCtx.token, peerId: peer.id)
+                    }
+                }
+            }
+        }
+
+        unitStore.assignUnit(unit.id, toHome: targetHomeId)
+        let linked = await autoLinkSameHomePeers(in: targetHomeId, surfaceNotice: false)
+        statusNotice = linked > 0
+            ? "Moved \(unit.friendlyName) to \(targetHome.name) and synced Home accounts."
+            : "Moved \(unit.friendlyName) to \(targetHome.name)."
+    }
+
+    /// Persists Home visual & screensaver defaults and fans them out to every reachable
+    /// display in `homeId` that follows the Home for each respective key.
+    func applyHomeDefaults(_ defaults: HomeDefaults, in homeId: String) async {
+        unitStore.updateHomeDefaults(homeId: homeId, defaults: defaults)
+        let homeName = unitStore.home(id: homeId)?.name ?? "Home"
+        let units = unitStore.units(in: homeId)
+        guard !units.isEmpty else {
+            statusNotice = "Saved defaults for \(homeName)."
+            return
+        }
+
+        var updatedCount = 0
+        var customCount = 0
+        for unit in units {
+            guard connectionContext(for: unit) != nil else { continue }
+            let settings = statesByUnitId[unit.id]?.settings.settings
+            var args: [String: JSONValue] = [:]
+            if settings?.isFollowingHome(.palette) ?? true {
+                args["palette"] = .string(defaults.palette.rawValue)
+            }
+            if settings?.isFollowingHome(.clockFace) ?? true {
+                args["clock_face"] = .string(defaults.clockFace.rawValue)
+            }
+            if settings?.isFollowingHome(.screensaver) ?? true {
+                args["screensaver_enabled"] = .bool(defaults.screensaverEnabled)
+                args["screensaver_style"] = .string(defaults.screensaverStyle)
+                args["screensaver_idle_seconds"] = .int(defaults.screensaverIdleSeconds)
+                args["screensaver_slide_seconds"] = .int(defaults.screensaverSlideSeconds)
+                args["screensaver_show_clock"] = .bool(defaults.screensaverShowClock)
+                args["screensaver_show_caption"] = .bool(defaults.screensaverShowCaption)
+                args["screensaver_on_this_day"] = .bool(defaults.screensaverOnThisDay)
+            }
+            if args.isEmpty {
+                customCount += 1
+            } else {
+                await patchSettings(unit: unit, args: args)
+                updatedCount += 1
+                if let settings,
+                   !(settings.isFollowingHomeLook && settings.isFollowingHomeScreensaver) {
+                    customCount += 1
+                }
+            }
+        }
+
+        if customCount > 0 {
+            statusNotice = "Updated \(homeName) defaults on \(updatedCount) display\(updatedCount == 1 ? "" : "s") (preserved custom overrides)."
+        } else {
+            statusNotice = "Updated \(homeName) defaults across \(updatedCount) display\(updatedCount == 1 ? "" : "s")."
+        }
+    }
+
+    /// Toggles room-level override keys on a single display. When returning a key to
+    /// `Follow Home` (`enabled == false`), immediately re-applies the Home's current default.
+    func setRoomOverrides(unit: SavedUnit, keys: [HomeOverrideKey], enabled: Bool) async {
+        let current = statesByUnitId[unit.id]?.settings.settings.homeOverrides ?? []
+        var updated = Set(current)
+        for key in keys {
+            if enabled {
+                updated.insert(key.rawValue)
+            } else {
+                updated.remove(key.rawValue)
+            }
+        }
+        var args: [String: JSONValue] = [
+            "home_overrides": .array(updated.sorted().map { .string($0) })
+        ]
+        let homeDefaults = unitStore.home(for: unit).defaults
+        if !enabled {
+            if keys.contains(.palette) {
+                args["palette"] = .string(homeDefaults.palette.rawValue)
+            }
+            if keys.contains(.clockFace) {
+                args["clock_face"] = .string(homeDefaults.clockFace.rawValue)
+            }
+            if keys.contains(.screensaver) {
+                args["screensaver_enabled"] = .bool(homeDefaults.screensaverEnabled)
+                args["screensaver_style"] = .string(homeDefaults.screensaverStyle)
+                args["screensaver_idle_seconds"] = .int(homeDefaults.screensaverIdleSeconds)
+                args["screensaver_slide_seconds"] = .int(homeDefaults.screensaverSlideSeconds)
+                args["screensaver_show_clock"] = .bool(homeDefaults.screensaverShowClock)
+                args["screensaver_show_caption"] = .bool(homeDefaults.screensaverShowCaption)
+                args["screensaver_on_this_day"] = .bool(homeDefaults.screensaverOnThisDay)
+            }
+        }
+        await patchSettings(unit: unit, args: args)
+
+        if !enabled, keys.contains(.voiceProvider),
+           let anchor = primaryOwnerUnit(in: unit.homeId),
+           anchor.id != unit.id,
+           let anchorVoice = statesByUnitId[anchor.id]?.settings.settings.voiceProvider,
+           !anchorVoice.isEmpty {
+            _ = await updateAIVoiceConfig(unit: unit, voiceProvider: anchorVoice, roomOverride: true)
+        }
+    }
+
+    /// Pins a custom `voice_provider` on a single display without propagating it to other displays in the Home.
+    func setRoomVoiceOverride(unit: SavedUnit, voiceProvider: String) async {
+        let isAlreadyOverriding = statesByUnitId[unit.id]?.settings.settings.isOverridingHome(.voiceProvider) ?? false
+        if !isAlreadyOverriding {
+            await setRoomOverrides(unit: unit, keys: [.voiceProvider], enabled: true)
+        }
+        _ = await updateAIVoiceConfig(unit: unit, voiceProvider: voiceProvider, roomOverride: true)
+    }
+
+    @discardableResult
+    func deleteHome(id homeId: String) async -> Bool {
+        guard let fallbackId = unitStore.homes.first(where: { $0.id != homeId })?.id else {
+            return false
+        }
+        let removedName = unitStore.home(id: homeId)?.name ?? "Home"
+        guard unitStore.deleteHome(id: homeId) else { return false }
+        _ = await autoLinkSameHomePeers(in: fallbackId, surfaceNotice: false)
+        statusNotice = "Deleted \(removedName)."
+        return true
     }
 
     // MARK: - 1-Tap Same-Wi-Fi Flock Linking

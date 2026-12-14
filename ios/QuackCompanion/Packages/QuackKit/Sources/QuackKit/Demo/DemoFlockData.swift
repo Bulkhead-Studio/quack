@@ -10,6 +10,34 @@ public enum DemoFlockData {
     public static let livingRoomUnitId = "unit-living-demo"
     public static let bedroomUnitId = "unit-bedroom-demo"
 
+    public static let homes: [QuackHome] = [
+        QuackHome(
+            id: QuackHome.defaultHomeId,
+            name: "My Home",
+            defaults: HomeDefaults(
+                palette: .citrus,
+                clockFace: .flip,
+                screensaverEnabled: true,
+                screensaverStyle: "memories",
+                screensaverIdleSeconds: 60,
+                screensaverSlideSeconds: 18,
+                screensaverShowClock: true,
+                screensaverShowCaption: true,
+                screensaverOnThisDay: true
+            )
+        ),
+        QuackHome(
+            id: "home-parents-demo",
+            name: "Parents",
+            defaults: HomeDefaults(
+                palette: .lagoon,
+                clockFace: .minimal,
+                screensaverEnabled: true,
+                screensaverStyle: "memories"
+            )
+        )
+    ]
+
     public static let discoveredUnits: [DiscoveredUnit] = [
         DiscoveredUnit(
             id: bedroomUnitId,
@@ -141,7 +169,8 @@ public enum DemoFlockData {
             presenceWaveGestures: true,
             morningWeatherEnabled: true,
             weatherLocationName: "Tel Aviv",
-            weatherFahrenheit: false
+            weatherFahrenheit: false,
+            homeOverrides: isLiving ? [HomeOverrideKey.palette.rawValue, HomeOverrideKey.clockFace.rawValue] : []
         )
 
         return CompanionStateResponse(
@@ -551,6 +580,11 @@ public actor DemoQuackAPIClient: QuackAPIClientProtocol {
             if case .string(let lang) = args["remove_spoken_language"] {
                 state.settings.settings.locale.spokenLanguages.removeAll { $0 == lang }
             }
+            if case .array(let arr) = args["home_overrides"] {
+                state.settings.settings.homeOverrides = arr.compactMap {
+                    if case .string(let s) = $0 { return s } else { return nil }
+                }
+            }
             state.settings.settings.revision += 1
             state.device.revision = state.settings.settings.revision
         case "settings.undo":
@@ -773,7 +807,8 @@ public actor DemoQuackAPIClient: QuackAPIClientProtocol {
         xaiVoice: String?,
         geminiVoice: String?,
         localRealtime: LocalRealtimeVoiceConfigSnapshot?,
-        localModular: LocalModularVoiceConfigSnapshot?
+        localModular: LocalModularVoiceConfigSnapshot?,
+        roomOverride: Bool = false
     ) async throws -> RuntimeAiConfigSnapshot {
         let key = hostKey(baseURL)
         var state = statesByHost[key] ?? DemoFlockData.makeState(for: DemoFlockData.kitchenUnitId)

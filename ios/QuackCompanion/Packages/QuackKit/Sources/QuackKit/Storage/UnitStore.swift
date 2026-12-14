@@ -9,7 +9,13 @@ import Observation
 @Observable
 public final class UnitStore {
     public private(set) var savedUnits: [SavedUnit] = []
+    public private(set) var homes: [QuackHome] = [QuackHome.makeDefault()]
     public private(set) var activeRouteByUnitId: [String: UnitRoute] = [:]
+    public var activeHomeId: String = QuackHome.defaultHomeId {
+        didSet {
+            defaults.set(activeHomeId, forKey: activeHomeDefaultsKey)
+        }
+    }
     public var activeUnitId: String? {
         didSet {
             if let activeUnitId {
@@ -23,6 +29,8 @@ public final class UnitStore {
     private let defaults: UserDefaults
     private let tokenStore: any TokenStoreProtocol
     private let savedUnitsDefaultsKey = QuackSharedContainer.savedUnitsDefaultsKey
+    private let savedHomesDefaultsKey = QuackSharedContainer.savedHomesDefaultsKey
+    private let activeHomeDefaultsKey = QuackSharedContainer.activeHomeDefaultsKey
     private let activeUnitDefaultsKey = QuackSharedContainer.activeUnitDefaultsKey
     private let lastShareUnitDefaultsKey = QuackSharedContainer.lastShareUnitDefaultsKey
     private var tokenVersion: Int = 0
@@ -34,7 +42,8 @@ public final class UnitStore {
         defaults: UserDefaults? = nil,
         legacyDefaults: UserDefaults? = nil,
         tokenStore: any TokenStoreProtocol = KeychainTokenStore.shared,
-        preloadUnits: [SavedUnit]? = nil
+        preloadUnits: [SavedUnit]? = nil,
+        preloadHomes: [QuackHome]? = nil
     ) {
         let resolvedDefaults = defaults ?? QuackSharedContainer.sharedUserDefaults()
         let migrationSource = legacyDefaults ?? (defaults == nil ? UserDefaults.standard : nil)
@@ -45,8 +54,98 @@ public final class UnitStore {
         self.tokenStore = tokenStore
         if let preloadUnits {
             self.savedUnits = preloadUnits
+            if let preloadHomes, !preloadHomes.isEmpty {
+                self.homes = preloadHomes
+            }
+            reconcileHomesAndUnits(persistIfChanged: false)
         } else {
             load()
+        }
+    }
+
+    public var activeHome: QuackHome {
+        homes.first { $0.id == activeHomeId } ?? homes.first ?? QuackHome.makeDefault()
+    }
+
+    public var activeHomeUnits: [SavedUnit] {
+        units(in: activeHome.id)
+    }
+
+    public func units(in homeId: String) -> [SavedUnit] {
+        savedUnits.filter { $0.homeId == homeId }
+    }
+
+    public func home(id homeId: String) -> QuackHome? {
+        homes.first { $0.id == homeId }
+    }
+
+    public func home(for unit: SavedUnit) -> QuackHome {
+        home(id: unit.homeId) ?? activeHome
+    }
+
+    @discardableResult
+    public func createHome(name: String, defaults homeDefaults: HomeDefaults = HomeDefaults()) -> QuackHome {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveName = trimmed.isEmpty ? "Home \(homes.count + 1)" : trimmed
+        let created = QuackHome(name: effectiveName, defaults: homeDefaults)
+        homes.append(created)
+        persistHomes()
+        return created
+    }
+
+    public func renameHome(id homeId: String, name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let idx = homes.firstIndex(where: { $0.id == homeId }) else { return }
+        homes[idx].name = trimmed
+        persistHomes()
+    }
+
+    public func updateHomeDefaults(homeId: String, defaults homeDefaults: HomeDefaults) {
+        guard let idx = homes.firstIndex(where: { $0.id == homeId }) else { return }
+        homes[idx].defaults = homeDefaults
+        persistHomes()
+    }
+
+    @discardableResult
+    public func deleteHome(id homeId: String) -> Bool {
+        guard homes.count > 1,
+              let removeIdx = homes.firstIndex(where: { $0.id == homeId }) else {
+            return false
+        }
+        homes.remove(at: removeIdx)
+        let fallback = homes.first ?? QuackHome.makeDefault()
+        if homes.isEmpty {
+            homes = [fallback]
+        }
+        var unitsChanged = false
+        for i in savedUnits.indices where savedUnits[i].homeId == homeId {
+            savedUnits[i].homeId = fallback.id
+            savedUnits[i].homeGroup = fallback.id == QuackHome.legacyLinkedHomeId ? .linkedHome : .myHome
+            unitsChanged = true
+        }
+        if activeHomeId == homeId {
+            activeHomeId = fallback.id
+        }
+        persistHomes()
+        if unitsChanged {
+            persist()
+        }
+        return true
+    }
+
+    public func assignUnit(_ unitId: String, toHome homeId: String) {
+        guard homes.contains(where: { $0.id == homeId }),
+              let idx = savedUnits.firstIndex(where: { $0.id == unitId }) else { return }
+        savedUnits[idx].homeId = homeId
+        savedUnits[idx].homeGroup = homeId == QuackHome.legacyLinkedHomeId ? .linkedHome : .myHome
+        persist()
+    }
+
+    private func ensureLegacyLinkedHomeIfNeeded() {
+        if !homes.contains(where: { $0.id == QuackHome.legacyLinkedHomeId }) {
+            homes.append(QuackHome.makeLegacyLinked())
+            persistHomes()
         }
     }
 
@@ -199,7 +298,8 @@ public final class UnitStore {
         endpointURL: URL,
         bearerToken: String,
         firmwareVersion: String? = nil,
-        homeGroup: HomeGroup? = nil
+        homeGroup: HomeGroup? = nil,
+        homeId: String? = nil
     ) throws -> SavedUnit {
         let hasAuthoritativeUnitId = unitId?.isEmpty == false
         let resolvedId = (hasAuthoritativeUnitId ? unitId : nil)
@@ -247,6 +347,24 @@ public final class UnitStore {
             }
             Self.upsertRoute(newRoute, into: &mergedRoutes, preserveExplicit: false)
 
+            let resolvedHomeId: String
+            let resolvedHomeGroup: HomeGroup
+            if let explicitHomeId = homeId, homes.contains(where: { $0.id == explicitHomeId }) {
+                resolvedHomeId = explicitHomeId
+                resolvedHomeGroup = explicitHomeId == QuackHome.legacyLinkedHomeId ? .linkedHome : .myHome
+            } else if let explicitGroup = homeGroup {
+                resolvedHomeGroup = explicitGroup
+                if explicitGroup == .linkedHome {
+                    ensureLegacyLinkedHomeIfNeeded()
+                    resolvedHomeId = QuackHome.legacyLinkedHomeId
+                } else {
+                    resolvedHomeId = existing.homeId == QuackHome.legacyLinkedHomeId ? activeHome.id : existing.homeId
+                }
+            } else {
+                resolvedHomeId = existing.homeId
+                resolvedHomeGroup = existing.homeGroup
+            }
+
             let updated = SavedUnit(
                 id: targetId,
                 friendlyName: friendlyName.isEmpty ? existing.friendlyName : friendlyName,
@@ -257,7 +375,8 @@ public final class UnitStore {
                 pairedOverHTTPSOnly: mergedHTTPSOnly,
                 linkedAlbums: mergedAlbums,
                 lastConnectedAt: Date(),
-                homeGroup: homeGroup ?? existing.homeGroup,
+                homeGroup: resolvedHomeGroup,
+                homeId: resolvedHomeId,
                 calendarSyncEnabled: existing.calendarSyncEnabled,
                 syncedCalendarIds: existing.syncedCalendarIds,
                 shareCalendarWithLinked: existing.shareCalendarWithLinked,
@@ -288,6 +407,24 @@ public final class UnitStore {
             }
             unit = updated
         } else {
+            let resolvedHomeId: String
+            let resolvedHomeGroup: HomeGroup
+            if let explicitHomeId = homeId, homes.contains(where: { $0.id == explicitHomeId }) {
+                resolvedHomeId = explicitHomeId
+                resolvedHomeGroup = explicitHomeId == QuackHome.legacyLinkedHomeId ? .linkedHome : .myHome
+            } else if let explicitGroup = homeGroup {
+                resolvedHomeGroup = explicitGroup
+                if explicitGroup == .linkedHome {
+                    ensureLegacyLinkedHomeIfNeeded()
+                    resolvedHomeId = QuackHome.legacyLinkedHomeId
+                } else {
+                    resolvedHomeId = activeHome.id
+                }
+            } else {
+                resolvedHomeId = activeHome.id
+                resolvedHomeGroup = resolvedHomeId == QuackHome.legacyLinkedHomeId ? .linkedHome : .myHome
+            }
+
             unit = SavedUnit(
                 id: resolvedId,
                 friendlyName: friendlyName.isEmpty ? "Quack Display" : friendlyName,
@@ -298,7 +435,8 @@ public final class UnitStore {
                 pairedOverHTTPSOnly: isHTTPSRemote,
                 linkedAlbums: [],
                 lastConnectedAt: Date(),
-                homeGroup: homeGroup ?? .myHome,
+                homeGroup: resolvedHomeGroup,
+                homeId: resolvedHomeId,
                 lastKnownVersion: firmwareVersion
             )
             savedUnits.append(unit)
@@ -315,13 +453,27 @@ public final class UnitStore {
         friendlyName: String,
         remoteURL: URL,
         bearerToken: String?,
-        homeGroup: HomeGroup = .linkedHome
+        homeGroup: HomeGroup = .linkedHome,
+        homeId: String? = nil
     ) throws -> SavedUnit {
         guard let sanitizedURL = Self.sanitizeRemoteURL(remoteURL.absoluteString) else {
             throw QuackAPIError.invalidEndpoint
         }
         let cleanName = friendlyName.trimmingCharacters(in: .whitespacesAndNewlines)
         let id = "remote-\(UUID().uuidString.lowercased())"
+        let resolvedHomeId: String
+        let resolvedHomeGroup: HomeGroup
+        if let explicitHomeId = homeId, homes.contains(where: { $0.id == explicitHomeId }) {
+            resolvedHomeId = explicitHomeId
+            resolvedHomeGroup = explicitHomeId == QuackHome.legacyLinkedHomeId ? .linkedHome : .myHome
+        } else if homeGroup == .linkedHome {
+            ensureLegacyLinkedHomeIfNeeded()
+            resolvedHomeId = QuackHome.legacyLinkedHomeId
+            resolvedHomeGroup = .linkedHome
+        } else {
+            resolvedHomeId = activeHome.id
+            resolvedHomeGroup = .myHome
+        }
         let unit = SavedUnit(
             id: id,
             friendlyName: cleanName.isEmpty ? "Remote Quack" : cleanName,
@@ -330,7 +482,8 @@ public final class UnitStore {
             lastKnownEndpointURLString: nil,
             linkedAlbums: [],
             lastConnectedAt: Date(),
-            homeGroup: homeGroup
+            homeGroup: resolvedHomeGroup,
+            homeId: resolvedHomeId
         )
         if let bearerToken {
             let trimmed = bearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -367,6 +520,13 @@ public final class UnitStore {
     public func setHomeGroup(_ group: HomeGroup, for unitId: String) {
         guard let index = savedUnits.firstIndex(where: { $0.id == unitId }) else { return }
         savedUnits[index].homeGroup = group
+        if group == .linkedHome {
+            ensureLegacyLinkedHomeIfNeeded()
+            savedUnits[index].homeId = QuackHome.legacyLinkedHomeId
+        } else {
+            let primaryId = homes.first(where: { $0.id != QuackHome.legacyLinkedHomeId })?.id ?? QuackHome.defaultHomeId
+            savedUnits[index].homeId = primaryId
+        }
         persist()
     }
 
@@ -511,6 +671,7 @@ public final class UnitStore {
             linkedAlbums: mergedAlbums,
             lastConnectedAt: max(targetExisting?.lastConnectedAt ?? .distantPast, oldUnit.lastConnectedAt ?? Date()),
             homeGroup: targetExisting?.homeGroup ?? oldUnit.homeGroup,
+            homeId: targetExisting?.homeId ?? oldUnit.homeId,
             calendarSyncEnabled: (targetExisting?.calendarSyncEnabled ?? false) || oldUnit.calendarSyncEnabled,
             syncedCalendarIds: targetExisting?.syncedCalendarIds.isEmpty == false ? targetExisting!.syncedCalendarIds : oldUnit.syncedCalendarIds,
             shareCalendarWithLinked: (targetExisting?.shareCalendarWithLinked ?? false) || oldUnit.shareCalendarWithLinked,
@@ -786,15 +947,71 @@ public final class UnitStore {
            let decoded = try? JSONDecoder().decode([SavedUnit].self, from: data) {
             savedUnits = decoded
         }
+        if let data = defaults.data(forKey: savedHomesDefaultsKey),
+           let decodedHomes = try? JSONDecoder().decode([QuackHome].self, from: data),
+           !decodedHomes.isEmpty {
+            homes = decodedHomes
+        } else {
+            homes = [QuackHome.makeDefault()]
+        }
+        if let storedHomeId = defaults.string(forKey: activeHomeDefaultsKey), !storedHomeId.isEmpty {
+            activeHomeId = storedHomeId
+        }
+        reconcileHomesAndUnits(persistIfChanged: true)
         activeUnitId = defaults.string(forKey: activeUnitDefaultsKey)
         if let activeUnitId, !savedUnits.contains(where: { $0.id == activeUnitId }) {
             self.activeUnitId = nil
         }
     }
 
+    /// Ensures at least one Home exists, migrates any legacy `.linkedHome` units into a
+    /// dedicated `"Linked Home"` entity, repairs orphaned `homeId` references, and ensures
+    /// `activeHomeId` points to an existing Home.
+    private func reconcileHomesAndUnits(persistIfChanged: Bool) {
+        var homesChanged = false
+        var unitsChanged = false
+
+        if homes.isEmpty {
+            homes = [QuackHome.makeDefault()]
+            homesChanged = true
+        }
+        if savedUnits.contains(where: { $0.homeId == QuackHome.legacyLinkedHomeId || $0.homeGroup == .linkedHome }),
+           !homes.contains(where: { $0.id == QuackHome.legacyLinkedHomeId }) {
+            homes.append(QuackHome.makeLegacyLinked())
+            homesChanged = true
+        }
+        let validIds = Set(homes.map(\.id))
+        let fallbackHomeId = homes.first?.id ?? QuackHome.defaultHomeId
+        for idx in savedUnits.indices {
+            if !validIds.contains(savedUnits[idx].homeId) {
+                savedUnits[idx].homeId = savedUnits[idx].homeGroup == .linkedHome && validIds.contains(QuackHome.legacyLinkedHomeId)
+                    ? QuackHome.legacyLinkedHomeId
+                    : fallbackHomeId
+                unitsChanged = true
+            }
+        }
+        if !validIds.contains(activeHomeId) {
+            activeHomeId = fallbackHomeId
+        }
+        if persistIfChanged {
+            if homesChanged || defaults.data(forKey: savedHomesDefaultsKey) == nil {
+                persistHomes()
+            }
+            if unitsChanged {
+                persist()
+            }
+        }
+    }
+
     private func persist() {
         if let data = try? JSONEncoder().encode(savedUnits) {
             defaults.set(data, forKey: savedUnitsDefaultsKey)
+        }
+    }
+
+    private func persistHomes() {
+        if let data = try? JSONEncoder().encode(homes) {
+            defaults.set(data, forKey: savedHomesDefaultsKey)
         }
     }
 }

@@ -743,7 +743,14 @@ pub struct DeviceSettings {
     /// `quack.toml` `[quack.voice].xai_voice` wins until the user explicitly overrides it).
     #[serde(default)]
     pub xai_voice_explicit: bool,
+    /// Explicit per-display overrides of Home defaults (`"palette"`, `"clock_face"`,
+    /// `"screensaver"`, `"voice_provider"`). Empty means this display follows all Home defaults.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub home_overrides: BTreeSet<String>,
 }
+
+/// Canonical keys supported in `DeviceSettings.home_overrides`.
+pub const HOME_OVERRIDE_KEYS: &[&str] = &["palette", "clock_face", "screensaver", "voice_provider"];
 
 fn default_budget_reset_day() -> u8 {
     crate::api_usage::DEFAULT_BUDGET_RESET_DAY
@@ -857,6 +864,7 @@ impl Default for DeviceSettings {
             codex_voice_explicit: false,
             xai_voice: default_xai_voice(),
             xai_voice_explicit: false,
+            home_overrides: BTreeSet::new(),
         }
     }
 }
@@ -932,6 +940,8 @@ pub struct SettingsPatch {
     pub codex_voice: Option<String>,
     /// Preferred Grok Voice (`"ara"`, `"eve"`, `"rex"`, `"sal"`, `"leo"`).
     pub xai_voice: Option<String>,
+    /// Replace per-display Home override keys (`"palette"`, `"clock_face"`, `"screensaver"`, `"voice_provider"`).
+    pub home_overrides: Option<BTreeSet<String>>,
 }
 
 /// Declarative layout proposal validated by `layout.preview` and committed by `layout.apply`.
@@ -1085,6 +1095,17 @@ fn load_persisted_settings_file(path: &Path) -> Result<PersistedSettings, String
         if settings.xai_voice != crate::voice_xai_grok::DEFAULT_XAI_LIVE_VOICE {
             settings.xai_voice_explicit = true;
         }
+        settings.home_overrides = settings
+            .home_overrides
+            .iter()
+            .filter_map(|raw| {
+                let norm = raw.trim().to_ascii_lowercase();
+                HOME_OVERRIDE_KEYS
+                    .iter()
+                    .find(|k| **k == norm)
+                    .map(|k| (*k).to_string())
+            })
+            .collect();
     }
     Ok(persisted)
 }
@@ -1323,6 +1344,23 @@ impl SettingsStore {
                             )
                         })?;
                     Some(matched.to_string())
+                }
+                None => None,
+            };
+            let validated_home_overrides = match patch.home_overrides {
+                Some(raw_set) => {
+                    let mut clean = BTreeSet::new();
+                    for raw in raw_set {
+                        let norm = raw.trim().to_ascii_lowercase();
+                        let Some(canon) = HOME_OVERRIDE_KEYS.iter().find(|k| **k == norm) else {
+                            return Err(format!(
+                                "home_overrides entries must be in: {}",
+                                HOME_OVERRIDE_KEYS.join(", ")
+                            ));
+                        };
+                        clean.insert((*canon).to_string());
+                    }
+                    Some(clean)
                 }
                 None => None,
             };
@@ -1644,6 +1682,9 @@ impl SettingsStore {
                 cur.xai_voice = voice;
                 cur.xai_voice_explicit = true;
             }
+            if let Some(overrides) = validated_home_overrides {
+                cur.home_overrides = overrides;
+            }
             cur.revision += 1;
             Ok(())
         })
@@ -1750,6 +1791,7 @@ impl SettingsStore {
             previous.codex_voice_explicit = g.current.codex_voice_explicit;
             previous.xai_voice = g.current.xai_voice.clone();
             previous.xai_voice_explicit = g.current.xai_voice_explicit;
+            previous.home_overrides = g.current.home_overrides.clone();
             // Preserve monotonic revision counter while restoring all other settings values.
             previous.revision = g.current.revision + 1;
             g.current = previous;
@@ -5338,6 +5380,37 @@ path = "take.wav"
                 "load_readonly must not replace settings.json inode (prevents root check-config ownership clobber)"
             );
         }
+    }
+
+    #[test]
+    fn home_overrides_defaults_empty_patches_and_rejects_unknown_keys() {
+        let dir = tempdir().unwrap();
+        let store = SettingsStore::open(dir.path()).unwrap();
+        assert!(store.get().home_overrides.is_empty());
+
+        let updated = store
+            .patch(SettingsPatch {
+                home_overrides: Some(
+                    ["Palette", "screensaver", "voice_provider"]
+                        .into_iter()
+                        .map(String::from)
+                        .collect(),
+                ),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(updated.home_overrides.contains("palette"));
+        assert!(updated.home_overrides.contains("screensaver"));
+        assert!(updated.home_overrides.contains("voice_provider"));
+        assert!(!updated.home_overrides.contains("clock_face"));
+
+        let err = store
+            .patch(SettingsPatch {
+                home_overrides: Some(["unknown_key".to_string()].into_iter().collect()),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(err.contains("home_overrides"));
     }
 
     #[test]

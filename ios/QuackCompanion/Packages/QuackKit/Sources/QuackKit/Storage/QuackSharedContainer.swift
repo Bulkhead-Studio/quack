@@ -11,6 +11,8 @@ public enum QuackSharedContainer {
     public static let keychainAccessGroupInfoKey = "QuackKeychainAccessGroup"
 
     public static let savedUnitsDefaultsKey = "org.projectquack.companion.savedUnits"
+    public static let savedHomesDefaultsKey = "org.projectquack.companion.savedHomes"
+    public static let activeHomeDefaultsKey = "org.projectquack.companion.activeHomeId"
     public static let activeUnitDefaultsKey = "org.projectquack.companion.activeUnitId"
     public static let lastShareUnitDefaultsKey = "org.projectquack.companion.lastShareUnitId"
 
@@ -91,6 +93,14 @@ public enum QuackSharedContainer {
         if shared.data(forKey: savedUnitsDefaultsKey) == nil,
            let legacyUnits = legacy.data(forKey: savedUnitsDefaultsKey) {
             shared.set(legacyUnits, forKey: savedUnitsDefaultsKey)
+        }
+        if shared.data(forKey: savedHomesDefaultsKey) == nil,
+           let legacyHomes = legacy.data(forKey: savedHomesDefaultsKey) {
+            shared.set(legacyHomes, forKey: savedHomesDefaultsKey)
+        }
+        if shared.string(forKey: activeHomeDefaultsKey) == nil,
+           let legacyActiveHome = legacy.string(forKey: activeHomeDefaultsKey) {
+            shared.set(legacyActiveHome, forKey: activeHomeDefaultsKey)
         }
         if shared.string(forKey: activeUnitDefaultsKey) == nil,
            let legacyActive = legacy.string(forKey: activeUnitDefaultsKey) {

@@ -7,12 +7,21 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
+enum HomeAccountsSection: Hashable, Sendable {
+    case all
+    case ai
+    case musicAndSmartHome
+    case familyAndSecurity
+}
+
 struct AccountsSyncTab: View {
     @Environment(\.quackPalette) private var palette
     @Environment(\.openURL) private var openURL
 
     @Bindable var coordinator: FlockCoordinator
     let unit: SavedUnit
+    var section: HomeAccountsSection = .all
+    var home: QuackHome? = nil
 
     @State private var editingAIProvider: AIProviderStatus?
     @State private var showLocalAIServerSheet = false
@@ -23,6 +32,7 @@ struct AccountsSyncTab: View {
     @State private var showCalendarPicker = false
     @State private var showBackupSheet = false
     @State private var showEraseVoiceConfirm = false
+    @State private var isLinkingHomePeers = false
     @State private var revealedKeyText: String?
 
     private var state: CompanionStateResponse? {
@@ -36,17 +46,28 @@ struct AccountsSyncTab: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                homeAssistantCard
-                localAIServerCard
-                voiceSystem1Card
-                brainSystem2Card
-                aiProvidersCard
-                musicServicesCard
-                calendarCard
-                voiceMemoryCard
-                pairedDevicesCard
-                if isOwner {
-                    backupCard
+                if let home {
+                    homeSyncScopeBanner(for: home)
+                }
+                if section == .all || section == .musicAndSmartHome {
+                    homeAssistantCard
+                }
+                if section == .all || section == .ai {
+                    localAIServerCard
+                    voiceSystem1Card
+                    brainSystem2Card
+                    aiProvidersCard
+                }
+                if section == .all || section == .musicAndSmartHome {
+                    musicServicesCard
+                }
+                if section == .all || section == .familyAndSecurity {
+                    calendarCard
+                    voiceMemoryCard
+                    pairedDevicesCard
+                    if isOwner {
+                        backupCard
+                    }
                 }
             }
             .padding(.horizontal, 18)
@@ -215,6 +236,57 @@ struct AccountsSyncTab: View {
             }
         } message: {
             Text("Deletes all learned voiceprints, personal notes, and room listening history from \(unit.friendlyName).")
+        }
+    }
+
+    @ViewBuilder
+    private func homeSyncScopeBanner(for home: QuackHome) -> some View {
+        let summary = coordinator.homeSyncSummary(for: home.id)
+        let allSynced = summary.unlinked.isEmpty
+        QuackBentoCard(role: .panel, padding: 14) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Image(systemName: "house.fill")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(palette.butter.color)
+                    Text(home.name)
+                        .font(QuackFont.headline())
+                        .foregroundStyle(palette.inkWhite.color)
+                    Spacer()
+                    QuackStampBadge(
+                        text: summary.total <= 1
+                            ? "1 Display"
+                            : (allSynced ? "\(summary.linked)/\(summary.total) Synced" : "\(summary.linked)/\(summary.total) Linked"),
+                        color: allSynced ? QuackTokens.Semantic.ok.color : palette.butter.color
+                    )
+                }
+
+                Text(
+                    summary.total <= 1
+                        ? "Changes save to \(unit.friendlyName) and automatically sync when you add more displays to \(home.name)."
+                        : (allSynced
+                            ? "Shared across all \(summary.total) displays in \(home.name) via encrypted Same-Home sync (via \(unit.friendlyName))."
+                            : "\(summary.unlinked.count) display\(summary.unlinked.count == 1 ? "" : "s") in \(home.name) not linked yet. Link now so accounts stay in sync.")
+                )
+                .font(QuackFont.caption())
+                .foregroundStyle(palette.idleInk.color)
+
+                if !summary.unlinked.isEmpty {
+                    QuackActionButton(
+                        title: isLinkingHomePeers ? "Linking Displays..." : "Link & Sync \(home.name)",
+                        systemImage: "link.badge.plus",
+                        tone: .butter,
+                        fullWidth: true,
+                        isDisabled: isLinkingHomePeers
+                    ) {
+                        isLinkingHomePeers = true
+                        Task {
+                            defer { isLinkingHomePeers = false }
+                            _ = await coordinator.autoLinkSameHomePeers(in: home.id, surfaceNotice: true)
+                        }
+                    }
+                }
+            }
         }
     }
 

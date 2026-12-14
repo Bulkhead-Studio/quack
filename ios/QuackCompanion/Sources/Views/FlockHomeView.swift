@@ -4,6 +4,15 @@
 import QuackKit
 import SwiftUI
 
+private enum HomeQuickRoute: String, Hashable, Identifiable {
+    case ai
+    case photos
+    case defaults
+    case manage
+
+    var id: String { rawValue }
+}
+
 struct FlockHomeView: View {
     @Environment(\.quackPalette) private var palette
     @Environment(\.quackStill) private var isStill
@@ -15,8 +24,22 @@ struct FlockHomeView: View {
     @State private var pairingTarget: DiscoveredUnit?
     @State private var showQRScanner = false
     @State private var showAddRemote = false
-    @State private var showFlockLinkSheet = false
+    @State private var showCreateHome = false
+    @State private var quickRoute: HomeQuickRoute?
+    @State private var isLinkingHomePeers = false
     @State private var didAutoPresentDemo = false
+
+    private var activeHome: QuackHome {
+        coordinator.activeHome
+    }
+
+    private var activeHomeUnits: [SavedUnit] {
+        coordinator.activeHomeUnits
+    }
+
+    private var syncSummary: (total: Int, linked: Int, unlinked: [SavedUnit]) {
+        coordinator.homeSyncSummary(for: activeHome.id)
+    }
 
     var body: some View {
         ZStack {
@@ -24,105 +47,126 @@ struct FlockHomeView: View {
                 .ignoresSafeArea()
 
             List {
-                    headerBar
+                headerBar
+                    .listRowInsets(EdgeInsets(top: 10, leading: 18, bottom: 8, trailing: 18))
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+
+                if let notice = coordinator.statusNotice {
+                    QuackInlineNotice(message: notice) {
+                        coordinator.statusNotice = nil
+                    }
+                    .listRowInsets(EdgeInsets(top: 4, leading: 18, bottom: 6, trailing: 18))
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                }
+
+                if let error = coordinator.errorMessage {
+                    QuackInlineNotice(message: error, isError: true) {
+                        coordinator.errorMessage = nil
+                    }
+                    .listRowInsets(EdgeInsets(top: 4, leading: 18, bottom: 6, trailing: 18))
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                }
+
+                // Compact Home Summary Strip (Home AI · Photos · Defaults)
+                if !activeHomeUnits.isEmpty {
+                    homeSummaryStrip
+                        .listRowInsets(EdgeInsets(top: 4, leading: 18, bottom: 10, trailing: 18))
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                }
+
+                // Auto-detected unpaired Quack displays (zero-QR 1-tap pairing into active Home)
+                if !unpairedNearby.isEmpty {
+                    unpairedSection
+                        .listRowInsets(EdgeInsets(top: 6, leading: 18, bottom: 10, trailing: 18))
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                }
+
+                if !activeHomeUnits.isEmpty {
+                    QuackSectionEyebrow(title: "Displays")
+                        .listRowInsets(EdgeInsets(top: 6, leading: 18, bottom: 4, trailing: 18))
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+
+                    ForEach(activeHomeUnits) { saved in
+                        flockUnitCard(saved)
+                            .listRowInsets(EdgeInsets(top: 5, leading: 18, bottom: 5, trailing: 18))
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
+                            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                Button(role: .destructive) {
+                                    coordinator.forgetUnit(id: saved.id)
+                                } label: {
+                                    Label("Forget", systemImage: "trash")
+                                }
+                                .tint(.red)
+                            }
+                    }
+                }
+
+                if activeHomeUnits.count >= 2 && !syncSummary.unlinked.isEmpty {
+                    homeSyncCallout
                         .listRowInsets(EdgeInsets(top: 10, leading: 18, bottom: 10, trailing: 18))
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
+                }
 
-                    if let notice = coordinator.statusNotice {
-                        QuackInlineNotice(message: notice) {
-                            coordinator.statusNotice = nil
-                        }
-                        .listRowInsets(EdgeInsets(top: 4, leading: 18, bottom: 6, trailing: 18))
+                if unpairedNearby.isEmpty && activeHomeUnits.isEmpty {
+                    emptyDiscoveryCard
+                        .listRowInsets(EdgeInsets(top: 8, leading: 18, bottom: 12, trailing: 18))
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
-                    }
-
-                    if let error = coordinator.errorMessage {
-                        QuackInlineNotice(message: error, isError: true) {
-                            coordinator.errorMessage = nil
-                        }
-                        .listRowInsets(EdgeInsets(top: 4, leading: 18, bottom: 6, trailing: 18))
-                        .listRowBackground(Color.clear)
-                        .listRowSeparator(.hidden)
-                    }
-
-                    // Auto-detected unpaired Quack displays (Google Nest-style zero-QR invitation)
-                    if !unpairedNearby.isEmpty {
-                        unpairedSection
-                            .listRowInsets(EdgeInsets(top: 6, leading: 18, bottom: 10, trailing: 18))
-                            .listRowBackground(Color.clear)
-                            .listRowSeparator(.hidden)
-                    }
-
-                    if !myHomeUnits.isEmpty {
-                        QuackSectionEyebrow(title: HomeGroup.myHome.displayTitle)
-                            .listRowInsets(EdgeInsets(top: 10, leading: 18, bottom: 4, trailing: 18))
-                            .listRowBackground(Color.clear)
-                            .listRowSeparator(.hidden)
-
-                        ForEach(myHomeUnits) { saved in
-                            flockUnitCard(saved)
-                                .listRowInsets(EdgeInsets(top: 5, leading: 18, bottom: 5, trailing: 18))
-                                .listRowBackground(Color.clear)
-                                .listRowSeparator(.hidden)
-                                .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                                    Button(role: .destructive) {
-                                        coordinator.forgetUnit(id: saved.id)
-                                    } label: {
-                                        Label("Forget", systemImage: "trash")
-                                    }
-                                    .tint(.red)
-                                }
-                        }
-                    }
-
-                    if !linkedHomeUnits.isEmpty {
-                        QuackSectionEyebrow(title: HomeGroup.linkedHome.displayTitle)
-                            .listRowInsets(EdgeInsets(top: 12, leading: 18, bottom: 4, trailing: 18))
-                            .listRowBackground(Color.clear)
-                            .listRowSeparator(.hidden)
-
-                        ForEach(linkedHomeUnits) { saved in
-                            flockUnitCard(saved)
-                                .listRowInsets(EdgeInsets(top: 5, leading: 18, bottom: 5, trailing: 18))
-                                .listRowBackground(Color.clear)
-                                .listRowSeparator(.hidden)
-                                .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                                    Button(role: .destructive) {
-                                        coordinator.forgetUnit(id: saved.id)
-                                    } label: {
-                                        Label("Forget", systemImage: "trash")
-                                    }
-                                    .tint(.red)
-                                }
-                        }
-                    }
-
-                    if myHomeUnits.count >= 2 {
-                        flockSyncCallout
-                            .listRowInsets(EdgeInsets(top: 10, leading: 18, bottom: 10, trailing: 18))
-                            .listRowBackground(Color.clear)
-                            .listRowSeparator(.hidden)
-                    }
-
-                    if unpairedNearby.isEmpty && myHomeUnits.isEmpty && linkedHomeUnits.isEmpty {
-                        emptyDiscoveryCard
-                            .listRowInsets(EdgeInsets(top: 8, leading: 18, bottom: 12, trailing: 18))
-                            .listRowBackground(Color.clear)
-                            .listRowSeparator(.hidden)
-                    }
                 }
-                .listStyle(.plain)
-                .scrollContentBackground(.hidden)
-                .refreshable {
-                    if !coordinator.isDemoMode {
-                        coordinator.discovery.refresh()
-                    }
-                    await coordinator.refreshFlock()
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .refreshable {
+                if !coordinator.isDemoMode {
+                    coordinator.discovery.refresh()
                 }
+                await coordinator.refreshFlock()
+            }
         }
         .toolbar(.hidden, for: .navigationBar)
+        .navigationDestination(item: $quickRoute) { route in
+            switch route {
+            case .ai:
+                HomeAccountsDetailView(
+                    coordinator: coordinator,
+                    homeId: activeHome.id,
+                    section: .ai,
+                    title: "AI (Voice & Brain)"
+                )
+                .environment(\.quackPalette, palette)
+                .environment(\.quackStill, isStill)
+            case .photos:
+                HomePhotosDetailView(
+                    coordinator: coordinator,
+                    homeId: activeHome.id
+                )
+                .environment(\.quackPalette, palette)
+                .environment(\.quackStill, isStill)
+            case .defaults:
+                HomeDefaultsView(
+                    coordinator: coordinator,
+                    homeId: activeHome.id
+                )
+                .environment(\.quackPalette, palette)
+                .environment(\.quackStill, isStill)
+            case .manage:
+                ManageHomesView(
+                    coordinator: coordinator,
+                    onOpenQRScanner: { showQRScanner = true },
+                    onOpenAddRemote: { showAddRemote = true }
+                )
+                .environment(\.quackPalette, palette)
+                .environment(\.quackStill, isStill)
+            }
+        }
         .sheet(item: $pairingTarget) { target in
             PairingSheetView(
                 coordinator: coordinator,
@@ -153,6 +197,7 @@ struct FlockHomeView: View {
                 onAddedWithToken: { saved in
                     showAddRemote = false
                     coordinator.unitStore.activeUnitId = saved.id
+                    Task { _ = await coordinator.autoLinkSameHomePeers(in: saved.homeId, surfaceNotice: false) }
                 },
                 onNeedsPairing: { remoteTarget in
                     showAddRemote = false
@@ -165,9 +210,9 @@ struct FlockHomeView: View {
             .environment(\.quackPalette, palette)
             .environment(\.quackStill, isStill)
         }
-        .sheet(isPresented: $showFlockLinkSheet) {
-            FlockLinkWizardSheet(coordinator: coordinator, units: myHomeUnits) {
-                showFlockLinkSheet = false
+        .sheet(isPresented: $showCreateHome) {
+            CreateHomeSheet(coordinator: coordinator) {
+                showCreateHome = false
             }
             .environment(\.quackPalette, palette)
             .environment(\.quackStill, isStill)
@@ -179,7 +224,7 @@ struct FlockHomeView: View {
             } else if autoPresentDemoPairing && !didAutoPresentDemo,
                       let firstUnpaired = unpairedNearby.first {
                 didAutoPresentDemo = true
-                pairingTarget = firstUnpaired
+                pairingTarget = withActiveHome(firstUnpaired)
             }
         }
         .onChange(of: coordinator.discovery.discoveredUnits) { _, units in
@@ -187,7 +232,7 @@ struct FlockHomeView: View {
         }
     }
 
-    // MARK: - Header
+    // MARK: - Header with Apple Home-style Home Switcher
 
     private var headerBar: some View {
         HStack(spacing: 12) {
@@ -197,10 +242,46 @@ struct FlockHomeView: View {
 
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 8) {
-                    Text("Quack")
-                        .font(QuackFont.largeTitle())
-                        .tracking(-0.7)
-                        .foregroundStyle(palette.inkWhite.color)
+                    Menu {
+                        ForEach(coordinator.unitStore.homes) { home in
+                            Button {
+                                coordinator.unitStore.activeHomeId = home.id
+                            } label: {
+                                if home.id == activeHome.id {
+                                    Label(home.name, systemImage: "checkmark")
+                                } else {
+                                    Text(home.name)
+                                }
+                            }
+                        }
+
+                        Divider()
+
+                        Button {
+                            showCreateHome = true
+                        } label: {
+                            Label("New Home", systemImage: "plus")
+                        }
+
+                        Button {
+                            quickRoute = .manage
+                        } label: {
+                            Label("Manage Homes", systemImage: "house.and.flag")
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text(activeHome.name)
+                                .font(QuackFont.largeTitle())
+                                .tracking(-0.7)
+                                .foregroundStyle(palette.inkWhite.color)
+                                .lineLimit(1)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundStyle(palette.idleInk.color)
+                        }
+                    }
+                    .accessibilityLabel("Switch Home, currently \(activeHome.name)")
+
                     if coordinator.isDemoMode {
                         QuackStampBadge(text: "Demo", color: palette.butter.color)
                     }
@@ -235,6 +316,14 @@ struct FlockHomeView: View {
                 } label: {
                     Label("Add Tailscale / Remote", systemImage: "network")
                 }
+
+                Divider()
+
+                Button {
+                    showCreateHome = true
+                } label: {
+                    Label("New Home", systemImage: "house.badge.plus")
+                }
             } label: {
                 Image(systemName: "plus")
                     .font(.system(size: 16, weight: .semibold))
@@ -245,17 +334,98 @@ struct FlockHomeView: View {
                         border: palette.ruleTop.color
                     ))
             }
-            .accessibilityLabel("Add or refresh displays")
+            .accessibilityLabel("Add display or Home")
         }
-        .padding(.bottom, 4)
+        .padding(.bottom, 2)
     }
 
     private var flockSubtitle: String {
+        let count = activeHomeUnits.count
         let nearbyCount = coordinator.discovery.discoveredUnits.count
+        if count >= 2 {
+            return "\(count) displays · \(syncSummary.linked)/\(syncSummary.total) synced"
+        }
         if nearbyCount > 0 {
             return "\(nearbyCount) nearby"
         }
-        return coordinator.discovery.isScanning ? "Scanning…" : "Flock"
+        return coordinator.discovery.isScanning ? "Scanning…" : (count == 1 ? "1 display" : "No displays yet")
+    }
+
+    // MARK: - Home Summary Strip
+
+    private var homeSummaryStrip: some View {
+        let anchor = coordinator.primaryOwnerUnit(in: activeHome.id)
+        let anchorState = anchor.flatMap { coordinator.state(for: $0.id) }
+        let aiLabel: String = {
+            guard let state = anchorState else { return "Set Up" }
+            let routing = VoiceRoutingOption.parse(state.settings.settings.voiceProvider)
+            let hasLocal = !(state.aiConfig?.localServer.baseUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            if hasLocal && (routing == .localRealtime || routing == .localModular) {
+                return "Local"
+            }
+            if state.auth.providers.contains(where: \.configured) {
+                return routing.shortLabel
+            }
+            return "Set Up"
+        }()
+        let photoCount = anchorState?.screensaver.photoCount ?? 0
+
+        return HStack(spacing: 8) {
+            homeSummaryTile(
+                icon: "waveform.circle.fill",
+                tint: aiLabel == "Set Up" ? palette.butter.color : QuackTokens.Semantic.ok.color,
+                title: "Home AI",
+                value: aiLabel
+            ) {
+                quickRoute = .ai
+            }
+
+            homeSummaryTile(
+                icon: "photo.on.rectangle.angled",
+                tint: palette.butter.color,
+                title: "Photos",
+                value: photoCount > 0 ? "\(photoCount) shared" : "Albums"
+            ) {
+                quickRoute = .photos
+            }
+
+            homeSummaryTile(
+                icon: "paintpalette.fill",
+                tint: palette.sky.color,
+                title: "Defaults",
+                value: activeHome.defaults.palette.displayName
+            ) {
+                quickRoute = .defaults
+            }
+        }
+    }
+
+    private func homeSummaryTile(
+        icon: String,
+        tint: Color,
+        title: String,
+        value: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            QuackBentoCard(role: .panel, padding: 11) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Image(systemName: icon)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(tint)
+                    Text(title)
+                        .font(QuackFont.caption().weight(.semibold))
+                        .foregroundStyle(palette.inkWhite.color)
+                        .lineLimit(1)
+                    Text(value)
+                        .font(QuackFont.tabular(11, bold: false))
+                        .foregroundStyle(palette.idleInk.color)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .buttonStyle(QuackPressButtonStyle(isStill: isStill))
     }
 
     // MARK: - Auto-Detected Unpaired Displays
@@ -266,7 +436,7 @@ struct FlockHomeView: View {
                 QuackBentoCard(role: .butter, padding: 16) {
                     HStack(spacing: 14) {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("NEW DISPLAY")
+                            Text("NEW DISPLAY · ADD TO \(activeHome.name.uppercased())")
                                 .font(QuackFont.eyebrow())
                                 .tracking(0.8)
                                 .opacity(0.75)
@@ -290,7 +460,7 @@ struct FlockHomeView: View {
                         Spacer(minLength: 8)
 
                         QuackActionButton(title: "Pair", tone: .dark, compact: true) {
-                            pairingTarget = unit
+                            pairingTarget = withActiveHome(unit)
                         }
                     }
                 }
@@ -298,13 +468,41 @@ struct FlockHomeView: View {
         }
     }
 
-    // MARK: - Paired Flock Cards
+    private func withActiveHome(_ unit: DiscoveredUnit) -> DiscoveredUnit {
+        if let explicit = unit.explicitBaseURL {
+            return DiscoveredUnit(
+                id: unit.id,
+                serviceName: unit.serviceName,
+                friendlyName: unit.friendlyName,
+                explicitBaseURL: explicit,
+                preferredHomeGroup: activeHome.id == QuackHome.legacyLinkedHomeId ? .linkedHome : .myHome,
+                preferredHomeId: activeHome.id,
+                probedInfo: unit.probedInfo
+            )
+        }
+        return DiscoveredUnit(
+            id: unit.id,
+            serviceName: unit.serviceName,
+            friendlyName: unit.friendlyName,
+            host: unit.host,
+            port: unit.port,
+            basePath: unit.basePath,
+            protocolVersion: unit.protocolVersion,
+            txtHost: unit.txtHost,
+            explicitBaseURL: nil,
+            preferredHomeGroup: activeHome.id == QuackHome.legacyLinkedHomeId ? .linkedHome : .myHome,
+            preferredHomeId: activeHome.id,
+            probedInfo: unit.probedInfo
+        )
+    }
+
+    // MARK: - Paired Display Cards
 
     private func discoveredTarget(for unit: SavedUnit) -> DiscoveredUnit? {
         if let live = coordinator.discovery.discoveredUnits.first(where: {
             UnitStore.strictlyMatches(unit, discovered: $0)
         }) {
-            return live
+            return withActiveHome(live)
         }
         if let url = coordinator.unitStore.resolveConnectionURL(
             for: unit,
@@ -314,7 +512,8 @@ struct FlockHomeView: View {
                 id: unit.id,
                 serviceName: unit.bonjourServiceName ?? "",
                 friendlyName: unit.friendlyName,
-                explicitBaseURL: url
+                explicitBaseURL: url,
+                preferredHomeId: unit.homeId
             )
         }
         return nil
@@ -326,6 +525,7 @@ struct FlockHomeView: View {
         let unitPaletteId = coordinator.effectivePalette(for: unit)
         let unitPalette = QuackTokens.palette(unitPaletteId)
         let expired = coordinator.authExpiredUnitIds.contains(unit.id)
+        let hasOverrides = !(liveState?.settings.settings.homeOverrides.isEmpty ?? true)
 
         return Button {
             if expired, let target = discoveredTarget(for: unit) {
@@ -383,7 +583,6 @@ struct FlockHomeView: View {
                     }
 
                     HStack(spacing: 8) {
-                        // Subtle 3-tone Bento palette bar reflecting this display's actual color theme
                         HStack(spacing: 2) {
                             unitPalette.cream.color
                             unitPalette.butter.color
@@ -403,12 +602,10 @@ struct FlockHomeView: View {
                                 color: focus == .off ? nil : palette.orange.color
                             )
 
-                            if liveState.screensaver.photoCount > 0 {
+                            if hasOverrides {
+                                QuackStampBadge(text: "Custom", color: palette.butter.color)
+                            } else if liveState.screensaver.photoCount > 0 {
                                 QuackStampBadge(text: "\(liveState.screensaver.photoCount) photos")
-                            }
-
-                            if !liveState.family.peers.isEmpty {
-                                QuackStampBadge(text: "\(liveState.family.peers.count) linked")
                             }
                         } else if !isOnline && unit.remoteURL != nil {
                             QuackStampBadge(text: "Remote")
@@ -435,14 +632,17 @@ struct FlockHomeView: View {
                 }
             }
 
-            Button {
-                let target: HomeGroup = unit.homeGroup == .myHome ? .linkedHome : .myHome
-                coordinator.unitStore.setHomeGroup(target, for: unit.id)
-            } label: {
-                Label(
-                    unit.homeGroup == .myHome ? "Move to Linked Homes" : "Move to My Home",
-                    systemImage: unit.homeGroup == .myHome ? "person.2" : "house"
-                )
+            let otherHomes = coordinator.unitStore.homes.filter { $0.id != unit.homeId }
+            if !otherHomes.isEmpty {
+                Menu("Move to Home", systemImage: "house") {
+                    ForEach(otherHomes) { target in
+                        Button(target.name) {
+                            Task {
+                                await coordinator.moveUnit(unit, toHome: target.id)
+                            }
+                        }
+                    }
+                }
             }
 
             Button(role: .destructive) {
@@ -468,21 +668,30 @@ struct FlockHomeView: View {
         return "\(clock) · \(paletteId.displayName)"
     }
 
-    // MARK: - Flock Sync Callout & Empty State
+    // MARK: - 1-Tap Home Sync Callout & Empty State
 
-    private var flockSyncCallout: some View {
+    private var homeSyncCallout: some View {
         QuackBentoCard(role: .panelAlt, padding: 14) {
             HStack(spacing: 12) {
-                QuackIconBadge(systemImage: "link", tint: palette.panelAccent.color, size: 32)
+                QuackIconBadge(systemImage: "link.badge.plus", tint: palette.butter.color, size: 32)
                 VStack(alignment: .leading, spacing: 2) {
-                    QuackSectionEyebrow(title: "Flock Sync")
-                    Text("Share albums, birthdays & focus")
+                    QuackSectionEyebrow(title: "Sync \(activeHome.name)")
+                    Text("\(syncSummary.unlinked.count) display\(syncSummary.unlinked.count == 1 ? "" : "s") not linked yet · sync AI, photos & smart home")
                         .font(QuackFont.caption())
                         .foregroundStyle(palette.idleInk.color)
                 }
                 Spacer(minLength: 8)
-                QuackActionButton(title: "Link", tone: .panel, compact: true) {
-                    showFlockLinkSheet = true
+                QuackActionButton(
+                    title: isLinkingHomePeers ? "Linking" : "Sync",
+                    tone: .butter,
+                    compact: true,
+                    isDisabled: isLinkingHomePeers
+                ) {
+                    isLinkingHomePeers = true
+                    Task {
+                        defer { isLinkingHomePeers = false }
+                        _ = await coordinator.autoLinkSameHomePeers(in: activeHome.id, surfaceNotice: true)
+                    }
                 }
             }
         }
@@ -495,11 +704,11 @@ struct FlockHomeView: View {
                     .fill(palette.butter.color)
                     .frame(width: 44, height: 44)
 
-                Text("No displays nearby")
+                Text("No displays in \(activeHome.name)")
                     .font(QuackFont.title())
                     .foregroundStyle(palette.inkWhite.color)
 
-                Text("Join the same Wi-Fi to pair in one tap.")
+                Text("Join the same Wi-Fi to pair in one tap, or switch Homes above.")
                     .font(QuackFont.subheadline())
                     .foregroundStyle(palette.idleInk.color)
                     .multilineTextAlignment(.center)
@@ -534,92 +743,5 @@ struct FlockHomeView: View {
 
     private var unpairedNearby: [DiscoveredUnit] {
         coordinator.unitStore.unpairedDiscoveredUnits(from: coordinator.discovery.discoveredUnits)
-    }
-
-    private var myHomeUnits: [SavedUnit] {
-        coordinator.unitStore.savedUnits.filter { $0.homeGroup == .myHome }
-    }
-
-    private var linkedHomeUnits: [SavedUnit] {
-        coordinator.unitStore.savedUnits.filter { $0.homeGroup == .linkedHome }
-    }
-}
-
-// MARK: - 1-Tap Same-Wi-Fi Flock Linking Sheet
-
-private struct FlockLinkWizardSheet: View {
-    @Environment(\.quackPalette) private var palette
-    @Bindable var coordinator: FlockCoordinator
-    let units: [SavedUnit]
-    let onDismiss: () -> Void
-
-    @State private var sourceId: String = ""
-    @State private var targetId: String = ""
-    @State private var isLinking = false
-
-    var body: some View {
-        NavigationStack {
-            ZStack {
-                palette.screenBg.color.ignoresSafeArea()
-                VStack(alignment: .leading, spacing: 16) {
-                    QuackBentoCard(role: .panel) {
-                        VStack(alignment: .leading, spacing: 14) {
-                            QuackSectionEyebrow(title: "Local Flock Link")
-                            Text("Syncs shared albums, birthdays, and focus over Wi-Fi.")
-                                .font(QuackFont.subheadline())
-                                .foregroundStyle(palette.idleInk.color)
-
-                            Picker("Primary Display", selection: $sourceId) {
-                                ForEach(units) { unit in
-                                    Text(unit.friendlyName).tag(unit.id)
-                                }
-                            }
-                            .pickerStyle(.menu)
-
-                            Picker("Second Display", selection: $targetId) {
-                                ForEach(units.filter { $0.id != sourceId }) { unit in
-                                    Text(unit.friendlyName).tag(unit.id)
-                                }
-                            }
-                            .pickerStyle(.menu)
-                        }
-                    }
-
-                    QuackActionButton(
-                        title: "Link Displays",
-                        systemImage: "link",
-                        tone: .butter,
-                        fullWidth: true,
-                        isLoading: isLinking,
-                        isDisabled: sourceId.isEmpty || targetId.isEmpty || sourceId == targetId
-                    ) {
-                        guard let src = units.first(where: { $0.id == sourceId }),
-                              let dst = units.first(where: { $0.id == targetId }) else { return }
-                        isLinking = true
-                        Task {
-                            let ok = await coordinator.linkLocalFlockUnits(source: src, target: dst)
-                            isLinking = false
-                            if ok { onDismiss() }
-                        }
-                    }
-
-                    Spacer()
-                }
-                .padding(18)
-            }
-            .navigationTitle("Flock Link")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Close", action: onDismiss)
-                }
-            }
-            .onAppear {
-                sourceId = units.first?.id ?? ""
-                targetId = units.dropFirst().first?.id ?? ""
-            }
-        }
-        .presentationDetents([.medium])
-        .presentationCornerRadius(QuackTokens.Radii.screen)
     }
 }

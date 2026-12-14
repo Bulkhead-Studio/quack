@@ -267,7 +267,7 @@ struct AddRemoteUnitSheet: View {
     @State private var friendlyName = ""
     @State private var urlString = ""
     @State private var bearerToken = ""
-    @State private var homeGroup: HomeGroup = .linkedHome
+    @State private var selectedHomeId: String = ""
     @State private var attachToUnitId: String = ""
     @State private var errorMessage: String?
 
@@ -304,11 +304,11 @@ struct AddRemoteUnitSheet: View {
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                         if attachToUnitId.isEmpty {
-                            Picker("Group", selection: $homeGroup) {
-                                Text("My Home").tag(HomeGroup.myHome)
-                                Text("Linked Homes").tag(HomeGroup.linkedHome)
+                            Picker("Home", selection: $selectedHomeId) {
+                                ForEach(coordinator.unitStore.homes) { home in
+                                    Text(home.name).tag(home.id)
+                                }
                             }
-                            .pickerStyle(.segmented)
                         }
                     } header: {
                         Text("Tailscale / HTTPS")
@@ -356,6 +356,11 @@ struct AddRemoteUnitSheet: View {
         }
         .presentationDetents([.medium, .large])
         .presentationCornerRadius(QuackTokens.Radii.screen)
+        .onAppear {
+            if selectedHomeId.isEmpty {
+                selectedHomeId = coordinator.activeHome.id
+            }
+        }
     }
 
     private func save() {
@@ -380,13 +385,17 @@ struct AddRemoteUnitSheet: View {
         let cleanToken = bearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanName = friendlyName.trimmingCharacters(in: .whitespacesAndNewlines)
 
+        let resolvedHomeId = selectedHomeId.isEmpty ? coordinator.activeHome.id : selectedHomeId
+        let resolvedGroup: HomeGroup = resolvedHomeId == QuackHome.legacyLinkedHomeId ? .linkedHome : .myHome
+
         if cleanToken.isEmpty {
             let target = DiscoveredUnit(
                 id: "remote-\(UUID().uuidString.lowercased())",
                 serviceName: "",
                 friendlyName: cleanName.isEmpty ? (sanitizedURL.host ?? "Remote Quack") : cleanName,
                 explicitBaseURL: sanitizedURL,
-                preferredHomeGroup: homeGroup
+                preferredHomeGroup: resolvedGroup,
+                preferredHomeId: resolvedHomeId
             )
             onNeedsPairing(target)
             return
@@ -397,7 +406,8 @@ struct AddRemoteUnitSheet: View {
                 friendlyName: cleanName,
                 remoteURL: sanitizedURL,
                 bearerToken: cleanToken,
-                homeGroup: homeGroup
+                homeGroup: resolvedGroup,
+                homeId: resolvedHomeId
             )
             onAddedWithToken(saved)
         } catch {

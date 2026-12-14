@@ -7,6 +7,7 @@ import UIKit
 
 struct VersionHistoryTab: View {
     @Environment(\.quackPalette) private var palette
+    @Environment(\.quackStill) private var isStill
     @Bindable var coordinator: FlockCoordinator
     let unit: SavedUnit
 
@@ -29,6 +30,7 @@ struct VersionHistoryTab: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
+                deviceLogsCard
                 versionIdentityCard
                 recentActivityCard
                 flockSyncHistoryCard
@@ -40,6 +42,44 @@ struct VersionHistoryTab: View {
         .refreshable {
             await coordinator.refreshUnit(unit, includeSecondary: true)
         }
+    }
+
+    // MARK: - Device Logs & Voice Traces Entry
+
+    private var deviceLogsCard: some View {
+        NavigationLink {
+            DeviceLogsView(
+                coordinator: coordinator,
+                initialUnit: unit,
+                homeId: unit.homeId
+            )
+            .environment(\.quackPalette, palette)
+            .environment(\.quackStill, isStill)
+        } label: {
+            QuackBentoCard(role: .panel, padding: 14) {
+                HStack(spacing: 12) {
+                    QuackIconBadge(
+                        systemImage: "doc.text.magnifyingglass",
+                        tint: QuackTokens.Semantic.cool.color,
+                        size: 34
+                    )
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Logs & Voice Traces")
+                            .font(QuackFont.headline())
+                            .foregroundStyle(palette.inkWhite.color)
+                        Text("Filter warnings, errors, wake events & TurnTraces on \(unit.friendlyName)")
+                            .font(QuackFont.caption())
+                            .foregroundStyle(palette.idleInk.color)
+                            .lineLimit(2)
+                    }
+                    Spacer(minLength: 6)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(palette.idleInk.color)
+                }
+            }
+        }
+        .buttonStyle(.plain)
     }
 
     // MARK: - Current Version, Routes & Diagnostics Card

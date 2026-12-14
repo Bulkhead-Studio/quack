@@ -16,6 +16,7 @@ public struct DiscoveredUnit: Identifiable, Hashable, Sendable {
     public let txtHost: String?
     public let explicitBaseURL: URL?
     public let preferredHomeGroup: HomeGroup?
+    public let preferredHomeId: String?
     public var probedInfo: UnitInfoResponse?
 
     public init(
@@ -29,6 +30,7 @@ public struct DiscoveredUnit: Identifiable, Hashable, Sendable {
         txtHost: String? = nil,
         explicitBaseURL: URL? = nil,
         preferredHomeGroup: HomeGroup? = nil,
+        preferredHomeId: String? = nil,
         probedInfo: UnitInfoResponse? = nil
     ) {
         self.id = id
@@ -41,6 +43,7 @@ public struct DiscoveredUnit: Identifiable, Hashable, Sendable {
         self.txtHost = txtHost
         self.explicitBaseURL = explicitBaseURL
         self.preferredHomeGroup = preferredHomeGroup
+        self.preferredHomeId = preferredHomeId
         self.probedInfo = probedInfo
     }
 
@@ -50,6 +53,7 @@ public struct DiscoveredUnit: Identifiable, Hashable, Sendable {
         friendlyName: String,
         explicitBaseURL: URL,
         preferredHomeGroup: HomeGroup? = nil,
+        preferredHomeId: String? = nil,
         probedInfo: UnitInfoResponse? = nil
     ) {
         self.id = id
@@ -63,6 +67,7 @@ public struct DiscoveredUnit: Identifiable, Hashable, Sendable {
         self.txtHost = nil
         self.explicitBaseURL = explicitBaseURL
         self.preferredHomeGroup = preferredHomeGroup
+        self.preferredHomeId = preferredHomeId
         self.probedInfo = probedInfo
     }
 
@@ -136,6 +141,89 @@ public enum HomeGroup: String, Codable, Hashable, CaseIterable, Sendable {
         case .myHome: "My Home"
         case .linkedHome: "Linked Homes"
         }
+    }
+}
+
+/// Shared visual & screensaver defaults applied to every display in a `QuackHome`
+/// unless that room opts into a local override via `DeviceSettingsSnapshot.homeOverrides`.
+public struct HomeDefaults: Codable, Hashable, Sendable {
+    public var palette: QuackPaletteID
+    public var clockFace: QuackClockFace
+    public var screensaverEnabled: Bool
+    public var screensaverStyle: String
+    public var screensaverIdleSeconds: Int
+    public var screensaverSlideSeconds: Int
+    public var screensaverShowClock: Bool
+    public var screensaverShowCaption: Bool
+    public var screensaverOnThisDay: Bool
+
+    public init(
+        palette: QuackPaletteID = .citrus,
+        clockFace: QuackClockFace = .flip,
+        screensaverEnabled: Bool = true,
+        screensaverStyle: String = "memories",
+        screensaverIdleSeconds: Int = 60,
+        screensaverSlideSeconds: Int = 18,
+        screensaverShowClock: Bool = true,
+        screensaverShowCaption: Bool = true,
+        screensaverOnThisDay: Bool = true
+    ) {
+        self.palette = palette
+        self.clockFace = clockFace
+        self.screensaverEnabled = screensaverEnabled
+        self.screensaverStyle = screensaverStyle
+        self.screensaverIdleSeconds = screensaverIdleSeconds
+        self.screensaverSlideSeconds = screensaverSlideSeconds
+        self.screensaverShowClock = screensaverShowClock
+        self.screensaverShowCaption = screensaverShowCaption
+        self.screensaverOnThisDay = screensaverOnThisDay
+    }
+
+    public static func from(settings: DeviceSettingsSnapshot) -> HomeDefaults {
+        HomeDefaults(
+            palette: settings.resolvedDayPalette,
+            clockFace: settings.resolvedClockFace,
+            screensaverEnabled: settings.screensaverEnabled,
+            screensaverStyle: settings.screensaverStyle,
+            screensaverIdleSeconds: settings.screensaverIdleSeconds,
+            screensaverSlideSeconds: settings.screensaverSlideSeconds,
+            screensaverShowClock: settings.screensaverShowClock,
+            screensaverShowCaption: settings.screensaverShowCaption,
+            screensaverOnThisDay: settings.screensaverOnThisDay
+        )
+    }
+}
+
+/// First-class Quack Home entity owning shared AI/Music/Smart Home accounts, shared photos,
+/// SameHome peer syncing, and default display appearance across all displays in the household.
+public struct QuackHome: Codable, Identifiable, Hashable, Sendable {
+    public static let defaultHomeId = "home-default"
+    public static let legacyLinkedHomeId = "home-linked"
+
+    public let id: String
+    public var name: String
+    public var defaults: HomeDefaults
+    public var createdAt: Date
+
+    public init(
+        id: String = "home-\(UUID().uuidString.lowercased())",
+        name: String,
+        defaults: HomeDefaults = HomeDefaults(),
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.name = trimmed.isEmpty ? "My Home" : trimmed
+        self.defaults = defaults
+        self.createdAt = createdAt
+    }
+
+    public static func makeDefault() -> QuackHome {
+        QuackHome(id: defaultHomeId, name: "My Home")
+    }
+
+    public static func makeLegacyLinked() -> QuackHome {
+        QuackHome(id: legacyLinkedHomeId, name: "Linked Home")
     }
 }
 
@@ -280,6 +368,7 @@ public struct SavedUnit: Codable, Identifiable, Hashable, Sendable {
     public var linkedAlbums: [LinkedAlbum]
     public var lastConnectedAt: Date?
     public var homeGroup: HomeGroup
+    public var homeId: String
     public var calendarSyncEnabled: Bool
     public var syncedCalendarIds: [String]
     public var shareCalendarWithLinked: Bool
@@ -298,6 +387,7 @@ public struct SavedUnit: Codable, Identifiable, Hashable, Sendable {
         case linkedAlbums
         case lastConnectedAt
         case homeGroup
+        case homeId
         case calendarSyncEnabled
         case syncedCalendarIds
         case shareCalendarWithLinked
@@ -317,6 +407,7 @@ public struct SavedUnit: Codable, Identifiable, Hashable, Sendable {
         linkedAlbums: [LinkedAlbum] = [],
         lastConnectedAt: Date? = nil,
         homeGroup: HomeGroup = .myHome,
+        homeId: String? = nil,
         calendarSyncEnabled: Bool = false,
         syncedCalendarIds: [String] = [],
         shareCalendarWithLinked: Bool = false,
@@ -338,6 +429,12 @@ public struct SavedUnit: Codable, Identifiable, Hashable, Sendable {
         self.linkedAlbums = linkedAlbums
         self.lastConnectedAt = lastConnectedAt
         self.homeGroup = homeGroup
+        let cleanedHomeId = homeId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let cleanedHomeId, !cleanedHomeId.isEmpty {
+            self.homeId = cleanedHomeId
+        } else {
+            self.homeId = homeGroup == .linkedHome ? QuackHome.legacyLinkedHomeId : QuackHome.defaultHomeId
+        }
         self.calendarSyncEnabled = calendarSyncEnabled
         self.syncedCalendarIds = syncedCalendarIds
         self.shareCalendarWithLinked = shareCalendarWithLinked
@@ -364,6 +461,13 @@ public struct SavedUnit: Codable, Identifiable, Hashable, Sendable {
         linkedAlbums = try container.decodeIfPresent([LinkedAlbum].self, forKey: .linkedAlbums) ?? []
         lastConnectedAt = try container.decodeIfPresent(Date.self, forKey: .lastConnectedAt)
         homeGroup = try container.decodeIfPresent(HomeGroup.self, forKey: .homeGroup) ?? .myHome
+        let decodedHomeId = try container.decodeIfPresent(String.self, forKey: .homeId)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let decodedHomeId, !decodedHomeId.isEmpty {
+            homeId = decodedHomeId
+        } else {
+            homeId = homeGroup == .linkedHome ? QuackHome.legacyLinkedHomeId : QuackHome.defaultHomeId
+        }
         calendarSyncEnabled = try container.decodeIfPresent(Bool.self, forKey: .calendarSyncEnabled) ?? false
         syncedCalendarIds = try container.decodeIfPresent([String].self, forKey: .syncedCalendarIds) ?? []
         shareCalendarWithLinked = try container.decodeIfPresent(Bool.self, forKey: .shareCalendarWithLinked) ?? false

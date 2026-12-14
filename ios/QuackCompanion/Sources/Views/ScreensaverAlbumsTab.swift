@@ -12,6 +12,8 @@ struct ScreensaverAlbumsTab: View {
 
     @Bindable var coordinator: FlockCoordinator
     let unit: SavedUnit
+    var embedded: Bool = false
+    var showFrameSettings: Bool = true
 
     @State private var showAppleAlbumPicker = false
     @State private var showPhotoPicker = false
@@ -54,18 +56,20 @@ struct ScreensaverAlbumsTab: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                albumsCard
-
-                frameSettingsCard
+        Group {
+            if embedded {
+                contentStack
+            } else {
+                ScrollView {
+                    contentStack
+                        .padding(.horizontal, 18)
+                        .padding(.top, 14)
+                        .padding(.bottom, 20)
+                }
+                .refreshable {
+                    await coordinator.refreshUnit(unit, includeSecondary: true)
+                }
             }
-            .padding(.horizontal, 18)
-            .padding(.top, 14)
-            .padding(.bottom, 20)
-        }
-        .refreshable {
-            await coordinator.refreshUnit(unit, includeSecondary: true)
         }
         .task {
             if !coordinator.isDemoMode {
@@ -102,6 +106,15 @@ struct ScreensaverAlbumsTab: View {
                 onCancel: { showSharedLinkSheet = false }
             )
             .environment(\.quackPalette, palette)
+        }
+    }
+
+    private var contentStack: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            albumsCard
+            if showFrameSettings {
+                frameSettingsCard
+            }
         }
     }
 

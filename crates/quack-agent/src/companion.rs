@@ -6344,12 +6344,19 @@ async fn handle_ai_voice(state: &Arc<CompanionState>, req: &ParsedRequest) -> Ht
         }
     }
 
-    {
-        let _lock = state.auth_file_lock.lock().unwrap();
-        let _ = crate::ai_auth_store::bump_voice_prefs_revision(&state.config.state_dir, &unit_id);
+    let room_override = payload
+        .get("room_override")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !room_override {
+        {
+            let _lock = state.auth_file_lock.lock().unwrap();
+            let _ =
+                crate::ai_auth_store::bump_voice_prefs_revision(&state.config.state_dir, &unit_id);
+        }
+        schedule_ai_auth_flock_sync(state);
     }
     state.mark_ui_dirty();
-    schedule_ai_auth_flock_sync(state);
 
     let updated = state.runtime.ctx.settings.get();
     HttpResponse::json(
@@ -6681,12 +6688,23 @@ async fn handle_ai_auth_flock_update(
                     || update.codex_voice.is_some()
                     || update.xai_voice.is_some())
             {
-                let _ = state.runtime.ctx.settings.patch(crate::state::SettingsPatch {
-                    voice_provider: update.voice_provider.clone(),
-                    codex_voice: update.codex_voice.clone(),
-                    xai_voice: update.xai_voice.clone(),
-                    ..Default::default()
-                });
+                let cur_overrides = state.runtime.ctx.settings.get().home_overrides;
+                let sync_voice_provider = if cur_overrides.contains("voice_provider") {
+                    None
+                } else {
+                    update.voice_provider.clone()
+                };
+                if sync_voice_provider.is_some()
+                    || update.codex_voice.is_some()
+                    || update.xai_voice.is_some()
+                {
+                    let _ = state.runtime.ctx.settings.patch(crate::state::SettingsPatch {
+                        voice_provider: sync_voice_provider,
+                        codex_voice: update.codex_voice.clone(),
+                        xai_voice: update.xai_voice.clone(),
+                        ..Default::default()
+                    });
+                }
             }
             let _ = state.runtime.ctx.reload_system2_from_disk();
             state.mark_ui_dirty();
@@ -12917,6 +12935,135 @@ mod tests {
         a.shutdown();
         b.shutdown();
         c.shutdown();
+    }
+
+    #[tokio::test]
+    async fn same_home_voice_provider_override_is_preserved_across_flock_sync() {
+        let dir_a = tempdir().unwrap();
+        let dir_b = tempdir().unwrap();
+        let (_rt_a, a, _) = spawn_link_test_server(dir_a.path(), "Kitchen", "kitchen").await;
+        let (rt_b, b, _) = spawn_link_test_server(dir_b.path(), "QuackDev", "quackdev").await;
+        let client = reqwest::Client::new();
+        let owner_a = pair_via_qr(&a, &client).await;
+        let owner_b = pair_via_qr(&b, &client).await;
+        let base_a = format!("http://{}", a.local_addr());
+        let base_b = format!("http://{}", b.local_addr());
+
+        // Link A and B as SameHome peers.
+        let invite: Value = client
+            .post(format!("{base_a}/api/link/invite"))
+            .bearer_auth(&owner_a)
+            .json(&json!({ "scope": "same_home" }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            client
+                .post(format!("{base_b}/api/link/join"))
+                .bearer_auth(&owner_b)
+                .json(&json!({
+                    "peer_url": base_a,
+                    "self_url": base_b,
+                    "scope": "same_home",
+                    "invite_code": invite["code"],
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200,
+        );
+
+        // Pin unit B to a custom room override (`voice_provider = local_realtime`, `room_override = true`).
+        assert_eq!(
+            client
+                .post(format!("{base_b}/api/tool"))
+                .bearer_auth(&owner_b)
+                .json(&json!({
+                    "tool": "settings.patch",
+                    "args": { "home_overrides": ["voice_provider"] }
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200,
+        );
+        assert_eq!(
+            client
+                .post(format!("{base_b}/api/ai/voice"))
+                .bearer_auth(&owner_b)
+                .json(&json!({
+                    "voice_provider": "local_realtime",
+                    "room_override": true
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200,
+        );
+        assert_eq!(rt_b.ctx.settings.get().voice_provider, "local_realtime");
+
+        // Update Home-wide voice provider + voice persona on unit A (`xai_grok`, `xai_voice = "eve"`).
+        assert_eq!(
+            client
+                .post(format!("{base_a}/api/ai/voice"))
+                .bearer_auth(&owner_a)
+                .json(&json!({
+                    "voice_provider": "xai_grok",
+                    "xai_voice": "eve"
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200,
+        );
+        a.sync_ai_subscriptions_flock().await;
+
+        // Unit B keeps its room-pinned `local_realtime` route while still adopting Home voice prefs (`xai_voice`).
+        assert_eq!(rt_b.ctx.settings.get().voice_provider, "local_realtime");
+        assert_eq!(rt_b.ctx.settings.get().xai_voice, "eve");
+        assert!(rt_b.ctx.settings.get().home_overrides.contains("voice_provider"));
+
+        // Clear unit B's override (`Follow Home`), push another Home update from A, and verify B follows.
+        assert_eq!(
+            client
+                .post(format!("{base_b}/api/tool"))
+                .bearer_auth(&owner_b)
+                .json(&json!({
+                    "tool": "settings.patch",
+                    "args": { "home_overrides": [] }
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200,
+        );
+        assert_eq!(
+            client
+                .post(format!("{base_a}/api/ai/voice"))
+                .bearer_auth(&owner_a)
+                .json(&json!({ "voice_provider": "gemini" }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200,
+        );
+        a.sync_ai_subscriptions_flock().await;
+        assert_eq!(rt_b.ctx.settings.get().voice_provider, "gemini");
+        assert!(rt_b.ctx.settings.get().home_overrides.is_empty());
+
+        a.shutdown();
+        b.shutdown();
     }
 
     #[tokio::test]

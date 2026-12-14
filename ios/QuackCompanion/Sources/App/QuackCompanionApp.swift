@@ -60,14 +60,14 @@ struct QuackCompanionApp: App {
         self.demoConfig = config
         if config.enabled {
             let demo = FlockCoordinator.makeDemo(palette: config.palette)
-            if ["display", "photos", "accounts", "history"].contains(config.screen) {
+            if ["display", "controls", "photos", "look", "history", "activity"].contains(config.screen) {
                 demo.unitStore.activeUnitId = DemoFlockData.kitchenUnitId
             }
             _coordinator = State(initialValue: demo)
             _voiceController = State(initialValue: QuackVoiceController(isDemoMode: true))
             let initialTab: QuackRootTab = switch config.screen {
             case "voice": .talk
-            case "settings": .settings
+            case "settings", "accounts": .settings
             default: .home
             }
             _selectedTab = State(initialValue: initialTab)
@@ -90,11 +90,6 @@ struct QuackCompanionApp: App {
                 onSyncHome: {
                     voiceController.updateFlockContext(from: coordinator)
                     Task { await voiceController.syncFromHomeIfPaired() }
-                },
-                onOpenDisplayAccounts: { unit in
-                    coordinator.unitStore.activeUnitId = unit.id
-                    workspaceTabOverride = .accounts
-                    selectedTab = .home
                 },
                 onOpenLicenses: { showLicensesSheet = true },
                 onToggleDemoMode: toggleDemoMode
@@ -168,7 +163,7 @@ struct QuackCompanionApp: App {
         if let active = coordinator.unitStore.activeUnit {
             return QuackTokens.palette(coordinator.effectivePalette(for: active))
         }
-        return QuackTokens.citrus
+        return QuackTokens.palette(coordinator.activeHome.defaults.palette)
     }
 
     private func toggleDemoMode(_ enable: Bool) {
@@ -238,21 +233,21 @@ struct QuackCompanionApp: App {
                 workspaceTabOverride = nil
                 selectedTab = .home
                 showLicensesSheet = true
-            case "display":
+            case "display", "controls":
                 demo.unitStore.activeUnitId = DemoFlockData.kitchenUnitId
-                workspaceTabOverride = .display
+                workspaceTabOverride = .controls
                 selectedTab = .home
-            case "photos":
+            case "photos", "look":
                 demo.unitStore.activeUnitId = DemoFlockData.kitchenUnitId
-                workspaceTabOverride = .photos
+                workspaceTabOverride = .look
                 selectedTab = .home
             case "accounts":
+                demo.unitStore.activeUnitId = nil
+                workspaceTabOverride = nil
+                selectedTab = .settings
+            case "history", "activity":
                 demo.unitStore.activeUnitId = DemoFlockData.kitchenUnitId
-                workspaceTabOverride = .accounts
-                selectedTab = .home
-            case "history":
-                demo.unitStore.activeUnitId = DemoFlockData.kitchenUnitId
-                workspaceTabOverride = .history
+                workspaceTabOverride = .activity
                 selectedTab = .home
             default:
                 demo.unitStore.activeUnitId = nil
@@ -278,7 +273,6 @@ private struct RootAppView: View {
     let demoConfig: DemoLaunchConfig
     @Binding var workspaceTabOverride: DisplayWorkspaceTab?
     let onSyncHome: () -> Void
-    let onOpenDisplayAccounts: (SavedUnit) -> Void
     let onOpenLicenses: () -> Void
     let onToggleDemoMode: (Bool) -> Void
 
@@ -339,7 +333,6 @@ private struct RootAppView: View {
                     coordinator: coordinator,
                     voice: voiceController,
                     onSyncHome: onSyncHome,
-                    onOpenDisplayAccounts: onOpenDisplayAccounts,
                     onToggleDemoMode: onToggleDemoMode
                 )
             }
@@ -354,10 +347,9 @@ private struct RootAppView: View {
 
     private var initialWorkspaceTab: DisplayWorkspaceTab {
         switch demoConfig.screen {
-        case "photos": .photos
-        case "accounts": .accounts
-        case "history": .history
-        default: .display
+        case "photos", "look": .look
+        case "history", "activity": .activity
+        default: .controls
         }
     }
 }

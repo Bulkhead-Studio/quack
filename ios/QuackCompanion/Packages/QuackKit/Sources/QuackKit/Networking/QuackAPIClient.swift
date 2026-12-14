@@ -332,7 +332,8 @@ public protocol QuackAPIClientProtocol: Sendable {
         xaiVoice: String?,
         geminiVoice: String?,
         localRealtime: LocalRealtimeVoiceConfigSnapshot?,
-        localModular: LocalModularVoiceConfigSnapshot?
+        localModular: LocalModularVoiceConfigSnapshot?,
+        roomOverride: Bool
     ) async throws -> RuntimeAiConfigSnapshot
     func updateAISystem2Config(
         baseURL: URL,
@@ -479,7 +480,8 @@ public extension QuackAPIClientProtocol {
         xaiVoice: String?,
         geminiVoice: String?,
         localRealtime: LocalRealtimeVoiceConfigSnapshot?,
-        localModular: LocalModularVoiceConfigSnapshot?
+        localModular: LocalModularVoiceConfigSnapshot?,
+        roomOverride: Bool = false
     ) async throws -> RuntimeAiConfigSnapshot {
         RuntimeAiConfigSnapshot()
     }
@@ -923,7 +925,8 @@ public actor QuackAPIClient: QuackAPIClientProtocol {
         xaiVoice: String?,
         geminiVoice: String?,
         localRealtime: LocalRealtimeVoiceConfigSnapshot?,
-        localModular: LocalModularVoiceConfigSnapshot?
+        localModular: LocalModularVoiceConfigSnapshot?,
+        roomOverride: Bool = false
     ) async throws -> RuntimeAiConfigSnapshot {
         struct Payload: Encodable {
             let voice_provider: String?
@@ -932,6 +935,7 @@ public actor QuackAPIClient: QuackAPIClientProtocol {
             let gemini_voice: String?
             let local_realtime: LocalRealtimeVoiceConfigSnapshot?
             let local_modular: LocalModularVoiceConfigSnapshot?
+            let room_override: Bool?
         }
         struct Response: Decodable {
             let ai_config: RuntimeAiConfigSnapshot
@@ -946,7 +950,8 @@ public actor QuackAPIClient: QuackAPIClientProtocol {
                 xai_voice: xaiVoice,
                 gemini_voice: geminiVoice,
                 local_realtime: localRealtime,
-                local_modular: localModular
+                local_modular: localModular,
+                room_override: roomOverride ? true : nil
             )
         )
         return resp.ai_config
