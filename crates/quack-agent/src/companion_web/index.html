@@ -340,6 +340,7 @@
             System 1 live conversation engine. Syncs automatically across linked SameHome displays.
           </p>
           <div id="ai-voice-cooldown-banner" class="muted small hidden mb-sm"></div>
+          <div id="ai-voice-unconfigured-banner" class="album-error hidden mb-sm" role="alert"></div>
           <div class="stack-sm" id="voice-provider-controls">
             <div class="row gap-sm wrap">
               <label class="muted small" for="voice-provider-select">Voice Mode:</label>
@@ -885,6 +886,47 @@
             <span class="pill" id="paired-role-badge"></span>
           </div>
           <div id="paired-devices-list" class="stack-sm"></div>
+        </div>
+
+        <div class="card" id="logs-card">
+          <div class="card-head">
+            <h2>Logs &amp; Traces</h2>
+            <span class="pill" id="logs-summary-badge">24h</span>
+          </div>
+          <p class="muted small m-0 mb-sm">
+            Daemon logs, voice turn traces, and wake events on this display. Tap any row for full details.
+          </p>
+          <div class="logs-filters mb-sm">
+            <select id="logs-filter-severity" aria-label="Filter by severity">
+              <option value="all">All severities</option>
+              <option value="error">Errors only</option>
+              <option value="warn_plus">Warnings &amp; Errors</option>
+              <option value="warn">Warnings only</option>
+              <option value="info">Info</option>
+              <option value="debug">Debug</option>
+            </select>
+            <select id="logs-filter-type" aria-label="Filter by type">
+              <option value="all">All types</option>
+              <option value="log">Daemon logs</option>
+              <option value="trace">Voice traces</option>
+              <option value="wake">Wake events</option>
+            </select>
+            <select id="logs-filter-timeframe" aria-label="Filter by timeframe">
+              <option value="15m">Last 15m</option>
+              <option value="1h">Last 1h</option>
+              <option value="6h">Last 6h</option>
+              <option value="24h" selected>Last 24h</option>
+              <option value="7d">Last 7d</option>
+              <option value="all">All time</option>
+            </select>
+          </div>
+          <div class="row gap-sm mb-sm">
+            <input id="logs-filter-search" type="search" placeholder="Search events, providers, models…" aria-label="Search logs" style="flex:1;">
+            <button id="btn-logs-refresh" class="btn btn-secondary btn-sm" type="button">Refresh</button>
+          </div>
+          <div id="logs-list" class="logs-list" aria-live="polite">
+            <p class="muted small m-0">Tap Refresh to load recent logs and traces.</p>
+          </div>
         </div>
 
         <div class="card" id="backup-card">

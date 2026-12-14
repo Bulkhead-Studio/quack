@@ -526,6 +526,7 @@ fn go<S: Screen>(
         cfg,
     ) {
         Ok(controller) => {
+            logger::attach_device_log_store(Arc::clone(&controller.runtime().ctx.device_logs));
             controller.attach_wake_enrollment(Arc::clone(&mic), enroll_rx);
             controller.attach_audio_backends(player.clone());
             if matches!(prepared.kind, Kind::Gpu | Kind::Software) {

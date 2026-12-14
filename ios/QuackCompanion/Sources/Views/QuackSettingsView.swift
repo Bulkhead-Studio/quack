@@ -175,6 +175,28 @@ struct QuackSettingsView: View {
                 .listRowBackground(palette.panel.color)
 
                 Section("Displays") {
+                    if let displayUnit = primaryDisplayUnit {
+                        NavigationLink {
+                            DeviceLogsView(coordinator: coordinator, initialUnit: displayUnit)
+                                .environment(\.quackPalette, palette)
+                                .environment(\.quackStill, isStill)
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "doc.text.magnifyingglass")
+                                    .foregroundStyle(QuackTokens.Semantic.cool.color)
+                                    .frame(width: 22)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Logs")
+                                        .foregroundStyle(palette.inkWhite.color)
+                                    Text("Traces, daemon logs & wake events · \(displayUnit.friendlyName)")
+                                        .font(QuackFont.caption())
+                                        .foregroundStyle(palette.idleInk.color)
+                                        .lineLimit(1)
+                                }
+                            }
+                        }
+                    }
+
                     Button {
                         showQRScanner = true
                     } label: {

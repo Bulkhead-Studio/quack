@@ -1159,4 +1159,91 @@ struct APIClientTests {
         #expect(saved.localRealtime.enabled == true)
         #expect(saved.system2.preset == "local_server")
     }
+
+    @Test("Decodes unified /api/logs payload, trace timings, and filters demo device logs")
+    func decodesAndFiltersUnifiedDeviceLogs() async throws {
+        let payload = Data(#"""
+        {
+          "generated_at": "2026-12-14T06:40:00Z",
+          "unit_name": "Kitchen",
+          "git_sha": "78969a2",
+          "timeframe": "24h",
+          "total_matched": 2,
+          "truncated": false,
+          "counts": {
+            "by_severity": { "error": 0, "warn": 1, "info": 1, "debug": 0 },
+            "by_type": { "log": 1, "trace": 1, "wake": 0 }
+          },
+          "items": [
+            {
+              "id": "trace-1",
+              "timestamp": "2026-12-14T06:39:00.123Z",
+              "severity": "info",
+              "type": "trace",
+              "category": "voice",
+              "event": "turn_trace",
+              "title": "Voice Turn #14 · OK",
+              "summary": "orin-voice-trilingual · TTFA 380ms",
+              "target": "quack_agent::trace",
+              "message": "Voice turn #14 completed",
+              "details": {
+                "ws_ready_ms": 92,
+                "first_audio_ms": 380,
+                "total_ms": 1420,
+                "voice_model_id": "orin-voice-trilingual"
+              }
+            },
+            {
+              "id": "log-1",
+              "timestamp": "2026-12-14T06:38:00Z",
+              "severity": "warn",
+              "type": "log",
+              "category": "voice",
+              "event": "quack_voice_not_configured",
+              "title": "Voice Not Configured",
+              "summary": "openai_codex · Sign in with ChatGPT is not connected",
+              "target": "quack::core",
+              "message": "Project Quack voice not configured",
+              "details": {
+                "provider": "openai_codex"
+              }
+            }
+          ]
+        }
+        """#.utf8)
+        let decoded = try JSONDecoder().decode(DeviceLogsResponse.self, from: payload)
+        #expect(decoded.unitName == "Kitchen")
+        #expect(decoded.totalMatched == 2)
+        #expect(decoded.counts.count(for: .warn) == 1)
+        #expect(decoded.counts.count(for: .trace) == 1)
+        #expect(decoded.items.count == 2)
+        #expect(decoded.items[0].traceTimings.map(\.id) == ["ws_ready_ms", "first_audio_ms", "total_ms"])
+        #expect(decoded.items[0].sortedDetailRows.contains(where: { $0.key == "voice_model_id" && $0.value == "orin-voice-trilingual" }))
+        #expect(decoded.items[1].severity == .warn)
+
+        let demo = DemoQuackAPIClient()
+        let warnPlus = try await demo.fetchDeviceLogs(
+            baseURL: URL(string: "http://192.0.2.10:8080")!,
+            bearerToken: "demo",
+            severity: .warnPlus,
+            type: .all,
+            timeframe: .hour24,
+            search: nil,
+            limit: 100
+        )
+        #expect(warnPlus.items.allSatisfy { $0.severity == .warn || $0.severity == .error })
+        #expect(warnPlus.items.count == 2)
+
+        let tracesOnly = try await demo.fetchDeviceLogs(
+            baseURL: URL(string: "http://192.0.2.10:8080")!,
+            bearerToken: "demo",
+            severity: .all,
+            type: .trace,
+            timeframe: .hour24,
+            search: nil,
+            limit: 100
+        )
+        #expect(tracesOnly.items.allSatisfy { $0.type == .trace })
+        #expect(tracesOnly.items.count == 2)
+    }
 }

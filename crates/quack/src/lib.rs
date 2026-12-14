@@ -138,18 +138,10 @@ pub fn build_quack_wake_manager(
     ),
     String,
 > {
-    let persisted = quack_agent::state::SettingsStore::open(&cfg.state_dir())
-        .ok()
-        .map(|store| store.get());
-    let custom_phrases = persisted
-        .as_ref()
-        .map(|s| s.custom_wake_phrases.as_slice())
-        .unwrap_or(&[]);
-    let persisted_active = persisted
-        .as_ref()
-        .map(|s| s.active_wake_words.as_slice())
-        .unwrap_or(&[]);
-    let legacy_wake = persisted.as_ref().and_then(|s| s.wake_word.as_deref());
+    let persisted = quack_agent::state::SettingsStore::load_readonly(&cfg.state_dir());
+    let custom_phrases = persisted.custom_wake_phrases.as_slice();
+    let persisted_active = persisted.active_wake_words.as_slice();
+    let legacy_wake = persisted.wake_word.as_deref();
 
     let base_models = wake_models::discover_wake_models_with_config(
         &cfg.state_dir(),
@@ -175,11 +167,14 @@ pub fn build_quack_wake_manager(
         &cfg.wake_word.model,
         cfg.quack.wake.max_active,
     );
-    let sens_str = persisted
-        .as_ref()
-        .map(|s| s.wake_sensitivity.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(cfg.quack.wake.sensitivity.as_str());
+    let sens_str = {
+        let s = persisted.wake_sensitivity.as_str();
+        if s.trim().is_empty() {
+            cfg.quack.wake.sensitivity.as_str()
+        } else {
+            s
+        }
+    };
     let sensitivity = wakeword::WakeSensitivityLevel::parse(sens_str).unwrap_or_default();
     let base_cfg = cfg.detector_config();
     let specs: Vec<wakeword::WakeSlotSpec> = active

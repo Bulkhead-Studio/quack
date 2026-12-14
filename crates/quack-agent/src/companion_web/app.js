@@ -471,7 +471,7 @@
   function renderState(data) {
     state.snapshot = data;
     const owner = isOwnerDevice();
-    for (const id of ["ai-local-server-card", "ai-voice-card", "ai-system2-card", "auth-providers-card", "youtube-policy-card", "backup-card", "link-invite-section", "form-link-join", "link-shared-albums-section", "btn-voice-memory-erase"]) {
+    for (const id of ["ai-local-server-card", "ai-voice-card", "ai-system2-card", "auth-providers-card", "youtube-policy-card", "logs-card", "backup-card", "link-invite-section", "form-link-join", "link-shared-albums-section", "btn-voice-memory-erase"]) {
       const el = $(id);
       if (el) el.classList.toggle("hidden", !owner);
     }
@@ -1487,6 +1487,22 @@
     }
     if (geminiWrap) {
       geminiWrap.classList.toggle("hidden", !(mode === "gemini" || (mode === "auto" && hasConfigured("gemini"))));
+    }
+
+    const uncfgBanner = $("ai-voice-unconfigured-banner");
+    if (uncfgBanner) {
+      let warnMsg = "";
+      if (mode === "openai_codex" && !hasConfigured("openai_codex")) {
+        warnMsg = "ChatGPT is not signed in on this display. Connect it under Cloud Accounts below, or link units in Same Home Flock Sync.";
+      } else if (mode === "xai_grok" && !hasConfigured("xai_oauth")) {
+        warnMsg = "xAI Grok is not signed in on this display. Connect it under Cloud Accounts below, or link units in Same Home Flock Sync.";
+      } else if (mode === "gemini" && !hasConfigured("gemini")) {
+        warnMsg = "Google Gemini API key is not configured on this display. Add it under Cloud Accounts below.";
+      } else if ((mode === "local_realtime" || mode === "local_modular") && !localConfigured) {
+        warnMsg = "No Local AI Server URL is configured on this display. Set it in Local AI Server above.";
+      }
+      uncfgBanner.textContent = warnMsg;
+      uncfgBanner.classList.toggle("hidden", !warnMsg);
     }
 
     const s2Preset = $("ai-s2-preset");
@@ -3924,6 +3940,200 @@
         saveCustomWakePhrases(cwReset, [], "Restored default wake words", "Reset wake phrases failed");
       });
     }
+
+    // Owner Logs & Traces viewer in Settings
+    let logsSearchTimer = null;
+    let logsExpandedId = null;
+
+    function formatLogTime(iso) {
+      if (!iso) return "";
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return iso;
+      const now = new Date();
+      const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+      return sameDay
+        ? d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false })
+        : d.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
+    }
+
+    function renderDeviceLogs(data) {
+      const listEl = $("logs-list");
+      const badgeEl = $("logs-summary-badge");
+      if (!listEl) return;
+      const items = (data && Array.isArray(data.items)) ? data.items : [];
+      const errs = (data && data.counts && data.counts.by_severity && data.counts.by_severity.error) || 0;
+      const warns = (data && data.counts && data.counts.by_severity && data.counts.by_severity.warn) || 0;
+      if (badgeEl) {
+        const parts = [(data && data.total_matched != null ? data.total_matched : items.length) + " shown"];
+        if (errs > 0) parts.push(errs + " err");
+        if (warns > 0) parts.push(warns + " warn");
+        badgeEl.textContent = parts.join(" · ");
+      }
+      listEl.textContent = "";
+      if (items.length === 0) {
+        const empty = document.createElement("p");
+        empty.className = "muted small m-0";
+        empty.style.padding = "12px";
+        empty.textContent = "No matching logs, traces, or wake events in this timeframe.";
+        listEl.appendChild(empty);
+        return;
+      }
+
+      for (const item of items) {
+        const row = document.createElement("div");
+        row.className = "log-row";
+
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "log-row-btn";
+
+        const dot = document.createElement("span");
+        dot.className = "log-sev-dot sev-" + (item.severity || "info");
+        btn.appendChild(dot);
+
+        const main = document.createElement("div");
+        main.className = "log-row-main";
+
+        const top = document.createElement("div");
+        top.className = "log-row-top";
+        const titleEl = document.createElement("span");
+        titleEl.className = "log-row-title";
+        titleEl.textContent = item.title || "Event";
+        const timeEl = document.createElement("span");
+        timeEl.className = "log-row-time";
+        timeEl.textContent = formatLogTime(item.timestamp);
+        top.appendChild(titleEl);
+        top.appendChild(timeEl);
+        main.appendChild(top);
+
+        if (item.summary) {
+          const sum = document.createElement("div");
+          sum.className = "log-row-summary";
+          sum.textContent = item.summary;
+          main.appendChild(sum);
+        }
+
+        const tags = document.createElement("div");
+        tags.className = "log-row-tags";
+        const typeTag = document.createElement("span");
+        typeTag.className = "log-tag";
+        typeTag.textContent = item.type || "log";
+        tags.appendChild(typeTag);
+        if (item.category && item.category !== item.type) {
+          const catTag = document.createElement("span");
+          catTag.className = "log-tag";
+          catTag.textContent = item.category;
+          tags.appendChild(catTag);
+        }
+        if (item.severity === "error" || item.severity === "warn") {
+          const sevTag = document.createElement("span");
+          sevTag.className = "log-tag sev-" + item.severity;
+          sevTag.textContent = item.severity;
+          tags.appendChild(sevTag);
+        }
+        main.appendChild(tags);
+        btn.appendChild(main);
+        row.appendChild(btn);
+
+        const detail = document.createElement("div");
+        detail.className = "log-detail-panel" + (logsExpandedId === item.id ? "" : " hidden");
+        const meta = document.createElement("div");
+        meta.className = "log-detail-meta";
+        const addMeta = (k, v) => {
+          if (v === undefined || v === null || v === "") return;
+          const ke = document.createElement("div");
+          ke.className = "log-detail-key";
+          ke.textContent = k;
+          const ve = document.createElement("div");
+          ve.className = "log-detail-val";
+          ve.textContent = typeof v === "object" ? JSON.stringify(v) : String(v);
+          meta.appendChild(ke);
+          meta.appendChild(ve);
+        };
+        addMeta("timestamp", item.timestamp);
+        addMeta("severity", item.severity);
+        addMeta("type", item.type);
+        addMeta("event", item.event);
+        addMeta("target", item.target);
+        addMeta("message", item.message);
+        if (item.details && typeof item.details === "object") {
+          for (const k of Object.keys(item.details).sort()) {
+            addMeta(k, item.details[k]);
+          }
+        }
+        detail.appendChild(meta);
+
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "btn btn-secondary btn-sm";
+        copyBtn.textContent = "Copy JSON";
+        copyBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          const text = JSON.stringify(item, null, 2);
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text).then(() => showToast("Copied entry JSON", "ok")).catch(() => {});
+          }
+        });
+        detail.appendChild(copyBtn);
+        row.appendChild(detail);
+
+        btn.addEventListener("click", () => {
+          const willOpen = detail.classList.contains("hidden");
+          listEl.querySelectorAll(".log-detail-panel").forEach((el) => el.classList.add("hidden"));
+          if (willOpen) {
+            detail.classList.remove("hidden");
+            logsExpandedId = item.id;
+          } else {
+            logsExpandedId = null;
+          }
+        });
+
+        listEl.appendChild(row);
+      }
+    }
+
+    async function loadDeviceLogs() {
+      if (!state.paired || !isOwnerDevice()) return;
+      const sev = ($("logs-filter-severity") && $("logs-filter-severity").value) || "all";
+      const kind = ($("logs-filter-type") && $("logs-filter-type").value) || "all";
+      const tf = ($("logs-filter-timeframe") && $("logs-filter-timeframe").value) || "24h";
+      const q = ($("logs-filter-search") && $("logs-filter-search").value.trim()) || "";
+      const params = new URLSearchParams({ severity: sev, type: kind, timeframe: tf, limit: "200" });
+      if (q) params.set("q", q);
+      try {
+        const data = await apiFetch("/api/logs?" + params.toString());
+        renderDeviceLogs(data);
+      } catch (err) {
+        const listEl = $("logs-list");
+        if (listEl) {
+          listEl.textContent = "";
+          const p = document.createElement("p");
+          p.className = "muted small m-0";
+          p.style.padding = "12px";
+          p.textContent = "Could not load logs: " + err.message;
+          listEl.appendChild(p);
+        }
+      }
+    }
+
+    for (const id of ["logs-filter-severity", "logs-filter-type", "logs-filter-timeframe"]) {
+      const el = $(id);
+      if (el) el.addEventListener("change", loadDeviceLogs);
+    }
+    const logsSearchEl = $("logs-filter-search");
+    if (logsSearchEl) {
+      logsSearchEl.addEventListener("input", () => {
+        if (logsSearchTimer) clearTimeout(logsSearchTimer);
+        logsSearchTimer = setTimeout(loadDeviceLogs, 220);
+      });
+    }
+    const logsRefreshBtn = $("btn-logs-refresh");
+    if (logsRefreshBtn) logsRefreshBtn.addEventListener("click", loadDeviceLogs);
+    document.querySelectorAll('.tab-btn[data-tab="settings"]').forEach((b) => {
+      b.addEventListener("click", () => {
+        if (state.paired && isOwnerDevice()) loadDeviceLogs();
+      });
+    });
   }
 
   async function init() {

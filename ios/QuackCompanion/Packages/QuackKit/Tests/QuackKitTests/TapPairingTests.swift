@@ -94,6 +94,7 @@ private actor FakePairingAPI: QuackAPIClientProtocol {
     func fetchYouTubeLounge(baseURL: URL, bearerToken: String) async throws -> YouTubeLoungeStatus { YouTubeLoungeStatus(ok: true, dialName: "Quack", pairingCode: "123 456 789 012", connected: true) }
     func fetchPinnedMusic(baseURL: URL, bearerToken: String) async throws -> PinnedMusicList { PinnedMusicList() }
     func deletePinnedMusic(baseURL: URL, bearerToken: String, id: String) async throws -> Bool { true }
+    func fetchDeviceLogs(baseURL: URL, bearerToken: String, severity: DeviceLogSeverityFilter, type: DeviceLogTypeFilter, timeframe: DeviceLogTimeframe, search: String?, limit: Int) async throws -> DeviceLogsResponse { DeviceLogsResponse() }
 }
 
 @Suite("Nest-Style Zero-QR Tap Pairing State Machine")

@@ -208,6 +208,8 @@ pub fn classify_state_file(rel_path: &str) -> SyncScope {
                 | "settings.json"
                 | "settings.toml"
                 | "voice-traces.jsonl"
+                | "wake-telemetry.jsonl"
+                | "device-logs.jsonl"
                 | "camera-disabled"
                 | "youtube-policy.json"
                 | "youtube-history.json"

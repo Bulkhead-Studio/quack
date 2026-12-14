@@ -395,6 +395,15 @@ public protocol QuackAPIClientProtocol: Sendable {
     func fetchYouTubeLounge(baseURL: URL, bearerToken: String) async throws -> YouTubeLoungeStatus
     func fetchPinnedMusic(baseURL: URL, bearerToken: String) async throws -> PinnedMusicList
     func deletePinnedMusic(baseURL: URL, bearerToken: String, id: String) async throws -> Bool
+    func fetchDeviceLogs(
+        baseURL: URL,
+        bearerToken: String,
+        severity: DeviceLogSeverityFilter,
+        type: DeviceLogTypeFilter,
+        timeframe: DeviceLogTimeframe,
+        search: String?,
+        limit: Int
+    ) async throws -> DeviceLogsResponse
 }
 
 public extension QuackAPIClientProtocol {
@@ -411,6 +420,26 @@ public extension QuackAPIClientProtocol {
             url: url,
             videoID: videoID,
             positionSecs: positionSecs
+        )
+    }
+
+    func fetchDeviceLogs(
+        baseURL: URL,
+        bearerToken: String,
+        severity: DeviceLogSeverityFilter = .all,
+        type: DeviceLogTypeFilter = .all,
+        timeframe: DeviceLogTimeframe = .hour24,
+        search: String? = nil,
+        limit: Int = 200
+    ) async throws -> DeviceLogsResponse {
+        try await fetchDeviceLogs(
+            baseURL: baseURL,
+            bearerToken: bearerToken,
+            severity: severity,
+            type: type,
+            timeframe: timeframe,
+            search: search,
+            limit: limit
         )
     }
 
@@ -1139,6 +1168,33 @@ public actor QuackAPIClient: QuackAPIClientProtocol {
             url: try endpoint(baseURL, path: "api/music/pinned"),
             bearerToken: bearerToken,
             body: Optional<EmptyPayload>.none
+        )
+    }
+
+    public func fetchDeviceLogs(
+        baseURL: URL,
+        bearerToken: String,
+        severity: DeviceLogSeverityFilter,
+        type: DeviceLogTypeFilter,
+        timeframe: DeviceLogTimeframe,
+        search: String?,
+        limit: Int
+    ) async throws -> DeviceLogsResponse {
+        var query: [URLQueryItem] = [
+            URLQueryItem(name: "severity", value: severity.rawValue),
+            URLQueryItem(name: "type", value: type.rawValue),
+            URLQueryItem(name: "timeframe", value: timeframe.rawValue),
+            URLQueryItem(name: "limit", value: String(max(1, min(limit, 500))))
+        ]
+        if let q = search?.trimmingCharacters(in: .whitespacesAndNewlines), !q.isEmpty {
+            query.append(URLQueryItem(name: "q", value: q))
+        }
+        return try await sendJSON(
+            method: "GET",
+            url: try endpoint(baseURL, path: "api/logs", query: query),
+            bearerToken: bearerToken,
+            body: Optional<EmptyPayload>.none,
+            timeout: 15
         )
     }
 

@@ -25,6 +25,7 @@ pub mod cloud_media;
 pub mod codex_auth;
 pub mod companion;
 pub mod decisions;
+pub mod device_log;
 pub mod duplex;
 pub mod eval;
 pub mod events;
@@ -126,6 +127,11 @@ pub use companion::{
     CompanionConfig, CompanionServerHandle, CompanionUiSnapshot, DeviceRole, PairedDeviceSummary,
     PendingPairRequest, mdns_fqdn, push_local_ai_auth_to_flock, resolve_provider_api_key,
     start_companion_server,
+};
+pub use device_log::{
+    DEFAULT_DEVICE_LOG_CAPACITY, DEVICE_LOGS_FILE, DeviceLogRecord, DeviceLogStore,
+    DeviceLogsCounts, DeviceLogsQuery, DeviceLogsResponse, LogEntryType, LogSeverity,
+    LogTimeframe, UnifiedLogItem, query_device_logs, scrub_log_text,
 };
 pub use duplex::{
     DuplexState, DuplexTurnController, DuplexVadAction, DuplexVadUpdate, FollowupPolicy,

@@ -2883,12 +2883,14 @@ impl Core {
             .idle_sm
             .on_activity(Instant::now(), IdleWakeSource::Voice);
         self.apply_idle_transition(tr);
-        if !self.quack.has_voice_api_key() {
+        if let Some((provider, reason)) = self.quack.voice_config_diagnostic() {
             let notice = self.quack.voice_api_key_setup_notice();
-            log::info!(
+            log::warn!(
                 event = "quack_voice_not_configured",
-                trigger = trigger.name();
-                "Project Quack voice not configured: missing AI API key"
+                trigger = trigger.name(),
+                provider = provider.as_str(),
+                reason = reason.as_str();
+                "Project Quack voice not configured (provider={provider}): {reason}"
             );
             self.ui(UiCommand::PackReady(notice));
             return;

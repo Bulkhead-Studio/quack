@@ -2074,11 +2074,21 @@ impl QuackApplianceController {
     /// `openai_codex`, `xai_grok`, or `gemini`) has credentials/endpoints available under the
     /// active provider preference.
     pub fn has_voice_api_key(&self) -> bool {
+        self.voice_config_diagnostic().is_none()
+    }
+
+    /// Returns `Some((provider, reason))` when live voice cannot start under the active provider
+    /// preference (e.g. `("openai_codex", "Sign in with ChatGPT is not connected ...")`), or
+    /// `None` when at least one candidate (or QA override) is ready.
+    pub fn voice_config_diagnostic(&self) -> Option<(String, String)> {
         #[cfg(feature = "qa")]
         if self.qa_next_voice.lock().unwrap().is_some() {
-            return true;
+            return None;
         }
-        self.resolve_voice_candidates().is_ok()
+        let pref = self.effective_voice_provider_preference();
+        self.resolve_voice_candidates()
+            .err()
+            .map(|reason| (pref.as_str().to_string(), reason))
     }
 
     /// Short, calm household setup notice for the configured voice provider when no credential is set.

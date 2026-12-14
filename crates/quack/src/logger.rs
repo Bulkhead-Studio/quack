@@ -10,9 +10,10 @@
 //! `auto` is `text` on a terminal and `journal` otherwise. `RUST_LOG` overrides the level:
 //! `debug`, or `info,home_companion::core=debug` (per target prefix).
 
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 use std::io::Write;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use log::kv::{Key, Value, VisitSource};
@@ -182,6 +183,103 @@ impl Logger {
     }
 }
 
+const PRE_ATTACH_LOG_CAPACITY: usize = 64;
+
+struct PendingLog {
+    unix_ms: i64,
+    severity: quack_agent::device_log::LogSeverity,
+    target: String,
+    event: Option<String>,
+    message: String,
+    fields: BTreeMap<String, serde_json::Value>,
+}
+
+static DEVICE_LOG_SINK: OnceLock<Arc<quack_agent::device_log::DeviceLogStore>> = OnceLock::new();
+static PRE_ATTACH_LOGS: OnceLock<Mutex<VecDeque<PendingLog>>> = OnceLock::new();
+
+/// Attaches the persistent `DeviceLogStore` sink once the appliance runtime starts (`Command::Run`)
+/// and replays buffered startup records into it. Read-only CLI subcommands (`check-config`,
+/// `preflight-json`) never call this, keeping them zero-write on `state_dir`.
+pub fn attach_device_log_store(store: Arc<quack_agent::device_log::DeviceLogStore>) {
+    if DEVICE_LOG_SINK.set(Arc::clone(&store)).is_ok()
+        && let Some(buf) = PRE_ATTACH_LOGS.get()
+        && let Ok(mut pending) = buf.lock()
+    {
+        for rec in pending.drain(..) {
+            store.record_runtime_log_unix_ms(
+                rec.unix_ms,
+                rec.severity,
+                &rec.target,
+                rec.event.as_deref(),
+                &rec.message,
+                rec.fields,
+            );
+        }
+    }
+}
+
+fn map_log_level(level: Level) -> quack_agent::device_log::LogSeverity {
+    match level {
+        Level::Error => quack_agent::device_log::LogSeverity::Error,
+        Level::Warn => quack_agent::device_log::LogSeverity::Warn,
+        Level::Info => quack_agent::device_log::LogSeverity::Info,
+        Level::Debug | Level::Trace => quack_agent::device_log::LogSeverity::Debug,
+    }
+}
+
+fn capture_to_device_log(record: &Record) {
+    let severity = map_log_level(record.level());
+    let mut kv = Collect(Vec::new());
+    let _ = record.key_values().visit(&mut kv);
+    let mut event: Option<String> = None;
+    let mut fields: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+    for (k, v) in kv.0 {
+        if k == "event" && event.is_none() {
+            event = Some(v.text());
+        } else {
+            fields.insert(k, v.json());
+        }
+    }
+    let msg = record.args().to_string();
+    if !quack_agent::device_log::should_capture_runtime_log(
+        severity,
+        record.target(),
+        event.as_deref(),
+        &msg,
+    ) {
+        return;
+    }
+    let unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64;
+    if let Some(store) = DEVICE_LOG_SINK.get() {
+        store.record_runtime_log_unix_ms(
+            unix_ms,
+            severity,
+            record.target(),
+            event.as_deref(),
+            &msg,
+            fields,
+        );
+    } else {
+        let buf = PRE_ATTACH_LOGS.get_or_init(|| Mutex::new(VecDeque::with_capacity(PRE_ATTACH_LOG_CAPACITY)));
+        if let Ok(mut pending) = buf.try_lock() {
+            if pending.len() >= PRE_ATTACH_LOG_CAPACITY {
+                pending.pop_front();
+            }
+            pending.push_back(PendingLog {
+                unix_ms,
+                severity,
+                target: record.target().to_string(),
+                event,
+                message: msg,
+                fields,
+            });
+        }
+    }
+}
+
 impl Log for Logger {
     fn enabled(&self, metadata: &Metadata) -> bool {
         metadata.level() <= self.level_for(metadata.target())
@@ -197,6 +295,7 @@ impl Log for Logger {
             let _ = out.write_all(line.as_bytes());
             let _ = out.flush();
         }
+        capture_to_device_log(record);
     }
 
     fn flush(&self) {

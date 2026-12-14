@@ -134,6 +134,7 @@ pub struct RuntimeContext {
     pub sessions: Arc<SessionManager>,
     pub traces: Arc<TraceStore>,
     pub wake_telemetry: Arc<crate::trace::WakeTelemetryStore>,
+    pub device_logs: Arc<crate::device_log::DeviceLogStore>,
     pub wake_arbitration: Arc<crate::mobile_priority::WakeArbitrationTracker>,
     pub api_usage: Arc<crate::api_usage::ApiUsageStore>,
     pub memory: Arc<HouseholdMemory>,
@@ -1682,6 +1683,10 @@ impl QuackRuntime {
             cfg.data_dir.join(crate::trace::WAKE_TELEMETRY_FILE),
             crate::trace::DEFAULT_PERSISTED_TRACE_CAPACITY,
         ));
+        let device_logs = Arc::new(crate::device_log::DeviceLogStore::open_jsonl(
+            cfg.data_dir.join(crate::device_log::DEVICE_LOGS_FILE),
+            crate::device_log::DEFAULT_DEVICE_LOG_CAPACITY,
+        ));
         let api_usage = match cfg.api_usage {
             Some(store) => store,
             None => Arc::new(crate::api_usage::ApiUsageStore::open(&cfg.data_dir)?),
@@ -1951,6 +1956,7 @@ impl QuackRuntime {
             sessions,
             traces,
             wake_telemetry,
+            device_logs,
             wake_arbitration: Default::default(),
             api_usage,
             memory,

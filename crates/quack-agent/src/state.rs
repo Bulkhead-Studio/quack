@@ -1090,16 +1090,53 @@ fn load_persisted_settings_file(path: &Path) -> Result<PersistedSettings, String
 }
 
 impl SettingsStore {
+    /// Reads persisted settings from `dir/settings.json` (falling back to `.bak` and defaults)
+    /// without creating directories or writing/rotating any files on disk.
+    ///
+    /// INVARIANT: Read-only CLI helpers (`quack check-config`, `preflight-json`, `wake-test`)
+    /// MUST call `load_readonly` so running them as `root` can never clobber `quack:quack`
+    /// ownership on `/var/lib/quack/settings.json`.
+    pub fn load_readonly(dir: &Path) -> DeviceSettings {
+        let path = dir.join("settings.json");
+        let bak_path = crate::backup::backup_sidecar_path(&path).ok();
+        if path.exists() {
+            match load_persisted_settings_file(&path) {
+                Ok(p) => return p.current,
+                Err(primary_err) => {
+                    tracing::warn!(error = %primary_err, "settings.json unreadable; checking .bak fallback");
+                    if let Some(Ok(bak)) = bak_path
+                        .as_deref()
+                        .filter(|p| p.exists())
+                        .map(load_persisted_settings_file)
+                    {
+                        return bak.current;
+                    }
+                }
+            }
+        } else if let Some(Ok(bak)) = bak_path
+            .as_deref()
+            .filter(|p| p.exists())
+            .map(load_persisted_settings_file)
+        {
+            return bak.current;
+        }
+        DeviceSettings::default()
+    }
+
     pub fn open(dir: &Path) -> Result<Self, String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("create settings dir: {e}"))?;
         let path = dir.join("settings.json");
         let bak_path = crate::backup::backup_sidecar_path(&path).ok();
-        let persisted = if path.exists() {
+        let (persisted, loaded_from_primary) = if path.exists() {
             match load_persisted_settings_file(&path) {
-                Ok(p) => p,
+                Ok(p) => (p, true),
                 Err(primary_err) => {
                     tracing::warn!(error = %primary_err, "settings.json unreadable; checking .bak fallback");
-                    match bak_path.as_deref().filter(|p| p.exists()).map(load_persisted_settings_file) {
+                    let recovered = match bak_path
+                        .as_deref()
+                        .filter(|p| p.exists())
+                        .map(load_persisted_settings_file)
+                    {
                         Some(Ok(bak)) => bak,
                         Some(Err(bak_err)) => {
                             tracing::warn!(error = %bak_err, "settings.json.bak also unreadable; falling back to defaults");
@@ -1112,16 +1149,20 @@ impl SettingsStore {
                             current: DeviceSettings::default(),
                             undo_stack: Vec::new(),
                         },
-                    }
+                    };
+                    (recovered, false)
                 }
             }
         } else if let Some(Ok(bak)) = bak_path.as_deref().filter(|p| p.exists()).map(load_persisted_settings_file) {
-            bak
+            (bak, false)
         } else {
-            PersistedSettings {
-                current: DeviceSettings::default(),
-                undo_stack: Vec::new(),
-            }
+            (
+                PersistedSettings {
+                    current: DeviceSettings::default(),
+                    undo_stack: Vec::new(),
+                },
+                false,
+            )
         };
         let store = Self {
             path,
@@ -1130,7 +1171,9 @@ impl SettingsStore {
             staged_preview: Mutex::new(None),
             app_open_seq: AtomicU64::new(0),
         };
-        store.persist(&store.inner.lock().unwrap())?;
+        if !loaded_from_primary {
+            store.persist(&store.inner.lock().unwrap())?;
+        }
         Ok(store)
     }
 
@@ -5253,6 +5296,48 @@ path = "take.wav"
         std::fs::write(dir.path().join("settings.json"), b"{corrupt-json").unwrap();
         let recovered = SettingsStore::open(dir.path()).unwrap();
         assert_eq!(recovered.get().volume, 33);
+    }
+
+    #[test]
+    fn load_readonly_never_creates_or_rewrites_settings_files() {
+        let dir = tempdir().unwrap();
+        let missing_dir = dir.path().join("does-not-exist");
+        let defaults = SettingsStore::load_readonly(&missing_dir);
+        assert_eq!(defaults.volume, DeviceSettings::default().volume);
+        assert!(
+            !missing_dir.exists(),
+            "load_readonly must not create missing state directories"
+        );
+
+        let store = SettingsStore::open(dir.path()).unwrap();
+        store
+            .patch(SettingsPatch {
+                volume: Some(61),
+                wake_sensitivity: Some("high".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        drop(store);
+
+        let settings_path = dir.path().join("settings.json");
+        let before_bytes = std::fs::read(&settings_path).unwrap();
+        let before_meta = std::fs::metadata(&settings_path).unwrap();
+        let loaded = SettingsStore::load_readonly(dir.path());
+        assert_eq!(loaded.volume, 61);
+        assert_eq!(loaded.wake_sensitivity, "more");
+        let after_bytes = std::fs::read(&settings_path).unwrap();
+        let after_meta = std::fs::metadata(&settings_path).unwrap();
+        assert_eq!(before_bytes, after_bytes);
+        assert_eq!(before_meta.modified().unwrap(), after_meta.modified().unwrap());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                before_meta.ino(),
+                after_meta.ino(),
+                "load_readonly must not replace settings.json inode (prevents root check-config ownership clobber)"
+            );
+        }
     }
 
     #[test]

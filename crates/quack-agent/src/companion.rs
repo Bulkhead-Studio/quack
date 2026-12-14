@@ -215,6 +215,7 @@ fn is_owner_only_route(method: &str, path: &str) -> bool {
             | ("POST", "/api/ai/voice")
             | ("POST", "/api/ai/system2")
             | ("POST", "/api/ai/probe")
+            | ("GET", "/api/logs")
             | ("POST", "/api/usage/budget")
             | ("GET", "/api/ha/status")
             | ("POST", "/api/ha/oauth/start")
@@ -2144,6 +2145,7 @@ async fn dispatch_request(
         ("GET", "/api/usage") => {
             HttpResponse::json("200 OK", json!(state.runtime.ctx.api_usage.summary()))
         }
+        ("GET", "/api/logs") => handle_get_logs(state, req).await,
         ("POST", "/api/usage/budget") => handle_usage_budget(state, req).await,
         ("GET", "/api/ha/status") => HttpResponse::json("200 OK", build_ha_status(state)),
         ("POST", "/api/ha/oauth/start") => handle_ha_oauth_start(state, req, peer, &device.id).await,
@@ -5140,6 +5142,101 @@ fn save_ai_auth(path: &Path, data: &PersistedAiAuth) -> Result<(), String> {
         *store = data.clone();
         Ok((true, ()))
     })
+}
+
+async fn handle_get_logs(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpResponse {
+    let params = parse_query(&req.query);
+    let mut severities = Vec::new();
+    if let Some(raw) = params.get("severity") {
+        let trimmed = raw.trim().to_ascii_lowercase();
+        if !trimmed.is_empty() && trimmed != "all" {
+            for part in trimmed.split(',') {
+                match part.trim() {
+                    "warn+" | "warnings+" | "warn_plus" => {
+                        for s in [
+                            crate::device_log::LogSeverity::Error,
+                            crate::device_log::LogSeverity::Warn,
+                        ] {
+                            if !severities.contains(&s) {
+                                severities.push(s);
+                            }
+                        }
+                    }
+                    other => {
+                        if let Some(s) = crate::device_log::LogSeverity::parse(other)
+                            && !severities.contains(&s)
+                        {
+                            severities.push(s);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut types = Vec::new();
+    if let Some(raw) = params.get("type") {
+        let trimmed = raw.trim().to_ascii_lowercase();
+        if !trimmed.is_empty() && trimmed != "all" {
+            for part in trimmed.split(',') {
+                if let Some(t) = crate::device_log::LogEntryType::parse(part)
+                    && !types.contains(&t)
+                {
+                    types.push(t);
+                }
+            }
+        }
+    }
+
+    let timeframe = params
+        .get("timeframe")
+        .or_else(|| params.get("since"))
+        .and_then(|s| crate::device_log::LogTimeframe::parse(s))
+        .unwrap_or_default();
+
+    let limit = params
+        .get("limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(200);
+
+    let search = params
+        .get("q")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let query = crate::device_log::DeviceLogsQuery {
+        severities,
+        types,
+        timeframe,
+        search,
+        limit,
+    };
+
+    let state_dir = state.config.state_dir.clone();
+    let unit_name = state.config.friendly_name.clone();
+    let live_logs = Arc::clone(&state.runtime.ctx.device_logs);
+    let live_traces = Arc::clone(&state.runtime.ctx.traces);
+    let live_wake = Arc::clone(&state.runtime.ctx.wake_telemetry);
+
+    match tokio::task::spawn_blocking(move || {
+        crate::device_log::query_device_logs(
+            &state_dir,
+            Some(&live_logs),
+            Some(&live_traces),
+            Some(&live_wake),
+            &unit_name,
+            &query,
+            chrono::Utc::now(),
+        )
+    })
+    .await
+    {
+        Ok(resp) => HttpResponse::json("200 OK", json!(resp)),
+        Err(_) => HttpResponse::json(
+            "503 Service Unavailable",
+            json!({ "error": "Device logs are temporarily unavailable." }),
+        ),
+    }
 }
 
 async fn handle_usage_budget(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpResponse {
@@ -14820,6 +14917,158 @@ mod tests {
         assert_eq!(blocked.status().as_u16(), 400);
 
         mock_srv.await.unwrap();
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn companion_logs_endpoint_enforces_owner_only_and_filters_unified_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().to_path_buf();
+        let rt = QuackRuntime::new(crate::tools::QuackRuntimeConfig::new(state_dir.clone())).unwrap();
+        let handle = start_companion_server(
+            Arc::clone(&rt),
+            CompanionConfig {
+                bind_addr: "127.0.0.1:0".into(),
+                friendly_name: "Kitchen".into(),
+                mdns_hostname: "quack-kitchen".into(),
+                state_dir: state_dir.clone(),
+                ui_dirty: None,
+            },
+        )
+        .await
+        .unwrap();
+        let base = format!("http://{}", handle.local_addr());
+        let client = reqwest::Client::new();
+
+        // Seed daemon log, voice trace, and wake telemetry.
+        let mut fields = std::collections::BTreeMap::new();
+        fields.insert("provider".into(), json!("openai_codex"));
+        fields.insert("reason".into(), json!("Sign in with ChatGPT is not connected"));
+        let fake_secret = ["sk", "test", "secret", "must", "redact", "999999"].join("-");
+        fields.insert("token".into(), json!(fake_secret));
+        rt.ctx.device_logs.record_runtime_log(
+            chrono::Utc::now() - chrono::Duration::minutes(2),
+            crate::device_log::LogSeverity::Warn,
+            "quack::core",
+            Some("quack_voice_not_configured"),
+            "Project Quack voice not configured (provider=openai_codex)",
+            fields,
+        );
+        rt.ctx.device_logs.flush_sync();
+
+        let mut tr = crate::trace::ActiveTurnTimer::start(42, 42).finish("error");
+        tr.error_kind = Some("ws_timeout".into());
+        tr.voice_model_id = Some("orin-voice-trilingual".into());
+        rt.ctx.traces.push(tr);
+        rt.ctx.traces.flush_sync();
+
+        let mut wk = crate::trace::WakeTelemetryEvent::new("wake_detected");
+        wk.wake_engine = Some("whisper_wake".into());
+        wk.wake_phrase_id = Some("hey_quack".into());
+        wk.score = Some(1.31);
+        wk.threshold = Some(0.54);
+        rt.ctx.wake_telemetry.push(wk);
+        rt.ctx.wake_telemetry.flush_sync();
+
+        // 1. Unauthenticated -> 401.
+        let unauth = client.get(format!("{base}/api/logs")).send().await.unwrap();
+        assert_eq!(unauth.status().as_u16(), 401);
+
+        // 2. Pair Owner (first) and Member (second).
+        let snap1 = handle.start_qr_pairing("127.0.0.1");
+        let code1 = snap1.qr_pair_url.unwrap().split("pair=").nth(1).unwrap().to_string();
+        let owner_claimed: Value = client
+            .post(format!("{base}/api/pair/claim"))
+            .header("X-Quack-Client", "ios-native")
+            .json(&json!({ "code": code1, "device_name": "OwnerPhone" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let owner_token = owner_claimed["token"].as_str().unwrap().to_string();
+
+        let snap2 = handle.start_qr_pairing("127.0.0.1");
+        let code2 = snap2.qr_pair_url.unwrap().split("pair=").nth(1).unwrap().to_string();
+        let member_claimed: Value = client
+            .post(format!("{base}/api/pair/claim"))
+            .header("X-Quack-Client", "ios-native")
+            .json(&json!({ "code": code2, "device_name": "MemberPhone" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let member_token = member_claimed["token"].as_str().unwrap().to_string();
+
+        // Member is blocked (403 Forbidden).
+        let member_resp = client
+            .get(format!("{base}/api/logs"))
+            .bearer_auth(&member_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(member_resp.status().as_u16(), 403);
+
+        // 3. Owner gets full unified stream with secret scrubbing & accurate counts.
+        let raw_text = client
+            .get(format!("{base}/api/logs?timeframe=24h"))
+            .bearer_auth(&owner_token)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(!raw_text.contains(&fake_secret));
+        let body: Value = serde_json::from_str(&raw_text).unwrap();
+        assert_eq!(body["unit_name"], "Kitchen");
+        assert_eq!(body["total_matched"], 3);
+        assert_eq!(body["counts"]["by_type"]["log"], 1);
+        assert_eq!(body["counts"]["by_type"]["trace"], 1);
+        assert_eq!(body["counts"]["by_type"]["wake"], 1);
+        assert_eq!(body["counts"]["by_severity"]["error"], 1);
+        assert_eq!(body["counts"]["by_severity"]["warn"], 1);
+
+        // 4. Filter by severity=warn_plus (and comma list error,warn) returns both error trace and warn log (2 items).
+        let filtered: Value = client
+            .get(format!("{base}/api/logs?severity=warn_plus&timeframe=1h"))
+            .bearer_auth(&owner_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(filtered["total_matched"], 2);
+
+        let filtered_csv: Value = client
+            .get(format!("{base}/api/logs?severity=error,warn&timeframe=1h"))
+            .bearer_auth(&owner_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(filtered_csv["total_matched"], 2);
+
+        // 5. Filter by type=trace returns only the trace.
+        let traces_only: Value = client
+            .get(format!("{base}/api/logs?type=trace&timeframe=1h"))
+            .bearer_auth(&owner_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(traces_only["total_matched"], 1);
+        assert_eq!(traces_only["items"][0]["type"], "trace");
+        assert_eq!(traces_only["items"][0]["details"]["turn_id"], 42);
+
         handle.shutdown();
     }
 }

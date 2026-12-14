@@ -2103,4 +2103,49 @@ final class FlockCoordinator {
             return false
         }
     }
+
+    // MARK: - Device Logs & Traces (Owner Diagnostics)
+
+    func fetchDeviceLogs(
+        unit: SavedUnit,
+        severity: DeviceLogSeverityFilter = .all,
+        type: DeviceLogTypeFilter = .all,
+        timeframe: DeviceLogTimeframe = .hour24,
+        search: String = "",
+        limit: Int = 200
+    ) async -> Result<DeviceLogsResponse, QuackAPIError> {
+        if isDemoMode {
+            let demo = DemoFlockData.makeDeviceLogs(
+                for: unit.id,
+                severity: severity,
+                type: type,
+                timeframe: timeframe,
+                search: search.isEmpty ? nil : search,
+                limit: limit
+            )
+            return .success(demo)
+        }
+        guard let ctx = connectionContext(for: unit) else {
+            return .failure(.invalidEndpoint)
+        }
+        do {
+            let response = try await apiClient.fetchDeviceLogs(
+                baseURL: ctx.baseURL,
+                bearerToken: ctx.token,
+                severity: severity,
+                type: type,
+                timeframe: timeframe,
+                search: search.isEmpty ? nil : search,
+                limit: limit
+            )
+            return .success(response)
+        } catch let apiError as QuackAPIError {
+            if apiError == .unauthorized {
+                authExpiredUnitIds.insert(unit.id)
+            }
+            return .failure(apiError)
+        } catch {
+            return .failure(.transport(error.localizedDescription))
+        }
+    }
 }

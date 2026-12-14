@@ -720,8 +720,49 @@ struct AccountsSyncTab: View {
         let hasLocal = !aiConfig.localServer.baseUrl.isEmpty
         let panelShape = RoundedRectangle(cornerRadius: QuackTokens.Radii.track, style: .continuous)
         let routingAccent = palette.id.isLight ? palette.panelAccent.color : palette.butter.color
+        let isOptionReady: (VoiceRoutingOption) -> Bool = { opt in
+            switch opt {
+            case .auto: hasLocal || hasCodex || hasXai || hasGemini
+            case .localRealtime, .localModular: hasLocal
+            case .openaiCodex: hasCodex
+            case .xaiGrok: hasXai
+            case .gemini: hasGemini
+            }
+        }
+        let unconfiguredHint: String? = {
+            guard !isOptionReady(currentRouting) else { return nil }
+            switch currentRouting {
+            case .openaiCodex:
+                return "ChatGPT is not signed in on \(unit.friendlyName). Sign in under Cloud Accounts below, or link units in Same Home Flock Sync."
+            case .xaiGrok:
+                return "xAI Grok is not signed in on \(unit.friendlyName). Sign in under Cloud Accounts below, or link units in Same Home Flock Sync."
+            case .gemini:
+                return "Google Gemini API key is not configured on \(unit.friendlyName). Add it under Cloud Accounts below."
+            case .localRealtime, .localModular:
+                return "No Local AI Server URL is set on \(unit.friendlyName). Configure Local AI Server above."
+            case .auto:
+                return "No voice provider is connected on \(unit.friendlyName). Set up Local AI Server or a Cloud Account."
+            }
+        }()
 
         return VStack(alignment: .leading, spacing: 10) {
+            if let unconfiguredHint {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(QuackTokens.Semantic.warn.color)
+                        .padding(.top, 1)
+                    Text(unconfiguredHint)
+                        .font(QuackFont.caption())
+                        .foregroundStyle(QuackTokens.Semantic.warn.color)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(QuackTokens.Semantic.warn.color.opacity(0.12), in: panelShape)
+                .overlay(panelShape.strokeBorder(QuackTokens.Semantic.warn.color.opacity(0.4), lineWidth: 1))
+            }
+
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("ROUTING MODE")
@@ -736,6 +777,10 @@ struct AccountsSyncTab: View {
                 Spacer(minLength: 8)
                 Menu {
                     ForEach(VoiceRoutingOption.allCases) { option in
+                        let ready = isOptionReady(option)
+                        let labelText = ready || option == .auto
+                            ? option.displayName
+                            : "\(option.displayName) · Not connected"
                         Button {
                             Task {
                                 _ = await coordinator.updateAIVoiceConfig(
@@ -745,9 +790,9 @@ struct AccountsSyncTab: View {
                             }
                         } label: {
                             if option == currentRouting {
-                                Label(option.displayName, systemImage: "checkmark")
+                                Label(labelText, systemImage: "checkmark")
                             } else {
-                                Text(option.displayName)
+                                Text(labelText)
                             }
                         }
                     }

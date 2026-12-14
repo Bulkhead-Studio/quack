@@ -1011,4 +1011,187 @@ public actor DemoQuackAPIClient: QuackAPIClientProtocol {
         pinnedMusicByHost[key] = PinnedMusicList(totalBytes: total, maxBytes: current.maxBytes, items: filtered)
         return removed
     }
+
+    public func fetchDeviceLogs(
+        baseURL: URL,
+        bearerToken: String,
+        severity: DeviceLogSeverityFilter,
+        type: DeviceLogTypeFilter,
+        timeframe: DeviceLogTimeframe,
+        search: String?,
+        limit: Int
+    ) async throws -> DeviceLogsResponse {
+        let unitId = hostKey(baseURL) == "192.0.2.11" ? DemoFlockData.livingRoomUnitId : DemoFlockData.kitchenUnitId
+        return DemoFlockData.makeDeviceLogs(
+            for: unitId,
+            severity: severity,
+            type: type,
+            timeframe: timeframe,
+            search: search,
+            limit: limit
+        )
+    }
+}
+
+public extension DemoFlockData {
+    static func makeDeviceLogs(
+        for unitId: String,
+        severity: DeviceLogSeverityFilter = .all,
+        type: DeviceLogTypeFilter = .all,
+        timeframe: DeviceLogTimeframe = .hour24,
+        search: String? = nil,
+        limit: Int = 200
+    ) -> DeviceLogsResponse {
+        let now = Date()
+        let fmt = ISO8601DateFormatter()
+        fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let unitName = unitId == livingRoomUnitId ? "Living Room" : "Kitchen"
+
+        let seed: [UnifiedDeviceLogItem] = [
+            UnifiedDeviceLogItem(
+                id: "demo-log-1",
+                timestamp: fmt.string(from: now.addingTimeInterval(-90)),
+                severity: .warn,
+                type: .log,
+                category: "voice",
+                event: "quack_voice_not_configured",
+                title: "Voice Not Configured",
+                summary: "openai_codex · Sign in with ChatGPT is not connected",
+                target: "quack::core",
+                message: "Project Quack voice not configured (provider=openai_codex): Sign in with ChatGPT is not connected on this display.",
+                details: [
+                    "provider": .string("openai_codex"),
+                    "trigger": .string("wake"),
+                    "reason": .string("Sign in with ChatGPT is not connected"),
+                    "git_sha": .string("demo001")
+                ]
+            ),
+            UnifiedDeviceLogItem(
+                id: "demo-trace-1",
+                timestamp: fmt.string(from: now.addingTimeInterval(-320)),
+                severity: .info,
+                type: .trace,
+                category: "voice",
+                event: "turn_trace",
+                title: "Voice Turn #14 · OK",
+                summary: "orin-voice-trilingual · TTFA 380ms · total 1.42s · 1 tool",
+                target: "quack_agent::trace",
+                message: "Voice turn #14 completed with status=ok (orin-voice-trilingual · TTFA 380ms · total 1.42s · 1 tool)",
+                details: [
+                    "turn_id": .int(14),
+                    "status": .string("ok"),
+                    "trigger": .string("wake"),
+                    "voice_model_id": .string("orin-voice-trilingual"),
+                    "ws_ready_ms": .int(92),
+                    "end_of_speech_ms": .int(180),
+                    "tool_call_ms": .int(240),
+                    "tool_done_ms": .int(295),
+                    "first_audio_ms": .int(380),
+                    "total_ms": .int(1420),
+                    "aec_erle_db": .double(12.4),
+                    "mic_snr_db": .double(24.1),
+                    "tools": .array([
+                        .object(["tool": .string("timer.set"), "ok": .bool(true), "duration_ms": .int(55)])
+                    ]),
+                    "git_sha": .string("demo001")
+                ]
+            ),
+            UnifiedDeviceLogItem(
+                id: "demo-wake-1",
+                timestamp: fmt.string(from: now.addingTimeInterval(-330)),
+                severity: .info,
+                type: .wake,
+                category: "wake",
+                event: "wake_detected",
+                title: "Wake Detected · hey_quack",
+                summary: "whisper_wake · score 1.48 / thr 0.54",
+                target: "quack_agent::wake_telemetry",
+                message: "Wake Detected · hey_quack (whisper_wake · score 1.48 / thr 0.54)",
+                details: [
+                    "kind": .string("wake_detected"),
+                    "wake_engine": .string("whisper_wake"),
+                    "wake_phrase_id": .string("hey_quack"),
+                    "score": .double(1.48),
+                    "threshold": .double(0.54),
+                    "margin": .double(0.94),
+                    "git_sha": .string("demo001")
+                ]
+            ),
+            UnifiedDeviceLogItem(
+                id: "demo-trace-2",
+                timestamp: fmt.string(from: now.addingTimeInterval(-2400)),
+                severity: .error,
+                type: .trace,
+                category: "voice",
+                event: "turn_trace",
+                title: "Voice Turn #11 · Error",
+                summary: "orin-voice-trilingual · ws_timeout · total 4.10s",
+                target: "quack_agent::trace",
+                message: "Voice turn #11 completed with status=error (ws_timeout)",
+                details: [
+                    "turn_id": .int(11),
+                    "status": .string("error"),
+                    "error_kind": .string("ws_timeout"),
+                    "voice_model_id": .string("orin-voice-trilingual"),
+                    "total_ms": .int(4100),
+                    "git_sha": .string("demo001")
+                ]
+            ),
+            UnifiedDeviceLogItem(
+                id: "demo-log-2",
+                timestamp: fmt.string(from: now.addingTimeInterval(-7200)),
+                severity: .info,
+                type: .log,
+                category: "audio",
+                event: "audio_started",
+                title: "Audio Started",
+                summary: "alsa · dual_pre_beamform · stft_mvdr_cdr_256",
+                target: "audio",
+                message: "audio: started (alsa hw:0,0 period 960 frames, spatial stft_mvdr_cdr_256)",
+                details: [
+                    "backend": .string("alsa"),
+                    "aec_mode": .string("dual_pre_beamform"),
+                    "spatial_frontend": .string("stft_mvdr_cdr_256")
+                ]
+            )
+        ]
+
+        let cutoff = timeframe.intervalSeconds.map { now.addingTimeInterval(-$0) }
+        let needle = search?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        let inWindow = seed.filter { item in
+            if let cutoff, let date = item.date, date < cutoff {
+                return false
+            }
+            if let needle, !needle.isEmpty {
+                let hay = "\(item.title) \(item.summary) \(item.message) \(item.category) \(item.target) \(item.event ?? "")".lowercased()
+                if !hay.contains(needle) {
+                    return false
+                }
+            }
+            return true
+        }
+
+        var bySeverity: [String: Int] = ["error": 0, "warn": 0, "info": 0, "debug": 0]
+        var byType: [String: Int] = ["log": 0, "trace": 0, "wake": 0]
+        for item in inWindow {
+            bySeverity[item.severity.rawValue, default: 0] += 1
+            byType[item.type.rawValue, default: 0] += 1
+        }
+
+        let filtered = inWindow.filter { severity.matches($0.severity) && type.matches($0.type) }
+        let clampedLimit = max(1, min(limit, 500))
+        let sliced = Array(filtered.prefix(clampedLimit))
+
+        return DeviceLogsResponse(
+            generatedAt: fmt.string(from: now),
+            unitName: unitName,
+            gitSha: "demo001",
+            timeframe: timeframe.rawValue,
+            totalMatched: filtered.count,
+            truncated: filtered.count > clampedLimit,
+            counts: DeviceLogsCounts(bySeverity: bySeverity, byType: byType),
+            items: sliced
+        )
+    }
 }
